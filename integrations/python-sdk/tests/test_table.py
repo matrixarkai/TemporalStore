@@ -10,7 +10,7 @@ from temporalstore.v1.temporalstore_pb2_grpc import (
     TemporalStoreServiceServicer, add_TemporalStoreServiceServicer_to_server,
 )
 
-from temporalstore_sdk import HashRead, MetadataError, Shard, TableClient, TableTopology, commands, decode_values
+from temporalstore_sdk import DeleteCommand, HashRead, MetadataError, Shard, TableClient, TableTopology, commands, decode_values
 from temporalstore_sdk.client import CommandClient
 
 
@@ -171,7 +171,14 @@ class TableClientTest(unittest.TestCase):
                     )),
                 )
             ]
-            self.assertTrue(client.batch_execute(73, deletes, load_version=0).status.ok)
+            routed = [
+                DeleteCommand(
+                    command.hash_delete.key, command.hash_delete.field, command.ByteSize(),
+                ) if command.HasField("hash_delete") else DeleteCommand(
+                    command.feature_delete.key, None, command.ByteSize(),
+                ) for command in deletes
+            ]
+            self.assertTrue(client.batch_execute(73, routed, load_version=0).status.ok)
             request, = compact_calls
             self.assertTrue(request.HasField("load_version"))
             self.assertEqual(request.load_version, 0)
@@ -189,7 +196,7 @@ class TableClientTest(unittest.TestCase):
             self.assertEqual(error.exception.code(), grpc.StatusCode.UNAVAILABLE)
             self.assertEqual(legacy_calls, [])
             for _ in range(2):
-                self.assertTrue(client.batch_execute(74, deletes, load_version=0).status.ok)
+                self.assertTrue(client.batch_execute(74, routed, load_version=0).status.ok)
             self.assertEqual(len(compact_calls), 3)
             self.assertEqual([list(request.commands) for request in legacy_calls], [deletes] * 2)
 
