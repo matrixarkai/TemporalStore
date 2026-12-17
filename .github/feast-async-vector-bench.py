@@ -145,6 +145,21 @@ async def run(store, shard):
             return store.online_read(config, view, keys, names)
 
         await measure(f"sync_read_{size}", read_sync, verify_rows)
+        channel, = store._get_client(config)._table._channels.values()
+        original = channel._hash_projection, channel._checked_hash_projection
+        assert any(original), "the compact projection RPC must be available"
+        try:
+            channel._hash_projection = channel._checked_hash_projection = None
+            await measure(f"expanded_async_read_{size}", read, verify_rows)
+            await measure(f"expanded_sync_read_{size}", read_sync, verify_rows)
+        finally:
+            channel._hash_projection, channel._checked_hash_projection = original
+        for method in ("async", "sync"):
+            compact = report[f"{method}_read_{size}"]
+            expanded = report[f"expanded_{method}_read_{size}"]
+            assert compact["request_protobuf_bytes"] < expanded["request_protobuf_bytes"]
+            assert compact["rpcs_per_call"] == expanded["rpcs_per_call"]
+            assert compact["response_protobuf_bytes"] == expanded["response_protobuf_bytes"]
 
     payload = bytes(range(256)) * 16
     for key in keys:
