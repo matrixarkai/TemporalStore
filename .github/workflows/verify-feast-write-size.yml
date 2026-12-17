@@ -1,0 +1,27 @@
+name: Feast aggregate write size verification
+on:
+  push:
+    branches: [codex/verify-feast-aggregate-write-size-estimates]
+permissions:
+  contents: read
+jobs:
+  python:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+    - uses: actions/checkout@v4
+      with: {fetch-depth: 3, persist-credentials: false}
+    - uses: actions/setup-python@v5
+      with: {python-version: '3.12'}
+    - run: python -m pip install 'grpcio-tools==1.86.1' 'feast==0.69.0' 'pytest==9.2.0' pytest-subtests 'aiohttp>=3.9,<4' 'redis>=4.6'
+    - run: |
+        set -euo pipefail
+        generated=$(mktemp -d)
+        python -m grpc_tools.protoc -Iproto --python_out="$generated" --grpc_python_out="$generated" proto/temporalstore/v1/temporalstore.proto
+        export PYTHONPATH="$generated:$PWD/integrations/python-sdk:$PWD/integrations/feast"
+        python -m pytest -q --tb=short integrations/python-sdk/tests integrations/feast/feast_temporalstore_command/tests
+        git fetch --depth=1 origin 34a70d68c82d4112f5bec774b2e83c644621d76d
+        git show FETCH_HEAD:integrations/feast/feast_temporalstore_command/online_store.py > "$generated/baseline.py"
+        python .github/feast-write-size-bench.py "$generated/baseline.py" | tee results.json
+    - uses: actions/upload-artifact@v4
+      with: {name: feast-write-size-results, path: results.json}
