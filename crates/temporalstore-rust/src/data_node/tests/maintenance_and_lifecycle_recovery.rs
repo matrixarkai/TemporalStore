@@ -2126,6 +2126,7 @@ fn runtime_cancel_reports_not_found_and_already_finished_jobs() {
 
 #[test]
 fn runtime_compaction_rewrites_live_blocks_and_reports_stale_slabs() {
+    let _physical = crate::engine::value_once_in_test(false);
     let engine = TemporalEngine::default();
     engine.load_shard(1);
     for (key, value) in [
@@ -2145,6 +2146,9 @@ fn runtime_compaction_rewrites_live_blocks_and_reports_stale_slabs() {
     let original_slabs = engine.live_block_slab_ids(1);
     assert_eq!(original_slabs.len(), 1);
     let source_slab = original_slabs[0];
+    // The sliced pass drains sealed sources into the current writer.
+    let roll = engine.block_store().roll_slab_for_shard(1).unwrap();
+    assert_eq!(roll.previous_block_slab_id, source_slab);
 
     let runtime = DataNodeRuntime::new(
         engine.clone(),
@@ -2165,7 +2169,9 @@ fn runtime_compaction_rewrites_live_blocks_and_reports_stale_slabs() {
     };
     assert!(output.status.ok);
     assert_eq!(output.compacted_objects, 2);
-    assert_eq!(output.previous_block_slab_id, source_slab);
+    // The task itself did not roll the writer.
+    assert_eq!(output.previous_block_slab_id, 0);
+    assert_eq!(output.compacted_block_slab_id, roll.new_block_slab_id);
     assert!(output.compacted_block_slab_id > source_slab);
     assert_eq!(output.stale_block_slab_ids, vec![source_slab]);
     assert_eq!(output.before.total_block_count, 3);
