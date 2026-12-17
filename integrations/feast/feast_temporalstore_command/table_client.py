@@ -3,6 +3,7 @@
 
 import asyncio
 import os
+from dataclasses import dataclass
 from itertools import chain, islice
 
 import temporalstore_sdk
@@ -81,6 +82,38 @@ def _response(command, response):
     return {"kind": "members", "members": list(response.values)}
 
 
+@dataclass(frozen=True, slots=True)
+class _SingleHistoryWrite:
+    key: str
+    timestamp_ms: int
+    value: bytes
+    ttl_ms: int | None
+
+    def command(self):
+        point = {"timestamp_ms": self.timestamp_ms, "value": self.value}
+        if self.ttl_ms is None:
+            return pb.Command(feature_append={"key": self.key, "points": [point]})
+        return pb.Command(feature_append_with_ttl={
+            "key": self.key, "points": [point], "ttl_ms": self.ttl_ms,
+        })
+
+
+def _prepare_write(document):
+    kind = document.get("kind")
+    if (type(document) is dict and
+            ((kind == "feature_append" and len(document) == 3)
+             or (kind == "feature_append_with_ttl" and len(document) == 4 and "ttl_ms" in document))):
+        key, points = document.get("key"), document.get("points")
+        if (type(key) is str and key.isascii() and type(points) is list
+                and len(points) == 1 and type(points[0]) is dict and len(points[0]) == 2):
+            timestamp, value = points[0].get("timestamp_ms"), points[0].get("value")
+            ttl_ms = document.get("ttl_ms")
+            if (type(timestamp) is int and 0 <= timestamp < (1 << 64) and type(value) is bytes
+                    and (kind == "feature_append" or (type(ttl_ms) is int and 0 <= ttl_ms < (1 << 64)))):
+                return _SingleHistoryWrite(key, timestamp, value, ttl_ms)
+    return _command(document)
+
+
 class TableFeastClient(TemporalStoreClient):
     """Use TemporalStore table placement for Feast reads and writes."""
 
@@ -142,7 +175,11 @@ class TableFeastClient(TemporalStoreClient):
             isinstance(commands, list)
             and commands[0].get("kind") not in ("hash_delete", "feature_delete")
         ):
-            self._write_commands([_command(document) for document in commands], acknowledge_only=True)
+            prepared = [_prepare_write(document) for document in commands]
+            self._write_commands(
+                (row.command() if type(row) is _SingleHistoryWrite else row for row in prepared),
+                acknowledge_only=True,
+            )
             return
         prepared = []
         for document in commands:

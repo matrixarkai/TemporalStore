@@ -62,6 +62,31 @@ class TableFeastClientTest(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         _command({**document, "unsupported_field": 1})
 
+    def test_batch_preflights_history_rows_and_retains_validated_values(self):
+        self.client.max_write_batch_commands = 1
+        first = {"kind": "feature_append", "key": "first",
+                 "points": [{"timestamp_ms": 1, "value": b"first"}]}
+        second = {"kind": "feature_append_with_ttl", "key": "second", "ttl_ms": 50,
+                  "points": [{"timestamp_ms": 2, "value": b"second"}]}
+        invalid = {**second, "points": [{"timestamp_ms": -1, "value": b"invalid"}]}
+        with self.assertRaises(ValueError):
+            self.client.batch_write([first, invalid])
+        self.table.batch_execute.assert_not_called()
+
+        writes = []
+        def write(commands):
+            writes.extend(commands)
+            second["points"][0]["value"] = b"changed"
+            return []
+
+        self.table.batch_execute.side_effect = write
+        self.client.batch_write([first, second])
+        self.assertEqual(len(writes), 2)
+        first_append, second_append = writes[0].feature_append, writes[1].feature_append_with_ttl
+        self.assertEqual(first_append.points[0].value, b"first")
+        self.assertEqual(second_append.points[0].value, b"second")
+        self.assertEqual(second_append.ttl_ms, 50)
+
     def test_distributed_table_requires_grpc_metadata(self):
         from feast_temporalstore_command.table_client import TableFeastClient
 
