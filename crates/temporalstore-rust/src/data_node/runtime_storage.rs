@@ -5530,6 +5530,9 @@ mod wal_dump_stage_tests {
             ..StorageManagerOptions::default()
         };
         let stop = AtomicBool::new(false);
+        let period = Duration::from_secs(1);
+        let overdue = std::time::Instant::now() - period * 2;
+        let mut state = ShardRoundState::new(overdue, period);
         let parked = std::rc::Rc::new(std::cell::Cell::new(false));
         let reached = parked.clone();
         let reports = engine.block_store().with_during_next_sync_for_test(move || {
@@ -5539,7 +5542,7 @@ mod wal_dump_stage_tests {
             reached.set(true);
         }, || {
             runtime.run_storage_manager_tick_until(
-                SHARD, &options, &mut ShardRoundState::default(), Duration::from_secs(1), &stop,
+                SHARD, &options, &mut state, period, &stop,
             )
         });
         assert!(parked.get(), "the real Page barrier was not reached");
@@ -5555,8 +5558,9 @@ mod wal_dump_stage_tests {
             assert!(!stats.storage_manager_stage_timing.contains_key("expire"));
             assert!(!stats.storage_manager_stage_timing.contains_key("reap_metrics"));
         }
+        let mut peer_state = ShardRoundState::new(overdue, period);
         let peer = peer_runtime.run_storage_manager_tick(
-            SHARD, &options, &mut ShardRoundState::default(), Duration::from_secs(1),
+            SHARD, &options, &mut peer_state, period,
         );
         assert!(peer.iter().any(|(slot, report)| *slot == HeavySlot::WalReclaim && report.wal_reclaim_round.dumped));
     }
