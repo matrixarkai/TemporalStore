@@ -2292,6 +2292,41 @@ class OnlineStoreTest(unittest.TestCase):
         self.assertEqual(specs[0][3], 3)
         self.assertEqual(len(specs[0]), 4)
 
+    def test_int64_read_plan_matches_feast_keys_and_duplicate_order(self):
+        from types import SimpleNamespace
+        from feast import utils
+        from feast.protos.feast.types.Value_pb2 import Value as ValueProto
+
+        numbers = [2, -(1 << 63), 2, (1 << 63) - 1, -1, 0, -(1 << 63)]
+        values = [ValueProto(int64_val=number) for number in numbers]
+        mapping = {"driver": "driver_id"}
+        views = [(self.view, ["trips"])]
+        for refs in (views, views * 2):
+            with mock.patch.object(utils, "_get_unique_entities", side_effect=AssertionError("slow path")):
+                plans = list(self.store._grouped_read_plans(
+                    self.config, refs, {"driver_id": values}, mapping,
+                ))
+            self.assertEqual(len(plans), 1)
+            keys, _, specs, _ = plans[0]
+            self.assertEqual(keys, [self.store._entity_hash_key(self.config, self._entity_key(number))
+                                    for number in sorted(set(numbers))])
+            for _, _, indexes, count in specs:
+                self.assertEqual(indexes, ([1, 6], [4], [5], [0, 2], [3]))
+                self.assertEqual(count, len(numbers))
+
+        alias = SimpleNamespace(entities=["driver"],
+                                projection=SimpleNamespace(join_key_map={"driver_id": "alias"}))
+        for view, column in ((alias, {"alias": values}),
+                             (self.view, {"driver_id": [ValueProto(string_val="other")]})):
+            with self.subTest(column=column):
+                expected, indexes, count = utils._get_unique_entities(view, column, mapping)
+                expected_keys = [self.store._entity_hash_key(self.config, key)
+                                 for key in utils._get_entity_key_protos(expected)]
+                with mock.patch.object(utils, "_get_unique_entities", wraps=utils._get_unique_entities) as slow:
+                    self.assertEqual(self.store._read_entity_plan(self.config, view, column, mapping),
+                                     (expected_keys, indexes, count))
+                    slow.assert_called_once()
+
     def test_grouped_views_share_reordered_entity_keys(self):
         from types import SimpleNamespace
 
