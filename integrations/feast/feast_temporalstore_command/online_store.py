@@ -1146,7 +1146,8 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             yield hash_keys, list(projection), specs, [(feature_names, list(positions))]
             return
         groups: Dict[Tuple[str, ...], List[Tuple[Any, ...]]] = {}
-        canonical_orders: Dict[frozenset, Tuple[str, ...]] = {}
+        first_identity = None
+        canonical_orders: Optional[Dict[frozenset, Tuple[str, ...]]] = None
         entity_plans: Dict[Any, Tuple[Any, ...]] = {}
         for table, requested_features in grouped_refs:
             entity_layout = (
@@ -1165,14 +1166,24 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                 del entity_values
                 # A shared key set can arrive in a different order for another
                 # view. Align its output positions to the first wire order.
-                key_set = frozenset(identity)
-                if len(key_set) == len(identity):
-                    canonical = canonical_orders.setdefault(key_set, identity)
-                    if canonical != identity:
-                        indexes_by_key = dict(zip(identity, row_indexes))
-                        row_indexes = [indexes_by_key[key] for key in canonical]
-                        del indexes_by_key
-                        identity = canonical
+                if first_identity is None:
+                    first_identity = identity
+                else:
+                    # Only a second distinct layout can need order reconciliation.
+                    if canonical_orders is None:
+                        canonical_orders = {}
+                        first_set = frozenset(first_identity)
+                        if len(first_set) == len(first_identity):
+                            canonical_orders[first_set] = first_identity
+                        del first_set
+                    key_set = frozenset(identity)
+                    if len(key_set) == len(identity):
+                        canonical = canonical_orders.setdefault(key_set, identity)
+                        if canonical != identity:
+                            indexes_by_key = dict(zip(identity, row_indexes))
+                            row_indexes = [indexes_by_key[key] for key in canonical]
+                            del indexes_by_key
+                            identity = canonical
                 plan = (row_indexes, output_len, identity)
                 entity_plans[entity_layout] = plan
             row_indexes, output_len, identity = plan
