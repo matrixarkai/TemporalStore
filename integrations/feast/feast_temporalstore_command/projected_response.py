@@ -2,6 +2,8 @@
 # Copyright 2026 MatrixArkAI
 """Build Feast response columns directly from a compact field projection."""
 
+from inspect import signature
+from time import time
 from typing import Any, Iterable, Sequence
 
 from google.protobuf.timestamp_pb2 import Timestamp
@@ -9,6 +11,17 @@ from feast.protos.feast.serving.ServingService_pb2 import FieldStatus, GetOnline
 from feast.protos.feast.types.Value_pb2 import Value as ValueProto
 
 from .client import decode_bytes
+
+
+try:
+    from feast.metrics import track_feature_statuses as _track_feature_statuses
+
+    _SUPPORTS_MAX_AGE = (
+        hasattr(FieldStatus, "OUTSIDE_MAX_AGE")
+        and "outside_max_age_count" in signature(_track_feature_statuses).parameters
+    )
+except (ImportError, TypeError, ValueError):
+    _SUPPORTS_MAX_AGE = False
 
 
 def populate_projected_response(
@@ -25,6 +38,9 @@ def populate_projected_response(
     add_version = versions is not None and all(item.name != clean_name for item in versions)
     version = (getattr(table, "current_version_number", 0) or 0) if add_version else 0
 
+    ttl = getattr(table, "ttl", None) if _SUPPORTS_MAX_AGE else None
+    ttl_seconds = int(ttl.total_seconds()) if ttl else 0
+    cutoff = int(time()) - ttl_seconds if ttl_seconds > 0 else None
     null_timestamp = Timestamp()
     timestamp_slots = [null_timestamp] * output_len
     value_slots = [None] * output_len
@@ -68,6 +84,13 @@ def populate_projected_response(
         raise IndexError("more destination groups than response rows")
 
     statuses = [FieldStatus.PRESENT if values is not None else FieldStatus.NOT_FOUND for values in value_slots]
+    outside_max_age_rows = 0
+    if cutoff is not None:
+        for index, timestamp in enumerate(timestamp_slots):
+            if (statuses[index] == FieldStatus.PRESENT and timestamp is not null_timestamp
+                    and timestamp.seconds < cutoff):
+                statuses[index] = FieldStatus.OUTSIDE_MAX_AGE
+                outside_max_age_rows += 1
     last_feature = {name: index for index, name in enumerate(feature_names)}
     has_values = present_rows != 0
     null_values = [ValueProto()] * output_len if not has_values or len(last_feature) != len(feature_names) else None
@@ -122,7 +145,12 @@ def populate_projected_response(
     try:
         from feast.metrics import track_feature_statuses
 
-        present = present_rows * len(last_feature)
-        track_feature_statuses(table.name, present, len(feature_names) * output_len - present)
+        outside_max_age = outside_max_age_rows * len(last_feature)
+        present = present_rows * len(last_feature) - outside_max_age
+        not_found = len(feature_names) * output_len - present - outside_max_age
+        if _SUPPORTS_MAX_AGE:
+            track_feature_statuses(table.name, present, not_found, outside_max_age)
+        else:
+            track_feature_statuses(table.name, present, not_found)
     except Exception:
         pass

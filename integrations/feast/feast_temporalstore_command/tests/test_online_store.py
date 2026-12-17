@@ -3012,6 +3012,40 @@ class OnlineStoreTest(unittest.TestCase):
                                 self.assertEqual(actual.SerializeToString(deterministic=True),
                                                  expected.SerializeToString(deterministic=True))
 
+    def test_projected_response_matches_feast_ttl_statuses(self):
+        from datetime import datetime, timedelta, timezone
+        from types import SimpleNamespace
+
+        from feast import utils
+        from feast.protos.feast.serving.ServingService_pb2 import GetOnlineFeaturesResponse
+        from feast.protos.feast.types.Value_pb2 import Value
+        from google.protobuf.timestamp_pb2 import Timestamp
+
+        from feast_temporalstore_command.projected_response import populate_projected_response
+
+        table = SimpleNamespace(name="stats", ttl=timedelta(minutes=5), projection=SimpleNamespace(
+            name="stats", name_alias=None, name_to_use=lambda: "stats",
+        ))
+        now = datetime.now(timezone.utc)
+        rows = []
+        for offset in (3600, 30):
+            timestamp = Timestamp()
+            timestamp.FromDatetime(now - timedelta(seconds=offset))
+            rows.append([Value(int64_val=offset).SerializeToString(), timestamp.SerializeToString()])
+        rows.extend(([Value(int64_val=1).SerializeToString(), None], [None, None]))
+        names, fields = ["feature"], ["feature", "timestamp"]
+        indexes = [[0, 1], [2], [3], [4]]
+        decoded = [self.store._decode_online_response(row, fields, names) for row in rows]
+        expected, actual = GetOnlineFeaturesResponse(), GetOnlineFeaturesResponse()
+        with mock.patch("feast.metrics.track_feature_statuses") as tracked:
+            utils._populate_response_from_feature_data(names, decoded, indexes, expected, False, table, 5)
+            expected_counts = tracked.call_args_list
+        with mock.patch("feast.metrics.track_feature_statuses") as tracked:
+            populate_projected_response(rows, [0, 1], names, indexes, actual, False, table, 5)
+            self.assertEqual(tracked.call_args_list, expected_counts)
+        self.assertEqual(actual, expected)
+
+
     def test_projected_response_rolls_back_malformed_values_and_timestamps(self):
         from types import SimpleNamespace
         from google.protobuf.message import DecodeError
