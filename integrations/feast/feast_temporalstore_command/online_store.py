@@ -73,7 +73,7 @@ from feast.protos.feast.types.Value_pb2 import Value as ValueProto, ValueType
 from feast.repo_config import FeastConfigBaseModel
 from feast.types import Int32, Int64
 
-from ._wire import WireError, _Reader
+from ._wire import WireError, _Reader, _bytes_field
 from .client import TemporalStoreClient, decode_bytes
 from .projected_response import populate_projected_response
 
@@ -84,7 +84,8 @@ __all__ = ["TemporalStoreCommandOnlineStoreConfig", "TemporalStoreCommandOnlineS
 _FULL_CLASS_PATH = "feast_temporalstore_command.TemporalStoreCommandOnlineStore"
 _TEARDOWN_TRACKING_SHARDS = 1024
 _MAX_TRACKING_MEMBERS = 1024  # TemporalStore SetAddMany limit.
-_VECTOR_BYTES_TAG = (ValueProto.DESCRIPTOR.fields_by_name["bytes_val"].number << 3) | 2
+_VECTOR_BYTES_FIELD = ValueProto.DESCRIPTOR.fields_by_name["bytes_val"].number
+_VECTOR_BYTES_TAG = (_VECTOR_BYTES_FIELD << 3) | 2
 
 
 def _decode_precomputed_vector(raw: bytes) -> Optional[bytes]:
@@ -1543,7 +1544,10 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         client = self._get_client(config)
         field = self._precomputed_field(feature_service_name)
         key = self._precomputed_hash_key(config, project, entity_key)
-        encoded = ValueProto(bytes_val=vector_bytes).SerializeToString()
+        encoded = (
+            _bytes_field(_VECTOR_BYTES_FIELD, vector_bytes) if type(vector_bytes) is bytes
+            else ValueProto(bytes_val=vector_bytes).SerializeToString()
+        )
         online_config = config.online_store
         assert isinstance(online_config, TemporalStoreCommandOnlineStoreConfig)
         if online_config.key_ttl_seconds:

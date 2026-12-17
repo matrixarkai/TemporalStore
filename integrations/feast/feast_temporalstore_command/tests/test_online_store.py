@@ -1896,19 +1896,20 @@ class OnlineStoreTest(unittest.TestCase):
 
         client = self._install(client=PrecomputedWriteClient())
         entity_key = self._entity_key(7)
-        self.store.write_precomputed_vector(
-            self.config, "ranking", "serving", entity_key, b"packed-features"
-        )
-
-        self.assertEqual(len(client.shared_writes), 1)
-        fields, rows = client.shared_writes[0]
-        self.assertEqual(fields, ["__precomputed__ranking:vector"])
-        self.assertEqual(len(rows), 1)
-        self.assertTrue(rows[0][0].endswith(":serving"))
-        value = ValueProto()
-        value.ParseFromString(rows[0][1][0])
-        self.assertEqual(value.bytes_val, b"packed-features")
-        self.assertGreater(client.request_upper_bound, len(rows[0][1][0]))
+        for data in (b"", b"packed-features", bytes(127), bytes(128), bytes(16384)):
+            with self.subTest(length=len(data)):
+                client.shared_writes.clear()
+                self.store.write_precomputed_vector(
+                    self.config, "ranking", "serving", entity_key, data,
+                )
+                self.assertEqual(len(client.shared_writes), 1)
+                fields, rows = client.shared_writes[0]
+                self.assertEqual(fields, ["__precomputed__ranking:vector"])
+                self.assertEqual(len(rows), 1)
+                self.assertTrue(rows[0][0].endswith(":serving"))
+                encoded = rows[0][1][0]
+                self.assertEqual(encoded, ValueProto(bytes_val=data).SerializeToString())
+                self.assertGreater(client.request_upper_bound, len(encoded))
 
     def test_precomputed_vector_read_deduplicates_entities_and_skips_row_decode(self):
         from feast.protos.feast.types.Value_pb2 import Value as ValueProto
