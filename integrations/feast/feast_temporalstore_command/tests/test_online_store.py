@@ -2575,6 +2575,24 @@ class OnlineStoreTest(unittest.TestCase):
         self.assertEqual(decode_bytes(points[1]["value"]), binary)
         self.assertEqual(command["points"][1]["value"], binary)
 
+    def test_history_base64_json_selects_the_shortest_encoding(self):
+        from feast_temporalstore_command.client import _json_command
+
+        samples = [
+            b"", bytes([255]), bytes([0, 24]), bytes([24, 10]), bytes([24, 128, 1]),
+            bytes([1, 2, 3, 4]), bytes([1, 24, 2, 3]), bytes([1, 24, 10, 3]),
+            bytes([0, 0, 0, 0, 0]), bytes(range(128)),
+        ]
+        for payload in samples:
+            with self.subTest(payload=payload):
+                command = {"kind": "feature_append", "points": [{"value": payload}]}
+                encoded = _json_command(command, history_base64_json=True)["points"][0]["value"]
+                decimal_size = len(json.dumps(list(payload), separators=(",", ":")))
+                base64_size = len(json.dumps(encode_bytes(payload)))
+                self.assertIs(type(encoded), str if base64_size < decimal_size else list)
+                self.assertEqual(decode_bytes(encoded), payload)
+                self.assertEqual(_json_command(command)["points"][0]["value"], list(payload))
+
     def test_batched_tracking_deduplicates_and_bounds_members_per_command(self):
         self.config.online_store.batch_teardown_tracking = True
         keys = [f"entity:{index}" for index in range(1025)]
