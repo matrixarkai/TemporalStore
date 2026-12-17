@@ -21,7 +21,8 @@ jobs:
         export PYTHONPATH="$generated:$PWD/integrations/python-sdk:$PWD/integrations/feast"
         python -m pytest -q --tb=short integrations/python-sdk/tests integrations/feast/feast_temporalstore_command/tests
         git show 6fa72430ed27590da4d28dabcf24a88f8cfc9814:integrations/feast/feast_temporalstore_command/online_store.py > "$generated/baseline.py"
-        git show ${{ github.sha }}:.github/feast-track-keys-bench.py > "$generated/benchmark.py"
+        git fetch --depth=1 origin ${{ github.sha }}
+        git show FETCH_HEAD:.github/feast-track-keys-bench.py > "$generated/benchmark.py"
         python "$generated/benchmark.py" "$generated/baseline.py" | tee results.json
     - uses: actions/upload-artifact@v4
       with: {name: feast-track-keys-results, path: results.json}
