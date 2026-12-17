@@ -428,14 +428,30 @@ impl OwnedProjection {
 }
 
 pub(super) fn read_reusing(reader: &mut impl BufRead, buffer: Vec<u8>) -> io::Result<Option<ReadRecord>> {
-    read_inner_reusing(reader, true, buffer)
+    read_inner_reusing(reader, true, buffer, None)
+}
+
+/// Validate transport while reading directly into the logical buffer. Keep only the
+/// exact transport headers/footers needed to reconstruct an original atomic carrier.
+pub(super) fn read_projected_reusing(
+    reader: &mut impl BufRead,
+    buffer: Vec<u8>,
+) -> io::Result<Option<(OwnedProjection, u64)>> {
+    let mut transport = None;
+    Ok(read_inner_reusing(reader, false, buffer, Some(&mut transport))?.map(|record| (
+        OwnedProjection { logical: bytes::Bytes::from(record.bytes), transport },
+        record.physical_bytes,
+    )))
 }
 
 fn read_inner(reader: &mut impl BufRead, keep_transport: bool) -> io::Result<Option<ReadRecord>> {
-    read_inner_reusing(reader, keep_transport, Vec::new())
+    read_inner_reusing(reader, keep_transport, Vec::new(), None)
 }
 
-fn read_inner_reusing(reader: &mut impl BufRead, keep_transport: bool, mut bytes: Vec<u8>) -> io::Result<Option<ReadRecord>> {
+fn read_inner_reusing(
+    reader: &mut impl BufRead, keep_transport: bool, mut bytes: Vec<u8>,
+    projection: Option<&mut Option<ProjectionTransport>>,
+) -> io::Result<Option<ReadRecord>> {
     bytes.clear();
     if reader.fill_buf()?.first() != Some(&MAGIC) {
         return crate::log_framing::read_raw_record(reader).map(|record| {
@@ -458,6 +474,7 @@ fn read_inner_reusing(reader: &mut impl BufRead, keep_transport: bool, mut bytes
     let mut physical_bytes = HEADER_BYTES as u64;
     let mut logical_bytes = 0;
     let mut chunk = first;
+    let mut footers = Vec::new();
     loop {
         reserve_chunk(&mut bytes, chunk, total)?;
         let got = reader.by_ref().take(chunk as u64).read_to_end(&mut bytes)?;
@@ -468,6 +485,13 @@ fn read_inner_reusing(reader: &mut impl BufRead, keep_transport: bool, mut bytes
         logical_bytes += got as u64;
         let remaining = length - logical_bytes;
         if remaining == 0 {
+            if let Some(projection) = projection {
+                *projection = Some(ProjectionTransport {
+                    header, first, footers,
+                    physical_length: usize::try_from(physical_bytes)
+                        .map_err(|_| invalid("packed WAL physical length is not representable"))?,
+                });
+            }
             return Ok(Some(ReadRecord {
                 bytes,
                 physical_bytes,
@@ -489,6 +513,8 @@ fn read_inner_reusing(reader: &mut impl BufRead, keep_transport: bool, mut bytes
         if keep_transport {
             reserve_chunk(&mut bytes, slot.len(), total)?;
             bytes.extend_from_slice(&slot);
+        } else if projection.is_some() {
+            footers.push(slot);
         }
         chunk = DATA_BYTES.min(remaining as usize);
     }

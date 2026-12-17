@@ -288,22 +288,41 @@ impl OwnedDumpWalFrame {
     }
 }
 
+pub(crate) struct CapturedDumpWalFrame(DumpWalRead);
+
+enum DumpWalRead {
+    Original(Vec<u8>),
+    Projected(packed_frames::OwnedProjection),
+}
+
+impl CapturedDumpWalFrame {
+    pub(crate) fn decode(self) -> Result<OwnedDumpWalFrame, WriteAheadLogError> {
+        match self.0 {
+            DumpWalRead::Original(bytes) => decode_owned_dump_wal_frame(bytes, false),
+            DumpWalRead::Projected(frame) => decode_projected_dump_wal_frame(frame),
+        }
+    }
+}
+
+fn decode_projected_dump_wal_frame(frame: packed_frames::OwnedProjection) -> Result<OwnedDumpWalFrame, WriteAheadLogError> {
+    let logical = frame.logical();
+    if logical.first() == Some(&packed_frames::MAGIC) {
+        return Err(WriteAheadLogError::Corruption("nested packed WAL frame".to_string()));
+    }
+    let record = decode_dump_wal_record(logical)?;
+    Ok(OwnedDumpWalFrame { record, bytes: DumpFrameBytes::Projected(frame) })
+}
+
 pub(crate) fn decode_owned_dump_wal_frame(
     bytes: Vec<u8>,
     project: bool,
 ) -> Result<OwnedDumpWalFrame, WriteAheadLogError> {
-    let (logical, bytes) = if project {
-        let frame = packed_frames::project_owned(bytes)?;
-        (frame.logical(), DumpFrameBytes::Projected(frame))
-    } else {
-        let bytes = bytes::Bytes::from(bytes);
-        (bytes.clone(), DumpFrameBytes::Original(bytes))
-    };
-    if project && logical.first() == Some(&packed_frames::MAGIC) {
-        return Err(WriteAheadLogError::Corruption("nested packed WAL frame".to_string()));
+    if project {
+        return decode_projected_dump_wal_frame(packed_frames::project_owned(bytes)?);
     }
-    let record = decode_dump_wal_record(logical)?;
-    Ok(OwnedDumpWalFrame { record, bytes })
+    let bytes = bytes::Bytes::from(bytes);
+    let record = decode_dump_wal_record(bytes.clone())?;
+    Ok(OwnedDumpWalFrame { record, bytes: DumpFrameBytes::Original(bytes) })
 }
 
 fn known_wal_payload(payload: &[u8]) -> bool {
@@ -4936,6 +4955,22 @@ impl LocalWriteAheadLogStore {
         lease: &WriteAheadLogReadLease,
         mut visit: impl FnMut(u64, Vec<u8>, ReplayPosition) -> Result<Vec<u8>, E>,
     ) -> Result<bool, FrameVisitError<E>> {
+        self.visit_dump_frame_inputs(shard_id, log_ids, lease, false, |id, CapturedDumpWalFrame(frame), end| {
+            let DumpWalRead::Original(bytes) = frame else { unreachable!("raw WAL visitor projected a frame"); };
+            visit(id, bytes, end)
+        })
+    }
+
+    /// Keep the same qualified source/extent walk. Completing proofs may compact the
+    /// physical transport as it is read; image proofs still receive exact raw bytes.
+    pub(crate) fn visit_dump_frame_inputs<E>(
+        &self,
+        shard_id: ShardId,
+        log_ids: &[u64],
+        lease: &WriteAheadLogReadLease,
+        project: bool,
+        mut visit: impl FnMut(u64, CapturedDumpWalFrame, ReplayPosition) -> Result<Vec<u8>, E>,
+    ) -> Result<bool, FrameVisitError<E>> {
         let invalid = |message| FrameVisitError::Read(WriteAheadLogError::Io(
             std::io::Error::new(std::io::ErrorKind::InvalidInput, message),
         ));
@@ -4987,15 +5022,24 @@ impl LocalWriteAheadLogStore {
                     loop {
                         let log_id = log_ids[at];
                         if floor.hides_log_id(log_id) { return Ok(false); }
-                        let Some(record) = packed_frames::read_reusing(&mut reader, std::mem::take(&mut buffer)).map_err(&read_error)? else { return Ok(false); };
+                        let spare = std::mem::take(&mut buffer);
+                        let (frame, physical_bytes) = if project {
+                            let Some((frame, physical_bytes)) = packed_frames::read_projected_reusing(&mut reader, spare)
+                                .map_err(&read_error)? else { return Ok(false); };
+                            (DumpWalRead::Projected(frame), physical_bytes)
+                        } else {
+                            let Some(record) = packed_frames::read_reusing(&mut reader, spare)
+                                .map_err(&read_error)? else { return Ok(false); };
+                            (DumpWalRead::Original(record.bytes), record.physical_bytes)
+                        };
                         reads += 1;
-                        bytes_read += record.physical_bytes;
-                        if record.physical_bytes > holds - (log_id - base) {
+                        bytes_read += physical_bytes;
+                        if physical_bytes > holds - (log_id - base) {
                             return Err(invalid("WAL frame exceeds its captured extent"));
                         }
-                        let record_end = log_id.checked_add(record.physical_bytes)
+                        let record_end = log_id.checked_add(physical_bytes)
                             .ok_or_else(|| invalid("WAL frame end overflows log coordinates"))?;
-                        buffer = visit(log_id, record.bytes, ReplayPosition::at_record_start(record_end))
+                        buffer = visit(log_id, CapturedDumpWalFrame(frame), ReplayPosition::at_record_start(record_end))
                             .map_err(FrameVisitError::Visitor)?;
                         if buffer.capacity() > packed_frames::MAX_REUSABLE_RECORD_BYTES {
                             buffer = Vec::new();
