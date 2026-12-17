@@ -1681,17 +1681,19 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             index = 0
             for position, entity_key in enumerate(entities, start=1):
                 if entity_key is not previous:
+                    previous = entity_key
                     key = self._precomputed_hash_key(config, project, entity_key)
                     index = index_by_key.get(key)
                     if index is None:
                         index = len(unique_keys)
                         index_by_key[key] = index
                         unique_keys.append(key)
-                    previous = entity_key
-                if response_indexes is None and index != position:
+                        if response_indexes is not None:
+                            response_indexes.append(index)
+                        continue
+                if response_indexes is None:
                     response_indexes = list(range(position))
-                if response_indexes is not None:
-                    response_indexes.append(index)
+                response_indexes.append(index)
             index_by_key.clear()
 
         field = self._precomputed_field(feature_service_name)
