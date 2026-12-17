@@ -51,7 +51,7 @@ jobs:
           runner=$(mktemp -d)
           stats() { curl -fsS "http://$TS_SERVER_BIND_ADDR/get_stats/1" > "reports/$1.json"; }
           stats before
-          python "$bench/bench_feature_serving.py" --arms sqlite,ts_async,ts_sync,sqlite_control --payloads small,large --entities 2048 --hot 256 --reads 400 --cold-reads 400 --batch 16 --write-batch 256 --run-dir "$runner" --out reports/serving.csv | tee reports/serving.txt
+          python "$bench/bench_feature_serving.py" --temporalstore "$TS_SERVER_BIND_ADDR" --arms sqlite,ts_async,ts_sync,sqlite_control --payloads small,large --entities 2048 --hot 256 --reads 400 --cold-reads 400 --batch 16 --write-batch 256 --run-dir "$runner" --out reports/serving.csv | tee reports/serving.txt
           stats after-serving
           python "$bench/bench_aggregate_serving.py" --port 17102 --entities 128 --events 32 --reads 300 --run-dir "$runner" --out reports/aggregate.csv | tee reports/aggregate.txt
           stats after-aggregate
