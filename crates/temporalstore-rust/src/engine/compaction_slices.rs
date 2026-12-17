@@ -1898,6 +1898,21 @@ impl TemporalEngine {
         start_routing_bucket: u32,
         end_routing_bucket: u32,
     ) -> (SlicedPass, Result<(), Status>) {
+        // Relocation records do not carry the source range. Publish the first base for a
+        // managed export before finishing the move, so a cold delta fold keeps that range.
+        #[cfg(target_os = "linux")]
+        if pass.rewritten_block_refs != 0 && self.block_store.has_stored_export_range(shard_id) {
+            match self.index_path(shard_id).try_exists() {
+                Ok(false) => return self.finish_sliced_with_base(
+                    shard_id, pass, start_routing_bucket, end_routing_bucket,
+                ),
+                Ok(true) => {}
+                Err(err) => {
+                    self.pin_unpublished_compaction(shard_id, &pass.pre_round_slabs);
+                    return (pass, Err(Status::error("block_compaction_failed", err.to_string())));
+                }
+            }
+        }
         let barrier_started = std::time::Instant::now();
         if let Err(barrier) = self.compaction_barrier_for_shard(shard_id) {
             self.pin_unpublished_compaction(shard_id, &pass.pre_round_slabs);
@@ -1932,7 +1947,17 @@ impl TemporalEngine {
             }
             return (pass, Ok(()));
         }
-        // A record is missing: the old slabs stay pinned and the image is published instead.
+        // A record is missing: retain the old slabs through the base publication instead.
+        self.finish_sliced_with_base(shard_id, pass, start_routing_bucket, end_routing_bucket)
+    }
+
+    fn finish_sliced_with_base(
+        &self,
+        shard_id: ShardId,
+        pass: SlicedPass,
+        start_routing_bucket: u32,
+        end_routing_bucket: u32,
+    ) -> (SlicedPass, Result<(), Status>) {
         let prepared = self.shards.with_state_mut_capped(shard_id, "compaction_install", |shard, visited| match shard {
             Some(shard) => {
                 note_whole_shard_finish(shard, visited);
