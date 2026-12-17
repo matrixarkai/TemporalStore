@@ -318,6 +318,8 @@ class ClientProtocolTest(unittest.TestCase):
         self.assertEqual(decode_bytes(value), payload)
 
     def test_shared_field_batch_sends_the_projection_once(self):
+        from feast_temporalstore_command.client import _BinaryProjectionRows
+
         class SharedFieldClient(TemporalStoreClient):
             documents = []
 
@@ -333,6 +335,7 @@ class ClientProtocolTest(unittest.TestCase):
         fields = [f"feature-{index}" for index in range(64)]
         answers = client.batch_hash_multi_get(keys, fields)
 
+        self.assertIs(type(answers), _BinaryProjectionRows)
         self.assertEqual(len(client.documents), 1)
         path, content_type, document = client.documents[0]
         self.assertEqual(path, wire_fixtures.GET_ROUTE)
@@ -549,8 +552,8 @@ class ClientProtocolTest(unittest.TestCase):
                 return super()._request_encoded(path, body, content_type)
 
         client = OlderNodeClient()
-        client.batch_hash_multi_get(["a"], ["f"])
-        client.batch_hash_multi_get(["b"], ["f"])
+        self.assertIs(type(client.batch_hash_multi_get(["a"], ["f"])), list)
+        self.assertIs(type(client.batch_hash_multi_get(["b"], ["f"])), list)
         self.assertEqual(client.attempts, 1)
         self.assertEqual(
             [path for path, _document in client.sent],
