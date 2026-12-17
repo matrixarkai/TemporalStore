@@ -57,6 +57,9 @@ The first store for each tensor layout records its dtype, shape, and memory
 format in the table's shared descriptor key. All ranks and groups in the
 same table share that descriptor.
 
+Direct gRPC loads use borrowed views of reply bytes and target 2 MiB per
+ordinary batch. Chunks larger than the target still load in full.
+
 ## Ordinary KV values (experimental)
 
 Set `storage_backend` to `"kv"` and set `data_url` and `shard_id` to a
@@ -80,6 +83,13 @@ connector exchanges KV tensors with its local LMCache server through shared
 memory. The LMCache server uses the same model table and shard placement as other
 LMCache servers in the deployment. Set `remote_storage` for datanodes on
 another host.
+
+For a warm working set served from local slabs, a memory-only block cache can
+reduce datanode read latency. For example, start a dedicated datanode with
+`TS_BLOCK_CACHE_ENABLED=1`, `TS_BLOCK_CACHE_MEMORY_BYTES=536870912`, and
+`TS_BLOCK_CACHE_SSD_BYTES=0` for a 512 MiB block cache. Size this pool for the
+active slab working set and budget it alongside the datanode's resident value
+cache and the LMCache host-memory tier.
 
 Save an adapter configuration in `temporalstore-l2.json`.
 
@@ -159,6 +169,21 @@ For tensor payloads, measure compression before setting
 `TS_BLOCK_STORE_COMPRESSION_ENABLED=false` on dedicated nodes. These flags
 apply to the cache, WAL, and block store respectively.
 
+### WAL segment sizing for tensor-heavy datanodes
+
+The local WAL defaults to 256 KiB segments. A batch of large KV tensors can
+fill a segment in one write and make subsequent writes pay for rollover and
+file synchronization. On dedicated KV-cache datanodes handling MiB-scale
+chunks, test this setting in the datanode environment at startup.
+
+```bash
+export TS_WAL_SEGMENT_BYTES=67108864
+```
+
+Larger segments reduce rollover frequency while keeping the same WAL
+synchronization policy. They also make whole-segment reclamation coarser.
+Measure retained WAL bytes and restart time alongside store latency before
+rolling the setting out to a production fleet.
 
 ### Raft write sizing
 
