@@ -837,12 +837,16 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
 
         command_indexes.clear()
         entity_hex_by_id.clear()
-        answers = self._get_client(config).batch_execute(commands)
-        unique_values = []
-        for answer in answers:
-            if answer.get("kind") != "aggregate":
-                raise ValueError("unexpected feature aggregate response")
-            unique_values.append(int(answer["value"]))
+        client = self._get_client(config)
+        batch_aggregates = getattr(client, "batch_feature_aggregates", None)
+        if batch_aggregates is not None and len(commands) > client.max_batch_commands:
+            unique_values = batch_aggregates(commands)
+        else:
+            unique_values = []
+            for answer in client.batch_execute(commands):
+                if answer.get("kind") != "aggregate":
+                    raise ValueError("unexpected feature aggregate response")
+                unique_values.append(int(answer["value"]))
         if response_indexes is None:
             if len(unique_values) == len(commands):
                 return unique_values

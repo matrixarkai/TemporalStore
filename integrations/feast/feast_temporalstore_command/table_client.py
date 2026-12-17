@@ -99,6 +99,18 @@ class TableFeastClient(TemporalStoreClient):
     def batch_execute(self, commands):
         return self._batch(commands, self.max_batch_commands)
 
+    def batch_feature_aggregates(self, documents):
+        commands = (_command(document) for document in documents)
+        values = []
+        for group in self._groups(commands, self.max_batch_commands):
+            for response in self._table.batch_execute(group):
+                if not response.status.ok:
+                    raise TemporalStoreCommandError(response.status.code, response.status.message)
+                if response.HasField("values_present") or response.HasField("value_present"):
+                    raise ValueError("unexpected feature aggregate response")
+                values.append(decode_integer(response))
+        return values
+
     def execute(self, command):
         return self.batch_execute([command])[0]
 
