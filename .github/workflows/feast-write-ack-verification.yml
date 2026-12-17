@@ -1,4 +1,4 @@
-name: Feast write acknowledgment verification
+name: Feast projected response compatibility
 on:
   push:
     branches: [codex/verify-feast-write-ack]
@@ -11,17 +11,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        revision: [fb708557ff03993d6868ced80ed761dbd42701f5, d2940725fb3edc66b6480b01edb4e40f43d2fac1]
+        feast: ["0.68.0", "0.69.0"]
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ matrix.revision }}
+          ref: 070d11a19a9d9b16a82f5055a40a997cf8e8f37f
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - name: Install test dependencies
-        run: python -m pip install 'grpcio-tools==1.86.1' 'feast==0.69.0' 'pytest==9.2.0' 'pytest-subtests' 'aiohttp>=3.9,<4' 'redis>=4.6'
+        run: python -m pip install 'grpcio-tools==1.86.1' 'feast==${{ matrix.feast }}' 'pytest==9.2.0' 'pytest-subtests' 'aiohttp>=3.9,<4' 'redis>=4.6'
       - name: Generate stubs and test Feast and the Python SDK
         run: |
           set -euo pipefail
