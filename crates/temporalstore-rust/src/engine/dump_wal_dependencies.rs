@@ -103,6 +103,7 @@ fn examined() {
 /// only the outcomes at its own address; the exactly-one rule is applied to that same set.
 struct OutcomesByAddress<'a> {
     items: &'a [crate::wal::WalOutcomeItem],
+    single_locator: Option<LiveBlockKey>,
     locators: Vec<Option<LiveBlockKey>>,
     by_locator: HashMap<LiveBlockKey, Vec<usize>>,
     list_by_name: HashMap<(&'a str, Option<&'a str>), Vec<usize>>,
@@ -110,6 +111,15 @@ struct OutcomesByAddress<'a> {
 
 impl<'a> OutcomesByAddress<'a> {
     fn of(items: &'a [crate::wal::WalOutcomeItem]) -> Self {
+        if let [item] = items {
+            return Self {
+                items,
+                single_locator: item.resolved_address().map(|address| live_block_key(&address)),
+                locators: Vec::new(),
+                by_locator: HashMap::new(),
+                list_by_name: HashMap::new(),
+            };
+        }
         let mut locators = Vec::with_capacity(items.len());
         let mut by_locator = HashMap::<LiveBlockKey, Vec<usize>>::new();
         let mut list_by_name = HashMap::<(&'a str, Option<&'a str>), Vec<usize>>::new();
@@ -126,16 +136,19 @@ impl<'a> OutcomesByAddress<'a> {
             }
             locators.push(locator);
         }
-        Self { items, locators, by_locator, list_by_name }
+        Self { items, single_locator: None, locators, by_locator, list_by_name }
     }
 
     /// Every outcome whose address is `locator`, in record order.
     fn at(&self, locator: &LiveBlockKey) -> impl Iterator<Item = &'a crate::wal::WalOutcomeItem> + '_ {
         let items = self.items;
-        self.by_locator.get(locator).into_iter().flatten().map(move |index| {
-            examined();
-            &items[*index]
-        })
+        let single = (self.single_locator.as_ref() == Some(locator)).then_some(0);
+        single.into_iter()
+            .chain(self.by_locator.get(locator).into_iter().flatten().copied())
+            .map(move |index| {
+                examined();
+                &items[index]
+            })
     }
 
     /// Every List outcome naming `name` of `key`, with the address it resolves to.
@@ -145,10 +158,16 @@ impl<'a> OutcomesByAddress<'a> {
         name: Option<&'lookup str>,
     ) -> impl Iterator<Item = (&'a crate::wal::WalOutcomeItem, Option<LiveBlockKey>)> + 'lookup {
         let items = self.items;
-        self.list_by_name.get(&(key, name)).into_iter().flatten().map(move |index| {
-            examined();
-            (&items[*index], self.locators[*index])
-        })
+        let single = match items {
+            [item] if item.kind == "list"
+                && item.object_key == key && item.element_name.as_deref() == name =>
+                Some((item, self.single_locator)),
+            _ => None,
+        };
+        single.into_iter()
+            .chain(self.list_by_name.get(&(key, name)).into_iter().flatten()
+                .map(move |index| (&items[*index], self.locators[*index])))
+            .inspect(|_| examined())
     }
 }
 
