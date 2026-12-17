@@ -28,6 +28,31 @@ fn physical(record: &WriteAheadLogRecord) -> Vec<u8> {
 }
 
 #[test]
+fn direct_projection_keeps_exact_carriers_and_refuses_corruption() {
+    let source = record(37);
+    let raw = physical(&source);
+    let (frame, physical_bytes) = read_projected_reusing(&mut Cursor::new(&raw), Vec::new()).unwrap().unwrap();
+    assert_eq!(physical_bytes, raw.len() as u64);
+    assert_eq!(frame.original_bytes().as_ref(), raw);
+    let logical = frame.logical();
+    let decoded = super::super::decode_dump_wal_record(logical).unwrap();
+    assert_eq!(decoded.sequence, source.sequence);
+    assert_eq!(decoded.staged_blocks[0].bytes.as_ref(), source.staged_blocks[0].bytes);
+    drop(decoded);
+    let spare = frame.into_reusable_buffer();
+    assert!(spare.capacity() <= MAX_REUSABLE_RECORD_BYTES);
+    assert!(read_projected_reusing(&mut Cursor::new(&raw[..raw.len() - 1]), spare).unwrap().is_none());
+
+    let mut bad_header = raw.clone();
+    bad_header[5] ^= 1;
+    assert!(read_projected_reusing(&mut Cursor::new(bad_header), Vec::new()).is_err());
+    let mut bad_payload = raw;
+    bad_payload[HEADER_BYTES + 200] ^= 1;
+    let (frame, _) = read_projected_reusing(&mut Cursor::new(bad_payload), Vec::new()).unwrap().unwrap();
+    assert!(super::super::decode_dump_wal_record(frame.logical()).is_err());
+}
+
+#[test]
 fn decoded_owned_frame_reclaims_its_allocation_after_staged_views_are_dropped() {
     let source = record(7);
     let raw = physical(&source);

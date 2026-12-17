@@ -752,10 +752,10 @@ impl PreparedDumpWal<'_> {
         let original_source = leases.pop().ok_or_else(|| bad("resident source lease is missing"))?;
         let ids: Vec<_> = requirements.keys().filter(|id| !original_verified.contains(*id)).copied().collect();
         let mut requested = requirements.iter().filter(|(id, _)| !original_verified.contains(*id));
-        let complete = store.visit_frames_reusing_with_ends(shard_id, &ids, &original_source, |log_id, bytes, frame_end| {
+        let complete = store.visit_dump_frame_inputs(shard_id, &ids, &original_source, !hash_frames, |log_id, captured, frame_end| {
                 let (id, wants) = requested.next().ok_or_else(|| bad("unexpected resident frame"))?;
                 if *id != log_id { return Err(bad("resident frame is missing")); }
-                let frame = crate::wal::decode_owned_dump_wal_frame(bytes, !hash_frames)
+                let frame = captured.decode()
                     .map_err(|_| bad("resident frame does not decode"))?;
                 let record = &frame.record;
                 if record.shard_id != shard_id {
