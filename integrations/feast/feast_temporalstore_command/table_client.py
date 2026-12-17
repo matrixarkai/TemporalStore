@@ -194,17 +194,18 @@ class TableFeastClient(TemporalStoreClient):
 
     _projection_rows_type = _BinaryProjectionRows
 
-    def _read_projection(self, commands):
-        rows = _BinaryProjectionRows()
+    def _iter_projection(self, commands):
         for response in self._table.batch_execute(commands):
             if not response.status.ok:
                 raise TemporalStoreCommandError(response.status.code, response.status.message)
-            rows.append(decode_values(response))
-        return rows
+            yield decode_values(response)
+
+    def _read_projection(self, commands):
+        return _BinaryProjectionRows(self._iter_projection(commands))
 
     def _iter_shared_hash_reads(self, keys, fields):
         for group in self._projection_groups(keys, fields):
-            yield from self._read_projection(group)
+            yield from self._iter_projection(group)
 
     async def batch_hash_multi_get_async(self, keys, fields):
         groups = self._projection_groups(keys, fields)
