@@ -95,8 +95,7 @@ Start the data node with the [quick start](#quick-start). From this checkout,
 install Feast and enable the native provider on Python's import path:
 
 ```bash
-pip install feast 'aiohttp>=3.9,<4'
-export PYTHONPATH="$PWD/integrations/feast${PYTHONPATH:+:$PYTHONPATH}"
+pip install feast ./integrations/python-sdk ./integrations/feast
 ```
 
 In your existing Feast repository, keep its project, registry, provider, entity
@@ -106,7 +105,7 @@ definitions, and offline sources. Set its `feature_store.yaml` online-store bloc
 online_store:
   type: feast_temporalstore_command.TemporalStoreCommandOnlineStore
   host: 127.0.0.1
-  port: 17102
+  port: 17202
   shard_id: 1
   max_batch_commands: 512
   max_write_batch_commands: 4096
@@ -118,14 +117,14 @@ online_store:
   track_keys_for_teardown: false
 ```
 
-Use the reachable data-node address and assigned shard for your deployment.
+Use the reachable data-node gRPC address and assigned shard for your deployment.
+Feast command operations use protobuf over gRPC without JSON fallback.
 The configuration above selects latest-value serving without history, expiry,
 or teardown tracking. Set a positive `key_ttl_seconds` to enable whole-key expiry;
 enable `track_keys_for_teardown` before writing if exact cleanup is required.
 History and tracking add storage work and can change the write route.
 
-Run Feast's normal workflow from that repository, with the provider import path
-still exported:
+Run Feast's normal workflow from that repository:
 
 ```bash
 feast apply

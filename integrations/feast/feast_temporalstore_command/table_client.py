@@ -8,7 +8,7 @@ from itertools import chain, islice
 
 import temporalstore_sdk
 from temporalstore_sdk import (
-    MetadataClient, TableClient, commands as pb, decode_hash_entries, decode_integer,
+    CommandClient, MetadataClient, ProxyCommandClient, ProxyTableClient, TableClient, commands as pb, decode_hash_entries, decode_integer,
     decode_value, decode_values,
 )
 
@@ -117,17 +117,26 @@ def _prepare_write(document):
 class TableFeastClient(TemporalStoreClient):
     """Use TemporalStore table placement for Feast reads and writes."""
 
-    def __init__(self, meta_url, namespace, table_name, *limits):
+    def __init__(self, meta_url, namespace, table_name, *limits, proxy_target=None):
         super().__init__(*limits)
         self._metadata = MetadataClient(
             meta_url, credential_provider=lambda: os.environ.get("TS_META_ADMIN_TOKEN"),
             require_grpc=True,
             timeout_seconds=self.timeout_seconds,
         )
-        self._table = TableClient(
-            self._metadata, namespace, table_name, timeout_seconds=self.timeout_seconds, parallel_reads=True,
-        )
+        self._proxy = ProxyCommandClient(proxy_target) if proxy_target else None
+        if self._proxy is None:
+            self._table = TableClient(
+                self._metadata, namespace, table_name, timeout_seconds=self.timeout_seconds, parallel_reads=True,
+            )
+        else:
+            self._table = _ProxyGrpcCommands(ProxyTableClient(
+                self._metadata, self._proxy, namespace, table_name, timeout_seconds=self.timeout_seconds,
+            ))
         self._interleaved_conditional_write_supported = False
+
+    def _request_encoded(self, path, body, content_type="application/json"):
+        raise RuntimeError("Feast command operations require the protobuf transport")
 
     def _groups(self, commands, max_commands, size_of=None):
         group, size = [], 0
@@ -381,4 +390,67 @@ class TableFeastClient(TemporalStoreClient):
     def close(self):
         self._table.close()
         self._metadata.close()
+        if self._proxy is not None:
+            self._proxy.close()
         super().close()
+
+
+class _ProxyGrpcCommands:
+    def __init__(self, table):
+        self._table = table
+
+    def batch_execute(self, commands):
+        return self._table.batch_execute(
+            command if isinstance(command, pb.Command) else command.legacy_command()
+            for command in commands
+        )
+
+    def batch_write_failures(self, commands):
+        return (item for item in self.batch_execute(commands) if not item.status.ok)
+
+    def close(self):
+        self._table.close()
+
+
+class _DirectGrpcCommands:
+    """The table command interface routed to one explicitly configured shard."""
+
+    def __init__(self, target, shard_id, timeout_seconds):
+        self._client = CommandClient(target, timeout_seconds=timeout_seconds)
+        self._shard_id = shard_id
+
+    def _run(self, commands, *, acknowledge_only):
+        response = self._client.batch_execute(
+            self._shard_id, commands, acknowledge_only=acknowledge_only,
+        )
+        if not response.status.ok:
+            raise TemporalStoreCommandError(response.status.code, response.status.message)
+        if response.HasField("acknowledged_count"):
+            if not acknowledge_only or response.responses or response.acknowledged_count != len(commands):
+                raise TemporalStoreCommandError("invalid_batch", "invalid write acknowledgement")
+            return ()
+        if len(response.responses) != len(commands):
+            raise TemporalStoreCommandError("batch_length_mismatch", "datanode returned the wrong response count")
+        return response.responses
+
+    def batch_execute(self, commands):
+        return self._run(commands, acknowledge_only=False)
+
+    def batch_write_failures(self, commands):
+        return (item for item in self._run(commands, acknowledge_only=True) if not item.status.ok)
+
+    def close(self):
+        self._client.close()
+
+
+class DirectGrpcFeastClient(TableFeastClient):
+    """Use the typed protobuf command service without a metadata server."""
+
+    def __init__(self, host, port, shard_id, timeout_seconds, *limits):
+        TemporalStoreClient.__init__(self, host, port, shard_id, timeout_seconds, *limits)
+        authority = f"[{host}]" if ":" in host and not host.startswith("[") else host
+        self._table = _DirectGrpcCommands(f"{authority}:{port}", shard_id, timeout_seconds)
+        self._interleaved_conditional_write_supported = False
+
+    def close(self):
+        self._table.close()
