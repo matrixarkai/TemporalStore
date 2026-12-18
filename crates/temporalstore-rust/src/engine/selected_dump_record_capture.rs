@@ -52,6 +52,9 @@ impl TemporalEngine {
         dump_phases: &mut super::bucket_dump_manifest_methods::DumpPhases,
     ) -> Result<RetainedStringDumpCapture, SelectedRecordCaptureUnavailable> {
         let mut capture = self.capture_selected_dump_records_inner(owner, selected, true, Some(dump_phases))?;
+        // The owner's read guard is already released at this point: the two calls below run
+        // with no shard lock held, so they must not be folded into the prior, guard-held phase.
+        dump_phases.enter("dump: capture report and string restriction (no shard guard held)");
         let metadata = capture.summary_metadata.take().expect("capture supplies summary metadata once");
         let report = capture.wal_rows.completing_report_parts(metadata, &capture.selected);
         // Drop excluded owned rows after the serving view has been released. The original
