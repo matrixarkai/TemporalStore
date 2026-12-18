@@ -1128,7 +1128,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
 
         return unique_keys, response_indexes
 
-    def _decode_online_rows(self, responses, fields, feature_names, response_indices):
+    def _decode_online_rows(self, responses, fields, feature_names, response_indices, *, consume=False):
         # Storage commands are already coalesced by entity key. Decode on that same
         # unique cardinality instead of reparsing every protobuf for every repeated
         # requested position.
@@ -1136,10 +1136,19 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         # A materialization often gives adjacent rows the same event timestamp.
         # Each row still parses its own mutable feature messages.
         timestamp_cache = [None, None]
-        decoded_rows = [
-            self._decode_online_response(response, fields, feature_names, binary, timestamp_cache)
-            for response in responses
-        ]
+        if consume:
+            # The native async client returns a fresh list. Release wire cells as rows are decoded.
+            decoded_rows = []
+            for index, response in enumerate(responses):
+                decoded_rows.append(
+                    self._decode_online_response(response, fields, feature_names, binary, timestamp_cache)
+                )
+                responses[index] = None
+        else:
+            decoded_rows = [
+                self._decode_online_response(response, fields, feature_names, binary, timestamp_cache)
+                for response in responses
+            ]
         if isinstance(response_indices, range) and len(response_indices) == len(decoded_rows):
             return decoded_rows
         returned = bytearray(len(decoded_rows))
@@ -1613,6 +1622,18 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         keys, fields, names, indices = self._prepare_online_read(config, table, entity_keys, requested_features)
         rows = await self._read_hash_rows_async(client, keys, fields)
         if self._read_response_needs_worker(rows, len(entity_keys) * len(names)):
+            consume = (
+                len(rows) > 2048 and type(rows) is _BinaryProjectionRows
+                and type(client) is TemporalStoreClient
+                and getattr(client.batch_hash_multi_get_async, "__func__", None)
+                is TemporalStoreClient.batch_hash_multi_get_async
+                and getattr(client.batch_hash_multi_get, "__func__", None)
+                is TemporalStoreClient.batch_hash_multi_get
+            )
+            if consume:
+                return await asyncio.to_thread(
+                    self._decode_online_rows, rows, fields, names, indices, consume=True
+                )
             return await asyncio.to_thread(self._decode_online_rows, rows, fields, names, indices)
         return self._decode_online_rows(rows, fields, names, indices)
 
