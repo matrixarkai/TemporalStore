@@ -78,22 +78,51 @@ class TableFeastClientTest(unittest.TestCase):
             pb.BatchExecuteResponse(
                 status=good, responses=[pb.CommandResponse(status=good, integer=23)],
             ).SerializeToString(),
-            pb.BatchExecuteResponse(
-                status=good, responses=[pb.CommandResponse(status=good)],
-            ).SerializeToString(),
+            pb.BatchWriteOutcome(status=good, applied=1).SerializeToString(),
         ]) as post:
             self.assertEqual(client.execute({"kind": "string_len", "key": "row"})["value"], 23)
             self.assertTrue(client.write_wrapped_hash_field("row", "vector", 2, b"\x00\xff", None))
         requests = []
-        for call in post.call_args_list:
+        for call, route in zip(post.call_args_list, ("/batch_execute_protobuf", "/batch_write_protobuf")):
             path, body, content_type = call.args
-            self.assertEqual((path, content_type), ("/batch_execute_protobuf", "application/x-protobuf"))
+            self.assertEqual((path, content_type), (route, "application/x-protobuf"))
             frame = pb.BatchExecuteRequest.FromString(body)
             self.assertEqual(frame.shard_id, 7)
             requests.append(frame.commands[0])
         self.assertEqual(requests[0].string_len.key, "row")
         entry, = requests[1].hash_multi_set.entries
         self.assertEqual(pb.StringSet.FromString(entry.value).value, b"\x00\xff")
+
+    def test_http_hash_writes_share_fields_and_preserve_conditional_counts(self):
+        from feast_temporalstore_command.client import TemporalStoreCommandError
+        from feast_temporalstore_command.table_client import DirectHttpFeastClient
+
+        pb = temporalstore_sdk.commands
+        client = DirectHttpFeastClient("localhost", 17102, 7, 4)
+        self.addCleanup(client.close)
+        good = pb.Status(ok=True)
+        with patch.object(client._table, "_request_encoded", side_effect=[
+            pb.BatchWriteOutcome(status=good, applied=2).SerializeToString(),
+            pb.BatchConditionalOutcome(status=good, applied=1, skipped=1).SerializeToString(),
+            TemporalStoreCommandError("http_404", "missing"),
+            pb.BatchWriteOutcome(status=good, applied=2).SerializeToString(),
+            pb.BatchWriteOutcome(status=good, applied=2).SerializeToString(),
+        ]) as post:
+            rows = [("a", [b"1"]), ("b", [b"2"])]
+            client.batch_hash_multi_set(["value"], rows, ttl_ms=0)
+            self.assertEqual(client.batch_hash_timestamp_set(
+                ["value"], "time", [("a", 2, 0, [b"1"]), ("b", 1, 0, [b"2"])],
+            ), (1, 1))
+            client.batch_hash_multi_set(["value"], rows, ttl_ms=0)
+            client.batch_hash_multi_set(["value"], rows, ttl_ms=0)
+        calls = [call.args for call in post.call_args_list]
+        self.assertEqual([path for path, _, _ in calls], [
+            "/batch_hash_multi_set_protobuf", "/batch_hash_timestamp_set_protobuf",
+            "/batch_hash_multi_set_protobuf", "/batch_write_protobuf", "/batch_write_protobuf",
+        ])
+        shared = pb.HashBatchSetRequest.FromString(calls[0][1])
+        self.assertTrue(shared.HasField("ttl_ms"))
+        self.assertEqual((shared.shard_id, list(shared.fields), shared.ttl_ms), (7, ["value"], 0))
 
     def test_client_selects_transport_and_respects_explicit_ports(self):
         from feast_temporalstore_command.online_store import (
