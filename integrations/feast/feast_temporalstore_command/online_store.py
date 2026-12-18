@@ -56,6 +56,7 @@ from __future__ import annotations
 import logging
 import struct
 import zlib
+from collections import defaultdict
 from datetime import datetime
 from functools import lru_cache
 from itertools import islice
@@ -477,12 +478,13 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             if prefetch_timestamps:
                 prefetch_total = len(unique_hash_keys)
             self._read_stored_timestamps(client, unique_hash_keys, ts_field, stored_nanos)
+            del unique_hash_keys
 
         latest_timestamps: Dict[str, Timestamp] = {}
         latest_values: Dict[str, Dict[str, ValueProto]] = {}
         latest_serialized_values: Dict[str, Tuple[Tuple[str, ...], List[bytes]]] = {}
-        history_points: Dict[str, List[Dict[str, Any]]] = {}
-        numeric_points: Dict[str, List[Dict[str, Any]]] = {}
+        history_points: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        numeric_points: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
         written = 0
         skipped = 0
         previous_timestamp: Optional[datetime] = None
@@ -490,6 +492,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         event_nanos = 0
         timestamp_ms = 0
         write_history = online_config.write_feature_history
+        compact_numeric_history = online_config.compact_numeric_history
 
         for index, ((_entity_key, values, timestamp, _created), hash_key) in enumerate(
             zip(data, hash_keys)
@@ -531,28 +534,26 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
 
             if write_history:
                 entity_key_hex = entity_key_hexes[index]
+                history_prefix = self._history_key_from_hex(config, view_name, entity_key_hex, "")
+                aggregate_prefix = None
                 serialized_values = []
                 latest_serialized_values[hash_key] = (tuple(values), serialized_values)
                 for feature_name, value in values.items():
                     serialized_value = value.SerializeToString()
                     serialized_values.append(serialized_value)
-                    history_key = self._history_key_from_hex(
-                        config, view_name, entity_key_hex, feature_name
-                    )
-                    history_points.setdefault(history_key, []).append(
+                    history_points[history_prefix + feature_name].append(
                         {
                             "timestamp_ms": timestamp_ms,
                             "value": serialized_value,
                         }
                     )
-                    if online_config.compact_numeric_history:
+                    if compact_numeric_history:
                         continue
                     numeric_field = value.WhichOneof("val")
                     if numeric_field in ("int32_val", "int64_val"):
-                        aggregate_key = self._aggregate_key_from_hex(
-                            config, view_name, entity_key_hex, feature_name
-                        )
-                        numeric_points.setdefault(aggregate_key, []).append(
+                        if aggregate_prefix is None:
+                            aggregate_prefix = self._aggregate_key_from_hex(config, view_name, entity_key_hex, "")
+                        numeric_points[aggregate_prefix + feature_name].append(
                             {
                                 "timestamp_ms": timestamp_ms,
                                 "value": str(getattr(value, numeric_field)).encode("ascii"),
@@ -563,6 +564,9 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
 
             written += 1
 
+        del entity_key_hexes, hash_keys
+        if not defer_stored_dedup:
+            stored_nanos.clear()
         prefetch_skipped = (
             prefetch_total - len(latest_timestamps) if prefetch_timestamps else 0
         )
@@ -639,6 +643,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                 if ttl_ms is not None:
                     command["ttl_ms"] = ttl_ms
                 commands.append(command)
+            series.clear()
         if online_config.track_keys_for_teardown and latest_timestamps:
             commands.extend(self._tracking_commands(config, view_name, latest_timestamps))
 
