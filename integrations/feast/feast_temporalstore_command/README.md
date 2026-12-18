@@ -169,6 +169,11 @@ Large async reads can overlap up to `max_async_read_batches` gRPC batches (range
 measurements show a benefit, since parallel requests can contend at a busy node.
 Single-batch reads use a direct path without child tasks or an extra result-list
 copy. Results retain input order, including repeated keys.
+Set `max_vector_read_batch_commands` to cap the number of unique vector keys per
+precomputed-vector projection. This optional cap works alongside
+`max_batch_commands` and defaults to the existing read batching. A smaller cap
+reduces the amount of vector data held in a single reply and can add RPCs.
+
 Pending async batches are cancelled on failure. A running blocking gRPC call
 may continue until its request deadline. Request and concurrency limits do not
 cap response size or process memory.

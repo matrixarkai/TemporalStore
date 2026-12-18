@@ -59,11 +59,11 @@ import zlib
 from collections import defaultdict
 from datetime import datetime
 from functools import lru_cache
-from itertools import islice
+from itertools import chain, islice
 from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Sequence, Tuple, Union
 
 from google.protobuf.timestamp_pb2 import Timestamp
-from pydantic import StrictStr
+from pydantic import Field, StrictStr
 
 from feast import Entity, FeatureView, RepoConfig, utils
 from feast.infra.key_encoding_utils import serialize_entity_key
@@ -165,6 +165,9 @@ class TemporalStoreCommandOnlineStoreConfig(FeastConfigBaseModel):
 
     max_batch_commands: int = 512
     """Maximum commands per gRPC batch during reads."""
+
+    max_vector_read_batch_commands: Optional[int] = Field(default=None, ge=1)
+    """Optional tighter command limit for precomputed vector reads."""
 
     max_async_read_batches: int = 1
     """Concurrent gRPC batches per async read, from 1 to 32; 1 keeps serial reads."""
@@ -1729,7 +1732,15 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         field = self._precomputed_field(feature_service_name)
         client = self._get_client(config)
         iter_rows = getattr(client, "iter_hash_multi_get", client.batch_hash_multi_get)
-        rows = iter_rows(unique_keys, [field])
+        fields = [field]
+        max_vectors = config.online_store.max_vector_read_batch_commands
+        if max_vectors is None or len(unique_keys) <= max_vectors:
+            rows = iter_rows(unique_keys, fields)
+        else:
+            rows = chain.from_iterable(
+                iter_rows(unique_keys[start:start + max_vectors], fields)
+                for start in range(0, len(unique_keys), max_vectors)
+            )
         decoded: List[Optional[bytes]] = []
         for row in rows:
             raw = row[0] if row else None
