@@ -671,9 +671,26 @@ class TemporalStoreClient:
                     chunk = keys[offset:offset + max_commands]
                     yield chunk, b"".join(chain((prefix,), map(_wire.encode_get_key, chunk), (suffix,)))
                 return
-        yield from self._chunked_bodies(
-            keys, prefix, suffix, _wire.encode_get_key, self.max_batch_commands,
-        )
+        # A read key always yields one contiguous field. Accumulate it directly
+        # and slice the original keys only when a request boundary is reached.
+        encode_key = _wire.encode_get_key
+        suffix_size = len(suffix)
+        start = 0
+        body = bytearray(prefix)
+        for index, key in enumerate(keys):
+            encoded = encode_key(key)
+            if index > start and (
+                index - start >= max_commands
+                or len(body) + len(encoded) + suffix_size > self.max_batch_request_bytes
+            ):
+                body.extend(suffix)
+                yield keys[start:index], body
+                start = index
+                body = bytearray(prefix)
+            body.extend(encoded)
+        if start < len(keys):
+            body.extend(suffix)
+            yield keys[start:], body
 
     def batch_hash_multi_set(
         self,
