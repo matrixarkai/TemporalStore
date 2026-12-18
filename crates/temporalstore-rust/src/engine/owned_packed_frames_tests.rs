@@ -27,7 +27,7 @@ fn physical_append_funnels_keep_shard_zero_separate_from_legacy() {
             )
         } else {
             append_value_inner(
-                &engine.cache.for_shard(1), &engine.block_store, shard_id, &bytes,
+                &engine.cache.for_shard(1), &engine.block_store, shard_id, std::borrow::Cow::Borrowed(&bytes),
                 Some(42), None, Some(7), false, 8191, || 3,
             )
         }.unwrap();
@@ -184,7 +184,7 @@ fn owned_packed_frames_remove_the_carried_payload_copy() {
                     bytes, 42, 9, true, execute_on_shard::PackedFrameCache::Eager, || 0)
             } else {
                 append_value_inner(&engine.cache.for_shard(1), &engine.block_store, 1,
-                    &bytes, Some(42), None, Some(9), true, 8191, || 0)
+                    std::borrow::Cow::Borrowed(&bytes), Some(42), None, Some(9), true, 8191, || 0)
             }.unwrap();
             let measured = span.close().unwrap();
             let staged = block_in_wal::take_staged();
