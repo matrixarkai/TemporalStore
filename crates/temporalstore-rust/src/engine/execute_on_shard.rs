@@ -35,11 +35,42 @@ mod feature_proto_number {
 }
 
 fn parse_feature_proto_number(bytes: &[u8]) -> Option<i64> {
+    // Feast normally stores one integer field and no other protobuf data.
+    if let Some((&tag @ (0x18 | 0x20), mut encoded)) = bytes.split_first() {
+        let value = prost::encoding::decode_varint(&mut encoded).ok()?;
+        if encoded.is_empty() {
+            return Some(if tag == 0x18 { i64::from(value as i32) } else { value as i64 });
+        }
+    }
     let number = <FeatureProtoNumber as prost::Message>::decode(bytes).ok()?;
     match number.value? {
         feature_proto_number::Value::Int32(value) => Some(i64::from(value)),
         feature_proto_number::Value::Int64(value) => Some(value),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn feature_proto_number_single_field_matches_prost() {
+    use feature_proto_number::Value;
+    use prost::Message as _;
+
+    for value in [
+        Value::Int32(i32::MIN), Value::Int32(0), Value::Int32(i32::MAX),
+        Value::Int64(i64::MIN), Value::Int64(-1), Value::Int64(127),
+        Value::Int64(128), Value::Int64(i64::MAX),
+    ] {
+        let expected = match value {
+            Value::Int32(value) => i64::from(value),
+            Value::Int64(value) => value,
+        };
+        let bytes = FeatureProtoNumber { value: Some(value) }.encode_to_vec();
+        assert_eq!(parse_feature_proto_number(&bytes), Some(expected));
+        assert_eq!(parse_feature_proto_number(&bytes[..bytes.len() - 1]), None);
+    }
+    assert_eq!(parse_feature_proto_number(&[0x18, 1, 0x20, 2]), Some(2));
+    assert_eq!(parse_feature_proto_number(&[0x20, 1, 0x08, 0]), Some(1));
+    assert_eq!(parse_feature_proto_number(&[0x20, 1, 0x08]), None);
 }
 
 /// THE SERVED-PATH DIVERGENCE COUNTER FOR THE HASH WHOLE-OBJECT READ.
