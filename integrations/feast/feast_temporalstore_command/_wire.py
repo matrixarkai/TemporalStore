@@ -376,7 +376,23 @@ def decode_get_response(raw: bytes) -> Dict[str, Any]:
     status = _decode_status(b"")
     rows: List[List[Optional[bytes]]] = []
     errors: List[Dict[str, Any]] = []
-    while not reader.done():
+    end = len(raw)
+    while reader.pos < end:
+        offset = reader.pos
+        if raw[offset] == 18:
+            # Canonical row tag. The generic reader still handles other encodings.
+            length_offset = offset + 1
+            if length_offset < end and (size := raw[length_offset]) < 128:
+                start = length_offset + 1
+                stop = start + size
+                if stop > end:
+                    raise WireError("field runs past the end")
+                reader.pos = stop
+            else:
+                reader.pos = length_offset
+                start, stop = reader.span()
+            rows.append(_decode_cells(raw, start, stop))
+            continue
         number, wire_type = reader.tag()
         if number == 1:
             _expect(wire_type, 2, number)
