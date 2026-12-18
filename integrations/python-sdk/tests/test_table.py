@@ -324,8 +324,28 @@ class TableClientTest(unittest.TestCase):
                 rows = [decode_values(reply) for reply in asyncio.run(table.batch_project_async(projection))]
             self.assertEqual(rows, [[key.encode()] for key in keys])
 
-        self.assertEqual([len(service.compact_requests) for service in services], [2, 1])
-        self.assertEqual([len(service.legacy_requests) for service in services], [0, 2])
+            def large_result(keys):
+                reply = DataShard.result(keys)
+                for item in reply.responses:
+                    item.values[0] += b"x" * (600 * 1024)
+                return reply
+
+            def decode_wire(raw, count):
+                parsed = commands.BatchExecuteResponse.FromString(raw)
+                self.assertEqual(len(parsed.responses), count)
+                return [decode_values(item) for item in parsed.responses]
+
+            services[0].result = large_result
+            with patch.object(table, "batch_execute", side_effect=AssertionError("warm projections must stay async")):
+                mixed = asyncio.run(table.batch_project_wire_async(projection, decode_wire))
+            self.assertEqual(
+                [reply if isinstance(reply, list) else decode_values(reply) for reply in mixed],
+                [[key.encode() + (b"x" * (600 * 1024) if index % 2 == 0 else b"")]
+                 for index, key in enumerate(keys)],
+            )
+
+        self.assertEqual([len(service.compact_requests) for service in services], [3, 1])
+        self.assertEqual([len(service.legacy_requests) for service in services], [0, 3])
         for service, shard_id, version in zip(services, (73, 74), (9, 10)):
             request = service.compact_requests[0]
             self.assertEqual((request.shard_id, request.load_version), (shard_id, version))
@@ -349,6 +369,22 @@ class TableClientTest(unittest.TestCase):
                 self.assertEqual(asyncio.run(table.batch_project_async(request)), expected)
             channel.batch_project_async.assert_awaited_once()
             self.assertEqual(channel.batch_project_async.await_args.kwargs["load_version"], 9)
+            refresh.assert_called_once()
+            self.assertEqual(table._expires_at, 0.0)
+
+            class WireChannel:
+                batch_project_wire_async = AsyncMock(return_value=commands.BatchExecuteResponse(
+                    status=commands.Status(code="raft_not_leader"),
+                ).SerializeToString())
+                close = Mock()
+
+            table._current_topology()
+            wire = WireChannel()
+            table._channels["primary"] = wire
+            with patch.object(table, "batch_execute", return_value=expected) as refresh:
+                self.assertEqual(asyncio.run(table.batch_project_wire_async(request, lambda *_: None)), expected)
+            wire.batch_project_wire_async.assert_awaited_once()
+            self.assertEqual(wire.batch_project_wire_async.await_args.kwargs["load_version"], 9)
             refresh.assert_called_once()
             self.assertEqual(table._expires_at, 0.0)
 

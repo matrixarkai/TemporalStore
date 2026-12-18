@@ -245,7 +245,8 @@ submitted zero Python workers for 384 reads per round. The blocking fallback
 submitted 384. Median round time fell from 160 to 54 ms over HTTP and from
 230 to 163 ms over gRPC. Each read projected eight fields for eight entities.
 
-For native HTTP and direct async gRPC projection responses of at least 1 MiB,
+For native HTTP and async gRPC projection responses of at least 1 MiB (direct
+or metadata-routed),
 the provider can read
 the standard successful protobuf layout directly and copy each returned value
 once. Other layouts and error responses use the generated protobuf decoder.
