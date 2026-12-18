@@ -3284,6 +3284,43 @@ class OnlineStoreTest(unittest.TestCase):
             )
         self.assertEqual(response.SerializeToString(deterministic=True), before)
 
+    def test_async_streamed_projection_cancellation_preserves_existing_response(self):
+        import asyncio
+        from types import SimpleNamespace
+        from feast.protos.feast.serving.ServingService_pb2 import GetOnlineFeaturesResponse
+        from feast.protos.feast.types.Value_pb2 import Value
+
+        async def scenario():
+            table = SimpleNamespace(name="stats", projection=SimpleNamespace(
+                name="stats", name_alias=None, name_to_use=lambda: "stats"))
+            response = GetOnlineFeaturesResponse()
+            response.metadata.feature_names.val.append("existing")
+            response.results.add().values.add().int64_val = 99
+            before = response.SerializeToString(deterministic=True)
+            between_batches = asyncio.Event()
+            closed = asyncio.Event()
+
+            async def batches():
+                try:
+                    yield [[Value(int64_val=7).SerializeToString(), b""]]
+                    between_batches.set()
+                    await asyncio.Event().wait()
+                finally:
+                    closed.set()
+
+            task = asyncio.create_task(self.store._stream_provider_projection_async(
+                batches(), [(table, ["v"], [[0], [1]], 2)], [(["v"], [0, 1])],
+                response, False, False,
+            ))
+            await asyncio.wait_for(between_batches.wait(), timeout=5)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertTrue(closed.is_set())
+            self.assertEqual(response.SerializeToString(deterministic=True), before)
+
+        asyncio.run(scenario())
+
     def test_projected_response_duplicate_destinations_own_their_messages(self):
         from types import SimpleNamespace
         from google.protobuf.timestamp_pb2 import Timestamp

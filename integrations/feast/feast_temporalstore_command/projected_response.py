@@ -2,6 +2,7 @@
 # Copyright 2026 MatrixArkAI
 """Build Feast response columns directly from a compact field projection."""
 
+from contextlib import contextmanager
 from inspect import signature
 from time import time
 from typing import Any, Iterable, Sequence
@@ -212,7 +213,13 @@ def _projected_response_builder(
 
 
 def populate_streamed_projections(rows, specs, layouts, response, full_names, include_versions):
-    """Feed ordered shared rows into the final columns for all participating views."""
+    with streamed_projection_columns(specs, layouts, response, full_names, include_versions) as append:
+        append(rows)
+
+
+@contextmanager
+def streamed_projection_columns(specs, layouts, response, full_names, include_versions):
+    """Append ordered batches to the final columns and roll back if consumption fails."""
     builders = []
     metadata = response.metadata
     versions = metadata.feature_view_metadata if include_versions else None
@@ -228,9 +235,12 @@ def populate_streamed_projections(rows, specs, layouts, response, full_names, in
             )
             builders.append(builder)
             next(builder)
-        for row in rows:
-            for builder in builders:
-                builder.send(row)
+        def append(rows):
+            for row in rows:
+                for builder in builders:
+                    builder.send(row)
+
+        yield append
         for builder in builders:
             try:
                 builder.send(_END_OF_PROJECTION)
