@@ -415,6 +415,13 @@ numeric projection and 33.9 ms with compact history. Through an explicit dump,
 WAL writes totaled 513,253 and 361,170 bytes respectively. Block-store writes
 totaled 748,169 and 535,520 physical bytes. Both layouts returned the expected
 results for 105 aggregate windows.
+
+For materialization batches that interleave repeated entity objects, the
+provider can reuse their encoded keys within the batch. In an isolated
+4,096-row key-planning test for 128 repeated entities, peak Python memory for
+planning fell from about 1.05 MB to 118 KB. Batches of unique entities or
+adjacent repeats showed virtually the same peak as before. A separate HTTP
+materialization run verified identical aggregate results and storage writes.
 The serving node must support that command. Current nodes decode single-field
 Int32 and Int64 protobuf values directly during numeric scans. They retain
 protobuf decoding for values with additional fields. With the shard's `control_rollup`
