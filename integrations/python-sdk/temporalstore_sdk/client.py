@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Blocking gRPC transport for one TemporalStore endpoint."""
+"""gRPC transport for one TemporalStore endpoint."""
 
+import asyncio
 from time import monotonic
 from typing import Iterable, Optional
 
@@ -42,6 +43,31 @@ class _ProjectionFuture:
 
     def cancel(self):
         return self._future.cancel()
+
+
+async def _await_rpc(call):
+    loop = asyncio.get_running_loop()
+    ready = loop.create_future()
+
+    def complete():
+        if not ready.done():
+            ready.set_result(None)
+
+    def notify(_):
+        try:
+            loop.call_soon_threadsafe(complete)
+        except RuntimeError:
+            # A thread-safe completion can race event loop shutdown.
+            if not loop.is_closed():
+                raise
+
+    call.add_done_callback(notify)
+    try:
+        await ready
+    except asyncio.CancelledError:
+        call.cancel()
+        raise
+    return call.result()
 
 
 def command_channel(target: str, credentials: Optional[grpc.ChannelCredentials]) -> grpc.Channel:
@@ -310,6 +336,25 @@ class CommandClient:
                 self._acknowledged_write = None
             timeout = max(0.0, deadline - monotonic())
         return call(request, timeout=timeout)
+
+    async def batch_project_async(self, shard_id, commands, *, load_version=None):
+        """Project hash fields without reserving a Python worker while gRPC waits."""
+        commands = list(commands)
+        if not all(
+            isinstance(command, HashRead)
+            or isinstance(command, pb.Command) and command.HasField("hash_multi_get")
+            for command in commands
+        ):
+            raise ValueError("async hash projection requires read commands")
+        deadline = monotonic() + self._timeout
+        commands, compact, request = self._prepare_projection(shard_id, commands, load_version, False)
+        if compact is not None:
+            try:
+                return await _await_rpc(compact.future(request, timeout=self._timeout))
+            except grpc.RpcError as error:
+                self._projection_fallback(error, load_version)
+        call, request = self._batch_call(shard_id, commands, load_version)
+        return await _await_rpc(call.future(request, timeout=max(0.0, deadline - monotonic())))
 
     def _start_batch(self, shard_id, commands, *, load_version, timeout_seconds=None, borrowed_load=False):
         timeout = self._timeout if timeout_seconds is None else timeout_seconds
