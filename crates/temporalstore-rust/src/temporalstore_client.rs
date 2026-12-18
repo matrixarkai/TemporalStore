@@ -26,6 +26,8 @@ mod response_json;
 #[path = "client/protobuf_transport.rs"]
 mod protobuf_transport;
 pub(crate) use protobuf_transport::{protobuf_command_key, ProtobufBatchExecuteReply};
+#[cfg(test)]
+pub(crate) use protobuf_transport::encode_legacy_hash_write;
 pub use protobuf_transport::ProtobufExecuteReply;
 #[path = "client/client_meta_sync.rs"]
 mod client_meta_sync;
@@ -749,6 +751,7 @@ struct CachedGrpcPrimaryRoute {
     read_streams: [tokio::sync::Mutex<Option<protobuf_transport::PointReadStream>>; 4],
     read_stream_unsupported: std::sync::atomic::AtomicBool,
     write_ack_unsupported: std::sync::atomic::AtomicBool,
+    shared_hash_write_unsupported: [std::sync::atomic::AtomicBool; 2],
 }
 
 impl CachedGrpcPrimaryRoute {
@@ -759,6 +762,7 @@ impl CachedGrpcPrimaryRoute {
             read_streams: Default::default(),
             read_stream_unsupported: Default::default(),
             write_ack_unsupported: Default::default(),
+            shared_hash_write_unsupported: Default::default(),
         }
     }
 }
