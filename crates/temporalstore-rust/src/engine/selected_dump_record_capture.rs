@@ -42,15 +42,16 @@ impl TemporalEngine {
         owner: &shard_guard::ShardHandle,
         selected: &BTreeSet<u32>,
     ) -> Result<CapturedBucketDumpRecords, SelectedRecordCaptureUnavailable> {
-        self.capture_selected_dump_records_inner(owner, selected, false)
+        self.capture_selected_dump_records_inner(owner, selected, false, None)
     }
 
     pub(super) fn capture_retained_string_dump_records_for_owner(
         &self,
         owner: &shard_guard::ShardHandle,
         selected: &BTreeSet<u32>,
+        dump_phases: &mut super::bucket_dump_manifest_methods::DumpPhases,
     ) -> Result<RetainedStringDumpCapture, SelectedRecordCaptureUnavailable> {
-        let mut capture = self.capture_selected_dump_records_inner(owner, selected, true)?;
+        let mut capture = self.capture_selected_dump_records_inner(owner, selected, true, Some(dump_phases))?;
         let metadata = capture.summary_metadata.take().expect("capture supplies summary metadata once");
         let report = capture.wal_rows.completing_report_parts(metadata, &capture.selected);
         // Drop excluded owned rows after the serving view has been released. The original
@@ -65,6 +66,7 @@ impl TemporalEngine {
         owner: &shard_guard::ShardHandle,
         selected: &BTreeSet<u32>,
         retained_strings_only: bool,
+        mut dump_phases: Option<&mut super::bucket_dump_manifest_methods::DumpPhases>,
     ) -> Result<CapturedBucketDumpRecords, SelectedRecordCaptureUnavailable> {
         use SelectedRecordCaptureUnavailable as Unavailable;
         if selected.is_empty() { return Err(Unavailable::EmptySelection); }
@@ -74,6 +76,9 @@ impl TemporalEngine {
             let state = state.ok_or(Unavailable::OwnerGone)?;
             let anchor = state.checkpoint_wal_sequence().ok_or(Unavailable::IncompleteApplication)?;
             let (start, end) = state.routing_range();
+            if let Some(dp) = dump_phases.as_deref_mut() {
+                dp.enter("dump: capture select eligible buckets");
+            }
             for bucket in selected {
                 if state.bucket_index.released_buckets.contains(bucket) {
                     return Err(Unavailable::ReleasedBucket);
@@ -83,6 +88,9 @@ impl TemporalEngine {
                 }) {
                     return Err(Unavailable::EmptyOwnerRetirement);
                 }
+            }
+            if let Some(dp) = dump_phases.as_deref_mut() {
+                dp.enter("dump: capture build bucket dump records");
             }
             let mut nodes = Vec::with_capacity(selected.len());
             let mut records = Vec::with_capacity(selected.len());
@@ -95,6 +103,9 @@ impl TemporalEngine {
                     records.push(build_bucket_dump(state, bucket, anchor, &keys, start, end));
                 }
             }
+            if let Some(dp) = dump_phases.as_deref_mut() {
+                dp.enter("dump: capture selected wal rows");
+            }
             let (wal_rows, summary_metadata) = super::selected_dump_wal_rows::SelectedWalRows::capture(
                 shard_id, state, selected, anchor, nodes,
             ).map_err(Unavailable::ModelRows)?;
@@ -103,6 +114,9 @@ impl TemporalEngine {
                 || block_in_wal::try_has_physical_registrations(&self.block_store, shard_id) != Some(false))
             {
                 return Err(Unavailable::RequiresFullCapture);
+            }
+            if let Some(dp) = dump_phases.as_deref_mut() {
+                dp.enter("dump: capture pin retention and publication");
             }
             // Pin the still-serving source before releasing the owner's read view.
             let (retention, growth) = self.wal_store.try_capture_dump_inputs(shard_id, anchor)
@@ -508,7 +522,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (engine, keys) = dirty_string_source(root.path());
         let owner = engine.shards.handle(1).unwrap();
-        let capture = engine.capture_retained_string_dump_records_for_owner(&owner, &BTreeSet::from([7])).unwrap();
+        let mut test_dump_phases = super::bucket_dump_manifest_methods::DumpPhases::start();
+        let capture = engine.capture_retained_string_dump_records_for_owner(&owner, &BTreeSet::from([7]), &mut test_dump_phases).unwrap();
         assert_eq!(capture.0.records.len(), 1);
         let recorded_keys: BTreeSet<_> = capture.0.records[0].items.iter()
             .map(|item| item.object_key.to_string()).collect();
