@@ -3433,6 +3433,34 @@ class AsyncResponseWorkTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(needs_worker([[b"x" * (256 * 1024)]], 1))
         self.assertTrue(needs_worker([[b"x" * (256 * 1024 + 1)]], 1))
 
+    async def test_grouped_read_releases_rows_before_fetching_another_projection(self):
+        from weakref import ref
+        from feast_temporalstore_command import TemporalStoreCommandOnlineStore
+
+        class Rows(list):
+            pass
+
+        store = TemporalStoreCommandOnlineStore()
+        previous = None
+        async def read(*args):
+            nonlocal previous
+            if previous is not None:
+                self.assertIsNone(previous())
+            rows = Rows([[b"value"]])
+            previous = ref(rows)
+            return rows
+
+        async def populate(*args):
+            pass
+
+        store._read_hash_rows_async = read
+        store._populate_grouped_response_async = populate
+        with mock.patch.object(store, "_get_client"), \
+             mock.patch.object(store, "_grouped_read_plans", return_value=[([], [], [], [])] * 2):
+            await store._read_features_per_fv_async(None, [object()], {}, {}, None, False, False)
+        self.assertIsNotNone(previous)
+        self.assertIsNone(previous())
+
     async def test_large_async_read_only_releases_owned_binary_rows(self):
         from feast_temporalstore_command import TemporalStoreCommandOnlineStore
         from feast_temporalstore_command.client import _BinaryProjectionRows
