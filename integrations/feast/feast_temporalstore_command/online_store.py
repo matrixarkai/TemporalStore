@@ -40,19 +40,15 @@ event timestamp are one key's worth of work:
   across stores by construction, which is the only reason a latency comparison
   between them means anything.
 
-Reads use bounded protobuf ``/batch_hash_multi_get_protobuf`` requests
-with one shared field projection and one top-level status per batch.
-The common latest-value write uses the packed timestamp-set routes to compare
-and replace each row atomically in one request, including optional key expiry
-on accepted rows. Augmented or
-mixed-layout writes use bounded ``/batch_write`` command batches.
-The latest-value path falls back once to the read-then-write routes for older
-nodes, so serving still groups entities instead of issuing one request per
-entity.
+Reads use bounded protobuf batches with shared field projections over HTTP or
+gRPC. The latest-value write compares timestamps and replaces accepted rows
+atomically, with optional expiry. Augmented or mixed-layout writes use
+bounded protobuf command batches.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import struct
 import zlib
@@ -1959,15 +1955,21 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
 
     # -- shutdown --------------------------------------------------------------
 
-    def close(self) -> None:
-        """Close blocking connections and initiate loop-owned async cleanup.
-
-        Use aclose() instead in an async serving lifecycle to await completion.
-        """
-        if self._client is not None:
-            self._client.close()
-            self._client = None
-            self._client_signature = None
+    def close(self) -> Optional[asyncio.Future[None]]:
+        """Release connections synchronously or return the running loop's cleanup task."""
+        client, self._client = self._client, None
+        self._client_signature = None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            if client is not None:
+                client.close()
+            return None
+        if client is not None:
+            return loop.create_task(client.aclose())
+        finished = loop.create_future()
+        finished.set_result(None)
+        return finished
 
     async def aclose(self) -> None:
         """Release connections and await async pool shutdown on their owning loops."""

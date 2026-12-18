@@ -70,8 +70,14 @@ model-layout naming, adapter configuration, and benchmarking commands.
 
 ### Feast API support
 
+The [TemporalStore Feast HTTP gateway](#serve-feasts-http-api-through-temporalstore)
+exposes the API of a configured `feast serve` process at a TemporalStore
+address. Client methods, paths, query parameters, request bodies, response
+status codes, and response bodies follow that Feast server's contract.
+
 The [native Feast provider](integrations/feast/feast_temporalstore_command/README.md)
-is an online store and materialization target, not an offline training store.
+provides the online storage and materialization hooks. Feast's configured
+offline store supplies training data.
 
 | API or workflow | Support |
 |---|---|
@@ -81,10 +87,10 @@ is an online store and materialization target, not an offline training store.
 | Precomputed vector read/write | Store and fetch vector-valued features; this does not provide provider vector search. |
 | `update` / `teardown` | Schemaless updates and tracked cleanup; exact teardown requires key tracking before materialization. |
 
-Feast async calls change client scheduling, not the node's persistence policy.
-Eligible latest-only materialization uses interleaved atomic row groups by
+Feast async calls use the shard's configured persistence policy. Over HTTP,
+eligible latest-only materialization uses interleaved atomic row groups by
 default, with a final synchronous durability fence and older-node fallback.
-Set `interleave_materialization: false` to keep the original atomic batch route.
+Set `interleave_materialization: false` to use atomic batches.
 See [latency, amplification, and allocation choices](integrations/feast/feast_temporalstore_command/README.md#latency-amplification-and-allocations)
 before comparing latest-only serving, history queries, or another backend. Provider
 vector-search hooks and offline point-in-time retrieval are not implemented here.
@@ -104,6 +110,7 @@ definitions, and offline sources. Set its `feature_store.yaml` online-store bloc
 ```yaml
 online_store:
   type: feast_temporalstore_command.TemporalStoreCommandOnlineStore
+  transport: grpc
   host: 127.0.0.1
   port: 17202
   shard_id: 1
@@ -117,8 +124,10 @@ online_store:
   track_keys_for_teardown: false
 ```
 
-Use the reachable data-node gRPC address and assigned shard for your deployment.
-Feast command operations use protobuf over gRPC without JSON fallback.
+Use the reachable datanode address and assigned shard. Direct clients can
+choose `transport: grpc` on port 17202 or `transport: http` on port 17102 in
+the single-node setup. Both listeners are available together and both
+transports use binary protobuf. Metadata and proxy routing use gRPC.
 The configuration above selects latest-value serving without history, expiry,
 or teardown tracking. Set a positive `key_ttl_seconds` to enable whole-key expiry;
 enable `track_keys_for_teardown` before writing if exact cleanup is required.
@@ -169,12 +178,51 @@ In an existing async application, await `read_features()` on its running event
 loop instead of calling `asyncio.run`. An entity with no materialized value
 returns a missing feature, not a numeric zero. Both APIs serve the latest online
 values; enabling history does not turn them into point-in-time training queries.
-Async reads reuse loop-owned HTTP pools. Reuse the store during serving and await
+Async HTTP reads reuse loop-owned connection pools. Direct and proxy gRPC
+reads await RPC completion, and metadata-routed reads do the same when the
+routes and channels are warm. Reuse the store during serving and await
 `store._get_provider().online_store.aclose()` once at application shutdown;
 applications managing loops manually must shut down async generators before
 closing those loops. Async writes retain their blocking-worker path.
 See the [provider API coverage](integrations/feast/feast_temporalstore_command/README.md#what-of-feasts-onlinestore-contract-is-covered)
 for supported hooks and the separate history and aggregate extensions.
+
+### Serve Feast's HTTP API through TemporalStore
+
+Start `feast serve` in the configured Feast repository. From the TemporalStore
+checkout, start the Rust gateway on the address your HTTP clients will use.
+These defaults keep both processes on loopback.
+
+```sh
+# In the Feast repository
+feast serve
+
+# In the TemporalStore checkout
+TS_FEAST_UPSTREAM=127.0.0.1:6566 TS_FEAST_GATEWAY_BIND=127.0.0.1:17103 \
+  cargo run --locked --release -p temporalstore-feast-gateway
+```
+
+Call the standard Feast paths at the gateway using the usual Feast schema.
+
+```sh
+curl http://127.0.0.1:17103/get-online-features \
+  -H 'Content-Type: application/json' \
+  -d '{"features":["driver_stats:trips"],"entities":{"driver_id":[1001,1002]}}'
+```
+
+| Feast HTTP workflow | Standard paths |
+|---|---|
+| Online feature retrieval | `POST /get-online-features` |
+| Feature pushes and online writes | `POST /push`, `POST /write-to-online-store` |
+| Full and incremental materialization | `POST /materialize`, `POST /materialize-incremental` |
+| Search and vector APIs, where supported by the configured provider | `POST /search` and the vector-store routes in the upstream schema |
+| Health and schema discovery | `GET /health`, `GET /openapi.json` |
+
+Use `/openapi.json` on the gateway for the complete endpoint list and schemas
+of the installed Feast version. All enabled routes retain the upstream server's
+authentication, validation, and provider capabilities. For remote access,
+deploy the gateway behind your HTTPS ingress and keep its upstream on the private
+network. The native datanode HTTP and gRPC listeners remain available on their own ports.
 
 ### Choose a Feast materialization path
 

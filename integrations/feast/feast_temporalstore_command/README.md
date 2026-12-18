@@ -69,9 +69,11 @@ its transport in `online_store`. The default is `grpc`. For direct HTTP, set
 Both transports use protobuf for reads, writes, history, aggregates and teardown.
 Metadata-routed and proxy-routed tables use gRPC.
 
-Applications can also call Feast's
-[/get-online-features endpoint](https://docs.feast.dev/reference/feature-servers/python-feature-server)
-after starting `feast serve`. That public HTTP API uses Feast's JSON schema.
+Applications can call Feast's public HTTP API through the
+[TemporalStore Feast gateway](../../../README.md#serve-feasts-http-api-through-temporalstore).
+It passes through the installed Feast server's routes, JSON schemas,
+authentication, and HTTP response status codes. The gateway's `/openapi.json`
+describes the endpoints available in that deployment.
 
 Keep your existing Feast entities, feature views, and offline sources; this
 online-store configuration does not register or populate them. Run `feast apply`
