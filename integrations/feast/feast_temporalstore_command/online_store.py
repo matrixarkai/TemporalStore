@@ -1361,6 +1361,22 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         for keys, fields, specs, layouts in self._grouped_read_plans(
             config, grouped_refs, join_key_values, entity_name_to_join_key_map,
         ):
+            if (
+                len(specs) == 1
+                and self._populate_grouped_response is TemporalStoreCommandOnlineStore._populate_grouped_response
+                and getattr(client, "_projection_rows_type", None) is _BinaryProjectionRows
+                and getattr(client.batch_hash_multi_get, "__func__", None)
+                is TemporalStoreClient.batch_hash_multi_get
+                and len(keys) > client.max_batch_commands
+            ):
+                table, _, row_indexes, output_len = specs[0]
+                feature_names, positions = layouts[0]
+                populate_projected_response(
+                    client.iter_hash_multi_get(keys, fields), positions, feature_names,
+                    row_indexes, online_features_response, full_feature_names, table,
+                    output_len, include_feature_view_version_metadata, stream_columns=True,
+                )
+                continue
             rows = client.batch_hash_multi_get(keys, fields)
             self._populate_grouped_response(rows, specs, layouts, online_features_response,
                 full_feature_names, include_feature_view_version_metadata)

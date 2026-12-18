@@ -3233,6 +3233,32 @@ class OnlineStoreTest(unittest.TestCase):
                         tracked.assert_not_called()
                     self.assertEqual(response.SerializeToString(deterministic=True), before)
 
+    def test_streamed_projection_rolls_back_when_a_later_batch_fails(self):
+        from types import SimpleNamespace
+        from feast.protos.feast.serving.ServingService_pb2 import GetOnlineFeaturesResponse
+        from feast.protos.feast.types.Value_pb2 import Value
+        from feast_temporalstore_command.projected_response import populate_projected_response
+
+        table = SimpleNamespace(name="stats", projection=SimpleNamespace(
+            name="stats", name_alias=None, name_to_use=lambda: "stats"))
+        response = GetOnlineFeaturesResponse()
+        response.metadata.feature_names.val.append("existing")
+        response.results.add().values.add().int64_val = 99
+        before = response.SerializeToString(deterministic=True)
+
+        def failed_rows():
+            yield [Value(int64_val=7).SerializeToString(), b""]
+            raise RuntimeError("second batch failed")
+
+        with mock.patch("feast.metrics.track_feature_statuses") as tracked:
+            with self.assertRaisesRegex(RuntimeError, "second batch failed"):
+                populate_projected_response(
+                    failed_rows(), [0, 1], ["trips"], [[0], [1]],
+                    response, False, table, 2, stream_columns=True,
+                )
+            tracked.assert_not_called()
+        self.assertEqual(response.SerializeToString(deterministic=True), before)
+
     def test_projected_response_duplicate_destinations_own_their_messages(self):
         from types import SimpleNamespace
         from google.protobuf.timestamp_pb2 import Timestamp
