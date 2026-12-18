@@ -1047,12 +1047,10 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         if event_timestamp is None and not any(decoded):
             return None, None
 
-        row: Dict[str, ValueProto] = {}
-        for feature_name, value_bytes in zip(feature_names, decoded):
-            value = ValueProto()
-            if value_bytes:
-                value.ParseFromString(value_bytes)
-            row[feature_name] = value
+        row = {
+            feature_name: ValueProto.FromString(value_bytes) if value_bytes else ValueProto()
+            for feature_name, value_bytes in zip(feature_names, decoded)
+        }
 
         return event_timestamp, row
 
@@ -1144,15 +1142,16 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         ]
         if isinstance(response_indices, range) and len(response_indices) == len(decoded_rows):
             return decoded_rows
-        returned = [False] * len(decoded_rows)
+        returned = bytearray(len(decoded_rows))
         results: List[Tuple[Optional[datetime], Optional[Dict[str, ValueProto]]]] = []
         for response_index in response_indices:
-            event_timestamp, row = decoded_rows[response_index]
+            decoded = decoded_rows[response_index]
+            event_timestamp, row = decoded
             if row is None:
                 results.append((None, None))
             elif not returned[response_index]:
-                returned[response_index] = True
-                results.append((event_timestamp, row))
+                returned[response_index] = 1
+                results.append(decoded)
             else:
                 # Feast callers may mutate returned protobufs. Repeated positions
                 # therefore share parsing work, not mutable message instances.
