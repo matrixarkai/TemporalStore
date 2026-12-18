@@ -69,6 +69,34 @@ pub trait TemporalStoreSdkExecutor: Send + Sync + 'static {
         Err(request)
     }
 
+    fn batch_hash_timestamp_set_sdk(
+        &self,
+        request: v1::HashBatchTimestampRequest,
+    ) -> types::BatchExecuteResponse {
+        self.batch_hash_timestamp_set_expanded_sdk(request)
+    }
+
+    fn batch_hash_timestamp_set_expanded_sdk(
+        &self,
+        request: v1::HashBatchTimestampRequest,
+    ) -> types::BatchExecuteResponse {
+        let commands = request.rows.into_iter().map(|row| {
+            types::Command::HashMultiSetIfTimestampOlder {
+                key: row.key,
+                timestamp_field: request.timestamp_field.clone(),
+                timestamp_seconds: row.timestamp_seconds,
+                timestamp_nanos: row.timestamp_nanos,
+                ttl_ms: request.ttl_ms,
+                entries: request.fields.iter().cloned().zip(row.values).collect(),
+            }
+        }).collect();
+        let batch = types::BatchExecuteRequest { shard_id: request.shard_id, commands };
+        match request.load_version {
+            Some(version) => self.batch_execute_checked_sdk(batch, version),
+            None => self.batch_execute_sdk(batch),
+        }
+    }
+
     fn open_table_sdk(&self, _request: v1::OpenTableRequest) -> v1::OpenTableResponse {
         v1::OpenTableResponse {
             status: Some(error_status(
@@ -496,20 +524,11 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
             request.rows.iter().map(|row| row.values.len()),
             request.timestamp_field.len(),
         )?;
-        let version = request.load_version;
-        self.execute_batch_with(move || {
-            let commands = request.rows.into_iter().map(|row| {
-                types::Command::HashMultiSetIfTimestampOlder {
-                    key: row.key,
-                    timestamp_field: request.timestamp_field.clone(),
-                    timestamp_seconds: row.timestamp_seconds,
-                    timestamp_nanos: row.timestamp_nanos,
-                    ttl_ms: request.ttl_ms,
-                    entries: request.fields.iter().cloned().zip(row.values).collect(),
-                }
-            }).collect();
-            types::BatchExecuteRequest { shard_id: request.shard_id, commands }
-        }, version, None).await
+        let executor = Arc::clone(&self.executor);
+        let response = tokio::task::spawn_blocking(move || executor.batch_hash_timestamp_set_sdk(request))
+            .await
+            .map_err(|_| TonicStatus::internal("batch execution failed"))?;
+        Ok(Response::new(types_batch_response_to_sdk(response)))
     }
 
     async fn batch_delete(
