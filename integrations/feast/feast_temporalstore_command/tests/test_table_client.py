@@ -115,6 +115,40 @@ class TableFeastClientTest(unittest.TestCase):
         config.online_store = TemporalStoreCommandOnlineStoreConfig(transport="http", port=18082)
         self.assertEqual(store._get_client(config).port, 18082)
 
+    def test_http_projection_shares_fields_and_caches_a_missing_endpoint(self):
+        from feast_temporalstore_command.client import TemporalStoreCommandError
+        from feast_temporalstore_command.table_client import DirectHttpFeastClient
+        import wire_fixtures
+
+        pb = temporalstore_sdk.commands
+        client = DirectHttpFeastClient("localhost", 17102, 7, 4)
+        self.addCleanup(client.close)
+        keys, fields = ["a", "b"], ["feature", "_ts"]
+        expected = [[b"one", None], [b"", b"timestamp"]]
+        good = pb.Status(ok=True)
+        expanded = pb.BatchExecuteResponse(status=good, responses=[
+            pb.CommandResponse(status=good, values=[b"one", b""], values_present=b"\x01"),
+            pb.CommandResponse(status=good, values=[b"", b"timestamp"], values_present=b"\x03"),
+        ]).SerializeToString()
+
+        with patch.object(client._table, "_request_encoded", side_effect=[
+            wire_fixtures.get_response(expected),
+            TemporalStoreCommandError("http_404", "missing"),
+            expanded,
+            expanded,
+        ]) as post:
+            for _ in range(3):
+                self.assertEqual(client.batch_hash_multi_get(keys, fields), expected)
+        calls = [call.args for call in post.call_args_list]
+        self.assertEqual([path for path, _, _ in calls], [
+            "/batch_hash_multi_get_protobuf", "/batch_hash_multi_get_protobuf",
+            "/batch_execute_protobuf", "/batch_execute_protobuf",
+        ])
+        self.assertEqual(pb.HashBatchGetRequest.FromString(calls[0][1]), pb.HashBatchGetRequest(
+            shard_id=7, keys=keys, fields=fields,
+        ))
+        self.assertTrue(all(content_type == "application/x-protobuf" for _, _, content_type in calls))
+
     def test_direct_grpc_shard_uses_typed_commands_and_write_acknowledgements(self):
         from feast_temporalstore_command.table_client import DirectGrpcFeastClient
 
