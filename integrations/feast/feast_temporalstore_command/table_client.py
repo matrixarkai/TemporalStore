@@ -30,6 +30,18 @@ def _append_entries(entries, fields, values):
         entries.add(field=field, value=_required_binary(value))
 
 
+def _hash_set_command(key, fields, values, ttl_ms):
+    command = pb.Command()
+    if ttl_ms is None:
+        write = command.hash_multi_set
+    else:
+        write = command.hash_multi_set_with_ttl
+        write.ttl_ms = ttl_ms
+    write.key = key
+    _append_entries(write.entries, fields, values)
+    return command
+
+
 def _command(document):
     kind = document["kind"]
     if (
@@ -467,7 +479,8 @@ class TableFeastClient(TemporalStoreClient):
         def commands():
             latest.reverse()
             while latest:
-                yield _command(latest.pop())
+                key, fields, values = latest.pop()
+                yield _hash_set_command(key, fields, values, ttl_ms)
             for series in series_groups:
                 for key in tuple(series):
                     points = series.pop(key)
@@ -549,17 +562,7 @@ class TableFeastClient(TemporalStoreClient):
                 acknowledge_only=True,
             )
             return
-        commands = []
-        for key, values in rows:
-            command = pb.Command()
-            if ttl_ms is None:
-                write = command.hash_multi_set
-            else:
-                write = command.hash_multi_set_with_ttl
-                write.ttl_ms = ttl_ms
-            write.key = key
-            _append_entries(write.entries, fields, values)
-            commands.append(command)
+        commands = [_hash_set_command(key, fields, values, ttl_ms) for key, values in rows]
         self._write_commands(commands, acknowledge_only=True)
 
     def batch_hash_timestamp_set(

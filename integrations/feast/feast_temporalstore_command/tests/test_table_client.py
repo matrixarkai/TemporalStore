@@ -287,7 +287,7 @@ class TableFeastClientTest(unittest.TestCase):
         from feast.protos.feast.types.Value_pb2 import Value
 
         payload = Value(int64_val=7)
-        latest = [{"kind": "hash_multi_set", "key": "row", "entries": [("f", b"latest")]}]
+        latest = [("row", ("f",), [b"latest"])]
         tracking = [{"kind": "set_add", "key": "tracked", "member": b"row"}]
         with patch.object(self.client, "_write_commands") as write:
             with self.assertRaisesRegex(ValueError, "invalid history timestamp"):
@@ -302,8 +302,11 @@ class TableFeastClientTest(unittest.TestCase):
                 tracking, 9000,
             )
         self.assertEqual([command.WhichOneof("kind") for command in emitted], [
-            "hash_multi_set", "feature_append_with_ttl", "feature_append_with_ttl", "set_add",
+            "hash_multi_set_with_ttl", "feature_append_with_ttl", "feature_append_with_ttl", "set_add",
         ])
+        latest_write = emitted[0].hash_multi_set_with_ttl
+        self.assertEqual(latest_write.ttl_ms, 9000)
+        self.assertEqual([(entry.field, entry.value) for entry in latest_write.entries], [("f", b"latest")])
         raw, numeric = [command.feature_append_with_ttl for command in emitted[1:3]]
         self.assertEqual(raw.ttl_ms, 9000)
         self.assertEqual([(point.timestamp_ms, point.value) for point in raw.points],
