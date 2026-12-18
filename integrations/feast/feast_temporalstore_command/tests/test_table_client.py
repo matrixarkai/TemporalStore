@@ -53,6 +53,33 @@ class TableFeastClientTest(unittest.TestCase):
         self.assertTrue(write.args[1][0].HasField("feature_append"))
         self.assertFalse(read.kwargs["acknowledge_only"])
 
+    def test_prepared_history_validates_before_dispatch_and_keeps_command_order(self):
+        from feast.protos.feast.types.Value_pb2 import Value
+
+        payload = Value(int64_val=7)
+        latest = [{"kind": "hash_multi_set", "key": "row", "entries": [("f", b"latest")]}]
+        tracking = [{"kind": "set_add", "key": "tracked", "member": b"row"}]
+        with patch.object(self.client, "_write_commands") as write:
+            with self.assertRaisesRegex(ValueError, "invalid history timestamp"):
+                self.client.write_prepared_history(
+                    latest, ({"raw": [(10, payload)]}, {"number": [(-1, b"7")]}), tracking, 9000,
+                )
+            write.assert_not_called()
+            emitted = []
+            write.side_effect = lambda commands, **kwargs: emitted.extend(commands)
+            self.client.write_prepared_history(
+                latest, ({"raw": [(10, payload), (20, payload)]}, {"number": [(10, b"7")]}),
+                tracking, 9000,
+            )
+        self.assertEqual([command.WhichOneof("kind") for command in emitted], [
+            "hash_multi_set", "feature_append_with_ttl", "feature_append_with_ttl", "set_add",
+        ])
+        raw, numeric = [command.feature_append_with_ttl for command in emitted[1:3]]
+        self.assertEqual(raw.ttl_ms, 9000)
+        self.assertEqual([(point.timestamp_ms, point.value) for point in raw.points],
+                         [(10, payload.SerializeToString()), (20, payload.SerializeToString())])
+        self.assertEqual(numeric.points[0].value, b"7")
+
     def test_proxy_grpc_expands_shared_commands_before_sending(self):
         from feast_temporalstore_command.table_client import _ProxyGrpcCommands
 
