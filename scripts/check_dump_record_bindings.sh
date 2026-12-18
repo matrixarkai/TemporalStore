@@ -53,6 +53,7 @@ tests=(
   engine::dump_wal_dependencies::tests::container_selector_inventory_borrows_owner_and_hash_field_bytes
   engine::dump_wal_dependencies::tests::resident_inventory_validation_borrows_captured_owner_names
   engine::dump_wal_dependencies::record_binding_tests::a_single_outcome_does_not_build_address_indexes
+  engine::dump_wal_dependencies::record_binding_tests::a_single_carrier_binding_matches_the_full_address_inventory
   engine::dump_wal_dependencies::record_binding_tests::record_bindings_verify_real_frames_without_export_digests
   engine::dump_wal_dependencies::record_binding_tests::record_bindings_still_refuse_a_replaced_physical_frame
   engine::dump_wal_dependencies::record_binding_tests::committed_image_proof_cannot_use_record_only_verification
@@ -84,7 +85,7 @@ tests=(
   engine::bucket_dump_manifest_methods::wal_inventory_tests::a_completing_dump_reuses_its_verified_whole_image_floor
   engine::bucket_dump_manifest_methods::wal_inventory_tests::an_unproved_physical_dump_keeps_its_image_floor_scan
 )
-[[ ${#tests[@]} -eq 77 ]]
+[[ ${#tests[@]} -eq 78 ]]
 cargo test --locked -r -p temporalstore-rust --features alloc-probe --lib \
   -- --list --color never 2>&1 | tee "$out/list.log"
 for test in "${tests[@]}"; do
