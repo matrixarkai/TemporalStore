@@ -597,21 +597,48 @@ pub(super) fn prune_hash_frames(
     retired
 }
 
+pub(super) fn try_with_retirement_cell(
+    blocks: &crate::block_store::BlockStore,
+    shard: ShardId,
+    apply: impl FnOnce(&mut dyn FnMut(&RegistrationRetirement)),
+) -> bool {
+    let Some(cell) = cell(blocks.store_id(), shard) else {
+        apply(&mut |_| {});
+        return true;
+    };
+    let Ok(mut state) = cell.try_lock() else {
+        return false;
+    };
+    apply(&mut |retirement| retire_locked(blocks, shard, &mut state, retirement));
+    true
+}
+
 pub(super) fn retire(
     blocks: &crate::block_store::BlockStore,
     shard: ShardId,
     retirement: &RegistrationRetirement,
 ) {
-    let RetirementKey::Physical((object, address)) = &retirement.block else {
+    if !matches!(&retirement.block, RetirementKey::Physical(_)) {
         return;
-    };
+    }
     let Some(cell) = cell(blocks.store_id(), shard) else {
         return;
     };
     let Ok(mut guard) = cell.lock() else {
         return;
     };
-    let state = &mut *guard;
+    retire_locked(blocks, shard, &mut guard, retirement);
+}
+
+fn retire_locked(
+    blocks: &crate::block_store::BlockStore,
+    shard: ShardId,
+    state: &mut PhysicalShard,
+    retirement: &RegistrationRetirement,
+) {
+    let RetirementKey::Physical((object, address)) = &retirement.block else {
+        return;
+    };
     let objects = &mut state.objects;
     let Some(pages) = objects.get_mut(object) else {
         return;
@@ -700,6 +727,57 @@ mod tests {
     use crate::engine::TemporalEngine;
     use crate::types::{Command, CommandResponse, ExecuteRequest, FeaturePoint};
     use crate::{Config, SetConfigRequest};
+
+    #[test]
+    fn a_busy_physical_cell_leaves_the_mixed_retirement_chunk_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = engine(dir.path(), "indexes");
+        source.load_shard(1);
+        assert!(source.set_config(SetConfigRequest {
+            shard_id: 1,
+            config: Config { version: 2, async_storage: true, ..Config::default() },
+        }).ok);
+        append(&source, 1, 1);
+        let blocks = &source.block_store;
+        let cell = physical_cell_for_test(blocks.store_id(), 1).expect("WAL append created a physical cell");
+        let (key, location) = {
+            let state = cell.lock().unwrap();
+            let (object, pages) = state.objects.iter().next().unwrap();
+            let (address, location) = pages.iter().next().unwrap();
+            ((*object, *address), location.clone())
+        };
+        let logical = key.0 ^ 1;
+        register_at(blocks, 1, logical, None, location.1, location.2, &source.wal_store);
+        let mut candidates = unreferenced_registrations(
+            blocks, 1, &source.wal_store, &std::collections::HashSet::new(),
+        );
+        assert_eq!(candidates.len(), 1);
+        candidates.push(RegistrationRetirement {
+            folded_key: folded(key),
+            log_id: location.1,
+            sequence: location.2,
+            block: RetirementKey::Physical(key),
+            location: location.clone(),
+        });
+        assert_eq!(registration_count(blocks, 1), 2);
+        let attempt = std::thread::scope(|scope| {
+            let guard = cell.lock().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let candidates = &candidates;
+            scope.spawn(move || {
+                tx.send(try_retire_unchanged_registrations(blocks, 1, candidates)).unwrap();
+            });
+            let attempt = rx.recv_timeout(std::time::Duration::from_secs(3));
+            drop(guard);
+            attempt
+        });
+        assert_eq!(attempt, Ok(false), "retirement must decline before physical lock release");
+        assert_eq!(registration_count(blocks, 1), 2);
+        let retained = lookup(blocks, 1, key.0, key.1).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&retained, &location));
+        assert!(try_retire_unchanged_registrations(blocks, 1, &candidates));
+        assert_eq!(registration_count(blocks, 1), 0);
+    }
 
     fn engine(root: &std::path::Path, index: &str) -> TemporalEngine {
         TemporalEngine::with_local_dirs(

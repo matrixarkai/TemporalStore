@@ -1309,7 +1309,9 @@ pub(super) fn retire_unchanged_registrations(
         Some(Err(_)) => return,
         None => None,
     };
-    apply_unchanged_registrations(block_store, shard_id, retirements, logical);
+    apply_unchanged_registrations(retirements, logical, |retirement| {
+        physical::retire(block_store, shard_id, retirement);
+    });
 }
 
 /// Like retire_unchanged_registrations, but never blocks on the block store's logical-cell
@@ -1330,19 +1332,25 @@ pub(super) fn try_retire_unchanged_registrations(
         Some(Err(std::sync::TryLockError::Poisoned(_))) => None,
         None => None,
     };
-    apply_unchanged_registrations(block_store, shard_id, retirements, logical);
-    true
+    if retirements.iter().any(|r| matches!(&r.block, RetirementKey::Physical(_))) {
+        // Admit both cells before changing either half of a mixed chunk.
+        physical::try_with_retirement_cell(block_store, shard_id, |retire_physical| {
+            apply_unchanged_registrations(retirements, logical, retire_physical);
+        })
+    } else {
+        apply_unchanged_registrations(retirements, logical, |_| {});
+        true
+    }
 }
 
 fn apply_unchanged_registrations(
-    block_store: &crate::block_store::BlockStore,
-    shard_id: ShardId,
     retirements: &[RegistrationRetirement],
     mut logical: Option<std::sync::MutexGuard<'_, ShardRegistrations>>,
+    mut retire_physical: impl FnMut(&RegistrationRetirement),
 ) {
     for retirement in retirements {
         let RetirementKey::Logical(block) = &retirement.block else {
-            physical::retire(block_store, shard_id, retirement);
+            retire_physical(retirement);
             continue;
         };
         let Some(entries) = logical.as_deref_mut() else { continue };
