@@ -499,8 +499,8 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         latest_timestamps: Dict[str, Timestamp] = {}
         latest_values: Dict[str, Dict[str, ValueProto]] = {}
         latest_serialized_values: Dict[str, Tuple[Tuple[str, ...], List[bytes]]] = {}
-        history_points: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-        numeric_points: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        history_points = defaultdict(list)
+        numeric_points = defaultdict(list)
         written = 0
         skipped = 0
         previous_timestamp: Optional[datetime] = None
@@ -509,6 +509,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         timestamp_ms = 0
         write_history = online_config.write_feature_history
         compact_numeric_history = online_config.compact_numeric_history
+        write_prepared_history = getattr(client, "write_prepared_history", None) if write_history else None
 
         for index, ((_entity_key, values, timestamp, _created), hash_key) in enumerate(
             zip(data, hash_keys)
@@ -552,28 +553,29 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                 entity_key_hex = entity_key_hexes[index]
                 history_prefix = self._history_key_from_hex(config, view_name, entity_key_hex, "")
                 aggregate_prefix = None
-                serialized_values = []
-                latest_serialized_values[hash_key] = (tuple(values), serialized_values)
+                if write_prepared_history is None:
+                    serialized_values = []
+                    latest_serialized_values[hash_key] = (tuple(values), serialized_values)
+                else:
+                    latest_values[hash_key] = values
                 for feature_name, value in values.items():
-                    serialized_value = value.SerializeToString()
-                    serialized_values.append(serialized_value)
-                    history_points[history_prefix + feature_name].append(
-                        {
-                            "timestamp_ms": timestamp_ms,
-                            "value": serialized_value,
-                        }
-                    )
+                    if write_prepared_history is None:
+                        serialized_value = value.SerializeToString()
+                        serialized_values.append(serialized_value)
+                        point = {"timestamp_ms": timestamp_ms, "value": serialized_value}
+                    else:
+                        point = (timestamp_ms, value if type(value) is ValueProto else value.SerializeToString())
+                    history_points[history_prefix + feature_name].append(point)
                     if compact_numeric_history:
                         continue
                     numeric_field = value.WhichOneof("val")
                     if numeric_field in ("int32_val", "int64_val"):
                         if aggregate_prefix is None:
                             aggregate_prefix = self._aggregate_key_from_hex(config, view_name, entity_key_hex, "")
+                        numeric_value = str(getattr(value, numeric_field)).encode("ascii")
                         numeric_points[aggregate_prefix + feature_name].append(
-                            {
-                                "timestamp_ms": timestamp_ms,
-                                "value": str(getattr(value, numeric_field)).encode("ascii"),
-                            }
+                            (timestamp_ms, numeric_value) if write_prepared_history is not None
+                            else {"timestamp_ms": timestamp_ms, "value": numeric_value}
                         )
             else:
                 latest_values[hash_key] = values
@@ -668,6 +670,13 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                 prepared_shape_bytes += 4 * len(hash_key) + 5 * len(values) + sum(map(len, values))
         latest_serialized_values.clear()
         latest_values.clear()
+        if write_prepared_history is not None and generic_write:
+            tracking = self._tracking_commands(config, view_name, latest_timestamps) if (
+                online_config.track_keys_for_teardown and latest_timestamps
+            ) else ()
+            write_prepared_history(commands, (history_points, numeric_points), tracking, ttl_ms)
+            self._report_online_write(progress, view_name, len(data), written, skipped)
+            return
         for series in (history_points, numeric_points):
             for key, points in series.items():
                 command: Dict[str, Any] = {

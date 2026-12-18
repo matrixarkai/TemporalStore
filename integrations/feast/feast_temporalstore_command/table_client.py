@@ -350,6 +350,44 @@ class TableFeastClient(TemporalStoreClient):
             raise
         return result_type(chain.from_iterable(batches))
 
+    @property
+    def write_prepared_history(self):
+        if getattr(self.batch_write, "__func__", None) is TableFeastClient.batch_write:
+            return self._write_prepared_history
+        return None
+
+    def _write_prepared_history(self, latest, series_groups, tracking, ttl_ms):
+        # Check the unsigned protobuf fields before a partial write can occur.
+        if ttl_ms is not None and not 0 <= ttl_ms < 1 << 64:
+            raise ValueError("invalid history TTL")
+        for series in series_groups:
+            for points in series.values():
+                if any(not 0 <= timestamp < 1 << 64 for timestamp, _ in points):
+                    raise ValueError("invalid history timestamp")
+
+        def commands():
+            latest.reverse()
+            while latest:
+                yield _command(latest.pop())
+            for series in series_groups:
+                for key in tuple(series):
+                    points = series.pop(key)
+                    command = pb.Command()
+                    if ttl_ms is None:
+                        append = command.feature_append
+                    else:
+                        append = command.feature_append_with_ttl
+                        append.ttl_ms = ttl_ms
+                    append.key = key
+                    for timestamp, value in points:
+                        encoded = value if type(value) is bytes else value.SerializeToString()
+                        append.points.add(timestamp_ms=timestamp, value=encoded)
+                    yield command
+            for document in tracking:
+                yield _command(document)
+
+        self._write_commands(commands(), acknowledge_only=True)
+
     def write_latest_projection(self, fields, timestamps, feature_rows, *, conditional, ttl_ms):
         write = self.batch_hash_timestamp_set if conditional else self.batch_hash_multi_set
         stock_writer = (
