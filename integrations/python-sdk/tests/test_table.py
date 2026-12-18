@@ -365,6 +365,11 @@ class TableClientTest(unittest.TestCase):
                     context.abort(grpc.StatusCode.UNIMPLEMENTED, "old node")
                 if request.shard_id == 75:
                     context.abort(grpc.StatusCode.UNAVAILABLE, "temporary transport failure")
+                if request.shard_id == 76:
+                    return commands.BatchExecuteResponse(responses=[
+                        commands.CommandResponse(values=[b"x" * (600 * 1024), b""], values_present=b"\x01")
+                        for _ in request.keys
+                    ])
                 return commands.BatchExecuteResponse(responses=[
                     commands.CommandResponse(values=[key.encode(), b""], values_present=b"\x01")
                     for key in request.keys
@@ -451,6 +456,16 @@ class TableClientTest(unittest.TestCase):
             self.assertEqual([(request.shard_id, request.load_version) for request in compact_calls],
                              [(73, 9), (75, 10), (74, 10)])
             self.assertEqual([list(request.commands) for request in normal_calls], [projection, projection])
+            wire_client = stack.enter_context(CommandClient(f"127.0.0.1:{port}"))
+
+            async def read_wire():
+                raw = await wire_client.batch_project_wire_async(76, projection, load_version=9)
+                self.assertIsInstance(raw, bytes)
+                self.assertEqual(len(commands.BatchExecuteResponse.FromString(raw).responses), 2)
+                self.assertEqual(await wire_client.batch_project_wire_async(73, projection, load_version=9), result)
+                self.assertEqual(await wire_client.batch_project_wire_async(74, projection, load_version=10), result)
+
+            asyncio.run(read_wire())
 
     def test_single_shard_insert_keeps_batch_error_for_opted_in_caller(self):
         received = []

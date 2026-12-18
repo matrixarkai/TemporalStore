@@ -95,6 +95,7 @@ class CommandClient:
         self._service = TemporalStoreServiceStub(self._channel)
         self._timeout = timeout_seconds
         self._raw_batch = {}
+        self._raw_projection = {}
         self._borrowed_load = {}
         self._hash_projection = getattr(self._service, "BatchHashMultiGet", None)
         self._checked_hash_projection = getattr(self._service, "BatchHashMultiGetChecked", None)
@@ -337,7 +338,37 @@ class CommandClient:
             timeout = max(0.0, deadline - monotonic())
         return call(request, timeout=timeout)
 
-    async def batch_project_async(self, shard_id, commands, *, load_version=None, timeout_seconds=None):
+    def _large_projection_call(self, request):
+        request_type = type(request)
+        call = self._raw_projection.get(request_type)
+        if call is None:
+            method = ("BatchHashMultiGetChecked" if request_type is pb.CheckedHashBatchGetRequest
+                      else "BatchHashMultiGet")
+            service = pb.DESCRIPTOR.services_by_name["TemporalStoreService"]
+
+            def deserialize(payload):
+                if len(payload) >= 1024 * 1024:
+                    return payload
+                return pb.BatchExecuteResponse.FromString(payload)
+
+            call = self._channel.unary_unary(
+                f"/{service.full_name}/{method}",
+                request_serializer=request_type.SerializeToString,
+                response_deserializer=deserialize,
+            )
+            self._raw_projection[request_type] = call
+        return call
+
+    async def batch_project_wire_async(self, shard_id, commands, *, load_version=None, timeout_seconds=None):
+        """Return large shared-projection replies as protobuf wire bytes."""
+        return await self.batch_project_async(
+            shard_id, commands, load_version=load_version, timeout_seconds=timeout_seconds,
+            _retain_large_wire=True,
+        )
+
+    async def batch_project_async(
+        self, shard_id, commands, *, load_version=None, timeout_seconds=None, _retain_large_wire=False,
+    ):
         """Project hash fields without reserving a Python worker while gRPC waits."""
         commands = list(commands)
         if not all(
@@ -350,6 +381,8 @@ class CommandClient:
         deadline = monotonic() + timeout
         commands, compact, request = self._prepare_projection(shard_id, commands, load_version, False)
         if compact is not None:
+            if _retain_large_wire:
+                compact = self._large_projection_call(request)
             try:
                 return await _await_rpc(compact.future(request, timeout=timeout))
             except grpc.RpcError as error:

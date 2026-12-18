@@ -372,6 +372,15 @@ class TableFeastClient(TemporalStoreClient):
         project = getattr(type(self._table), "batch_project_async", None)
         if project is not None:
             responses = await project(self._table, group)
+            if isinstance(responses, bytes):
+                def finish_wire():
+                    rows = _wire.decode_canonical_grpc_rows(responses, len(group))
+                    if rows is None:
+                        batch = pb.BatchExecuteResponse.FromString(responses)
+                        rows = self._projection_rows(_validated_batch_responses(batch, len(group)))
+                    return _BinaryProjectionRows(rows) if decode is None else decode(rows)
+
+                return await asyncio.to_thread(finish_wire)
 
             def finish():
                 rows = self._projection_rows(responses)
@@ -707,7 +716,13 @@ class _DirectGrpcCommands:
         return self._run(commands, acknowledge_only=False)
 
     async def batch_project_async(self, commands):
-        response = await self._client.batch_project_async(self._shard_id, commands)
+        project_wire = getattr(type(self._client), "batch_project_wire_async", None)
+        if project_wire is not None:
+            response = await project_wire(self._client, self._shard_id, commands)
+            if isinstance(response, bytes):
+                return response
+        else:
+            response = await self._client.batch_project_async(self._shard_id, commands)
         return _validated_batch_responses(response, len(commands))
 
     def batch_write_failures(self, commands):
