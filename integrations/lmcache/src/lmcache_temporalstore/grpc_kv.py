@@ -157,20 +157,28 @@ class TableValueBackend(ValueBackend):
         options = {"timeout_seconds": self._lookup_timeout} if lookup else {}
         if borrowed_load:
             options["borrowed_load"] = True
+        payload_limit = 16 * 1024 * 1024
+        # Keep a full 16 MiB cache write together when only framing exceeds the payload budget.
+        framing_allowance = 64 * 1024 if partial and self._proxy is None else 0
+        request_limit = payload_limit + framing_allowance
         for name, group in groups.items():
             client = self._table(name)
             start = 0
             while start < len(group):
-                end, bytes_used = start, 0
+                end, bytes_used, payload_used = start, 0, 0
                 commands = []
                 for _, document in group[start:start + 128]:
                     value = document.get("value", b"")
                     value_size = value.nbytes if isinstance(value, memoryview) else len(value)
                     size = value_size + len(document["key"].encode("utf-8")) + 64
-                    if commands and bytes_used + size > 16 * 1024 * 1024:
+                    if commands and (
+                        payload_used + value_size > payload_limit
+                        or bytes_used + size > request_limit
+                    ):
                         break
                     commands.append(_command(document, borrow_payload=partial and self._proxy is None))
                     bytes_used += size
+                    payload_used += value_size
                     end += 1
                 if partial:
                     responses = self._store_responses(client, commands)
