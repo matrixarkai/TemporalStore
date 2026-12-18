@@ -59,8 +59,12 @@ fn set(engine: &TemporalEngine, key: &str, value: &[u8]) {
 }
 
 fn dump(engine: &TemporalEngine, which: &str) {
-    let manifest = engine.create_bucket_dump_manifest(1, Vec::new());
-    assert!(manifest.is_ok(), "{which}: {:?}", manifest.err());
+    let manifest = engine.create_bucket_dump_manifest(1, Vec::new())
+        .unwrap_or_else(|error| panic!("{which}: {error:?}"));
+    assert!(!manifest.index_bytes.is_empty(), "{which}: capture has no installable image");
+    // Ordinary Dump does not publish a manifest. These tests need actual retained images.
+    engine.store_bucket_dump_manifest(&manifest)
+        .unwrap_or_else(|error| panic!("{which}: could not store the captured image: {error:?}"));
 }
 
 /// Three manifests taken at different points of a history, then a live shard that has moved on

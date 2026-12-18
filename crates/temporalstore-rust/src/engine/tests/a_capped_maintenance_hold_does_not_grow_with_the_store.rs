@@ -63,6 +63,14 @@ fn engine_at(dir: &std::path::Path) -> TemporalEngine {
 /// and how many finishes captured or walked the whole shard under the guard. `records_only` is the
 /// release build's finish and the test build's default.
 fn largest_holds_with(keys: usize, records_only: bool) -> (std::collections::BTreeMap<&'static str, u64>, u64) {
+    largest_holds_with_round(keys, records_only, ROUND_BUCKETS)
+}
+
+fn largest_holds_with_round(
+    keys: usize,
+    records_only: bool,
+    round_buckets: usize,
+) -> (std::collections::BTreeMap<&'static str, u64>, u64) {
     let _mode = FinishMode::records_only(records_only);
     let dir = tempfile::tempdir().unwrap();
     let engine = engine_at(dir.path());
@@ -78,7 +86,7 @@ fn largest_holds_with(keys: usize, records_only: bool) -> (std::collections::BTr
     reset_capped_steps();
     let whole_before = whole_shard_finishes_on_this_thread_for_test();
     set_hold_probe(true);
-    let result = engine.compact_shard_blocks_draining_sliced(1, drain, ROUND_BUCKETS);
+    let result = engine.compact_shard_blocks_draining_sliced(1, drain, round_buckets);
     set_hold_probe(false);
     result.expect("the pass failed");
     let whole = whole_shard_finishes_on_this_thread_for_test() - whole_before;
@@ -179,23 +187,42 @@ fn the_admin_compactions_holds_are_bounded_by_the_rounds_buckets() {
     }
 }
 
-/// PLANT: a round that ignores its bucket cap stops on its bytes only, and at the dense store its
-/// largest hold must then break the bound the guard above holds every round to. If it does not, the
-/// guard cannot tell a round that kept its buckets from one that did not.
+/// Isolate the bucket cap below the object and byte caps, leaving both of those caps enabled.
 #[test]
 fn a_round_planted_to_ignore_its_buckets_breaks_the_bound() {
+    const BUCKETS: usize = 8;
+    let mut per_bucket = [0; ROUTING_END as usize + 1];
+    for key in 0..SMALL {
+        let bucket = crate::engine::hashing::block_routing_bucket(&format!("key-{key}"), 0, ROUTING_END);
+        per_bucket[bucket as usize] += 1;
+    }
+    // One physical String entry per key. Even the densest BUCKETS in the fixture
+    // cannot reach the production object cap while the bucket cap is respected.
+    per_bucket.sort_unstable_by(|a, b| b.cmp(a));
+    let bound = per_bucket[..BUCKETS].iter().sum::<u64>();
+    assert!(bound > 0 && bound < crate::engine::COMPACTION_ROUND_OBJECTS as u64);
+
+    let (healthy, whole) = largest_holds_with_round(SMALL, true, BUCKETS);
+    assert_eq!(whole, 0, "the healthy records-only pass captured a whole image");
+
     let planted = &crate::engine::recovery_sweep_compact::ROUND_IGNORES_ITS_BUCKETS_FOR_PLANT;
     planted.with(|cell| cell.set(true));
-    let holds = std::panic::catch_unwind(|| largest_holds(LARGE));
+    let holds = std::panic::catch_unwind(|| largest_holds_with_round(SMALL, true, BUCKETS));
     planted.with(|cell| cell.set(false));
-    let holds = holds.expect("the planted pass failed");
-    let per_bucket = LARGE.div_ceil(ROUTING_END as usize + 1);
-    let bound = ((ROUND_BUCKETS + 1) * per_bucket * 3 / 2) as u64;
-    let largest = *holds.get("compaction_install").expect("the install took no capped hold");
-    assert!(
-        largest > bound,
-        "PLANT: a round that ignored its buckets installed {largest} entries, within the {bound} bound"
-    );
+    let (holds, whole) = holds.expect("the planted pass failed");
+    assert_eq!(whole, 0, "the plant must exceed the bound without capturing a whole image");
+    for step in ["compaction_scan", "compaction_install"] {
+        let baseline = healthy[step];
+        let largest = holds[step];
+        assert!(
+            baseline > 0 && baseline <= bound,
+            "{step}: healthy bucket-limited hold visited {baseline} entries, expected 1..={bound}"
+        );
+        assert!(
+            largest > bound,
+            "PLANT: {step} ignored its bucket cap but visited {largest} entries, within {bound}"
+        );
+    }
 }
 
 /// PLANT: a round that ignores its object cap stops on its buckets and bytes only, and at the dense

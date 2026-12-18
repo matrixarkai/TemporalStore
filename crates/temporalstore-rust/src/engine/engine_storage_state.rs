@@ -92,6 +92,33 @@ pub(super) struct ContextDirtyEntry {
     pub(super) mark_count: u64,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static TRACE_WAL_PLACEMENT_SEQUENCE_ORDER: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn serialize_wal_placements<S>(
+    placements: &BTreeMap<u64, WalResidentBlock>, serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    if !serializer.is_human_readable() && TRACE_WAL_PLACEMENT_SEQUENCE_ORDER.with(std::cell::Cell::get) {
+        use serde::ser::SerializeMap as _;
+        let mut entries = placements.iter().collect::<Vec<_>>();
+        entries.sort_unstable_by_key(|(object_id, placement)|
+            (placement.log_id, placement.sequence, **object_id));
+        let mut map = serializer.serialize_map(Some(entries.len()))?;
+        for (object_id, placement) in entries {
+            map.serialize_entry(object_id, placement)?;
+        }
+        return map.end();
+    }
+    wal_placement_columns_lab::serialize(placements, serializer)
+}
+
 /// Where a WAL-resident block's bytes are: the log id of the record carrying it, and that
 /// record's sequence (which is what log reclaim reasons about).
 #[derive(Debug, Default, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -113,6 +140,10 @@ impl Serialize for WalResidentBlock {
 #[cfg(test)]
 #[path = "wal_resident_wire_tests.rs"]
 mod wal_resident_wire_tests;
+
+#[cfg(test)]
+#[path = "wal_placement_columns_lab.rs"]
+pub(in crate::engine) mod wal_placement_columns_lab;
 
 /// Two log coordinates. One per block whose only durable copy is a log record.
 const _: () = assert!(std::mem::size_of::<WalResidentBlock>() == 16);
@@ -323,6 +354,7 @@ pub(super) struct ShardState {
     /// id and looks for the object inside it, so a reclaimed record or a superseded block simply
     /// is not found, and the read falls through exactly as it did before this existed.
     #[serde(default)]
+    #[cfg_attr(test, serde(serialize_with = "serialize_wal_placements"))]
     pub(super) wal_resident_blocks: BTreeMap<u64, WalResidentBlock>,
     /// Routing buckets whose derived runtime flags may be stale, so a write can refresh the
     /// buckets it touched instead of sweeping the shard.

@@ -5530,7 +5530,7 @@ jobs:
             fi
             n=$((n + 1))
           done
-          test "$n" -eq 8
+          test "$n" -eq 9
       - name: Upload capped relocation Dump logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -5967,6 +5967,47 @@ jobs:
       #
       # Each asserts a COUNT as well as a result, for the same reason the step above does: a rename
       # would otherwise leave this step green having run nothing at all.
+      - name: cargo test (WAL placement map compression diagnostic)
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          logdir=$(mktemp -d)
+          trap 'rm -rf -- "$logdir"' EXIT
+          n=0
+          for t in engine::tests::the_key_a_block_is_filed_under_inverts_exactly::placement_map_order_diagnostic_preserves_every_locator
+          do
+            log="$logdir/$n.log"
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --show-output --test-threads=1 2>&1 | tee "$log"
+            test "$(grep -Fxc "test $t ... ok" "$log")" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log")" -eq 1
+            n=$((n + 1))
+          done
+          test "$n" -eq 1
+      - name: Measure lossless WAL placement columns in the real image
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/wal-placement-columns"
+          mkdir -p "$dir"
+          n=0
+          for t in engine::state::wal_placement_columns_lab::experimental_placement_columns_keep_full_coordinates_and_refuse_malformed_data engine::tests::the_key_a_block_is_filed_under_inverts_exactly::experimental_placement_columns_are_measured_inside_the_real_8000_key_image
+          do
+            log="$dir/$n.log"
+            printf "%s\n" "$t" > "$dir/$n.selector"
+            cargo test --locked --release -p temporalstore-rust --lib "$t" -- --exact --show-output --test-threads=1 2>&1 | tee "$log"
+            test "$(grep -Fxc "test $t ... ok" "$log")" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log")" -eq 1
+            n=$((n + 1))
+          done
+          test "$n" -eq 2
+          test "$(grep -c '^WAL_COLUMNS .* entries=8000 ' "$dir/1.log")" -eq 2
+      - name: Retain WAL placement column measurement
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wal-placement-columns
+          path: ${{ runner.temp }}/wal-placement-columns/
+          if-no-files-found: warn
       - name: cargo test (round, container and key-inversion cost guards, hard gate)
         timeout-minutes: 30
         run: |

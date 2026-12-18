@@ -493,14 +493,20 @@ fn seed_every_arm(engine: &TemporalEngine) -> (BTreeSet<u64>, u64) {
     let at = now_ms();
     for i in 0..SERIES_KEYS {
         append_point(engine, &format!("series-{i}"), at, value_of(i, 0));
-        let response = engine.execute(ExecuteRequest {
-            shard_id: 1,
-            command: Command::ControlStateSet {
-                family: crate::types::ControlStateFamily::Counter,
-                key: format!("counter-{i}"),
-                timestamp_ms: at,
-                amount: i as i64 + 1,
-            },
+        // Normal writes leave counters in WAL until Dump. Use the real physical writer
+        // for this fixture, which must exercise the control-state relocation arm.
+        let response = crate::engine::ALWAYS_WRITE_COUNTER_BLOCK.with(|flag| {
+            let previous = flag.replace(true);
+            let response = engine.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::ControlStateIncrement {
+                    key: format!("counter-{i}"),
+                    timestamp_ms: at,
+                    amount: i as i64 + 1,
+                },
+            });
+            flag.set(previous);
+            response
         });
         assert!(response.status.ok, "{:?}", response.status);
         let response = engine.execute(ExecuteRequest {
