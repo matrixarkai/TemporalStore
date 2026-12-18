@@ -684,6 +684,12 @@ class _ProxyGrpcCommands:
     def batch_execute(self, commands):
         return self._table.batch_execute(self._proxy_commands(commands))
 
+    async def batch_project_wire_async(self, commands, _decode_wire):
+        project_wire = getattr(type(self._table), "batch_project_wire_async", None)
+        if project_wire is None:
+            return await self._table.batch_project_async(commands)
+        return await project_wire(self._table, commands, _wire.decode_canonical_proxy_rows)
+
     async def batch_project_async(self, commands):
         return await self._table.batch_project_async(commands)
 

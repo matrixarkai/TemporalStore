@@ -119,6 +119,22 @@ class RequestEncodingTest(unittest.TestCase):
 
 
 class ResponseDecodingTest(unittest.TestCase):
+    def test_canonical_proxy_projection_preserves_nested_values_and_route_fallback(self):
+        from temporalstore_sdk import commands as pb
+
+        status = pb.Status(ok=True, code="ok")
+        event = pb.ProxyStreamEvent(status=status, topology_version=7)
+        event.batch_execute.status.CopyFrom(status)
+        event.batch_execute.responses.add(
+            status=status, result_kind=pb.COMMAND_RESULT_KIND_VALUES,
+            values=[b"", b"ignored", b"x" * (1024 * 1024)], values_present=b"\x05",
+        )
+        raw = event.SerializeToString()
+        self.assertEqual(_wire.decode_canonical_proxy_rows(raw, 1), [[b"", None, b"x" * (1024 * 1024)]])
+        self.assertIsNone(_wire.decode_canonical_proxy_rows(raw[:-1], 1))
+        event.route_refreshes.append("table")
+        self.assertIsNone(_wire.decode_canonical_proxy_rows(event.SerializeToString(), 1))
+
     def test_canonical_grpc_projection_preserves_bitmap_and_falls_back(self):
         from temporalstore_sdk import commands as pb
 

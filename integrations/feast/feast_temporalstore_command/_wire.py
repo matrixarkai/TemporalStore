@@ -451,11 +451,13 @@ def _canonical_projection_values(raw: bytes, start: int, end: int) -> Optional[L
     ]
 
 
-def decode_canonical_grpc_rows(raw: bytes, count: int) -> Optional[List[List[Optional[bytes]]]]:
+def decode_canonical_grpc_rows(
+    raw: bytes, count: int, start: int = 0, end: Optional[int] = None,
+) -> Optional[List[List[Optional[bytes]]]]:
     """Copy values out of a successful BatchExecuteResponse without an intermediate message."""
-    if not raw.startswith(_OK_GET_PREFIX):
+    if not raw.startswith(_OK_GET_PREFIX, start, end):
         return None
-    batch = _Reader(raw, len(_OK_GET_PREFIX))
+    batch = _Reader(raw, start + len(_OK_GET_PREFIX), end)
     rows = []
     try:
         while not batch.done():
@@ -473,6 +475,23 @@ def decode_canonical_grpc_rows(raw: bytes, count: int) -> Optional[List[List[Opt
     except WireError:
         return None
     return rows if len(rows) == count else None
+
+
+def decode_canonical_proxy_rows(raw: bytes, count: int) -> Optional[List[List[Optional[bytes]]]]:
+    """Read a plain successful ProxyStreamEvent without copying its nested batch."""
+    if not raw.startswith(_OK_GET_PREFIX):
+        return None
+    event = _Reader(raw, len(_OK_GET_PREFIX))
+    try:
+        if not event.done() and raw[event.pos] == 16:  # topology_version, field 2
+            event.pos += 1
+            event.varint()
+        start, end = _canonical_message_span(event, 34)  # batch_execute, field 4
+        if event.done():
+            return decode_canonical_grpc_rows(raw, count, start, end)
+    except WireError:
+        return None
+    return None
 
 
 def decode_get_response(raw: bytes) -> Dict[str, Any]:
