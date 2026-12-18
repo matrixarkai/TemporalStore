@@ -427,6 +427,13 @@ compressed frame reads fell from 455,392 to 448. Each arm recorded one
 physical block-store read of 3,957 bytes. The result depends on how many
 points share a block and the cache configuration.
 
+Native history range reads apply the requested limit to the timestamp index
+before copying addresses. Unfiltered reads reserve the result buffer from that
+bounded window. In two local runs of 90 verified gRPC reads per limit, datanode
+allocation traffic fell by about 12–13% at 512 points and 15% at 1,024 points.
+Single-point allocations differed by about 2% or less. These figures count
+bytes requested from the allocator, including reallocations.
+
 Existing raw points remain queryable when switching to compact mode. Before
 switching back, rebuild the integer projection for any points written in compact
 mode. Otherwise numeric queries omit those points while `count` still includes
