@@ -177,6 +177,11 @@ until materialization. Pass `--write-amplification-dump` to add a cumulative
 measurement through a forced shard dump after the serving phases and before
 teardown. The reported byte counters still cover only the WAL and block store.
 
+Pass `--allocation-samples 5` to the same benchmark to sample peak traced Python
+memory for online reads, serving, and a repeat write of the first batch. The
+allocation probes run after the latency and write-counter measurements. They
+measure client Python heap peaks and exclude native allocations and server memory.
+
 For configuration-specific measurements and reproduction commands, use the
 [benchmark guide](../../../docs/feast_online_store_benchmark.md). Published results
 apply to their recorded workloads; they do not establish that every Feast API is
