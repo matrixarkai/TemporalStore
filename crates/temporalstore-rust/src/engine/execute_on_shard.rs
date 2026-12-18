@@ -4471,8 +4471,9 @@ pub(crate) fn execute_on_shard(
                         return None;
                     }
                     // The shared ladder reserves the high timestamp bits for precision tags.
-                    let (last, _) = series.range(..).next_back()?;
-                    (last <= super::product_model::CONTROL_STATE_BUCKET_MASK).then_some(length)
+                    (proto_values || series.range(..).next_back().is_some_and(|(last, _)| {
+                        last <= super::product_model::CONTROL_STATE_BUCKET_MASK
+                    })).then_some(length)
                 })
             } else {
                 None
@@ -4480,11 +4481,15 @@ pub(crate) fn execute_on_shard(
             if let Some(feature_len) = rollup_len {
                 // A key can be queried through either encoding. Rebuild the derived numeric
                 // view when the requested decoder differs from the one that populated it.
-                let stale = shard.feature_rollups().get(&key).is_none_or(|entry| {
-                    entry.proto_values != proto_values
+                let cached = shard.feature_rollups().get(&key);
+                let stale = if proto_values {
+                    cached.and_then(|entry| entry.proto_prefix.as_ref())
+                        .is_none_or(|prefix| prefix.len() != feature_len)
+                } else {
+                    cached.is_none_or(|entry| entry.proto_prefix.is_some())
                         || shard.feature_values().get(&key[..]).map_or(0, |values| values.len())
                             != feature_len
-                });
+                };
                 if stale {
                     // Parse each point in place. An unreadable numeric value contributes zero.
                     let mut block_keys = crate::engine::BlockKeys::new();
@@ -4494,46 +4499,52 @@ pub(crate) fn execute_on_shard(
                         start_routing_bucket,
                         end_routing_bucket,
                     ));
-                    let decoded: BTreeMap<u64, i64> = shard
-                        .features()
-                        .get(&key[..])
-                        .map(|series| {
-                            series
-                                .points()
-                                .filter_map(|(timestamp_ms, address)| {
-                                    read_feature_value_with(
-                                        cache,
-                                        block_store,
-                                        shard_id,
-                                        timestamp_ms,
-                                        address,
-                                        identity,
-                                        routing_bucket,
-                                        &mut block_keys,
-                                        |value| {
-                                            if proto_values {
-                                                parse_feature_proto_number(value)
-                                            } else {
-                                                parse_i64_slice(value)
-                                            }
-                                            .unwrap_or(0)
-                                        },
-                                    )
-                                    .map(|number| (timestamp_ms, number))
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    shard
-                        .feature_values_mut()
-                        // `Arc<str>`: this map is `ModelKey`-keyed now and joins the key
-                        // adoption, so it stops minting its own allocation per key.
-                        .insert(std::sync::Arc::from(key.as_str()), decoded);
-                    shard.feature_rollups_mut().remove(&key);
+                    let series = shard.features().get(&key[..]).expect("nonempty feature series");
+                    let decoded = series.points().filter_map(|(timestamp_ms, address)| {
+                        read_feature_value_with(
+                            cache,
+                            block_store,
+                            shard_id,
+                            timestamp_ms,
+                            address,
+                            identity,
+                            routing_bucket,
+                            &mut block_keys,
+                            |value| {
+                                if proto_values {
+                                    parse_feature_proto_number(value)
+                                } else {
+                                    parse_i64_slice(value)
+                                }
+                                .unwrap_or(0)
+                            },
+                        )
+                        .map(|number| (timestamp_ms, number))
+                    });
+                    if proto_values {
+                        // Prefixes preserve release-mode i64 sums across any interval.
+                        let mut sum = 0i64;
+                        let mut prefix = Vec::with_capacity(feature_len);
+                        prefix.extend(decoded.map(|(timestamp, value)| {
+                            sum = sum.wrapping_add(value);
+                            (timestamp, sum)
+                        }));
+                        control_rollup::store_feature_proto_prefix(shard, key.clone(), prefix);
+                    } else {
+                        let values: BTreeMap<u64, i64> = decoded.collect();
+                        shard.feature_values_mut().insert(std::sync::Arc::from(key.as_str()), values);
+                        shard.feature_rollups_mut().remove(&key);
+                    }
                 }
-                CommandResponse::Aggregate {
-                    value: control_rollup::feature_windowed_sum(shard, &key, start_ms, end_ms, proto_values),
-                }
+                let value = if proto_values {
+                    let prefix = shard.feature_rollups().get(&key)
+                        .and_then(|entry| entry.proto_prefix.as_deref())
+                        .expect("protobuf prefix was built");
+                    control_rollup::feature_proto_prefix_sum(prefix, start_ms, end_ms)
+                } else {
+                    control_rollup::feature_windowed_sum(shard, &key, start_ms, end_ms)
+                };
+                CommandResponse::Aggregate { value }
             } else {
                 let mut block_keys = crate::engine::BlockKeys::new();
                 let count_only = matches!(
