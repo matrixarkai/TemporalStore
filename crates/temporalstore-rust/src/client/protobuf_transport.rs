@@ -295,7 +295,7 @@ impl TemporalStoreTable {
             tokio::time::Instant::now() + Duration::from_millis(self.client.inner.options.io_timeout_ms)
         });
         let reply = self
-            .execute_protobuf_batches(&commands, &routing, 0, usize::MAX, false, deadline)
+            .execute_protobuf_batches(&commands, &routing, 0, usize::MAX, false, deadline, None)
             .await?;
         let responses = reply
             .responses
@@ -499,8 +499,17 @@ impl TemporalStoreTable {
         response_limit: usize,
         preserve_unrouted_reads: bool,
     ) -> Result<ProtobufBatchExecuteReply, ClientError> {
-        self.execute_protobuf_batches(commands, routing, trace_id, response_limit, preserve_unrouted_reads, None)
+        self.execute_protobuf_batches(commands, routing, trace_id, response_limit, preserve_unrouted_reads, None, None)
             .await
+    }
+
+    pub(crate) async fn execute_routed_protobuf_projection(
+        &self,
+        keys: &[(&str, bool)],
+        fields: &[String],
+        response_limit: usize,
+    ) -> Result<ProtobufBatchExecuteReply, ClientError> {
+        self.execute_protobuf_batches(&[], keys, 0, response_limit, true, None, Some(fields)).await
     }
 
     async fn execute_protobuf_batches(
@@ -511,8 +520,9 @@ impl TemporalStoreTable {
         response_limit: usize,
         preserve_unrouted_reads: bool,
         deadline: Option<tokio::time::Instant>,
+        projection: Option<&[String]>,
     ) -> Result<ProtobufBatchExecuteReply, ClientError> {
-        if commands.is_empty() {
+        if routing.is_empty() {
             return Ok(ProtobufBatchExecuteReply {
                 status: Some(protobuf_status("ok", "")),
                 ..Default::default()
@@ -530,12 +540,12 @@ impl TemporalStoreTable {
         }
         let mut reply = ProtobufBatchExecuteReply {
             status: Some(protobuf_status("ok", "")),
-            responses: vec![Bytes::new(); commands.len()],
+            responses: vec![Bytes::new(); routing.len()],
             ..Default::default()
         };
         let shard_batches = stream::iter(groups).map(|group| async move {
             let mut result = if let Some(route) = &group.route {
-                self.execute_protobuf_shard_batch(route, &group, commands, trace_id)
+                self.execute_protobuf_shard_batch(route, &group, commands, trace_id, projection.map(|fields| (routing, fields)))
                     .await
             } else {
                 Ok(ProtobufBatchExecuteReply {
@@ -567,7 +577,7 @@ impl TemporalStoreTable {
                         let Some(route) = group_route else {
                             return Err((ClientError::Status("shard has no gRPC primary".into()), true));
                         };
-                        self.execute_protobuf_shard_batch(&route, &group, commands, trace_id).await
+                        self.execute_protobuf_shard_batch(&route, &group, commands, trace_id, projection.map(|fields| (routing, fields))).await
                     }).await;
                     result = attempt.unwrap_or_else(|_| {
                         Err((ClientError::Status("gRPC read deadline expired during leader election".into()), false))
@@ -737,8 +747,36 @@ impl TemporalStoreTable {
         group: &ProtobufShardBatch,
         commands: &[Bytes],
         trace_id: u64,
+        projection: Option<(&[(&str, bool)], &[String])>,
     ) -> Result<ProtobufBatchExecuteReply, (ClientError, bool)> {
         let checked = route.route.load_version != 0;
+        if let Some((routing, fields)) = projection {
+            let keys = group.positions.iter().map(|&index| routing[index].0.to_owned()).collect();
+            fn status(reply: &ProtobufBatchExecuteReply) -> Option<&v1::Status> {
+                reply.status.as_ref()
+            }
+            let reply = if checked {
+                self.try_send_protobuf(
+                    route,
+                    v1::CheckedHashBatchGetRequest {
+                        shard_id: route.route.shard_id, keys, fields: fields.to_vec(),
+                        load_version: Some(route.route.load_version),
+                    },
+                    "/temporalstore.v1.TemporalStoreService/BatchHashMultiGetChecked",
+                    true, status, true,
+                ).await
+            } else {
+                self.try_send_protobuf(
+                    route,
+                    v1::HashBatchGetRequest { shard_id: route.route.shard_id, keys, fields: fields.to_vec() },
+                    "/temporalstore.v1.TemporalStoreService/BatchHashMultiGet",
+                    true, status, true,
+                ).await
+            }?;
+            if let Some(reply) = reply {
+                return Ok(reply);
+            }
+        }
         let path = if checked {
             "/temporalstore.v1.TemporalStoreService/BatchExecuteChecked"
         } else {
@@ -747,11 +785,23 @@ impl TemporalStoreTable {
         let request = EncodedBatchExecuteRequest {
             shard_id: route.route.shard_id,
             trace_id,
-            commands: group
-                .positions
-                .iter()
-                .map(|&index| commands[index].clone())
-                .collect(),
+            commands: match projection {
+                None => group.positions.iter().map(|&index| commands[index].clone()).collect(),
+                Some((routing, fields)) => {
+                    let mut command = v1::Command {
+                        kind: Some(v1::command::Kind::HashMultiGet(v1::HashMultiGet {
+                            key: String::new(), fields: fields.to_vec(),
+                        })),
+                    };
+                    group.positions.iter().map(|&index| {
+                        let Some(v1::command::Kind::HashMultiGet(read)) = command.kind.as_mut() else {
+                            unreachable!("command stays a hash projection");
+                        };
+                        routing[index].0.clone_into(&mut read.key);
+                        Bytes::from(command.encode_to_vec())
+                    }).collect()
+                }
+            },
             load_version: checked.then_some(route.route.load_version),
         };
         self.send_protobuf(
@@ -772,6 +822,24 @@ impl TemporalStoreTable {
         read_only: bool,
         status: impl Fn(&D) -> Option<&crate::sdk::v1::Status>,
     ) -> Result<D, (ClientError, bool)>
+    where
+        E: prost::Message + Send + 'static,
+        D: prost::Message + Default + Send + 'static,
+    {
+        self.try_send_protobuf(route, request, path, read_only, status, false)
+            .await
+            .map(|reply| reply.expect("ordinary RPC returns a reply"))
+    }
+
+    async fn try_send_protobuf<E, D>(
+        &self,
+        route: &CachedGrpcPrimaryRoute,
+        request: E,
+        path: &'static str,
+        read_only: bool,
+        status: impl Fn(&D) -> Option<&crate::sdk::v1::Status>,
+        allow_unimplemented: bool,
+    ) -> Result<Option<D>, (ClientError, bool)>
     where
         E: prost::Message + Send + 'static,
         D: prost::Message + Default + Send + 'static,
@@ -801,6 +869,11 @@ impl TemporalStoreTable {
                 tonic::codec::ProstCodec::<E, D>::default(),
             )
             .await;
+        if allow_unimplemented
+            && response.as_ref().is_err_and(|error| error.code() == tonic::Code::Unimplemented)
+        {
+            return Ok(None);
+        }
         let invalidate = response.as_ref().map_or(true, |reply| {
             status(reply.get_ref()).is_some_and(|status| {
                 matches!(
@@ -815,7 +888,7 @@ impl TemporalStoreTable {
         if invalidate {
             self.invalidate_grpc_route(&route.route);
         }
-        response.map(tonic::Response::into_inner).map_err(|error| {
+        response.map(|reply| Some(reply.into_inner())).map_err(|error| {
             if read_only {
                 let unavailable = error.code() == tonic::Code::Unavailable;
                 (ClientError::Status(error.to_string()), unavailable)

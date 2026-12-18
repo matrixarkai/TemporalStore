@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import grpc
 import pytest
 from temporalstore.v1.temporalstore_pb2_grpc import ProxyServiceServicer, add_ProxyServiceServicer_to_server
-from temporalstore_sdk import MetadataError, ProxyCommandClient, ProxyTableClient, commands as pb
+from temporalstore_sdk import HashRead, MetadataError, ProxyCommandClient, ProxyTableClient, commands as pb
 
 
 class EchoProxy(ProxyServiceServicer):
@@ -79,6 +79,56 @@ def test_proxy_table_client_preserves_binary_and_partial_outcomes(service_type):
                     assert error.value.code() == grpc.StatusCode.UNAVAILABLE
                 assert service.unary_calls == 4
                 assert service.stream_calls == 0
+        finally:
+            proxy.close()
+            server.stop(0).wait()
+
+
+@pytest.mark.parametrize("compact_supported", [False, True])
+def test_proxy_hash_projection_preserves_order_and_caches_unimplemented(compact_supported):
+    class ProjectionProxy(ProxyServiceServicer):
+        compact_calls = 0
+        expanded_calls = 0
+
+        def ProxyBatchHashMultiGet(self, request, context):
+            self.compact_calls += 1
+            if not compact_supported:
+                context.abort(grpc.StatusCode.UNIMPLEMENTED, "older proxy")
+            assert (request.namespace_name, request.table_name) == ("feast", "features")
+            assert list(request.fields) == ["value", "absent"]
+            return self.reply(request.keys)
+
+        def ProxyExecute(self, request, context):
+            self.expanded_calls += 1
+            assert (request.namespace_name, request.table_name) == ("feast", "features")
+            projections = [command.hash_multi_get for command in request.batch_execute.commands]
+            assert all(list(projection.fields) == ["value", "absent"] for projection in projections)
+            return self.reply(projection.key for projection in projections)
+
+        @staticmethod
+        def reply(keys):
+            return pb.ProxyStreamEvent(batch_execute=pb.BatchExecuteResponse(responses=[
+                pb.CommandResponse(status=pb.Status(ok=True), values=[key.encode(), b""],
+                                   values_present=b"\x01")
+                for key in keys
+            ]))
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        server = grpc.server(workers)
+        service = ProjectionProxy()
+        add_ProxyServiceServicer_to_server(service, server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        server.start()
+        proxy = ProxyCommandClient(f"127.0.0.1:{port}")
+        try:
+            with ProxyTableClient(SimpleNamespace(), proxy, "feast", "features") as table:
+                reads = [HashRead(key, ("value", "absent")) for key in ("b", "a", "b")]
+                for _ in range(2):
+                    rows = table.batch_execute(reads)
+                    assert [list(row.values) for row in rows] == [[b"b", b""], [b"a", b""], [b"b", b""]]
+                    assert all(row.values_present == b"\x01" for row in rows)
+            assert service.compact_calls == (2 if compact_supported else 1)
+            assert service.expanded_calls == (0 if compact_supported else 2)
         finally:
             proxy.close()
             server.stop(0).wait()
