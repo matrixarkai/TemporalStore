@@ -677,6 +677,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         encoded_seconds = 0
         encoded_nanos = 0
         commands: List[Dict[str, Any]] = []
+        prepared_history_latest = []
         generic_write = bool(history_points) or online_config.track_keys_for_teardown
         hash_kind = "hash_multi_set" if ttl_ms is None else "hash_multi_set_with_ttl"
 
@@ -708,7 +709,10 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                 )
                 layouts[feature_names] = row_fields
             if generic_write:
-                commands.append(hash_command(hash_key, row_fields, values))
+                if write_prepared_history is None:
+                    commands.append(hash_command(hash_key, row_fields, values))
+                else:
+                    prepared_history_latest.append((hash_key, row_fields, values))
                 continue
             prepared_rows.append(
                 (hash_key, encoded_seconds, encoded_nanos, values)
@@ -726,7 +730,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             tracking = self._tracking_commands(config, view_name, latest_timestamps) if (
                 online_config.track_keys_for_teardown and latest_timestamps
             ) else ()
-            write_prepared_history(commands, (history_points, numeric_points), tracking, ttl_ms)
+            write_prepared_history(prepared_history_latest, (history_points, numeric_points), tracking, ttl_ms)
             self._report_online_write(progress, view_name, len(data), written, skipped)
             return
         for series in (history_points, numeric_points):
