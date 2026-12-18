@@ -1835,18 +1835,27 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         client = self._get_client(config)
         field = self._precomputed_field(feature_service_name)
         key = self._precomputed_hash_key(config, project, entity_key)
+        online_config = config.online_store
+        assert isinstance(online_config, TemporalStoreCommandOnlineStoreConfig)
+        ttl_ms = int(online_config.key_ttl_seconds) * 1000 if online_config.key_ttl_seconds else None
+        write_wrapped = getattr(client, "write_wrapped_hash_field", None)
+        if (
+            write_wrapped is not None
+            and type(vector_bytes) is bytes
+            and len(vector_bytes) >= 4096
+            and write_wrapped(key, field, _VECTOR_BYTES_FIELD, vector_bytes, ttl_ms)
+        ):
+            return
         encoded = (
             _bytes_field(_VECTOR_BYTES_FIELD, vector_bytes) if type(vector_bytes) is bytes
             else ValueProto(bytes_val=vector_bytes).SerializeToString()
         )
-        online_config = config.online_store
-        assert isinstance(online_config, TemporalStoreCommandOnlineStoreConfig)
-        if online_config.key_ttl_seconds:
+        if ttl_ms is not None:
             client.batch_hash_multi_set(
                 [field],
                 [(key, [encoded])],
                 192 + 4 * (len(field) + len(key)) + len(encoded),
-                int(online_config.key_ttl_seconds) * 1000,
+                ttl_ms,
             )
             return
         client.batch_hash_multi_set(

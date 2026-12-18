@@ -8,7 +8,7 @@ import grpc
 from temporalstore.v1 import temporalstore_pb2 as pb
 
 from .cache_load_wire import LoadBatch, decode_load_batch
-from .cache_wire import BatchCommand, CacheInsert, DeleteCommand, HashRead, HashWrite, encode_cache_batch
+from .cache_wire import BatchCommand, CacheInsert, DeleteCommand, HashRead, HashWrite, encode_cache_batch, encode_wrapped_hash_write
 from temporalstore.v1.temporalstore_pb2_grpc import TemporalStoreServiceStub
 
 
@@ -114,21 +114,28 @@ class CommandClient:
             ]
         if any(isinstance(command, CacheInsert) for command in commands):
             checked = load_version is not None
-            call = self._raw_batch.get(checked)
-            if call is None:
-                method = "BatchExecuteChecked" if checked else "BatchExecute"
-                service = pb.DESCRIPTOR.services_by_name["TemporalStoreService"]
-                call = self._channel.unary_unary(
-                    f"/{service.full_name}/{method}",
-                    response_deserializer=pb.BatchExecuteResponse.FromString,
-                )
-                self._raw_batch[checked] = call
-            return call, encode_cache_batch(shard_id, commands, load_version)
+            return self._raw_batch_call(checked), encode_cache_batch(shard_id, commands, load_version)
         request = pb.BatchExecuteRequest(shard_id=shard_id, commands=commands)
         if load_version is not None:
             request.load_version = load_version
             return self._service.BatchExecuteChecked, request
         return self._service.BatchExecute, request
+
+    def _raw_batch_call(self, checked):
+        call = self._raw_batch.get(checked)
+        if call is None:
+            method = "BatchExecuteChecked" if checked else "BatchExecute"
+            service = pb.DESCRIPTOR.services_by_name["TemporalStoreService"]
+            call = self._channel.unary_unary(
+                f"/{service.full_name}/{method}",
+                response_deserializer=pb.BatchExecuteResponse.FromString,
+            )
+            self._raw_batch[checked] = call
+        return call
+
+    def write_wrapped_hash_field(self, shard_id, key, field, nested_field, payload, ttl_ms=None):
+        request = encode_wrapped_hash_write(shard_id, key, field, nested_field, payload, ttl_ms)
+        return self._raw_batch_call(False)(request, timeout=self._timeout)
 
     def _prepare_projection(self, shard_id, commands, load_version, borrowed_load):
         checked = load_version is not None

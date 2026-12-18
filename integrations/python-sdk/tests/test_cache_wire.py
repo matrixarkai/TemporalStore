@@ -4,13 +4,14 @@ from contextlib import ExitStack
 from unittest.mock import Mock
 
 import grpc
+import pytest
 from temporalstore.v1 import temporalstore_pb2 as pb
 from temporalstore.v1.temporalstore_pb2_grpc import (
     TemporalStoreServiceServicer, add_TemporalStoreServiceServicer_to_server,
 )
 from temporalstore_sdk import Shard, TableClient, TableTopology
 from temporalstore_sdk.cache_load_wire import LoadBatch, decode_load_batch
-from temporalstore_sdk.cache_wire import CacheInsert, encode_cache_batch
+from temporalstore_sdk.cache_wire import CacheInsert, encode_cache_batch, encode_wrapped_hash_write
 
 
 def test_borrowed_insert_matches_generated_request_with_mixed_commands():
@@ -99,3 +100,20 @@ def test_load_decoder_keeps_generated_non_byte_replies():
     decoded = decode_load_batch(encoded)
     assert isinstance(decoded, pb.BatchExecuteResponse)
     assert decoded.responses[0].count == 5
+
+
+@pytest.mark.parametrize("ttl", [None, 0, 90000])
+@pytest.mark.parametrize("size", [0, 1, 127, 128, 65536])
+def test_wrapped_hash_write_matches_generated_protobuf(ttl, size):
+    payload = b"x" * size
+    key, field = "entity:雪", "vector:é"
+    nested = pb.StringSet(value=payload).SerializeToString() if payload else b"\x12\x00"
+    entries = [pb.HashEntry(field=field, value=nested)]
+    if ttl is None:
+        command = pb.Command(hash_multi_set=pb.HashMultiSet(key=key, entries=entries))
+    else:
+        command = pb.Command(hash_multi_set_with_ttl=pb.HashMultiSetWithTtl(
+            key=key, entries=entries, ttl_ms=ttl,
+        ))
+    received = pb.BatchExecuteRequest.FromString(encode_wrapped_hash_write(3, key, field, 2, payload, ttl))
+    assert received == pb.BatchExecuteRequest(shard_id=3, commands=[command])

@@ -544,13 +544,17 @@ class _DirectGrpcCommands:
         response = self._client.batch_execute(
             self._shard_id, commands, acknowledge_only=acknowledge_only,
         )
+        return self._validated_responses(response, len(commands), acknowledge_only=acknowledge_only)
+
+    @staticmethod
+    def _validated_responses(response, count, *, acknowledge_only=False):
         if not response.status.ok:
             raise TemporalStoreCommandError(response.status.code, response.status.message)
         if response.HasField("acknowledged_count"):
-            if not acknowledge_only or response.responses or response.acknowledged_count != len(commands):
+            if not acknowledge_only or response.responses or response.acknowledged_count != count:
                 raise TemporalStoreCommandError("invalid_batch", "invalid write acknowledgement")
             return ()
-        if len(response.responses) != len(commands):
+        if len(response.responses) != count:
             raise TemporalStoreCommandError("batch_length_mismatch", "datanode returned the wrong response count")
         return response.responses
 
@@ -559,6 +563,16 @@ class _DirectGrpcCommands:
 
     def batch_write_failures(self, commands):
         return (item for item in self._run(commands, acknowledge_only=True) if not item.status.ok)
+
+    def write_wrapped_hash_field(self, key, field, nested_field, payload, ttl_ms):
+        writer = getattr(type(self._client), "write_wrapped_hash_field", None)
+        if writer is None:
+            return False
+        response = writer(self._client, self._shard_id, key, field, nested_field, payload, ttl_ms)
+        status = self._validated_responses(response, 1)[0].status
+        if not status.ok:
+            raise TemporalStoreCommandError(status.code, status.message)
+        return True
 
     def close(self):
         self._client.close()
@@ -572,6 +586,11 @@ class DirectGrpcFeastClient(TableFeastClient):
         authority = f"[{host}]" if ":" in host and not host.startswith("[") else host
         self._table = _DirectGrpcCommands(f"{authority}:{port}", shard_id, timeout_seconds)
         self._interleaved_conditional_write_supported = False
+
+    def write_wrapped_hash_field(self, key, field, nested_field, payload, ttl_ms):
+        if getattr(self.batch_hash_multi_set, "__func__", None) is not TableFeastClient.batch_hash_multi_set:
+            return False
+        return self._table.write_wrapped_hash_field(key, field, nested_field, payload, ttl_ms)
 
     def close(self):
         self._table.close()
