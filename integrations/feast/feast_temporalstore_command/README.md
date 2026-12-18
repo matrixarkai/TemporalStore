@@ -292,12 +292,11 @@ requests await a final durability barrier before success is returned. This does
 not enable asynchronous storage or add a durability barrier per slice. It can
 produce more WAL records, so measure appended bytes, records and syncs separately.
 
-Set `interleave_materialization: false` to retain the original atomic batch
-route. Existing data-node routes are unchanged. An unsupported new route falls
-back only after a route-level 404 before an attempted response, and capability
-discovery is cached per client. Application errors, unknown outcomes and errors
-after earlier acknowledged chunks never trigger that fallback. A failed call can
-have a durable prefix; it does not prove that no row was applied.
+With `transport: http`, eligible conditional writes use the interleaved
+protobuf route by default. Set `interleave_materialization: false` to opt into
+the atomic batch route. A route-level 404 falls back to the atomic protobuf
+route for that batch and caches that capability per client. A failed
+call can leave a durable prefix.
 
 Mirrored requests and incompatible storage modes retain their existing path.
 Lifecycle authorization is checked before every slice; row-level quotas,
