@@ -245,6 +245,13 @@ submitted zero Python workers for 384 reads per round. The blocking fallback
 submitted 384. Median round time fell from 160 to 54 ms over HTTP and from
 230 to 163 ms over gRPC. Each read projected eight fields for eight entities.
 
+For native HTTP projection responses of at least 1 MiB, the provider can read
+the standard successful protobuf layout directly and copy each returned value
+once. Other layouts and error responses use the generated protobuf decoder.
+In a local decoder benchmark with 48 present values of 64 KiB each, plus empty
+and missing cells, requested allocator bytes fell from 6.30 MB to 3.15 MB per
+response.
+
 Large async reads can overlap up to `max_async_read_batches` projection batches (range
 1 to 32). The default 1 preserves serial dispatch; increase it only when workload
 measurements show a benefit, since parallel requests can contend at a busy node.
