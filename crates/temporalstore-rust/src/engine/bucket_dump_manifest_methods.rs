@@ -744,6 +744,9 @@ impl TemporalEngine {
         // a later chunk is skipped the chunks that did land moved the floor as far as they could.
         retirements.sort_unstable_by_key(|retirement| (retirement.sequence, retirement.log_id));
         let per_hold = retirements_per_hold();
+        let mut detached = block_in_wal::CheckpointRetirements::new(
+            &self.block_store, shard_id, per_hold.min(retirements.len()),
+        );
         let mut remaining = retirements.into_iter().peekable();
         while remaining.peek().is_some() {
             let mut chunk: Vec<_> = remaining.by_ref().take(per_hold).collect();
@@ -767,7 +770,7 @@ impl TemporalEngine {
                 // same as the staleness check above: do not touch the shard's own bookkeeping
                 // until the logical-cell side has actually retired, or these registrations would
                 // never be retried.
-                if !block_in_wal::try_retire_unchanged_registrations(&self.block_store, shard_id, &chunk) {
+                if !block_in_wal::try_detach_checkpoint_registrations(&mut detached, &chunk) {
                     return false;
                 }
                 for retirement in &chunk {
@@ -775,6 +778,7 @@ impl TemporalEngine {
                 }
                 true
             });
+            detached.settle();
             if !applied {
                 let left = chunk.len() + remaining.count();
                 note_retirements_left(left);
