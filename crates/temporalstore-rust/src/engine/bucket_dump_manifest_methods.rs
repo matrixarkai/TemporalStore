@@ -763,10 +763,16 @@ impl TemporalEngine {
                         .is_some_and(|placement| placement.log_id == retirement.log_id
                             && placement.sequence == retirement.sequence)
                 });
+                // A contended block_store cell is left for a later dump rather than blocked on,
+                // same as the staleness check above: do not touch the shard's own bookkeeping
+                // until the logical-cell side has actually retired, or these registrations would
+                // never be retried.
+                if !block_in_wal::try_retire_unchanged_registrations(&self.block_store, shard_id, &chunk) {
+                    return false;
+                }
                 for retirement in &chunk {
                     shard.wal_resident_blocks.remove(&retirement.folded_key);
                 }
-                block_in_wal::retire_unchanged_registrations(&self.block_store, shard_id, &chunk);
                 true
             });
             if !applied {
