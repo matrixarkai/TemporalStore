@@ -1653,7 +1653,7 @@ impl ObjectSlot {
         &self,
         bounds: impl std::ops::RangeBounds<u64>,
         limit: usize,
-    ) -> impl DoubleEndedIterator<Item = (u64, &ElementEntry)> {
+    ) -> impl DoubleEndedIterator<Item = (u64, &ElementEntry)> + ExactSizeIterator {
         use std::ops::Bound;
         let points = self
             .many
