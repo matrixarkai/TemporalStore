@@ -83,7 +83,7 @@ offline store supplies training data.
 |---|---|
 | `get_online_features` and its async form | Latest-value serving through bounded compact projections; compatible views share entity planning. |
 | `online_write_batch` and its async form | Materialization with timestamp suppression, optional TTL, and bounded requests; atomic timestamp checks apply to the eligible latest-only route. |
-| `query_feature_aggregate` / `query_feature_aggregates` | Provider extensions for retained history; numeric reducers require integer features and the selected history layout. |
+| `query_feature_aggregate` / `query_feature_aggregates` | Provider extensions for retained history. Compact Int32 and Int64 histories store one protobuf series and support native numeric window queries. See the [history configuration](integrations/feast/feast_temporalstore_command/README.md#write_feature_history). |
 | Precomputed vector read/write | Store and fetch vector-valued features; this does not provide provider vector search. |
 | `update` / `teardown` | Schemaless updates and tracked cleanup; exact teardown requires key tracking before materialization. |
 
