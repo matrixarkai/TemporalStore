@@ -12,6 +12,8 @@ from feast.protos.feast.types.Value_pb2 import Value as ValueProto
 
 from .client import _BinaryProjectionRows, decode_bytes
 
+_END_OF_PROJECTION = object()
+
 
 try:
     from feast.metrics import track_feature_statuses as _track_feature_statuses
@@ -30,14 +32,23 @@ def populate_projected_response(
     table: Any, output_len: int, include_feature_view_version_metadata: bool = False,
     *, stream_columns: bool = False,
 ) -> None:
+    builder = _projected_response_builder(
+        rows, positions, feature_names, indexes, response, full_feature_names, table,
+        output_len, include_feature_view_version_metadata, stream_columns=stream_columns,
+    )
+    next(builder, None)
+
+
+def _projected_response_builder(
+    rows, positions, feature_names, indexes, response, full_feature_names, table,
+    output_len, include_feature_view_version_metadata, *, stream_columns,
+):
     projection = table.projection
     table_name = projection.name_to_use()
     clean_name = projection.name_alias or projection.name
     names = [f"{table_name}__{name}" if full_feature_names else name for name in feature_names]
     metadata = response.metadata
     versions = metadata.feature_view_metadata if include_feature_view_version_metadata else None
-    add_version = versions is not None and all(item.name != clean_name for item in versions)
-    version = (getattr(table, "current_version_number", 0) or 0) if add_version else 0
 
     ttl = getattr(table, "ttl", None) if _SUPPORTS_MAX_AGE else None
     ttl_seconds = int(ttl.total_seconds()) if ttl else 0
@@ -55,12 +66,13 @@ def populate_projected_response(
     previous_status = present_status
     binary_rows = stream_columns or type(rows) is _BinaryProjectionRows
     projection_width = len(positions)
+    max_position = max(positions)
     in_wire_order = all(position == index for index, position in enumerate(positions))
     use_wire_positions = False
     if not stream_columns and binary_rows and rows and (not in_wire_order or len(rows[0]) != projection_width):
         # One shared reply can contain fields for several feature views.
         # Reuse its rows when every requested wire position is available.
-        use_wire_positions = min(map(len, rows)) > max(positions)
+        use_wire_positions = min(map(len, rows)) > max_position
     stamp_position = positions[-1] if use_wire_positions else -1
     value_positions = positions if use_wire_positions else range(projection_width)
     last_feature = {name: index for index, name in enumerate(feature_names)}
@@ -79,8 +91,13 @@ def populate_projected_response(
                 columns.append(vector)
                 if last_feature[name] == index:
                     active_columns.append((index, vector))
-        for row in rows:
-            if use_wire_positions or (
+        source = iter(rows) if rows is not None else None
+        while True:
+            row = (yield) if source is None else next(source, _END_OF_PROJECTION)
+            if row is _END_OF_PROJECTION:
+                break
+            stream_uses_positions = stream_columns and len(row) > max_position
+            if use_wire_positions or stream_uses_positions or (
                 in_wire_order and len(row) == projection_width
                 and (binary_rows or all(value is None or isinstance(value, bytes) for value in row))
             ):
@@ -96,7 +113,7 @@ def populate_projected_response(
                         values[index] = value
             timestamp = null_timestamp
             status = present_status
-            stamp = values[stamp_position]
+            stamp = values[positions[-1] if stream_uses_positions else stamp_position]
             if stamp:
                 if stamp != previous_stamp:
                     timestamp = Timestamp.FromString(stamp)
@@ -113,14 +130,14 @@ def populate_projected_response(
                     timestamp = previous_timestamp
                 status = previous_status
             exists = stamp or (
-                any(values[position] for position in positions) if use_wire_positions else any(values)
+                any(values[position] for position in positions) if use_wire_positions or stream_uses_positions else any(values)
             )
             for destination in next(destinations_by_row, ()):
                 timestamp_slots[destination] = timestamp
                 if exists:
                     if stream_columns:
                         for index, vector in active_columns:
-                            encoded = values[value_positions[index]]
+                            encoded = values[positions[index] if stream_uses_positions else value_positions[index]]
                             if encoded or value_slots[destination]:
                                 vector.values[destination].ParseFromString(encoded or b"")
                         value_slots[destination] = True
@@ -167,11 +184,11 @@ def populate_projected_response(
                 vector.statuses.extend(statuses if active else missing_statuses)
                 vector.event_timestamps.extend(timestamp_slots)
         metadata.feature_names.val.extend(names)
-        if add_version:
+        if versions is not None and all(item.name != clean_name for item in versions):
             entry = versions.add()
             entry.name = clean_name
-            entry.version = version
-    except Exception:
+            entry.version = getattr(table, "current_version_number", 0) or 0
+    except BaseException:
         del response.results[start_vectors:]
         del metadata.feature_names.val[start_names:]
         if versions is not None:
@@ -192,3 +209,40 @@ def populate_projected_response(
             track_feature_statuses(table.name, present, not_found)
     except Exception:
         pass
+
+
+def populate_streamed_projections(rows, specs, layouts, response, full_names, include_versions):
+    """Feed ordered shared rows into the final columns for all participating views."""
+    builders = []
+    metadata = response.metadata
+    versions = metadata.feature_view_metadata if include_versions else None
+    had_metadata = response.HasField("metadata")
+    start_vectors = len(response.results)
+    start_names = len(metadata.feature_names.val)
+    start_versions = len(versions) if versions is not None else 0
+    try:
+        for (table, _, indexes, output_len), (names, positions) in zip(specs, layouts):
+            builder = _projected_response_builder(
+                None, positions, names, indexes, response, full_names, table, output_len,
+                include_versions, stream_columns=True,
+            )
+            builders.append(builder)
+            next(builder)
+        for row in rows:
+            for builder in builders:
+                builder.send(row)
+        for builder in builders:
+            try:
+                builder.send(_END_OF_PROJECTION)
+            except StopIteration:
+                pass
+    except BaseException:
+        for builder in reversed(builders):
+            builder.close()
+        del response.results[start_vectors:]
+        del metadata.feature_names.val[start_names:]
+        if versions is not None:
+            del versions[start_versions:]
+        if not had_metadata:
+            response.ClearField("metadata")
+        raise

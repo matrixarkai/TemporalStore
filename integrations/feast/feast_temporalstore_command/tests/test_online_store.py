@@ -3259,6 +3259,31 @@ class OnlineStoreTest(unittest.TestCase):
             tracked.assert_not_called()
         self.assertEqual(response.SerializeToString(deterministic=True), before)
 
+    def test_streamed_multi_view_projection_rolls_back_all_views_on_decode_error(self):
+        from types import SimpleNamespace
+        from google.protobuf.message import DecodeError
+        from feast.protos.feast.serving.ServingService_pb2 import GetOnlineFeaturesResponse
+        from feast.protos.feast.types.Value_pb2 import Value
+        from feast_temporalstore_command.projected_response import populate_streamed_projections
+
+        def view(name):
+            return SimpleNamespace(name=name, projection=SimpleNamespace(
+                name=name, name_alias=None, name_to_use=lambda: name))
+
+        response = GetOnlineFeaturesResponse()
+        response.metadata.feature_names.val.append("existing")
+        response.results.add().values.add().int64_val = 99
+        before = response.SerializeToString(deterministic=True)
+        good = Value(int64_val=7).SerializeToString()
+        specs = [(view("a"), ["v"], [[0], [1]], 2), (view("b"), ["v"], [[0], [1]], 2)]
+        layouts = [(["v"], [0, 1]), (["v"], [2, 3])]
+        with self.assertRaises(DecodeError):
+            populate_streamed_projections(
+                iter([[good, b"", good, b""], [good, b"", b"\xff", b""]]),
+                specs, layouts, response, True, True,
+            )
+        self.assertEqual(response.SerializeToString(deterministic=True), before)
+
     def test_projected_response_duplicate_destinations_own_their_messages(self):
         from types import SimpleNamespace
         from google.protobuf.timestamp_pb2 import Timestamp

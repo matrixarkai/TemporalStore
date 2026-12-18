@@ -77,7 +77,7 @@ from feast.types import Int32, Int64
 
 from ._wire import WireError, _Reader, _bytes_field
 from .client import TemporalStoreClient, _BinaryProjectionRows, decode_bytes
-from .projected_response import populate_projected_response
+from .projected_response import populate_projected_response, populate_streamed_projections
 
 logger = logging.getLogger(__name__)
 
@@ -1362,19 +1362,15 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             config, grouped_refs, join_key_values, entity_name_to_join_key_map,
         ):
             if (
-                len(specs) == 1
-                and self._populate_grouped_response is TemporalStoreCommandOnlineStore._populate_grouped_response
+                self._populate_grouped_response is TemporalStoreCommandOnlineStore._populate_grouped_response
                 and getattr(client, "_projection_rows_type", None) is _BinaryProjectionRows
                 and getattr(client.batch_hash_multi_get, "__func__", None)
                 is TemporalStoreClient.batch_hash_multi_get
                 and len(keys) > client.max_batch_commands
             ):
-                table, _, row_indexes, output_len = specs[0]
-                feature_names, positions = layouts[0]
-                populate_projected_response(
-                    client.iter_hash_multi_get(keys, fields), positions, feature_names,
-                    row_indexes, online_features_response, full_feature_names, table,
-                    output_len, include_feature_view_version_metadata, stream_columns=True,
+                populate_streamed_projections(
+                    client.iter_hash_multi_get(keys, fields), specs, layouts,
+                    online_features_response, full_feature_names, include_feature_view_version_metadata,
                 )
                 continue
             rows = client.batch_hash_multi_get(keys, fields)
