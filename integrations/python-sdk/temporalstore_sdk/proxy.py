@@ -8,7 +8,7 @@ import grpc
 from temporalstore.v1 import temporalstore_pb2 as pb
 from temporalstore.v1.temporalstore_pb2_grpc import ProxyServiceStub
 
-from .cache_wire import HashRead
+from .cache_wire import HashRead, WrappedHashField, encode_proxy_wrapped_hash_write
 from .client import command_channel
 from .metadata import MetadataClient, MetadataError
 from .table import TableClient
@@ -26,6 +26,7 @@ class ProxyCommandClient:
         self._channel = command_channel(target, credentials)
         self._service = ProxyServiceStub(self._channel)
         self._use_unary = True
+        self._raw_unary = None
         self._hash_projection = getattr(self._service, "ProxyBatchHashMultiGet", None)
 
     def stream(self, requests: Iterable[pb.ProxyStreamRequest], *, timeout_seconds: float):
@@ -50,6 +51,24 @@ class ProxyCommandClient:
                 raise MetadataError("invalid_batch", "proxy closed the stream without a reply") from error
         finally:
             replies.cancel()
+
+    def write_wrapped(self, namespace, table, command, *, timeout_seconds):
+        if not self._use_unary:
+            return None
+        if self._raw_unary is None:
+            service = pb.DESCRIPTOR.services_by_name["ProxyService"]
+            self._raw_unary = self._channel.unary_unary(
+                f"/{service.full_name}/ProxyExecute",
+                response_deserializer=pb.ProxyStreamEvent.FromString,
+            )
+        request = encode_proxy_wrapped_hash_write(namespace, table, command)
+        try:
+            return self._raw_unary(request, timeout=timeout_seconds)
+        except grpc.RpcError as error:
+            if error.code() != grpc.StatusCode.UNIMPLEMENTED:
+                raise
+            self._use_unary = False
+            return None
 
     def project(
         self, namespace: str, table: str, commands: list[HashRead], *, timeout_seconds: float,
@@ -105,7 +124,7 @@ class ProxyTableClient(TableClient):
         raise MetadataError("invalid_response", "proxy did not return an execute reply")
 
     def iter_batch_responses(
-        self, commands: Iterable[pb.Command | HashRead], *, timeout_seconds: float | None = None,
+        self, commands: Iterable[pb.Command | HashRead | WrappedHashField], *, timeout_seconds: float | None = None,
     ) -> Iterator[tuple[int, pb.CommandResponse]]:
         commands = list(commands)
         if not commands:
@@ -123,10 +142,15 @@ class ProxyTableClient(TableClient):
             event = self._proxy.project(
                 self._namespace, self._table, commands, timeout_seconds=timeout,
             )
+        if len(commands) == 1 and isinstance(first, WrappedHashField):
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("table client is closed")
+            event = self._proxy.write_wrapped(self._namespace, self._table, first, timeout_seconds=timeout)
         if event is None:
             frame = pb.ProxyStreamRequest()
             frame.batch_execute.commands.extend(
-                command.legacy_command() if isinstance(command, HashRead) else command
+                command.legacy_command() if isinstance(command, (HashRead, WrappedHashField)) else command
                 for command in commands
             )
             event = self._exchange(frame, max(0, deadline - monotonic()))
