@@ -4052,7 +4052,7 @@ impl LocalWriteAheadLogStore {
         // byte of a record, so a window starting at it is still record-aligned, and every scan,
         // decoded scan, windowed replay and count goes through here.
         let start_offset = inner.floor.clamp_log_id(start_offset);
-        let segments = wal_segment_pieces(&inner.root, shard_id);
+        let segments = wal_segments(&inner.root, shard_id);
         // No file at all is "nothing to scan", not an error. Distinguishing it here lets recovery
         // treat a missing log as "nothing to replay" while still surfacing a genuine decode failure
         // (corruption) as data loss (see engine::lifecycle replay).
@@ -5983,7 +5983,7 @@ impl LocalWriteAheadLogStore {
             let inner = writer.lock_inner_raw();
             inner.root.clone()
         };
-        let pieces = wal_segment_pieces(&root, shard_id);
+        let pieces = wal_segments(&root, shard_id);
         let firsts = pieces
             .iter()
             .map(|piece| first_wal_sequence_in(&piece.path).ok().flatten())
@@ -6052,7 +6052,7 @@ impl LocalWriteAheadLogStore {
         let Some(writer) = self.existing_shard_writer(shard_id) else { return Ok((0, 0)); };
         let Some(_collection) = GcRunning::begin(writer.coordinator.clone()) else { return Ok((0, 0)); };
         let root = self.inner.root.clone();
-        let paths = wal_segment_pieces(&root, shard_id)
+        let paths = wal_segments(&root, shard_id)
             .into_iter()
             .filter_map(|piece| piece.starts_at.map(|base| (base, piece.path)))
             .collect::<BTreeMap<u64, PathBuf>>();
@@ -7174,7 +7174,7 @@ fn wal_hidden_sealed_bytes(root: &Path, shard_id: ShardId, floor: floor::WalFloo
     if floor.is_none() {
         return 0;
     }
-    wal_segment_pieces(root, shard_id)
+    wal_segments(root, shard_id)
         .into_iter()
         .filter_map(|piece| {
             let base = piece.starts_at?;
@@ -7198,7 +7198,7 @@ fn wal_hidden_active_bytes(path: &Path, floor: floor::WalFloor) -> u64 {
 
 /// Bytes of this shard's sealed pieces only: every piece but the one being written.
 fn wal_sealed_segment_bytes(root: &Path, shard_id: ShardId) -> u64 {
-    wal_segment_pieces(root, shard_id)
+    wal_segments(root, shard_id)
         .into_iter()
         .filter(|piece| piece.starts_at.is_some())
         .filter_map(|piece| crate::served_storage::metadata(&piece.path).ok())
@@ -7252,18 +7252,18 @@ fn sealed_wal_bytes_cached(
 }
 
 fn wal_segment_paths(root: &Path, shard_id: ShardId) -> Vec<PathBuf> {
-    wal_segment_pieces(root, shard_id)
+    wal_segments(root, shard_id)
         .into_iter()
-        .map(|piece| piece.path)
+        .map(|segment| segment.path)
         .collect()
 }
 
-/// One piece of a shard's log, as the listing knows it.
+/// One segment of a shard's log, as the listing knows it.
 ///
-/// `starts_at` is the log id the piece's contents begin at, taken from its NAME. A sealed piece is
-/// named for that number (`sealed_wal_path`), so the listing already knows it; the piece being
+/// `starts_at` is the log id the segment's contents begin at, taken from its NAME. A sealed segment is
+/// named for that number (`sealed_wal_path`), so the listing already knows it; the segment being
 /// written has no number in its name and answers `None`.
-struct WalPiece {
+struct WalSegment {
     path: PathBuf,
     starts_at: Option<u64>,
 }
@@ -7272,16 +7272,16 @@ struct WalPiece {
 /// what each sealed one's name says about where it starts.
 ///
 /// `wal_segment_paths` already parsed those numbers to SORT by them and then threw them away, so
-/// every reader that wanted to know where a piece begins opened the piece and read its header to
+/// every reader that wanted to know where a segment begins opened the segment and read its header to
 /// find out. Keeping them costs nothing and is what lets a walk decide from the name alone that a
-/// piece is behind it.
-fn wal_segment_pieces(root: &Path, shard_id: ShardId) -> Vec<WalPiece> {
-    wal_segment_pieces_from_entries(root, shard_id, crate::served_storage::list(root).into_iter().flatten().flatten())
+/// segment is behind it.
+fn wal_segments(root: &Path, shard_id: ShardId) -> Vec<WalSegment> {
+    wal_segments_from_entries(root, shard_id, crate::served_storage::list(root).into_iter().flatten().flatten())
 }
 
-fn wal_segment_pieces_from_entries(
+fn wal_segments_from_entries(
     root: &Path, shard_id: ShardId, entries: impl Iterator<Item = crate::served_storage::StorageEntry>,
-) -> Vec<WalPiece> {
+) -> Vec<WalSegment> {
     #[cfg(test)]
     WAL_SEGMENT_LISTINGS.with(|listings| listings.set(listings.get() + 1));
     // Built once for the whole listing rather than once per file: see `SealedNameParts`.
@@ -7299,15 +7299,15 @@ fn wal_segment_pieces_from_entries(
         })
         .collect::<Vec<_>>();
     sealed.sort_by_key(|(start, _)| *start);
-    let mut pieces = sealed
+    let mut segments = sealed
         .into_iter()
-        .map(|(start, path)| WalPiece { path, starts_at: Some(start) })
+        .map(|(start, path)| WalSegment { path, starts_at: Some(start) })
         .collect::<Vec<_>>();
-    pieces.push(WalPiece {
+    segments.push(WalSegment {
         path: write_ahead_log_path(root, shard_id),
         starts_at: None,
     });
-    pieces
+    segments
 }
 
 /// What each piece of a shard's log says about itself: its name's number, its header's base, and
@@ -7322,7 +7322,7 @@ pub(crate) fn wal_piece_extents_for_test(
     root: &Path,
     shard_id: ShardId,
 ) -> Vec<(PathBuf, Option<u64>, u64, u64)> {
-    wal_segment_pieces(root, shard_id)
+    wal_segments(root, shard_id)
         .into_iter()
         .filter(|piece| crate::served_storage::exists(&piece.path))
         .map(|piece| {
@@ -7500,7 +7500,7 @@ fn open_log_frames_locked(
     #[cfg(test)]
     LOG_FRAME_LAYOUTS_FOR_TEST.with(|count| count.set(count.get() + 1));
     let mut spans: Vec<(PathBuf, LogFrameSpan)> = Vec::new();
-    for piece in wal_segment_pieces(root, shard_id) {
+    for piece in wal_segments(root, shard_id) {
         if !crate::served_storage::exists(&piece.path) {
             continue;
         }
@@ -7542,7 +7542,7 @@ fn locate_log_id(
     shard_id: ShardId,
     log_id: u64,
 ) -> Result<Option<(PathBuf, u64)>, WriteAheadLogError> {
-    let pieces = wal_segment_pieces(root, shard_id);
+    let pieces = wal_segments(root, shard_id);
     for (index, piece) in pieces.iter().enumerate() {
         // Sealed names already carry ordered base offsets. A piece before the next sealed
         // base cannot own this address; opening its header would only repeat the listing.

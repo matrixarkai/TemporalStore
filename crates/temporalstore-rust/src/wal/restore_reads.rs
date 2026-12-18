@@ -64,7 +64,7 @@ fn prepare(
         let (last, active_end) = resolve_last_sequence_for_append(&mut inner, shard, store.flat_append())?;
         inner.last_sequence_by_shard.insert(shard, last);
         let active_path = active_wal_path(&mut inner, shard);
-        for piece in wal_segment_pieces(&inner.root, shard) {
+        for piece in wal_segments(&inner.root, shard) {
             let mut file = crate::served_storage::open_read(&piece.path)?;
             let (base, header) = read_wal_base_from_file(&mut file)?;
             let metadata = file.metadata()?;
