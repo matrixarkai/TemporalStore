@@ -2,13 +2,14 @@
 
 use std::env;
 use std::error::Error;
+use std::mem;
 use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{
     header::{HeaderName, CONNECTION, CONTENT_TYPE},
-    uri::Authority,
+    uri::{Authority, PathAndQuery},
     HeaderMap, Method, StatusCode, Uri,
 };
 use axum::response::{IntoResponse, Response};
@@ -76,11 +77,11 @@ async fn forward(State(gateway): State<Gateway>, mut request: Request) -> Respon
             r#"{"detail":"CONNECT is unavailable"}"#,
         );
     }
-    let path = request
-        .uri()
-        .path_and_query()
-        .map_or("/", |value| value.as_str());
-    if !path.starts_with('/') {
+    let path = mem::take(request.uri_mut())
+        .into_parts()
+        .path_and_query
+        .unwrap_or_else(|| PathAndQuery::from_static("/"));
+    if !path.as_str().starts_with('/') {
         return gateway_error(
             StatusCode::BAD_REQUEST,
             r#"{"detail":"Invalid HTTP target"}"#,
