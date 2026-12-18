@@ -1321,6 +1321,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             rows = client.batch_hash_multi_get(keys, fields)
             self._populate_grouped_response(rows, specs, layouts, online_features_response,
                 full_feature_names, include_feature_view_version_metadata)
+            del rows
 
     @staticmethod
     async def _read_hash_rows_async(client, keys, fields):
@@ -1379,6 +1380,8 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             rows = await self._read_hash_rows_async(client, keys, fields)
             await self._populate_grouped_response_async(rows, specs, layouts, online_features_response,
                 full_feature_names, include_feature_view_version_metadata)
+            # A later projection may return another large wire reply.
+            del rows
 
     # -- lifecycle -----------------------------------------------------------
 
