@@ -47,6 +47,7 @@ pub(crate) const UNTAGGED_ONLY: &[u64] = &[0];
 pub(crate) struct RollupEntry {
     cells: BTreeMap<CellKey, i64>,
     built_len: usize,
+    pub(super) proto_values: bool,
 }
 
 fn bucket_start(ts_ms: u64, width_ms: u64) -> u64 {
@@ -225,7 +226,7 @@ pub(crate) fn record_increment(shard: &mut ShardState, key: &str, bucket_ms: u64
             let cells = shard.control_state().get(key).map(build).unwrap_or_default();
             shard
                 .control_state_rollups_mut()
-                .insert(key.to_string(), RollupEntry { cells, built_len: series_len });
+                .insert(key.to_string(), RollupEntry { cells, built_len: series_len, ..Default::default() });
         }
     }
 }
@@ -253,6 +254,7 @@ pub(crate) fn windowed_sum_series(
             RollupEntry {
                 cells: build(series),
                 built_len: series_len,
+                ..Default::default()
             },
         );
     }
@@ -300,7 +302,9 @@ pub(crate) fn windowed_sum_at(
 
 /// Sum-family windowed aggregate over the feature numeric view (`feature_values`), served by
 /// the same rollup primitive. Callers must have populated `feature_values[key]` first.
-pub(crate) fn feature_windowed_sum(shard: &mut ShardState, key: &str, start_ms: u64, end_ms: u64) -> i64 {
+pub(crate) fn feature_windowed_sum(
+    shard: &mut ShardState, key: &str, start_ms: u64, end_ms: u64, proto_values: bool,
+) -> i64 {
     let empty_series = BTreeMap::new();
     // Disjoint field borrows, as in `windowed_sum` above and for the same reason.
     let series = super::state::counters_ref(
@@ -313,7 +317,11 @@ pub(crate) fn feature_windowed_sum(shard: &mut ShardState, key: &str, start_ms: 
         .rollups
         .entry(super::state::RollupDomain::Feature)
         .or_default();
-    windowed_sum_series(table, series, key, UNTAGGED_ONLY, start_ms, end_ms)
+    let sum = windowed_sum_series(table, series, key, UNTAGGED_ONLY, start_ms, end_ms);
+    if proto_values {
+        table.get_mut(key).expect("rollup index was built").proto_values = true;
+    }
+    sum
 }
 
 /// Drop a feature key's numeric view + rollup (on delete/expire).

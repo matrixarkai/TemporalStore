@@ -329,3 +329,44 @@ fn an_unbounded_control_state_window_must_not_walk_the_whole_time_domain() {
         "an unbounded window must give the counter rollup path the same answer as the raw path"
     );
 }
+
+#[test]
+fn protobuf_rollup_uses_the_requested_encoding_and_refreshes_on_overwrite() {
+    let (engine, _dir) = engine_with(true);
+    let append = |value| {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::FeatureAppend {
+                key: "seq".to_string(),
+                points: vec![FeaturePoint {
+                    timestamp_ms: 1_000,
+                    value: vec![0x20, value], // Feast Value.int64_val.
+                }],
+            },
+        });
+        assert!(response.status.ok);
+    };
+    let proto_sum = |count| {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::FeatureProtoAggQuery {
+                key: "seq".to_string(),
+                start_ms: 0,
+                end_ms: END_MS,
+                aggregator: "sum".to_string(),
+                count,
+            },
+        });
+        assert!(response.status.ok);
+        response.response
+    };
+    append(17);
+    assert_eq!(sum(&engine), 0);
+    assert_eq!(proto_sum(None), CommandResponse::Aggregate { value: 17 });
+    assert_eq!(sum(&engine), 0);
+    assert_eq!(proto_sum(None), CommandResponse::Aggregate { value: 17 });
+
+    append(23);
+    assert_eq!(proto_sum(None), CommandResponse::Aggregate { value: 23 });
+    assert_eq!(proto_sum(None), proto_sum(Some(1)));
+}
