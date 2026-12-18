@@ -204,6 +204,15 @@ python integrations/feast/benchmarks/bench_http_gateway.py \
   --cases cases.json --allocation-samples 5
 ```
 
+For successful vector-search cases, use a separate environment with Feast
+0.69 and its qdrant extra. Run the vector HTTP fixture with a new directory.
+
+    python integrations/feast/benchmarks/serve_vector_http_fixture.py /tmp/feast-vector-cases
+
+Point the gateway upstream at 127.0.0.1:25023 and pass the generated
+cases.json to the benchmark. The fixture seeds a Qdrant local-mode store and
+uses fixed embeddings to exercise real search results without a remote model.
+
 For configuration-specific measurements and reproduction commands, use the
 [benchmark guide](../../../docs/feast_online_store_benchmark.md). Published results
 apply to their recorded workloads; they do not establish that every Feast API is
