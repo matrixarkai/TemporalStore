@@ -969,6 +969,31 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      - name: Verify large WAL piece recovery
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE
+          export CARGO_TERM_COLOR=never
+          mkdir -p "$RUNNER_TEMP/large-wal-recovery"
+          for selector in wal::dump_cold_capture_tests::local_eight_mib_piece_reclaim_preserves_the_leased_prefix_and_reopened_suffix wal::dump_cold_capture_tests::shared_eight_mib_piece_reclaim_preserves_the_leased_prefix_and_reopened_suffix
+          do
+            log="$RUNNER_TEMP/large-wal-recovery/${selector##*::}.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" = 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured;' "$log" || true)" = 1
+          done
+
+      - name: Retain large WAL piece recovery logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: large-wal-recovery
+          path: ${{ runner.temp }}/large-wal-recovery
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: cargo build (release service binaries)
         run: |
           cargo build --release -p temporalstore-rust --bin matrixark_rust_metaserver \

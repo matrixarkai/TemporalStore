@@ -100,6 +100,80 @@ impl Drop for SharedRoot {
     fn drop(&mut self) { crate::served_storage::stop_serving_root(&self.root); }
 }
 
+fn check_large_piece_recovery(root: &Path, reopen_root: impl FnOnce()) {
+    const PIECE_BYTES: u64 = 8 << 20;
+    struct RestoreSegmentPolicy(Option<u64>);
+    impl Drop for RestoreSegmentPolicy {
+        fn drop(&mut self) { set_wal_segment_bytes_for_test(self.0); }
+    }
+    let _policy = RestoreSegmentPolicy(SEGMENT_BYTES_OVERRIDE.with(|size| size.replace(Some(PIECE_BYTES))));
+    let store = LocalWriteAheadLogStore::new(root);
+    let rows: Vec<_> = (1..=10_u64).map(|id| {
+        // Use reproducible nonrepeating data so compression cannot turn this
+        // into a cold-open test on tiny frames that never reach the roll.
+        let mut state = id;
+        let value: Vec<u8> = (0..1 << 20).map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        }).collect();
+        store.append_with_sync_staged(SHARD, Command::StringSet {
+            key: format!("large-piece-{id}"),
+            value,
+        }, false, Vec::new()).unwrap()
+    }).collect();
+    assert_eq!(store.flush(SHARD).unwrap().last_sequence, 10);
+    let pieces = store.sealed_wal_pieces(SHARD);
+    let [piece] = pieces.as_slice() else { panic!("expected one productive roll, got {pieces:?}") };
+    assert!(piece.bytes >= PIECE_BYTES);
+    assert_eq!(piece.first_sequence, rows[0].0.sequence);
+    let survivor = rows.iter().position(|(record, _)| record.sequence > piece.last_sequence).unwrap();
+    assert!(survivor > 1);
+    let cut = rows[survivor].0.sequence;
+
+    let lease = store.retain_read_sequence(SHARD, rows[0].0.sequence);
+    let pinned = store.gc_before_sequence_unchecked(SHARD, cut).unwrap();
+    assert!(!pinned.skipped_raced);
+    assert_eq!(pinned.effective_retain_from_sequence, rows[0].0.sequence);
+    assert_eq!(pinned.dropped_segments, 0);
+    exact(&store, &rows, &lease);
+    drop(lease);
+
+    let reclaimed = store.gc_before_sequence_unchecked(SHARD, cut).unwrap();
+    assert!(!reclaimed.skipped_raced);
+    assert_eq!(reclaimed.effective_retain_from_sequence, cut);
+    assert_eq!(reclaimed.dropped_segments, 1);
+    assert_eq!(reclaimed.dropped_segment_bytes, piece.bytes);
+    assert!(store.sealed_wal_pieces(SHARD).is_empty());
+    drop(store);
+    reopen_root();
+
+    let store = LocalWriteAheadLogStore::new(root);
+    let lease = store.retain_read_sequence(SHARD, cut);
+    exact(&store, &rows[survivor..], &lease);
+    let (next, next_id) = store.append_with_sync_staged(SHARD, Command::StringSet {
+        key: "large-piece-next".into(),
+        value: b"after-reopen".to_vec(),
+    }, false, Vec::new()).unwrap();
+    assert_eq!(next.sequence, 11);
+    assert!(next_id > rows.last().unwrap().1);
+    assert_eq!(store.flush(SHARD).unwrap().last_sequence, next.sequence);
+    exact(&store, &[(next, next_id)], &lease);
+}
+
+#[test]
+fn local_eight_mib_piece_reclaim_preserves_the_leased_prefix_and_reopened_suffix() {
+    let root = tempfile::tempdir().unwrap();
+    check_large_piece_recovery(root.path(), || {});
+}
+
+#[test]
+fn shared_eight_mib_piece_reclaim_preserves_the_leased_prefix_and_reopened_suffix() {
+    let root = SharedRoot::new();
+    check_large_piece_recovery(&root.root, || root.remount());
+}
+
 fn during_shared_header(store: &LocalWriteAheadLogStore,
     mutate: impl FnOnce(&LocalWriteAheadLogStore) + Send, run: impl FnOnce()) {
     let entered = Arc::new(AtomicBool::new(false));
