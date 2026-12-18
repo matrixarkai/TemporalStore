@@ -417,6 +417,15 @@ The first eligible read builds the index from the retained points. Later reads
 reuse it until a write invalidates it. The integer projection uses its existing
 rollup ladder. Other numeric reducers and count-capped sums scan their selected
 points, as do compact sums on nodes that support the query but lack its index.
+When consecutive points share a packed block, current nodes reuse the decoded
+block for the duration of the scan.
+
+In one local Feast gRPC benchmark, a batch of 16 windows over 1,024 compact
+Int64 points went from 283.07 ms to 0.87 ms for minimum and from 281.11 ms to
+0.99 ms for average (median of 10 timed batches). Over the full read loop,
+compressed frame reads fell from 455,392 to 448. Each arm recorded one
+physical block-store read of 3,957 bytes. The result depends on how many
+points share a block and the cache configuration.
 
 Existing raw points remain queryable when switching to compact mode. Before
 switching back, rebuild the integer projection for any points written in compact
