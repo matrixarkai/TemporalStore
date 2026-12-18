@@ -1419,8 +1419,8 @@ class OnlineStoreTest(unittest.TestCase):
         serializations = []
 
         class CountedTimestamp:
-            def __init__(self):
-                self.proto = Timestamp()
+            def __init__(self, **kwargs):
+                self.proto = Timestamp(**kwargs)
 
             def __getattr__(self, name):
                 return getattr(self.proto, name)
@@ -1488,6 +1488,23 @@ class OnlineStoreTest(unittest.TestCase):
         self.assertEqual(len(client.conditional_calls), 2)
         self.assertEqual(len(client.shared_reads), 1)
         self.assertEqual(client.shared_reads[0][1], ["_ts:stats"])
+
+    def test_materialization_encodes_subseconds_before_epoch_with_timezone_offset(self):
+        from datetime import datetime, timedelta, timezone
+        from google.protobuf.timestamp_pb2 import Timestamp
+
+        client = self._timestamp_client()
+        value = self._timestamp_rows(1)[0][1]["trips"]
+        when = datetime(1970, 1, 1, 0, 59, 59, 123456, tzinfo=timezone(timedelta(hours=1)))
+        keys = [self._entity_key(1), self._entity_key(2)]
+        self.store.online_write_batch(
+            self.config, self.view, [(key, {"trips": value}, when, None) for key in keys], None
+        )
+        _, rows, _ = client.conditional_calls[0]
+        self.assertEqual([(seconds, nanos) for _, seconds, nanos, _ in rows], [(-1, 123456000)] * 2)
+        expected = Timestamp()
+        expected.FromDatetime(when)
+        self.assertEqual(list(client.current.values()), [expected.SerializeToString()] * 2)
 
     def test_adaptive_survivors_remain_atomic_and_ttl_is_preserved(self):
         from google.protobuf.timestamp_pb2 import Timestamp
@@ -1904,7 +1921,7 @@ class OnlineStoreTest(unittest.TestCase):
         self.assertEqual(len(client.rows), len(rows))
         self.assertTrue(all(len(row[3]) == 3 for row in client.rows))
 
-    def test_repeated_event_times_share_one_protobuf_conversion(self):
+    def test_repeated_event_times_share_one_epoch_conversion(self):
         from datetime import timedelta
 
         from feast.protos.feast.types.Value_pb2 import Value as ValueProto
@@ -1924,12 +1941,8 @@ class OnlineStoreTest(unittest.TestCase):
             (self._entity_key(i), {"trips": ValueProto(int64_val=i)}, event_time, None)
             for i, event_time in enumerate((first, first.replace(), second, second.replace()))
         ]
-        original = online_store_module.Timestamp.FromDatetime
         with mock.patch.object(
-            online_store_module.Timestamp,
-            "FromDatetime",
-            autospec=True,
-            side_effect=original,
+            online_store_module, "timegm", wraps=online_store_module.timegm
         ) as convert:
             self.store.online_write_batch(self.config, self.view, rows, None)
 

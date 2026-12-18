@@ -53,6 +53,7 @@ import logging
 import struct
 import zlib
 from collections import defaultdict
+from calendar import timegm
 from datetime import datetime
 from functools import lru_cache
 from itertools import chain, islice
@@ -525,14 +526,13 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         for index, ((_entity_key, values, timestamp, _created), hash_key) in enumerate(
             zip(data, hash_keys)
         ):
-            if previous_proto_ts is not None and timestamp == previous_timestamp:
-                proto_ts = previous_proto_ts
-            else:
-                proto_ts = Timestamp()
-                proto_ts.FromDatetime(utils.make_tzaware(timestamp))
+            # Compare epoch parts before allocating a protobuf for the accepted row.
+            if previous_timestamp is None or timestamp != previous_timestamp:
+                aware_timestamp = utils.make_tzaware(timestamp)
+                seconds = timegm(aware_timestamp.utctimetuple())
+                nanos = aware_timestamp.microsecond * 1000
                 previous_timestamp = timestamp
-                previous_proto_ts = proto_ts
-                seconds, nanos = proto_ts.seconds, proto_ts.nanos
+                previous_proto_ts = None
                 event_nanos = seconds * 1_000_000_000 + nanos
                 if write_history:
                     timestamp_ms = seconds * 1000 + nanos // 1_000_000
@@ -558,7 +558,9 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             # A Feast batch can contain many events for one entity. Only its
             # newest accepted row belongs in the latest-value hash; history
             # below retains every accepted timestamp.
-            latest_timestamps[hash_key] = proto_ts
+            if previous_proto_ts is None:
+                previous_proto_ts = Timestamp(seconds=seconds, nanos=nanos)
+            latest_timestamps[hash_key] = previous_proto_ts
 
             if write_history:
                 entity_key_hex = entity_key_hexes[index]
