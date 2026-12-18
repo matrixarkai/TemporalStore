@@ -173,7 +173,33 @@ class TableFeastClient(TemporalStoreClient):
         return self._batch(commands, self.max_batch_commands)
 
     def batch_feature_aggregates(self, documents):
-        commands = (_command(document) for document in documents)
+        return self._read_aggregate_commands(_command(document) for document in documents)
+
+    @property
+    def batch_feature_aggregate_windows(self):
+        if (
+            getattr(self.batch_execute, "__func__", None) is TableFeastClient.batch_execute
+            and getattr(self.batch_feature_aggregates, "__func__", None) is TableFeastClient.batch_feature_aggregates
+        ):
+            return self._read_aggregate_windows
+        return None
+
+    def _read_aggregate_windows(self, windows):
+        def commands():
+            for key, kind, start_ms, end_ms, aggregator, count in windows:
+                command = pb.Command()
+                query = getattr(command, kind)
+                query.key = key
+                query.start_ms = start_ms
+                query.end_ms = end_ms
+                query.aggregator = aggregator
+                if count is not None:
+                    query.count = count
+                yield command
+
+        return self._read_aggregate_commands(commands())
+
+    def _read_aggregate_commands(self, commands):
         values = []
         for group in self._groups(commands, self.max_batch_commands):
             for response in self._table.batch_execute(group):

@@ -478,6 +478,20 @@ class TableFeastClientTest(unittest.TestCase):
         command = self.table.batch_execute.call_args.args[0][0].feature_proto_agg_query
         self.assertEqual(command.key, "series")
         self.assertFalse(command.HasField("count"))
+        self.client.max_batch_commands = 2
+        self.table.batch_execute.return_value = [
+            pb.CommandResponse(status=pb.Status(ok=True), integer=-4),
+            pb.CommandResponse(status=pb.Status(ok=True), integer=0),
+        ]
+        values = self.client.batch_feature_aggregate_windows([
+            ("series", "feature_proto_agg_query", 1000, 2000, "sum", None),
+            ("raw", "feature_agg_query", 1000, 2000, "count", 0),
+        ])
+        self.assertEqual(values, [-4, 0])
+        first, second = self.table.batch_execute.call_args.args[0]
+        self.assertFalse(first.feature_proto_agg_query.HasField("count"))
+        self.assertTrue(second.feature_agg_query.HasField("count"))
+        self.assertEqual((second.feature_agg_query.key, second.feature_agg_query.count), ("raw", 0))
 
 
 @unittest.skipUnless(temporalstore_sdk is not None, "the TemporalStore Python SDK is required")
