@@ -52,7 +52,7 @@ class ProxyCommandClient:
         finally:
             replies.cancel()
 
-    def write_wrapped(self, namespace, table, command, *, timeout_seconds):
+    def write_wrapped(self, namespace, table, command, *, timeout_seconds, acknowledge_only=False):
         if not self._use_unary:
             return None
         if self._raw_unary is None:
@@ -61,7 +61,7 @@ class ProxyCommandClient:
                 f"/{service.full_name}/ProxyExecute",
                 response_deserializer=pb.ProxyStreamEvent.FromString,
             )
-        request = encode_proxy_wrapped_hash_write(namespace, table, command)
+        request = encode_proxy_wrapped_hash_write(namespace, table, command, acknowledge_only=acknowledge_only)
         try:
             return self._raw_unary(request, timeout=timeout_seconds)
         except grpc.RpcError as error:
@@ -147,7 +147,10 @@ class ProxyTableClient(TableClient):
             with self._lock:
                 if self._closed:
                     raise RuntimeError("table client is closed")
-            event = self._proxy.write_wrapped(self._namespace, self._table, first, timeout_seconds=timeout)
+            event = self._proxy.write_wrapped(
+                self._namespace, self._table, first, timeout_seconds=timeout,
+                acknowledge_only=acknowledge_only,
+            )
         if event is None:
             frame = pb.ProxyStreamRequest()
             if acknowledge_only and hasattr(frame, "acknowledge_only"):

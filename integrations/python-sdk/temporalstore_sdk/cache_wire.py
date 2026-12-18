@@ -180,8 +180,13 @@ def encode_wrapped_hash_write(shard_id, key, field, nested_field, payload, ttl_m
     return encode_cache_batch(shard_id, [WrappedHashField(key, field, nested_field, payload, ttl_ms)], None)
 
 
-def encode_proxy_wrapped_hash_write(namespace: str, table: str, command: WrappedHashField) -> bytes:
-    prefix = pb.ProxyStreamRequest(namespace_name=namespace, table_name=table).SerializeToString()
+def encode_proxy_wrapped_hash_write(
+    namespace: str, table: str, command: WrappedHashField, *, acknowledge_only: bool = False,
+) -> bytes:
+    request = pb.ProxyStreamRequest(namespace_name=namespace, table_name=table)
+    if acknowledge_only and hasattr(request, "acknowledge_only"):
+        request.acknowledge_only = True
+    prefix = request.SerializeToString()
     body = _wrapped_hash_command_parts(command)
     command_size = sum(map(len, body))
     command_header = _length_field(_commands, command_size)

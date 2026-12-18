@@ -9,7 +9,7 @@ from temporalstore.v1 import temporalstore_pb2 as pb
 from temporalstore.v1.temporalstore_pb2_grpc import (
     TemporalStoreServiceServicer, add_TemporalStoreServiceServicer_to_server,
 )
-from temporalstore_sdk import Shard, TableClient, TableTopology
+from temporalstore_sdk import CommandClient, Shard, TableClient, TableTopology
 from temporalstore_sdk.cache_load_wire import LoadBatch, decode_load_batch
 from temporalstore_sdk.cache_wire import (
     CacheInsert, WrappedHashField, encode_cache_batch, encode_proxy_wrapped_hash_write,
@@ -127,3 +127,45 @@ def test_wrapped_hash_write_matches_generated_protobuf(ttl, size):
     assert proxy == pb.ProxyStreamRequest(
         namespace_name="feast", table_name="vectors", batch_execute=pb.BatchExecuteRequest(commands=[command]),
     )
+    acknowledged = pb.ProxyStreamRequest.FromString(
+        encode_proxy_wrapped_hash_write("feast", "vectors", wrapped, acknowledge_only=True)
+    )
+    proxy.acknowledge_only = True
+    assert acknowledged == proxy
+
+
+@pytest.mark.parametrize("ack_supported", [True, False])
+def test_wrapped_write_acknowledgement_preserves_the_checked_request(ack_supported):
+    received = []
+
+    class Receiver(TemporalStoreServiceServicer):
+        def BatchExecuteForWrite(self, request, context):
+            received.append(("ack", request))
+            if not ack_supported:
+                context.abort(grpc.StatusCode.UNIMPLEMENTED, "old server")
+            return pb.BatchExecuteResponse(status=pb.Status(ok=True), acknowledged_count=1)
+
+        def BatchExecuteChecked(self, request, context):
+            received.append(("checked", request))
+            return pb.BatchExecuteResponse(
+                status=pb.Status(ok=True), responses=[pb.CommandResponse(status=pb.Status(ok=True))],
+            )
+
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        server = grpc.server(workers)
+        add_TemporalStoreServiceServicer_to_server(Receiver(), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        server.start()
+        try:
+            command = WrappedHashField("row", "vector", 2, b"data", 90)
+            with CommandClient(f"127.0.0.1:{port}") as client:
+                for _ in range(2):
+                    reply = client.batch_execute(3, [command], load_version=17, acknowledge_only=True)
+                    assert reply.status.ok
+                    assert reply.HasField("acknowledged_count") == ack_supported
+            methods = ["ack", "ack"] if ack_supported else ["ack", "checked", "checked"]
+            assert [method for method, _ in received] == methods
+            expected = pb.BatchExecuteRequest(shard_id=3, load_version=17, commands=[command.legacy_command()])
+            assert all(request == expected for _, request in received)
+        finally:
+            server.stop(0).wait()
