@@ -77,7 +77,9 @@ from feast.types import Int32, Int64
 
 from ._wire import WireError, _Reader, _bytes_field
 from .client import TemporalStoreClient, _BinaryProjectionRows, decode_bytes
-from .projected_response import populate_projected_response, populate_streamed_projections
+from .projected_response import (
+    populate_projected_response, populate_streamed_projections, streamed_projection_columns,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1361,13 +1363,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         for keys, fields, specs, layouts in self._grouped_read_plans(
             config, grouped_refs, join_key_values, entity_name_to_join_key_map,
         ):
-            if (
-                self._populate_grouped_response is TemporalStoreCommandOnlineStore._populate_grouped_response
-                and getattr(client, "_projection_rows_type", None) is _BinaryProjectionRows
-                and getattr(client.batch_hash_multi_get, "__func__", None)
-                is TemporalStoreClient.batch_hash_multi_get
-                and len(keys) > client.max_batch_commands
-            ):
+            if self._can_stream_provider_projection(client, keys):
                 populate_streamed_projections(
                     client.iter_hash_multi_get(keys, fields), specs, layouts,
                     online_features_response, full_feature_names, include_feature_view_version_metadata,
@@ -1377,6 +1373,48 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             self._populate_grouped_response(rows, specs, layouts, online_features_response,
                 full_feature_names, include_feature_view_version_metadata)
             del rows
+
+    def _can_stream_provider_projection(self, client, keys):
+        return (
+            self._populate_grouped_response is TemporalStoreCommandOnlineStore._populate_grouped_response
+            and getattr(client, "_projection_rows_type", None) is _BinaryProjectionRows
+            and getattr(client.batch_hash_multi_get, "__func__", None)
+            is TemporalStoreClient.batch_hash_multi_get
+            and len(keys) > client.max_batch_commands
+        )
+
+    @staticmethod
+    async def _stream_provider_projection_async(batches, specs, layouts, response, full_names, include_versions):
+        import asyncio
+        from contextlib import aclosing
+
+        with streamed_projection_columns(specs, layouts, response, full_names, include_versions) as append:
+            async with aclosing(batches):
+                features_per_row = sum(len(names) for names, _ in layouts)
+                async for rows in batches:
+                    if not TemporalStoreCommandOnlineStore._read_response_needs_worker(
+                        rows, len(rows) * features_per_row,
+                    ):
+                        append(rows)
+                        del rows
+                        continue
+                    # Only the CPU-side append touches the response. Let it leave the
+                    # protobuf before rolling back, even under repeated cancellation.
+                    fill = asyncio.create_task(asyncio.to_thread(append, rows))
+                    try:
+                        await asyncio.shield(fill)
+                    except asyncio.CancelledError:
+                        while not fill.done():
+                            try:
+                                await asyncio.shield(fill)
+                            except asyncio.CancelledError:
+                                continue
+                            except Exception:
+                                break
+                        if not fill.cancelled():
+                            fill.exception()
+                        raise
+                    del rows
 
     @staticmethod
     async def _read_hash_rows_async(client, keys, fields):
@@ -1432,6 +1470,17 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         for keys, fields, specs, layouts in self._grouped_read_plans(
             config, grouped_refs, join_key_values, entity_name_to_join_key_map,
         ):
+            if (
+                getattr(client, "supports_async_projection_stream", False)
+                and self._can_stream_provider_projection(client, keys)
+                and getattr(self._populate_grouped_response_async, "__func__", None)
+                is TemporalStoreCommandOnlineStore._populate_grouped_response_async
+            ):
+                await self._stream_provider_projection_async(
+                    client.iter_projection_batches_async(keys, fields), specs, layouts,
+                    online_features_response, full_feature_names, include_feature_view_version_metadata,
+                )
+                continue
             rows = await self._read_hash_rows_async(client, keys, fields)
             await self._populate_grouped_response_async(rows, specs, layouts, online_features_response,
                 full_feature_names, include_feature_view_version_metadata)

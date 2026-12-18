@@ -3,6 +3,7 @@
 
 import asyncio
 import os
+from collections import deque
 from dataclasses import dataclass
 from itertools import chain, islice
 
@@ -273,10 +274,41 @@ class TableFeastClient(TemporalStoreClient):
     async def batch_hash_multi_get_async(self, keys, fields):
         return await self._read_projection_batches_async(keys, fields, self._read_projection, _BinaryProjectionRows)
 
+    @property
+    def supports_async_projection_stream(self):
+        return (
+            getattr(self.batch_hash_multi_get_async, "__func__", None)
+            is TableFeastClient.batch_hash_multi_get_async
+        )
+
+    async def iter_projection_batches_async(self, keys, fields):
+        groups = self._projection_groups(keys, fields)
+        if self.max_async_read_batches == 1:
+            for group in groups:
+                yield await asyncio.to_thread(self._read_projection, group)
+            return
+
+        # Keep only the configured number of RPCs ahead of the ordered consumer.
+        pending = deque()
+        try:
+            pending.extend(
+                asyncio.create_task(asyncio.to_thread(self._read_projection, group))
+                for group in islice(groups, self.max_async_read_batches)
+            )
+            while pending:
+                yield await pending.popleft()
+                group = next(groups, None)
+                if group is not None:
+                    pending.append(asyncio.create_task(asyncio.to_thread(self._read_projection, group)))
+        finally:
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
     async def decode_hash_multi_get_async(self, keys, fields, decode):
         if (
-            getattr(self.batch_hash_multi_get_async, "__func__", None)
-            is not TableFeastClient.batch_hash_multi_get_async
+            not self.supports_async_projection_stream
             or getattr(self.batch_hash_multi_get, "__func__", None)
             is not TemporalStoreClient.batch_hash_multi_get
         ):
