@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Table-scoped commands through a TemporalStore protobuf proxy."""
 
+import asyncio
 from time import monotonic
 from typing import Iterable, Iterator
 
@@ -9,7 +10,7 @@ from temporalstore.v1 import temporalstore_pb2 as pb
 from temporalstore.v1.temporalstore_pb2_grpc import ProxyServiceStub
 
 from .cache_wire import HashRead, HashWrite, WrappedHashField, encode_proxy_wrapped_hash_write
-from .client import command_channel
+from .client import _await_rpc, command_channel
 from .metadata import MetadataClient, MetadataError
 from .table import TableClient
 
@@ -54,6 +55,17 @@ class ProxyCommandClient:
         finally:
             replies.cancel()
 
+    async def exchange_read_async(self, request, *, timeout_seconds):
+        deadline = monotonic() + timeout_seconds
+        if self._use_unary:
+            try:
+                return await _await_rpc(self._service.ProxyExecute.future(request, timeout=timeout_seconds))
+            except grpc.RpcError as error:
+                if error.code() != grpc.StatusCode.UNIMPLEMENTED:
+                    raise
+                self._use_unary = False
+        return await asyncio.to_thread(self.exchange, request, timeout_seconds=max(0, deadline - monotonic()))
+
     def write_wrapped(self, namespace, table, command, *, timeout_seconds, acknowledge_only=False):
         if not self._use_unary:
             return None
@@ -77,12 +89,28 @@ class ProxyCommandClient:
     ) -> pb.ProxyStreamEvent | None:
         call = self._hash_projection
         if call is not None and _PROJECTION_REQUEST is not None:
-            request = _PROJECTION_REQUEST(
-                namespace_name=namespace, table_name=table,
-                keys=[command.key for command in commands], fields=commands[0].fields,
-            )
+            request = self._projection_request(namespace, table, commands)
             try:
                 return call(request, timeout=timeout_seconds)
+            except grpc.RpcError as error:
+                if error.code() != grpc.StatusCode.UNIMPLEMENTED:
+                    raise
+                self._hash_projection = None
+        return None
+
+    @staticmethod
+    def _projection_request(namespace, table, commands):
+        return _PROJECTION_REQUEST(
+            namespace_name=namespace, table_name=table,
+            keys=[command.key for command in commands], fields=commands[0].fields,
+        )
+
+    async def project_async(self, namespace, table, commands, *, timeout_seconds):
+        call = self._hash_projection
+        if call is not None and _PROJECTION_REQUEST is not None:
+            request = self._projection_request(namespace, table, commands)
+            try:
+                return await _await_rpc(call.future(request, timeout=timeout_seconds))
             except grpc.RpcError as error:
                 if error.code() != grpc.StatusCode.UNIMPLEMENTED:
                     raise
@@ -203,21 +231,54 @@ class ProxyTableClient(TableClient):
                 for command in commands
             )
             event = self._exchange(frame, max(0, deadline - monotonic()))
+        yield from enumerate(self._batch_results(event, len(commands), acknowledge_only=acknowledge_only))
+
+    @staticmethod
+    def _batch_results(event, count, *, acknowledge_only=False):
         batch = event.batch_execute
         results = batch.responses
         if hasattr(batch, "acknowledged_count") and batch.HasField("acknowledged_count"):
             if (
                 not acknowledge_only or not batch.status.ok or results
-                or batch.acknowledged_count != len(commands)
+                or batch.acknowledged_count != count
                 or (event.HasField("status") and not event.status.ok)
             ):
                 raise MetadataError("invalid_batch", "invalid proxy write acknowledgement")
-            return
-        if len(results) != len(commands):
+            return ()
+        if len(results) != count:
             if event.HasField("status") and not event.status.ok:
                 raise MetadataError(event.status.code, event.status.message)
             raise MetadataError("invalid_batch", "proxy returned the wrong response count")
-        yield from enumerate(results)
+        return results
+
+    async def batch_project_async(self, commands, *, timeout_seconds=None):
+        commands = list(commands)
+        if not commands:
+            return ()
+        if not all(
+            isinstance(command, HashRead)
+            or isinstance(command, pb.Command) and command.HasField("hash_multi_get")
+            for command in commands
+        ):
+            raise ValueError("async hash projection requires read commands")
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("table client is closed")
+        timeout = self._timeout if timeout_seconds is None else timeout_seconds
+        deadline = monotonic() + timeout
+        first = commands[0]
+        event = None
+        if len(commands) > 1 and isinstance(first, HashRead) and all(
+            isinstance(command, HashRead) and command.fields == first.fields for command in commands
+        ):
+            event = await self._proxy.project_async(self._namespace, self._table, commands, timeout_seconds=timeout)
+        if event is None:
+            frame = pb.ProxyStreamRequest(namespace_name=self._namespace, table_name=self._table)
+            frame.batch_execute.commands.extend(
+                command.legacy_command() if isinstance(command, HashRead) else command for command in commands
+            )
+            event = await self._proxy.exchange_read_async(frame, timeout_seconds=max(0, deadline - monotonic()))
+        return self._batch_results(event, len(commands))
 
     def batch_write_failures(self, commands):
         return [
