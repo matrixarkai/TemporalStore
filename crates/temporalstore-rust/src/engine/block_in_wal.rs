@@ -1303,11 +1303,43 @@ pub(super) fn retire_unchanged_registrations(
 ) {
     let owner = block_store.store_id();
     let cell = logical_cell(owner, shard_id);
-    let mut logical = match cell.as_ref().map(|cell| cell.lock()) {
+    let logical = match cell.as_ref().map(|cell| cell.lock()) {
         Some(Ok(guard)) => Some(guard),
+        // Preserves the original behavior: a poisoned cell skips this chunk entirely.
         Some(Err(_)) => return,
         None => None,
     };
+    apply_unchanged_registrations(block_store, shard_id, retirements, logical);
+}
+
+/// Like retire_unchanged_registrations, but never blocks on the block store's logical-cell
+/// mutex: a contended cell declines the whole chunk (false) so the caller can leave it for a
+/// later dump, instead of extending whatever guard it holds for as long as the cell is held
+/// elsewhere. Mirrors the "never wait while owning a serving view" discipline the WAL writer's
+/// own dump-input capture already uses.
+pub(super) fn try_retire_unchanged_registrations(
+    block_store: &crate::block_store::BlockStore,
+    shard_id: ShardId,
+    retirements: &[RegistrationRetirement],
+) -> bool {
+    let owner = block_store.store_id();
+    let cell = logical_cell(owner, shard_id);
+    let logical = match cell.as_ref().map(|cell| cell.try_lock()) {
+        Some(Ok(guard)) => Some(guard),
+        Some(Err(std::sync::TryLockError::WouldBlock)) => return false,
+        Some(Err(std::sync::TryLockError::Poisoned(_))) => None,
+        None => None,
+    };
+    apply_unchanged_registrations(block_store, shard_id, retirements, logical);
+    true
+}
+
+fn apply_unchanged_registrations(
+    block_store: &crate::block_store::BlockStore,
+    shard_id: ShardId,
+    retirements: &[RegistrationRetirement],
+    mut logical: Option<std::sync::MutexGuard<'_, ShardRegistrations>>,
+) {
     for retirement in retirements {
         let RetirementKey::Logical(block) = &retirement.block else {
             physical::retire(block_store, shard_id, retirement);

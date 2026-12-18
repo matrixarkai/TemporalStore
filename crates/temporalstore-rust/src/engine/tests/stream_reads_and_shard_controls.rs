@@ -2313,7 +2313,7 @@ fn bucket_block_ownership_is_first_class_and_survives_reload() {
             .iter()
             .map(|summary| summary.object_count)
             .sum::<u64>(),
-        // ONE, not two: `object_count` is `bucket.object_index.len()` and the two hash
+        // ONE, not two: `object_count` is `bucket.object_index.object_count()` and the two hash
         // fields of this key are two ELEMENTS of one object since the element name left
         // the identity.
         1

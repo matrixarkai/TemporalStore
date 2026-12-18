@@ -1218,7 +1218,7 @@ class AdapterTest(unittest.TestCase):
 
         backend = TableValueBackend("grpc://example.test", "kvcache", 5, 2, 0)
         self.addCleanup(backend.close)
-        keys = [Key("first"), Key("second")]
+        keys = [Key("first"), Key("second"), Key("overflow")]
         for key in keys:
             key.model_name, key.kv_rank = "fixture/model", 0
         tensor_bytes = 8 * 1024 * 1024
@@ -1227,15 +1227,17 @@ class AdapterTest(unittest.TestCase):
         success = pb.CommandResponse(status=pb.Status(ok=True), count=1)
         client = Mock()
         client.iter_batch_responses.side_effect = [
-            iter([(0, success)]), iter([(0, success)]),
+            iter([(0, success), (1, success)]), iter([(0, success)]),
         ]
+        chunks = [(key, tensor) for key in keys[:2]] + [(keys[2], memoryview(b"x"))]
         with patch.object(backend, "_table", return_value=client):
-            self.assertEqual(list(backend.iter_store_results([(key, tensor) for key in keys])),
-                             [(0, True), (1, True)])
+            self.assertEqual(list(backend.iter_store_results(chunks)),
+                             [(0, True), (1, True), (2, True)])
         sent = [call.args[0] for call in client.iter_batch_responses.call_args_list]
-        self.assertEqual([len(batch) for batch in sent], [1, 1])
-        self.assertTrue(all(isinstance(batch[0], CacheInsert) and batch[0].value.nbytes == tensor_bytes
-                            for batch in sent))
+        self.assertEqual([len(batch) for batch in sent], [2, 1])
+        self.assertTrue(all(isinstance(command, CacheInsert) for command in sent[0]))
+        self.assertEqual([command.value.nbytes for command in sent[0]],
+                         [tensor_bytes, tensor_bytes])
 
     def test_direct_grpc_load_batches_bound_reply_bytes(self):
         from lmcache_temporalstore.kv import ValueBackend

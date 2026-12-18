@@ -92,6 +92,33 @@ pub(super) struct ContextDirtyEntry {
     pub(super) mark_count: u64,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static TRACE_WAL_PLACEMENT_SEQUENCE_ORDER: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn serialize_wal_placements<S>(
+    placements: &BTreeMap<u64, WalResidentBlock>, serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    if !serializer.is_human_readable() && TRACE_WAL_PLACEMENT_SEQUENCE_ORDER.with(std::cell::Cell::get) {
+        use serde::ser::SerializeMap as _;
+        let mut entries = placements.iter().collect::<Vec<_>>();
+        entries.sort_unstable_by_key(|(object_id, placement)|
+            (placement.log_id, placement.sequence, **object_id));
+        let mut map = serializer.serialize_map(Some(entries.len()))?;
+        for (object_id, placement) in entries {
+            map.serialize_entry(object_id, placement)?;
+        }
+        return map.end();
+    }
+    serde::Serialize::serialize(placements, serializer)
+}
+
 /// Where a WAL-resident block's bytes are: the log id of the record carrying it, and that
 /// record's sequence (which is what log reclaim reasons about).
 #[derive(Debug, Default, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -323,6 +350,7 @@ pub(super) struct ShardState {
     /// id and looks for the object inside it, so a reclaimed record or a superseded block simply
     /// is not found, and the read falls through exactly as it did before this existed.
     #[serde(default)]
+    #[cfg_attr(test, serde(serialize_with = "serialize_wal_placements"))]
     pub(super) wal_resident_blocks: BTreeMap<u64, WalResidentBlock>,
     /// Routing buckets whose derived runtime flags may be stale, so a write can refresh the
     /// buckets it touched instead of sweeping the shard.
@@ -3369,7 +3397,8 @@ pub(super) struct ObjectSlots {
     /// Bit `i` set means slot `i` holds an id.
     ///
     /// INLINE FOR THE FIRST 64 SLOTS, which is every bucket this range produces: the measured
-    /// distribution is p50 39 and MAX 52 objects a bucket at 40,000 records. A `Vec` here
+    /// distribution, over `engine::tests::blocks_per_bucket`'s routed-key fixture, is p50 39 and
+    /// MAX 50 objects a bucket at 40,000 records (#1981). A `Vec` here
     /// would cost a second allocation AND widen the struct by three words, and that widening
     /// is paid once a BUCKET while the saving is paid once a SLOT -- so on the legacy
     /// whole-keyspace range, where every key gets a bucket of its own, a `Vec` bitmap would
@@ -4203,7 +4232,8 @@ pub(super) enum BlockIndexMap {
     /// `end_routing_bucket` to the whole `u32` keyspace, which gives EVERY KEY A BUCKET OF ITS OWN
     /// BY CONSTRUCTION, so 100% of buckets were single-block and the arm was free of charge there.
     /// #1973 made 1023 the shipped default. At 1,024 buckets the same routed keys FILL them --
-    /// measured 4.510% single-block at 4,000 records and 0.000% at 40,000, p50 39 and MAX 52 -- so
+    /// measured (`engine::tests::blocks_per_bucket`'s routed-key fixture) 5.273% single-block at
+    /// 4,000 records and 0.000% at 40,000, p50 39 and MAX 50 (#1981) -- so
     /// the inline width became a toll on 95.5% to 100% of buckets that could never use it.
     ///
     /// AND WHY BOXING RATHER THAN DROPPING THE ARM ALTOGETHER, which recovers the identical 24-byte

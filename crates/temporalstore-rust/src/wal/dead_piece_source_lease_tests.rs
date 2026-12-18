@@ -139,7 +139,7 @@ impl LocalWriteAheadLogStore {
         frontier: u64,
     ) -> Result<(usize, u64), WriteAheadLogError> {
         let root = self.inner.root.clone();
-        let paths = wal_segment_pieces(&root, shard_id)
+        let paths = wal_segments(&root, shard_id)
             .into_iter()
             .filter_map(|piece| piece.starts_at.map(|base| (base, piece.path)))
             .collect::<BTreeMap<u64, PathBuf>>();

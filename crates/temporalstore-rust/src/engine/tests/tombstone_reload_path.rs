@@ -188,6 +188,7 @@ fn seed_and_unload(dir: &std::path::Path) -> (BTreeSet<Vec<u8>>, Vec<u8>) {
 /// rust-internal: drives a real unload/reload and reads the load-path counters
 #[test]
 fn a_reload_of_a_store_this_binary_wrote_reads_the_index_rather_than_replaying() {
+    let _index_load_path_counts_lock = crate::engine::persistence::index_load_path_counts_test_lock();
     let dir = tempfile::tempdir().expect("tempdir");
     let (expected, victim) = seed_and_unload(dir.path());
 
@@ -251,6 +252,7 @@ fn a_reload_of_a_store_this_binary_wrote_reads_the_index_rather_than_replaying()
 /// rust-internal: rewrites the stored stamp, then drives a real reload
 #[test]
 fn a_reload_after_the_stamp_bump_replays_rather_than_reading_the_index() {
+    let _index_load_path_counts_lock = crate::engine::persistence::index_load_path_counts_test_lock();
     let dir = tempfile::tempdir().expect("tempdir");
     let (expected, victim) = seed_and_unload(dir.path());
 

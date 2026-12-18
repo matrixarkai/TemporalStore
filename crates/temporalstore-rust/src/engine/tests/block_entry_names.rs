@@ -1174,6 +1174,7 @@ fn a_container_cannot_fill_the_pool_the_kinds_are_interned_in() {
 /// that could not possibly decompress. A guard that ran after the decode would report the garbage.
 #[test]
 fn a_store_stamped_with_the_wrong_struct_version_is_refused_before_it_is_decoded() {
+    let _index_load_path_counts_lock = crate::engine::persistence::index_load_path_counts_test_lock();
     use crate::engine::{
         decode_index_bytes, serialize_index_stamped, SHARD_INDEX_FORMAT_VERSION,
     };

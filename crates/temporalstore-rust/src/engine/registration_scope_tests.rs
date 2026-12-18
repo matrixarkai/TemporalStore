@@ -26,6 +26,43 @@ fn empty_retirement_scan_visits_each_registration_once() {
 }
 
 #[test]
+fn a_contended_logical_cell_declines_instead_of_blocking() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocks = crate::block_store::BlockStore::new(dir.path().join("blocks"));
+    let wal = LocalWriteAheadLogStore::new(dir.path().join("wal"));
+    register_at(&blocks, 1, 1, None, 10, 10, &wal);
+    let retained = std::collections::HashSet::new();
+    let candidates = unreferenced_registrations(&blocks, 1, &wal, &retained);
+    assert_eq!(candidates.len(), 1);
+
+    let cell = logical_cell(blocks.store_id(), 1).expect("register_at creates the cell");
+    let (holder_ready_tx, holder_ready_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let _guard = cell.lock().unwrap();
+        holder_ready_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    holder_ready_rx.recv().unwrap();
+
+    // Contended: declines the whole chunk instead of blocking, and leaves the registration
+    // exactly as it was for the caller to retry on a later dump. `registration_count` itself
+    // takes the same logical-cell lock the holder thread is still holding here, so it is read
+    // only after the holder releases -- the decline already fixed the count by this point, so
+    // checking it before or after release proves the same thing without deadlocking on the
+    // verification helper.
+    assert!(!try_retire_unchanged_registrations(&blocks, 1, &candidates));
+
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    assert_eq!(registration_count(&blocks, 1), 1);
+
+    // Uncontended: the same chunk now retires normally.
+    assert!(try_retire_unchanged_registrations(&blocks, 1, &candidates));
+    assert_eq!(registration_count(&blocks, 1), 0);
+}
+
+#[test]
 fn checkpoint_retirement_preserves_replacements_collisions_and_other_logs() {
     let dir = tempfile::tempdir().unwrap();
     let blocks = crate::block_store::BlockStore::new(dir.path().join("blocks"));

@@ -164,6 +164,8 @@ impl ObjectRows {
         match self {
             Self::Flat(rows) => {
                 let mut captured = ObjectTable::new();
+                // Nothing to match against an empty table: skip the walk over `keys`.
+                if rows.is_empty() { return Self::Flat(captured); }
                 for key in keys {
                     if captured.contains_key(key) { continue; }
                     if let Some((canonical, slot)) = rows.get_key_value(key) {
@@ -175,6 +177,10 @@ impl ObjectRows {
             Self::String { bounds, rows, unverified } => {
                 let mut captured = FiledStringRows::default();
                 let mut pending = BTreeSet::new();
+                // Nothing to match against an empty table: skip the walk over `keys`.
+                if rows.is_empty() {
+                    return Self::String { bounds: *bounds, rows: captured, unverified: pending };
+                }
                 for key in keys {
                     let routed = block_routing_bucket(key, bounds.0, bounds.1);
                     if captured.get_key_value(key, routed).is_some() { continue; }

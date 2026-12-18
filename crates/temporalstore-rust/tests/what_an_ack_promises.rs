@@ -194,6 +194,92 @@ fn log_ids(root: &Path) -> HashSet<u64> {
         .collect()
 }
 
+#[test]
+fn async_conditional_strings_recover_from_one_copy_in_the_wal() {
+    use temporalstore_rust::{types::StringSetCondition, CommandResponse};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let engine = open_engine(root);
+    engine.load_shard(1);
+    let status = engine.set_config(SetConfigRequest {
+        shard_id: 1,
+        config: Config {
+            version: 2,
+            async_storage: true,
+            ..Config::default()
+        },
+    });
+    assert!(status.ok, "{status:?}");
+    let response = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::StringSetEx {
+            key: "existing".into(),
+            value: vec![1],
+            ttl_ms: 600_000,
+        },
+    });
+    assert!(response.status.ok, "{:?}", response.status);
+
+    // The independent scanner must see the buffered setup before measuring the batch.
+    engine.write_ahead_log_store().flush(1).unwrap();
+    let before = log_ids(root);
+    let keys = ["existing", "new"];
+    let value = vec![42; 1024 * 1024];
+    let response = engine.batch_execute(BatchExecuteRequest {
+        shard_id: 1,
+        commands: keys
+            .into_iter()
+            .zip([StringSetCondition::IfExists, StringSetCondition::IfNotExists])
+            .map(|(key, condition)| Command::StringSetConditional {
+                key: key.into(),
+                value: value.clone(),
+                ttl_ms: None,
+                condition,
+                return_old: false,
+                keep_ttl: false,
+            })
+            .collect(),
+    });
+    assert!(response.status.ok, "{response:?}");
+    engine.write_ahead_log_store().flush(1).unwrap();
+    let carried = carried_since(root, &before);
+    assert_eq!(carried.records, 1);
+    assert_eq!(carried.records_with_an_operation, 0);
+    assert_eq!(carried.blocks_in_the_record, keys.len());
+    assert_eq!(carried.results_with_no_way_back, 0);
+    drop(engine);
+
+    let recovered = tempfile::tempdir().unwrap();
+    let source_wals = root.join("indexes/wals");
+    let target_wals = recovered.path().join("indexes/wals");
+    std::fs::create_dir_all(&target_wals).unwrap();
+    for entry in std::fs::read_dir(source_wals).unwrap() {
+        let entry = entry.unwrap();
+        if entry.path().extension().is_some_and(|extension| extension == "bin") {
+            std::fs::copy(entry.path(), target_wals.join(entry.file_name())).unwrap();
+        }
+    }
+    let engine = open_engine(recovered.path());
+    engine.load_shard(1);
+    for key in keys {
+        let read = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringGet { key: key.into() },
+        });
+        assert!(read.status.ok, "{:?}", read.status);
+        assert!(
+            matches!(read.response, CommandResponse::Bytes { value: Some(bytes) } if bytes == value)
+        );
+        let ttl = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::CommonTtl { key: key.into() },
+        });
+        assert!(ttl.status.ok, "{:?}", ttl.status);
+        assert!(matches!(ttl.response, CommandResponse::Integer { value: -1 }));
+    }
+}
+
 /// What the records appended since `before` carry.
 fn carried_since(root: &Path, before: &HashSet<u64>) -> Carried {
     let records = log_store(root)
@@ -232,10 +318,12 @@ fn carried_since(root: &Path, before: &HashSet<u64>) -> Carried {
             if item.deleted {
                 counts.results_stating_a_removal += 1;
             }
-            if item.ttl.is_some() {
+            let states_expiry = item.ttl.is_some()
+                || (item.meta && item.kind == "object" && item.address.is_none() && !item.deleted);
+            if states_expiry {
                 counts.results_stating_a_deadline += 1;
             }
-            let states_itself = carries_bytes || item.deleted || item.ttl.is_some();
+            let states_itself = carries_bytes || item.deleted || states_expiry;
             if !states_itself && item.address.is_some() {
                 counts.results_naming_only_an_address += 1;
             }
