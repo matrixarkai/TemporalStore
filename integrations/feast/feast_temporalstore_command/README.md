@@ -182,6 +182,28 @@ memory for online reads, serving, and a repeat write of the first batch. The
 allocation probes run after the latency and write-counter measurements. They
 measure client Python heap peaks and exclude native allocations and server memory.
 
+Use `integrations/feast/benchmarks/bench_http_gateway.py` with `--direct`,
+`--gateway`, and `--cases` to compare public Feast HTTP operations. The case
+file is a JSON array. Each case supplies `method`, `path`, and expected
+`status`, with optional `json`, `headers`, `match_body`, and `route` (the
+OpenAPI path template for a parameterized URL). Use repeatable requests on an
+isolated Feast project because the benchmark sends each case to both URLs.
+It checks OpenAPI parity, reports operations without success cases, and
+writes JSON Lines with request and decoded response body sizes and latency. With
+`--allocation-samples`, it also reports HTTP client Python heap peaks.
+
+A minimal `cases.json` measures the health route and checks that the body matches.
+
+```json
+[{"method": "GET", "path": "/health", "status": 200, "match_body": true}]
+```
+
+```bash
+python integrations/feast/benchmarks/bench_http_gateway.py \
+  --direct http://127.0.0.1:6566 --gateway http://127.0.0.1:17103 \
+  --cases cases.json --allocation-samples 5
+```
+
 For configuration-specific measurements and reproduction commands, use the
 [benchmark guide](../../../docs/feast_online_store_benchmark.md). Published results
 apply to their recorded workloads; they do not establish that every Feast API is
