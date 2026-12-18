@@ -323,7 +323,7 @@ class TableFeastClient(TemporalStoreClient):
         return await self._read_projection_batches_async(keys, fields, self._read_projection_async, _BinaryProjectionRows)
 
     async def _read_projection_async(self, group, decode=None):
-        project = getattr(type(self._table), "project_async", None)
+        project = getattr(type(self._table), "batch_project_async", None)
         if project is not None:
             responses = await project(self._table, group)
 
@@ -622,7 +622,7 @@ class _ProxyGrpcCommands:
     def batch_execute(self, commands):
         return self._table.batch_execute(self._proxy_commands(commands))
 
-    async def project_async(self, commands):
+    async def batch_project_async(self, commands):
         return await self._table.batch_project_async(commands)
 
     def batch_write_failures(self, commands):
@@ -660,7 +660,7 @@ class _DirectGrpcCommands:
     def batch_execute(self, commands):
         return self._run(commands, acknowledge_only=False)
 
-    async def project_async(self, commands):
+    async def batch_project_async(self, commands):
         response = await self._client.batch_project_async(self._shard_id, commands)
         return _validated_batch_responses(response, len(commands))
 
