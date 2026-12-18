@@ -120,6 +120,7 @@ class ArmResult:
     void_reason: Optional[str] = None
     write_counters: Optional[Dict[str, int]] = None
     post_dump_counters: Optional[Dict[str, int]] = None
+    peak_python_bytes: Optional[Dict[str, float]] = None
 
 
 def load_average() -> float:
@@ -333,6 +334,22 @@ def temporalstore_record_count(args: argparse.Namespace) -> Optional[int]:
         if shard.get("shard_id") == args.shard_id:
             return shard.get("total_records")
     return None
+
+
+def measure_python_peaks(call, check, samples: int) -> float:
+    import tracemalloc
+
+    peaks = []
+    for _ in range(samples):
+        tracemalloc.start()
+        try:
+            result = call()
+            peaks.append(tracemalloc.get_traced_memory()[1])
+        finally:
+            tracemalloc.stop()
+        check(result)
+        del result
+    return statistics.median(peaks)
 
 
 def temporalstore_write_counters(args: argparse.Namespace) -> Dict[str, int]:
@@ -723,6 +740,43 @@ def run_arm(
             raise RuntimeError(f"Write counters decreased after the dump: {post_dump_counters}")
         post_dump_counters["feature_bytes"] = write_counters["feature_bytes"]
 
+    peak_python_bytes = None
+    if args.allocation_samples:
+        entity_ids = [hot[index % len(hot)] for index in range(args.batch)]
+        entities = [{"eid": index} for index in entity_ids]
+        keys = [
+            EntityKeyProto(join_keys=["eid"], entity_values=[ValueProto(int64_val=index)])
+            for index in entity_ids
+        ]
+        point = keys[:1]
+        replay_rows = rows[:args.write_batch]
+
+        def check_online_read(result, count):
+            if len(result) != count or any(values is None for _, values in result):
+                raise RuntimeError(f"{arm}: incomplete online read during allocation sampling")
+
+        def check_serving(result):
+            values = result[feature_names[0]]
+            if len(values) != len(entities) or any(value is None for value in values):
+                raise RuntimeError(f"{arm}: incomplete serving result during allocation sampling")
+
+        peak_python_bytes = {
+            "online_read (point)": measure_python_peaks(
+                lambda: read(point), lambda result: check_online_read(result, 1), args.allocation_samples
+            ),
+            f"online_read (batch of {len(keys)})": measure_python_peaks(
+                lambda: read(keys), lambda result: check_online_read(result, len(keys)), args.allocation_samples
+            ),
+            f"get_online_features ({len(keys)} rows)": measure_python_peaks(
+                lambda: store.get_online_features(features=refs, entity_rows=entities).to_dict(),
+                check_serving, args.allocation_samples,
+            ),
+            f"online_write_batch replay ({len(replay_rows)} rows)": measure_python_peaks(
+                lambda: provider.online_write_batch(config, view, replay_rows, None),
+                lambda _: None, args.allocation_samples,
+            ),
+        }
+
     # The fixture knows every key it wrote. Delete those keys directly on the
     # command-surface arms, then verify the server's own record count fell.
     records_before = (
@@ -789,6 +843,7 @@ def run_arm(
         write_seconds=write_seconds,
         write_counters=write_counters,
         post_dump_counters=post_dump_counters,
+        peak_python_bytes=peak_python_bytes,
         batch_n=args.batch,
     )
 
@@ -856,6 +911,15 @@ def render(
                             f"| {window} | {counters['feature_bytes']:,} | {counters['wal_bytes']:,} | "
                             f"{counters['wal_writes']:,} | {counters['block_bytes']:,} | {ratio:.2f}x |"
                         )
+        if args.allocation_samples:
+            lines.extend([
+                "",
+                f"| store | operation | median peak traced Python bytes ({args.allocation_samples} samples) |",
+                "|---|---|---:|",
+            ])
+            for r in group:
+                for name, size in (r.peak_python_bytes or {}).items():
+                    lines.append(f"| {r.store_label} | {name} | {size:,.0f} |")
         if args.concurrency > 1:
             lines.extend([
                 "",
@@ -903,6 +967,10 @@ def main() -> int:
         "--skip-dedup", action="store_true",
         help="Disable timestamp deduplication on Redis and TemporalStore for ordered loads",
     )
+    parser.add_argument(
+        "--allocation-samples", type=int, default=0,
+        help="Sample per-operation Python peak memory after latency and write-counter measurements",
+    )
     parser.add_argument("--skip-teardown", action="store_true")
     parser.add_argument(
         "--write-amplification", action="store_true",
@@ -940,6 +1008,8 @@ def main() -> int:
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
 
+    if args.allocation_samples < 0:
+        parser.error("--allocation-samples must be nonnegative")
     if args.concurrency < 1 or args.reads < 1 or args.batch < 1 or args.hot < 1:
         parser.error("concurrency, reads, batch and hot must be positive")
     if args.key_ttl_seconds < 0:
