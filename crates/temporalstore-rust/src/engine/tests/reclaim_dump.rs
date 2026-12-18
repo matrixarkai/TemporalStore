@@ -904,7 +904,6 @@ fn dump_registration_retirement_keeps_frames_in_released_buckets() {
 }
 
 #[test]
-#[ignore = "FINDING: a completing dump retires the deleted key's registration BEFORE it appends its bucket records (finish_checkpoint_wal_retirements runs ahead of the record append in create_bucket_dump_manifest_with_completion), so a failed append leaves the retirement applied and the two counts read 0 after the failure. Run by hand with --ignored. Follow-up: retire-registrations-after-the-dump-records-are-durable"]
 fn failed_dump_publication_keeps_registration_retirements_pending() {
     let dir = tempfile::tempdir().unwrap();
     let engine = reclaim_dump_engine(dir.path(), "retire-failure");
@@ -927,7 +926,7 @@ fn failed_dump_publication_keeps_registration_retirements_pending() {
     assert!(failed.is_err(), "CONTROL: the injected append failure did not fail the dump");
     assert_eq!(bucket_record_count(&engine), 0, "a failed dump left a bucket record");
     assert_eq!(recorded_frontier(&engine), 0, "a failed dump recorded a frontier");
-    // FINDING: these two read 0 after the failure, because the retirement ran before the append.
+    // Neither registration map is allowed to retire before publication succeeds.
     assert_eq!(engine.registration_count_for_test(RECLAIM_DUMP_SHARD), 1);
     assert_eq!(engine.wal_resident_block_count(RECLAIM_DUMP_SHARD), 1);
     // The retry publishes, and only then is the retirement due.
@@ -935,6 +934,16 @@ fn failed_dump_publication_keeps_registration_retirements_pending() {
     assert!(bucket_record_count(&engine) > 0, "the retry wrote no bucket record");
     assert_eq!(engine.registration_count_for_test(RECLAIM_DUMP_SHARD), 0);
     assert_eq!(engine.wal_resident_block_count(RECLAIM_DUMP_SHARD), 0);
+    drop(engine);
+
+    let reopened = reclaim_dump_engine(dir.path(), "retire-failure");
+    reopened.load_shard(RECLAIM_DUMP_SHARD);
+    reopened.cache().invalidate_shard(RECLAIM_DUMP_SHARD).unwrap();
+    let deleted = reopened.execute(ExecuteRequest {
+        shard_id: RECLAIM_DUMP_SHARD, command: Command::StringGet { key: "gone".into() },
+    });
+    assert!(deleted.status.ok, "{deleted:?}");
+    assert_eq!(deleted.response, CommandResponse::Bytes { value: None });
 }
 
 #[test]
