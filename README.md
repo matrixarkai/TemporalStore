@@ -224,6 +224,13 @@ authentication, validation, and provider capabilities. For remote access,
 deploy the gateway behind your HTTPS ingress and keep its upstream on the private
 network. The native datanode HTTP and gRPC listeners remain available on their own ports.
 
+A local comparison using TemporalStore for online features and Qdrant for vector
+search exercised all 12 operations in the fixture's Feast OpenAPI schema.
+Across successful cases, median request and response body sizes and median peak
+Python client memory matched direct Feast. Median latency through the gateway
+was 0.25 ms higher for online features and 0.15–0.44 ms higher for the two search
+routes. [HTTP benchmark runner](integrations/feast/benchmarks/bench_http_gateway.py)
+
 ### Choose a Feast materialization path
 
 Use the [native provider guide](integrations/feast/feast_temporalstore_command/README.md)
