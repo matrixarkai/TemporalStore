@@ -3291,6 +3291,12 @@ impl DataNodeRuntime {
         }))
     }
 
+    /// Whether shared hash rows can be executed without expanding their field names.
+    pub fn supports_packed_hash_writes(&self) -> bool {
+        self.inner.shared_wal_sink.get().is_none() && crate::wal::wal_data_only_enabled()
+    }
+
+
     fn batch_execute_shared_hash_rows(
         &self,
         request: BatchHashMultiSetRequest,
@@ -3317,11 +3323,7 @@ impl DataNodeRuntime {
             .collect::<BTreeSet<_>>()
             .len()
             == request.fields.len();
-        let shared_wal_sink = self.inner.shared_wal_sink.get();
-        if shared_wal_sink.is_none()
-            && crate::wal::wal_data_only_enabled()
-            && unique_fields
-        {
+        if self.supports_packed_hash_writes() && unique_fields {
             let (response, _applied_keys) =
                 self.inner.engine.batch_execute_shared_hash_rows(request);
             return SharedWriteExecution::Compact(response);

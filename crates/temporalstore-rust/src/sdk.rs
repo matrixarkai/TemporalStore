@@ -61,6 +61,14 @@ pub trait TemporalStoreSdkExecutor: Send + Sync + 'static {
         types::BatchExecuteResponse { status, responses }
     }
 
+    /// Return the untouched request when the executor cannot use the packed writer.
+    fn batch_hash_multi_set_ack_sdk(
+        &self,
+        request: v1::SharedHashBatchSetRequest,
+    ) -> Result<types::BatchWriteResponse, v1::SharedHashBatchSetRequest> {
+        Err(request)
+    }
+
     fn open_table_sdk(&self, _request: v1::OpenTableRequest) -> v1::OpenTableResponse {
         v1::OpenTableResponse {
             status: Some(error_status(
@@ -300,18 +308,7 @@ impl TemporalStoreTonicAdapter {
         })
         .await
         .map_err(|_| TonicStatus::internal("batch execution failed"))?;
-        if let Some(count) = acknowledge_count {
-            if response.status.ok && response.responses.len() == count
-                && response.responses.iter().all(|entry| entry.status.ok)
-            {
-                return Ok(Response::new(v1::BatchExecuteResponse {
-                    status: Some(types_status_to_sdk(response.status)),
-                    acknowledged_count: Some(count as u64),
-                    ..Default::default()
-                }));
-            }
-        }
-        Ok(Response::new(types_batch_response_to_sdk(response)))
+        Ok(Response::new(sdk_batch_reply(response, acknowledge_count)))
     }
 
     async fn execute_hash_projection(
@@ -458,9 +455,17 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
             request.rows.iter().map(|row| row.values.len()),
             0,
         )?;
-        let version = request.load_version;
-        let acknowledge_count = request.acknowledge_only.then_some(request.rows.len());
-        self.execute_batch_with(move || {
+        let executor = Arc::clone(&self.executor);
+        let response = tokio::task::spawn_blocking(move || {
+            let acknowledge_count = request.acknowledge_only.then_some(request.rows.len());
+            let request = if let Some(count) = acknowledge_count {
+                match executor.batch_hash_multi_set_ack_sdk(request) {
+                    Ok(response) => return shared_hash_ack_response(response, count),
+                    Err(request) => request,
+                }
+            } else {
+                request
+            };
             let commands = request.rows.into_iter().map(|row| {
                 let entries = request.fields.iter().cloned().zip(row.values).collect();
                 match request.ttl_ms {
@@ -468,8 +473,16 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
                     None => types::Command::HashMultiSet { key: row.key, entries },
                 }
             }).collect();
-            types::BatchExecuteRequest { shard_id: request.shard_id, commands }
-        }, version, acknowledge_count).await
+            let batch = types::BatchExecuteRequest { shard_id: request.shard_id, commands };
+            let response = match request.load_version {
+                Some(version) => executor.batch_execute_checked_sdk(batch, version),
+                None => executor.batch_execute_sdk(batch),
+            };
+            sdk_batch_reply(response, acknowledge_count)
+        })
+        .await
+        .map_err(|_| TonicStatus::internal("batch execution failed"))?;
+        Ok(Response::new(response))
     }
 
     async fn batch_hash_timestamp_set(
@@ -2007,6 +2020,46 @@ pub fn types_execute_response_to_sdk(response: types::ExecuteResponse) -> v1::Ex
     }
 }
 
+fn sdk_batch_reply(
+    response: types::BatchExecuteResponse,
+    acknowledge_count: Option<usize>,
+) -> v1::BatchExecuteResponse {
+    if let Some(count) = acknowledge_count {
+        if response.status.ok && response.responses.len() == count
+            && response.responses.iter().all(|entry| entry.status.ok)
+        {
+            return v1::BatchExecuteResponse {
+                status: Some(types_status_to_sdk(response.status)),
+                acknowledged_count: Some(count as u64),
+                ..Default::default()
+            };
+        }
+    }
+    types_batch_response_to_sdk(response)
+}
+
+fn shared_hash_ack_response(
+    response: types::BatchWriteResponse,
+    count: usize,
+) -> v1::BatchExecuteResponse {
+    let acknowledged = response.status.ok && response.applied == count && response.errors.is_empty();
+    let responses = if response.status.ok && !acknowledged {
+        let mut rows = vec![types_command_response_to_sdk(types::CommandResponse::Empty); count];
+        for error in response.errors {
+            rows[error.index].status = Some(types_status_to_sdk(error.status));
+        }
+        rows
+    } else {
+        Vec::new()
+    };
+    v1::BatchExecuteResponse {
+        status: Some(types_status_to_sdk(response.status)),
+        responses,
+        acknowledged_count: acknowledged.then_some(count as u64),
+        ..Default::default()
+    }
+}
+
 pub fn types_batch_response_to_sdk(
     response: types::BatchExecuteResponse,
 ) -> v1::BatchExecuteResponse {
@@ -2282,6 +2335,39 @@ mod tests {
         ClientPreflightRequest, Command, ExecuteRequest, OpenTableRequest, SyncTopologyRequest,
     };
     use super::*;
+
+    #[test]
+    fn packed_hash_ack_preserves_partial_write_errors() {
+        let success = shared_hash_ack_response(
+            types::BatchWriteResponse {
+                status: types::Status::ok(),
+                applied: 3,
+                errors: Vec::new(),
+            },
+            3,
+        );
+        assert_eq!(success.acknowledged_count, Some(3));
+        assert!(success.responses.is_empty());
+
+        let partial = shared_hash_ack_response(
+            types::BatchWriteResponse {
+                status: types::Status::ok(),
+                applied: 2,
+                errors: vec![types::BatchWriteError {
+                    index: 1,
+                    status: types::Status::error("invalid_key", "test failure"),
+                }],
+            },
+            3,
+        );
+        assert_eq!(partial.acknowledged_count, None);
+        assert!(partial.status.unwrap().ok);
+        assert_eq!(partial.responses.len(), 3);
+        assert_eq!(partial.responses[1].status.as_ref().unwrap().code, "invalid_key");
+        assert!(partial.responses[0].status.as_ref().unwrap().ok);
+        assert!(partial.responses[2].status.as_ref().unwrap().ok);
+    }
+
 
     #[test]
     fn binary_responses_preserve_empty_and_missing_values() {
