@@ -189,6 +189,15 @@ class ResponseDecodingTest(unittest.TestCase):
         expected = b"".join(_wire._text_field(number, name) for number in (2, 3) for name in names)
         self.assertEqual(_wire.encode_get_request(0, names, names), expected)
 
+    def test_projection_cells_decode_across_two_byte_length_boundaries(self):
+        field = _wire._bytes_field
+        values = [b"x" * size for size in (125, 126, 127, 128, 129, 258, 4096, 16380, 16383, 16384)]
+        row = b"".join(field(1, field(1, value)) for value in values)
+        self.assertEqual(_wire.decode_get_response(field(2, row))["rows"], [values])
+        for malformed in (b"\x0a\x80\x01", field(1, b"\x0a\x80\x01") + b"x"):
+            with self.subTest(malformed=malformed), self.assertRaises(_wire.WireError):
+                _wire.decode_get_response(field(2, malformed))
+
     def test_cell_framing_preserves_missing_empty_and_last_value(self):
         field = _wire._bytes_field
         large = b"x" * 4096

@@ -331,6 +331,15 @@ def _decode_cells(buf: bytes, start: int, stop: int) -> List[Optional[bytes]]:
             if cell_stop > stop:
                 raise WireError("field runs past the end")
             offset = cell_stop
+        elif (
+            offset + 2 < stop and buf[offset] == 10
+            and buf[offset + 1] >= 128 and (high := buf[offset + 2]) < 128
+        ):
+            cell_start = offset + 3
+            cell_stop = cell_start + ((buf[offset + 1] & 127) | (high << 7))
+            if cell_stop > stop:
+                raise WireError("field runs past the end")
+            offset = cell_stop
         else:
             if reader is None:
                 reader = _Reader(buf, offset, stop)
@@ -351,6 +360,12 @@ def _decode_cells(buf: bytes, start: int, stop: int) -> List[Optional[bytes]]:
         if 2 <= size <= 129 and buf[cell_start] == 10 and buf[cell_start + 1] == size - 2:
             cells.append(buf[cell_start + 2:cell_stop])
             continue
+        if 131 <= size <= 16386 and buf[cell_start] == 10:
+            # A single value with a two-byte length occupies three header bytes.
+            length = size - 3
+            if buf[cell_start + 1] == (128 | (length & 127)) and buf[cell_start + 2] == length >> 7:
+                cells.append(buf[cell_start + 3:cell_stop])
+                continue
         cell = _Reader(buf, cell_start, cell_stop)
         value: Optional[bytes] = None
         if buf[cell_start] == 10:
