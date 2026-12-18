@@ -748,6 +748,7 @@ struct CachedGrpcPrimaryRoute {
     channel: std::sync::OnceLock<tonic::transport::Channel>,
     read_streams: [tokio::sync::Mutex<Option<protobuf_transport::PointReadStream>>; 4],
     read_stream_unsupported: std::sync::atomic::AtomicBool,
+    write_ack_unsupported: std::sync::atomic::AtomicBool,
 }
 
 impl CachedGrpcPrimaryRoute {
@@ -757,6 +758,7 @@ impl CachedGrpcPrimaryRoute {
             channel: std::sync::OnceLock::new(),
             read_streams: Default::default(),
             read_stream_unsupported: Default::default(),
+            write_ack_unsupported: Default::default(),
         }
     }
 }

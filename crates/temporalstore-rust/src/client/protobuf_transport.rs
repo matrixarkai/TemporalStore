@@ -297,7 +297,7 @@ impl TemporalStoreTable {
             tokio::time::Instant::now() + Duration::from_millis(self.client.inner.options.io_timeout_ms)
         });
         let reply = self
-            .execute_protobuf_batches(&commands, &routing, 0, usize::MAX, false, deadline, None)
+            .execute_protobuf_batches(&commands, &routing, 0, usize::MAX, false, deadline, None, false)
             .await?;
         let responses = reply
             .responses
@@ -500,8 +500,9 @@ impl TemporalStoreTable {
         trace_id: u64,
         response_limit: usize,
         preserve_unrouted_reads: bool,
+        acknowledge_only: bool,
     ) -> Result<ProtobufBatchExecuteReply, ClientError> {
-        self.execute_protobuf_batches(commands, routing, trace_id, response_limit, preserve_unrouted_reads, None, None)
+        self.execute_protobuf_batches(commands, routing, trace_id, response_limit, preserve_unrouted_reads, None, None, acknowledge_only)
             .await
     }
 
@@ -511,7 +512,7 @@ impl TemporalStoreTable {
         fields: &[String],
         response_limit: usize,
     ) -> Result<ProtobufBatchExecuteReply, ClientError> {
-        self.execute_protobuf_batches(&[], keys, 0, response_limit, true, None, Some(fields)).await
+        self.execute_protobuf_batches(&[], keys, 0, response_limit, true, None, Some(fields), false).await
     }
 
     async fn execute_protobuf_batches(
@@ -523,6 +524,7 @@ impl TemporalStoreTable {
         preserve_unrouted_reads: bool,
         deadline: Option<tokio::time::Instant>,
         projection: Option<&[String]>,
+        acknowledge_only: bool,
     ) -> Result<ProtobufBatchExecuteReply, ClientError> {
         if routing.is_empty() {
             return Ok(ProtobufBatchExecuteReply {
@@ -547,7 +549,7 @@ impl TemporalStoreTable {
         };
         let shard_batches = stream::iter(groups).map(|group| async move {
             let mut result = if let Some(route) = &group.route {
-                self.execute_protobuf_shard_batch(route, &group, commands, trace_id, projection.map(|fields| (routing, fields)))
+                self.execute_protobuf_shard_batch(route, &group, commands, trace_id, projection.map(|fields| (routing, fields)), acknowledge_only)
                     .await
             } else {
                 Ok(ProtobufBatchExecuteReply {
@@ -579,7 +581,7 @@ impl TemporalStoreTable {
                         let Some(route) = group_route else {
                             return Err((ClientError::Status("shard has no gRPC primary".into()), true));
                         };
-                        self.execute_protobuf_shard_batch(&route, &group, commands, trace_id, projection.map(|fields| (routing, fields))).await
+                        self.execute_protobuf_shard_batch(&route, &group, commands, trace_id, projection.map(|fields| (routing, fields)), acknowledge_only).await
                     }).await;
                     result = attempt.unwrap_or_else(|_| {
                         Err((ClientError::Status("gRPC read deadline expired during leader election".into()), false))
@@ -593,6 +595,8 @@ impl TemporalStoreTable {
         futures_util::pin_mut!(shard_batches);
         let mut response_bytes = 0usize;
         let mut reply_too_large = false;
+        let mut acknowledged = 0usize;
+        let mut success_response = None;
         while let Some((group, result)) = shard_batches.next().await {
             // Drain every dispatched shard even when the aggregate reply cannot
             // fit, so the reply size does not determine which writes execute.
@@ -602,17 +606,38 @@ impl TemporalStoreTable {
             let (status, responses) = match result {
                 Ok(result) => {
                     reply.topology_version = reply.topology_version.max(result.topology_version);
-                    let status = result
-                        .status
-                        .unwrap_or_else(|| incomplete_batch(group.read_only));
-                    let status = if result.responses.len() == group.positions.len()
-                        || (result.responses.is_empty() && !status.ok)
-                    {
-                        status
+                    if let Some(count) = result.acknowledged_count {
+                        if acknowledge_only && count == group.positions.len() as u64
+                            && result.responses.is_empty()
+                            && result.status.as_ref().is_some_and(|status| status.ok)
+                        {
+                            acknowledged += group.positions.len();
+                            // Keep ordered successes available if a different shard refuses.
+                            let success = success_response.get_or_insert_with(|| Bytes::from(
+                                v1::CommandResponse {
+                                    status: Some(protobuf_status("ok", "")),
+                                    ..Default::default()
+                                }.encode_to_vec(),
+                            ));
+                            for index in group.positions {
+                                reply.responses[index] = success.clone();
+                            }
+                            continue;
+                        }
+                        (protobuf_status("write_outcome_unknown", "invalid datanode write acknowledgement"), Vec::new())
                     } else {
-                        incomplete_batch(group.read_only)
-                    };
-                    (status, result.responses)
+                        let status = result
+                            .status
+                            .unwrap_or_else(|| incomplete_batch(group.read_only));
+                        let status = if result.responses.len() == group.positions.len()
+                            || (result.responses.is_empty() && !status.ok)
+                        {
+                            status
+                        } else {
+                            incomplete_batch(group.read_only)
+                        };
+                        (status, result.responses)
+                    }
                 }
                 Err(error) => (
                     protobuf_status(crate::sdk::client_error_code(&error), error.to_string()),
@@ -648,7 +673,13 @@ impl TemporalStoreTable {
                 reply.responses[index] = response;
             }
         }
-        if reply_too_large {
+        if acknowledged == routing.len() {
+            reply.acknowledged_count = Some(acknowledged as u64);
+            reply.responses.clear();
+        } else if reply_too_large || response_bytes.saturating_add(
+            acknowledged.saturating_mul(success_response.as_ref().map_or(0, |success| success.len() + 8))
+        ) > response_limit.saturating_sub(1024) {
+            reply.responses.clear();
             reply.status = Some(protobuf_status(
                 "resource_exhausted",
                 "batch reply exceeds message limit after executing commands",
@@ -750,6 +781,7 @@ impl TemporalStoreTable {
         commands: &[Bytes],
         trace_id: u64,
         projection: Option<(&[(&str, bool)], &[String])>,
+        acknowledge_only: bool,
     ) -> Result<ProtobufBatchExecuteReply, (ClientError, bool)> {
         let checked = route.route.load_version != 0;
         if let Some((routing, fields)) = projection {
@@ -806,6 +838,16 @@ impl TemporalStoreTable {
             },
             load_version: checked.then_some(route.route.load_version),
         };
+        if acknowledge_only && !route.write_ack_unsupported.load(Ordering::Relaxed) {
+            if let Some(reply) = self.try_send_protobuf(
+                route, request.clone(),
+                "/temporalstore.v1.TemporalStoreService/BatchExecuteForWrite",
+                false, |reply: &ProtobufBatchExecuteReply| reply.status.as_ref(), true,
+            ).await? {
+                return Ok(reply);
+            }
+            route.write_ack_unsupported.store(true, Ordering::Relaxed);
+        }
         self.send_protobuf(
             route,
             request,
@@ -1070,7 +1112,13 @@ mod tests {
             };
             let response = match request.command {
                 Command::StringSet { key, value } => {
-                    assert_eq!(key, "chunk");
+                    assert!(key == "chunk" || key.starts_with("test-key-"));
+                    if value == b"reject" {
+                        return ExecuteResponse {
+                            status: Status::error("refused", "test refusal"),
+                            response: CommandResponse::Bytes { value: None },
+                        };
+                    }
                     CommandResponse::Bytes { value: Some(value) }
                 }
                 Command::StringLen { .. } => CommandResponse::Integer { value: count },
@@ -1241,7 +1289,7 @@ mod tests {
             .collect();
         let routing = [(keys[1].as_str(), true), (keys[0].as_str(), true)];
         let partial = table
-            .execute_routed_protobuf_batch(&commands, &routing, 0, usize::MAX, true)
+            .execute_routed_protobuf_batch(&commands, &routing, 0, usize::MAX, true, false)
             .await
             .unwrap();
         assert_eq!(partial.status.unwrap().code, "no_grpc_primary");
@@ -1254,12 +1302,12 @@ mod tests {
         assert!(replies[1].status.as_ref().unwrap().ok);
         assert_eq!(replies[1].count, 42);
         assert!(table
-            .execute_routed_protobuf_batch(&commands, &routing, 0, usize::MAX, false)
+            .execute_routed_protobuf_batch(&commands, &routing, 0, usize::MAX, false, false)
             .await
             .is_err());
         let mixed = [(keys[1].as_str(), true), (keys[0].as_str(), false)];
         assert!(table
-            .execute_routed_protobuf_batch(&commands, &mixed, 0, usize::MAX, true)
+            .execute_routed_protobuf_batch(&commands, &mixed, 0, usize::MAX, true, false)
             .await
             .is_err());
         let second_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1295,7 +1343,7 @@ mod tests {
         let routing = [routing[0], routing[1], routing[0], routing[1]];
         *rendezvous.0.lock().unwrap() = Some(0);
         let reply = table
-            .execute_routed_protobuf_batch(&both, &routing, 0, usize::MAX, false)
+            .execute_routed_protobuf_batch(&both, &routing, 0, usize::MAX, false, false)
             .await
             .unwrap();
         assert_eq!(rendezvous.0.lock().unwrap().take(), Some(2));
@@ -1310,8 +1358,33 @@ mod tests {
         dispatched.sort_unstable();
         assert_eq!(dispatched, [(75, 17, 2), (76, 23, 2)]);
 
+        let writes = [(keys[1].as_str(), false), (keys[0].as_str(), false)];
+        let command = |index: usize, value: &[u8]| {
+            Bytes::from(v1::Command {
+                kind: Some(v1::command::Kind::StringSet(v1::StringSet {
+                    key: writes[index].0.to_owned(), value: value.to_vec(), ttl_ms: 0,
+                })),
+            }.encode_to_vec())
+        };
+        let reply = table.execute_routed_protobuf_batch(
+            &[command(0, b"v"), command(1, b"v")], &writes, 0, usize::MAX, true, true,
+        ).await.unwrap();
+        assert_eq!(reply.acknowledged_count, Some(2));
+        assert!(reply.responses.is_empty());
+        let reply = table.execute_routed_protobuf_batch(
+            &[command(0, b"v"), command(1, b"reject")], &writes, 0, usize::MAX, true, true,
+        ).await.unwrap();
+        assert!(reply.acknowledged_count.is_none());
+        let statuses: Vec<_> = reply.responses.into_iter().map(|response| {
+            v1::CommandResponse::decode(response).unwrap().status.unwrap().code
+        }).collect();
+        assert_eq!(statuses, ["ok", "refused"]);
+        let mut dispatched = std::mem::take(&mut *batches.lock().unwrap());
+        dispatched.sort_unstable();
+        assert_eq!(dispatched, [(75, 17, 1), (75, 17, 1), (76, 23, 1), (76, 23, 1)]);
+
         let oversized = table
-            .execute_routed_protobuf_batch(&both, &routing, 0, 1024, false)
+            .execute_routed_protobuf_batch(&both, &routing, 0, 1024, false, false)
             .await
             .unwrap();
         assert_eq!(oversized.status.unwrap().code, "resource_exhausted");
