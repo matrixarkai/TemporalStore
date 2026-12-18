@@ -425,6 +425,7 @@ fn a_popped_list_element_does_not_come_back_when_the_index_is_re_derived() {
 /// below correctly while testing nothing.
 #[test]
 fn a_gated_list_comes_back_through_wal_replay() {
+    let _index_load_path_counts_lock = crate::engine::persistence::index_load_path_counts_test_lock();
     println!("\n=== a gated list through WAL replay, no index file ===");
     let dir = tempfile::tempdir().expect("tempdir");
     let blocks = dir.path().join("blocks");

@@ -663,6 +663,8 @@ fn checkpoint_retirement_corpus(deleted: usize, batched: bool) {
     }).status.ok);
     let before = engine.registration_count_for_test(RECLAIM_DUMP_SHARD);
     let old_manifest = engine.create_bucket_dump_manifest(RECLAIM_DUMP_SHARD, []).unwrap();
+    // Capture alone does not store a manifest. Retain the old image for the prune control.
+    engine.store_bucket_dump_manifest(&old_manifest).unwrap();
     let deletes = keys.iter().map(|key| Command::StringDelete { key: key.clone() })
         .chain([Command::CommonDelete { key: "deleted-hash".into() },
             Command::CommonDelete { key: "deleted-set".into() }]).collect::<Vec<_>>();
@@ -685,9 +687,12 @@ fn checkpoint_retirement_corpus(deleted: usize, batched: bool) {
     assert_eq!(engine.wal_resident_block_count(RECLAIM_DUMP_SHARD), before - unreferenced);
     let snapshot = decode_index_bytes(&manifest.index_bytes).unwrap();
     assert_eq!(snapshot.wal_resident_blocks.len(), before - unreferenced);
+    engine.store_bucket_dump_manifest(&manifest).unwrap();
+    dump_and_record(&engine);
+    assert!(bucket_record_count(&engine) > 0, "the fixture did not publish bucket records");
+    assert!(recorded_frontier(&engine) > 0, "the fixture did not record a reclaimable WAL frontier");
     assert_eq!(engine.block_store.stats().bytes_written, slab_bytes);
     let slab_delta = engine.block_store.stats().bytes_written - slab_bytes;
-    engine.clear_dumped_bucket_dirty_state(RECLAIM_DUMP_SHARD, &manifest);
     let plan = engine.storage_wal_reclaim_plan(RECLAIM_DUMP_SHARD, [], []);
     assert!(plan.safe_to_reclaim, "{:?}", plan.blocker_reasons);
     let guarded = engine.apply_storage_wal_reclaim(plan);
