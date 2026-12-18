@@ -408,7 +408,9 @@ needs backfilling before numeric queries can include it.
 For write-heavy history workloads, set `compact_numeric_history: true` alongside
 `write_feature_history: true`. This stores each numeric value only in the raw
 serialized series and sends numeric windows through `FeatureProtoAggQuery`.
-The serving node must support that command. With the shard's `control_rollup`
+The serving node must support that command. Current nodes decode single-field
+Int32 and Int64 protobuf values directly during numeric scans. They retain
+protobuf decoding for values with additional fields. With the shard's `control_rollup`
 gate enabled, current nodes lazily build an in-memory prefix index for compact
 `sum` queries that omit the count cap and fit the configured history read bound.
 The first eligible read builds the index from the retained points. Later reads
