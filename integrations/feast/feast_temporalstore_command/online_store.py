@@ -904,7 +904,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         """Query many history windows through bounded ordered batches."""
         if not queries:
             return []
-        commands = []
+        windows = []
         command_indexes = {}
         response_indexes = None
         feature_types: Dict[str, Any] = {}
@@ -918,17 +918,9 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             )
             command_index = command_indexes.get(identity)
             if command_index is None:
-                command_index = len(commands)
+                command_index = len(windows)
                 command_indexes[identity] = command_index
-                key, kind, start_ms, end_ms, aggregator, count = identity
-                commands.append({
-                    "kind": kind,
-                    "key": key,
-                    "start_ms": start_ms,
-                    "end_ms": end_ms,
-                    "aggregator": aggregator,
-                    "count": count,
-                })
+                windows.append(identity)
             elif response_indexes is None:
                 response_indexes = list(range(position))
             if response_indexes is not None:
@@ -937,19 +929,32 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         command_indexes.clear()
         entity_hex_by_id.clear()
         client = self._get_client(config)
-        batch_aggregates = getattr(client, "batch_feature_aggregates", None)
-        if batch_aggregates is not None and len(commands) > client.max_batch_commands:
-            unique_values = batch_aggregates(commands)
+        batch_windows = (
+            client.batch_feature_aggregate_windows
+            if getattr(type(client), "batch_feature_aggregate_windows", None) is not None
+            else None
+        )
+        if batch_windows is not None:
+            unique_values = batch_windows(windows)
         else:
-            unique_values = []
-            for answer in client.batch_execute(commands):
-                if answer.get("kind") != "aggregate":
-                    raise ValueError("unexpected feature aggregate response")
-                unique_values.append(int(answer["value"]))
+            documents = [
+                {"kind": kind, "key": key, "start_ms": start_ms, "end_ms": end_ms,
+                 "aggregator": aggregator, "count": count}
+                for key, kind, start_ms, end_ms, aggregator, count in windows
+            ]
+            batch_aggregates = getattr(client, "batch_feature_aggregates", None)
+            if batch_aggregates is not None and len(windows) > client.max_batch_commands:
+                unique_values = batch_aggregates(documents)
+            else:
+                unique_values = []
+                for answer in client.batch_execute(documents):
+                    if answer.get("kind") != "aggregate":
+                        raise ValueError("unexpected feature aggregate response")
+                    unique_values.append(int(answer["value"]))
         if response_indexes is None:
-            if len(unique_values) == len(commands):
+            if len(unique_values) == len(windows):
                 return unique_values
-            response_indexes = range(len(commands))
+            response_indexes = range(len(windows))
         return [unique_values[index] for index in response_indexes]
 
     def _feature_aggregate_identity(
