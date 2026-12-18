@@ -303,7 +303,11 @@ class TableFeastClient(TemporalStoreClient):
     _projection_rows_type = _BinaryProjectionRows
 
     def _iter_projection(self, commands):
-        for response in self._table.batch_execute(commands):
+        yield from self._projection_rows(self._table.batch_execute(commands))
+
+    @staticmethod
+    def _projection_rows(responses):
+        for response in responses:
             if not response.status.ok:
                 raise TemporalStoreCommandError(response.status.code, response.status.message)
             yield decode_values(response)
@@ -319,6 +323,19 @@ class TableFeastClient(TemporalStoreClient):
         return await self._read_projection_batches_async(keys, fields, self._read_projection_async, _BinaryProjectionRows)
 
     async def _read_projection_async(self, group, decode=None):
+        project = getattr(type(self._table), "project_async", None)
+        if project is not None:
+            responses = await project(self._table, group)
+
+            def finish():
+                rows = self._projection_rows(responses)
+                return _BinaryProjectionRows(rows) if decode is None else decode(rows)
+
+            first = group[0]
+            fields = first.fields if isinstance(first, HashRead) else first.hash_multi_get.fields
+            if len(group) * len(fields) > 256 or sum(response.ByteSize() for response in responses) > 256 * 1024:
+                return await asyncio.to_thread(finish)
+            return finish()
         if decode is None:
             return await asyncio.to_thread(self._read_projection, group)
         return await asyncio.to_thread(lambda: decode(self._iter_projection(group)))
@@ -605,6 +622,9 @@ class _ProxyGrpcCommands:
     def batch_execute(self, commands):
         return self._table.batch_execute(self._proxy_commands(commands))
 
+    async def project_async(self, commands):
+        return await self._table.batch_project_async(commands)
+
     def batch_write_failures(self, commands):
         return self._table.batch_write_failures(self._proxy_commands(commands))
 
@@ -659,24 +679,6 @@ class DirectGrpcFeastClient(TableFeastClient):
         authority = f"[{host}]" if ":" in host and not host.startswith("[") else host
         self._table = _DirectGrpcCommands(f"{authority}:{port}", shard_id, timeout_seconds)
         self._interleaved_conditional_write_supported = False
-
-    async def _read_projection_async(self, group, decode=None):
-        responses = await self._table.project_async(group)
-
-        def finish():
-            def rows():
-                for response in responses:
-                    if not response.status.ok:
-                        raise TemporalStoreCommandError(response.status.code, response.status.message)
-                    yield decode_values(response)
-
-            return _BinaryProjectionRows(rows()) if decode is None else decode(rows())
-
-        first = group[0]
-        fields = first.fields if isinstance(first, HashRead) else first.hash_multi_get.fields
-        if len(group) * len(fields) > 256 or sum(response.ByteSize() for response in responses) > 256 * 1024:
-            return await asyncio.to_thread(finish)
-        return finish()
 
     def close(self):
         self._table.close()

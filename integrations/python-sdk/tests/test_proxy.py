@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -196,15 +197,17 @@ def test_proxy_table_client_preserves_binary_and_partial_outcomes(service_type):
             server.stop(0).wait()
 
 
-@pytest.mark.parametrize("compact_supported", [False, True])
-def test_proxy_hash_projection_preserves_order_and_caches_unimplemented(compact_supported):
+@pytest.mark.parametrize("mode", ["compact", "expanded", "stream"])
+@pytest.mark.parametrize("async_read", [False, True])
+def test_proxy_hash_projection_preserves_order_and_caches_unimplemented(mode, async_read):
     class ProjectionProxy(ProxyServiceServicer):
         compact_calls = 0
         expanded_calls = 0
+        stream_calls = 0
 
         def ProxyBatchHashMultiGet(self, request, context):
             self.compact_calls += 1
-            if not compact_supported:
+            if mode != "compact":
                 context.abort(grpc.StatusCode.UNIMPLEMENTED, "older proxy")
             assert (request.namespace_name, request.table_name) == ("feast", "features")
             assert list(request.fields) == ["value", "absent"]
@@ -212,6 +215,16 @@ def test_proxy_hash_projection_preserves_order_and_caches_unimplemented(compact_
 
         def ProxyExecute(self, request, context):
             self.expanded_calls += 1
+            if mode == "stream":
+                context.abort(grpc.StatusCode.UNIMPLEMENTED, "stream-only proxy")
+            return self.expanded_reply(request)
+
+        def ProxyExecuteStream(self, requests, context):
+            for request in requests:
+                self.stream_calls += 1
+                yield self.expanded_reply(request)
+
+        def expanded_reply(self, request):
             assert (request.namespace_name, request.table_name) == ("feast", "features")
             projections = [command.hash_multi_get for command in request.batch_execute.commands]
             assert all(list(projection.fields) == ["value", "absent"] for projection in projections)
@@ -236,11 +249,12 @@ def test_proxy_hash_projection_preserves_order_and_caches_unimplemented(compact_
             with ProxyTableClient(SimpleNamespace(), proxy, "feast", "features") as table:
                 reads = [HashRead(key, ("value", "absent")) for key in ("b", "a", "b")]
                 for _ in range(2):
-                    rows = table.batch_execute(reads)
+                    rows = asyncio.run(table.batch_project_async(reads)) if async_read else table.batch_execute(reads)
                     assert [list(row.values) for row in rows] == [[b"b", b""], [b"a", b""], [b"b", b""]]
                     assert all(row.values_present == b"\x01" for row in rows)
-            assert service.compact_calls == (2 if compact_supported else 1)
-            assert service.expanded_calls == (0 if compact_supported else 2)
+            assert service.compact_calls == (2 if mode == "compact" else 1)
+            assert service.expanded_calls == {"compact": 0, "expanded": 2, "stream": 1}[mode]
+            assert service.stream_calls == (2 if mode == "stream" else 0)
         finally:
             proxy.close()
             server.stop(0).wait()
