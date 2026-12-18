@@ -1309,6 +1309,21 @@ class OnlineStoreTest(unittest.TestCase):
             join_keys=["driver_id"], entity_values=[ValueProto(int64_val=driver_id)]
         )
 
+    def test_feast_can_await_online_store_close(self):
+        import asyncio
+
+        client = mock.Mock(aclose=mock.AsyncMock())
+        self.store._client = client
+
+        async def shutdown():
+            await self.store.close()
+            await self.store.close()
+
+        asyncio.run(shutdown())
+        client.aclose.assert_awaited_once()
+        client.close.assert_not_called()
+        self.assertIsNone(self.store._client)
+
     def _install(self, answers=None, client=None):
         client = client or RecordingClient(answers)
         self.store._client = client

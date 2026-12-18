@@ -2,6 +2,7 @@
 members = [
     "crates/temporalstore-snapshot",
     "crates/temporalstore-rust",
+    "crates/temporalstore-feast-gateway",
 ]
 exclude = ["sdk/rust/temporalstore"]
 resolver = "2"
