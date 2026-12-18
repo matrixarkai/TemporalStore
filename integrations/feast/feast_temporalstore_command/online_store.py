@@ -90,6 +90,7 @@ __all__ = ["TemporalStoreCommandOnlineStoreConfig", "TemporalStoreCommandOnlineS
 
 _FULL_CLASS_PATH = "feast_temporalstore_command.TemporalStoreCommandOnlineStore"
 _TEARDOWN_TRACKING_SHARDS = 1024
+_LATEST_TEARDOWN_TRACKING_SHARDS = 128
 _MAX_TRACKING_MEMBERS = 1024  # TemporalStore SetAddMany limit.
 _VECTOR_BYTES_FIELD = ValueProto.DESCRIPTOR.fields_by_name["bytes_val"].number
 _VECTOR_BYTES_TAG = (_VECTOR_BYTES_FIELD << 3) | 2
@@ -235,6 +236,9 @@ class TemporalStoreCommandOnlineStoreConfig(FeastConfigBaseModel):
 
     batch_teardown_tracking: bool = False
     """Group tracked entity keys when the node supports SetAddMany."""
+
+    split_latest_teardown_tracking: bool = False
+    """Track new latest-only materializations separately to skip absent history deletes."""
 
     track_keys_for_teardown: bool = False
     """Record each written entity key in a per-view set so teardown can find it.
@@ -960,6 +964,10 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
     def _teardown_set_key(config: RepoConfig, view_name: str) -> str:
         return f"fkeys:{config.project}:{view_name}"
 
+    @staticmethod
+    def _latest_teardown_prefix(config: RepoConfig, view_name: str) -> str:
+        return f"fkeys-latest:{config.project}:{view_name}:"
+
     def _tracking_commands(self, config, view_name, tracked_keys):
         unique_keys = tracked_keys if type(tracked_keys) is dict else dict.fromkeys(tracked_keys)
         shard_key = self._teardown_shard_key
@@ -968,11 +976,21 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             is getattr(TemporalStoreCommandOnlineStore._teardown_shard_key, "__func__", None)
             and getattr(shard_key, "__func__", None) is not None
         )
-        prefix = self._teardown_set_key(config, view_name) if use_default_sharding else ""
+        latest_only = (
+            use_default_sharding
+            and config.online_store.split_latest_teardown_tracking
+            and not config.online_store.write_feature_history
+        )
+        if latest_only:
+            prefix = self._latest_teardown_prefix(config, view_name)
+            shard_mask = _LATEST_TEARDOWN_TRACKING_SHARDS - 1
+        else:
+            prefix = f"{self._teardown_set_key(config, view_name)}:" if use_default_sharding else ""
+            shard_mask = _TEARDOWN_TRACKING_SHARDS - 1
         if not config.online_store.batch_teardown_tracking:
             for key in unique_keys:
                 member = key.encode("utf-8")
-                set_key = (f"{prefix}:{self._teardown_shard(member):03x}" if use_default_sharding
+                set_key = (f"{prefix}{self._teardown_shard(member) & shard_mask:03x}" if use_default_sharding
                            else shard_key(config, view_name, key))
                 yield {"kind": "set_add", "key": set_key, "member": member}
             return
@@ -980,7 +998,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         members_by_shard: Dict[Union[int, str], List[bytes]] = {}
         for key in unique_keys:
             member = key.encode("utf-8")
-            shard = (self._teardown_shard(member) if use_default_sharding
+            shard = (self._teardown_shard(member) & shard_mask if use_default_sharding
                      else shard_key(config, view_name, key))
             members = members_by_shard.get(shard)
             if members is None:
@@ -988,7 +1006,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             else:
                 members.append(member)
         for shard, members in members_by_shard.items():
-            key = f"{prefix}:{shard:03x}" if use_default_sharding else shard
+            key = f"{prefix}{shard:03x}" if use_default_sharding else shard
             # Bound the combined command even when entity or view names are large.
             available = config.online_store.max_batch_request_bytes - 128 - 12 * len(key)
             member_budget = 2 * max(map(len, members)) + 8
@@ -1445,6 +1463,8 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             view_name = self._view_name(table, config)
             legacy_set_key = self._teardown_set_key(config, view_name)
             shard_keys = self._teardown_shard_keys(config, view_name)
+            latest_prefix = self._latest_teardown_prefix(config, view_name)
+            latest_set_keys = [f"{latest_prefix}{shard:03x}" for shard in range(_LATEST_TEARDOWN_TRACKING_SHARDS)]
             # DELETE THIS VIEW'S FIELDS, NOT THE WHOLE ROW. The layout is one
             # hash per (project, entity key), SHARED BY EVERY FEATURE VIEW in
             # the project -- the view appears only in the FIELD names. So a
@@ -1478,7 +1498,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             row_entries = 0
             field_delete_round_trips = 0
 
-            def iter_member_deletes(members: Sequence[Any]):
+            def iter_member_deletes(members: Sequence[Any], delete_history: bool):
                 nonlocal row_entries
                 for member in members:
                     raw = decode_bytes(member)
@@ -1490,6 +1510,8 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                     row_entries += 1
                     for field in fields:
                         yield {"kind": "hash_delete", "key": row_key, "field": field}
+                    if not delete_history:
+                        continue
                     entity_key_hex = row_key[: -len(project_suffix)]
                     for feature_name, numeric in history_features:
                         yield {
@@ -1511,7 +1533,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             # and avoid materializing an entire set or all row keys at once.
             page_size = min(batch_size, 256)
             first_page_size = min(page_size, 16)
-            scan_queue = [(key, b"") for key in [legacy_set_key] + shard_keys]
+            scan_queue = [(key, b"") for key in [legacy_set_key, *shard_keys, *latest_set_keys]]
             tracking_read_round_trips = 0
             scan_limit = first_page_size
             while scan_queue:
@@ -1539,7 +1561,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                             raise ValueError("set scan did not advance its cursor")
                         if not after:
                             active_set_keys.append(set_key)
-                        page_deletes = iter_member_deletes(members)
+                        page_deletes = iter_member_deletes(members, not set_key.startswith(latest_prefix))
                         pending_deletes.extend(islice(page_deletes, batch_size - len(pending_deletes)))
                         while len(pending_deletes) == batch_size:
                             client.batch_write(pending_deletes)
