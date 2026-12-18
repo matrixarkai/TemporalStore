@@ -401,7 +401,7 @@ class _ProxyGrpcCommands:
 
     def batch_execute(self, commands):
         return self._table.batch_execute(
-            command if isinstance(command, pb.Command) else command.legacy_command()
+            command if isinstance(command, (pb.Command, temporalstore_sdk.HashRead)) else command.legacy_command()
             for command in commands
         )
 

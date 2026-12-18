@@ -48,6 +48,15 @@ fn build_proxy_relay() {
             )
             .method(
                 method(
+                    "proxy_batch_hash_multi_get",
+                    "ProxyBatchHashMultiGet",
+                    "crate::sdk::v1::ProxyHashBatchGetRequest",
+                    "super::RelayEvent",
+                )
+                .build(),
+            )
+            .method(
+                method(
                     "proxy_execute_stream",
                     "ProxyExecuteStream",
                     "super::RelayRequest",

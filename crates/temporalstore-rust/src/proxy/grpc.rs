@@ -324,6 +324,44 @@ impl ProxyService {
         })
     }
 
+    async fn relay_hash_projection(
+        &self, request: v1::ProxyHashBatchGetRequest,
+    ) -> Result<RelayEvent, Status> {
+        use prost::Message;
+
+        self.inner.batch_execute_requests.fetch_add(1, Ordering::Relaxed);
+        if request.keys.is_empty() || request.keys.iter().any(String::is_empty) {
+            return Err(Status::error("invalid_request", "projection must contain nonempty keys"));
+        }
+        // Older datanodes may require expanded commands. Bound that fallback before dispatch.
+        let projection = v1::HashMultiGet { key: String::new(), fields: request.fields };
+        let field_bytes = projection.encoded_len();
+        let expanded = request.keys.iter().try_fold(0usize, |bytes, key| {
+            bytes.checked_add(field_bytes)?.checked_add(key.len())?.checked_add(20)
+        });
+        if expanded.is_none_or(|size| size > MESSAGE_LIMIT) {
+            return Err(Status::error("resource_exhausted", "expanded projection exceeds the proxy batch limit"));
+        }
+        let routing: Vec<_> = request.keys.iter().map(|key| (key.as_str(), true)).collect();
+        let _admitted = self.admit_relay(&request.namespace_name, &routing)?;
+        let table = self.relay_table(request.namespace_name, request.table_name).await?;
+        let execute = || table.execute_routed_protobuf_projection(&routing, &projection.fields, MESSAGE_LIMIT);
+        let mut reply = execute().await;
+        if reply.as_ref().is_ok_and(|reply| retryable_read_status(reply.status.as_ref()))
+            && self.with_options(|options| options.refresh_route_on_backend_error)
+            && table.refresh_protobuf_topology_after_backend_error().await.is_ok()
+        {
+            reply = execute().await;
+        }
+        let reply = reply.map_err(client_status)?;
+        Ok(RelayEvent {
+            status: reply.status.clone(),
+            topology_version: reply.topology_version,
+            batch: Some(reply),
+            ..Default::default()
+        })
+    }
+
     async fn relay_sync(
         &self,
         namespace: String,
@@ -457,6 +495,18 @@ impl proxy_service_server::ProxyService for GrpcRelay {
         request: Request<RelayRequest>,
     ) -> Result<Response<RelayEvent>, RpcStatus> {
         Ok(Response::new(self.proxy.relay_execute(request.into_inner()).await))
+    }
+
+    async fn proxy_batch_hash_multi_get(
+        &self,
+        request: Request<v1::ProxyHashBatchGetRequest>,
+    ) -> Result<Response<RelayEvent>, RpcStatus> {
+        let reply = self.proxy.relay_hash_projection(request.into_inner()).await
+            .unwrap_or_else(|status| RelayEvent {
+                status: Some(wire_status(status)),
+                ..Default::default()
+            });
+        Ok(Response::new(reply))
     }
 
     async fn proxy_execute_stream(
