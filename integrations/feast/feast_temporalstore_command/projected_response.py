@@ -56,7 +56,7 @@ def _projected_response_builder(
     cutoff = int(time()) - ttl_seconds if ttl_seconds > 0 else None
     null_timestamp = Timestamp()
     timestamp_slots = [null_timestamp] * output_len
-    value_slots = [None] * output_len
+    value_slots = bytearray(output_len) if stream_columns else [None] * output_len
     present_status = FieldStatus.PRESENT
     missing_status = FieldStatus.NOT_FOUND
     statuses = [missing_status] * output_len
@@ -92,6 +92,7 @@ def _projected_response_builder(
                 columns.append(vector)
                 if last_feature[name] == index:
                     active_columns.append((index, vector))
+            del empty_values
         source = iter(rows) if rows is not None else None
         while True:
             row = (yield) if source is None else next(source, _END_OF_PROJECTION)
@@ -158,20 +159,24 @@ def _projected_response_builder(
         # Amortize shared timestamp/status setup across wider projections.
         template = GetOnlineFeaturesResponse.FeatureVector(
             statuses=statuses, event_timestamps=timestamp_slots,
-        ) if not stream_columns and len(feature_names) >= 4 else None
+        ) if len(feature_names) >= 4 else None
         missing_template = None
         for feature_index, feature_name in enumerate(feature_names):
             vector = columns[feature_index] if stream_columns else response.results.add()
             active = last_feature[feature_name] == feature_index
             if template is not None:
                 if active:
-                    vector.CopyFrom(template)
+                    metadata_template = template
                 else:
                     if missing_template is None:
                         missing_template = GetOnlineFeaturesResponse.FeatureVector(
                             statuses=missing_statuses, event_timestamps=timestamp_slots,
                         )
-                    vector.CopyFrom(missing_template)
+                    metadata_template = missing_template
+                if stream_columns:
+                    vector.MergeFrom(metadata_template)
+                else:
+                    vector.CopyFrom(metadata_template)
             if not stream_columns and active and has_values:
                 append_value = vector.values.add
                 value_position = value_positions[feature_index]
