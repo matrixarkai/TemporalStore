@@ -424,6 +424,57 @@ def decode_canonical_get_rows(raw: bytes, count: int) -> Optional[List[List[Opti
     return rows if envelope.done() and len(rows) == count else None
 
 
+def _canonical_projection_values(raw: bytes, start: int, end: int) -> Optional[List[Optional[bytes]]]:
+    row = _Reader(raw, start, end)
+    if not raw.startswith(_OK_GET_PREFIX, start, end):
+        return None
+    row.pos += len(_OK_GET_PREFIX)
+    spans = []
+    present = None
+    while not row.done():
+        tag = raw[row.pos]
+        if tag == 26:  # repeated values, field 3
+            spans.append(_canonical_message_span(row, tag))
+        elif tag == 162 and present is None:  # values_present, field 20
+            if row.tag() != (20, 2):
+                return None
+            present = row.bytes_()
+        elif row.tag() == (23, 0) and row.varint() == 5:  # result_kind = VALUES
+            continue
+        else:
+            return None
+    if present is None or len(present) != (len(spans) + 7) // 8:
+        return None
+    return [
+        raw[start:end] if present[i // 8] & (1 << (i % 8)) else None
+        for i, (start, end) in enumerate(spans)
+    ]
+
+
+def decode_canonical_grpc_rows(raw: bytes, count: int) -> Optional[List[List[Optional[bytes]]]]:
+    """Copy values out of a successful BatchExecuteResponse without an intermediate message."""
+    if not raw.startswith(_OK_GET_PREFIX):
+        return None
+    batch = _Reader(raw, len(_OK_GET_PREFIX))
+    rows = []
+    try:
+        while not batch.done():
+            if raw[batch.pos] == 24:  # topology_version, field 3
+                batch.pos += 1
+                batch.varint()
+                continue
+            if len(rows) == count:
+                return None
+            start, end = _canonical_message_span(batch, 18)
+            values = _canonical_projection_values(raw, start, end)
+            if values is None:
+                return None
+            rows.append(values)
+    except WireError:
+        return None
+    return rows if len(rows) == count else None
+
+
 def decode_get_response(raw: bytes) -> Dict[str, Any]:
     """``{"status": {...}, "rows": [[bytes | None, ...], ...], "errors": [{...}, ...]}``.
 
