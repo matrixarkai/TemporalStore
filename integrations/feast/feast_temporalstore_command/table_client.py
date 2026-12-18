@@ -271,21 +271,38 @@ class TableFeastClient(TemporalStoreClient):
             yield from self._iter_projection(group)
 
     async def batch_hash_multi_get_async(self, keys, fields):
+        return await self._read_projection_batches_async(keys, fields, self._read_projection, _BinaryProjectionRows)
+
+    async def decode_hash_multi_get_async(self, keys, fields, decode):
+        if (
+            getattr(self.batch_hash_multi_get_async, "__func__", None)
+            is not TableFeastClient.batch_hash_multi_get_async
+            or getattr(self.batch_hash_multi_get, "__func__", None)
+            is not TemporalStoreClient.batch_hash_multi_get
+        ):
+            return None
+
+        def read(group):
+            return decode(self._iter_projection(group))
+
+        return await self._read_projection_batches_async(keys, fields, read, list)
+
+    async def _read_projection_batches_async(self, keys, fields, read, result_type):
         groups = self._projection_groups(keys, fields)
         initial = list(islice(groups, self.max_async_read_batches))
         if not initial:
             return []
         if len(initial) == 1:
-            results = await asyncio.to_thread(self._read_projection, initial[0])
+            results = await asyncio.to_thread(read, initial[0])
             for group in groups:
-                results.extend(await asyncio.to_thread(self._read_projection, group))
+                results.extend(await asyncio.to_thread(read, group))
             return results
 
         batches = [None] * len(initial)
 
         async def read_batches(index, group):
             while group is not None:
-                batches[index] = await asyncio.to_thread(self._read_projection, group)
+                batches[index] = await asyncio.to_thread(read, group)
                 group = next(groups, None)
                 if group is not None:
                     index = len(batches)
@@ -299,7 +316,7 @@ class TableFeastClient(TemporalStoreClient):
                 worker.cancel()
             await asyncio.gather(*workers, return_exceptions=True)
             raise
-        return _BinaryProjectionRows(chain.from_iterable(batches))
+        return result_type(chain.from_iterable(batches))
 
     def batch_hash_multi_set(self, fields, rows, request_upper_bound=None, ttl_ms=None):
         hash_write = getattr(temporalstore_sdk, "HashWrite", None)

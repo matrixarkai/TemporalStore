@@ -1164,7 +1164,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
 
         return unique_keys, response_indexes
 
-    def _decode_online_rows(self, responses, fields, feature_names, response_indices, *, consume=False, binary=False):
+    def _decode_online_batch(self, responses, fields, feature_names, *, consume=False, binary=False):
         # Storage commands are already coalesced by entity key. Decode on that same
         # unique cardinality instead of reparsing every protobuf for every repeated
         # requested position.
@@ -1185,6 +1185,13 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                 self._decode_online_response(response, fields, feature_names, binary, timestamp_cache)
                 for response in responses
             ]
+        return decoded_rows
+
+    def _decode_online_rows(self, responses, fields, feature_names, response_indices, *, consume=False, binary=False):
+        decoded = self._decode_online_batch(responses, fields, feature_names, consume=consume, binary=binary)
+        return self._restore_online_row_order(decoded, response_indices)
+
+    def _restore_online_row_order(self, decoded_rows, response_indices):
         if isinstance(response_indices, range) and len(response_indices) == len(decoded_rows):
             return decoded_rows
         returned = bytearray(len(decoded_rows))
@@ -1663,6 +1670,15 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             return []
         client = self._get_client(config)
         keys, fields, names, indices = self._prepare_online_read(config, table, entity_keys, requested_features)
+        decode_batches = getattr(client, "decode_hash_multi_get_async", None)
+        if decode_batches is not None and len(keys) > client.max_batch_commands:
+            decoded = await decode_batches(
+                keys, fields, lambda rows: self._decode_online_batch(rows, fields, names, binary=True),
+            )
+            if decoded is not None:
+                if isinstance(indices, range) and len(indices) == len(decoded):
+                    return decoded
+                return await asyncio.to_thread(self._restore_online_row_order, decoded, indices)
         rows = await self._read_hash_rows_async(client, keys, fields)
         if self._read_response_needs_worker(rows, len(entity_keys) * len(names)):
             consume = (
