@@ -27,6 +27,7 @@ struct Gateway {
 impl Gateway {
     fn new(upstream: Authority) -> Self {
         let mut connector = HttpConnector::new();
+        connector.set_nodelay(true);
         connector.set_connect_timeout(Some(Duration::from_secs(3)));
         let client = Client::builder(TokioExecutor::new())
             .pool_timer(TokioTimer::new())
@@ -142,7 +143,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     let listener = TcpListener::bind(bind).await?;
     eprintln!("Feast HTTP gateway listening on {}", listener.local_addr()?);
-    axum::serve(listener, Gateway::new(upstream).router()).await?;
+    axum::serve(listener, Gateway::new(upstream).router())
+        .tcp_nodelay(true)
+        .await?;
     Ok(())
 }
 
