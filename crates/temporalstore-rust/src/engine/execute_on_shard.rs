@@ -4461,28 +4461,32 @@ pub(crate) fn execute_on_shard(
             // element count (aggregate_feature_values), and min/max/first/last are non-additive, so
             // those stay on the raw path. Gated to no explicit `count` cap so it covers the whole
             // window, matching the raw scan on the retained series.
-            let use_rollup = control_rollup_enabled
-                && !proto_values
+            let rollup_series = control_rollup_enabled
                 && aggregator.trim().eq_ignore_ascii_case("sum")
                 && count.is_none();
-            if use_rollup {
-                // Lazily materialize the numeric view of the feature series. Each point's value
-                // is parsed through the SAME aggregate_feature_values path, so the folded values
-                // are bit-identical to the raw scan; rebuild when the series length changed.
-                let feature_len = shard
-                    .features()
-                    .get(&key[..])
-                    .map(|series| series.len())
-                    .unwrap_or(0);
-                let stale = shard
-                    .feature_values()
-                    .get(&key[..])
-                    .map(|values| values.len() != feature_len)
-                    .unwrap_or(feature_len > 0);
+            let rollup_len = if rollup_series {
+                shard.features().get(&key[..]).and_then(|series| {
+                    let length = series.len();
+                    if length == 0 || length > feature_max_size {
+                        return None;
+                    }
+                    // The shared ladder reserves the high timestamp bits for precision tags.
+                    let (last, _) = series.range(..).next_back()?;
+                    (last <= super::product_model::CONTROL_STATE_BUCKET_MASK).then_some(length)
+                })
+            } else {
+                None
+            };
+            if let Some(feature_len) = rollup_len {
+                // A key can be queried through either encoding. Rebuild the derived numeric
+                // view when the requested decoder differs from the one that populated it.
+                let stale = shard.feature_rollups().get(&key).is_none_or(|entry| {
+                    entry.proto_values != proto_values
+                        || shard.feature_values().get(&key[..]).map_or(0, |values| values.len())
+                            != feature_len
+                });
                 if stale {
-                    // Each value is read IN PLACE and parsed where it sits: a point's number is
-                    // `parse_i64` of its bytes, or 0 when it is not a number, which is what summing
-                    // the one-element slice came to. No `FeaturePoint` or value copy is built.
+                    // Parse each point in place. An unreadable numeric value contributes zero.
                     let mut block_keys = crate::engine::BlockKeys::new();
                     let identity = BlockIdentity::of(shard_id, "feature", &key, None);
                     let routing_bucket = Some(block_routing_bucket(
@@ -4506,7 +4510,14 @@ pub(crate) fn execute_on_shard(
                                         identity,
                                         routing_bucket,
                                         &mut block_keys,
-                                        |value| parse_i64_slice(value).unwrap_or(0),
+                                        |value| {
+                                            if proto_values {
+                                                parse_feature_proto_number(value)
+                                            } else {
+                                                parse_i64_slice(value)
+                                            }
+                                            .unwrap_or(0)
+                                        },
                                     )
                                     .map(|number| (timestamp_ms, number))
                                 })
@@ -4521,7 +4532,7 @@ pub(crate) fn execute_on_shard(
                     shard.feature_rollups_mut().remove(&key);
                 }
                 CommandResponse::Aggregate {
-                    value: control_rollup::feature_windowed_sum(shard, &key, start_ms, end_ms),
+                    value: control_rollup::feature_windowed_sum(shard, &key, start_ms, end_ms, proto_values),
                 }
             } else {
                 let mut block_keys = crate::engine::BlockKeys::new();
