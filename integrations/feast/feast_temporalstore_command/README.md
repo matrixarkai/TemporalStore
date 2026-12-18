@@ -389,7 +389,13 @@ what was written unless something recorded it.
   Teardown pages those sets with exclusive cursors and bounded responses; it
   requires a serving node with `SetScan` support.
   It still costs one extra write per row, so it is off by default.
-* With it off, `teardown` **logs a warning and leaves the rows**. It does not
+* Set `split_latest_teardown_tracking: true` with exact tracking enabled to
+  record new latest-only writes separately. Teardown can skip history deletes
+  for those members. It still checks history for entries from the original
+  tracking sets and writers with history enabled. Current adapters scan both
+  families after the setting is turned off. Use a current adapter to tear down
+  projects that have used this setting.
+* With exact tracking off, `teardown` **logs a warning and leaves the rows**. It does not
   report success for work it did not do. `key_ttl_seconds` expires the latest
   entity hash and, for new history writes, each history series. History TTL
   requires a serving node that supports `FeatureAppendWithTtl`; older nodes

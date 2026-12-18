@@ -3060,6 +3060,36 @@ class OnlineStoreTest(unittest.TestCase):
         self.assertEqual({c["key"] for c in key_deletes}, set(members_by_key))
         self.assertTrue(all(c["kind"] == "common_delete" for c in batches[-1]))
 
+    def test_latest_tracking_skips_history_only_for_proven_latest_rows(self):
+        config = self.config
+        config.online_store.track_keys_for_teardown = True
+        config.online_store.split_latest_teardown_tracking = True
+        latest = list(self.store._tracking_commands(config, "stats", ["latest:proj"]))[0]
+        config.online_store.write_feature_history = True
+        history = list(self.store._tracking_commands(config, "stats", ["older:proj"]))[0]
+        config.online_store.write_feature_history = False
+        config.online_store.split_latest_teardown_tracking = False
+        client = self._install_tracking({
+            latest["key"]: [latest["member"]],
+            history["key"]: [history["member"]],
+        })
+
+        self.store.teardown(config, [self.view], [self.entity])
+
+        commands = [command for _, document in client.sent for command in document["commands"]]
+        self.assertEqual(
+            {command["key"] for command in commands if command["kind"] == "hash_delete"},
+            {"latest:proj", "older:proj"},
+        )
+        history_keys = [command["key"] for command in commands if command["kind"] == "feature_delete"]
+        self.assertTrue(history_keys)
+        self.assertTrue(all("older" in key for key in history_keys))
+        self.assertEqual(
+            {command["key"] for command in commands if command["kind"] == "common_delete"},
+            {latest["key"], history["key"]},
+        )
+
+
     def test_teardown_scans_large_tracking_set_with_exclusive_cursors(self):
         self.config.online_store.track_keys_for_teardown = True
         self.config.online_store.teardown_batch_size = 16
