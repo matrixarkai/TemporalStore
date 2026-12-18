@@ -1102,6 +1102,14 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             return []
         client = self._get_client(config)
         keys, fields, names, indices = self._prepare_online_read(config, table, entity_keys, requested_features)
+        if (
+            getattr(client, "_projection_rows_type", None) is _BinaryProjectionRows
+            and getattr(client.batch_hash_multi_get, "__func__", None)
+            is TemporalStoreClient.batch_hash_multi_get
+            and len(keys) > client.max_batch_commands
+        ):
+            rows = client.iter_hash_multi_get(keys, fields)
+            return self._decode_online_rows(rows, fields, names, indices, binary=True)
         return self._decode_online_rows(client.batch_hash_multi_get(keys, fields), fields, names, indices)
 
     def _prepare_online_read(self, config: RepoConfig, table: FeatureView,
@@ -1156,11 +1164,11 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
 
         return unique_keys, response_indexes
 
-    def _decode_online_rows(self, responses, fields, feature_names, response_indices, *, consume=False):
+    def _decode_online_rows(self, responses, fields, feature_names, response_indices, *, consume=False, binary=False):
         # Storage commands are already coalesced by entity key. Decode on that same
         # unique cardinality instead of reparsing every protobuf for every repeated
         # requested position.
-        binary = type(responses) is _BinaryProjectionRows
+        binary = binary or type(responses) is _BinaryProjectionRows
         # A materialization often gives adjacent rows the same event timestamp.
         # Each row still parses its own mutable feature messages.
         timestamp_cache = [None, None]
