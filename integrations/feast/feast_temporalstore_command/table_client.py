@@ -868,8 +868,10 @@ class _DirectHttpCommands(TemporalStoreClient):
         if response.errors:
             first = response.errors[0]
             raise TemporalStoreCommandError(first.status.code or "unknown", f"read {first.index}: {first.status.message}")
+        # Bind the descriptor once instead of creating a bound method for each cell.
+        has_field = pb.HashCell.HasField
         return (
-            [cell.value if cell.HasField("value") else None for cell in row.cells]
+            [cell.value if has_field(cell, "value") else None for cell in row.cells]
             for row in response.rows
         )
 
