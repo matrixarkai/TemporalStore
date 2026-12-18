@@ -27,6 +27,24 @@ class TableFeastClientTest(unittest.TestCase):
         constructor.assert_called_once()
         self.assertEqual(constructor.call_args.args[1:3], ("feast", "online"))
 
+    def test_http_compact_projection_validates_before_yielding_rows(self):
+        from feast_temporalstore_command.client import TemporalStoreCommandError
+        from feast_temporalstore_command.table_client import _DirectHttpCommands
+
+        pb = temporalstore_sdk.commands
+        response = pb.HashBatchGetResponse(status=pb.Status(ok=True))
+        row = response.rows.add()
+        row.cells.add(value=b"")
+        row.cells.add()
+        row.cells.add(value=b"\x00\xff")
+        rows = _DirectHttpCommands._iter_decoded_projection(response.SerializeToString(), 1)
+        self.assertEqual(list(rows), [[b"", None, b"\x00\xff"]])
+        with self.assertRaisesRegex(TemporalStoreCommandError, "sent 2 reads"):
+            _DirectHttpCommands._iter_decoded_projection(response.SerializeToString(), 2)
+        response.errors.add(index=0, status=pb.Status(code="offline", message="shard offline"))
+        with self.assertRaisesRegex(TemporalStoreCommandError, "read 0: shard offline"):
+            _DirectHttpCommands._iter_decoded_projection(response.SerializeToString(), 1)
+
     def test_projection_streaming_uses_the_same_byte_limit_as_transport(self):
         self.client.max_batch_commands = 4
         keys = ["first", "clé", "third"]
