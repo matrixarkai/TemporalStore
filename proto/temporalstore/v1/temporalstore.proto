@@ -199,6 +199,7 @@ message MetadataServerEndpoint {
 service ProxyService {
   rpc ProxyExecute(ProxyStreamRequest) returns (ProxyStreamEvent);
   rpc ProxyBatchHashMultiGet(ProxyHashBatchGetRequest) returns (ProxyStreamEvent);
+  rpc ProxyBatchHashWrite(ProxyHashBatchWriteRequest) returns (ProxyStreamEvent);
   rpc ProxyExecuteStream(stream ProxyStreamRequest) returns (stream ProxyStreamEvent);
   rpc RouteCallbacks(stream ProxyRouteCallback) returns (stream ProxyRouteAck);
   rpc WatchProxyPreflight(ProxyPreflightWatchRequest) returns (stream ProxyPreflightEvent);
@@ -402,6 +403,15 @@ message ProxyHashBatchGetRequest {
   string table_name = 2;
   repeated string keys = 3;
   repeated string fields = 4;
+}
+
+message ProxyHashBatchWriteRequest {
+  string namespace_name = 1;
+  string table_name = 2;
+  oneof write {
+    SharedHashBatchSetRequest unconditional = 3;
+    HashBatchTimestampRequest conditional = 4;
+  }
 }
 
 message ProxyStreamRequest {

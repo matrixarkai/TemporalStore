@@ -476,6 +476,97 @@ fn relay_routing(command: &Bytes) -> Result<(&str, bool), Status> {
         .map_err(|error| Status::error("invalid_request", error.to_string()))
 }
 
+fn expand_hash_write(request: v1::ProxyHashBatchWriteRequest) -> Result<RelayRequest, RpcStatus> {
+    use v1::command::Kind;
+    use v1::proxy_hash_batch_write_request::Write;
+
+    let mut commands = Vec::new();
+    let mut remaining = MESSAGE_LIMIT;
+    let mut append = |kind| {
+        let command = v1::Command { kind: Some(kind) };
+        remaining = remaining.checked_sub(command.encoded_len() + 8)
+            .ok_or_else(|| RpcStatus::resource_exhausted("expanded proxy hash write exceeds the batch limit"))?;
+        commands.push(Bytes::from(command.encode_to_vec()));
+        Ok::<_, RpcStatus>(())
+    };
+    let entries = |fields: &[String], values: Vec<Vec<u8>>| {
+        fields.iter().cloned().zip(values).map(|(field, value)| v1::HashEntry { field, value }).collect()
+    };
+    let acknowledge_only = match request.write {
+        Some(Write::Unconditional(write)) => {
+            crate::sdk::check_shared_hash_write_shape(
+                &write.fields, write.rows.len(), write.rows.iter().map(|row| row.values.len()), 0,
+            )?;
+            for row in write.rows {
+                let entries = entries(&write.fields, row.values);
+                append(match write.ttl_ms {
+                    Some(ttl_ms) => Kind::HashMultiSetWithTtl(v1::HashMultiSetWithTtl { key: row.key, entries, ttl_ms }),
+                    None => Kind::HashMultiSet(v1::HashMultiSet { key: row.key, entries }),
+                })?;
+            }
+            write.acknowledge_only
+        }
+        Some(Write::Conditional(write)) => {
+            crate::sdk::check_shared_hash_write_shape(
+                &write.fields, write.rows.len(), write.rows.iter().map(|row| row.values.len()), write.timestamp_field.len(),
+            )?;
+            for row in write.rows {
+                append(Kind::HashMultiSetIfTimestampOlder(v1::HashMultiSetIfTimestampOlder {
+                    key: row.key,
+                    timestamp_field: write.timestamp_field.clone(),
+                    timestamp_seconds: row.timestamp_seconds,
+                    timestamp_nanos: row.timestamp_nanos,
+                    entries: entries(&write.fields, row.values),
+                    ttl_ms: write.ttl_ms,
+                }))?;
+            }
+            false
+        }
+        None => return Err(RpcStatus::invalid_argument("hash write is required")),
+    };
+    Ok(RelayRequest {
+        namespace: request.namespace_name,
+        table_name: request.table_name,
+        acknowledge_only,
+        operation: Some(RelayOperation::Batch(RelayBatch { trace_id: 0, commands })),
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn compact_proxy_hash_write_preserves_field_order_and_explicit_zero_ttl() {
+    use v1::command::Kind;
+    use v1::proxy_hash_batch_write_request::Write;
+
+    let request = |values| v1::ProxyHashBatchWriteRequest {
+        namespace_name: "feast".into(),
+        table_name: "features".into(),
+        write: Some(Write::Conditional(v1::HashBatchTimestampRequest {
+            fields: vec!["time".into(), "score".into()],
+            timestamp_field: "time".into(),
+            ttl_ms: Some(0),
+            rows: vec![v1::HashBatchTimestampRow {
+                key: "row".into(), timestamp_seconds: -1, timestamp_nanos: 7, values,
+            }],
+            ..Default::default()
+        })),
+    };
+    assert!(expand_hash_write(request(vec![b"ts".to_vec()])).is_err());
+    let relay = expand_hash_write(request(vec![b"ts".to_vec(), b"7".to_vec()])).unwrap();
+    assert!(!relay.acknowledge_only);
+    let Some(RelayOperation::Batch(batch)) = relay.operation else {
+        panic!("expected relay batch");
+    };
+    let Some(Kind::HashMultiSetIfTimestampOlder(write)) =
+        v1::Command::decode(batch.commands[0].as_ref()).unwrap().kind else {
+        panic!("expected timestamp-conditioned write");
+    };
+    assert_eq!(write.timestamp_field, "time");
+    assert_eq!((write.timestamp_seconds, write.timestamp_nanos, write.ttl_ms), (-1, 7, Some(0)));
+    assert_eq!(write.entries.iter().map(|entry| entry.field.as_str()).collect::<Vec<_>>(), ["time", "score"]);
+    assert_eq!(write.entries[1].value, b"7");
+}
+
 fn split_table_key(table: &str) -> Result<(&str, &str), Status> {
     table
         .split_once('/')
@@ -540,6 +631,14 @@ impl proxy_service_server::ProxyService for GrpcRelay {
                 ..Default::default()
             });
         Ok(Response::new(reply))
+    }
+
+    async fn proxy_batch_hash_write(
+        &self,
+        request: Request<v1::ProxyHashBatchWriteRequest>,
+    ) -> Result<Response<RelayEvent>, RpcStatus> {
+        let request = expand_hash_write(request.into_inner())?;
+        Ok(Response::new(self.proxy.relay_execute(request).await))
     }
 
     async fn proxy_execute_stream(

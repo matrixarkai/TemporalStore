@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import grpc
 import pytest
 from temporalstore.v1.temporalstore_pb2_grpc import ProxyServiceServicer, add_ProxyServiceServicer_to_server
-from temporalstore_sdk.cache_wire import WrappedHashField
+from temporalstore_sdk.cache_wire import HashWrite, WrappedHashField
 from temporalstore_sdk import HashRead, MetadataError, ProxyCommandClient, ProxyTableClient, commands as pb
 
 
@@ -84,6 +84,76 @@ def test_proxy_write_acknowledgement_preserves_legacy_failures(reply_kind):
                         ["raft_write_not_started"] if reply_kind == "full" else []
                     )
             assert service.calls == 1
+        finally:
+            proxy.close()
+            server.stop(0).wait()
+
+
+@pytest.mark.parametrize("compact", [False, True])
+@pytest.mark.parametrize("conditional", [False, True])
+def test_proxy_shares_hash_write_fields_and_falls_back_once(compact, conditional):
+    fields = ("view:_ts", "view:score", "view:region", "view:count")
+    values = [b"ts", b"7", b"west", b"2"]
+    writes = [
+        HashWrite(fields, (
+            pb.HashBatchTimestampRow(key=key, timestamp_seconds=-3, timestamp_nanos=6, values=values)
+            if conditional else pb.HashBatchSetRow(key=key, values=values)
+        ), 0, fields[0] if conditional else None)
+        for key in ("a", "b")
+    ]
+
+    class HashProxy(ProxyServiceServicer):
+        compact_calls = 0
+        expanded_calls = 0
+
+        def ProxyBatchHashWrite(self, request, context):
+            self.compact_calls += 1
+            if not compact:
+                context.abort(grpc.StatusCode.UNIMPLEMENTED, "old proxy")
+            assert (request.namespace_name, request.table_name) == ("feast", "features")
+            kind = "conditional" if conditional else "unconditional"
+            assert request.WhichOneof("write") == kind
+            write = getattr(request, kind)
+            assert tuple(write.fields) == fields and write.HasField("ttl_ms") and write.ttl_ms == 0
+            assert list(write.rows) == [command.row for command in writes]
+            if conditional:
+                assert write.timestamp_field == fields[0]
+            else:
+                assert write.acknowledge_only
+            return self.reply()
+
+        def ProxyExecute(self, request, context):
+            self.expanded_calls += 1
+            assert list(request.batch_execute.commands) == [command.legacy_command() for command in writes]
+            assert request.acknowledge_only == (not conditional)
+            return self.reply()
+
+        @staticmethod
+        def reply():
+            batch = pb.BatchExecuteResponse(status=pb.Status(ok=True))
+            if not conditional and compact:
+                batch.acknowledged_count = 2
+            else:
+                for value in (1, 0):
+                    batch.responses.add(status=pb.Status(ok=True), integer=value)
+            return pb.ProxyStreamEvent(status=batch.status, batch_execute=batch)
+
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        server = grpc.server(workers)
+        service = HashProxy()
+        add_ProxyServiceServicer_to_server(service, server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        server.start()
+        proxy = ProxyCommandClient(f"127.0.0.1:{port}")
+        try:
+            with ProxyTableClient(SimpleNamespace(), proxy, "feast", "features") as table:
+                for _ in range(2):
+                    if conditional:
+                        assert [row.integer for row in table.batch_execute(writes)] == [1, 0]
+                    else:
+                        assert table.batch_write_failures(writes) == []
+            assert service.compact_calls == (2 if compact else 1)
+            assert service.expanded_calls == (0 if compact else 2)
         finally:
             proxy.close()
             server.stop(0).wait()

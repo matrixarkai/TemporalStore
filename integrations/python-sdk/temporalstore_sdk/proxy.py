@@ -8,13 +8,14 @@ import grpc
 from temporalstore.v1 import temporalstore_pb2 as pb
 from temporalstore.v1.temporalstore_pb2_grpc import ProxyServiceStub
 
-from .cache_wire import HashRead, WrappedHashField, encode_proxy_wrapped_hash_write
+from .cache_wire import HashRead, HashWrite, WrappedHashField, encode_proxy_wrapped_hash_write
 from .client import command_channel
 from .metadata import MetadataClient, MetadataError
 from .table import TableClient
 
 
 _PROJECTION_REQUEST = getattr(pb, "ProxyHashBatchGetRequest", None)
+_HASH_WRITE_REQUEST = getattr(pb, "ProxyHashBatchWriteRequest", None)
 
 
 class ProxyCommandClient:
@@ -28,6 +29,7 @@ class ProxyCommandClient:
         self._use_unary = True
         self._raw_unary = None
         self._hash_projection = getattr(self._service, "ProxyBatchHashMultiGet", None)
+        self._hash_write = getattr(self._service, "ProxyBatchHashWrite", None)
 
     def stream(self, requests: Iterable[pb.ProxyStreamRequest], *, timeout_seconds: float):
         """Return the live reply stream. Cancel it when leaving before EOF."""
@@ -87,6 +89,38 @@ class ProxyCommandClient:
                 self._hash_projection = None
         return None
 
+    def write_hash_rows(self, namespace, table, commands, *, timeout_seconds, acknowledge_only=False):
+        call = self._hash_write
+        if call is None or _HASH_WRITE_REQUEST is None:
+            return None
+        first = commands[0]
+        if not all(
+            isinstance(command, HashWrite)
+            and command.fields == first.fields
+            and command.ttl_ms == first.ttl_ms
+            and command.timestamp_field == first.timestamp_field
+            for command in commands
+        ):
+            return None
+        request = _HASH_WRITE_REQUEST(namespace_name=namespace, table_name=table)
+        if first.timestamp_field is None:
+            write = request.unconditional
+            write.acknowledge_only = acknowledge_only
+        else:
+            write = request.conditional
+            write.timestamp_field = first.timestamp_field
+        write.fields.extend(first.fields)
+        write.rows.extend(command.row for command in commands)
+        if first.ttl_ms is not None:
+            write.ttl_ms = first.ttl_ms
+        try:
+            return call(request, timeout=timeout_seconds)
+        except grpc.RpcError as error:
+            if error.code() != grpc.StatusCode.UNIMPLEMENTED:
+                raise
+            self._hash_write = None
+            return None
+
     def close(self) -> None:
         self._channel.close()
 
@@ -124,7 +158,8 @@ class ProxyTableClient(TableClient):
         raise MetadataError("invalid_response", "proxy did not return an execute reply")
 
     def iter_batch_responses(
-        self, commands: Iterable[pb.Command | HashRead | WrappedHashField], *, timeout_seconds: float | None = None,
+        self, commands: Iterable[pb.Command | HashRead | HashWrite | WrappedHashField], *,
+        timeout_seconds: float | None = None,
         acknowledge_only: bool = False,
     ) -> Iterator[tuple[int, pb.CommandResponse]]:
         commands = list(commands)
@@ -151,12 +186,20 @@ class ProxyTableClient(TableClient):
                 self._namespace, self._table, first, timeout_seconds=timeout,
                 acknowledge_only=acknowledge_only,
             )
+        if len(commands) > 1 and isinstance(first, HashWrite):
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("table client is closed")
+            event = self._proxy.write_hash_rows(
+                self._namespace, self._table, commands, timeout_seconds=timeout,
+                acknowledge_only=acknowledge_only,
+            )
         if event is None:
             frame = pb.ProxyStreamRequest()
             if acknowledge_only and hasattr(frame, "acknowledge_only"):
                 frame.acknowledge_only = True
             frame.batch_execute.commands.extend(
-                command.legacy_command() if isinstance(command, (HashRead, WrappedHashField)) else command
+                command.legacy_command() if isinstance(command, (HashRead, HashWrite, WrappedHashField)) else command
                 for command in commands
             )
             event = self._exchange(frame, max(0, deadline - monotonic()))

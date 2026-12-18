@@ -351,7 +351,7 @@ impl TemporalStoreTonicAdapter {
     }
 }
 
-fn check_shared_hash_write_shape(
+pub(crate) fn check_shared_hash_write_shape(
     fields: &[String],
     row_count: usize,
     mut value_counts: impl Iterator<Item = usize>,

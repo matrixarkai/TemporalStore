@@ -13,7 +13,7 @@ from temporalstore_sdk import (
     decode_value, decode_values,
 )
 
-from temporalstore_sdk.cache_wire import WrappedHashField
+from temporalstore_sdk.cache_wire import HashWrite, WrappedHashField
 
 from .client import TemporalStoreClient, TemporalStoreCommandError, _BinaryProjectionRows, _required_binary
 
@@ -576,7 +576,7 @@ class _ProxyGrpcCommands:
     @staticmethod
     def _proxy_commands(commands):
         return (
-            command if isinstance(command, (pb.Command, temporalstore_sdk.HashRead, WrappedHashField)) else command.legacy_command()
+            command if isinstance(command, (pb.Command, temporalstore_sdk.HashRead, HashWrite, WrappedHashField)) else command.legacy_command()
             for command in commands
         )
 
