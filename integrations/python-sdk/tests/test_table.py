@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from contextlib import ExitStack
 from threading import Barrier, Event
 import unittest
-from unittest.mock import Mock, call, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import grpc
 from temporalstore.v1.temporalstore_pb2_grpc import (
@@ -318,9 +318,11 @@ class TableClientTest(unittest.TestCase):
             keys = [key for pair in zip(routed_keys[73][:2], routed_keys[74][:2]) for key in pair]
             projection = [HashRead(key, ("value",)) for key in keys]
             self.assertEqual(len(projection), 4)
-            for _ in range(2):
-                rows = [decode_values(reply) for reply in table.batch_execute(projection)]
-                self.assertEqual(rows, [[key.encode()] for key in keys])
+            rows = [decode_values(reply) for reply in asyncio.run(table.batch_project_async(projection))]
+            self.assertEqual(rows, [[key.encode()] for key in keys])
+            with patch.object(table, "batch_execute", side_effect=AssertionError("warm projections must stay async")):
+                rows = [decode_values(reply) for reply in asyncio.run(table.batch_project_async(projection))]
+            self.assertEqual(rows, [[key.encode()] for key in keys])
 
         self.assertEqual([len(service.compact_requests) for service in services], [2, 1])
         self.assertEqual([len(service.legacy_requests) for service in services], [0, 2])
@@ -329,6 +331,26 @@ class TableClientTest(unittest.TestCase):
             self.assertEqual((request.shard_id, request.load_version), (shard_id, version))
             self.assertEqual(list(request.keys), routed_keys[shard_id][:2])
             self.assertEqual(list(request.fields), ["value"])
+
+    def test_warm_async_projection_refreshes_on_raft_route_refusal(self):
+        metadata = Mock()
+        metadata.table_topology.return_value = TableTopology("ns", "table", 1, 73, 1, (
+            Shard(73, None, (), 9, "primary", uses_raft_route=True),
+        ))
+        with TableClient(metadata, "ns", "table") as table:
+            table._current_topology()
+            channel = Mock(batch_project_async=AsyncMock(return_value=commands.BatchExecuteResponse(
+                status=commands.Status(code="raft_not_leader"),
+            )))
+            table._channels["primary"] = channel
+            request = [HashRead("entity", ("value",))]
+            expected = [commands.CommandResponse(status=commands.Status(ok=True), values=[b"current"])]
+            with patch.object(table, "batch_execute", return_value=expected) as refresh:
+                self.assertEqual(asyncio.run(table.batch_project_async(request)), expected)
+            channel.batch_project_async.assert_awaited_once()
+            self.assertEqual(channel.batch_project_async.await_args.kwargs["load_version"], 9)
+            refresh.assert_called_once()
+            self.assertEqual(table._expires_at, 0.0)
 
     def test_checked_shared_projection_and_unimplemented_fallback(self):
         compact_calls = []

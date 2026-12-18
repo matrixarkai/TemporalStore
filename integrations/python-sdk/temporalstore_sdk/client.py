@@ -337,7 +337,7 @@ class CommandClient:
             timeout = max(0.0, deadline - monotonic())
         return call(request, timeout=timeout)
 
-    async def batch_project_async(self, shard_id, commands, *, load_version=None):
+    async def batch_project_async(self, shard_id, commands, *, load_version=None, timeout_seconds=None):
         """Project hash fields without reserving a Python worker while gRPC waits."""
         commands = list(commands)
         if not all(
@@ -346,11 +346,12 @@ class CommandClient:
             for command in commands
         ):
             raise ValueError("async hash projection requires read commands")
-        deadline = monotonic() + self._timeout
+        timeout = self._timeout if timeout_seconds is None else timeout_seconds
+        deadline = monotonic() + timeout
         commands, compact, request = self._prepare_projection(shard_id, commands, load_version, False)
         if compact is not None:
             try:
-                return await _await_rpc(compact.future(request, timeout=self._timeout))
+                return await _await_rpc(compact.future(request, timeout=timeout))
             except grpc.RpcError as error:
                 self._projection_fallback(error, load_version)
         call, request = self._batch_call(shard_id, commands, load_version)
