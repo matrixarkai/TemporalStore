@@ -40,28 +40,44 @@ impl Gateway {
     }
 }
 
+const HOP_BY_HOP_HEADERS: [HeaderName; 9] = [
+    CONNECTION,
+    HeaderName::from_static("keep-alive"),
+    HeaderName::from_static("proxy-authenticate"),
+    HeaderName::from_static("proxy-authorization"),
+    HeaderName::from_static("proxy-connection"),
+    HeaderName::from_static("te"),
+    HeaderName::from_static("trailer"),
+    HeaderName::from_static("transfer-encoding"),
+    HeaderName::from_static("upgrade"),
+];
+
+const FORWARDED_HEADERS: [HeaderName; 5] = [
+    HeaderName::from_static("forwarded"),
+    HeaderName::from_static("x-forwarded-for"),
+    HeaderName::from_static("x-forwarded-host"),
+    HeaderName::from_static("x-forwarded-proto"),
+    HeaderName::from_static("x-forwarded-port"),
+];
+
 fn remove_connection_headers(headers: &mut HeaderMap) {
     let nominated: Vec<_> = headers
         .get_all(CONNECTION)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
-        .filter_map(|name| HeaderName::from_bytes(name.trim().as_bytes()).ok())
+        .filter_map(|name| {
+            let name = name.trim();
+            if name.eq_ignore_ascii_case("keep-alive") || name.eq_ignore_ascii_case("upgrade") {
+                return None;
+            }
+            HeaderName::from_bytes(name.as_bytes()).ok()
+        })
         .collect();
     for name in nominated {
         headers.remove(name);
     }
-    for name in [
-        "connection",
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "proxy-connection",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-    ] {
+    for name in &HOP_BY_HOP_HEADERS {
         headers.remove(name);
     }
 }
@@ -100,13 +116,7 @@ async fn forward(State(gateway): State<Gateway>, mut request: Request) -> Respon
     };
     *request.uri_mut() = upstream;
     remove_connection_headers(request.headers_mut());
-    for name in [
-        "forwarded",
-        "x-forwarded-for",
-        "x-forwarded-host",
-        "x-forwarded-proto",
-        "x-forwarded-port",
-    ] {
+    for name in &FORWARDED_HEADERS {
         request.headers_mut().remove(name);
     }
     match gateway.client.request(request).await {
@@ -165,12 +175,17 @@ mod tests {
                         assert_eq!(parts.headers["authorization"], "Bearer token");
                         assert_eq!(parts.headers[CONTENT_TYPE], "application/json");
                         assert!(!parts.headers.contains_key("x-hop"));
+                        assert!(!parts.headers.contains_key("x-second-hop"));
                         assert!(!parts.headers.contains_key("x-forwarded-for"));
                         let body = to_bytes(body, 1024).await.unwrap();
                         assert_eq!(body.as_ref(), br#"{"features":["driver:rate"]}"#);
                         (
                             StatusCode::UNPROCESSABLE_ENTITY,
-                            [(CONTENT_TYPE, "application/json")],
+                            [
+                                (CONTENT_TYPE, "application/json"),
+                                (CONNECTION, "x-upstream-hop"),
+                                (HeaderName::from_static("x-upstream-hop"), "skip"),
+                            ],
                             r#"{"detail":[{"loc":["body","entities"],"msg":"Field required"}]}"#,
                         )
                             .into_response()
@@ -211,14 +226,17 @@ mod tests {
             ))
             .header("authorization", "Bearer token")
             .header(CONTENT_TYPE, "application/json")
-            .header(CONNECTION, "x-hop")
+            .header(CONNECTION, "Keep-Alive, x-hop")
+            .header(CONNECTION, "x-second-hop, Upgrade")
             .header("x-hop", "skip")
+            .header("x-second-hop", "skip")
             .header("x-forwarded-for", "192.0.2.1")
             .body(Body::from(r#"{"features":["driver:rate"]}"#))
             .unwrap();
         let response = client.request(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
+        assert!(!response.headers().contains_key("x-upstream-hop"));
         assert_eq!(
             to_bytes(Body::new(response.into_body()), 1024)
                 .await
