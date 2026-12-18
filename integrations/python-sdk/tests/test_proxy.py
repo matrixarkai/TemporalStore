@@ -198,7 +198,7 @@ def test_proxy_table_client_preserves_binary_and_partial_outcomes(service_type):
 
 
 @pytest.mark.parametrize("mode", ["compact", "expanded", "stream"])
-@pytest.mark.parametrize("async_read", [False, True])
+@pytest.mark.parametrize("async_read", [False, True, "wire"])
 def test_proxy_hash_projection_preserves_order_and_caches_unimplemented(mode, async_read):
     class ProjectionProxy(ProxyServiceServicer):
         compact_calls = 0
@@ -249,7 +249,10 @@ def test_proxy_hash_projection_preserves_order_and_caches_unimplemented(mode, as
             with ProxyTableClient(SimpleNamespace(), proxy, "feast", "features") as table:
                 reads = [HashRead(key, ("value", "absent")) for key in ("b", "a", "b")]
                 for _ in range(2):
-                    rows = asyncio.run(table.batch_project_async(reads)) if async_read else table.batch_execute(reads)
+                    if async_read == "wire":
+                        rows = asyncio.run(table.batch_project_wire_async(reads, lambda *_: None))
+                    else:
+                        rows = asyncio.run(table.batch_project_async(reads)) if async_read else table.batch_execute(reads)
                     assert [list(row.values) for row in rows] == [[b"b", b""], [b"a", b""], [b"b", b""]]
                     assert all(row.values_present == b"\x01" for row in rows)
             assert service.compact_calls == (2 if mode == "compact" else 1)

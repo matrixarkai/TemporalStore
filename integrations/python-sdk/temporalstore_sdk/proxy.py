@@ -29,6 +29,7 @@ class ProxyCommandClient:
         self._service = ProxyServiceStub(self._channel)
         self._use_unary = True
         self._raw_unary = None
+        self._raw_hash_projection = None
         self._hash_projection = getattr(self._service, "ProxyBatchHashMultiGet", None)
         self._hash_write = getattr(self._service, "ProxyBatchHashWrite", None)
 
@@ -105,10 +106,28 @@ class ProxyCommandClient:
             keys=[command.key for command in commands], fields=commands[0].fields,
         )
 
-    async def project_async(self, namespace, table, commands, *, timeout_seconds):
+    def _large_projection_call(self):
+        if self._raw_hash_projection is None:
+            service = pb.DESCRIPTOR.services_by_name["ProxyService"]
+
+            def deserialize(payload):
+                if len(payload) >= 1024 * 1024:
+                    return payload
+                return pb.ProxyStreamEvent.FromString(payload)
+
+            self._raw_hash_projection = self._channel.unary_unary(
+                f"/{service.full_name}/ProxyBatchHashMultiGet",
+                request_serializer=_PROJECTION_REQUEST.SerializeToString,
+                response_deserializer=deserialize,
+            )
+        return self._raw_hash_projection
+
+    async def project_async(self, namespace, table, commands, *, timeout_seconds, retain_large_wire=False):
         call = self._hash_projection
         if call is not None and _PROJECTION_REQUEST is not None:
             request = self._projection_request(namespace, table, commands)
+            if retain_large_wire:
+                call = self._large_projection_call()
             try:
                 return await _await_rpc(call.future(request, timeout=timeout_seconds))
             except grpc.RpcError as error:
@@ -251,7 +270,11 @@ class ProxyTableClient(TableClient):
             raise MetadataError("invalid_batch", "proxy returned the wrong response count")
         return results
 
-    async def batch_project_async(self, commands, *, timeout_seconds=None):
+    async def batch_project_wire_async(self, commands, decode_wire):
+        """Decode large successful proxy projections without retaining a protobuf message."""
+        return await self.batch_project_async(commands, _decode_wire=decode_wire)
+
+    async def batch_project_async(self, commands, *, timeout_seconds=None, _decode_wire=None):
         commands = list(commands)
         if not commands:
             return ()
@@ -271,7 +294,18 @@ class ProxyTableClient(TableClient):
         if len(commands) > 1 and isinstance(first, HashRead) and all(
             isinstance(command, HashRead) and command.fields == first.fields for command in commands
         ):
-            event = await self._proxy.project_async(self._namespace, self._table, commands, timeout_seconds=timeout)
+            options = {"retain_large_wire": True} if _decode_wire is not None else {}
+            event = await self._proxy.project_async(
+                self._namespace, self._table, commands, timeout_seconds=timeout, **options,
+            )
+            if isinstance(event, bytes):
+                def decode_or_parse():
+                    rows = _decode_wire(event, len(commands))
+                    if rows is not None:
+                        return rows
+                    return self._batch_results(pb.ProxyStreamEvent.FromString(event), len(commands))
+
+                return await asyncio.to_thread(decode_or_parse)
         if event is None:
             frame = pb.ProxyStreamRequest(namespace_name=self._namespace, table_name=self._table)
             frame.batch_execute.commands.extend(
