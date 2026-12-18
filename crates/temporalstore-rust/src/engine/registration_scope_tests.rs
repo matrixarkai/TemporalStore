@@ -63,6 +63,34 @@ fn a_contended_logical_cell_declines_instead_of_blocking() {
 }
 
 #[test]
+fn a_poisoned_logical_cell_does_not_acknowledge_retirement() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocks = crate::block_store::BlockStore::new(dir.path().join("blocks"));
+    let wal = LocalWriteAheadLogStore::new(dir.path().join("wal"));
+    register_at(&blocks, 1, 1, None, 10, 10, &wal);
+    let candidates = unreferenced_registrations(&blocks, 1, &wal, &std::collections::HashSet::new());
+    let [candidate] = candidates.as_slice() else { panic!("one retirement candidate required") };
+    let RetirementKey::Logical(block) = &candidate.block else { panic!("logical candidate required") };
+
+    let cell = logical_cell(blocks.store_id(), 1).expect("register_at creates the cell");
+    let poisoned = cell.clone();
+    assert!(std::thread::spawn(move || {
+        let _guard = poisoned.lock().unwrap();
+        panic!("poison the logical cell");
+    }).join().is_err());
+
+    let retired = try_retire_unchanged_registrations(&blocks, 1, &candidates);
+    let unchanged = {
+        let guard = cell.lock().err().expect("cell was poisoned").into_inner();
+        guard.get(block).is_some_and(|current| Arc::ptr_eq(current, &candidate.location))
+    };
+    cell.clear_poison();
+    assert!(!retired && unchanged);
+    assert!(try_retire_unchanged_registrations(&blocks, 1, &candidates));
+    assert_eq!(registration_count(&blocks, 1), 0);
+}
+
+#[test]
 fn checkpoint_retirement_preserves_replacements_collisions_and_other_logs() {
     let dir = tempfile::tempdir().unwrap();
     let blocks = crate::block_store::BlockStore::new(dir.path().join("blocks"));
