@@ -969,6 +969,31 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      - name: Verify served object rotation controls
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE
+          export CARGO_TERM_COLOR=never
+          mkdir -p "$RUNNER_TEMP/served-object-rotation"
+          for selector in served_storage::stream_append_observation_tests::object_rotation_counts_flushed_pages_and_preserves_both_original_receipts served_storage::stream_append_observation_tests::lost_object_rotation_swap_reply_does_not_send_the_pending_append served_storage::stream_append_observation_tests::append_larger_than_the_empty_object_budget_is_refused_without_fencing served_storage::stream_append_observation_tests::lost_budgeted_append_reply_fences_before_another_object_can_be_created
+          do
+            log="$RUNNER_TEMP/served-object-rotation/${selector##*::}.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" = 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured;' "$log" || true)" = 1
+          done
+
+      - name: Retain served object rotation logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: served-object-rotation
+          path: ${{ runner.temp }}/served-object-rotation
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: cargo build (release service binaries)
         run: |
           cargo build --release -p temporalstore-rust --bin matrixark_rust_metaserver \

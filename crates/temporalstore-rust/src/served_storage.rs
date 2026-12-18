@@ -49,7 +49,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::{Bytes, BytesMut};
 use prost::Message;
-use temporalstore_snapshot::object_store::{AppendRangeProof, ObjectStore, ObjectStoreError, ObservedAppendBlob};
+use temporalstore_snapshot::object_store::{AppendObjectLimits, AppendRangeProof, ObjectStore, ObjectStoreError, ObservedAppendBlob};
 
 // ---------------------------------------------------------------------------------------------
 // Which roots are served from an object store.
@@ -1002,6 +1002,9 @@ struct Extent {
     object: u64,
     len: u64,
     sealed: bool,
+    // Only the current owner appends. Load seals the old objects before it
+    // returns, so the upper bound need not change the directory wire format.
+    charged_pages: usize,
 }
 
 struct AppendEvidence {
@@ -1326,6 +1329,7 @@ pub(crate) fn served_storage_root_counters(path: &Path) -> Option<ServedStorageC
 struct ServedRoot {
     counts: RequestCounts,
     store: Arc<dyn ObjectStore>,
+    append_limits: Option<AppendObjectLimits>,
     prefix: String,
     directory: Mutex<Directory>,
     /// Set once another writer is known to have reached this root (a refused swap, or an append
@@ -1445,6 +1449,7 @@ impl ServedRoot {
 
     fn load(store: Arc<dyn ObjectStore>, prefix: &str) -> io::Result<Self> {
         let served = Self {
+            append_limits: store.append_object_limits(),
             store,
             prefix: prefix.to_string(),
             directory: Mutex::new(Directory::default()),
@@ -1481,7 +1486,7 @@ impl ServedRoot {
                     extents: file
                         .extents
                         .iter()
-                        .map(|extent| Extent { object: extent.object, len: extent.len, sealed: extent.sealed })
+                        .map(|extent| Extent { object: extent.object, len: extent.len, sealed: extent.sealed, charged_pages: 0 })
                         .collect(),
                     created: or_loaded(file.created_unix_micros),
                     modified: or_loaded(file.modified_unix_micros),
@@ -1688,6 +1693,33 @@ impl ServedRoot {
         Ok(object)
     }
 
+    fn append_pages(&self, bytes: usize) -> usize {
+        self.append_limits.map_or(0, |limits| bytes.div_ceil(limits.page_bytes.get()))
+    }
+
+    fn has_append_room(&self, length: u64, pages: usize, extra: usize, extra_pages: usize) -> bool {
+        self.append_limits.is_none_or(|limits| {
+            // A takeover appends a UUID seal. Leave room for interrupted
+            // takeovers as well as the first one, even on a small-write object.
+            const SEAL_BYTES: usize = 16;
+            const RESERVED_SEALS: usize = 8;
+            let reserved_pages = RESERVED_SEALS * SEAL_BYTES.div_ceil(limits.page_bytes.get());
+            length.saturating_add(extra as u64)
+                <= limits.max_bytes.saturating_sub(RESERVED_SEALS * SEAL_BYTES) as u64
+                && pages.saturating_add(extra_pages) <= limits.max_extents.saturating_sub(reserved_pages)
+        })
+    }
+
+    fn new_extent(&self, directory: &mut Directory, bytes: Bytes) -> io::Result<Extent> {
+        let length = bytes.len();
+        let charged_pages = self.append_pages(length);
+        if !self.has_append_room(0, 0, length, charged_pages) {
+            return Err(invalid("served object payload exceeds the append budget"));
+        }
+        let object = self.new_object(directory, bytes)?;
+        Ok(Extent { object, len: length as u64, sealed: false, charged_pages })
+    }
+
     /// The gate that holds one append or truncation at a time to `file`.
     fn append_gate(&self, file: u64) -> Arc<Mutex<()>> {
         let mut gates = self.appending.lock().expect("served append gates");
@@ -1888,12 +1920,8 @@ impl ServedRoot {
         let old = next.names.remove(active).ok_or_else(|| not_found(active))?;
         next.names.insert(sealed.to_string(), old);
         let new = next.new_file();
-        let object = self.new_object(&mut next, Bytes::copy_from_slice(header))?;
-        next.files.get_mut(&new).expect("new active WAL file").extents.push(Extent {
-            object,
-            len: header.len() as u64,
-            sealed: false,
-        });
+        let extent = self.new_extent(&mut next, Bytes::copy_from_slice(header))?;
+        next.files.get_mut(&new).expect("new active WAL file").extents.push(extent);
         next.names.insert(active.to_string(), new);
         if let Err(error) = self.publish(&mut next) {
             // A lost reply can leave the new names published. Never append using the old map.
@@ -2084,30 +2112,51 @@ impl ServedRoot {
         -> io::Result<(u64, Option<AppendEvidence>)>
     {
         self.check_fence()?;
+        let bytes = payload.len() as u64;
+        let pages = self.append_pages(payload.len());
+        if !self.has_append_room(0, 0, payload.len(), pages) {
+            return Err(invalid("served append does not fit an empty object"));
+        }
         let (object, expected, before) = {
             let mut directory = self.lock();
             let state = directory.files.get(&file).ok_or_else(moved_error)?;
             let len = state.len();
-            match state.open_extent() {
+            let open = state.open_extent();
+            match open.filter(|extent| self.has_append_room(extent.len, extent.charged_pages, payload.len(), pages)) {
                 Some(extent) => (extent.object, extent.len, len - extent.len),
                 None => {
                     let mut next = directory.clone();
-                    let object = self.new_object(&mut next, Bytes::new())?;
-                    next.files.get_mut(&file).expect("live above").extents.push(Extent { object, len: 0, sealed: false });
-                    self.publish(&mut next)?;
+                    let extent = self.new_extent(&mut next, Bytes::new())?;
+                    let file = next.files.get_mut(&file).expect("live above");
+                    if open.is_some() {
+                        file.extents.last_mut().expect("open extent").sealed = true;
+                    }
+                    file.extents.push(extent);
+                    if let Err(err) = self.publish(&mut next) {
+                        // A lost reply may have switched the mapping. Never
+                        // issue the payload using the old object after that.
+                        if self.append_limits.is_some() { self.fence(); }
+                        return Err(err);
+                    }
                     *directory = next;
-                    (object, 0, len)
+                    (extent.object, 0, len)
                 }
             }
         };
         let key = self.object_key(object);
-        let bytes = payload.len() as u64;
-        let ObservedAppendBlob { receipt, proof } = if observe {
-            self.call(move |store| async move { store.append_blob_with_proof(&key, payload).await })?
+        let append = if observe {
+            self.call(move |store| async move { store.append_blob_with_proof(&key, payload).await })
         } else {
-            ObservedAppendBlob {
-                receipt: self.call(move |store| async move { store.append_blob(&key, payload).await })?,
-                proof: None,
+            self.call(move |store| async move { store.append_blob(&key, payload).await })
+                .map(|receipt| ObservedAppendBlob { receipt, proof: None })
+        };
+        let ObservedAppendBlob { receipt, proof } = match append {
+            Ok(append) => append,
+            Err(err) => {
+                // Do not roll away from a possibly landed, uncounted append.
+                // A new owner reestablishes the exact extent before writing.
+                if self.append_limits.is_some() { self.fence(); }
+                return Err(err);
             }
         };
         self.count(|c| &c.append_requests, 1);
@@ -2133,8 +2182,16 @@ impl ServedRoot {
                 receipt.start_offset
             )));
         }
+        if self.append_limits.is_some()
+            && (receipt.bytes_written != bytes || expected.checked_add(bytes) != Some(receipt.end_offset)
+                || receipt.object_length != receipt.end_offset)
+        {
+            self.fence();
+            return Err(io::Error::other("the served append receipt has inconsistent extent bounds"));
+        }
         let extent = state.extents.last_mut().expect("open above");
         extent.len = receipt.end_offset;
+        extent.charged_pages += pages;
         let len = before + extent.len;
         state.touch();
         if held {
@@ -2236,8 +2293,7 @@ impl ServedRoot {
                     let keep = len - start;
                     let key = self.object_key(extent.object);
                     let bytes = self.call(move |store| async move { store.get_range(&key, 0, keep).await })?;
-                    let object = self.new_object(&mut next, bytes)?;
-                    kept.push(Extent { object, len: keep, sealed: false });
+                    kept.push(self.new_extent(&mut next, bytes)?);
                 }
                 dropped.push(extent.object);
             }

@@ -12,6 +12,8 @@ struct ObservingStore {
     hook: Hook,
     provide_proof: bool,
     fail_after_append: AtomicBool,
+    fail_after_swap: AtomicBool,
+    limits: Option<AppendObjectLimits>,
 }
 
 struct OriginalRange {
@@ -40,6 +42,8 @@ impl AppendRangeProof for OriginalRange {
 
 #[async_trait]
 impl ObjectStore for ObservingStore {
+    fn append_object_limits(&self) -> Option<AppendObjectLimits> { self.limits }
+
     async fn put(&self, key: &str, bytes: Bytes) -> Result<(), ObjectStoreError> {
         self.inner.put(key, bytes).await
     }
@@ -63,7 +67,11 @@ impl ObjectStore for ObservingStore {
         Ok(ObservedAppendBlob { receipt, proof: Some(proof) })
     }
     async fn compare_and_swap(&self, key: &str, expected: Option<Bytes>, new: Bytes) -> Result<(), ObjectStoreError> {
-        self.inner.compare_and_swap(key, expected, new).await
+        self.inner.compare_and_swap(key, expected, new).await?;
+        if self.fail_after_swap.swap(false, Ordering::AcqRel) {
+            return Err(ObjectStoreError::Io(io::Error::other("injected lost swap reply")));
+        }
+        Ok(())
     }
     async fn get(&self, key: &str) -> Result<Bytes, ObjectStoreError> { self.inner.get(key).await }
     async fn list(&self, prefix: &str) -> Result<Vec<String>, ObjectStoreError> { self.inner.list(prefix).await }
@@ -83,6 +91,10 @@ impl Fixture {
     }
 
     fn with_proof(batched: bool, provide_proof: bool) -> Self {
+        Self::with_limits(batched, provide_proof, None)
+    }
+
+    fn with_limits(batched: bool, provide_proof: bool, limits: Option<AppendObjectLimits>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("stream");
         let store = Arc::new(ObservingStore {
@@ -90,6 +102,8 @@ impl Fixture {
             hook: Arc::new(Mutex::new(None)),
             provide_proof,
             fail_after_append: AtomicBool::new(false),
+            fail_after_swap: AtomicBool::new(false),
+            limits,
         });
         let backend: Arc<dyn ObjectStore> = store.clone();
         if batched {
@@ -109,6 +123,115 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) { stop_serving_root(&self.root); }
+}
+
+fn small_object_budget() -> AppendObjectLimits {
+    AppendObjectLimits {
+        page_bytes: std::num::NonZeroUsize::new(16).unwrap(),
+        max_extents: 10,
+        max_bytes: 512,
+    }
+}
+
+#[test]
+fn object_rotation_counts_flushed_pages_and_preserves_both_original_receipts() {
+    let f = Fixture::with_limits(true, true, Some(small_object_budget()));
+    let path = f.root.join("wal");
+    let file = open_append(&path).unwrap();
+    let first = file.write_all_at_with_proof(b"1234567", 0).unwrap().unwrap();
+    let other = file.write_all_at_with_proof(b"8901234", 7).unwrap().unwrap();
+    file.sync_data().unwrap();
+    let old_object = first.evidence().unwrap().object;
+    assert_eq!(other.evidence().unwrap().object, old_object);
+    assert_eq!(first.stream.lock().files[&first.file].open_extent().unwrap().charged_pages, 1);
+
+    let second = file.write_all_at_with_proof(b"new-object-record", 14).unwrap().unwrap();
+    file.sync_data().unwrap();
+    let new_object = second.evidence().unwrap().object;
+    assert_ne!(new_object, old_object);
+    {
+        let directory = first.stream.lock();
+        let extents = &directory.files[&first.file].extents;
+        assert_eq!(extents.len(), 2);
+        assert!(extents[0].sealed);
+        assert_eq!((extents[0].object, extents[0].len), (old_object, 14));
+        assert_eq!((extents[1].object, extents[1].len, extents[1].charged_pages), (new_object, 17, 2));
+    }
+    assert!(verify_append_ranges(vec![
+        first.prepare_verification(&file, 0, 7).unwrap().unwrap(),
+        other.prepare_verification(&file, 7, 7).unwrap().unwrap(),
+        second.prepare_verification(&file, 14, 17).unwrap().unwrap(),
+    ]).unwrap());
+    assert_eq!(read(&path).unwrap(), b"12345678901234new-object-record");
+    drop(file);
+    stop_serving_root(&f.root);
+    serve_root_from_object_store_batched(&f.root, f.store.clone(), "files/").unwrap();
+    assert_eq!(read(&path).unwrap(), b"12345678901234new-object-record");
+    let file = open_append(&path).unwrap();
+    file.write_all_at(b"post-takeover", 31).unwrap();
+    file.sync_data().unwrap();
+    assert_eq!(read(&path).unwrap(), b"12345678901234new-object-recordpost-takeover");
+}
+
+#[test]
+fn lost_object_rotation_swap_reply_does_not_send_the_pending_append() {
+    let f = Fixture::with_limits(true, true, Some(small_object_budget()));
+    let path = f.root.join("wal");
+    let file = open_append(&path).unwrap();
+    file.write_all_at(b"old-object-record", 0).unwrap();
+    file.sync_data().unwrap();
+    let before = served_storage_root_counters(&f.root).unwrap().append_requests;
+
+    f.store.fail_after_swap.store(true, Ordering::Release);
+    let proof = file.write_all_at_with_proof(b"must-not-be-sent", 17).unwrap().unwrap();
+    assert!(file.sync_data().unwrap_err().to_string().contains("injected lost swap reply"));
+    assert_eq!(served_storage_root_counters(&f.root).unwrap().append_requests, before);
+    assert!(!proof.is_available());
+    assert!(file.write_all_at(b"no retry", 17).is_err());
+    drop(file);
+
+    stop_serving_root(&f.root);
+    serve_root_from_object_store_batched(&f.root, f.store.clone(), "files/").unwrap();
+    assert_eq!(read(&path).unwrap(), b"old-object-record");
+    let file = open_append(&path).unwrap();
+    file.write_all_at(b"new owner", 17).unwrap();
+    file.sync_data().unwrap();
+    assert_eq!(read(&path).unwrap(), b"old-object-recordnew owner");
+}
+
+#[test]
+fn append_larger_than_the_empty_object_budget_is_refused_without_fencing() {
+    let f = Fixture::with_limits(true, true, Some(small_object_budget()));
+    let path = f.root.join("wal");
+    let file = open_append(&path).unwrap();
+    let before = served_storage_root_counters(&f.root).unwrap();
+    let proof = file.write_all_at_with_proof(&[b'x'; 33], 0).unwrap().unwrap();
+    assert!(file.sync_data().unwrap_err().to_string().contains("does not fit an empty object"));
+    assert!(!proof.is_available());
+    assert_eq!(served_storage_root_counters(&f.root).unwrap().append_requests, before.append_requests);
+    assert_eq!(served_storage_root_counters(&f.root).unwrap().object_creates, before.object_creates);
+    file.write_all_at(b"valid", 0).unwrap();
+    file.sync_data().unwrap();
+    assert_eq!(read(&path).unwrap(), b"valid");
+}
+
+#[test]
+fn lost_budgeted_append_reply_fences_before_another_object_can_be_created() {
+    let f = Fixture::with_limits(true, true, Some(small_object_budget()));
+    let path = f.root.join("wal");
+    let file = open_append(&path).unwrap();
+    let proof = file.write_all_at_with_proof(b"accepted-record", 0).unwrap().unwrap();
+    f.store.fail_after_append.store(true, Ordering::Release);
+    assert!(file.sync_data().unwrap_err().to_string().contains("injected lost append reply"));
+    assert!(!proof.is_available());
+    let before = served_storage_root_counters(&f.root).unwrap();
+    assert!(file.write_all_at(b"unsafe retry", 0).is_err());
+    assert!(file.sync_data().is_err());
+    assert_eq!(served_storage_root_counters(&f.root).unwrap(), before);
+    drop(file);
+    stop_serving_root(&f.root);
+    serve_root_from_object_store_batched(&f.root, f.store.clone(), "files/").unwrap();
+    assert_eq!(read(&path).unwrap(), b"accepted-record");
 }
 
 #[test]
