@@ -468,7 +468,8 @@ class TableFeastClient(TemporalStoreClient):
 
     def batch_hash_multi_set(self, fields, rows, request_upper_bound=None, ttl_ms=None):
         hash_write = getattr(temporalstore_sdk, "HashWrite", None)
-        if hash_write is not None and hasattr(pb, "SharedHashBatchSetRequest") and len(fields) >= 4:
+        if (hash_write is not None and hasattr(pb, "SharedHashBatchSetRequest")
+                and (len(fields) >= 4 or isinstance(self._table, _DirectHttpCommands))):
             template = pb.SharedHashBatchSetRequest(fields=fields, ttl_ms=ttl_ms)
             shared_fields = tuple(template.fields)
             packed_rows = []
@@ -503,7 +504,8 @@ class TableFeastClient(TemporalStoreClient):
         self, fields, timestamp_field, rows, request_upper_bound=None, ttl_ms=None,
     ):
         hash_write = getattr(temporalstore_sdk, "HashWrite", None)
-        if (hash_write is not None and len(fields) >= 4
+        compact_counts = getattr(type(self._table), "batch_timestamp_counts", None)
+        if (hash_write is not None and (len(fields) >= 4 or compact_counts is not None)
                 and "load_version" in pb.HashBatchTimestampRequest.DESCRIPTOR.fields_by_name):
             template = pb.HashBatchTimestampRequest(
                 fields=fields, timestamp_field=timestamp_field, ttl_ms=ttl_ms,
@@ -527,6 +529,12 @@ class TableFeastClient(TemporalStoreClient):
                 commands, self.max_write_batch_commands,
                 lambda command: command.row.ByteSize() + legacy_overhead,
             ):
+                if compact_counts is not None:
+                    counts = compact_counts(self._table, group)
+                    if counts is not None:
+                        applied += counts[0]
+                        total += sum(counts)
+                        continue
                 for response in self._table.batch_execute(group):
                     if not response.status.ok:
                         raise TemporalStoreCommandError(response.status.code, response.status.message)
@@ -641,24 +649,96 @@ class DirectGrpcFeastClient(TableFeastClient):
 
 
 class _DirectHttpCommands(TemporalStoreClient):
-    def batch_execute(self, commands):
+    def _batch_body(self, commands):
         commands = [
             command if isinstance(command, (pb.Command, WrappedHashField)) else command.legacy_command()
             for command in commands
         ]
         if any(isinstance(command, WrappedHashField) for command in commands):
-            body = encode_cache_batch(self.shard_id, commands, None)
-        else:
-            body = pb.BatchExecuteRequest(shard_id=self.shard_id, commands=commands).SerializeToString()
+            return encode_cache_batch(self.shard_id, commands, None)
+        return pb.BatchExecuteRequest(shard_id=self.shard_id, commands=commands).SerializeToString()
+
+    def batch_execute(self, commands):
+        body = self._batch_body(commands)
         raw = self._request_encoded("/batch_execute_protobuf", body, "application/x-protobuf")
         return _validated_batch_responses(pb.BatchExecuteResponse.FromString(raw), len(commands))
+
+    @staticmethod
+    def _hash_batch_fits(count, field_count):
+        return count <= 4096 and field_count <= 4096 and count * field_count <= 1_000_000
+
+    def _write_outcome(self, path, body, response_type, capability, count):
+        if getattr(self, capability) is False:
+            return None
+        try:
+            raw = self._request_encoded(path, body, "application/x-protobuf")
+        except TemporalStoreCommandError as error:
+            if error.code != "http_404":
+                raise
+            setattr(self, capability, False)
+            return None
+        try:
+            outcome = response_type.FromString(raw)
+        except DecodeError as error:
+            raise TemporalStoreCommandError("invalid_binary_response", str(error)) from error
+        if not outcome.status.ok:
+            raise TemporalStoreCommandError(outcome.status.code or "unknown", outcome.status.message)
+        skipped = getattr(outcome, "skipped", 0)
+        if outcome.applied + skipped + len(outcome.errors) != count:
+            raise TemporalStoreCommandError("batch_length_mismatch", f"invalid outcome for {count} writes")
+        if outcome.errors:
+            first = outcome.errors[0]
+            raise TemporalStoreCommandError(first.status.code or "unknown", f"write {first.index}: {first.status.message}")
+        return outcome.applied, skipped
+
+    def batch_write_failures(self, commands):
+        first = commands[0]
+        count = len(commands)
+        if (
+            self._shared_field_write_supported is not False
+            and isinstance(first, HashWrite) and first.timestamp_field is None
+            and self._hash_batch_fits(count, len(first.fields))
+            and all(isinstance(command, HashWrite) and command.timestamp_field is None
+                    and command.fields == first.fields and command.ttl_ms == first.ttl_ms
+                    for command in commands)
+        ):
+            body = pb.HashBatchSetRequest(
+                shard_id=self.shard_id, fields=first.fields, ttl_ms=first.ttl_ms,
+                rows=[command.row for command in commands],
+            ).SerializeToString()
+            if self._write_outcome(
+                "/batch_hash_multi_set_protobuf", body, pb.BatchWriteOutcome,
+                "_shared_field_write_supported", count,
+            ) is not None:
+                return ()
+        if self._batch_write_supported is not False and self._write_outcome(
+            "/batch_write_protobuf", self._batch_body(commands), pb.BatchWriteOutcome,
+            "_batch_write_supported", count,
+        ) is not None:
+            return ()
+        return (item for item in self.batch_execute(commands) if not item.status.ok)
+
+    def batch_timestamp_counts(self, commands):
+        first = commands[0]
+        count = len(commands)
+        if (self._conditional_shared_field_write_supported is False
+                or not self._hash_batch_fits(count, len(first.fields))):
+            return None
+        body = pb.HashBatchTimestampRequest(
+            shard_id=self.shard_id, fields=first.fields, timestamp_field=first.timestamp_field,
+            ttl_ms=first.ttl_ms, rows=[command.row for command in commands],
+        ).SerializeToString()
+        return self._write_outcome(
+            "/batch_hash_timestamp_set_protobuf", body, pb.BatchConditionalOutcome,
+            "_conditional_shared_field_write_supported", count,
+        )
 
     def read_projection(self, commands):
         first = commands[0]
         if self._shared_field_read_supported is False or not isinstance(first, HashRead):
             return None
         fields = first.fields
-        if len(commands) > 4096 or len(fields) > 4096 or len(commands) * len(fields) > 1_000_000:
+        if not self._hash_batch_fits(len(commands), len(fields)):
             return None
         body = pb.HashBatchGetRequest(
             shard_id=self.shard_id, keys=[command.key for command in commands], fields=fields,
