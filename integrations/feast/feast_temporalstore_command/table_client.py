@@ -501,12 +501,15 @@ class TableFeastClient(TemporalStoreClient):
                     previous_stamp = stamp
                 values = [encoded_stamp]
                 values.extend(value.SerializeToString() for value in feature_rows[key].values())
-                yield key, stamp.seconds, stamp.nanos, values
+                if conditional:
+                    yield key, stamp.seconds, stamp.nanos, values
+                else:
+                    yield key, values
 
         field_overhead = 160 + sum(4 * len(field) + 8 for field in fields)
 
         def size_of(row):
-            key, _, _, values = row
+            key, values = row[0], row[-1]
             return field_overhead + 4 * len(key) + 33 + sum(len(value) + 5 for value in values)
 
         skipped = 0
@@ -515,7 +518,7 @@ class TableFeastClient(TemporalStoreClient):
                 _, batch_skipped = write(fields, fields[0], group, ttl_ms=ttl_ms)
                 skipped += batch_skipped
             else:
-                write(fields, [(key, values) for key, _, _, values in group], ttl_ms=ttl_ms)
+                write(fields, group, ttl_ms=ttl_ms)
         return skipped
 
     def batch_hash_multi_set(self, fields, rows, request_upper_bound=None, ttl_ms=None):
