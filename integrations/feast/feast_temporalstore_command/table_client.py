@@ -17,6 +17,7 @@ from temporalstore_sdk import (
 
 from temporalstore_sdk.cache_wire import HashRead, HashWrite, WrappedHashField, encode_cache_batch
 
+from . import _wire
 from .client import TemporalStoreClient, TemporalStoreCommandError, _BinaryProjectionRows, _required_binary
 
 _BATCH_COMMAND_OVERHEAD = 8
@@ -870,6 +871,10 @@ class _DirectHttpCommands(TemporalStoreClient):
 
     @staticmethod
     def _iter_decoded_projection(raw, count):
+        if len(raw) >= 1024 * 1024:
+            rows = _wire.decode_canonical_get_rows(raw, count)
+            if rows is not None:
+                return iter(rows)
         try:
             response = pb.HashBatchGetResponse.FromString(raw)
         except DecodeError as error:

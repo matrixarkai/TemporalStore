@@ -382,6 +382,48 @@ def _decode_cells(buf: bytes, start: int, stop: int) -> List[Optional[bytes]]:
     return cells
 
 
+# HashBatchGetResponse with exactly one successful Status(ok=True, code="ok").
+_OK_GET_PREFIX = b"\x0a\x06\x08\x01\x12\x02ok"
+
+
+def _canonical_message_span(reader: _Reader, tag: int) -> Tuple[int, int]:
+    if reader.done() or reader.buf[reader.pos] != tag:
+        raise WireError("noncanonical projection field")
+    reader.pos += 1
+    length_offset = reader.pos
+    start, end = reader.span()
+    if start - length_offset != max(1, ((end - start).bit_length() + 6) // 7):
+        raise WireError("noncanonical projection length")
+    return start, end
+
+
+def decode_canonical_get_rows(raw: bytes, count: int) -> Optional[List[List[Optional[bytes]]]]:
+    """Copy each value once for canonical successful projection responses."""
+    if not raw.startswith(_OK_GET_PREFIX):
+        return None
+    envelope = _Reader(raw, len(_OK_GET_PREFIX))
+    rows = []
+    try:
+        while not envelope.done() and len(rows) < count:
+            start, end = _canonical_message_span(envelope, 18)
+            row = _Reader(raw, start, end)
+            cells = []
+            while not row.done():
+                start, end = _canonical_message_span(row, 10)
+                if start == end:
+                    cells.append(None)
+                    continue
+                cell = _Reader(raw, start, end)
+                start, end = _canonical_message_span(cell, 10)
+                if not cell.done():
+                    return None
+                cells.append(raw[start:end])
+            rows.append(cells)
+    except WireError:
+        return None
+    return rows if envelope.done() and len(rows) == count else None
+
+
 def decode_get_response(raw: bytes) -> Dict[str, Any]:
     """``{"status": {...}, "rows": [[bytes | None, ...], ...], "errors": [{...}, ...]}``.
 
