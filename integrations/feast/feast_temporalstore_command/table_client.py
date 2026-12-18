@@ -432,13 +432,17 @@ class TableFeastClient(TemporalStoreClient):
 
         self._write_commands(commands(), acknowledge_only=True)
 
-    def write_latest_projection(self, fields, timestamps, feature_rows, *, conditional, ttl_ms):
+    def write_latest_projection(
+        self, fields, timestamps, feature_rows, *, conditional, ttl_ms, interleaved=False,
+    ):
         write = self.batch_hash_timestamp_set if conditional else self.batch_hash_multi_set
         stock_writer = (
             TableFeastClient.batch_hash_timestamp_set if conditional else TableFeastClient.batch_hash_multi_set
         )
         if getattr(write, "__func__", None) is not stock_writer:
             return None
+        if conditional and interleaved:
+            write = self.batch_hash_timestamp_set_interleaved
 
         def encode_rows():
             previous_stamp = None
@@ -503,6 +507,9 @@ class TableFeastClient(TemporalStoreClient):
     def batch_hash_timestamp_set(
         self, fields, timestamp_field, rows, request_upper_bound=None, ttl_ms=None,
     ):
+        return self._write_timestamp_rows(fields, timestamp_field, rows, ttl_ms, interleaved=False)
+
+    def _write_timestamp_rows(self, fields, timestamp_field, rows, ttl_ms, *, interleaved):
         hash_write = getattr(temporalstore_sdk, "HashWrite", None)
         compact_counts = getattr(type(self._table), "batch_timestamp_counts", None)
         if (hash_write is not None and (len(fields) >= 4 or compact_counts is not None)
@@ -530,7 +537,7 @@ class TableFeastClient(TemporalStoreClient):
                 lambda command: command.row.ByteSize() + legacy_overhead,
             ):
                 if compact_counts is not None:
-                    counts = compact_counts(self._table, group)
+                    counts = compact_counts(self._table, group, interleaved=interleaved)
                     if counts is not None:
                         applied += counts[0]
                         total += sum(counts)
@@ -718,16 +725,25 @@ class _DirectHttpCommands(TemporalStoreClient):
             return ()
         return (item for item in self.batch_execute(commands) if not item.status.ok)
 
-    def batch_timestamp_counts(self, commands):
+    def batch_timestamp_counts(self, commands, *, interleaved=False):
         first = commands[0]
         count = len(commands)
+        if not self._hash_batch_fits(count, len(first.fields)):
+            return None
         if (self._conditional_shared_field_write_supported is False
-                or not self._hash_batch_fits(count, len(first.fields))):
+                and (not interleaved or self._interleaved_conditional_write_supported is False)):
             return None
         body = pb.HashBatchTimestampRequest(
             shard_id=self.shard_id, fields=first.fields, timestamp_field=first.timestamp_field,
             ttl_ms=first.ttl_ms, rows=[command.row for command in commands],
         ).SerializeToString()
+        if interleaved and self._interleaved_conditional_write_supported is not False:
+            outcome = self._write_outcome(
+                "/batch_hash_timestamp_set_interleaved_protobuf", body, pb.BatchConditionalOutcome,
+                "_interleaved_conditional_write_supported", count,
+            )
+            if outcome is not None:
+                return outcome
         return self._write_outcome(
             "/batch_hash_timestamp_set_protobuf", body, pb.BatchConditionalOutcome,
             "_conditional_shared_field_write_supported", count,
@@ -773,7 +789,14 @@ class DirectHttpFeastClient(TableFeastClient):
     def __init__(self, host, port, shard_id, timeout_seconds, *limits):
         TemporalStoreClient.__init__(self, host, port, shard_id, timeout_seconds, *limits)
         self._table = _DirectHttpCommands(host, port, shard_id, timeout_seconds)
-        self._interleaved_conditional_write_supported = False
+
+    def batch_hash_timestamp_set_interleaved(
+        self, fields, timestamp_field, rows, request_upper_bound=None, ttl_ms=None,
+    ):
+        try:
+            return self._write_timestamp_rows(fields, timestamp_field, rows, ttl_ms, interleaved=True)
+        finally:
+            self._interleaved_conditional_write_supported = self._table._interleaved_conditional_write_supported
 
     def _iter_projection(self, commands):
         rows = self._table.read_projection(commands)

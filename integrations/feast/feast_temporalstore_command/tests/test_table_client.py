@@ -124,6 +124,34 @@ class TableFeastClientTest(unittest.TestCase):
         self.assertTrue(shared.HasField("ttl_ms"))
         self.assertEqual((shared.shard_id, list(shared.fields), shared.ttl_ms), (7, ["value"], 0))
 
+    def test_http_latest_materialization_falls_back_when_interleaved_route_is_missing(self):
+        from google.protobuf.timestamp_pb2 import Timestamp
+        from feast_temporalstore_command.client import TemporalStoreCommandError
+        from feast_temporalstore_command.table_client import DirectHttpFeastClient
+
+        pb = temporalstore_sdk.commands
+        client = DirectHttpFeastClient("localhost", 17102, 7, 4)
+        self.addCleanup(client.close)
+        stamp = Timestamp(seconds=4)
+        timestamps = {"a": stamp, "b": stamp}
+        values = {key: {"value": stamp} for key in timestamps}
+        outcome = pb.BatchConditionalOutcome(status=pb.Status(ok=True), applied=1, skipped=1).SerializeToString()
+        with patch.object(client._table, "_request_encoded", side_effect=[
+            TemporalStoreCommandError("http_404", "missing"), outcome, outcome,
+        ]) as post:
+            for _ in range(2):
+                self.assertEqual(client.write_latest_projection(
+                    ["_ts", "value"], timestamps, values, conditional=True, ttl_ms=None, interleaved=True,
+                ), 1)
+        self.assertIs(client._interleaved_conditional_write_supported, False)
+        calls = [call.args for call in post.call_args_list]
+        self.assertEqual([path for path, _, _ in calls], [
+            "/batch_hash_timestamp_set_interleaved_protobuf",
+            "/batch_hash_timestamp_set_protobuf",
+            "/batch_hash_timestamp_set_protobuf",
+        ])
+        self.assertEqual(calls[0][1], calls[1][1])
+
     def test_client_selects_transport_and_respects_explicit_ports(self):
         from feast_temporalstore_command.online_store import (
             TemporalStoreCommandOnlineStore, TemporalStoreCommandOnlineStoreConfig,

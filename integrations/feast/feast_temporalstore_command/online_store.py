@@ -616,9 +616,14 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             feature_order = tuple(next(iter(latest_values.values())))
             if all(tuple(values) == feature_order for values in latest_values.values()):
                 fields = [ts_field, *(_feature_field(view_name, name) for name in feature_order)]
+                write_options = {}
+                if (defer_stored_dedup and online_config.interleave_materialization
+                        and getattr(client, "_interleaved_conditional_write_supported", False) is not False):
+                    write_options["interleaved"] = True
                 batch_skipped = write_latest(
                     fields, latest_timestamps, latest_values,
                     conditional=defer_stored_dedup, ttl_ms=ttl_ms,
+                    **write_options,
                 )
                 if batch_skipped is not None:
                     if adaptive_dedup:
