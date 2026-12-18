@@ -316,7 +316,12 @@ class TableFeastClient(TemporalStoreClient):
             yield from self._iter_projection(group)
 
     async def batch_hash_multi_get_async(self, keys, fields):
-        return await self._read_projection_batches_async(keys, fields, self._read_projection, _BinaryProjectionRows)
+        return await self._read_projection_batches_async(keys, fields, self._read_projection_async, _BinaryProjectionRows)
+
+    async def _read_projection_async(self, group, decode=None):
+        if decode is None:
+            return await asyncio.to_thread(self._read_projection, group)
+        return await asyncio.to_thread(lambda: decode(self._iter_projection(group)))
 
     @property
     def supports_async_projection_stream(self):
@@ -329,21 +334,21 @@ class TableFeastClient(TemporalStoreClient):
         groups = self._projection_groups(keys, fields)
         if self.max_async_read_batches == 1:
             for group in groups:
-                yield await asyncio.to_thread(self._read_projection, group)
+                yield await self._read_projection_async(group)
             return
 
         # Keep only the configured number of RPCs ahead of the ordered consumer.
         pending = deque()
         try:
             pending.extend(
-                asyncio.create_task(asyncio.to_thread(self._read_projection, group))
+                asyncio.create_task(self._read_projection_async(group))
                 for group in islice(groups, self.max_async_read_batches)
             )
             while pending:
                 yield await pending.popleft()
                 group = next(groups, None)
                 if group is not None:
-                    pending.append(asyncio.create_task(asyncio.to_thread(self._read_projection, group)))
+                    pending.append(asyncio.create_task(self._read_projection_async(group)))
         finally:
             for task in pending:
                 task.cancel()
@@ -358,8 +363,8 @@ class TableFeastClient(TemporalStoreClient):
         ):
             return None
 
-        def read(group):
-            return decode(self._iter_projection(group))
+        async def read(group):
+            return await self._read_projection_async(group, decode)
 
         return await self._read_projection_batches_async(keys, fields, read, list)
 
@@ -369,16 +374,16 @@ class TableFeastClient(TemporalStoreClient):
         if not initial:
             return []
         if len(initial) == 1:
-            results = await asyncio.to_thread(read, initial[0])
+            results = await read(initial[0])
             for group in groups:
-                results.extend(await asyncio.to_thread(read, group))
+                results.extend(await read(group))
             return results
 
         batches = [None] * len(initial)
 
         async def read_batches(index, group):
             while group is not None:
-                batches[index] = await asyncio.to_thread(read, group)
+                batches[index] = await read(group)
                 group = next(groups, None)
                 if group is not None:
                     index = len(batches)
@@ -749,16 +754,21 @@ class _DirectHttpCommands(TemporalStoreClient):
             "_conditional_shared_field_write_supported", count,
         )
 
-    def read_projection(self, commands):
+    def _projection_body(self, commands):
         first = commands[0]
         if self._shared_field_read_supported is False or not isinstance(first, HashRead):
             return None
         fields = first.fields
         if not self._hash_batch_fits(len(commands), len(fields)):
             return None
-        body = pb.HashBatchGetRequest(
+        return pb.HashBatchGetRequest(
             shard_id=self.shard_id, keys=[command.key for command in commands], fields=fields,
         ).SerializeToString()
+
+    def read_projection(self, commands):
+        body = self._projection_body(commands)
+        if body is None:
+            return None
         try:
             raw = self._request_read_encoded("/batch_hash_multi_get_protobuf", body, "application/x-protobuf")
         except TemporalStoreCommandError as error:
@@ -766,6 +776,31 @@ class _DirectHttpCommands(TemporalStoreClient):
                 raise
             self._shared_field_read_supported = False
             return None
+        return self._decode_projection(raw, len(commands))
+
+    async def read_projection_wire_async(self, commands):
+        from .async_transport import AsyncReadClosedError, AsyncReadHttpError, AsyncReadLimitError
+
+        body = self._projection_body(commands)
+        if body is None:
+            return None
+        transport = self._get_async_read_transport()
+        if transport is None:
+            return None
+        try:
+            return await transport.read("/batch_hash_multi_get_protobuf", body)
+        except AsyncReadHttpError as error:
+            if error.status != 404:
+                raise TemporalStoreCommandError(f"http_{error.status}", str(error)) from error
+            self._shared_field_read_supported = False
+            return None
+        except AsyncReadLimitError as error:
+            raise TemporalStoreCommandError("async_read_overloaded", str(error)) from error
+        except AsyncReadClosedError as error:
+            raise TemporalStoreCommandError("client_closed", str(error)) from error
+
+    @staticmethod
+    def _decode_projection(raw, count):
         try:
             response = pb.HashBatchGetResponse.FromString(raw)
         except DecodeError as error:
@@ -773,14 +808,17 @@ class _DirectHttpCommands(TemporalStoreClient):
         del raw
         if not response.status.ok:
             raise TemporalStoreCommandError(response.status.code or "unknown", response.status.message)
-        if len(response.rows) != len(commands):
+        if len(response.rows) != count:
             raise TemporalStoreCommandError(
-                "batch_length_mismatch", f"sent {len(commands)} reads, got {len(response.rows)} rows",
+                "batch_length_mismatch", f"sent {count} reads, got {len(response.rows)} rows",
             )
         if response.errors:
             first = response.errors[0]
             raise TemporalStoreCommandError(first.status.code or "unknown", f"read {first.index}: {first.status.message}")
-        return [[cell.value if cell.HasField("value") else None for cell in row.cells] for row in response.rows]
+        return _BinaryProjectionRows(
+            [cell.value if cell.HasField("value") else None for cell in row.cells]
+            for row in response.rows
+        )
 
 
 class DirectHttpFeastClient(TableFeastClient):
@@ -788,7 +826,7 @@ class DirectHttpFeastClient(TableFeastClient):
 
     def __init__(self, host, port, shard_id, timeout_seconds, *limits):
         TemporalStoreClient.__init__(self, host, port, shard_id, timeout_seconds, *limits)
-        self._table = _DirectHttpCommands(host, port, shard_id, timeout_seconds)
+        self._table = _DirectHttpCommands(host, port, shard_id, timeout_seconds, *limits)
 
     def batch_hash_timestamp_set_interleaved(
         self, fields, timestamp_field, rows, request_upper_bound=None, ttl_ms=None,
@@ -805,5 +843,20 @@ class DirectHttpFeastClient(TableFeastClient):
         else:
             yield from rows
 
+    async def _read_projection_async(self, group, decode=None):
+        raw = await self._table.read_projection_wire_async(group)
+        if raw is None:
+            return await super()._read_projection_async(group, decode)
+        def finish():
+            rows = self._table._decode_projection(raw, len(group))
+            return rows if decode is None else decode(rows)
+
+        if len(raw) > 256 * 1024 or len(group) * len(group[0].fields) > 256:
+            return await asyncio.to_thread(finish)
+        return finish()
+
     def close(self):
         self._table.close()
+
+    async def aclose(self):
+        await self._table.aclose()
