@@ -1326,8 +1326,7 @@ pub(super) fn try_retire_unchanged_registrations(
     let cell = logical_cell(owner, shard_id);
     let logical = match cell.as_ref().map(|cell| cell.try_lock()) {
         Some(Ok(guard)) => Some(guard),
-        Some(Err(std::sync::TryLockError::WouldBlock)) => return false,
-        Some(Err(std::sync::TryLockError::Poisoned(_))) => None,
+        Some(Err(_)) => return false,
         None => None,
     };
     apply_unchanged_registrations(block_store, shard_id, retirements, logical);
