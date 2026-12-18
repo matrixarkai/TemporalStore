@@ -1184,6 +1184,33 @@ const PLACEMENT_JSON_CEILING: f64 = 57.0;
 const PLACEMENT_CONTAINER_CEILING: f64 = 14.5;
 
 #[test]
+fn experimental_placement_columns_are_measured_inside_the_real_8000_key_image() {
+    use crate::engine::state::wal_placement_columns_lab as lab;
+    for shape in [KeyShape::Padded, KeyShape::Scattered] {
+        let seeded = seed(HEADLINE_KEYS, PUBLISHED_WIDTH, shape, SHIPPED_END_BUCKET);
+        let baseline = seeded.surfaces();
+        baseline.assert_amortised_regime();
+        assert_eq!(baseline.placements, HEADLINE_KEYS);
+        seeded.engine.shards.with_state(SHARD, |shard| {
+            let shard = shard.expect("seeded owner");
+            let normal = crate::engine::encode_index_bytes(shard);
+            assert_eq!(normal.len(), baseline.container + baseline.placement_container_extra);
+            assert_eq!(crate::engine::decode_index_bytes(&normal).unwrap().wal_resident_blocks,
+                shard.wal_resident_blocks);
+            let candidate = lab::with_writer(|| crate::engine::encode_index_bytes(shard));
+            let decoded = lab::decode_measured_image(&candidate).expect("read the measured column bytes");
+            assert_eq!(decoded, shard.wal_resident_blocks);
+            assert!(crate::engine::decode_index_bytes(&candidate).is_err(),
+                "the experimental image is not eligible for the production version");
+            assert_eq!(crate::engine::encode_index_bytes(shard), normal,
+                "the alternate writer must not outlive the measurement");
+            eprintln!("WAL_COLUMNS {} entries={} normal={} columns={} without={}",
+                shape.label(), baseline.placements, normal.len(), candidate.len(), baseline.container);
+        });
+    }
+}
+
+#[test]
 fn placement_map_order_diagnostic_preserves_every_locator() {
     use crate::engine::state::TRACE_WAL_PLACEMENT_SEQUENCE_ORDER;
 

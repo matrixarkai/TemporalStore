@@ -116,7 +116,7 @@ where
         }
         return map.end();
     }
-    serde::Serialize::serialize(placements, serializer)
+    wal_placement_columns_lab::serialize(placements, serializer)
 }
 
 /// Where a WAL-resident block's bytes are: the log id of the record carrying it, and that
@@ -140,6 +140,10 @@ impl Serialize for WalResidentBlock {
 #[cfg(test)]
 #[path = "wal_resident_wire_tests.rs"]
 mod wal_resident_wire_tests;
+
+#[cfg(test)]
+#[path = "wal_placement_columns_lab.rs"]
+pub(in crate::engine) mod wal_placement_columns_lab;
 
 /// Two log coordinates. One per block whose only durable copy is a log record.
 const _: () = assert!(std::mem::size_of::<WalResidentBlock>() == 16);
