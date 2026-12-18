@@ -338,8 +338,15 @@ For write-heavy history workloads, set `compact_numeric_history: true` alongside
 serialized series and sends numeric windows through `FeatureProtoAggQuery`.
 The serving node must support that command; older nodes reject it rather than
 returning a value computed from the wrong encoding. Compact numeric windows
-scan their retained points, whereas the default numeric projection can use
-the aggregate rollup. Keep the default for read-heavy window queries.
+scan their retained points. With the shard's `control_rollup` gate enabled, the
+default integer projection can roll up `sum` queries that omit the count cap.
+Other numeric reducers and count-capped sums scan their selected points.
+
+Existing raw points remain queryable when switching to compact mode. Before
+switching back, rebuild the integer projection for any points written in compact
+mode. Otherwise numeric queries omit those points while `count` still includes
+them from the raw series.
+
 Use `benchmarks/bench_aggregate_serving.py --compact-numeric-history` to
 measure the compact layout explicitly; its JSON report records the selected mode.
 The runner also accepts `--aggregator` for `sum`, `avg`, `min`, `max`, `first`,
