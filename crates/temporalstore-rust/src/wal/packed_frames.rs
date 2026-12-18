@@ -452,15 +452,15 @@ fn read_inner_reusing(
     reader: &mut impl BufRead, keep_transport: bool, mut bytes: Vec<u8>,
     projection: Option<&mut Option<ProjectionTransport>>,
 ) -> io::Result<Option<ReadRecord>> {
-    bytes.clear();
     if reader.fill_buf()?.first() != Some(&MAGIC) {
-        return crate::log_framing::read_raw_record(reader).map(|record| {
+        return crate::log_framing::read_raw_record_reusing(reader, bytes).map(|record| {
             record.map(|bytes| ReadRecord {
                 physical_bytes: bytes.len() as u64,
                 bytes,
             })
         });
     }
+    bytes.clear();
     let mut header = [0u8; HEADER_BYTES];
     if !read_complete(reader, &mut header)? {
         return Ok(None);
