@@ -477,6 +477,31 @@ class TableFeastClientTest(unittest.TestCase):
         rows = [("first", 10, 1, [b"v"] * 4), ("second", 9, 2, [b"x"] * 4)]
         self.assertEqual(self.client.batch_hash_timestamp_set(fields, "_ts", rows), (1, 1))
 
+    def test_one_aggregate_window_uses_the_direct_unary_rpc(self):
+        from feast_temporalstore_command.client import TemporalStoreCommandError
+        from feast_temporalstore_command.table_client import DirectGrpcFeastClient
+
+        pb = temporalstore_sdk.commands
+        with patch("feast_temporalstore_command.table_client.CommandClient") as connect:
+            rpc = connect.return_value
+            client = DirectGrpcFeastClient("localhost", 17202, 7, 4)
+            self.addCleanup(client.close)
+            rpc.execute.return_value = pb.ExecuteResponse(
+                status=pb.Status(ok=True),
+                response=pb.CommandResponse(status=pb.Status(ok=True), integer=-8),
+            )
+            windows = [("series", "feature_proto_agg_query", 1000, 2000, "sum", None)]
+            self.assertEqual(client.batch_feature_aggregate_windows(windows), [-8])
+            shard, command = rpc.execute.call_args.args
+            self.assertEqual(shard, 7)
+            self.assertEqual(command.feature_proto_agg_query.key, "series")
+            self.assertFalse(command.feature_proto_agg_query.HasField("count"))
+            rpc.batch_execute.assert_not_called()
+
+            rpc.execute.return_value = pb.ExecuteResponse(status=pb.Status(code="unavailable", message="offline"))
+            with self.assertRaisesRegex(TemporalStoreCommandError, "offline"):
+                client.batch_feature_aggregate_windows(windows)
+
     def test_aggregate_preserves_negative_values_and_response_kind(self):
         pb = temporalstore_sdk.commands
         self.table.batch_execute.return_value = [
