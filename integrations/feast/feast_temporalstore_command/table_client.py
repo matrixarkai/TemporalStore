@@ -197,18 +197,25 @@ class TableFeastClient(TemporalStoreClient):
                     query.count = count
                 yield command
 
-        return self._read_aggregate_commands(commands())
+        planned = commands()
+        if len(windows) == 1 and type(self._table) is _DirectGrpcCommands:
+            return [self._decode_aggregate_value(self._table.execute(next(planned)))]
+        return self._read_aggregate_commands(planned)
+
+    @staticmethod
+    def _decode_aggregate_value(response):
+        if not response.status.ok:
+            raise TemporalStoreCommandError(response.status.code, response.status.message)
+        if response.HasField("values_present") or response.HasField("value_present"):
+            raise ValueError("unexpected feature aggregate response")
+        return decode_integer(response)
 
     def _read_aggregate_commands(self, commands):
-        values = []
-        for group in self._groups(commands, self.max_batch_commands):
-            for response in self._table.batch_execute(group):
-                if not response.status.ok:
-                    raise TemporalStoreCommandError(response.status.code, response.status.message)
-                if response.HasField("values_present") or response.HasField("value_present"):
-                    raise ValueError("unexpected feature aggregate response")
-                values.append(decode_integer(response))
-        return values
+        return [
+            self._decode_aggregate_value(response)
+            for group in self._groups(commands, self.max_batch_commands)
+            for response in self._table.batch_execute(group)
+        ]
 
     def execute(self, command):
         return self.batch_execute([command])[0]
@@ -685,6 +692,12 @@ class _DirectGrpcCommands:
             self._shard_id, commands, acknowledge_only=acknowledge_only,
         )
         return _validated_batch_responses(response, len(commands), acknowledge_only=acknowledge_only)
+
+    def execute(self, command):
+        response = self._client.execute(self._shard_id, command)
+        if not response.status.ok:
+            raise TemporalStoreCommandError(response.status.code, response.status.message)
+        return response.response
 
     def batch_execute(self, commands):
         return self._run(commands, acknowledge_only=False)

@@ -906,30 +906,33 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         """Query many history windows through bounded ordered batches."""
         if not queries:
             return []
-        windows = []
-        command_indexes = {}
         response_indexes = None
         feature_types: Dict[str, Any] = {}
-        entity_hex_by_id: Dict[int, _AggregateEntityKeyCacheEntry] = {}
         for feature in table.features:
             feature_types.setdefault(feature.name, feature.dtype)
         view_name = self._view_name(table, config)
-        for position, query in enumerate(queries):
-            identity = self._feature_aggregate_identity(
-                config, feature_types, view_name, *query, entity_hex_by_id=entity_hex_by_id,
-            )
-            command_index = command_indexes.get(identity)
-            if command_index is None:
-                command_index = len(windows)
-                command_indexes[identity] = command_index
-                windows.append(identity)
-            elif response_indexes is None:
-                response_indexes = list(range(position))
-            if response_indexes is not None:
-                response_indexes.append(command_index)
+        if type(queries) in (list, tuple) and len(queries) == 1:
+            windows = [self._feature_aggregate_identity(config, feature_types, view_name, *queries[0])]
+        else:
+            windows = []
+            command_indexes = {}
+            entity_hex_by_id: Dict[int, _AggregateEntityKeyCacheEntry] = {}
+            for position, query in enumerate(queries):
+                identity = self._feature_aggregate_identity(
+                    config, feature_types, view_name, *query, entity_hex_by_id=entity_hex_by_id,
+                )
+                command_index = command_indexes.get(identity)
+                if command_index is None:
+                    command_index = len(windows)
+                    command_indexes[identity] = command_index
+                    windows.append(identity)
+                elif response_indexes is None:
+                    response_indexes = list(range(position))
+                if response_indexes is not None:
+                    response_indexes.append(command_index)
 
-        command_indexes.clear()
-        entity_hex_by_id.clear()
+            command_indexes.clear()
+            entity_hex_by_id.clear()
         client = self._get_client(config)
         batch_windows = (
             client.batch_feature_aggregate_windows
