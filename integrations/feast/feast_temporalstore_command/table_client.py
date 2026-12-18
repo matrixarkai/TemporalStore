@@ -492,7 +492,7 @@ class TableFeastClient(TemporalStoreClient):
             write.key = key
             _append_entries(write.entries, fields, values)
             commands.append(command)
-        self._write_commands(commands)
+        self._write_commands(commands, acknowledge_only=True)
 
     def batch_hash_timestamp_set(
         self, fields, timestamp_field, rows, request_upper_bound=None, ttl_ms=None,
@@ -542,8 +542,10 @@ class TableFeastClient(TemporalStoreClient):
             commands.append(command)
         applied = total = 0
         for group in self._groups(commands, self.max_write_batch_commands):
-            for command, response in zip(group, self._table.batch_execute(group)):
-                applied += _response(command, response)["value"] == 1
+            for response in self._table.batch_execute(group):
+                if not response.status.ok:
+                    raise TemporalStoreCommandError(response.status.code, response.status.message)
+                applied += decode_integer(response) == 1
                 total += 1
         return applied, total - applied
 

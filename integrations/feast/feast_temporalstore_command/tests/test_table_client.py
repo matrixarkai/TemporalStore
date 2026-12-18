@@ -40,6 +40,32 @@ class TableFeastClientTest(unittest.TestCase):
         self.assertFalse(self.client.projection_spans_batches(keys[:1], fields))
         self.assertTrue(self.client.projection_spans_batches(keys * 2, fields))
 
+    def test_narrow_unconditional_write_requests_only_an_acknowledgement(self):
+        from feast_temporalstore_command.table_client import DirectGrpcFeastClient
+
+        pb = temporalstore_sdk.commands
+        with patch("feast_temporalstore_command.table_client.CommandClient") as connect:
+            rpc = connect.return_value
+            rpc.batch_execute.side_effect = [
+                pb.BatchExecuteResponse(status=pb.Status(ok=True), acknowledged_count=2),
+                pb.BatchExecuteResponse(
+                    status=pb.Status(ok=True),
+                    responses=[
+                        pb.CommandResponse(status=pb.Status(ok=True), integer=1),
+                        pb.CommandResponse(status=pb.Status(ok=True), integer=0),
+                    ],
+                ),
+            ]
+            with_client = DirectGrpcFeastClient("localhost", 17202, 1, 4)
+            self.addCleanup(with_client.close)
+            with_client.batch_hash_multi_set(["value"], [("a", [b"x"]), ("b", [b"y"])])
+            self.assertEqual(with_client.batch_hash_timestamp_set(
+                ["value"], "_ts", [("a", 1, 0, [b"x"]), ("b", 1, 0, [b"y"])],
+            ), (1, 1))
+        write, conditional = rpc.batch_execute.call_args_list
+        self.assertTrue(write.kwargs["acknowledge_only"])
+        self.assertFalse(conditional.kwargs["acknowledge_only"])
+
     def test_direct_grpc_shard_uses_typed_commands_and_write_acknowledgements(self):
         from feast_temporalstore_command.table_client import DirectGrpcFeastClient
 
