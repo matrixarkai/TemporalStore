@@ -1092,8 +1092,12 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
     def _teardown_shard_keys(
         cls, config: RepoConfig, view_name: str
     ) -> List[str]:
+        return list(cls._iter_teardown_shard_keys(config, view_name))
+
+    @classmethod
+    def _iter_teardown_shard_keys(cls, config, view_name):
         prefix = cls._teardown_set_key(config, view_name)
-        return [f"{prefix}:{shard:03x}" for shard in range(_TEARDOWN_TRACKING_SHARDS)]
+        return (f"{prefix}:{shard:03x}" for shard in range(_TEARDOWN_TRACKING_SHARDS))
 
     # -- reads ---------------------------------------------------------------
 
@@ -1599,9 +1603,9 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         for table in tables:
             view_name = self._view_name(table, config)
             legacy_set_key = self._teardown_set_key(config, view_name)
-            shard_keys = self._teardown_shard_keys(config, view_name)
+            shard_keys = self._iter_teardown_shard_keys(config, view_name)
             latest_prefix = self._latest_teardown_prefix(config, view_name)
-            latest_set_keys = [f"{latest_prefix}{shard:03x}" for shard in range(_LATEST_TEARDOWN_TRACKING_SHARDS)]
+            latest_set_keys = (f"{latest_prefix}{shard:03x}" for shard in range(_LATEST_TEARDOWN_TRACKING_SHARDS))
             # DELETE THIS VIEW'S FIELDS, NOT THE WHOLE ROW. The layout is one
             # hash per (project, entity key), SHARED BY EVERY FEATURE VIEW in
             # the project -- the view appears only in the FIELD names. So a
@@ -1670,16 +1674,15 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             # and avoid materializing an entire set or all row keys at once.
             page_size = min(batch_size, 256)
             first_page_size = min(page_size, 16)
-            scan_queue = [(key, b"") for key in [legacy_set_key, *shard_keys, *latest_set_keys]]
+            scan_queue = ((key, b"") for key in chain((legacy_set_key,), shard_keys, latest_set_keys))
             tracking_read_round_trips = 0
             scan_limit = first_page_size
-            while scan_queue:
+            while True:
                 next_queue = []
                 read_batch_size = min(
                     client.max_batch_commands, max(1, 4096 // scan_limit)
                 )
-                for start in range(0, len(scan_queue), read_batch_size):
-                    scan_batch = scan_queue[start : start + read_batch_size]
+                while scan_batch := list(islice(scan_queue, read_batch_size)):
                     answers = client.batch_execute(
                         [
                             {"kind": "set_scan", "key": key, "after": after, "limit": scan_limit}
@@ -1708,7 +1711,9 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                             pending_deletes.extend(islice(page_deletes, batch_size))
                         if len(members) == scan_limit:
                             next_queue.append((set_key, last))
-                scan_queue = next_queue
+                if not next_queue:
+                    break
+                scan_queue = iter(next_queue)
                 scan_limit = page_size
 
             if pending_deletes:
