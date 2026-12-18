@@ -169,6 +169,10 @@ For tensor payloads, measure compression before setting
 `TS_BLOCK_STORE_COMPRESSION_ENABLED=false` on dedicated nodes. These flags
 apply to the cache, WAL, and block store respectively.
 
+A direct gRPC cache write can send up to 16 MiB of chunk payload in one
+batch to the owning shard, with up to 64 KiB reserved for command framing.
+The SDK resolves the table and shard placement through TemporalStore metadata.
+
 ### WAL segment sizing for tensor-heavy datanodes
 
 The local WAL defaults to 256 KiB segments. A batch of large KV tensors can
