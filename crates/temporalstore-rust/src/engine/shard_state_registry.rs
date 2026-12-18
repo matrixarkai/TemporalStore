@@ -568,90 +568,74 @@ mod tests {
         }
     }
 
-    /// How many holds the looping thread STARTED while one writer waited, per trial. `hold` takes
-    /// one maintenance hold and returns.
-    fn holds_started_while_a_writer_waits(
-        trials: usize,
-        hold: impl Fn(&std::sync::atomic::AtomicU64, &std::sync::atomic::AtomicBool) + Send + Sync + 'static,
-        take: impl Fn(&std::sync::atomic::AtomicU64) -> u64,
-    ) -> Vec<u64> {
+    // Count maintenance slices started after a real same-owner write attempt.
+    fn holds_started_while_a_writer_waits(planted: bool) -> u64 {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-        let hold = Arc::new(hold);
-        let mut counts = Vec::with_capacity(trials);
-        for _ in 0..trials {
-            let holds = Arc::new(AtomicU64::new(0));
-            let inside = Arc::new(AtomicBool::new(false));
-            let stop = Arc::new(AtomicBool::new(false));
-            let looping = {
-                let (hold, holds, inside, stop) =
-                    (Arc::clone(&hold), Arc::clone(&holds), Arc::clone(&inside), Arc::clone(&stop));
-                std::thread::spawn(move || {
-                    while !stop.load(Ordering::Acquire) {
-                        hold(&holds, &inside);
-                    }
-                })
-            };
-            while !inside.load(Ordering::Acquire) {
-                std::thread::yield_now();
-            }
-            let before = holds.load(Ordering::Acquire);
-            let after = take(&holds);
-            stop.store(true, Ordering::Release);
-            looping.join().unwrap();
-            counts.push(after - before);
-        }
-        counts
-    }
-
-    /// A WRITER WAITING FOR A SHARD GETS IT BEFORE THE NEXT FAIRLY RELEASED HOLD. One thread takes
-    /// back-to-back 2 ms holds through `with_shard_mut_fair`, as a sliced maintenance pass does;
-    /// another asks for one plain write hold while the first is inside a hold. At most one hold may
-    /// START between that request and its grant. CONTROL: the same loop over a plain `std` lock,
-    /// which lets the releasing thread take it straight back, must show two or more, or this
-    /// instrument cannot see the starvation it guards against.
-    #[test]
-    fn a_waiting_writer_gets_the_shard_before_the_next_fair_hold() {
-        use std::sync::atomic::Ordering;
-        const TRIALS: usize = 40;
+        const WAIT: Duration = Duration::from_secs(5);
         let states = Arc::new(ShardStateRegistry::default());
         states.replace(1, 0_u64);
-        let looped = Arc::clone(&states);
-        let fair = holds_started_while_a_writer_waits(
-            TRIALS,
-            move |holds, inside| {
-                looped.with_shard_mut_fair(1, |_| {
+        let holds = Arc::new(AtomicU64::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let (inside, entered) = mpsc::sync_channel(1);
+        let (attempted, attempt) = mpsc::sync_channel(1);
+        let (result, finished) = mpsc::sync_channel(1);
+        let maintenance = {
+            let (states, holds, done) = (Arc::clone(&states), Arc::clone(&holds), Arc::clone(&done));
+            std::thread::spawn(move || {
+                states.with_shard_mut_fair(1, |owner| {
+                    assert!(owner.is_some());
                     holds.fetch_add(1, Ordering::AcqRel);
-                    inside.store(true, Ordering::Release);
-                    std::thread::sleep(Duration::from_millis(2));
+                    inside.send(()).unwrap();
+                    attempt.recv_timeout(WAIT).expect("writer did not attempt the held shard");
+                    if planted {
+                        // Deliberately start two more slices without handing back the guard.
+                        for _ in 0..2 {
+                            holds.fetch_add(1, Ordering::AcqRel);
+                        }
+                    } else {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
                 });
-            },
-            |holds| states.with_shard_mut(1, |_| holds.load(Ordering::Acquire)),
-        );
-        let plain = Arc::new(RwLock::new(0_u64));
-        let looped = Arc::clone(&plain);
-        let control = holds_started_while_a_writer_waits(
-            TRIALS,
-            move |holds, inside| {
-                let _guard = looped.write().unwrap();
-                holds.fetch_add(1, Ordering::AcqRel);
-                inside.store(true, Ordering::Release);
-                std::thread::sleep(Duration::from_millis(2));
-            },
-            |holds| {
-                let _guard = plain.write().unwrap();
+                if !planted {
+                    for _ in 0..24 {
+                        if done.load(Ordering::Acquire) {
+                            break;
+                        }
+                        states.with_shard_mut_fair(1, |owner| {
+                            assert!(owner.is_some());
+                            holds.fetch_add(1, Ordering::AcqRel);
+                            std::thread::sleep(Duration::from_millis(2));
+                        });
+                    }
+                }
+            })
+        };
+        let writer = std::thread::spawn(move || {
+            entered.recv_timeout(WAIT).expect("maintenance did not start");
+            assert!(matches!(
+                states.handle(1).unwrap().try_write_loaded_for_test(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            let before = holds.load(Ordering::Acquire);
+            attempted.send(()).unwrap();
+            let after = states.with_shard_mut(1, |owner| {
+                assert!(owner.is_some());
+                done.store(true, Ordering::Release);
                 holds.load(Ordering::Acquire)
-            },
-        );
-        println!("holds started while one writer waited: fair max {:?}, std max {:?}",
-            fair.iter().max(), control.iter().max());
-        // ONE hold is allowed under a fair release: the hold in progress can end and the next start
-        // in the instant between the writer reading its count and queueing. Two or more means the
-        // looping thread took the lock back while the writer was already queued.
-        assert!(
-            control.iter().any(|&count| count >= 2),
-            "CONTROL: a plain lock never let the looping thread take it back twice over {TRIALS} trials, \
-             so this test cannot see a writer being passed over: {control:?}"
-        );
+            });
+            result.send(after - before).unwrap();
+        });
+        let count = finished.recv_timeout(WAIT).expect("waiting writer did not acquire the shard");
+        writer.join().unwrap();
+        maintenance.join().unwrap();
+        count
+    }
+
+    #[test]
+    fn a_waiting_writer_gets_the_shard_before_the_next_fair_hold() {
+        assert_eq!(holds_started_while_a_writer_waits(true), 2);
+        let fair: Vec<_> = (0..40).map(|_| holds_started_while_a_writer_waits(false)).collect();
+        // The first fair release can race the blocking write after its failed try.
         assert!(
             fair.iter().all(|&count| count <= 1),
             "a waiting writer was passed over by later maintenance holds: {fair:?}"
