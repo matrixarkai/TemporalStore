@@ -829,7 +829,7 @@ class _DirectHttpCommands(TemporalStoreClient):
                 raise
             self._shared_field_read_supported = False
             return None
-        return self._decode_projection(raw, len(commands))
+        return self._iter_decoded_projection(raw, len(commands))
 
     async def read_projection_wire_async(self, commands):
         from .async_transport import AsyncReadClosedError, AsyncReadHttpError, AsyncReadLimitError
@@ -853,7 +853,7 @@ class _DirectHttpCommands(TemporalStoreClient):
             raise TemporalStoreCommandError("client_closed", str(error)) from error
 
     @staticmethod
-    def _decode_projection(raw, count):
+    def _iter_decoded_projection(raw, count):
         try:
             response = pb.HashBatchGetResponse.FromString(raw)
         except DecodeError as error:
@@ -868,7 +868,7 @@ class _DirectHttpCommands(TemporalStoreClient):
         if response.errors:
             first = response.errors[0]
             raise TemporalStoreCommandError(first.status.code or "unknown", f"read {first.index}: {first.status.message}")
-        return _BinaryProjectionRows(
+        return (
             [cell.value if cell.HasField("value") else None for cell in row.cells]
             for row in response.rows
         )
@@ -901,8 +901,8 @@ class DirectHttpFeastClient(TableFeastClient):
         if raw is None:
             return await super()._read_projection_async(group, decode)
         def finish():
-            rows = self._table._decode_projection(raw, len(group))
-            return rows if decode is None else decode(rows)
+            rows = self._table._iter_decoded_projection(raw, len(group))
+            return _BinaryProjectionRows(rows) if decode is None else decode(rows)
 
         if len(raw) > 256 * 1024 or len(group) * len(group[0].fields) > 256:
             return await asyncio.to_thread(finish)
