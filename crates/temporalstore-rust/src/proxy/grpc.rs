@@ -328,6 +328,7 @@ impl ProxyService {
                 request.trace_id,
                 MESSAGE_LIMIT,
                 true,
+                acknowledge_only,
             )
         };
         let mut reply = execute().await;
