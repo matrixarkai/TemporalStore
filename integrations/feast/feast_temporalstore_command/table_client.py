@@ -7,13 +7,15 @@ from collections import deque
 from dataclasses import dataclass
 from itertools import chain, islice
 
+from google.protobuf.message import DecodeError
+
 import temporalstore_sdk
 from temporalstore_sdk import (
     CommandClient, MetadataClient, ProxyCommandClient, ProxyTableClient, TableClient, commands as pb, decode_hash_entries, decode_integer,
     decode_value, decode_values,
 )
 
-from temporalstore_sdk.cache_wire import HashWrite, WrappedHashField, encode_cache_batch
+from temporalstore_sdk.cache_wire import HashRead, HashWrite, WrappedHashField, encode_cache_batch
 
 from .client import TemporalStoreClient, TemporalStoreCommandError, _BinaryProjectionRows, _required_binary
 
@@ -651,6 +653,39 @@ class _DirectHttpCommands(TemporalStoreClient):
         raw = self._request_encoded("/batch_execute_protobuf", body, "application/x-protobuf")
         return _validated_batch_responses(pb.BatchExecuteResponse.FromString(raw), len(commands))
 
+    def read_projection(self, commands):
+        first = commands[0]
+        if self._shared_field_read_supported is False or not isinstance(first, HashRead):
+            return None
+        fields = first.fields
+        if len(commands) > 4096 or len(fields) > 4096 or len(commands) * len(fields) > 1_000_000:
+            return None
+        body = pb.HashBatchGetRequest(
+            shard_id=self.shard_id, keys=[command.key for command in commands], fields=fields,
+        ).SerializeToString()
+        try:
+            raw = self._request_read_encoded("/batch_hash_multi_get_protobuf", body, "application/x-protobuf")
+        except TemporalStoreCommandError as error:
+            if error.code != "http_404":
+                raise
+            self._shared_field_read_supported = False
+            return None
+        try:
+            response = pb.HashBatchGetResponse.FromString(raw)
+        except DecodeError as error:
+            raise TemporalStoreCommandError("invalid_binary_response", str(error)) from error
+        del raw
+        if not response.status.ok:
+            raise TemporalStoreCommandError(response.status.code or "unknown", response.status.message)
+        if len(response.rows) != len(commands):
+            raise TemporalStoreCommandError(
+                "batch_length_mismatch", f"sent {len(commands)} reads, got {len(response.rows)} rows",
+            )
+        if response.errors:
+            first = response.errors[0]
+            raise TemporalStoreCommandError(first.status.code or "unknown", f"read {first.index}: {first.status.message}")
+        return [[cell.value if cell.HasField("value") else None for cell in row.cells] for row in response.rows]
+
 
 class DirectHttpFeastClient(TableFeastClient):
     """Use the protobuf HTTP endpoint of an explicitly configured datanode."""
@@ -659,6 +694,13 @@ class DirectHttpFeastClient(TableFeastClient):
         TemporalStoreClient.__init__(self, host, port, shard_id, timeout_seconds, *limits)
         self._table = _DirectHttpCommands(host, port, shard_id, timeout_seconds)
         self._interleaved_conditional_write_supported = False
+
+    def _iter_projection(self, commands):
+        rows = self._table.read_projection(commands)
+        if rows is None:
+            yield from super()._iter_projection(commands)
+        else:
+            yield from rows
 
     def close(self):
         self._table.close()
