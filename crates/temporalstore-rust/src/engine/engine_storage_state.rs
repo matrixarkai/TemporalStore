@@ -3369,7 +3369,8 @@ pub(super) struct ObjectSlots {
     /// Bit `i` set means slot `i` holds an id.
     ///
     /// INLINE FOR THE FIRST 64 SLOTS, which is every bucket this range produces: the measured
-    /// distribution is p50 39 and MAX 52 objects a bucket at 40,000 records. A `Vec` here
+    /// distribution, over `engine::tests::blocks_per_bucket`'s routed-key fixture, is p50 39 and
+    /// MAX 50 objects a bucket at 40,000 records (#1981). A `Vec` here
     /// would cost a second allocation AND widen the struct by three words, and that widening
     /// is paid once a BUCKET while the saving is paid once a SLOT -- so on the legacy
     /// whole-keyspace range, where every key gets a bucket of its own, a `Vec` bitmap would
@@ -4203,7 +4204,8 @@ pub(super) enum BlockIndexMap {
     /// `end_routing_bucket` to the whole `u32` keyspace, which gives EVERY KEY A BUCKET OF ITS OWN
     /// BY CONSTRUCTION, so 100% of buckets were single-block and the arm was free of charge there.
     /// #1973 made 1023 the shipped default. At 1,024 buckets the same routed keys FILL them --
-    /// measured 4.510% single-block at 4,000 records and 0.000% at 40,000, p50 39 and MAX 52 -- so
+    /// measured (`engine::tests::blocks_per_bucket`'s routed-key fixture) 5.273% single-block at
+    /// 4,000 records and 0.000% at 40,000, p50 39 and MAX 50 (#1981) -- so
     /// the inline width became a toll on 95.5% to 100% of buckets that could never use it.
     ///
     /// AND WHY BOXING RATHER THAN DROPPING THE ARM ALTOGETHER, which recovers the identical 24-byte
