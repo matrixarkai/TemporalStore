@@ -1148,38 +1148,54 @@ fn a_keyed_slice_does_not_rebuild_every_buckets_object_index() {
 
 #[test]
 fn finishing_a_pass_recomputes_expiry_minima_without_rebuilding_object_lists() {
+    use super::compaction_slices::PASS_SUMMARY;
+    // A record-only finish does not publish an image. Test the image finish
+    // explicitly and read its published rollups, not the live owner's cache.
+    let _image = ImageFinish::opt_in();
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());
     let (expected, drain) = seed(&engine, 48);
     const DEADLINE: u64 = u64::MAX / 2;
-    engine.shards.with_state_mut(1, |owner_state| {
+    let keys = engine.shards.with_state_mut(1, |owner_state| {
         let shard = owner_state.unwrap();
         let keys: BTreeSet<_> = collect_live_block_entries(shard).into_iter()
             .map(|entry| entry.object_key.to_string()).collect();
         assert!(keys.len() >= expected.len());
-        for key in keys {
-            super::super::set_expiry(shard, key, DEADLINE);
+        for key in &keys {
+            super::super::set_expiry(shard, key.clone(), DEADLINE);
         }
+        keys
     });
+    PASS_SUMMARY.with(|slot| slot.take());
     let started = super::super::now_ms();
     super::super::storage_bucket_internals::bucket_visit_sites::reset();
     engine.compact_shard_blocks_draining_sliced(1, drain, 8).unwrap();
     let finished = super::super::now_ms();
     assert_eq!(super::super::storage_bucket_internals::bucket_visit_sites::snapshot().0, 0);
-    engine.shards.with_state_mut(1, |owner_state| {
-        let shard = owner_state.as_deref().unwrap();
-        let mut checked = 0;
-        for bucket in shard.bucket_index.bucket_map.values() {
-            if bucket.block_index.is_empty() { continue; }
-            let ttl = bucket.ttl_ms.ms().expect("publication must compute a numeric TTL");
-            assert!((DEADLINE - finished..=DEADLINE - started).contains(&ttl));
-            checked += 1;
-        }
-        assert!(checked > 0);
-    });
+    let summary = PASS_SUMMARY.with(|slot| slot.take()).expect("sliced pass receipt");
+    assert!(summary.contains("image_published=true"), "{summary}");
+    let bytes = std::fs::read(engine.index_path(1)).unwrap();
+    let snapshot = super::super::decode_index_bytes(&bytes).unwrap();
+    let mut checked = 0;
+    for bucket in snapshot.bucket_index.bucket_map.values() {
+        if bucket.block_index.is_empty() { continue; }
+        let ttl = bucket.ttl_ms.ms().expect("publication must compute a numeric TTL");
+        assert!((DEADLINE - finished..=DEADLINE - started).contains(&ttl));
+        checked += 1;
+    }
+    assert!(checked > 0);
+    for key in &keys {
+        assert_eq!(snapshot.expires_at_ms().get(key.as_str()), Some(&DEADLINE), "{key}");
+    }
     assert_every_key_reads(&engine, &expected, "after expiring publication");
     drop(engine);
     let reopened = open(dir.path());
+    reopened.shards.with_state(1, |owner_state| {
+        let shard = owner_state.unwrap();
+        for key in &keys {
+            assert_eq!(shard.expires_at_ms().get(key.as_str()), Some(&DEADLINE), "{key}");
+        }
+    });
     assert_every_key_reads(&reopened, &expected, "after expiring restart");
     assert_index_agrees(&reopened, "after expiring restart");
 }
@@ -1288,7 +1304,12 @@ fn a_writer_waits_less_for_a_sliced_pass_than_for_a_whole_round() {
             if sliced {
                 engine.compact_shard_blocks_draining_sliced(1, drain.clone(), 32).unwrap();
             } else {
-                engine.compact_shard_blocks_draining_background(1, drain.clone()).unwrap();
+                // The background entrypoint also slices. Use the actual whole
+                // round over the same drain set as the comparison arm.
+                let report = engine.compact_shard_blocks_relocating(
+                    1, u64::MAX, usize::MAX, Some(drain.clone()),
+                ).unwrap();
+                assert!(report.rewritten_block_refs > 0 && report.blocks_left_by_budget == 0);
             }
         });
         eprintln!("STALL sliced={sliced} {stall:?}");
