@@ -354,6 +354,9 @@ class TableFeastClient(TemporalStoreClient):
     @staticmethod
     def _projection_rows(responses):
         for response in responses:
+            if type(response) is list:
+                yield response
+                continue
             if not response.status.ok:
                 raise TemporalStoreCommandError(response.status.code, response.status.message)
             yield decode_values(response)
@@ -371,7 +374,11 @@ class TableFeastClient(TemporalStoreClient):
     async def _read_projection_async(self, group, decode=None):
         project = getattr(type(self._table), "batch_project_async", None)
         if project is not None:
-            responses = await project(self._table, group)
+            project_wire = getattr(type(self._table), "batch_project_wire_async", None)
+            if project_wire is not None:
+                responses = await project_wire(self._table, group, _wire.decode_canonical_grpc_rows)
+            else:
+                responses = await project(self._table, group)
             if isinstance(responses, bytes):
                 def finish_wire():
                     rows = _wire.decode_canonical_grpc_rows(responses, len(group))
@@ -388,7 +395,13 @@ class TableFeastClient(TemporalStoreClient):
 
             first = group[0]
             fields = first.fields if isinstance(first, HashRead) else first.hash_multi_get.fields
-            if len(group) * len(fields) > 256 or sum(response.ByteSize() for response in responses) > 256 * 1024:
+            if decode is not None and any(type(response) is list for response in responses):
+                return await asyncio.to_thread(finish)
+            if responses and type(responses[0]) is list and all(type(response) is list for response in responses):
+                return finish()
+            if len(group) * len(fields) > 256 or sum(
+                response.ByteSize() for response in responses if type(response) is not list
+            ) > 256 * 1024:
                 return await asyncio.to_thread(finish)
             return finish()
         if decode is None:

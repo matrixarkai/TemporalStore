@@ -256,7 +256,11 @@ class TableClient:
         finally:
             self._lock.release()
 
-    async def batch_project_async(self, commands):
+    async def batch_project_wire_async(self, commands, decode_wire):
+        """Decode large, successful projected rows before merging shard order."""
+        return await self.batch_project_async(commands, _decode_wire=decode_wire)
+
+    async def batch_project_async(self, commands, *, _decode_wire=None):
         """Use native gRPC completion while table routes and channels are warm."""
         commands = list(commands)
         if not all(
@@ -282,7 +286,12 @@ class TableClient:
 
         async def read(shard, channel, group):
             try:
-                response = await channel.batch_project_async(
+                project_wire = getattr(type(channel), "batch_project_wire_async", None)
+                project = (
+                    channel.batch_project_wire_async if _decode_wire is not None and project_wire is not None
+                    else channel.batch_project_async
+                )
+                response = await project(
                     shard.shard_id, (command for _, command in group),
                     load_version=shard.load_version or None,
                     timeout_seconds=_remaining_batch_timeout(deadline),
@@ -293,6 +302,16 @@ class TableClient:
                     if shard.uses_raft_route:
                         return False
                 raise
+            if isinstance(response, bytes):
+                def decode_or_parse():
+                    rows = _decode_wire(response, len(group))
+                    return pb.BatchExecuteResponse.FromString(response) if rows is None else rows
+
+                response = await asyncio.to_thread(decode_or_parse)
+                if isinstance(response, list):
+                    for (position, _), row in zip(group, response, strict=True):
+                        ordered[position] = row
+                    return True
             statuses = {response.status.code}
             statuses.update(item.status.code for item in response.responses)
             if statuses & _ROUTE_ERROR_CODES:
