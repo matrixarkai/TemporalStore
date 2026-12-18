@@ -4620,24 +4620,11 @@ pub(crate) fn execute_on_shard(
                             crate::engine::window_aggregate::AggName::parse(&aggregator),
                             Some(crate::engine::window_aggregate::AggName::Last)
                         ) {
-                            // A count cap selects the earliest points before unreadable blocks
-                            // are filtered. Find that prefix's endpoint without reading values.
-                            let endpoint = if series.len() <= limit {
-                                Some(end_ms)
-                            } else {
-                                series
-                                    .range(crate::engine::timestamp_range_bounds(start_ms, end_ms))
-                                    .take(limit)
-                                    .last()
-                                    .map(|(timestamp, _)| timestamp)
-                            };
-                            return endpoint
-                                .and_then(|end| {
-                                    series
-                                        .range(crate::engine::timestamp_range_bounds(start_ms, end))
-                                        .rev()
-                                        .find_map(&mut read_number)
-                                })
+                            // Apply the cap before walking backward past unreadable points.
+                            return series
+                                .range_prefix(crate::engine::timestamp_range_bounds(start_ms, end_ms), limit)
+                                .rev()
+                                .find_map(&mut read_number)
                                 .flatten()
                                 .unwrap_or_default();
                         }
