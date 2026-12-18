@@ -25,6 +25,7 @@ import base64
 import binascii
 import http.client
 import json
+from itertools import chain
 import threading
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
@@ -658,10 +659,20 @@ class TemporalStoreClient:
             if body is not None:
                 yield keys, body
                 return
+        prefix = _wire.encode_get_request(self.shard_id, (), ())
+        suffix = _wire.encode_get_request(0, (), fields)
+        max_commands = self.max_batch_commands
+        if type(max_commands) is int and 0 < max_commands < len(keys):
+            # One tag, up to ten length bytes, and at most four bytes per character.
+            available = self.max_batch_request_bytes - len(prefix) - len(suffix)
+            max_key_chars = (available // max_commands - 11) // 4
+            if all(type(key) is str and len(key) <= max_key_chars for key in keys):
+                for offset in range(0, len(keys), max_commands):
+                    chunk = keys[offset:offset + max_commands]
+                    yield chunk, b"".join(chain((prefix,), map(_wire.encode_get_key, chunk), (suffix,)))
+                return
         yield from self._chunked_bodies(
-            keys, _wire.encode_get_request(self.shard_id, (), ()), _wire.encode_get_request(0, (), fields),
-            _wire.encode_get_key,
-            self.max_batch_commands,
+            keys, prefix, suffix, _wire.encode_get_key, self.max_batch_commands,
         )
 
     def batch_hash_multi_set(

@@ -530,6 +530,21 @@ class ClientProtocolTest(unittest.TestCase):
                 self.assertLessEqual(len(body), 2200)
                 self.assertEqual(body, encode(chunk))
 
+    def test_shared_read_count_batches_preserve_utf8_keys_and_byte_limited_fallback(self):
+        from feast_temporalstore_command import _wire
+
+        keys = ["ascii", "é" * 32, "😀" * 16, "short", "tail"]
+        fields = ["field", "résultat"]
+        for limit, lengths in ((4096, [2, 2, 1]), (100, [2, 2, 1]), (90, [1, 1, 1, 2])):
+            with self.subTest(limit=limit):
+                client = TemporalStoreClient(max_batch_commands=2, max_batch_request_bytes=limit)
+                batches = list(client._shared_field_read_batches(keys, fields))
+                self.assertEqual([len(chunk) for chunk, _ in batches], lengths)
+                self.assertEqual([key for chunk, _ in batches for key in chunk], keys)
+                for chunk, body in batches:
+                    self.assertEqual(body, _wire.encode_get_request(client.shard_id, chunk, fields))
+                    self.assertLessEqual(len(body), limit)
+
     def test_shared_batch_fast_path_keeps_the_encoded_byte_limit(self):
         client = TemporalStoreClient(
             max_batch_commands=4,
