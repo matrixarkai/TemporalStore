@@ -2,7 +2,7 @@
 import asyncio
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 try:
     import temporalstore_sdk
@@ -205,6 +205,38 @@ class TableFeastClientTest(unittest.TestCase):
             shard_id=7, keys=keys, fields=fields,
         ))
         self.assertTrue(all(content_type == "application/x-protobuf" for _, _, content_type in calls))
+
+    def test_http_async_projection_uses_the_pool_and_awaits_close(self):
+        from feast_temporalstore_command.table_client import DirectHttpFeastClient
+        import wire_fixtures
+
+        pb = temporalstore_sdk.commands
+        client = DirectHttpFeastClient("localhost", 17102, 7, 4)
+        read = AsyncMock(return_value=wire_fixtures.get_response([[b"value"], [None]]))
+        pool = SimpleNamespace(read=read)
+
+        async def run():
+            try:
+                with (
+                    patch.object(client._table, "_get_async_read_transport", return_value=pool),
+                    patch.object(client._table, "_request_encoded", side_effect=AssertionError("blocking HTTP")),
+                ):
+                    self.assertEqual(await client.batch_hash_multi_get_async(["a", "b"], ["f"]), [[b"value"], [None]])
+                    chunks = [rows async for rows in client.iter_projection_batches_async(["a", "b"], ["f"])]
+                    self.assertEqual(chunks, [[[b"value"], [None]]])
+            finally:
+                with patch.object(client._table, "aclose", new_callable=AsyncMock) as close:
+                    await client.aclose()
+                    close.assert_awaited_once()
+
+        asyncio.run(run())
+        self.assertEqual(read.await_count, 2)
+        for call in read.await_args_list:
+            path, body = call.args
+            self.assertEqual(path, "/batch_hash_multi_get_protobuf")
+            self.assertEqual(pb.HashBatchGetRequest.FromString(body), pb.HashBatchGetRequest(
+                shard_id=7, keys=["a", "b"], fields=["f"],
+            ))
 
     def test_direct_grpc_shard_uses_typed_commands_and_write_acknowledgements(self):
         from feast_temporalstore_command.table_client import DirectGrpcFeastClient
