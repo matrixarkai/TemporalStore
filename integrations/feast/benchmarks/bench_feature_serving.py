@@ -119,6 +119,7 @@ class ArmResult:
     batch_n: int
     void_reason: Optional[str] = None
     write_counters: Optional[Dict[str, int]] = None
+    post_dump_counters: Optional[Dict[str, int]] = None
 
 
 def load_average() -> float:
@@ -348,6 +349,31 @@ def temporalstore_write_counters(args: argparse.Namespace) -> Dict[str, int]:
         "wal_writes": stats["write_ahead_log"]["writes"],
         "block_bytes": stats["storage"]["bytes_written"],
     }
+
+
+def temporalstore_dump(args: argparse.Namespace) -> None:
+    from urllib.request import Request, urlopen
+
+    root = f"http://{args.temporalstore}"
+    request = Request(
+        f"{root}/dump",
+        data=json.dumps({"shard_id": args.shard_id}).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urlopen(request, timeout=10) as response:
+        job = json.load(response)
+    deadline = time.monotonic() + 120
+    while job["status"]["ok"] and job["finished_at_ms"] is None:
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Timed out waiting for TemporalStore dump job {job['job_id']}")
+        time.sleep(0.2)
+        with urlopen(f"{root}/jobs/{job['job_id']}", timeout=10) as response:
+            job = json.load(response)
+        if job is None:
+            raise RuntimeError("TemporalStore lost the submitted dump job")
+    output = (job.get("output") or {}).get("Dump")
+    if not job["status"]["ok"] or not output or not output["status"]["ok"]:
+        raise RuntimeError(f"TemporalStore dump failed: {job}")
 
 
 def set_temporalstore_durability(args: argparse.Namespace, async_storage: bool) -> None:
@@ -688,6 +714,15 @@ def run_arm(
             f"p50={concurrent.p50:.0f}us p99={concurrent.p99:.0f}us"
         )
 
+    post_dump_counters = None
+    if write_counters is not None and args.write_amplification_dump:
+        temporalstore_dump(args)
+        after_dump = temporalstore_write_counters(args)
+        post_dump_counters = {name: value - before[name] for name, value in after_dump.items()}
+        if any(value < write_counters[name] for name, value in post_dump_counters.items()):
+            raise RuntimeError(f"Write counters decreased after the dump: {post_dump_counters}")
+        post_dump_counters["feature_bytes"] = write_counters["feature_bytes"]
+
     # The fixture knows every key it wrote. Delete those keys directly on the
     # command-surface arms, then verify the server's own record count fell.
     records_before = (
@@ -753,6 +788,7 @@ def run_arm(
         concurrent=concurrent,
         write_seconds=write_seconds,
         write_counters=write_counters,
+        post_dump_counters=post_dump_counters,
         batch_n=args.batch,
     )
 
@@ -806,17 +842,20 @@ def render(
             )
         for r in group:
             if r.write_counters is not None:
-                counters = r.write_counters
-                ratio = (counters["wal_bytes"] + counters["block_bytes"]) / counters["feature_bytes"]
                 lines.extend([
                     "",
-                    f"{r.store_label} bulk write counters on the target shard",
+                    f"{r.store_label} write counters on the target shard",
                     "",
-                    "| offered feature bytes | WAL bytes | WAL writes | block bytes | WAL + block / feature bytes |",
-                    "|---:|---:|---:|---:|---:|",
-                    f"| {counters['feature_bytes']:,} | {counters['wal_bytes']:,} | "
-                    f"{counters['wal_writes']:,} | {counters['block_bytes']:,} | {ratio:.2f}x |",
+                    "| window | offered feature bytes | WAL bytes | WAL writes | block bytes | WAL + block / feature bytes |",
+                    "|---|---:|---:|---:|---:|---:|",
                 ])
+                for window, counters in (("bulk write", r.write_counters), ("through dump", r.post_dump_counters)):
+                    if counters is not None:
+                        ratio = (counters["wal_bytes"] + counters["block_bytes"]) / counters["feature_bytes"]
+                        lines.append(
+                            f"| {window} | {counters['feature_bytes']:,} | {counters['wal_bytes']:,} | "
+                            f"{counters['wal_writes']:,} | {counters['block_bytes']:,} | {ratio:.2f}x |"
+                        )
         if args.concurrency > 1:
             lines.extend([
                 "",
@@ -869,6 +908,10 @@ def main() -> int:
         "--write-amplification", action="store_true",
         help="Report WAL and block write counter deltas for the isolated ts_sync bulk load",
     )
+    parser.add_argument(
+        "--write-amplification-dump", action="store_true",
+        help="Also report cumulative WAL and block writes through a forced shard dump before teardown",
+    )
     parser.add_argument("--key-ttl-seconds", type=int, default=0)
     parser.add_argument("--redis", default="127.0.0.1:6380")
     parser.add_argument("--redis-aof", default="127.0.0.1:6381")
@@ -904,6 +947,8 @@ def main() -> int:
 
     os.makedirs(args.run_dir, exist_ok=True)
     arms = [a.strip() for a in args.arms.split(",") if a.strip()]
+    if args.write_amplification_dump:
+        args.write_amplification = True
     if args.write_amplification and "ts_sync" not in arms:
         parser.error("--write-amplification requires the ts_sync arm")
     payloads = [p.strip() for p in args.payloads.split(",") if p.strip()]

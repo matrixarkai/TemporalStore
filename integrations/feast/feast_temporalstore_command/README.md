@@ -173,8 +173,9 @@ and device-level writes.
 Use `--temporalstore-transport http` to repeat the same workload over native
 binary HTTP. In standalone data-only WAL mode, eligible shared unconditional
 hash writes over binary HTTP and acknowledge-only gRPC can remain WAL-resident
-until materialization. Include the later materialization window when comparing
-cumulative writes.
+until materialization. Pass `--write-amplification-dump` to add a cumulative
+measurement through a forced shard dump after the serving phases and before
+teardown. The reported byte counters still cover only the WAL and block store.
 
 For configuration-specific measurements and reproduction commands, use the
 [benchmark guide](../../../docs/feast_online_store_benchmark.md). Published results
