@@ -1165,7 +1165,6 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             getattr(client, "_projection_rows_type", None) is _BinaryProjectionRows
             and getattr(client.batch_hash_multi_get, "__func__", None)
             is TemporalStoreClient.batch_hash_multi_get
-            and self._projection_spans_batches(client, keys, fields)
         ):
             rows = client.iter_hash_multi_get(keys, fields)
             return self._decode_online_rows(rows, fields, names, indices, binary=True)
