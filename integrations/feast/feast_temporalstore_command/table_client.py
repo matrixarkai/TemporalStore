@@ -569,14 +569,18 @@ class _ProxyGrpcCommands:
     def __init__(self, table):
         self._table = table
 
-    def batch_execute(self, commands):
-        return self._table.batch_execute(
+    @staticmethod
+    def _proxy_commands(commands):
+        return (
             command if isinstance(command, (pb.Command, temporalstore_sdk.HashRead, WrappedHashField)) else command.legacy_command()
             for command in commands
         )
 
+    def batch_execute(self, commands):
+        return self._table.batch_execute(self._proxy_commands(commands))
+
     def batch_write_failures(self, commands):
-        return (item for item in self.batch_execute(commands) if not item.status.ok)
+        return self._table.batch_write_failures(self._proxy_commands(commands))
 
     def close(self):
         self._table.close()

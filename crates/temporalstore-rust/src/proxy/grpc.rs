@@ -8,6 +8,7 @@ use crate::client::{
 };
 use crate::sdk::v1;
 use bytes::Bytes;
+use prost::Message;
 use std::io;
 use std::net::{SocketAddr, TcpListener};
 use std::pin::Pin;
@@ -34,6 +35,8 @@ pub struct RelayRequest {
     namespace: String,
     #[prost(string, tag = "5")]
     table_name: String,
+    #[prost(bool, tag = "6")]
+    acknowledge_only: bool,
 }
 
 #[derive(Clone, PartialEq, prost::Oneof)]
@@ -60,6 +63,18 @@ struct RelayBatch {
     trace_id: u64,
     #[prost(bytes = "bytes", repeated, tag = "3")]
     commands: Vec<Bytes>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct CommandReplyStatus {
+    #[prost(message, optional, tag = "1")]
+    status: Option<CommandReplySuccess>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct CommandReplySuccess {
+    #[prost(bool, tag = "1")]
+    ok: bool,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -221,8 +236,9 @@ impl ProxyService {
                     .await
             }
             Some(RelayOperation::Batch(batch)) => {
-                self.relay_batch(request.namespace, request.table_name, batch)
-                    .await
+                self.relay_batch(
+                    request.namespace, request.table_name, batch, request.acknowledge_only,
+                ).await
             }
             Some(RelayOperation::Sync(sync)) => {
                 self.relay_sync(request.namespace, request.table_name, sync)
@@ -281,6 +297,7 @@ impl ProxyService {
         namespace: String,
         table_name: String,
         request: RelayBatch,
+        acknowledge_only: bool,
     ) -> Result<RelayEvent, Status> {
         self.inner
             .batch_execute_requests
@@ -296,6 +313,12 @@ impl ProxyService {
             .iter()
             .map(relay_routing)
             .collect::<Result<Vec<_>, _>>()?;
+        if acknowledge_only && routing.iter().any(|(_, read)| *read) {
+            return Err(Status::error(
+                "invalid_request",
+                "write acknowledgement requires a write-only batch",
+            ));
+        }
         let _admitted = self.admit_relay(&namespace, &routing)?;
         let table = self.relay_table(namespace, table_name).await?;
         let execute = || {
@@ -315,7 +338,18 @@ impl ProxyService {
         {
             reply = execute().await;
         }
-        let reply = reply.map_err(client_status)?;
+        let mut reply = reply.map_err(client_status)?;
+        if acknowledge_only
+            && reply.status.as_ref().is_some_and(|status| status.ok)
+            && reply.responses.len() == request.commands.len()
+            && reply.responses.iter().all(|response| {
+                CommandReplyStatus::decode(response.as_ref())
+                    .is_ok_and(|reply| reply.status.is_some_and(|status| status.ok))
+            })
+        {
+            reply.acknowledged_count = Some(reply.responses.len() as u64);
+            reply.responses.clear();
+        }
         Ok(RelayEvent {
             status: reply.status.clone(),
             topology_version: reply.topology_version,
@@ -327,8 +361,6 @@ impl ProxyService {
     async fn relay_hash_projection(
         &self, request: v1::ProxyHashBatchGetRequest,
     ) -> Result<RelayEvent, Status> {
-        use prost::Message;
-
         self.inner.batch_execute_requests.fetch_add(1, Ordering::Relaxed);
         if request.keys.is_empty() || request.keys.iter().any(String::is_empty) {
             return Err(Status::error("invalid_request", "projection must contain nonempty keys"));
@@ -774,6 +806,7 @@ mod tests {
                     load_version: Some(999),
                 },
             )),
+            ..Default::default()
         };
         let batch = v1::ProxyStreamRequest {
             namespace_name: "kvcache".to_string(),
@@ -784,6 +817,7 @@ mod tests {
                     ..Default::default()
                 },
             )),
+            ..Default::default()
         };
         let denied = client
             .proxy_execute(single("denied"))
@@ -820,6 +854,16 @@ mod tests {
         assert_eq!(responses[1].value, second);
         assert_eq!(batch_calls.load(Ordering::Relaxed), 1);
         assert!(stream.message().await.unwrap().is_none());
+
+        let acknowledgement = client.proxy_execute(v1::ProxyStreamRequest {
+            acknowledge_only: true,
+            ..batch.clone()
+        }).await.unwrap().into_inner();
+        assert!(acknowledgement.status.unwrap().ok);
+        let acknowledged = acknowledgement.batch_execute.unwrap();
+        assert_eq!(acknowledged.acknowledged_count, Some(2));
+        assert!(acknowledged.responses.is_empty());
+        assert_eq!(batch_calls.load(Ordering::Relaxed), 2);
 
         let mut frame = single("kvcache");
         if let Some(v1::proxy_stream_request::Kind::Execute(request)) = frame.kind.as_mut() {
@@ -880,7 +924,7 @@ mod tests {
                 .unwrap();
             assert_eq!(status.code, "raft_write_not_started");
         }
-        assert_eq!(batch_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(batch_calls.load(Ordering::Relaxed), 2);
         listener.abort();
         datanode.abort();
     }

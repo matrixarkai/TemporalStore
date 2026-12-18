@@ -82,6 +82,8 @@ pub(crate) struct ProtobufBatchExecuteReply {
     pub responses: Vec<Bytes>,
     #[prost(uint64, tag = "3")]
     pub topology_version: u64,
+    #[prost(uint64, optional, tag = "4")]
+    pub acknowledged_count: Option<u64>,
 }
 
 struct ProtobufShardBatch {
