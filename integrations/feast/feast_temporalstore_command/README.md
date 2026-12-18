@@ -408,6 +408,13 @@ needs backfilling before numeric queries can include it.
 For write-heavy history workloads, set `compact_numeric_history: true` alongside
 `write_feature_history: true`. This stores each numeric value only in the raw
 serialized series and sends numeric windows through `FeatureProtoAggQuery`.
+
+In one local gRPC test with synchronous storage, materializing 8,192 integer
+events across 128 entities took 44.6 ms per batch at the median with the
+numeric projection and 33.9 ms with compact history. Through an explicit dump,
+WAL writes totaled 513,253 and 361,170 bytes respectively. Block-store writes
+totaled 748,169 and 535,520 physical bytes. Both layouts returned the expected
+results for 105 aggregate windows.
 The serving node must support that command. Current nodes decode single-field
 Int32 and Int64 protobuf values directly during numeric scans. They retain
 protobuf decoding for values with additional fields. With the shard's `control_rollup`
