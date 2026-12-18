@@ -478,10 +478,44 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
 
         entity_key_hexes: List[str] = []
         if online_config.write_feature_history:
-            entity_key_hexes = self._write_entity_keys(config, data, self._entity_key_hex)
-            hash_keys = [
-                f"{entity_key_hex}:{config.project}" for entity_key_hex in entity_key_hexes
-            ]
+            # Only allocate a cache when the sample includes an entity that
+            # recurs after a different entity.
+            recent = set()
+            previous = None
+            for entity, _values, _timestamp, _created in data[:256]:
+                if entity is previous:
+                    continue
+                identity = id(entity)
+                if identity in recent:
+                    break
+                recent.add(identity)
+                previous = entity
+            else:
+                recent.clear()
+            if recent:
+                history_entities = {}
+                entity_key_hexes = []
+                hash_keys = []
+                for entity, _values, _timestamp, _created in data:
+                    identity = id(entity)
+                    encoded = history_entities.get(identity)
+                    if encoded is None:
+                        entity_hex = self._entity_key_hex(config, entity)
+                        encoded = entity_hex, f"{entity_hex}:{config.project}"
+                        # Materialization often interleaves rows for the same entities.
+                        # The input list holds the protobuf objects alive for this cache.
+                        if len(history_entities) == 256:
+                            history_entities.clear()
+                        history_entities[identity] = encoded
+                    entity_hex, hash_key = encoded
+                    entity_key_hexes.append(entity_hex)
+                    hash_keys.append(hash_key)
+                del history_entities
+            else:
+                entity_key_hexes = self._write_entity_keys(config, data, self._entity_key_hex)
+                hash_keys = [
+                    f"{entity_key_hex}:{config.project}" for entity_key_hex in entity_key_hexes
+                ]
         else:
             hash_keys = self._write_entity_keys(config, data, self._entity_hash_key)
 
