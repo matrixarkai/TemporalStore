@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::sdk::v1;
+use crate::sdk::v1::proxy_hash_batch_write_request::Write as SharedHashWrite;
 use bytes::Bytes;
 use futures_util::{stream, StreamExt};
 use prost::encoding::{decode_key, decode_varint, skip_field, DecodeContext, WireType};
@@ -91,6 +92,44 @@ struct ProtobufShardBatch {
     route: Option<Arc<CachedGrpcPrimaryRoute>>,
     positions: Vec<usize>,
     read_only: bool,
+}
+
+#[derive(Clone, Copy)]
+enum BatchSource<'a> {
+    Commands(&'a [Bytes]),
+    Projection(&'a [String]),
+    HashWrite(&'a SharedHashWrite),
+}
+
+pub(crate) fn encode_legacy_hash_write(write: &SharedHashWrite, index: usize) -> Bytes {
+    use v1::command::Kind;
+    let entries = |fields: &[String], values: &[Vec<u8>]| {
+        fields.iter().cloned().zip(values.iter().cloned())
+            .map(|(field, value)| v1::HashEntry { field, value }).collect()
+    };
+    let kind = match write {
+        SharedHashWrite::Unconditional(write) => {
+            let row = &write.rows[index];
+            let key = row.key.clone();
+            let entries = entries(&write.fields, &row.values);
+            match write.ttl_ms {
+                Some(ttl_ms) => Kind::HashMultiSetWithTtl(v1::HashMultiSetWithTtl { key, entries, ttl_ms }),
+                None => Kind::HashMultiSet(v1::HashMultiSet { key, entries }),
+            }
+        }
+        SharedHashWrite::Conditional(write) => {
+            let row = &write.rows[index];
+            Kind::HashMultiSetIfTimestampOlder(v1::HashMultiSetIfTimestampOlder {
+                key: row.key.clone(),
+                timestamp_field: write.timestamp_field.clone(),
+                timestamp_seconds: row.timestamp_seconds,
+                timestamp_nanos: row.timestamp_nanos,
+                entries: entries(&write.fields, &row.values),
+                ttl_ms: write.ttl_ms,
+            })
+        }
+    };
+    Bytes::from(v1::Command { kind: Some(kind) }.encode_to_vec())
 }
 
 fn length_delimited<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], prost::DecodeError> {
@@ -297,7 +336,7 @@ impl TemporalStoreTable {
             tokio::time::Instant::now() + Duration::from_millis(self.client.inner.options.io_timeout_ms)
         });
         let reply = self
-            .execute_protobuf_batches(&commands, &routing, 0, usize::MAX, false, deadline, None, false)
+            .execute_protobuf_batches(BatchSource::Commands(&commands), &routing, 0, usize::MAX, false, deadline, false)
             .await?;
         let responses = reply
             .responses
@@ -502,7 +541,7 @@ impl TemporalStoreTable {
         preserve_unrouted_reads: bool,
         acknowledge_only: bool,
     ) -> Result<ProtobufBatchExecuteReply, ClientError> {
-        self.execute_protobuf_batches(commands, routing, trace_id, response_limit, preserve_unrouted_reads, None, None, acknowledge_only)
+        self.execute_protobuf_batches(BatchSource::Commands(commands), routing, trace_id, response_limit, preserve_unrouted_reads, None, acknowledge_only)
             .await
     }
 
@@ -512,18 +551,29 @@ impl TemporalStoreTable {
         fields: &[String],
         response_limit: usize,
     ) -> Result<ProtobufBatchExecuteReply, ClientError> {
-        self.execute_protobuf_batches(&[], keys, 0, response_limit, true, None, Some(fields), false).await
+        self.execute_protobuf_batches(BatchSource::Projection(fields), keys, 0, response_limit, true, None, false).await
+    }
+
+    pub(crate) async fn execute_routed_protobuf_hash_write(
+        &self,
+        write: &SharedHashWrite,
+        routing: &[(&str, bool)],
+        response_limit: usize,
+        acknowledge_only: bool,
+    ) -> Result<ProtobufBatchExecuteReply, ClientError> {
+        self.execute_protobuf_batches(
+            BatchSource::HashWrite(write), routing, 0, response_limit, true, None, acknowledge_only,
+        ).await
     }
 
     async fn execute_protobuf_batches(
         &self,
-        commands: &[Bytes],
+        source: BatchSource<'_>,
         routing: &[(&str, bool)],
         trace_id: u64,
         response_limit: usize,
         preserve_unrouted_reads: bool,
         deadline: Option<tokio::time::Instant>,
-        projection: Option<&[String]>,
         acknowledge_only: bool,
     ) -> Result<ProtobufBatchExecuteReply, ClientError> {
         if routing.is_empty() {
@@ -549,7 +599,7 @@ impl TemporalStoreTable {
         };
         let shard_batches = stream::iter(groups).map(|group| async move {
             let mut result = if let Some(route) = &group.route {
-                self.execute_protobuf_shard_batch(route, &group, commands, trace_id, projection.map(|fields| (routing, fields)), acknowledge_only)
+                self.execute_protobuf_shard_batch(route, &group, source, trace_id, routing, acknowledge_only)
                     .await
             } else {
                 Ok(ProtobufBatchExecuteReply {
@@ -581,7 +631,7 @@ impl TemporalStoreTable {
                         let Some(route) = group_route else {
                             return Err((ClientError::Status("shard has no gRPC primary".into()), true));
                         };
-                        self.execute_protobuf_shard_batch(&route, &group, commands, trace_id, projection.map(|fields| (routing, fields)), acknowledge_only).await
+                        self.execute_protobuf_shard_batch(&route, &group, source, trace_id, routing, acknowledge_only).await
                     }).await;
                     result = attempt.unwrap_or_else(|_| {
                         Err((ClientError::Status("gRPC read deadline expired during leader election".into()), false))
@@ -778,13 +828,13 @@ impl TemporalStoreTable {
         &self,
         route: &CachedGrpcPrimaryRoute,
         group: &ProtobufShardBatch,
-        commands: &[Bytes],
+        source: BatchSource<'_>,
         trace_id: u64,
-        projection: Option<(&[(&str, bool)], &[String])>,
+        routing: &[(&str, bool)],
         acknowledge_only: bool,
     ) -> Result<ProtobufBatchExecuteReply, (ClientError, bool)> {
         let checked = route.route.load_version != 0;
-        if let Some((routing, fields)) = projection {
+        if let BatchSource::Projection(fields) = source {
             let keys = group.positions.iter().map(|&index| routing[index].0.to_owned()).collect();
             fn status(reply: &ProtobufBatchExecuteReply) -> Option<&v1::Status> {
                 reply.status.as_ref()
@@ -811,6 +861,11 @@ impl TemporalStoreTable {
                 return Ok(reply);
             }
         }
+        if let BatchSource::HashWrite(write) = source {
+            if let Some(reply) = self.try_send_shared_hash_write(route, group, write, acknowledge_only).await? {
+                return Ok(reply);
+            }
+        }
         let path = if checked {
             "/temporalstore.v1.TemporalStoreService/BatchExecuteChecked"
         } else {
@@ -819,9 +874,10 @@ impl TemporalStoreTable {
         let request = EncodedBatchExecuteRequest {
             shard_id: route.route.shard_id,
             trace_id,
-            commands: match projection {
-                None => group.positions.iter().map(|&index| commands[index].clone()).collect(),
-                Some((routing, fields)) => {
+            commands: match source {
+                BatchSource::Commands(commands) => group.positions.iter().map(|&index| commands[index].clone()).collect(),
+                BatchSource::HashWrite(write) => group.positions.iter().map(|&index| encode_legacy_hash_write(write, index)).collect(),
+                BatchSource::Projection(fields) => {
                     let mut command = v1::Command {
                         kind: Some(v1::command::Kind::HashMultiGet(v1::HashMultiGet {
                             key: String::new(), fields: fields.to_vec(),
@@ -856,6 +912,51 @@ impl TemporalStoreTable {
             |reply: &ProtobufBatchExecuteReply| reply.status.as_ref(),
         )
         .await
+    }
+
+    async fn try_send_shared_hash_write(
+        &self,
+        route: &CachedGrpcPrimaryRoute,
+        group: &ProtobufShardBatch,
+        write: &SharedHashWrite,
+        acknowledge_only: bool,
+    ) -> Result<Option<ProtobufBatchExecuteReply>, (ClientError, bool)> {
+        let unsupported = &route.shared_hash_write_unsupported[usize::from(matches!(write, SharedHashWrite::Conditional(_)))];
+        if unsupported.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let shard_id = route.route.shard_id;
+        let load_version = (route.route.load_version != 0).then_some(route.route.load_version);
+        fn status(reply: &ProtobufBatchExecuteReply) -> Option<&v1::Status> {
+            reply.status.as_ref()
+        }
+        let reply = match write {
+            SharedHashWrite::Unconditional(write) => self.try_send_protobuf(
+                route,
+                v1::SharedHashBatchSetRequest {
+                    shard_id, load_version, acknowledge_only, fields: write.fields.clone(),
+                    rows: group.positions.iter().map(|&index| write.rows[index].clone()).collect(),
+                    ttl_ms: write.ttl_ms,
+                },
+                "/temporalstore.v1.TemporalStoreService/BatchHashMultiSet",
+                false, status, true,
+            ).await?,
+            SharedHashWrite::Conditional(write) => self.try_send_protobuf(
+                route,
+                v1::HashBatchTimestampRequest {
+                    shard_id, load_version, fields: write.fields.clone(),
+                    timestamp_field: write.timestamp_field.clone(),
+                    rows: group.positions.iter().map(|&index| write.rows[index].clone()).collect(),
+                    ttl_ms: write.ttl_ms,
+                },
+                "/temporalstore.v1.TemporalStoreService/BatchHashTimestampSet",
+                false, status, true,
+            ).await?,
+        };
+        if reply.is_none() {
+            unsupported.store(true, Ordering::Relaxed);
+        }
+        Ok(reply)
     }
 
     async fn send_protobuf<E, D>(
@@ -1122,7 +1223,19 @@ mod tests {
                     CommandResponse::Bytes { value: Some(value) }
                 }
                 Command::StringLen { .. } => CommandResponse::Integer { value: count },
-                _ => panic!("expected StringSet or StringLen"),
+                Command::HashMultiSetWithTtl { entries, ttl_ms: 0, .. } => {
+                    assert_eq!(entries, [("feature".to_owned(), b"v".to_vec())]);
+                    CommandResponse::Integer { value: 1 }
+                }
+                Command::HashMultiSetIfTimestampOlder {
+                    timestamp_field, timestamp_seconds, timestamp_nanos, entries, ttl_ms, ..
+                } => {
+                    assert_eq!(timestamp_field, "feature");
+                    assert_eq!((timestamp_seconds, timestamp_nanos, ttl_ms), (-3, 7, Some(0)));
+                    assert_eq!(entries, [("feature".to_owned(), b"v".to_vec())]);
+                    CommandResponse::Integer { value: i64::from(request.shard_id == 76) }
+                }
+                _ => panic!("unexpected command"),
             };
             ExecuteResponse {
                 status: Status::ok(),
@@ -1379,6 +1492,41 @@ mod tests {
             v1::CommandResponse::decode(response).unwrap().status.unwrap().code
         }).collect();
         assert_eq!(statuses, ["ok", "refused"]);
+        let mut dispatched = std::mem::take(&mut *batches.lock().unwrap());
+        dispatched.sort_unstable();
+        assert_eq!(dispatched, [(75, 17, 1), (75, 17, 1), (76, 23, 1), (76, 23, 1)]);
+
+        let shared = SharedHashWrite::Unconditional(v1::SharedHashBatchSetRequest {
+            fields: vec!["feature".to_owned()], ttl_ms: Some(0),
+            rows: writes.iter().map(|(key, _)| v1::HashBatchSetRow {
+                key: (*key).to_owned(), values: vec![b"v".to_vec()],
+            }).collect(),
+            ..Default::default()
+        });
+        let reply = table.execute_routed_protobuf_hash_write(&shared, &writes, usize::MAX, true)
+            .await.unwrap();
+        assert_eq!(reply.acknowledged_count, Some(2));
+        let shared = SharedHashWrite::Conditional(v1::HashBatchTimestampRequest {
+            fields: vec!["feature".to_owned()], timestamp_field: "feature".to_owned(), ttl_ms: Some(0),
+            rows: writes.iter().map(|(key, _)| v1::HashBatchTimestampRow {
+                key: (*key).to_owned(), timestamp_seconds: -3, timestamp_nanos: 7,
+                values: vec![b"v".to_vec()],
+            }).collect(),
+            ..Default::default()
+        });
+        let reply = table.execute_routed_protobuf_hash_write(&shared, &writes, usize::MAX, false)
+            .await.unwrap();
+        assert!(reply.acknowledged_count.is_none());
+        let results: Vec<_> = reply.responses.into_iter().map(|response| {
+            v1::CommandResponse::decode(response).unwrap().integer.unwrap()
+        }).collect();
+        assert_eq!(results, [1, 0]);
+        {
+            let routes = client.inner.grpc_routes.read().unwrap();
+            for route in routes["kvcache/model"].shards.values() {
+                assert!(route.shared_hash_write_unsupported.iter().all(|flag| !flag.load(Ordering::Relaxed)));
+            }
+        }
         let mut dispatched = std::mem::take(&mut *batches.lock().unwrap());
         dispatched.sort_unstable();
         assert_eq!(dispatched, [(75, 17, 1), (75, 17, 1), (76, 23, 1), (76, 23, 1)]);
