@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import asyncio
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 try:
@@ -65,6 +66,54 @@ class TableFeastClientTest(unittest.TestCase):
         write, conditional = rpc.batch_execute.call_args_list
         self.assertTrue(write.kwargs["acknowledge_only"])
         self.assertFalse(conditional.kwargs["acknowledge_only"])
+
+    def test_direct_http_uses_the_binary_batch_endpoint_for_reads_and_vectors(self):
+        from feast_temporalstore_command.table_client import DirectHttpFeastClient
+
+        pb = temporalstore_sdk.commands
+        client = DirectHttpFeastClient("localhost", 17102, 7, 4)
+        self.addCleanup(client.close)
+        good = pb.Status(ok=True)
+        with patch.object(client._table, "_request_encoded", side_effect=[
+            pb.BatchExecuteResponse(
+                status=good, responses=[pb.CommandResponse(status=good, integer=23)],
+            ).SerializeToString(),
+            pb.BatchExecuteResponse(
+                status=good, responses=[pb.CommandResponse(status=good)],
+            ).SerializeToString(),
+        ]) as post:
+            self.assertEqual(client.execute({"kind": "string_len", "key": "row"})["value"], 23)
+            self.assertTrue(client.write_wrapped_hash_field("row", "vector", 2, b"\x00\xff", None))
+        requests = []
+        for call in post.call_args_list:
+            path, body, content_type = call.args
+            self.assertEqual((path, content_type), ("/batch_execute_protobuf", "application/x-protobuf"))
+            frame = pb.BatchExecuteRequest.FromString(body)
+            self.assertEqual(frame.shard_id, 7)
+            requests.append(frame.commands[0])
+        self.assertEqual(requests[0].string_len.key, "row")
+        entry, = requests[1].hash_multi_set.entries
+        self.assertEqual(pb.StringSet.FromString(entry.value).value, b"\x00\xff")
+
+    def test_client_selects_transport_and_respects_explicit_ports(self):
+        from feast_temporalstore_command.online_store import (
+            TemporalStoreCommandOnlineStore, TemporalStoreCommandOnlineStoreConfig,
+        )
+        from feast_temporalstore_command.table_client import DirectGrpcFeastClient, DirectHttpFeastClient
+
+        store = TemporalStoreCommandOnlineStore()
+        self.addCleanup(store.close)
+        config = SimpleNamespace(online_store=TemporalStoreCommandOnlineStoreConfig(transport="http"))
+        client = store._get_client(config)
+        self.assertIsInstance(client, DirectHttpFeastClient)
+        self.assertEqual(client.port, 17102)
+        self.assertIs(store._get_client(config), client)
+        config.online_store = TemporalStoreCommandOnlineStoreConfig()
+        grpc_client = store._get_client(config)
+        self.assertIsInstance(grpc_client, DirectGrpcFeastClient)
+        self.assertEqual(grpc_client.port, 17202)
+        config.online_store = TemporalStoreCommandOnlineStoreConfig(transport="http", port=18082)
+        self.assertEqual(store._get_client(config).port, 18082)
 
     def test_direct_grpc_shard_uses_typed_commands_and_write_acknowledgements(self):
         from feast_temporalstore_command.table_client import DirectGrpcFeastClient
