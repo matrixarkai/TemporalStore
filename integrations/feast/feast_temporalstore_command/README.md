@@ -422,6 +422,12 @@ provider can reuse their encoded keys within the batch. In an isolated
 planning fell from about 1.05 MB to 118 KB. Batches of unique entities or
 adjacent repeats showed virtually the same peak as before. A separate HTTP
 materialization run verified identical aggregate results and storage writes.
+
+The protobuf provider builds the latest-value commands that accompany history
+directly from prepared fields and values. For 256-row batches in a local compact
+history fixture, median peak traced Python memory per materialization batch fell
+from about 124 KB to 115 KB over gRPC and from 133 KB to 124 KB over native HTTP.
+Both transports returned the expected results for 105 aggregate windows.
 The serving node must support that command. Current nodes decode single-field
 Int32 and Int64 protobuf values directly during numeric scans. They retain
 protobuf decoding for values with additional fields. With the shard's `control_rollup`
