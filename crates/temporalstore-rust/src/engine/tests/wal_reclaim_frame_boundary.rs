@@ -483,6 +483,20 @@ fn a_failed_sweep_and_an_empty_one_no_longer_report_the_same_thing() {
 /// rust-internal: drives the write-ahead log's own reclaim, no product behaviour
 #[test]
 fn reclaim_frees_more_than_accrues_at_both_corpus_sizes() {
+    // Pin the record clock so every record's varint timestamp stays the same width: the
+    // floor this test measures is a byte count, and a moving wall clock moved that byte
+    // count by run-to-run amounts the assertion's own band could not absorb (issue #1988,
+    // 64% failure rate on main). Restored on drop, poison included, so a failing assertion
+    // below still leaves the process-wide pin as this test found it.
+    struct RestoreRecordClock(Option<u64>);
+    impl Drop for RestoreRecordClock {
+        fn drop(&mut self) {
+            crate::wal::set_test_record_clock_ms(self.0);
+        }
+    }
+    let _clock = RestoreRecordClock(None);
+    crate::wal::set_test_record_clock_ms(Some(1_800_000_000_123));
+
     const ROUNDS: usize = 12;
     const DELTA: usize = 8;
     const ITEMS: usize = 64;
