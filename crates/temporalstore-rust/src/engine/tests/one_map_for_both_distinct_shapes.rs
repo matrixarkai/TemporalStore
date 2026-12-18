@@ -106,6 +106,7 @@ fn held(engine: &TemporalEngine) -> Option<(u64, bool)> {
 /// An index stamped with unsupported version 31 is refused before decoding.
 #[test]
 fn a_pre_bump_index_is_refused_rather_than_read() {
+    let _index_load_path_counts_lock = crate::engine::persistence::index_load_path_counts_test_lock();
     let dir = tempfile::tempdir().expect("tempdir");
     build_fixture(dir.path());
 
@@ -162,6 +163,7 @@ fn a_pre_bump_index_is_refused_rather_than_read() {
 /// THE POSITIVE CONTROL: the same fixture at the new stamp is accepted and its data comes back.
 #[test]
 fn an_index_at_the_new_stamp_is_accepted() {
+    let _index_load_path_counts_lock = crate::engine::persistence::index_load_path_counts_test_lock();
     let dir = tempfile::tempdir().expect("tempdir");
     build_fixture(dir.path());
 
