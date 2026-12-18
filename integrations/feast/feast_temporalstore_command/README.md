@@ -119,7 +119,7 @@ different command counts and storage costs; they are not one benchmark workload.
 | Latest-value latency | Compact reads share the field projection and deduplicate compatible entity plans within a request. Request only the needed features; larger returned values still cost transport and protobuf decoding. |
 | Batch latency versus throughput | Defaults are 512 read commands, 4,096 write commands, and 4 MiB of encoded request data. Smaller batches can reduce work per request while increasing round trips and commit work. A caller batch can span several requests, not one atomic transaction. |
 | Mostly stale writes | Keep `skip_dedup: false`. Eligible routes compare timestamps on the node; adaptive prefetch can skip client feature serialization for rejected rows, at the cost of an extra fresh timestamp read. Augmented and older-node fallbacks have different concurrency guarantees. |
-| History write amplification | `write_feature_history` adds raw series writes; the default integer projection adds numeric series writes too. `compact_numeric_history` avoids the numeric copy but scans retained raw points for numeric windows instead of using that projection's rollup. |
+| History write amplification | `write_feature_history` adds raw series writes; the default integer projection adds numeric series writes too. `compact_numeric_history` avoids the numeric copy. With the shard rollup gate enabled, eligible uncapped sums use an in-memory prefix index on current nodes. |
 | Cleanup amplification | `track_keys_for_teardown` adds tracking writes. TTL or logical deletion does not establish that physical files have been reclaimed; account for maintenance and retained storage separately. |
 | Allocation pressure | Shared projections, request-local planning, binary values, and deferred ownership on eligible conditional writes reduce specific copies. Entity keys, protobuf serialization, response values, and server metadata still allocate. Neither request limits nor payload-cache capacity are process-RSS limits. |
 
@@ -336,11 +336,13 @@ needs backfilling before numeric queries can include it.
 For write-heavy history workloads, set `compact_numeric_history: true` alongside
 `write_feature_history: true`. This stores each numeric value only in the raw
 serialized series and sends numeric windows through `FeatureProtoAggQuery`.
-The serving node must support that command; older nodes reject it rather than
-returning a value computed from the wrong encoding. Compact numeric windows
-scan their retained points. With the shard's `control_rollup` gate enabled, the
-default integer projection can roll up `sum` queries that omit the count cap.
-Other numeric reducers and count-capped sums scan their selected points.
+The serving node must support that command. With the shard's `control_rollup`
+gate enabled, current nodes lazily build an in-memory prefix index for compact
+`sum` queries that omit the count cap and fit the configured history read bound.
+The first eligible read builds the index from the retained points. Later reads
+reuse it until a write invalidates it. The integer projection uses its existing
+rollup ladder. Other numeric reducers and count-capped sums scan their selected
+points, as do compact sums on nodes that support the query but lack its index.
 
 Existing raw points remain queryable when switching to compact mode. Before
 switching back, rebuild the integer projection for any points written in compact
