@@ -217,20 +217,23 @@ class TableFeastClient(TemporalStoreClient):
         self._write_commands(prepared, acknowledge_only=True)
 
     def _write_commands(self, commands, size_of=None, *, acknowledge_only=False):
-        write_failures = getattr(type(self._table), "batch_write_failures", None)
         for group in self._groups(commands, self.max_write_batch_commands, size_of):
-            first = group[0]
-            if write_failures is not None and (acknowledge_only
-                    or type(first) is getattr(temporalstore_sdk, "DeleteCommand", None) or (
-                isinstance(first, pb.Command)
-                and first.WhichOneof("kind") in ("hash_delete", "feature_delete")
-            )):
-                responses = write_failures(self._table, group)
-            else:
-                responses = self._table.batch_execute(group)
-            for response in responses:
-                if not response.status.ok:
-                    raise TemporalStoreCommandError(response.status.code, response.status.message)
+            self._write_batch(group, acknowledge_only=acknowledge_only)
+
+    def _write_batch(self, group, *, acknowledge_only):
+        write_failures = getattr(type(self._table), "batch_write_failures", None)
+        first = group[0]
+        if write_failures is not None and (acknowledge_only
+                or type(first) is getattr(temporalstore_sdk, "DeleteCommand", None) or (
+            isinstance(first, pb.Command)
+            and first.WhichOneof("kind") in ("hash_delete", "feature_delete")
+        )):
+            responses = write_failures(self._table, group)
+        else:
+            responses = self._table.batch_execute(group)
+        for response in responses:
+            if not response.status.ok:
+                raise TemporalStoreCommandError(response.status.code, response.status.message)
 
     def _projection(self, keys, fields):
         if not keys:
@@ -552,9 +555,10 @@ class TableFeastClient(TemporalStoreClient):
     def write_wrapped_hash_field(self, key, field, nested_field, payload, ttl_ms):
         if getattr(self.batch_hash_multi_set, "__func__", None) is not TableFeastClient.batch_hash_multi_set:
             return False
-        response, = self._table.batch_execute([WrappedHashField(key, field, nested_field, payload, ttl_ms)])
-        if not response.status.ok:
-            raise TemporalStoreCommandError(response.status.code, response.status.message)
+        self._write_batch(
+            [WrappedHashField(key, field, nested_field, payload, ttl_ms)],
+            acknowledge_only=True,
+        )
         return True
 
     def close(self):

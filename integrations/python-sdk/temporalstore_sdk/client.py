@@ -121,16 +121,18 @@ class CommandClient:
             return self._service.BatchExecuteChecked, request
         return self._service.BatchExecute, request
 
-    def _raw_batch_call(self, checked):
-        call = self._raw_batch.get(checked)
+    def _raw_batch_call(self, checked, *, acknowledge_only=False):
+        method = "BatchExecuteChecked" if checked else "BatchExecute"
+        if acknowledge_only:
+            method = "BatchExecuteForWrite"
+        call = self._raw_batch.get(method)
         if call is None:
-            method = "BatchExecuteChecked" if checked else "BatchExecute"
             service = pb.DESCRIPTOR.services_by_name["TemporalStoreService"]
             call = self._channel.unary_unary(
                 f"/{service.full_name}/{method}",
                 response_deserializer=pb.BatchExecuteResponse.FromString,
             )
-            self._raw_batch[checked] = call
+            self._raw_batch[method] = call
         return call
 
     def write_wrapped_hash_field(self, shard_id, key, field, nested_field, payload, ttl_ms=None):
@@ -296,9 +298,9 @@ class CommandClient:
                 timeout = max(0.0, deadline - monotonic())
         call, request = self._batch_call(shard_id, commands, load_version, borrowed_load=borrowed_load)
         acknowledged_write = self._acknowledged_write
-        if acknowledge_only and not borrowed_load and acknowledged_write is not None and isinstance(
-            request, pb.BatchExecuteRequest,
-        ):
+        if acknowledge_only and not borrowed_load and acknowledged_write is not None:
+            if isinstance(request, bytes):
+                acknowledged_write = self._raw_batch_call(load_version is not None, acknowledge_only=True)
             deadline = monotonic() + timeout
             try:
                 return acknowledged_write(request, timeout=timeout)
