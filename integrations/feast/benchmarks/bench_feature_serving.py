@@ -118,6 +118,7 @@ class ArmResult:
     write_seconds: float
     batch_n: int
     void_reason: Optional[str] = None
+    write_counters: Optional[Dict[str, int]] = None
 
 
 def load_average() -> float:
@@ -331,6 +332,22 @@ def temporalstore_record_count(args: argparse.Namespace) -> Optional[int]:
     return None
 
 
+def temporalstore_write_counters(args: argparse.Namespace) -> Dict[str, int]:
+    from urllib.request import urlopen
+
+    url = f"http://{args.temporalstore}/get_stats/{args.shard_id}"
+    with urlopen(url, timeout=10) as response:
+        document = json.load(response)
+    stats = document.get("stats") or {}
+    if not document["status"]["ok"] or not stats.get("loaded"):
+        raise RuntimeError(f"Could not read loaded shard statistics from {url}")
+    return {
+        "wal_bytes": stats["write_ahead_log"]["bytes_written"],
+        "wal_writes": stats["write_ahead_log"]["writes"],
+        "block_bytes": stats["storage"]["bytes_written"],
+    }
+
+
 def set_temporalstore_durability(args: argparse.Namespace, async_storage: bool) -> None:
     """Flip the shard's commit mode, and read it back to prove it took."""
     import http.client
@@ -454,12 +471,23 @@ def run_arm(
             f"comparison across different payloads is meaningless"
         )
 
+    measure_writes = args.write_amplification and arm == "ts_sync"
+    before = temporalstore_write_counters(args) if measure_writes else None
     write_start = time.perf_counter()
     for start in range(0, len(rows), args.write_batch):
         provider.online_write_batch(
             config, view, rows[start : start + args.write_batch], None
         )
     write_seconds = time.perf_counter() - write_start
+    write_counters = None
+    if before is not None:
+        after = temporalstore_write_counters(args)
+        write_counters = {name: after[name] - value for name, value in before.items()}
+        if min(write_counters.values()) < 0 or write_counters["wal_writes"] == 0:
+            raise RuntimeError(f"Invalid write counter deltas for {arm}: {write_counters}")
+        write_counters["feature_bytes"] = sum(
+            value.ByteSize() for _, values, _, _ in rows for value in values.values()
+        )
     print(
         f"    wrote {args.entities} rows, {payload_bytes} B payload/row, "
         f"in {write_seconds:.2f}s ({args.entities / write_seconds:,.0f} rows/s)"
@@ -720,6 +748,7 @@ def run_arm(
         serving=serving,
         concurrent=concurrent,
         write_seconds=write_seconds,
+        write_counters=write_counters,
         batch_n=args.batch,
     )
 
@@ -771,6 +800,19 @@ def render(
                 f"{r.warm_bn.throughput_rows_per_s:,.0f} | "
                 f"{r.serving.p50:,.0f} us | {r.serving.p99:,.0f} us | {peak:.0f} |"
             )
+        for r in group:
+            if r.write_counters is not None:
+                counters = r.write_counters
+                ratio = (counters["wal_bytes"] + counters["block_bytes"]) / counters["feature_bytes"]
+                lines.extend([
+                    "",
+                    f"{r.store_label} bulk write counters on the target shard",
+                    "",
+                    "| offered feature bytes | WAL bytes | WAL writes | block bytes | WAL + block / feature bytes |",
+                    "|---:|---:|---:|---:|---:|",
+                    f"| {counters['feature_bytes']:,} | {counters['wal_bytes']:,} | "
+                    f"{counters['wal_writes']:,} | {counters['block_bytes']:,} | {ratio:.2f}x |",
+                ])
         if args.concurrency > 1:
             lines.extend([
                 "",
@@ -819,6 +861,10 @@ def main() -> int:
         help="Disable timestamp deduplication on Redis and TemporalStore for ordered loads",
     )
     parser.add_argument("--skip-teardown", action="store_true")
+    parser.add_argument(
+        "--write-amplification", action="store_true",
+        help="Report WAL and block write counter deltas for the isolated ts_sync bulk load",
+    )
     parser.add_argument("--key-ttl-seconds", type=int, default=0)
     parser.add_argument("--redis", default="127.0.0.1:6380")
     parser.add_argument("--redis-aof", default="127.0.0.1:6381")
@@ -850,6 +896,8 @@ def main() -> int:
 
     os.makedirs(args.run_dir, exist_ok=True)
     arms = [a.strip() for a in args.arms.split(",") if a.strip()]
+    if args.write_amplification and "ts_sync" not in arms:
+        parser.error("--write-amplification requires the ts_sync arm")
     payloads = [p.strip() for p in args.payloads.split(",") if p.strip()]
     if args.skip_teardown and (len(arms) != 1 or len(payloads) != 1):
         parser.error("--skip-teardown requires one arm and one payload")
