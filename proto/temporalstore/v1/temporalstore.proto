@@ -413,6 +413,8 @@ message ProxyStreamRequest {
   // The proxy derives shard ownership from the table and command key.
   string namespace_name = 4;
   string table_name = 5;
+  // Write batches only. Older proxies return the full per-command replies.
+  bool acknowledge_only = 6;
 }
 
 message ProxyStreamEvent {

@@ -125,11 +125,10 @@ class TableFeastClientTest(unittest.TestCase):
 
         with patch("feast_temporalstore_command.table_client.ProxyTableClient") as constructor:
             table = constructor.return_value
-            table.batch_execute.return_value = [temporalstore_sdk.commands.CommandResponse(
-                status=temporalstore_sdk.commands.Status(ok=True))]
+            table.batch_write_failures.return_value = []
             adapter = _ProxyGrpcCommands(table)
             self.assertEqual(list(adapter.batch_write_failures([temporalstore_sdk.DeleteCommand("key", None, 16)])), [])
-            self.assertEqual(next(table.batch_execute.call_args.args[0]).feature_delete.key, "key")
+            self.assertEqual(next(table.batch_write_failures.call_args.args[0]).feature_delete.key, "key")
 
     def test_history_and_tracking_accept_binary_and_legacy_values(self):
         from feast_temporalstore_command.table_client import _command

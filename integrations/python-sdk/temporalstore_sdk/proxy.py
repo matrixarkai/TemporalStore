@@ -125,6 +125,7 @@ class ProxyTableClient(TableClient):
 
     def iter_batch_responses(
         self, commands: Iterable[pb.Command | HashRead | WrappedHashField], *, timeout_seconds: float | None = None,
+        acknowledge_only: bool = False,
     ) -> Iterator[tuple[int, pb.CommandResponse]]:
         commands = list(commands)
         if not commands:
@@ -149,14 +150,31 @@ class ProxyTableClient(TableClient):
             event = self._proxy.write_wrapped(self._namespace, self._table, first, timeout_seconds=timeout)
         if event is None:
             frame = pb.ProxyStreamRequest()
+            if acknowledge_only and hasattr(frame, "acknowledge_only"):
+                frame.acknowledge_only = True
             frame.batch_execute.commands.extend(
                 command.legacy_command() if isinstance(command, (HashRead, WrappedHashField)) else command
                 for command in commands
             )
             event = self._exchange(frame, max(0, deadline - monotonic()))
-        results = event.batch_execute.responses
+        batch = event.batch_execute
+        results = batch.responses
+        if hasattr(batch, "acknowledged_count") and batch.HasField("acknowledged_count"):
+            if (
+                not acknowledge_only or not batch.status.ok or results
+                or batch.acknowledged_count != len(commands)
+                or (event.HasField("status") and not event.status.ok)
+            ):
+                raise MetadataError("invalid_batch", "invalid proxy write acknowledgement")
+            return
         if len(results) != len(commands):
             if event.HasField("status") and not event.status.ok:
                 raise MetadataError(event.status.code, event.status.message)
             raise MetadataError("invalid_batch", "proxy returned the wrong response count")
         yield from enumerate(results)
+
+    def batch_write_failures(self, commands):
+        return [
+            response for _, response in self.iter_batch_responses(commands, acknowledge_only=True)
+            if not response.status.ok
+        ]

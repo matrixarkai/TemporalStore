@@ -48,6 +48,47 @@ class UnaryEchoProxy(EchoProxy):
         yield from super().ProxyExecuteStream(requests, context)
 
 
+@pytest.mark.parametrize("reply_kind", ["ack", "full", "wrong_count"])
+def test_proxy_write_acknowledgement_preserves_legacy_failures(reply_kind):
+    class WriteProxy(ProxyServiceServicer):
+        calls = 0
+
+        def ProxyExecute(self, request, context):
+            self.calls += 1
+            assert request.acknowledge_only
+            assert len(request.batch_execute.commands) == 2
+            reply = pb.BatchExecuteResponse(status=pb.Status(ok=True))
+            if reply_kind == "full":
+                reply.responses.add(status=pb.Status(ok=True))
+                reply.responses.add(status=pb.Status(code="raft_write_not_started"))
+            else:
+                reply.acknowledged_count = 2 if reply_kind == "ack" else 1
+            return pb.ProxyStreamEvent(status=reply.status, batch_execute=reply)
+
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        server = grpc.server(workers)
+        service = WriteProxy()
+        add_ProxyServiceServicer_to_server(service, server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        server.start()
+        proxy = ProxyCommandClient(f"127.0.0.1:{port}")
+        try:
+            with ProxyTableClient(SimpleNamespace(), proxy, "feast", "features") as table:
+                writes = [pb.Command(hash_delete=pb.HashDelete(key=key, field="f")) for key in ("a", "b")]
+                if reply_kind == "wrong_count":
+                    with pytest.raises(MetadataError, match="invalid proxy write acknowledgement"):
+                        table.batch_write_failures(writes)
+                else:
+                    failures = table.batch_write_failures(writes)
+                    assert [item.status.code for item in failures] == (
+                        ["raft_write_not_started"] if reply_kind == "full" else []
+                    )
+            assert service.calls == 1
+        finally:
+            proxy.close()
+            server.stop(0).wait()
+
+
 @pytest.mark.parametrize("service_type", [EchoProxy, UnaryEchoProxy])
 def test_proxy_table_client_preserves_binary_and_partial_outcomes(service_type):
     metadata = SimpleNamespace(table_topology=lambda *_: SimpleNamespace(
