@@ -198,7 +198,7 @@ def arm_online_store_block(arm: str, args: argparse.Namespace, repo_dir: str) ->
             "sslmode": args.postgres_sslmode,
         }
     if arm in ("ts_async", "ts_sync"):
-        host, port = args.temporalstore.split(":")
+        host, port = args.temporalstore_grpc.rsplit(":", 1)
         return {
             "type": "feast_temporalstore_command.TemporalStoreCommandOnlineStore",
             "host": host,
@@ -211,12 +211,14 @@ def arm_online_store_block(arm: str, args: argparse.Namespace, repo_dir: str) ->
             "timeout_seconds": 120.0,
         }
     if arm == "ts_proxy":
-        host, port = args.temporalstore_proxy.split(":")
+        if not args.temporalstore_proxy or not args.temporalstore_meta_url or not args.temporalstore_table:
+            raise SystemExit("ts_proxy requires --temporalstore-proxy, --temporalstore-meta-url and --temporalstore-table")
         return {
             "type": "feast_temporalstore_command.TemporalStoreCommandOnlineStore",
-            "host": host,
-            "port": int(port),
-            "shard_id": args.shard_id,
+            "meta_url": args.temporalstore_meta_url,
+            "namespace": args.temporalstore_namespace,
+            "table_name": args.temporalstore_table,
+            "proxy_target": args.temporalstore_proxy,
             "skip_dedup": args.skip_dedup,
             "key_ttl_seconds": args.key_ttl_seconds or None,
         }
@@ -236,16 +238,14 @@ ARM_METADATA = {
     "ts_async": (
         "TemporalStore",
         "async commit (async_storage=true)",
-        "HTTP shared-field hash write + compact read MessagePack routes, "
-        "binary command fallback",
+        "gRPC protobuf commands and shared-field projections",
     ),
     "ts_sync": (
         "TemporalStore",
         "durable commit (async_storage=false)",
-        "HTTP shared-field hash write + compact read MessagePack routes, "
-        "binary command fallback",
+        "gRPC protobuf commands and shared-field projections",
     ),
-    "ts_proxy": ("TemporalStore via proxy", "async commit (async_storage=true)", "HTTP /batch_execute through the proxy hop"),
+    "ts_proxy": ("TemporalStore via proxy", "async commit (async_storage=true)", "gRPC protobuf through the proxy hop"),
 }
 
 
@@ -828,7 +828,11 @@ def main() -> int:
     parser.add_argument("--postgres-password", default="feast")
     parser.add_argument("--postgres-sslmode", default="disable")
     parser.add_argument("--temporalstore", default="127.0.0.1:17402")
-    parser.add_argument("--temporalstore-proxy", default="127.0.0.1:17000")
+    parser.add_argument("--temporalstore-grpc", default="127.0.0.1:17202")
+    parser.add_argument("--temporalstore-meta-url")
+    parser.add_argument("--temporalstore-namespace", default="feast")
+    parser.add_argument("--temporalstore-table")
+    parser.add_argument("--temporalstore-proxy", help="Proxy gRPC host:port")
     parser.add_argument("--shard-id", type=int, default=1)
     parser.add_argument("--run-dir", default="/dev/shm/feast_bench")
     parser.add_argument("--max-load", type=float, default=16.0)

@@ -142,14 +142,17 @@ class TemporalStoreCommandOnlineStoreConfig(FeastConfigBaseModel):
     host: StrictStr = "127.0.0.1"
     """Host of the TemporalStore data node."""
 
-    port: int = 17102
-    """HTTP port of the TemporalStore data node's command surface."""
+    port: int = 17202
+    """gRPC port of the TemporalStore data node's protobuf command service."""
 
     shard_id: int = 1
     """Shard the commands are addressed to."""
 
     meta_url: Optional[StrictStr] = None
     """Metaserver URL for the shared gRPC table client."""
+
+    proxy_target: Optional[StrictStr] = None
+    """Optional protobuf proxy authority for a metadata-routed table."""
 
     namespace: StrictStr = "feast"
     """TemporalStore namespace for the online store's table."""
@@ -161,19 +164,19 @@ class TemporalStoreCommandOnlineStoreConfig(FeastConfigBaseModel):
     """Per-request socket timeout."""
 
     max_batch_commands: int = 512
-    """Maximum commands per HTTP batch during reads."""
+    """Maximum commands per gRPC batch during reads."""
 
     max_async_read_batches: int = 1
-    """Concurrent HTTP batches per async read, from 1 to 32; 1 keeps serial reads."""
+    """Concurrent gRPC batches per async read, from 1 to 32; 1 keeps serial reads."""
 
     max_write_batch_commands: int = 4096
-    """Maximum commands per HTTP batch during materialization writes."""
+    """Maximum commands per gRPC batch during materialization writes."""
 
     interleave_materialization: bool = True
     """Let readers run between atomic row groups; await the configured durability."""
 
     max_batch_request_bytes: int = 4 * 1024 * 1024
-    """Approximate encoded command bytes per HTTP batch."""
+    """Approximate encoded command bytes per gRPC batch."""
 
     key_ttl_seconds: Optional[int] = None
     """Expiry armed on each entity key and feature history series after a write.
@@ -225,7 +228,7 @@ class TemporalStoreCommandOnlineStoreConfig(FeastConfigBaseModel):
     """
 
     history_base64_json: bool = False
-    """Encode larger HTTP history points as base64 on nodes that accept it."""
+    """Deprecated compatibility setting. Protobuf history always carries raw bytes."""
 
     batch_teardown_tracking: bool = False
     """Group tracked entity keys when the node supports SetAddMany."""
@@ -340,20 +343,24 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         )
         routing = (online_config.meta_url, online_config.namespace, online_config.table_name)
         connection_signature = signature + routing if online_config.meta_url else signature
-        if not online_config.meta_url and online_config.history_base64_json:
-            connection_signature += (online_config.history_base64_json,)
         # Rebuild on a config change rather than handing back a client pointed
         # at the previous node: a cached client that outlives its config reads
         # the wrong store and still answers.
+        if online_config.proxy_target:
+            if not online_config.meta_url:
+                raise ValueError("meta_url is required with proxy_target")
+            connection_signature += (online_config.proxy_target,)
         if self._client is None or self._client_signature != connection_signature:
             if online_config.meta_url:
                 if not online_config.table_name:
                     raise ValueError("table_name is required with meta_url")
                 from .table_client import TableFeastClient
 
-                client = TableFeastClient(*routing, *signature)
+                client = TableFeastClient(*routing, *signature, proxy_target=online_config.proxy_target)
             else:
-                client = TemporalStoreClient(*signature, history_base64_json=online_config.history_base64_json)
+                from .table_client import DirectGrpcFeastClient
+
+                client = DirectGrpcFeastClient(*signature)
             if self._client is not None:
                 self._client.close()
             self._client = client

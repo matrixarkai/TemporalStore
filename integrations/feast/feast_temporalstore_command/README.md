@@ -35,7 +35,7 @@ an online store, which is the normal arrangement; nothing here replaces
 ## Install and configure
 
 ```bash
-pip install feast 'aiohttp>=3.9,<4'
+pip install feast ./integrations/python-sdk ./integrations/feast
 export PYTHONPATH="$PWD/integrations/feast${PYTHONPATH:+:$PYTHONPATH}"
 ```
 
@@ -48,7 +48,7 @@ entity_key_serialization_version: 3
 online_store:
   type: feast_temporalstore_command.TemporalStoreCommandOnlineStore
   host: 127.0.0.1
-  port: 17102
+  port: 17202
   shard_id: 1
   max_batch_commands: 512
   max_async_read_batches: 1
@@ -62,14 +62,15 @@ online_store:
 
 Bring a single-node TemporalStore up with
 `docker compose -f docker-compose.single-node.yml up`, which serves the command
-surface on port 17102.
+gRPC service on port 17202. Point existing configurations at the gRPC port
+when upgrading. The command store uses protobuf for reads, writes, history,
+aggregates and teardown, with no JSON command fallback.
 
 Keep your existing Feast entities, feature views, and offline sources; this
 online-store configuration does not register or populate them. Run `feast apply`
 and materialize the selected views before serving. The
 [public API example](../../../README.md#read-features-with-feast) shows synchronous
-and asynchronous reads from a configured Feast repository. MessagePack enables
-the binary transport; it does not change the configured durability policy.
+and asynchronous reads from a configured Feast repository. The binary transport uses the shard's configured durability policy.
 
 ## Why the command surface and not the RESP port
 
@@ -161,37 +162,16 @@ faster than another store. Work under qualification is not a shipped guarantee.
 
 ## Reads
 
-`get_online_features_async` and `online_read_async` use pooled native async HTTP
-on supported shared-field read routes. The blocking and async paths share request
-planning, wire encoders, result decoders, and response construction. Reads do not
-occupy one worker thread per socket. Older nodes and source checkouts without
-`aiohttp` retain the blocking-worker fallback; async writes still use workers.
-Response construction above 256 output cells or 256 KiB of projected payload,
-and MessagePack decoding above 1 MiB, run in workers so large replies do not
-monopolize the event loop. Duplicate output positions count toward that budget.
-The configured socket timeout remains a connection/read-inactivity timeout,
-not a new total-duration limit on a progressing large response.
+`get_online_features_async` and `online_read_async` send protobuf commands over a reusable gRPC channel. Async reads and writes run blocking gRPC work in workers.
 
-Large async reads can overlap up to `max_async_read_batches` HTTP batches (range
+Large async reads can overlap up to `max_async_read_batches` gRPC batches (range
 1 to 32). The default 1 preserves serial dispatch; increase it only when workload
 measurements show a benefit, since parallel requests can contend at a busy node.
 Single-batch reads use a direct path without child tasks or an extra result-list
 copy. Results retain input order, including repeated keys.
-An unknown route is probed with one batch before overlap;
-any successfully decoded batch prevents a later 404 from replaying the request
-through an older route. Pending tasks are cancelled and drained on failure or
-cancellation. In-flight encoded bodies per call stay within
-`max_batch_request_bytes`, with at most one additional encoded batch awaiting
-admission. Replies can still occupy memory for each pending batch; these limits
-are not a response-size or process-memory cap. Writes remain unchanged.
-
-Each event loop owns its connection pool, with at most 32 acquired connections.
-Admission across a client is bounded to 256 outstanding native async reads and
-an encoded-body budget of `max(64 MiB, max_batch_request_bytes)`.
-Local admission failures use `async_read_overloaded`. These limits do
-not bound response size or process memory. Cancellation releases admission and
-does not retry the read. Only the two shared-field read routes use this transport;
-writes are never routed through its bounded read-retry policy.
+Pending async batches are cancelled on failure. A running blocking gRPC call
+may continue until its request deadline. Request and concurrency limits do not
+cap response size or process memory.
 
 In an async serving lifecycle, await the provider's `aclose()` before stopping
 its event loops. Synchronous `close()` still closes blocking connections and
@@ -290,7 +270,7 @@ read-then-write concurrency limits.
 timestamp-conditioned rows. Supporting nodes apply at most 64 rows or about
 256 KiB of estimated row data per application slice, then release the engine
 guard so queued projected reads and other batches can run. A single oversized
-row is not split; normal HTTP body and expansion limits still apply. These are
+row is not split; gRPC message and encoded request limits still apply. These are
 work bounds, not process-memory limits or a latency guarantee.
 
 Each row's fields, event timestamp and TTL remain atomic. Different row groups
@@ -450,7 +430,7 @@ cd integrations/feast
 # starts its own node from target/release/server, tears it down after
 PYTHONPATH="$PWD" python feast_temporalstore_command/tests/test_feast_api_conformance.py
 # or point at a node you already run -- it must be an EMPTY shard
-TEMPORALSTORE_TEST_ADDR=127.0.0.1:17602 PYTHONPATH="$PWD" python \
+TEMPORALSTORE_TEST_ADDR=127.0.0.1:17602 TEMPORALSTORE_TEST_GRPC_ADDR=127.0.0.1:17202 PYTHONPATH="$PWD" python \
   feast_temporalstore_command/tests/test_feast_api_conformance.py
 ```
 
@@ -551,9 +531,8 @@ anyone reading a latency or bandwidth number off this path:
   encoding time was 55.41 ms versus 273.01 ms for the exact same command set.
 * **Binary batch responses keep byte strings binary.** A measured response
   carrying ten 12 KiB values is 123,551 bytes, versus 164,811 bytes through
-  JSON base64: 25.03% fewer wire bytes. The compatibility routes still encode
-  requests as JSON base64, and the client accepts JSON base64 and the older
-  decimal-array response shape.
+  JSON base64: 25.03% fewer wire bytes. The HTTP comparison uses the compatibility command routes. The Feast
+  online store sends protobuf commands over gRPC.
 
 ## Tests
 
@@ -612,5 +591,6 @@ environment if the metaserver requires authentication.
 
 The shared SDK sends reads and writes directly to the gRPC endpoints
 advertised in the table topology. Use datanodes with checked gRPC requests
-and binary field presence support. The existing host and port settings
-continue to select the HTTP command client when meta_url is omitted.
+and binary field presence support. Omitting `meta_url` selects the configured datanode's protobuf service
+directly. Set `proxy_target` to a gRPC proxy's `host:port` together with
+`meta_url` and `table_name` to send protobuf commands via the proxy.

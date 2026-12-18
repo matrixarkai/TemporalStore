@@ -26,6 +26,44 @@ class TableFeastClientTest(unittest.TestCase):
         constructor.assert_called_once()
         self.assertEqual(constructor.call_args.args[1:3], ("feast", "online"))
 
+    def test_direct_grpc_shard_uses_typed_commands_and_write_acknowledgements(self):
+        from feast_temporalstore_command.table_client import DirectGrpcFeastClient
+
+        pb = temporalstore_sdk.commands
+        with patch("feast_temporalstore_command.table_client.CommandClient") as connect:
+            rpc = connect.return_value
+            rpc.batch_execute.side_effect = [
+                pb.BatchExecuteResponse(status=pb.Status(ok=True), acknowledged_count=1),
+                pb.BatchExecuteResponse(
+                    status=pb.Status(ok=True),
+                    responses=[pb.CommandResponse(status=pb.Status(ok=True), integer=17)],
+                ),
+            ]
+            client = DirectGrpcFeastClient("::1", 17202, 9, 4)
+            self.addCleanup(client.close)
+            client.batch_write([{"kind": "feature_append", "key": "series",
+                                 "points": [{"timestamp_ms": 1, "value": b"v"}]}])
+            self.assertEqual(client.batch_execute([{"kind": "feature_agg_query", "key": "series",
+                                                   "start_ms": 0, "end_ms": 2, "aggregator": "sum"}]),
+                             [{"kind": "aggregate", "value": 17}])
+        connect.assert_called_once_with("[::1]:17202", timeout_seconds=4)
+        write, read = rpc.batch_execute.call_args_list
+        self.assertEqual(write.args[0], 9)
+        self.assertTrue(write.kwargs["acknowledge_only"])
+        self.assertTrue(write.args[1][0].HasField("feature_append"))
+        self.assertFalse(read.kwargs["acknowledge_only"])
+
+    def test_proxy_grpc_expands_shared_commands_before_sending(self):
+        from feast_temporalstore_command.table_client import _ProxyGrpcCommands
+
+        with patch("feast_temporalstore_command.table_client.ProxyTableClient") as constructor:
+            table = constructor.return_value
+            table.batch_execute.return_value = [temporalstore_sdk.commands.CommandResponse(
+                status=temporalstore_sdk.commands.Status(ok=True))]
+            adapter = _ProxyGrpcCommands(table)
+            self.assertEqual(list(adapter.batch_write_failures([temporalstore_sdk.DeleteCommand("key", None, 16)])), [])
+            self.assertEqual(next(table.batch_execute.call_args.args[0]).feature_delete.key, "key")
+
     def test_history_and_tracking_accept_binary_and_legacy_values(self):
         from feast_temporalstore_command.table_client import _command
 
