@@ -175,6 +175,15 @@ class ResponseDecodingTest(unittest.TestCase):
                 with self.assertRaises(_wire.WireError):
                     _wire.decode_get_response(body)
 
+    def test_response_row_accepts_canonical_and_long_varint_tags(self):
+        row = _wire._bytes_field(1, _wire._bytes_field(1, b"value"))
+        canonical = _wire._bytes_field(2, row)
+        extended = b"\x92\x00" + canonical[1:]
+        self.assertEqual(_wire.decode_get_response(canonical + extended)["rows"], [[b"value"], [b"value"]])
+        for truncated in (b"\x12", b"\x12\x7f" + row, b"\x92\x00"):
+            with self.subTest(truncated=truncated), self.assertRaises(_wire.WireError):
+                _wire.decode_get_response(truncated)
+
     def test_get_request_lengths_count_utf8_bytes(self):
         names = ["", "x" * 127, "é" * 64]
         expected = b"".join(_wire._text_field(number, name) for number in (2, 3) for name in names)
