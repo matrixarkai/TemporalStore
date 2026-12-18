@@ -3433,6 +3433,39 @@ class AsyncResponseWorkTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(needs_worker([[b"x" * (256 * 1024)]], 1))
         self.assertTrue(needs_worker([[b"x" * (256 * 1024 + 1)]], 1))
 
+    async def test_large_async_read_only_releases_owned_binary_rows(self):
+        from feast_temporalstore_command import TemporalStoreCommandOnlineStore
+        from feast_temporalstore_command.client import _BinaryProjectionRows
+
+        store = TemporalStoreCommandOnlineStore()
+        client = TemporalStoreClient()
+        count = 2049
+        args = (None, None, [object()] * count)
+        plan = (["key"] * count, ["f", "timestamp"], ["f"], range(count))
+        original = store._decode_online_rows
+        observed = []
+
+        def decode(rows, *args, **kwargs):
+            result = original(rows, *args, **kwargs)
+            observed.append((kwargs.get("consume", False), rows[0]))
+            return result
+
+        async def batches(*args):
+            yield [[None, None] for _ in range(count)]
+
+        with mock.patch.object(store, "_get_client", return_value=client), \
+             mock.patch.object(store, "_prepare_online_read", return_value=plan), \
+             mock.patch.object(store, "_decode_online_rows", side_effect=decode):
+            with mock.patch.object(client, "_get_async_read_transport", return_value=object()), \
+                 mock.patch.object(client, "_read_hash_batches_async", side_effect=batches):
+                self.assertEqual(await store.online_read_async(*args), [(None, None)] * count)
+            client._shared_field_read_supported = False
+            shared = _BinaryProjectionRows([[None, None] for _ in range(count)])
+            with mock.patch.object(client, "batch_hash_multi_get", return_value=shared):
+                self.assertEqual(await store.online_read_async(*args), [(None, None)] * count)
+
+        self.assertEqual(observed, [(True, None), (False, [None, None])])
+
     async def test_large_duplicate_expansion_uses_a_worker_but_point_rows_do_not(self):
         import threading
         from feast_temporalstore_command import TemporalStoreCommandOnlineStore
