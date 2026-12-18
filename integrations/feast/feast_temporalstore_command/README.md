@@ -213,6 +213,21 @@ Point the gateway upstream at 127.0.0.1:25023 and pass the generated
 cases.json to the benchmark. The fixture seeds a Qdrant local-mode store and
 uses fixed embeddings to exercise real search results without a remote model.
 
+### Gateway TCP behavior
+
+The gateway enables `TCP_NODELAY` on client and upstream connections. In two
+alternating Linux loopback runs per version, ordinary two-row
+`get-online-features` calls sent 1,286 TCP payload bytes and about eight TCP
+segments in total across both hops, with similar median latency before and
+after the change.
+
+A separate fixture sent six one-byte HTTP chunks spaced 1 ms apart in each
+direction. Median latency fell from about 88 ms to 15 ms, while aggregate TCP
+segments rose from about 32 to 44 per exchange. TCP payload stayed at 620 bytes
+per exchange. These counts came from Linux per-socket TCP counters and exclude
+link-layer bytes. Proxying traffic over real networks can yield different
+segment counts and latencies. [TCP counter results](https://github.com/matrixarkai/TemporalStore/pull/4363#issuecomment-7830299782)
+
 For configuration-specific measurements and reproduction commands, use the
 [benchmark guide](../../../docs/feast_online_store_benchmark.md). Published results
 apply to their recorded workloads; they do not establish that every Feast API is
