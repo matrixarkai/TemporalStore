@@ -4523,7 +4523,7 @@ pub(crate) fn execute_on_shard(
                 };
                 if stale {
                     // Parse each point in place. An unreadable numeric value contributes zero.
-                    let mut block_keys = crate::engine::BlockKeys::new();
+                    let mut reader = crate::engine::packed_blocks::FeatureRangeReader::new();
                     let identity = BlockIdentity::of(shard_id, "feature", &key, None);
                     let routing_bucket = Some(block_routing_bucket(
                         &key,
@@ -4532,7 +4532,7 @@ pub(crate) fn execute_on_shard(
                     ));
                     let series = shard.features().get(&key[..]).expect("nonempty feature series");
                     let decoded = series.points().filter_map(|(timestamp_ms, address)| {
-                        read_feature_value_with(
+                        reader.with_point(
                             cache,
                             block_store,
                             shard_id,
@@ -4540,7 +4540,6 @@ pub(crate) fn execute_on_shard(
                             address,
                             identity,
                             routing_bucket,
-                            &mut block_keys,
                             |value| {
                                 if proto_values {
                                     parse_feature_proto_number(value)
@@ -4577,7 +4576,7 @@ pub(crate) fn execute_on_shard(
                 };
                 CommandResponse::Aggregate { value }
             } else {
-                let mut block_keys = crate::engine::BlockKeys::new();
+                let mut reader = crate::engine::packed_blocks::FeatureRangeReader::new();
                 let count_only = matches!(
                     crate::engine::window_aggregate::AggName::parse(&aggregator),
                     None | Some(
@@ -4597,7 +4596,7 @@ pub(crate) fn execute_on_shard(
                     .get(&key[..])
                     .map(|series| {
                         let mut read_number = |(timestamp_ms, address): (u64, &ElementEntry)| {
-                            read_feature_value_with(
+                            reader.with_point(
                                 cache,
                                 block_store,
                                 shard_id,
@@ -4605,7 +4604,6 @@ pub(crate) fn execute_on_shard(
                                 address,
                                 identity,
                                 routing_bucket,
-                                &mut block_keys,
                                 |value| {
                                     if count_only {
                                         None
@@ -4672,7 +4670,7 @@ pub(crate) fn execute_on_shard(
             }
             // The same points the name-based aggregate reads, in the same order, each parsed in
             // place and dropped when it is not a number.
-            let mut block_keys = crate::engine::BlockKeys::new();
+            let mut reader = crate::engine::packed_blocks::FeatureRangeReader::new();
             let value = shard
                 .features()
                 .get(&key[..])
@@ -4681,7 +4679,7 @@ pub(crate) fn execute_on_shard(
                         .range(crate::engine::timestamp_range_bounds(start_ms, end_ms))
                         .take(count.unwrap_or(feature_max_size))
                         .filter_map(|(timestamp_ms, address)| {
-                            read_feature_value_with(
+                            reader.with_point(
                                 cache,
                                 block_store,
                                 shard_id,
@@ -4693,7 +4691,6 @@ pub(crate) fn execute_on_shard(
                                     start_routing_bucket,
                                     end_routing_bucket,
                                 )),
-                                &mut block_keys,
                                 parse_i64_slice,
                             )
                             .flatten()
