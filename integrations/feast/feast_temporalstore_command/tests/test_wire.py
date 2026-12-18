@@ -51,6 +51,22 @@ def encode_timestamp_rows(rows):
 
 
 class RequestEncodingTest(unittest.TestCase):
+    def test_canonical_projection_decoder_preserves_values_and_falls_back(self):
+        from temporalstore_sdk import commands as pb
+
+        response = pb.HashBatchGetResponse(status=pb.Status(ok=True, code="ok"))
+        row = response.rows.add()
+        row.cells.add()
+        row.cells.add(value=b"")
+        row.cells.add(value=b"v" * (1024 * 1024))
+        raw = response.SerializeToString()
+        self.assertEqual(_wire.decode_canonical_get_rows(raw, 1), [[None, b"", b"v" * (1024 * 1024)]])
+        self.assertIsNone(_wire.decode_canonical_get_rows(raw, 2))
+        self.assertIsNone(_wire.decode_canonical_get_rows(raw[:-1], 1))
+        self.assertIsNone(_wire.decode_canonical_get_rows(raw + b"\x20\x01", 1))
+        response.errors.add(status=pb.Status(code="row_error"))
+        self.assertIsNone(_wire.decode_canonical_get_rows(response.SerializeToString(), 1))
+
     def test_a_read_request_is_the_schemas_encoding(self):
         body = _wire.encode_get_request(7, ["a", "bb"], ["f1", "f2"])
         self.assertEqual(body.hex(), GET_REQUEST)
