@@ -221,6 +221,8 @@ fn async_conditional_strings_recover_from_one_copy_in_the_wal() {
     });
     assert!(response.status.ok, "{:?}", response.status);
 
+    // The independent scanner must see the buffered setup before measuring the batch.
+    engine.write_ahead_log_store().flush(1).unwrap();
     let before = log_ids(root);
     let keys = ["existing", "new"];
     let value = vec![42; 1024 * 1024];
@@ -240,6 +242,7 @@ fn async_conditional_strings_recover_from_one_copy_in_the_wal() {
             .collect(),
     });
     assert!(response.status.ok, "{response:?}");
+    engine.write_ahead_log_store().flush(1).unwrap();
     let carried = carried_since(root, &before);
     assert_eq!(carried.records, 1);
     assert_eq!(carried.records_with_an_operation, 0);
