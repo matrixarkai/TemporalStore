@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import asyncio
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from contextlib import ExitStack
 from threading import Barrier, Event
@@ -408,6 +409,26 @@ class TableClientTest(unittest.TestCase):
                 self.assertEqual(client.batch_execute(74, projection), result)
             self.assertEqual(len(unchecked_calls), 2)
             self.assertEqual(len(unchecked_legacy_calls), 2)
+
+            compact_calls.clear()
+            normal_calls.clear()
+            async_client = stack.enter_context(CommandClient(f"127.0.0.1:{port}"))
+
+            async def read():
+                self.assertEqual(await async_client.batch_project_async(73, projection, load_version=9), result)
+                with self.assertRaises(grpc.RpcError) as error:
+                    await async_client.batch_project_async(75, projection, load_version=10)
+                self.assertEqual(error.exception.code(), grpc.StatusCode.UNAVAILABLE)
+                self.assertEqual(normal_calls, [])
+                for _ in range(2):
+                    self.assertEqual(await async_client.batch_project_async(74, projection, load_version=10), result)
+                with self.assertRaisesRegex(ValueError, "requires read commands"):
+                    await async_client.batch_project_async(74, [commands.Command(string_set=commands.StringSet(key="k"))])
+
+            asyncio.run(read())
+            self.assertEqual([(request.shard_id, request.load_version) for request in compact_calls],
+                             [(73, 9), (75, 10), (74, 10)])
+            self.assertEqual([list(request.commands) for request in normal_calls], [projection, projection])
 
     def test_single_shard_insert_keeps_batch_error_for_opted_in_caller(self):
         received = []
