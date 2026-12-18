@@ -17,6 +17,9 @@ from temporalstore_sdk.cache_wire import WrappedHashField
 
 from .client import TemporalStoreClient, TemporalStoreCommandError, _BinaryProjectionRows, _required_binary
 
+_BATCH_COMMAND_OVERHEAD = 8
+_EXPANDED_PROJECTION_OVERHEAD = 11
+
 
 def _append_entries(entries, fields, values):
     if len(fields) != len(values):
@@ -144,7 +147,9 @@ class TableFeastClient(TemporalStoreClient):
     def _groups(self, commands, max_commands, size_of=None):
         group, size = [], 0
         for command in commands:
-            command_bytes = (command.ByteSize() if size_of is None else size_of(command)) + 8
+            command_bytes = (
+                command.ByteSize() if size_of is None else size_of(command)
+            ) + _BATCH_COMMAND_OVERHEAD
             if group and (len(group) == max_commands or
                           size + command_bytes > self.max_batch_request_bytes):
                 yield group
@@ -246,17 +251,49 @@ class TableFeastClient(TemporalStoreClient):
         template = pb.HashMultiGet(fields=fields)
         shared_fields = tuple(template.fields)
         # Bound the expanded request as well, for fallback to older peers.
-        row_overhead = template.ByteSize() + 11
+        row_overhead = template.ByteSize() + _EXPANDED_PROJECTION_OVERHEAD
 
         def size_of(command):
-            key = command.key
-            return row_overhead + (len(key) if key.isascii() else len(key.encode("utf-8")))
+            return row_overhead + self._projection_key_size(command.key)
 
         commands = (
             hash_read(key if type(key) is str else pb.HashMultiGet(key=key).key, shared_fields)
             for key in keys
         )
         return self._groups(commands, self.max_batch_commands, size_of)
+
+    @staticmethod
+    def _projection_key_size(key):
+        if type(key) is not str:
+            key = pb.HashMultiGet(key=key).key
+        return len(key) if key.isascii() else len(key.encode("utf-8"))
+
+    def projection_spans_batches(self, keys, fields):
+        count = len(keys)
+        if count > self.max_batch_commands:
+            return True
+        if count < 2:
+            return False
+        if getattr(temporalstore_sdk, "HashRead", None) is None:
+            sizes = (
+                command.ByteSize() + _BATCH_COMMAND_OVERHEAD
+                for command in self._projection(keys, fields)
+            )
+            remaining = self.max_batch_request_bytes
+        else:
+            # Use the same expanded-request budget as _projection_groups.
+            row_overhead = (
+                pb.HashMultiGet(fields=fields).ByteSize()
+                + _EXPANDED_PROJECTION_OVERHEAD
+                + _BATCH_COMMAND_OVERHEAD
+            )
+            remaining = self.max_batch_request_bytes - count * row_overhead
+            sizes = map(self._projection_key_size, keys)
+        for size in sizes:
+            remaining -= size
+            if remaining < 0:
+                return True
+        return False
 
     _projection_rows_type = _BinaryProjectionRows
 

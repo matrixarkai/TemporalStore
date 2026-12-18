@@ -1144,7 +1144,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             getattr(client, "_projection_rows_type", None) is _BinaryProjectionRows
             and getattr(client.batch_hash_multi_get, "__func__", None)
             is TemporalStoreClient.batch_hash_multi_get
-            and len(keys) > client.max_batch_commands
+            and self._projection_spans_batches(client, keys, fields)
         ):
             rows = client.iter_hash_multi_get(keys, fields)
             return self._decode_online_rows(rows, fields, names, indices, binary=True)
@@ -1399,7 +1399,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         for keys, fields, specs, layouts in self._grouped_read_plans(
             config, grouped_refs, join_key_values, entity_name_to_join_key_map,
         ):
-            if self._can_stream_provider_projection(client, keys):
+            if self._can_stream_provider_projection(client, keys, fields):
                 populate_streamed_projections(
                     client.iter_hash_multi_get(keys, fields), specs, layouts,
                     online_features_response, full_feature_names, include_feature_view_version_metadata,
@@ -1410,13 +1410,18 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                 full_feature_names, include_feature_view_version_metadata)
             del rows
 
-    def _can_stream_provider_projection(self, client, keys):
+    @staticmethod
+    def _projection_spans_batches(client, keys, fields):
+        plan = getattr(type(client), "projection_spans_batches", None)
+        return plan(client, keys, fields) if plan is not None else len(keys) > client.max_batch_commands
+
+    def _can_stream_provider_projection(self, client, keys, fields):
         return (
             self._populate_grouped_response is TemporalStoreCommandOnlineStore._populate_grouped_response
             and getattr(client, "_projection_rows_type", None) is _BinaryProjectionRows
             and getattr(client.batch_hash_multi_get, "__func__", None)
             is TemporalStoreClient.batch_hash_multi_get
-            and len(keys) > client.max_batch_commands
+            and self._projection_spans_batches(client, keys, fields)
         )
 
     @staticmethod
@@ -1508,7 +1513,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         ):
             if (
                 getattr(client, "supports_async_projection_stream", False)
-                and self._can_stream_provider_projection(client, keys)
+                and self._can_stream_provider_projection(client, keys, fields)
                 and getattr(self._populate_grouped_response_async, "__func__", None)
                 is TemporalStoreCommandOnlineStore._populate_grouped_response_async
             ):
@@ -1768,7 +1773,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         client = self._get_client(config)
         keys, fields, names, indices = self._prepare_online_read(config, table, entity_keys, requested_features)
         decode_batches = getattr(client, "decode_hash_multi_get_async", None)
-        if decode_batches is not None and len(keys) > client.max_batch_commands:
+        if decode_batches is not None and self._projection_spans_batches(client, keys, fields):
             decoded = await decode_batches(
                 keys, fields, lambda rows: self._decode_online_batch(rows, fields, names, binary=True),
             )

@@ -26,6 +26,20 @@ class TableFeastClientTest(unittest.TestCase):
         constructor.assert_called_once()
         self.assertEqual(constructor.call_args.args[1:3], ("feast", "online"))
 
+    def test_projection_streaming_uses_the_same_byte_limit_as_transport(self):
+        self.client.max_batch_commands = 4
+        keys = ["first", "clé", "third"]
+        fields = ["view:wide_" + "x" * 90, "view:_ts"]
+        for limit in (1, 250, 4096):
+            with self.subTest(limit=limit):
+                self.client.max_batch_request_bytes = limit
+                groups = list(self.client._projection_groups(keys, fields))
+                self.assertEqual(
+                    self.client.projection_spans_batches(keys, fields), len(groups) > 1
+                )
+        self.assertFalse(self.client.projection_spans_batches(keys[:1], fields))
+        self.assertTrue(self.client.projection_spans_batches(keys * 2, fields))
+
     def test_direct_grpc_shard_uses_typed_commands_and_write_acknowledgements(self):
         from feast_temporalstore_command.table_client import DirectGrpcFeastClient
 
