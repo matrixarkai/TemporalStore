@@ -13,7 +13,7 @@ from temporalstore_sdk import (
     decode_value, decode_values,
 )
 
-from temporalstore_sdk.cache_wire import HashWrite, WrappedHashField
+from temporalstore_sdk.cache_wire import HashWrite, WrappedHashField, encode_cache_batch
 
 from .client import TemporalStoreClient, TemporalStoreCommandError, _BinaryProjectionRows, _required_binary
 
@@ -590,6 +590,18 @@ class _ProxyGrpcCommands:
         self._table.close()
 
 
+def _validated_batch_responses(response, count, *, acknowledge_only=False):
+    if not response.status.ok:
+        raise TemporalStoreCommandError(response.status.code, response.status.message)
+    if response.HasField("acknowledged_count"):
+        if not acknowledge_only or response.responses or response.acknowledged_count != count:
+            raise TemporalStoreCommandError("invalid_batch", "invalid write acknowledgement")
+        return ()
+    if len(response.responses) != count:
+        raise TemporalStoreCommandError("batch_length_mismatch", "datanode returned the wrong response count")
+    return response.responses
+
+
 class _DirectGrpcCommands:
     """The table command interface routed to one explicitly configured shard."""
 
@@ -601,19 +613,7 @@ class _DirectGrpcCommands:
         response = self._client.batch_execute(
             self._shard_id, commands, acknowledge_only=acknowledge_only,
         )
-        return self._validated_responses(response, len(commands), acknowledge_only=acknowledge_only)
-
-    @staticmethod
-    def _validated_responses(response, count, *, acknowledge_only=False):
-        if not response.status.ok:
-            raise TemporalStoreCommandError(response.status.code, response.status.message)
-        if response.HasField("acknowledged_count"):
-            if not acknowledge_only or response.responses or response.acknowledged_count != count:
-                raise TemporalStoreCommandError("invalid_batch", "invalid write acknowledgement")
-            return ()
-        if len(response.responses) != count:
-            raise TemporalStoreCommandError("batch_length_mismatch", "datanode returned the wrong response count")
-        return response.responses
+        return _validated_batch_responses(response, len(commands), acknowledge_only=acknowledge_only)
 
     def batch_execute(self, commands):
         return self._run(commands, acknowledge_only=False)
@@ -632,6 +632,32 @@ class DirectGrpcFeastClient(TableFeastClient):
         TemporalStoreClient.__init__(self, host, port, shard_id, timeout_seconds, *limits)
         authority = f"[{host}]" if ":" in host and not host.startswith("[") else host
         self._table = _DirectGrpcCommands(f"{authority}:{port}", shard_id, timeout_seconds)
+        self._interleaved_conditional_write_supported = False
+
+    def close(self):
+        self._table.close()
+
+
+class _DirectHttpCommands(TemporalStoreClient):
+    def batch_execute(self, commands):
+        commands = [
+            command if isinstance(command, (pb.Command, WrappedHashField)) else command.legacy_command()
+            for command in commands
+        ]
+        if any(isinstance(command, WrappedHashField) for command in commands):
+            body = encode_cache_batch(self.shard_id, commands, None)
+        else:
+            body = pb.BatchExecuteRequest(shard_id=self.shard_id, commands=commands).SerializeToString()
+        raw = self._request_encoded("/batch_execute_protobuf", body, "application/x-protobuf")
+        return _validated_batch_responses(pb.BatchExecuteResponse.FromString(raw), len(commands))
+
+
+class DirectHttpFeastClient(TableFeastClient):
+    """Use the protobuf HTTP endpoint of an explicitly configured datanode."""
+
+    def __init__(self, host, port, shard_id, timeout_seconds, *limits):
+        TemporalStoreClient.__init__(self, host, port, shard_id, timeout_seconds, *limits)
+        self._table = _DirectHttpCommands(host, port, shard_id, timeout_seconds)
         self._interleaved_conditional_write_supported = False
 
     def close(self):

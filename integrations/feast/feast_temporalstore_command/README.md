@@ -47,6 +47,7 @@ registry: data/registry.db
 entity_key_serialization_version: 3
 online_store:
   type: feast_temporalstore_command.TemporalStoreCommandOnlineStore
+  transport: grpc
   host: 127.0.0.1
   port: 17202
   shard_id: 1
@@ -61,10 +62,16 @@ online_store:
 ```
 
 Bring a single-node TemporalStore up with
-`docker compose -f docker-compose.single-node.yml up`, which serves the command
-gRPC service on port 17202. Point existing configurations at the gRPC port
-when upgrading. The command store uses protobuf for reads, writes, history,
-aggregates and teardown, with no JSON command fallback.
+`docker compose -f docker-compose.single-node.yml up`. The datanode serves HTTP
+on port 17102 and gRPC on port 17202 at the same time. Each Feast client chooses
+its transport in `online_store`. The default is `grpc`. For direct HTTP, set
+`transport: http`, `port: 17102`, and the datanode's `shard_id`.
+Both transports use protobuf for reads, writes, history, aggregates and teardown.
+Metadata-routed and proxy-routed tables use gRPC.
+
+Applications can also call Feast's
+[/get-online-features endpoint](https://docs.feast.dev/reference/feature-servers/python-feature-server)
+after starting `feast serve`. That public HTTP API uses Feast's JSON schema.
 
 Keep your existing Feast entities, feature views, and offline sources; this
 online-store configuration does not register or populate them. Run `feast apply`

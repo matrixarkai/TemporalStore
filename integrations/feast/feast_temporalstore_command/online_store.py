@@ -145,8 +145,11 @@ class TemporalStoreCommandOnlineStoreConfig(FeastConfigBaseModel):
     host: StrictStr = "127.0.0.1"
     """Host of the TemporalStore data node."""
 
+    transport: Literal["grpc", "http"] = "grpc"
+    """Protobuf transport to the datanode. HTTP uses an explicitly configured shard."""
+
     port: int = 17202
-    """gRPC port of the TemporalStore data node's protobuf command service."""
+    """Datanode command port. The default is 17202 for gRPC and 17102 for HTTP."""
 
     shard_id: int = 1
     """Shard the commands are addressed to."""
@@ -340,9 +343,15 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
     ) -> TemporalStoreClient:  # pragma: no cover - trivial
         online_config = config.online_store
         assert isinstance(online_config, TemporalStoreCommandOnlineStoreConfig)
+        transport = online_config.transport
+        if transport == "http" and (online_config.meta_url or online_config.proxy_target):
+            raise ValueError("transport=http requires a direct datanode and shard; use grpc for table routing")
+        port = online_config.port
+        if transport == "http" and "port" not in online_config.model_fields_set:
+            port = 17102
         signature = (
             online_config.host,
-            online_config.port,
+            port,
             online_config.shard_id,
             online_config.timeout_seconds,
             online_config.max_batch_commands,
@@ -351,7 +360,9 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             online_config.max_async_read_batches,
         )
         routing = (online_config.meta_url, online_config.namespace, online_config.table_name)
-        connection_signature = signature + routing if online_config.meta_url else signature
+        connection_signature = ("http",) + signature if transport == "http" else signature
+        if online_config.meta_url:
+            connection_signature += routing
         # Rebuild on a config change rather than handing back a client pointed
         # at the previous node: a cached client that outlives its config reads
         # the wrong store and still answers.
@@ -366,6 +377,10 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                 from .table_client import TableFeastClient
 
                 client = TableFeastClient(*routing, *signature, proxy_target=online_config.proxy_target)
+            elif transport == "http":
+                from .table_client import DirectHttpFeastClient
+
+                client = DirectHttpFeastClient(*signature)
             else:
                 from .table_client import DirectGrpcFeastClient
 
