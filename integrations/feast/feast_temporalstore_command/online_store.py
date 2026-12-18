@@ -1802,9 +1802,12 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             return []
         client = self._get_client(config)
         keys, fields, names, indices = self._prepare_online_read(config, table, entity_keys, requested_features)
-        decode_batches = getattr(client, "decode_hash_multi_get_async", None)
-        if decode_batches is not None and self._projection_spans_batches(client, keys, fields):
-            decoded = await decode_batches(
+        decode_batches = getattr(type(client), "decode_hash_multi_get_async", None)
+        if decode_batches is not None and (
+            (getattr(type(client), "streams_large_async_projections", False) and len(keys) * len(fields) > 256)
+            or self._projection_spans_batches(client, keys, fields)
+        ):
+            decoded = await client.decode_hash_multi_get_async(
                 keys, fields, lambda rows: self._decode_online_batch(rows, fields, names, binary=True),
             )
             if decoded is not None:

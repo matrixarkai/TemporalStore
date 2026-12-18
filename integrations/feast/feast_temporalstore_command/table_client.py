@@ -892,6 +892,8 @@ class _DirectHttpCommands(TemporalStoreClient):
 class DirectHttpFeastClient(TableFeastClient):
     """Use the protobuf HTTP endpoint of an explicitly configured datanode."""
 
+    streams_large_async_projections = True
+
     def __init__(self, host, port, shard_id, timeout_seconds, *limits):
         TemporalStoreClient.__init__(self, host, port, shard_id, timeout_seconds, *limits)
         self._table = _DirectHttpCommands(host, port, shard_id, timeout_seconds, *limits)
