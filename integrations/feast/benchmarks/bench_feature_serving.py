@@ -199,9 +199,11 @@ def arm_online_store_block(arm: str, args: argparse.Namespace, repo_dir: str) ->
             "sslmode": args.postgres_sslmode,
         }
     if arm in ("ts_async", "ts_sync"):
-        host, port = args.temporalstore_grpc.rsplit(":", 1)
+        address = args.temporalstore if args.temporalstore_transport == "http" else args.temporalstore_grpc
+        host, port = address.rsplit(":", 1)
         return {
             "type": "feast_temporalstore_command.TemporalStoreCommandOnlineStore",
+            "transport": args.temporalstore_transport,
             "host": host,
             "port": int(port),
             "shard_id": args.shard_id,
@@ -397,6 +399,8 @@ def run_arm(
     from feast.repo_config import RepoConfig as _RepoConfig  # noqa: F401
 
     label, durability, transport = ARM_METADATA[arm]
+    if arm in ("ts_async", "ts_sync") and args.temporalstore_transport == "http":
+        transport = "HTTP protobuf commands and shared-field projections"
     if arm == "redis_aof":
         # Probed, not assumed. `appendonly` and `appendfsync` are both read back,
         # and a server that is NOT in fact appending refuses the run rather than
@@ -875,6 +879,10 @@ def main() -> int:
     parser.add_argument("--postgres-sslmode", default="disable")
     parser.add_argument("--temporalstore", default="127.0.0.1:17402")
     parser.add_argument("--temporalstore-grpc", default="127.0.0.1:17202")
+    parser.add_argument(
+        "--temporalstore-transport", choices=("grpc", "http"), default="grpc",
+        help="Native protobuf transport for the direct TemporalStore arms",
+    )
     parser.add_argument("--temporalstore-meta-url")
     parser.add_argument("--temporalstore-namespace", default="feast")
     parser.add_argument("--temporalstore-table")
