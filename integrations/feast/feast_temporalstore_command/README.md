@@ -164,6 +164,13 @@ per operation. State whether keys, timestamps, metadata, history copies, trackin
 replication, and maintenance are included. Retained file size is not cumulative
 write amplification, and allocation traffic is not peak resident memory.
 
+On an isolated shard, pass `--arms ts_sync --write-amplification` to
+`integrations/feast/benchmarks/bench_feature_serving.py` to report WAL and block
+counter deltas for the synchronous bulk write window. The denominator is the
+serialized Feast feature values offered across all rows, excluding keys and
+timestamps. This measurement excludes later maintenance, other storage layers,
+and device-level writes.
+
 For configuration-specific measurements and reproduction commands, use the
 [benchmark guide](../../../docs/feast_online_store_benchmark.md). Published results
 apply to their recorded workloads; they do not establish that every Feast API is
