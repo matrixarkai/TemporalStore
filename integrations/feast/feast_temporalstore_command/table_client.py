@@ -350,6 +350,40 @@ class TableFeastClient(TemporalStoreClient):
             raise
         return result_type(chain.from_iterable(batches))
 
+    def write_latest_projection(self, fields, timestamps, feature_rows, *, conditional, ttl_ms):
+        write = self.batch_hash_timestamp_set if conditional else self.batch_hash_multi_set
+        stock_writer = (
+            TableFeastClient.batch_hash_timestamp_set if conditional else TableFeastClient.batch_hash_multi_set
+        )
+        if getattr(write, "__func__", None) is not stock_writer:
+            return None
+
+        def encode_rows():
+            previous_stamp = None
+            encoded_stamp = b""
+            for key, stamp in timestamps.items():
+                if stamp is not previous_stamp:
+                    encoded_stamp = stamp.SerializeToString()
+                    previous_stamp = stamp
+                values = [encoded_stamp]
+                values.extend(value.SerializeToString() for value in feature_rows[key].values())
+                yield key, stamp.seconds, stamp.nanos, values
+
+        field_overhead = 160 + sum(4 * len(field) + 8 for field in fields)
+
+        def size_of(row):
+            key, _, _, values = row
+            return field_overhead + 4 * len(key) + 33 + sum(len(value) + 5 for value in values)
+
+        skipped = 0
+        for group in self._groups(encode_rows(), self.max_write_batch_commands, size_of):
+            if conditional:
+                _, batch_skipped = write(fields, fields[0], group, ttl_ms=ttl_ms)
+                skipped += batch_skipped
+            else:
+                write(fields, [(key, values) for key, _, _, values in group], ttl_ms=ttl_ms)
+        return skipped
+
     def batch_hash_multi_set(self, fields, rows, request_upper_bound=None, ttl_ms=None):
         hash_write = getattr(temporalstore_sdk, "HashWrite", None)
         if hash_write is not None and hasattr(pb, "SharedHashBatchSetRequest") and len(fields) >= 4:

@@ -589,6 +589,29 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         if prefetch_timestamps and not latest_timestamps:
             client.observe_timestamp_dedup(prefetch_total, prefetch_skipped)
 
+        write_latest = getattr(client, "write_latest_projection", None)
+        if (
+            write_latest is not None
+            and len(latest_values) > 1
+            and not write_history
+            and not online_config.track_keys_for_teardown
+        ):
+            feature_order = tuple(next(iter(latest_values.values())))
+            if all(tuple(values) == feature_order for values in latest_values.values()):
+                fields = [ts_field, *(_feature_field(view_name, name) for name in feature_order)]
+                batch_skipped = write_latest(
+                    fields, latest_timestamps, latest_values,
+                    conditional=defer_stored_dedup, ttl_ms=ttl_ms,
+                )
+                if batch_skipped is not None:
+                    if adaptive_dedup:
+                        client.observe_timestamp_dedup(
+                            prefetch_total if prefetch_timestamps else len(latest_timestamps),
+                            prefetch_skipped + batch_skipped,
+                        )
+                    self._report_online_write(progress, view_name, len(data), written, skipped + batch_skipped)
+                    return
+
         prepared_rows: List[Tuple[str, int, int, List[bytes]]] = []
         prepared_shape_bytes = 0
         row_layouts: List[Tuple[str, ...]] = []
@@ -771,12 +794,16 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                     ]
                     + commands
                 )
+        self._report_online_write(progress, view_name, len(data), written, skipped)
+
+    @staticmethod
+    def _report_online_write(progress, view_name, input_rows, written, skipped):
         if progress and written:
             progress(written)
         logger.debug(
             "temporalstore online_write_batch: view=%s rows=%d written=%d skipped_stale=%d",
             view_name,
-            len(data),
+            input_rows,
             written,
             skipped,
         )
