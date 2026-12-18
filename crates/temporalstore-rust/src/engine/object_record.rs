@@ -1643,6 +1643,17 @@ impl super::timestamped_series::TimestampedSeries for ObjectSlot {
         &self,
         bounds: impl std::ops::RangeBounds<u64>,
     ) -> impl DoubleEndedIterator<Item = (u64, &ElementEntry)> {
+        self.range_prefix(bounds, usize::MAX)
+    }
+}
+
+impl ObjectSlot {
+    /// Select the oldest points up to `limit` before iterating in either direction.
+    pub(super) fn range_prefix(
+        &self,
+        bounds: impl std::ops::RangeBounds<u64>,
+        limit: usize,
+    ) -> impl DoubleEndedIterator<Item = (u64, &ElementEntry)> + ExactSizeIterator {
         use std::ops::Bound;
         let points = self
             .many
@@ -1659,13 +1670,12 @@ impl super::timestamped_series::TimestampedSeries for ObjectSlot {
             Bound::Included(&at) => points.partition_point(|(instant, _)| *instant <= at),
             Bound::Excluded(&at) => points.partition_point(|(instant, _)| *instant < at),
         };
-        points[start..end.max(start)]
+        let end = end.max(start).min(start.saturating_add(limit));
+        points[start..end]
             .iter()
             .map(|(instant, address)| (*instant, address))
     }
-}
 
-impl ObjectSlot {
     /// The series as the `BTreeMap` the stored shape and the reports are written against.
     ///
     /// MATERIALISED, and only on paths that want that shape: the key-state capture, which must keep

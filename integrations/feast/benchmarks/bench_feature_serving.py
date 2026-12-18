@@ -118,6 +118,9 @@ class ArmResult:
     write_seconds: float
     batch_n: int
     void_reason: Optional[str] = None
+    write_counters: Optional[Dict[str, int]] = None
+    post_dump_counters: Optional[Dict[str, int]] = None
+    peak_python_bytes: Optional[Dict[str, float]] = None
 
 
 def load_average() -> float:
@@ -198,9 +201,11 @@ def arm_online_store_block(arm: str, args: argparse.Namespace, repo_dir: str) ->
             "sslmode": args.postgres_sslmode,
         }
     if arm in ("ts_async", "ts_sync"):
-        host, port = args.temporalstore.split(":")
+        address = args.temporalstore if args.temporalstore_transport == "http" else args.temporalstore_grpc
+        host, port = address.rsplit(":", 1)
         return {
             "type": "feast_temporalstore_command.TemporalStoreCommandOnlineStore",
+            "transport": args.temporalstore_transport,
             "host": host,
             "port": int(port),
             "shard_id": args.shard_id,
@@ -211,12 +216,14 @@ def arm_online_store_block(arm: str, args: argparse.Namespace, repo_dir: str) ->
             "timeout_seconds": 120.0,
         }
     if arm == "ts_proxy":
-        host, port = args.temporalstore_proxy.split(":")
+        if not args.temporalstore_proxy or not args.temporalstore_meta_url or not args.temporalstore_table:
+            raise SystemExit("ts_proxy requires --temporalstore-proxy, --temporalstore-meta-url and --temporalstore-table")
         return {
             "type": "feast_temporalstore_command.TemporalStoreCommandOnlineStore",
-            "host": host,
-            "port": int(port),
-            "shard_id": args.shard_id,
+            "meta_url": args.temporalstore_meta_url,
+            "namespace": args.temporalstore_namespace,
+            "table_name": args.temporalstore_table,
+            "proxy_target": args.temporalstore_proxy,
             "skip_dedup": args.skip_dedup,
             "key_ttl_seconds": args.key_ttl_seconds or None,
         }
@@ -236,16 +243,14 @@ ARM_METADATA = {
     "ts_async": (
         "TemporalStore",
         "async commit (async_storage=true)",
-        "HTTP shared-field hash write + compact read MessagePack routes, "
-        "binary command fallback",
+        "gRPC protobuf commands and shared-field projections",
     ),
     "ts_sync": (
         "TemporalStore",
         "durable commit (async_storage=false)",
-        "HTTP shared-field hash write + compact read MessagePack routes, "
-        "binary command fallback",
+        "gRPC protobuf commands and shared-field projections",
     ),
-    "ts_proxy": ("TemporalStore via proxy", "async commit (async_storage=true)", "HTTP /batch_execute through the proxy hop"),
+    "ts_proxy": ("TemporalStore via proxy", "async commit (async_storage=true)", "gRPC protobuf through the proxy hop"),
 }
 
 
@@ -331,6 +336,63 @@ def temporalstore_record_count(args: argparse.Namespace) -> Optional[int]:
     return None
 
 
+def measure_python_peaks(call, check, samples: int) -> float:
+    import tracemalloc
+
+    peaks = []
+    for _ in range(samples):
+        tracemalloc.start()
+        try:
+            result = call()
+            peaks.append(tracemalloc.get_traced_memory()[1])
+        finally:
+            tracemalloc.stop()
+        check(result)
+        del result
+    return statistics.median(peaks)
+
+
+def temporalstore_write_counters(args: argparse.Namespace) -> Dict[str, int]:
+    from urllib.request import urlopen
+
+    url = f"http://{args.temporalstore}/get_stats/{args.shard_id}"
+    with urlopen(url, timeout=10) as response:
+        document = json.load(response)
+    stats = document.get("stats") or {}
+    if not document["status"]["ok"] or not stats.get("loaded"):
+        raise RuntimeError(f"Could not read loaded shard statistics from {url}")
+    return {
+        "wal_bytes": stats["write_ahead_log"]["bytes_written"],
+        "wal_writes": stats["write_ahead_log"]["writes"],
+        "block_bytes": stats["storage"]["bytes_written"],
+    }
+
+
+def temporalstore_dump(args: argparse.Namespace) -> None:
+    from urllib.request import Request, urlopen
+
+    root = f"http://{args.temporalstore}"
+    request = Request(
+        f"{root}/dump",
+        data=json.dumps({"shard_id": args.shard_id}).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urlopen(request, timeout=10) as response:
+        job = json.load(response)
+    deadline = time.monotonic() + 120
+    while job["status"]["ok"] and job["finished_at_ms"] is None:
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Timed out waiting for TemporalStore dump job {job['job_id']}")
+        time.sleep(0.2)
+        with urlopen(f"{root}/jobs/{job['job_id']}", timeout=10) as response:
+            job = json.load(response)
+        if job is None:
+            raise RuntimeError("TemporalStore lost the submitted dump job")
+    output = (job.get("output") or {}).get("Dump")
+    if not job["status"]["ok"] or not output or not output["status"]["ok"]:
+        raise RuntimeError(f"TemporalStore dump failed: {job}")
+
+
 def set_temporalstore_durability(args: argparse.Namespace, async_storage: bool) -> None:
     """Flip the shard's commit mode, and read it back to prove it took."""
     import http.client
@@ -380,6 +442,8 @@ def run_arm(
     from feast.repo_config import RepoConfig as _RepoConfig  # noqa: F401
 
     label, durability, transport = ARM_METADATA[arm]
+    if arm in ("ts_async", "ts_sync") and args.temporalstore_transport == "http":
+        transport = "HTTP protobuf commands and shared-field projections"
     if arm == "redis_aof":
         # Probed, not assumed. `appendonly` and `appendfsync` are both read back,
         # and a server that is NOT in fact appending refuses the run rather than
@@ -454,12 +518,23 @@ def run_arm(
             f"comparison across different payloads is meaningless"
         )
 
+    measure_writes = args.write_amplification and arm == "ts_sync"
+    before = temporalstore_write_counters(args) if measure_writes else None
     write_start = time.perf_counter()
     for start in range(0, len(rows), args.write_batch):
         provider.online_write_batch(
             config, view, rows[start : start + args.write_batch], None
         )
     write_seconds = time.perf_counter() - write_start
+    write_counters = None
+    if before is not None:
+        after = temporalstore_write_counters(args)
+        write_counters = {name: after[name] - value for name, value in before.items()}
+        if min(write_counters.values()) < 0 or write_counters["wal_writes"] == 0:
+            raise RuntimeError(f"Invalid write counter deltas for {arm}: {write_counters}")
+        write_counters["feature_bytes"] = sum(
+            value.ByteSize() for _, values, _, _ in rows for value in values.values()
+        )
     print(
         f"    wrote {args.entities} rows, {payload_bytes} B payload/row, "
         f"in {write_seconds:.2f}s ({args.entities / write_seconds:,.0f} rows/s)"
@@ -656,6 +731,52 @@ def run_arm(
             f"p50={concurrent.p50:.0f}us p99={concurrent.p99:.0f}us"
         )
 
+    post_dump_counters = None
+    if write_counters is not None and args.write_amplification_dump:
+        temporalstore_dump(args)
+        after_dump = temporalstore_write_counters(args)
+        post_dump_counters = {name: value - before[name] for name, value in after_dump.items()}
+        if any(value < write_counters[name] for name, value in post_dump_counters.items()):
+            raise RuntimeError(f"Write counters decreased after the dump: {post_dump_counters}")
+        post_dump_counters["feature_bytes"] = write_counters["feature_bytes"]
+
+    peak_python_bytes = None
+    if args.allocation_samples:
+        entity_ids = [hot[index % len(hot)] for index in range(args.batch)]
+        entities = [{"eid": index} for index in entity_ids]
+        keys = [
+            EntityKeyProto(join_keys=["eid"], entity_values=[ValueProto(int64_val=index)])
+            for index in entity_ids
+        ]
+        point = keys[:1]
+        replay_rows = rows[:args.write_batch]
+
+        def check_online_read(result, count):
+            if len(result) != count or any(values is None for _, values in result):
+                raise RuntimeError(f"{arm}: incomplete online read during allocation sampling")
+
+        def check_serving(result):
+            values = result[feature_names[0]]
+            if len(values) != len(entities) or any(value is None for value in values):
+                raise RuntimeError(f"{arm}: incomplete serving result during allocation sampling")
+
+        peak_python_bytes = {
+            "online_read (point)": measure_python_peaks(
+                lambda: read(point), lambda result: check_online_read(result, 1), args.allocation_samples
+            ),
+            f"online_read (batch of {len(keys)})": measure_python_peaks(
+                lambda: read(keys), lambda result: check_online_read(result, len(keys)), args.allocation_samples
+            ),
+            f"get_online_features ({len(keys)} rows)": measure_python_peaks(
+                lambda: store.get_online_features(features=refs, entity_rows=entities).to_dict(),
+                check_serving, args.allocation_samples,
+            ),
+            f"online_write_batch replay ({len(replay_rows)} rows)": measure_python_peaks(
+                lambda: provider.online_write_batch(config, view, replay_rows, None),
+                lambda _: None, args.allocation_samples,
+            ),
+        }
+
     # The fixture knows every key it wrote. Delete those keys directly on the
     # command-surface arms, then verify the server's own record count fell.
     records_before = (
@@ -720,6 +841,9 @@ def run_arm(
         serving=serving,
         concurrent=concurrent,
         write_seconds=write_seconds,
+        write_counters=write_counters,
+        post_dump_counters=post_dump_counters,
+        peak_python_bytes=peak_python_bytes,
         batch_n=args.batch,
     )
 
@@ -771,6 +895,31 @@ def render(
                 f"{r.warm_bn.throughput_rows_per_s:,.0f} | "
                 f"{r.serving.p50:,.0f} us | {r.serving.p99:,.0f} us | {peak:.0f} |"
             )
+        for r in group:
+            if r.write_counters is not None:
+                lines.extend([
+                    "",
+                    f"{r.store_label} write counters on the target shard",
+                    "",
+                    "| window | offered feature bytes | WAL bytes | WAL writes | block bytes | WAL + block / feature bytes |",
+                    "|---|---:|---:|---:|---:|---:|",
+                ])
+                for window, counters in (("bulk write", r.write_counters), ("through dump", r.post_dump_counters)):
+                    if counters is not None:
+                        ratio = (counters["wal_bytes"] + counters["block_bytes"]) / counters["feature_bytes"]
+                        lines.append(
+                            f"| {window} | {counters['feature_bytes']:,} | {counters['wal_bytes']:,} | "
+                            f"{counters['wal_writes']:,} | {counters['block_bytes']:,} | {ratio:.2f}x |"
+                        )
+        if args.allocation_samples:
+            lines.extend([
+                "",
+                f"| store | operation | median peak traced Python bytes ({args.allocation_samples} samples) |",
+                "|---|---|---:|",
+            ])
+            for r in group:
+                for name, size in (r.peak_python_bytes or {}).items():
+                    lines.append(f"| {r.store_label} | {name} | {size:,.0f} |")
         if args.concurrency > 1:
             lines.extend([
                 "",
@@ -818,7 +967,19 @@ def main() -> int:
         "--skip-dedup", action="store_true",
         help="Disable timestamp deduplication on Redis and TemporalStore for ordered loads",
     )
+    parser.add_argument(
+        "--allocation-samples", type=int, default=0,
+        help="Sample per-operation Python peak memory after latency and write-counter measurements",
+    )
     parser.add_argument("--skip-teardown", action="store_true")
+    parser.add_argument(
+        "--write-amplification", action="store_true",
+        help="Report WAL and block write counter deltas for the isolated ts_sync bulk load",
+    )
+    parser.add_argument(
+        "--write-amplification-dump", action="store_true",
+        help="Also report cumulative WAL and block writes through a forced shard dump before teardown",
+    )
     parser.add_argument("--key-ttl-seconds", type=int, default=0)
     parser.add_argument("--redis", default="127.0.0.1:6380")
     parser.add_argument("--redis-aof", default="127.0.0.1:6381")
@@ -828,7 +989,15 @@ def main() -> int:
     parser.add_argument("--postgres-password", default="feast")
     parser.add_argument("--postgres-sslmode", default="disable")
     parser.add_argument("--temporalstore", default="127.0.0.1:17402")
-    parser.add_argument("--temporalstore-proxy", default="127.0.0.1:17000")
+    parser.add_argument("--temporalstore-grpc", default="127.0.0.1:17202")
+    parser.add_argument(
+        "--temporalstore-transport", choices=("grpc", "http"), default="grpc",
+        help="Native protobuf transport for the direct TemporalStore arms",
+    )
+    parser.add_argument("--temporalstore-meta-url")
+    parser.add_argument("--temporalstore-namespace", default="feast")
+    parser.add_argument("--temporalstore-table")
+    parser.add_argument("--temporalstore-proxy", help="Proxy gRPC host:port")
     parser.add_argument("--shard-id", type=int, default=1)
     parser.add_argument("--run-dir", default="/dev/shm/feast_bench")
     parser.add_argument("--max-load", type=float, default=16.0)
@@ -839,6 +1008,8 @@ def main() -> int:
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
 
+    if args.allocation_samples < 0:
+        parser.error("--allocation-samples must be nonnegative")
     if args.concurrency < 1 or args.reads < 1 or args.batch < 1 or args.hot < 1:
         parser.error("concurrency, reads, batch and hot must be positive")
     if args.key_ttl_seconds < 0:
@@ -846,6 +1017,10 @@ def main() -> int:
 
     os.makedirs(args.run_dir, exist_ok=True)
     arms = [a.strip() for a in args.arms.split(",") if a.strip()]
+    if args.write_amplification_dump:
+        args.write_amplification = True
+    if args.write_amplification and "ts_sync" not in arms:
+        parser.error("--write-amplification requires the ts_sync arm")
     payloads = [p.strip() for p in args.payloads.split(",") if p.strip()]
     if args.skip_teardown and (len(arms) != 1 or len(payloads) != 1):
         parser.error("--skip-teardown requires one arm and one payload")

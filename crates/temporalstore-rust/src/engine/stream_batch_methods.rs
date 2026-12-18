@@ -1193,6 +1193,22 @@ impl TemporalEngine {
                 Vec::new(),
             );
         }
+        let (response, completed_keys) = self.execute_shared_timestamp_rows(request, Some(true));
+        (response.into_compact(), completed_keys)
+    }
+
+    pub(crate) fn batch_execute_packed_hash_rows_ordered(
+        &self,
+        request: BatchHashTimestampSetRequest,
+    ) -> BatchExecuteResponse {
+        self.execute_shared_timestamp_rows(request, None).0.into_full()
+    }
+
+    fn execute_shared_timestamp_rows(
+        &self,
+        request: BatchHashTimestampSetRequest,
+        conditional_counts: Option<bool>,
+    ) -> (BatchExecutionResult, Vec<String>) {
         let mut completed_keys = Vec::with_capacity(request.rows.len());
         let response = self.batch_execute_inner(
             request.shard_id,
@@ -1209,10 +1225,9 @@ impl TemporalEngine {
             },
             true,
             None,
-            Some(true),
+            conditional_counts,
             BatchExecutionOptions::default(),
-        )
-        .into_compact();
+        );
         (response, completed_keys)
     }
 

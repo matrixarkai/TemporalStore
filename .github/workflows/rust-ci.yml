@@ -560,6 +560,9 @@ jobs:
         # later test step red.
         run: cargo check -p temporalstore-rust --all-targets --features alloc-probe
 
+      - name: Test the Feast HTTP gateway
+        run: cargo test --locked -p temporalstore-feast-gateway
+
       - name: Build the release test binary
         id: stream_test_build
         # Keep cold-cache compilation outside the stream controls' runtime budget.

@@ -35,11 +35,42 @@ mod feature_proto_number {
 }
 
 fn parse_feature_proto_number(bytes: &[u8]) -> Option<i64> {
+    // Feast normally stores one integer field and no other protobuf data.
+    if let Some((&tag @ (0x18 | 0x20), mut encoded)) = bytes.split_first() {
+        let value = prost::encoding::decode_varint(&mut encoded).ok()?;
+        if encoded.is_empty() {
+            return Some(if tag == 0x18 { i64::from(value as i32) } else { value as i64 });
+        }
+    }
     let number = <FeatureProtoNumber as prost::Message>::decode(bytes).ok()?;
     match number.value? {
         feature_proto_number::Value::Int32(value) => Some(i64::from(value)),
         feature_proto_number::Value::Int64(value) => Some(value),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn feature_proto_number_single_field_matches_prost() {
+    use feature_proto_number::Value;
+    use prost::Message as _;
+
+    for value in [
+        Value::Int32(i32::MIN), Value::Int32(0), Value::Int32(i32::MAX),
+        Value::Int64(i64::MIN), Value::Int64(-1), Value::Int64(127),
+        Value::Int64(128), Value::Int64(i64::MAX),
+    ] {
+        let expected = match value {
+            Value::Int32(value) => i64::from(value),
+            Value::Int64(value) => value,
+        };
+        let bytes = FeatureProtoNumber { value: Some(value) }.encode_to_vec();
+        assert_eq!(parse_feature_proto_number(&bytes), Some(expected));
+        assert_eq!(parse_feature_proto_number(&bytes[..bytes.len() - 1]), None);
+    }
+    assert_eq!(parse_feature_proto_number(&[0x18, 1, 0x20, 2]), Some(2));
+    assert_eq!(parse_feature_proto_number(&[0x20, 1, 0x08, 0]), Some(1));
+    assert_eq!(parse_feature_proto_number(&[0x20, 1, 0x08]), None);
 }
 
 /// THE SERVED-PATH DIVERGENCE COUNTER FOR THE HASH WHOLE-OBJECT READ.
@@ -4461,70 +4492,91 @@ pub(crate) fn execute_on_shard(
             // element count (aggregate_feature_values), and min/max/first/last are non-additive, so
             // those stay on the raw path. Gated to no explicit `count` cap so it covers the whole
             // window, matching the raw scan on the retained series.
-            let use_rollup = control_rollup_enabled
-                && !proto_values
+            let rollup_series = control_rollup_enabled
                 && aggregator.trim().eq_ignore_ascii_case("sum")
                 && count.is_none();
-            if use_rollup {
-                // Lazily materialize the numeric view of the feature series. Each point's value
-                // is parsed through the SAME aggregate_feature_values path, so the folded values
-                // are bit-identical to the raw scan; rebuild when the series length changed.
-                let feature_len = shard
-                    .features()
-                    .get(&key[..])
-                    .map(|series| series.len())
-                    .unwrap_or(0);
-                let stale = shard
-                    .feature_values()
-                    .get(&key[..])
-                    .map(|values| values.len() != feature_len)
-                    .unwrap_or(feature_len > 0);
+            let rollup_len = if rollup_series {
+                shard.features().get(&key[..]).and_then(|series| {
+                    let length = series.len();
+                    if length == 0 || length > feature_max_size {
+                        return None;
+                    }
+                    // The shared ladder reserves the high timestamp bits for precision tags.
+                    (proto_values || series.range(..).next_back().is_some_and(|(last, _)| {
+                        last <= super::product_model::CONTROL_STATE_BUCKET_MASK
+                    })).then_some(length)
+                })
+            } else {
+                None
+            };
+            if let Some(feature_len) = rollup_len {
+                // A key can be queried through either encoding. Rebuild the derived numeric
+                // view when the requested decoder differs from the one that populated it.
+                let cached = shard.feature_rollups().get(&key);
+                let stale = if proto_values {
+                    cached.and_then(|entry| entry.proto_prefix.as_ref())
+                        .is_none_or(|prefix| prefix.len() != feature_len)
+                } else {
+                    cached.is_none_or(|entry| entry.proto_prefix.is_some())
+                        || shard.feature_values().get(&key[..]).map_or(0, |values| values.len())
+                            != feature_len
+                };
                 if stale {
-                    // Each value is read IN PLACE and parsed where it sits: a point's number is
-                    // `parse_i64` of its bytes, or 0 when it is not a number, which is what summing
-                    // the one-element slice came to. No `FeaturePoint` or value copy is built.
-                    let mut block_keys = crate::engine::BlockKeys::new();
+                    // Parse each point in place. An unreadable numeric value contributes zero.
+                    let mut reader = crate::engine::packed_blocks::FeatureRangeReader::new();
                     let identity = BlockIdentity::of(shard_id, "feature", &key, None);
                     let routing_bucket = Some(block_routing_bucket(
                         &key,
                         start_routing_bucket,
                         end_routing_bucket,
                     ));
-                    let decoded: BTreeMap<u64, i64> = shard
-                        .features()
-                        .get(&key[..])
-                        .map(|series| {
-                            series
-                                .points()
-                                .filter_map(|(timestamp_ms, address)| {
-                                    read_feature_value_with(
-                                        cache,
-                                        block_store,
-                                        shard_id,
-                                        timestamp_ms,
-                                        address,
-                                        identity,
-                                        routing_bucket,
-                                        &mut block_keys,
-                                        |value| parse_i64_slice(value).unwrap_or(0),
-                                    )
-                                    .map(|number| (timestamp_ms, number))
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    shard
-                        .feature_values_mut()
-                        // `Arc<str>`: this map is `ModelKey`-keyed now and joins the key
-                        // adoption, so it stops minting its own allocation per key.
-                        .insert(std::sync::Arc::from(key.as_str()), decoded);
-                    shard.feature_rollups_mut().remove(&key);
+                    let series = shard.features().get(&key[..]).expect("nonempty feature series");
+                    let decoded = series.points().filter_map(|(timestamp_ms, address)| {
+                        reader.with_point(
+                            cache,
+                            block_store,
+                            shard_id,
+                            timestamp_ms,
+                            address,
+                            identity,
+                            routing_bucket,
+                            |value| {
+                                if proto_values {
+                                    parse_feature_proto_number(value)
+                                } else {
+                                    parse_i64_slice(value)
+                                }
+                                .unwrap_or(0)
+                            },
+                        )
+                        .map(|number| (timestamp_ms, number))
+                    });
+                    if proto_values {
+                        // Prefixes preserve release-mode i64 sums across any interval.
+                        let mut sum = 0i64;
+                        let mut prefix = Vec::with_capacity(feature_len);
+                        prefix.extend(decoded.map(|(timestamp, value)| {
+                            sum = sum.wrapping_add(value);
+                            (timestamp, sum)
+                        }));
+                        control_rollup::store_feature_proto_prefix(shard, key.clone(), prefix);
+                    } else {
+                        let values: BTreeMap<u64, i64> = decoded.collect();
+                        shard.feature_values_mut().insert(std::sync::Arc::from(key.as_str()), values);
+                        shard.feature_rollups_mut().remove(&key);
+                    }
                 }
-                CommandResponse::Aggregate {
-                    value: control_rollup::feature_windowed_sum(shard, &key, start_ms, end_ms),
-                }
+                let value = if proto_values {
+                    let prefix = shard.feature_rollups().get(&key)
+                        .and_then(|entry| entry.proto_prefix.as_deref())
+                        .expect("protobuf prefix was built");
+                    control_rollup::feature_proto_prefix_sum(prefix, start_ms, end_ms)
+                } else {
+                    control_rollup::feature_windowed_sum(shard, &key, start_ms, end_ms)
+                };
+                CommandResponse::Aggregate { value }
             } else {
-                let mut block_keys = crate::engine::BlockKeys::new();
+                let mut reader = crate::engine::packed_blocks::FeatureRangeReader::new();
                 let count_only = matches!(
                     crate::engine::window_aggregate::AggName::parse(&aggregator),
                     None | Some(
@@ -4544,7 +4596,7 @@ pub(crate) fn execute_on_shard(
                     .get(&key[..])
                     .map(|series| {
                         let mut read_number = |(timestamp_ms, address): (u64, &ElementEntry)| {
-                            read_feature_value_with(
+                            reader.with_point(
                                 cache,
                                 block_store,
                                 shard_id,
@@ -4552,7 +4604,6 @@ pub(crate) fn execute_on_shard(
                                 address,
                                 identity,
                                 routing_bucket,
-                                &mut block_keys,
                                 |value| {
                                     if count_only {
                                         None
@@ -4569,24 +4620,11 @@ pub(crate) fn execute_on_shard(
                             crate::engine::window_aggregate::AggName::parse(&aggregator),
                             Some(crate::engine::window_aggregate::AggName::Last)
                         ) {
-                            // A count cap selects the earliest points before unreadable blocks
-                            // are filtered. Find that prefix's endpoint without reading values.
-                            let endpoint = if series.len() <= limit {
-                                Some(end_ms)
-                            } else {
-                                series
-                                    .range(crate::engine::timestamp_range_bounds(start_ms, end_ms))
-                                    .take(limit)
-                                    .last()
-                                    .map(|(timestamp, _)| timestamp)
-                            };
-                            return endpoint
-                                .and_then(|end| {
-                                    series
-                                        .range(crate::engine::timestamp_range_bounds(start_ms, end))
-                                        .rev()
-                                        .find_map(&mut read_number)
-                                })
+                            // Apply the cap before walking backward past unreadable points.
+                            return series
+                                .range_prefix(crate::engine::timestamp_range_bounds(start_ms, end_ms), limit)
+                                .rev()
+                                .find_map(&mut read_number)
                                 .flatten()
                                 .unwrap_or_default();
                         }
@@ -4619,7 +4657,7 @@ pub(crate) fn execute_on_shard(
             }
             // The same points the name-based aggregate reads, in the same order, each parsed in
             // place and dropped when it is not a number.
-            let mut block_keys = crate::engine::BlockKeys::new();
+            let mut reader = crate::engine::packed_blocks::FeatureRangeReader::new();
             let value = shard
                 .features()
                 .get(&key[..])
@@ -4628,7 +4666,7 @@ pub(crate) fn execute_on_shard(
                         .range(crate::engine::timestamp_range_bounds(start_ms, end_ms))
                         .take(count.unwrap_or(feature_max_size))
                         .filter_map(|(timestamp_ms, address)| {
-                            read_feature_value_with(
+                            reader.with_point(
                                 cache,
                                 block_store,
                                 shard_id,
@@ -4640,7 +4678,6 @@ pub(crate) fn execute_on_shard(
                                     start_routing_bucket,
                                     end_routing_bucket,
                                 )),
-                                &mut block_keys,
                                 parse_i64_slice,
                             )
                             .flatten()

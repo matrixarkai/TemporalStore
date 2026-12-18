@@ -100,6 +100,7 @@ async fn readonly_proxy_forwards_typed_single_and_batch_rpc_without_losing_shape
             shard_id: 999, load_version: Some(999), command: Some(query(FeatureReducer::Mean)),
             ..Default::default()
         })),
+        ..Default::default()
     };
     let batch = v1::ProxyStreamRequest {
         namespace_name: "feature".to_owned(), table_name: "reducers".to_owned(),
@@ -108,6 +109,7 @@ async fn readonly_proxy_forwards_typed_single_and_batch_rpc_without_losing_shape
                 query(FeatureReducer::Ewma { alpha: 0.0 }), query(FeatureReducer::Mean)],
             ..Default::default()
         })),
+        ..Default::default()
     };
     let write = v1::ProxyStreamRequest {
         namespace_name: "feature".to_owned(), table_name: "reducers".to_owned(),
@@ -116,6 +118,7 @@ async fn readonly_proxy_forwards_typed_single_and_batch_rpc_without_losing_shape
                 key: "k".to_owned(), value: b"must not be written".to_vec(), ttl_ms: 0,
             })) }), ..Default::default()
         })),
+        ..Default::default()
     };
     let mut replies = client.proxy_execute_stream(tonic::codegen::tokio_stream::iter([single, batch, write]))
         .await.unwrap().into_inner();

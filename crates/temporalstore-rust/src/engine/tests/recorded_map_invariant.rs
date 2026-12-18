@@ -170,7 +170,7 @@ fn the_recorded_map_exposes_no_way_to_mutate_any_kind_without_a_record() {
     // THE MUTATORS ARE PRIVATE, which is the half the one-call surface rests on.
     for private in [
         "\n    fn install(&mut self, recorded: RecordedElement<K>)",
-        "\n    fn remove_element(&mut self, recorded: RecordedElementRemoval<K>)",
+        "\n    fn remove_element(&mut self, recorded: RecordedElementRemoval<'_, K>)",
         "\n    fn remove_object(&mut self, recorded: RecordedObjectRemoval<K>)",
     ] {
         assert!(

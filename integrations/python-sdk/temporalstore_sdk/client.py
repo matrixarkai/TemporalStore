@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Blocking gRPC transport for one TemporalStore endpoint."""
+"""gRPC transport for one TemporalStore endpoint."""
 
+import asyncio
 from time import monotonic
 from typing import Iterable, Optional
 
@@ -8,7 +9,7 @@ import grpc
 from temporalstore.v1 import temporalstore_pb2 as pb
 
 from .cache_load_wire import LoadBatch, decode_load_batch
-from .cache_wire import BatchCommand, CacheInsert, DeleteCommand, HashRead, HashWrite, encode_cache_batch
+from .cache_wire import BatchCommand, CacheInsert, DeleteCommand, HashRead, HashWrite, WrappedHashField, encode_cache_batch, encode_wrapped_hash_write
 from temporalstore.v1.temporalstore_pb2_grpc import TemporalStoreServiceStub
 
 
@@ -44,6 +45,31 @@ class _ProjectionFuture:
         return self._future.cancel()
 
 
+async def _await_rpc(call):
+    loop = asyncio.get_running_loop()
+    ready = loop.create_future()
+
+    def complete():
+        if not ready.done():
+            ready.set_result(None)
+
+    def notify(_):
+        try:
+            loop.call_soon_threadsafe(complete)
+        except RuntimeError:
+            # A thread-safe completion can race event loop shutdown.
+            if not loop.is_closed():
+                raise
+
+    call.add_done_callback(notify)
+    try:
+        await ready
+    except asyncio.CancelledError:
+        call.cancel()
+        raise
+    return call.result()
+
+
 def command_channel(target: str, credentials: Optional[grpc.ChannelCredentials]) -> grpc.Channel:
     limit = 40 * 1024 * 1024
     options = (
@@ -69,6 +95,7 @@ class CommandClient:
         self._service = TemporalStoreServiceStub(self._channel)
         self._timeout = timeout_seconds
         self._raw_batch = {}
+        self._raw_projection = {}
         self._borrowed_load = {}
         self._hash_projection = getattr(self._service, "BatchHashMultiGet", None)
         self._checked_hash_projection = getattr(self._service, "BatchHashMultiGetChecked", None)
@@ -112,23 +139,32 @@ class CommandClient:
                 command.legacy_command() if isinstance(command, (DeleteCommand, HashRead, HashWrite)) else command
                 for command in commands
             ]
-        if any(isinstance(command, CacheInsert) for command in commands):
+        if any(isinstance(command, (CacheInsert, WrappedHashField)) for command in commands):
             checked = load_version is not None
-            call = self._raw_batch.get(checked)
-            if call is None:
-                method = "BatchExecuteChecked" if checked else "BatchExecute"
-                service = pb.DESCRIPTOR.services_by_name["TemporalStoreService"]
-                call = self._channel.unary_unary(
-                    f"/{service.full_name}/{method}",
-                    response_deserializer=pb.BatchExecuteResponse.FromString,
-                )
-                self._raw_batch[checked] = call
-            return call, encode_cache_batch(shard_id, commands, load_version)
+            return self._raw_batch_call(checked), encode_cache_batch(shard_id, commands, load_version)
         request = pb.BatchExecuteRequest(shard_id=shard_id, commands=commands)
         if load_version is not None:
             request.load_version = load_version
             return self._service.BatchExecuteChecked, request
         return self._service.BatchExecute, request
+
+    def _raw_batch_call(self, checked, *, acknowledge_only=False):
+        method = "BatchExecuteChecked" if checked else "BatchExecute"
+        if acknowledge_only:
+            method = "BatchExecuteForWrite"
+        call = self._raw_batch.get(method)
+        if call is None:
+            service = pb.DESCRIPTOR.services_by_name["TemporalStoreService"]
+            call = self._channel.unary_unary(
+                f"/{service.full_name}/{method}",
+                response_deserializer=pb.BatchExecuteResponse.FromString,
+            )
+            self._raw_batch[method] = call
+        return call
+
+    def write_wrapped_hash_field(self, shard_id, key, field, nested_field, payload, ttl_ms=None):
+        request = encode_wrapped_hash_write(shard_id, key, field, nested_field, payload, ttl_ms)
+        return self._raw_batch_call(False)(request, timeout=self._timeout)
 
     def _prepare_projection(self, shard_id, commands, load_version, borrowed_load):
         checked = load_version is not None
@@ -289,9 +325,9 @@ class CommandClient:
                 timeout = max(0.0, deadline - monotonic())
         call, request = self._batch_call(shard_id, commands, load_version, borrowed_load=borrowed_load)
         acknowledged_write = self._acknowledged_write
-        if acknowledge_only and not borrowed_load and acknowledged_write is not None and isinstance(
-            request, pb.BatchExecuteRequest,
-        ):
+        if acknowledge_only and not borrowed_load and acknowledged_write is not None:
+            if isinstance(request, bytes):
+                acknowledged_write = self._raw_batch_call(load_version is not None, acknowledge_only=True)
             deadline = monotonic() + timeout
             try:
                 return acknowledged_write(request, timeout=timeout)
@@ -301,6 +337,58 @@ class CommandClient:
                 self._acknowledged_write = None
             timeout = max(0.0, deadline - monotonic())
         return call(request, timeout=timeout)
+
+    def _large_projection_call(self, request):
+        request_type = type(request)
+        call = self._raw_projection.get(request_type)
+        if call is None:
+            method = ("BatchHashMultiGetChecked" if request_type is pb.CheckedHashBatchGetRequest
+                      else "BatchHashMultiGet")
+            service = pb.DESCRIPTOR.services_by_name["TemporalStoreService"]
+
+            def deserialize(payload):
+                if len(payload) >= 1024 * 1024:
+                    return payload
+                return pb.BatchExecuteResponse.FromString(payload)
+
+            call = self._channel.unary_unary(
+                f"/{service.full_name}/{method}",
+                request_serializer=request_type.SerializeToString,
+                response_deserializer=deserialize,
+            )
+            self._raw_projection[request_type] = call
+        return call
+
+    async def batch_project_wire_async(self, shard_id, commands, *, load_version=None, timeout_seconds=None):
+        """Return large shared-projection replies as protobuf wire bytes."""
+        return await self.batch_project_async(
+            shard_id, commands, load_version=load_version, timeout_seconds=timeout_seconds,
+            _retain_large_wire=True,
+        )
+
+    async def batch_project_async(
+        self, shard_id, commands, *, load_version=None, timeout_seconds=None, _retain_large_wire=False,
+    ):
+        """Project hash fields without reserving a Python worker while gRPC waits."""
+        commands = list(commands)
+        if not all(
+            isinstance(command, HashRead)
+            or isinstance(command, pb.Command) and command.HasField("hash_multi_get")
+            for command in commands
+        ):
+            raise ValueError("async hash projection requires read commands")
+        timeout = self._timeout if timeout_seconds is None else timeout_seconds
+        deadline = monotonic() + timeout
+        commands, compact, request = self._prepare_projection(shard_id, commands, load_version, False)
+        if compact is not None:
+            if _retain_large_wire:
+                compact = self._large_projection_call(request)
+            try:
+                return await _await_rpc(compact.future(request, timeout=timeout))
+            except grpc.RpcError as error:
+                self._projection_fallback(error, load_version)
+        call, request = self._batch_call(shard_id, commands, load_version)
+        return await _await_rpc(call.future(request, timeout=max(0.0, deadline - monotonic())))
 
     def _start_batch(self, shard_id, commands, *, load_version, timeout_seconds=None, borrowed_load=False):
         timeout = self._timeout if timeout_seconds is None else timeout_seconds

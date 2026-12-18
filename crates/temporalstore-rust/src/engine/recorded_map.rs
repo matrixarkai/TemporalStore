@@ -388,8 +388,8 @@ pub(super) struct RecordedElement<K: RecordedKind> {
 /// one small argument for this type: the gap is now in ONE place instead of once per kind.
 #[must_use = "a recorded element removal that is never applied leaves the element resident after \
               its block was tombstoned"]
-pub(super) struct RecordedElementRemoval<K: RecordedKind> {
-    object_key: String,
+pub(super) struct RecordedElementRemoval<'a, K: RecordedKind> {
+    object_key: &'a str,
     element: <K::Elements as ElementMap>::Element,
 }
 
@@ -942,7 +942,7 @@ where
         async_storage,
     );
     let dropped = K::resident(shard).remove_element(RecordedElementRemoval::<K> {
-        object_key: object_key.to_string(),
+        object_key,
         element,
     });
     if removal.tombstone_written && dropped {
@@ -1682,7 +1682,7 @@ impl<K: RecordedKind> RecordedMap<K> {
     ///
     /// Written once here, which is the point: it used to be a rule four arms had to remember, and
     /// the note at `HashDelete` said in a parenthesis that sets did not need it. They did.
-    fn remove_element(&mut self, recorded: RecordedElementRemoval<K>) -> bool
+    fn remove_element(&mut self, recorded: RecordedElementRemoval<'_, K>) -> bool
     where
         K::Elements: RemovableElementMap,
     {
@@ -1690,21 +1690,21 @@ impl<K: RecordedKind> RecordedMap<K> {
             object_key,
             element,
         } = recorded;
-        let Some(row) = self.entries.get_mut(&object_key[..]) else {
+        let Some(row) = self.entries.get_mut(object_key) else {
             return false;
         };
         let was_live = !row.is_vacant();
-        let previous = self.ordinals.contains(&object_key)
+        let previous = self.ordinals.contains(object_key)
             .then(|| row.elements.element_address(&element).cloned())
             .flatten();
         let removed = row.elements.remove_element(&element);
         Self::update_live_rows(&mut self.live_rows, was_live, !row.is_vacant());
-        if removed { self.ordinals.replace(&object_key, previous.as_ref(), None); }
+        if removed { self.ordinals.replace(object_key, previous.as_ref(), None); }
         // AN OBJECT WITH NO ELEMENTS HAS NOTHING FOR THE CACHES TO DESCRIBE, whether or not its row
         // is kept for the refs it still holds.
         if row.is_vacant() {
-            self.ordinals.invalidate(&object_key);
-            self.timestamp_hints.remove(&object_key[..]);
+            self.ordinals.invalidate(object_key);
+            self.timestamp_hints.remove(object_key);
         }
         if row.is_spent() {
             // THE ROW GOES WHEN NOTHING IS LEFT TO KEEP IT FOR: no elements and no refs. A row that
@@ -1719,9 +1719,9 @@ impl<K: RecordedKind> RecordedMap<K> {
             // So a row's lifetime is its ELEMENTS' OR ITS REFS' lifetime, whichever is longer, and
             // existence is answered by the elements alone. That keeps every existence answer in
             // this engine unchanged by the row.
-            self.entries.remove(&object_key[..]);
-            self.ordinals.invalidate(&object_key);
-            self.timestamp_hints.remove(&object_key[..]);
+            self.entries.remove(object_key);
+            self.ordinals.invalidate(object_key);
+            self.timestamp_hints.remove(object_key);
         }
         removed
     }
