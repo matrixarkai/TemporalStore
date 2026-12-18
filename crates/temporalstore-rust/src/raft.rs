@@ -6342,6 +6342,37 @@ fn json_size_bytes<T: serde::Serialize + ?Sized>(value: &T) -> u64 {
 }
 
 fn command_size_bytes(command: &Command) -> u64 {
+    use wal_proto::{len_delimited_len, varint_field_len};
+
+    // The Feast hash write commands can be sized from their protobuf fields
+    // without scanning their values or building an owned protobuf message.
+    match command {
+        Command::HashMultiSet { key, entries } => {
+            return len_delimited_len(6, hash_write_size(key, entries, 2)) as u64;
+        }
+        Command::HashMultiSetWithTtl { key, entries, ttl_ms } => {
+            let payload = hash_write_size(key, entries, 2) + varint_field_len(3, *ttl_ms);
+            return len_delimited_len(66, payload) as u64;
+        }
+        Command::HashMultiSetIfTimestampOlder {
+            key,
+            timestamp_field,
+            timestamp_seconds,
+            timestamp_nanos,
+            entries,
+            ttl_ms,
+        } => {
+            let payload = hash_write_size(key, entries, 5)
+                + nonempty_bytes_field_len(2, timestamp_field.len())
+                + varint_field_len(3, *timestamp_seconds as u64)
+                + varint_field_len(4, *timestamp_nanos as u64)
+                + ttl_ms.map_or(0, |ttl| {
+                    prost::encoding::key_len(6) + prost::encoding::encoded_len_varint(ttl)
+                });
+            return len_delimited_len(63, payload) as u64;
+        }
+        _ => {}
+    }
     let Command::StringSetConditional {
         key,
         value,
@@ -6364,6 +6395,26 @@ fn command_size_bytes(command: &Command) -> u64 {
     });
     let bytes = base64::encoded_len(value.len(), true).unwrap_or(usize::MAX);
     header.saturating_add(bytes as u64)
+}
+
+fn nonempty_bytes_field_len(tag: u32, length: usize) -> usize {
+    if length == 0 {
+        0
+    } else {
+        wal_proto::len_delimited_len(tag, length)
+    }
+}
+
+fn hash_write_size(key: &str, entries: &[(String, Vec<u8>)], entries_tag: u32) -> usize {
+    nonempty_bytes_field_len(1, key.len())
+        + entries
+            .iter()
+            .map(|(field, value)| {
+                let payload = nonempty_bytes_field_len(1, field.len())
+                    + nonempty_bytes_field_len(2, value.len());
+                wal_proto::len_delimited_len(entries_tag, payload)
+            })
+            .sum::<usize>()
 }
 
 #[cfg(test)]
