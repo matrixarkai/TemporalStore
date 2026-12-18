@@ -170,6 +170,10 @@ counter deltas for the synchronous bulk write window. The denominator is the
 serialized Feast feature values offered across all rows, excluding keys and
 timestamps. This measurement excludes later maintenance, other storage layers,
 and device-level writes.
+Use `--temporalstore-transport http` to repeat the same workload over native
+binary HTTP. In standalone data-only WAL mode, shared unconditional hash writes
+on that path can remain WAL-resident until materialization. Include the later
+materialization window when comparing cumulative writes with the gRPC path.
 
 For configuration-specific measurements and reproduction commands, use the
 [benchmark guide](../../../docs/feast_online_store_benchmark.md). Published results
