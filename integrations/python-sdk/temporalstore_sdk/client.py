@@ -8,7 +8,7 @@ import grpc
 from temporalstore.v1 import temporalstore_pb2 as pb
 
 from .cache_load_wire import LoadBatch, decode_load_batch
-from .cache_wire import BatchCommand, CacheInsert, DeleteCommand, HashRead, HashWrite, encode_cache_batch, encode_wrapped_hash_write
+from .cache_wire import BatchCommand, CacheInsert, DeleteCommand, HashRead, HashWrite, WrappedHashField, encode_cache_batch, encode_wrapped_hash_write
 from temporalstore.v1.temporalstore_pb2_grpc import TemporalStoreServiceStub
 
 
@@ -112,7 +112,7 @@ class CommandClient:
                 command.legacy_command() if isinstance(command, (DeleteCommand, HashRead, HashWrite)) else command
                 for command in commands
             ]
-        if any(isinstance(command, CacheInsert) for command in commands):
+        if any(isinstance(command, (CacheInsert, WrappedHashField)) for command in commands):
             checked = load_version is not None
             return self._raw_batch_call(checked), encode_cache_batch(shard_id, commands, load_version)
         request = pb.BatchExecuteRequest(shard_id=shard_id, commands=commands)

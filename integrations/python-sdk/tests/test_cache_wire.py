@@ -11,7 +11,10 @@ from temporalstore.v1.temporalstore_pb2_grpc import (
 )
 from temporalstore_sdk import Shard, TableClient, TableTopology
 from temporalstore_sdk.cache_load_wire import LoadBatch, decode_load_batch
-from temporalstore_sdk.cache_wire import CacheInsert, encode_cache_batch, encode_wrapped_hash_write
+from temporalstore_sdk.cache_wire import (
+    CacheInsert, WrappedHashField, encode_cache_batch, encode_proxy_wrapped_hash_write,
+    encode_wrapped_hash_write,
+)
 
 
 def test_borrowed_insert_matches_generated_request_with_mixed_commands():
@@ -117,3 +120,10 @@ def test_wrapped_hash_write_matches_generated_protobuf(ttl, size):
         ))
     received = pb.BatchExecuteRequest.FromString(encode_wrapped_hash_write(3, key, field, 2, payload, ttl))
     assert received == pb.BatchExecuteRequest(shard_id=3, commands=[command])
+    wrapped = WrappedHashField(key, field, 2, payload, ttl)
+    checked = pb.BatchExecuteRequest.FromString(encode_cache_batch(3, [wrapped], 17))
+    assert checked == pb.BatchExecuteRequest(shard_id=3, commands=[command], load_version=17)
+    proxy = pb.ProxyStreamRequest.FromString(encode_proxy_wrapped_hash_write("feast", "vectors", wrapped))
+    assert proxy == pb.ProxyStreamRequest(
+        namespace_name="feast", table_name="vectors", batch_execute=pb.BatchExecuteRequest(commands=[command]),
+    )

@@ -73,7 +73,27 @@ class DeleteCommand:
         return pb.Command(hash_delete=pb.HashDelete(key=self.key, field=self.field))
 
 
-BatchCommand = pb.Command | CacheInsert | DeleteCommand | HashRead | HashWrite
+@dataclass(frozen=True, slots=True)
+class WrappedHashField:
+    """Set one hash field containing an immutable nested protobuf bytes value."""
+
+    key: str
+    field: str
+    nested_field: int
+    payload: bytes
+    ttl_ms: int | None
+
+    def legacy_command(self) -> pb.Command:
+        encoded = _length_field(self.nested_field, len(self.payload)) + self.payload
+        entry = pb.HashEntry(field=self.field, value=encoded)
+        if self.ttl_ms is None:
+            return pb.Command(hash_multi_set=pb.HashMultiSet(key=self.key, entries=[entry]))
+        return pb.Command(hash_multi_set_with_ttl=pb.HashMultiSetWithTtl(
+            key=self.key, entries=[entry], ttl_ms=self.ttl_ms,
+        ))
+
+
+BatchCommand = pb.Command | CacheInsert | DeleteCommand | HashRead | HashWrite | WrappedHashField
 
 _batch = pb.BatchExecuteRequest.DESCRIPTOR.fields_by_name
 _insert = pb.StringSetConditional.DESCRIPTOR.fields_by_name
@@ -102,6 +122,11 @@ def encode_cache_batch(
     # Let protobuf validate the scalar fields. Their encodings are tiny.
     parts = [pb.BatchExecuteRequest(shard_id=shard_id).SerializeToString()]
     for command in commands:
+        if isinstance(command, WrappedHashField):
+            body = _wrapped_hash_command_parts(command)
+            parts.append(_length_field(_commands, sum(map(len, body))))
+            parts.extend(body)
+            continue
         if not isinstance(command, CacheInsert):
             body = command.SerializeToString()
             parts.extend((_length_field(_commands, len(body)), body))
@@ -126,29 +151,40 @@ def encode_cache_batch(
     return b"".join(parts)
 
 
-def encode_wrapped_hash_write(shard_id, key, field, nested_field, payload, ttl_ms):
-    """Frame a hash field containing one nested protobuf bytes field."""
-    if ttl_ms is None:
+def _wrapped_hash_command_parts(command: WrappedHashField) -> tuple[bytes, ...]:
+    if command.ttl_ms is None:
         kind = "hash_multi_set"
-        write = pb.HashMultiSet(key=key)
+        write = pb.HashMultiSet(key=command.key)
     else:
         kind = "hash_multi_set_with_ttl"
-        write = pb.HashMultiSetWithTtl(key=key, ttl_ms=ttl_ms)
+        write = pb.HashMultiSetWithTtl(key=command.key, ttl_ms=command.ttl_ms)
     command_field = pb.Command.DESCRIPTOR.fields_by_name[kind].number
     entries_field = write.DESCRIPTOR.fields_by_name["entries"].number
     value_field = pb.HashEntry.DESCRIPTOR.fields_by_name["value"].number
     write_prefix = write.SerializeToString()
-    entry_prefix = pb.HashEntry(field=field).SerializeToString()
-    nested_prefix = _length_field(nested_field, len(payload))
-    nested_size = len(nested_prefix) + len(payload)
+    entry_prefix = pb.HashEntry(field=command.field).SerializeToString()
+    nested_prefix = _length_field(command.nested_field, len(command.payload))
+    nested_size = len(nested_prefix) + len(command.payload)
     entry_value_prefix = _length_field(value_field, nested_size)
     entry_size = len(entry_prefix) + len(entry_value_prefix) + nested_size
     entry_header = _length_field(entries_field, entry_size)
     command_size = len(write_prefix) + len(entry_header) + entry_size
-    command_header = _length_field(command_field, command_size)
-    return b"".join((
-        pb.BatchExecuteRequest(shard_id=shard_id).SerializeToString(),
-        _length_field(_commands, len(command_header) + command_size),
-        command_header, write_prefix, entry_header, entry_prefix, entry_value_prefix,
-        nested_prefix, payload,
-    ))
+    return (
+        _length_field(command_field, command_size), write_prefix, entry_header,
+        entry_prefix, entry_value_prefix, nested_prefix, command.payload,
+    )
+
+
+def encode_wrapped_hash_write(shard_id, key, field, nested_field, payload, ttl_ms):
+    """Frame a hash field containing one nested protobuf bytes field."""
+    return encode_cache_batch(shard_id, [WrappedHashField(key, field, nested_field, payload, ttl_ms)], None)
+
+
+def encode_proxy_wrapped_hash_write(namespace: str, table: str, command: WrappedHashField) -> bytes:
+    prefix = pb.ProxyStreamRequest(namespace_name=namespace, table_name=table).SerializeToString()
+    body = _wrapped_hash_command_parts(command)
+    command_size = sum(map(len, body))
+    command_header = _length_field(_commands, command_size)
+    batch_field = pb.ProxyStreamRequest.DESCRIPTOR.fields_by_name["batch_execute"].number
+    batch_header = _length_field(batch_field, len(command_header) + command_size)
+    return b"".join((prefix, batch_header, command_header, *body))

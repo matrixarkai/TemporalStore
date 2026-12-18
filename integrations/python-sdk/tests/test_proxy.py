@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import grpc
 import pytest
 from temporalstore.v1.temporalstore_pb2_grpc import ProxyServiceServicer, add_ProxyServiceServicer_to_server
+from temporalstore_sdk.cache_wire import WrappedHashField
 from temporalstore_sdk import HashRead, MetadataError, ProxyCommandClient, ProxyTableClient, commands as pb
 
 
@@ -129,6 +130,41 @@ def test_proxy_hash_projection_preserves_order_and_caches_unimplemented(compact_
                     assert all(row.values_present == b"\x01" for row in rows)
             assert service.compact_calls == (2 if compact_supported else 1)
             assert service.expanded_calls == (0 if compact_supported else 2)
+        finally:
+            proxy.close()
+            server.stop(0).wait()
+
+
+def test_wrapped_hash_write_falls_back_to_legacy_proxy_stream_once():
+    class StreamOnlyProxy(ProxyServiceServicer):
+        writes = 0
+
+        def ProxyExecuteStream(self, requests, context):
+            for request in requests:
+                assert (request.namespace_name, request.table_name) == ("feast", "vectors")
+                command, = request.batch_execute.commands
+                assert command.hash_multi_set.key == "row"
+                entry, = command.hash_multi_set.entries
+                assert entry.field == "vector"
+                assert pb.StringSet.FromString(entry.value).value == b"data"
+                self.writes += 1
+                yield pb.ProxyStreamEvent(batch_execute=pb.BatchExecuteResponse(
+                    responses=[pb.CommandResponse(status=pb.Status(ok=True))],
+                ))
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        server = grpc.server(workers)
+        service = StreamOnlyProxy()
+        add_ProxyServiceServicer_to_server(service, server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        server.start()
+        proxy = ProxyCommandClient(f"127.0.0.1:{port}")
+        try:
+            with ProxyTableClient(SimpleNamespace(), proxy, "feast", "vectors") as table:
+                command = WrappedHashField("row", "vector", 2, b"data", None)
+                assert table.batch_execute([command])[0].status.ok
+                assert service.writes == 1
+                assert not proxy._use_unary
         finally:
             proxy.close()
             server.stop(0).wait()
