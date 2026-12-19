@@ -378,9 +378,32 @@ fn other_append_paths_keep_their_existing_large_frame_placement() {
     .unwrap();
     assert!(!crate::wal_record::is_wal_resident(address.block_slab_id()));
     let address =
-        append_string_value(&engine.cache.for_shard(1), &engine.block_store, 1, &bytes, 44, 0, false).unwrap();
+        append_string_value(&engine.cache.for_shard(1), &engine.block_store, 1, bytes, 44, 0, false).unwrap();
     assert!(!crate::wal_record::is_wal_resident(address.block_slab_id()));
     block_in_wal::take_staged();
+}
+
+#[test]
+fn async_string_staging_reuses_the_owned_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine_at(dir.path(), "owned-string");
+    let bytes = vec![42; 1024 * 1024];
+    let payload = bytes.as_ptr();
+    block_in_wal::begin_write();
+    let address = append_string_value(
+        &engine.cache.for_shard(1),
+        &engine.block_store,
+        1,
+        bytes,
+        44,
+        0,
+        true,
+    )
+    .unwrap();
+    assert!(crate::wal_record::is_wal_resident(address.block_slab_id()));
+    let staged = block_in_wal::take_staged();
+    assert_eq!(staged.len(), 1);
+    assert_eq!(staged[0].bytes.as_ptr(), payload);
 }
 
 #[test]

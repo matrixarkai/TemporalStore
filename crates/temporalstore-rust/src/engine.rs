@@ -9899,7 +9899,7 @@ fn append_string_value(
     cache: &MultiLayerCache,
     block_store: &BlockStore,
     shard_id: ShardId,
-    bytes: &[u8],
+    bytes: Vec<u8>,
     object_id: u64,
     routing_bucket: u32,
     async_storage: bool,
@@ -9909,7 +9909,7 @@ fn append_string_value(
             cache,
             block_store,
             shard_id,
-            bytes,
+            std::borrow::Cow::Owned(bytes),
             Some(object_id),
             None,
             Some(routing_bucket),
@@ -9951,7 +9951,7 @@ fn append_value_of_object(
             cache,
             block_store,
             shard_id,
-            bytes,
+            std::borrow::Cow::Borrowed(bytes),
             object_id,
             element_name,
             routing_bucket,
@@ -10038,7 +10038,7 @@ fn append_value_inner(
     cache: &MultiLayerCache,
     block_store: &BlockStore,
     shard_id: ShardId,
-    bytes: &[u8],
+    bytes: std::borrow::Cow<'_, [u8]>,
     object_id: Option<u64>,
     element_name: Option<&str>,
     routing_bucket: Option<u32>,
@@ -10068,11 +10068,11 @@ fn append_value_inner(
         // storage manager's reclaim stage moves carried blocks into the block store and drops the
         // registration that pins the log floor.
         if let Some(object_id) = object_id {
-            block_in_wal::stage(object_id, element_name, bytes);
+            block_in_wal::stage(object_id, element_name, &bytes);
         }
         return block_store.append_block_of_object_for_shard(
             shard_id,
-            bytes,
+            &bytes,
             object_id,
             routing_bucket,
             block_ordinal(),
@@ -10081,11 +10081,6 @@ fn append_value_inner(
     // Tickets fit the address word's 32-bit offset. Exhaustion selects the physical append
     // above, without wrapping onto a live frame; recovery raises the counter past retained tickets.
     let address = ElementEntry::try_from_parts(HOT_BLOCK_SLAB_ID, hot_offset.expect("reserved hot offset"), bytes.len() as u64, None, object_id)?;
-    // Put the block aside for this write's record. It is often derived state rather than the
-    // command's own bytes, so the record has to carry it for a read to serve it back.
-    if let Some(object_id) = object_id {
-        block_in_wal::stage(object_id, element_name, bytes);
-    }
     crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::BlockBytes, || {
         let bytes = bytes.to_vec();
         cache.put_memory_only(
@@ -10098,6 +10093,13 @@ fn append_value_inner(
             bytes,
         );
     });
+    // The cache has its copy, so an owned command can hand its payload to the WAL.
+    if let Some(object_id) = object_id {
+        match bytes {
+            std::borrow::Cow::Owned(bytes) => block_in_wal::stage_owned(object_id, element_name, bytes),
+            std::borrow::Cow::Borrowed(bytes) => block_in_wal::stage(object_id, element_name, bytes),
+        }
+    }
     Ok(address)
 }
 
