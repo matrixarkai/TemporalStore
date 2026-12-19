@@ -2760,10 +2760,31 @@ fn expiry_scan_budget(limit: usize) -> usize {
             // as a write's do.
             None => {
                 let writer = self.block_store.writer_slab_for_shard(shard_id).ok().flatten();
-                self.live_block_slab_ids(shard_id)
-                    .into_iter()
+                let live = self.live_block_slab_ids(shard_id);
+                let drain: BTreeSet<u64> = live
+                    .iter()
+                    .copied()
                     .filter(|slab| Some(*slab) != writer)
-                    .collect()
+                    .collect();
+                // EVERY LIVE BLOCK, NOT EVERY LIVE BLOCK BUT ONE. A direct compaction's own doc
+                // promises to relocate every live block; a shard whose only live slab is the one
+                // the writer is filling would otherwise drain nothing at all, silently, which is
+                // issue #4421. Rolling the writer onto a fresh slab first -- the same primitive a
+                // resumed pass already uses under its own guard -- seals the old slab so it can be
+                // drained like any other, without changing anything for the common case where the
+                // shard already has a slab besides the one it is filling.
+                if drain.is_empty() && !live.is_empty() {
+                    self.block_store
+                        .roll_slab_for_shard(shard_id)
+                        .map_err(|err| Status::error("block_compaction_failed", err.to_string()))?;
+                    let writer = self.block_store.writer_slab_for_shard(shard_id).ok().flatten();
+                    self.live_block_slab_ids(shard_id)
+                        .into_iter()
+                        .filter(|slab| Some(*slab) != writer)
+                        .collect()
+                } else {
+                    drain
+                }
             }
         };
         let diagnostics = self
