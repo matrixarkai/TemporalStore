@@ -106,6 +106,7 @@ fn held(engine: &TemporalEngine) -> Option<(u64, bool)> {
 /// An index stamped with unsupported version 31 is refused before decoding.
 #[test]
 fn a_pre_bump_index_is_refused_rather_than_read() {
+    let _index_load_path_counts_lock = crate::engine::persistence::index_load_path_counts_test_lock();
     let dir = tempfile::tempdir().expect("tempdir");
     build_fixture(dir.path());
 
@@ -162,6 +163,7 @@ fn a_pre_bump_index_is_refused_rather_than_read() {
 /// THE POSITIVE CONTROL: the same fixture at the new stamp is accepted and its data comes back.
 #[test]
 fn an_index_at_the_new_stamp_is_accepted() {
+    let _index_load_path_counts_lock = crate::engine::persistence::index_load_path_counts_test_lock();
     let dir = tempfile::tempdir().expect("tempdir");
     build_fixture(dir.path());
 
@@ -508,6 +510,11 @@ fn the_stored_image_no_longer_carries_the_control_state_blocks_key() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = engine_at(dir.path());
     engine.load_shard(SHARD);
+    // The counter-block write is due-gated (see `control_state_block_is_due`); a single
+    // increment does not reach it on its own, and this fixture needs the block filed to have
+    // anything for the assertions below to find. Force it the same way every other test in
+    // this tree that needs a counter block on demand does.
+    crate::engine::ALWAYS_WRITE_COUNTER_BLOCK.with(|flag| flag.set(true));
     let wrote = engine.execute(ExecuteRequest {
         shard_id: SHARD,
         command: Command::ControlStateIncrement {
@@ -516,6 +523,7 @@ fn the_stored_image_no_longer_carries_the_control_state_blocks_key() {
             amount: 3,
         },
     });
+    crate::engine::ALWAYS_WRITE_COUNTER_BLOCK.with(|flag| flag.set(false));
     assert!(wrote.status.ok, "the control-state write failed: {}", wrote.status.message);
     engine.flush_shard_index(SHARD);
 
@@ -545,8 +553,14 @@ fn the_stored_image_no_longer_carries_the_control_state_blocks_key() {
         value.get("control_state_blocks").is_none(),
         "the stored image still spells the top-level `control_state_blocks` key. That is the compatibility shim, and the stamp bump in this change is what paid for taking it out; leaving it means the stamp was spent and the cost it was spent on is still being paid."
     );
+    // `bucket_index` is renamed `slot_index` on the wire and is not flattened, so the
+    // consolidated `objects` map lives nested under it rather than at the top level -- the
+    // same move `block_entry_names.rs`'s version-stamp tripwire narrates at its 29 -> 30 bump.
     assert!(
-        value.get("objects").is_some(),
+        value
+            .get("slot_index")
+            .and_then(|slot_index| slot_index.get("objects"))
+            .is_some(),
         "denominator: the consolidated map is absent from the stored image, so the rows have no home at all rather than having moved"
     );
 

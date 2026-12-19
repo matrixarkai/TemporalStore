@@ -1741,11 +1741,12 @@ pub(crate) fn execute_on_shard(
             let object_id = stable_block_object_id(shard_id, "string", &key);
             let routing_bucket =
                 block_routing_bucket(&key, start_routing_bucket, end_routing_bucket);
+            let logical_size = value.len() as u64;
             if let Ok(address) = append_string_value(
                 cache,
                 block_store,
                 shard_id,
-                &value,
+                value,
                 object_id,
                 routing_bucket,
                 async_storage,
@@ -1771,7 +1772,7 @@ pub(crate) fn execute_on_shard(
                 // THE WRITER'S OWN LENGTH, which is the only place it is known. `address`
                 // carries the STORED length, so a denominator taken from the index would be
                 // compressed bytes; this is what the caller handed us, before the codec.
-                shard.set_string_logical_size(key.as_str(), value.len() as u64);
+                shard.set_string_logical_size(key.as_str(), logical_size);
                 mutated = true;
             }
             CommandResponse::Empty
@@ -1781,11 +1782,12 @@ pub(crate) fn execute_on_shard(
             let object_id = stable_block_object_id(shard_id, "string", &key);
             let routing_bucket =
                 block_routing_bucket(&key, start_routing_bucket, end_routing_bucket);
+            let logical_size = value.len() as u64;
             if let Ok(address) = append_string_value(
                 cache,
                 block_store,
                 shard_id,
-                &value,
+                value,
                 object_id,
                 routing_bucket,
                 async_storage,
@@ -1811,7 +1813,7 @@ pub(crate) fn execute_on_shard(
                 // THE WRITER'S OWN LENGTH, which is the only place it is known. `address`
                 // carries the STORED length, so a denominator taken from the index would be
                 // compressed bytes; this is what the caller handed us, before the codec.
-                shard.set_string_logical_size(key.as_str(), value.len() as u64);
+                shard.set_string_logical_size(key.as_str(), logical_size);
                 let expires_at = resolve_now_ms().saturating_add(ttl_ms);
                 crate::engine::set_expiry(shard, key.clone(), expires_at);
                 // This write sets a value AND a deadline. Recording only the block passes a probe
@@ -1892,11 +1894,12 @@ pub(crate) fn execute_on_shard(
                 let object_id = stable_block_object_id(shard_id, "string", &key);
                 let routing_bucket =
                     block_routing_bucket(&key, start_routing_bucket, end_routing_bucket);
+                let logical_size = value.len() as u64;
                 if let Ok(address) = append_string_value(
                     cache,
                     block_store,
                     shard_id,
-                    &value,
+                    value,
                     object_id,
                     routing_bucket,
                     async_storage,
@@ -1922,7 +1925,7 @@ pub(crate) fn execute_on_shard(
                     // THE WRITER'S OWN LENGTH, which is the only place it is known. `address`
                     // carries the STORED length, so a denominator taken from the index would be
                     // compressed bytes; this is what the caller handed us, before the codec.
-                    shard.set_string_logical_size(key.as_str(), value.len() as u64);
+                    shard.set_string_logical_size(key.as_str(), logical_size);
                     if let Some(ttl_ms) = ttl_ms {
                         let expires_at = resolve_now_ms().saturating_add(ttl_ms);
                         crate::engine::set_expiry(shard, key.clone(), expires_at);

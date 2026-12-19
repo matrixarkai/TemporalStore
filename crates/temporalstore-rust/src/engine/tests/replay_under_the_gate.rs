@@ -148,6 +148,7 @@ struct ReplayArm {
 /// Write `MEMBERS` members with the gate in the given state, then reload WITHOUT an unload so the
 /// reload must replay. Returns what came back.
 fn write_then_replay(dir: &std::path::Path, gate_on: bool) -> ReplayArm {
+    let _index_load_path_counts_lock = crate::engine::persistence::index_load_path_counts_test_lock();
     {
         let engine = engine_with_cache(dir, "cache-writer");
         // Held, not set: an assertion below must not leak the gate into the next test.
@@ -466,6 +467,7 @@ struct HashReplayArm {
 /// Write `MEMBERS` fields with the gate in the given state, then reload WITHOUT an unload so the
 /// reload must replay. The hash analogue of `write_then_replay`.
 fn write_then_replay_hash(dir: &std::path::Path, gate_on: bool) -> HashReplayArm {
+    let _index_load_path_counts_lock = crate::engine::persistence::index_load_path_counts_test_lock();
     {
         let engine = engine_with_cache(dir, "cache-writer-hash");
         // NO GATE TO HOLD. `gate_on` is kept as the arm LABEL -- the two arms differ only in what

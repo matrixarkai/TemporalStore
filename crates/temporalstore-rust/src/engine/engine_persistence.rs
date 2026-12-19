@@ -197,6 +197,18 @@ pub fn reset_index_load_path_counts() {
     INDEX_LOADS_UNDECODABLE.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The counters above are process-global, so a test that resets and reads them shares its
+/// window with every other thread in the suite that loads an index at the same moment --
+/// three tests were found asserting a denominator of one and getting two, failing only in a
+/// full suite run (issue #2062). Take this for the whole reset-to-read window rather than
+/// serializing on the counters themselves, which would still let a sibling's load land
+/// between this lock's release and the assertion.
+#[cfg(test)]
+pub(crate) fn index_load_path_counts_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[cfg(test)]
 thread_local! {
     // Report an ambiguous error after the real durable writer has already published.

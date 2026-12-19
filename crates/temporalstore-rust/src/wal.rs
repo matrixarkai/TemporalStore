@@ -636,8 +636,11 @@ pub(crate) fn every_result_can_be_found_again(
     blocks: &[StagedBlock],
 ) -> bool {
     let mut required = outcomes.iter().filter(|item| {
+        // Replay can clear a deadline from the object metadata alone. The
+        // separate string outcome still needs its own recoverable block.
         !item.deleted
             && item.ttl.is_none()
+            && !(item.meta && item.kind == "object" && item.address.is_none())
             && !item.value.as_ref().is_some_and(|value| !value.is_empty())
     });
     let matches = |item: &WalOutcomeItem, block: &StagedBlock| {

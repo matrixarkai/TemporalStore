@@ -1206,13 +1206,19 @@ pub(crate) fn encode_binary_frame_into(
     out.clear();
     let result = crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::LogRecord, || {
         let prepared = prepare(record)?;
-        if !compress_records_enabled() || prepared.parts.len < COMPRESSION_MIN_BYTES {
+        let compression = compress_records_enabled()
+            && prepared.parts.len >= COMPRESSION_MIN_BYTES;
+        let indexed = compression && indexed::eligible(record, prepared.parts.len);
+        if !compression
+            || (!indexed && prepared.parts.len >= 8 * 1024 * 1024
+                && large_string_samples_do_not_shrink(record))
+        {
             return crate::log_framing::encode_framed_into(
                 prepared.payload_len(), |out| prepared.put(record, out), out,
             ).map_err(|err| err.to_string())?;
         }
         let parts = prepared.parts;
-        if indexed::eligible(record, parts.len) {
+        if indexed {
             indexed::encode(record, &parts, out)?;
             crate::log_framing::frame_binary_body_in_place(COMPRESSED_RAW_PAYLOAD_MARKER, out);
             return Ok(());
@@ -1247,6 +1253,40 @@ pub(crate) fn encode_binary_frame_into(
         out.clear();
     }
     result
+}
+
+// Large, data-only string writes can carry high-entropy tensors. Try small windows
+// before spending a full compression pass and a second encode buffer on those records.
+// Indexed frames keep their per-block read path even when their samples do not shrink.
+fn large_string_samples_do_not_shrink(record: &WriteAheadLogRecord) -> bool {
+    const SAMPLE_BYTES: usize = 4 * 1024;
+    if record.command.is_some()
+        || !matches!(record.staged_blocks.len(), 1..=32)
+        || record.staged_blocks.iter().any(|block| block.bytes.len() < 256 * 1024)
+        || !record.outcomes.iter().any(|item| item.kind == "string")
+        || record.outcomes.iter().any(|item| item.kind != "string" && !(item.kind == "object" && item.meta))
+    {
+        return false;
+    }
+    RECORD_COMPRESSOR.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = zstd::bulk::Compressor::new(COMPRESSION_LEVEL).ok();
+        }
+        let Some(compressor) = slot.as_mut() else {
+            return false;
+        };
+        let mut output = [0u8; SAMPLE_BYTES * 2];
+        record.staged_blocks.iter().all(|block| {
+            let last = block.bytes.len() - SAMPLE_BYTES;
+            [0, last / 2, last].into_iter().all(|start| {
+                compressor.compress_to_buffer(
+                    &block.bytes[start..start + SAMPLE_BYTES],
+                    &mut output[..],
+                ).is_ok_and(|written| written >= SAMPLE_BYTES)
+            })
+        })
+    })
 }
 
 fn reserve_encode_capacity(out: &mut Vec<u8>, required: usize) {
