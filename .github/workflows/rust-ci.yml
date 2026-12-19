@@ -801,6 +801,22 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      - name: Finish warm Dump with its known WAL tail
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          logdir=$(mktemp -d)
+          trap 'rm -rf -- "$logdir"' EXIT
+          n=0
+          for t in engine::bucket_dump_manifest_methods::dump_completion_tail_tests::a_warm_nonbulk_dump_finishes_the_owner_without_reading_wal_stats engine::bucket_dump_manifest_methods::dump_completion_tail_tests::a_late_wal_append_does_not_reset_dump_item_accounting
+          do
+            log="$logdir/$n.log"
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee "$log"
+            test "$(grep -Fxc "test $t ... ok" "$log")" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log")" -eq 1
+            n=$((n + 1))
+          done
+          test "$n" -eq 2
       - name: Verify catalog relocation recovery on pull requests
         timeout-minutes: 45
         env:
