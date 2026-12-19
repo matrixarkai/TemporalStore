@@ -179,15 +179,25 @@ fn the_admin_compactions_holds_are_bounded_by_the_rounds_buckets() {
     }
 }
 
-/// PLANT: a round that ignores its bucket cap stops on its bytes only, and at the dense store its
-/// largest hold must then break the bound the guard above holds every round to. If it does not, the
-/// guard cannot tell a round that kept its buckets from one that did not.
+/// PLANT: a round that ignores its bucket cap stops on its OBJECT and BYTE caps instead, which are
+/// real, independent caps and not stand-ins for the one under test -- so this plant neutralises
+/// them too, the same way `a_round_planted_to_ignore_its_objects_breaks_the_bound` below leaves the
+/// bucket cap alone and relies on it to still be the one doing the bounding. Without neutralising
+/// them, the object cap (500) binds first at about 511 entries regardless of the bucket plant, which
+/// is well under this bound and would read as "the guard caught it" when the guard caught nothing:
+/// the round never got the chance to demonstrate growing with the bucket cap gone.
 #[test]
 fn a_round_planted_to_ignore_its_buckets_breaks_the_bound() {
     let planted = &crate::engine::recovery_sweep_compact::ROUND_IGNORES_ITS_BUCKETS_FOR_PLANT;
+    let objects = &crate::engine::recovery_sweep_compact::ROUND_OBJECTS_FOR_TEST;
+    let bytes = &crate::engine::recovery_sweep_compact::ROUND_BYTES_FOR_TEST;
     planted.with(|cell| cell.set(true));
+    objects.with(|cell| cell.set(Some(usize::MAX)));
+    bytes.with(|cell| cell.set(Some(u64::MAX)));
     let holds = std::panic::catch_unwind(|| largest_holds(LARGE));
     planted.with(|cell| cell.set(false));
+    objects.with(|cell| cell.set(None));
+    bytes.with(|cell| cell.set(None));
     let holds = holds.expect("the planted pass failed");
     let per_bucket = LARGE.div_ceil(ROUTING_END as usize + 1);
     let bound = ((ROUND_BUCKETS + 1) * per_bucket * 3 / 2) as u64;

@@ -336,8 +336,8 @@ fn compact_directory_reuses_large_listings_without_retaining_descriptors() {
         let base = index as u64 * 8;
         write_piece_header(&sealed_wal_path(dir.path(), 7, base), base);
     }
-    let previous = wal_segment_pieces(dir.path(), 7);
-    let old_minimum = previous.capacity() * std::mem::size_of::<WalPiece>()
+    let previous = wal_segments(dir.path(), 7);
+    let old_minimum = previous.capacity() * std::mem::size_of::<WalSegment>()
         + previous.iter().map(|piece| piece.path.capacity()).sum::<usize>();
     assert!(old_minimum > DIRECTORY_BYTES, "the full-path control must exceed admission");
     drop(previous);

@@ -281,7 +281,7 @@ fn the_sealed_bytes_are_listed_again_only_when_the_log_directory_changed() {
         assert!(report.dropped_segments > 0, "the trim dropped no sealed piece: {report:?}");
     });
     check("rename", &mut || {
-        let newest = wal_segment_pieces(root.path(), SHARD)
+        let newest = wal_segments(root.path(), SHARD)
             .into_iter()
             .filter(|piece| piece.starts_at.is_some())
             .last()
