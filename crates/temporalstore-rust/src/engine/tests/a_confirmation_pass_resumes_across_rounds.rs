@@ -121,6 +121,10 @@ fn a_pass_spread_over_one_bucket_rounds_names_what_one_call_names() {
 
 #[test]
 fn a_round_whose_pass_is_unfinished_names_nothing_dead() {
+    // DESTROY-BY-COUNTER IS ON BY DEFAULT and short-circuits the per-bucket confirmation pass
+    // this test drives -- the counter path never calls into the resumable, budgeted walk at
+    // all. Disable it for this test so the mechanism under test actually runs.
+    crate::engine::set_slab_destroy_by_counter_for_test(Some(false));
     let dir = tempfile::tempdir().unwrap();
     let engine = populated(dir.path());
     let mut candidates = BTreeSet::new();
@@ -188,6 +192,10 @@ fn purge_in_one_bucket_rounds(engine: &TemporalEngine, quarantined: &BTreeSet<u6
 
 #[test]
 fn an_unfinished_purge_pass_neither_destroys_nor_restores() {
+    // DESTROY-BY-COUNTER IS ON BY DEFAULT and short-circuits the per-bucket confirmation pass
+    // this test drives -- the counter path never calls into the resumable, budgeted walk at
+    // all. Disable it for this test so the mechanism under test actually runs.
+    crate::engine::set_slab_destroy_by_counter_for_test(Some(false));
     let dir = tempfile::tempdir().unwrap();
     let engine = populated(dir.path());
     let quarantined = quarantine_dead(&engine);
@@ -202,6 +210,10 @@ fn an_unfinished_purge_pass_neither_destroys_nor_restores() {
 
 #[test]
 fn every_key_reads_back_after_a_purge_in_one_bucket_rounds_and_a_reopen() {
+    // DESTROY-BY-COUNTER IS ON BY DEFAULT and short-circuits the per-bucket confirmation pass
+    // this test drives -- the counter path never calls into the resumable, budgeted walk at
+    // all. Disable it for this test so the mechanism under test actually runs.
+    crate::engine::set_slab_destroy_by_counter_for_test(Some(false));
     for run in 0..14 {
         let dir = tempfile::tempdir().unwrap();
         let engine = populated(dir.path());
