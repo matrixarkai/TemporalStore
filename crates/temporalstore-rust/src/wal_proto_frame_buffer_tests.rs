@@ -134,3 +134,39 @@ fn binary_frame_buffer_small_growth_stays_below_the_scratch_retention_limit() {
     reserve_encode_capacity(&mut buffer, 720_897);
     assert_eq!(buffer.capacity(), 12 * 64 * 1024);
 }
+
+
+#[test]
+fn large_string_frames_bypass_unproductive_compression() {
+    let _settings = Settings::binary(true);
+    let mut record = record(4, 4 * 1024 * 1024, false);
+    for block in &record.staged_blocks {
+        record.outcomes.push(crate::wal::WalOutcomeItem {
+            kind: "string".into(),
+            object_key: block.object_id.to_string(),
+            element_name: None,
+            object_id: block.object_id,
+            routing_bucket: 0,
+            address: None,
+            value: None,
+            ttl: None,
+            deleted: false,
+            meta: false,
+        });
+    }
+    let mut framed = Vec::new();
+    assert!(large_string_samples_do_not_shrink(&record));
+    encode_binary_frame_into(&record, &mut framed).unwrap();
+    assert!(framed == crate::log_framing::encode_frame(&encode(&record).unwrap()));
+    let decoded = crate::wal::decode_wal_line(&framed).unwrap();
+    assert!(decoded.staged_blocks == record.staged_blocks);
+    assert_eq!(decoded.outcomes, record.outcomes);
+
+    record.staged_blocks[1].bytes.fill(0);
+    assert!(!large_string_samples_do_not_shrink(&record));
+    encode_binary_frame_into(&record, &mut framed).unwrap();
+    assert!(framed.len() < 13 * 1024 * 1024);
+    let decoded = crate::wal::decode_wal_line(&framed).unwrap();
+    assert!(decoded.staged_blocks == record.staged_blocks);
+    assert_eq!(decoded.outcomes, record.outcomes);
+}
