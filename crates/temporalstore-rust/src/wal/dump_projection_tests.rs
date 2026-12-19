@@ -67,7 +67,7 @@ fn unpacked_frame_visits_reuse_the_supplied_allocation_and_keep_exact_bytes() {
         assert_eq!(projected.logical.as_ptr(), pointer);
         assert_eq!(projected.original_bytes().as_ref(), raw);
         assert_eq!(bytes, raw.len() as u64);
-        assert_eq!(crate::log_framing::decode_line(projected.logical()).unwrap(), payload);
+        assert_eq!(crate::log_framing::decode_line(&projected.logical()).unwrap(), payload);
         let mut torn = std::io::Cursor::new(&raw[..raw.len() - 1]);
         assert!(read_reusing(&mut torn, projected.into_reusable_buffer()).unwrap().is_none());
     }
