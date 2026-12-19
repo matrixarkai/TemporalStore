@@ -1097,28 +1097,36 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                 yield {"kind": "set_add", "key": set_key, "member": member}
             return
 
-        members_by_shard: Dict[Union[int, str], List[bytes]] = {}
+        members_by_shard: Dict[Union[int, str], Union[bytes, List[bytes]]] = {}
         for key in unique_keys:
             member = key.encode("utf-8")
             shard = (self._teardown_shard(member) & shard_mask if use_default_sharding
                      else shard_key(config, view_name, key))
             members = members_by_shard.get(shard)
-            if members is None:
-                members_by_shard[shard] = [member]
-            else:
+            if type(members) is list:
                 members.append(member)
+            elif members is None:
+                members_by_shard[shard] = member
+            else:
+                members_by_shard[shard] = [members, member]
         for shard, members in members_by_shard.items():
             key = f"{prefix}{shard:03x}" if use_default_sharding else shard
+            if type(members) is bytes:
+                yield {"kind": "set_add", "key": key, "member": members}
+                continue
+            count = len(members)
             # Bound the combined command even when entity or view names are large.
             available = config.online_store.max_batch_request_bytes - 128 - 12 * len(key)
             member_budget = 2 * max(map(len, members)) + 8
             limit = max(1, min(_MAX_TRACKING_MEMBERS, available // member_budget))
-            for start in range(0, len(members), limit):
-                group = members[start : start + limit]
-                if len(group) == 1:
-                    yield {"kind": "set_add", "key": key, "member": group[0]}
+            if count <= limit:
+                yield {"kind": "set_add_many", "key": key, "members": members}
+                continue
+            for start in range(0, count, limit):
+                if limit == 1 or start + 1 == count:
+                    yield {"kind": "set_add", "key": key, "member": members[start]}
                 else:
-                    yield {"kind": "set_add_many", "key": key, "members": group}
+                    yield {"kind": "set_add_many", "key": key, "members": members[start : start + limit]}
 
     @staticmethod
     def _teardown_shard(member: bytes) -> int:
