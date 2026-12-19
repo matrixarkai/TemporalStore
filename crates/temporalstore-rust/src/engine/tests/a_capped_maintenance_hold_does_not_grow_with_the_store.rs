@@ -184,14 +184,26 @@ fn the_admin_compactions_holds_are_bounded_by_the_rounds_buckets() {
 /// guard cannot tell a round that kept its buckets from one that did not.
 #[test]
 fn a_round_planted_to_ignore_its_buckets_breaks_the_bound() {
-    let planted = &crate::engine::recovery_sweep_compact::ROUND_IGNORES_ITS_BUCKETS_FOR_PLANT;
-    planted.with(|cell| cell.set(true));
-    let holds = std::panic::catch_unwind(|| largest_holds(LARGE));
-    planted.with(|cell| cell.set(false));
-    let holds = holds.expect("the planted pass failed");
+    use crate::engine::recovery_sweep_compact::{
+        ROUND_IGNORES_ITS_BUCKETS_FOR_PLANT, ROUND_IGNORES_ITS_OBJECTS_FOR_PLANT,
+    };
     let per_bucket = LARGE.div_ceil(ROUTING_END as usize + 1);
     let bound = ((ROUND_BUCKETS + 1) * per_bucket * 3 / 2) as u64;
-    let largest = *holds.get("compaction_install").expect("the install took no capped hold");
+    // The object cap stops the dense round before it reaches its bucket cap. Remove that
+    // competing cap in both arms, so only the bucket switch differs; retain the byte cap.
+    let scan = |ignore_buckets| {
+        let old_objects = ROUND_IGNORES_ITS_OBJECTS_FOR_PLANT.with(|cell| cell.replace(true));
+        let old_buckets = ROUND_IGNORES_ITS_BUCKETS_FOR_PLANT.with(|cell| cell.replace(ignore_buckets));
+        let holds = std::panic::catch_unwind(|| largest_holds(LARGE));
+        ROUND_IGNORES_ITS_BUCKETS_FOR_PLANT.with(|cell| cell.set(old_buckets));
+        ROUND_IGNORES_ITS_OBJECTS_FOR_PLANT.with(|cell| cell.set(old_objects));
+        *holds.expect("the bucket-bound pass failed")
+            .get("compaction_install").expect("the install took no capped hold")
+    };
+    let unplanted = scan(false);
+    assert!(unplanted > 0 && unplanted <= bound,
+        "CONTROL: retaining the bucket cap installed {unplanted} entries, expected 1 through {bound}");
+    let largest = scan(true);
     assert!(
         largest > bound,
         "PLANT: a round that ignored its buckets installed {largest} entries, within the {bound} bound"
