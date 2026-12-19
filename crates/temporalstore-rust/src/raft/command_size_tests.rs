@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-//! `command_size_bytes` is the JSON length of a command, counted while it is written.
-//!
-//! The function it replaced built the JSON in a `Vec` to read `.len()`. The count has to be the
-//! same number for every command, not close to it: it is compared with the raft entry limit and
-//! summed into the log-size figures, so a count that disagreed by a byte could split a command
-//! that fit or admit one that did not. The old expression is therefore kept here, as the oracle.
+//! Size accounting for commands subject to the Raft entry limit.
+//! Feast hash writes use the SDK protobuf size. The other commands tested here
+//! keep their JSON size accounting.
 
 use super::*;
 use crate::types::{Command, SequenceFeatureRow};
@@ -44,7 +41,7 @@ fn rows(count: usize, wide: bool) -> Vec<SequenceFeatureRow> {
 }
 
 #[test]
-fn a_counted_command_size_equals_the_length_of_its_json_for_every_shape() {
+fn other_command_sizes_match_their_json_encoding() {
     let commands: Vec<Command> = vec![
         // empty and near-empty
         Command::StringSet { key: String::new(), value: Vec::new() },
@@ -127,4 +124,58 @@ fn the_byte_counter_counts_what_is_written_to_it_across_writes() {
     // text, escaped, plus two quotes.
     assert_eq!(json_size_bytes("a\"b"), serde_json::to_vec("a\"b").unwrap().len() as u64);
     assert_eq!(json_size_bytes(&Vec::<u8>::new()), 2);
+}
+
+#[test]
+fn feast_hash_write_size_matches_protobuf() {
+    for size in [0, 1, 127, 128, 16383, 16384, 30 * 1024] {
+        let key = "véctors".to_owned();
+        let entries = vec![
+            (String::new(), Vec::new()),
+            ("feature".to_owned(), vec![0xff; size]),
+        ];
+        let command = Command::HashMultiSet {
+            key: key.clone(),
+            entries: entries.clone(),
+        };
+        assert_eq!(
+            command_size_bytes(&command),
+            crate::shared_store::command_protobuf_bytes(&command)
+                .unwrap()
+                .len() as u64,
+        );
+        let command = Command::HashMultiSetWithTtl {
+            key: key.clone(),
+            entries: entries.clone(),
+            ttl_ms: 0,
+        };
+        assert_eq!(
+            command_size_bytes(&command),
+            crate::shared_store::command_protobuf_bytes(&command)
+                .unwrap()
+                .len() as u64,
+        );
+        for ttl_ms in [None, Some(0), Some(16384)] {
+            let command = Command::HashMultiSetIfTimestampOlder {
+                key: key.clone(),
+                timestamp_field: "ts".to_owned(),
+                timestamp_seconds: -1,
+                timestamp_nanos: 123,
+                ttl_ms,
+                entries: entries.clone(),
+            };
+            assert_eq!(
+                command_size_bytes(&command),
+                crate::shared_store::command_protobuf_bytes(&command)
+                    .unwrap()
+                    .len() as u64,
+            );
+        }
+    }
+    let command = Command::HashMultiSet {
+        key: "vectors".to_owned(),
+        entries: vec![("feature".to_owned(), vec![0xff; 30 * 1024])],
+    };
+    assert!(json_size_bytes(&command) > 32 * 1024);
+    assert!(split_command_for_raft_limit(command, 32 * 1024).is_ok());
 }

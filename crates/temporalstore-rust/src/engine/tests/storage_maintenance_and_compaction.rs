@@ -417,6 +417,29 @@ fn stale_shard_index_is_refused_rather_than_decoded_with_the_wrong_key_meaning()
 }
 
 #[test]
+fn a_served_index_stamped_newer_than_the_binary_is_refused_not_accepted() {
+    // issue #2051: a one-sided `<` comparison used to admit a disk stamp HIGHER than the
+    // binary's constant, decoding a newer index against an older struct shape. Pin the
+    // direction that matters -- `decode_index_bytes` on a stamp one past the current
+    // constant -- so a future regression back to a one-sided check is caught here.
+    let shard = super::super::state::ShardState::default();
+    let payload = rmp_serde::to_vec_named(&shard).expect("a shard packs");
+    let mut bytes = crate::engine::INDEX_CONTAINER_MAGIC.to_vec();
+    bytes.push(crate::engine::INDEX_CODEC_ZSTD_MSGPACK);
+    let newer_version = super::super::SHARD_INDEX_FORMAT_VERSION + 1;
+    bytes.extend_from_slice(&newer_version.to_be_bytes());
+    bytes.extend_from_slice(
+        &zstd::stream::encode_all(payload.as_slice(), 0).expect("payload compresses"),
+    );
+    let result = crate::engine::decode_index_bytes(&bytes);
+    assert!(
+        result.is_err(),
+        "a served index stamped one past this binary's constant must be refused, not decoded \
+         against the wrong struct shape: got {result:?}"
+    );
+}
+
+#[test]
 fn replicated_execute_selects_sync_async_or_raft_without_restart() {
     let dir = tempfile::tempdir().unwrap();
     let engine = TemporalEngine::with_local_dirs(

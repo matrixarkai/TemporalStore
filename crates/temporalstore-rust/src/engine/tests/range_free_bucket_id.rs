@@ -117,7 +117,6 @@
 //! #1977 both measured. Dropping the stamped copy to save bytes it does not save would also retire
 //! the cross-check that finds the defect class.
 
-use super::*;
 use crate::engine::hashing::{block_routing_bucket, routing_bucket_count, stable_object_hash};
 use crate::block_store::ElementEntry;
 use crate::engine::state::{BlockLookupRef, BucketNode};

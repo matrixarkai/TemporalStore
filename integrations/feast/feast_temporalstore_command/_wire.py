@@ -321,23 +321,38 @@ def _decode_row_error(raw: bytes) -> Dict[str, Any]:
 
 
 def _decode_cells(buf: bytes, start: int, stop: int) -> List[Optional[bytes]]:
-    reader = _Reader(buf, start, stop)
+    reader = None
     cells: List[Optional[bytes]] = []
-    while not reader.done():
-        offset = reader.pos
-        if offset + 1 < stop and buf[offset] == 10 and buf[offset + 1] < 128:
+    offset = start
+    while offset < stop:
+        if offset + 1 < stop and buf[offset] == 10 and (length := buf[offset + 1]) < 128:
             cell_start = offset + 2
-            cell_stop = cell_start + buf[offset + 1]
+            cell_stop = cell_start + length
             if cell_stop > stop:
                 raise WireError("field runs past the end")
-            reader.pos = cell_stop
+            offset = cell_stop
+        elif (
+            offset + 2 < stop and buf[offset] == 10
+            and buf[offset + 1] >= 128 and (high := buf[offset + 2]) < 128
+        ):
+            cell_start = offset + 3
+            cell_stop = cell_start + ((buf[offset + 1] & 127) | (high << 7))
+            if cell_stop > stop:
+                raise WireError("field runs past the end")
+            offset = cell_stop
         else:
+            if reader is None:
+                reader = _Reader(buf, offset, stop)
+            else:
+                reader.pos = offset
             number, wire_type = reader.tag()
             if number != 1:
                 reader.skip(wire_type)
+                offset = reader.pos
                 continue
             _expect(wire_type, 2, number)
             cell_start, cell_stop = reader.span()
+            offset = cell_stop
         size = cell_stop - cell_start
         if size == 0:
             cells.append(None)
@@ -345,6 +360,12 @@ def _decode_cells(buf: bytes, start: int, stop: int) -> List[Optional[bytes]]:
         if 2 <= size <= 129 and buf[cell_start] == 10 and buf[cell_start + 1] == size - 2:
             cells.append(buf[cell_start + 2:cell_stop])
             continue
+        if 131 <= size <= 16386 and buf[cell_start] == 10:
+            # A single value with a two-byte length occupies three header bytes.
+            length = size - 3
+            if buf[cell_start + 1] == (128 | (length & 127)) and buf[cell_start + 2] == length >> 7:
+                cells.append(buf[cell_start + 3:cell_stop])
+                continue
         cell = _Reader(buf, cell_start, cell_stop)
         value: Optional[bytes] = None
         if buf[cell_start] == 10:
@@ -361,6 +382,118 @@ def _decode_cells(buf: bytes, start: int, stop: int) -> List[Optional[bytes]]:
     return cells
 
 
+# HashBatchGetResponse with exactly one successful Status(ok=True, code="ok").
+_OK_GET_PREFIX = b"\x0a\x06\x08\x01\x12\x02ok"
+
+
+def _canonical_message_span(reader: _Reader, tag: int) -> Tuple[int, int]:
+    if reader.done() or reader.buf[reader.pos] != tag:
+        raise WireError("noncanonical projection field")
+    reader.pos += 1
+    length_offset = reader.pos
+    start, end = reader.span()
+    if start - length_offset != max(1, ((end - start).bit_length() + 6) // 7):
+        raise WireError("noncanonical projection length")
+    return start, end
+
+
+def decode_canonical_get_rows(raw: bytes, count: int) -> Optional[List[List[Optional[bytes]]]]:
+    """Copy each value once for canonical successful projection responses."""
+    if not raw.startswith(_OK_GET_PREFIX):
+        return None
+    envelope = _Reader(raw, len(_OK_GET_PREFIX))
+    rows = []
+    try:
+        while not envelope.done() and len(rows) < count:
+            start, end = _canonical_message_span(envelope, 18)
+            row = _Reader(raw, start, end)
+            cells = []
+            while not row.done():
+                start, end = _canonical_message_span(row, 10)
+                if start == end:
+                    cells.append(None)
+                    continue
+                cell = _Reader(raw, start, end)
+                start, end = _canonical_message_span(cell, 10)
+                if not cell.done():
+                    return None
+                cells.append(raw[start:end])
+            rows.append(cells)
+    except WireError:
+        return None
+    return rows if envelope.done() and len(rows) == count else None
+
+
+def _canonical_projection_values(raw: bytes, start: int, end: int) -> Optional[List[Optional[bytes]]]:
+    row = _Reader(raw, start, end)
+    if not raw.startswith(_OK_GET_PREFIX, start, end):
+        return None
+    row.pos += len(_OK_GET_PREFIX)
+    spans = []
+    present = None
+    while not row.done():
+        tag = raw[row.pos]
+        if tag == 26:  # repeated values, field 3
+            spans.append(_canonical_message_span(row, tag))
+        elif tag == 162 and present is None:  # values_present, field 20
+            if row.tag() != (20, 2):
+                return None
+            present = row.bytes_()
+        elif row.tag() == (23, 0) and row.varint() == 5:  # result_kind = VALUES
+            continue
+        else:
+            return None
+    if present is None or len(present) != (len(spans) + 7) // 8:
+        return None
+    return [
+        raw[start:end] if present[i // 8] & (1 << (i % 8)) else None
+        for i, (start, end) in enumerate(spans)
+    ]
+
+
+def decode_canonical_grpc_rows(
+    raw: bytes, count: int, start: int = 0, end: Optional[int] = None,
+) -> Optional[List[List[Optional[bytes]]]]:
+    """Copy values out of a successful BatchExecuteResponse without an intermediate message."""
+    if not raw.startswith(_OK_GET_PREFIX, start, end):
+        return None
+    batch = _Reader(raw, start + len(_OK_GET_PREFIX), end)
+    rows = []
+    try:
+        while not batch.done():
+            if raw[batch.pos] == 24:  # topology_version, field 3
+                batch.pos += 1
+                batch.varint()
+                continue
+            if len(rows) == count:
+                return None
+            start, end = _canonical_message_span(batch, 18)
+            values = _canonical_projection_values(raw, start, end)
+            if values is None:
+                return None
+            rows.append(values)
+    except WireError:
+        return None
+    return rows if len(rows) == count else None
+
+
+def decode_canonical_proxy_rows(raw: bytes, count: int) -> Optional[List[List[Optional[bytes]]]]:
+    """Read a plain successful ProxyStreamEvent without copying its nested batch."""
+    if not raw.startswith(_OK_GET_PREFIX):
+        return None
+    event = _Reader(raw, len(_OK_GET_PREFIX))
+    try:
+        if not event.done() and raw[event.pos] == 16:  # topology_version, field 2
+            event.pos += 1
+            event.varint()
+        start, end = _canonical_message_span(event, 34)  # batch_execute, field 4
+        if event.done():
+            return decode_canonical_grpc_rows(raw, count, start, end)
+    except WireError:
+        return None
+    return None
+
+
 def decode_get_response(raw: bytes) -> Dict[str, Any]:
     """``{"status": {...}, "rows": [[bytes | None, ...], ...], "errors": [{...}, ...]}``.
 
@@ -370,7 +503,23 @@ def decode_get_response(raw: bytes) -> Dict[str, Any]:
     status = _decode_status(b"")
     rows: List[List[Optional[bytes]]] = []
     errors: List[Dict[str, Any]] = []
-    while not reader.done():
+    end = len(raw)
+    while reader.pos < end:
+        offset = reader.pos
+        if raw[offset] == 18:
+            # Canonical row tag. The generic reader still handles other encodings.
+            length_offset = offset + 1
+            if length_offset < end and (size := raw[length_offset]) < 128:
+                start = length_offset + 1
+                stop = start + size
+                if stop > end:
+                    raise WireError("field runs past the end")
+                reader.pos = stop
+            else:
+                reader.pos = length_offset
+                start, stop = reader.span()
+            rows.append(_decode_cells(raw, start, stop))
+            continue
         number, wire_type = reader.tag()
         if number == 1:
             _expect(wire_type, 2, number)

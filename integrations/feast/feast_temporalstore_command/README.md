@@ -35,7 +35,7 @@ an online store, which is the normal arrangement; nothing here replaces
 ## Install and configure
 
 ```bash
-pip install feast 'aiohttp>=3.9,<4'
+pip install feast ./integrations/python-sdk ./integrations/feast
 export PYTHONPATH="$PWD/integrations/feast${PYTHONPATH:+:$PYTHONPATH}"
 ```
 
@@ -47,8 +47,9 @@ registry: data/registry.db
 entity_key_serialization_version: 3
 online_store:
   type: feast_temporalstore_command.TemporalStoreCommandOnlineStore
+  transport: grpc
   host: 127.0.0.1
-  port: 17102
+  port: 17202
   shard_id: 1
   max_batch_commands: 512
   max_async_read_batches: 1
@@ -61,15 +62,24 @@ online_store:
 ```
 
 Bring a single-node TemporalStore up with
-`docker compose -f docker-compose.single-node.yml up`, which serves the command
-surface on port 17102.
+`docker compose -f docker-compose.single-node.yml up`. The datanode serves HTTP
+on port 17102 and gRPC on port 17202 at the same time. Each Feast client chooses
+its transport in `online_store`. The default is `grpc`. For direct HTTP, set
+`transport: http`, `port: 17102`, and the datanode's `shard_id`.
+Both transports use protobuf for reads, writes, history, aggregates and teardown.
+Metadata-routed and proxy-routed tables use gRPC.
+
+Applications can call Feast's public HTTP API through the
+[TemporalStore Feast gateway](../../../README.md#serve-feasts-http-api-through-temporalstore).
+It passes through the installed Feast server's routes, JSON schemas,
+authentication, and HTTP response status codes. The gateway's `/openapi.json`
+describes the endpoints available in that deployment.
 
 Keep your existing Feast entities, feature views, and offline sources; this
 online-store configuration does not register or populate them. Run `feast apply`
 and materialize the selected views before serving. The
 [public API example](../../../README.md#read-features-with-feast) shows synchronous
-and asynchronous reads from a configured Feast repository. MessagePack enables
-the binary transport; it does not change the configured durability policy.
+and asynchronous reads from a configured Feast repository. The binary transport uses the shard's configured durability policy.
 
 ## Why the command surface and not the RESP port
 
@@ -118,7 +128,7 @@ different command counts and storage costs; they are not one benchmark workload.
 | Latest-value latency | Compact reads share the field projection and deduplicate compatible entity plans within a request. Request only the needed features; larger returned values still cost transport and protobuf decoding. |
 | Batch latency versus throughput | Defaults are 512 read commands, 4,096 write commands, and 4 MiB of encoded request data. Smaller batches can reduce work per request while increasing round trips and commit work. A caller batch can span several requests, not one atomic transaction. |
 | Mostly stale writes | Keep `skip_dedup: false`. Eligible routes compare timestamps on the node; adaptive prefetch can skip client feature serialization for rejected rows, at the cost of an extra fresh timestamp read. Augmented and older-node fallbacks have different concurrency guarantees. |
-| History write amplification | `write_feature_history` adds raw series writes; the default integer projection adds numeric series writes too. `compact_numeric_history` avoids the numeric copy but scans retained raw points for numeric windows instead of using that projection's rollup. |
+| History write amplification | `write_feature_history` adds raw series writes; the default integer projection adds numeric series writes too. `compact_numeric_history` avoids the numeric copy. With the shard rollup gate enabled, eligible uncapped sums use an in-memory prefix index on current nodes. |
 | Cleanup amplification | `track_keys_for_teardown` adds tracking writes. TTL or logical deletion does not establish that physical files have been reclaimed; account for maintenance and retained storage separately. |
 | Allocation pressure | Shared projections, request-local planning, binary values, and deferred ownership on eligible conditional writes reduce specific copies. Entity keys, protobuf serialization, response values, and server metadata still allocate. Neither request limits nor payload-cache capacity are process-RSS limits. |
 
@@ -154,6 +164,70 @@ per operation. State whether keys, timestamps, metadata, history copies, trackin
 replication, and maintenance are included. Retained file size is not cumulative
 write amplification, and allocation traffic is not peak resident memory.
 
+On an isolated shard, pass `--arms ts_sync --write-amplification` to
+`integrations/feast/benchmarks/bench_feature_serving.py` to report WAL and block
+counter deltas for the synchronous bulk write window. The denominator is the
+serialized Feast feature values offered across all rows, excluding keys and
+timestamps. This measurement excludes later maintenance, other storage layers,
+and device-level writes.
+Use `--temporalstore-transport http` to repeat the same workload over native
+binary HTTP. In standalone data-only WAL mode, eligible shared unconditional
+hash writes over binary HTTP and acknowledge-only gRPC can remain WAL-resident
+until materialization. Pass `--write-amplification-dump` to add a cumulative
+measurement through a forced shard dump after the serving phases and before
+teardown. The reported byte counters still cover only the WAL and block store.
+
+Pass `--allocation-samples 5` to the same benchmark to sample peak traced Python
+memory for online reads, serving, and a repeat write of the first batch. The
+allocation probes run after the latency and write-counter measurements. They
+measure client Python heap peaks and exclude native allocations and server memory.
+
+Use `integrations/feast/benchmarks/bench_http_gateway.py` with `--direct`,
+`--gateway`, and `--cases` to compare public Feast HTTP operations. The case
+file is a JSON array. Each case supplies `method`, `path`, and expected
+`status`, with optional `json`, `headers`, `match_body`, and `route` (the
+OpenAPI path template for a parameterized URL). Use repeatable requests on an
+isolated Feast project because the benchmark sends each case to both URLs.
+It checks OpenAPI parity, reports operations without success cases, and
+writes JSON Lines with request and decoded response body sizes and latency. With
+`--allocation-samples`, it also reports HTTP client Python heap peaks.
+
+A minimal `cases.json` measures the health route and checks that the body matches.
+
+```json
+[{"method": "GET", "path": "/health", "status": 200, "match_body": true}]
+```
+
+```bash
+python integrations/feast/benchmarks/bench_http_gateway.py \
+  --direct http://127.0.0.1:6566 --gateway http://127.0.0.1:17103 \
+  --cases cases.json --allocation-samples 5
+```
+
+For successful vector-search cases, use a separate environment with Feast
+0.69 and its qdrant extra. Run the vector HTTP fixture with a new directory.
+
+    python integrations/feast/benchmarks/serve_vector_http_fixture.py /tmp/feast-vector-cases
+
+Point the gateway upstream at 127.0.0.1:25023 and pass the generated
+cases.json to the benchmark. The fixture seeds a Qdrant local-mode store and
+uses fixed embeddings to exercise real search results without a remote model.
+
+### Gateway TCP behavior
+
+The gateway enables `TCP_NODELAY` on client and upstream connections. In two
+alternating Linux loopback runs per version, ordinary two-row
+`get-online-features` calls sent 1,286 TCP payload bytes and about eight TCP
+segments in total across both hops, with similar median latency before and
+after the change.
+
+A separate fixture sent six one-byte HTTP chunks spaced 1 ms apart in each
+direction. Median latency fell from about 88 ms to 15 ms, while aggregate TCP
+segments rose from about 32 to 44 per exchange. TCP payload stayed at 620 bytes
+per exchange. These counts came from Linux per-socket TCP counters and exclude
+link-layer bytes. Proxying traffic over real networks can yield different
+segment counts and latencies. [TCP counter results](https://github.com/matrixarkai/TemporalStore/pull/4363#issuecomment-7830299782)
+
 For configuration-specific measurements and reproduction commands, use the
 [benchmark guide](../../../docs/feast_online_store_benchmark.md). Published results
 apply to their recorded workloads; they do not establish that every Feast API is
@@ -161,37 +235,38 @@ faster than another store. Work under qualification is not a shipped guarantee.
 
 ## Reads
 
-`get_online_features_async` and `online_read_async` use pooled native async HTTP
-on supported shared-field read routes. The blocking and async paths share request
-planning, wire encoders, result decoders, and response construction. Reads do not
-occupy one worker thread per socket. Older nodes and source checkouts without
-`aiohttp` retain the blocking-worker fallback; async writes still use workers.
-Response construction above 256 output cells or 256 KiB of projected payload,
-and MessagePack decoding above 1 MiB, run in workers so large replies do not
-monopolize the event loop. Duplicate output positions count toward that budget.
-The configured socket timeout remains a connection/read-inactivity timeout,
-not a new total-duration limit on a progressing large response.
+`get_online_features_async` and `online_read_async` use the provider's async
+protobuf projection over gRPC or native HTTP when available. Older routes can
+fall back to blocking work in a thread. Larger gRPC replies can use a thread
+to decode, and `online_write_batch_async` runs the synchronous writer in a thread.
 
-Large async reads can overlap up to `max_async_read_batches` HTTP batches (range
+In a local test with 32 concurrent readers, the native async projection
+submitted zero Python workers for 384 reads per round. The blocking fallback
+submitted 384. Median round time fell from 160 to 54 ms over HTTP and from
+230 to 163 ms over gRPC. Each read projected eight fields for eight entities.
+
+For native HTTP and async gRPC projection responses of at least 1 MiB (direct
+or metadata-routed, including the proxy shared-projection route),
+the provider can read
+the standard successful protobuf layout directly and copy each returned value
+once. Other layouts and error responses use the generated protobuf decoder.
+In a local decoder benchmark with 48 present values of 64 KiB each, plus empty
+and missing cells, requested allocator bytes fell from 6.30 MB to 3.15 MB per
+response.
+
+Large async reads can overlap up to `max_async_read_batches` projection batches (range
 1 to 32). The default 1 preserves serial dispatch; increase it only when workload
 measurements show a benefit, since parallel requests can contend at a busy node.
 Single-batch reads use a direct path without child tasks or an extra result-list
 copy. Results retain input order, including repeated keys.
-An unknown route is probed with one batch before overlap;
-any successfully decoded batch prevents a later 404 from replaying the request
-through an older route. Pending tasks are cancelled and drained on failure or
-cancellation. In-flight encoded bodies per call stay within
-`max_batch_request_bytes`, with at most one additional encoded batch awaiting
-admission. Replies can still occupy memory for each pending batch; these limits
-are not a response-size or process-memory cap. Writes remain unchanged.
+Set `max_vector_read_batch_commands` to cap the number of unique vector keys per
+precomputed-vector projection. This optional cap works alongside
+`max_batch_commands` and defaults to the existing read batching. A smaller cap
+reduces the amount of vector data held in a single reply and can add RPCs.
 
-Each event loop owns its connection pool, with at most 32 acquired connections.
-Admission across a client is bounded to 256 outstanding native async reads and
-an encoded-body budget of `max(64 MiB, max_batch_request_bytes)`.
-Local admission failures use `async_read_overloaded`. These limits do
-not bound response size or process memory. Cancellation releases admission and
-does not retry the read. Only the two shared-field read routes use this transport;
-writes are never routed through its bounded read-retry policy.
+Pending async batches are cancelled on failure. A running blocking gRPC call
+may continue until its request deadline. Request and concurrency limits do not
+cap response size or process memory.
 
 In an async serving lifecycle, await the provider's `aclose()` before stopping
 its event loops. Synchronous `close()` still closes blocking connections and
@@ -290,7 +365,7 @@ read-then-write concurrency limits.
 timestamp-conditioned rows. Supporting nodes apply at most 64 rows or about
 256 KiB of estimated row data per application slice, then release the engine
 guard so queued projected reads and other batches can run. A single oversized
-row is not split; normal HTTP body and expansion limits still apply. These are
+row is not split; gRPC message and encoded request limits still apply. These are
 work bounds, not process-memory limits or a latency guarantee.
 
 Each row's fields, event timestamp and TTL remain atomic. Different row groups
@@ -300,12 +375,11 @@ requests await a final durability barrier before success is returned. This does
 not enable asynchronous storage or add a durability barrier per slice. It can
 produce more WAL records, so measure appended bytes, records and syncs separately.
 
-Set `interleave_materialization: false` to retain the original atomic batch
-route. Existing data-node routes are unchanged. An unsupported new route falls
-back only after a route-level 404 before an attempted response, and capability
-discovery is cached per client. Application errors, unknown outcomes and errors
-after earlier acknowledged chunks never trigger that fallback. A failed call can
-have a durable prefix; it does not prove that no row was applied.
+With `transport: http`, eligible conditional writes use the interleaved
+protobuf route by default. Set `interleave_materialization: false` to opt into
+the atomic batch route. A route-level 404 falls back to the atomic protobuf
+route for that batch and caches that capability per client. A failed
+call can leave a durable prefix.
 
 Mirrored requests and incompatible storage modes retain their existing path.
 Lifecycle authorization is checked before every slice; row-level quotas,
@@ -351,10 +425,57 @@ needs backfilling before numeric queries can include it.
 For write-heavy history workloads, set `compact_numeric_history: true` alongside
 `write_feature_history: true`. This stores each numeric value only in the raw
 serialized series and sends numeric windows through `FeatureProtoAggQuery`.
-The serving node must support that command; older nodes reject it rather than
-returning a value computed from the wrong encoding. Compact numeric windows
-scan their retained points, whereas the default numeric projection can use
-the aggregate rollup. Keep the default for read-heavy window queries.
+
+In one local gRPC test with synchronous storage, materializing 8,192 integer
+events across 128 entities took 44.6 ms per batch at the median with the
+numeric projection and 33.9 ms with compact history. Through an explicit dump,
+WAL writes totaled 513,253 and 361,170 bytes respectively. Block-store writes
+totaled 748,169 and 535,520 physical bytes. Both layouts returned the expected
+results for 105 aggregate windows.
+
+For materialization batches that interleave repeated entity objects, the
+provider can reuse their encoded keys within the batch. In an isolated
+4,096-row key-planning test for 128 repeated entities, peak Python memory for
+planning fell from about 1.05 MB to 118 KB. Batches of unique entities or
+adjacent repeats showed virtually the same peak as before. A separate HTTP
+materialization run verified identical aggregate results and storage writes.
+
+The protobuf provider builds the latest-value commands that accompany history
+directly from prepared fields and values. For 256-row batches in a local compact
+history fixture, median peak traced Python memory per materialization batch fell
+from about 124 KB to 115 KB over gRPC and from 133 KB to 124 KB over native HTTP.
+Both transports returned the expected results for 105 aggregate windows.
+The serving node must support that command. Current nodes decode single-field
+Int32 and Int64 protobuf values directly during numeric scans. They retain
+protobuf decoding for values with additional fields. With the shard's `control_rollup`
+gate enabled, current nodes lazily build an in-memory prefix index for compact
+`sum` queries that omit the count cap and fit the configured history read bound.
+The first eligible read builds the index from the retained points. Later reads
+reuse it until a write invalidates it. The integer projection uses its existing
+rollup ladder. Other numeric reducers and count-capped sums scan their selected
+points, as do compact sums on nodes that support the query but lack its index.
+When consecutive points share a packed block, current nodes reuse the decoded
+block for the duration of the scan.
+
+In one local Feast gRPC benchmark, a batch of 16 windows over 1,024 compact
+Int64 points went from 283.07 ms to 0.87 ms for minimum and from 281.11 ms to
+0.99 ms for average (median of 10 timed batches). Over the full read loop,
+compressed frame reads fell from 455,392 to 448. Each arm recorded one
+physical block-store read of 3,957 bytes. The result depends on how many
+points share a block and the cache configuration.
+
+Native history range reads apply the requested limit to the timestamp index
+before copying addresses. Unfiltered reads reserve the result buffer from that
+bounded window. In two local runs of 90 verified gRPC reads per limit, datanode
+allocation traffic fell by about 12–13% at 512 points and 15% at 1,024 points.
+Single-point allocations differed by about 2% or less. These figures count
+bytes requested from the allocator, including reallocations.
+
+Existing raw points remain queryable when switching to compact mode. Before
+switching back, rebuild the integer projection for any points written in compact
+mode. Otherwise numeric queries omit those points while `count` still includes
+them from the raw series.
+
 Use `benchmarks/bench_aggregate_serving.py --compact-numeric-history` to
 measure the compact layout explicitly; its JSON report records the selected mode.
 The runner also accepts `--aggregator` for `sum`, `avg`, `min`, `max`, `first`,
@@ -395,7 +516,13 @@ what was written unless something recorded it.
   Teardown pages those sets with exclusive cursors and bounded responses; it
   requires a serving node with `SetScan` support.
   It still costs one extra write per row, so it is off by default.
-* With it off, `teardown` **logs a warning and leaves the rows**. It does not
+* Set `split_latest_teardown_tracking: true` with exact tracking enabled to
+  record new latest-only writes separately. Teardown can skip history deletes
+  for those members. It still checks history for entries from the original
+  tracking sets and writers with history enabled. Current adapters scan both
+  families after the setting is turned off. Use a current adapter to tear down
+  projects that have used this setting.
+* With exact tracking off, `teardown` **logs a warning and leaves the rows**. It does not
   report success for work it did not do. `key_ttl_seconds` expires the latest
   entity hash and, for new history writes, each history series. History TTL
   requires a serving node that supports `FeatureAppendWithTtl`; older nodes
@@ -450,7 +577,7 @@ cd integrations/feast
 # starts its own node from target/release/server, tears it down after
 PYTHONPATH="$PWD" python feast_temporalstore_command/tests/test_feast_api_conformance.py
 # or point at a node you already run -- it must be an EMPTY shard
-TEMPORALSTORE_TEST_ADDR=127.0.0.1:17602 PYTHONPATH="$PWD" python \
+TEMPORALSTORE_TEST_ADDR=127.0.0.1:17602 TEMPORALSTORE_TEST_GRPC_ADDR=127.0.0.1:17202 PYTHONPATH="$PWD" python \
   feast_temporalstore_command/tests/test_feast_api_conformance.py
 ```
 
@@ -551,9 +678,8 @@ anyone reading a latency or bandwidth number off this path:
   encoding time was 55.41 ms versus 273.01 ms for the exact same command set.
 * **Binary batch responses keep byte strings binary.** A measured response
   carrying ten 12 KiB values is 123,551 bytes, versus 164,811 bytes through
-  JSON base64: 25.03% fewer wire bytes. The compatibility routes still encode
-  requests as JSON base64, and the client accepts JSON base64 and the older
-  decimal-array response shape.
+  JSON base64: 25.03% fewer wire bytes. The HTTP comparison uses the compatibility command routes. The Feast
+  online store sends protobuf commands over gRPC.
 
 ## Tests
 
@@ -612,5 +738,6 @@ environment if the metaserver requires authentication.
 
 The shared SDK sends reads and writes directly to the gRPC endpoints
 advertised in the table topology. Use datanodes with checked gRPC requests
-and binary field presence support. The existing host and port settings
-continue to select the HTTP command client when meta_url is omitted.
+and binary field presence support. Omitting `meta_url` selects the configured datanode's protobuf service
+directly. Set `proxy_target` to a gRPC proxy's `host:port` together with
+`meta_url` and `table_name` to send protobuf commands via the proxy.

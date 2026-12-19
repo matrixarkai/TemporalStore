@@ -7357,6 +7357,9 @@ pub(super) fn file_series_blocks_after_write(
     // Internal filing cannot publish/capture an intermediate generation. Empty edits allocate
     // no entries; the first bucket stays inline, including repeated touches. Only a second
     // distinct bucket uses spill storage; partial retirement and fallback share this collector.
+    if dirty && kind == "feature" {
+        super::control_rollup::feature_forget(shard, object_key);
+    }
     let mut changed = SeriesGenerationEdits::default();
     file_series_blocks_after_write_inner(
         shard, shard_id, kind, object_key, published, vacated, dirty,

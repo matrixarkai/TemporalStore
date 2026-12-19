@@ -12,6 +12,13 @@ def test_projection_bitmap_ignores_padding_bits():
     assert decode_values(missing) == [None, None, None]
 
 
+def test_single_projected_value_preserves_empty_and_missing():
+    present = commands.CommandResponse(values=[b""], values_present=b"\xff")
+    missing = commands.CommandResponse(values=[b""], values_present=b"\xfe")
+    assert decode_values(present) == [b""]
+    assert decode_values(missing) == [None]
+
+
 class BinaryResponseTest(unittest.TestCase):
     def test_missing_and_empty_scalar_values_remain_distinct(self):
         self.assertIsNone(decode_value(commands.CommandResponse(value_present=False)))

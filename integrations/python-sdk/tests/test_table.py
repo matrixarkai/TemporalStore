@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
+import asyncio
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from contextlib import ExitStack
 from threading import Barrier, Event
 import unittest
-from unittest.mock import Mock, call, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import grpc
 from temporalstore.v1.temporalstore_pb2_grpc import (
@@ -317,17 +318,75 @@ class TableClientTest(unittest.TestCase):
             keys = [key for pair in zip(routed_keys[73][:2], routed_keys[74][:2]) for key in pair]
             projection = [HashRead(key, ("value",)) for key in keys]
             self.assertEqual(len(projection), 4)
-            for _ in range(2):
-                rows = [decode_values(reply) for reply in table.batch_execute(projection)]
-                self.assertEqual(rows, [[key.encode()] for key in keys])
+            rows = [decode_values(reply) for reply in asyncio.run(table.batch_project_async(projection))]
+            self.assertEqual(rows, [[key.encode()] for key in keys])
+            with patch.object(table, "batch_execute", side_effect=AssertionError("warm projections must stay async")):
+                rows = [decode_values(reply) for reply in asyncio.run(table.batch_project_async(projection))]
+            self.assertEqual(rows, [[key.encode()] for key in keys])
 
-        self.assertEqual([len(service.compact_requests) for service in services], [2, 1])
-        self.assertEqual([len(service.legacy_requests) for service in services], [0, 2])
+            def large_result(keys):
+                reply = DataShard.result(keys)
+                for item in reply.responses:
+                    item.values[0] += b"x" * (600 * 1024)
+                return reply
+
+            def decode_wire(raw, count):
+                parsed = commands.BatchExecuteResponse.FromString(raw)
+                self.assertEqual(len(parsed.responses), count)
+                return [decode_values(item) for item in parsed.responses]
+
+            services[0].result = large_result
+            with patch.object(table, "batch_execute", side_effect=AssertionError("warm projections must stay async")):
+                mixed = asyncio.run(table.batch_project_wire_async(projection, decode_wire))
+            self.assertEqual(
+                [reply if isinstance(reply, list) else decode_values(reply) for reply in mixed],
+                [[key.encode() + (b"x" * (600 * 1024) if index % 2 == 0 else b"")]
+                 for index, key in enumerate(keys)],
+            )
+
+        self.assertEqual([len(service.compact_requests) for service in services], [3, 1])
+        self.assertEqual([len(service.legacy_requests) for service in services], [0, 3])
         for service, shard_id, version in zip(services, (73, 74), (9, 10)):
             request = service.compact_requests[0]
             self.assertEqual((request.shard_id, request.load_version), (shard_id, version))
             self.assertEqual(list(request.keys), routed_keys[shard_id][:2])
             self.assertEqual(list(request.fields), ["value"])
+
+    def test_warm_async_projection_refreshes_on_raft_route_refusal(self):
+        metadata = Mock()
+        metadata.table_topology.return_value = TableTopology("ns", "table", 1, 73, 1, (
+            Shard(73, None, (), 9, "primary", uses_raft_route=True),
+        ))
+        with TableClient(metadata, "ns", "table") as table:
+            table._current_topology()
+            channel = Mock(batch_project_async=AsyncMock(return_value=commands.BatchExecuteResponse(
+                status=commands.Status(code="raft_not_leader"),
+            )))
+            table._channels["primary"] = channel
+            request = [HashRead("entity", ("value",))]
+            expected = [commands.CommandResponse(status=commands.Status(ok=True), values=[b"current"])]
+            with patch.object(table, "batch_execute", return_value=expected) as refresh:
+                self.assertEqual(asyncio.run(table.batch_project_async(request)), expected)
+            channel.batch_project_async.assert_awaited_once()
+            self.assertEqual(channel.batch_project_async.await_args.kwargs["load_version"], 9)
+            refresh.assert_called_once()
+            self.assertEqual(table._expires_at, 0.0)
+
+            class WireChannel:
+                batch_project_wire_async = AsyncMock(return_value=commands.BatchExecuteResponse(
+                    status=commands.Status(code="raft_not_leader"),
+                ).SerializeToString())
+                close = Mock()
+
+            table._current_topology()
+            wire = WireChannel()
+            table._channels["primary"] = wire
+            with patch.object(table, "batch_execute", return_value=expected) as refresh:
+                self.assertEqual(asyncio.run(table.batch_project_wire_async(request, lambda *_: None)), expected)
+            wire.batch_project_wire_async.assert_awaited_once()
+            self.assertEqual(wire.batch_project_wire_async.await_args.kwargs["load_version"], 9)
+            refresh.assert_called_once()
+            self.assertEqual(table._expires_at, 0.0)
 
     def test_checked_shared_projection_and_unimplemented_fallback(self):
         compact_calls = []
@@ -342,6 +401,11 @@ class TableClientTest(unittest.TestCase):
                     context.abort(grpc.StatusCode.UNIMPLEMENTED, "old node")
                 if request.shard_id == 75:
                     context.abort(grpc.StatusCode.UNAVAILABLE, "temporary transport failure")
+                if request.shard_id == 76:
+                    return commands.BatchExecuteResponse(responses=[
+                        commands.CommandResponse(values=[b"x" * (600 * 1024), b""], values_present=b"\x01")
+                        for _ in request.keys
+                    ])
                 return commands.BatchExecuteResponse(responses=[
                     commands.CommandResponse(values=[key.encode(), b""], values_present=b"\x01")
                     for key in request.keys
@@ -408,6 +472,36 @@ class TableClientTest(unittest.TestCase):
                 self.assertEqual(client.batch_execute(74, projection), result)
             self.assertEqual(len(unchecked_calls), 2)
             self.assertEqual(len(unchecked_legacy_calls), 2)
+
+            compact_calls.clear()
+            normal_calls.clear()
+            async_client = stack.enter_context(CommandClient(f"127.0.0.1:{port}"))
+
+            async def read():
+                self.assertEqual(await async_client.batch_project_async(73, projection, load_version=9), result)
+                with self.assertRaises(grpc.RpcError) as error:
+                    await async_client.batch_project_async(75, projection, load_version=10)
+                self.assertEqual(error.exception.code(), grpc.StatusCode.UNAVAILABLE)
+                self.assertEqual(normal_calls, [])
+                for _ in range(2):
+                    self.assertEqual(await async_client.batch_project_async(74, projection, load_version=10), result)
+                with self.assertRaisesRegex(ValueError, "requires read commands"):
+                    await async_client.batch_project_async(74, [commands.Command(string_set=commands.StringSet(key="k"))])
+
+            asyncio.run(read())
+            self.assertEqual([(request.shard_id, request.load_version) for request in compact_calls],
+                             [(73, 9), (75, 10), (74, 10)])
+            self.assertEqual([list(request.commands) for request in normal_calls], [projection, projection])
+            wire_client = stack.enter_context(CommandClient(f"127.0.0.1:{port}"))
+
+            async def read_wire():
+                raw = await wire_client.batch_project_wire_async(76, projection, load_version=9)
+                self.assertIsInstance(raw, bytes)
+                self.assertEqual(len(commands.BatchExecuteResponse.FromString(raw).responses), 2)
+                self.assertEqual(await wire_client.batch_project_wire_async(73, projection, load_version=9), result)
+                self.assertEqual(await wire_client.batch_project_wire_async(74, projection, load_version=10), result)
+
+            asyncio.run(read_wire())
 
     def test_single_shard_insert_keeps_batch_error_for_opted_in_caller(self):
         received = []

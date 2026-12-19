@@ -93,6 +93,21 @@ fn indexed_and_scalar_coverage_agree_on_mixed_and_reordered_batches() {
 }
 
 #[test]
+fn clearing_object_expiry_does_not_require_a_second_staged_block() {
+    let mut value = item(1, None);
+    value.kind = "string".into();
+    let mut clear = item(2, None);
+    clear.kind = "object".into();
+    clear.object_key = value.object_key.clone();
+    clear.meta = true;
+    assert!(every_result_can_be_found_again(
+        &[value.clone(), clear.clone()],
+        &[block(1, None)],
+    ));
+    assert!(!every_result_can_be_found_again(&[value, clear], &[]));
+}
+
+#[test]
 fn indexed_coverage_accepts_whole_objects_and_exact_empty_names() {
     let (mut outcomes, mut blocks) = fixture(512);
     blocks.push(block(900, None));

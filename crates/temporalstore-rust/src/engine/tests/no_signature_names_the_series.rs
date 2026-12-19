@@ -153,17 +153,6 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "engine.rs",
-        "apply_key_states",
-        "A DETECTOR ARTEFACT, NOT A SIGNATURE. The line is a TURBOFISH at a call site --\
-         `apply_key_state_field::<BTreeMap<u64, ElementEntry>, _>(..)` -- which the matcher's\
-         fallback branch reads as a parameter because `apply_key_state_field` is all lowercase\
-         and underscores and is followed by a colon. The type argument has to be named: this map\
-         implements `KeyedState` for two different value types and the call site is what picks\
-         which one. NARROWING THE MATCHER TO EXCLUDE `::<` LINES WOULD RETIRE THIS ENTRY, and\
-         that narrowing is filed as #2172.",
-    ),
-    (
-        "engine.rs",
         "insert_entry",
         "A DESERIALIZER, naming the STORED form, on the path the decode fold never sees.\
          `capture_key_states` writes a `context_events` field into the index-log blobs, and with\
@@ -199,8 +188,13 @@ fn names_the_series_in_a_signature(line: &str) -> bool {
         || trimmed.contains(") -> ")
         || trimmed
             .split_once(':')
-            .is_some_and(|(name, _)| {
-                !name.is_empty()
+            .is_some_and(|(name, rest)| {
+                // A turbofish (`name::<...>`) splits at the SAME first colon a parameter's
+                // `name: Type` does, so the two are indistinguishable by the name alone --
+                // but a turbofish leaves a second `:` immediately after, which a parameter
+                // never does (#2172).
+                !rest.starts_with(':')
+                    && !name.is_empty()
                     && name
                         .trim_start_matches("mut ")
                         .chars()
@@ -400,5 +394,14 @@ fn no_production_signature_names_the_series_representation() {
             "    // target: &mut HashMap<String, BTreeMap<u64, ElementEntry>>,"
         ),
         "a commented-out signature was counted as a live one"
+    );
+
+    // --- CONTROL FOUR: A TURBOFISH IS NOT A SIGNATURE (#2172). A call site that disambiguates
+    // --- which impl it wants is not a function naming the representation in its own signature.
+    assert!(
+        !names_the_series_in_a_signature(
+            "    apply_key_state_field::<BTreeMap<u64, ElementEntry>, _>(state, blob);"
+        ),
+        "a turbofish type argument was counted as a parameter naming the representation"
     );
 }

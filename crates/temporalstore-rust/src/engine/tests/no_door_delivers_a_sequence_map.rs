@@ -160,6 +160,7 @@ fn engine_over_dirs(dir: &std::path::Path, index_subdir: &str) -> (TemporalEngin
 /// A stale-stamped base index carrying the retired map is refused before anything reads it.
 #[test]
 fn door_one_the_base_index_refuses_a_stale_stamp_carrying_the_retired_map() {
+    let _index_load_path_counts_lock = crate::engine::persistence::index_load_path_counts_test_lock();
     let stale = 31u32;
     let image = index_image_carrying("sequences", stale);
     // THE IMAGE IS REFUSED ON ITS HEADER -- so the refusal below is the stamp and not a parse
@@ -486,6 +487,7 @@ fn door_three_the_index_log_fold_cannot_deliver_the_retired_map() {
 /// could be a true statement about a function nothing calls on a path nothing takes.
 #[test]
 fn door_three_control_an_absent_base_index_still_folds_the_log() {
+    let _index_load_path_counts_lock = crate::engine::persistence::index_load_path_counts_test_lock();
     let dir = tempfile::tempdir().expect("tempdir");
     let (engine, index_dir) = engine_over_dirs(dir.path(), "indexes");
     engine.load_shard(SHARD);
