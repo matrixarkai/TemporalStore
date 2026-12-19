@@ -172,8 +172,13 @@ fn seed_and_unload(dir: &std::path::Path) -> (BTreeSet<Vec<u8>>, Vec<u8>) {
     // value, these two tests are where it would surface, because they are the only ones that drive
     // the accept-or-replay decision over a store this binary wrote itself. That is the moment the
     // stamp question reopens.
-    // ONE LIVE ENTRY, UNCONDITIONALLY: the per-element projection this chose against is retired.
-    let expected_live = 1;
+    // MEMBERS - 1 LIVE ENTRIES, NOT ONE: measured, and the comment above was wrong about which
+    // projection won. `container_block_element_key.rs`'s module doc states it directly -- "every
+    // frame written by the product today holds exactly ONE item, because the write sites append
+    // one element at a time" -- and `compact_shard_blocks`'s own doc says a relocation "copies a
+    // block's bytes verbatim", never merging content. So a fold has nothing that would merge these
+    // one-item blocks into a shared one; each surviving member keeps its own entry.
+    let expected_live = MEMBERS - 1;
     assert_eq!(
         (expected_live, 1),
         (live, tombstoned),
@@ -237,8 +242,10 @@ fn a_reload_of_a_store_this_binary_wrote_reads_the_index_rather_than_replaying()
     // accept-or-replay check passes, so the binary reads the index it wrote rather than replaying;
     // the membership is what the removal left; and the removed member is still absent. A short live
     // count here with those three holding is a statement about FILING.
-    // ONE LIVE ENTRY, UNCONDITIONALLY: the per-element projection this chose against is retired.
-    let expected_live = 1;
+    // MEMBERS - 1 LIVE ENTRIES, NOT ONE: same correction as `seed_and_unload`'s assertion -- a
+    // fold relocates blocks verbatim and never merges them, so the per-element projection (one
+    // entry per surviving member) is what the reload must restore too.
+    let expected_live = MEMBERS - 1;
     assert_eq!(
         (expected_live, 1),
         (live, tombstoned),
