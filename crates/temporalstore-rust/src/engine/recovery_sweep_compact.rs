@@ -87,7 +87,8 @@ pub(crate) use compaction_slices::PassSlot;
 pub(crate) use compaction_slices::{SliceProgress, COMPACTION_ROUND_BUCKETS, COMPACTION_ROUND_OBJECTS};
 #[cfg(test)]
 pub(crate) use compaction_slices::{
-    ROUND_IGNORES_ITS_BUCKETS_FOR_PLANT, ROUND_IGNORES_ITS_OBJECTS_FOR_PLANT,
+    ROUND_BYTES_FOR_TEST, ROUND_IGNORES_ITS_BUCKETS_FOR_PLANT, ROUND_IGNORES_ITS_OBJECTS_FOR_PLANT,
+    ROUND_OBJECTS_FOR_TEST,
 };
 #[allow(unused_imports)]
 pub(crate) use compaction_slices::{RelocateCursor, RelocateStep};
