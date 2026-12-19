@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 import asyncio
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 try:
     import temporalstore_sdk
@@ -26,6 +27,302 @@ class TableFeastClientTest(unittest.TestCase):
         constructor.assert_called_once()
         self.assertEqual(constructor.call_args.args[1:3], ("feast", "online"))
 
+    def test_http_compact_projection_validates_before_yielding_rows(self):
+        from feast_temporalstore_command.client import TemporalStoreCommandError
+        from feast_temporalstore_command.table_client import _DirectHttpCommands
+
+        pb = temporalstore_sdk.commands
+        response = pb.HashBatchGetResponse(status=pb.Status(ok=True))
+        row = response.rows.add()
+        row.cells.add(value=b"")
+        row.cells.add()
+        row.cells.add(value=b"\x00\xff")
+        rows = _DirectHttpCommands._iter_decoded_projection(response.SerializeToString(), 1)
+        self.assertEqual(list(rows), [[b"", None, b"\x00\xff"]])
+        with self.assertRaisesRegex(TemporalStoreCommandError, "sent 2 reads"):
+            _DirectHttpCommands._iter_decoded_projection(response.SerializeToString(), 2)
+        response.errors.add(index=0, status=pb.Status(code="offline", message="shard offline"))
+        with self.assertRaisesRegex(TemporalStoreCommandError, "read 0: shard offline"):
+            _DirectHttpCommands._iter_decoded_projection(response.SerializeToString(), 1)
+
+    def test_projection_streaming_uses_the_same_byte_limit_as_transport(self):
+        self.client.max_batch_commands = 4
+        keys = ["first", "clé", "third"]
+        fields = ["view:wide_" + "x" * 90, "view:_ts"]
+        for limit in (1, 250, 4096):
+            with self.subTest(limit=limit):
+                self.client.max_batch_request_bytes = limit
+                groups = list(self.client._projection_groups(keys, fields))
+                self.assertEqual(
+                    self.client.projection_spans_batches(keys, fields), len(groups) > 1
+                )
+        self.assertFalse(self.client.projection_spans_batches(keys[:1], fields))
+        self.assertTrue(self.client.projection_spans_batches(keys * 2, fields))
+
+    def test_narrow_unconditional_write_requests_only_an_acknowledgement(self):
+        from feast_temporalstore_command.table_client import DirectGrpcFeastClient
+
+        pb = temporalstore_sdk.commands
+        with patch("feast_temporalstore_command.table_client.CommandClient") as connect:
+            rpc = connect.return_value
+            rpc.batch_execute.side_effect = [
+                pb.BatchExecuteResponse(status=pb.Status(ok=True), acknowledged_count=2),
+                pb.BatchExecuteResponse(
+                    status=pb.Status(ok=True),
+                    responses=[
+                        pb.CommandResponse(status=pb.Status(ok=True), integer=1),
+                        pb.CommandResponse(status=pb.Status(ok=True), integer=0),
+                    ],
+                ),
+            ]
+            with_client = DirectGrpcFeastClient("localhost", 17202, 1, 4)
+            self.addCleanup(with_client.close)
+            with_client.batch_hash_multi_set(["value"], [("a", [b"x"]), ("b", [b"y"])])
+            self.assertEqual(with_client.batch_hash_timestamp_set(
+                ["value"], "_ts", [("a", 1, 0, [b"x"]), ("b", 1, 0, [b"y"])],
+            ), (1, 1))
+        write, conditional = rpc.batch_execute.call_args_list
+        self.assertTrue(write.kwargs["acknowledge_only"])
+        self.assertFalse(conditional.kwargs["acknowledge_only"])
+
+    def test_direct_http_uses_the_binary_batch_endpoint_for_reads_and_vectors(self):
+        from feast_temporalstore_command.table_client import DirectHttpFeastClient
+
+        pb = temporalstore_sdk.commands
+        client = DirectHttpFeastClient("localhost", 17102, 7, 4)
+        self.addCleanup(client.close)
+        good = pb.Status(ok=True)
+        with patch.object(client._table, "_request_encoded", side_effect=[
+            pb.BatchExecuteResponse(
+                status=good, responses=[pb.CommandResponse(status=good, integer=23)],
+            ).SerializeToString(),
+            pb.BatchWriteOutcome(status=good, applied=1).SerializeToString(),
+        ]) as post:
+            self.assertEqual(client.execute({"kind": "string_len", "key": "row"})["value"], 23)
+            self.assertTrue(client.write_wrapped_hash_field("row", "vector", 2, b"\x00\xff", None))
+        requests = []
+        for call, route in zip(post.call_args_list, ("/batch_execute_protobuf", "/batch_write_protobuf")):
+            path, body, content_type = call.args
+            self.assertEqual((path, content_type), (route, "application/x-protobuf"))
+            frame = pb.BatchExecuteRequest.FromString(body)
+            self.assertEqual(frame.shard_id, 7)
+            requests.append(frame.commands[0])
+        self.assertEqual(requests[0].string_len.key, "row")
+        entry, = requests[1].hash_multi_set.entries
+        self.assertEqual(pb.StringSet.FromString(entry.value).value, b"\x00\xff")
+
+    def test_http_hash_writes_share_fields_and_preserve_conditional_counts(self):
+        from feast_temporalstore_command.client import TemporalStoreCommandError
+        from feast_temporalstore_command.table_client import DirectHttpFeastClient
+
+        pb = temporalstore_sdk.commands
+        client = DirectHttpFeastClient("localhost", 17102, 7, 4)
+        self.addCleanup(client.close)
+        good = pb.Status(ok=True)
+        with patch.object(client._table, "_request_encoded", side_effect=[
+            pb.BatchWriteOutcome(status=good, applied=2).SerializeToString(),
+            pb.BatchConditionalOutcome(status=good, applied=1, skipped=1).SerializeToString(),
+            TemporalStoreCommandError("http_404", "missing"),
+            pb.BatchWriteOutcome(status=good, applied=2).SerializeToString(),
+            pb.BatchWriteOutcome(status=good, applied=2).SerializeToString(),
+        ]) as post:
+            rows = [("a", [b"1"]), ("b", [b"2"])]
+            client.batch_hash_multi_set(["value"], rows, ttl_ms=0)
+            self.assertEqual(client.batch_hash_timestamp_set(
+                ["value"], "time", [("a", 2, 0, [b"1"]), ("b", 1, 0, [b"2"])],
+            ), (1, 1))
+            client.batch_hash_multi_set(["value"], rows, ttl_ms=0)
+            client.batch_hash_multi_set(["value"], rows, ttl_ms=0)
+        calls = [call.args for call in post.call_args_list]
+        self.assertEqual([path for path, _, _ in calls], [
+            "/batch_hash_multi_set_protobuf", "/batch_hash_timestamp_set_protobuf",
+            "/batch_hash_multi_set_protobuf", "/batch_write_protobuf", "/batch_write_protobuf",
+        ])
+        shared = pb.HashBatchSetRequest.FromString(calls[0][1])
+        self.assertTrue(shared.HasField("ttl_ms"))
+        self.assertEqual((shared.shard_id, list(shared.fields), shared.ttl_ms), (7, ["value"], 0))
+
+    def test_http_latest_materialization_falls_back_when_interleaved_route_is_missing(self):
+        from google.protobuf.timestamp_pb2 import Timestamp
+        from feast_temporalstore_command.client import TemporalStoreCommandError
+        from feast_temporalstore_command.table_client import DirectHttpFeastClient
+
+        pb = temporalstore_sdk.commands
+        client = DirectHttpFeastClient("localhost", 17102, 7, 4)
+        self.addCleanup(client.close)
+        stamp = Timestamp(seconds=4)
+        timestamps = {"a": stamp, "b": stamp}
+        values = {key: {"value": stamp} for key in timestamps}
+        outcome = pb.BatchConditionalOutcome(status=pb.Status(ok=True), applied=1, skipped=1).SerializeToString()
+        with patch.object(client._table, "_request_encoded", side_effect=[
+            TemporalStoreCommandError("http_404", "missing"), outcome, outcome,
+        ]) as post:
+            for _ in range(2):
+                self.assertEqual(client.write_latest_projection(
+                    ["_ts", "value"], timestamps, values, conditional=True, ttl_ms=None, interleaved=True,
+                ), 1)
+        self.assertIs(client._interleaved_conditional_write_supported, False)
+        calls = [call.args for call in post.call_args_list]
+        self.assertEqual([path for path, _, _ in calls], [
+            "/batch_hash_timestamp_set_interleaved_protobuf",
+            "/batch_hash_timestamp_set_protobuf",
+            "/batch_hash_timestamp_set_protobuf",
+        ])
+        self.assertEqual(calls[0][1], calls[1][1])
+
+    def test_client_selects_transport_and_respects_explicit_ports(self):
+        from feast_temporalstore_command.online_store import (
+            TemporalStoreCommandOnlineStore, TemporalStoreCommandOnlineStoreConfig,
+        )
+        from feast_temporalstore_command.table_client import DirectGrpcFeastClient, DirectHttpFeastClient
+
+        store = TemporalStoreCommandOnlineStore()
+        self.addCleanup(store.close)
+        config = SimpleNamespace(online_store=TemporalStoreCommandOnlineStoreConfig(transport="http"))
+        client = store._get_client(config)
+        self.assertIsInstance(client, DirectHttpFeastClient)
+        self.assertEqual(client.port, 17102)
+        self.assertIs(store._get_client(config), client)
+        config.online_store = TemporalStoreCommandOnlineStoreConfig()
+        grpc_client = store._get_client(config)
+        self.assertIsInstance(grpc_client, DirectGrpcFeastClient)
+        self.assertEqual(grpc_client.port, 17202)
+        config.online_store = TemporalStoreCommandOnlineStoreConfig(transport="http", port=18082)
+        self.assertEqual(store._get_client(config).port, 18082)
+
+    def test_http_projection_shares_fields_and_caches_a_missing_endpoint(self):
+        from feast_temporalstore_command.client import TemporalStoreCommandError
+        from feast_temporalstore_command.table_client import DirectHttpFeastClient
+        import wire_fixtures
+
+        pb = temporalstore_sdk.commands
+        client = DirectHttpFeastClient("localhost", 17102, 7, 4)
+        self.addCleanup(client.close)
+        keys, fields = ["a", "b"], ["feature", "_ts"]
+        expected = [[b"one", None], [b"", b"timestamp"]]
+        good = pb.Status(ok=True)
+        expanded = pb.BatchExecuteResponse(status=good, responses=[
+            pb.CommandResponse(status=good, values=[b"one", b""], values_present=b"\x01"),
+            pb.CommandResponse(status=good, values=[b"", b"timestamp"], values_present=b"\x03"),
+        ]).SerializeToString()
+
+        with patch.object(client._table, "_request_encoded", side_effect=[
+            wire_fixtures.get_response(expected),
+            TemporalStoreCommandError("http_404", "missing"),
+            expanded,
+            expanded,
+        ]) as post:
+            for _ in range(3):
+                self.assertEqual(client.batch_hash_multi_get(keys, fields), expected)
+        calls = [call.args for call in post.call_args_list]
+        self.assertEqual([path for path, _, _ in calls], [
+            "/batch_hash_multi_get_protobuf", "/batch_hash_multi_get_protobuf",
+            "/batch_execute_protobuf", "/batch_execute_protobuf",
+        ])
+        self.assertEqual(pb.HashBatchGetRequest.FromString(calls[0][1]), pb.HashBatchGetRequest(
+            shard_id=7, keys=keys, fields=fields,
+        ))
+        self.assertTrue(all(content_type == "application/x-protobuf" for _, _, content_type in calls))
+
+    def test_http_async_projection_uses_the_pool_and_awaits_close(self):
+        from feast_temporalstore_command.table_client import DirectHttpFeastClient
+        import wire_fixtures
+
+        pb = temporalstore_sdk.commands
+        client = DirectHttpFeastClient("localhost", 17102, 7, 4)
+        read = AsyncMock(return_value=wire_fixtures.get_response([[b"value"], [None]]))
+        pool = SimpleNamespace(read=read)
+
+        async def run():
+            try:
+                with (
+                    patch.object(client._table, "_get_async_read_transport", return_value=pool),
+                    patch.object(client._table, "_request_encoded", side_effect=AssertionError("blocking HTTP")),
+                ):
+                    self.assertEqual(await client.batch_hash_multi_get_async(["a", "b"], ["f"]), [[b"value"], [None]])
+                    chunks = [rows async for rows in client.iter_projection_batches_async(["a", "b"], ["f"])]
+                    self.assertEqual(chunks, [[[b"value"], [None]]])
+            finally:
+                with patch.object(client._table, "aclose", new_callable=AsyncMock) as close:
+                    await client.aclose()
+                    close.assert_awaited_once()
+
+        asyncio.run(run())
+        self.assertEqual(read.await_count, 2)
+        for call in read.await_args_list:
+            path, body = call.args
+            self.assertEqual(path, "/batch_hash_multi_get_protobuf")
+            self.assertEqual(pb.HashBatchGetRequest.FromString(body), pb.HashBatchGetRequest(
+                shard_id=7, keys=["a", "b"], fields=["f"],
+            ))
+
+    def test_direct_grpc_shard_uses_typed_commands_and_write_acknowledgements(self):
+        from feast_temporalstore_command.table_client import DirectGrpcFeastClient
+
+        pb = temporalstore_sdk.commands
+        with patch("feast_temporalstore_command.table_client.CommandClient") as connect:
+            rpc = connect.return_value
+            rpc.batch_execute.side_effect = [
+                pb.BatchExecuteResponse(status=pb.Status(ok=True), acknowledged_count=1),
+                pb.BatchExecuteResponse(
+                    status=pb.Status(ok=True),
+                    responses=[pb.CommandResponse(status=pb.Status(ok=True), integer=17)],
+                ),
+            ]
+            client = DirectGrpcFeastClient("::1", 17202, 9, 4)
+            self.addCleanup(client.close)
+            client.batch_write([{"kind": "feature_append", "key": "series",
+                                 "points": [{"timestamp_ms": 1, "value": b"v"}]}])
+            self.assertEqual(client.batch_execute([{"kind": "feature_agg_query", "key": "series",
+                                                   "start_ms": 0, "end_ms": 2, "aggregator": "sum"}]),
+                             [{"kind": "aggregate", "value": 17}])
+        connect.assert_called_once_with("[::1]:17202", timeout_seconds=4)
+        write, read = rpc.batch_execute.call_args_list
+        self.assertEqual(write.args[0], 9)
+        self.assertTrue(write.kwargs["acknowledge_only"])
+        self.assertTrue(write.args[1][0].HasField("feature_append"))
+        self.assertFalse(read.kwargs["acknowledge_only"])
+
+    def test_prepared_history_validates_before_dispatch_and_keeps_command_order(self):
+        from feast.protos.feast.types.Value_pb2 import Value
+
+        payload = Value(int64_val=7)
+        latest = [("row", ("f",), [b"latest"])]
+        tracking = [{"kind": "set_add", "key": "tracked", "member": b"row"}]
+        with patch.object(self.client, "_write_commands") as write:
+            with self.assertRaisesRegex(ValueError, "invalid history timestamp"):
+                self.client.write_prepared_history(
+                    latest, ({"raw": [(10, payload)]}, {"number": [(-1, b"7")]}), tracking, 9000,
+                )
+            write.assert_not_called()
+            emitted = []
+            write.side_effect = lambda commands, **kwargs: emitted.extend(commands)
+            self.client.write_prepared_history(
+                latest, ({"raw": [(10, payload), (20, payload)]}, {"number": [(10, b"7")]}),
+                tracking, 9000,
+            )
+        self.assertEqual([command.WhichOneof("kind") for command in emitted], [
+            "hash_multi_set_with_ttl", "feature_append_with_ttl", "feature_append_with_ttl", "set_add",
+        ])
+        latest_write = emitted[0].hash_multi_set_with_ttl
+        self.assertEqual(latest_write.ttl_ms, 9000)
+        self.assertEqual([(entry.field, entry.value) for entry in latest_write.entries], [("f", b"latest")])
+        raw, numeric = [command.feature_append_with_ttl for command in emitted[1:3]]
+        self.assertEqual(raw.ttl_ms, 9000)
+        self.assertEqual([(point.timestamp_ms, point.value) for point in raw.points],
+                         [(10, payload.SerializeToString()), (20, payload.SerializeToString())])
+        self.assertEqual(numeric.points[0].value, b"7")
+
+    def test_proxy_grpc_expands_shared_commands_before_sending(self):
+        from feast_temporalstore_command.table_client import _ProxyGrpcCommands
+
+        with patch("feast_temporalstore_command.table_client.ProxyTableClient") as constructor:
+            table = constructor.return_value
+            table.batch_write_failures.return_value = []
+            adapter = _ProxyGrpcCommands(table)
+            self.assertEqual(list(adapter.batch_write_failures([temporalstore_sdk.DeleteCommand("key", None, 16)])), [])
+            self.assertEqual(next(table.batch_write_failures.call_args.args[0]).feature_delete.key, "key")
+
     def test_history_and_tracking_accept_binary_and_legacy_values(self):
         from feast_temporalstore_command.table_client import _command
 
@@ -43,6 +340,49 @@ class TableFeastClientTest(unittest.TestCase):
                 self.assertEqual([point["value"] for point in points], values)
                 tracking = _command({"kind": "set_add_many", "key": "tracked", "members": values})
                 self.assertEqual(list(tracking.set_add_many.members), [b"", b"\x00\xff"])
+
+    def test_single_history_point_keeps_command_and_timestamp(self):
+        from feast_temporalstore_command.table_client import _command
+
+        point = {"timestamp_ms": 1760000000000, "value": b"\x00\xff"}
+        for kind, extra in (("feature_append", {}), ("feature_append_with_ttl", {"ttl_ms": 60})):
+            expected = temporalstore_sdk.commands.Command(**{
+                kind: {"key": "série", "points": [point], **extra},
+            })
+            for value in (point["value"], "AP8=", [0, 255]):
+                with self.subTest(kind=kind, value=value):
+                    points = [{**point, "value": value}]
+                    document = {"kind": kind, "key": "série", "points": points, **extra}
+                    actual = _command(document)
+                    self.assertEqual(actual.SerializeToString(), expected.SerializeToString())
+                    self.assertEqual(document["points"][0]["value"], value)
+                    with self.assertRaises(ValueError):
+                        _command({**document, "unsupported_field": 1})
+
+    def test_batch_preflights_history_rows_and_retains_validated_values(self):
+        self.client.max_write_batch_commands = 1
+        first = {"kind": "feature_append", "key": "first",
+                 "points": [{"timestamp_ms": 1, "value": b"first"}]}
+        second = {"kind": "feature_append_with_ttl", "key": "second", "ttl_ms": 50,
+                  "points": [{"timestamp_ms": 2, "value": b"second"}]}
+        invalid = {**second, "points": [{"timestamp_ms": -1, "value": b"invalid"}]}
+        with self.assertRaises(ValueError):
+            self.client.batch_write([first, invalid])
+        self.table.batch_execute.assert_not_called()
+
+        writes = []
+        def write(commands):
+            writes.extend(commands)
+            second["points"][0]["value"] = b"changed"
+            return []
+
+        self.table.batch_execute.side_effect = write
+        self.client.batch_write([first, second])
+        self.assertEqual(len(writes), 2)
+        first_append, second_append = writes[0].feature_append, writes[1].feature_append_with_ttl
+        self.assertEqual(first_append.points[0].value, b"first")
+        self.assertEqual(second_append.points[0].value, b"second")
+        self.assertEqual(second_append.ttl_ms, 50)
 
     def test_distributed_table_requires_grpc_metadata(self):
         from feast_temporalstore_command.table_client import TableFeastClient
@@ -140,6 +480,31 @@ class TableFeastClientTest(unittest.TestCase):
         rows = [("first", 10, 1, [b"v"] * 4), ("second", 9, 2, [b"x"] * 4)]
         self.assertEqual(self.client.batch_hash_timestamp_set(fields, "_ts", rows), (1, 1))
 
+    def test_one_aggregate_window_uses_the_direct_unary_rpc(self):
+        from feast_temporalstore_command.client import TemporalStoreCommandError
+        from feast_temporalstore_command.table_client import DirectGrpcFeastClient
+
+        pb = temporalstore_sdk.commands
+        with patch("feast_temporalstore_command.table_client.CommandClient") as connect:
+            rpc = connect.return_value
+            client = DirectGrpcFeastClient("localhost", 17202, 7, 4)
+            self.addCleanup(client.close)
+            rpc.execute.return_value = pb.ExecuteResponse(
+                status=pb.Status(ok=True),
+                response=pb.CommandResponse(status=pb.Status(ok=True), integer=-8),
+            )
+            windows = [("series", "feature_proto_agg_query", 1000, 2000, "sum", None)]
+            self.assertEqual(client.batch_feature_aggregate_windows(windows), [-8])
+            shard, command = rpc.execute.call_args.args
+            self.assertEqual(shard, 7)
+            self.assertEqual(command.feature_proto_agg_query.key, "series")
+            self.assertFalse(command.feature_proto_agg_query.HasField("count"))
+            rpc.batch_execute.assert_not_called()
+
+            rpc.execute.return_value = pb.ExecuteResponse(status=pb.Status(code="unavailable", message="offline"))
+            with self.assertRaisesRegex(TemporalStoreCommandError, "offline"):
+                client.batch_feature_aggregate_windows(windows)
+
     def test_aggregate_preserves_negative_values_and_response_kind(self):
         pb = temporalstore_sdk.commands
         self.table.batch_execute.return_value = [
@@ -159,6 +524,20 @@ class TableFeastClientTest(unittest.TestCase):
         command = self.table.batch_execute.call_args.args[0][0].feature_proto_agg_query
         self.assertEqual(command.key, "series")
         self.assertFalse(command.HasField("count"))
+        self.client.max_batch_commands = 2
+        self.table.batch_execute.return_value = [
+            pb.CommandResponse(status=pb.Status(ok=True), integer=-4),
+            pb.CommandResponse(status=pb.Status(ok=True), integer=0),
+        ]
+        values = self.client.batch_feature_aggregate_windows([
+            ("series", "feature_proto_agg_query", 1000, 2000, "sum", None),
+            ("raw", "feature_agg_query", 1000, 2000, "count", 0),
+        ])
+        self.assertEqual(values, [-4, 0])
+        first, second = self.table.batch_execute.call_args.args[0]
+        self.assertFalse(first.feature_proto_agg_query.HasField("count"))
+        self.assertTrue(second.feature_agg_query.HasField("count"))
+        self.assertEqual((second.feature_agg_query.key, second.feature_agg_query.count), ("raw", 0))
 
 
 @unittest.skipUnless(temporalstore_sdk is not None, "the TemporalStore Python SDK is required")

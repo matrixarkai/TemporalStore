@@ -45,6 +45,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=17999)
+    parser.add_argument("--grpc-port", type=int, default=17202, help="Datanode protobuf command port")
     parser.add_argument("--shard-id", type=int, default=1)
     parser.add_argument("--entities", type=int, default=50_000)
     parser.add_argument("--batch", type=int, default=500)
@@ -82,7 +83,7 @@ def main() -> int:
         online_store={
             "type": "feast_temporalstore_command.TemporalStoreCommandOnlineStore",
             "host": args.host,
-            "port": args.port,
+            "port": args.grpc_port,
             "shard_id": args.shard_id,
             "skip_dedup": True,
             "track_keys_for_teardown": True,

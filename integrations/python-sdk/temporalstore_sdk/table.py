@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Table-scoped data routing through the metaserver."""
 
+import asyncio
 from contextlib import closing, contextmanager, ExitStack
 from itertools import chain, count, islice
 from math import isfinite
@@ -13,7 +14,7 @@ import grpc
 from temporalstore.v1 import temporalstore_pb2 as pb
 
 from .cache_load_wire import LoadReply
-from .cache_wire import BatchCommand, CacheInsert, DeleteCommand, HashRead, HashWrite
+from .cache_wire import BatchCommand, CacheInsert, DeleteCommand, HashRead, HashWrite, WrappedHashField
 from .client import CommandClient, write_outcome_is_unknown
 from .metadata import MetadataClient, MetadataError, RaftPrimaryUnavailable, Shard, TableTopology
 
@@ -140,7 +141,7 @@ class TableClient:
 
     @staticmethod
     def _shard_for_command(topology: TableTopology, command: BatchCommand) -> Shard:
-        if isinstance(command, (CacheInsert, DeleteCommand, HashRead)):
+        if isinstance(command, (CacheInsert, DeleteCommand, HashRead, WrappedHashField)):
             return topology.shard_for_key(command.key)
         if isinstance(command, HashWrite):
             return topology.shard_for_key(command.row.key)
@@ -229,6 +230,123 @@ class TableClient:
                 )
             except (grpc.RpcError, RaftPrimaryUnavailable) as error:
                 response = error
+
+    def _cached_projection_routes(self, commands):
+        # The regular routing lock can be held during a metaserver RPC.
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            if self._closed:
+                raise RuntimeError("table client is closed")
+            with self._route_state_lock:
+                topology = self._topology
+                if topology is None or monotonic() >= self._expires_at:
+                    return None
+            groups = {}
+            for position, command in enumerate(commands):
+                shard = self._shard_for_command(topology, command)
+                group = groups.get(shard)
+                if group is None:
+                    channel = self._channels.get(shard.primary_grpc)
+                    if channel is None:
+                        return None
+                    group = groups[shard] = (channel, [])
+                group[1].append((position, command))
+            return topology, groups
+        finally:
+            self._lock.release()
+
+    async def batch_project_wire_async(self, commands, decode_wire):
+        """Decode large, successful projected rows before merging shard order."""
+        return await self.batch_project_async(commands, _decode_wire=decode_wire)
+
+    async def batch_project_async(self, commands, *, _decode_wire=None):
+        """Use native gRPC completion while table routes and channels are warm."""
+        commands = list(commands)
+        if not all(
+            isinstance(command, HashRead)
+            or isinstance(command, pb.Command) and command.HasField("hash_multi_get")
+            for command in commands
+        ):
+            raise ValueError("async hash projection requires read commands")
+        if not commands:
+            return []
+        deadline = monotonic() + self._timeout
+
+        async def load_or_refresh():
+            return await asyncio.to_thread(
+                self.batch_execute, commands, timeout_seconds=_remaining_batch_timeout(deadline),
+            )
+
+        routes = self._cached_projection_routes(commands)
+        if routes is None:
+            return await load_or_refresh()
+        topology, groups = routes
+        ordered = [None] * len(commands)
+
+        async def read(shard, channel, group):
+            try:
+                project_wire = getattr(type(channel), "batch_project_wire_async", None)
+                project = (
+                    channel.batch_project_wire_async if _decode_wire is not None and project_wire is not None
+                    else channel.batch_project_async
+                )
+                response = await project(
+                    shard.shard_id, (command for _, command in group),
+                    load_version=shard.load_version or None,
+                    timeout_seconds=_remaining_batch_timeout(deadline),
+                )
+            except grpc.RpcError as error:
+                if error.code() == grpc.StatusCode.UNAVAILABLE:
+                    self._invalidate_route(topology)
+                    if shard.uses_raft_route:
+                        return False
+                raise
+            if isinstance(response, bytes):
+                def decode_or_parse():
+                    rows = _decode_wire(response, len(group))
+                    return pb.BatchExecuteResponse.FromString(response) if rows is None else rows
+
+                response = await asyncio.to_thread(decode_or_parse)
+                if isinstance(response, list):
+                    for (position, _), row in zip(group, response, strict=True):
+                        ordered[position] = row
+                    return True
+            statuses = {response.status.code}
+            statuses.update(item.status.code for item in response.responses)
+            if statuses & _ROUTE_ERROR_CODES:
+                self._invalidate_route(topology)
+            if shard.uses_raft_route and statuses & _READ_ROUTE_ERRORS:
+                return False
+            if len(response.responses) != len(group):
+                status = response.status
+                if not status.ok:
+                    raise MetadataError(status.code, status.message)
+                raise MetadataError("invalid_batch", "datanode returned the wrong response count")
+            for (position, _), item in zip(group, response.responses):
+                ordered[position] = item
+            return True
+
+        pending = iter(groups.items())
+        width = _MAX_INFLIGHT_READ_SHARDS if self._parallel_reads else 1
+        while window := list(islice(pending, width)):
+            if len(window) == 1:
+                shard, (channel, group) = window[0]
+                if not await read(shard, channel, group):
+                    return await load_or_refresh()
+                continue
+            tasks = [asyncio.create_task(read(shard, channel, group)) for shard, (channel, group) in window]
+            try:
+                accepted = await asyncio.gather(*tasks)
+            finally:
+                remaining = [task for task in tasks if not task.done()]
+                for task in remaining:
+                    task.cancel()
+                if remaining:
+                    await asyncio.gather(*remaining, return_exceptions=True)
+            if not all(accepted):
+                return await load_or_refresh()
+        return ordered
 
     def batch_execute(
         self, commands: Iterable[BatchCommand], *, timeout_seconds: float | None = None,

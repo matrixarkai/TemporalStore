@@ -20,6 +20,8 @@ def decode_values(response: pb.CommandResponse) -> list[Optional[bytes]]:
     count = len(values)
     if len(bitmap) != (count + 7) // 8:
         raise ValueError("response has an invalid projection presence bitmap")
+    if count == 1:
+        return [values[0] if bitmap[0] & 1 else None]
     mask = (1 << count) - 1
     present = int.from_bytes(bitmap, "little") & mask
     if present == mask:

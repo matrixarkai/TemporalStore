@@ -974,8 +974,13 @@ impl AscendingCursor {
 struct HeldFeatureBlock {
     address: ElementEntry,
     bytes: std::sync::Arc<[u8]>,
-    /// `Some` for a sound ascending binary block; every other shape is read point by point.
-    cursor: Option<AscendingCursor>,
+    cursor: HeldFeatureCursor,
+}
+
+enum HeldFeatureCursor {
+    Unchecked,
+    Ascending(AscendingCursor),
+    PointLookup,
 }
 
 /// Feature points read in order out of the blocks they sit in.
@@ -1020,20 +1025,26 @@ impl FeatureRangeReader {
             let cache_key = self.keys.key(shard_id, address, routing_bucket);
             let bytes =
                 read_block_shared_keyed(cache, block_store, shard_id, address, identity, cache_key)?;
-            let cursor = ascending_cursor(&bytes);
             self.held = Some(HeldFeatureBlock {
                 address: address.clone(),
                 bytes,
-                cursor,
+                cursor: HeldFeatureCursor::Unchecked,
             });
         }
         let held = self.held.as_mut()?;
+        // Log-backed points usually occupy distinct blocks. Read those once and
+        // validate a cursor only when the next lookup reuses the held block.
+        if held_here && matches!(held.cursor, HeldFeatureCursor::Unchecked) {
+            held.cursor = match ascending_cursor(&held.bytes) {
+                Some(cursor) => HeldFeatureCursor::Ascending(cursor),
+                None => HeldFeatureCursor::PointLookup,
+            };
+        }
         match &mut held.cursor {
-            Some(cursor) => cursor.value_at(&held.bytes, timestamp_ms).map(with),
-            None => match feature_point_in_place(&held.bytes, timestamp_ms, with) {
-                PointRead::Found(found) => Some(found),
-                PointRead::Absent | PointRead::Corrupt => None,
-            },
+            HeldFeatureCursor::Ascending(cursor) => {
+                cursor.value_at(&held.bytes, timestamp_ms).map(with)
+            }
+            _ => with_feature_point_value(&held.bytes, timestamp_ms, with),
         }
     }
 }

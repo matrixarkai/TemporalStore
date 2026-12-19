@@ -870,7 +870,7 @@ fn summaries_from_visit_and_facts(
             routing_bucket,
             ..BucketStorageSummary::default()
         });
-        // object_index.len() is the bucket's total object count, not its dirty count;
+        // object_index.object_count() is the bucket's total object count, not its dirty count;
         // assigning it to dirty_object_count double-counted (the dirty_objects loop
         // below is the authoritative per-key dirty tally).
         summary.object_count = object_count;

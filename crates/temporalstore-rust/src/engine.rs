@@ -2321,8 +2321,10 @@ impl TemporalEngine {
                             .get(key.as_str())
                             .map(|series| {
                                 series
-                                    .range(timestamp_range_bounds(*start_ms, *end_ms))
-                                    .take(count.unwrap_or(bound))
+                                    .range_prefix(
+                                        timestamp_range_bounds(*start_ms, *end_ms),
+                                        count.unwrap_or(bound),
+                                    )
                                     .map(|(instant, address)| (instant, address.clone()))
                                     .collect::<Vec<_>>()
                             })
@@ -2354,8 +2356,10 @@ impl TemporalEngine {
                             .get(key.as_str())
                             .map(|series| {
                                 series
-                                    .range(timestamp_range_bounds(*start_ms, *end_ms))
-                                    .take(count.unwrap_or(bound).min(bound))
+                                    .range_prefix(
+                                        timestamp_range_bounds(*start_ms, *end_ms),
+                                        count.unwrap_or(bound).min(bound),
+                                    )
                                     .map(|(instant, address)| (instant, address.clone()))
                                     .collect::<Vec<_>>()
                             })
@@ -2386,8 +2390,10 @@ impl TemporalEngine {
                             .get(key.as_str())
                             .map(|series| {
                                 series
-                                    .range(timestamp_range_bounds(*start_ms, *end_ms))
-                                    .take(*count)
+                                    .range_prefix(
+                                        timestamp_range_bounds(*start_ms, *end_ms),
+                                        *count,
+                                    )
                                     .map(|(instant, address)| (instant, address.clone()))
                                     .collect::<Vec<_>>()
                             })
@@ -2786,6 +2792,7 @@ impl TemporalEngine {
                 rows,
             } => {
                 owner.note_fast_read_recency(routing_bucket, now_ms());
+                let cache = self.cache.for_shard(request.shard_id);
                 if rows {
                     // A SEQUENCE READ: each row is decoded where it sits in the block, and the rows
                     // every filter holds for are answered. The window is capped before the filters,
@@ -2796,7 +2803,7 @@ impl TemporalEngine {
                         .iter()
                         .filter_map(|(instant, address)| {
                             crate::engine::product_model::read_sequence_row_in_place(
-                                &self.cache.for_shard(request.shard_id),
+                                &cache,
                                 &self.block_store,
                                 request.shard_id,
                                 *instant,
@@ -2824,41 +2831,40 @@ impl TemporalEngine {
                 // the blocks each time, as the ordinary path does on a miss.
                 let identity = BlockIdentity::of(request.shard_id, "feature", key, None);
                 let mut reader = crate::engine::packed_blocks::FeatureRangeReader::new();
-                let points = window
-                    .iter()
-                    .filter_map(|(instant, address)| {
-                        let instant = *instant;
-                        reader
-                            .with_point(
-                                &self.cache.for_shard(request.shard_id),
-                                &self.block_store,
-                                request.shard_id,
-                                instant,
-                                address,
-                                identity,
-                                Some(routing_bucket),
-                                |value| match filters {
-                                    None => Some(FeaturePoint {
-                                        timestamp_ms: instant,
-                                        value: value.to_vec(),
-                                    }),
-                                    Some(filters) => {
-                                        let row = crate::engine::decode_or_count_sequence_row(
-                                            instant, value,
-                                        )?;
-                                        filters
-                                            .iter()
-                                            .all(|filter| sequence_filter_matches(&row, filter))
-                                            .then(|| FeaturePoint {
-                                                timestamp_ms: instant,
-                                                value: value.to_vec(),
-                                            })
-                                    }
-                                },
-                            )
-                            .flatten()
-                    })
-                    .collect::<Vec<_>>();
+                let capacity = if filters.is_none() { window.len() } else { 0 };
+                let mut points = Vec::with_capacity(capacity);
+                points.extend(window.iter().filter_map(|(instant, address)| {
+                    let instant = *instant;
+                    reader
+                        .with_point(
+                            &cache,
+                            &self.block_store,
+                            request.shard_id,
+                            instant,
+                            address,
+                            identity,
+                            Some(routing_bucket),
+                            |value| match filters {
+                                None => Some(FeaturePoint {
+                                    timestamp_ms: instant,
+                                    value: value.to_vec(),
+                                }),
+                                Some(filters) => {
+                                    let row = crate::engine::decode_or_count_sequence_row(
+                                        instant, value,
+                                    )?;
+                                    filters
+                                        .iter()
+                                        .all(|filter| sequence_filter_matches(&row, filter))
+                                        .then(|| FeaturePoint {
+                                            timestamp_ms: instant,
+                                            value: value.to_vec(),
+                                        })
+                                }
+                            },
+                        )
+                        .flatten()
+                }));
                 Some(ExecuteResponse {
                     status: Status::ok(),
                     response: CommandResponse::FeaturePoints { points },
@@ -9893,7 +9899,7 @@ fn append_string_value(
     cache: &MultiLayerCache,
     block_store: &BlockStore,
     shard_id: ShardId,
-    bytes: &[u8],
+    bytes: Vec<u8>,
     object_id: u64,
     routing_bucket: u32,
     async_storage: bool,
@@ -9903,7 +9909,7 @@ fn append_string_value(
             cache,
             block_store,
             shard_id,
-            bytes,
+            std::borrow::Cow::Owned(bytes),
             Some(object_id),
             None,
             Some(routing_bucket),
@@ -9945,7 +9951,7 @@ fn append_value_of_object(
             cache,
             block_store,
             shard_id,
-            bytes,
+            std::borrow::Cow::Borrowed(bytes),
             object_id,
             element_name,
             routing_bucket,
@@ -10032,7 +10038,7 @@ fn append_value_inner(
     cache: &MultiLayerCache,
     block_store: &BlockStore,
     shard_id: ShardId,
-    bytes: &[u8],
+    bytes: std::borrow::Cow<'_, [u8]>,
     object_id: Option<u64>,
     element_name: Option<&str>,
     routing_bucket: Option<u32>,
@@ -10062,11 +10068,11 @@ fn append_value_inner(
         // storage manager's reclaim stage moves carried blocks into the block store and drops the
         // registration that pins the log floor.
         if let Some(object_id) = object_id {
-            block_in_wal::stage(object_id, element_name, bytes);
+            block_in_wal::stage(object_id, element_name, &bytes);
         }
         return block_store.append_block_of_object_for_shard(
             shard_id,
-            bytes,
+            &bytes,
             object_id,
             routing_bucket,
             block_ordinal(),
@@ -10075,11 +10081,6 @@ fn append_value_inner(
     // Tickets fit the address word's 32-bit offset. Exhaustion selects the physical append
     // above, without wrapping onto a live frame; recovery raises the counter past retained tickets.
     let address = ElementEntry::try_from_parts(HOT_BLOCK_SLAB_ID, hot_offset.expect("reserved hot offset"), bytes.len() as u64, None, object_id)?;
-    // Put the block aside for this write's record. It is often derived state rather than the
-    // command's own bytes, so the record has to carry it for a read to serve it back.
-    if let Some(object_id) = object_id {
-        block_in_wal::stage(object_id, element_name, bytes);
-    }
     crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::BlockBytes, || {
         let bytes = bytes.to_vec();
         cache.put_memory_only(
@@ -10092,6 +10093,13 @@ fn append_value_inner(
             bytes,
         );
     });
+    // The cache has its copy, so an owned command can hand its payload to the WAL.
+    if let Some(object_id) = object_id {
+        match bytes {
+            std::borrow::Cow::Owned(bytes) => block_in_wal::stage_owned(object_id, element_name, bytes),
+            std::borrow::Cow::Borrowed(bytes) => block_in_wal::stage(object_id, element_name, bytes),
+        }
+    }
     Ok(address)
 }
 

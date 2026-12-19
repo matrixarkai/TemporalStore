@@ -147,6 +147,7 @@ fn planted_arrived(engine: &TemporalEngine) -> bool {
 /// THE BASE-INDEX DOOR IS STAMPED, AND A STALE STAMP KEEPS THE ENTRY OUT.
 #[test]
 fn a_stale_stamped_base_index_does_not_deliver_a_context_node_entry() {
+    let _index_load_path_counts_lock = crate::engine::persistence::index_load_path_counts_test_lock();
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = engine_at(dir.path());
     write_and_flush(&engine);
@@ -178,6 +179,7 @@ fn a_stale_stamped_base_index_does_not_deliver_a_context_node_entry() {
 /// the arm above a statement about the stamp rather than about the plant.
 #[test]
 fn a_current_stamped_base_index_does_deliver_a_context_node_entry() {
+    let _index_load_path_counts_lock = crate::engine::persistence::index_load_path_counts_test_lock();
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = engine_at(dir.path());
     write_and_flush(&engine);

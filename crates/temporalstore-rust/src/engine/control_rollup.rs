@@ -47,6 +47,7 @@ pub(crate) const UNTAGGED_ONLY: &[u64] = &[0];
 pub(crate) struct RollupEntry {
     cells: BTreeMap<CellKey, i64>,
     built_len: usize,
+    pub(super) proto_prefix: Option<Box<[(u64, i64)]>>,
 }
 
 fn bucket_start(ts_ms: u64, width_ms: u64) -> u64 {
@@ -225,7 +226,7 @@ pub(crate) fn record_increment(shard: &mut ShardState, key: &str, bucket_ms: u64
             let cells = shard.control_state().get(key).map(build).unwrap_or_default();
             shard
                 .control_state_rollups_mut()
-                .insert(key.to_string(), RollupEntry { cells, built_len: series_len });
+                .insert(key.to_string(), RollupEntry { cells, built_len: series_len, ..Default::default() });
         }
     }
 }
@@ -253,6 +254,7 @@ pub(crate) fn windowed_sum_series(
             RollupEntry {
                 cells: build(series),
                 built_len: series_len,
+                ..Default::default()
             },
         );
     }
@@ -300,7 +302,9 @@ pub(crate) fn windowed_sum_at(
 
 /// Sum-family windowed aggregate over the feature numeric view (`feature_values`), served by
 /// the same rollup primitive. Callers must have populated `feature_values[key]` first.
-pub(crate) fn feature_windowed_sum(shard: &mut ShardState, key: &str, start_ms: u64, end_ms: u64) -> i64 {
+pub(crate) fn feature_windowed_sum(
+    shard: &mut ShardState, key: &str, start_ms: u64, end_ms: u64,
+) -> i64 {
     let empty_series = BTreeMap::new();
     // Disjoint field borrows, as in `windowed_sum` above and for the same reason.
     let series = super::state::counters_ref(
@@ -314,6 +318,33 @@ pub(crate) fn feature_windowed_sum(shard: &mut ShardState, key: &str, start_ms: 
         .entry(super::state::RollupDomain::Feature)
         .or_default();
     windowed_sum_series(table, series, key, UNTAGGED_ONLY, start_ms, end_ms)
+}
+
+pub(super) fn store_feature_proto_prefix(
+    shard: &mut ShardState,
+    key: String,
+    prefix: Vec<(u64, i64)>,
+) {
+    shard.feature_values_mut().remove(key.as_str());
+    shard.feature_rollups_mut().insert(
+        key,
+        RollupEntry {
+            proto_prefix: Some(prefix.into_boxed_slice()),
+            ..Default::default()
+        },
+    );
+}
+
+pub(super) fn feature_proto_prefix_sum(prefix: &[(u64, i64)], start_ms: u64, end_ms: u64) -> i64 {
+    if start_ms > end_ms {
+        return 0;
+    }
+    let start = prefix.partition_point(|(timestamp, _)| *timestamp < start_ms);
+    let end = prefix.partition_point(|(timestamp, _)| *timestamp <= end_ms);
+    let sum_before = |index: usize| {
+        index.checked_sub(1).map_or(0i64, |previous| prefix[previous].1)
+    };
+    sum_before(end).wrapping_sub(sum_before(start))
 }
 
 /// Drop a feature key's numeric view + rollup (on delete/expire).
@@ -342,6 +373,21 @@ pub(crate) fn clear_all(shard: &mut ShardState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn protobuf_prefix_sums_inclusive_windows() {
+        let prefix = [(10, 3), (20, -2), (u64::MAX, 7)];
+        for (start, end, expected) in [
+            (0, u64::MAX, 7),
+            (10, 10, 3),
+            (11, 19, 0),
+            (11, 20, -5),
+            (21, u64::MAX, 9),
+            (20, 19, 0),
+        ] {
+            assert_eq!(feature_proto_prefix_sum(&prefix, start, end), expected);
+        }
+        assert_eq!(feature_proto_prefix_sum(&[], 0, u64::MAX), 0);
+    }
 
     // NOT MIGRATED, ON PURPOSE: this is the independent oracle the tiled sum is checked against. It
     // must keep the plain `Iterator::sum` so the shared door is compared with, not defined by, it.

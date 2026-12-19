@@ -1032,6 +1032,10 @@ impl<K: RecordedKind> RecordedMap<K> {
     /// Keep the complete selected row, including refs on an element-empty row.
     pub(super) fn capture_for_keys<'a>(&self, keys: impl IntoIterator<Item = &'a str>) -> Self {
         let mut captured = Self::default();
+        // A kind this shard has never written has nothing any key could match: every lookup
+        // below would be an empty-map miss, so skip the walk over `keys` entirely rather than
+        // pay it once per selected key for every container kind a workload does not use.
+        if self.entries.is_empty() { return captured; }
         for key in keys {
             if captured.entries.contains_key(key) { continue; }
             if let Some((canonical, row)) = self.entries.get_key_value(key) {

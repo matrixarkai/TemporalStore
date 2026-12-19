@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::sdk::v1;
+use crate::sdk::v1::proxy_hash_batch_write_request::Write as SharedHashWrite;
 use bytes::Bytes;
 use futures_util::{stream, StreamExt};
 use prost::encoding::{decode_key, decode_varint, skip_field, DecodeContext, WireType};
@@ -82,6 +83,8 @@ pub(crate) struct ProtobufBatchExecuteReply {
     pub responses: Vec<Bytes>,
     #[prost(uint64, tag = "3")]
     pub topology_version: u64,
+    #[prost(uint64, optional, tag = "4")]
+    pub acknowledged_count: Option<u64>,
 }
 
 struct ProtobufShardBatch {
@@ -89,6 +92,44 @@ struct ProtobufShardBatch {
     route: Option<Arc<CachedGrpcPrimaryRoute>>,
     positions: Vec<usize>,
     read_only: bool,
+}
+
+#[derive(Clone, Copy)]
+enum BatchSource<'a> {
+    Commands(&'a [Bytes]),
+    Projection(&'a [String]),
+    HashWrite(&'a SharedHashWrite),
+}
+
+pub(crate) fn encode_legacy_hash_write(write: &SharedHashWrite, index: usize) -> Bytes {
+    use v1::command::Kind;
+    let entries = |fields: &[String], values: &[Vec<u8>]| {
+        fields.iter().cloned().zip(values.iter().cloned())
+            .map(|(field, value)| v1::HashEntry { field, value }).collect()
+    };
+    let kind = match write {
+        SharedHashWrite::Unconditional(write) => {
+            let row = &write.rows[index];
+            let key = row.key.clone();
+            let entries = entries(&write.fields, &row.values);
+            match write.ttl_ms {
+                Some(ttl_ms) => Kind::HashMultiSetWithTtl(v1::HashMultiSetWithTtl { key, entries, ttl_ms }),
+                None => Kind::HashMultiSet(v1::HashMultiSet { key, entries }),
+            }
+        }
+        SharedHashWrite::Conditional(write) => {
+            let row = &write.rows[index];
+            Kind::HashMultiSetIfTimestampOlder(v1::HashMultiSetIfTimestampOlder {
+                key: row.key.clone(),
+                timestamp_field: write.timestamp_field.clone(),
+                timestamp_seconds: row.timestamp_seconds,
+                timestamp_nanos: row.timestamp_nanos,
+                entries: entries(&write.fields, &row.values),
+                ttl_ms: write.ttl_ms,
+            })
+        }
+    };
+    Bytes::from(v1::Command { kind: Some(kind) }.encode_to_vec())
 }
 
 fn length_delimited<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], prost::DecodeError> {
@@ -295,7 +336,7 @@ impl TemporalStoreTable {
             tokio::time::Instant::now() + Duration::from_millis(self.client.inner.options.io_timeout_ms)
         });
         let reply = self
-            .execute_protobuf_batches(&commands, &routing, 0, usize::MAX, false, deadline)
+            .execute_protobuf_batches(BatchSource::Commands(&commands), &routing, 0, usize::MAX, false, deadline, false)
             .await?;
         let responses = reply
             .responses
@@ -498,21 +539,44 @@ impl TemporalStoreTable {
         trace_id: u64,
         response_limit: usize,
         preserve_unrouted_reads: bool,
+        acknowledge_only: bool,
     ) -> Result<ProtobufBatchExecuteReply, ClientError> {
-        self.execute_protobuf_batches(commands, routing, trace_id, response_limit, preserve_unrouted_reads, None)
+        self.execute_protobuf_batches(BatchSource::Commands(commands), routing, trace_id, response_limit, preserve_unrouted_reads, None, acknowledge_only)
             .await
+    }
+
+    pub(crate) async fn execute_routed_protobuf_projection(
+        &self,
+        keys: &[(&str, bool)],
+        fields: &[String],
+        response_limit: usize,
+    ) -> Result<ProtobufBatchExecuteReply, ClientError> {
+        self.execute_protobuf_batches(BatchSource::Projection(fields), keys, 0, response_limit, true, None, false).await
+    }
+
+    pub(crate) async fn execute_routed_protobuf_hash_write(
+        &self,
+        write: &SharedHashWrite,
+        routing: &[(&str, bool)],
+        response_limit: usize,
+        acknowledge_only: bool,
+    ) -> Result<ProtobufBatchExecuteReply, ClientError> {
+        self.execute_protobuf_batches(
+            BatchSource::HashWrite(write), routing, 0, response_limit, true, None, acknowledge_only,
+        ).await
     }
 
     async fn execute_protobuf_batches(
         &self,
-        commands: &[Bytes],
+        source: BatchSource<'_>,
         routing: &[(&str, bool)],
         trace_id: u64,
         response_limit: usize,
         preserve_unrouted_reads: bool,
         deadline: Option<tokio::time::Instant>,
+        acknowledge_only: bool,
     ) -> Result<ProtobufBatchExecuteReply, ClientError> {
-        if commands.is_empty() {
+        if routing.is_empty() {
             return Ok(ProtobufBatchExecuteReply {
                 status: Some(protobuf_status("ok", "")),
                 ..Default::default()
@@ -530,12 +594,12 @@ impl TemporalStoreTable {
         }
         let mut reply = ProtobufBatchExecuteReply {
             status: Some(protobuf_status("ok", "")),
-            responses: vec![Bytes::new(); commands.len()],
+            responses: vec![Bytes::new(); routing.len()],
             ..Default::default()
         };
         let shard_batches = stream::iter(groups).map(|group| async move {
             let mut result = if let Some(route) = &group.route {
-                self.execute_protobuf_shard_batch(route, &group, commands, trace_id)
+                self.execute_protobuf_shard_batch(route, &group, source, trace_id, routing, acknowledge_only)
                     .await
             } else {
                 Ok(ProtobufBatchExecuteReply {
@@ -567,7 +631,7 @@ impl TemporalStoreTable {
                         let Some(route) = group_route else {
                             return Err((ClientError::Status("shard has no gRPC primary".into()), true));
                         };
-                        self.execute_protobuf_shard_batch(&route, &group, commands, trace_id).await
+                        self.execute_protobuf_shard_batch(&route, &group, source, trace_id, routing, acknowledge_only).await
                     }).await;
                     result = attempt.unwrap_or_else(|_| {
                         Err((ClientError::Status("gRPC read deadline expired during leader election".into()), false))
@@ -581,6 +645,8 @@ impl TemporalStoreTable {
         futures_util::pin_mut!(shard_batches);
         let mut response_bytes = 0usize;
         let mut reply_too_large = false;
+        let mut acknowledged = 0usize;
+        let mut success_response = None;
         while let Some((group, result)) = shard_batches.next().await {
             // Drain every dispatched shard even when the aggregate reply cannot
             // fit, so the reply size does not determine which writes execute.
@@ -590,17 +656,38 @@ impl TemporalStoreTable {
             let (status, responses) = match result {
                 Ok(result) => {
                     reply.topology_version = reply.topology_version.max(result.topology_version);
-                    let status = result
-                        .status
-                        .unwrap_or_else(|| incomplete_batch(group.read_only));
-                    let status = if result.responses.len() == group.positions.len()
-                        || (result.responses.is_empty() && !status.ok)
-                    {
-                        status
+                    if let Some(count) = result.acknowledged_count {
+                        if acknowledge_only && count == group.positions.len() as u64
+                            && result.responses.is_empty()
+                            && result.status.as_ref().is_some_and(|status| status.ok)
+                        {
+                            acknowledged += group.positions.len();
+                            // Keep ordered successes available if a different shard refuses.
+                            let success = success_response.get_or_insert_with(|| Bytes::from(
+                                v1::CommandResponse {
+                                    status: Some(protobuf_status("ok", "")),
+                                    ..Default::default()
+                                }.encode_to_vec(),
+                            ));
+                            for index in group.positions {
+                                reply.responses[index] = success.clone();
+                            }
+                            continue;
+                        }
+                        (protobuf_status("write_outcome_unknown", "invalid datanode write acknowledgement"), Vec::new())
                     } else {
-                        incomplete_batch(group.read_only)
-                    };
-                    (status, result.responses)
+                        let status = result
+                            .status
+                            .unwrap_or_else(|| incomplete_batch(group.read_only));
+                        let status = if result.responses.len() == group.positions.len()
+                            || (result.responses.is_empty() && !status.ok)
+                        {
+                            status
+                        } else {
+                            incomplete_batch(group.read_only)
+                        };
+                        (status, result.responses)
+                    }
                 }
                 Err(error) => (
                     protobuf_status(crate::sdk::client_error_code(&error), error.to_string()),
@@ -636,7 +723,13 @@ impl TemporalStoreTable {
                 reply.responses[index] = response;
             }
         }
-        if reply_too_large {
+        if acknowledged == routing.len() {
+            reply.acknowledged_count = Some(acknowledged as u64);
+            reply.responses.clear();
+        } else if reply_too_large || response_bytes.saturating_add(
+            acknowledged.saturating_mul(success_response.as_ref().map_or(0, |success| success.len() + 8))
+        ) > response_limit.saturating_sub(1024) {
+            reply.responses.clear();
             reply.status = Some(protobuf_status(
                 "resource_exhausted",
                 "batch reply exceeds message limit after executing commands",
@@ -735,10 +828,44 @@ impl TemporalStoreTable {
         &self,
         route: &CachedGrpcPrimaryRoute,
         group: &ProtobufShardBatch,
-        commands: &[Bytes],
+        source: BatchSource<'_>,
         trace_id: u64,
+        routing: &[(&str, bool)],
+        acknowledge_only: bool,
     ) -> Result<ProtobufBatchExecuteReply, (ClientError, bool)> {
         let checked = route.route.load_version != 0;
+        if let BatchSource::Projection(fields) = source {
+            let keys = group.positions.iter().map(|&index| routing[index].0.to_owned()).collect();
+            fn status(reply: &ProtobufBatchExecuteReply) -> Option<&v1::Status> {
+                reply.status.as_ref()
+            }
+            let reply = if checked {
+                self.try_send_protobuf(
+                    route,
+                    v1::CheckedHashBatchGetRequest {
+                        shard_id: route.route.shard_id, keys, fields: fields.to_vec(),
+                        load_version: Some(route.route.load_version),
+                    },
+                    "/temporalstore.v1.TemporalStoreService/BatchHashMultiGetChecked",
+                    true, status, true,
+                ).await
+            } else {
+                self.try_send_protobuf(
+                    route,
+                    v1::HashBatchGetRequest { shard_id: route.route.shard_id, keys, fields: fields.to_vec() },
+                    "/temporalstore.v1.TemporalStoreService/BatchHashMultiGet",
+                    true, status, true,
+                ).await
+            }?;
+            if let Some(reply) = reply {
+                return Ok(reply);
+            }
+        }
+        if let BatchSource::HashWrite(write) = source {
+            if let Some(reply) = self.try_send_shared_hash_write(route, group, write, acknowledge_only).await? {
+                return Ok(reply);
+            }
+        }
         let path = if checked {
             "/temporalstore.v1.TemporalStoreService/BatchExecuteChecked"
         } else {
@@ -747,13 +874,36 @@ impl TemporalStoreTable {
         let request = EncodedBatchExecuteRequest {
             shard_id: route.route.shard_id,
             trace_id,
-            commands: group
-                .positions
-                .iter()
-                .map(|&index| commands[index].clone())
-                .collect(),
+            commands: match source {
+                BatchSource::Commands(commands) => group.positions.iter().map(|&index| commands[index].clone()).collect(),
+                BatchSource::HashWrite(write) => group.positions.iter().map(|&index| encode_legacy_hash_write(write, index)).collect(),
+                BatchSource::Projection(fields) => {
+                    let mut command = v1::Command {
+                        kind: Some(v1::command::Kind::HashMultiGet(v1::HashMultiGet {
+                            key: String::new(), fields: fields.to_vec(),
+                        })),
+                    };
+                    group.positions.iter().map(|&index| {
+                        let Some(v1::command::Kind::HashMultiGet(read)) = command.kind.as_mut() else {
+                            unreachable!("command stays a hash projection");
+                        };
+                        routing[index].0.clone_into(&mut read.key);
+                        Bytes::from(command.encode_to_vec())
+                    }).collect()
+                }
+            },
             load_version: checked.then_some(route.route.load_version),
         };
+        if acknowledge_only && !route.write_ack_unsupported.load(Ordering::Relaxed) {
+            if let Some(reply) = self.try_send_protobuf(
+                route, request.clone(),
+                "/temporalstore.v1.TemporalStoreService/BatchExecuteForWrite",
+                false, |reply: &ProtobufBatchExecuteReply| reply.status.as_ref(), true,
+            ).await? {
+                return Ok(reply);
+            }
+            route.write_ack_unsupported.store(true, Ordering::Relaxed);
+        }
         self.send_protobuf(
             route,
             request,
@@ -764,6 +914,51 @@ impl TemporalStoreTable {
         .await
     }
 
+    async fn try_send_shared_hash_write(
+        &self,
+        route: &CachedGrpcPrimaryRoute,
+        group: &ProtobufShardBatch,
+        write: &SharedHashWrite,
+        acknowledge_only: bool,
+    ) -> Result<Option<ProtobufBatchExecuteReply>, (ClientError, bool)> {
+        let unsupported = &route.shared_hash_write_unsupported[usize::from(matches!(write, SharedHashWrite::Conditional(_)))];
+        if unsupported.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let shard_id = route.route.shard_id;
+        let load_version = (route.route.load_version != 0).then_some(route.route.load_version);
+        fn status(reply: &ProtobufBatchExecuteReply) -> Option<&v1::Status> {
+            reply.status.as_ref()
+        }
+        let reply = match write {
+            SharedHashWrite::Unconditional(write) => self.try_send_protobuf(
+                route,
+                v1::SharedHashBatchSetRequest {
+                    shard_id, load_version, acknowledge_only, fields: write.fields.clone(),
+                    rows: group.positions.iter().map(|&index| write.rows[index].clone()).collect(),
+                    ttl_ms: write.ttl_ms,
+                },
+                "/temporalstore.v1.TemporalStoreService/BatchHashMultiSet",
+                false, status, true,
+            ).await?,
+            SharedHashWrite::Conditional(write) => self.try_send_protobuf(
+                route,
+                v1::HashBatchTimestampRequest {
+                    shard_id, load_version, fields: write.fields.clone(),
+                    timestamp_field: write.timestamp_field.clone(),
+                    rows: group.positions.iter().map(|&index| write.rows[index].clone()).collect(),
+                    ttl_ms: write.ttl_ms,
+                },
+                "/temporalstore.v1.TemporalStoreService/BatchHashTimestampSet",
+                false, status, true,
+            ).await?,
+        };
+        if reply.is_none() {
+            unsupported.store(true, Ordering::Relaxed);
+        }
+        Ok(reply)
+    }
+
     async fn send_protobuf<E, D>(
         &self,
         route: &CachedGrpcPrimaryRoute,
@@ -772,6 +967,24 @@ impl TemporalStoreTable {
         read_only: bool,
         status: impl Fn(&D) -> Option<&crate::sdk::v1::Status>,
     ) -> Result<D, (ClientError, bool)>
+    where
+        E: prost::Message + Send + 'static,
+        D: prost::Message + Default + Send + 'static,
+    {
+        self.try_send_protobuf(route, request, path, read_only, status, false)
+            .await
+            .map(|reply| reply.expect("ordinary RPC returns a reply"))
+    }
+
+    async fn try_send_protobuf<E, D>(
+        &self,
+        route: &CachedGrpcPrimaryRoute,
+        request: E,
+        path: &'static str,
+        read_only: bool,
+        status: impl Fn(&D) -> Option<&crate::sdk::v1::Status>,
+        allow_unimplemented: bool,
+    ) -> Result<Option<D>, (ClientError, bool)>
     where
         E: prost::Message + Send + 'static,
         D: prost::Message + Default + Send + 'static,
@@ -801,6 +1014,11 @@ impl TemporalStoreTable {
                 tonic::codec::ProstCodec::<E, D>::default(),
             )
             .await;
+        if allow_unimplemented
+            && response.as_ref().is_err_and(|error| error.code() == tonic::Code::Unimplemented)
+        {
+            return Ok(None);
+        }
         let invalidate = response.as_ref().map_or(true, |reply| {
             status(reply.get_ref()).is_some_and(|status| {
                 matches!(
@@ -815,7 +1033,7 @@ impl TemporalStoreTable {
         if invalidate {
             self.invalidate_grpc_route(&route.route);
         }
-        response.map(tonic::Response::into_inner).map_err(|error| {
+        response.map(|reply| Some(reply.into_inner())).map_err(|error| {
             if read_only {
                 let unavailable = error.code() == tonic::Code::Unavailable;
                 (ClientError::Status(error.to_string()), unavailable)
@@ -995,11 +1213,29 @@ mod tests {
             };
             let response = match request.command {
                 Command::StringSet { key, value } => {
-                    assert_eq!(key, "chunk");
+                    assert!(key == "chunk" || key.starts_with("test-key-"));
+                    if value == b"reject" {
+                        return ExecuteResponse {
+                            status: Status::error("refused", "test refusal"),
+                            response: CommandResponse::Bytes { value: None },
+                        };
+                    }
                     CommandResponse::Bytes { value: Some(value) }
                 }
                 Command::StringLen { .. } => CommandResponse::Integer { value: count },
-                _ => panic!("expected StringSet or StringLen"),
+                Command::HashMultiSetWithTtl { entries, ttl_ms: 0, .. } => {
+                    assert_eq!(entries, [("feature".to_owned(), b"v".to_vec())]);
+                    CommandResponse::Integer { value: 1 }
+                }
+                Command::HashMultiSetIfTimestampOlder {
+                    timestamp_field, timestamp_seconds, timestamp_nanos, entries, ttl_ms, ..
+                } => {
+                    assert_eq!(timestamp_field, "feature");
+                    assert_eq!((timestamp_seconds, timestamp_nanos, ttl_ms), (-3, 7, Some(0)));
+                    assert_eq!(entries, [("feature".to_owned(), b"v".to_vec())]);
+                    CommandResponse::Integer { value: i64::from(request.shard_id == 76) }
+                }
+                _ => panic!("unexpected command"),
             };
             ExecuteResponse {
                 status: Status::ok(),
@@ -1166,7 +1402,7 @@ mod tests {
             .collect();
         let routing = [(keys[1].as_str(), true), (keys[0].as_str(), true)];
         let partial = table
-            .execute_routed_protobuf_batch(&commands, &routing, 0, usize::MAX, true)
+            .execute_routed_protobuf_batch(&commands, &routing, 0, usize::MAX, true, false)
             .await
             .unwrap();
         assert_eq!(partial.status.unwrap().code, "no_grpc_primary");
@@ -1179,12 +1415,12 @@ mod tests {
         assert!(replies[1].status.as_ref().unwrap().ok);
         assert_eq!(replies[1].count, 42);
         assert!(table
-            .execute_routed_protobuf_batch(&commands, &routing, 0, usize::MAX, false)
+            .execute_routed_protobuf_batch(&commands, &routing, 0, usize::MAX, false, false)
             .await
             .is_err());
         let mixed = [(keys[1].as_str(), true), (keys[0].as_str(), false)];
         assert!(table
-            .execute_routed_protobuf_batch(&commands, &mixed, 0, usize::MAX, true)
+            .execute_routed_protobuf_batch(&commands, &mixed, 0, usize::MAX, true, false)
             .await
             .is_err());
         let second_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1220,7 +1456,7 @@ mod tests {
         let routing = [routing[0], routing[1], routing[0], routing[1]];
         *rendezvous.0.lock().unwrap() = Some(0);
         let reply = table
-            .execute_routed_protobuf_batch(&both, &routing, 0, usize::MAX, false)
+            .execute_routed_protobuf_batch(&both, &routing, 0, usize::MAX, false, false)
             .await
             .unwrap();
         assert_eq!(rendezvous.0.lock().unwrap().take(), Some(2));
@@ -1235,8 +1471,68 @@ mod tests {
         dispatched.sort_unstable();
         assert_eq!(dispatched, [(75, 17, 2), (76, 23, 2)]);
 
+        let writes = [(keys[1].as_str(), false), (keys[0].as_str(), false)];
+        let command = |index: usize, value: &[u8]| {
+            Bytes::from(v1::Command {
+                kind: Some(v1::command::Kind::StringSet(v1::StringSet {
+                    key: writes[index].0.to_owned(), value: value.to_vec(), ttl_ms: 0,
+                })),
+            }.encode_to_vec())
+        };
+        let reply = table.execute_routed_protobuf_batch(
+            &[command(0, b"v"), command(1, b"v")], &writes, 0, usize::MAX, true, true,
+        ).await.unwrap();
+        assert_eq!(reply.acknowledged_count, Some(2));
+        assert!(reply.responses.is_empty());
+        let reply = table.execute_routed_protobuf_batch(
+            &[command(0, b"v"), command(1, b"reject")], &writes, 0, usize::MAX, true, true,
+        ).await.unwrap();
+        assert!(reply.acknowledged_count.is_none());
+        let statuses: Vec<_> = reply.responses.into_iter().map(|response| {
+            v1::CommandResponse::decode(response).unwrap().status.unwrap().code
+        }).collect();
+        assert_eq!(statuses, ["ok", "refused"]);
+        let mut dispatched = std::mem::take(&mut *batches.lock().unwrap());
+        dispatched.sort_unstable();
+        assert_eq!(dispatched, [(75, 17, 1), (75, 17, 1), (76, 23, 1), (76, 23, 1)]);
+
+        let shared = SharedHashWrite::Unconditional(v1::SharedHashBatchSetRequest {
+            fields: vec!["feature".to_owned()], ttl_ms: Some(0),
+            rows: writes.iter().map(|(key, _)| v1::HashBatchSetRow {
+                key: (*key).to_owned(), values: vec![b"v".to_vec()],
+            }).collect(),
+            ..Default::default()
+        });
+        let reply = table.execute_routed_protobuf_hash_write(&shared, &writes, usize::MAX, true)
+            .await.unwrap();
+        assert_eq!(reply.acknowledged_count, Some(2));
+        let shared = SharedHashWrite::Conditional(v1::HashBatchTimestampRequest {
+            fields: vec!["feature".to_owned()], timestamp_field: "feature".to_owned(), ttl_ms: Some(0),
+            rows: writes.iter().map(|(key, _)| v1::HashBatchTimestampRow {
+                key: (*key).to_owned(), timestamp_seconds: -3, timestamp_nanos: 7,
+                values: vec![b"v".to_vec()],
+            }).collect(),
+            ..Default::default()
+        });
+        let reply = table.execute_routed_protobuf_hash_write(&shared, &writes, usize::MAX, false)
+            .await.unwrap();
+        assert!(reply.acknowledged_count.is_none());
+        let results: Vec<_> = reply.responses.into_iter().map(|response| {
+            v1::CommandResponse::decode(response).unwrap().integer.unwrap()
+        }).collect();
+        assert_eq!(results, [1, 0]);
+        {
+            let routes = client.inner.grpc_routes.read().unwrap();
+            for route in routes["kvcache/model"].shards.values() {
+                assert!(route.shared_hash_write_unsupported.iter().all(|flag| !flag.load(Ordering::Relaxed)));
+            }
+        }
+        let mut dispatched = std::mem::take(&mut *batches.lock().unwrap());
+        dispatched.sort_unstable();
+        assert_eq!(dispatched, [(75, 17, 1), (75, 17, 1), (76, 23, 1), (76, 23, 1)]);
+
         let oversized = table
-            .execute_routed_protobuf_batch(&both, &routing, 0, 1024, false)
+            .execute_routed_protobuf_batch(&both, &routing, 0, 1024, false, false)
             .await
             .unwrap();
         assert_eq!(oversized.status.unwrap().code, "resource_exhausted");

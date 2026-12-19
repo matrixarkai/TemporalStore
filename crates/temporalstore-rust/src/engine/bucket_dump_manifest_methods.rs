@@ -787,10 +787,16 @@ impl TemporalEngine {
                         .is_some_and(|placement| placement.log_id == retirement.log_id
                             && placement.sequence == retirement.sequence)
                 });
+                // A contended block_store cell is left for a later dump rather than blocked on,
+                // same as the staleness check above: do not touch the shard's own bookkeeping
+                // until the logical-cell side has actually retired, or these registrations would
+                // never be retried.
+                if !block_in_wal::try_retire_unchanged_registrations(&self.block_store, shard_id, &chunk) {
+                    return false;
+                }
                 for retirement in &chunk {
                     shard.wal_resident_blocks.remove(&retirement.folded_key);
                 }
-                block_in_wal::retire_unchanged_registrations(&self.block_store, shard_id, &chunk);
                 true
             });
             if !applied {
@@ -1013,7 +1019,7 @@ impl TemporalEngine {
             if !force_full {
                 // Only capture eligibility falls back. A frame or recipient refusal after
                 // admission propagates, leaving the original dirty work for a retry.
-                if let Ok(capture) = self.capture_retained_string_dump_records_for_owner(&owner, &selected_buckets) {
+                if let Ok(capture) = self.capture_retained_string_dump_records_for_owner(&owner, &selected_buckets, &mut dump_phases) {
                     #[cfg(test)]
                     SELECTED_COMPLETING_CAPTURE_ATTEMPTS.with(|count| count.set(count.get() + 1));
                     return capture.complete_retained_strings(
@@ -3698,18 +3704,18 @@ fn try_pass_lock<T>(slot: &std::sync::Mutex<T>) -> Option<std::sync::MutexGuard<
 }
 
 /// The time one dump spent in each phase, handed to the caller that reports it.
-struct DumpPhases {
+pub(super) struct DumpPhases {
     current: &'static str,
     since: std::time::Instant,
     spent: Vec<(String, u64)>,
 }
 
 impl DumpPhases {
-    fn start() -> Self {
+    pub(super) fn start() -> Self {
         Self { current: "start", since: std::time::Instant::now(), spent: Vec::new() }
     }
 
-    fn enter(&mut self, next: &'static str) {
+    pub(super) fn enter(&mut self, next: &'static str) {
         let now = std::time::Instant::now();
         self.spent.push((phase_key(self.current), now.duration_since(self.since).as_micros() as u64));
         self.current = next;

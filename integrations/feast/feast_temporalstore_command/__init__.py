@@ -7,7 +7,7 @@ Point Feast at it from ``feature_store.yaml``::
     online_store:
       type: feast_temporalstore_command.TemporalStoreCommandOnlineStore
       host: 127.0.0.1
-      port: 17102
+      port: 17202
 
 THE ONLINE-STORE IMPORT IS LAZY, AND THAT IS LOAD-BEARING. ``client`` is pure
 standard library, and its tests are the correctness argument for the wire
