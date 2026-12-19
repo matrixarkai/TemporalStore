@@ -22,8 +22,10 @@ so they are stated here rather than discovered later:
 from __future__ import annotations
 
 import base64
+import binascii
 import http.client
 import json
+from itertools import chain
 import threading
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
@@ -82,7 +84,7 @@ def decode_bytes(value: Union[None, str, Sequence[int]]) -> Optional[bytes]:
     if value is None:
         return None
     if isinstance(value, str):
-        return base64.b64decode(value)
+        return binascii.a2b_base64(value) if type(value) is str else base64.b64decode(value)
     return bytes(value)
 
 
@@ -91,6 +93,20 @@ def _required_binary(value: Any) -> bytes:
     if decoded is None:
         raise TypeError("required byte payload is null")
     return decoded
+
+
+def _history_base64_is_smaller(value: bytes) -> bool:
+    size = len(value)
+    if size == 3 or size >= 5:
+        return True
+    if size == 2 or size == 4:
+        # Base64 wins when decimal bytes need at least two extra digits.
+        extra_digits = 0
+        for byte in value:
+            extra_digits += (byte >= 10) + (byte >= 100)
+            if extra_digits >= 2:
+                return True
+    return False
 
 
 def _json_command(command: Dict[str, Any], history_base64_json: bool = False) -> Dict[str, Any]:
@@ -114,11 +130,11 @@ def _json_command(command: Dict[str, Any], history_base64_json: bool = False) ->
         points = []
         for point in encoded.get("points", []):
             value = _required_binary(point["value"])
-            # At five bytes or more, base64 is smaller even when every decimal
-            # byte would take just one digit.
-            points.append({
-                **point, "value": encode_bytes(value) if history_base64_json and len(value) >= 5 else list(value),
-            })
+            encoded_value = (
+                encode_bytes(value) if history_base64_json and _history_base64_is_smaller(value)
+                else list(value)
+            )
+            points.append({**point, "value": encoded_value})
         encoded["points"] = points
     return encoded
 
@@ -366,9 +382,30 @@ class TemporalStoreClient:
         if not commands:
             return []
         results: List[Dict[str, Any]] = []
-        for chunk, body in self._encoded_batches(commands, self.max_batch_commands):
-            results.extend(self._batch_once_json(chunk, body))
+        for responses in self._iter_batch_responses(commands):
+            results.extend(responses)
         return results
+
+    def _iter_batch_responses(self, commands: List[Dict[str, Any]]) -> Iterator[List[Dict[str, Any]]]:
+        for chunk, body in self._encoded_batches(commands, self.max_batch_commands):
+            yield self._batch_once_json(chunk, body)
+
+    def batch_feature_aggregates(self, commands: List[Dict[str, Any]]) -> List[int]:
+        """Decode aggregate values without retaining prior response batches."""
+        execute = self.batch_execute
+        batches = (
+            self._iter_batch_responses(commands)
+            if getattr(execute, "__func__", None) is TemporalStoreClient.batch_execute
+            else (execute(commands),)
+        )
+        values = []
+        for responses in batches:
+            for response in responses:
+                if response.get("kind") != "aggregate":
+                    raise ValueError("unexpected feature aggregate response")
+                values.append(int(response["value"]))
+            del responses
+        return values
 
     _projection_rows_type = list
 
@@ -382,7 +419,19 @@ class TemporalStoreClient:
         command. A node without the shared-field route falls back once to
         established command batches.
         """
-        return self._projection_rows_type(self._iter_shared_hash_reads(keys, fields))
+        if self._projection_rows_type is not list:
+            return self._projection_rows_type(self._iter_shared_hash_reads(keys, fields))
+        if not keys or self._shared_field_read_supported is False:
+            return list(self._iter_shared_hash_reads(keys, fields))
+
+        binary = False
+
+        def mark_binary():
+            nonlocal binary
+            binary = True
+
+        rows = _BinaryProjectionRows(self._iter_shared_hash_reads(keys, fields, mark_binary=mark_binary))
+        return rows if binary else list(rows)
 
     def iter_hash_multi_get(self, keys: List[str], fields: List[str]) -> Iterator[List[Any]]:
         """Yield validated rows in request order, retaining one decoded batch."""
@@ -391,7 +440,9 @@ class TemporalStoreClient:
         else:
             yield from self._iter_shared_hash_reads(keys, fields)
 
-    def _iter_shared_hash_reads(self, keys: List[str], fields: List[str]) -> Iterator[List[Any]]:
+    def _iter_shared_hash_reads(
+        self, keys: List[str], fields: List[str], *, mark_binary=None,
+    ) -> Iterator[List[Any]]:
         if not keys:
             return
         if self._shared_field_read_supported is not False:
@@ -414,6 +465,8 @@ class TemporalStoreClient:
                 ) from error
             else:
                 self._shared_field_read_supported = True
+                if mark_binary is not None:
+                    mark_binary()
                 return
 
         yield from (
@@ -458,7 +511,7 @@ class TemporalStoreClient:
             raise TemporalStoreCommandError("invalid_binary_response", str(error)) from error
         else:
             self._shared_field_read_supported = True
-            return results
+            return _BinaryProjectionRows(results)
         return await asyncio.to_thread(self.batch_hash_multi_get, keys, fields)
 
     async def _read_hash_batches_async(self, transport, path, batches,
@@ -606,11 +659,38 @@ class TemporalStoreClient:
             if body is not None:
                 yield keys, body
                 return
-        yield from self._chunked_bodies(
-            keys, _wire.encode_get_request(self.shard_id, (), ()), _wire.encode_get_request(0, (), fields),
-            _wire.encode_get_key,
-            self.max_batch_commands,
-        )
+        prefix = _wire.encode_get_request(self.shard_id, (), ())
+        suffix = _wire.encode_get_request(0, (), fields)
+        max_commands = self.max_batch_commands
+        if type(max_commands) is int and 0 < max_commands < len(keys):
+            # One tag, up to ten length bytes, and at most four bytes per character.
+            available = self.max_batch_request_bytes - len(prefix) - len(suffix)
+            max_key_chars = (available // max_commands - 11) // 4
+            if all(type(key) is str and len(key) <= max_key_chars for key in keys):
+                for offset in range(0, len(keys), max_commands):
+                    chunk = keys[offset:offset + max_commands]
+                    yield chunk, b"".join(chain((prefix,), map(_wire.encode_get_key, chunk), (suffix,)))
+                return
+        # A read key always yields one contiguous field. Accumulate it directly
+        # and slice the original keys only when a request boundary is reached.
+        encode_key = _wire.encode_get_key
+        suffix_size = len(suffix)
+        start = 0
+        body = bytearray(prefix)
+        for index, key in enumerate(keys):
+            encoded = encode_key(key)
+            if index > start and (
+                index - start >= max_commands
+                or len(body) + len(encoded) + suffix_size > self.max_batch_request_bytes
+            ):
+                body.extend(suffix)
+                yield keys[start:index], body
+                start = index
+                body = bytearray(prefix)
+            body.extend(encoded)
+        if start < len(keys):
+            body.extend(suffix)
+            yield keys[start:], body
 
     def batch_hash_multi_set(
         self,
@@ -878,13 +958,12 @@ class TemporalStoreClient:
             + b',"commands":['
         )
         body = bytearray(prefix)
+        encode = json.JSONEncoder(separators=(",", ":")).encode
         for command in commands:
             # Keep the exact encoding used for the request. Long feature values
             # dominate the body; encoding them again while building the envelope
             # doubles client CPU and temporary memory for no change on the wire.
-            encoded = json.dumps(
-                _json_command(command, self._history_base64_json), separators=(",", ":")
-            ).encode("utf-8")
+            encoded = encode(_json_command(command, self._history_base64_json)).encode("utf-8")
             if chunk and (
                 len(chunk) >= max_commands
                 or len(body) + 1 + len(encoded) + 2

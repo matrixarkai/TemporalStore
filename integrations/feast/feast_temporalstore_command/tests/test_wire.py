@@ -51,6 +51,22 @@ def encode_timestamp_rows(rows):
 
 
 class RequestEncodingTest(unittest.TestCase):
+    def test_canonical_projection_decoder_preserves_values_and_falls_back(self):
+        from temporalstore_sdk import commands as pb
+
+        response = pb.HashBatchGetResponse(status=pb.Status(ok=True, code="ok"))
+        row = response.rows.add()
+        row.cells.add()
+        row.cells.add(value=b"")
+        row.cells.add(value=b"v" * (1024 * 1024))
+        raw = response.SerializeToString()
+        self.assertEqual(_wire.decode_canonical_get_rows(raw, 1), [[None, b"", b"v" * (1024 * 1024)]])
+        self.assertIsNone(_wire.decode_canonical_get_rows(raw, 2))
+        self.assertIsNone(_wire.decode_canonical_get_rows(raw[:-1], 1))
+        self.assertIsNone(_wire.decode_canonical_get_rows(raw + b"\x20\x01", 1))
+        response.errors.add(status=pb.Status(code="row_error"))
+        self.assertIsNone(_wire.decode_canonical_get_rows(response.SerializeToString(), 1))
+
     def test_a_read_request_is_the_schemas_encoding(self):
         body = _wire.encode_get_request(7, ["a", "bb"], ["f1", "f2"])
         self.assertEqual(body.hex(), GET_REQUEST)
@@ -103,6 +119,37 @@ class RequestEncodingTest(unittest.TestCase):
 
 
 class ResponseDecodingTest(unittest.TestCase):
+    def test_canonical_proxy_projection_preserves_nested_values_and_route_fallback(self):
+        from temporalstore_sdk import commands as pb
+
+        status = pb.Status(ok=True, code="ok")
+        event = pb.ProxyStreamEvent(status=status, topology_version=7)
+        event.batch_execute.status.CopyFrom(status)
+        event.batch_execute.responses.add(
+            status=status, result_kind=pb.COMMAND_RESULT_KIND_VALUES,
+            values=[b"", b"ignored", b"x" * (1024 * 1024)], values_present=b"\x05",
+        )
+        raw = event.SerializeToString()
+        self.assertEqual(_wire.decode_canonical_proxy_rows(raw, 1), [[b"", None, b"x" * (1024 * 1024)]])
+        self.assertIsNone(_wire.decode_canonical_proxy_rows(raw[:-1], 1))
+        event.route_refreshes.append("table")
+        self.assertIsNone(_wire.decode_canonical_proxy_rows(event.SerializeToString(), 1))
+
+    def test_canonical_grpc_projection_preserves_bitmap_and_falls_back(self):
+        from temporalstore_sdk import commands as pb
+
+        status = pb.Status(ok=True, code="ok")
+        response = pb.BatchExecuteResponse(status=status, topology_version=7)
+        response.responses.add(
+            status=status, result_kind=pb.COMMAND_RESULT_KIND_VALUES,
+            values=[b"", b"ignored", b"x" * (1024 * 1024)], values_present=b"\x05",
+        )
+        wire = response.SerializeToString()
+        self.assertEqual(_wire.decode_canonical_grpc_rows(wire, 1), [[b"", None, b"x" * (1024 * 1024)]])
+        self.assertIsNone(_wire.decode_canonical_grpc_rows(wire, 2))
+        self.assertIsNone(_wire.decode_canonical_grpc_rows(wire[:-1], 1))
+        response.acknowledged_count = 1
+        self.assertIsNone(_wire.decode_canonical_grpc_rows(response.SerializeToString(), 1))
     def test_a_read_response_keeps_missing_and_empty_cells_apart(self):
         decoded = _wire.decode_get_response(bytes.fromhex(GET_RESPONSE))
         self.assertEqual(decoded["status"], {"ok": True, "code": "ok", "message": ""})
@@ -175,10 +222,28 @@ class ResponseDecodingTest(unittest.TestCase):
                 with self.assertRaises(_wire.WireError):
                     _wire.decode_get_response(body)
 
+    def test_response_row_accepts_canonical_and_long_varint_tags(self):
+        row = _wire._bytes_field(1, _wire._bytes_field(1, b"value"))
+        canonical = _wire._bytes_field(2, row)
+        extended = b"\x92\x00" + canonical[1:]
+        self.assertEqual(_wire.decode_get_response(canonical + extended)["rows"], [[b"value"], [b"value"]])
+        for truncated in (b"\x12", b"\x12\x7f" + row, b"\x92\x00"):
+            with self.subTest(truncated=truncated), self.assertRaises(_wire.WireError):
+                _wire.decode_get_response(truncated)
+
     def test_get_request_lengths_count_utf8_bytes(self):
         names = ["", "x" * 127, "é" * 64]
         expected = b"".join(_wire._text_field(number, name) for number in (2, 3) for name in names)
         self.assertEqual(_wire.encode_get_request(0, names, names), expected)
+
+    def test_projection_cells_decode_across_two_byte_length_boundaries(self):
+        field = _wire._bytes_field
+        values = [b"x" * size for size in (125, 126, 127, 128, 129, 258, 4096, 16380, 16383, 16384)]
+        row = b"".join(field(1, field(1, value)) for value in values)
+        self.assertEqual(_wire.decode_get_response(field(2, row))["rows"], [values])
+        for malformed in (b"\x0a\x80\x01", field(1, b"\x0a\x80\x01") + b"x"):
+            with self.subTest(malformed=malformed), self.assertRaises(_wire.WireError):
+                _wire.decode_get_response(field(2, malformed))
 
     def test_cell_framing_preserves_missing_empty_and_last_value(self):
         field = _wire._bytes_field

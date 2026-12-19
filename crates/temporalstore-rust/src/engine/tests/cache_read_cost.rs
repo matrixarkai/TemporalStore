@@ -613,8 +613,17 @@ fn every_production_cache_read_is_charged_to_the_read_class() {
             files += 1;
             let joined = join_method_chains(&text);
             lines += joined.len();
+            // A FILE CAN BE PRODUCTION AND STILL CARRY A `#[cfg(test)]` ITEM, which the file-level
+            // filter above cannot see -- it only tells a whole file from another whole file. This
+            // walks the same text a second time to name the line ranges a `#[cfg(test)]` item
+            // owns, so a read inside one of those is skipped by ITEM rather than kept because its
+            // FILE happened not to match `/tests/` or `tests.rs`.
+            let cfg_test_ranges = cfg_test_item_line_ranges(&text);
             for (index, (number, content)) in joined.iter().enumerate() {
                 if !names_a_cache_read(content) {
+                    continue;
+                }
+                if cfg_test_ranges.iter().any(|(start, end)| *number >= *start && *number <= *end) {
                     continue;
                 }
                 let start = index.saturating_sub(3);
@@ -746,6 +755,53 @@ fn names_a_cache_read(content: &str) -> bool {
 /// Returns one entry per FILE line so that reported numbers are file line numbers; a line that
 /// was folded into its predecessor comes back empty rather than being dropped, which keeps the
 /// three-line window above a site meaning three source lines.
+/// THE LINE RANGES A `#[cfg(test)]` ITEM OWNS, so a production file's own unit-test module does
+/// not read as a production site just because the FILE is not named like a test file.
+///
+/// Brace counting, not a parser: good enough for this crate's own formatting, and the same
+/// approximation `join_method_chains` above already makes about comments and chained calls.
+fn cfg_test_item_line_ranges(text: &str) -> Vec<(usize, usize)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut ranges = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        if lines[i].trim() != "#[cfg(test)]" {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        while j < lines.len() && (lines[j].trim().is_empty() || lines[j].trim().starts_with('#')) {
+            j += 1;
+        }
+        if j >= lines.len() {
+            break;
+        }
+        let mut depth = 0i32;
+        let mut seen_open = false;
+        let mut end = j;
+        for (k, line) in lines.iter().enumerate().skip(j) {
+            for ch in line.chars() {
+                match ch {
+                    '{' => {
+                        depth += 1;
+                        seen_open = true;
+                    }
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+            }
+            end = k;
+            if seen_open && depth <= 0 {
+                break;
+            }
+        }
+        // 1-indexed, inclusive of the attribute line through the item's closing brace.
+        ranges.push((i + 1, end + 1));
+        i = end + 1;
+    }
+    ranges
+}
+
 fn join_method_chains(text: &str) -> Vec<(usize, String)> {
     let mut out: Vec<(usize, String)> = Vec::new();
     for (number, raw) in text.lines().enumerate() {

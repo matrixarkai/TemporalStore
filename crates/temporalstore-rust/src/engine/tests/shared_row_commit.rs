@@ -90,6 +90,25 @@ fn verify(engine: &TemporalEngine, prefix: &str) {
 }
 
 #[test]
+fn ordered_timestamp_rows_preserve_applied_and_skipped_positions() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path(), false);
+    let mut batch = request("ordered");
+    batch.rows.insert(1, batch.rows[0].clone());
+    let response = engine.batch_execute_packed_hash_rows_ordered(batch);
+    assert!(response.status.ok);
+    let results: Vec<_> = response.responses.into_iter().map(|row| {
+        assert!(row.status.ok);
+        let CommandResponse::Integer { value } = row.response else {
+            panic!("expected a timestamp write result");
+        };
+        value
+    }).collect();
+    assert_eq!(results, [1, 0, 1]);
+    verify(&engine, "ordered");
+}
+
+#[test]
 fn shared_rows_register_payloads_and_release_guard_before_barrier() {
     for borrowed in [false, true] {
         let dir = tempfile::tempdir().unwrap();

@@ -3230,6 +3230,7 @@ impl DataNodeRuntime {
     fn batch_execute_packed_hash_rows(
         &self,
         request: BatchHashTimestampSetRequest,
+        ordered: bool,
     ) -> SharedWriteExecution {
         let lifecycle_marker = Command::HashMultiSetIfTimestampOlder {
             key: String::new(),
@@ -3257,11 +3258,12 @@ impl DataNodeRuntime {
             .collect::<BTreeSet<_>>()
             .len()
             == request.fields.len();
-        let shared_wal_sink = self.inner.shared_wal_sink.get();
-        if shared_wal_sink.is_none()
-            && crate::wal::wal_data_only_enabled()
-            && unique_fields
-        {
+        if self.supports_packed_hash_writes() && unique_fields {
+            if ordered {
+                return SharedWriteExecution::Expanded(
+                    self.inner.engine.batch_execute_packed_hash_rows_ordered(request),
+                );
+            }
             let (response, _applied_keys) =
                 self.inner.engine.batch_execute_packed_hash_rows(request);
             return SharedWriteExecution::Compact(response);
@@ -3291,6 +3293,23 @@ impl DataNodeRuntime {
         }))
     }
 
+    /// Execute a shape-validated shared timestamp batch with one ordered reply per row.
+    pub fn batch_hash_timestamp_set_ordered(
+        &self,
+        request: BatchHashTimestampSetRequest,
+    ) -> BatchExecuteResponse {
+        match self.batch_execute_packed_hash_rows(request, true) {
+            SharedWriteExecution::Expanded(response) => response,
+            SharedWriteExecution::Compact(_) => unreachable!("ordered writes return per-row responses"),
+        }
+    }
+
+    /// Whether shared hash rows can be executed without expanding their field names.
+    pub fn supports_packed_hash_writes(&self) -> bool {
+        self.inner.shared_wal_sink.get().is_none() && crate::wal::wal_data_only_enabled()
+    }
+
+
     fn batch_execute_shared_hash_rows(
         &self,
         request: BatchHashMultiSetRequest,
@@ -3317,11 +3336,7 @@ impl DataNodeRuntime {
             .collect::<BTreeSet<_>>()
             .len()
             == request.fields.len();
-        let shared_wal_sink = self.inner.shared_wal_sink.get();
-        if shared_wal_sink.is_none()
-            && crate::wal::wal_data_only_enabled()
-            && unique_fields
-        {
+        if self.supports_packed_hash_writes() && unique_fields {
             let (response, _applied_keys) =
                 self.inner.engine.batch_execute_shared_hash_rows(request);
             return SharedWriteExecution::Compact(response);
@@ -3515,7 +3530,7 @@ impl DataNodeRuntime {
             };
         }
 
-        let response = match self.batch_execute_packed_hash_rows(request) {
+        let response = match self.batch_execute_packed_hash_rows(request, false) {
             SharedWriteExecution::Compact(response) => return response,
             SharedWriteExecution::Expanded(response) => response,
         };

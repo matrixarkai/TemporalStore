@@ -13,7 +13,11 @@ use temporalstore_rust::sdk::{
     v1::temporal_store_service_server::TemporalStoreServiceServer, TemporalStoreSdkExecutor,
     TemporalStoreTonicAdapter,
 };
-use temporalstore_rust::types::BatchExecuteResponse;
+use temporalstore_rust::types::{
+    BatchExecuteResponse, BatchHashMultiSetRequest, BatchHashMultiSetRow,
+    BatchHashMultiSetValue, BatchHashTimestampSetRequest, BatchHashTimestampSetRow,
+    BatchWriteResponse,
+};
 use tonic::{Request, Response, Status as RpcStatus, Streaming, transport::{server::TcpIncoming, Server}};
 
 use super::{
@@ -160,6 +164,75 @@ pub(super) fn execute_raft_sdk_command(
 }
 
 impl TemporalStoreSdkExecutor for DataNodeExecutor {
+    fn batch_hash_multi_set_ack_sdk(
+        &self,
+        request: v1::SharedHashBatchSetRequest,
+    ) -> Result<BatchWriteResponse, v1::SharedHashBatchSetRequest> {
+        if self.raft.is_some() || !self.runtime.supports_packed_hash_writes()
+            || request.fields.is_empty() || request.rows.is_empty()
+            || request.fields.iter().collect::<std::collections::BTreeSet<_>>().len()
+                != request.fields.len()
+        {
+            return Err(request);
+        }
+        let shard_id = request.shard_id;
+        let load_version = request.load_version;
+        let write = || self.runtime.batch_hash_multi_set(BatchHashMultiSetRequest {
+            shard_id,
+            fields: request.fields,
+            ttl_ms: request.ttl_ms,
+            rows: request.rows.into_iter().map(|row| {
+                BatchHashMultiSetRow(
+                    row.key,
+                    row.values.into_iter().map(BatchHashMultiSetValue).collect(),
+                )
+            }).collect(),
+        });
+        Ok(match load_version {
+            Some(version) => self.runtime.with_load_version(shard_id, version, write)
+                .unwrap_or_else(|status| BatchWriteResponse {
+                    status,
+                    applied: 0,
+                    errors: Vec::new(),
+                }),
+            None => write(),
+        })
+    }
+
+
+    fn batch_hash_timestamp_set_sdk(
+        &self,
+        request: v1::HashBatchTimestampRequest,
+    ) -> BatchExecuteResponse {
+        if self.raft.is_some() || !self.runtime.supports_packed_hash_writes()
+            || !request.fields.contains(&request.timestamp_field)
+        {
+            return self.batch_hash_timestamp_set_expanded_sdk(request);
+        }
+        let shard_id = request.shard_id;
+        let load_version = request.load_version;
+        let write = || self.runtime.batch_hash_timestamp_set_ordered(BatchHashTimestampSetRequest {
+            shard_id,
+            fields: request.fields,
+            timestamp_field: request.timestamp_field,
+            ttl_ms: request.ttl_ms,
+            rows: request.rows.into_iter().map(|row| {
+                BatchHashTimestampSetRow(
+                    row.key, row.timestamp_seconds, row.timestamp_nanos,
+                    row.values.into_iter().map(BatchHashMultiSetValue).collect(),
+                )
+            }).collect(),
+        });
+        match load_version {
+            Some(version) => self.runtime.with_load_version(shard_id, version, write)
+                .unwrap_or_else(|status| BatchExecuteResponse {
+                    status,
+                    responses: Vec::new(),
+                }),
+            None => write(),
+        }
+    }
+
     fn execute_checked_sdk(&self, request: ExecuteRequest, load_version: u64) -> ExecuteResponse {
         self.runtime
             .with_load_version(request.shard_id, load_version, || self.execute_sdk(request))

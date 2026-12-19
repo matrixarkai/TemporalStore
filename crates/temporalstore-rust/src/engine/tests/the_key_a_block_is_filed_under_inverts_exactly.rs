@@ -1221,6 +1221,7 @@ const PLACEMENT_CONTAINER_CEILING: f64 = 14.5;
 /// rust-internal: drives this crate's own reload path, no product behaviour
 #[test]
 fn a_reload_reads_every_object_back_and_a_key_never_written_is_absent() {
+    let _index_load_path_counts_lock = crate::engine::persistence::index_load_path_counts_test_lock();
     use crate::engine::persistence::{index_load_path_counts, reset_index_load_path_counts};
     const OBJECTS: usize = 600;
     const WIDTH: usize = PUBLISHED_WIDTH;

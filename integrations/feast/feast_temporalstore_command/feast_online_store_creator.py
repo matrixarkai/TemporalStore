@@ -81,6 +81,7 @@ class TemporalStoreOnlineStoreCreator:
         self._tempdir: Optional[str] = None
         self._attached = False
         self._addr: Optional[str] = None
+        self._grpc_addr: Optional[str] = None
 
     # -- helpers -------------------------------------------------------------
 
@@ -126,14 +127,19 @@ class TemporalStoreOnlineStoreCreator:
         attached = os.environ.get("TEMPORALSTORE_TEST_ADDR")
         if attached:
             self._addr = attached
+            self._grpc_addr = os.environ.get("TEMPORALSTORE_TEST_GRPC_ADDR")
+            if not self._grpc_addr:
+                raise RuntimeError("TEMPORALSTORE_TEST_GRPC_ADDR is required when attaching to a node")
             self._attached = True
         else:
             port = _free_port()
             self._addr = f"127.0.0.1:{port}"
+            self._grpc_addr = f"127.0.0.1:{_free_port()}"
             self._tempdir = tempfile.mkdtemp(prefix="feast-temporalstore-")
             environment = dict(
                 os.environ,
                 TS_SERVER_BIND_ADDR=self._addr,
+                TS_SERVER_GRPC_BIND_ADDR=self._grpc_addr,
                 TS_SERVER_ADVERTISE_ADDR=self._addr,
                 TS_SHARD_ID=str(self.shard_id),
                 TS_SERVER_NODE_ID="1",
@@ -160,7 +166,7 @@ class TemporalStoreOnlineStoreCreator:
                 f"are not either, so it is refused."
             )
 
-        host, _, port_text = self._addr.rpartition(":")
+        host, _, port_text = self._grpc_addr.rpartition(":")
         return {
             "type": _STORE_TYPE,
             "host": host,
