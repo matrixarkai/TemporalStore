@@ -28,6 +28,8 @@ mod context;
 mod context_embedding_index;
 mod context_series_index;
 #[cfg(test)]
+mod wal_placement_columns;
+#[cfg(test)]
 mod all_shard_walk_tests;
 #[cfg(test)]
 mod dump_growth_tests;
@@ -5102,6 +5104,12 @@ const INDEX_CONTAINER_MAGIC: &[u8] = b"TSIDX\x01";
 /// exactly the semantics JSON had, which is the only way those attributes stay honest.
 const INDEX_CODEC_ZSTD_MSGPACK: u8 = 2;
 
+// Reader-first: the stock encoder still emits codec 2 and the existing version.
+#[cfg(test)]
+const INDEX_CODEC_WAL_PLACEMENT_COLUMNS: u8 = 4;
+#[cfg(test)]
+const INDEX_WAL_PLACEMENT_COLUMNS_VERSION: u32 = 36;
+
 /// Binary payloads carry the struct version they were written from, big-endian, right after the
 /// codec id. A name-free encoding read against a different struct does not fail, it MIS-READS --
 /// so the version is checked before a byte is decoded, and a mismatch is refused. This is also the
@@ -5330,10 +5338,29 @@ fn decode_index_bytes_inner(bytes: &[u8]) -> Result<ShardState, String> {
             state.index_format_version = SHARD_INDEX_FORMAT_VERSION;
             Ok(state)
         }
+        #[cfg(test)]
+        INDEX_CODEC_WAL_PLACEMENT_COLUMNS => decode_index_wal_placement_columns(payload),
         other => Err(format!(
             "served index uses payload codec {other}, which this binary cannot read"
         )),
     }
+}
+
+#[cfg(test)]
+fn decode_index_wal_placement_columns(payload: &[u8]) -> Result<ShardState, String> {
+    let body = payload.strip_prefix(&INDEX_WAL_PLACEMENT_COLUMNS_VERSION.to_be_bytes())
+        .ok_or_else(|| "unsupported served index WAL placement column version".to_string())?;
+    let decoded = zstd::stream::decode_all(body)
+        .map_err(|error| format!("served index payload did not decompress: {error}"))?;
+    let (columns, image) = wal_placement_columns::split_payload(&decoded).map_err(str::to_string)?;
+    let mut state = rmp_serde::from_slice::<ShardState>(image).map_err(|error| error.to_string())?;
+    if !state.wal_resident_blocks.is_empty() {
+        return Err("served index contains both legacy WAL placements and placement columns".to_string());
+    }
+    state.wal_resident_blocks = wal_placement_columns::decode(columns)
+        .ok_or_else(|| "invalid served index WAL placement columns".to_string())?;
+    state.index_format_version = SHARD_INDEX_FORMAT_VERSION;
+    Ok(state)
 }
 
 #[cfg(test)]
