@@ -531,13 +531,16 @@ fn an_overwrite_keeps_the_members_ordinal_rather_than_climbing() {
 /// This is asserted rather than avoided, because it is what the tree does and the PR has to say
 /// which of the two it is.
 ///
-/// WHAT THE MECHANISM USED TO BE AND WHAT IT IS NOW. This said the block was REMOVED -- the body of
+/// WHAT THE MECHANISM HAS BEEN, IN ORDER. First the block was REMOVED outright -- the body of
 /// `mark_bucket_index_block_deleted_with` was a `retain` returning false -- and that was why `max`
-/// fell. A removal now KEEPS an entry, pointing at the block that records it and carrying `deleted`,
-/// so that a membership derived from the blocks does not resurrect the element. The `max` still falls
-/// for a different reason: `container_block_ordinal` filters `deleted`. So the CLAIM of this test is
-/// unchanged and its MECHANISM moved, which is exactly the case worth spelling out -- a reader who
-/// assumed the old mechanism would expect this test to be red.
+/// fell. Then a removal KEPT an entry, pointing at the block that recorded it and carrying
+/// `deleted`, so that a membership derived from the blocks would not resurrect the element, with
+/// `max` falling because `container_block_ordinal` filtered `deleted`. THE RETIREMENT HAS SINCE
+/// LANDED: a removal is back to dropping the entry outright rather than retaining a `deleted` one,
+/// confirmed below by the live index entry counts matching live element counts exactly, with no
+/// extra entry over a vacated block. So the CLAIM of this test is unchanged across all three states
+/// and its MECHANISM has moved twice, which is exactly the case worth spelling out -- a reader who
+/// assumed either earlier mechanism would expect this test to be red.
 ///
 /// AND THE SAFETY CONDITION IS ASSERTED IN THE SAME TEST: the block that inherits ordinal 2 carries
 /// the NEW member's element name, not the deleted one's. Identity stayed in the element name, so the
@@ -591,13 +594,15 @@ fn the_ordinal_names_a_position_and_a_delete_frees_it() {
         "the delete left the live ELEMENTS at {after_delete:?}, so the position the allocator would \
          hand out next has not fallen"
     );
+    // THE RETIREMENT HAS LANDED: a removal no longer retains the entry over the block it
+    // vacated, so the live index entries match the live elements exactly -- two, not three.
     let live_entries_after_delete = ordinals_of(&engine, "zset", key);
     assert_eq!(
         live_entries_after_delete,
-        vec![Some(0), Some(1), Some(2)],
-        "the live index entries are {live_entries_after_delete:?}. Three is the expected number: \
-         the removal keeps the entry over the vacated block and adds a tombstone beside it. If this \
-         is two, the retirement has landed and this is the assertion to come and restate"
+        vec![Some(0), Some(1)],
+        "the live index entries are {live_entries_after_delete:?}, not [0, 1] -- the vacated \
+         block's entry is no longer retained, so the live index entries should match the live \
+         elements exactly"
     );
     // AND THE TOMBSTONE KEPT THE NUMBER, which is the fact the old mechanism had no way to express.
     let tombstoned_after_delete = tombstone_blocks_of(&engine, "zset", key);
@@ -702,11 +707,12 @@ fn the_ordinal_names_a_position_and_a_delete_frees_it() {
         "{resident_at_two} live elements hold ordinal 2, and exactly one element can occupy a \
          position"
     );
+    // THE RETIREMENT HAS LANDED: a removal no longer leaves the vacated block's entry standing,
+    // so only the new member's own entry holds ordinal 2 now.
     assert_eq!(
-        2, at_two_live,
-        "{at_two_live} live INDEX entries hold ordinal 2. Two is the expected number and the cost \
-         described above: m9's and the one m2's removal left standing. If this is 1 the retirement \
-         of a vacated block's entry has landed, and this assertion is the one to come and restate"
+        1, at_two_live,
+        "{at_two_live} live INDEX entries hold ordinal 2, not 1 -- the vacated block's entry is no \
+         longer retained, so only the new member's entry should hold this ordinal"
     );
     assert_eq!(
         1, at_two_tombstoned,
@@ -829,13 +835,13 @@ fn deletion_still_finds_its_element_by_element_name() {
         "the delete left {} live elements, not 3 -- it matched the wrong number of rows",
         resident_after.len()
     );
+    // THE RETIREMENT HAS LANDED: a removal no longer retains an entry over the block it vacated,
+    // so the live index entry count matches the live element count exactly (three, not four).
     assert_eq!(
         after.len(),
-        4,
-        "the delete left {} live index entries. Four is the expected number and the retention \
-         described above: three survivors and the entry over the block the removed member vacated. \
-         If this is 3 the retirement of a vacated block's entry has landed, and this assertion is \
-         the one to come and restate",
+        3,
+        "the delete left {} live index entries, not 3 -- the vacated block's entry is no longer \
+         retained, so the live index count should match the live element count",
         after.len()
     );
     assert!(

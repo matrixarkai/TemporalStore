@@ -309,6 +309,7 @@ fn engine_over_a_planted_base_index(stamp: u32) -> (tempfile::TempDir, TemporalE
 /// The door that always read the stamp still reads it, through the shared predicate.
 #[test]
 fn the_base_index_door_refuses_a_stale_stamp() {
+    let _index_load_path_counts_lock = crate::engine::persistence::index_load_path_counts_test_lock();
     let stale = 31u32;
     let (_dir, engine) = engine_over_a_planted_base_index(stale);
     crate::engine::persistence::reset_index_load_path_counts();
