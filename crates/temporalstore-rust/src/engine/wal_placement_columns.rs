@@ -144,7 +144,7 @@ mod tests {
             }).status.ok);
         }
         engine.write_ahead_log_store().flush(1).unwrap();
-        let mut manifest = engine.create_bucket_dump_manifest(1, []).unwrap();
+        let manifest = engine.create_bucket_dump_manifest(1, []).unwrap();
         assert_eq!(manifest.version, 4);
         assert_eq!(manifest.wal_frames.len(), 2);
         let mut detached = decode_index_bytes(installable_image(&manifest).unwrap()).unwrap();
@@ -153,8 +153,11 @@ mod tests {
         let columns = encode_fixture_columns(&placements);
         assert_eq!(decode(&columns).as_ref(), Some(&placements));
         let fixture = as_fixture(&detached, &columns);
-        manifest.index_sha256 = sha256_hex_bytes(&fixture);
-        manifest.index_bytes = fixture;
+        let mut manifest = crate::engine::reports::BucketDumpManifest {
+            index_sha256: sha256_hex_bytes(&fixture),
+            index_bytes: fixture,
+            ..manifest
+        };
         manifest.dump_generation_id = bucket_dump_generation_id(&manifest);
         manifest.checksum = bucket_dump_manifest_checksum(&manifest).unwrap();
         assert_eq!(decode_index_bytes(installable_image(&manifest).unwrap()).unwrap().wal_resident_blocks,
