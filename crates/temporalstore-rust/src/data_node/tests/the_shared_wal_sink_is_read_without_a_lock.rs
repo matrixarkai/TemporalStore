@@ -8,8 +8,8 @@
 //! one installer at startup could queue behind a write in flight. It is a `OnceLock` now: a read is
 //! an atomic load, and a second install is refused.
 //!
-//! The source scan excludes comments, so prose naming the old shape cannot trip it, and it reports how
-//! many reads it saw so a scan that stopped matching cannot read as a clean pass.
+//! The source scan excludes comments and classifies every field access as a read or the sole
+//! startup install, even when multiple callers share a lock-free helper.
 //!
 //! rust-internal: measures this crate's own lock use, no product behaviour
 
@@ -29,7 +29,6 @@ fn the_shared_wal_sink_is_read_without_a_lock() {
         ("data_node.rs", include_str!("../../data_node.rs")),
         ("data_node/borrowed_hash_rows.rs", include_str!("../borrowed_hash_rows.rs")),
     ];
-    let mut reads = 0usize;
     for (name, source) in SOURCES {
         let code: String = source
             .lines()
@@ -37,7 +36,12 @@ fn the_shared_wal_sink_is_read_without_a_lock() {
             .collect::<Vec<_>>()
             .join("\n");
         let squashed: String = code.split_whitespace().collect();
-        reads += squashed.matches("shared_wal_sink.get()").count();
+        let calls = squashed.matches(".shared_wal_sink").count();
+        let reads = squashed.matches(".shared_wal_sink.get()").count();
+        let installs = squashed.matches(".shared_wal_sink.set(").count();
+        assert!(reads > 0, "{name}: the scan stopped matching sink reads");
+        assert_eq!(installs, usize::from(name == "data_node.rs"), "{name}: sink installer changed");
+        assert_eq!(calls, reads + installs, "{name}: every sink access must be a get or the one set");
         for banned in [
             "shared_wal_sink.read()",
             "shared_wal_sink.write()",
@@ -46,12 +50,12 @@ fn the_shared_wal_sink_is_read_without_a_lock() {
             assert!(!squashed.contains(banned), "{name}: the sink is behind a lock again: {banned}");
         }
     }
-    assert!(reads >= 8, "the scan saw {reads} lock-free reads; it stopped matching");
 }
 
 #[test]
 fn a_second_install_of_the_shared_wal_sink_is_refused() {
     let runtime = DataNodeRuntime::new_without_workers_for_test(TemporalEngine::default(), 4);
+    let _: &std::sync::OnceLock<Arc<dyn SharedWalSink>> = &runtime.inner.shared_wal_sink;
     runtime.set_shared_wal_sink(Arc::new(Sink));
     let again = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         runtime.set_shared_wal_sink(Arc::new(Sink));
