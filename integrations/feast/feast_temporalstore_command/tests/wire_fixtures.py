@@ -79,6 +79,25 @@ def get_response(
     return b"".join(parts)
 
 
+def command_projection_response(values: Sequence[bytes], present: bytes, topology: int) -> bytes:
+    """Construct a BatchExecuteResponse containing one positional projection."""
+    status = _field(1, 2, _status(True, "ok", ""))
+    row = (
+        status
+        + b"".join(_field(3, 2, value) for value in values)
+        + _field(20, 2, present)
+        + _scalar(23, 5)  # COMMAND_RESULT_KIND_VALUES
+    )
+    return status + _field(2, 2, row) + _scalar(3, topology)
+
+
+def proxy_projection_event(batch_response: bytes, topology: int, refresh: str = "") -> bytes:
+    """Wrap the response in a ProxyStreamEvent, optionally requesting a route refresh."""
+    status = _field(1, 2, _status(True, "ok", ""))
+    event = status + _scalar(2, topology) + _field(4, 2, batch_response)
+    return event + _field(5, 2, refresh.encode()) if refresh else event
+
+
 def write_outcome(
     applied: int,
     errors: Iterable[Dict[str, Any]] = (),
