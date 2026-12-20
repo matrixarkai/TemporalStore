@@ -27,6 +27,10 @@ class TableClientTest(unittest.TestCase):
         self.assertFalse(_wide_hash_write([small] * 64))
         self.assertFalse(_wide_hash_write([wide] * 63))
         self.assertTrue(_wide_hash_write([wide] * 64))
+        larger = commands.HashBatchSetRow(key="driver", values=[bytes(8192)] * 12)
+        self.assertTrue(_wide_hash_write([small] * 8 + [larger] * 48 + [small] * 8))
+        self.assertFalse(_wide_hash_write([small] * 32 + [larger] + [small] * 31))
+        self.assertFalse(_wide_hash_write([larger] + [small] * 63))
 
     def test_shared_hash_writes_keep_ttl_and_fall_back_only_before_dispatch(self):
         self._check_shared_hash_write_transport()

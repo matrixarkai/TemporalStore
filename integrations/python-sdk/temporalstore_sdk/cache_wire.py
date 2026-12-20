@@ -117,9 +117,18 @@ def _length_field(number: int, length: int) -> bytes:
 
 
 def _wide_hash_write(rows) -> bool:
-    # Generated serialization is faster for small messages. Sample the ends
-    # of the batch before selecting the large-body path.
-    return bool(rows) and len(rows) * max(rows[0].ByteSize(), rows[-1].ByteSize()) >= 3 * 1024 * 1024
+    if not rows:
+        return False
+    count = len(rows)
+    threshold = 3 * 1024 * 1024
+    sampled = (rows[0].ByteSize(), rows[count // 2].ByteSize(), rows[-1].ByteSize())
+    if min(sampled) * count >= threshold:
+        return True
+    if max(sampled) * count < threshold:
+        return False
+    # The samples disagree. Size the batch so that a single wide row cannot
+    # make an otherwise small request take the large-body path.
+    return sum(row.ByteSize() for row in rows) >= threshold
 
 
 def _shared_hash_write_parts(request_type, rows, fields):
