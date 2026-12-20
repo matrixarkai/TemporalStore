@@ -12,6 +12,7 @@ from temporalstore.v1.temporalstore_pb2_grpc import (
 )
 
 from temporalstore_sdk import DeleteCommand, HashRead, MetadataError, Shard, TableClient, TableTopology, commands, decode_values
+from temporalstore_sdk.cache_wire import _wide_hash_write
 from temporalstore_sdk.client import CommandClient
 
 
@@ -20,6 +21,13 @@ def get(key):
 
 
 class TableClientTest(unittest.TestCase):
+    def test_wide_hash_write_uses_the_encoder_for_three_mib_batches(self):
+        small = commands.HashBatchSetRow(key="driver", values=[bytes(16)] * 12)
+        wide = commands.HashBatchSetRow(key="driver", values=[bytes(4096)] * 12)
+        self.assertFalse(_wide_hash_write([small] * 64))
+        self.assertFalse(_wide_hash_write([wide] * 63))
+        self.assertTrue(_wide_hash_write([wide] * 64))
+
     def test_shared_hash_writes_keep_ttl_and_fall_back_only_before_dispatch(self):
         self._check_shared_hash_write_transport()
 
