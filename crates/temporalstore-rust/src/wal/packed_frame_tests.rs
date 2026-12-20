@@ -396,7 +396,8 @@ fn atomic_batches_and_rolled_replay_windows_use_physical_spans() {
             )
             .unwrap();
     }
-    assert!(wal_segment_paths(dir.path(), 1).len() >= 3);
+    // The second atomic batch starts the second piece; it does not roll itself.
+    assert_eq!(wal_segment_paths(dir.path(), 1).len(), 2);
     assert_eq!(store.info(1).unwrap().current_sequence, 24);
     let expected = store.scan(1, 0, u64::MAX, u64::MAX).unwrap();
     assert_eq!(expected.len(), 24);
@@ -446,6 +447,14 @@ fn atomic_batches_and_rolled_replay_windows_use_physical_spans() {
             .map(|(id, raw)| (*id, decode_wal_line(raw).unwrap().sequence))
             .collect::<Vec<_>>()
     );
+    // A subsequent append seals the second batch and leaves only its probe
+    // record in the active piece. Remove that piece to test reopen from sealed
+    // segments alone, with both original atomic batches still present.
+    let probe = store.append_with_sync(
+        1, Command::StringSet { key: "roll-probe".to_string(), value: vec![1] }, true,
+    ).unwrap();
+    assert_eq!(probe.sequence, 25);
+    assert_eq!(wal_segment_paths(dir.path(), 1).len(), 3);
     drop(store);
     std::fs::remove_file(write_ahead_log_path(dir.path(), 1)).unwrap();
     let reopened = LocalWriteAheadLogStore::new(dir.path());
