@@ -1005,9 +1005,21 @@ pub(super) fn validate_command_preconditions(
         } => {
             validate_context_required(*tenant_hash != 0, "tenant_hash is required")?;
             validate_context_required(!node_hashes.is_empty(), "node_hashes are required")?;
+            validate_context_id_count("node_hashes", node_hashes.len())?;
             for node_hash in node_hashes {
                 validate_context_required(*node_hash != 0, "node_hash is required")?;
             }
+        }
+        Command::ContextQueryNodeEmbeddings {
+            tenant_hash,
+            node_hashes,
+        }
+        | Command::ContextQueryNodeVectorProjections {
+            tenant_hash,
+            node_hashes,
+        } => {
+            validate_context_required(*tenant_hash != 0, "tenant_hash is required")?;
+            validate_context_id_count("node_hashes", node_hashes.len())?;
         }
         Command::ContextQuerySummaryVectors {
             tenant_hash,
@@ -1019,6 +1031,7 @@ pub(super) fn validate_command_preconditions(
             validate_context_required(!node_hashes.is_empty(), "node_hashes are required")?;
             validate_context_required(*level != 0, "level is required")?;
             validate_context_required(*as_of_ms != 0, "as_of_ms is required")?;
+            validate_context_id_count("node_hashes", node_hashes.len())?;
             for node_hash in node_hashes {
                 validate_context_required(*node_hash != 0, "node_hash is required")?;
             }
@@ -1074,6 +1087,7 @@ pub(super) fn validate_command_preconditions(
             validate_context_required(*tenant_hash != 0, "tenant_hash is required")?;
             validate_context_required(*node_hash != 0, "node_hash is required")?;
             validate_context_required(!event_id_hashes.is_empty(), "event ids are required")?;
+            validate_context_id_count("event_id_hashes", event_id_hashes.len())?;
             validate_context_limit(*limit)?;
             for event_id_hash in event_id_hashes {
                 validate_context_required(*event_id_hash != 0, "event id is required")?;

@@ -3402,6 +3402,25 @@ jobs:
           [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
           [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
 
+      - name: cargo test (an id batch is bounded at a thousand and a zero limit is the default, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          # A batch of ids is served at 1,000 and refused at 1,001, and a limit of 0 reads as no limit given. Pinned by exact name; a filter that matches nothing exits
+          # 0, so the count is asserted too.
+          for t in \
+            engine::tests::a_batch_of_ids_is_bounded_and_a_zero_limit_is_the_default::a_batch_of_ids_is_served_at_a_thousand_and_refused_at_a_thousand_and_one
+          do
+            CARGO_TERM_COLOR=never cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/pin-wrc-cap.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-wrc-cap.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -Fxq "test $t ... ok" /tmp/pin-wrc-cap.log || { echo "::error::$t did not pass"; exit 1; }
+          done
+
       - name: cargo test (the block cache holds only blocks reads fetched, hard gate)
         timeout-minutes: 30
         run: |

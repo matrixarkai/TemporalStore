@@ -801,3 +801,5 @@ mod every_model_survives_a_dump_a_log_trim_and_a_reopen;
 mod a_context_vector_is_held_to_the_query_vector_bound;
 #[path = "tests/the_latest_summary_is_served_past_a_hundred_versions.rs"]
 mod the_latest_summary_is_served_past_a_hundred_versions;
+#[path = "tests/a_batch_of_ids_is_bounded_and_a_zero_limit_is_the_default.rs"]
+mod a_batch_of_ids_is_bounded_and_a_zero_limit_is_the_default;
