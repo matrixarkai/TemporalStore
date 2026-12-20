@@ -8655,7 +8655,7 @@ fn append_record_locked_observed_on(
     // Binary frames can reuse their output even when compression determines the final length.
     // Line frames still require escaped payload bytes and retain their existing encoder.
     if crate::log_framing::binary_frame_enabled() {
-        if let Err(err) = crate::wal_proto::encode_binary_frame_into(record, &mut bytes) {
+        if let Err(err) = crate::wal_proto::encode_binary_frame_for_append(record, &mut bytes, !sync) {
             recycle_encode_scratch(inner, bytes);
             return Err(WriteAheadLogError::Corruption(format!(
                 "engine wal record encode failed: {err}"

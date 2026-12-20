@@ -1203,16 +1203,23 @@ pub(crate) fn encode_binary_frame_into(
     record: &WriteAheadLogRecord,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
+    encode_binary_frame_for_append(record, out, false)
+}
+
+pub(crate) fn encode_binary_frame_for_append(
+    record: &WriteAheadLogRecord,
+    out: &mut Vec<u8>,
+    async_append: bool,
+) -> Result<(), String> {
     out.clear();
     let result = crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::LogRecord, || {
         let prepared = prepare(record)?;
         let compression = compress_records_enabled()
             && prepared.parts.len >= COMPRESSION_MIN_BYTES;
         let indexed = compression && indexed::eligible(record, prepared.parts.len);
-        if !compression
-            || (!indexed && prepared.parts.len >= 8 * 1024 * 1024
-                && large_string_samples_do_not_shrink(record))
-        {
+        let large_strings = compression && !indexed && prepared.parts.len >= 8 * 1024 * 1024
+            && is_large_string_batch(record);
+        if !compression || (large_strings && large_string_samples_do_not_shrink(record)) {
             return crate::log_framing::encode_framed_into(
                 prepared.payload_len(), |out| prepared.put(record, out), out,
             ).map_err(|err| err.to_string())?;
@@ -1229,7 +1236,13 @@ pub(crate) fn encode_binary_frame_into(
             reserve_encode_capacity(&mut scratch, parts.len);
             let result = (|| {
                 parts.put(record, &mut scratch)?;
-                if compress_payload_into(&scratch, out) {
+                let compressed = if large_strings && async_append {
+                    try_parallel_compression(&scratch, out)
+                        .unwrap_or_else(|| compress_payload_into(&scratch, out))
+                } else {
+                    compress_payload_into(&scratch, out)
+                };
+                if compressed {
                     crate::log_framing::frame_binary_body_in_place(COMPRESSED_RAW_PAYLOAD_MARKER, out);
                     Ok(())
                 } else {
@@ -1258,16 +1271,16 @@ pub(crate) fn encode_binary_frame_into(
 // Large, data-only string writes can carry high-entropy tensors. Try small windows
 // before spending a full compression pass and a second encode buffer on those records.
 // Indexed frames keep their per-block read path even when their samples do not shrink.
+fn is_large_string_batch(record: &WriteAheadLogRecord) -> bool {
+    record.command.is_none()
+        && matches!(record.staged_blocks.len(), 1..=32)
+        && record.staged_blocks.iter().all(|block| block.bytes.len() >= 256 * 1024)
+        && record.outcomes.iter().any(|item| item.kind == "string")
+        && record.outcomes.iter().all(|item| item.kind == "string" || (item.kind == "object" && item.meta))
+}
+
 fn large_string_samples_do_not_shrink(record: &WriteAheadLogRecord) -> bool {
     const SAMPLE_BYTES: usize = 4 * 1024;
-    if record.command.is_some()
-        || !matches!(record.staged_blocks.len(), 1..=32)
-        || record.staged_blocks.iter().any(|block| block.bytes.len() < 256 * 1024)
-        || !record.outcomes.iter().any(|item| item.kind == "string")
-        || record.outcomes.iter().any(|item| item.kind != "string" && !(item.kind == "object" && item.meta))
-    {
-        return false;
-    }
     RECORD_COMPRESSOR.with(|cell| {
         let mut slot = cell.borrow_mut();
         if slot.is_none() {
@@ -1300,6 +1313,28 @@ fn reserve_encode_capacity(out: &mut Vec<u8>, required: usize) {
         // Avoid doubling a nearly full scratch past its retention limit for a few extra bytes.
         out.reserve_exact(capacity.saturating_sub(out.len()));
     }
+}
+
+fn try_parallel_compression(encoded: &[u8], out: &mut Vec<u8>) -> Option<bool> {
+    // One pool per process bounds the extra workers. Another shard can keep appending
+    // with its serial compressor while the pool is busy.
+    static POOL: std::sync::OnceLock<Option<std::sync::Mutex<zstd::bulk::Compressor<'static>>>> =
+        std::sync::OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        if !crate::env_flag::env_bool("TS_WAL_PARALLEL_COMPRESSION", false) {
+            return None;
+        }
+        let mut compressor = zstd::bulk::Compressor::new(COMPRESSION_LEVEL).ok()?;
+        compressor.set_parameter(zstd::zstd_safe::CParameter::NbWorkers(4)).ok()?;
+        Some(std::sync::Mutex::new(compressor))
+    });
+    let mut compressor = pool.as_ref()?.try_lock().ok()?;
+    out.clear();
+    reserve_encode_capacity(out, zstd::zstd_safe::compress_bound(encoded.len())
+        + crate::log_framing::MAX_BINARY_HEADER_BYTES + 1);
+    let written = compressor.compress_to_buffer(encoded, out).ok()?;
+    crate::durability_metrics::record_scan("wal_parallel_compress", 1);
+    Some(written < encoded.len())
 }
 
 fn compress_payload_into(encoded: &[u8], out: &mut Vec<u8>) -> bool {

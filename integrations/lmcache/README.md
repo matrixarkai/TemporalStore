@@ -169,6 +169,12 @@ For tensor payloads, measure compression before setting
 `TS_BLOCK_STORE_COMPRESSION_ENABLED=false` on dedicated nodes. These flags
 apply to the cache, WAL, and block store respectively.
 
+With WAL compression enabled, set `TS_WAL_PARALLEL_COMPRESSION=1` to opt in
+to four-worker Zstd compression for large asynchronous string batches. The
+datanode has one shared compressor pool. If that pool is busy, the append
+uses serial compression. The WAL format and durability policy are unchanged.
+Measure CPU use and tail latency under concurrent shard load before enabling it.
+
 A direct gRPC cache write can send up to 16 MiB of chunk payload in one
 batch to the owning shard, with up to 64 KiB reserved for command framing.
 The SDK resolves the table and shard placement through TemporalStore metadata.
