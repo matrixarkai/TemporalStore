@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Internal views over gRPC replies for large string loads."""
 
+from ctypes import addressof, c_char
 from dataclasses import dataclass
+from itertools import islice
 
 from temporalstore.v1 import temporalstore_pb2 as pb
 
@@ -96,6 +98,19 @@ def decode_load_batch(encoded: bytes) -> LoadBatch | pb.BatchExecuteResponse:
     except ValueError:
         return pb.BatchExecuteResponse.FromString(encoded)
     return LoadBatch(status, replies)
+
+
+def nonoverlapping_destinations(buffers):
+    ranges = []
+    try:
+        for buffer in buffers:
+            if buffer.nbytes:
+                start = addressof(c_char.from_buffer(buffer))
+                ranges.append((start, start + buffer.nbytes))
+    except (TypeError, BufferError):
+        return False
+    ranges.sort()
+    return all(end <= start for (_, end), (start, _) in zip(ranges, islice(ranges, 1, None)))
 
 
 def copy_string_chunks(replies, destinations, *, grouped=False):

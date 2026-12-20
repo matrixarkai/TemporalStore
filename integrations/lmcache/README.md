@@ -190,10 +190,11 @@ The data node checks fragment lengths and the complete batch before executing
 any insert.
 
 Set `TEMPORALSTORE_STREAM_CACHE_LOADS=1` for direct gRPC warm reads. The
-client uses the streamed read RPC for batches of at least 8 MiB whose keys
-share one shard, and copies each fragment into the caller's destination.
-Older data nodes and batches spanning multiple shards still use the existing
-load path. Treat a destination as loaded only when its load reports success.
+client groups batches of at least 8 MiB by shard, opens one read stream per
+shard with up to eight active streams, and copies each fragment into the
+caller's destination. If a data node lacks the streamed read RPC, the client
+retries through the ordinary load path. Treat a destination as loaded only
+when its load reports success.
 
 Ordinary gRPC loads fetch repeated keys once within each bounded batch, then
 check and fill each destination in request order. Length lookups also send

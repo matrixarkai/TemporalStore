@@ -13,7 +13,7 @@ from typing import Iterable, Iterator
 import grpc
 from temporalstore.v1 import temporalstore_pb2 as pb
 
-from .cache_load_wire import LoadReply
+from .cache_load_wire import LoadReply, nonoverlapping_destinations
 from .cache_wire import BatchCommand, CacheInsert, DeleteCommand, HashRead, HashWrite, WrappedHashField
 from .client import CommandClient, write_outcome_is_unknown
 from .metadata import MetadataClient, MetadataError, RaftPrimaryUnavailable, Shard, TableTopology
@@ -173,13 +173,19 @@ class TableClient:
                 self._expires_at = 0.0
 
     def read_string_chunks_into(self, commands, destinations, *, grouped=False):
-        """Read into caller-owned buffers when all keys have the same shard."""
+        """Read into caller-owned buffers using one stream per shard."""
+        if not commands:
+            return []
         deadline = monotonic() + self._timeout
         topology = self._current_topology(deadline)
         shard = self._shard_for_command(topology, commands[0])
-        if any(self._shard_for_command(topology, command) != shard for command in islice(commands, 1, None)):
-            return None
         try:
+            for index, command in enumerate(islice(commands, 1, None), 1):
+                owner = self._shard_for_command(topology, command)
+                if owner != shard:
+                    return self._read_string_chunk_shards(
+                        topology, commands, destinations, index, shard, owner, deadline, grouped,
+                    )
             return self._channel_for(shard, deadline).read_string_chunks_into(
                 shard.shard_id, commands, destinations, load_version=shard.load_version,
                 timeout_seconds=_remaining_batch_timeout(deadline), grouped=grouped,
@@ -197,6 +203,55 @@ class TableClient:
                 raise
             self._invalidate_route(topology)
             return None
+
+    def _read_string_chunk_shards(
+        self, topology, commands, destinations, split, first_shard, next_shard, deadline, grouped,
+    ):
+        # Owners may be drained in a different order from the caller's rows.
+        # Preserve the ordinary read path for destination buffers that alias.
+        buffers = chain.from_iterable(destinations) if grouped else destinations
+        if not nonoverlapping_destinations(buffers):
+            return None
+
+        owners = chain(
+            (first_shard for _ in range(split)), (next_shard,),
+            (self._shard_for_command(topology, command) for command in islice(commands, split + 1, None)),
+        )
+        groups = {}
+        offset = 0
+        for owner, command, destination in zip(owners, commands, destinations, strict=True):
+            end = offset + (len(destination) if grouped else 1)
+            groups.setdefault(owner, []).append((command, destination, offset, end))
+            offset = end
+
+        hits = [False] * offset
+        pending = iter(groups.items())
+        width = _MAX_INFLIGHT_READ_SHARDS if self._parallel_reads else 1
+        while window := list(islice(pending, width)):
+            with ExitStack() as inflight:
+                streams = []
+                for shard, rows in window:
+                    channel = self._channel_for(shard, deadline)
+                    replies = channel._start_string_chunks(
+                        shard.shard_id, (row[0] for row in rows),
+                        shard.load_version, _remaining_batch_timeout(deadline),
+                    )
+                    if replies is None:
+                        return None
+                    inflight.callback(replies.cancel)
+                    streams.append((channel, replies, rows))
+                for channel, replies, rows in streams:
+                    result = channel._copy_string_chunks(
+                        replies, [row[1] for row in rows], grouped=grouped,
+                    )
+                    if result is None:
+                        return None
+                    local = 0
+                    for _, _, start, end in rows:
+                        following = local + end - start
+                        hits[start:end] = result[local:following]
+                        local = following
+        return hits
 
     def execute(self, command: pb.Command) -> pb.ExecuteResponse:
         is_read = command.WhichOneof("kind") in _PARALLEL_READ_KINDS

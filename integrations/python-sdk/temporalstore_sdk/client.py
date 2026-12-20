@@ -193,6 +193,15 @@ class CommandClient:
         return self._raw_batch_call(False)(request, timeout=self._timeout)
 
     def read_string_chunks_into(self, shard_id, commands, destinations, *, load_version, timeout_seconds, grouped=False):
+        replies = self._start_string_chunks(shard_id, commands, load_version, timeout_seconds)
+        if replies is None:
+            return None
+        try:
+            return self._copy_string_chunks(replies, destinations, grouped=grouped)
+        finally:
+            replies.cancel()
+
+    def _start_string_chunks(self, shard_id, commands, load_version, timeout_seconds):
         if not self._string_chunk_read_supported:
             return None
         call = self._string_chunk_read
@@ -206,7 +215,9 @@ class CommandClient:
         request = pb.BatchExecuteRequest(shard_id=shard_id, commands=commands)
         if load_version is not None:
             request.load_version = load_version
-        replies = call(request, timeout=timeout_seconds)
+        return call(request, timeout=timeout_seconds)
+
+    def _copy_string_chunks(self, replies, destinations, *, grouped):
         try:
             return copy_string_chunks(replies, destinations, grouped=grouped)
         except grpc.RpcError as error:
@@ -214,8 +225,6 @@ class CommandClient:
                 raise
             self._string_chunk_read_supported = False
             return None
-        finally:
-            replies.cancel()
 
     def _retained_string_batch_call(self, request):
         if not self._retained_string_load_supported or not all(

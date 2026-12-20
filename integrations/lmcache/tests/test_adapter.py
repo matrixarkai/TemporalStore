@@ -1288,9 +1288,6 @@ class AdapterTest(unittest.TestCase):
             overlapping, [(key, {"kind": "string_get", "key": "repeat"})], client,
         ))
         client.read_string_chunks_into.assert_not_called()
-        self.assertTrue(TableValueBackend._nonoverlapping_load_destinations(
-            [(key, backing[:64]), (key, backing[64:])],
-        ))
 
         other = Key("different")
         inputs = [(key, memoryview(bytearray(3))), (other, memoryview(bytearray(3))),
