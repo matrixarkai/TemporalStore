@@ -3191,6 +3191,46 @@ class OnlineStoreTest(unittest.TestCase):
                     _append_batched_values(vector, encoded + [None], 0)
                 self.assertEqual(list(vector.values), values + [Value()])
 
+    def test_wide_empty_projection_values_match_per_cell_placeholders(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from feast.protos.feast.serving.ServingService_pb2 import GetOnlineFeaturesResponse
+        from feast.protos.feast.types.Value_pb2 import Value
+        from feast_temporalstore_command import projected_response
+        from feast_temporalstore_command.client import _BinaryProjectionRows
+
+        count = 257
+        names = ["repeated", "other", "repeated", "last"]
+        positions = list(range(len(names) + 1))
+        indexes = [[index] for index in range(count)]
+        table = SimpleNamespace(name="stats", projection=SimpleNamespace(
+            name="stats", name_alias=None, name_to_use=lambda: "stats"))
+        encoded = Value(int64_val=7).SerializeToString()
+        rows = _BinaryProjectionRows([[None] * len(positions) for _ in range(count)])
+
+        def build(stream, threshold):
+            response = GetOnlineFeaturesResponse()
+            with patch.object(projected_response, "_BATCHED_VALUE_ROWS", threshold), patch.object(
+                projected_response, "_VALUE_WIRE_BUDGET", 32
+            ):
+                if stream:
+                    projected_response.populate_streamed_projections(
+                        rows, [(table, None, indexes, count)], [(names, positions)], response, False, False,
+                    )
+                else:
+                    projected_response.populate_projected_response(
+                        rows, positions, names, indexes, response, False, table, count,
+                    )
+            self.assertTrue(all(len(column.values) == count for column in response.results))
+            return response.SerializeToString(deterministic=True)
+
+        for has_present_row in (False, True):
+            if has_present_row:
+                rows[17] = [encoded] * len(names) + [None]
+            for stream in (False, True):
+                with self.subTest(stream=stream, has_present_row=has_present_row):
+                    self.assertEqual(build(stream, 256), build(stream, count + 1))
+
     def test_projected_response_matches_feast_columns_and_status_counts(self):
         from feast_temporalstore_command.client import _BinaryProjectionRows
         from types import SimpleNamespace

@@ -23,6 +23,25 @@ _VALUE_FIELD_TAG = _varint(
 )
 
 
+_EMPTY_VALUE_FIELD = _VALUE_FIELD_TAG + b"\x00"
+
+
+def _append_empty_values(vector, count, fallback):
+    if fallback is not None:
+        vector.values.extend(fallback)
+        return
+
+    # A zero-length embedded message is an explicit empty value in this column.
+    entries_per_buffer = _VALUE_WIRE_BUDGET // len(_EMPTY_VALUE_FIELD)
+    full, remainder = divmod(count, entries_per_buffer)
+    if full:
+        wire = _EMPTY_VALUE_FIELD * entries_per_buffer
+        for _ in range(full):
+            vector.MergeFromString(wire)
+    if remainder:
+        vector.MergeFromString(_EMPTY_VALUE_FIELD * remainder)
+
+
 def _append_batched_values(vector, rows, position):
     # Parse repeated values together without allocating a Python message for
     # each cell. Large cells still use the in-place message parser.
@@ -115,14 +134,15 @@ def _projected_response_builder(
     start_names = len(metadata.feature_names.val)
     start_versions = len(versions) if versions is not None else 0
     had_metadata = response.HasField("metadata")
+    batch_values = output_len >= _BATCHED_VALUE_ROWS
     try:
         if stream_columns:
-            empty_values = [ValueProto()] * output_len
+            empty_values = None if batch_values else [ValueProto()] * output_len
             columns = []
             active_columns = []
             for index, name in enumerate(feature_names):
                 vector = response.results.add()
-                vector.values.extend(empty_values)
+                _append_empty_values(vector, output_len, empty_values)
                 columns.append(vector)
                 if last_feature[name] == index:
                     active_columns.append((index, vector))
@@ -188,7 +208,9 @@ def _projected_response_builder(
 
         outside_max_age_rows = statuses.count(FieldStatus.OUTSIDE_MAX_AGE) if cutoff is not None else 0
         has_values = present_rows != 0
-        null_values = [ValueProto()] * output_len if not has_values or len(last_feature) != len(feature_names) else None
+        null_values = None
+        if not stream_columns and not batch_values and (not has_values or len(last_feature) != len(feature_names)):
+            null_values = [ValueProto()] * output_len
         missing_statuses = [FieldStatus.NOT_FOUND] * output_len if len(last_feature) != len(feature_names) else None
         # Amortize shared timestamp/status setup across wider projections.
         template = GetOnlineFeaturesResponse.FeatureVector(
@@ -213,7 +235,7 @@ def _projected_response_builder(
                     vector.CopyFrom(metadata_template)
             if not stream_columns and active and has_values:
                 value_position = value_positions[feature_index]
-                if output_len >= _BATCHED_VALUE_ROWS:
+                if batch_values:
                     _append_batched_values(vector, value_slots, value_position)
                 else:
                     append_value = vector.values.add
@@ -222,7 +244,7 @@ def _projected_response_builder(
                         if values is not None and (encoded := values[value_position]):
                             value.ParseFromString(encoded)
             elif not stream_columns:
-                vector.values.extend(null_values)
+                _append_empty_values(vector, output_len, null_values)
             if template is None:
                 vector.statuses.extend(statuses if active else missing_statuses)
                 vector.event_timestamps.extend(timestamp_slots)
