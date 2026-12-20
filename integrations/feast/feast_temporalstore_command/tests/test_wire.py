@@ -52,20 +52,14 @@ def encode_timestamp_rows(rows):
 
 class RequestEncodingTest(unittest.TestCase):
     def test_canonical_projection_decoder_preserves_values_and_falls_back(self):
-        from temporalstore_sdk import commands as pb
-
-        response = pb.HashBatchGetResponse(status=pb.Status(ok=True, code="ok"))
-        row = response.rows.add()
-        row.cells.add()
-        row.cells.add(value=b"")
-        row.cells.add(value=b"v" * (1024 * 1024))
-        raw = response.SerializeToString()
-        self.assertEqual(_wire.decode_canonical_get_rows(raw, 1), [[None, b"", b"v" * (1024 * 1024)]])
+        cells = [None, b"", b"v" * (1024 * 1024)]
+        raw = wire_fixtures.get_response([cells])
+        self.assertEqual(_wire.decode_canonical_get_rows(raw, 1), [cells])
         self.assertIsNone(_wire.decode_canonical_get_rows(raw, 2))
         self.assertIsNone(_wire.decode_canonical_get_rows(raw[:-1], 1))
         self.assertIsNone(_wire.decode_canonical_get_rows(raw + b"\x20\x01", 1))
-        response.errors.add(status=pb.Status(code="row_error"))
-        self.assertIsNone(_wire.decode_canonical_get_rows(response.SerializeToString(), 1))
+        error = {"index": 0, "status": {"code": "row_error"}}
+        self.assertIsNone(_wire.decode_canonical_get_rows(wire_fixtures.get_response([cells], [error]), 1))
 
     def test_a_read_request_is_the_schemas_encoding(self):
         body = _wire.encode_get_request(7, ["a", "bb"], ["f1", "f2"])
@@ -120,36 +114,23 @@ class RequestEncodingTest(unittest.TestCase):
 
 class ResponseDecodingTest(unittest.TestCase):
     def test_canonical_proxy_projection_preserves_nested_values_and_route_fallback(self):
-        from temporalstore_sdk import commands as pb
-
-        status = pb.Status(ok=True, code="ok")
-        event = pb.ProxyStreamEvent(status=status, topology_version=7)
-        event.batch_execute.status.CopyFrom(status)
-        event.batch_execute.responses.add(
-            status=status, result_kind=pb.COMMAND_RESULT_KIND_VALUES,
-            values=[b"", b"ignored", b"x" * (1024 * 1024)], values_present=b"\x05",
-        )
-        raw = event.SerializeToString()
-        self.assertEqual(_wire.decode_canonical_proxy_rows(raw, 1), [[b"", None, b"x" * (1024 * 1024)]])
+        big = b"x" * (1024 * 1024)
+        batch = wire_fixtures.grpc_projection_response([b"", b"ignored", big], b"\x05")
+        raw = wire_fixtures.proxy_projection_response(batch, topology_version=7)
+        self.assertEqual(_wire.decode_canonical_proxy_rows(raw, 1), [[b"", None, big]])
         self.assertIsNone(_wire.decode_canonical_proxy_rows(raw[:-1], 1))
-        event.route_refreshes.append("table")
-        self.assertIsNone(_wire.decode_canonical_proxy_rows(event.SerializeToString(), 1))
+        # ProxyStreamEvent.route_refreshes is a repeated string field (tag 5).
+        self.assertIsNone(_wire.decode_canonical_proxy_rows(raw + b"\x2a\x05table", 1))
 
     def test_canonical_grpc_projection_preserves_bitmap_and_falls_back(self):
-        from temporalstore_sdk import commands as pb
-
-        status = pb.Status(ok=True, code="ok")
-        response = pb.BatchExecuteResponse(status=status, topology_version=7)
-        response.responses.add(
-            status=status, result_kind=pb.COMMAND_RESULT_KIND_VALUES,
-            values=[b"", b"ignored", b"x" * (1024 * 1024)], values_present=b"\x05",
-        )
-        wire = response.SerializeToString()
-        self.assertEqual(_wire.decode_canonical_grpc_rows(wire, 1), [[b"", None, b"x" * (1024 * 1024)]])
+        big = b"x" * (1024 * 1024)
+        wire = wire_fixtures.grpc_projection_response([b"", b"ignored", big], b"\x05", topology_version=7)
+        self.assertEqual(_wire.decode_canonical_grpc_rows(wire, 1), [[b"", None, big]])
         self.assertIsNone(_wire.decode_canonical_grpc_rows(wire, 2))
         self.assertIsNone(_wire.decode_canonical_grpc_rows(wire[:-1], 1))
-        response.acknowledged_count = 1
-        self.assertIsNone(_wire.decode_canonical_grpc_rows(response.SerializeToString(), 1))
+        # BatchExecuteResponse.acknowledged_count is a varint field (tag 4).
+        self.assertIsNone(_wire.decode_canonical_grpc_rows(wire + b"\x20\x01", 1))
+
     def test_a_read_response_keeps_missing_and_empty_cells_apart(self):
         decoded = _wire.decode_get_response(bytes.fromhex(GET_RESPONSE))
         self.assertEqual(decoded["status"], {"ok": True, "code": "ok", "message": ""})
