@@ -49,8 +49,15 @@ def _append_batched_values(vector, rows, position):
     wire = bytearray()
     header_budget = len(_VALUE_FIELD_TAG) + 5
     max_batched_cell = min(_VALUE_DIRECT_PARSE_MIN_BYTES - 1, _VALUE_WIRE_BUDGET - header_budget)
+    empty_field_length = len(_EMPTY_VALUE_FIELD)
     for row in rows:
-        encoded = (row[position] or b"") if row is not None else b""
+        encoded = row[position] if row is not None else None
+        if not encoded:
+            if len(wire) + empty_field_length > _VALUE_WIRE_BUDGET:
+                vector.MergeFromString(wire)
+                wire.clear()
+            wire.extend(_EMPTY_VALUE_FIELD)
+            continue
         length = len(encoded)
         direct = length > max_batched_cell
         if direct or len(wire) + header_budget + length > _VALUE_WIRE_BUDGET:

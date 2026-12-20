@@ -3188,8 +3188,8 @@ class OnlineStoreTest(unittest.TestCase):
             with self.subTest(budget=budget):
                 vector = GetOnlineFeaturesResponse.FeatureVector()
                 with patch("feast_temporalstore_command.projected_response._VALUE_WIRE_BUDGET", budget):
-                    _append_batched_values(vector, encoded + [None], 0)
-                self.assertEqual(list(vector.values), values + [Value()])
+                    _append_batched_values(vector, encoded + [None] * 35 + encoded[:1], 0)
+                self.assertEqual(list(vector.values), values + [Value()] * 35 + values[:1])
 
     def test_wide_empty_projection_values_match_per_cell_placeholders(self):
         from datetime import timedelta
