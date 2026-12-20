@@ -1942,7 +1942,7 @@ class OnlineStoreTest(unittest.TestCase):
             for i, event_time in enumerate((first, first.replace(), second, second.replace()))
         ]
         with mock.patch.object(
-            online_store_module, "timegm", wraps=online_store_module.timegm
+            online_store_module, "_write_timestamp_parts", wraps=online_store_module._write_timestamp_parts
         ) as convert:
             self.store.online_write_batch(self.config, self.view, rows, None)
 
