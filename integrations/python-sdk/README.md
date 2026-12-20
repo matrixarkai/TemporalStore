@@ -55,7 +55,9 @@ This endpoint accepts one `CacheInlineHttpUpload` in a binary HTTP body with a
 value per row, including empty values. Set every row to inline and include
 the shard ID and load version from the table topology. A request supports at
 most 256 rows and 40 MiB. The reply is a protobuf `BatchExecuteResponse` and
-reports the usual conditional insert results in request order.
+reports the usual conditional insert results in request order. HTTP 400 and
+413 responses from this endpoint use the same protobuf with an error status
+and no row results.
 
 Set `TEMPORALSTORE_STREAM_CACHE_INSERTS=adaptive` on the worker to select
 between this route and negotiated gRPC uploads. For large synchronous cache

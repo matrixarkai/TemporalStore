@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-use super::{
-    hash_lane_wire, write_stream_json, DataNodeRuntime, Status, StreamAction, StreamTransfer,
-};
+use super::{hash_lane_wire, DataNodeRuntime, Status, StreamAction, StreamTransfer};
 use prost::Message;
 use std::collections::HashSet;
 use std::io::{self, Read};
 use temporalstore_rust::sdk::v1::cache_upload_request::Offer;
-use temporalstore_rust::types::{BatchExecuteRequest, Command, StringSetCondition};
+use temporalstore_rust::types::{
+    BatchExecuteRequest, BatchExecuteResponse, Command, StringSetCondition,
+};
 
 const MAX_BODY: usize = 40 * 1024 * 1024;
 const MAX_OFFER: usize = 1024 * 1024;
@@ -130,12 +130,11 @@ pub(super) fn handle(
         return StreamAction::Declined;
     }
     if head.content_length > MAX_BODY {
-        write_stream_json(
+        write_response(
             transfer,
             413,
-            &Status::error("body_too_large", "cache upload is too large"),
+            error_response(Status::error("body_too_large", "cache upload is too large")),
         );
-        transfer.abort_response();
         return StreamAction::Handled;
     }
     let committed = temporalstore_rust::sdk::with_cache_upload(|| {
@@ -144,34 +143,33 @@ pub(super) fn handle(
         Ok::<_, io::Error>(
             runtime
                 .with_load_version(shard_id, version, || runtime.batch_execute(request))
-                .unwrap_or_else(|status| temporalstore_rust::types::BatchExecuteResponse {
-                    status,
-                    responses: Vec::new(),
-                }),
+                .unwrap_or_else(error_response),
         )
     });
     match committed {
-        Ok(response) => {
-            let response = hash_lane_wire::encode_batch_response(response);
-            if transfer
-                .send_head(200, "application/x-protobuf", response.len())
-                .and_then(|_| transfer.write_chunk(&response))
-                .and_then(|_| transfer.flush())
-                .is_err()
-            {
-                transfer.abort_response();
-            }
-        }
-        Err(error) => {
-            write_stream_json(
-                transfer,
-                400,
-                &Status::error("bad_request", error.to_string()),
-            );
-            transfer.abort_response();
-        }
+        Ok(response) => write_response(transfer, 200, response),
+        Err(error) => write_response(
+            transfer,
+            400,
+            error_response(Status::error("bad_request", error.to_string())),
+        ),
     }
     StreamAction::Handled
+}
+
+fn error_response(status: Status) -> BatchExecuteResponse {
+    BatchExecuteResponse {
+        status,
+        responses: Vec::new(),
+    }
+}
+
+fn write_response(transfer: &mut StreamTransfer, status: u16, response: BatchExecuteResponse) {
+    let body = hash_lane_wire::encode_batch_response(response);
+    let written = transfer.send_protobuf_response(status, &body);
+    if written.is_err() || status != 200 {
+        transfer.abort_response();
+    }
 }
 
 #[cfg(test)]
@@ -180,6 +178,53 @@ mod tests {
     use temporalstore_rust::sdk::v1::{
         cache_upload_frame, cache_upload_request, CacheInlineHttpUpload,
     };
+
+    #[test]
+    fn http_upload_errors_use_batch_response_protobuf() {
+        use std::io::Write;
+        use std::net::{TcpListener, TcpStream};
+        use std::time::Duration;
+
+        for (code, error_code) in [(400, "bad_request"), (413, "body_too_large")] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            client.write_all(b"POST /batch_insert_cache_protobuf HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n").unwrap();
+            temporalstore_rust::http::serve_connections(
+                listener.incoming().take(1),
+                move |_, transfer| {
+                    write_response(
+                        transfer,
+                        code,
+                        error_response(Status::error(error_code, "rejected")),
+                    );
+                    StreamAction::Handled
+                },
+                |_| unreachable!(),
+            )
+            .unwrap();
+
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).unwrap();
+            let end = response
+                .windows(4)
+                .position(|bytes| bytes == b"\r\n\r\n")
+                .unwrap();
+            let headers = std::str::from_utf8(&response[..end]).unwrap();
+            assert!(headers.starts_with(&format!("HTTP/1.1 {code} ")));
+            assert!(headers.contains("Content-Type: application/x-protobuf"));
+            assert!(headers.contains("Connection: close"));
+            let batch =
+                temporalstore_rust::sdk::v1::BatchExecuteResponse::decode(&response[end + 4..])
+                    .unwrap();
+            let status = batch.status.unwrap();
+            assert!(!status.ok);
+            assert_eq!(status.code, error_code);
+            assert!(batch.responses.is_empty());
+        }
+    }
 
     fn request() -> CacheInlineHttpUpload {
         CacheInlineHttpUpload {
