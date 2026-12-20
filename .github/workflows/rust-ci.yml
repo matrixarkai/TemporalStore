@@ -3369,6 +3369,25 @@ jobs:
           done
           [ "$passed_tests" = 2 ]
 
+      - name: cargo test (the newest context summary is served past a hundred versions, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          # The latest summary of a node is the newest version at or before the asked time, however many versions the node holds. Pinned by exact name; a filter that matches nothing exits
+          # 0, so the count is asserted too.
+          for t in \
+            engine::tests::the_latest_summary_is_served_past_a_hundred_versions::the_newest_summary_is_served_past_a_hundred_versions
+          do
+            CARGO_TERM_COLOR=never cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/pin-wrc-qnc.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-wrc-qnc.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -Fxq "test $t ... ok" /tmp/pin-wrc-qnc.log || { echo "::error::$t did not pass"; exit 1; }
+          done
+
       - name: cargo test (removed slab collected without a cache scan, hard gate)
         timeout-minutes: 30
         run: |
