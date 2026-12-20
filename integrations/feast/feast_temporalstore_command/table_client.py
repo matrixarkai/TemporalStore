@@ -963,7 +963,7 @@ class _DirectHttpCommands(TemporalStoreClient):
             shard_id=self.shard_id, keys=[command.key for command in commands], fields=fields,
         ).SerializeToString()
 
-    def read_projection(self, commands):
+    def read_projection(self, commands, *, borrow_large=False):
         body = self._projection_body(commands)
         if body is None:
             return None
@@ -974,7 +974,7 @@ class _DirectHttpCommands(TemporalStoreClient):
                 raise
             self._shared_field_read_supported = False
             return None
-        return self._iter_decoded_projection(raw, len(commands))
+        return self._iter_decoded_projection(raw, len(commands), borrow_large=borrow_large)
 
     async def read_projection_wire_async(self, commands):
         from .async_transport import AsyncReadClosedError, AsyncReadHttpError, AsyncReadLimitError
@@ -998,9 +998,9 @@ class _DirectHttpCommands(TemporalStoreClient):
             raise TemporalStoreCommandError("client_closed", str(error)) from error
 
     @staticmethod
-    def _iter_decoded_projection(raw, count):
+    def _iter_decoded_projection(raw, count, *, borrow_large=False):
         if len(raw) >= 1024 * 1024:
-            rows = _wire.decode_canonical_get_rows(raw, count)
+            rows = _wire.decode_canonical_get_rows(raw, count, borrow_large=borrow_large)
             if rows is not None:
                 return iter(rows)
         try:
@@ -1042,12 +1042,16 @@ class DirectHttpFeastClient(TableFeastClient):
         finally:
             self._interleaved_conditional_write_supported = self._table._interleaved_conditional_write_supported
 
-    def _iter_projection(self, commands):
-        rows = self._table.read_projection(commands)
+    def _iter_projection(self, commands, *, borrow_large=False):
+        rows = self._table.read_projection(commands, borrow_large=borrow_large)
         if rows is None:
             yield from super()._iter_projection(commands)
         else:
             yield from rows
+
+    def _iter_online_projection(self, keys, fields):
+        for group in self._projection_groups(keys, fields):
+            yield from self._iter_projection(group, borrow_large=True)
 
     async def _read_projection_async(self, group, decode=None):
         raw = await self._table.read_projection_wire_async(group)

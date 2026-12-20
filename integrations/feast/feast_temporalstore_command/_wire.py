@@ -23,7 +23,7 @@ element is always written, and an ``optional`` field is written whenever it is s
 from __future__ import annotations
 
 from itertools import chain
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, cast
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union, cast
 
 __all__ = [
     "WireError",
@@ -409,12 +409,15 @@ def _canonical_message_span(reader: _Reader, tag: int) -> Tuple[int, int]:
     return start, stop
 
 
-def decode_canonical_get_rows(raw: bytes, count: int) -> Optional[List[List[Optional[bytes]]]]:
-    """Copy each value once for canonical successful projection responses."""
+def decode_canonical_get_rows(
+    raw: bytes, count: int, *, borrow_large: bool = False,
+) -> Optional[List[List[Optional[Union[bytes, memoryview]]]]]:
+    """Decode canonical rows, optionally borrowing large values for internal consumers."""
     if not raw.startswith(_OK_GET_PREFIX):
         return None
     envelope = _Reader(raw, len(_OK_GET_PREFIX))
     cell = _Reader(raw)
+    view = memoryview(raw) if borrow_large else None
     rows = []
     try:
         while not envelope.done() and len(rows) < count:
@@ -435,7 +438,7 @@ def decode_canonical_get_rows(raw: bytes, count: int) -> Optional[List[List[Opti
                 start, end = _canonical_message_span(cell, 10)
                 if not cell.done():
                     return None
-                cells.append(raw[start:end])
+                cells.append(view[start:end] if view is not None and end - start >= 512 else raw[start:end])
             rows.append(cells)
     except WireError:
         return None

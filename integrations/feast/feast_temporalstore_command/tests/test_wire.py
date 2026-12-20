@@ -63,6 +63,20 @@ class RequestEncodingTest(unittest.TestCase):
             wire_fixtures.get_response(values, [row_error]), 1,
         ))
 
+    def test_borrowed_projection_keeps_public_values_as_bytes(self):
+        expected = [[None, b"", b"s" * 511, b"l" * 512]]
+        raw = wire_fixtures.get_response(expected)
+        copied = _wire.decode_canonical_get_rows(raw, 1)
+        borrowed = _wire.decode_canonical_get_rows(raw, 1, borrow_large=True)
+        self.assertEqual(copied, expected)
+        self.assertEqual(borrowed, expected)
+        self.assertIs(type(copied[0][3]), bytes)
+        self.assertIs(type(borrowed[0][2]), bytes)
+        self.assertIs(type(borrowed[0][3]), memoryview)
+        self.assertTrue(borrowed[0][3].readonly)
+        self.assertIs(borrowed[0][3].obj, raw)
+        self.assertIsNone(_wire.decode_canonical_get_rows(raw[:-1], 1, borrow_large=True))
+
     def test_a_read_request_is_the_schemas_encoding(self):
         body = _wire.encode_get_request(7, ["a", "bb"], ["f1", "f2"])
         self.assertEqual(body.hex(), GET_REQUEST)
