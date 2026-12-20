@@ -7905,10 +7905,6 @@ pub fn adaptive_group_commit_hold() -> std::time::Duration {
 
 /// The redundant per-append WAL parent-dir fsync is always skipped -- it is safe once the file
 /// exists, and group commit is unconditional.
-///
-/// This read `!TS_WAL_LEGACY_RECOVERY || group_commit_enabled()`. With group commit always on the
-/// disjunction was already always true, so the legacy-recovery hatch had no effect here even
-/// before the gate was removed.
 fn wal_relaxed_dir_sync() -> bool {
     true
 }

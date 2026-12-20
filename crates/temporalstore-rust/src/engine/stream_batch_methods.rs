@@ -1373,7 +1373,6 @@ impl TemporalEngine {
             // This changes materialization only: the configured synchronous commit still fsyncs.
             let defer_shared_hash_materialization = reuse_hash_command_metadata
                 && command_source.recycles_commands()
-                && !wal_legacy_recovery()
                 && config.maxmemory_bytes.is_none();
             let hash_storage_async = config.async_storage || defer_shared_hash_materialization;
             if options.defer_barrier && !defer_shared_hash_materialization {
@@ -1387,16 +1386,6 @@ impl TemporalEngine {
             // Accumulate the object keys every mutating command in the batch touched, for the
             // single O(delta) index-log append below (delta path). Empty when the flag is off.
             let mut delta_command_keys: Vec<String> = Vec::new();
-            // Did ANY command in this batch remove something? Only then does the per-key membership
-            // capture below have anything to preserve -- see the single-command execute path, whose
-            // guard this mirrors.
-            let mut batch_membership_shrank = false;
-            let mut batch_index_delta_plan = BatchIndexDeltaPlan::default();
-            // Every container element any command in this batch added or replaced. Unlike the
-            // element names above this is never downgraded to `None`: it is a list of elements, not a
-            // claim that the whole record is a pure upsert, so one non-upsert command in the batch
-            // does not make the others' identities uncarryable.
-            let mut batch_touched_container_elements: Vec<TouchedContainerElement> = Vec::new();
             let mut dirty_propagation_keys = BTreeSet::new();
             let owned_shared_hash_fields = options.shared_hash_fields.is_none().then(|| command_source.shared_hash_entries()
                 .filter(|_| reuse_hash_command_metadata)
@@ -1576,22 +1565,6 @@ impl TemporalEngine {
                     shard, owned_object_keys.as_deref().unwrap_or(&[]),
                 );
                 let context_outcome_start = context_before.outcome_start();
-                // Only a persisted served-index delta consumes this state. Async and bulk writes
-                // defer that delta, so avoid even the map probes on their per-row path.
-                let membership_before = persist_index_delta.then(|| {
-                    key_state_before(
-                        shard,
-                        owned_object_keys
-                            .as_deref()
-                            .expect("persisted index delta owns command keys"),
-                    )
-                });
-                let feature_trimmed_membership = persist_index_delta
-                    && command_will_trim_feature_membership(
-                        &command,
-                        shard,
-                        config.feature_max_size,
-                    );
                 let cloned_post_write = (!reuse_consumed_metadata).then(|| command.clone());
                 shard.feature_max_age_ms = config.feature_max_age_ms();
                 let (outcome, returned_post_write, hash_index_filed) = match command {
@@ -1763,20 +1736,6 @@ impl TemporalEngine {
                 }
                 if outcome.mutated {
                     mutated_any = true;
-                    // Same question as the single-command path, through the SAME function: a
-                    // membership shrink OR a deadline change. Two spellings of this test is how
-                    // one of them keeps a bug the other fixed, so there is only one.
-                    let command_state_changed = persist_index_delta
-                        && (feature_trimmed_membership
-                            || delta_key_state_change(
-                                shard,
-                                object_keys,
-                                membership_before
-                                    .as_ref()
-                                    .expect("persisted index delta captured pre-write state")
-                                    .as_slice(),
-                            ));
-                    batch_membership_shrank |= command_state_changed;
                     let hash_command = matches!(
                         command_for_post_write_ref,
                         Command::HashSet { .. }
@@ -1788,12 +1747,6 @@ impl TemporalEngine {
                     let written_element_names = (!hash_command || persist_index_delta)
                         .then(|| command_upsert_element_names(command_for_post_write_ref, shard))
                         .flatten();
-                    if persist_index_delta {
-                        batch_touched_container_elements.extend(command_touched_container_elements(
-                            command_for_post_write_ref,
-                            shard,
-                        ));
-                    }
                     let expiry_maintained_index =
                         matches!(command_for_post_write_ref, Command::CommonTtl { .. });
                     if object_keys.is_empty() && !expiry_maintained_index {
@@ -1905,11 +1858,6 @@ impl TemporalEngine {
                                     )
                                 }))
                     };
-                    if persist_index_delta {
-                        batch_index_delta_plan.record_command(
-                            object_keys, written_element_names, command_state_changed,
-                        );
-                    }
                     if !expiry_maintained_index && !maintained_bucket_index
                         && !defer_bucket_index_reconstruct()
                         // A command that writes no block cannot have changed the block index, so a
@@ -2166,52 +2114,20 @@ impl TemporalEngine {
                             }
                         }
                     }
-                    // Append the blocks this batch changed (O(delta)) to the index-log (advances
-                    // the sequence + populates the delta stream). The whole-index base rewrite is
-                    // deferred to the next compaction point (see the single-command execute path).
-                    // Collected only when something folds the record; see
-                    // `command_index_record_is_foldable`.
-                    let foldable = super::command_index_record_is_foldable();
-                    let (items, upsert_record) = if foldable {
-                        batch_index_delta_plan.collect(
-                            shard, &delta_command_keys, start_routing_bucket, end_routing_bucket,
-                        )
-                    } else {
-                        (Vec::new(), false.into())
-                    };
-                    // Capturing serializes every entry the per-key maps hold for each key, so
-                    // appending to a posting of length N serialized all N -- 99.5% of the index log
-                    // on a real corpus (3.53 GB against 16 MB for the same 20,001 messages). A write
-                    // that only ADDED leaves nothing to resurrect, so it is skipped there, exactly as
-                    // the single-command execute path already does.
-                    let mut key_states = if foldable && batch_membership_shrank {
-                        capture_key_states(shard, &delta_command_keys)
-                    } else {
-                        Vec::new()
-                    };
-                    // Carried whether or not the shrink capture ran, for the reason the
-                    // single-command path states: the gate above asks about a shrink or a deadline,
-                    // and a pure add -- the write whose element the fold could not restore -- is
-                    // neither.
-                    if foldable {
-                        key_states.extend(
-                            capture_container_element_states(shard, &batch_touched_container_elements)
-                                .into_iter()
-                                .map(crate::index_log::KeyState::from),
-                        );
-                    }
+                    // The record is EMPTY: it advances the index-log sequence and stamps the
+                    // bucket claims below, and nothing else, because no load reads a per-write
+                    // record -- recovery is the base image plus a WAL replay.
                     let appended_index_log_sequence = self
                         .index_log_store
                         .append_delta(
                             shard_id,
-                            items,
-                            key_states,
+                            Vec::new(),
+                            Vec::new(),
                             shard.applied_wal_sequence,
                             None,
-                            upsert_record,
-                            // Match single writes: the WAL is the default durability source.
-                            // Legacy recovery still requires the index-log barrier.
-                            !raft_applying() && !wal_single_barrier(),
+                            false,
+                            // Match single writes: the WAL is the durability source.
+                            false,
                         )
                         .unwrap_or(0);
                     // The index-log half, and it is a SEPARATE half: the plan keeps two frontiers

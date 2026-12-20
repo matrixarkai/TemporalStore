@@ -2921,8 +2921,6 @@ jobs:
       - name: Buffered maintenance outcome controls
         if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 30
-        env:
-          TS_WAL_LEGACY_RECOVERY: 'false'
         run: |
           set -euo pipefail
           export CARGO_TERM_COLOR=never
@@ -4614,7 +4612,6 @@ jobs:
           export CARGO_TERM_COLOR=never
           unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
           mkdir -p "$RUNNER_TEMP/active-index-validation-controls"
-          export TS_WAL_LEGACY_RECOVERY=false
           passed=0
           for selector in \
             engine::persistence::active_validation_controls::a_real_base_grant_validates_a_fixed_extent_before_any_mark \
@@ -6183,7 +6180,7 @@ jobs:
             engine::tests::a_removal_states_no_block_rows::a_removed_member_stays_removed_and_the_rest_stay_across_a_cold_reload \
             engine::tests::a_removal_states_no_block_rows::a_named_removal_builds_no_identity_inversion \
             engine::tests::a_default_write_appends_an_empty_index_record::a_default_write_appends_an_empty_index_record \
-            engine::tests::a_default_write_appends_an_empty_index_record::a_foldable_record_fails_the_empty_record_guard \
+            engine::tests::a_default_write_appends_an_empty_index_record::a_record_carrying_a_key_state_fails_the_empty_record_guard \
             engine::tests::a_hash_delete_files_nothing::a_hash_delete_leaves_the_index_as_the_whole_object_sync_left_it \
             engine::tests::a_hash_delete_files_nothing::a_hash_delete_files_no_block \
             engine::tests::a_compaction_does_not_lose_a_dirty_objects_dump::a_compaction_round_does_not_lose_a_dirty_objects_dump \

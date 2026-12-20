@@ -5799,8 +5799,6 @@ mod index_gc_stage_tests {
         const MAX_SETUP_BYTES: u64 = 8 * 1024 * 1024;
         const MAX_INPUT_FRAMES: usize = 65_536;
         const FRAME_BUDGET: usize = 3;
-        assert!(!crate::engine::command_index_record_is_foldable(),
-            "this control must retain the default compact command-record mode");
         struct Reset;
         impl Drop for Reset {
             fn drop(&mut self) { crate::index_log::set_index_log_segment_bytes_for_test(None); }

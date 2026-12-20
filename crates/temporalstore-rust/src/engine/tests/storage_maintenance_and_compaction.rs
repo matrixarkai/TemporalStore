@@ -2374,75 +2374,10 @@ fn crash_recovery_report_covers_wal_index_block_and_slab_manifest() {
     // roll_slab() is not a WAL command), so the detailed physical report -- slab ids, slab
     // descriptors, per-slab density -- differs from the delta-fold path. It still recovers every
     // acked write (asserted by the reads below) with all live blocks readable and integral.
-    if crate::engine::wal_single_barrier() {
-        assert!(report.all_live_blocks_readable);
-        assert!(report.slab_integrity.integrity_ok);
-        assert_eq!(report.slab_integrity.unreadable_block_ref_count, 0);
-    } else {
-    assert!(report.index_bytes > 0);
-    assert!(report.index_write_atomic);
-    assert_eq!(report.wal_records, 2);
-    assert_eq!(report.index_log_records, 2);
-    assert_eq!(report.active_block_slab_ids, vec![0, 1]);
-    assert_eq!(report.live_block_slab_ids, vec![0, 1]);
-    assert_eq!(report.total_block_refs, 2);
-    assert_eq!(report.readable_block_refs, 2);
     assert!(report.all_live_blocks_readable);
     assert!(report.slab_integrity.integrity_ok);
-    assert!(!report.slab_integrity.reclaim_required);
-    assert_eq!(report.slab_integrity.indexed_block_slab_count, 2);
-    assert_eq!(report.slab_integrity.discovered_block_slab_count, 2);
-    assert_eq!(report.slab_integrity.live_block_slab_count, 2);
     assert_eq!(report.slab_integrity.unreadable_block_ref_count, 0);
-    assert_eq!(report.slab_descriptors.len(), 2);
-    assert_eq!(
-        report.slab_descriptors[0].state,
-        BlockStoreSlabState::Sealed
-    );
-    assert_eq!(
-        report.slab_descriptors[1].state,
-        BlockStoreSlabState::Active
-    );
-    assert_eq!(report.slab_summary.sealed_slabs, 1);
-    assert_eq!(report.slab_summary.active_slabs, 1);
-    assert_eq!(report.slab_summary.delayed_destroy_slabs, 0);
-    assert_eq!(
-        report.slab_summary.sealed_physical_bytes,
-        report.slab_descriptors[0].physical_bytes
-    );
-    assert_eq!(
-        report.slab_summary.active_physical_bytes,
-        report.slab_descriptors[1].physical_bytes
-    );
-    assert_eq!(
-        report.slab_summary.live_physical_bytes,
-        report.slab_descriptors[0].physical_bytes + report.slab_descriptors[1].physical_bytes
-    );
-    assert_eq!(report.block_slab_live_reports.len(), 2);
-    assert_eq!(report.block_slab_live_reports[0].block_slab_id, 0);
-    assert_eq!(report.block_slab_live_reports[0].block_count, 1);
-    assert_eq!(report.block_slab_live_reports[0].live_block_refs, 1);
-    assert_eq!(
-        report.block_slab_live_reports[0].readable_live_block_refs,
-        1
-    );
-    assert_eq!(
-        report.block_slab_live_reports[0].unreadable_live_block_refs,
-        0
-    );
-    assert_eq!(report.block_slab_live_reports[0].stale_block_estimate, 0);
-    assert_eq!(
-        report.block_slab_live_reports[0].live_ref_density_basis_points,
-        10_000
-    );
-    assert_eq!(report.block_slab_live_reports[0].live_object_count, 1);
-    assert_eq!(
-        report.block_slab_live_reports[0].live_routing_bucket_count,
-        1
-    );
-    assert_eq!(report.block_slab_live_reports[0].live_logical_bytes, 2);
-    assert!(report.block_slab_live_reports[0].live_physical_bytes > 0);
-    }
+
 
     assert_eq!(
         recovered
@@ -2535,17 +2470,6 @@ fn crash_recovery_report_marks_stale_slab_density_after_overwrite() {
     assert_eq!(slab.live_logical_bytes, 3);
     assert_eq!(slab.live_object_count, 1);
     assert_eq!(slab.live_routing_bucket_count, 1);
-    if !crate::engine::wal_single_barrier() {
-        // Default path: the delta fold reconstructs exactly the two physical blocks (stale old +
-        // live new) -> 50% live density. Base-only single-barrier recovery replays the two writes
-        // on top of the blocks that happened to survive a clean in-process reload, so the slab
-        // physically holds extra stale blocks (same single live object, reclaimed by GC). On a real
-        // power cut the un-synced blocks are gone and replay rebuilds them cleanly. Physical density
-        // is therefore not asserted under the flag.
-        assert_eq!(slab.block_count, 2);
-        assert_eq!(slab.stale_block_estimate, 1);
-        assert_eq!(slab.live_ref_density_basis_points, 5_000);
-    }
 }
 
 #[test]
@@ -2669,28 +2593,6 @@ fn crash_recovery_rebuilds_missing_slab_manifest_from_block_stream() {
     // The slab manifest was rebuilt (from the block stream on the default path; from WAL-replayed
     // blocks under the single barrier). Recovery of both acked writes is asserted by the reads below.
     assert!(block_dir.join("slab_manifest.pb").exists());
-    if !crate::engine::wal_single_barrier() {
-        // Default path: the delta fold reconstructs the exact on-disk block layout at the original
-        // addresses, so the sealed(slab 0)+active(slab 1) split from the out-of-band roll_slab()
-        // survives. Base-only single-barrier recovery re-derives layout by replaying the WAL (the
-        // roll_slab() is not a WAL command, so both writes replay into the active slab) -- a
-        // different but valid physical layout that preserves the same logical state.
-        assert_eq!(report.index_log_records, 2);
-        assert_eq!(report.active_block_slab_ids, vec![0, 1]);
-        assert_eq!(report.live_block_slab_ids, vec![0, 1]);
-        assert_eq!(report.total_block_refs, 2);
-        assert_eq!(report.slab_descriptors.len(), 2);
-        assert_eq!(
-            report.slab_descriptors[0].state,
-            BlockStoreSlabState::Sealed
-        );
-        assert_eq!(
-            report.slab_descriptors[1].state,
-            BlockStoreSlabState::Active
-        );
-        assert_eq!(report.slab_summary.sealed_slabs, 1);
-        assert_eq!(report.slab_summary.active_slabs, 1);
-    }
     assert_eq!(
         recovered
             .execute(ExecuteRequest {

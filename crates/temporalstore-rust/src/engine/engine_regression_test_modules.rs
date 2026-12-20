@@ -76,8 +76,6 @@ mod page_and_block_counter_ratio;
 mod page_and_block_name_one_tier;
 #[path = "tests/manifest_restore_model_maps.rs"]
 mod manifest_restore_model_maps;
-#[path = "tests/index_log_replay_reach.rs"]
-mod index_log_replay_reach;
 #[path = "tests/round_scale.rs"]
 mod round_scale;
 #[path = "tests/round_stage_cost.rs"]
@@ -397,16 +395,12 @@ mod the_expiry_pair_shares_one_allocation;
 mod one_key_two_kinds;
 #[path = "tests/context_node_map_arrival.rs"]
 mod context_node_map_arrival;
-#[path = "tests/the_third_door_stays_shut.rs"]
-mod the_third_door_stays_shut;
 #[path = "tests/context_node_arrival_with_no_base_index.rs"]
 mod context_node_arrival_with_no_base_index;
 #[path = "tests/where_the_control_state_values_can_live.rs"]
 mod where_the_control_state_values_can_live;
 #[path = "tests/the_consolidated_object_map.rs"]
 mod the_consolidated_object_map;
-#[path = "tests/the_fold_reaching_loaders_stay_gated.rs"]
-mod the_fold_reaching_loaders_stay_gated;
 #[path = "tests/no_signature_names_the_series.rs"]
 mod no_signature_names_the_series;
 #[path = "tests/a_field_that_stops_being_written.rs"]

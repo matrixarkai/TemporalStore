@@ -564,7 +564,7 @@ fn view_rebuild_log_empty_base_and_checked_loaders_return_no_state() {
     let dir = tempfile::tempdir().unwrap();
     let source = engine(dir.path(), "cache-source");
     assert!(source.load_index_base_only(1, false).is_none());
-    assert!(source.load_index_checked(1, false).unwrap().is_none());
+    assert!(source.load_index_base(1, false).unwrap().is_none());
 }
 
 #[test]

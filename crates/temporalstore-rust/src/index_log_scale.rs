@@ -1066,7 +1066,7 @@ fn replay_cost(
     let mut applied = 0usize;
     store
         .for_each_delta_record_above_anchor(shard_id, 0, passed_anchor, |record| {
-            // The load path's own test, verbatim from `fold_index_log_deltas`.
+            // The load path's own test, verbatim from the removed delta fold.
             let record_anchor = record.applied_wal_sequence.unwrap_or(0);
             if !(base_anchor > 0 && record_anchor <= base_anchor) {
                 applied += 1;
@@ -1347,7 +1347,7 @@ fn what_an_index_log_replay_reads_at_two_corpus_sizes() {
 
 /// REACHABILITY: the piece-level decline is on the load path, measured rather than argued.
 ///
-/// `fold_index_log_deltas` is the only production caller of
+/// `fold_bucket_dump_records` is the only production caller of
 /// `for_each_delta_record_above_anchor`, and this asserts that reaching the load path through
 /// `LocalIndexLogStore` alone is not what exercises it -- the counter has to move from a call
 /// that goes through the engine's fold.
@@ -1509,7 +1509,7 @@ fn large_fold_cost(
     let mut applied_keys: Vec<String> = Vec::new();
     store
         .for_each_delta_record_above_anchor(shard_id, 0, passed_anchor, |record| {
-            // The load path's own test, verbatim from `fold_index_log_deltas`.
+            // The load path's own test, verbatim from the removed delta fold.
             let record_anchor = record.applied_wal_sequence.unwrap_or(0);
             if !(base_anchor > 0 && record_anchor <= base_anchor) {
                 applied_keys.push(
