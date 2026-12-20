@@ -531,7 +531,7 @@ class TableFeastClient(TemporalStoreClient):
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
 
-    async def decode_hash_multi_get_async(self, keys, fields, decode):
+    async def decode_hash_multi_get_async(self, keys, fields, decode, *, _read_group=None):
         if (
             not self.supports_async_projection_stream
             or getattr(self.batch_hash_multi_get, "__func__", None)
@@ -539,8 +539,10 @@ class TableFeastClient(TemporalStoreClient):
         ):
             return None
 
+        project = _read_group or self._read_projection_async
+
         async def read(group):
-            return await self._read_projection_async(group, decode)
+            return await project(group, decode)
 
         return await self._read_projection_batches_async(keys, fields, read, list)
 
@@ -1025,7 +1027,7 @@ class _DirectHttpCommands(TemporalStoreClient):
             return None
         return self._iter_decoded_projection(raw, len(commands), borrow_large=borrow_large)
 
-    async def read_projection_wire_async(self, commands):
+    async def read_projection_wire_async(self, commands, *, use_body_buffer=False):
         from .async_transport import AsyncReadClosedError, AsyncReadHttpError, AsyncReadLimitError
 
         body = self._projection_body(commands)
@@ -1035,6 +1037,8 @@ class _DirectHttpCommands(TemporalStoreClient):
         if transport is None:
             return None
         try:
+            if use_body_buffer:
+                return await transport.read("/batch_hash_multi_get_protobuf", body, use_body_buffer=True)
             return await transport.read("/batch_hash_multi_get_protobuf", body)
         except AsyncReadHttpError as error:
             if error.status != 404:
@@ -1102,12 +1106,28 @@ class DirectHttpFeastClient(TableFeastClient):
         for group in self._projection_groups(keys, fields):
             yield from self._iter_projection(group, borrow_large=True)
 
-    async def _read_projection_async(self, group, decode=None):
-        raw = await self._table.read_projection_wire_async(group)
+    async def _read_online_projection_async(self, group, decode=None):
+        return await self._read_projection_async(group, decode, borrow_large=True)
+
+    async def _batch_online_projection_async(self, keys, fields):
+        if not self.supports_async_projection_stream:
+            return await self.batch_hash_multi_get_async(keys, fields)
+        return await self._read_projection_batches_async(
+            keys, fields, self._read_online_projection_async, _BinaryProjectionRows,
+        )
+
+    async def _decode_online_projection_async(self, keys, fields, decode):
+        return await self.decode_hash_multi_get_async(
+            keys, fields, decode, _read_group=self._read_online_projection_async,
+        )
+
+    async def _read_projection_async(self, group, decode=None, *, borrow_large=False):
+        raw = (await self._table.read_projection_wire_async(group, use_body_buffer=True)
+               if borrow_large else await self._table.read_projection_wire_async(group))
         if raw is None:
             return await super()._read_projection_async(group, decode)
         def finish():
-            rows = self._table._iter_decoded_projection(raw, len(group))
+            rows = self._table._iter_decoded_projection(raw, len(group), borrow_large=borrow_large)
             return _BinaryProjectionRows(rows) if decode is None else decode(rows)
 
         if len(raw) > 256 * 1024 or len(group) * len(group[0].fields) > 256:

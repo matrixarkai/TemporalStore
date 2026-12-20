@@ -1644,7 +1644,18 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                     online_features_response, full_feature_names, include_feature_view_version_metadata,
                 )
                 continue
-            rows = await self._read_hash_rows_async(client, keys, fields)
+            project = (
+                getattr(client, "_batch_online_projection_async", None)
+                if self._populate_grouped_response is TemporalStoreCommandOnlineStore._populate_grouped_response
+                and getattr(self._populate_grouped_response_async, "__func__", None)
+                is TemporalStoreCommandOnlineStore._populate_grouped_response_async
+                and getattr(client.batch_hash_multi_get, "__func__", None)
+                is TemporalStoreClient.batch_hash_multi_get
+                and not self._projection_spans_batches(client, keys, fields)
+                else None
+            )
+            rows = await (project(keys, fields) if project is not None
+                          else self._read_hash_rows_async(client, keys, fields))
             await self._populate_grouped_response_async(rows, specs, layouts, online_features_response,
                 full_feature_names, include_feature_view_version_metadata)
             # A later projection may return another large wire reply.
@@ -1895,13 +1906,15 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             return []
         client = self._get_client(config)
         keys, fields, names, indices = self._prepare_online_read(config, table, entity_keys, requested_features)
-        decode_batches = getattr(type(client), "decode_hash_multi_get_async", None)
+        decode_batches = getattr(type(client), "_decode_online_projection_async", None)
+        if decode_batches is None:
+            decode_batches = getattr(type(client), "decode_hash_multi_get_async", None)
         if decode_batches is not None and (
             (getattr(type(client), "streams_large_async_projections", False) and len(keys) * len(fields) > 256)
             or self._projection_spans_batches(client, keys, fields)
         ):
-            decoded = await client.decode_hash_multi_get_async(
-                keys, fields, lambda rows: self._decode_online_batch(rows, fields, names, binary=True),
+            decoded = await decode_batches(
+                client, keys, fields, lambda rows: self._decode_online_batch(rows, fields, names, binary=True),
             )
             if decoded is not None:
                 if isinstance(indices, range) and len(indices) == len(decoded):
