@@ -131,7 +131,9 @@ fn a_folded_blocks_membership_now_states_the_member_the_live_index_no_longer_nam
     crate::engine::execute_on_shard::reset_tombstone_append_failure_count();
 
     let victim = members[3].clone();
-    let victim_element_name = hex::encode(&victim);
+    // #2558 moved set members off hex to `member_element_name`'s spelling; this fixture still
+    // asked for the retired hex form, which no on-disk block has named since.
+    let victim_element_name = crate::engine::container_blocks::member_element_name(&victim);
     write(
         &engine,
         Command::SetRemove {
@@ -291,10 +293,17 @@ fn a_folded_blocks_membership_now_states_the_member_the_live_index_no_longer_nam
         // AND THE TWO SIDES AGREE, ELEMENT FOR ELEMENT. Not by count: #2014 is the recorded case of a
         // length answer and its listing agreeing by coincidence, and a count comparison here would pass
         // if the derivation held a different eleven members.
+        // #2558 moved set members off hex, same as the victim's own name above; decode through
+        // the spelling's real inverse rather than assuming hex.
         let derived_members: BTreeSet<Vec<u8>> = derived
             .live
             .keys()
-            .filter_map(|element_name| hex::decode(element_name).ok())
+            .filter_map(|element_name| {
+                crate::engine::container_blocks::element_key_from_element_name(
+                    crate::engine::container_blocks::ElementKeySpelling::for_kind("set").unwrap(),
+                    element_name,
+                )
+            })
             .collect();
         assert_eq!(
             served, derived_members,
@@ -304,10 +313,15 @@ fn a_folded_blocks_membership_now_states_the_member_the_live_index_no_longer_nam
         // AND THE DERIVED VALUES ARE THE MEMBERS THEMSELVES, which for a set is what #2017 measured the
         // page already spells. A derivation that recovered the right KEYS and the wrong values would
         // satisfy every assertion above.
+        let set_spelling = crate::engine::container_blocks::ElementKeySpelling::for_kind("set").unwrap();
         let mismatched: BTreeMap<String, usize> = derived
             .live
             .iter()
-            .filter(|(element_name, value)| hex::decode(element_name).as_deref() != Ok(value.as_slice()))
+            .filter(|(element_name, value)| {
+                crate::engine::container_blocks::element_key_from_element_name(set_spelling, element_name)
+                    .as_deref()
+                    != Some(value.as_slice())
+            })
             .map(|(element_name, value)| (element_name.clone(), value.len()))
             .collect();
         assert!(

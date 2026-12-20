@@ -423,7 +423,6 @@ jobs:
             lib:engine::recorded_map::container_owner_cache_tests:::8 \
             lib:engine::recorded_map::ordinals::tests:::3 \
             lib:engine::series_state_identity_tests:::3 \
-            lib:engine::index_delta_plan::tests:::3 \
             lib:index_log::apply_mode::tests:::3 \
             lib:engine::storage_bucket_internals::set_batch_work_tests:::11 \
             lib:llm_context::embedding_index::retained_capacity_tests:::4 \
@@ -433,7 +432,7 @@ jobs:
             lib:index_log::tests::a_bucket_dump_record_at_exactly_the_base_anchor_is_covered_and_one_above_is_kept:1 \
             lib:index_log_wire::tests::the_protobuf_encoder_carries_keyed_snapshots:1 \
             lib:index_log_wire::tests::every_field_the_live_record_adds_is_load_bearing:1 \
-            lib:index_log::index_log_dumped_frontier_tests:::5 \
+            lib:index_log::index_log_dumped_frontier_tests:::8 \
             bin:read_receipts::tests:::4 \
             bin:growth::tests:::5 \
             bin:memory_add_tests:::2 \
@@ -466,7 +465,7 @@ jobs:
               passed_tests=$((passed_tests + 1))
             done < "/tmp/serving-buffer-checks/names-$group"
           done
-          [ "$passed_tests" = 82 ]
+          [ "$passed_tests" = 89 ]
 
       - name: Retain serving buffer execution evidence
         if: always()
@@ -5530,7 +5529,7 @@ jobs:
             fi
             n=$((n + 1))
           done
-          test "$n" -eq 8
+          test "$n" -eq 9
       - name: Upload capped relocation Dump logs
         if: always()
         uses: actions/upload-artifact@v4
