@@ -3192,10 +3192,12 @@ class OnlineStoreTest(unittest.TestCase):
                 self.assertEqual(list(vector.values), values + [Value()])
 
     def test_wide_empty_projection_values_match_per_cell_placeholders(self):
+        from datetime import timedelta
         from types import SimpleNamespace
         from unittest.mock import patch
         from feast.protos.feast.serving.ServingService_pb2 import GetOnlineFeaturesResponse
         from feast.protos.feast.types.Value_pb2 import Value
+        from google.protobuf.timestamp_pb2 import Timestamp
         from feast_temporalstore_command import projected_response
         from feast_temporalstore_command.client import _BinaryProjectionRows
 
@@ -3203,16 +3205,18 @@ class OnlineStoreTest(unittest.TestCase):
         names = ["repeated", "other", "repeated", "last"]
         positions = list(range(len(names) + 1))
         indexes = [[index] for index in range(count)]
-        table = SimpleNamespace(name="stats", projection=SimpleNamespace(
+        table = SimpleNamespace(name="stats", ttl=timedelta(seconds=10), projection=SimpleNamespace(
             name="stats", name_alias=None, name_to_use=lambda: "stats"))
         encoded = Value(int64_val=7).SerializeToString()
+        recent = Timestamp(seconds=995, nanos=123456789).SerializeToString() + b"\xa0\x06\x01"
+        expired = Timestamp(seconds=980, nanos=987654321).SerializeToString()
         rows = _BinaryProjectionRows([[None] * len(positions) for _ in range(count)])
 
         def build(stream, threshold):
             response = GetOnlineFeaturesResponse()
             with patch.object(projected_response, "_BATCHED_VALUE_ROWS", threshold), patch.object(
                 projected_response, "_VALUE_WIRE_BUDGET", 32
-            ):
+            ), patch.object(projected_response, "time", return_value=1000):
                 if stream:
                     projected_response.populate_streamed_projections(
                         rows, [(table, None, indexes, count)], [(names, positions)], response, False, False,
@@ -3226,7 +3230,9 @@ class OnlineStoreTest(unittest.TestCase):
 
         for has_present_row in (False, True):
             if has_present_row:
-                rows[17] = [encoded] * len(names) + [None]
+                rows[17] = [encoded] * len(names) + [recent]
+                rows[18] = [encoded] * len(names) + [expired]
+                rows[19] = [encoded] * len(names) + [recent]
             for stream in (False, True):
                 with self.subTest(stream=stream, has_present_row=has_present_row):
                     self.assertEqual(build(stream, 256), build(stream, count + 1))

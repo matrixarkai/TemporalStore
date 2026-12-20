@@ -16,6 +16,7 @@ from .client import _BinaryProjectionRows, decode_bytes
 
 _END_OF_PROJECTION = object()
 _BATCHED_VALUE_ROWS = 256
+_MAX_CACHED_TIMESTAMPS = 32
 _VALUE_WIRE_BUDGET = 32 * 1024
 _VALUE_DIRECT_PARSE_MIN_BYTES = 1024
 _VALUE_FIELD_TAG = _varint(
@@ -135,6 +136,7 @@ def _projected_response_builder(
     start_versions = len(versions) if versions is not None else 0
     had_metadata = response.HasField("metadata")
     batch_values = output_len >= _BATCHED_VALUE_ROWS
+    stamp_cache = {} if batch_values else None
     try:
         if stream_columns:
             empty_values = None if batch_values else [ValueProto()] * output_len
@@ -172,16 +174,22 @@ def _projected_response_builder(
             stamp = values[positions[-1] if stream_uses_positions else stamp_position]
             if stamp:
                 if stamp != previous_stamp:
-                    timestamp = Timestamp.FromString(stamp)
-                    # Keep datetime validation and microsecond normalization.
-                    timestamp.ToDatetime()
-                    timestamp.DiscardUnknownFields()
-                    timestamp.nanos -= timestamp.nanos % 1000
-                    previous_stamp, previous_timestamp = stamp, timestamp
-                    previous_status = (
-                        FieldStatus.OUTSIDE_MAX_AGE if cutoff is not None and timestamp.seconds < cutoff
-                        else present_status
-                    )
+                    cached = stamp_cache.get(stamp) if stamp_cache is not None else None
+                    if cached is None:
+                        timestamp = Timestamp.FromString(stamp)
+                        # Keep datetime validation and microsecond normalization.
+                        timestamp.ToDatetime()
+                        timestamp.DiscardUnknownFields()
+                        timestamp.nanos -= timestamp.nanos % 1000
+                        status = (
+                            FieldStatus.OUTSIDE_MAX_AGE if cutoff is not None and timestamp.seconds < cutoff
+                            else present_status
+                        )
+                        if stamp_cache is not None and len(stamp_cache) < _MAX_CACHED_TIMESTAMPS:
+                            stamp_cache[stamp] = timestamp, status
+                    else:
+                        timestamp, status = cached
+                    previous_stamp, previous_timestamp, previous_status = stamp, timestamp, status
                 else:
                     timestamp = previous_timestamp
                 status = previous_status
