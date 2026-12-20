@@ -123,12 +123,17 @@ def _projected_response_builder(
             empty_values = [ValueProto()] * output_len
             columns = []
             active_columns = []
+            reordered_columns = None if in_wire_order else []
             for index, name in enumerate(feature_names):
                 vector = response.results.add()
-                vector.values.extend(empty_values)
+                # Reuse protobuf containers across rows in this response.
+                destination_values = vector.values
+                destination_values.extend(empty_values)
                 columns.append(vector)
                 if last_feature[name] == index:
-                    active_columns.append((index, vector))
+                    active_columns.append((index, destination_values))
+                    if reordered_columns is not None:
+                        reordered_columns.append((positions[index], destination_values))
             del empty_values
         source = iter(rows) if rows is not None else None
         while True:
@@ -171,14 +176,20 @@ def _projected_response_builder(
             exists = stamp or (
                 any(values[position] for position in positions) if use_wire_positions or stream_uses_positions else any(values)
             )
+            if stream_columns:
+                row_columns = (
+                    reordered_columns if stream_uses_positions and reordered_columns is not None
+                    else active_columns
+                )
             for destination in next(destinations_by_row, ()):
                 timestamp_slots[destination] = timestamp
                 if exists:
                     if stream_columns:
-                        for index, vector in active_columns:
-                            encoded = values[positions[index] if stream_uses_positions else value_positions[index]]
-                            if encoded or value_slots[destination]:
-                                vector.values[destination].ParseFromString(encoded or b"")
+                        overwrites = value_slots[destination]
+                        for position, destination_values in row_columns:
+                            encoded = values[position]
+                            if encoded or overwrites:
+                                destination_values[destination].ParseFromString(encoded or b"")
                         value_slots[destination] = True
                     else:
                         value_slots[destination] = values
