@@ -138,15 +138,20 @@ pub(super) fn handle(
         transfer.abort_response();
         return StreamAction::Handled;
     }
-    match parse(TransferReader(transfer), head.content_length) {
-        Ok((request, version)) => {
-            let shard_id = request.shard_id;
-            let response = runtime
+    let committed = temporalstore_rust::sdk::with_cache_upload(|| {
+        let (request, version) = parse(TransferReader(transfer), head.content_length)?;
+        let shard_id = request.shard_id;
+        Ok::<_, io::Error>(
+            runtime
                 .with_load_version(shard_id, version, || runtime.batch_execute(request))
                 .unwrap_or_else(|status| temporalstore_rust::types::BatchExecuteResponse {
                     status,
                     responses: Vec::new(),
-                });
+                }),
+        )
+    });
+    match committed {
+        Ok(response) => {
             let response = hash_lane_wire::encode_batch_response(response);
             if transfer
                 .send_head(200, "application/x-protobuf", response.len())

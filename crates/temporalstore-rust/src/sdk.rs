@@ -27,6 +27,13 @@ pub enum CacheUploadCommit {
     NeedValues { request: types::BatchExecuteRequest, indexes: Vec<usize> },
 }
 
+/// Include a blocking cache transport in the shared WAL compression admission.
+#[doc(hidden)]
+pub fn with_cache_upload<T>(run: impl FnOnce() -> T) -> T {
+    let _activity = crate::wal_proto::observe_cache_upload();
+    run()
+}
+
 pub trait TemporalStoreSdkExecutor: Send + Sync + 'static {
     fn execute_sdk(&self, request: types::ExecuteRequest) -> types::ExecuteResponse;
 
