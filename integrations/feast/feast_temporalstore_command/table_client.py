@@ -15,7 +15,9 @@ from temporalstore_sdk import (
     decode_value, decode_values,
 )
 
-from temporalstore_sdk.cache_wire import HashRead, HashWrite, WrappedHashField, encode_cache_batch
+from temporalstore_sdk.cache_wire import (
+    HashRead, HashWrite, WrappedHashField, _shared_hash_write_parts, _wide_hash_write, encode_cache_batch,
+)
 
 from . import _wire
 from .client import TemporalStoreClient, TemporalStoreCommandError, _BinaryProjectionRows, _required_binary
@@ -765,28 +767,12 @@ class DirectGrpcFeastClient(TableFeastClient):
 
 
 def _http_hash_write_body(request_type, rows, **fields):
-    # Sample row sizes before taking the Python path. The generated encoder is
-    # faster for small requests, while copying a large repeated message is costly.
-    estimated_bytes = len(rows) * max(rows[0].ByteSize(), rows[-1].ByteSize())
-    if estimated_bytes < 4 * 1024 * 1024:
+    if not _wide_hash_write(rows):
         return request_type(rows=rows, **fields).SerializeToString()
 
-    row_number = request_type.DESCRIPTOR.fields_by_name["rows"].number
-    ttl_number = request_type.DESCRIPTOR.fields_by_name["ttl_ms"].number
-    suffix = b""
-    # Preserve the generated request's field order and explicit presence of zero TTL.
-    if ttl_number > row_number:
-        ttl_ms = fields.pop("ttl_ms", None)
-        if ttl_ms is not None:
-            suffix = request_type(ttl_ms=ttl_ms).SerializeToString()
-    body = bytearray(request_type(**fields).SerializeToString())
-    row_tag = _wire._varint((row_number << 3) | 2)
-    for row in rows:
-        encoded = row.SerializeToString()
-        body.extend(row_tag)
-        body.extend(_wire._varint(len(encoded)))
-        body.extend(encoded)
-    body.extend(suffix)
+    body = bytearray()
+    for part in _shared_hash_write_parts(request_type, rows, fields):
+        body.extend(part)
     return body
 
 
