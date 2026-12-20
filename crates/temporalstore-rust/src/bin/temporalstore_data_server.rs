@@ -70,6 +70,9 @@ use tracing::{debug, error, info, warn};
 #[path = "server/context_explicit_route.rs"]
 mod context_explicit_route;
 
+#[path = "server/cache_http_upload.rs"]
+mod cache_http_upload;
+
 #[path = "server/cache_tiers.rs"]
 mod cache_tiers;
 
@@ -895,6 +898,8 @@ fn main() {
     let handler_block_runtime = Arc::clone(&blob_runtime);
     let stream_chunk_bytes = blob_chunk_bytes;
     let stream_context_engine = engine.clone();
+    let http_cache_upload = (raft_groups.is_none() && env_u64("TS_HTTP_CACHE_STREAMED_WRITES", 0) == 1)
+        .then(|| runtime.clone());
     let rebalance_admin_token = temporalstore_rust::meta::admin_auth_token();
     let raft_peer_token = raft_groups.as_ref()
         .and_then(|groups| groups.primary().runtime.peer_auth_token())
@@ -940,6 +945,11 @@ fn main() {
                 let _ = transfer.drain_body();
                 write_stream_json(transfer, 401, &Status::error("unauthorized", "invalid metaserver admin token"));
                 return StreamAction::Handled;
+            }
+            if let Some(runtime) = &http_cache_upload {
+                if let StreamAction::Handled = cache_http_upload::handle(runtime, head, transfer) {
+                    return StreamAction::Handled;
+                }
             }
             if let StreamAction::Handled = context_explicit_route::handle(&stream_context_engine, head, transfer) {
                 return StreamAction::Handled;

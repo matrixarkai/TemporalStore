@@ -45,3 +45,14 @@ on one bidirectional RPC. The datanode revalidates missing values at commit
 time and requests any needed payload on that same RPC. Batches below the
 threshold use the existing chunked upload. An older datanode that reports the
 negotiated RPC as unimplemented also uses the chunked upload.
+
+### Streamed HTTP cache writes
+
+A datanode without a local Raft executor can opt in to
+`POST /batch_insert_cache_protobuf` by setting `TS_HTTP_CACHE_STREAMED_WRITES=1`.
+This endpoint accepts one `CacheInlineHttpUpload` in a binary HTTP body with a
+`Content-Length` header. Encode the offer before the values and supply one
+value per row, including empty values. Set every row to inline and include
+the shard ID and load version from the table topology. A request supports at
+most 256 rows and 40 MiB. The reply is a protobuf `BatchExecuteResponse` and
+reports the usual conditional insert results in request order.

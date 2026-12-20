@@ -289,6 +289,14 @@ message CacheUploadRequest {
   }
 }
 
+// A streamed HTTP cache upload encodes the offer first, followed by one
+// value per row in offer order, including empty values. All rows are inline
+// and the route includes the checked shard load version.
+message CacheInlineHttpUpload {
+  CacheUploadRequest.Offer offer = 1;
+  repeated bytes values = 2;
+}
+
 message CacheUploadResponse {
   message NeedValues {
     // Distinct row indexes in ascending order, with at least one row requested.
