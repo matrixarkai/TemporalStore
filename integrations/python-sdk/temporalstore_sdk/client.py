@@ -10,7 +10,7 @@ import grpc
 from temporalstore.v1 import temporalstore_pb2 as pb
 
 from .native_cache_read import NativeCacheRead
-from .cache_upload import NegotiatedCacheUpload
+from .cache_upload import NegotiatedCacheUpload, StreamedHttpCacheUpload
 from .cache_load_wire import LoadBatch, copy_string_chunks, decode_load_batch
 from .cache_wire import BatchCommand, CacheInsert, DeleteCommand, HashRead, HashWrite, WrappedHashField, encode_cache_batch, encode_cache_chunks, encode_wrapped_hash_write
 from temporalstore.v1.temporalstore_pb2_grpc import TemporalStoreServiceStub
@@ -103,11 +103,14 @@ class CommandClient:
         self._string_chunk_read_supported = hasattr(pb, "StringReadChunk")
         self._stream_cache_inserts = None
         stream_mode = os.getenv("TEMPORALSTORE_STREAM_CACHE_INSERTS")
-        self._chunk_cache_inserts = stream_mode in ("chunks", "negotiated")
+        self._chunk_cache_inserts = stream_mode in ("chunks", "negotiated", "adaptive")
+        self._streamed_http_cache = (
+            StreamedHttpCacheUpload() if stream_mode == "adaptive" and credentials is None else None
+        )
         self._negotiated_cache = None
-        if stream_mode == "negotiated" and hasattr(self._service, "NegotiateCacheUpload"):
+        if stream_mode in ("negotiated", "adaptive") and hasattr(self._service, "NegotiateCacheUpload"):
             self._negotiated_cache = NegotiatedCacheUpload(self._channel)
-        if stream_mode in ("1", "chunks", "negotiated"):
+        if stream_mode in ("1", "chunks", "negotiated", "adaptive"):
             service = pb.DESCRIPTOR.services_by_name["TemporalStoreService"]
             method = "BatchInsertCacheChunks" if self._chunk_cache_inserts else "BatchInsertCacheStream"
             self._stream_cache_inserts = self._channel.stream_unary(
@@ -376,6 +379,7 @@ class CommandClient:
         self, shard_id: int, commands: Iterable[BatchCommand], *,
         load_version: Optional[int] = None, timeout_seconds: Optional[float] = None,
         borrowed_load: bool = False, acknowledge_only: bool = False,
+        cache_http_target: Optional[str] = None,
     ) -> pb.BatchExecuteResponse | LoadBatch:
         timeout = self._timeout if timeout_seconds is None else timeout_seconds
         commands, compact, request = self._prepare_projection(shard_id, commands, load_version, borrowed_load)
@@ -428,6 +432,11 @@ class CommandClient:
                 else:
                     negotiated.remember(keys, result)
                     return result
+        if plan is not None and cache_http_target and self._streamed_http_cache is not None:
+            result = self._streamed_http_cache.upload(cache_http_target, shard_id, load_version, commands, timeout)
+            if result is not None:
+                negotiated.remember(plan[0], result)
+                return result
         call, request = self._batch_call(shard_id, commands, load_version, borrowed_load=borrowed_load)
         retained_read = self._retained_string_batch_call(request) if borrowed_load else None
         if retained_read is not None:
@@ -547,6 +556,8 @@ class CommandClient:
         )
 
     def close(self) -> None:
+        if self._streamed_http_cache is not None:
+            self._streamed_http_cache.close()
         if self._native_cache_read is not None:
             self._native_cache_read.close()
         self._channel.close()

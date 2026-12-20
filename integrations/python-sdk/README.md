@@ -56,3 +56,12 @@ value per row, including empty values. Set every row to inline and include
 the shard ID and load version from the table topology. A request supports at
 most 256 rows and 40 MiB. The reply is a protobuf `BatchExecuteResponse` and
 reports the usual conditional insert results in request order.
+
+Set `TEMPORALSTORE_STREAM_CACHE_INSERTS=adaptive` on the worker to select
+between this route and negotiated gRPC uploads. For large synchronous cache
+batches, the SDK uses the primary's advertised HTTP endpoint when fewer than
+half of the value bytes are predicted to be repeats. It uses negotiated gRPC
+when at least half are predicted to be repeats. Enable
+`TS_HTTP_CACHE_STREAMED_WRITES=1` on the local datanodes before enabling the
+worker mode. Routes with Raft placement and connections with gRPC credentials
+continue to use gRPC. Small batches keep their existing write path.
