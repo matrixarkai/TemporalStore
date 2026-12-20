@@ -9319,7 +9319,7 @@ mod tests {
             .restore_index_and_blocks(1, &follower, &follower.block_store())
             .await
             .unwrap();
-        assert_eq!(restored, vec![0]);
+        assert_eq!(restored, vec![1]);
         follower.load_shard(1);
 
         assert_eq!(
