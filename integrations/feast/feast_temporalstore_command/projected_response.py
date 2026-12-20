@@ -177,8 +177,8 @@ def _projected_response_builder(
                     cached = stamp_cache.get(stamp) if stamp_cache is not None else None
                     if cached is None:
                         timestamp = Timestamp.FromString(stamp)
-                        # Keep datetime validation and microsecond normalization.
-                        timestamp.ToDatetime()
+                        # Validate protobuf bounds without constructing a datetime.
+                        timestamp.ToMicroseconds()
                         timestamp.DiscardUnknownFields()
                         timestamp.nanos -= timestamp.nanos % 1000
                         status = (

@@ -3237,6 +3237,33 @@ class OnlineStoreTest(unittest.TestCase):
                 with self.subTest(stream=stream, has_present_row=has_present_row):
                     self.assertEqual(build(stream, 256), build(stream, count + 1))
 
+    def test_projected_response_validates_timestamp_bounds_without_materializing_datetime(self):
+        from types import SimpleNamespace
+        from feast.protos.feast.serving.ServingService_pb2 import GetOnlineFeaturesResponse
+        from feast_temporalstore_command.client import _BinaryProjectionRows
+        from feast_temporalstore_command.projected_response import populate_projected_response
+        from google.protobuf.timestamp_pb2 import Timestamp
+
+        table = SimpleNamespace(name="stats", projection=SimpleNamespace(
+            name="stats", name_alias=None, name_to_use=lambda: "stats"))
+
+        def append(timestamp, response):
+            rows = _BinaryProjectionRows([[None, timestamp.SerializeToString()]])
+            populate_projected_response(rows, [0, 1], ["value"], [[0]], response, False, table, 1)
+
+        response = GetOnlineFeaturesResponse()
+        for seconds, nanos in ((-62135596800, 0), (253402300799, 999999999)):
+            append(Timestamp(seconds=seconds, nanos=nanos), response)
+            stamp = response.results[-1].event_timestamps[0]
+            self.assertEqual((stamp.seconds, stamp.nanos), (seconds, nanos - nanos % 1000))
+
+        before = response.SerializeToString(deterministic=True)
+        for seconds, nanos in ((-62135596801, 0), (253402300800, 0), (0, -1), (0, 1000000000)):
+            with self.subTest(seconds=seconds, nanos=nanos):
+                with self.assertRaises(ValueError):
+                    append(Timestamp(seconds=seconds, nanos=nanos), response)
+                self.assertEqual(response.SerializeToString(deterministic=True), before)
+
     def test_projected_response_matches_feast_columns_and_status_counts(self):
         from feast_temporalstore_command.client import _BinaryProjectionRows
         from types import SimpleNamespace
