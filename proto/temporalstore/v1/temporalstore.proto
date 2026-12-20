@@ -14,6 +14,7 @@ service TemporalStoreService {
   rpc BatchExecuteForWrite(BatchExecuteRequest) returns (BatchExecuteResponse);
   rpc BatchHashMultiGet(HashBatchGetRequest) returns (BatchExecuteResponse);
   rpc BatchHashMultiGetChecked(CheckedHashBatchGetRequest) returns (BatchExecuteResponse);
+  rpc BatchHashMultiGetBitmap(CheckedHashBatchGetRequest) returns (BitmapHashProjectionWire);
   rpc BatchHashMultiSet(SharedHashBatchSetRequest) returns (BatchExecuteResponse);
   rpc BatchHashTimestampSet(HashBatchTimestampRequest) returns (BatchExecuteResponse);
   rpc BatchDelete(CompactDeleteBatchRequest) returns (BatchExecuteResponse);
@@ -280,6 +281,24 @@ message HashBatchGetRow {
 message BatchRowError {
   uint64 index = 1;
   Status status = 2;
+}
+
+message BitmapHashProjectionRow {
+  // Least significant bit first, one bit for each requested field.
+  bytes presence = 1;
+  // One value for each set bit, in field order. Empty values are present.
+  repeated bytes values = 2;
+}
+
+message BitmapHashProjectionResponse {
+  Status status = 1;
+  repeated BitmapHashProjectionRow rows = 2;
+  repeated BatchRowError errors = 3;
+}
+
+message BitmapHashProjectionWire {
+  // A serialized BitmapHashProjectionResponse.
+  bytes projection = 1;
 }
 
 message HashBatchGetResponse {

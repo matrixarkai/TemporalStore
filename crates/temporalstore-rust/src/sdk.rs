@@ -61,6 +61,14 @@ pub trait TemporalStoreSdkExecutor: Send + Sync + 'static {
         types::BatchExecuteResponse { status, responses }
     }
 
+    fn batch_hash_bitmap_projection_sdk(
+        &self,
+        _request: types::BatchHashMultiGetRequest,
+        _load_version: Option<u64>,
+    ) -> Result<Vec<u8>, TonicStatus> {
+        Err(TonicStatus::unimplemented("bitmap hash projection is unavailable"))
+    }
+
     /// Return the untouched request when the executor cannot use the packed writer.
     fn batch_hash_multi_set_ack_sdk(
         &self,
@@ -470,6 +478,30 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
         let version = request.load_version
             .ok_or_else(|| TonicStatus::invalid_argument("load_version is required"))?;
         self.execute_hash_projection(request.shard_id, request.keys, request.fields, Some(version)).await
+    }
+
+    async fn batch_hash_multi_get_bitmap(
+        &self,
+        request: Request<v1::CheckedHashBatchGetRequest>,
+    ) -> Result<Response<v1::BitmapHashProjectionWire>, TonicStatus> {
+        let request = request.into_inner();
+        if request.keys.len() > 4096 || request.fields.len() > 4096
+            || request.keys.len().saturating_mul(request.fields.len()) > 1_000_000
+        {
+            return Err(TonicStatus::resource_exhausted("bitmap hash projection is too large"));
+        }
+        let executor = Arc::clone(&self.executor);
+        let bytes = tokio::task::spawn_blocking(move || {
+            executor.batch_hash_bitmap_projection_sdk(
+                types::BatchHashMultiGetRequest {
+                    shard_id: request.shard_id,
+                    keys: request.keys,
+                    fields: request.fields,
+                },
+                request.load_version,
+            )
+        }).await.map_err(|_| TonicStatus::internal("bitmap hash projection failed"))??;
+        Ok(Response::new(v1::BitmapHashProjectionWire { projection: bytes.into() }))
     }
 
     async fn batch_hash_multi_set(

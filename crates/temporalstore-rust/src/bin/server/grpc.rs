@@ -233,6 +233,29 @@ impl TemporalStoreSdkExecutor for DataNodeExecutor {
         }
     }
 
+    fn batch_hash_bitmap_projection_sdk(
+        &self,
+        request: temporalstore_rust::types::BatchHashMultiGetRequest,
+        load_version: Option<u64>,
+    ) -> Result<Vec<u8>, tonic::Status> {
+        if self.raft.is_some() {
+            return Err(tonic::Status::unimplemented("bitmap projection requires a local read"));
+        }
+        let shard_id = request.shard_id;
+        let read = || self.runtime.batch_hash_multi_get_bitmap_protobuf(request);
+        Ok(match load_version {
+            Some(version) => self.runtime.with_load_version(shard_id, version, read)
+                .unwrap_or_else(|status| temporalstore_rust::hash_lane_wire::encode_get_response(
+                    &temporalstore_rust::types::BatchHashMultiGetResponse {
+                        status,
+                        rows: Vec::new(),
+                        errors: Vec::new(),
+                    },
+                )),
+            None => read(),
+        })
+    }
+
     fn execute_checked_sdk(&self, request: ExecuteRequest, load_version: u64) -> ExecuteResponse {
         self.runtime
             .with_load_version(request.shard_id, load_version, || self.execute_sdk(request))

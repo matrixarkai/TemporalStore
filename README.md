@@ -184,6 +184,8 @@ routes and channels are warm. Reuse the store during serving and await
 `store._get_provider().online_store.aclose()` once at application shutdown;
 applications managing loops manually must shut down async generators before
 closing those loops. Async writes retain their blocking-worker path.
+Direct async gRPC projections use bitmap replies when the datanode supports
+them. The client falls back to the existing protobuf read on older nodes.
 See the [provider API coverage](integrations/feast/feast_temporalstore_command/README.md#what-of-feasts-onlinestore-contract-is-covered)
 for supported hooks and the separate history and aggregate extensions.
 

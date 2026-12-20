@@ -6,6 +6,7 @@ import os
 from collections import deque
 from dataclasses import dataclass
 from itertools import chain, islice
+from time import monotonic
 
 from google.protobuf.message import DecodeError
 
@@ -712,12 +713,45 @@ def _validated_batch_responses(response, count, *, acknowledge_only=False):
     return response.responses
 
 
+def _decode_bitmap_projection(raw, row_count, width):
+    try:
+        projection = pb.BitmapHashProjectionResponse.FromString(raw)
+    except DecodeError as error:
+        raise TemporalStoreCommandError("invalid_binary_response", str(error)) from error
+    if not projection.status.ok:
+        raise TemporalStoreCommandError(projection.status.code or "unknown", projection.status.message)
+    if len(projection.rows) != row_count:
+        raise TemporalStoreCommandError("batch_length_mismatch", "datanode returned the wrong projection row count")
+    if projection.errors:
+        first = projection.errors[0]
+        raise TemporalStoreCommandError(first.status.code or "unknown", f"read {first.index}: {first.status.message}")
+
+    rows = []
+    all_present = (1 << width) - 1
+    bitmap_bytes = (width + 7) // 8
+    for row in projection.rows:
+        mask = int.from_bytes(row.presence, "little")
+        if len(row.presence) != bitmap_bytes or mask > all_present or mask.bit_count() != len(row.values):
+            raise TemporalStoreCommandError("invalid_binary_response", "invalid projection presence bitmap")
+        if mask == all_present:
+            rows.append(row.values[:])
+            continue
+        values = [None] * width
+        for value in row.values:
+            bit = mask & -mask
+            values[bit.bit_length() - 1] = value
+            mask ^= bit
+        rows.append(values)
+    return rows
+
+
 class _DirectGrpcCommands:
     """The table command interface routed to one explicitly configured shard."""
 
     def __init__(self, target, shard_id, timeout_seconds):
         self._client = CommandClient(target, timeout_seconds=timeout_seconds)
         self._shard_id = shard_id
+        self._timeout_seconds = timeout_seconds
 
     def _run(self, commands, *, acknowledge_only):
         response = self._client.batch_execute(
@@ -735,13 +769,33 @@ class _DirectGrpcCommands:
         return self._run(commands, acknowledge_only=False)
 
     async def batch_project_async(self, commands):
+        fallback_options = {}
+        if getattr(self._client, "supports_bitmap_projection", False) and commands:
+            first = commands[0]
+            if isinstance(first, HashRead):
+                fields = first.fields
+                count = len(commands)
+                width = len(fields)
+                if (count <= 4096 and width <= 4096 and count * width <= 1_000_000
+                        and all(isinstance(row, HashRead) and row.fields == fields for row in commands)):
+                    request = pb.CheckedHashBatchGetRequest(
+                        shard_id=self._shard_id, keys=[row.key for row in commands], fields=fields,
+                    )
+                    deadline = monotonic() + self._timeout_seconds
+                    raw = await self._client.batch_project_bitmap_async(request)
+                    if raw is not None:
+                        if len(raw) > 256 * 1024 or count * width > 256:
+                            return await asyncio.to_thread(_decode_bitmap_projection, raw, count, width)
+                        return _decode_bitmap_projection(raw, count, width)
+                    fallback_options["timeout_seconds"] = max(0.0, deadline - monotonic())
+
         project_wire = getattr(type(self._client), "batch_project_wire_async", None)
         if project_wire is not None:
-            response = await project_wire(self._client, self._shard_id, commands)
+            response = await project_wire(self._client, self._shard_id, commands, **fallback_options)
             if isinstance(response, bytes):
                 return response
         else:
-            response = await self._client.batch_project_async(self._shard_id, commands)
+            response = await self._client.batch_project_async(self._shard_id, commands, **fallback_options)
         return _validated_batch_responses(response, len(commands))
 
     def batch_write_failures(self, commands):
