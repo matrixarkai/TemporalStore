@@ -5058,6 +5058,105 @@ pub(crate) fn execute_on_shard(
                 ),
             }
         }
+        Command::TemporalAggregateIncr {
+            key,
+            metric,
+            dimensions,
+            timestamp_ms,
+            bucket_width_ms,
+            value,
+            op,
+            ttl_ms,
+        } => {
+            mutated |= drop_if_expired(cache, shard_id, shard, &key);
+            let series_key = temporal_aggregate_series_key(&key, &metric, &dimensions, bucket_width_ms);
+            let bucket_start_ms = timestamp_ms - (timestamp_ms % bucket_width_ms.max(1));
+            let existing = shard
+                .control_state()
+                .get(series_key.as_str())
+                .and_then(|series| series.get(&bucket_start_ms))
+                .copied();
+            // Overflow leaves the bucket untouched and answers no value, mirroring how
+            // `StringIncrBy`'s own overflow check (just above this arm) no-ops rather than
+            // raising an error this response shape has no field for.
+            let Ok(resulting) = temporal_aggregate_apply(existing, value, op) else {
+                return ExecuteOutcome {
+                    response: CommandResponse::TemporalAggregate {
+                        value: 0,
+                        bucket_start_ms,
+                        has_value: false,
+                        truncated: false,
+                    },
+                    mutated,
+                };
+            };
+            *slot_for_write(shard.control_state_mut(), &series_key)
+                .entry(bucket_start_ms)
+                .or_default() = resulting;
+            mutated |= record_counter_result(
+                cache,
+                block_store,
+                shard_id,
+                shard,
+                &series_key,
+                start_routing_bucket,
+                end_routing_bucket,
+                async_storage,
+                bucket_start_ms,
+                resulting,
+            );
+            if let Some(ttl_ms) = ttl_ms {
+                let expires_at = resolve_now_ms().saturating_add(ttl_ms);
+                crate::engine::set_expiry(shard, series_key, expires_at);
+            }
+            CommandResponse::TemporalAggregate {
+                value: resulting,
+                bucket_start_ms,
+                has_value: true,
+                truncated: false,
+            }
+        }
+        Command::TemporalAggregateQuery {
+            key,
+            metric,
+            dimensions,
+            bucket_width_ms,
+            start_ms,
+            end_ms,
+            op,
+        } => {
+            let series_key = temporal_aggregate_series_key(&key, &metric, &dimensions, bucket_width_ms);
+            let hidden = expired_now(shard, &series_key);
+            let (values, truncated): (Vec<i64>, bool) = shard
+                .control_state()
+                .get(series_key.as_str())
+                .filter(|_| !hidden)
+                .map(|series| {
+                    let mut scanned = series.range(start_ms..end_ms);
+                    let values: Vec<i64> = scanned
+                        .by_ref()
+                        .take(TEMPORAL_AGGREGATE_MAX_BUCKETS)
+                        .map(|(_, value)| *value)
+                        .collect();
+                    let truncated = scanned.next().is_some();
+                    (values, truncated)
+                })
+                .unwrap_or_default();
+            match temporal_aggregate_fold(op, values.into_iter()) {
+                Some(value) => CommandResponse::TemporalAggregate {
+                    value,
+                    bucket_start_ms: 0,
+                    has_value: true,
+                    truncated,
+                },
+                None => CommandResponse::TemporalAggregate {
+                    value: 0,
+                    bucket_start_ms: 0,
+                    has_value: false,
+                    truncated,
+                },
+            }
+        }
         Command::ControlStateIncrement {
             key,
             timestamp_ms,

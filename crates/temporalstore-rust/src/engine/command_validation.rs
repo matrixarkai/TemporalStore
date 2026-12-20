@@ -201,6 +201,20 @@ pub(crate) fn command_object_keys(command: &Command) -> CommandObjectKeys {
         | Command::ControlStateIncrementWithOptions { key, .. }
         | Command::ControlStateChangeAdd { key, .. }
         | Command::ControlStateSelectionSet { key, .. } => CommandObjectKeys::one(key.clone()),
+        Command::TemporalAggregateIncr {
+            key,
+            metric,
+            dimensions,
+            bucket_width_ms,
+            ..
+        } => CommandObjectKeys::one(temporal_aggregate_series_key(key, metric, dimensions, *bucket_width_ms)),
+        Command::TemporalAggregateQuery {
+            key,
+            metric,
+            dimensions,
+            bucket_width_ms,
+            ..
+        } => CommandObjectKeys::one(temporal_aggregate_series_key(key, metric, dimensions, *bucket_width_ms)),
         Command::ControlStateSet { family, key, .. }
         | Command::ControlStateSetAndGet { family, key, .. }
         | Command::ControlStateSetAndGetWithOptions { family, key, .. } => {
@@ -454,6 +468,7 @@ pub(super) fn command_updates_bucket_index_directly(command: &Command) -> bool {
             | Command::ZSetPop { .. }
             | Command::ControlStateIncrement { .. }
             | Command::ControlStateIncrementWithOptions { .. }
+            | Command::TemporalAggregateIncr { .. }
             | Command::ControlStateSet { .. }
             | Command::ControlStateSetAndGet { .. }
             | Command::ControlStateSetAndGetWithOptions { .. }
@@ -541,6 +556,7 @@ pub(crate) fn is_write_command(command: &Command) -> bool {
             | Command::ControlStateIncrement { .. }
             | Command::ControlStateIncrementWithOptions { .. }
             | Command::ControlStateChangeAdd { .. }
+            | Command::TemporalAggregateIncr { .. }
             | Command::ControlStateSet { .. }
             | Command::ControlStateSetAndGet { .. }
             | Command::ControlStateSetAndGetWithOptions { .. }
@@ -697,6 +713,61 @@ pub(super) fn validate_command_preconditions(
     command: &Command,
 ) -> Result<(), Status> {
     match command {
+        Command::TemporalAggregateIncr {
+            key,
+            metric,
+            bucket_width_ms,
+            dimensions,
+            ..
+        } => {
+            if key.is_empty() || metric.is_empty() {
+                return Err(Status::error(
+                    "invalid_argument",
+                    "key and metric must be non-empty",
+                ));
+            }
+            if *bucket_width_ms == 0 {
+                return Err(Status::error(
+                    "invalid_argument",
+                    "bucket_width_ms must be non-zero",
+                ));
+            }
+            if dimensions.len() > crate::types::MAX_SET_MEMBERS_PER_COMMAND {
+                return Err(Status::error("invalid_argument", "too many dimensions"));
+            }
+        }
+        Command::TemporalAggregateQuery {
+            key,
+            metric,
+            bucket_width_ms,
+            start_ms,
+            end_ms,
+            dimensions,
+            ..
+        } => {
+            if key.is_empty() || metric.is_empty() {
+                return Err(Status::error(
+                    "invalid_argument",
+                    "key and metric must be non-empty",
+                ));
+            }
+            if *bucket_width_ms == 0 {
+                return Err(Status::error(
+                    "invalid_argument",
+                    "bucket_width_ms must be non-zero",
+                ));
+            }
+            if *end_ms <= *start_ms {
+                return Err(Status::error(
+                    "invalid_argument",
+                    "end_ms must be greater than start_ms",
+                ));
+            }
+            if dimensions.len() > crate::types::MAX_SET_MEMBERS_PER_COMMAND {
+                return Err(Status::error("invalid_argument", "too many dimensions"));
+            }
+        }
+
         Command::ListPushMany { members, .. }
             if members.is_empty() || members.len() > crate::types::MAX_LIST_ELEMENTS_PER_COMMAND =>
         {

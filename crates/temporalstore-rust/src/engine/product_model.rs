@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use crate::block_store::{ElementEntry, BlockStore};
 use crate::types::{
     FeatureFilter, FeatureFilterOp, ControlStateFamily,
-    ControlStateSelectionType, SequenceFeatureRow, ShardId,
+    ControlStateSelectionType, SequenceFeatureRow, ShardId, Status, TemporalAggregateOp,
 };
 use matrixcache::MultiLayerCache;
 
@@ -786,4 +786,69 @@ fn control_state_manager_summary_entries(shard: &ShardState, key: &str) -> Vec<(
         ));
     }
     entries
+}
+
+/// The series name a temporal-aggregate command addresses: `key`, `metric`, `bucket_width_ms`,
+/// and the dimensions sorted by name so that two requests naming the same dimensions in a
+/// different order land in the same series.
+pub(super) fn temporal_aggregate_series_key(
+    key: &str,
+    metric: &str,
+    dimensions: &[(String, String)],
+    bucket_width_ms: u64,
+) -> String {
+    let mut sorted: Vec<&(String, String)> = dimensions.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut out = format!("ta:{key}:{metric}:{bucket_width_ms}");
+    for (name, value) in sorted {
+        out.push('\x1f');
+        out.push_str(name);
+        out.push('=');
+        out.push_str(value);
+    }
+    out
+}
+
+/// Fold `value` into `current` (absent reads as "no prior value") under `op`. `Count` and `Sum`
+/// overflow-check like `StringIncrBy`; `Min`/`Max` compare, and a first write always lands.
+pub(super) fn temporal_aggregate_apply(
+    current: Option<i64>,
+    value: i64,
+    op: TemporalAggregateOp,
+) -> Result<i64, Status> {
+    let add = |a: i64, b: i64| -> Result<i64, Status> {
+        a.checked_add(b).ok_or_else(|| {
+            Status::error("out_of_range", "increment or decrement would overflow")
+        })
+    };
+    Ok(match (op, current) {
+        (TemporalAggregateOp::Count, None) => {
+            if value == 0 { 1 } else { add(1, value)? }
+        }
+        (TemporalAggregateOp::Count, Some(existing)) => {
+            add(existing, if value == 0 { 1 } else { value })?
+        }
+        (TemporalAggregateOp::Sum, None) => value,
+        (TemporalAggregateOp::Sum, Some(existing)) => add(existing, value)?,
+        (TemporalAggregateOp::Min, None) => value,
+        (TemporalAggregateOp::Min, Some(existing)) => existing.min(value),
+        (TemporalAggregateOp::Max, None) => value,
+        (TemporalAggregateOp::Max, Some(existing)) => existing.max(value),
+    })
+}
+
+/// Fold a run of bucket values under `op`: the read-side counterpart of `temporal_aggregate_apply`.
+pub(super) fn temporal_aggregate_fold(
+    op: TemporalAggregateOp,
+    values: impl Iterator<Item = i64>,
+) -> Option<i64> {
+    values.fold(None, |acc, value| {
+        Some(match (op, acc) {
+            (_, None) => value,
+            (TemporalAggregateOp::Count, Some(acc)) => acc + value,
+            (TemporalAggregateOp::Sum, Some(acc)) => acc + value,
+            (TemporalAggregateOp::Min, Some(acc)) => acc.min(value),
+            (TemporalAggregateOp::Max, Some(acc)) => acc.max(value),
+        })
+    })
 }

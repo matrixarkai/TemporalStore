@@ -48,3 +48,8 @@ pub(super) const CONTEXT_NODE_FIELD: &str = "meta";
 /// below it.
 pub(crate) const HOT_BLOCK_SLAB_ID: u64 = u32::MAX as u64;
 pub(super) static HOT_BLOCK_OFFSET: AtomicU64 = AtomicU64::new(1);
+
+/// The most buckets a `TemporalAggregateQuery` folds in one call, oldest first. A query reads
+/// at most this many buckets whatever the window width, so its cost and its response do not
+/// grow with the window; it reports `truncated` when the window held more.
+pub(super) const TEMPORAL_AGGREGATE_MAX_BUCKETS: usize = 1000;
