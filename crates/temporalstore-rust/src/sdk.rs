@@ -611,6 +611,48 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
         Ok(reply)
     }
 
+    type BatchReadStringChunksStream = std::pin::Pin<Box<
+        dyn futures_util::Stream<Item = Result<v1::StringReadChunk, TonicStatus>> + Send,
+    >>;
+
+    async fn batch_read_string_chunks(
+        &self,
+        mut request: Request<v1::BatchExecuteRequest>,
+    ) -> Result<Response<Self::BatchReadStringChunksStream>, TonicStatus> {
+        use v1::string_read_chunk::{Part, Row};
+        const CHUNK_BYTES: usize = 512 * 1024;
+        const MAX_RESPONSE_BYTES: usize = 40 * 1024 * 1024;
+        let limit = request.extensions_mut().remove::<segmented_string_response::SegmentedLimit>();
+        let response = self.batch_read_strings(request).await?.into_inner();
+        if prost::Message::encoded_len(&response) > MAX_RESPONSE_BYTES {
+            return Err(TonicStatus::resource_exhausted("string read batch exceeds response limit"));
+        }
+        let segmented = limit.and_then(|limit| {
+            segmented_string_response::encode_chunks(&response, limit, CHUNK_BYTES)
+        });
+        let status = Part::Status(response.status.unwrap_or_default());
+        let parts = std::iter::once(status).chain(response.responses.into_iter().flat_map(|row| {
+            let header = Part::Row(Row {
+                status: row.status,
+                value_present: row.value_present.unwrap_or_default(),
+                value_bytes: row.value.len() as u32,
+            });
+            let length = row.value.len();
+            let data = (0..length).step_by(CHUNK_BYTES).map(move |first| {
+                Part::Data(row.value.slice(first..(first + CHUNK_BYTES).min(length)))
+            });
+            std::iter::once(header).chain(data)
+        }));
+        let stream = futures_util::stream::iter(
+            parts.map(|part| Ok(v1::StringReadChunk { part: Some(part) })),
+        );
+        let mut reply: Response<Self::BatchReadStringChunksStream> = Response::new(Box::pin(stream));
+        if let Some(segmented) = segmented {
+            reply.extensions_mut().insert(segmented);
+        }
+        Ok(reply)
+    }
+
     async fn batch_hash_multi_get(
         &self,
         request: Request<v1::HashBatchGetRequest>,

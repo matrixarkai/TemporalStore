@@ -11,6 +11,7 @@ service TemporalStoreService {
   rpc ExecuteChecked(ExecuteRequest) returns (ExecuteResponse);
   rpc BatchExecuteChecked(BatchExecuteRequest) returns (BatchExecuteResponse);
   rpc BatchReadStrings(BatchExecuteRequest) returns (RetainedStringBatchResponse);
+  rpc BatchReadStringChunks(BatchExecuteRequest) returns (stream StringReadChunk);
   // May return only the acknowledged count when every command succeeded.
   rpc BatchExecuteForWrite(BatchExecuteRequest) returns (BatchExecuteResponse);
   // Each message carries one conditional string insert and repeats the routing fields.
@@ -284,6 +285,19 @@ message RetainedStringResponse {
   bytes value = 2;
   optional bool value_present = 19;
   CommandResultKind result_kind = 23;
+}
+
+message StringReadChunk {
+  message Row {
+    Status status = 1;
+    bool value_present = 2;
+    uint32 value_bytes = 3;
+  }
+  oneof part {
+    Status status = 1;
+    Row row = 2;
+    bytes data = 3;
+  }
 }
 
 // The data node's shared-field hash lanes. A batch names its fields ONCE and every row carries
