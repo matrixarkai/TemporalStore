@@ -226,6 +226,9 @@ Set `TEMPORALSTORE_NATIVE_CACHE_READER` to the absolute path of the resulting
 `TEMPORALSTORE_STREAM_CACHE_LOADS=1` enabled. The Rust reader uses the same
 protobuf stream and metadata routing, with a 4 MiB HTTP/2 receive window.
 The Rust reader also fans out repeated keys into non-overlapping destinations.
+When the library supports native length lookup, a warm connection can also
+serve bounded batches of length requests. A lookup uses the standard gRPC
+transport when the native connection is cold or already serving another call.
 The SDK uses its standard transport for credentialed channels and falls back
 when a native read fails with time remaining.
 The regular Python installation does not build or require the Rust library.

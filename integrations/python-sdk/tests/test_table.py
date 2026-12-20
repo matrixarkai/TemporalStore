@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 import asyncio
+import ctypes
 import os
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from contextlib import ExitStack
 from threading import Barrier, Event
+from time import monotonic
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, call, patch
 
@@ -14,6 +17,7 @@ from temporalstore.v1.temporalstore_pb2_grpc import (
 
 from temporalstore_sdk import DeleteCommand, HashRead, MetadataError, Shard, TableClient, TableTopology, commands, decode_values
 from temporalstore_sdk.client import CommandClient
+from temporalstore_sdk.native_cache_read import NativeCacheRead
 
 
 def get(key):
@@ -21,6 +25,46 @@ def get(key):
 
 
 class TableClientTest(unittest.TestCase):
+    def test_native_length_lookup_falls_back_when_unavailable(self):
+        request = commands.BatchExecuteRequest(shard_id=73, load_version=0)
+        deadline = monotonic() + 10
+        older = NativeCacheRead(SimpleNamespace(), "127.0.0.1:1")
+        self.assertIsNone(older.lookup(request, deadline))
+
+        close = Mock()
+        lookup = Mock(return_value=0)
+        reader = NativeCacheRead(
+            SimpleNamespace(native_read_lookup=lookup, native_read_close=close),
+            "127.0.0.1:1",
+        )
+        self.assertIsNone(reader.lookup(request, deadline))
+        reader._handle = 3
+        with reader._lock:
+            self.assertIsNone(reader.lookup(request, deadline))
+        lookup.assert_not_called()
+        self.assertIsNone(reader.lookup(request, deadline))
+        close.assert_called_once_with(3)
+        self.assertIsNone(reader._handle)
+
+    def test_native_length_lookup_preserves_application_status(self):
+        request = commands.BatchExecuteRequest(shard_id=73, load_version=0)
+        expected = commands.BatchExecuteResponse(status=commands.Status(code="load_version_mismatch"))
+        frame = b"\x00" + expected.ByteSize().to_bytes(4, "big") + expected.SerializeToString()
+
+        def lookup(handle, checked, wire, length, address, capacity, timeout_ms):
+            self.assertEqual(handle, 3)
+            self.assertTrue(checked)
+            self.assertEqual(wire, request.SerializeToString())
+            self.assertEqual(length, len(wire))
+            self.assertGreaterEqual(capacity, len(frame))
+            self.assertGreater(timeout_ms, 0)
+            ctypes.memmove(address, frame, len(frame))
+            return len(frame)
+
+        reader = NativeCacheRead(SimpleNamespace(native_read_lookup=lookup), "127.0.0.1:1")
+        reader._handle = 3
+        self.assertEqual(reader.lookup(request, monotonic() + 10), expected)
+
     @unittest.skipUnless(os.environ.get("TEMPORALSTORE_NATIVE_CACHE_READER"), "native cache library is optional")
     def test_native_cache_reader_checks_hits_and_retries_incomplete_stream(self):
         attempts = []
