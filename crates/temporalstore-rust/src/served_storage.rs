@@ -284,6 +284,13 @@ impl std::fmt::Debug for StorageFile {
 }
 
 impl StorageFile {
+    pub(crate) fn local_file_mut(&mut self) -> Option<&mut std::fs::File> {
+        match &mut self.0 {
+            Handle::Local(file) => Some(file),
+            _ => None,
+        }
+    }
+
     pub(crate) fn check_current_served_root(&self, path: &Path) -> io::Result<()> {
         if matches!(&self.0, Handle::Object(_)) && !self.belongs_to_current_root(path) {
             return Err(io::Error::new(io::ErrorKind::WouldBlock, "the serving owner was replaced"));
