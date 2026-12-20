@@ -2551,17 +2551,6 @@ mod tests {
                     ttl_ms: 60_000,
                 })),
             ),
-            // The trap the arm list documents: a zero TTL cannot round-trip through the modelled
-            // form, so it must go verbatim. If the borrowing encoder ever disagreed with
-            // `command_to_proto` about which arm this takes, this case is where it would show.
-            (
-                "string set ex, zero ttl goes verbatim",
-                record_with(Some(Command::StringSetEx {
-                    key: "key".to_string(),
-                    value: vec![1, 2],
-                    ttl_ms: 0,
-                })),
-            ),
             (
                 "hash set",
                 record_with(Some(Command::HashSet {
@@ -2579,7 +2568,7 @@ mod tests {
                 })),
             ),
             (
-                "not modelled, goes verbatim",
+                "string delete, SDK command",
                 record_with(Some(Command::StringDelete {
                     key: "key".to_string(),
                 })),
@@ -2873,6 +2862,21 @@ mod tests {
                 "reserved length disagrees with the message for {label}"
             );
         }
+    }
+
+    #[test]
+    fn zero_ttl_string_set_is_rejected_by_both_wal_encoders() {
+        let record = record_with(Some(Command::StringSetEx {
+            key: "key".to_string(),
+            value: vec![1, 2],
+            ttl_ms: 0,
+        }));
+        let borrowing_error = record_parts(&record)
+            .err()
+            .expect("the borrowing encoder must reject zero TTL");
+        let owned_error = encode(&record).expect_err("the owned encoder must reject zero TTL");
+        assert!(borrowing_error.contains("StringSetEx has no protobuf encoding"));
+        assert!(owned_error.contains("StringSetEx has no protobuf encoding"));
     }
 
     /// And what it writes still decodes to the record that went in.
