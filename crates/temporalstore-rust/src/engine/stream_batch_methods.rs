@@ -27,6 +27,12 @@ mod shared_row_commit_tests;
 mod fallback_batch_claim_tests;
 
 #[cfg(test)]
+thread_local! {
+    static FORCE_STRING_COMMAND_WAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DEFERRED_STRING_WAL_PAYLOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 #[path = "tests/read_filled_cache.rs"]
 mod read_filled_cache_tests;
 
@@ -1366,6 +1372,8 @@ impl TemporalEngine {
             // per-batch record of touched buckets and forces the full sweep below.
             let mut rebuilt_bucket_index = false;
             let mut wal_commands = Vec::new();
+            let mut staged_string_payloads = Vec::new();
+            let wal_data_only = crate::wal::wal_data_only_enabled();
             let mut fallback_prior_claims = BTreeMap::<u32, (bool, u64, bool)>::new();
             let mut wal_payloads_elided = false;
             let mut context_embedding_commands = Vec::new();
@@ -1592,7 +1600,31 @@ impl TemporalEngine {
                         shard,
                         config.feature_max_size,
                     );
-                let cloned_post_write = (!reuse_consumed_metadata).then(|| command.clone());
+                // A successful async insert stages its original bytes. An insert with no
+                // deadline for the key or its related records cannot mutate solely by expiry.
+                // Keep only metadata until a mixed batch actually needs the command fallback.
+                let mut staged_string = None;
+                let cloned_post_write = match &command {
+                    _ if reuse_consumed_metadata => None,
+                    Command::StringSetConditional {
+                        key, value, ttl_ms, condition: StringSetCondition::IfNotExists,
+                        return_old: false, keep_ttl,
+                    } if wal_data_only && config.async_storage && value.len() >= 256 * 1024
+                        && (shard.expires_at_ms().is_empty() || associated_record_keys(key)
+                            .iter().all(|key| !shard.expires_at_ms().contains_key(key.as_str()))) =>
+                    {
+                        staged_string = Some(block_in_wal::staged_block_count());
+                        Some(Command::StringSetConditional {
+                            key: key.clone(),
+                            value: Vec::new(),
+                            ttl_ms: *ttl_ms,
+                            condition: StringSetCondition::IfNotExists,
+                            return_old: false,
+                            keep_ttl: *keep_ttl,
+                        })
+                    }
+                    _ => Some(command.clone()),
+                };
                 shard.feature_max_age_ms = config.feature_max_age_ms();
                 let (outcome, returned_post_write, hash_index_filed) = match command {
                     Command::HashMultiSet { key, entries } if reuse_consumed_metadata => {
@@ -1940,6 +1972,17 @@ impl TemporalEngine {
                                     claim.2 = true;
                                 }
                             }
+                            if let Some(staged_index) = staged_string {
+                                if block_in_wal::staged_block_count() != staged_index + 1 {
+                                    return Err(results.finish(Status::error(
+                                        "wal_commit_failed",
+                                        "async string insert did not retain one WAL block",
+                                    )));
+                                }
+                                staged_string_payloads.push((wal_commands.len(), staged_index));
+                                #[cfg(test)]
+                                DEFERRED_STRING_WAL_PAYLOADS.with(|count| count.set(count.get() + 1));
+                            }
                             wal_commands.push(
                                 command_for_post_write
                                     .take()
@@ -2005,8 +2048,9 @@ impl TemporalEngine {
                 // address and nothing else while the rule called the batch recoverable.
                 let recoverable =
                     crate::wal::every_result_can_be_found_again(&staged_outcomes, &staged_blocks);
-                let use_data_only =
-                    crate::wal::wal_data_only_enabled() && !staged_outcomes.is_empty() && recoverable;
+                #[cfg(test)]
+                let recoverable = recoverable && !FORCE_STRING_COMMAND_WAL.with(std::cell::Cell::get);
+                let use_data_only = wal_data_only && !staged_outcomes.is_empty() && recoverable;
                 if wal_payloads_elided && !use_data_only {
                     return Err(results.finish(Status::error(
                             "wal_commit_failed",
@@ -2075,6 +2119,14 @@ impl TemporalEngine {
                             }
                         })
                 } else {
+                    for (command_index, staged_index) in staged_string_payloads {
+                        let Command::StringSetConditional { value, .. } =
+                            &mut wal_commands[command_index]
+                        else {
+                            unreachable!("only conditional string inserts defer payload copies");
+                        };
+                        value.clone_from(&staged_blocks[staged_index].bytes);
+                    }
                     self.wal_store
                         .append_batch_atomic_recorded(shard_id, wal_commands, sync, staged_blocks, staged_outcomes)
                         .map(|(records, carrier)| {
