@@ -10255,8 +10255,8 @@ mod tests {
             .block_store()
             .slab_descriptors()
             .into_iter()
-            .find(|b| b.block_slab_id == 0)
-            .expect("primary must have a descriptor for slab 0");
+            .find(|b| b.block_slab_id == 1)
+            .expect("primary must have a descriptor for slab 1");
         assert!(primary_slab.logical_bytes > 0);
 
         let (_store, replicator) = test_shared_store(dir.path());
@@ -10268,8 +10268,8 @@ mod tests {
         let slab0 = manifest
             .block_slabs
             .iter()
-            .find(|s| s.block_slab_id == 0)
-            .expect("manifest must record slab 0");
+            .find(|s| s.block_slab_id == 1)
+            .expect("manifest must record slab 1");
         assert_eq!(slab0.logical_bytes, primary_slab.logical_bytes);
 
         let follower = test_engine(dir.path(), "follower");
@@ -10281,16 +10281,16 @@ mod tests {
         // No slab has been fetched yet...
         assert_eq!(follower.block_store().stats().shared_slab_fetches, 0);
         assert!(
-            !follower.block_store().slab_ids().unwrap().contains(&0),
-            "checkpoint slab 0 must not be materialized locally yet"
+            !follower.block_store().slab_ids().unwrap().contains(&1),
+            "checkpoint slab 1 must not be materialized locally yet"
         );
-        // ...but the sealed slab descriptor for slab 0 is already present and complete.
+        // ...but the sealed slab descriptor for slab 1 is already present and complete.
         let follower_slab = follower
             .block_store()
             .slab_descriptors()
             .into_iter()
-            .find(|b| b.block_slab_id == 0)
-            .expect("restore must install a slab descriptor for the lazily-backed slab 0");
+            .find(|b| b.block_slab_id == 1)
+            .expect("restore must install a slab descriptor for the lazily-backed slab 1");
         assert_eq!(follower_slab.state, crate::block_store::BlockStoreSlabState::Sealed);
         assert_eq!(follower_slab.logical_bytes, primary_slab.logical_bytes);
         assert_eq!(follower_slab.physical_bytes, slab0.byte_size);
