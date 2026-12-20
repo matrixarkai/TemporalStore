@@ -58,6 +58,17 @@ class TableClientTest(unittest.TestCase):
                 self.assertEqual([bytes(view) for view in destinations], [b"hit", b"keep"])
                 self.assertEqual(attempts, [["present", "missing"]] * expected_attempts)
 
+            first = memoryview(bytearray(b"---"))
+            wrong = memoryview(bytearray(b"keep"))
+            second = memoryview(bytearray(b"---"))
+            missing = memoryview(bytearray(b"miss"))
+            self.assertEqual(table.read_string_chunks_into(
+                requests, [[first, wrong, second], [missing]], grouped=True,
+            ), [True, False, True, False])
+            self.assertEqual([bytes(view) for view in (first, wrong, second, missing)],
+                             [b"hit", b"keep", b"hit", b"miss"])
+            self.assertEqual(attempts, [["present", "missing"]] * 4)
+
     def test_string_chunk_streams_overlap_shards_and_keep_grouped_result_order(self):
         started = Barrier(2, timeout=3)
         seen = {}

@@ -8,14 +8,15 @@ async fn read_body(
     mut body: h2::RecvStream,
     buffers: &mut [&mut [u8]],
     hits: &mut [u8],
+    widths: &[usize],
 ) -> Option<()> {
-    let mut decoder = Decoder::default();
+    let mut decoder = Decoder::new(widths);
     while let Some(data) = body.data().await {
         let data = data.ok()?;
         decoder.feed(&data, buffers, hits).ok()?;
         body.flow_control().release_capacity(data.len()).ok()?;
     }
-    decoder.finish(buffers.len()).ok()?;
+    decoder.finish().ok()?;
     let trailers = body.trailers().await.ok()??;
     (trailers.get("grpc-status")? == "0").then_some(())
 }
@@ -99,7 +100,7 @@ struct Output {
 // The caller owns all buffers until this synchronous call returns. Destination
 // spans are disjoint, and calls and close are serialized per reader.
 #[no_mangle]
-unsafe extern "C" fn native_read(
+unsafe extern "C" fn native_read_grouped(
     reader: *mut Reader,
     source: *const u8,
     length: usize,
@@ -107,8 +108,15 @@ unsafe extern "C" fn native_read(
     count: usize,
     timeout_ms: u64,
     hit_bytes: *mut u8,
+    widths: *const usize,
+    rows: usize,
 ) -> i32 {
-    if reader.is_null() || source.is_null() || outputs.is_null() || hit_bytes.is_null() {
+    if reader.is_null()
+        || source.is_null()
+        || outputs.is_null()
+        || hit_bytes.is_null()
+        || widths.is_null()
+    {
         return 0;
     }
     let Ok(wire_length) = u32::try_from(length) else {
@@ -118,6 +126,14 @@ unsafe extern "C" fn native_read(
         let reader = unsafe { &mut *reader };
         let source = unsafe { slice::from_raw_parts(source, length) };
         let outputs = unsafe { slice::from_raw_parts(outputs, count) };
+        let widths = unsafe { slice::from_raw_parts(widths, rows) };
+        if widths
+            .iter()
+            .try_fold(0usize, |sum, width| sum.checked_add(*width))
+            != Some(count)
+        {
+            return 0;
+        }
         let mut buffers: Vec<&mut [u8]> = outputs
             .iter()
             .map(|output| {
@@ -148,7 +164,7 @@ unsafe extern "C" fn native_read(
                 if reply.status() != 200 {
                     return None;
                 }
-                read_body(reply.into_body(), &mut buffers, &mut hits).await
+                read_body(reply.into_body(), &mut buffers, &mut hits, widths).await
             })
             .await
             .ok()

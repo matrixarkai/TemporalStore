@@ -190,10 +190,12 @@ class TableClient:
                         topology, commands, destinations, index, shard, owner, deadline, grouped,
                     )
             channel = self._channel_for(shard, deadline)
-            if self._native_cache_reads and not grouped and nonoverlapping_destinations(destinations):
-                native = channel._native_cache_read
-                if native is not None:
-                    result = native.read(shard.shard_id, commands, destinations, shard.load_version, deadline)
+            if self._native_cache_reads and channel._native_cache_read is not None:
+                buffers = chain.from_iterable(destinations) if grouped else destinations
+                if nonoverlapping_destinations(buffers):
+                    result = channel._native_cache_read.read(
+                        shard.shard_id, commands, destinations, shard.load_version, deadline, grouped=grouped,
+                    )
                     if result is not None:
                         return result
             return channel.read_string_chunks_into(
@@ -234,8 +236,8 @@ class TableClient:
             groups.setdefault(owner, []).append((command, destination, offset, end))
             offset = end
 
-        if self._native_cache_reads and not grouped:
-            result = self._read_native_chunk_shards(groups, offset, deadline)
+        if self._native_cache_reads:
+            result = self._read_native_chunk_shards(groups, offset, deadline, grouped)
             if result is not None:
                 return result
         hits = [False] * offset
@@ -267,15 +269,17 @@ class TableClient:
                         local = following
         return hits
 
-    def _read_native_chunk_shards(self, groups, count, deadline):
+    def _read_native_chunk_shards(self, groups, count, deadline, grouped):
         channels = {shard: self._channel_for(shard, deadline)._native_cache_read for shard in groups}
-        if any(channel is None for channel in channels.values()):
+        if None in channels.values() or len(set(channels.values())) != len(channels):
+            # A native reader serializes calls on its connection. Let gRPC
+            # multiplex streams when several logical shards share an endpoint.
             return None
 
         def read_shard(shard, rows):
             return channels[shard].read(
                 shard.shard_id, [row[0] for row in rows], [row[1] for row in rows],
-                shard.load_version, deadline,
+                shard.load_version, deadline, grouped=grouped,
             )
 
         hits = [False] * count
@@ -286,8 +290,11 @@ class TableClient:
             for (_, rows), result in zip(window, results):
                 if result is None:
                     return None
-                for (_, _, index, _), hit in zip(rows, result):
-                    hits[index] = hit
+                local = 0
+                for _, _, start, end in rows:
+                    following = local + end - start
+                    hits[start:end] = result[local:following]
+                    local = following
         return hits
 
     def execute(self, command: pb.Command) -> pb.ExecuteResponse:

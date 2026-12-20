@@ -3,6 +3,7 @@
 
 import ctypes as c
 import os
+from itertools import chain
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from threading import Lock
@@ -21,11 +22,11 @@ def _library(path):
         lib = c.CDLL(path)
         lib.native_read_open.argtypes = [c.c_char_p, c.c_uint32, c.c_uint32, c.c_uint64]
         lib.native_read_open.restype = c.c_void_p
-        lib.native_read.argtypes = [
+        lib.native_read_grouped.argtypes = [
             c.c_void_p, c.c_char_p, c.c_size_t, c.POINTER(_Output), c.c_size_t,
-            c.c_uint64, c.POINTER(c.c_uint8),
+            c.c_uint64, c.POINTER(c.c_uint8), c.POINTER(c.c_size_t), c.c_size_t,
         ]
-        lib.native_read.restype = c.c_int
+        lib.native_read_grouped.restype = c.c_int
         lib.native_read_close.argtypes = [c.c_void_p]
         lib.native_read_close.restype = None
         return lib
@@ -67,7 +68,12 @@ class NativeCacheRead:
         self._handle = None
         self._closed = False
 
-    def read(self, shard_id, commands, destinations, load_version, deadline):
+    def read(self, shard_id, commands, destinations, load_version, deadline, *, grouped=False):
+        if grouped:
+            widths = (c.c_size_t * len(destinations))(*(len(group) for group in destinations))
+            destinations = list(chain.from_iterable(destinations))
+        else:
+            widths = (c.c_size_t * len(destinations))(*([1] * len(destinations)))
         # Keep exported buffers alive and pinned across the ctypes call.
         if any(not view.c_contiguous or view.itemsize != 1 for view in destinations):
             return None
@@ -99,7 +105,9 @@ class NativeCacheRead:
             remaining_ms = int((deadline - monotonic()) * 1000)
             if remaining_ms <= 0:
                 return None
-            if self._lib.native_read(self._handle, wire, len(wire), outputs, len(outputs), remaining_ms, hits):
+            if self._lib.native_read_grouped(
+                self._handle, wire, len(wire), outputs, len(outputs), remaining_ms, hits, widths, len(widths),
+            ):
                 return [bool(hit) for hit in hits]
             self._lib.native_read_close(self._handle)
             self._handle = None

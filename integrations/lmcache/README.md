@@ -209,8 +209,9 @@ Set `TEMPORALSTORE_NATIVE_CACHE_READER` to the absolute path of the resulting
 `integrations/python-sdk/native-read/target/release`. Keep
 `TEMPORALSTORE_STREAM_CACHE_LOADS=1` enabled. The Rust reader uses the same
 protobuf stream and metadata routing, with a 4 MiB HTTP/2 receive window.
-The SDK uses its standard transport for grouped reads, credentialed channels,
-and requests the Rust reader cannot complete within the shared deadline.
+The Rust reader also fans out repeated keys into non-overlapping destinations.
+The SDK uses its standard transport for credentialed channels and falls back
+when a native read fails with time remaining.
 The regular Python installation does not build or require the Rust library.
 
 Ordinary gRPC loads fetch repeated keys once within each bounded batch, then

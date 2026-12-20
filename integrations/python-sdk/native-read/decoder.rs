@@ -39,7 +39,10 @@ enum Part {
 type DecodeResult<T> = Result<T, &'static str>;
 
 #[derive(Default)]
-pub(crate) struct Decoder {
+pub(crate) struct Decoder<'a> {
+    widths: &'a [usize],
+    target_start: usize,
+    target_end: usize,
     header: [u8; 5],
     header_used: usize,
     metadata: Vec<u8>,
@@ -52,10 +55,16 @@ pub(crate) struct Decoder {
     prefix_used: usize,
     prefix_size: usize,
     has_status: bool,
-    copy_value: bool,
 }
 
-impl Decoder {
+impl<'a> Decoder<'a> {
+    pub(crate) fn new(widths: &'a [usize]) -> Self {
+        Self {
+            widths,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn feed(
         &mut self,
         mut source: &[u8],
@@ -90,8 +99,13 @@ impl Decoder {
             let count = self.remaining.min(source.len());
             if self.fragment != 0 {
                 let end = self.value_offset + count;
-                if self.copy_value {
-                    buffers[self.row][self.value_offset..end].copy_from_slice(&source[..count]);
+                for (target, hit) in buffers[self.target_start..self.target_end]
+                    .iter_mut()
+                    .zip(&hits[self.target_start..self.target_end])
+                {
+                    if *hit != 0 {
+                        target[self.value_offset..end].copy_from_slice(&source[..count]);
+                    }
                 }
                 self.value_offset = end;
             } else {
@@ -105,7 +119,7 @@ impl Decoder {
             if self.fragment == 0 {
                 self.finish_metadata(buffers, hits)?;
             } else if self.value_offset == self.value_size {
-                self.row += 1;
+                self.advance_row();
             }
             self.header_used = 0;
         }
@@ -137,7 +151,7 @@ impl Decoder {
             Metadata::decode(self.metadata.as_slice()).map_err(|_| "invalid string metadata")?;
         match metadata.part {
             Some(Part::Status(status)) if !self.has_status && status.ok => self.has_status = true,
-            Some(Part::Row(row)) if self.has_status && self.row < buffers.len() => {
+            Some(Part::Row(row)) if self.has_status && self.row < self.widths.len() => {
                 if !row.status.is_some_and(|status| status.ok)
                     || (!row.value_present && row.value_bytes != 0)
                 {
@@ -145,12 +159,19 @@ impl Decoder {
                 }
                 self.value_size = row.value_bytes as usize;
                 self.value_offset = 0;
-                self.copy_value = row.value_present
-                    && self.value_size != 0
-                    && self.value_size == buffers[self.row].len();
-                hits[self.row] = u8::from(self.copy_value);
+                self.target_end = self.target_start + self.widths[self.row];
+                for (target, hit) in buffers[self.target_start..self.target_end]
+                    .iter()
+                    .zip(&mut hits[self.target_start..self.target_end])
+                {
+                    *hit = u8::from(
+                        row.value_present
+                            && self.value_size != 0
+                            && self.value_size == target.len(),
+                    );
+                }
                 if self.value_size == 0 {
-                    self.row += 1;
+                    self.advance_row();
                 }
             }
             _ => return Err("unexpected string metadata"),
@@ -158,8 +179,13 @@ impl Decoder {
         Ok(())
     }
 
-    pub(crate) fn finish(self, count: usize) -> DecodeResult<()> {
-        if !self.has_status || self.header_used != 0 || self.row != count {
+    fn advance_row(&mut self) {
+        self.row += 1;
+        self.target_start = self.target_end;
+    }
+
+    pub(crate) fn finish(self) -> DecodeResult<()> {
+        if !self.has_status || self.header_used != 0 || self.row != self.widths.len() {
             return Err("incomplete string read");
         }
         Ok(())
@@ -226,19 +252,37 @@ mod tests {
             let (mut exact, mut miss, mut wrong) = ([0; 3], [7; 2], [8; 3]);
             let mut destinations: [&mut [u8]; 3] = [&mut exact, &mut miss, &mut wrong];
             let mut hits = [0; 3];
-            let mut decoder = Decoder::default();
+            let mut decoder = Decoder::new(&[1, 1, 1]);
             decoder
                 .feed(&wire[..boundary], &mut destinations, &mut hits)
                 .unwrap();
             decoder
                 .feed(&wire[boundary..], &mut destinations, &mut hits)
                 .unwrap();
-            decoder.finish(3).unwrap();
+            decoder.finish().unwrap();
             assert_eq!(hits, [1, 0, 0]);
             assert_eq!(exact, *b"abc");
             assert_eq!(miss, [7; 2]);
             assert_eq!(wrong, [8; 3]);
         }
+    }
+
+    #[test]
+    fn copies_one_wire_value_to_multiple_matching_destinations() {
+        let wire = batch();
+        let (mut first, mut second, mut wrong, mut miss) = ([0; 3], [0; 3], [8; 2], [7; 1]);
+        let mut destinations: [&mut [u8]; 4] = [&mut first, &mut wrong, &mut second, &mut miss];
+        let mut hits = [0; 4];
+        let mut decoder = Decoder::new(&[3, 1, 0]);
+        for piece in wire.chunks(1) {
+            decoder.feed(piece, &mut destinations, &mut hits).unwrap();
+        }
+        decoder.finish().unwrap();
+        assert_eq!(hits, [1, 0, 1, 0]);
+        assert_eq!(first, *b"abc");
+        assert_eq!(second, *b"abc");
+        assert_eq!(wrong, [8; 2]);
+        assert_eq!(miss, [7; 1]);
     }
 
     #[test]
@@ -251,7 +295,7 @@ mod tests {
         }];
         for bytes in cases {
             let mut destinations: [&mut [u8]; 3] = [&mut [0; 3], &mut [], &mut []];
-            assert!(Decoder::default()
+            assert!(Decoder::new(&[1, 1, 1])
                 .feed(&bytes, &mut destinations, &mut [0; 3])
                 .is_err());
         }
@@ -262,13 +306,13 @@ mod tests {
         let wire = batch();
         let mut destinations: [&mut [u8]; 3] = [&mut [0; 3], &mut [], &mut []];
         for end in 0..wire.len() {
-            let mut decoder = Decoder::default();
+            let mut decoder = Decoder::new(&[1, 1, 1]);
             decoder
                 .feed(&wire[..end], &mut destinations, &mut [0; 3])
                 .unwrap();
-            assert!(decoder.finish(3).is_err(), "accepted truncation at {end}");
+            assert!(decoder.finish().is_err(), "accepted truncation at {end}");
         }
-        let mut decoder = Decoder::default();
+        let mut decoder = Decoder::new(&[1, 1, 1]);
         let mut hits = [0; 3];
         decoder.feed(&wire, &mut destinations, &mut hits).unwrap();
         assert!(decoder.feed(&wire, &mut destinations, &mut hits).is_err());
