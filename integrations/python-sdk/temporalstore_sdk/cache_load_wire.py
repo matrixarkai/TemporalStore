@@ -98,7 +98,7 @@ def decode_load_batch(encoded: bytes) -> LoadBatch | pb.BatchExecuteResponse:
     return LoadBatch(status, replies)
 
 
-def copy_string_chunks(replies, destinations):
+def copy_string_chunks(replies, destinations, *, grouped=False):
     """Copy complete rows into caller-owned destinations as fragments arrive."""
     from .metadata import MetadataError
 
@@ -124,7 +124,14 @@ def copy_string_chunks(replies, destinations):
         length = row.value_bytes
         if length and not row.value_present:
             raise ValueError("string read supplied bytes for a missing value")
-        found = row.value_present and length > 0 and length == len(destination)
+        present = row.value_present and length > 0
+        if grouped:
+            found = [present and length == len(target) for target in destination]
+            matching = [target for target, hit in zip(destination, found) if hit]
+            hits.extend(found)
+        else:
+            found = present and length == len(destination)
+            hits.append(found)
         offset = 0
         while offset < length:
             encoded = next(replies, None)
@@ -135,11 +142,13 @@ def copy_string_chunks(replies, destinations):
             if field != 3 or len(data) != min(512 * 1024, length - offset):
                 raise ValueError("invalid string read fragment")
             end = offset + len(data)
-            if found:
+            if grouped:
+                for target in matching:
+                    target[offset:end] = data
+            elif found:
                 destination[offset:end] = data
             offset = end
             del data, body, encoded
-        hits.append(found)
     if next(replies, None) is not None:
         raise ValueError("unexpected trailing string read frame")
     return hits

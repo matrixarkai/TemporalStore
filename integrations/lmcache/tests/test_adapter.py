@@ -1275,6 +1275,30 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual(len(lookup.call_args.args[0]), 1)
         self.assertTrue(lookup.call_args.kwargs["lookup"])
 
+    def test_streamed_duplicate_loads_fall_back_for_overlapping_destinations(self):
+        from lmcache_temporalstore.grpc_kv import TableValueBackend
+
+        key = Key("repeat")
+        backing = memoryview(bytearray(128))
+        overlapping = [(key, backing[:80]), (key, backing[64:])]
+        backend = TableValueBackend("grpc://example.test", "kvcache", 5, 1, 0)
+        self.addCleanup(backend.close)
+        client = Mock()
+        self.assertIsNone(backend._load_duplicate_chunks(
+            overlapping, [(key, {"kind": "string_get", "key": "repeat"})], client,
+        ))
+        client.read_string_chunks_into.assert_not_called()
+        self.assertTrue(TableValueBackend._nonoverlapping_load_destinations(
+            [(key, backing[:64]), (key, backing[64:])],
+        ))
+
+        other = Key("different")
+        inputs = [(key, memoryview(bytearray(3))), (other, memoryview(bytearray(3))),
+                  (key, memoryview(bytearray(2)))]
+        entries = [(obj, {"kind": "string_get", "key": str(i)}) for i, obj in enumerate((key, other))]
+        client.read_string_chunks_into.return_value = [True, False, True]
+        self.assertEqual(backend._load_duplicate_chunks(inputs, entries, client), [True, True, False])
+
     def test_grpc_load_budgets_and_fills_shaped_tensor_views(self):
         from lmcache_temporalstore.grpc_kv import TableValueBackend, pb
         from temporalstore_sdk.cache_load_wire import LoadReply

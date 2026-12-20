@@ -192,7 +192,7 @@ class CommandClient:
         request = encode_wrapped_hash_write(shard_id, key, field, nested_field, payload, ttl_ms)
         return self._raw_batch_call(False)(request, timeout=self._timeout)
 
-    def read_string_chunks_into(self, shard_id, commands, destinations, *, load_version, timeout_seconds):
+    def read_string_chunks_into(self, shard_id, commands, destinations, *, load_version, timeout_seconds, grouped=False):
         if not self._string_chunk_read_supported:
             return None
         call = self._string_chunk_read
@@ -208,7 +208,7 @@ class CommandClient:
             request.load_version = load_version
         replies = call(request, timeout=timeout_seconds)
         try:
-            return copy_string_chunks(replies, destinations)
+            return copy_string_chunks(replies, destinations, grouped=grouped)
         except grpc.RpcError as error:
             if error.code() != grpc.StatusCode.UNIMPLEMENTED:
                 raise

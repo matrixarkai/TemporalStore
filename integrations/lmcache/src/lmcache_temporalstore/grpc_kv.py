@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Iterator, Mapping
+from ctypes import addressof, c_char
 from hashlib import sha256
 from threading import Lock
 from time import monotonic, sleep
@@ -308,21 +309,58 @@ class TableValueBackend(ValueBackend):
             ordered[index] = {"value": value}
         return ordered
 
+    @staticmethod
+    def _nonoverlapping_load_destinations(batch):
+        ranges = []
+        try:
+            for _, destination in batch:
+                if destination.nbytes:
+                    start = addressof(c_char.from_buffer(destination))
+                    ranges.append((start, start + destination.nbytes))
+        except (TypeError, BufferError):
+            return False
+        ranges.sort()
+        return all(end <= following for (_, end), (following, _) in zip(ranges, ranges[1:]))
+
+    def _load_duplicate_chunks(self, batch, entries, client):
+        if not self._nonoverlapping_load_destinations(batch):
+            return None
+        commands = [_command(document) for _, document in entries]
+        destinations_by_key = {key: [] for key, _ in entries}
+        for index, (key, destination) in enumerate(batch):
+            destinations_by_key[key].append((index, destination))
+        groups = destinations_by_key.values()
+        hits = client.read_string_chunks_into(
+            commands, [[destination for _, destination in group] for group in groups], grouped=True,
+        )
+        if hits is None:
+            return None
+        ordered = [False] * len(batch)
+        positions = (index for group in groups for index, _ in group)
+        for index, found in zip(positions, hits, strict=True):
+            ordered[index] = found
+        return ordered
+
     def load_into(self, items: list[tuple[ObjectKey, memoryview]]) -> Iterator[bool]:
         direct_grpc = self._proxy is None
         streamed = direct_grpc and os.getenv("TEMPORALSTORE_STREAM_CACHE_LOADS") == "1"
+        coalesce = not streamed or len({key for key, _ in items}) != len(items)
         options = {"borrowed_load": True} if direct_grpc else {}
         for batch, entries in self._load_batches(
-            items, direct_grpc=direct_grpc, streamed=streamed, coalesce=not streamed,
+            items, direct_grpc=direct_grpc, streamed=streamed, coalesce=coalesce,
         ):
             duplicates = len(entries) != len(batch)
-            if streamed and not duplicates and sum(destination.nbytes for _, destination in batch) >= 8 * 1024 * 1024:
+            if streamed and sum(destination.nbytes for _, destination in batch) >= 8 * 1024 * 1024:
                 name = _table_for_key(entries[0][0])
                 if all(_table_for_key(key) == name for key, _ in entries):
-                    hits = self._table(name).read_string_chunks_into(
-                        [_command(document) for _, document in entries],
-                        [destination for _, destination in batch],
-                    )
+                    client = self._table(name)
+                    if duplicates:
+                        hits = self._load_duplicate_chunks(batch, entries, client)
+                    else:
+                        hits = client.read_string_chunks_into(
+                            [_command(document) for _, document in entries],
+                            [destination for _, destination in batch],
+                        )
                     if hits is not None:
                         yield from hits
                         continue

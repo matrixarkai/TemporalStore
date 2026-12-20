@@ -198,6 +198,8 @@ load path. Treat a destination as loaded only when its load reports success.
 Ordinary gRPC loads fetch repeated keys once within each bounded batch, then
 check and fill each destination in request order. Length lookups also send
 one query per distinct key.
+Streamed loads can copy one response into multiple non-overlapping
+destinations. Overlapping buffers use the ordinary load path.
 
 ### WAL segment sizing for tensor-heavy datanodes
 

@@ -79,6 +79,10 @@ def test_string_chunk_load_copies_only_present_values_of_the_expected_length():
     frames = [part.SerializeToString() for part in parts]
     assert copy_string_chunks(iter(frames), list(map(memoryview, destinations))) == [True, False, False]
     assert destinations == [b"abc", b"---", b"---"]
+    copies = [bytearray(b"---"), bytearray(b"--"), bytearray(b"---")]
+    grouped = [[memoryview(value) for value in copies]]
+    assert copy_string_chunks(iter(frames[:3]), grouped, grouped=True) == [True, False, True]
+    assert copies == [b"abc", b"--", b"abc"]
     with pytest.raises(ValueError, match="trailing string read frame"):
         copy_string_chunks(iter(frames + frames[-1:]), list(map(memoryview, destinations)))
     with pytest.raises(ValueError, match="incomplete string read value"):
