@@ -352,6 +352,99 @@ class TableClientTest(unittest.TestCase):
             self.assertEqual(list(request.keys), routed_keys[shard_id][:2])
             self.assertEqual(list(request.fields), ["value"])
 
+    def test_routed_bitmap_projection_preserves_order_fences_and_old_node_fallback(self):
+        if not hasattr(commands, "BitmapHashProjectionResponse"):
+            self.skipTest("bitmap projection requires the new command schema")
+
+        class DataShard(TemporalStoreServiceServicer):
+            def __init__(self, supports_bitmap):
+                self.supports_bitmap = supports_bitmap
+                self.stale = False
+                self.row_stale = False
+                self.bitmap_requests = []
+                self.legacy_requests = []
+
+            def BatchHashMultiGetBitmap(self, request, context):
+                self.bitmap_requests.append(request)
+                if not self.supports_bitmap:
+                    context.abort(grpc.StatusCode.UNIMPLEMENTED, "old node")
+                response = commands.BitmapHashProjectionResponse(
+                    status=commands.Status(ok=not self.stale, code="load_version_mismatch" if self.stale else ""),
+                )
+                if not self.stale:
+                    for index, key in enumerate(request.keys):
+                        if self.row_stale and index == 0:
+                            response.rows.add(presence=b"\x00")
+                            response.errors.add(index=index, status=commands.Status(code="load_version_mismatch"))
+                        else:
+                            response.rows.add(presence=b"\x05", values=[key.encode(), b""])
+                return commands.BitmapHashProjectionWire(projection=response.SerializeToString())
+
+            def BatchHashMultiGetChecked(self, request, context):
+                self.legacy_requests.append(request)
+                return commands.BatchExecuteResponse(
+                    status=commands.Status(ok=True),
+                    responses=[commands.CommandResponse(
+                        status=commands.Status(ok=True),
+                        values=[key.encode(), b"", b""], values_present=b"\x05",
+                    ) for key in request.keys],
+                )
+
+        with ExitStack() as stack:
+            executor = stack.enter_context(ThreadPoolExecutor(max_workers=4))
+            services = [DataShard(True), DataShard(False)]
+            endpoints = []
+            for service in services:
+                server = grpc.server(executor)
+                add_TemporalStoreServiceServicer_to_server(service, server)
+                endpoints.append(f"127.0.0.1:{server.add_insecure_port('127.0.0.1:0')}")
+                server.start()
+                stack.callback(server.stop, 0)
+            topology = TableTopology("ns", "table", 1, 73, 2, (
+                Shard(73, None, (), 9, endpoints[0]),
+                Shard(74, None, (), 10, endpoints[1]),
+            ))
+            metadata = Mock()
+            metadata.table_topology.return_value = topology
+            table = stack.enter_context(TableClient(metadata, "ns", "table", parallel_reads=True))
+            table._current_topology()
+            for shard in topology.shards:
+                table._channel_for(shard)
+            routed = {73: [], 74: []}
+            for i in range(32):
+                key = f"key-{i}"
+                routed[topology.shard_for_key(key).shard_id].append(key)
+            keys = [key for pair in zip(routed[73][:2], routed[74][:2]) for key in pair]
+            projection = [HashRead(key, ("visible", "missing", "empty")) for key in keys]
+            expanded = asyncio.run(table.batch_project_wire_async(projection, lambda *_: None))
+            self.assertEqual([decode_values(reply) for reply in expanded],
+                             [[key.encode(), None, b""] for key in keys])
+            self.assertEqual([len(service.bitmap_requests) for service in services], [0, 0])
+            for _ in range(2):
+                replies = asyncio.run(table.batch_project_bitmap_wire_async(projection, lambda *_: None))
+                self.assertEqual(
+                    [row if isinstance(row, list) else decode_values(row) for row in replies],
+                    [[key.encode(), None, b""] for key in keys],
+                )
+            self.assertEqual([len(service.bitmap_requests) for service in services], [2, 1])
+            self.assertEqual([len(service.legacy_requests) for service in services], [1, 3])
+            for service, shard_id, version in zip(services, (73, 74), (9, 10)):
+                for request in service.bitmap_requests:
+                    self.assertEqual((request.shard_id, request.load_version), (shard_id, version))
+                    self.assertEqual(list(request.keys), routed[shard_id][:2])
+            services[0].row_stale = True
+            replies = asyncio.run(table.batch_project_bitmap_wire_async(projection, lambda *_: None))
+            self.assertEqual(replies[0].status.code, "load_version_mismatch")
+            self.assertEqual(decode_values(replies[2]), [keys[2].encode(), None, b""])
+            self.assertEqual(table._expires_at, 0.0)
+            table._current_topology()
+            services[0].stale = True
+            with self.assertRaises(MetadataError) as error:
+                asyncio.run(table.batch_project_bitmap_wire_async(projection, lambda *_: None))
+            self.assertEqual(error.exception.code, "load_version_mismatch")
+            self.assertEqual(table._expires_at, 0.0)
+            self.assertEqual(len(services[0].legacy_requests), 1)
+
     def test_warm_async_projection_refreshes_on_raft_route_refusal(self):
         metadata = Mock()
         metadata.table_topology.return_value = TableTopology("ns", "table", 1, 73, 1, (

@@ -63,6 +63,8 @@ class TableFeastClientTest(unittest.TestCase):
                 row.presence = presence
                 with self.assertRaisesRegex(TemporalStoreCommandError, "invalid projection presence bitmap"):
                     _decode_bitmap_projection(response.SerializeToString(), 1, 3)
+        row.presence = b"\x00"
+        del row.values[:]
         response.errors.add(index=0, status=pb.Status(code="offline", message="shard offline"))
         with self.assertRaisesRegex(TemporalStoreCommandError, "read 0: shard offline"):
             _decode_bitmap_projection(response.SerializeToString(), 1, 3)

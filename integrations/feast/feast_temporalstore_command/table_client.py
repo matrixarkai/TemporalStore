@@ -16,6 +16,7 @@ from temporalstore_sdk import (
     decode_value, decode_values,
 )
 
+from temporalstore_sdk.values import decode_bitmap_projection
 from temporalstore_sdk.cache_wire import HashRead, HashWrite, WrappedHashField, encode_cache_batch
 
 from . import _wire
@@ -375,7 +376,9 @@ class TableFeastClient(TemporalStoreClient):
     async def _read_projection_async(self, group, decode=None):
         project = getattr(type(self._table), "batch_project_async", None)
         if project is not None:
-            project_wire = getattr(type(self._table), "batch_project_wire_async", None)
+            project_wire = getattr(type(self._table), "batch_project_bitmap_wire_async", None)
+            if project_wire is None:
+                project_wire = getattr(type(self._table), "batch_project_wire_async", None)
             if project_wire is not None:
                 responses = await project_wire(self._table, group, _wire.decode_canonical_grpc_rows)
             else:
@@ -715,34 +718,17 @@ def _validated_batch_responses(response, count, *, acknowledge_only=False):
 
 def _decode_bitmap_projection(raw, row_count, width):
     try:
-        projection = pb.BitmapHashProjectionResponse.FromString(raw)
-    except DecodeError as error:
+        result = decode_bitmap_projection(raw, row_count, width)
+    except (DecodeError, ValueError) as error:
         raise TemporalStoreCommandError("invalid_binary_response", str(error)) from error
-    if not projection.status.ok:
-        raise TemporalStoreCommandError(projection.status.code or "unknown", projection.status.message)
-    if len(projection.rows) != row_count:
-        raise TemporalStoreCommandError("batch_length_mismatch", "datanode returned the wrong projection row count")
-    if projection.errors:
-        first = projection.errors[0]
-        raise TemporalStoreCommandError(first.status.code or "unknown", f"read {first.index}: {first.status.message}")
-
-    rows = []
-    all_present = (1 << width) - 1
-    bitmap_bytes = (width + 7) // 8
-    for row in projection.rows:
-        mask = int.from_bytes(row.presence, "little")
-        if len(row.presence) != bitmap_bytes or mask > all_present or mask.bit_count() != len(row.values):
-            raise TemporalStoreCommandError("invalid_binary_response", "invalid projection presence bitmap")
-        if mask == all_present:
-            rows.append(row.values[:])
-            continue
-        values = [None] * width
-        for value in row.values:
-            bit = mask & -mask
-            values[bit.bit_length() - 1] = value
-            mask ^= bit
-        rows.append(values)
-    return rows
+    if isinstance(result, list):
+        return result
+    if not result.status.ok:
+        raise TemporalStoreCommandError(result.status.code or "unknown", result.status.message)
+    for index, row in enumerate(result.responses):
+        if not row.status.ok:
+            raise TemporalStoreCommandError(row.status.code or "unknown", f"read {index}: {row.status.message}")
+    return [decode_values(row) for row in result.responses]
 
 
 class _DirectGrpcCommands:
@@ -770,24 +756,17 @@ class _DirectGrpcCommands:
 
     async def batch_project_async(self, commands):
         fallback_options = {}
-        if getattr(self._client, "supports_bitmap_projection", False) and commands:
-            first = commands[0]
-            if isinstance(first, HashRead):
-                fields = first.fields
-                count = len(commands)
-                width = len(fields)
-                if (count <= 4096 and width <= 4096 and count * width <= 1_000_000
-                        and all(isinstance(row, HashRead) and row.fields == fields for row in commands)):
-                    request = pb.CheckedHashBatchGetRequest(
-                        shard_id=self._shard_id, keys=[row.key for row in commands], fields=fields,
-                    )
-                    deadline = monotonic() + self._timeout_seconds
-                    raw = await self._client.batch_project_bitmap_async(request)
-                    if raw is not None:
-                        if len(raw) > 256 * 1024 or count * width > 256:
-                            return await asyncio.to_thread(_decode_bitmap_projection, raw, count, width)
-                        return _decode_bitmap_projection(raw, count, width)
-                    fallback_options["timeout_seconds"] = max(0.0, deadline - monotonic())
+        if getattr(self._client, "supports_bitmap_projection", False):
+            request = self._client.bitmap_projection_request(self._shard_id, commands)
+            if request is not None:
+                deadline = monotonic() + self._timeout_seconds
+                raw = await self._client.batch_project_bitmap_async(request)
+                if raw is not None:
+                    count, width = len(commands), len(request.fields)
+                    if len(raw) > 256 * 1024 or count * width > 256:
+                        return await asyncio.to_thread(_decode_bitmap_projection, raw, count, width)
+                    return _decode_bitmap_projection(raw, count, width)
+                fallback_options["timeout_seconds"] = max(0.0, deadline - monotonic())
 
         project_wire = getattr(type(self._client), "batch_project_wire_async", None)
         if project_wire is not None:
