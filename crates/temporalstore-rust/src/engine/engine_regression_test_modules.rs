@@ -807,3 +807,5 @@ mod a_batch_of_ids_is_bounded_and_a_zero_limit_is_the_default;
 mod an_entity_value_is_served_to_sixteen_kib_and_refused_past_it;
 #[path = "tests/the_newest_children_are_read_without_decoding_the_rest.rs"]
 mod the_newest_children_are_read_without_decoding_the_rest;
+#[path = "tests/the_manager_names_a_bucket_by_its_start_and_reads_the_distinct_store.rs"]
+mod the_manager_names_a_bucket_by_its_start_and_reads_the_distinct_store;
