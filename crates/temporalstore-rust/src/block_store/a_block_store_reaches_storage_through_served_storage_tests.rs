@@ -17,35 +17,28 @@ const FORBIDDEN: [&str; 9] = [
     "std::fs", "fs::", "OpenOptions", "File::", ".exists()", ".try_exists()", "path.metadata()", ".read_dir()", ".canonicalize()",
 ];
 
-/// The production lines of `source`, numbered from 1: every line outside an inline test item.
-/// An inline test item is a `#[cfg(...test...)]` attribute, any further attributes, then either
-/// `mod name {` or a function signature ending in `{`, at the start of a line (after stripping a
-/// `pub`/`pub(crate)` prefix). It ends at the next line whose own leading whitespace matches the
-/// attribute's, followed by `}` -- NOT at the first bare, column-zero `}`, which only a top-level
-/// module happens to close with. A `#[cfg(test)]`-gated function nested inside an `impl` block
-/// closes several spaces in, and a brace search that only looks for column zero never finds it,
-/// so a test-only function's own body reads as production.
+/// The production lines of `source`, numbered from 1: every line outside an inline test module.
+/// An inline test module is a `#[cfg(...test...)]` attribute, any further attributes, then
+/// `mod name {` at the start of a line, and it ends at the next line that is exactly `}`.
 fn production_lines(source: &str) -> Vec<(usize, &str)> {
     let lines: Vec<&str> = source.lines().collect();
     let mut kept = Vec::new();
     let mut index = 0;
     while index < lines.len() {
         let line = lines[index];
-        let indent: String = line.chars().take_while(|c| *c == ' ').collect();
-        if line.trim_start().starts_with("#[cfg(") && line.contains("test") {
+        if line.starts_with("#[cfg(") && line.contains("test") {
             let mut next = index + 1;
-            while next < lines.len() && lines[next].trim_start().starts_with("#[") {
+            while next < lines.len() && lines[next].starts_with("#[") {
                 next += 1;
             }
-            let opens_item = lines.get(next).is_some_and(|item| {
-                let item: &str = item.trim_start();
+            let opens_module = lines.get(next).is_some_and(|item| {
+                let item: &str = item;
                 let item = item.strip_prefix("pub(crate) ").or_else(|| item.strip_prefix("pub ")).unwrap_or(item);
-                (item.starts_with("mod ") || item.starts_with("fn ")) && item.trim_end().ends_with('{')
+                item.starts_with("mod ") && item.trim_end().ends_with('{')
             });
-            if opens_item {
-                let closing = format!("{indent}}}");
+            if opens_module {
                 index = next + 1;
-                while index < lines.len() && lines[index] != closing {
+                while index < lines.len() && lines[index] != "}" {
                     index += 1;
                 }
                 index += 1;
@@ -79,7 +72,14 @@ fn exempt_lines(source: &str, exempt: &[&str]) -> Vec<usize> {
     covered
 }
 
-const EXEMPT: [&str; 2] = ["pub fn with_options(", "use std::fs::OpenOptions;"];
+const EXEMPT: [&str; 3] = [
+    "pub fn with_options(",
+    "use std::fs::OpenOptions;",
+    // A test-only helper, not gated by a `mod tests` block the scanner can skip whole --
+    // named here the same way `with_options` is, rather than by teaching the scanner a
+    // second shape of test code to recognize.
+    "pub(crate) fn writer_slab_and_len_for_test(",
+];
 
 /// Direct storage calls in `source`'s production lines outside the exempt ones, and how many
 /// production lines it read.
