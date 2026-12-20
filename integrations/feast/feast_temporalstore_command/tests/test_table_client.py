@@ -45,6 +45,25 @@ class TableFeastClientTest(unittest.TestCase):
         with self.assertRaisesRegex(TemporalStoreCommandError, "read 0: shard offline"):
             _DirectHttpCommands._iter_decoded_projection(response.SerializeToString(), 1)
 
+    def test_direct_http_large_tracking_batch_matches_generated_protobuf(self):
+        from feast_temporalstore_command.table_client import DirectHttpFeastClient, _command
+
+        pb = temporalstore_sdk.commands
+        client = DirectHttpFeastClient("localhost", 17102, 7, 4)
+        self.addCleanup(client.close)
+        documents = [
+            {"kind": "set_add_many", "key": "clé", "members": [b"", b"x" * (1 << 18), b"z" * 128]},
+            {"kind": "set_add", "key": "other", "member": b"a"},
+        ]
+        expected = pb.BatchExecuteRequest(shard_id=7, commands=[_command(doc) for doc in documents])
+        ack = pb.BatchWriteOutcome(status=pb.Status(ok=True), applied=2).SerializeToString()
+        with patch.object(client._table, "_request_encoded", return_value=ack) as post:
+            client.batch_write(documents)
+        path, body, content_type = post.call_args.args
+        self.assertEqual((path, content_type), ("/batch_write_protobuf", "application/x-protobuf"))
+        self.assertIsInstance(body, bytearray)
+        self.assertEqual(body, expected.SerializeToString())
+
     def test_projection_streaming_uses_the_same_byte_limit_as_transport(self):
         self.client.max_batch_commands = 4
         keys = ["first", "clé", "third"]
