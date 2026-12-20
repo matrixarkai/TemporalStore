@@ -1402,11 +1402,13 @@ pub(crate) fn encode_binary_frame_with_streaming(
     result
 }
 
+const MAX_BORROWED_BLOCKS: usize = 32;
+
 /// The raw V3 WAL frame with staged values referenced in place.
 pub(crate) struct BorrowedBinaryFrame<'a> {
-    header: Vec<u8>,
+    metadata: Vec<u8>,
     blocks: &'a [StagedBlock],
-    prefixes: Vec<Vec<u8>>,
+    prefix_offsets: [usize; MAX_BORROWED_BLOCKS + 1],
     len: usize,
 }
 
@@ -1416,11 +1418,13 @@ impl BorrowedBinaryFrame<'_> {
     }
 
     pub(crate) fn parts(&self) -> impl Iterator<Item = &[u8]> {
-        std::iter::once(self.header.as_slice()).chain(
-            self.prefixes
-                .iter()
+        std::iter::once(&self.metadata[..self.prefix_offsets[0]]).chain(
+            self.prefix_offsets
+                .windows(2)
                 .zip(self.blocks)
-                .flat_map(|(prefix, block)| [prefix.as_slice(), block.bytes.as_ref()]),
+                .flat_map(|(offsets, block)| {
+                    [&self.metadata[offsets[0]..offsets[1]], block.bytes.as_ref()]
+                }),
         )
     }
 }
@@ -1429,18 +1433,16 @@ pub(crate) fn borrow_raw_binary_frame(
     record: &WriteAheadLogRecord,
 ) -> Result<Option<BorrowedBinaryFrame<'_>>, String> {
     if record.command.is_some()
-        || !matches!(record.staged_blocks.len(), 1..=32)
+        || !matches!(record.staged_blocks.len(), 1..=MAX_BORROWED_BLOCKS)
         || record
             .staged_blocks
             .iter()
             .any(|block| block.element_name.is_some() || block.bytes.is_empty())
-        || record
-            .staged_blocks
-            .iter()
-            .map(|block| block.bytes.len())
-            .sum::<usize>()
-            < 8 * 1024 * 1024
     {
+        return Ok(None);
+    }
+    let staged_bytes: usize = record.staged_blocks.iter().map(|block| block.bytes.len()).sum();
+    if staged_bytes < 8 * 1024 * 1024 {
         return Ok(None);
     }
     let prepared = prepare(record)?;
@@ -1452,28 +1454,34 @@ pub(crate) fn borrow_raw_binary_frame(
     {
         return Ok(None);
     }
-    let mut header = vec![crate::log_framing::FRAME_MAGIC_V3];
+    let payload_wire_len = prost::encoding::encoded_len_varint(payload_len as u64);
+    let len = 1 + payload_wire_len + 4 + payload_len;
+    let metadata_len = len - staged_bytes;
+    let mut header = Vec::with_capacity(metadata_len);
+    header.push(crate::log_framing::FRAME_MAGIC_V3);
     prost::encoding::encode_varint(payload_len as u64, &mut header);
     let checksum_at = header.len();
     header.extend_from_slice(&[0; 4]);
-    let len = header.len() + payload_len;
     header.push(RAW_PAYLOAD_MARKER);
     prepared.parts.put_header(record, &mut header)?;
     let implied_id = implied_staged_object_id(record);
-    let mut prefixes = Vec::with_capacity(record.staged_blocks.len());
+    // Keep the frame header and all staged-block prefixes in the same allocation.
+    let mut prefix_offsets = [0; MAX_BORROWED_BLOCKS + 1];
+    prefix_offsets[0] = header.len();
     let mut checksum = crate::checksum::crc32c(&header[checksum_at + 4..]);
-    for block in &record.staged_blocks {
-        let mut prefix = Vec::with_capacity(24);
-        crate::raft::wal_proto::put_staged_block_prefix(6, block, implied_id, &mut prefix);
-        checksum = crate::checksum::crc32c_update(checksum, &prefix);
+    for (i, block) in record.staged_blocks.iter().enumerate() {
+        let start = header.len();
+        crate::raft::wal_proto::put_staged_block_prefix(6, block, implied_id, &mut header);
+        checksum = crate::checksum::crc32c_update(checksum, &header[start..]);
         checksum = crate::checksum::crc32c_update(checksum, &block.bytes);
-        prefixes.push(prefix);
+        prefix_offsets[i + 1] = header.len();
     }
+    debug_assert_eq!(header.len(), metadata_len);
     header[checksum_at..checksum_at + 4].copy_from_slice(&checksum.to_le_bytes());
     let borrowed = BorrowedBinaryFrame {
-        header,
+        metadata: header,
         blocks: &record.staged_blocks,
-        prefixes,
+        prefix_offsets,
         len,
     };
     debug_assert_eq!(borrowed.parts().map(<[u8]>::len).sum::<usize>(), len);
