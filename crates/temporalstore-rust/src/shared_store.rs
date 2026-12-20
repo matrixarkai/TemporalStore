@@ -10213,7 +10213,10 @@ mod tests {
         let image = primary.export_portable_checkpoint_index(1).unwrap();
         assert_eq!(image.block_slab_ids.len(), 1);
         let missing = *image.block_slab_ids.first().unwrap();
+        // An owned slab lives in its shard's own directory (`block_store_paths::slab_path_of`),
+        // not at the blocks root.
         let path = dir.path().join("primary-blocks")
+            .join(format!("shard-{:020}", 1u64))
             .join(format!("block_segment_{missing:020}.seg"));
         // Remove an actual captured physical slab and keep its live reference.
         std::fs::remove_file(&path).unwrap();
