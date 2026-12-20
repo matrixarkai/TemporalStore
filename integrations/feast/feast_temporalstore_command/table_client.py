@@ -510,25 +510,30 @@ class TableFeastClient(TemporalStoreClient):
             is TableFeastClient.batch_hash_multi_get_async
         )
 
-    async def iter_projection_batches_async(self, keys, fields):
+    def _iter_online_projection_batches_async(self, keys, fields):
+        read = self._read_online_projection_async if self.max_async_read_batches > 1 else None
+        return self.iter_projection_batches_async(keys, fields, _read_group=read)
+
+    async def iter_projection_batches_async(self, keys, fields, *, _read_group=None):
+        read = _read_group or self._read_projection_async
         groups = self._projection_groups(keys, fields)
         if self.max_async_read_batches == 1:
             for group in groups:
-                yield await self._read_projection_async(group)
+                yield await read(group)
             return
 
         # Keep only the configured number of RPCs ahead of the ordered consumer.
         pending = deque()
         try:
             pending.extend(
-                asyncio.create_task(self._read_projection_async(group))
+                asyncio.create_task(read(group))
                 for group in islice(groups, self.max_async_read_batches)
             )
             while pending:
                 yield await pending.popleft()
                 group = next(groups, None)
                 if group is not None:
-                    pending.append(asyncio.create_task(self._read_projection_async(group)))
+                    pending.append(asyncio.create_task(read(group)))
         finally:
             for task in pending:
                 task.cancel()
@@ -1125,6 +1130,9 @@ class DirectHttpFeastClient(TableFeastClient):
     def _iter_online_projection(self, keys, fields):
         for group in self._projection_groups(keys, fields):
             yield from self._iter_projection(group, borrow_large=True)
+
+    def _iter_online_projection_batches_async(self, keys, fields):
+        return self.iter_projection_batches_async(keys, fields)
 
     async def _read_projection_async(self, group, decode=None, *, borrow_large=False):
         raw = (await self._table.read_projection_wire_async(group, use_body_buffer=True)

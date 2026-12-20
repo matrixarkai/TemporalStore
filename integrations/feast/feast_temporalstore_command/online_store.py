@@ -1639,8 +1639,11 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                 and getattr(self._populate_grouped_response_async, "__func__", None)
                 is TemporalStoreCommandOnlineStore._populate_grouped_response_async
             ):
+                project_batches = getattr(
+                    client, "_iter_online_projection_batches_async", client.iter_projection_batches_async,
+                )
                 await self._stream_provider_projection_async(
-                    client.iter_projection_batches_async(keys, fields), specs, layouts,
+                    project_batches(keys, fields), specs, layouts,
                     online_features_response, full_feature_names, include_feature_view_version_metadata,
                 )
                 continue
