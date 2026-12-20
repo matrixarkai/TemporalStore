@@ -3178,13 +3178,13 @@ class OnlineStoreTest(unittest.TestCase):
 
         from feast.protos.feast.serving.ServingService_pb2 import GetOnlineFeaturesResponse
         from feast.protos.feast.types.Value_pb2 import Value
-        from feast_temporalstore_command.projected_response import _append_batched_values
+        from feast_temporalstore_command.projected_response import _VALUE_WIRE_BUDGET, _append_batched_values
 
         values = [Value(int64_val=7), Value(bytes_val=b"small" * 5), Value(),
                   Value(bytes_val=b"x" * 1024), Value(bytes_val=b"y" * (300 * 1024)),
                   Value(string_val="end")]
         encoded = [[value.SerializeToString()] for value in values]
-        for budget in (32, 256 * 1024):
+        for budget in (32, _VALUE_WIRE_BUDGET):
             with self.subTest(budget=budget):
                 vector = GetOnlineFeaturesResponse.FeatureVector()
                 with patch("feast_temporalstore_command.projected_response._VALUE_WIRE_BUDGET", budget):

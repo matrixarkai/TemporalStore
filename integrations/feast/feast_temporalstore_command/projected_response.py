@@ -16,7 +16,7 @@ from .client import _BinaryProjectionRows, decode_bytes
 
 _END_OF_PROJECTION = object()
 _BATCHED_VALUE_ROWS = 256
-_VALUE_WIRE_BUDGET = 256 * 1024
+_VALUE_WIRE_BUDGET = 32 * 1024
 _VALUE_DIRECT_PARSE_MIN_BYTES = 1024
 _VALUE_FIELD_TAG = _varint(
     (GetOnlineFeaturesResponse.FeatureVector.DESCRIPTOR.fields_by_name["values"].number << 3) | 2
