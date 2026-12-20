@@ -743,7 +743,7 @@ fn context_models_match_keys_timeline_blocks_and_filters() {
     };
     let index_write = engine.execute(ExecuteRequest {
         shard_id: 1,
-        command: Command::ContextWriteIndexRef {
+        command: Command::ContextWriteIndexRef { time_bucket_ms: 0,
             tenant_hash: 11,
             index_name: "actor".to_string(),
             index_value_hash: 77,
@@ -759,7 +759,7 @@ fn context_models_match_keys_timeline_blocks_and_filters() {
     ));
     let index_query = engine.execute(ExecuteRequest {
         shard_id: 1,
-        command: Command::ContextQueryIndex {
+        command: Command::ContextQueryIndex { time_bucket_ms: 0,
             tenant_hash: 11,
             index_name: "actor".to_string(),
             index_value_hash: 77,
@@ -833,7 +833,7 @@ fn context_models_match_keys_timeline_blocks_and_filters() {
     ] {
         let query = engine.execute(ExecuteRequest {
             shard_id: 1,
-            command: Command::ContextQueryIndex {
+            command: Command::ContextQueryIndex { time_bucket_ms: 0,
                 tenant_hash: 11,
                 index_name: index_name.to_string(),
                 index_value_hash: value_hash,
@@ -897,7 +897,7 @@ fn context_models_match_keys_timeline_blocks_and_filters() {
     ));
     let disabled_source_query = engine.execute(ExecuteRequest {
         shard_id: 1,
-        command: Command::ContextQueryIndex {
+        command: Command::ContextQueryIndex { time_bucket_ms: 0,
             tenant_hash: 11,
             index_name: "source".to_string(),
             index_value_hash: 701,
@@ -10236,7 +10236,7 @@ fn emptied_buckets_are_dropped_without_walking_the_map() {
                     compact_attrs: Vec::new(), vector: Vec::new(), embedding_model_hash: 0,
                 }),
             },
-            Command::ContextWriteIndexRef {
+            Command::ContextWriteIndexRef { time_bucket_ms: 0,
                 tenant_hash: 7, index_name: "source".to_string(),
                 index_value_hash: nid % 100_000, scope_hash: 0,
                 event_time_ms: 1_780_000_000_000,

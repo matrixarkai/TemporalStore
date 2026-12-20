@@ -283,13 +283,15 @@ pub(crate) fn command_object_keys(command: &Command) -> CommandObjectKeys {
             tenant_hash,
             index_name,
             index_value_hash,
+            time_bucket_ms,
             scope_hash,
             ..
-        } => CommandObjectKeys::one(context_index_key(
+        } => CommandObjectKeys::one(context_index_bucketed_key(
             *tenant_hash,
             index_name,
             *index_value_hash,
             *scope_hash,
+            *time_bucket_ms,
         )),
         Command::ContextWritePackAudit { tenant_hash, audit } => {
             CommandObjectKeys::one(context_audit_key(*tenant_hash, audit.session_hash))
@@ -1112,6 +1114,7 @@ pub(super) fn validate_command_preconditions(
             tenant_hash,
             index_name,
             index_value_hash,
+            time_bucket_ms,
             start_time_ms,
             end_time_ms,
             limit,

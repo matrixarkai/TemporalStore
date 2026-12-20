@@ -9332,7 +9332,7 @@ fn a_shard_rebuilt_from_outcomes_equals_one_rebuilt_from_commands() {
         // The context maps are the same shape as a feature series -- stored key to block -- so
         // they are installed by the same arm. Which is exactly why they belong in here: one arm
         // covering six kinds is one place for five of them to go silently uninstalled.
-        Command::ContextWriteIndexRef {
+        Command::ContextWriteIndexRef { time_bucket_ms: 0,
             tenant_hash: 41,
             index_name: "actor".to_string(),
             index_value_hash: 77,

@@ -6915,6 +6915,7 @@ pub(crate) fn command_to_sdk_proto(command: &Command) -> Option<v1::Command> {
             scope_hash,
             event_time_ms,
             index_ref,
+            time_bucket_ms,
         } => v1::command::Kind::ContextWriteIndexRef(v1::ContextWriteIndexRef {
             tenant_hash: *tenant_hash,
             index_name: index_name.clone(),
@@ -6926,6 +6927,7 @@ pub(crate) fn command_to_sdk_proto(command: &Command) -> Option<v1::Command> {
                 primary_event_time_ms: index_ref.primary_event_time_ms,
                 event_id_hash: index_ref.event_id_hash,
             }),
+            time_bucket_ms: *time_bucket_ms,
         }),
         Command::ContextUpsertNode { tenant_hash, node } => {
             v1::command::Kind::ContextUpsertNode(v1::ContextUpsertNode {
@@ -17118,7 +17120,7 @@ fn the_scalar_context_writes_are_framed_as_protobuf_and_round_trip() {
         ),
         (
             "ContextWriteIndexRef",
-            Command::ContextWriteIndexRef {
+            Command::ContextWriteIndexRef { time_bucket_ms: 3_600_000,
                 tenant_hash: 7,
                 index_name: "by-name".into(),
                 index_value_hash: 21,
@@ -17208,6 +17210,7 @@ fn an_absent_nested_context_record_is_refused() {
                 scope_hash: 22,
                 event_time_ms: 105,
                 index_ref: None,
+                time_bucket_ms: 0,
             },
         )),
     };

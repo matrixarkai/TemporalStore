@@ -2068,6 +2068,8 @@ message ContextWriteIndexRef {
   uint64 scope_hash = 4;
   uint64 event_time_ms = 5;
   ContextIndexRef index_ref = 6;
+  // Which time bucket of the index series this ref files under; 0 is the untagged series.
+  uint64 time_bucket_ms = 7;
 }
 
 // ===========================================================================================

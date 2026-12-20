@@ -3286,6 +3286,28 @@ jobs:
           path: /tmp/maintenance-captures/*.log
           if-no-files-found: error
 
+      - name: cargo test (a bucketed index ref is its own series and survives a reopen, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          # A context index ref written under a time bucket is filed in that bucket alone, carried in the protobuf record, and read back after a reopen. Pinned by exact name; a filter that matches nothing exits
+          # 0, so the count is asserted too.
+          for t in \
+            engine::tests::a_bucketed_index_ref_is_isolated_from_the_untagged_series::a_bucketed_ref_is_isolated_from_the_untagged_series_and_other_buckets \
+            engine::tests::a_bucketed_index_ref_is_isolated_from_the_untagged_series::the_bucket_is_carried_in_the_record_and_costs_seven_bytes_only_when_present \
+            engine::tests::a_bucketed_index_ref_is_isolated_from_the_untagged_series::every_ref_is_read_back_from_its_own_bucket_after_a_reopen \
+            shared_store::tests::the_scalar_context_writes_are_framed_as_protobuf_and_round_trip
+          do
+            CARGO_TERM_COLOR=never cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/pin-wrc-tb.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-wrc-tb.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -Fxq "test $t ... ok" /tmp/pin-wrc-tb.log || { echo "::error::$t did not pass"; exit 1; }
+          done
+
       - name: cargo test (streamed bucket summaries, hard gate)
         timeout-minutes: 30
         run: |

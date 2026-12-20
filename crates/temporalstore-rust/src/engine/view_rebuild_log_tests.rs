@@ -327,7 +327,7 @@ fn queries() -> Vec<Command> {
             min_confidence: 0.0,
             min_importance: 0.0,
         },
-        Command::ContextQueryIndex {
+        Command::ContextQueryIndex { time_bucket_ms: 0,
             tenant_hash: 7,
             index_name: "source".into(),
             index_value_hash: 9,
@@ -367,7 +367,7 @@ fn event_write(id: u64, at: u64, first_write_only: bool) -> Command {
 }
 
 fn index_write(id: u64, at: u64) -> Command {
-    Command::ContextWriteIndexRef {
+    Command::ContextWriteIndexRef { time_bucket_ms: 0,
         tenant_hash: 7,
         index_name: "source".into(),
         index_value_hash: 9,
@@ -604,7 +604,7 @@ fn view_rebuild_log_contexts_survive_base_and_manifest_recovery() {
             );
             execute(
                 &source,
-                Command::ContextWriteIndexRef {
+                Command::ContextWriteIndexRef { time_bucket_ms: 0,
                     tenant_hash: 7,
                     index_name: "source".into(),
                     index_value_hash: 9,

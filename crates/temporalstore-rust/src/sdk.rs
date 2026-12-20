@@ -1237,6 +1237,7 @@ pub fn sdk_command_to_types(command: v1::Command) -> Result<types::Command, Toni
                     primary_event_time_ms: index_ref.primary_event_time_ms,
                     event_id_hash: index_ref.event_id_hash,
                 },
+                time_bucket_ms: command.time_bucket_ms,
             }
         }
     })

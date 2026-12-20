@@ -226,7 +226,7 @@ fn models() -> Vec<Model> {
         },
         Model {
             name: "context_index",
-            put: |i, g| Command::ContextWriteIndexRef {
+            put: |i, g| Command::ContextWriteIndexRef { time_bucket_ms: 0,
                 tenant_hash: 7,
                 index_name: "actor".to_string(),
                 index_value_hash: 77 + i,
