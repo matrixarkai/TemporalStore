@@ -488,7 +488,9 @@ window bounds, feature types, and aggregate names are still validated per query.
 The provider can encode a common history key or time window once per protobuf
 batch. When both keys and windows repeat, it can send each distinct key and
 window once and preserve query order with pairs of indexes. Direct gRPC and
-single-shard metadata routing use `BatchFeatureAggregate`. Direct HTTP uses
+metadata-routed reads use `BatchFeatureAggregate`. Across shards, the client
+sends each owner its compact projection and restores the original query order.
+Direct HTTP uses
 `/batch_feature_aggregate_protobuf`. Older datanodes and batches that do not
 fit a compact form use the regular protobuf batch route.
 Current serving nodes evaluate `last` backward from the selected window's end,
