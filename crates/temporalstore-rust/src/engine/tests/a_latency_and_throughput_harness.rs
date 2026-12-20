@@ -63,9 +63,10 @@ fn latency(engine: &TemporalEngine, name: &str, param: &str, ops: Vec<Command>) 
     let n = times.len();
     times.sort_by(|a, b| a.partial_cmp(b).unwrap());
     println!(
-        "LAT|{name}|{param}|p50us={:.1}|p99us={:.1}|ok={ok}/{n}",
+        "LAT|{name}|{param}|p50us={:.1}|p99us={:.1}|maxus={:.1}|ok={ok}/{n}",
         times[n / 2],
-        times[(n * 99 / 100).min(n - 1)]
+        times[(n * 99 / 100).min(n - 1)],
+        times[n - 1]
     );
 }
 
@@ -170,5 +171,109 @@ fn throughput_table_by_thread_count() {
         throughput("hash_get", threads, |e, t, i| run(e, Command::HashGet { key: format!("h{t}"), field: format!("f{}", i % 64) }), e.clone());
         throughput("feature_append", threads, |e, t, i| run(e, Command::FeatureAppend { key: format!("fa{t}"), points: vec![pt(1000 + i)] }), e.clone());
         throughput("feature_query10", threads, |e, t, i| run(e, Command::FeatureQuery { key: format!("fa{t}"), start_ms: BASE + (i % 100) * 1000, end_ms: BASE + (i % 100 + 9) * 1000, count: None }), e.clone());
+    }
+}
+
+// ------------------------------------------------------------------------------------------
+// Default-path scale guard: corpus size x thread count, with latency alongside throughput.
+// ------------------------------------------------------------------------------------------
+
+/// Runs `make(engine, thread, iteration)` on `threads` threads for `seconds`, on the one engine.
+/// Each thread keeps its own latency samples (no cross-thread lock on the hot path); the samples
+/// are pooled only after every thread has stopped, so the pool never serializes the run itself.
+/// Returns (QPS, pooled per-op microseconds, oks/total).
+fn throughput_with_latency(
+    threads: usize,
+    seconds: f64,
+    make: impl Fn(&TemporalEngine, usize, u64) -> bool + Send + Sync + 'static,
+    engine: Arc<TemporalEngine>,
+) -> (f64, Vec<f64>, (u64, u64)) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let make = Arc::new(make);
+    let mut handles = Vec::new();
+    for t in 0..threads {
+        let (e, stop, make) = (engine.clone(), stop.clone(), make.clone());
+        handles.push(std::thread::spawn(move || {
+            let mut i = 0u64;
+            let mut times = Vec::new();
+            let mut ok = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                let started = Instant::now();
+                if make(&e, t, i) {
+                    ok += 1;
+                }
+                times.push(started.elapsed().as_nanos() as f64 / 1000.0);
+                i += 1;
+            }
+            (times, ok)
+        }));
+    }
+    let started = Instant::now();
+    std::thread::sleep(Duration::from_secs_f64(seconds));
+    stop.store(true, Ordering::Relaxed);
+    let mut pooled = Vec::new();
+    let mut ok_total = 0u64;
+    for h in handles {
+        let (times, ok) = h.join().unwrap();
+        ok_total += ok;
+        pooled.extend(times);
+    }
+    let total = pooled.len() as u64;
+    let secs = started.elapsed().as_secs_f64();
+    (total as f64 / secs, pooled, (ok_total, total))
+}
+
+fn latency_and_throughput_row(name: &str, params: &str, threads: usize, qps: f64, mut times: Vec<f64>, ok: (u64, u64)) {
+    times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let n = times.len().max(1);
+    println!(
+        "LATQPS|{name}|{params}|threads={threads}|qps={:.0}|p50us={:.1}|p99us={:.1}|maxus={:.1}|ok={}/{}",
+        qps,
+        times[times.len() / 2],
+        times[(times.len() * 99 / 100).min(times.len().saturating_sub(1))],
+        times[times.len() - 1],
+        ok.0,
+        ok.1.max(n as u64),
+    );
+}
+
+/// THE DEFAULT-PATH SCALE GUARD TABLE: a plain String write and read, at a corpus of `corpus`
+/// keys and at 100x that corpus, each at 1, 4 and 16 threads -- p50/p99/max latency alongside
+/// throughput, so growth from one corpus size to a hundred times it is visible at every thread
+/// count in the same table rather than inferred from two separate runs.
+///
+///   cargo test --release --lib latency_and_throughput_table_by_corpus_and_thread_count \
+///     -- --ignored --nocapture --test-threads=1
+#[test]
+#[ignore = "measurement: run with --release --ignored --nocapture"]
+fn latency_and_throughput_table_by_corpus_and_thread_count() {
+    const SECONDS: f64 = 2.0;
+    for corpus in [1_000usize, 100_000] {
+        for threads in [1usize, 4, 16] {
+            let dir = tempfile::tempdir().unwrap();
+            let e = engine_on(dir.path(), corpus + 1_000);
+            let v = vec![b'v'; 256];
+            // `corpus` pre-existing keys, spread evenly across the threads that will touch them,
+            // so a larger corpus means a larger working set per thread, not just a longer list.
+            for k in 0..corpus as u64 {
+                run(&e, Command::StringSet { key: format!("k{k}"), value: v.clone() });
+            }
+            let v2 = v.clone();
+            let corpus_u = corpus as u64;
+            let (qps, times, ok) = throughput_with_latency(
+                threads,
+                SECONDS,
+                move |e, t, i| run(e, Command::StringSet { key: format!("k{}", (t as u64 + i * threads as u64) % corpus_u), value: v2.clone() }),
+                e.clone(),
+            );
+            latency_and_throughput_row("string_set_256B", &format!("corpus={corpus}"), threads, qps, times, ok);
+            let (qps, times, ok) = throughput_with_latency(
+                threads,
+                SECONDS,
+                move |e, t, i| run(e, Command::StringGet { key: format!("k{}", (t as u64 + i * threads as u64) % corpus_u) }),
+                e.clone(),
+            );
+            latency_and_throughput_row("string_get_256B", &format!("corpus={corpus}"), threads, qps, times, ok);
+        }
     }
 }
