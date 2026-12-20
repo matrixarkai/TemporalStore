@@ -97,6 +97,8 @@ class CommandClient:
         self._raw_batch = {}
         self._raw_projection = {}
         self._borrowed_load = {}
+        self._retained_string_load = None
+        self._retained_string_load_supported = hasattr(self._service, "BatchReadStrings")
         self._hash_projection = getattr(self._service, "BatchHashMultiGet", None)
         self._checked_hash_projection = getattr(self._service, "BatchHashMultiGetChecked", None)
         self._shared_hash_write = getattr(self._service, "BatchHashMultiSet", None)
@@ -165,6 +167,25 @@ class CommandClient:
     def write_wrapped_hash_field(self, shard_id, key, field, nested_field, payload, ttl_ms=None):
         request = encode_wrapped_hash_write(shard_id, key, field, nested_field, payload, ttl_ms)
         return self._raw_batch_call(False)(request, timeout=self._timeout)
+
+    def _retained_string_batch_call(self, request):
+        if not self._retained_string_load_supported or not all(
+            command.WhichOneof("kind") == "string_get" for command in request.commands
+        ):
+            return None
+        if self._retained_string_load is None:
+            service = pb.DESCRIPTOR.services_by_name["TemporalStoreService"]
+            self._retained_string_load = self._channel.unary_unary(
+                f"/{service.full_name}/BatchReadStrings",
+                request_serializer=pb.BatchExecuteRequest.SerializeToString,
+                response_deserializer=decode_load_batch,
+            )
+        return self._retained_string_load
+
+    def _retained_string_fallback(self, error):
+        if error.code() != grpc.StatusCode.UNIMPLEMENTED:
+            raise error
+        self._retained_string_load_supported = False
 
     def _prepare_projection(self, shard_id, commands, load_version, borrowed_load):
         checked = load_version is not None
@@ -324,6 +345,14 @@ class CommandClient:
                         raise
                 timeout = max(0.0, deadline - monotonic())
         call, request = self._batch_call(shard_id, commands, load_version, borrowed_load=borrowed_load)
+        retained_read = self._retained_string_batch_call(request) if borrowed_load else None
+        if retained_read is not None:
+            deadline = monotonic() + timeout
+            try:
+                return retained_read(request, timeout=timeout)
+            except grpc.RpcError as error:
+                self._retained_string_fallback(error)
+            timeout = max(0.0, deadline - monotonic())
         acknowledged_write = self._acknowledged_write
         if acknowledge_only and not borrowed_load and acknowledged_write is not None:
             if isinstance(request, bytes):
@@ -403,6 +432,15 @@ class CommandClient:
 
             return _ProjectionFuture(compact.future(request, timeout=timeout), fallback)
         call, request = self._batch_call(shard_id, commands, load_version, borrowed_load=borrowed_load)
+        retained_read = self._retained_string_batch_call(request) if borrowed_load else None
+        if retained_read is not None:
+            deadline = monotonic() + timeout
+
+            def fallback(error):
+                self._retained_string_fallback(error)
+                return call.future(request, timeout=max(0.0, deadline - monotonic()))
+
+            return _ProjectionFuture(retained_read.future(request, timeout=timeout), fallback)
         return call.future(request, timeout=timeout)
 
     def open_table(self, namespace: str, table: str, location: str = "") -> pb.OpenTableResponse:

@@ -8,7 +8,7 @@ use prost::Message;
 use tonic::codec::{Codec, EncodeBuf, Encoder, ProstCodec};
 use tonic::Status;
 
-use super::v1::BatchExecuteResponse;
+use super::v1::{BatchExecuteResponse, RetainedStringBatchResponse};
 
 pub(crate) struct BatchResponseCodec<T, U>(ProstCodec<T, U>);
 
@@ -40,7 +40,9 @@ impl<T: Message + 'static> Encoder for BatchResponseEncoder<T> {
     type Error = Status;
 
     fn encode(&mut self, item: T, buf: &mut EncodeBuf<'_>) -> Result<(), Status> {
-        if TypeId::of::<T>() == TypeId::of::<BatchExecuteResponse>() {
+        if TypeId::of::<T>() == TypeId::of::<BatchExecuteResponse>()
+            || TypeId::of::<T>() == TypeId::of::<RetainedStringBatchResponse>()
+        {
             // Large batches carry several values. Reserve once so appending each value
             // cannot grow the frame and relocate the bytes already encoded.
             buf.reserve(item.encoded_len());

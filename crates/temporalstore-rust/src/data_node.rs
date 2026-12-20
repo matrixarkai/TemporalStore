@@ -3227,6 +3227,23 @@ impl DataNodeRuntime {
         response
     }
 
+    #[doc(hidden)]
+    pub fn batch_read_strings(
+        &self,
+        request: BatchExecuteRequest,
+    ) -> (BatchExecuteResponse, Vec<(usize, bytes::Bytes)>) {
+        if self.inner.shared_wal_sink.get().is_some() {
+            return (self.batch_execute(request), Vec::new());
+        }
+        let started = std::time::Instant::now();
+        let response = match validate_foreground_write_allowed_inner(&self.inner, request.shard_id, &request.commands) {
+            Ok(()) => self.inner.engine.batch_read_strings(request),
+            Err(status) => (BatchExecuteResponse { status, responses: Vec::new() }, Vec::new()),
+        };
+        slow_requests::observe_request(slow_requests::RequestKind::BatchExecute, started.elapsed());
+        response
+    }
+
     fn batch_execute_packed_hash_rows(
         &self,
         request: BatchHashTimestampSetRequest,
