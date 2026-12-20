@@ -13,6 +13,9 @@ service TemporalStoreService {
   rpc BatchReadStrings(BatchExecuteRequest) returns (RetainedStringBatchResponse);
   // May return only the acknowledged count when every command succeeded.
   rpc BatchExecuteForWrite(BatchExecuteRequest) returns (BatchExecuteResponse);
+  // Each message carries one conditional string insert and repeats the routing fields.
+  // The complete stream is validated before execution as a single batch.
+  rpc BatchInsertCacheStream(stream BatchExecuteRequest) returns (BatchExecuteResponse);
   rpc BatchHashMultiGet(HashBatchGetRequest) returns (BatchExecuteResponse);
   rpc BatchHashMultiGetChecked(CheckedHashBatchGetRequest) returns (BatchExecuteResponse);
   rpc BatchHashMultiSet(SharedHashBatchSetRequest) returns (BatchExecuteResponse);

@@ -472,6 +472,45 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
         self.execute_batch_with(move || request, version, Some(count)).await
     }
 
+    async fn batch_insert_cache_stream(
+        &self,
+        request: Request<tonic::Streaming<v1::BatchExecuteRequest>>,
+    ) -> Result<Response<v1::BatchExecuteResponse>, TonicStatus> {
+        use prost::Message;
+        const MAX_BATCH_BYTES: usize = 40 * 1024 * 1024;
+        const MAX_STREAM_COMMANDS: usize = 256;
+
+        let mut stream = request.into_inner();
+        let mut part = stream.message().await?
+            .ok_or_else(|| TonicStatus::invalid_argument("cache insert stream is empty"))?;
+        let (shard_id, trace_id, load_version) = (part.shard_id, part.trace_id, part.load_version);
+        let mut encoded_bytes = 0;
+        let mut commands = Vec::new();
+        loop {
+            if (part.shard_id, part.trace_id, part.load_version)
+                != (shard_id, trace_id, load_version)
+            {
+                return Err(TonicStatus::invalid_argument("cache insert stream routing changed"));
+            }
+            if !matches!(part.commands.as_slice(), [v1::Command {
+                kind: Some(v1::command::Kind::StringSetConditional(command)),
+            }] if command.condition == v1::StringSetCondition::IfNotExists as i32) {
+                return Err(TonicStatus::invalid_argument("expected one conditional cache insert"));
+            }
+            encoded_bytes += part.encoded_len();
+            if encoded_bytes > MAX_BATCH_BYTES || commands.len() == MAX_STREAM_COMMANDS {
+                return Err(TonicStatus::resource_exhausted("cache insert stream is too large"));
+            }
+            commands.append(&mut part.commands);
+            let Some(next) = stream.message().await? else { break };
+            part = next;
+        }
+        self.execute_batch(
+            v1::BatchExecuteRequest { shard_id, trace_id, load_version, commands },
+            load_version,
+        ).await
+    }
+
     async fn batch_read_strings(
         &self,
         request: Request<v1::BatchExecuteRequest>,
