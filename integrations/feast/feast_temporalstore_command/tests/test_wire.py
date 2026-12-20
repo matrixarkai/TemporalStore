@@ -134,6 +134,19 @@ class ResponseDecodingTest(unittest.TestCase):
         acknowledged_count_one = b"\x20\x01"
         self.assertIsNone(_wire.decode_canonical_grpc_rows(wire + acknowledged_count_one, 1))
 
+    def test_canonical_wide_grpc_projection_preserves_empty_and_missing_cells(self):
+        for width in (96, 97, 128):
+            values = [str(i).encode() for i in range(width - 1)] + [b""]
+            for last_present in (True, False):
+                with self.subTest(width=width, last_present=last_present):
+                    bitmap = bytearray(b"\xff" * ((width + 7) // 8))
+                    expected = values
+                    if not last_present:
+                        bitmap[-1] &= ~(1 << ((width - 1) % 8))
+                        expected = values[:-1] + [None]
+                    wire = wire_fixtures.command_projection_response(values, bytes(bitmap), topology=7)
+                    self.assertEqual(_wire.decode_canonical_grpc_rows(wire, 1), [expected])
+
     def test_a_read_response_keeps_missing_and_empty_cells_apart(self):
         decoded = _wire.decode_get_response(bytes.fromhex(GET_RESPONSE))
         self.assertEqual(decoded["status"], {"ok": True, "code": "ok", "message": ""})

@@ -23,7 +23,7 @@ element is always written, and an ``optional`` field is written whenever it is s
 from __future__ import annotations
 
 from itertools import chain
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, cast
 
 __all__ = [
     "WireError",
@@ -445,6 +445,14 @@ def _canonical_projection_values(raw: bytes, start: int, end: int) -> Optional[L
             return None
     if present is None or len(present) != (len(spans) + 7) // 8:
         return None
+    if len(spans) >= 96:
+        last_mask = (1 << (len(spans) % 8 or 8)) - 1
+        if present[-1] & last_mask == last_mask and present.count(0xff, 0, -1) == len(present) - 1:
+            # Every span is present. Replace its slot directly without testing a bit per cell.
+            values = cast(List[Optional[bytes]], spans)
+            for i, (start, end) in enumerate(spans):
+                values[i] = raw[start:end]
+            return values
     return [
         raw[start:end] if present[i // 8] & (1 << (i % 8)) else None
         for i, (start, end) in enumerate(spans)
