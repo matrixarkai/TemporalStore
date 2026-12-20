@@ -6517,13 +6517,15 @@ fn a_bucket_holding_one_block_holds_no_node() {
         let live = bucket.block_index.values().filter(|block| !block.deleted()).count();
         let tombstoned = bucket.block_index.values().filter(|block| block.deleted()).count();
         let resident = shard.bucket_index.hashes.get("wide").map_or(0, |fields| fields.len());
-        // RESTATED: THE LIVE ENTRY IS RETAINED TOO, NOT ONLY A TOMBSTONE ADDED.
+        // RESTATED AGAIN: THE RETIREMENT OF A VACATED BLOCK'S ENTRY HAS LANDED.
         //
-        // The paragraph above said "the map holds ONE LIVE entry and TWO TOMBSTONES, three
-        // entries". It holds FIVE. A removal reaches the index through a door whose `retain`
-        // matches `element_name.is_none()`, which a block-named entry cannot satisfy, so it keeps the
-        // live entry over the block its element vacated AND appends a tombstone beside it. Two
-        // removals therefore leave THREE live entries and two tombstones.
+        // The two paragraphs above described two earlier behaviors in turn: first "one live entry
+        // and two tombstones" (three entries), then the correction that a removal ALSO kept the
+        // live entry over the block its element vacated, making it five. Neither holds now: a
+        // removal no longer keeps that extra pointer entry for the field it removed, only the
+        // tombstone that records the removal. So the surviving field keeps its one live entry, each
+        // of the two removed fields leaves one tombstone and nothing else, and the bucket holds
+        // ONE live entry and TWO tombstones -- three entries, not five.
         //
         // The membership claim is asked of the resident map, which is the authority for which
         // fields exist and is what `HashLen` and `HashGetAll` answer from. The live entry count is
@@ -6534,11 +6536,10 @@ fn a_bucket_holding_one_block_holds_no_node() {
             "two of three fields were removed and the resident map holds {resident} field(s)"
         );
         assert_eq!(
-            3, live,
-            "two of three fields were removed and {live} live entries remain. Three is the \
-             expected number and the retention described above -- the survivor plus one entry per \
-             removal. If this is 1 the retirement of a vacated block's entry has landed, and this \
-             assertion is the one to come and restate"
+            1, live,
+            "two of three fields were removed and {live} live entries remain. One is the expected \
+             number now that a vacated block's own entry is retired rather than kept beside its \
+             tombstone -- only the surviving field keeps a live entry"
         );
         assert_eq!(
             2, tombstoned,
@@ -6555,19 +6556,16 @@ fn a_bucket_holding_one_block_holds_no_node() {
             live + tombstoned
         );
         assert_eq!(
-            5,
+            3,
             bucket.block_index.len(),
-            "the map holds {} entries where three live and two tombstones is five. This read \
-             `3 == len()` under the belief that a removal replaced the live entry with a \
-             tombstone; it ADDS one beside it, so two removals leave five entries rather than \
-             three",
+            "the map holds {} entries where one live and two tombstones is three",
             bucket.block_index.len()
         );
         // AND THE ARM FOLLOWS THE ENTRY COUNT, which is the invariant this test is really about: the
         // arm must never disagree with `len()`, whatever the entries are.
         assert!(
             matches!(bucket.block_index, BlockIndexMap::Many(_)),
-            "a block index holding five entries must be in the multi-entry arm"
+            "a block index holding three entries must be in the multi-entry arm"
         );
     });
 
@@ -6616,24 +6614,22 @@ fn a_bucket_holding_one_block_holds_no_node() {
              what bounds the cost of this change at one entry per DISTINCT element removed rather \
              than one per removal."
         );
-        // THE LIVE COUNT IS FIVE, AND THE RE-ADD DOES NOT BOUND THAT ONE. Three fields are
-        // resident, and the two entries the removals left over the blocks their elements vacated are
-        // STILL THERE -- the re-add wrote each field to a NEW address, so it superseded nothing at
-        // the old one. This asserted 3 on the belief that a removal replaced its entry; it adds one
-        // beside it, and a remove-then-re-add leaves that one behind for good.
+        // THE LIVE COUNT IS THREE: THE RETIREMENT LANDED, SO THE RE-ADD HAS NOTHING LEFT TO LEAVE
+        // BEHIND. A removal no longer keeps the vacated block's own entry at the old address, so
+        // there is nothing stale for a re-add at a new address to fail to supersede -- each of the
+        // three resident fields now has exactly one live entry, matching the resident map.
         //
-        // The membership is asked of the resident map, which is the authority, so the five is read
+        // The membership is asked of the resident map, which is the authority, so the count is read
         // as the retention it is rather than as a field count.
         assert_eq!(
             3, resident,
             "writing the two fields back left the resident map holding {resident} field(s), not 3"
         );
         assert_eq!(
-            5, live,
-            "writing the two fields back left {live} live entries. Five is the expected number: \
-             three resident fields plus the two entries the removals left over the vacated blocks, \
-             which a re-add at a NEW address does not supersede. If this is 3 the retirement of a \
-             vacated block's entry has landed, and this assertion is the one to come and restate"
+            3, live,
+            "writing the two fields back left {live} live entries. Three is the expected number \
+             now that a vacated block's own entry is retired -- one live entry per resident field, \
+             with nothing stale left over from the earlier removals"
         );
     });
     // Now the whole object, through the path that keeps no tombstone, and the map must DRAIN.
