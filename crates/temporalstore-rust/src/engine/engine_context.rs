@@ -889,6 +889,50 @@ pub(super) fn validate_context_compression_event(
     )
 }
 
+/// Child records decoded by the loaders below, for a test that asks how many a read decoded.
+#[cfg(test)]
+pub(crate) static CONTEXT_CHILD_DECODES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// The NEWEST `limit` children of a parent in time order (oldest of them first), and how many the
+/// parent holds in all. Walks the series from its newest end and stops after `limit` decodes, so a
+/// parent with a hundred thousand children costs `limit` record reads for a question that wants
+/// ten, where `load_context_children` decoded every one of them to keep the last ten.
+pub(super) fn load_newest_context_children(
+    cache: &MultiLayerCache,
+    block_store: &BlockStore,
+    shard_id: ShardId,
+    shard: &ShardState,
+    object_key: &str,
+    limit: usize,
+) -> (Vec<ContextChildRef>, usize) {
+    let routing_bucket = shard_block_routing_bucket(shard, object_key);
+    let Some(series) = shard.context_children().get(object_key) else {
+        return (Vec::new(), 0);
+    };
+    let total = series.len();
+    let mut newest: Vec<ContextChildRef> = series
+        .range(0..u64::MAX)
+        .rev()
+        .filter_map(|(timeline_key, address)| {
+            #[cfg(test)]
+            CONTEXT_CHILD_DECODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            read_context_value::<ContextChildRef>(
+                cache,
+                block_store,
+                shard_id,
+                timeline_key,
+                address,
+                BlockIdentity::of(shard_id, "context_child", object_key, None),
+                routing_bucket,
+            )
+        })
+        .take(limit)
+        .collect();
+    newest.reverse();
+    (newest, total)
+}
+
 pub(super) fn load_context_children(
     cache: &MultiLayerCache,
     block_store: &BlockStore,
@@ -1324,8 +1368,16 @@ pub(super) fn traverse_context_tree(
         let mut scored_layer = Vec::new();
         for parent in &frontier {
             let child_key = context_child_key(tenant_hash, parent.node_hash);
-            let mut children =
-                load_context_children(cache, block_store, shard_id, shard, &child_key);
+            // ONLY THE NEWEST `child_limit` ARE READ: the cut below keeps exactly those, so the
+            // rest need not be decoded to be counted -- the series already knows how many it holds.
+            let (mut children, held) = load_newest_context_children(
+                cache,
+                block_store,
+                shard_id,
+                shard,
+                &child_key,
+                child_limit,
+            );
             // NEWEST first, not oldest. This cut happens BEFORE any scoring, so whatever it
             // drops is unreachable by any query however well it matches -- and it used to sort
             // ascending, which kept the oldest children and made the most recently ingested the
@@ -1343,7 +1395,7 @@ pub(super) fn traverse_context_tree(
                     child_ref.child_hash,
                 )
             });
-            let considered = children.len();
+            let considered = held.max(children.len());
             children.truncate(child_limit);
             if considered > child_limit {
                 children_dropped_before_scoring += considered - child_limit;
