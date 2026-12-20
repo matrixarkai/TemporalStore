@@ -797,3 +797,5 @@ mod every_key_reads_back_wherever_a_slab_comes_from;
 mod the_index_log_is_protobuf_only;
 #[path = "tests/every_model_survives_a_dump_a_log_trim_and_a_reopen.rs"]
 mod every_model_survives_a_dump_a_log_trim_and_a_reopen;
+#[path = "tests/a_context_vector_is_held_to_the_query_vector_bound.rs"]
+mod a_context_vector_is_held_to_the_query_vector_bound;

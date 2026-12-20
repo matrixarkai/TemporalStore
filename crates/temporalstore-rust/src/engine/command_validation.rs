@@ -982,6 +982,16 @@ pub(super) fn validate_command_preconditions(
             validate_context_required(*tenant_hash != 0, "tenant_hash is required")?;
             validate_context_node(node)?;
         }
+        Command::ContextSetNodeEmbedding {
+            tenant_hash,
+            node_hash,
+            vector,
+            ..
+        } => {
+            validate_context_required(*tenant_hash != 0, "tenant_hash is required")?;
+            validate_context_required(*node_hash != 0, "node_hash is required")?;
+            validate_context_embedding_vector("vector", vector)?;
+        }
         Command::ContextGetNode {
             tenant_hash,
             node_hash,
