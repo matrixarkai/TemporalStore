@@ -379,7 +379,13 @@ pub(super) fn start(
                         .max_decoding_message_size(MAX_MESSAGE_BYTES)
                         .max_encoding_message_size(MAX_MESSAGE_BYTES);
                 tracing::info!(%address, "temporalstore gRPC listener ready");
-                Server::builder()
+                let mut server = Server::builder();
+                if std::env::var("TS_GRPC_LARGE_RECEIVE_WINDOWS").as_deref() == Ok("1") {
+                    server = server
+                        .initial_stream_window_size(16 * 1024 * 1024)
+                        .initial_connection_window_size(32 * 1024 * 1024);
+                }
+                server
                     .add_service(SegmentedStringReads::new(service, MAX_MESSAGE_BYTES))
                     .add_service(DataNodeServiceServer::new(ReadStream(adapter))
                         .max_decoding_message_size(MAX_MESSAGE_BYTES)

@@ -230,6 +230,15 @@ one query per distinct key.
 Streamed loads can copy one response into multiple non-overlapping
 destinations. Overlapping buffers use the ordinary load path.
 
+### gRPC receive windows for large uploads
+
+On dedicated KV-cache datanodes, set `TS_GRPC_LARGE_RECEIVE_WINDOWS=1` at
+startup to advertise a 16 MiB stream receive window and a 32 MiB connection
+receive window. The setting is off by default. Larger windows let clients
+send more data before waiting for credits. They can increase network
+buffering per active connection, so measure latency and resident memory
+under representative upload concurrency.
+
 ### WAL segment sizing for tensor-heavy datanodes
 
 The local WAL defaults to 256 KiB segments. A batch of large KV tensors can
