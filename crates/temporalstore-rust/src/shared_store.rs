@@ -6663,6 +6663,9 @@ pub(crate) fn command_to_sdk_proto(command: &Command) -> Option<v1::Command> {
             } as i32,
             ttl_ms: *ttl_ms,
         }),
+        Command::HashLen { key } => v1::command::Kind::HashLen(v1::HashLen { key: key.clone() }),
+        Command::SetCard { key } => v1::command::Kind::SetCard(v1::SetCard { key: key.clone() }),
+        Command::ListLen { key } => v1::command::Kind::ListLen(v1::ListLen { key: key.clone() }),
         Command::ControlStateChangeAdd {
             key,
             timestamp_ms,

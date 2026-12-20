@@ -632,6 +632,9 @@ message Command {
     WindowReduceFanInRank window_reduce_fan_in_rank = 138;
     WindowReduceRankBatch window_reduce_rank_batch = 140;
     TemporalAggregateIncr temporal_aggregate_incr = 89;
+    HashLen hash_len = 89;
+    SetCard set_card = 90;
+    ListLen list_len = 91;
   }
 }
 
@@ -1576,6 +1579,21 @@ message TemporalAggregateIncr {
   int64 value = 6;
   TemporalAggregateOp op = 7;
   optional uint64 ttl_ms = 8;
+}
+
+// A hash's field count. Response is the generic Integer result kind (already wired).
+message HashLen {
+  string key = 1;
+}
+
+// A set's member count. Response is the generic Integer result kind.
+message SetCard {
+  string key = 1;
+}
+
+// A list's element count. Response is the generic Integer result kind.
+message ListLen {
+  string key = 1;
 }
 
 message ControlStateChangeAdd {

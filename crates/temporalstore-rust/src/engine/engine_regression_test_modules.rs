@@ -807,3 +807,4 @@ mod the_manager_names_a_bucket_by_its_start_and_reads_the_distinct_store;
 mod a_bucketed_index_ref_is_isolated_from_the_untagged_series;
 #[path = "tests/a_temporal_aggregate_bucket_folds_under_its_own_op.rs"]
 mod a_temporal_aggregate_bucket_folds_under_its_own_op;
+#[path = "tests/a_cardinality_read_is_a_protobuf_message_and_comes_back_field_for_field.rs"] mod a_cardinality_read_is_a_protobuf_message_and_comes_back_field_for_field;
