@@ -16,6 +16,43 @@ from .client import _BinaryProjectionRows, decode_bytes
 _END_OF_PROJECTION = object()
 
 
+_VALUE_FIELD = GetOnlineFeaturesResponse.FeatureVector.DESCRIPTOR.fields_by_name["values"].number
+_VALUE_TAG = (_VALUE_FIELD << 3) | 2
+_SMALL_VALUE_HEADERS = tuple(bytes((_VALUE_TAG, size)) for size in range(128))
+_COLUMN_WIRE_BYTES = 4096
+
+
+def _append_projected_values(vector, slots, position, *, pack_small):
+    if pack_small:
+        # A bounded column frame avoids allocating a Python protobuf wrapper per scalar.
+        slots = iter(slots)
+        wire = bytearray()
+        merge = vector.MergeFromString
+        for values in slots:
+            encoded = values[position] if values is not None else None
+            length = len(encoded) if encoded else 0
+            if length >= len(_SMALL_VALUE_HEADERS):
+                if wire:
+                    merge(bytes(wire))
+                vector.values.add().ParseFromString(encoded)
+                break
+            wire.extend(_SMALL_VALUE_HEADERS[length])
+            if length:
+                wire.extend(encoded)
+            if len(wire) >= _COLUMN_WIRE_BYTES:
+                merge(bytes(wire))
+                wire.clear()
+        else:
+            if wire:
+                merge(bytes(wire))
+            return
+    append_value = vector.values.add
+    for values in slots:
+        value = append_value()
+        if values is not None and (encoded := values[position]):
+            value.ParseFromString(encoded)
+
+
 try:
     from feast.metrics import track_feature_statuses as _track_feature_statuses
 
@@ -178,12 +215,9 @@ def _projected_response_builder(
                 else:
                     vector.CopyFrom(metadata_template)
             if not stream_columns and active and has_values:
-                append_value = vector.values.add
-                value_position = value_positions[feature_index]
-                for values in value_slots:
-                    value = append_value()
-                    if values is not None and (encoded := values[value_position]):
-                        value.ParseFromString(encoded)
+                _append_projected_values(
+                    vector, value_slots, value_positions[feature_index], pack_small=output_len >= 64,
+                )
             elif not stream_columns:
                 vector.values.extend(null_values)
             if template is None:
