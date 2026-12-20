@@ -2722,6 +2722,7 @@ mod tests {
         let _client_type =
             std::any::type_name::<TemporalStoreServiceClient<tonic::transport::Channel>>();
         let _server_trait = std::any::type_name::<dyn TemporalStoreService<
+            NegotiateCacheUploadStream = <TemporalStoreTonicAdapter as TemporalStoreService>::NegotiateCacheUploadStream,
             BatchReadStringChunksStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<v1::StringReadChunk, TonicStatus>> + Send>>,
         >>();
     }
