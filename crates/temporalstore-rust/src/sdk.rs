@@ -511,6 +511,60 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
         ).await
     }
 
+    async fn batch_insert_cache_chunks(
+        &self,
+        request: Request<tonic::Streaming<v1::CacheUploadFrame>>,
+    ) -> Result<Response<v1::BatchExecuteResponse>, TonicStatus> {
+        use v1::cache_upload_frame::Part;
+        const CHUNK_BYTES: usize = 512 * 1024;
+        const MAX_BATCH_BYTES: usize = 40 * 1024 * 1024;
+        const MAX_COMMANDS: usize = 256;
+        let mut stream = request.into_inner();
+        let Some(Part::Route(route)) = stream.message().await?.and_then(|frame| frame.part) else {
+            return Err(TonicStatus::invalid_argument("missing cache upload route"));
+        };
+        let mut commands = Vec::new();
+        let mut declared_bytes = 0usize;
+        while let Some(frame) = stream.message().await? {
+            let Some(Part::Insert(insert)) = frame.part else {
+                return Err(TonicStatus::invalid_argument("expected cache insert header"));
+            };
+            let length = insert.value_bytes as usize;
+            declared_bytes = declared_bytes.saturating_add(insert.key.len()).saturating_add(length);
+            if declared_bytes > MAX_BATCH_BYTES || commands.len() == MAX_COMMANDS {
+                return Err(TonicStatus::resource_exhausted("cache upload is too large"));
+            }
+            let mut value = Vec::new();
+            while value.len() < length {
+                let Some(Part::Data(data)) = stream.message().await?.and_then(|frame| frame.part) else {
+                    return Err(TonicStatus::invalid_argument("incomplete cache insert"));
+                };
+                if data.len() != (length - value.len()).min(CHUNK_BYTES) {
+                    return Err(TonicStatus::invalid_argument("invalid cache fragment size"));
+                }
+                if value.is_empty() {
+                    value.reserve_exact(length);
+                }
+                value.extend_from_slice(&data);
+            }
+            commands.push(types::Command::StringSetConditional {
+                key: insert.key,
+                value,
+                ttl_ms: insert.ttl_ms,
+                condition: types::StringSetCondition::IfNotExists,
+                return_old: false,
+                keep_ttl: false,
+            });
+        }
+        if commands.is_empty() {
+            return Err(TonicStatus::invalid_argument("cache upload is empty"));
+        }
+        self.execute_typed_batch(types::BatchExecuteRequest {
+            shard_id: route.shard_id,
+            commands,
+        }, route.load_version).await
+    }
+
     async fn batch_read_strings(
         &self,
         request: Request<v1::BatchExecuteRequest>,

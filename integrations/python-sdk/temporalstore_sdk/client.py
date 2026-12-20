@@ -10,7 +10,7 @@ import grpc
 from temporalstore.v1 import temporalstore_pb2 as pb
 
 from .cache_load_wire import LoadBatch, decode_load_batch
-from .cache_wire import BatchCommand, CacheInsert, DeleteCommand, HashRead, HashWrite, WrappedHashField, encode_cache_batch, encode_wrapped_hash_write
+from .cache_wire import BatchCommand, CacheInsert, DeleteCommand, HashRead, HashWrite, WrappedHashField, encode_cache_batch, encode_cache_chunks, encode_wrapped_hash_write
 from temporalstore.v1.temporalstore_pb2_grpc import TemporalStoreServiceStub
 
 
@@ -97,10 +97,13 @@ class CommandClient:
         self._timeout = timeout_seconds
         self._raw_batch = {}
         self._stream_cache_inserts = None
-        if os.getenv("TEMPORALSTORE_STREAM_CACHE_INSERTS") == "1":
+        stream_mode = os.getenv("TEMPORALSTORE_STREAM_CACHE_INSERTS")
+        self._chunk_cache_inserts = stream_mode == "chunks"
+        if stream_mode in ("1", "chunks"):
             service = pb.DESCRIPTOR.services_by_name["TemporalStoreService"]
+            method = "BatchInsertCacheChunks" if self._chunk_cache_inserts else "BatchInsertCacheStream"
             self._stream_cache_inserts = self._channel.stream_unary(
-                f"/{service.full_name}/BatchInsertCacheStream",
+                f"/{service.full_name}/{method}",
                 response_deserializer=pb.BatchExecuteResponse.FromString,
             )
         self._raw_projection = {}
@@ -155,6 +158,8 @@ class CommandClient:
             and all(isinstance(command, CacheInsert) for command in commands)
             and sum(command.value.nbytes for command in commands) >= 8 * 1024 * 1024
         ):
+            if self._chunk_cache_inserts:
+                return stream, encode_cache_chunks(shard_id, commands, load_version)
             return stream, (
                 encode_cache_batch(shard_id, [command], load_version) for command in commands
             )

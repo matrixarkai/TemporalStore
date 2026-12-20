@@ -12,7 +12,7 @@ from temporalstore.v1.temporalstore_pb2_grpc import (
 from temporalstore_sdk import CommandClient, Shard, TableClient, TableTopology
 from temporalstore_sdk.cache_load_wire import LoadBatch, decode_load_batch
 from temporalstore_sdk.cache_wire import (
-    CacheInsert, WrappedHashField, encode_cache_batch, encode_proxy_wrapped_hash_write,
+    CacheInsert, WrappedHashField, encode_cache_batch, encode_cache_chunks, encode_proxy_wrapped_hash_write,
     encode_wrapped_hash_write,
 )
 
@@ -63,6 +63,23 @@ def test_retained_string_load_preserves_fencing_and_falls_back_once(supported, f
             assert reply.responses[0].value_present and reply.responses[0].value == b""
     routes = ("retained", "retained") if supported else ("retained", "legacy", "legacy")
     assert calls == [(route, 3, 17) for route in routes]
+
+
+def test_cache_chunk_boundaries_and_optional_metadata():
+    value = memoryview(b"x" * (512 * 1024) + b"end")
+    commands = [CacheInsert("key", value, 0), CacheInsert("empty", memoryview(b""), None)]
+    frames = [pb.CacheUploadFrame.FromString(wire) for wire in encode_cache_chunks(7, commands, 0)]
+    assert [frame.WhichOneof("part") for frame in frames] == [
+        "route", "insert", "data", "data", "insert",
+    ]
+    assert frames[0].route.shard_id == 7
+    assert frames[0].route.HasField("load_version") and frames[0].route.load_version == 0
+    assert frames[1].insert.key == "key" and frames[1].insert.value_bytes == len(value)
+    assert frames[1].insert.HasField("ttl_ms") and frames[1].insert.ttl_ms == 0
+    assert len(frames[2].data) == 512 * 1024 and frames[3].data == b"end"
+    assert frames[2].data + frames[3].data == value
+    assert frames[4].insert.key == "empty" and frames[4].insert.value_bytes == 0
+    assert not frames[4].insert.HasField("ttl_ms")
 
 
 def test_borrowed_insert_matches_generated_request_with_mixed_commands():

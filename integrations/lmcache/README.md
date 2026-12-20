@@ -183,6 +183,12 @@ shard. Each protobuf message carries one insert. The data node validates the
 complete stream before handing the batch to the existing shard executor, which
 applies the configured WAL mode. The complete upload is limited to 40 MiB.
 
+For multi-MiB cache values, set `TEMPORALSTORE_STREAM_CACHE_INSERTS=chunks`
+after upgrading the serving data nodes to support `BatchInsertCacheChunks`.
+The client sends each value as 512 KiB fragments within the same shard RPC.
+The data node checks fragment lengths and the complete batch before executing
+any insert.
+
 ### WAL segment sizing for tensor-heavy datanodes
 
 The local WAL defaults to 256 KiB segments. A batch of large KV tensors can

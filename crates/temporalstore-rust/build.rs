@@ -11,7 +11,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build_client(true)
         .build_server(true)
         .codec_path("crate::sdk::BatchResponseCodec")
-        .bytes([".temporalstore.v1.RetainedStringResponse.value"])
+        .bytes([
+            ".temporalstore.v1.RetainedStringResponse.value",
+            ".temporalstore.v1.CacheUploadFrame.data",
+        ])
         .compile_protos(&[proto, window_reduce], &["../../proto"])?;
 
     build_proxy_relay();
