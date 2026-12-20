@@ -14,7 +14,7 @@ use temporalstore_rust::sdk::{
     TemporalStoreTonicAdapter,
 };
 use temporalstore_rust::types::{
-    BatchExecuteResponse, BatchHashMultiSetRequest, BatchHashMultiSetRow,
+    BatchExecuteResponse, BatchHashMultiGetRequest, BatchHashMultiSetRequest, BatchHashMultiSetRow,
     BatchHashMultiSetValue, BatchHashTimestampSetRequest, BatchHashTimestampSetRow,
     BatchWriteResponse,
 };
@@ -231,6 +231,17 @@ impl TemporalStoreSdkExecutor for DataNodeExecutor {
                 }),
             None => write(),
         }
+    }
+
+    fn try_batch_hash_multi_get_sdk(
+        &self,
+        request: BatchHashMultiGetRequest,
+        load_version: Option<u64>,
+    ) -> Result<BatchExecuteResponse, BatchHashMultiGetRequest> {
+        if self.raft.is_some() {
+            return Err(request);
+        }
+        self.runtime.try_batch_hash_multi_get_sdk(request, load_version)
     }
 
     fn execute_checked_sdk(&self, request: ExecuteRequest, load_version: u64) -> ExecuteResponse {

@@ -239,3 +239,66 @@ async fn raft_executor_rpc_retains_generation_and_primary_read_rejections() {
         assert_eq!(follower.cluster.read_safety_runtime_state().read_index_requests, before);
     }
 }
+
+
+#[tokio::test]
+async fn direct_shared_projection_matches_expanded_reads_and_generation_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = TemporalEngine::with_local_dirs(
+        1 << 20,
+        dir.path().join("cache"),
+        dir.path().join("blocks"),
+        dir.path().join("indexes"),
+    );
+    engine.load_shard(1);
+    let runtime = DataNodeRuntime::new(engine.clone(), DataNodeRuntimeOptions::default());
+    let loaded = runtime.reload_shard_with(LoadShardRequest {
+        shard_id: 1,
+        load_version: 17,
+        local_node_id: None,
+        shard_uri: "local://feature/1".to_owned(),
+        start_routing_bucket: 0,
+        end_routing_bucket: 4095,
+        readonly: false,
+        table_name: "feature".to_owned(),
+    });
+    assert!(loaded.status.ok, "{loaded:?}");
+    let write = runtime.execute(ExecuteRequest {
+        shard_id: 1,
+        command: temporalstore_rust::types::Command::HashSet {
+            key: "row".into(),
+            field: "feature".into(),
+            value: b"value".to_vec(),
+        },
+    });
+    assert!(write.status.ok, "{write:?}");
+
+    let adapter = TemporalStoreTonicAdapter::new(DataNodeExecutor { runtime, raft: None });
+    let keys = vec!["row".to_owned(), "missing".to_owned(), "row".to_owned()];
+    let fields = vec!["feature".to_owned(), "absent".to_owned(), "feature".to_owned()];
+    for version in [17, 16] {
+        let projection = adapter
+            .batch_hash_multi_get_checked(Request::new(v1::CheckedHashBatchGetRequest {
+                shard_id: 1,
+                load_version: Some(version),
+                keys: keys.clone(),
+                fields: fields.clone(),
+            }))
+            .await.unwrap().into_inner();
+        let expanded = adapter
+            .batch_execute_checked(Request::new(v1::BatchExecuteRequest {
+                shard_id: 1,
+                load_version: Some(version),
+                commands: keys.iter().map(|key| v1::Command {
+                    kind: Some(v1::command::Kind::HashMultiGet(v1::HashMultiGet {
+                        key: key.clone(),
+                        fields: fields.clone(),
+                    })),
+                }).collect(),
+                ..Default::default()
+            }))
+            .await.unwrap().into_inner();
+        assert_eq!(projection, expanded);
+        assert_eq!(projection.status.unwrap().ok, version == 17);
+    }
+}

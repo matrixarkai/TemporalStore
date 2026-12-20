@@ -61,6 +61,15 @@ pub trait TemporalStoreSdkExecutor: Send + Sync + 'static {
         types::BatchExecuteResponse { status, responses }
     }
 
+    /// Keep the projection shared when the executor can preserve its normal read semantics.
+    fn try_batch_hash_multi_get_sdk(
+        &self,
+        request: types::BatchHashMultiGetRequest,
+        _load_version: Option<u64>,
+    ) -> Result<types::BatchExecuteResponse, types::BatchHashMultiGetRequest> {
+        Err(request)
+    }
+
     /// Return the untouched request when the executor cannot use the packed writer.
     fn batch_hash_multi_set_ack_sdk(
         &self,
@@ -360,6 +369,12 @@ impl TemporalStoreTonicAdapter {
         }
         let executor = Arc::clone(&self.executor);
         let response = tokio::task::spawn_blocking(move || {
+            let request = types::BatchHashMultiGetRequest { shard_id, keys, fields };
+            let types::BatchHashMultiGetRequest { shard_id, keys, fields } =
+                match executor.try_batch_hash_multi_get_sdk(request, load_version) {
+                    Ok(response) => return response,
+                    Err(request) => request,
+                };
             let commands = keys.into_iter().map(|key| types::Command::HashMultiGet {
                 key,
                 fields: fields.clone(),
