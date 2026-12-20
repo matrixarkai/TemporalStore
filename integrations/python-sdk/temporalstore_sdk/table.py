@@ -246,6 +246,8 @@ class TableClient:
                 shard_id=shard.shard_id, aggregator=request.aggregator,
                 protobuf_values=request.protobuf_values,
             )
+            if "packed_reply" in request.DESCRIPTOR.fields_by_name:
+                part.packed_reply = request.packed_reply
             if shard.load_version:
                 part.load_version = shard.load_version
             if projection == "keys":
@@ -286,9 +288,13 @@ class TableClient:
                         return None
                     if not response.status.ok:
                         return response
-                    if len(response.responses) != len(group):
+                    values = getattr(response, "aggregate_values", ())
+                    if values and (response.responses or response.HasField("acknowledged_count")):
+                        raise MetadataError("invalid_batch", "invalid packed aggregate values")
+                    rows = values or response.responses
+                    if len(rows) != len(group):
                         raise MetadataError("invalid_batch", "datanode returned the wrong response count")
-                    for (position, _, _), row in zip(group, response.responses):
+                    for (position, _, _), row in zip(group, rows):
                         ordered[position] = row
             except RaftPrimaryUnavailable:
                 self._invalidate_route(topology)
@@ -301,7 +307,15 @@ class TableClient:
             finally:
                 for _, _, _, call in calls:
                     call.cancel()
-        return pb.BatchExecuteResponse(status=pb.Status(ok=True), responses=ordered)
+        status = pb.Status(ok=True)
+        if all(type(row) is int for row in ordered):
+            return pb.BatchExecuteResponse(status=status, aggregate_values=ordered)
+        return pb.BatchExecuteResponse(status=status, responses=[
+            pb.CommandResponse(status=status, integer=row, count=max(0, row),
+                               result_kind=pb.COMMAND_RESULT_KIND_AGGREGATE)
+            if type(row) is int else row
+            for row in ordered
+        ])
 
     def execute(self, command: pb.Command) -> pb.ExecuteResponse:
         is_read = command.WhichOneof("kind") in _PARALLEL_READ_KINDS

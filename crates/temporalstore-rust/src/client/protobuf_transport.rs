@@ -349,6 +349,7 @@ impl TemporalStoreTable {
             responses,
             topology_version: reply.topology_version,
             acknowledged_count: None,
+            aggregate_values: Vec::new(),
         })
     }
 

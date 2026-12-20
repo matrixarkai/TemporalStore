@@ -253,6 +253,8 @@ class TableFeastClient(TemporalStoreClient):
                         shard_id=self.shard_id, aggregator=aggregator,
                         protobuf_values=kind == "feature_proto_agg_query",
                     )
+                    if "packed_reply" in request.DESCRIPTOR.fields_by_name:
+                        request.packed_reply = True
                     if same_key:
                         request.windows.key = key
                         for _, _, start_at, end_at, _, limit in group:
@@ -287,7 +289,7 @@ class TableFeastClient(TemporalStoreClient):
                         if routed_read is not None:
                             response = routed_read(request)
                             if response is not None:
-                                responses = _validated_batch_responses(response, len(group))
+                                responses = _validated_aggregate_responses(response, len(group))
                         else:
                             responses = shared_read(request, len(group))
                     if responses is None:
@@ -302,6 +304,8 @@ class TableFeastClient(TemporalStoreClient):
 
     @staticmethod
     def _decode_aggregate_value(response):
+        if type(response) is int:
+            return response
         if not response.status.ok:
             raise TemporalStoreCommandError(response.status.code, response.status.message)
         if response.HasField("values_present") or response.HasField("value_present"):
@@ -785,6 +789,15 @@ class _ProxyGrpcCommands:
         self._table.close()
 
 
+def _validated_aggregate_responses(response, count):
+    values = getattr(response, "aggregate_values", ())
+    if values and response.status.ok:
+        if response.responses or response.HasField("acknowledged_count") or len(values) != count:
+            raise TemporalStoreCommandError("invalid_batch", "invalid packed aggregate values")
+        return values
+    return _validated_batch_responses(response, count)
+
+
 def _validated_batch_responses(response, count, *, acknowledge_only=False):
     if not response.status.ok:
         raise TemporalStoreCommandError(response.status.code, response.status.message)
@@ -828,7 +841,7 @@ class _DirectGrpcCommands:
             else:
                 self._shared_aggregate_supported = False
             return None
-        return _validated_batch_responses(response, count)
+        return _validated_aggregate_responses(response, count)
 
     async def batch_project_async(self, commands):
         project_wire = getattr(type(self._client), "batch_project_wire_async", None)
@@ -894,7 +907,7 @@ class _DirectHttpCommands(TemporalStoreClient):
                 raise
             self._shared_aggregate_supported = False
             return None
-        return _validated_batch_responses(pb.BatchExecuteResponse.FromString(raw), count)
+        return _validated_aggregate_responses(pb.BatchExecuteResponse.FromString(raw), count)
 
     @staticmethod
     def _hash_batch_fits(count, field_count):

@@ -2233,7 +2233,7 @@ fn write_stream_json<T: Serialize>(transfer: &mut StreamTransfer, status: u16, v
 
 fn handle_shared_feature_aggregate(runtime: &DataNodeRuntime, transfer: &mut StreamTransfer) {
     use prost::Message;
-    use temporalstore_rust::sdk::{sdk_shared_feature_aggregate_request_to_types, v1};
+    use temporalstore_rust::sdk::{sdk_packed_aggregate_reply, sdk_shared_feature_aggregate_request_to_types, v1};
     use temporalstore_rust::types::BatchExecuteResponse;
 
     let decoded = (|| -> Result<_, String> {
@@ -2252,29 +2252,33 @@ fn handle_shared_feature_aggregate(runtime: &DataNodeRuntime, transfer: &mut Str
         let request = v1::SharedFeatureAggregateRequest::decode(body.as_slice())
             .map_err(|error| error.to_string())?;
         let version = request.load_version;
+        let packed = request.packed_reply;
         let request = sdk_shared_feature_aggregate_request_to_types(request)
             .map_err(|error| error.message().to_owned())?;
-        Ok((request, version))
+        Ok((request, version, packed))
     })();
-    let (code, reply) = match decoded {
-        Ok((request, Some(load_version))) => (
+    let (code, reply, packed) = match decoded {
+        Ok((request, Some(load_version), packed)) => (
             200,
             runtime.batch_execute_checked(CheckedBatchExecuteRequest {
                 shard_id: request.shard_id,
                 commands: request.commands,
                 load_version,
             }).response,
+            packed,
         ),
-        Ok((request, None)) => (200, runtime.batch_execute(request)),
+        Ok((request, None, packed)) => (200, runtime.batch_execute(request), packed),
         Err(error) => {
             let _ = transfer.drain_body();
             (400, BatchExecuteResponse {
                 status: Status::error("bad_request", error),
                 responses: Vec::new(),
-            })
+            }, false)
         }
     };
-    let body = hash_lane_wire::encode_batch_response(reply);
+    let compact = if packed { sdk_packed_aggregate_reply(&reply) } else { None };
+    let body = compact.map(|response| response.encode_to_vec())
+        .unwrap_or_else(|| hash_lane_wire::encode_batch_response(reply));
     if transfer.send_head(code, "application/x-protobuf", body.len()).is_ok() {
         let _ = transfer.write_chunk(&body);
         let _ = transfer.flush();
