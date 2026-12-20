@@ -2671,6 +2671,20 @@ class OnlineStoreTest(unittest.TestCase):
             {"kind": "set_add", "key": "tracking", "member": keys[-1].encode()},
         ])
 
+    def test_batched_tracking_uses_each_member_size_and_preserves_an_oversized_singleton(self):
+        self.config.online_store.batch_teardown_tracking = True
+        self.config.online_store.max_batch_request_bytes = 16 * 1024
+        small_keys = [f"{index:03}:" + "a" * 60 for index in range(80)]
+        large_key = "b" * 4096
+        oversized_key = "c" * 16384
+        keys = [*small_keys, large_key, oversized_key]
+        with mock.patch.object(self.store, "_teardown_shard_key", return_value="tracking"):
+            commands = list(self.store._tracking_commands(self.config, "view", [*keys, small_keys[0]]))
+        self.assertEqual(commands, [
+            {"kind": "set_add_many", "key": "tracking", "members": [key.encode() for key in [*small_keys, large_key]]},
+            {"kind": "set_add", "key": "tracking", "member": oversized_key.encode()},
+        ])
+
     def test_history_ttl_is_carried_by_each_append_without_extra_commands(self):
         from feast.protos.feast.types.Value_pb2 import Value as ValueProto
 
