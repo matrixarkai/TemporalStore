@@ -387,14 +387,26 @@ _OK_GET_PREFIX = b"\x0a\x06\x08\x01\x12\x02ok"
 
 
 def _canonical_message_span(reader: _Reader, tag: int) -> Tuple[int, int]:
-    if reader.done() or reader.buf[reader.pos] != tag:
+    buf, pos, end = reader.buf, reader.pos, reader.end
+    if pos >= end or buf[pos] != tag:
         raise WireError("noncanonical projection field")
-    reader.pos += 1
-    length_offset = reader.pos
-    start, end = reader.span()
-    if start - length_offset != max(1, ((end - start).bit_length() + 6) // 7):
-        raise WireError("noncanonical projection length")
-    return start, end
+    length_offset = pos + 1
+    if length_offset >= end:
+        raise WireError("truncated varint")
+    length = buf[length_offset]
+    if length < 0x80:
+        start = length_offset + 1
+    else:
+        reader.pos = length_offset
+        length = reader.varint()
+        start = reader.pos
+        if start - length_offset != max(1, (length.bit_length() + 6) // 7):
+            raise WireError("noncanonical projection length")
+    stop = start + length
+    if stop > end:
+        raise WireError("field runs past the end")
+    reader.pos = stop
+    return start, stop
 
 
 def decode_canonical_get_rows(raw: bytes, count: int) -> Optional[List[List[Optional[bytes]]]]:

@@ -115,6 +115,18 @@ class RequestEncodingTest(unittest.TestCase):
 
 
 class ResponseDecodingTest(unittest.TestCase):
+    def test_canonical_message_spans_enforce_length_encoding_and_row_bounds(self):
+        for length in (0, 127, 128, 16384):
+            with self.subTest(length=length):
+                length_prefix = _wire._varint(length)
+                wire = b"\x0a" + length_prefix + b"x" * length
+                reader = _wire._Reader(wire + b"suffix", end=len(wire))
+                self.assertEqual(_wire._canonical_message_span(reader, 10), (1 + len(length_prefix), len(wire)))
+                self.assertTrue(reader.done())
+        for wire in (b"\x0a", b"\x0a\x05x", b"\x0a\x81\x00x", b"\x0a\x80"):
+            with self.subTest(wire=wire), self.assertRaises(_wire.WireError):
+                _wire._canonical_message_span(_wire._Reader(wire + b"suffix", end=len(wire)), 10)
+
     def test_canonical_proxy_projection_preserves_nested_values_and_route_fallback(self):
         values = [b"", b"ignored", b"x" * (1024 * 1024)]
         # The nested reply doesn't carry its own topology on this route.
