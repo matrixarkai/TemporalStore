@@ -8688,7 +8688,7 @@ fn append_record_locked_observed_on(
                 let packable = bytes.first() == Some(&crate::log_framing::FRAME_MAGIC_V3)
                     && u32::try_from(bytes.len()).is_ok();
                 if packable && data_end - relative > packed_frames::HEADER_BYTES as u64 {
-                    bytes = packed_frames::pack(&bytes, offset, header_len, record.sequence);
+                    packed_frames::pack_in_place(&mut bytes, offset, header_len, record.sequence);
                 } else {
                     // Close after the last complete record before moving past a short tail.
                     let (last_offset, last_sequence) = inner
@@ -8706,7 +8706,7 @@ fn append_record_locked_observed_on(
                     close_block_and_advance = Some((header_len + block_footer_at(index), slot));
                     offset = header_len + (index + 1) * WAL_BLOCK_BYTES;
                     if packable && bytes.len() as u64 > WAL_BLOCK_BYTES - WAL_BLOCK_FOOTER_BYTES {
-                        bytes = packed_frames::pack(&bytes, offset, header_len, record.sequence);
+                        packed_frames::pack_in_place(&mut bytes, offset, header_len, record.sequence);
                     }
                 }
             }
@@ -9523,7 +9523,6 @@ fn encode_block_footer(
     last_record_sequence: u64,
     block_crc: u32,
 ) -> Vec<u8> {
-    use prost::Message;
     let footer = crate::storage_descriptor::BlockFooter {
         magic: WAL_BLOCK_FOOTER_MAGIC,
         version: 2,
@@ -9543,8 +9542,13 @@ fn encode_block_footer(
 
 // Version two authenticates continuation metadata and stores a backward distance rather
 // than a file offset, so prefix reclaim can copy a packed record without changing it.
-fn encode_partial_block_footer(index: u64, back: u64, left: u32, sequence: u64) -> Vec<u8> {
-    encode_block_footer_message(&crate::storage_descriptor::BlockFooter {
+fn encode_partial_block_footer(
+    index: u64,
+    back: u64,
+    left: u32,
+    sequence: u64,
+) -> [u8; WAL_BLOCK_FOOTER_BYTES as usize] {
+    encode_block_footer_slot(&crate::storage_descriptor::BlockFooter {
         magic: WAL_BLOCK_FOOTER_MAGIC,
         version: 2,
         timestamp_ms: current_time_ms(),
@@ -9558,27 +9562,29 @@ fn encode_partial_block_footer(index: u64, back: u64, left: u32, sequence: u64) 
 }
 
 fn encode_block_footer_message(footer: &crate::storage_descriptor::BlockFooter) -> Vec<u8> {
+    encode_block_footer_slot(footer).to_vec()
+}
+
+fn encode_block_footer_slot(
+    footer: &crate::storage_descriptor::BlockFooter,
+) -> [u8; WAL_BLOCK_FOOTER_BYTES as usize] {
     use prost::Message;
-    let message = footer.encode_to_vec();
+    let message_len = footer.encoded_len();
+    let mut slot = [0; WAL_BLOCK_FOOTER_BYTES as usize];
+    let checksum_at = slot.len() - 4;
     assert!(
-        message.len() as u64 + 2 + 4 <= WAL_BLOCK_FOOTER_BYTES,
-        "a block footer must fit its slot: {} + 6 > {}",
-        message.len(),
-        WAL_BLOCK_FOOTER_BYTES
+        message_len + 2 <= checksum_at,
+        "a block footer must fit its slot: {message_len} + 6 > {}",
+        slot.len()
     );
-    // The slot says how long the message is, because the slot is a FIXED size and the message is
-    // not. Padding the message out to the slot and handing the whole thing to a decoder does not
-    // work: a trailing zero byte reads as field number 0, which is not a legal field, so every
-    // padded footer fails to decode and reads as absent. That failure is silent and total -- the
-    // footers were being written correctly and nothing could see any of them.
-    let mut slot = Vec::with_capacity(WAL_BLOCK_FOOTER_BYTES as usize);
-    slot.extend_from_slice(&(message.len() as u16).to_le_bytes());
-    slot.extend_from_slice(&message);
-    slot.resize(WAL_BLOCK_FOOTER_BYTES as usize, 0);
+    // The length prefix keeps the zero padding outside the protobuf message.
+    slot[..2].copy_from_slice(&(message_len as u16).to_le_bytes());
+    footer
+        .encode(&mut &mut slot[2..2 + message_len])
+        .expect("the footer's encoded length was checked");
     if footer.version == 2 {
-        let crc = crate::checksum::crc32c(&slot[..slot.len() - 4]);
-        let end = slot.len();
-        slot[end - 4..].copy_from_slice(&crc.to_le_bytes());
+        let crc = crate::checksum::crc32c(&slot[..checksum_at]);
+        slot[checksum_at..].copy_from_slice(&crc.to_le_bytes());
     }
     slot
 }

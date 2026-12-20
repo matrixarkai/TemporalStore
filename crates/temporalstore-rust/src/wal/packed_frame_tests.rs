@@ -190,6 +190,35 @@ fn half_block_records_pack_without_record_sized_padding() {
 }
 
 #[test]
+fn footer_slot_matches_existing_protobuf_padding_and_checksum() {
+    use prost::Message;
+
+    for version in [1, 2] {
+        let footer = crate::storage_descriptor::BlockFooter {
+            magic: WAL_BLOCK_FOOTER_MAGIC,
+            version,
+            timestamp_ms: 1_000_000_000_000,
+            block_number: 128,
+            block_end: (WAL_BLOCK_BYTES - WAL_BLOCK_FOOTER_BYTES) as u32,
+            last_record_offset: 1 << 28,
+            last_record_left_size: 1 << 24,
+            last_record_sequence: 3,
+            ..Default::default()
+        };
+        let message = footer.encode_to_vec();
+        let mut expected = Vec::from((message.len() as u16).to_le_bytes());
+        expected.extend_from_slice(&message);
+        expected.resize(WAL_BLOCK_FOOTER_BYTES as usize, 0);
+        if version == 2 {
+            let checksum_at = expected.len() - 4;
+            let checksum = crate::checksum::crc32c(&expected[..checksum_at]);
+            expected[checksum_at..].copy_from_slice(&checksum.to_le_bytes());
+        }
+        assert_eq!(encode_block_footer_slot(&footer).as_slice(), expected);
+    }
+}
+
+#[test]
 fn packed_headers_footers_and_payloads_detect_corruption_and_short_reads() {
     let frame = crate::log_framing::encode_frame(&payload(300_000, 9));
     let packed = packed_frames::pack(&frame, 513, 0, 7);

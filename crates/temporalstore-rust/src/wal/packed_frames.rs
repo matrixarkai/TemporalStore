@@ -110,7 +110,71 @@ pub(super) fn project_owned(mut raw: Vec<u8>) -> io::Result<OwnedProjection> {
     }
 }
 
+pub(super) fn pack_in_place(
+    frame: &mut Vec<u8>,
+    offset: u64,
+    header_len: u64,
+    sequence: u64,
+) {
+    pack_with_footer(frame, offset, header_len, sequence, encode_partial_block_footer);
+}
+
+fn pack_with_footer(
+    frame: &mut Vec<u8>,
+    offset: u64,
+    header_len: u64,
+    sequence: u64,
+    encode_footer: impl Fn(u64, u64, u32, u64) -> [u8; WAL_BLOCK_FOOTER_BYTES as usize],
+) {
+    let block_offset = ((offset - header_len) % WAL_BLOCK_BYTES) as usize;
+    let first = DATA_BYTES - block_offset - HEADER_BYTES;
+    let logical_len = frame.len();
+    debug_assert!(first > 0 && first < logical_len);
+    let footer_bytes = WAL_BLOCK_FOOTER_BYTES as usize;
+    let continuation_blocks = (logical_len - first).div_ceil(DATA_BYTES);
+    let packed_len = HEADER_BYTES + logical_len + continuation_blocks * footer_bytes;
+    // Walk backwards so moving each chunk cannot overwrite bytes still to be moved.
+    if frame.capacity() < packed_len {
+        frame.reserve_exact(packed_len - logical_len);
+    }
+    frame.resize(packed_len, 0);
+    for block in (0..continuation_blocks).rev() {
+        let source = first + block * DATA_BYTES;
+        let length = DATA_BYTES.min(logical_len - source);
+        let footer = HEADER_BYTES + source + block * footer_bytes;
+        let destination = footer + footer_bytes;
+        frame.copy_within(source..source + length, destination);
+        let footer_at = offset + footer as u64;
+        frame[footer..destination].copy_from_slice(&encode_footer(
+            block_of(footer_at - header_len),
+            footer as u64,
+            (logical_len - source) as u32,
+            sequence.saturating_sub(1),
+        ));
+    }
+    frame.copy_within(0..first, HEADER_BYTES);
+    frame[0] = MAGIC;
+    frame[1..9].copy_from_slice(&(logical_len as u64).to_le_bytes());
+    frame[9..13].copy_from_slice(&(first as u32).to_le_bytes());
+    let crc = crate::checksum::crc32c(&frame[..13]);
+    frame[13..HEADER_BYTES].copy_from_slice(&crc.to_le_bytes());
+}
+
+#[cfg(test)]
 pub(super) fn pack(frame: &[u8], offset: u64, header_len: u64, sequence: u64) -> Vec<u8> {
+    let mut frame = frame.to_vec();
+    pack_in_place(&mut frame, offset, header_len, sequence);
+    frame
+}
+
+#[cfg(test)]
+fn pack_reference(
+    frame: &[u8],
+    offset: u64,
+    header_len: u64,
+    sequence: u64,
+    encode_footer: impl Fn(u64, u64, u32, u64) -> [u8; WAL_BLOCK_FOOTER_BYTES as usize],
+) -> Vec<u8> {
     let block_offset = ((offset - header_len) % WAL_BLOCK_BYTES) as usize;
     let first = DATA_BYTES - block_offset - HEADER_BYTES;
     debug_assert!(first > 0 && first < frame.len());
@@ -131,13 +195,42 @@ pub(super) fn pack(frame: &[u8], offset: u64, header_len: u64, sequence: u64) ->
             return out;
         }
         let footer_at = offset + out.len() as u64;
-        out.extend_from_slice(&encode_partial_block_footer(
+        out.extend_from_slice(&encode_footer(
             block_of(footer_at - header_len),
             out.len() as u64,
             (frame.len() - used) as u32,
             sequence.saturating_sub(1),
         ));
         chunk = DATA_BYTES.min(frame.len() - used);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn in_place_pack_keeps_the_existing_wire_bytes_and_reuses_capacity() {
+    // The production footer reads the wall clock. Use deterministic bytes here
+    // so the two packing orders can be compared without pinning a global clock.
+    let encode_footer = |block: u64, back: u64, left: u32, sequence: u64| {
+        let mut bytes = [0; WAL_BLOCK_FOOTER_BYTES as usize];
+        bytes[..8].copy_from_slice(&block.to_le_bytes());
+        bytes[8..16].copy_from_slice(&back.to_le_bytes());
+        bytes[16..20].copy_from_slice(&left.to_le_bytes());
+        bytes[20..28].copy_from_slice(&sequence.to_le_bytes());
+        bytes
+    };
+    let header_len = 37;
+    for block_offset in [0, 1, DATA_BYTES / 2, DATA_BYTES - HEADER_BYTES - 1] {
+        let first = DATA_BYTES - block_offset - HEADER_BYTES;
+        let offset = header_len + 2 * WAL_BLOCK_BYTES + block_offset as u64;
+        for continuation in [1, DATA_BYTES, DATA_BYTES + 1, 16 * 1024 * 1024] {
+            let mut frame: Vec<_> = (0..first + continuation).map(|i| (i % 251) as u8).collect();
+            let expected = pack_reference(&frame, offset, header_len, 19, encode_footer);
+            frame.reserve_exact(expected.len() - frame.len());
+            let original_allocation = frame.as_ptr();
+            pack_with_footer(&mut frame, offset, header_len, 19, encode_footer);
+            assert!(frame == expected, "offset={block_offset}, continuation={continuation}");
+            assert_eq!(frame.as_ptr(), original_allocation);
+        }
     }
 }
 
