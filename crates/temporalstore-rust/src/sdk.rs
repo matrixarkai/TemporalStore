@@ -2670,7 +2670,9 @@ mod tests {
 
         let _client_type =
             std::any::type_name::<TemporalStoreServiceClient<tonic::transport::Channel>>();
-        let _server_trait = std::any::type_name::<dyn TemporalStoreService>();
+        let _server_trait = std::any::type_name::<dyn TemporalStoreService<
+            BatchReadStringChunksStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<v1::StringReadChunk, TonicStatus>> + Send>>,
+        >>();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
