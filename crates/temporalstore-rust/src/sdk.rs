@@ -7,6 +7,7 @@ pub mod v1 {
 
 pub(crate) use batch_response_codec::BatchResponseCodec;
 mod batch_response_codec;
+mod cache_upload;
 mod segmented_string_response;
 #[doc(hidden)]
 pub use segmented_string_response::SegmentedStringReads;
@@ -20,8 +21,30 @@ use crate::engine::TemporalEngine;
 use crate::types;
 use crate::{ClientError, TableOptions, TemporalStoreClient};
 
+#[doc(hidden)]
+pub enum CacheUploadCommit {
+    Complete(types::BatchExecuteResponse),
+    NeedValues { request: types::BatchExecuteRequest, indexes: Vec<usize> },
+}
+
 pub trait TemporalStoreSdkExecutor: Send + Sync + 'static {
     fn execute_sdk(&self, request: types::ExecuteRequest) -> types::ExecuteResponse;
+
+    #[doc(hidden)]
+    fn commit_cache_upload_sdk(
+        &self,
+        request: types::BatchExecuteRequest,
+        load_version: Option<u64>,
+        omitted: Vec<usize>,
+    ) -> CacheUploadCommit {
+        if !omitted.is_empty() {
+            return CacheUploadCommit::NeedValues { request, indexes: omitted };
+        }
+        CacheUploadCommit::Complete(match load_version {
+            Some(version) => self.batch_execute_checked_sdk(request, version),
+            None => self.batch_execute_sdk(request),
+        })
+    }
 
     fn batch_read_strings_sdk(
         &self,
@@ -567,6 +590,30 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
         }
         let request = types::BatchExecuteRequest { shard_id: route.shard_id, commands };
         self.execute_batch_with(move || request, route.load_version, None, upload).await
+    }
+
+    type NegotiateCacheUploadStream = std::pin::Pin<Box<
+        dyn futures_util::Stream<Item = Result<v1::CacheUploadResponse, TonicStatus>> + Send,
+    >>;
+
+    async fn negotiate_cache_upload(
+        &self,
+        request: Request<tonic::Streaming<v1::CacheUploadRequest>>,
+    ) -> Result<Response<Self::NegotiateCacheUploadStream>, TonicStatus> {
+        let adapter = self.clone();
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        tokio::spawn(async move {
+            let result = tokio::select! {
+                biased;
+                _ = sender.closed() => return,
+                result = cache_upload::receive(&adapter, request.into_inner(), &sender) => result,
+            };
+            let _ = sender.send(result).await;
+        });
+        let stream = futures_util::stream::unfold(receiver, |mut receiver| async move {
+            receiver.recv().await.map(|item| (item, receiver))
+        });
+        Ok(Response::new(Box::pin(stream)))
     }
 
     async fn batch_read_strings(
