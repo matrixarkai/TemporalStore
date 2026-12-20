@@ -24,6 +24,12 @@ _BATCH_COMMAND_OVERHEAD = 8
 _EXPANDED_PROJECTION_OVERHEAD = 11
 
 
+class _SerializedFeatureValues(list):
+    """An internal row whose values came from protobuf serialization."""
+
+    __slots__ = ()
+
+
 def _append_entries(entries, fields, values):
     if len(fields) != len(values):
         raise ValueError("feature fields and values must have matching lengths")
@@ -542,8 +548,8 @@ class TableFeastClient(TemporalStoreClient):
                 if stamp is not previous_stamp:
                     encoded_stamp = stamp.SerializeToString()
                     previous_stamp = stamp
-                values = [encoded_stamp]
-                values.extend(value.SerializeToString() for value in feature_rows[key].values())
+                values = _SerializedFeatureValues([encoded_stamp])
+                values += [value.SerializeToString() for value in feature_rows[key].values()]
                 if conditional:
                     yield key, stamp.seconds, stamp.nanos, values
                 else:
@@ -553,7 +559,7 @@ class TableFeastClient(TemporalStoreClient):
 
         def size_of(row):
             key, values = row[0], row[-1]
-            return field_overhead + 4 * len(key) + 33 + sum(len(value) + 5 for value in values)
+            return field_overhead + 4 * len(key) + 33 + sum(map(len, values)) + 5 * len(values)
 
         skipped = 0
         for group in self._groups(encode_rows(), self.max_write_batch_commands, size_of):
@@ -574,7 +580,8 @@ class TableFeastClient(TemporalStoreClient):
             for key, values in rows:
                 if len(values) != len(shared_fields):
                     raise ValueError("feature fields and values must have matching lengths")
-                row = pb.HashBatchSetRow(key=key, values=map(_required_binary, values))
+                encoded = values if type(values) is _SerializedFeatureValues else map(_required_binary, values)
+                row = pb.HashBatchSetRow(key=key, values=encoded)
                 packed_rows.append(row)
             # Validate every row up front but keep wrappers only for the active batch.
             commands = (hash_write(shared_fields, row, ttl_ms) for row in packed_rows)
@@ -606,9 +613,9 @@ class TableFeastClient(TemporalStoreClient):
             for key, seconds, nanos, values in rows:
                 if len(values) != len(shared_fields):
                     raise ValueError("feature fields and values must have matching lengths")
+                encoded = values if type(values) is _SerializedFeatureValues else map(_required_binary, values)
                 row = pb.HashBatchTimestampRow(
-                    key=key, timestamp_seconds=seconds, timestamp_nanos=nanos,
-                    values=map(_required_binary, values),
+                    key=key, timestamp_seconds=seconds, timestamp_nanos=nanos, values=encoded,
                 )
                 packed_rows.append(row)
             commands = (
