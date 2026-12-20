@@ -803,3 +803,5 @@ mod a_context_vector_is_held_to_the_query_vector_bound;
 mod the_latest_summary_is_served_past_a_hundred_versions;
 #[path = "tests/a_batch_of_ids_is_bounded_and_a_zero_limit_is_the_default.rs"]
 mod a_batch_of_ids_is_bounded_and_a_zero_limit_is_the_default;
+#[path = "tests/an_entity_value_is_served_to_sixteen_kib_and_refused_past_it.rs"]
+mod an_entity_value_is_served_to_sixteen_kib_and_refused_past_it;
