@@ -172,6 +172,47 @@ class TableClient:
             if self._topology is topology:
                 self._expires_at = 0.0
 
+    def routed_shared_feature_aggregate(self, request):
+        """Send a shared aggregate projection when its keys have one owner."""
+        projection = request.WhichOneof("projection")
+        if projection == "windows":
+            keys = (request.windows.key,)
+        elif projection == "keys" and request.keys.keys:
+            keys = request.keys.keys
+        else:
+            return None
+
+        deadline = monotonic() + self._timeout
+        topology = self._current_topology(deadline)
+        shard = topology.shard_for_key(keys[0])
+        if any(topology.shard_for_key(key) != shard for key in islice(keys, 1, None)):
+            return None
+        routed = type(request)()
+        routed.CopyFrom(request)
+        routed.shard_id = shard.shard_id
+        routed.ClearField("load_version")
+        if shard.load_version:
+            routed.load_version = shard.load_version
+        try:
+            response = self._channel_for(shard, deadline).shared_feature_aggregate(
+                routed, timeout_seconds=_remaining_batch_timeout(deadline),
+            )
+        except RaftPrimaryUnavailable:
+            self._invalidate_route(topology)
+            return None
+        except grpc.RpcError as error:
+            if error.code() != grpc.StatusCode.UNAVAILABLE:
+                raise
+            self._invalidate_route(topology)
+            return None
+        if response is not None and (
+            response.status.code in _READ_ROUTE_ERRORS
+            or any(item.status.code in _READ_ROUTE_ERRORS for item in response.responses)
+        ):
+            self._invalidate_route(topology)
+            return None
+        return response
+
     def execute(self, command: pb.Command) -> pb.ExecuteResponse:
         is_read = command.WhichOneof("kind") in _PARALLEL_READ_KINDS
         deadline = monotonic() + self._timeout if is_read else None
