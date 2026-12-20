@@ -3180,13 +3180,16 @@ class OnlineStoreTest(unittest.TestCase):
         from feast.protos.feast.types.Value_pb2 import Value
         from feast_temporalstore_command.projected_response import _append_batched_values
 
-        values = [Value(int64_val=7), Value(), Value(bytes_val=b"x" * (300 * 1024)),
+        values = [Value(int64_val=7), Value(bytes_val=b"small" * 5), Value(),
+                  Value(bytes_val=b"x" * 1024), Value(bytes_val=b"y" * (300 * 1024)),
                   Value(string_val="end")]
         encoded = [[value.SerializeToString()] for value in values]
-        vector = GetOnlineFeaturesResponse.FeatureVector()
-        with patch("feast_temporalstore_command.projected_response._VALUE_WIRE_BUDGET", 32):
-            _append_batched_values(vector, encoded + [None], 0)
-        self.assertEqual(list(vector.values), values + [Value()])
+        for budget in (32, 256 * 1024):
+            with self.subTest(budget=budget):
+                vector = GetOnlineFeaturesResponse.FeatureVector()
+                with patch("feast_temporalstore_command.projected_response._VALUE_WIRE_BUDGET", budget):
+                    _append_batched_values(vector, encoded + [None], 0)
+                self.assertEqual(list(vector.values), values + [Value()])
 
     def test_projected_response_matches_feast_columns_and_status_counts(self):
         from feast_temporalstore_command.client import _BinaryProjectionRows

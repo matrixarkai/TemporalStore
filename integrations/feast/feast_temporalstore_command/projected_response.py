@@ -17,6 +17,7 @@ from .client import _BinaryProjectionRows, decode_bytes
 _END_OF_PROJECTION = object()
 _BATCHED_VALUE_ROWS = 256
 _VALUE_WIRE_BUDGET = 256 * 1024
+_VALUE_DIRECT_PARSE_MIN_BYTES = 1024
 _VALUE_FIELD_TAG = _varint(
     (GetOnlineFeaturesResponse.FeatureVector.DESCRIPTOR.fields_by_name["values"].number << 3) | 2
 )
@@ -27,14 +28,16 @@ def _append_batched_values(vector, rows, position):
     # each cell. Large cells still use the in-place message parser.
     wire = bytearray()
     header_budget = len(_VALUE_FIELD_TAG) + 5
+    max_batched_cell = min(_VALUE_DIRECT_PARSE_MIN_BYTES - 1, _VALUE_WIRE_BUDGET - header_budget)
     for row in rows:
         encoded = (row[position] or b"") if row is not None else b""
         length = len(encoded)
-        if len(wire) + header_budget + length > _VALUE_WIRE_BUDGET:
+        direct = length > max_batched_cell
+        if direct or len(wire) + header_budget + length > _VALUE_WIRE_BUDGET:
             if wire:
-                vector.MergeFromString(bytes(wire))
+                vector.MergeFromString(wire)
                 wire.clear()
-            if header_budget + length > _VALUE_WIRE_BUDGET:
+            if direct:
                 vector.values.add().ParseFromString(encoded)
                 continue
         wire.extend(_VALUE_FIELD_TAG)
@@ -44,7 +47,7 @@ def _append_batched_values(vector, rows, position):
             wire.extend(_varint(length))
         wire.extend(encoded)
     if wire:
-        vector.MergeFromString(bytes(wire))
+        vector.MergeFromString(wire)
 
 
 try:
