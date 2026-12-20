@@ -764,6 +764,32 @@ class DirectGrpcFeastClient(TableFeastClient):
         self._table.close()
 
 
+def _http_hash_write_body(request_type, rows, **fields):
+    # Sample row sizes before taking the Python path. The generated encoder is
+    # faster for small requests, while copying a large repeated message is costly.
+    estimated_bytes = len(rows) * max(rows[0].ByteSize(), rows[-1].ByteSize())
+    if estimated_bytes < 4 * 1024 * 1024:
+        return request_type(rows=rows, **fields).SerializeToString()
+
+    row_number = request_type.DESCRIPTOR.fields_by_name["rows"].number
+    ttl_number = request_type.DESCRIPTOR.fields_by_name["ttl_ms"].number
+    suffix = b""
+    # Preserve the generated request's field order and explicit presence of zero TTL.
+    if ttl_number > row_number:
+        ttl_ms = fields.pop("ttl_ms", None)
+        if ttl_ms is not None:
+            suffix = request_type(ttl_ms=ttl_ms).SerializeToString()
+    body = bytearray(request_type(**fields).SerializeToString())
+    row_tag = _wire._varint((row_number << 3) | 2)
+    for row in rows:
+        encoded = row.SerializeToString()
+        body.extend(row_tag)
+        body.extend(_wire._varint(len(encoded)))
+        body.extend(encoded)
+    body.extend(suffix)
+    return body
+
+
 class _DirectHttpCommands(TemporalStoreClient):
     def _batch_body(self, commands):
         commands = [
@@ -818,10 +844,10 @@ class _DirectHttpCommands(TemporalStoreClient):
                     and command.fields == first.fields and command.ttl_ms == first.ttl_ms
                     for command in commands)
         ):
-            body = pb.HashBatchSetRequest(
+            body = _http_hash_write_body(
+                pb.HashBatchSetRequest, [command.row for command in commands],
                 shard_id=self.shard_id, fields=first.fields, ttl_ms=first.ttl_ms,
-                rows=[command.row for command in commands],
-            ).SerializeToString()
+            )
             if self._write_outcome(
                 "/batch_hash_multi_set_protobuf", body, pb.BatchWriteOutcome,
                 "_shared_field_write_supported", count,
@@ -842,10 +868,11 @@ class _DirectHttpCommands(TemporalStoreClient):
         if (self._conditional_shared_field_write_supported is False
                 and (not interleaved or self._interleaved_conditional_write_supported is False)):
             return None
-        body = pb.HashBatchTimestampRequest(
+        body = _http_hash_write_body(
+            pb.HashBatchTimestampRequest, [command.row for command in commands],
             shard_id=self.shard_id, fields=first.fields, timestamp_field=first.timestamp_field,
-            ttl_ms=first.ttl_ms, rows=[command.row for command in commands],
-        ).SerializeToString()
+            ttl_ms=first.ttl_ms,
+        )
         if interleaved and self._interleaved_conditional_write_supported is not False:
             outcome = self._write_outcome(
                 "/batch_hash_timestamp_set_interleaved_protobuf", body, pb.BatchConditionalOutcome,

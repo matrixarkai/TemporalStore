@@ -1272,6 +1272,31 @@ class PackageImportTest(unittest.TestCase):
 
 @unittest.skipUnless(FEAST_AVAILABLE, "feast is not installed")
 class OnlineStoreTest(unittest.TestCase):
+    def test_wide_http_write_body_matches_generated_protobuf(self):
+        from feast_temporalstore_command.table_client import _http_hash_write_body, pb
+
+        variants = (
+            (pb.HashBatchSetRequest, pb.HashBatchSetRow, {}),
+            (
+                pb.HashBatchTimestampRequest,
+                pb.HashBatchTimestampRow,
+                {"timestamp_field": "_ts"},
+            ),
+        )
+        for request, row, extra in variants:
+            for ttl in (None, 0, 3600):
+                for size in (8, 2 * 1024 * 1024):
+                    with self.subTest(request=request.DESCRIPTOR.name, ttl=ttl, size=size):
+                        attrs = {"key": "wide", "values": [b"x" * size, b""]}
+                        if extra:
+                            attrs.update(timestamp_seconds=-1, timestamp_nanos=1000)
+                        rows = [row(**attrs), row(**attrs)]
+                        fields = {"shard_id": 1, "fields": ["first", "second"], "ttl_ms": ttl, **extra}
+                        expected = request(rows=rows, **fields).SerializeToString()
+                        body = _http_hash_write_body(request, rows, **fields)
+                        self.assertEqual(body, expected)
+                        self.assertIsInstance(body, bytearray if size > 8 else bytes)
+
     """The commands the online store emits for a write and for a read."""
 
     def setUp(self):
