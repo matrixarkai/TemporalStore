@@ -795,3 +795,5 @@ mod a_moved_value_claims_its_source_record;
 mod every_key_reads_back_wherever_a_slab_comes_from;
 #[path = "tests/the_index_log_is_protobuf_only.rs"]
 mod the_index_log_is_protobuf_only;
+#[path = "tests/every_model_survives_a_dump_a_log_trim_and_a_reopen.rs"]
+mod every_model_survives_a_dump_a_log_trim_and_a_reopen;
