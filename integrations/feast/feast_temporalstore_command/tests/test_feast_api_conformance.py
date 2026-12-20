@@ -196,21 +196,24 @@ class FeastPublicApiConformanceTest(unittest.TestCase):
         count = 10
         store.write_to_online_store("driver_stats", self._rows(count))
 
-        async def ask():
-            answer = (
-                await store.get_online_features_async(
-                    features=["driver_stats:trips"],
-                    entity_rows=[{"driver_id": i} for i in range(count)],
-                )
-            ).to_dict()
-            from feast_temporalstore_command.async_transport import AsyncReadTransport
-            if AsyncReadTransport.available():
-                client = store._get_provider().online_store._client
-                self.assertIsNotNone(client._async_read_transport)
-                self.assertIn(asyncio.get_running_loop(), client._async_read_transport._sessions)
-            return answer
+        from unittest.mock import patch
 
-        answer = asyncio.run(ask())
+        client = store._get_provider().online_store._client
+        commands = type(client._table)
+
+        async def ask():
+            response = await store.get_online_features_async(
+                features=["driver_stats:trips"],
+                entity_rows=[{"driver_id": i} for i in range(count)],
+            )
+            return response.to_dict()
+
+        # The fixture configures gRPC. Keep the real RPC and verify that Feast
+        # awaits the async projection rather than using a worker-thread fallback.
+        with patch.object(commands, "batch_project_async", autospec=True,
+                          side_effect=commands.batch_project_async) as project:
+            answer = asyncio.run(ask())
+        project.assert_awaited_once()
         client = store._get_provider().online_store._client
         if client._async_read_transport is not None:
             self.assertFalse(client._async_read_transport._sessions)
