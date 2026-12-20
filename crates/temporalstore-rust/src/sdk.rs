@@ -673,6 +673,28 @@ pub fn sdk_shared_feature_aggregate_request_to_types(
             query.windows.iter().map(|window| make_command(query.key.clone(), window))
                 .collect::<Result<Vec<_>, _>>()?
         }
+        Some(Projection::Indexed(query)) => {
+            let rows = query.rows.chunks_exact(2);
+            if !rows.remainder().is_empty() {
+                return Err(TonicStatus::invalid_argument("incomplete aggregate index pair"));
+            }
+            validate_size(rows.len(), 0)?;
+            let resolve = |pair: &[u32]| {
+                let key = query.keys.get(pair[0] as usize)
+                    .ok_or_else(|| TonicStatus::invalid_argument("invalid aggregate key index"))?;
+                let window = query.windows.get(pair[1] as usize)
+                    .ok_or_else(|| TonicStatus::invalid_argument("invalid aggregate window index"))?;
+                Ok::<_, TonicStatus>((key, window))
+            };
+            let key_bytes = rows.clone().try_fold(0usize, |total, pair| {
+                resolve(pair).map(|(key, _)| total.saturating_add(key.len()))
+            })?;
+            validate_size(rows.len(), key_bytes)?;
+            rows.map(|pair| {
+                let (key, window) = resolve(pair)?;
+                make_command(key.clone(), window)
+            }).collect::<Result<Vec<_>, _>>()?
+        }
         None => return Err(TonicStatus::invalid_argument("missing projection")),
     };
     Ok(types::BatchExecuteRequest { shard_id: request.shard_id, commands })
@@ -2398,7 +2420,7 @@ mod tests {
     #[test]
     fn shared_aggregate_lowers_to_the_existing_commands_in_order() {
         use super::*;
-        use v1::shared_feature_aggregate_request::{Keys, Projection, Windows};
+        use v1::shared_feature_aggregate_request::{Indexed, Keys, Projection, Windows};
         let window = |start_ms, count| v1::FeatureAggregateWindow { start_ms, end_ms: 100, count };
         let request = |projection, protobuf_values| v1::SharedFeatureAggregateRequest {
             shard_id: 7,
@@ -2431,6 +2453,22 @@ mod tests {
             types::Command::FeatureProtoAggQuery { start_ms: 4, count: None, .. },
             types::Command::FeatureProtoAggQuery { start_ms: 0, count: Some(0), .. },
         ]));
+
+        let indexed = |rows| request(Projection::Indexed(Indexed {
+            keys: vec!["a".into(), "b".into()],
+            windows: vec![window(4, None), window(0, Some(0))],
+            rows,
+        }), true);
+        let decoded = sdk_shared_feature_aggregate_request_to_types(indexed(vec![1, 0, 0, 1, 1, 0])).unwrap();
+        assert!(matches!(&decoded.commands[..], [
+            types::Command::FeatureProtoAggQuery { key: first, start_ms: 4, count: None, .. },
+            types::Command::FeatureProtoAggQuery { key: second, start_ms: 0, count: Some(0), .. },
+            types::Command::FeatureProtoAggQuery { key: third, start_ms: 4, count: None, .. },
+        ] if first == "b" && second == "a" && third == "b"));
+        for rows in [vec![0], vec![2, 0], vec![0, 2]] {
+            assert!(matches!(sdk_shared_feature_aggregate_request_to_types(indexed(rows)),
+                Err(error) if error.code() == tonic::Code::InvalidArgument));
+        }
     }
 
     use tonic::Request;

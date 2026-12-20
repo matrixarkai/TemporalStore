@@ -234,7 +234,12 @@ class TableFeastClient(TemporalStoreClient):
             )
             shared_options = windows[0][1:]
             same_window = not same_key and all(row[1:] == shared_options for row in windows)
-            if same_key or same_window:
+            can_index = (
+                hasattr(shared_request, "Indexed")
+                and getattr(self._table, "_indexed_aggregate_supported", None) is not False
+                and all(row[1] == kind and row[4] == aggregator for row in windows)
+            )
+            if same_key or same_window or can_index:
                 max_rows = min(4096, self.max_batch_commands)
                 result = []
                 for start in range(0, len(windows), max_rows):
@@ -254,12 +259,29 @@ class TableFeastClient(TemporalStoreClient):
                             window = request.windows.windows.add(start_ms=start_at, end_ms=end_at)
                             if limit is not None:
                                 window.count = limit
-                    else:
+                    elif same_window:
                         request.keys.keys.extend(row[0] for row in group)
                         request.keys.window.start_ms = start_ms
                         request.keys.window.end_ms = end_ms
                         if count is not None:
                             request.keys.window.count = count
+                    else:
+                        keys = {}
+                        coordinates = {}
+                        rows = []
+                        for key_at, _, start_at, end_at, _, limit in group:
+                            rows.append(keys.setdefault(key_at, len(keys)))
+                            window = (start_at, end_at, limit)
+                            rows.append(coordinates.setdefault(window, len(coordinates)))
+                        if len(keys) + len(coordinates) >= len(group):
+                            result.extend(self._read_aggregate_commands(commands(group)))
+                            continue
+                        request.indexed.keys.extend(keys)
+                        for start_at, end_at, limit in coordinates:
+                            window = request.indexed.windows.add(start_ms=start_at, end_ms=end_at)
+                            if limit is not None:
+                                window.count = limit
+                        request.indexed.rows.extend(rows)
                     responses = None
                     if request.ByteSize() <= self.max_batch_request_bytes:
                         if routed_read is not None:
@@ -801,7 +823,10 @@ class _DirectGrpcCommands:
         read = getattr(self._client, "shared_feature_aggregate", None)
         response = read(request) if read is not None else None
         if response is None:
-            self._shared_aggregate_supported = False
+            if request.WhichOneof("projection") == "indexed":
+                self._indexed_aggregate_supported = False
+            else:
+                self._shared_aggregate_supported = False
             return None
         return _validated_batch_responses(response, count)
 
@@ -853,11 +878,18 @@ class _DirectHttpCommands(TemporalStoreClient):
     def shared_feature_aggregate(self, request, count):
         if getattr(self, "_shared_aggregate_supported", None) is False:
             return None
+        indexed = request.WhichOneof("projection") == "indexed"
+        if indexed and getattr(self, "_indexed_aggregate_supported", None) is False:
+            return None
         try:
             raw = self._request_read_encoded(
                 "/batch_feature_aggregate_protobuf", request.SerializeToString(), "application/x-protobuf"
             )
         except TemporalStoreCommandError as error:
+            # Older nodes return a binary bad_request with this message.
+            if indexed and error.code == "http_400" and error.message.endswith("missing projection"):
+                self._indexed_aggregate_supported = False
+                return None
             if error.code != "http_404":
                 raise
             self._shared_aggregate_supported = False

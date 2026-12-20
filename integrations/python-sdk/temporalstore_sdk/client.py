@@ -170,9 +170,16 @@ class CommandClient:
         call = getattr(self._service, "BatchFeatureAggregate", None)
         if call is None or getattr(self, "_shared_aggregate_supported", None) is False:
             return None
+        indexed = request.WhichOneof("projection") == "indexed"
+        if indexed and getattr(self, "_indexed_aggregate_supported", None) is False:
+            return None
         try:
             return call(request, timeout=self._timeout if timeout_seconds is None else timeout_seconds)
         except grpc.RpcError as error:
+            if (indexed and error.code() == grpc.StatusCode.INVALID_ARGUMENT
+                    and error.details() == "missing projection"):
+                self._indexed_aggregate_supported = False
+                return None
             if error.code() != grpc.StatusCode.UNIMPLEMENTED:
                 raise
             self._shared_aggregate_supported = False
