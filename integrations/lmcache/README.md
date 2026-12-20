@@ -179,6 +179,12 @@ eligible large async data-only frames directly from staged payload buffers.
 This opt-in uses the existing WAL format. With WAL compression enabled,
 compressible batches still use the compressed frame encoder.
 
+Set `TS_WAL_STREAM_LARGE_RECORDS=1` on the datanode to compress eligible
+async data-only WAL records of at least 8 MiB from their staged value buffers.
+This avoids assembling a second uncompressed record before compression. The
+setting is off by default and preserves the existing WAL format. Indexed
+records continue to use the indexed encoder.
+
 A direct gRPC cache write can send up to 16 MiB of chunk payload in one
 batch to the owning shard, with up to 64 KiB reserved for command framing.
 The SDK resolves the table and shard placement through TemporalStore metadata.

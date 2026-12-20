@@ -8683,7 +8683,12 @@ fn append_record_locked_observed_on(
     // Line frames still require escaped payload bytes and retain their existing encoder.
     if borrowed.is_none() {
         if binary {
-            if let Err(err) = crate::wal_proto::encode_binary_frame_into(record, &mut bytes) {
+            static STREAM_LARGE_RECORDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let stream_large_records = !sync && observation.is_none() && *STREAM_LARGE_RECORDS
+                .get_or_init(|| crate::env_flag::env_bool("TS_WAL_STREAM_LARGE_RECORDS", false));
+            if let Err(err) = crate::wal_proto::encode_binary_frame_with_streaming(
+                record, &mut bytes, stream_large_records,
+            ) {
                 recycle_encode_scratch(inner, bytes);
                 return Err(WriteAheadLogError::Corruption(format!(
                     "engine wal record encode failed: {err}"

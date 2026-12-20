@@ -1198,10 +1198,71 @@ pub(crate) fn encode(record: &WriteAheadLogRecord) -> Result<Vec<u8>, String> {
     })
 }
 
+thread_local! {
+    static STREAMING_COMPRESSOR: std::cell::RefCell<zstd::zstd_safe::CCtx<'static>> =
+        std::cell::RefCell::new(zstd::zstd_safe::CCtx::create());
+}
+
+/// Compress the existing protobuf header and staged values into a single frame.
+fn compress_staged_record(
+    record: &WriteAheadLogRecord,
+    parts: &RecordParts<'_>,
+    out: &mut Vec<u8>,
+) -> Result<bool, String> {
+    use zstd::zstd_safe::{zstd_sys::ZSTD_EndDirective, CParameter, InBuffer, OutBuffer, ResetDirective};
+
+    reserve_encode_capacity(
+        out,
+        zstd::zstd_safe::compress_bound(parts.len) + crate::log_framing::MAX_BINARY_HEADER_BYTES + 1,
+    );
+    let mut header = Vec::new();
+    parts.put_header(record, &mut header)?;
+    STREAMING_COMPRESSOR.with(|cell| {
+        let mut context = cell.borrow_mut();
+        let error = |code| zstd::zstd_safe::get_error_name(code).to_string();
+        context.reset(ResetDirective::SessionOnly).map_err(error)?;
+        context.set_parameter(CParameter::CompressionLevel(COMPRESSION_LEVEL)).map_err(error)?;
+        context.set_pledged_src_size(Some(parts.len as u64)).map_err(error)?;
+        let mut output = OutBuffer::around(out);
+        let mut push = |bytes: &[u8], end: ZSTD_EndDirective| -> Result<(), String> {
+            let mut input = InBuffer { src: bytes, pos: 0 };
+            loop {
+                let remaining = context.compress_stream2(&mut output, &mut input, end).map_err(error)?;
+                if input.pos == bytes.len()
+                    && (end == ZSTD_EndDirective::ZSTD_e_continue || remaining == 0)
+                {
+                    return Ok(());
+                }
+                if output.pos() == output.capacity() {
+                    return Err("streaming WAL compression exceeded its output capacity".to_owned());
+                }
+            }
+        };
+        push(&header, ZSTD_EndDirective::ZSTD_e_continue)?;
+        let implied = implied_staged_object_id(record);
+        for block in &record.staged_blocks {
+            header.clear();
+            crate::raft::wal_proto::put_staged_block_prefix(6, block, implied, &mut header);
+            push(&header, ZSTD_EndDirective::ZSTD_e_continue)?;
+            push(&block.bytes, ZSTD_EndDirective::ZSTD_e_continue)?;
+        }
+        push(&[], ZSTD_EndDirective::ZSTD_e_end)?;
+        Ok(output.pos() < parts.len)
+    })
+}
+
 /// Encode a complete binary frame while retaining the caller's output allocation.
 pub(crate) fn encode_binary_frame_into(
     record: &WriteAheadLogRecord,
     out: &mut Vec<u8>,
+) -> Result<(), String> {
+    encode_binary_frame_with_streaming(record, out, false)
+}
+
+pub(crate) fn encode_binary_frame_with_streaming(
+    record: &WriteAheadLogRecord,
+    out: &mut Vec<u8>,
+    stream_large_records: bool,
 ) -> Result<(), String> {
     out.clear();
     let result = crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::LogRecord, || {
@@ -1222,6 +1283,16 @@ pub(crate) fn encode_binary_frame_into(
             indexed::encode(record, &parts, out)?;
             crate::log_framing::frame_binary_body_in_place(COMPRESSED_RAW_PAYLOAD_MARKER, out);
             return Ok(());
+        }
+        if stream_large_records && parts.len >= 8 * 1024 * 1024
+            && record.command.is_none() && !record.staged_blocks.is_empty()
+        {
+            if compress_staged_record(record, &parts, out).unwrap_or(false) {
+                crate::log_framing::frame_binary_body_in_place(COMPRESSED_RAW_PAYLOAD_MARKER, out);
+                crate::durability_metrics::record_scan("wal_stream_compressed", 1);
+                return Ok(());
+            }
+            out.clear();
         }
         ENCODE_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
