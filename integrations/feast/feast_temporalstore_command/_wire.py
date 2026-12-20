@@ -414,6 +414,7 @@ def decode_canonical_get_rows(raw: bytes, count: int) -> Optional[List[List[Opti
     if not raw.startswith(_OK_GET_PREFIX):
         return None
     envelope = _Reader(raw, len(_OK_GET_PREFIX))
+    cell = _Reader(raw)
     rows = []
     try:
         while not envelope.done() and len(rows) < count:
@@ -425,7 +426,12 @@ def decode_canonical_get_rows(raw: bytes, count: int) -> Optional[List[List[Opti
                 if start == end:
                     cells.append(None)
                     continue
-                cell = _Reader(raw, start, end)
+                # A short, canonical value fills the cell after its tag and length.
+                size = end - start - 2
+                if 0 <= size < 128 and raw[start] == 10 and raw[start + 1] == size:
+                    cells.append(raw[start + 2:end])
+                    continue
+                cell.pos, cell.end = start, end
                 start, end = _canonical_message_span(cell, 10)
                 if not cell.done():
                     return None

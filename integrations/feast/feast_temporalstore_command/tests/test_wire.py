@@ -52,7 +52,7 @@ def encode_timestamp_rows(rows):
 
 class RequestEncodingTest(unittest.TestCase):
     def test_canonical_projection_decoder_preserves_values_and_falls_back(self):
-        values = [[None, b"", b"v" * (1024 * 1024)]]
+        values = [[None, b"", b"s" * 127, b"l" * 128, b"v" * (1024 * 1024)]]
         raw = wire_fixtures.get_response(values)
         self.assertEqual(_wire.decode_canonical_get_rows(raw, 1), values)
         self.assertIsNone(_wire.decode_canonical_get_rows(raw, 2))
