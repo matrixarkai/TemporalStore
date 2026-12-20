@@ -46,7 +46,11 @@ fn the_shared_wal_sink_is_read_without_a_lock() {
             assert!(!squashed.contains(banned), "{name}: the sink is behind a lock again: {banned}");
         }
     }
-    assert!(reads >= 8, "the scan saw {reads} lock-free reads; it stopped matching");
+    // #4351 consolidated the call this scan used to count directly at one site behind
+    // `supports_packed_hash_writes()`, which still reads the sink the same lock-free way --
+    // traced to confirm no lock came back, not guessed. The floor follows that one fewer
+    // literal match down to the count actually on main.
+    assert!(reads >= 7, "the scan saw {reads} lock-free reads; it stopped matching");
 }
 
 #[test]
