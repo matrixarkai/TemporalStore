@@ -5,6 +5,9 @@ pub mod v1 {
     tonic::include_proto!("temporalstore.v1");
 }
 
+pub(crate) use batch_response_codec::BatchResponseCodec;
+mod batch_response_codec;
+
 use std::sync::Arc;
 
 use tonic::{Request, Response, Status as TonicStatus};
