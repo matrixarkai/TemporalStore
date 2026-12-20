@@ -46,6 +46,30 @@ class TableClientTest(unittest.TestCase):
         close.assert_called_once_with(3)
         self.assertIsNone(reader._handle)
 
+    def test_native_length_lookup_sizes_reply_buffer_for_request(self):
+        status = commands.Status(ok=True, code="ok")
+        row = commands.CommandResponse(status=status, count=(1 << 64) - 1)
+        capacities = []
+        frame = b""
+
+        def lookup(handle, checked, wire, length, address, capacity, timeout_ms):
+            capacities.append(capacity)
+            self.assertGreaterEqual(capacity, len(frame))
+            ctypes.memmove(address, frame, len(frame))
+            return len(frame)
+
+        reader = NativeCacheRead(SimpleNamespace(native_read_lookup=lookup), "127.0.0.1:1")
+        reader._handle = 3
+        for count in (4, 16, 128, 4):
+            request = commands.BatchExecuteRequest(shard_id=73, commands=[
+                commands.Command(string_len=commands.StringLen(key=str(i))) for i in range(count)
+            ])
+            expected = commands.BatchExecuteResponse(status=status, responses=[row] * count)
+            payload = expected.SerializeToString()
+            frame = b"\x00" + len(payload).to_bytes(4, "big") + payload
+            self.assertEqual(reader.lookup(request, monotonic() + 10), expected)
+        self.assertEqual(capacities, [512, 1280, 8448, 8448])
+
     def test_native_length_lookup_preserves_application_status(self):
         request = commands.BatchExecuteRequest(shard_id=73, load_version=0)
         expected = commands.BatchExecuteResponse(status=commands.Status(code="load_version_mismatch"))

@@ -137,8 +137,11 @@ class NativeCacheRead:
             remaining_ms = int((deadline - monotonic()) * 1000)
             if remaining_ms <= 0:
                 return None
-            if self._lookup_buffer is None:
-                self._lookup_buffer = bytearray(64 * 1024)
+            # Reserve space for the envelope and one status and count per command.
+            # Larger replies follow the same fallback as other native read failures.
+            capacity = 256 + 64 * len(request.commands)
+            if self._lookup_buffer is None or len(self._lookup_buffer) < capacity:
+                self._lookup_buffer = bytearray(capacity)
             pin = c.c_char.from_buffer(self._lookup_buffer)
             size = self._lookup(
                 self._handle, request.HasField("load_version"), wire, len(wire),
