@@ -2849,7 +2849,7 @@ impl LocalIndexLogStore {
         let mut inner = stream.lock().expect("index log lock poisoned");
         inner = flush_queued_ok(&stream, inner)?;
         let (active, _) = active_index_log(&inner.root, shard_id);
-        if active.exists() {
+        if storage::exists(&active) {
             storage::open_append(&active)?.sync_data().map_err(IndexLogError::Io)?;
             inner.active_durability(&active).sync_directory().map_err(IndexLogError::Io)?;
         }
