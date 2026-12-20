@@ -26,6 +26,24 @@ _VALUE_FIELD_TAG = _varint(
 
 _EMPTY_VALUE_FIELD = _VALUE_FIELD_TAG + b"\x00"
 
+_TIMESTAMP_FIELD_TAG = _varint(
+    (GetOnlineFeaturesResponse.FeatureVector.DESCRIPTOR.fields_by_name["event_timestamps"].number << 3) | 2
+)
+_TIMESTAMP_WIRE_BUDGET = 1024
+
+
+def _uniform_timestamp_wire(timestamps):
+    # Repeated timestamps can be parsed in blocks instead of copied one message
+    # at a time. Compare identity because the response builder reuses its stamps.
+    first = timestamps[0]
+    if timestamps[-1] is not first or not all(timestamp is first for timestamp in timestamps):
+        return None
+    encoded = first.SerializeToString()
+    field = _TIMESTAMP_FIELD_TAG + _varint(len(encoded)) + encoded
+    entries = _TIMESTAMP_WIRE_BUDGET // len(field)
+    blocks, remainder = divmod(len(timestamps), entries)
+    return field * entries if blocks else b"", blocks, field * remainder
+
 
 def _append_empty_values(vector, count, fallback):
     if fallback is not None:
@@ -234,6 +252,7 @@ def _projected_response_builder(
         template = GetOnlineFeaturesResponse.FeatureVector(
             statuses=statuses, event_timestamps=timestamp_slots,
         ) if len(feature_names) >= 4 else None
+        timestamp_wire = _uniform_timestamp_wire(timestamp_slots) if template is None and batch_values else None
         missing_template = None
         for feature_index, feature_name in enumerate(feature_names):
             vector = columns[feature_index] if stream_columns else response.results.add()
@@ -265,7 +284,14 @@ def _projected_response_builder(
                 _append_empty_values(vector, output_len, null_values)
             if template is None:
                 vector.statuses.extend(statuses if active else missing_statuses)
-                vector.event_timestamps.extend(timestamp_slots)
+                if timestamp_wire is None:
+                    vector.event_timestamps.extend(timestamp_slots)
+                else:
+                    block, count, tail = timestamp_wire
+                    for _ in range(count):
+                        vector.MergeFromString(block)
+                    if tail:
+                        vector.MergeFromString(tail)
         metadata.feature_names.val.extend(names)
         if versions is not None and all(item.name != clean_name for item in versions):
             entry = versions.add()
