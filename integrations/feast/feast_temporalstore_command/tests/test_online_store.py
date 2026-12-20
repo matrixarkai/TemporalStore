@@ -3173,6 +3173,21 @@ class OnlineStoreTest(unittest.TestCase):
             {"kind": "common_delete", "key": set_key}
         ])
 
+    def test_batched_projection_values_preserve_order_across_buffer_boundaries(self):
+        from unittest.mock import patch
+
+        from feast.protos.feast.serving.ServingService_pb2 import GetOnlineFeaturesResponse
+        from feast.protos.feast.types.Value_pb2 import Value
+        from feast_temporalstore_command.projected_response import _append_batched_values
+
+        values = [Value(int64_val=7), Value(), Value(bytes_val=b"x" * (300 * 1024)),
+                  Value(string_val="end")]
+        encoded = [[value.SerializeToString()] for value in values]
+        vector = GetOnlineFeaturesResponse.FeatureVector()
+        with patch("feast_temporalstore_command.projected_response._VALUE_WIRE_BUDGET", 32):
+            _append_batched_values(vector, encoded + [None], 0)
+        self.assertEqual(list(vector.values), values + [Value()])
+
     def test_projected_response_matches_feast_columns_and_status_counts(self):
         from feast_temporalstore_command.client import _BinaryProjectionRows
         from types import SimpleNamespace

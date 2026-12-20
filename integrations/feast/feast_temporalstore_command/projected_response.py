@@ -11,9 +11,40 @@ from google.protobuf.timestamp_pb2 import Timestamp
 from feast.protos.feast.serving.ServingService_pb2 import FieldStatus, GetOnlineFeaturesResponse
 from feast.protos.feast.types.Value_pb2 import Value as ValueProto
 
+from ._wire import _varint
 from .client import _BinaryProjectionRows, decode_bytes
 
 _END_OF_PROJECTION = object()
+_BATCHED_VALUE_ROWS = 256
+_VALUE_WIRE_BUDGET = 256 * 1024
+_VALUE_FIELD_TAG = _varint(
+    (GetOnlineFeaturesResponse.FeatureVector.DESCRIPTOR.fields_by_name["values"].number << 3) | 2
+)
+
+
+def _append_batched_values(vector, rows, position):
+    # Parse repeated values together without allocating a Python message for
+    # each cell. Large cells still use the in-place message parser.
+    wire = bytearray()
+    header_budget = len(_VALUE_FIELD_TAG) + 5
+    for row in rows:
+        encoded = (row[position] or b"") if row is not None else b""
+        length = len(encoded)
+        if len(wire) + header_budget + length > _VALUE_WIRE_BUDGET:
+            if wire:
+                vector.MergeFromString(bytes(wire))
+                wire.clear()
+            if header_budget + length > _VALUE_WIRE_BUDGET:
+                vector.values.add().ParseFromString(encoded)
+                continue
+        wire.extend(_VALUE_FIELD_TAG)
+        if length < 128:
+            wire.append(length)
+        else:
+            wire.extend(_varint(length))
+        wire.extend(encoded)
+    if wire:
+        vector.MergeFromString(bytes(wire))
 
 
 try:
@@ -178,12 +209,15 @@ def _projected_response_builder(
                 else:
                     vector.CopyFrom(metadata_template)
             if not stream_columns and active and has_values:
-                append_value = vector.values.add
                 value_position = value_positions[feature_index]
-                for values in value_slots:
-                    value = append_value()
-                    if values is not None and (encoded := values[value_position]):
-                        value.ParseFromString(encoded)
+                if output_len >= _BATCHED_VALUE_ROWS:
+                    _append_batched_values(vector, value_slots, value_position)
+                else:
+                    append_value = vector.values.add
+                    for values in value_slots:
+                        value = append_value()
+                        if values is not None and (encoded := values[value_position]):
+                            value.ParseFromString(encoded)
             elif not stream_columns:
                 vector.values.extend(null_values)
             if template is None:
