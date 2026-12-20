@@ -2405,7 +2405,7 @@ fn gather_result_blocks(
         gathered.push(temporalstore_rust::wal::StagedBlock {
             object_id: item.object_id,
             element_name: item.element_name.as_deref().map(std::sync::Arc::from),
-            bytes: block_store.read(&address)?,
+            bytes: block_store.read(&address)?.into(),
         });
     }
     staged.extend(gathered);
@@ -4284,7 +4284,7 @@ mod tests {
             assert!(!engine.execute(query()).status.ok);
             assert_eq!(engine.block_store().read(&local).unwrap(), b"wrong");
             frame.staged_blocks.push(StagedBlock {
-                object_id: 1, element_name: None, bytes: b"right".to_vec(),
+                object_id: 1, element_name: None, bytes: b"right".to_vec().into(),
             });
             let valid = Arc::new(SharedStoreReplicator::new("valid", object_store)
                 .with_wal_append_mode(mode));

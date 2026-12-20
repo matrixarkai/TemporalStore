@@ -53,7 +53,7 @@ fn physical_only_registration_still_advances_synthetic_offsets() {
         object_id: 42, routing_bucket: 0, address: Some(address.clone()),
         value: None, ttl: None, deleted: false, meta: false,
     }];
-    let staged = vec![StagedBlock { object_id: 42, element_name: Some("1".into()), bytes: vec![7; 8] }];
+    let staged = vec![StagedBlock { object_id: 42, element_name: Some("1".into()), bytes: vec![7; 8].into() }];
     let registered = super::super::register_record_with_outcomes(&blocks, 1, &staged, &outcomes, 1, 1, &wal);
     assert_eq!(registered.len(), 1);
     let location = lookup(&blocks, 1, 42, crate::engine::live_block_key(&address)).unwrap().unwrap();

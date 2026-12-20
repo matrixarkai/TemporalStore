@@ -35,7 +35,7 @@ fn compressed_append_releases_a_large_reservation_and_reopens_with_its_payload()
     let payload = vec![13; 2 * 1024 * 1024];
     let (record, log_id) = store.append_with_sync_staged(1,
         Command::StringSet { key: "large-frame".into(), value: Vec::new() }, true,
-        vec![StagedBlock { object_id: 42, element_name: None, bytes: payload.clone() }],
+        vec![StagedBlock { object_id: 42, element_name: None, bytes: payload.clone().into() }],
     ).unwrap();
     assert_eq!(store.shard_writer(1).lock_inner_raw().encode_scratch.capacity(), 0);
     drop(store);

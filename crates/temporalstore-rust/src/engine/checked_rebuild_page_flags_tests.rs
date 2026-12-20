@@ -250,7 +250,7 @@ fn shared_tail_checked_commit_refusal_retires_provisional_owner_and_retries() {
             ttl: None, deleted: false, meta: false,
         }],
         staged_blocks: vec![StagedBlock {
-            object_id: 1, element_name: None, bytes: b"accepted-value".to_vec(),
+            object_id: 1, element_name: None, bytes: b"accepted-value".to_vec().into(),
         }],
     })).unwrap();
     let runtime = DataNodeRuntime::new(engine.clone(), DataNodeRuntimeOptions::default());

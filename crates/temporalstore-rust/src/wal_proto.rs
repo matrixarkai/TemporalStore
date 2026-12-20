@@ -1494,7 +1494,7 @@ fn staged_blocks_from_proto(blocks: Vec<v1::WalStagedBlock>, implied: Option<u64
         object_id: block.object_id.or(implied).unwrap_or_default(),
         // An absent name denotes the whole object, not an unnamed container element.
         element_name: block.element_name.map(std::sync::Arc::from),
-        bytes: block.block,
+        bytes: block.block.into(),
     }).collect()
 }
 
@@ -1711,7 +1711,7 @@ mod tests {
                         block,
                         implied_staged_object_id(record),
                     ),
-                    block: block.bytes.clone(),
+                    block: block.bytes.to_vec(),
                     routing_bucket: None,
                     element_name: block.element_name.as_deref().map(str::to_string),
                 })
@@ -2220,7 +2220,7 @@ mod tests {
         with_blocks.staged_blocks = vec![StagedBlock {
             object_id: 900,
             element_name: None,
-            bytes: vec![7; 4096],
+            bytes: vec![7; 4096].into(),
         }];
         let mut with_outcomes = record_with(Some(Command::StringSet {
             key: "o".to_string(),
@@ -2267,12 +2267,12 @@ mod tests {
             StagedBlock {
                 object_id: 10,
                 element_name: None,
-                bytes: vec![1; 4096],
+                bytes: vec![1; 4096].into(),
             },
             StagedBlock {
                 object_id: 11,
                 element_name: None,
-                bytes: Vec::new(),
+                bytes: Vec::new().into(),
             },
         ];
         let mut zeroed = record_with(Some(Command::StringSet {
@@ -2416,7 +2416,7 @@ mod tests {
         record.staged_blocks = vec![crate::wal::StagedBlock {
             object_id: 0x1234_5678_9ABC_DEF0,
             element_name: None,
-            bytes,
+            bytes: bytes.into(),
         }];
 
         let encoded = encode(&record).expect("encode");
@@ -2509,7 +2509,7 @@ mod tests {
         record.staged_blocks = vec![crate::wal::StagedBlock {
             object_id: derivable,
             element_name: None,
-            bytes: vec![3; 64],
+            bytes: vec![3; 64].into(),
         }];
 
         let encoded = encode(&record).expect("encode");
@@ -2556,7 +2556,7 @@ mod tests {
         record.staged_blocks = vec![crate::wal::StagedBlock {
             object_id: 0x1234_5678_9ABC_DEF0,
             element_name: None,
-            bytes: vec![3; 64],
+            bytes: vec![3; 64].into(),
         }];
 
         let encoded = encode(&record).expect("encode");
@@ -2591,12 +2591,12 @@ mod tests {
             crate::wal::StagedBlock {
                 object_id: 11,
                 element_name: None,
-                bytes: vec![1; 8],
+                bytes: vec![1; 8].into(),
             },
             crate::wal::StagedBlock {
                 object_id: 22,
                 element_name: None,
-                bytes: vec![2; 8],
+                bytes: vec![2; 8].into(),
             },
         ];
         let back = decode(&encode(&record).expect("encode")).expect("decode");

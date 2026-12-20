@@ -49,6 +49,10 @@ others; choose the API and acknowledgement policy before measuring a workload.
 TemporalStore provides a shared L2 cache for LMCache and vLLM. vLLM's
 `LMCacheMPConnector` exchanges KV blocks with its local LMCache server.
 LMCache uses the same TemporalStore Python SDK as the Feast integration.
+
+With async storage enabled, a large upload buffer can be shared between the
+datanode's memory cache and WAL staging. Async writes use the shard's
+configured durability policy.
 TemporalStore places each model and parallel layout in a table and stores
 each KV chunk as one binary value. The table owns placement, expiry, and
 replication. Workers using the same model and layout reuse a shared table.
