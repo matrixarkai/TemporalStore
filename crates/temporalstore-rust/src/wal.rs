@@ -8616,6 +8616,11 @@ fn append_record_locked_on(
     append_record_locked_observed_on(inner, record, sync, known_offset, reuse, None)
 }
 
+#[cfg(test)]
+thread_local! {
+    static BORROW_WAL_FRAME_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn append_record_locked_observed_on(
     inner: &mut WriteAheadLogInner,
     record: &WriteAheadLogRecord,
@@ -8664,6 +8669,8 @@ fn append_record_locked_observed_on(
     let borrow_frame = crate::env_flag::startup_value(&BORROW_WAL_FRAME, || {
         crate::env_flag::env_bool("KV_WAL_BORROWED_WRITE", false)
     });
+    #[cfg(test)]
+    let borrow_frame = borrow_frame || BORROW_WAL_FRAME_FOR_TEST.with(std::cell::Cell::get);
     let borrowed = if borrow_frame && cfg!(target_os = "linux") && binary && !sync && observation.is_none()
         && !crate::served_storage::is_served(path.as_path())
     {
@@ -8765,13 +8772,12 @@ fn append_record_locked_observed_on(
             &mut opened
         }
     };
-    let vectored = pack_header_len
-        .map(|header_len| packed_frames::WriteLayout::new(offset, header_len, logical_len))
-        .filter(|layout| {
-            borrowed.is_some() && layout.supports_vectored()
-                && file.local_file_mut().is_some()
-        });
-    let size = if let Some(layout) = vectored {
+    let vectored = pack_header_len.zip(borrowed.as_ref())
+        .map(|(header_len, frame)| {
+            (packed_frames::WriteLayout::new(offset, header_len, logical_len), frame)
+        })
+        .filter(|(layout, _)| layout.supports_vectored() && file.local_file_mut().is_some());
+    let size = if let Some((layout, _)) = vectored {
         layout.physical_len() as u64
     } else {
         if let Some(frame) = borrowed.as_ref() {
@@ -8787,15 +8793,11 @@ fn append_record_locked_observed_on(
         bytes.len() as u64
     };
     let write_frame = |file: &mut StorageFile| match vectored {
-        Some(layout) => {
+        Some((layout, frame)) => {
             let local = file.local_file_mut().expect("vectored writes use a local WAL");
-            if let Some(frame) = borrowed.as_ref() {
-                layout.write_parts(local, frame.parts(), record.sequence)?;
-                crate::durability_metrics::record_scan("wal_borrowed_frame_write", 1);
-                Ok(())
-            } else {
-                layout.write_vectored(local, &bytes, record.sequence)
-            }
+            layout.write_parts(local, frame.parts(), record.sequence)?;
+            crate::durability_metrics::record_scan("wal_borrowed_frame_write", 1);
+            Ok(())
         }
         None => file.write_all(&bytes),
     };

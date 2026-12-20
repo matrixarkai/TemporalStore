@@ -69,15 +69,6 @@ impl WriteLayout {
         header
     }
 
-    pub(super) fn write_vectored(
-        self,
-        file: &mut impl io::Write,
-        frame: &[u8],
-        sequence: u64,
-    ) -> io::Result<()> {
-        self.write_parts(file, std::iter::once(frame), sequence)
-    }
-
     #[inline(never)]
     pub(super) fn write_parts<'a>(
         self,
@@ -367,7 +358,7 @@ fn vectored_pack_replays_after_interrupted_and_partial_writes() {
                 .write_parts(&mut writer, frame.chunks(24_577), 19)
                 .unwrap();
         } else {
-            layout.write_vectored(&mut writer, &frame, 19).unwrap();
+            layout.write_parts(&mut writer, std::iter::once(frame.as_slice()), 19).unwrap();
         }
         let mut reader = io::Cursor::new(writer.bytes.as_slice());
         let record = read_inner(&mut reader, false).unwrap().unwrap();

@@ -126,14 +126,27 @@ fn async_vectored_batch_and_following_append_replay_after_reopen() {
     let staged = StagedBlock {
         object_id: 42,
         element_name: None,
-        bytes: expected.clone(),
+        bytes: expected.clone().into(),
     };
     let (log_id, sequence) = {
         let store = LocalWriteAheadLogStore::new(dir.path());
         let before = packed_frames::VECTORED_WRITES.with(std::cell::Cell::get);
-        let (record, log_id) = store
-            .append_batch_as_one_record_at(7, Vec::new(), vec![staged], false)
-            .unwrap();
+        let outcome = WalOutcomeItem {
+            kind: "string".into(),
+            object_key: "large-batch".into(),
+            element_name: None,
+            object_id: 42,
+            routing_bucket: 0,
+            address: None,
+            value: None,
+            ttl: None,
+            deleted: false,
+            meta: false,
+        };
+        let previous = BORROW_WAL_FRAME_FOR_TEST.with(|enabled| enabled.replace(true));
+        let appended = store.append_batch_as_one_record_at(7, vec![outcome], vec![staged], false);
+        BORROW_WAL_FRAME_FOR_TEST.with(|enabled| enabled.set(previous));
+        let (record, log_id) = appended.unwrap();
         assert_eq!(
             packed_frames::VECTORED_WRITES.with(std::cell::Cell::get),
             before + 1
