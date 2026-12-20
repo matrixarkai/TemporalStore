@@ -50,13 +50,13 @@ except Exception:  # pragma: no cover
 FEAST_VERSION_TESTED = "0.67.0"
 
 
-def _node_or_skip():
+def _node_or_skip(transport):
     """Return an ``online_store`` block, or a reason to skip."""
     from feast_temporalstore_command.feast_online_store_creator import (
         TemporalStoreOnlineStoreCreator,
     )
 
-    creator = TemporalStoreOnlineStoreCreator("conformance")
+    creator = TemporalStoreOnlineStoreCreator("conformance", transport=transport)
     try:
         return creator.create_online_store(), creator
     except Exception as exc:
@@ -67,10 +67,12 @@ def _node_or_skip():
 class FeastPublicApiConformanceTest(unittest.TestCase):
     """The provider, exercised only through Feast's public API."""
 
+    transport = "grpc"
+
     @classmethod
     def setUpClass(cls):
         cls._creator = None
-        block, second = _node_or_skip()
+        block, second = _node_or_skip(cls.transport)
         if block is None:
             raise unittest.SkipTest(second)
         cls._online_store = block
@@ -208,15 +210,25 @@ class FeastPublicApiConformanceTest(unittest.TestCase):
             )
             return response.to_dict()
 
-        # The fixture configures gRPC. Keep the real RPC and verify that Feast
-        # awaits the async projection rather than using a worker-thread fallback.
-        with patch.object(commands, "batch_project_async", autospec=True,
-                          side_effect=commands.batch_project_async) as project:
-            answer = asyncio.run(ask())
-        project.assert_awaited_once()
-        client = store._get_provider().online_store._client
-        if client._async_read_transport is not None:
-            self.assertFalse(client._async_read_transport._sessions)
+        if self.transport == "grpc":
+            with patch.object(
+                commands, "batch_project_async", autospec=True,
+                side_effect=commands.batch_project_async,
+            ) as project:
+                answer = asyncio.run(ask())
+            project.assert_awaited_once()
+        else:
+            from feast_temporalstore_command.async_transport import AsyncReadTransport
+
+            with patch.object(
+                AsyncReadTransport, "read", autospec=True,
+                side_effect=AsyncReadTransport.read,
+            ) as read:
+                answer = asyncio.run(ask())
+            if AsyncReadTransport.available():
+                read.assert_awaited_once()
+                self.assertEqual(read.await_args.args[1], "/batch_hash_multi_get_protobuf")
+                self.assertFalse(client._table._async_read_transport._sessions)
         self.assertEqual(len(answer["trips"]), count)
         served = sum(1 for v in answer["trips"] if v is not None)
         self.assertEqual(served, count, f"async served {served} of {count}")
@@ -267,6 +279,10 @@ class FeastPublicApiConformanceTest(unittest.TestCase):
         # logs that it cannot. What is asserted here is that Feast's teardown
         # completes rather than raising, which is what `feast teardown` needs.
         store.teardown()
+
+
+class FeastHttpPublicApiConformanceTest(FeastPublicApiConformanceTest):
+    transport = "http"
 
 
 def main() -> int:
