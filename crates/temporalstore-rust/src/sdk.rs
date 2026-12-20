@@ -7,6 +7,9 @@ pub mod v1 {
 
 pub(crate) use batch_response_codec::BatchResponseCodec;
 mod batch_response_codec;
+mod segmented_string_response;
+#[doc(hidden)]
+pub use segmented_string_response::SegmentedStringReads;
 
 use std::sync::Arc;
 
@@ -473,6 +476,7 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
         &self,
         request: Request<v1::BatchExecuteRequest>,
     ) -> Result<Response<v1::RetainedStringBatchResponse>, TonicStatus> {
+        let segmented = request.extensions().get::<segmented_string_response::SegmentedLimit>().copied();
         let request = request.into_inner();
         let load_version = request.load_version;
         let request = sdk_batch_request_to_types(request)?;
@@ -502,10 +506,16 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
                 value: value.unwrap_or_default(),
             }
         }).collect();
-        Ok(Response::new(v1::RetainedStringBatchResponse {
+        let mut reply = Response::new(v1::RetainedStringBatchResponse {
             status: Some(types_status_to_sdk(response.status)),
             responses,
-        }))
+        });
+        if let Some(limit) = segmented {
+            if let Some(body) = segmented_string_response::encode(reply.get_ref(), limit) {
+                reply.extensions_mut().insert(body);
+            }
+        }
+        Ok(reply)
     }
 
     async fn batch_hash_multi_get(

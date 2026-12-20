@@ -11,7 +11,7 @@ use temporalstore_rust::sdk::{
     v1::{self, data_node_service_server::{DataNodeService, DataNodeServiceServer}},
     v1::temporal_store_service_server::TemporalStoreService,
     v1::temporal_store_service_server::TemporalStoreServiceServer, TemporalStoreSdkExecutor,
-    TemporalStoreTonicAdapter,
+    SegmentedStringReads, TemporalStoreTonicAdapter,
 };
 use temporalstore_rust::types::{
     BatchExecuteResponse, BatchHashMultiSetRequest, BatchHashMultiSetRow,
@@ -380,7 +380,7 @@ pub(super) fn start(
                         .max_encoding_message_size(MAX_MESSAGE_BYTES);
                 tracing::info!(%address, "temporalstore gRPC listener ready");
                 Server::builder()
-                    .add_service(service)
+                    .add_service(SegmentedStringReads::new(service, MAX_MESSAGE_BYTES))
                     .add_service(DataNodeServiceServer::new(ReadStream(adapter))
                         .max_decoding_message_size(MAX_MESSAGE_BYTES)
                         .max_encoding_message_size(MAX_MESSAGE_BYTES))
