@@ -312,8 +312,11 @@ class TableValueBackend(ValueBackend):
         direct_grpc = self._proxy is None
         streamed = direct_grpc and os.getenv("TEMPORALSTORE_STREAM_CACHE_LOADS") == "1"
         options = {"borrowed_load": True} if direct_grpc else {}
-        for batch, entries in self._load_batches(items, direct_grpc=direct_grpc, streamed=streamed):
-            if streamed and sum(destination.nbytes for _, destination in batch) >= 8 * 1024 * 1024:
+        for batch, entries in self._load_batches(
+            items, direct_grpc=direct_grpc, streamed=streamed, coalesce=not streamed,
+        ):
+            duplicates = len(entries) != len(batch)
+            if streamed and not duplicates and sum(destination.nbytes for _, destination in batch) >= 8 * 1024 * 1024:
                 name = _table_for_key(entries[0][0])
                 if all(_table_for_key(key) == name for key, _ in entries):
                     hits = self._table(name).read_string_chunks_into(
@@ -323,17 +326,22 @@ class TableValueBackend(ValueBackend):
                     if hits is not None:
                         yield from hits
                         continue
-            responses = [None] * len(batch)
+            responses = [None] * len(entries)
             for index, _, response in self._iter_responses(entries, lookup=False, **options):
                 if not response.status.ok:
                     raise MetadataError(response.status.code, response.status.message)
                 responses[index] = response
             if any(response is None for response in responses):
                 raise MetadataError("invalid_batch", "datanode returned incomplete load responses")
+            if duplicates:
+                response_index = {key: index for index, (key, _) in enumerate(entries)}
+                last_destination = {key: index for index, (key, _) in enumerate(batch)}
             # Large gRPC replies expose slices of one immutable response buffer.
-            for index, (_, destination) in enumerate(batch):
-                response = responses[index]
-                responses[index] = None
+            for index, (key, destination) in enumerate(batch):
+                slot = response_index[key] if duplicates else index
+                response = responses[slot]
+                if not duplicates or last_destination[key] == index:
+                    responses[slot] = None
                 payload = response.value
                 found = bool(payload) and len(payload) == len(destination)
                 if found:
