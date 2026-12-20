@@ -1247,6 +1247,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         first_key = encode(config, previous) if project is None else encode(config, project, previous)
         unique_keys = [first_key]
         response_indexes = None
+        unique_prefix = 0
         if len(entity_keys) > 1:
             index_by_key = {first_key: 0}
             index = 0
@@ -1263,10 +1264,17 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                             response_indexes.append(index)
                         continue
                 if response_indexes is None:
-                    response_indexes = list(range(position))
+                    # Positions before the first duplicate map to themselves.
+                    if position > 256:
+                        unique_prefix = position
+                        response_indexes = []
+                    else:
+                        response_indexes = list(range(position))
                 response_indexes.append(index)
             index_by_key.clear()
 
+        if unique_prefix:
+            return unique_keys, chain(range(unique_prefix), response_indexes)
         return unique_keys, response_indexes
 
     def _decode_online_batch(self, responses, fields, feature_names, *, consume=False, binary=False):
