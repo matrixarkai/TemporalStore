@@ -5595,7 +5595,6 @@ mod tests {
         "page_id",
         "page_index_count",
         "page_index_entries",
-        "page_ref_key",
         "page_refs",
         "page_segment_id",
         "page_segment_stale_density_basis_points",
@@ -5628,8 +5627,6 @@ mod tests {
         "stream_segment_count",
         "unreadable_page_refs",
         "zone_id",
-        "zone_version",
-        "zones",
         ];
 
         // Retired: these spellings were removed rather than aliased, or were aliases and have
@@ -5637,6 +5634,9 @@ mod tests {
         // them from the list above -- a retired name that quietly comes back fails here.
 const RETIRED_NAMES: &[&str] = &[
         "active_bands",
+        "page_ref_key",
+        "zone_version",
+        "zones",
         "active_page_segment_ids",
         "active_page_slab_ids",
         "active_zones",
