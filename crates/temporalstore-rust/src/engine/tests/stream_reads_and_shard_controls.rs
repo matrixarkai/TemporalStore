@@ -3085,7 +3085,7 @@ fn a_scan_with_no_budget_named_advances_on_every_stream_kind() {
     let block_all = engine.scan_stream(ScanStreamRequest {
         shard_id: 1,
         stream_kind: StreamKind::Block,
-        block_slab_id: 0,
+        block_slab_id: 1,
         start_offset: 0,
         end_offset: 64,
         max_bytes: u64::MAX,
@@ -3105,7 +3105,7 @@ fn a_scan_with_no_budget_named_advances_on_every_stream_kind() {
     let index_all = engine.scan_stream(ScanStreamRequest {
         shard_id: 1,
         stream_kind: StreamKind::Index,
-        block_slab_id: 0,
+        block_slab_id: 1,
         start_offset: 0,
         end_offset: 64,
         max_bytes: u64::MAX,
@@ -3143,7 +3143,7 @@ fn a_scan_with_no_budget_named_advances_on_every_stream_kind() {
     let block_zero = engine.scan_stream(ScanStreamRequest {
         shard_id: 1,
         stream_kind: StreamKind::Block,
-        block_slab_id: 0,
+        block_slab_id: 1,
         start_offset: 0,
         end_offset: 64,
         max_bytes: 0,
@@ -3169,7 +3169,7 @@ fn a_scan_with_no_budget_named_advances_on_every_stream_kind() {
     let index_zero = engine.scan_stream(ScanStreamRequest {
         shard_id: 1,
         stream_kind: StreamKind::Index,
-        block_slab_id: 0,
+        block_slab_id: 1,
         start_offset: 0,
         end_offset: 64,
         max_bytes: 0,
@@ -3191,7 +3191,7 @@ fn a_scan_with_no_budget_named_advances_on_every_stream_kind() {
     let block_one = engine.scan_stream(ScanStreamRequest {
         shard_id: 1,
         stream_kind: StreamKind::Block,
-        block_slab_id: 0,
+        block_slab_id: 1,
         start_offset: 0,
         end_offset: 64,
         max_bytes: 1,
@@ -3252,7 +3252,7 @@ fn a_scan_past_the_end_of_a_stream_says_it_is_done() {
     let block_here = engine.scan_stream(ScanStreamRequest {
         shard_id: 1,
         stream_kind: StreamKind::Block,
-        block_slab_id: 0,
+        block_slab_id: 1,
         start_offset: 0,
         end_offset: 64,
         max_bytes: u64::MAX,
@@ -3271,7 +3271,7 @@ fn a_scan_past_the_end_of_a_stream_says_it_is_done() {
     let block_here = engine.scan_stream(ScanStreamRequest {
         shard_id: 1,
         stream_kind: StreamKind::Block,
-        block_slab_id: 0,
+        block_slab_id: 1,
         start_offset: 0,
         end_offset: 64,
         max_bytes: u64::MAX,
@@ -3286,7 +3286,7 @@ fn a_scan_past_the_end_of_a_stream_says_it_is_done() {
     let index_here = engine.scan_stream(ScanStreamRequest {
         shard_id: 1,
         stream_kind: StreamKind::Index,
-        block_slab_id: 0,
+        block_slab_id: 1,
         start_offset: 0,
         end_offset: 64,
         max_bytes: u64::MAX,
@@ -3302,7 +3302,7 @@ fn a_scan_past_the_end_of_a_stream_says_it_is_done() {
     let block_past = engine.scan_stream(ScanStreamRequest {
         shard_id: 1,
         stream_kind: StreamKind::Block,
-        block_slab_id: 0,
+        block_slab_id: 1,
         start_offset: PAST,
         end_offset: PAST + 64,
         max_bytes: u64::MAX,
@@ -3324,7 +3324,7 @@ fn a_scan_past_the_end_of_a_stream_says_it_is_done() {
     let block_past = engine.scan_stream(ScanStreamRequest {
         shard_id: 1,
         stream_kind: StreamKind::Block,
-        block_slab_id: 0,
+        block_slab_id: 1,
         start_offset: PAST,
         end_offset: PAST + 64,
         max_bytes: u64::MAX,
@@ -3346,7 +3346,7 @@ fn a_scan_past_the_end_of_a_stream_says_it_is_done() {
     let index_past = engine.scan_stream(ScanStreamRequest {
         shard_id: 1,
         stream_kind: StreamKind::Index,
-        block_slab_id: 0,
+        block_slab_id: 1,
         start_offset: PAST,
         end_offset: PAST + 64,
         max_bytes: u64::MAX,
@@ -3399,7 +3399,7 @@ fn a_scan_past_the_end_of_a_stream_says_it_is_done() {
     let partial = engine.scan_stream(ScanStreamRequest {
         shard_id: 1,
         stream_kind: StreamKind::Block,
-        block_slab_id: 0,
+        block_slab_id: 1,
         start_offset: 0,
         end_offset: 8,
         max_bytes: 4,
