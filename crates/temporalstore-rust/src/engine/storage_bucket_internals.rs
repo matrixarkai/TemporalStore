@@ -4030,6 +4030,7 @@ fn assert_scoped_reload_matches_the_shard(
     scoped: &[LiveBlockEntry],
 ) {
     let scoped_visits = LAST_MODEL_WALK_VISITS.with(std::cell::Cell::get);
+    let scoped_entries = bucket_scoped_model_entries();
     let project = |entries: &[LiveBlockEntry]| {
         let mut facts = entries
             .iter()
@@ -4059,6 +4060,7 @@ fn assert_scoped_reload_matches_the_shard(
         "bucket {routing_bucket}: the reload from its own objects differs from a walk of the shard"
     );
     LAST_MODEL_WALK_VISITS.with(|last| last.set(scoped_visits));
+    BUCKET_SCOPED_MODEL_ENTRIES.store(scoped_entries, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Complete an owned checkpoint before memory-only release markers leave its stored form.
