@@ -24,10 +24,11 @@ fn control_api_reads_block_and_index_streams() {
         },
     });
 
+    // Slab ids are allocated starting at 1, not 0 -- a fresh store's first physical slab is 1.
     let block = engine.read_stream(StreamReadRequest {
         shard_id: 1,
         stream_kind: StreamKind::Block,
-        block_slab_id: 0,
+        block_slab_id: 1,
         offset: 0,
         size: 12,
     });
@@ -36,7 +37,7 @@ fn control_api_reads_block_and_index_streams() {
     let index = engine.read_stream(StreamReadRequest {
         shard_id: 1,
         stream_kind: StreamKind::Index,
-        block_slab_id: 0,
+        block_slab_id: 1,
         offset: 0,
         size: 32,
     });
@@ -46,7 +47,7 @@ fn control_api_reads_block_and_index_streams() {
     let scan = engine.scan_stream(ScanStreamRequest {
         shard_id: 1,
         stream_kind: StreamKind::Block,
-        block_slab_id: 0,
+        block_slab_id: 1,
         start_offset: 0,
         end_offset: 12,
         max_bytes: 12,
@@ -57,7 +58,7 @@ fn control_api_reads_block_and_index_streams() {
     let invalid = engine.scan_stream(ScanStreamRequest {
         shard_id: 1,
         stream_kind: StreamKind::Block,
-        block_slab_id: 0,
+        block_slab_id: 1,
         start_offset: 12,
         end_offset: 1,
         max_bytes: 12,
