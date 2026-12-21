@@ -24,6 +24,14 @@ import temporalstore.v1.{
   * metaserver's admin HTTP endpoint (`POST /tables`). The three layout settings say where a new
   * table lives: it spans `shardCount` shards starting at `firstShardId`, each held by
   * `replicaCount` replicas. The defaults suit a single-node deployment.
+  *
+  * `tiledDatasets` and `tileBucketMs` are for the tiled-streaming write path (see
+  * [[TemporalStoreKVStore]] and the module README's "Tiled streaming" section): Chronon's own wire
+  * format (`PutRequest`/`GetRequest`) carries no signal that distinguishes a tiled write from an
+  * untiled one, so the adapter is told out of band which `_STREAMING` dataset names are tiled, and
+  * at what fixed bucket size. [[TemporalStoreConfig.validate]] refuses a `tiledDatasets` entry with
+  * no `tileBucketMs`, eagerly, so a misconfigured deployment fails at startup rather than on first
+  * write.
   */
 final case class TemporalStoreConfig(
     proxyTarget: String,
@@ -35,8 +43,16 @@ final case class TemporalStoreConfig(
     metaAdminToken: Option[String] = None,
     firstShardId: Long = 1L,
     shardCount: Long = 1L,
-    replicaCount: Long = 1L
-)
+    replicaCount: Long = 1L,
+    tileBucketMs: Option[Long] = None,
+    tiledDatasets: Set[String] = Set.empty
+) {
+
+  /** Eager so a bad combination is caught at construction, not on first use (`TemporalStoreApi`
+    * evaluates `config` outside any `lazy val`, which is what makes this run at `Api` startup).
+    */
+  TemporalStoreConfig.validate(this)
+}
 
 object TemporalStoreConfig {
   val ProxyTargetKey = "temporalstore.proxy.target"
@@ -49,6 +65,18 @@ object TemporalStoreConfig {
   val FirstShardIdKey = "temporalstore.table.first.shard.id"
   val ShardCountKey = "temporalstore.table.shard.count"
   val ReplicaCountKey = "temporalstore.table.replica.count"
+
+  /** A single, fixed, per-deployment bucket size (milliseconds) for every tiled streaming dataset.
+    * There is no per-`GroupBy` resolution lookup: see the module README's "Tiled streaming"
+    * section for why a fixed size is wrong for a `GroupBy` whose natural tile resolution differs
+    * from it, and why this milestone accepts that limitation anyway.
+    */
+  val TileBucketMsKey = "temporalstore.chronon.tile_bucket_ms"
+
+  /** Comma-separated `_STREAMING` dataset names that are tiled. Every other `_STREAMING` dataset is
+    * treated as untiled (a pure, never-overwritten append).
+    */
+  val TiledDatasetsKey = "temporalstore.chronon.tiled_datasets"
 
   /** From the `userConf` map Chronon hands every `Api`. */
   def fromProps(props: Map[String, String]): TemporalStoreConfig = {
@@ -67,8 +95,38 @@ object TemporalStoreConfig {
       metaAdminToken = props.get(MetaAdminTokenKey).filter(_.nonEmpty),
       firstShardId = props.get(FirstShardIdKey).map(_.toLong).getOrElse(defaults.firstShardId),
       shardCount = props.get(ShardCountKey).map(_.toLong).getOrElse(defaults.shardCount),
-      replicaCount = props.get(ReplicaCountKey).map(_.toLong).getOrElse(defaults.replicaCount)
+      replicaCount = props.get(ReplicaCountKey).map(_.toLong).getOrElse(defaults.replicaCount),
+      tileBucketMs = props.get(TileBucketMsKey).map(_.toLong).filter(_ > 0),
+      tiledDatasets = props.get(TiledDatasetsKey).map(parseTiledDatasets).getOrElse(defaults.tiledDatasets)
     )
+  }
+
+  private def parseTiledDatasets(raw: String): Set[String] =
+    raw.split(',').map(_.trim).filter(_.nonEmpty).toSet
+
+  /** Refuses a deployment that names a tiled streaming dataset but gives it no fixed tile size:
+    * every write to that dataset would otherwise silently pick some overwrite granularity, which
+    * is exactly the "quietly stored with the wrong semantics" outcome this adapter avoids
+    * elsewhere. Called eagerly by [[TemporalStoreConfig]]'s own constructor.
+    */
+  def validate(config: TemporalStoreConfig): Unit = {
+    if (config.tiledDatasets.nonEmpty && config.tileBucketMs.isEmpty)
+      throw new IllegalArgumentException(
+        s"$TiledDatasetsKey names tiled streaming dataset(s) (${config.tiledDatasets.mkString(", ")}) " +
+          s"but $TileBucketMsKey is not set. Tiled streaming needs a fixed per-deployment tile " +
+          "bucket size because Chronon's own PutRequest/GetRequest wire format carries no signal " +
+          "distinguishing a tiled write from an untiled one (see the module README's " +
+          "\"Tiled streaming\" section); refusing at startup rather than guessing one."
+      )
+    config.tiledDatasets.find(!_.endsWith(DatasetRouting.StreamingSuffix)).foreach { bad =>
+      throw new IllegalArgumentException(
+        s"$TiledDatasetsKey lists '$bad', which does not end in '${DatasetRouting.StreamingSuffix}'; " +
+          "only a streaming dataset can be tiled"
+      )
+    }
+    config.tileBucketMs.foreach { ms =>
+      if (ms <= 0L) throw new IllegalArgumentException(s"$TileBucketMsKey must be positive, was $ms")
+    }
   }
 }
 
