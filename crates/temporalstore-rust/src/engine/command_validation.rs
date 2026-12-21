@@ -200,6 +200,7 @@ pub(crate) fn command_object_keys(command: &Command) -> CommandObjectKeys {
         | Command::ControlStateIncrement { key, .. }
         | Command::ControlStateIncrementWithOptions { key, .. }
         | Command::ControlStateChangeAdd { key, .. }
+        | Command::ControlStateManagerWrite { key, .. }
         | Command::ControlStateSelectionSet { key, .. } => CommandObjectKeys::one(key.clone()),
         Command::TemporalAggregateIncr {
             key,
@@ -502,6 +503,7 @@ pub(super) fn command_writes_no_block(command: &Command) -> bool {
         command,
         Command::SeenCheck { .. }
             | Command::ControlStateChangeAdd { .. }
+            | Command::ControlStateManagerWrite { .. }
             | Command::ControlStateSelectionSet { .. }
             | Command::BucketTake { .. }
     )
@@ -560,6 +562,7 @@ pub(crate) fn is_write_command(command: &Command) -> bool {
             | Command::ControlStateSet { .. }
             | Command::ControlStateSetAndGet { .. }
             | Command::ControlStateSetAndGetWithOptions { .. }
+            | Command::ControlStateManagerWrite { .. }
             | Command::ControlStateSelectionSet { .. }
             | Command::ContextResourceBlobBegin { .. }
             | Command::ContextResourceBlobAppend { .. }
@@ -827,6 +830,17 @@ pub(super) fn validate_command_preconditions(
                     members.len()
                 ),
             ));
+        }
+        Command::ControlStateManagerWrite { op_type, field_list, .. } => {
+            if op_type != "DEL" {
+                return Err(Status::error(
+                    "invalid_argument",
+                    format!("control-state manager write op {op_type:?} is not known; only DEL is implemented"),
+                ));
+            }
+            if field_list.is_empty() {
+                return Err(Status::error("invalid_argument", "field list is empty"));
+            }
         }
         Command::SetScan { .. } | Command::ZSetScan { .. } => {
             if let Some(status) = scan_limit_error(command) {

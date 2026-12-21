@@ -2784,6 +2784,21 @@ impl TemporalEngine {
                 // The counter's RESULTING value at one bucket. Installing a result twice is the same
                 // result; replaying an increment twice is not, which is the whole reason the record
                 // carries the total rather than the delta.
+                "control_counter" if item.deleted => {
+                    #[cfg(test)]
+                    if super::execute_on_shard::REPLAY_IGNORES_CONTROL_REMOVAL.with(|cell| cell.get()) {
+                        return true;
+                    }
+                    // A bucket removed by a manager DEL. Removing an absent bucket is the same
+                    // series, which is what lets the record replay more than once.
+                    let Some(Ok(bucket_ms)) = item.element_name.as_deref().map(str::parse::<u64>) else {
+                        return false;
+                    };
+                    if let Some(series) = shard.control_state_mut().get_mut(&item.object_key[..]) {
+                        series.remove(&bucket_ms);
+                    }
+                    true
+                }
                 "control_counter" => {
                     let (Some(bytes), Some(element_name)) = (item.value.as_ref(), item.element_name.clone())
                     else {

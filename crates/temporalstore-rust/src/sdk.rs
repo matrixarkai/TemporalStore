@@ -1156,6 +1156,12 @@ pub fn sdk_command_to_types(command: v1::Command) -> Result<types::Command, Toni
             key: command.key,
             member: command.member,
         },
+        v1::command::Kind::ControlStateManagerWrite(command) => types::Command::ControlStateManagerWrite {
+            key: command.key,
+            op_type: command.op_type,
+            field_list: command.field_list,
+            is_distinct: command.is_distinct,
+        },
         v1::command::Kind::ControlStateChangeAdd(command) => {
             types::Command::ControlStateChangeAdd {
                 key: command.key,

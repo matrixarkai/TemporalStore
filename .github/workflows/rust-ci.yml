@@ -5948,6 +5948,33 @@ jobs:
               || { echo "::error::$t did not pass"; exit 1; }
           done
 
+      - name: cargo test (the manager delete is durable, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # A manager DEL stages one removal per bucket and a replay removes it again. The plant makes
+          # the replay ignore the removal: the deleted bucket must come back under it, and stay gone
+          # without it, so the reopen tests below cannot pass by reading the live series. Pinned by
+          # exact name.
+          for t in \
+            engine::tests::the_manager_del_op_removes_named_entries_durably::del_removes_the_named_entries_and_leaves_the_rest \
+            engine::tests::the_manager_del_op_removes_named_entries_durably::del_survives_a_crash_and_a_reopen \
+            engine::tests::the_manager_del_op_removes_named_entries_durably::a_replay_that_ignores_the_removal_brings_the_deleted_bucket_back \
+            engine::tests::the_manager_del_op_removes_named_entries_durably::a_delete_before_a_dump_and_a_delete_after_one_both_survive_a_reopen \
+            engine::tests::the_manager_del_op_removes_named_entries_durably::a_delete_writes_the_same_bytes_whatever_the_size_of_the_series \
+            engine::tests::the_manager_del_op_removes_named_entries_durably::the_manager_write_is_a_protobuf_message_and_comes_back_field_for_field \
+            engine::tests::the_manager_del_op_removes_named_entries_durably::an_unknown_op_and_an_empty_field_list_are_refused
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-manager-del.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-manager-del.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -q 'test result: ok. 1 passed' /tmp/pin-manager-del.log \
+              || { echo "::error::$t did not pass"; exit 1; }
+          done
+
       - name: cargo test (capped maintenance holds do not grow with the store, hard gate)
         timeout-minutes: 20
         run: |
