@@ -375,6 +375,8 @@ impl ProxyService {
             }
         };
         if queries.is_empty() {
+            // Nothing to route, but the request is still admitted (namespace, account, in-flight) like any other.
+            let _admitted = self.admit_relay(&namespace, &[])?;
             return Ok(answer(Vec::new(), 0));
         }
         let routing = queries.iter().map(relay_routing).collect::<Result<Vec<_>, _>>()?;

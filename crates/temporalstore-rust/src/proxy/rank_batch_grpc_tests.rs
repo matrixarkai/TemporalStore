@@ -83,8 +83,12 @@ struct Fixture {
 
 impl Fixture {
     async fn send(&mut self, command: Command) -> v1::ProxyStreamEvent {
+        self.send_in("cells", command).await
+    }
+
+    async fn send_in(&mut self, namespace: &str, command: Command) -> v1::ProxyStreamEvent {
         let request = v1::ProxyStreamRequest {
-            namespace_name: "cells".to_owned(),
+            namespace_name: namespace.to_owned(),
             table_name: "ranked".to_owned(),
             kind: Some(v1::proxy_stream_request::Kind::Execute(v1::ExecuteRequest {
                 command: crate::shared_store::command_to_sdk_proto(&command),
@@ -240,6 +244,13 @@ async fn a_rank_batch_routes_each_query_by_its_own_key_and_answers_in_request_or
     assert_eq!(response.result_kind, v1::CommandResultKind::WindowReduceRankings as i32);
     assert!(response.rankings.is_empty());
     assert_eq!(fixture.served().len(), 6, "an empty batch must not reach a datanode");
+
+    // Nothing to route is not nothing to admit: an empty batch with no namespace is refused like any other request.
+    let refused = fixture.send_in("", batch_of(&[])).await;
+    let status = refused.status.unwrap();
+    assert!(!status.ok);
+    assert_eq!(status.code, "invalid_request");
+    assert!(refused.execute.is_none());
 }
 
 #[tokio::test]
