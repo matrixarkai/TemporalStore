@@ -277,3 +277,70 @@ fn latency_and_throughput_table_by_corpus_and_thread_count() {
         }
     }
 }
+
+/// RAFT WRITE LATENCY, LOCAL DURABILITY ONLY: what one write costs on the leader of a three-node shard whose
+/// write-ahead log syncs before the write is acknowledged (the default), at 1, 4 and 16 writer threads.
+///
+/// In process, with no network: the leader appends to its own log, syncs it and applies. That is the local
+/// durability cost of a write and nothing more -- it does not include a replication round trip to a follower, so it
+/// is a floor for a replicated write, not a prediction of one.
+///
+/// One measured run on a shared box, 4,000 writes of 128 bytes per cell, two rounds interleaved, other sessions'
+/// build and test load at about 100-190% CPU. Latency in microseconds:
+///
+/// | threads | round 1: qps / p50 / p99 / max   | round 2: qps / p50 / p99 / max   |
+/// |---------|----------------------------------|----------------------------------|
+/// | 1       | 212 / 2714 / 11504 / 25625       | 384 / 2468 / 4311 / 12963        |
+/// | 4       | 377 / 9781 / 26690 / 105577      | 815 / 4513 / 10227 / 18898       |
+/// | 16      | 936 / 5468 / 147275 / 282941     | 902 / 5575 / 150689 / 456099     |
+///
+/// The 16-thread row is the reliable one: both rounds agree (p99 near 150 ms, 900-940 writes a second). The 1- and
+/// 4-thread rows moved about 2x between rounds with the competing load, so quote them as a range, not a number.
+///
+///   cargo test --release --lib raft_write_latency_by_thread_count -- --ignored --nocapture --test-threads=1
+#[test]
+#[ignore = "measurement: run with --release --ignored --nocapture"]
+fn raft_write_latency_by_thread_count() {
+    use crate::raft::{RaftCluster, RaftConfig};
+    const WRITES: u64 = 4_000;
+    for threads in [1u64, 4, 16] {
+        let dir = tempfile::tempdir().unwrap();
+        let cluster = Arc::new(
+            RaftCluster::new_single_shard_with_wal(dir.path(), 1, [1, 2, 3], RaftConfig::default()).expect("cluster"),
+        );
+        cluster.set_local_node_id(1);
+        // The first append creates the log file and syncs its directory, a one-off that is not a write's cost.
+        cluster
+            .propose(Command::StringSet { key: "warmup".into(), value: b"warmup".to_vec() })
+            .expect("warmup propose");
+        let each = WRITES / threads;
+        let started = Instant::now();
+        let handles: Vec<_> = (0..threads)
+            .map(|thread| {
+                let cluster = Arc::clone(&cluster);
+                std::thread::spawn(move || {
+                    let mut times = Vec::with_capacity(each as usize);
+                    for index in 0..each {
+                        let at = Instant::now();
+                        cluster
+                            .propose(Command::StringSet { key: format!("w-{thread:03}-{index:07}"), value: vec![7u8; 128] })
+                            .expect("propose");
+                        times.push(at.elapsed().as_secs_f64() * 1e6);
+                    }
+                    times
+                })
+            })
+            .collect();
+        let times: Vec<f64> = handles.into_iter().flat_map(|handle| handle.join().expect("writer")).collect();
+        let seconds = started.elapsed().as_secs_f64();
+        let done = times.len() as u64;
+        latency_and_throughput_row(
+            "raft_write_128B",
+            "wal_sync=on,local_leader_no_network",
+            threads as usize,
+            done as f64 / seconds,
+            times,
+            (done, done),
+        );
+    }
+}
