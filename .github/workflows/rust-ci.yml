@@ -3470,6 +3470,25 @@ jobs:
             [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ] || { echo "::error::$t did not pass"; exit 1; }
           done
 
+      - name: cargo test (an entity value is served to 16 KiB, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          # An entity value up to 16 KiB is stored and served; one byte past it is refused. Pinned by exact name; a filter that matches nothing exits
+          # 0, so the count is asserted too.
+          for t in \
+            engine::tests::an_entity_value_is_served_to_sixteen_kib_and_refused_past_it::an_entity_value_is_served_to_sixteen_kib_and_refused_past_it
+          do
+            CARGO_TERM_COLOR=never cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/pin-wrc-ent.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-wrc-ent.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -Fxq "test $t ... ok" /tmp/pin-wrc-ent.log || { echo "::error::$t did not pass"; exit 1; }
+          done
+
       - name: cargo test (collection leaves the heap trim to the trimmer thread, hard gate)
         timeout-minutes: 30
         run: |
