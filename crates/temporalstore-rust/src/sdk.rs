@@ -903,6 +903,33 @@ pub fn sdk_command_to_types(command: v1::Command) -> Result<types::Command, Toni
                 ttl_ms: command.ttl_ms,
             }
         }
+        v1::command::Kind::TemporalAggregateIncr(command) => {
+            let op = match v1::TemporalAggregateOp::try_from(command.op) {
+                Ok(v1::TemporalAggregateOp::Count) => types::TemporalAggregateOp::Count,
+                Ok(v1::TemporalAggregateOp::Sum) => types::TemporalAggregateOp::Sum,
+                Ok(v1::TemporalAggregateOp::Min) => types::TemporalAggregateOp::Min,
+                Ok(v1::TemporalAggregateOp::Max) => types::TemporalAggregateOp::Max,
+                _ => {
+                    return Err(TonicStatus::invalid_argument(
+                        "temporal aggregate op is missing or unknown",
+                    ))
+                }
+            };
+            types::Command::TemporalAggregateIncr {
+                key: command.key,
+                metric: command.metric,
+                dimensions: command
+                    .dimensions
+                    .into_iter()
+                    .map(|dimension| (dimension.name, dimension.value))
+                    .collect(),
+                timestamp_ms: command.timestamp_ms,
+                bucket_width_ms: command.bucket_width_ms,
+                value: command.value,
+                op,
+                ttl_ms: command.ttl_ms,
+            }
+        }
         v1::command::Kind::ControlStateChangeAdd(command) => {
             types::Command::ControlStateChangeAdd {
                 key: command.key,

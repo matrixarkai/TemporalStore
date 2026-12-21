@@ -6636,6 +6636,33 @@ pub(crate) fn command_to_sdk_proto(command: &Command) -> Option<v1::Command> {
                 ttl_ms: *ttl_ms,
             },
         ),
+        Command::TemporalAggregateIncr {
+            key,
+            metric,
+            dimensions,
+            timestamp_ms,
+            bucket_width_ms,
+            value,
+            op,
+            ttl_ms,
+        } => v1::command::Kind::TemporalAggregateIncr(v1::TemporalAggregateIncr {
+            key: key.clone(),
+            metric: metric.clone(),
+            dimensions: dimensions
+                .iter()
+                .map(|(n, v)| v1::TemporalAggregateDimension { name: n.clone(), value: v.clone() })
+                .collect(),
+            timestamp_ms: *timestamp_ms,
+            bucket_width_ms: *bucket_width_ms,
+            value: *value,
+            op: match op {
+                crate::types::TemporalAggregateOp::Count => v1::TemporalAggregateOp::Count,
+                crate::types::TemporalAggregateOp::Sum => v1::TemporalAggregateOp::Sum,
+                crate::types::TemporalAggregateOp::Min => v1::TemporalAggregateOp::Min,
+                crate::types::TemporalAggregateOp::Max => v1::TemporalAggregateOp::Max,
+            } as i32,
+            ttl_ms: *ttl_ms,
+        }),
         Command::ControlStateChangeAdd {
             key,
             timestamp_ms,

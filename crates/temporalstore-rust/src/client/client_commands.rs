@@ -113,6 +113,8 @@ pub(super) fn command_key(command: &Command) -> Option<&str> {
         | Command::SequenceQuery { key, .. }
         | Command::WindowReduceRank { key, .. }
         | Command::ControlStateIncrement { key, .. }
+        | Command::TemporalAggregateIncr { key, .. }
+        | Command::TemporalAggregateQuery { key, .. }
         | Command::ControlStateIncrementWithOptions { key, .. }
         | Command::ControlStateChangeAdd { key, .. }
         | Command::ControlStateCount { key, .. }

@@ -805,3 +805,5 @@ mod the_newest_children_are_read_without_decoding_the_rest;
 mod the_manager_names_a_bucket_by_its_start_and_reads_the_distinct_store;
 #[path = "tests/a_bucketed_index_ref_is_isolated_from_the_untagged_series.rs"]
 mod a_bucketed_index_ref_is_isolated_from_the_untagged_series;
+#[path = "tests/a_temporal_aggregate_bucket_folds_under_its_own_op.rs"]
+mod a_temporal_aggregate_bucket_folds_under_its_own_op;

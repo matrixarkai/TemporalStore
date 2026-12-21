@@ -1791,9 +1791,53 @@ pub struct ZSetScoredMember {
     pub score: f64,
 }
 
+/// How a temporal-aggregate bucket folds repeated writes. COUNT and SUM overflow-check like `StringIncrBy`; MIN and MAX compare against the
+/// bucket's current value (absent reads as the written value itself, so the first write to a
+/// bucket always lands).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TemporalAggregateOp {
+    Count,
+    Sum,
+    Min,
+    Max,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Command {
+    /// Fold `value` into one bucket of a dimensioned metric series: `(metric, dimensions,
+    /// bucket_width_ms)` names the series, `timestamp_ms` picks the bucket by truncation, and
+    /// `op` says how repeated writes to the same bucket combine. Answers the bucket's resulting
+    /// value and the bucket's own start. `dimensions` order does not matter: the series name
+    /// sorts them.
+    TemporalAggregateIncr {
+        key: String,
+        metric: String,
+        #[serde(default)]
+        dimensions: Vec<(String, String)>,
+        timestamp_ms: u64,
+        bucket_width_ms: u64,
+        value: i64,
+        op: TemporalAggregateOp,
+        #[serde(default)]
+        ttl_ms: Option<u64>,
+    },
+    /// Folds every bucket of one series in `[start_ms, end_ms)` under `op`, answering one value.
+    /// Bounded at `TEMPORAL_AGGREGATE_MAX_BUCKETS` buckets scanned (oldest first): a window
+    /// wider than that answers from its first `TEMPORAL_AGGREGATE_MAX_BUCKETS` buckets alone and
+    /// says so in `truncated`, rather than folding a response of unbounded size.
+    TemporalAggregateQuery {
+        key: String,
+        metric: String,
+        #[serde(default)]
+        dimensions: Vec<(String, String)>,
+        bucket_width_ms: u64,
+        start_ms: u64,
+        end_ms: u64,
+        op: TemporalAggregateOp,
+    },
+
     /// Appended by a leader when it takes office, and applied as nothing.
     ///
     /// A leader may not conclude that entries from an earlier term are committed just because a
@@ -3423,6 +3467,16 @@ mod response_values {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CommandResponse {
+    /// Answer to a temporal-aggregate command: the one folded value, the bucket it names (for
+    /// Incr; zero for Query), and whether a Query's window held more buckets than were scanned.
+    TemporalAggregate {
+        value: i64,
+        bucket_start_ms: u64,
+        has_value: bool,
+        #[serde(default)]
+        truncated: bool,
+    },
+
     Empty,
     Bytes {
         /// Encoded as a msgpack BYTE STRING, not an array of integers.

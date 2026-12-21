@@ -3206,6 +3206,29 @@ jobs:
             -- --test-threads=1 2>&1 | tee /tmp/storage-tick-isolation.log
           grep -q 'test result: ok\. 7 passed; 0 failed;' /tmp/storage-tick-isolation.log
 
+      - name: cargo test (a temporal-aggregate bucket folds under its own op and survives a reopen, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          # A temporal-aggregate write is a protobuf record that replays after a reopen, folds under its own op, refuses an overflowing sum, and a query window is bounded. Pinned by exact name; a filter that matches nothing exits
+          # 0, so the count is asserted too.
+          for t in \
+            engine::tests::a_temporal_aggregate_bucket_folds_under_its_own_op::a_bucket_folds_under_its_own_op_regardless_of_dimension_order \
+            engine::tests::a_temporal_aggregate_bucket_folds_under_its_own_op::a_query_window_past_the_bound_is_truncated_not_grown \
+            engine::tests::a_temporal_aggregate_bucket_folds_under_its_own_op::an_overflowing_sum_leaves_the_bucket_untouched \
+            engine::tests::a_temporal_aggregate_bucket_folds_under_its_own_op::an_incr_is_a_protobuf_message_and_comes_back_field_for_field \
+            engine::tests::a_temporal_aggregate_bucket_folds_under_its_own_op::every_bucket_written_is_read_back_after_a_reopen
+          do
+            CARGO_TERM_COLOR=never cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/pin-wrc-ta.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-wrc-ta.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -Fxq "test $t ... ok" /tmp/pin-wrc-ta.log || { echo "::error::$t did not pass"; exit 1; }
+          done
+
       - name: cargo test (typed key-state records, hard gate)
         timeout-minutes: 30
         run: |

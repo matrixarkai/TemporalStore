@@ -631,6 +631,7 @@ message Command {
     WindowReduceRank window_reduce_rank = 139;
     WindowReduceFanInRank window_reduce_fan_in_rank = 138;
     WindowReduceRankBatch window_reduce_rank_batch = 140;
+    TemporalAggregateIncr temporal_aggregate_incr = 89;
   }
 }
 
@@ -1550,6 +1551,31 @@ message ControlStateIncrementWithOptions {
   int64 amount = 3;
   optional uint64 precision_ms = 4;
   optional uint64 ttl_ms = 5;
+}
+
+// How a temporal-aggregate bucket folds a repeated write. UNSPECIFIED is refused by name.
+enum TemporalAggregateOp {
+  TEMPORAL_AGGREGATE_OP_UNSPECIFIED = 0;
+  TEMPORAL_AGGREGATE_OP_COUNT = 1;
+  TEMPORAL_AGGREGATE_OP_SUM = 2;
+  TEMPORAL_AGGREGATE_OP_MIN = 3;
+  TEMPORAL_AGGREGATE_OP_MAX = 4;
+}
+
+message TemporalAggregateDimension {
+  string name = 1;
+  string value = 2;
+}
+
+message TemporalAggregateIncr {
+  string key = 1;
+  string metric = 2;
+  repeated TemporalAggregateDimension dimensions = 3;
+  uint64 timestamp_ms = 4;
+  uint64 bucket_width_ms = 5;
+  int64 value = 6;
+  TemporalAggregateOp op = 7;
+  optional uint64 ttl_ms = 8;
 }
 
 message ControlStateChangeAdd {
