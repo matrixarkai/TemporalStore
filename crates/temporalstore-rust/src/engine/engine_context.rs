@@ -77,6 +77,26 @@ pub(super) fn context_index_key(
     format!("ctxidx:{tenant_hash}:{index_name}:{index_value_hash}:{scope_hash}")
 }
 
+/// The compact, time-bucketed index key: one series per bucket instead of one series for the
+/// whole index. `time_bucket_ms == 0` is the untagged series above, byte-for-byte what every
+/// record written before this existed used -- so an old key is never renamed by this field
+/// existing.
+pub(super) fn context_index_bucketed_key(
+    tenant_hash: u64,
+    index_name: &str,
+    index_value_hash: u64,
+    scope_hash: u64,
+    time_bucket_ms: u64,
+) -> String {
+    if time_bucket_ms == 0 {
+        context_index_key(tenant_hash, index_name, index_value_hash, scope_hash)
+    } else {
+        format!(
+            "ctxidx2:{tenant_hash}:{index_name}:{index_value_hash}:{scope_hash}:{time_bucket_ms}"
+        )
+    }
+}
+
 pub(super) fn context_index_disabled(
     indexes: &ContextExtractedEventIndexes,
     index: InternalContextIndex,

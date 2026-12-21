@@ -636,7 +636,7 @@ fn recovery_validates_all_timestamped_kv_block_families() {
         engine
             .execute(ExecuteRequest {
                 shard_id: 1,
-                command: Command::ContextWriteIndexRef {
+                command: Command::ContextWriteIndexRef { time_bucket_ms: 0,
                     tenant_hash: 44,
                     index_name: "actor".to_string(),
                     index_value_hash: 77,

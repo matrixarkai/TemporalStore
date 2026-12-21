@@ -326,7 +326,7 @@ fn every_adopted_context_map_holds_the_block_index_own_key() {
                 first_write_only: false,
                 cold_storage: false,
             },
-            Command::ContextWriteIndexRef {
+            Command::ContextWriteIndexRef { time_bucket_ms: 0,
                 tenant_hash: TENANT,
                 index_name: "kind".to_string(),
                 index_value_hash: 200 + node,

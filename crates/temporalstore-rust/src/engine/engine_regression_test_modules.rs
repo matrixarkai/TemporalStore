@@ -809,3 +809,5 @@ mod an_entity_value_is_served_to_sixteen_kib_and_refused_past_it;
 mod the_newest_children_are_read_without_decoding_the_rest;
 #[path = "tests/the_manager_names_a_bucket_by_its_start_and_reads_the_distinct_store.rs"]
 mod the_manager_names_a_bucket_by_its_start_and_reads_the_distinct_store;
+#[path = "tests/a_bucketed_index_ref_is_isolated_from_the_untagged_series.rs"]
+mod a_bucketed_index_ref_is_isolated_from_the_untagged_series;

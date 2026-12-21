@@ -6457,9 +6457,15 @@ pub(crate) fn execute_on_shard(
             scope_hash,
             event_time_ms,
             index_ref,
+            time_bucket_ms,
         } => {
-            let object_key =
-                context_index_key(tenant_hash, &index_name, index_value_hash, scope_hash);
+            let object_key = context_index_bucketed_key(
+                tenant_hash,
+                &index_name,
+                index_value_hash,
+                scope_hash,
+                time_bucket_ms,
+            );
             mutated |= drop_if_expired(cache, shard_id, shard, &object_key);
             let timeline_key = context_timeline_key(event_time_ms, index_ref.event_id_hash);
             let value = context_bytes(&index_ref);
@@ -6504,9 +6510,15 @@ pub(crate) fn execute_on_shard(
             start_time_ms,
             end_time_ms,
             limit,
+            time_bucket_ms,
         } => {
-            let object_key =
-                context_index_key(tenant_hash, &index_name, index_value_hash, scope_hash);
+            let object_key = context_index_bucketed_key(
+                tenant_hash,
+                &index_name,
+                index_value_hash,
+                scope_hash,
+                time_bucket_ms,
+            );
             // An expired key is hidden (no refs, as a missing key answers), not removed.
             let hidden = expired_now(shard, &object_key);
             let refs = shard

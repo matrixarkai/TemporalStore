@@ -2620,6 +2620,13 @@ pub enum Command {
         scope_hash: u64,
         event_time_ms: u64,
         index_ref: ContextIndexRef,
+        /// Compact, time-bucketed index storage, mirroring the other implementation's
+        /// `IndexStorageKey(... , time_bucket_ms)`. Zero (the default, and every record written
+        /// before this field existed) is the single untagged series this command has always kept;
+        /// a non-zero value files the ref into one compact series per bucket instead, so a query
+        /// naming the same bucket reads only that bucket's refs rather than the whole index.
+        #[serde(default)]
+        time_bucket_ms: u64,
     },
     ContextQueryIndex {
         tenant_hash: u64,
@@ -2631,6 +2638,9 @@ pub enum Command {
         end_time_ms: u64,
         #[serde(default)]
         limit: Option<usize>,
+        /// Reads the one bucket's compact series. Zero reads the untagged series, as before.
+        #[serde(default)]
+        time_bucket_ms: u64,
     },
     ContextQueryIndexIntersection {
         tenant_hash: u64,
