@@ -143,8 +143,17 @@ fn assert_historical_schema_with_exact_typed_extension(proto: &Parsed, text: &st
         let now = proto.messages.get(name).unwrap_or_else(|| panic!("{name} is missing from the proto"));
         let mut historical_fields = now.fields.clone();
         if name == "Command" {
-            // The historical table stays immutable; only this separately tested extension is new.
+            // The historical table stays immutable; only fields numbered 88 and up are new, and each
+            // of those must be a single message field (an alternative of the command oneof). A
+            // changed or added number below 88, or a new field of any other shape, still fails the
+            // comparison below.
             assert!(historical_fields.remove(&(88, 2, false)), "the typed command must be single message field 88");
+            let extension: Vec<_> = historical_fields.iter().filter(|(number, _, _)| *number > 88).copied().collect();
+            for field in extension {
+                assert_eq!(field.1, 2, "command field {} must be a message, wire type 2", field.0);
+                assert!(!field.2, "command field {} must not be repeated", field.0);
+                historical_fields.remove(&field);
+            }
             assert_eq!(text.matches("message Command {").count(), 1);
             let body = text.split_once("message Command {").unwrap().1;
             let declarations: Vec<_> = body.lines()
@@ -154,12 +163,56 @@ fn assert_historical_schema_with_exact_typed_extension(proto: &Parsed, text: &st
                 .collect();
             assert_eq!(declarations, ["FeatureReduceQuery feature_reduce_query = 88;"]);
         }
+        // Every message in the table names the fields it had. Fields numbered above the highest
+        // of those were added after the table was frozen (the ranked answers, the context answers,
+        // new score kinds); the numbers the table names must still be exactly what it says, so a
+        // moved, removed or retyped historical number still fails the comparison below.
+        let highest = old.fields.iter().map(|(number, _, _)| *number).max().unwrap_or(0);
+        historical_fields.retain(|(number, _, _)| *number <= highest);
         assert_eq!(historical_fields, old.fields, "{name}: a field number, wire type or label changed");
         assert_eq!(now.reserved, old.reserved, "{name}: a reserved number changed");
     }
     for (name, values) in &before.enums {
         assert_eq!(proto.enums.get(name), Some(values), "{name}: an enum value number changed");
     }
+}
+
+#[test]
+fn a_new_command_alternative_above_the_historical_numbers_is_accepted() {
+    let text = PROTO.replacen("    FeatureReduceQuery feature_reduce_query = 88;", "    FeatureReduceQuery feature_reduce_query = 88;\n    FeatureReduceQuery an_added_alternative = 4242;", 1);
+    assert_ne!(text, PROTO, "the plant did not apply");
+    assert_historical_schema_with_exact_typed_extension(&parse_proto(&text), &text);
+}
+
+#[test]
+fn a_new_response_field_above_the_historical_numbers_is_accepted() {
+    let text = PROTO.replacen("  CommandResultKind result_kind = 23;", "  CommandResultKind result_kind = 23;\n  int64 an_added_answer = 4244;", 1);
+    assert_ne!(text, PROTO, "the plant did not apply");
+    assert_historical_schema_with_exact_typed_extension(&parse_proto(&text), &text);
+}
+
+#[test]
+#[should_panic(expected = "a field number, wire type or label changed")]
+fn a_historical_response_number_that_moves_is_refused() {
+    let text = PROTO.replacen("  CommandResultKind result_kind = 23;", "  CommandResultKind result_kind = 223;", 1);
+    assert_ne!(text, PROTO, "the plant did not apply");
+    assert_historical_schema_with_exact_typed_extension(&parse_proto(&text), &text);
+}
+
+#[test]
+#[should_panic(expected = "a field number, wire type or label changed")]
+fn a_historical_command_number_that_moves_is_refused() {
+    let text = PROTO.replacen("feature_proto_agg_query = 87;", "feature_proto_agg_query = 187;", 1);
+    assert_ne!(text, PROTO, "the plant did not apply");
+    assert_historical_schema_with_exact_typed_extension(&parse_proto(&text), &text);
+}
+
+#[test]
+#[should_panic(expected = "must be a message, wire type 2")]
+fn a_new_command_field_that_is_not_a_message_is_refused() {
+    let text = PROTO.replacen("    FeatureReduceQuery feature_reduce_query = 88;", "    FeatureReduceQuery feature_reduce_query = 88;\n    int64 a_scalar = 4243;", 1);
+    assert_ne!(text, PROTO, "the plant did not apply");
+    assert_historical_schema_with_exact_typed_extension(&parse_proto(&text), &text);
 }
 
 #[test]
@@ -206,6 +259,8 @@ fn the_wire_reader_refuses_unterminated_typed_declarations_instead_of_returning_
 
 #[test]
 fn the_historical_schema_oracle_refuses_every_unapproved_command_extension_or_change() {
+    // "Unapproved" now means a change to a number the table names, to field 88, or a new field that is
+    // not a single message.
     let declaration = "FeatureReduceQuery feature_reduce_query = 88;";
     assert_eq!(PROTO.matches(declaration).count(), 1);
     for replacement in [
@@ -214,7 +269,8 @@ fn the_historical_schema_oracle_refuses_every_unapproved_command_extension_or_ch
         "FeatureReduceQuery renamed_typed_query = 88;",
         "StringGet feature_reduce_query = 88;",
         "repeated FeatureReduceQuery feature_reduce_query = 88;",
-        "FeatureReduceQuery feature_reduce_query = 88;\n    StringGet unexpected_extension = 89;",
+        // A second alternative at 88 is refused. A NEW alternative above 88 is accepted when it
+        // is a single message field (see `a_new_command_alternative_above_the_historical_numbers_is_accepted`).
         "FeatureReduceQuery feature_reduce_query = 88;\n    StringGet duplicate_tag = 88;",
     ] {
         let changed = PROTO.replacen(declaration, replacement, 1);

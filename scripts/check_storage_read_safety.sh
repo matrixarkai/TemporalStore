@@ -754,6 +754,11 @@ for t in \
   sdk::window_reduce_wire_tests::the_oneof_field_numbers_of_the_two_commands_are_69_and_75_under_their_new_names \
   sdk::window_reduce_wire_tests::every_golden_command_value_sets_the_fields_it_states_and_together_they_cover_every_declared_field \
   sdk::window_reduce_wire_tests::the_command_proto_field_numbers_wire_types_labels_and_enum_values_are_those_it_had_before \
+  sdk::window_reduce_wire_tests::a_new_command_alternative_above_the_historical_numbers_is_accepted \
+  sdk::window_reduce_wire_tests::a_historical_command_number_that_moves_is_refused \
+  sdk::window_reduce_wire_tests::a_new_command_field_that_is_not_a_message_is_refused \
+  sdk::window_reduce_wire_tests::a_new_response_field_above_the_historical_numbers_is_accepted \
+  sdk::window_reduce_wire_tests::a_historical_response_number_that_moves_is_refused \
   sdk::window_reduce_wire_tests::the_command_proto_names_no_cell_rollup_or_cell_remove_and_no_snapshot_count_field \
   engine::window::tests::a_range_stops_at_its_cap_newest_first_and_a_newest_n_is_not_capped_by_it \
   engine::window::tests::a_window_is_resolved_against_the_clock_and_the_anchor_it_names \
