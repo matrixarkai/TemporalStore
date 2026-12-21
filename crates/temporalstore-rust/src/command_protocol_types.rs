@@ -660,6 +660,9 @@ pub enum ControlStateFamily {
     Selection,
 }
 
+/// The longest last value a change-counting write accepts.
+pub const CONTROL_STATE_CHANGE_VALUE_MAX_BYTES: usize = 4096;
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ControlStateExtremum {
@@ -2390,6 +2393,20 @@ pub enum Command {
     /// Writes the smaller (or larger) of `value` and what the bucket already holds, instead of
     /// adding to it. A bucket that holds nothing takes `value`. The series is the Counter series
     /// the sum writes use, so `ControlStateQuery` with the `min` or `max` verb reads it back.
+    /// Counts a change of value. The key holds the last value it was given (empty means none);
+    /// a write whose value differs from it adds 1 to the bucket and becomes the new last value, a
+    /// write with the same value changes nothing. The last value is capped at
+    /// [`CONTROL_STATE_CHANGE_VALUE_MAX_BYTES`].
+    ControlStateChangeCountWrite {
+        key: String,
+        timestamp_ms: u64,
+        #[serde(with = "crate::bytes_serde")]
+        value: Vec<u8>,
+        #[serde(default)]
+        precision_ms: Option<u64>,
+        #[serde(default)]
+        ttl_ms: Option<u64>,
+    },
     ControlStateExtremumWrite {
         key: String,
         timestamp_ms: u64,
