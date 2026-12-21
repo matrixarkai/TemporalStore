@@ -4,6 +4,7 @@
 //! Part 3 of engine tests, split from engine/engine_regression_tests.rs.
 #![allow(clippy::all)]
 use super::*;
+use crate::engine::product_model::CUT_IN_UTC_FOR_PLANT;
 
 #[test]
 fn control_api_reads_block_and_index_streams() {
@@ -2779,6 +2780,18 @@ fn bucket_store_reports_all_layout_states_and_runtime_flags() {
 fn control_state_set_and_get_with_options_buckets_by_precision() {
     // HSETANDGET conformance: precision floors the write into a single bucket, and
     // the atomic increment-then-read returns the post-increment windowed aggregate.
+    //
+    // Day buckets are cut on the server's LOCAL clock, but this test's window is a UTC
+    // midnight: plant UTC-epoch cutting so the write lands in the window regardless of the
+    // runner's own timezone.
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CUT_IN_UTC_FOR_PLANT.with(|cell| cell.set(false));
+        }
+    }
+    let _reset = Reset;
+    CUT_IN_UTC_FOR_PLANT.with(|cell| cell.set(true));
     let engine = TemporalEngine::default();
     engine.load_shard(1);
     let day = 1_784_851_200_000u64;
@@ -2830,6 +2843,18 @@ fn control_state_set_and_get_with_options_buckets_by_precision() {
 fn control_state_set_and_get_with_options_is_idempotent_on_uuid_replay() {
     // At-least-once queue replay: the same uuid within the dedup window must not
     // double-count, and must return the current windowed aggregate unchanged.
+    //
+    // Day buckets are cut on the server's LOCAL clock, but this test's window is a UTC
+    // midnight: plant UTC-epoch cutting so the write lands in the window regardless of the
+    // runner's own timezone.
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CUT_IN_UTC_FOR_PLANT.with(|cell| cell.set(false));
+        }
+    }
+    let _reset = Reset;
+    CUT_IN_UTC_FOR_PLANT.with(|cell| cell.set(true));
     let engine = TemporalEngine::default();
     engine.load_shard(1);
     let day = 1_784_851_200_000u64;
