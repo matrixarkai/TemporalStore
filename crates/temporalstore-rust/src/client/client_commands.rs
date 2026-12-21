@@ -115,6 +115,7 @@ pub(super) fn command_key(command: &Command) -> Option<&str> {
         | Command::ControlStateIncrement { key, .. }
         | Command::TemporalAggregateIncr { key, .. }
         | Command::TemporalAggregateQuery { key, .. }
+        | Command::ControlStateManagerWrite { key, .. }
         | Command::ControlStateIncrementWithOptions { key, .. }
         | Command::ControlStateChangeAdd { key, .. }
         | Command::ControlStateCount { key, .. }

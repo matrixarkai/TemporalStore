@@ -6889,6 +6889,17 @@ pub(crate) fn command_to_sdk_proto(command: &Command) -> Option<v1::Command> {
             key: key.clone(),
             member: member.clone(),
         }),
+        Command::ControlStateManagerWrite {
+            key,
+            op_type,
+            field_list,
+            is_distinct,
+        } => v1::command::Kind::ControlStateManagerWrite(v1::ControlStateManagerWrite {
+            key: key.clone(),
+            op_type: op_type.clone(),
+            field_list: field_list.clone(),
+            is_distinct: *is_distinct,
+        }),
         Command::ControlStateChangeAdd {
             key,
             timestamp_ms,

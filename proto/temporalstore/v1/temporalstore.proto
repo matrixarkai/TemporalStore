@@ -673,6 +673,7 @@ message Command {
     ZSetScore zset_score = 135;
     ListRange list_range = 136;
     SetIsMember set_is_member = 137;
+    ControlStateManagerWrite control_state_manager_write = 150;
   }
 }
 
@@ -2107,6 +2108,15 @@ message ContextNodeContextResult {
   bool overall_summary_exists = 3;
   optional ContextSummaryRecord overall_summary = 4;
   repeated ContextCompressionEventRecord cold_window_summaries = 5;
+}
+
+// A manager write on a control-state series. Only DEL is defined: it removes the named bucket keys
+// (the packed series keys the manager's field list already reads) from the chosen family.
+message ControlStateManagerWrite {
+  string key = 1;
+  string op_type = 2;
+  repeated string field_list = 3;
+  bool is_distinct = 4;
 }
 
 message ControlStateChangeAdd {

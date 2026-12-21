@@ -216,6 +216,30 @@ fn stage_element_name_outcome(
     });
 }
 
+/// A named element REMOVED from an object, staged so a replay removes it too. The same item shape as
+/// `stage_element_name_outcome` with `deleted` set and no value: the one flag every element kind
+/// already carries for a removal, so no new outcome kind and no new wire field.
+fn stage_element_removed_outcome(
+    shard_id: ShardId,
+    kind: &str,
+    object_key: &str,
+    element_name: String,
+    routing_bucket: u32,
+) {
+    super::block_in_wal::stage_outcome(crate::wal::WalOutcomeItem {
+        kind: kind.into(),
+        object_key: object_key.to_string(),
+        element_name: Some(element_name),
+        object_id: stable_block_object_id(shard_id, kind, object_key),
+        routing_bucket,
+        address: None,
+        value: None,
+        ttl: None,
+        deleted: true,
+        meta: false,
+    });
+}
+
 fn stage_meta_outcome(
     shard_id: ShardId,
     kind: &str,
@@ -238,6 +262,13 @@ fn stage_meta_outcome(
         deleted,
         meta: true,
     });
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Planted: a replay installs a removed control-state bucket as a no-op, so a manager DEL that
+    /// only reached the log is undone by the reopen.
+    pub(crate) static REPLAY_IGNORES_CONTROL_REMOVAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -5818,6 +5849,48 @@ pub(crate) fn execute_on_shard(
                 is_distinct,
             );
             CommandResponse::HashEntries { entries }
+        }
+        Command::ControlStateManagerWrite { key, op_type: _, field_list, is_distinct } => {
+            mutated |= drop_if_expired(cache, shard_id, shard, &key);
+            let family = if is_distinct { ControlStateFamily::Distinct } else { ControlStateFamily::Counter };
+            let family_key = control_state_family_key(family, &key);
+            let mut removed_keys = Vec::new();
+            {
+                let series = slot_for_write(shard.control_state_mut(), &family_key);
+                for field in &field_list {
+                    if let Ok(packed_key) = field.parse::<u64>() {
+                        if series.remove(&packed_key).is_some() {
+                            removed_keys.push(packed_key);
+                        }
+                    }
+                }
+            }
+            // The removals as outcomes, so a replay that installs outcomes removes the same
+            // buckets, and the series block is rewritten when it is due. A name that held nothing
+            // stages nothing, so a retry of a delete that already landed writes nothing.
+            for packed_key in &removed_keys {
+                stage_element_removed_outcome(
+                    shard_id,
+                    "control_counter",
+                    &family_key,
+                    packed_key.to_string(),
+                    block_routing_bucket(&family_key, start_routing_bucket, end_routing_bucket),
+                );
+            }
+            if !removed_keys.is_empty() {
+                persist_control_state_block_after_increment(
+                    cache,
+                    block_store,
+                    shard_id,
+                    shard,
+                    &family_key,
+                    start_routing_bucket,
+                    end_routing_bucket,
+                    async_storage,
+                );
+                mutated = true;
+            }
+            CommandResponse::Integer { value: removed_keys.len() as i64 }
         }
         Command::ControlStateDebug {
             key,

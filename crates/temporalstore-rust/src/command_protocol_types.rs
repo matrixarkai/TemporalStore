@@ -2475,6 +2475,19 @@ pub enum Command {
     ControlStateSelectionQuery {
         key: String,
     },
+    /// DEL: removes exact field keys (the packed series keys, as `FIELD_LIST`/`QUERY` on
+    /// `ControlStateManager` already read and write them) from the chosen family's series.
+    /// Mirrors the other implementation's `Manager`/`CPCManager` DEL op. A durable write, unlike
+    /// the read-only `ControlStateManager`, kept separate so the read command's routing and
+    /// validation stay untouched.
+    ControlStateManagerWrite {
+        key: String,
+        /// Only "DEL" is implemented. Any other value is refused by `command_validation`.
+        op_type: String,
+        field_list: Vec<String>,
+        #[serde(default, alias = "is_cpc")]
+        is_distinct: bool,
+    },
     ControlStateManager {
         key: String,
         /// Optional manager op-code for `MANAGER` conformance: QUERY(2), FIELD_LIST(5),
