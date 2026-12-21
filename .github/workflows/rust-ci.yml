@@ -3611,6 +3611,26 @@ jobs:
           path: /tmp/compaction-model-work/*.log
           if-no-files-found: error
 
+      - name: cargo test (the manager lists a bucket by its start and reads the distinct store, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          # A precision-tagged counter bucket is listed and asked for by its start, and a distinct key is listed from the store its members are written to. Pinned by exact name; a filter that matches nothing exits
+          # 0, so the count is asserted too.
+          for t in \
+            engine::tests::the_manager_names_a_bucket_by_its_start_and_reads_the_distinct_store::a_tagged_counter_bucket_is_listed_and_asked_for_by_its_start \
+            engine::tests::the_manager_names_a_bucket_by_its_start_and_reads_the_distinct_store::a_distinct_key_is_listed_from_the_store_its_members_are_written_to
+          do
+            CARGO_TERM_COLOR=never cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/pin-wrc-cm.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-wrc-cm.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -Fxq "test $t ... ok" /tmp/pin-wrc-cm.log || { echo "::error::$t did not pass"; exit 1; }
+          done
+
       - name: cargo test (slab lifecycle admission and recovery, hard gate)
         timeout-minutes: 30
         run: |
