@@ -142,6 +142,47 @@ fn length_delimited<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], prost::DecodeE
     Ok(value)
 }
 
+/// The field number of the command variant a serialized `Command` selects, or `None` if the bytes do not start
+/// with a length-delimited field.
+pub(crate) fn protobuf_command_field(mut input: &[u8]) -> Option<u32> {
+    match decode_key(&mut input) {
+        Ok((field, WireType::LengthDelimited)) => Some(field),
+        _ => None,
+    }
+}
+
+/// The `Command` field number of a ranked read over several keys, named once so the proxy and its tests agree.
+pub(crate) const WINDOW_REDUCE_RANK_BATCH_FIELD: u32 = 140;
+
+/// Take a serialized `WindowReduceRankBatch` command apart into one serialized `WindowReduceRank` command per
+/// query, in request order, so each can be routed by its own key. `Ok(None)` when the bytes are some other command.
+pub(crate) fn window_reduce_rank_batch_queries(command: &[u8]) -> Result<Option<Vec<Bytes>>, prost::DecodeError> {
+    if protobuf_command_field(command) != Some(WINDOW_REDUCE_RANK_BATCH_FIELD) {
+        return Ok(None);
+    }
+    let decoded = v1::Command::decode(command)?;
+    let Some(v1::command::Kind::WindowReduceRankBatch(batch)) = decoded.kind else {
+        return Err(prost::DecodeError::new("expected a window reducer rank batch"));
+    };
+    Ok(Some(
+        batch
+            .queries
+            .into_iter()
+            .map(|query| {
+                Bytes::from(
+                    v1::Command {
+                        kind: Some(v1::command::Kind::WindowReduceRank(v1::WindowReduceRank {
+                            key: query.key,
+                            spec: query.spec,
+                        })),
+                    }
+                    .encode_to_vec(),
+                )
+            })
+            .collect(),
+    ))
+}
+
 pub(crate) fn protobuf_command_key(mut input: &[u8]) -> Result<(&str, bool), prost::DecodeError> {
     let (kind, wire) = decode_key(&mut input)?;
     // Keyed string, hash, common, list, set, sorted-set and feature
@@ -151,8 +192,9 @@ pub(crate) fn protobuf_command_key(mut input: &[u8]) -> Result<(&str, bool), pro
     // here. 138 (WindowReduceFanInRank) and 140 (WindowReduceRankBatch) are deliberately left out --
     // a fan-in read names several keys and a batch names one key PER QUERY, nested inside each
     // query rather than at field 1 of this message, so neither fits the one-key-at-field-1 shape
-    // this fast path assumes. Routing either by a wrong guess (first key, last key) would pick a
-    // shard silently rather than refuse, which is worse than the decode error this produces today.
+    // this fast path assumes. The proxy takes a batch apart before it gets here (see
+    // `window_reduce_rank_batch_queries`); a wrong guess for either (first key, last key) would pick a
+    // shard silently rather than refuse.
     let allowed = matches!(kind, 1..=13 | 20..=30 | 38..=42 | 44 | 63..=88 | 139);
     if !allowed || wire != WireType::LengthDelimited {
         return Err(prost::DecodeError::new(

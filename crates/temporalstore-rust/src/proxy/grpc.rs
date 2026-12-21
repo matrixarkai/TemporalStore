@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::client::{
-    protobuf_command_key, ClientError, ProtobufBatchExecuteReply, ProtobufExecuteReply,
-    TemporalStoreTable,
+    protobuf_command_key, window_reduce_rank_batch_queries, ClientError, ProtobufBatchExecuteReply,
+    ProtobufExecuteReply, TemporalStoreTable,
 };
 use crate::sdk::v1;
 use bytes::Bytes;
@@ -287,6 +287,11 @@ impl ProxyService {
         let command = request
             .command
             .ok_or_else(|| Status::error("invalid_request", "command is required"))?;
+        if let Some(queries) = window_reduce_rank_batch_queries(&command)
+            .map_err(|error| Status::error("invalid_request", error.to_string()))?
+        {
+            return self.relay_rank_batch(namespace, table_name, queries, request.trace_id).await;
+        }
         let routing = relay_routing(&command)?;
         let _admitted = self.admit_relay(&namespace, &[routing])?;
         let table = self.relay_table(namespace, table_name).await?;
@@ -312,6 +317,80 @@ impl ProxyService {
             execute: Some(response),
             ..Default::default()
         })
+    }
+
+    /// A ranked read over several keys, answered by routing each query by its OWN key. The queries are
+    /// independent reads, so the proxy sends them as one routed batch of single-key rank reads, which the
+    /// existing batch path already splits by owning shard and returns in request order, and rebuilds the one
+    /// `rankings` answer the caller asked for. A query for a key the shard does not hold answers empty, and a
+    /// query that cannot be served carries its reason inside its own `RankedCells`; neither touches the others.
+    async fn relay_rank_batch(
+        &self,
+        namespace: String,
+        table_name: String,
+        queries: Vec<Bytes>,
+        trace_id: u64,
+    ) -> Result<RelayEvent, Status> {
+        let ok = || v1::Status { ok: true, code: "ok".to_string(), message: String::new() };
+        let answer = |rankings: Vec<v1::RankedCells>, topology_version: u64| {
+            let response = v1::CommandResponse {
+                result_kind: v1::CommandResultKind::WindowReduceRankings as i32,
+                status: Some(ok()),
+                rankings,
+                ..Default::default()
+            };
+            RelayEvent {
+                status: Some(ok()),
+                topology_version,
+                execute: Some(ProtobufExecuteReply {
+                    status: Some(ok()),
+                    response: Some(Bytes::from(response.encode_to_vec())),
+                    topology_version,
+                }),
+                ..Default::default()
+            }
+        };
+        if queries.is_empty() {
+            return Ok(answer(Vec::new(), 0));
+        }
+        let routing = queries.iter().map(relay_routing).collect::<Result<Vec<_>, _>>()?;
+        let _admitted = self.admit_relay(&namespace, &routing)?;
+        let table = self.relay_table(namespace, table_name).await?;
+        let execute = || {
+            table.execute_routed_protobuf_batch(&queries, &routing, trace_id, MESSAGE_LIMIT, true, false)
+        };
+        let mut reply = execute().await;
+        if reply.as_ref().is_ok_and(|reply| retryable_read_status(reply.status.as_ref()))
+            && self.with_options(|options| options.refresh_route_on_backend_error)
+            && table.refresh_protobuf_topology_after_backend_error().await.is_ok()
+        {
+            reply = execute().await;
+        }
+        let reply = reply.map_err(client_status)?;
+        if reply.status.as_ref().is_some_and(|status| !status.ok) {
+            return Ok(RelayEvent {
+                status: reply.status.clone(),
+                topology_version: reply.topology_version,
+                ..Default::default()
+            });
+        }
+        if reply.responses.len() != queries.len() {
+            return Err(Status::error("invalid_batch", "datanode returned an incomplete batch"));
+        }
+        let mut rankings = Vec::with_capacity(queries.len());
+        for response in &reply.responses {
+            let response = v1::CommandResponse::decode(response.as_ref())
+                .map_err(|error| Status::error("invalid_response", error.to_string()))?;
+            if response.status.as_ref().is_some_and(|status| !status.ok) {
+                return Ok(RelayEvent {
+                    status: response.status.clone(),
+                    topology_version: reply.topology_version,
+                    ..Default::default()
+                });
+            }
+            rankings.push(response.ranked.unwrap_or_default());
+        }
+        Ok(answer(rankings, reply.topology_version))
     }
 
     async fn relay_batch(
@@ -736,6 +815,10 @@ impl proxy_service_server::ProxyService for GrpcRelay {
 #[cfg(test)]
 #[path = "feature_reduce_grpc_tests.rs"]
 mod feature_reduce_grpc_tests;
+
+#[cfg(test)]
+#[path = "rank_batch_grpc_tests.rs"]
+mod rank_batch_grpc_tests;
 
 #[cfg(test)]
 mod tests {
