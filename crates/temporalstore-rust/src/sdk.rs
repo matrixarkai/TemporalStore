@@ -1005,6 +1005,7 @@ pub fn sdk_command_to_types(command: v1::Command) -> Result<types::Command, Toni
             start_time_ms: command.start_time_ms,
             end_time_ms: command.end_time_ms,
             limit: request_opt_usize(command.limit, "limit")?,
+            time_bucket_ms: 0,
         },
         v1::command::Kind::ContextQueryIndexIntersection(command) => types::Command::ContextQueryIndexIntersection {
             tenant_hash: command.tenant_hash,
