@@ -930,6 +930,9 @@ pub fn sdk_command_to_types(command: v1::Command) -> Result<types::Command, Toni
                 ttl_ms: command.ttl_ms,
             }
         }
+        v1::command::Kind::HashLen(command) => types::Command::HashLen { key: command.key },
+        v1::command::Kind::SetCard(command) => types::Command::SetCard { key: command.key },
+        v1::command::Kind::ListLen(command) => types::Command::ListLen { key: command.key },
         v1::command::Kind::ControlStateChangeAdd(command) => {
             types::Command::ControlStateChangeAdd {
                 key: command.key,
