@@ -100,3 +100,110 @@ jobs:
             exit 1
           fi
           echo "  no document claims any part of this project is closed"
+
+  # The Chronon KVStore adapter (integrations/chronon). A separate job so the readiness job above
+  # keeps its "no toolchain" promise: this one needs a JDK and sbt, and nothing else. It compiles
+  # the module, generates the gRPC client from proto/temporalstore/v1/temporalstore.proto, and runs
+  # the tests that need no node. The tests that start a real node are CANCELLED (not failed) when
+  # TEMPORALSTORE_BIN_DIR is unset, which is the case here, so this job costs minutes, not a Rust
+  # build.
+  chronon-adapter:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: integrations/chronon/chronon-temporalstore
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # No `cache: sbt` here: that cache is saved only when the whole job succeeds, so a first run
+      # that dies while the sbt launcher downloads sbt itself (Maven Central answers shared runner
+      # addresses with HTTP 429) would save nothing and the next run would start cold again. The
+      # cache is restored and saved explicitly below, right after the download has worked.
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up sbt
+        uses: sbt/setup-sbt@v1
+
+      - name: Restore the sbt, Ivy and Coursier caches
+        id: sbt-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.sbt
+            ~/.ivy2/cache
+            ~/.cache/coursier
+          key: sbt-${{ runner.os }}-${{ hashFiles('integrations/chronon/chronon-temporalstore/build.sbt', 'integrations/chronon/chronon-temporalstore/project/*.sbt', 'integrations/chronon/chronon-temporalstore/project/build.properties') }}
+          restore-keys: |
+            sbt-${{ runner.os }}-
+
+      # The sbt launcher fetches sbt itself (the version in project/build.properties) and then the
+      # build's dependencies. Both can answer HTTP 429 from a shared runner address, so retry with
+      # a growing pause instead of failing the job on the first refusal.
+      - name: Download sbt and the dependencies (retried)
+        run: |
+          for attempt in 1 2 3 4 5; do
+            if sbt -batch update; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 5 ]; then
+              pause=$((attempt * 45))
+              echo "::warning::sbt download failed (attempt $attempt of 5); retrying in ${pause}s"
+              sleep "$pause"
+            fi
+          done
+          echo "sbt could not download itself or its dependencies after 5 attempts"
+          exit 1
+
+      # Saved here, not at the end of the job, and only when the download worked and the exact key
+      # was not already stored: a test failure later must not throw the downloads away.
+      - name: Save the sbt, Ivy and Coursier caches
+        if: steps.sbt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.sbt
+            ~/.ivy2/cache
+            ~/.cache/coursier
+          key: ${{ steps.sbt-cache.outputs.cache-primary-key }}
+
+      - name: Compile and run the offline tests
+        run: sbt -batch test
+
+  # The same module against a real node. Manual only (Actions -> OSS readiness -> Run workflow):
+  # it builds three release binaries, so it must not gate every pull request.
+  chronon-adapter-live:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.89.0 --profile minimal --no-self-update && rustup default 1.89.0
+
+      - name: Build the node binaries
+        run: |
+          cargo build --locked --release -p temporalstore-rust \
+            --bin matrixark_rust_metaserver --bin matrixark_rust_datanode --bin matrixark_rust_service_proxy
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up sbt
+        uses: sbt/setup-sbt@v1
+
+      - name: Run the conformance tests against a live node
+        working-directory: integrations/chronon/chronon-temporalstore
+        env:
+          TEMPORALSTORE_BIN_DIR: ${{ github.workspace }}/target/release
+        run: sbt -batch test
