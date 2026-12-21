@@ -2887,6 +2887,78 @@ pub fn types_command_response_to_sdk(response: types::CommandResponse) -> v1::Co
             context_nodes: node.into_iter().map(types_context_node_to_sdk).collect(),
             ..Default::default()
         },
+        types::CommandResponse::ContextNodes { nodes } => context_result_response(
+            Kind::ContextNodes,
+            v1::command_response::ContextResult::Nodes(v1::ContextNodesResult { nodes: nodes.iter().map(context_node_record_to_proto).collect() }),
+        ),
+        types::CommandResponse::ContextEvents { object_key, events } => context_result_response(
+            Kind::ContextEvents,
+            v1::command_response::ContextResult::Events(v1::ContextEventsResult { object_key, events: events.iter().map(context_event_record_to_proto).collect() }),
+        ),
+        types::CommandResponse::ContextIndexRefs { object_key, refs } => context_result_response(
+            Kind::ContextIndexRefs,
+            v1::command_response::ContextResult::IndexRefs(v1::ContextIndexRefsResult { object_key, refs: refs.iter().map(context_index_ref_to_proto).collect() }),
+        ),
+        types::CommandResponse::ContextIndexIntersection { refs, matched_index_count, scanned_ref_count, deduped_ref_count } => context_result_response(
+            Kind::ContextIndexIntersection,
+            v1::command_response::ContextResult::IndexIntersection(v1::ContextIndexIntersectionResult { refs: refs.iter().map(context_index_ref_to_proto).collect(), matched_index_count: matched_index_count as u64, scanned_ref_count: scanned_ref_count as u64, deduped_ref_count: deduped_ref_count as u64 }),
+        ),
+        types::CommandResponse::ContextPackAudits { object_key, audits } => context_result_response(
+            Kind::ContextPackAudits,
+            v1::command_response::ContextResult::PackAudits(v1::ContextPackAuditsResult { object_key, audits: audits.iter().map(context_pack_audit_record_to_proto).collect() }),
+        ),
+        types::CommandResponse::ContextSummaryDirtyNodes { object_key, nodes } => context_result_response(
+            Kind::ContextSummaryDirtyNodes,
+            v1::command_response::ContextResult::SummaryDirtyNodes(v1::ContextSummaryDirtyNodesResult { object_key, nodes: nodes.iter().map(context_dirty_node_to_proto).collect() }),
+        ),
+        types::CommandResponse::ContextEmbeddingDirtyNodes { object_key, nodes, tenant_hashes } => context_result_response(
+            Kind::ContextEmbeddingDirtyNodes,
+            v1::command_response::ContextResult::EmbeddingDirtyNodes(v1::ContextEmbeddingDirtyNodesResult { object_key, nodes: nodes.iter().map(context_dirty_node_to_proto).collect(), tenant_hashes }),
+        ),
+        types::CommandResponse::ContextEntity { object_key, entity } => context_result_response(
+            Kind::ContextEntity,
+            v1::command_response::ContextResult::Entity(v1::ContextEntityResult { object_key, entity: entity.as_ref().map(context_entity_record_to_proto) }),
+        ),
+        types::CommandResponse::ContextEntities { object_key, entities } => context_result_response(
+            Kind::ContextEntities,
+            v1::command_response::ContextResult::Entities(v1::ContextEntitiesResult { object_key, entities: entities.iter().map(context_entity_record_to_proto).collect() }),
+        ),
+        types::CommandResponse::ContextChildRefs { object_key, refs, created } => context_result_response(
+            Kind::ContextChildRefs,
+            v1::command_response::ContextResult::ChildRefs(v1::ContextChildRefsResult { object_key, refs: refs.iter().map(context_child_ref_to_proto).collect(), created }),
+        ),
+        types::CommandResponse::ContextNodeEmbeddings { embeddings } => context_result_response(
+            Kind::ContextNodeEmbeddings,
+            v1::command_response::ContextResult::NodeEmbeddings(v1::ContextNodeEmbeddingsResult { embeddings: embeddings.into_iter().map(|(node_hash, vector)| v1::ContextNodeEmbedding { node_hash, vector }).collect() }),
+        ),
+        types::CommandResponse::ContextNodeVectorProjections { projections } => context_result_response(
+            Kind::ContextNodeVectorProjections,
+            v1::command_response::ContextResult::NodeVectorProjections(v1::ContextNodeVectorProjectionsResult { projections: projections.into_iter().map(|p| v1::ContextNodeVectorProjection { node_hash: p.node_hash, vector: p.vector, embedding_model_hash: p.embedding_model_hash, summary_vector: p.summary_vector, summary_vector_same_as_node: p.summary_vector_same_as_node, summary_vector_valid_from_ms: p.summary_vector_valid_from_ms, summary_vector_model_hash: p.summary_vector_model_hash }).collect() }),
+        ),
+        types::CommandResponse::ContextTraversedNodes { nodes, children_dropped_before_scoring } => context_result_response(
+            Kind::ContextTraversedNodes,
+            v1::command_response::ContextResult::TraversedNodes(v1::ContextTraversedNodesResult { nodes: nodes.into_iter().map(|n| v1::ContextTraversedNode { node_hash: n.node_hash, depth: n.depth, score: n.score }).collect(), children_dropped_before_scoring: children_dropped_before_scoring as u64 }),
+        ),
+        types::CommandResponse::ContextSummaries { object_key, summaries } => context_result_response(
+            Kind::ContextSummaries,
+            v1::command_response::ContextResult::Summaries(v1::ContextSummariesResult { object_key, summaries: summaries.iter().map(context_summary_record_to_proto).collect() }),
+        ),
+        types::CommandResponse::ContextSummaryVectors { vectors } => context_result_response(
+            Kind::ContextSummaryVectors,
+            v1::command_response::ContextResult::SummaryVectors(v1::ContextSummaryVectorsResult { vectors: vectors.into_iter().map(|v| v1::ContextSummaryVector { node_hash: v.node_hash, vector: v.vector, embedding_model_hash: v.embedding_model_hash }).collect() }),
+        ),
+        types::CommandResponse::ContextCompressionEvents { object_key, events, source_event_count, truncated_source_events } => context_result_response(
+            Kind::ContextCompressionEvents,
+            v1::command_response::ContextResult::CompressionEvents(v1::ContextCompressionEventsResult { object_key, events: events.iter().map(context_compression_event_record_to_proto).collect(), source_event_count, truncated_source_events }),
+        ),
+        types::CommandResponse::ContextResourceBlobChunk { payload_base64, total_size, eof } => context_result_response(
+            Kind::ContextResourceBlobChunk,
+            v1::command_response::ContextResult::ResourceBlobChunk(v1::ContextResourceBlobChunkResult { payload_base64, total_size, eof }),
+        ),
+        types::CommandResponse::ContextNodeContext { node_exists, node, overall_summary_exists, overall_summary, cold_window_summaries } => context_result_response(
+            Kind::ContextNodeContext,
+            v1::command_response::ContextResult::NodeContext(v1::ContextNodeContextResult { node_exists, node: node.as_ref().map(context_node_record_to_proto), overall_summary_exists, overall_summary: overall_summary.as_ref().map(context_summary_record_to_proto), cold_window_summaries: cold_window_summaries.iter().map(context_compression_event_record_to_proto).collect() }),
+        ),
         other => v1::CommandResponse {
             status: Some(types_status_to_sdk(types::Status::error(
                 "unsupported_sdk_response",
@@ -2895,6 +2967,105 @@ pub fn types_command_response_to_sdk(response: types::CommandResponse) -> v1::Co
             ..Default::default()
         },
     }
+}
+
+/// A context read's answer: the result kind, and the one message that carries it.
+fn context_result_response(
+    kind: v1::CommandResultKind,
+    result: v1::command_response::ContextResult,
+) -> v1::CommandResponse {
+    v1::CommandResponse {
+        result_kind: kind as i32,
+        status: Some(types_status_to_sdk(types::Status::ok())),
+        context_result: Some(result),
+        ..Default::default()
+    }
+}
+
+fn context_index_ref_to_proto(item: &types::ContextIndexRef) -> v1::ContextIndexRef {
+    v1::ContextIndexRef {
+        primary_node_hash: item.primary_node_hash,
+        primary_event_time_ms: item.primary_event_time_ms,
+        event_id_hash: item.event_id_hash,
+    }
+}
+
+fn context_index_ref_from_proto(item: v1::ContextIndexRef) -> types::ContextIndexRef {
+    types::ContextIndexRef {
+        primary_node_hash: item.primary_node_hash,
+        primary_event_time_ms: item.primary_event_time_ms,
+        event_id_hash: item.event_id_hash,
+    }
+}
+
+fn context_child_ref_to_proto(item: &types::ContextChildRef) -> v1::ContextChildRef {
+    v1::ContextChildRef {
+        parent_hash: item.parent_hash,
+        child_hash: item.child_hash,
+        updated_at_ms: item.updated_at_ms,
+    }
+}
+
+fn context_child_ref_from_proto(item: v1::ContextChildRef) -> types::ContextChildRef {
+    types::ContextChildRef {
+        parent_hash: item.parent_hash,
+        child_hash: item.child_hash,
+        updated_at_ms: item.updated_at_ms,
+    }
+}
+
+fn context_dirty_node_to_proto(item: &types::ContextDirtyNode) -> v1::ContextDirtyNode {
+    v1::ContextDirtyNode {
+        node_hash: item.node_hash,
+        first_event_time_ms: item.first_event_time_ms,
+        last_event_time_ms: item.last_event_time_ms,
+        reason: item.reason,
+        propagate_depth: item.propagate_depth,
+        mark_count: item.mark_count,
+    }
+}
+
+fn context_dirty_node_from_proto(item: v1::ContextDirtyNode) -> types::ContextDirtyNode {
+    types::ContextDirtyNode {
+        node_hash: item.node_hash,
+        first_event_time_ms: item.first_event_time_ms,
+        last_event_time_ms: item.last_event_time_ms,
+        reason: item.reason,
+        propagate_depth: item.propagate_depth,
+        mark_count: item.mark_count,
+    }
+}
+
+/// The reverse of `types_command_response_to_sdk` for the context reads. `None` when the result
+/// kind and the message it carries disagree, or a count does not fit this platform: the caller
+/// refuses the response rather than guess.
+pub(crate) fn context_response_from_sdk(
+    kind: v1::CommandResultKind,
+    result: Option<v1::command_response::ContextResult>,
+) -> Option<types::CommandResponse> {
+    use v1::command_response::ContextResult;
+    use v1::CommandResultKind as Kind;
+    Some(match (kind, result?) {
+        (Kind::ContextNodes, ContextResult::Nodes(r)) => types::CommandResponse::ContextNodes { nodes: r.nodes.into_iter().map(context_node_record_from_proto).collect() },
+        (Kind::ContextEvents, ContextResult::Events(r)) => types::CommandResponse::ContextEvents { object_key: r.object_key, events: r.events.into_iter().map(context_event_record_from_proto).collect() },
+        (Kind::ContextIndexRefs, ContextResult::IndexRefs(r)) => types::CommandResponse::ContextIndexRefs { object_key: r.object_key, refs: r.refs.into_iter().map(context_index_ref_from_proto).collect() },
+        (Kind::ContextIndexIntersection, ContextResult::IndexIntersection(r)) => types::CommandResponse::ContextIndexIntersection { refs: r.refs.into_iter().map(context_index_ref_from_proto).collect(), matched_index_count: usize::try_from(r.matched_index_count).ok()?, scanned_ref_count: usize::try_from(r.scanned_ref_count).ok()?, deduped_ref_count: usize::try_from(r.deduped_ref_count).ok()? },
+        (Kind::ContextPackAudits, ContextResult::PackAudits(r)) => types::CommandResponse::ContextPackAudits { object_key: r.object_key, audits: r.audits.into_iter().map(context_pack_audit_record_from_proto).collect() },
+        (Kind::ContextSummaryDirtyNodes, ContextResult::SummaryDirtyNodes(r)) => types::CommandResponse::ContextSummaryDirtyNodes { object_key: r.object_key, nodes: r.nodes.into_iter().map(context_dirty_node_from_proto).collect() },
+        (Kind::ContextEmbeddingDirtyNodes, ContextResult::EmbeddingDirtyNodes(r)) => types::CommandResponse::ContextEmbeddingDirtyNodes { object_key: r.object_key, nodes: r.nodes.into_iter().map(context_dirty_node_from_proto).collect(), tenant_hashes: r.tenant_hashes },
+        (Kind::ContextEntity, ContextResult::Entity(r)) => types::CommandResponse::ContextEntity { object_key: r.object_key, entity: r.entity.map(context_entity_record_from_proto) },
+        (Kind::ContextEntities, ContextResult::Entities(r)) => types::CommandResponse::ContextEntities { object_key: r.object_key, entities: r.entities.into_iter().map(context_entity_record_from_proto).collect() },
+        (Kind::ContextChildRefs, ContextResult::ChildRefs(r)) => types::CommandResponse::ContextChildRefs { object_key: r.object_key, refs: r.refs.into_iter().map(context_child_ref_from_proto).collect(), created: r.created },
+        (Kind::ContextNodeEmbeddings, ContextResult::NodeEmbeddings(r)) => types::CommandResponse::ContextNodeEmbeddings { embeddings: r.embeddings.into_iter().map(|e| (e.node_hash, e.vector)).collect() },
+        (Kind::ContextNodeVectorProjections, ContextResult::NodeVectorProjections(r)) => types::CommandResponse::ContextNodeVectorProjections { projections: r.projections.into_iter().map(|p| types::ContextNodeVectorProjection { node_hash: p.node_hash, vector: p.vector, embedding_model_hash: p.embedding_model_hash, summary_vector: p.summary_vector, summary_vector_same_as_node: p.summary_vector_same_as_node, summary_vector_valid_from_ms: p.summary_vector_valid_from_ms, summary_vector_model_hash: p.summary_vector_model_hash }).collect() },
+        (Kind::ContextTraversedNodes, ContextResult::TraversedNodes(r)) => types::CommandResponse::ContextTraversedNodes { nodes: r.nodes.into_iter().map(|n| types::ContextTraversedNode { node_hash: n.node_hash, depth: n.depth, score: n.score }).collect(), children_dropped_before_scoring: usize::try_from(r.children_dropped_before_scoring).ok()? },
+        (Kind::ContextSummaries, ContextResult::Summaries(r)) => types::CommandResponse::ContextSummaries { object_key: r.object_key, summaries: r.summaries.into_iter().map(context_summary_record_from_proto).collect() },
+        (Kind::ContextSummaryVectors, ContextResult::SummaryVectors(r)) => types::CommandResponse::ContextSummaryVectors { vectors: r.vectors.into_iter().map(|v| types::ContextSummaryVector { node_hash: v.node_hash, vector: v.vector, embedding_model_hash: v.embedding_model_hash }).collect() },
+        (Kind::ContextCompressionEvents, ContextResult::CompressionEvents(r)) => types::CommandResponse::ContextCompressionEvents { object_key: r.object_key, events: r.events.into_iter().map(context_compression_event_record_from_proto).collect(), source_event_count: r.source_event_count, truncated_source_events: r.truncated_source_events },
+        (Kind::ContextResourceBlobChunk, ContextResult::ResourceBlobChunk(r)) => types::CommandResponse::ContextResourceBlobChunk { payload_base64: r.payload_base64, total_size: r.total_size, eof: r.eof },
+        (Kind::ContextNodeContext, ContextResult::NodeContext(r)) => types::CommandResponse::ContextNodeContext { node_exists: r.node_exists, node: r.node.map(context_node_record_from_proto), overall_summary_exists: r.overall_summary_exists, overall_summary: r.overall_summary.map(context_summary_record_from_proto), cold_window_summaries: r.cold_window_summaries.into_iter().map(context_compression_event_record_from_proto).collect() },
+        _ => return None,
+    })
 }
 
 fn sdk_integer_response(value: i64, kind: v1::CommandResultKind) -> v1::CommandResponse {

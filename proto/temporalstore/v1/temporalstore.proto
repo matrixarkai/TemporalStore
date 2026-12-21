@@ -692,6 +692,24 @@ enum CommandResultKind {
   COMMAND_RESULT_KIND_WINDOW_REDUCE_REMOVE_RECEIPT = 12;
   COMMAND_RESULT_KIND_WINDOW_REDUCE_RANKING = 13;
   COMMAND_RESULT_KIND_WINDOW_REDUCE_RANKINGS = 14;
+  COMMAND_RESULT_KIND_CONTEXT_NODES = 30;
+  COMMAND_RESULT_KIND_CONTEXT_EVENTS = 31;
+  COMMAND_RESULT_KIND_CONTEXT_INDEX_REFS = 32;
+  COMMAND_RESULT_KIND_CONTEXT_INDEX_INTERSECTION = 33;
+  COMMAND_RESULT_KIND_CONTEXT_PACK_AUDITS = 34;
+  COMMAND_RESULT_KIND_CONTEXT_SUMMARY_DIRTY_NODES = 35;
+  COMMAND_RESULT_KIND_CONTEXT_EMBEDDING_DIRTY_NODES = 36;
+  COMMAND_RESULT_KIND_CONTEXT_ENTITY = 37;
+  COMMAND_RESULT_KIND_CONTEXT_ENTITIES = 38;
+  COMMAND_RESULT_KIND_CONTEXT_CHILD_REFS = 39;
+  COMMAND_RESULT_KIND_CONTEXT_NODE_EMBEDDINGS = 40;
+  COMMAND_RESULT_KIND_CONTEXT_NODE_VECTOR_PROJECTIONS = 41;
+  COMMAND_RESULT_KIND_CONTEXT_TRAVERSED_NODES = 42;
+  COMMAND_RESULT_KIND_CONTEXT_SUMMARIES = 43;
+  COMMAND_RESULT_KIND_CONTEXT_SUMMARY_VECTORS = 44;
+  COMMAND_RESULT_KIND_CONTEXT_COMPRESSION_EVENTS = 45;
+  COMMAND_RESULT_KIND_CONTEXT_RESOURCE_BLOB_CHUNK = 46;
+  COMMAND_RESULT_KIND_CONTEXT_NODE_CONTEXT = 47;
 }
 
 message CommandResponse {
@@ -734,6 +752,26 @@ message CommandResponse {
   RankedCells ranked = 24;
   // A batch of ranked windowed reads' answers, in request order (WindowReduceRankBatch).
   repeated RankedCells rankings = 25;
+  oneof context_result {
+    ContextNodesResult nodes = 30;
+    ContextEventsResult events = 31;
+    ContextIndexRefsResult index_refs = 32;
+    ContextIndexIntersectionResult index_intersection = 33;
+    ContextPackAuditsResult pack_audits = 34;
+    ContextSummaryDirtyNodesResult summary_dirty_nodes = 35;
+    ContextEmbeddingDirtyNodesResult embedding_dirty_nodes = 36;
+    ContextEntityResult entity = 37;
+    ContextEntitiesResult entities = 38;
+    ContextChildRefsResult child_refs = 39;
+    ContextNodeEmbeddingsResult node_embeddings = 40;
+    ContextNodeVectorProjectionsResult node_vector_projections = 41;
+    ContextTraversedNodesResult traversed_nodes = 42;
+    ContextSummariesResult summaries = 43;
+    ContextSummaryVectorsResult summary_vectors = 44;
+    ContextCompressionEventsResult compression_events = 45;
+    ContextResourceBlobChunkResult resource_blob_chunk = 46;
+    ContextNodeContextResult node_context = 47;
+  }
 }
 
 message StringSet {
@@ -1930,6 +1968,145 @@ message ListRange {
 message SetIsMember {
   string key = 1;
   bytes member = 2;
+}
+
+message ContextDirtyNode {
+  uint64 node_hash = 1;
+  uint64 first_event_time_ms = 2;
+  uint64 last_event_time_ms = 3;
+  uint32 reason = 4;
+  uint32 propagate_depth = 5;
+  uint64 mark_count = 6;
+}
+
+message ContextNodeEmbedding {
+  uint64 node_hash = 1;
+  repeated float vector = 2;
+}
+
+message ContextNodeVectorProjection {
+  uint64 node_hash = 1;
+  repeated float vector = 2;
+  uint64 embedding_model_hash = 3;
+  repeated float summary_vector = 4;
+  bool summary_vector_same_as_node = 5;
+  uint64 summary_vector_valid_from_ms = 6;
+  uint64 summary_vector_model_hash = 7;
+}
+
+message ContextSummaryVector {
+  uint64 node_hash = 1;
+  repeated float vector = 2;
+  uint64 embedding_model_hash = 3;
+}
+
+message ContextTraversedNode {
+  uint64 node_hash = 1;
+  uint32 depth = 2;
+  float score = 3;
+}
+
+message ContextNodesResult {
+  repeated ContextNodeRecord nodes = 1;
+}
+
+message ContextEventsResult {
+  string object_key = 1;
+  repeated ContextEventRecord events = 2;
+}
+
+message ContextIndexRefsResult {
+  string object_key = 1;
+  repeated ContextIndexRef refs = 2;
+}
+
+message ContextIndexIntersectionResult {
+  repeated ContextIndexRef refs = 1;
+  uint64 matched_index_count = 2;
+  uint64 scanned_ref_count = 3;
+  uint64 deduped_ref_count = 4;
+}
+
+message ContextPackAuditsResult {
+  string object_key = 1;
+  repeated ContextPackAuditRecord audits = 2;
+}
+
+message ContextSummaryDirtyNodesResult {
+  string object_key = 1;
+  repeated ContextDirtyNode nodes = 2;
+}
+
+// `tenant_hashes` runs parallel to `nodes` for the all-pending scan, and may be empty for a
+// single-node query.
+message ContextEmbeddingDirtyNodesResult {
+  string object_key = 1;
+  repeated ContextDirtyNode nodes = 2;
+  repeated uint64 tenant_hashes = 3;
+}
+
+// `entity` is absent when the entity does not exist, which is different from an empty one.
+message ContextEntityResult {
+  string object_key = 1;
+  optional ContextEntityRecord entity = 2;
+}
+
+message ContextEntitiesResult {
+  string object_key = 1;
+  repeated ContextEntityRecord entities = 2;
+}
+
+message ContextChildRefsResult {
+  string object_key = 1;
+  repeated ContextChildRef refs = 2;
+  optional bool created = 3;
+}
+
+// Nodes with no vector of their own are left out, so "not embedded yet" differs from "embedded to
+// the zero vector".
+message ContextNodeEmbeddingsResult {
+  repeated ContextNodeEmbedding embeddings = 1;
+}
+
+message ContextNodeVectorProjectionsResult {
+  repeated ContextNodeVectorProjection projections = 1;
+}
+
+message ContextTraversedNodesResult {
+  repeated ContextTraversedNode nodes = 1;
+  // Children skipped by the per-parent cap before any scoring; non-zero means the result is bounded
+  // by the cap and not by relevance.
+  uint64 children_dropped_before_scoring = 2;
+}
+
+message ContextSummariesResult {
+  string object_key = 1;
+  repeated ContextSummaryRecord summaries = 2;
+}
+
+message ContextSummaryVectorsResult {
+  repeated ContextSummaryVector vectors = 1;
+}
+
+message ContextCompressionEventsResult {
+  string object_key = 1;
+  repeated ContextCompressionEventRecord events = 2;
+  optional uint32 source_event_count = 3;
+  optional bool truncated_source_events = 4;
+}
+
+message ContextResourceBlobChunkResult {
+  string payload_base64 = 1;
+  uint64 total_size = 2;
+  bool eof = 3;
+}
+
+message ContextNodeContextResult {
+  bool node_exists = 1;
+  optional ContextNodeRecord node = 2;
+  bool overall_summary_exists = 3;
+  optional ContextSummaryRecord overall_summary = 4;
+  repeated ContextCompressionEventRecord cold_window_summaries = 5;
 }
 
 message ControlStateChangeAdd {
