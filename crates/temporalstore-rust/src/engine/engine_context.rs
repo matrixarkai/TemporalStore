@@ -1180,11 +1180,10 @@ pub(super) fn load_latest_context_summary(
     object_key: &str,
     as_of_ms: u64,
 ) -> Option<ContextSummary> {
-    load_context_summaries(
-        cache, block_store, shard_id, shard, object_key, as_of_ms, None,
-    )
-    .into_iter()
-    .max_by_key(|summary| summary.valid_from_ms)
+    // THE NEWEST ENTRY, NOT THE LARGEST OF THE FIRST HUNDRED. The load this used to call is
+    // bounded to the first `context_limit` entries in time order, so once a node held more
+    // versions than that the "latest" it picked was the last one inside the bound.
+    load_newest_context_summary(cache, block_store, shard_id, shard, object_key, as_of_ms)
 }
 
 pub(super) fn load_context_compression_events(
