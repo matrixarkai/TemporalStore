@@ -5975,6 +5975,30 @@ jobs:
               || { echo "::error::$t did not pass"; exit 1; }
           done
 
+      - name: cargo test (a min or max write is durable, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # A min or max write logs the bucket's resulting value, so the reopen test reads back what the
+          # log carried, for every key, before and after a dump. Pinned by exact name.
+          for t in \
+            engine::tests::a_control_state_extremum_write_keeps_the_min_or_max_durably::min_keeps_the_smaller_value_and_max_the_larger \
+            engine::tests::a_control_state_extremum_write_keeps_the_min_or_max_durably::the_first_value_is_taken_as_it_is_not_compared_with_zero \
+            engine::tests::a_control_state_extremum_write_keeps_the_min_or_max_durably::different_buckets_keep_their_own_extremum \
+            engine::tests::a_control_state_extremum_write_keeps_the_min_or_max_durably::every_key_reads_back_the_same_after_a_reopen_and_after_a_dump \
+            engine::tests::a_control_state_extremum_write_keeps_the_min_or_max_durably::a_write_adds_the_same_bytes_whatever_the_size_of_the_series \
+            engine::tests::a_control_state_extremum_write_keeps_the_min_or_max_durably::the_extremum_write_is_a_protobuf_message_and_comes_back_field_for_field
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-extremum.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-extremum.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -q 'test result: ok. 1 passed' /tmp/pin-extremum.log \
+              || { echo "::error::$t did not pass"; exit 1; }
+          done
+
       - name: cargo test (capped maintenance holds do not grow with the store, hard gate)
         timeout-minutes: 20
         run: |

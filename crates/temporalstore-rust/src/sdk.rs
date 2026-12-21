@@ -1162,6 +1162,20 @@ pub fn sdk_command_to_types(command: v1::Command) -> Result<types::Command, Toni
             field_list: command.field_list,
             is_distinct: command.is_distinct,
         },
+        v1::command::Kind::ControlStateExtremumWrite(command) => {
+            types::Command::ControlStateExtremumWrite {
+                key: command.key,
+                timestamp_ms: command.timestamp_ms,
+                value: command.value,
+                mode: if command.keep_max {
+                    types::ControlStateExtremum::Max
+                } else {
+                    types::ControlStateExtremum::Min
+                },
+                precision_ms: command.precision_ms,
+                ttl_ms: command.ttl_ms,
+            }
+        }
         v1::command::Kind::ControlStateChangeAdd(command) => {
             types::Command::ControlStateChangeAdd {
                 key: command.key,

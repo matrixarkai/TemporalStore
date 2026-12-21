@@ -662,6 +662,13 @@ pub enum ControlStateFamily {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+pub enum ControlStateExtremum {
+    Min,
+    Max,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum ControlStateSelectionType {
     First,
     Last,
@@ -2375,6 +2382,19 @@ pub enum Command {
         key: String,
         timestamp_ms: u64,
         amount: i64,
+        #[serde(default)]
+        precision_ms: Option<u64>,
+        #[serde(default)]
+        ttl_ms: Option<u64>,
+    },
+    /// Writes the smaller (or larger) of `value` and what the bucket already holds, instead of
+    /// adding to it. A bucket that holds nothing takes `value`. The series is the Counter series
+    /// the sum writes use, so `ControlStateQuery` with the `min` or `max` verb reads it back.
+    ControlStateExtremumWrite {
+        key: String,
+        timestamp_ms: u64,
+        value: i64,
+        mode: ControlStateExtremum,
         #[serde(default)]
         precision_ms: Option<u64>,
         #[serde(default)]

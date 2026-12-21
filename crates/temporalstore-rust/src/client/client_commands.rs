@@ -118,6 +118,7 @@ pub(super) fn command_key(command: &Command) -> Option<&str> {
         | Command::ControlStateManagerWrite { key, .. }
         | Command::ControlStateIncrementWithOptions { key, .. }
         | Command::ControlStateChangeAdd { key, .. }
+        | Command::ControlStateExtremumWrite { key, .. }
         | Command::ControlStateCount { key, .. }
         | Command::ControlStateQuery { key, .. }
         | Command::ControlStateDetail { key, .. }
