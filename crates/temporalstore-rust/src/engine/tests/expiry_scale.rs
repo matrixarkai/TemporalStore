@@ -1419,6 +1419,10 @@ fn a_delta_fold_recovery_applies_the_tombstones_a_stale_base_still_denies() {
     let indexes = dir.path().join("indexes");
     let engine =
         TemporalEngine::with_local_dirs(1 << 20, dir.path().join("cache"), &blocks, &indexes);
+    // On the shipped single-barrier default, an expiry round writes no index-log delta record at
+    // all -- the deletions reach the index through the next dump instead. This test is about the
+    // delta-fold recovery path specifically, which other tests in this file reach the same way.
+    engine.write_expiry_index_delta_for_test();
     engine.load_shard(1);
 
     let mut seed = Vec::with_capacity(LIVE_KEYS + DUE_KEYS);
