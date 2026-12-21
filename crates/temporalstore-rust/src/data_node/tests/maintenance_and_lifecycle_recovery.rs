@@ -4480,7 +4480,6 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
     let _full_records = FullRecordReset(
         crate::engine::FULL_INDEX_RECORD_FOR_TEST.with(|cell| cell.replace(true)),
     );
-    assert!(crate::engine::command_index_record_is_foldable());
     // #1470 gave this loop its write-ahead log reclaim and left the index log open, because
     // `storage_index_gc_report` is engine-internal and takes a cycle request for its thresholds.
     // Until this, the index log was truncated only by the cycle endpoint, an explicit /gc request,

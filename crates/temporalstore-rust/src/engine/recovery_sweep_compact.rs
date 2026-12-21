@@ -2338,7 +2338,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
                 // waited for it, not how much of it there was.
                 //
                 // The index log already carries the record shape this wants: a DELTA naming the keys
-                // a write touched, which `fold_index_log_deltas` folds onto the base on load. The
+                // a write touched, which no load folds any more. The
                 // ordinary delete path has written exactly this shape for every `CommonDelete` it
                 // applies; expiry IS a logged delete, so it writes the same one. Each expired key
                 // contributes one key-state blob carrying NO map fields, which the fold reads as "this
@@ -2355,14 +2355,11 @@ fn expiry_scan_budget(limit: usize) -> usize {
                 // (`load_durable_index_with_catalog`), so no reader would use the record. The
                 // deletions reach the index through the next dump, which serializes the buckets
                 // the deletions dirtied, and WAL reclaim already treats those buckets as holding an
-                // unknown claim bounded by the dumped frontier. Under legacy recovery the load DOES
-                // fold deltas, and an ordinary write's anchor is already past these tombstones, so
-                // the record is still written there, under this guard, as before.
+                // unknown claim bounded by the dumped frontier.
                 let whole = self
                     .expiry_index_flush_whole
                     .load(std::sync::atomic::Ordering::Relaxed);
                 let writes_index_record = whole
-                    || !super::wal_single_barrier()
                     || self.expiry_index_delta_forced.load(std::sync::atomic::Ordering::Relaxed);
                 pending_index_flush = shard.checkpoint_wal_sequence().filter(|_| writes_index_record).map(|_| {
                     if whole {
@@ -2466,7 +2463,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
                 // ordinary write path's delta uses. Deferring it is sound here for the reason
                 // stated at the call site: the WAL tombstones are already appended, so a lost
                 // delta tail leaves the anchor behind them and replay re-derives the deletions.
-                let durable = !super::raft_applying() && !super::wal_single_barrier();
+                let durable = false;
                 // A deletion delta replaces each covered key with the captured state.
                 // Expiry while replaying may have no logged deletion to bind.
                 if let Some(cut) = delta.applied_wal_sequence.filter(|_| !replaying_wal()) {
@@ -3484,8 +3481,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
                 CompactionIndexRefresh::Complete,
             );
             // Durability barrier BEFORE publishing the base index that names the relocated blocks.
-            // Under deferred-fsync modes (bulk / block_wal_single_barrier -> append.rs
-            // defer_data_sync) compaction relocates blocks fsync-deferred, so the moved
+            // The block store defers its data fsync (block_store_append.rs), so compaction relocates blocks fsync-deferred, so the moved
             // bytes may still be in the page cache. Persisting a base index that references them
             // and crashing before the next barrier would leave dangling references at an un-synced
             // slab (compaction does not advance applied_wal_sequence, so WAL replay does not

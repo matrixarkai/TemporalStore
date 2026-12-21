@@ -2678,15 +2678,6 @@ fn bulk_ingest_mode() -> bool {
     crate::engine::bulk_ingest_mode()
 }
 
-/// Defer the ack-path index-log fsync (WAL replay is the durable recovery source). This is the
-/// single-barrier default; restored to a synchronous fsync only under the TS_WAL_LEGACY_RECOVERY
-/// escape hatch (whose delta-fold recovery trusts the durable delta).
-fn indexlog_wal_only_sync() -> bool {
-    // See `block_store::block_wal_single_barrier`: one reader, in `engine`, so the three barriers
-    // this hatch controls cannot end up disagreeing about whether it is set.
-    !crate::engine::wal_legacy_recovery()
-}
-
 /// MANIFEST-CONFORMANCE FOLD, always on: the slab catalog is folded into the index-log
 /// anchor at a threshold dump, and the per-write slab-manifest file is no longer the catalog's
 /// source of truth (it is reconstructed on load from the durable blocks plus the folded anchor).
@@ -3416,10 +3407,9 @@ impl LocalIndexLogStore {
             index_len: index_len as u64,
         };
         let bytes = crate::log_framing::encode_record(&encode_index_payload(&anchor)?);
-        // Under the single-barrier default the WAL covers this checkpoint's
-        // deferred sync. The legacy mode waits before publishing the anchor.
+        // The WAL covers this checkpoint's deferred sync.
         inner.write_active_frames(
-            &active, if rolled { 0 } else { active_len }, &bytes, !indexlog_wal_only_sync(),
+            &active, if rolled { 0 } else { active_len }, &bytes, false,
         )?;
         inner.counters.writes.fetch_add(1, AtomicOrdering::Relaxed);
         #[cfg(test)]
@@ -3625,14 +3615,12 @@ impl LocalIndexLogStore {
     ///
     /// | call site | expression | at the shipped default |
     /// |---|---|---|
-    /// | `engine.rs` single-command ack | `!raft_applying() && !wal_single_barrier()` | **false** |
-    /// | `engine/recovery_sweep_compact.rs` expiry flush | `!raft_applying() && !wal_single_barrier()` | **false** |
-    /// | `engine/stream_batch_methods.rs` batch ack | `!raft_applying() && !wal_single_barrier()` | **false** |
+    /// | `engine.rs` single-command ack | `false` | **false** |
+    /// | `engine/recovery_sweep_compact.rs` expiry flush | `false` | **false** |
+    /// | `engine/stream_batch_methods.rs` batch ack | `false` | **false** |
     /// | `engine/engine_persistence.rs` threshold catalog dump | `true` | **true** |
     ///
-    /// `wal_single_barrier()` is `!wal_legacy_recovery()`, which reads `TS_WAL_LEGACY_RECOVERY`,
-    /// off by default -- so the three expressions carrying that term evaluate false, and the raft
-    /// term is what defers them on the apply path instead. The single-command ack therefore
+    /// The three ack-path callers pass a literal `false`. The single-command ack therefore
     /// defers, because recovery uses the WAL rather than this delta. Batch
     /// acknowledgment now uses the same gate; shared-row batches still await their pending
     /// WAL commit barrier before returning. The dump passes a literal `true`, which
@@ -3648,7 +3636,7 @@ impl LocalIndexLogStore {
     ///
     /// Two separate errors produced it. "Both callers" was a count taken from a grep: there are
     /// four, and at that time only two computed the expression quoted. And "no caller passes `true`" read the
-    /// term `!wal_single_barrier()` as though every call site carried it.
+    /// a term every call site carried.
     ///
     /// The caller count here is the COMPILER's, not a grep's. `append_delta`'s `durable`
     /// parameter was removed and `cargo check --lib` run: four arity errors, the four rows above.
@@ -4048,7 +4036,7 @@ impl LocalIndexLogStore {
 
     /// The same walk, declining WHOLE PIECES the dumped base already reflects, from their names.
     ///
-    /// The load-path fold in `fold_index_log_deltas` hands every record it is given to the same
+    /// The load-path fold in `fold_bucket_dump_records` hands every record it is given to the same
     /// test: a record whose `applied_wal_sequence` is at or below the base's anchor is already
     /// in the base, so folding it again would change nothing. That test was applied AFTER the
     /// frame had been read off the disk, the payload decoded and every stripped repeat put back
@@ -11416,7 +11404,7 @@ flag exists to say",
     /// The load-path fold's own test, CALLED rather than copied, so the piece-level decline and
     /// the per-record one are literally the same predicate.
     ///
-    /// This used to be a transcription of `fold_index_log_deltas`'s first three lines, under a
+    /// This used to be a transcription of the removed delta fold's first three lines, under a
     /// comment claiming it could not drift from them. It drifted: the fold read a missing anchor
     /// as anchor 0 and so did this, after #1842 had already stopped the piece name from doing so.
     fn load_path_applies(record: &IndexDeltaRecord, base_anchor: u64) -> bool {

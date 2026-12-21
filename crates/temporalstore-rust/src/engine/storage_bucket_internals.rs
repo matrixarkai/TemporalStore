@@ -9350,8 +9350,8 @@ fn reconcile_timestamped_series_membership_with_current<K, S>(
 ///
 /// `set_index_serde` and its siblings persist these maps as part of the BASE INDEX, written at
 /// compaction or unload. The bucket index this function's derived view is built from is newer than
-/// that: `fold_index_log_deltas` has already replayed the delta suffix over it by the time the
-/// reconcile runs (`load_index_inner` folds at one statement and reconciles at the next), and
+/// that: the bucket-dump fold has already replayed the dumped suffix over it by the time the
+/// reconcile runs (`load_index_base` folds at one statement and reconciles at the next), and
 /// `fold_delta_block_items` makes the delta authoritative for every key it covers -- "every existing
 /// live block entry for a covered key is removed first ... then the delta's live items are inserted".
 ///

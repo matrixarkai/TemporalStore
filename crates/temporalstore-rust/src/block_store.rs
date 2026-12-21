@@ -2196,7 +2196,7 @@ struct BlockStoreInner {
     root_created: bool,
     active_append_file: Option<crate::served_storage::StorageFile>,
     // Set when a relaxed (bulk) append deferred its fsync + manifest persist;
-    // cleared by sync_durable(). See bulk_relaxed_durability().
+    // cleared by sync_durable(). See bulk_ingest_mode().
     relaxed_dirty: bool,
     block_slab_id: u64,
     owned_directory: Arc<owned_writer::OwnedWriterDirectory>,
@@ -4299,38 +4299,6 @@ fn slab_is_at_target(write_offset: u64, slab_target_bytes: u64) -> bool {
     write_offset > 0 && write_offset >= slab_target_bytes
 }
 
-/// Bulk backfill (MATRIXARK_BULK_INGEST) defers per-append fsync + manifest
-/// persistence to an explicit sync_durable(), trading crash-durability *within a
-/// resumable/WAL-backed chunk* for far fewer fsyncs. The live path (env unset)
-/// keeps full per-append durability.
-pub(crate) fn bulk_relaxed_durability() -> bool {
-    crate::engine::bulk_ingest_mode()
-}
-
-/// On the live path, defer the per-record extent-manifest persist to sync_durable()/slab-seal
-/// (the manifest is reconciled from disk on open). Single-barrier default; restored to a
-/// synchronous persist only under the TS_WAL_LEGACY_RECOVERY escape hatch. Moves in lockstep
-/// with `block_wal_single_barrier` (the intermediate "manifest-only" relaxation is gone).
-pub(crate) fn block_wal_only_sync() -> bool {
-    block_wal_single_barrier()
-}
-
-/// The single-barrier default also defers the per-write data-block fdatasync -- the last non-WAL
-/// synchronous barrier. This is safe ONLY because the default also switches recovery to base-only
-/// replay: reload trusts only the durable dump checkpoint (whose `flush_shard_index` fsyncs every
-/// block BEFORE advancing the watermark) and re-derives every post-watermark block by replaying the
-/// WAL tail exactly once. A block that was written but never fsync'd is therefore rebuilt from its
-/// WAL command, never left as a dangling reference. The deferred block still becomes durable at the
-/// next dump (`sync_durable` fsyncs the active slab; a rolled slab is fsync'd at roll). Restored to
-/// a synchronous per-write data-block fdatasync (with delta-fold recovery) only under the
-/// TS_WAL_LEGACY_RECOVERY escape hatch.
-pub(crate) fn block_wal_single_barrier() -> bool {
-    // One reader for the hatch, in `engine`. This parsed it itself, as did index_log, and the
-    // three barriers they gate have to move together -- a copy that drifted would leave one of
-    // them on the legacy path and the others on the default.
-    !crate::engine::wal_legacy_recovery()
-}
-
 /// Slabs are neither preallocated nor recycled, and both are deliberate.
 ///
 /// The log does preallocate, and it measured **2.16x** cheaper per append for doing so
@@ -4343,18 +4311,16 @@ pub(crate) fn block_wal_single_barrier() -> bool {
 /// with no barrier, growing a file is page-cache work and costs nothing worth reclaiming.
 ///
 /// This path has no barrier per write. `defer_data_sync` is
-/// `bulk_relaxed_durability() || block_wal_single_barrier()`, and the second is true unless legacy
-/// recovery is turned back on -- so by default the per-write block fdatasync is already deferred
-/// (see the note on `block_wal_only_sync`). Preallocating would remove a cost that is not being
-/// paid.
+/// deferred unconditionally: recovery is the dump checkpoint plus a WAL replay, so the per-write
+/// block fdatasync is never paid. Preallocating would remove a cost that is not being paid.
 ///
 /// Recycling a slab rather than creating and unlinking one is the same story from the other end.
 /// What it saves is the create and the unlink -- and slabs are large, so that turnover is rare
 /// against the writes going through them. Reusing already-allocated blocks is the other half of the
 /// preallocation argument, and it lapses for the same reason.
 ///
-/// What WOULD change the answer: making block writes synchronous again (turning
-/// `TS_WAL_LEGACY_RECOVERY` on, or anything else that stops deferring that fdatasync). Then this
+/// What WOULD change the answer: making block writes synchronous again (anything that stops
+/// deferring that fdatasync). Then this
 /// path starts paying per barrier for a file that grows per write, and both are worth revisiting
 /// together -- with the group-size table above as the guide to how much is there.
 impl catalog_publication::CatalogGuard<'_> {

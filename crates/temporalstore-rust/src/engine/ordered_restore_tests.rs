@@ -81,7 +81,6 @@ fn durable_restore_selects_the_newer_manifest_before_its_only_pass() {
 #[test]
 fn default_recovery_copies_no_manifest_and_repacks_only_the_selected_image() {
     let _placement = crate::engine::value_once_in_test(false);
-    assert!(crate::engine::wal_single_barrier());
 
     // The old and new images are both real checkpoints. Restore one as the served
     // file after the writer exits to exercise each relationship to the manifest.
@@ -206,20 +205,6 @@ fn catalog_recovery_survives_an_absent_or_rejected_base() {
 }
 
 #[test]
-fn checked_restore_reads_the_catalog_in_its_delta_pass() {
-    let _placement = crate::engine::value_once_in_test(false);
-    let dir = tempfile::tempdir().unwrap();
-    let engine = seed(dir.path());
-    let expected = append_catalog(&engine);
-    let count = frames(&engine);
-    crate::index_log::probe::reset();
-    let (state, catalog) = engine.load_index_checked_with_catalog(1, false).unwrap();
-    assert!(state.is_some());
-    assert_eq!(catalog, Some(expected));
-    assert_eq!(crate::index_log::probe::fold_frames_read(), count);
-}
-
-#[test]
 fn a_corrupt_tail_never_installs_a_partial_catalog() {
     use std::io::Write;
     let _placement = crate::engine::value_once_in_test(false);
@@ -232,7 +217,6 @@ fn a_corrupt_tail_never_installs_a_partial_catalog() {
     let mut log = fs::OpenOptions::new().append(true).open(&logs[0]).unwrap();
     log.write_all(&crate::log_framing::encode_record(b"invalid record")).unwrap();
     log.sync_all().unwrap();
-    assert!(engine.load_index_checked_with_catalog(1, false).is_err());
     let (state, _, catalog, _proof) = engine.load_durable_index_with_catalog(1, false).unwrap();
     assert!(state.is_some(), "the durable base must remain available for WAL recovery");
     assert!(catalog.is_none(), "a valid prefix is not a complete catalog scan");

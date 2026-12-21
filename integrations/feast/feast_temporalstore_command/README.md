@@ -650,7 +650,7 @@ With synchronous storage, a successful response still waits for the batch's WAL
 barrier. Under default recovery, packed frames below 8 KiB can remain WAL-backed
 under WAL retention instead of being written immediately to a block slab and a
 served-index delta. Cache eviction resolves these frames through retained WAL
-records. Larger frames use physical storage; legacy recovery and explicit
+records. Larger frames use physical storage; explicit
 physical-storage quotas keep the physical write path. No timestamp-ordering
 check or synchronous acknowledgement barrier is disabled.
 
