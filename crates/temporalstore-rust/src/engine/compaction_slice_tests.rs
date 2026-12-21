@@ -1288,7 +1288,11 @@ fn a_writer_waits_less_for_a_sliced_pass_than_for_a_whole_round() {
             if sliced {
                 engine.compact_shard_blocks_draining_sliced(1, drain.clone(), 32).unwrap();
             } else {
-                engine.compact_shard_blocks_draining_background(1, drain.clone()).unwrap();
+                // THE WHOLE ROUND ITSELF. `compact_shard_blocks_draining_background` is a sliced
+                // pass now (every compaction entry point runs one, #3730 and #3737), so timing it
+                // here compared two slice sizes of the same pass and the longest waits came out
+                // equal. The round that holds the shard guard across its block IO is this one.
+                engine.compact_shard_blocks_relocating(1, u64::MAX, usize::MAX, Some(drain.clone())).unwrap();
             }
         });
         eprintln!("STALL sliced={sliced} {stall:?}");
