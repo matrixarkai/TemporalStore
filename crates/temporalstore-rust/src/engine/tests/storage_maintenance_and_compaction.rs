@@ -8000,7 +8000,12 @@ fn fingerprinting_does_not_scale_with_the_manifest_count() {
                 });
                 assert!(response.status.ok, "write: {:?}", response.status);
             }
-            let _ = engine.create_bucket_dump_manifest(1, Vec::new());
+            // create_bucket_dump_manifest returns an in-memory manifest but no longer writes
+            // one to the index dir; list_bucket_dump_manifests below reads the index dir, so the
+            // manifest has to be landed there explicitly.
+            if let Ok(manifest) = engine.create_bucket_dump_manifest(1, Vec::new()) {
+                let _ = engine.store_bucket_dump_manifest(&manifest);
+            }
         }
         let manifests = engine.list_bucket_dump_manifests(1).len();
 
