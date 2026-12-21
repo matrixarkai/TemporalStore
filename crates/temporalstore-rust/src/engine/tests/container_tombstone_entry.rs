@@ -461,6 +461,11 @@ fn no_index_reader_answers_from_a_tombstone_entry() {
 /// rust-internal: drives SetAdd/SetRemove and counts index entries
 #[test]
 fn a_removal_retains_one_entry_and_nothing_yet_collects_it() {
+    // The shipped slab target is a GiB; this fixture's small corpus never crosses it, so
+    // every element's block would be the writer's current slab, which compaction never
+    // relocates off of -- stage_container_blocks_batched's should_relocate check has nothing
+    // to say yes to, and the round folds zero batches.
+    let _target = crate::storage_config::slab_target_scope_for_test(8 * 1024);
     // Each seeded member has its own frame, so its removal vacates that frame completely.
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = engine_on(dir.path());
