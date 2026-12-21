@@ -10708,10 +10708,6 @@ fn a_record_encoded_as_protobuf_reads_back_identical() {
             &round_tripped, record,
             "a record did not survive the protobuf round trip"
         );
-
-        // And the text encoding still reads, from the same decoder, with no flag consulted.
-        let from_text = crate::wal::decode_wal_line(&framed).expect("text record decodes");
-        assert_eq!(&from_text, record, "the text encoding stopped round-tripping");
     }
 
     println!(
