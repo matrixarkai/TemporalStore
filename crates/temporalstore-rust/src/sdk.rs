@@ -933,6 +933,229 @@ pub fn sdk_command_to_types(command: v1::Command) -> Result<types::Command, Toni
         v1::command::Kind::HashLen(command) => types::Command::HashLen { key: command.key },
         v1::command::Kind::SetCard(command) => types::Command::SetCard { key: command.key },
         v1::command::Kind::ListLen(command) => types::Command::ListLen { key: command.key },
+        v1::command::Kind::BucketPeek(command) => types::Command::BucketPeek {
+            key: command.key,
+            tokens: command.tokens,
+            capacity: command.capacity,
+            refill_per_sec: command.refill_per_sec,
+        },
+        v1::command::Kind::ContextGetEntity(command) => types::Command::ContextGetEntity {
+            tenant_hash: command.tenant_hash,
+            node_hash: command.node_hash,
+            entity_hash: command.entity_hash,
+        },
+        v1::command::Kind::ContextGetNode(command) => types::Command::ContextGetNode {
+            tenant_hash: command.tenant_hash,
+            node_hash: command.node_hash,
+        },
+        v1::command::Kind::ContextGetNodes(command) => types::Command::ContextGetNodes {
+            tenant_hash: command.tenant_hash,
+            node_hashes: command.node_hashes,
+        },
+        v1::command::Kind::ContextQueryChildren(command) => types::Command::ContextQueryChildren {
+            tenant_hash: command.tenant_hash,
+            parent_hash: command.parent_hash,
+            limit: request_opt_usize(command.limit, "limit")?,
+        },
+        v1::command::Kind::ContextQueryCompressionEvents(command) => types::Command::ContextQueryCompressionEvents {
+            tenant_hash: command.tenant_hash,
+            node_hashes: command.node_hashes,
+            start_time_ms: command.start_time_ms,
+            end_time_ms: command.end_time_ms,
+            limit: request_opt_usize(command.limit, "limit")?,
+        },
+        v1::command::Kind::ContextQueryEmbeddingDirty(command) => types::Command::ContextQueryEmbeddingDirty {
+            tenant_hash: command.tenant_hash,
+            node_hash: command.node_hash,
+            start_time_ms: command.start_time_ms,
+            end_time_ms: command.end_time_ms,
+            limit: request_opt_usize(command.limit, "limit")?,
+        },
+        v1::command::Kind::ContextQueryEntities(command) => types::Command::ContextQueryEntities {
+            tenant_hash: command.tenant_hash,
+            node_hash: command.node_hash,
+            entity_hashes: command.entity_hashes,
+            limit: request_opt_usize(command.limit, "limit")?,
+        },
+        v1::command::Kind::ContextQueryEvents(command) => types::Command::ContextQueryEvents {
+            tenant_hash: command.tenant_hash,
+            node_hash: command.node_hash,
+            start_time_ms: command.start_time_ms,
+            end_time_ms: command.end_time_ms,
+            limit: request_opt_usize(command.limit, "limit")?,
+            max_scan: request_opt_usize(command.max_scan, "max_scan")?,
+            current_valid_only: command.current_valid_only,
+            as_of_ms: command.as_of_ms,
+            kinds: command.kinds,
+            statuses: command.statuses,
+            min_confidence: command.min_confidence,
+            min_importance: command.min_importance,
+        },
+        v1::command::Kind::ContextQueryEventsByIds(command) => types::Command::ContextQueryEventsByIds {
+            tenant_hash: command.tenant_hash,
+            node_hash: command.node_hash,
+            event_id_hashes: command.event_id_hashes,
+            limit: request_opt_usize(command.limit, "limit")?,
+        },
+        v1::command::Kind::ContextQueryIndex(command) => types::Command::ContextQueryIndex {
+            tenant_hash: command.tenant_hash,
+            index_name: command.index_name,
+            index_value_hash: command.index_value_hash,
+            scope_hash: command.scope_hash,
+            start_time_ms: command.start_time_ms,
+            end_time_ms: command.end_time_ms,
+            limit: request_opt_usize(command.limit, "limit")?,
+        },
+        v1::command::Kind::ContextQueryIndexIntersection(command) => types::Command::ContextQueryIndexIntersection {
+            tenant_hash: command.tenant_hash,
+            predicates: command.predicates.into_iter().map(context_index_lookup_from_proto).collect::<Result<Vec<_>, _>>()?,
+            limit: request_opt_usize(command.limit, "limit")?,
+        },
+        v1::command::Kind::ContextQueryNodeContext(command) => types::Command::ContextQueryNodeContext {
+            tenant_hash: command.tenant_hash,
+            node_hash: command.node_hash,
+            summary_level: command.summary_level,
+            as_of_ms: command.as_of_ms,
+            cold_start_time_ms: command.cold_start_time_ms,
+            cold_end_time_ms: command.cold_end_time_ms,
+            compression_limit: request_opt_usize(command.compression_limit, "compression_limit")?,
+        },
+        v1::command::Kind::ContextQueryNodeEmbeddings(command) => types::Command::ContextQueryNodeEmbeddings {
+            tenant_hash: command.tenant_hash,
+            node_hashes: command.node_hashes,
+        },
+        v1::command::Kind::ContextQueryNodeVectorProjections(command) => types::Command::ContextQueryNodeVectorProjections {
+            tenant_hash: command.tenant_hash,
+            node_hashes: command.node_hashes,
+        },
+        v1::command::Kind::ContextQueryPackAudit(command) => types::Command::ContextQueryPackAudit {
+            tenant_hash: command.tenant_hash,
+            session_hash: command.session_hash,
+            start_time_ms: command.start_time_ms,
+            end_time_ms: command.end_time_ms,
+            limit: request_opt_usize(command.limit, "limit")?,
+        },
+        v1::command::Kind::ContextQuerySummaries(command) => types::Command::ContextQuerySummaries {
+            tenant_hash: command.tenant_hash,
+            node_hash: command.node_hash,
+            level: command.level,
+            as_of_ms: command.as_of_ms,
+            limit: request_opt_usize(command.limit, "limit")?,
+        },
+        v1::command::Kind::ContextQuerySummaryDirty(command) => types::Command::ContextQuerySummaryDirty {
+            tenant_hash: command.tenant_hash,
+            node_hash: command.node_hash,
+            start_time_ms: command.start_time_ms,
+            end_time_ms: command.end_time_ms,
+            limit: request_opt_usize(command.limit, "limit")?,
+        },
+        v1::command::Kind::ContextQuerySummaryVectors(command) => types::Command::ContextQuerySummaryVectors {
+            tenant_hash: command.tenant_hash,
+            node_hashes: command.node_hashes,
+            level: command.level,
+            as_of_ms: command.as_of_ms,
+        },
+        v1::command::Kind::ContextResourceBlobFetch(command) => types::Command::ContextResourceBlobFetch {
+            uri: command.uri,
+            offset: command.offset,
+            length: command.length,
+        },
+        v1::command::Kind::ContextTraverseTree(command) => types::Command::ContextTraverseTree {
+            tenant_hash: command.tenant_hash,
+            start_node_hash: command.start_node_hash,
+            query_vector: command.query_vector,
+            max_depth: command.max_depth,
+            top_k_per_depth: request_opt_usize(command.top_k_per_depth, "top_k_per_depth")?,
+            max_children_scored_per_parent: request_opt_usize(command.max_children_scored_per_parent, "max_children_scored_per_parent")?,
+            max_candidate_nodes: request_opt_usize(command.max_candidate_nodes, "max_candidate_nodes")?,
+            leaf_only: command.leaf_only,
+        },
+        v1::command::Kind::ControlStateCount(command) => types::Command::ControlStateCount {
+            key: command.key,
+            start_ms: command.start_ms,
+            end_ms: command.end_ms,
+        },
+        v1::command::Kind::ControlStateDebug(command) => types::Command::ControlStateDebug {
+            key: command.key,
+            start_ms: command.start_ms,
+            end_ms: command.end_ms,
+        },
+        v1::command::Kind::ControlStateDetail(command) => types::Command::ControlStateDetail {
+            key: command.key,
+            start_ms: command.start_ms,
+            end_ms: command.end_ms,
+            count: request_opt_usize(command.count, "count")?,
+        },
+        v1::command::Kind::ControlStateFamilyQuery(command) => types::Command::ControlStateFamilyQuery {
+            family: control_state_family_from_proto(command.family)?,
+            key: command.key,
+            start_ms: command.start_ms,
+            end_ms: command.end_ms,
+            aggregator: command.aggregator,
+        },
+        v1::command::Kind::ControlStateManager(command) => types::Command::ControlStateManager {
+            key: command.key,
+            op_type: command.op_type,
+            field_list: command.field_list.into_iter().map(kv_pair_from_proto).collect::<Result<Vec<_>, _>>()?,
+            start_offset: command.start_offset,
+            end_offset: command.end_offset,
+            is_distinct: command.is_distinct,
+        },
+        v1::command::Kind::ControlStateSelectionQuery(command) => types::Command::ControlStateSelectionQuery {
+            key: command.key,
+        },
+        v1::command::Kind::FeatureQueryFiltered(command) => types::Command::FeatureQueryFiltered {
+            key: command.key,
+            start_ms: command.start_ms,
+            end_ms: command.end_ms,
+            count: request_opt_usize(command.count, "count")?,
+            filters: command.filters.into_iter().map(feature_filter_from_proto).collect::<Result<Vec<_>, _>>()?,
+        },
+        v1::command::Kind::HashFieldExists(command) => types::Command::HashFieldExists {
+            key: command.key,
+            field: command.field,
+        },
+        v1::command::Kind::SeenCard(command) => types::Command::SeenCard {
+            key: command.key,
+        },
+        v1::command::Kind::SequenceBatchQuery(command) => types::Command::SequenceBatchQuery {
+            queries: command.queries.into_iter().map(sequence_query_spec_from_proto).collect::<Result<Vec<_>, _>>()?,
+        },
+        v1::command::Kind::ZsetCard(command) => types::Command::ZSetCard {
+            key: command.key,
+        },
+        v1::command::Kind::ZsetRange(command) => types::Command::ZSetRange {
+            key: command.key,
+            start: command.start,
+            stop: command.stop,
+            rev: command.rev,
+        },
+        v1::command::Kind::ZsetRangeByScore(command) => types::Command::ZSetRangeByScore {
+            key: command.key,
+            min: command.min,
+            max: command.max,
+            min_exclusive: command.min_exclusive,
+            max_exclusive: command.max_exclusive,
+            rev: command.rev,
+        },
+        v1::command::Kind::ZsetRank(command) => types::Command::ZSetRank {
+            key: command.key,
+            member: command.member,
+            rev: command.rev,
+        },
+        v1::command::Kind::ZsetScore(command) => types::Command::ZSetScore {
+            key: command.key,
+            member: command.member,
+        },
+        v1::command::Kind::ListRange(command) => types::Command::ListRange {
+            key: command.key,
+            start: command.start,
+            stop: command.stop,
+        },
+        v1::command::Kind::SetIsMember(command) => types::Command::SetIsMember {
+            key: command.key,
+            member: command.member,
+        },
         v1::command::Kind::ControlStateChangeAdd(command) => {
             types::Command::ControlStateChangeAdd {
                 key: command.key,
@@ -2299,6 +2522,114 @@ pub(crate) fn control_state_selection_type_from_proto(
             )))
         }
     }
+}
+
+fn request_usize(value: u64, what: &str) -> Result<usize, TonicStatus> {
+    usize::try_from(value)
+        .map_err(|_| TonicStatus::invalid_argument(format!("{what} does not fit this platform")))
+}
+
+fn request_opt_usize(value: Option<u64>, what: &str) -> Result<Option<usize>, TonicStatus> {
+    value.map(|v| request_usize(v, what)).transpose()
+}
+
+pub(crate) fn feature_filter_to_proto(filter: &types::FeatureFilter) -> v1::FeatureFilter {
+    let op = match filter.op {
+        types::FeatureFilterOp::Equal => v1::FeatureFilterOp::Equal,
+        types::FeatureFilterOp::NotEqual => v1::FeatureFilterOp::NotEqual,
+        types::FeatureFilterOp::GreaterThan => v1::FeatureFilterOp::GreaterThan,
+        types::FeatureFilterOp::GreaterOrEqual => v1::FeatureFilterOp::GreaterOrEqual,
+        types::FeatureFilterOp::LessThan => v1::FeatureFilterOp::LessThan,
+        types::FeatureFilterOp::LessOrEqual => v1::FeatureFilterOp::LessOrEqual,
+    };
+    v1::FeatureFilter {
+        field: filter.field.clone(),
+        op: op as i32,
+        value: filter.value,
+    }
+}
+
+fn feature_filter_from_proto(filter: v1::FeatureFilter) -> Result<types::FeatureFilter, TonicStatus> {
+    let op = match v1::FeatureFilterOp::try_from(filter.op) {
+        Ok(v1::FeatureFilterOp::Equal) => types::FeatureFilterOp::Equal,
+        Ok(v1::FeatureFilterOp::NotEqual) => types::FeatureFilterOp::NotEqual,
+        Ok(v1::FeatureFilterOp::GreaterThan) => types::FeatureFilterOp::GreaterThan,
+        Ok(v1::FeatureFilterOp::GreaterOrEqual) => types::FeatureFilterOp::GreaterOrEqual,
+        Ok(v1::FeatureFilterOp::LessThan) => types::FeatureFilterOp::LessThan,
+        Ok(v1::FeatureFilterOp::LessOrEqual) => types::FeatureFilterOp::LessOrEqual,
+        Ok(v1::FeatureFilterOp::Unspecified) | Err(_) => {
+            return Err(TonicStatus::invalid_argument(format!(
+                "feature filter operator {} is not known",
+                filter.op
+            )))
+        }
+    };
+    Ok(types::FeatureFilter {
+        field: filter.field,
+        op,
+        value: filter.value,
+    })
+}
+
+pub(crate) fn sequence_query_spec_to_proto(spec: &types::SequenceQuerySpec) -> v1::SequenceQuerySpec {
+    v1::SequenceQuerySpec {
+        key: spec.key.clone(),
+        start_ms: spec.start_ms,
+        end_ms: spec.end_ms,
+        count: spec.count as u64,
+        filters: spec.filters.iter().map(feature_filter_to_proto).collect(),
+    }
+}
+
+fn sequence_query_spec_from_proto(
+    spec: v1::SequenceQuerySpec,
+) -> Result<types::SequenceQuerySpec, TonicStatus> {
+    Ok(types::SequenceQuerySpec {
+        key: spec.key,
+        start_ms: spec.start_ms,
+        end_ms: spec.end_ms,
+        count: request_usize(spec.count, "sequence query count")?,
+        filters: spec
+            .filters
+            .into_iter()
+            .map(feature_filter_from_proto)
+            .collect::<Result<Vec<_>, _>>()?,
+    })
+}
+
+pub(crate) fn context_index_lookup_to_proto(
+    lookup: &types::ContextIndexLookup,
+) -> v1::ContextIndexLookup {
+    v1::ContextIndexLookup {
+        index_name: lookup.index_name.clone(),
+        index_value_hash: lookup.index_value_hash,
+        scope_hash: lookup.scope_hash,
+        start_time_ms: lookup.start_time_ms,
+        end_time_ms: lookup.end_time_ms,
+    }
+}
+
+fn context_index_lookup_from_proto(
+    lookup: v1::ContextIndexLookup,
+) -> Result<types::ContextIndexLookup, TonicStatus> {
+    Ok(types::ContextIndexLookup {
+        index_name: lookup.index_name,
+        index_value_hash: lookup.index_value_hash,
+        scope_hash: lookup.scope_hash,
+        start_time_ms: lookup.start_time_ms,
+        end_time_ms: lookup.end_time_ms,
+    })
+}
+
+pub(crate) fn kv_pair_to_proto(pair: &(String, String)) -> v1::KvPair {
+    v1::KvPair {
+        name: pair.0.clone(),
+        value: pair.1.clone(),
+    }
+}
+
+fn kv_pair_from_proto(pair: v1::KvPair) -> Result<(String, String), TonicStatus> {
+    Ok((pair.name, pair.value))
 }
 
 fn nonzero_limit(limit: u32) -> Option<usize> {
