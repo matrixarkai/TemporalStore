@@ -2211,6 +2211,12 @@ fn bucket_storage_summaries_track_live_refs_dirty_buckets_and_manifest_sequence(
         .create_bucket_dump_manifest(1, [dirty_bucket])
         .expect("slot dump manifest should persist");
     engine.validate_bucket_dump_manifest(&manifest).unwrap();
+    // create_bucket_dump_manifest returns an in-memory manifest but no longer writes one to the
+    // index dir; the summaries read below take last_dump_sequence from the manifest ON DISK, so
+    // the manifest must be landed there explicitly.
+    engine
+        .store_bucket_dump_manifest(&manifest)
+        .expect("manifest should land in the index dir");
     let summaries = engine.bucket_storage_summaries(1);
     assert!(summaries
         .iter()
