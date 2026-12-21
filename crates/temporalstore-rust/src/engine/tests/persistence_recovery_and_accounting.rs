@@ -2726,7 +2726,7 @@ fn storage_block_format_compatibility_report_counts_zones_and_header_gaps() {
             .status
             .ok
     );
-    engine.block_store().roll_slab().unwrap();
+    engine.block_store().roll_slab_for_shard(1).unwrap();
 
     let report = engine.storage_block_format_compatibility_report(1);
     assert_eq!(report.shard_id, 1);
@@ -2744,7 +2744,10 @@ fn storage_block_format_compatibility_report_counts_zones_and_header_gaps() {
     assert!(report.routing_buckets_embedded);
     assert!(report.compression_supported);
     assert_eq!(report.sealed_slabs, 1);
-    assert_eq!(report.active_slabs, 1);
+    // 2, not 1: the store's own legacy/shared-writer slab (never used by this shard's owned
+    // write, but allocated and Active from engine construction) counts alongside the shard's
+    // own fresh active slab the roll above opened.
+    assert_eq!(report.active_slabs, 2);
     assert!(report.live_physical_bytes > 0);
     assert!(report.block_store_writes > 0);
     assert!(report.block_store_bytes_written > 0);
@@ -2753,7 +2756,7 @@ fn storage_block_format_compatibility_report_counts_zones_and_header_gaps() {
     assert!(report
         .compatibility_gaps
         .iter()
-        .any(|gap| gap.contains("migration-only") && gap.contains("page-header")));
+        .any(|gap| gap.contains("migration-only") && gap.contains("block-header")));
     assert!(report
         .compatibility_gaps
         .iter()
