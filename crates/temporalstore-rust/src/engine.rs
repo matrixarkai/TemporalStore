@@ -81,6 +81,10 @@ mod cell_set;
 // route is a separate change, so nothing calls it yet.
 #[allow(dead_code)]
 mod window_reduce_protocol;
+// The table profiles of that translator, read from one JSON file. The route that calls the loader is a
+// separate change, so nothing outside the tests calls it yet.
+#[allow(dead_code)]
+mod window_reduce_profile_config;
 // Step one of three: the container lands with nothing using it, so the design can be reviewed
 // without a call-site conversion riding on it. The allow is the honest consequence and comes off
 // in the step that converts a map to it.

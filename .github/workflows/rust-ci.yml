@@ -568,6 +568,50 @@ jobs:
         timeout-minutes: 45
         run: cargo test --locked --release -p temporalstore-rust --lib --no-run
 
+      - name: Window Reducer profile loader checks
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE
+          export CARGO_TERM_COLOR=never
+          n=0
+          for t in \
+            engine::window_reduce_profile_config::tests::a_file_loads_to_the_profile_written_by_hand \
+            engine::window_reduce_profile_config::tests::a_list_table_with_every_reducer_and_a_text_entity_loads_with_the_defaults_it_names \
+            engine::window_reduce_profile_config::tests::two_tables_load_and_each_is_found_by_its_own_name \
+            engine::window_reduce_profile_config::tests::a_file_with_no_table_is_valid_and_every_name_is_unknown \
+            engine::window_reduce_profile_config::tests::a_table_declared_twice_is_refused_and_named \
+            engine::window_reduce_profile_config::tests::an_unknown_field_is_refused_at_every_level \
+            engine::window_reduce_profile_config::tests::a_second_spelling_of_a_field_is_not_accepted \
+            engine::window_reduce_profile_config::tests::a_value_that_names_no_known_kind_is_refused \
+            engine::window_reduce_profile_config::tests::the_fields_that_change_what_is_stored_cannot_be_left_out \
+            engine::window_reduce_profile_config::tests::a_pair_table_must_have_exactly_two_lanes_and_the_error_names_the_table \
+            engine::window_reduce_profile_config::tests::a_channel_or_kind_that_names_no_dimension_is_refused \
+            engine::window_reduce_profile_config::tests::channel_and_kind_cannot_share_a_dimension \
+            engine::window_reduce_profile_config::tests::a_required_dimension_that_nothing_on_the_wire_fills_is_refused \
+            engine::window_reduce_profile_config::tests::a_text_dimension_cannot_carry_the_channel \
+            engine::window_reduce_profile_config::tests::a_timestamp_range_that_is_not_positive_on_both_sides_is_refused \
+            engine::window_reduce_profile_config::tests::text_that_is_not_an_object_of_tables_is_refused \
+            engine::window_reduce_profile_config::tests::a_file_is_read_from_its_path_and_a_missing_one_names_the_path \
+            engine::window_reduce_profile_config::tests::a_loaded_profile_writes_the_key_its_fields_name
+          do
+            log="/tmp/window-profile-loader-$n.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            running=$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)
+            one=$(grep -Fxc 'running 1 test' "$log" || true)
+            rows=$(grep -Ec '^test .* \.\.\. ' "$log" || true)
+            exact_ok=$(grep -Fxc "test $t ... ok" "$log" || true)
+            summaries=$(grep -Ec '^test result:' "$log" || true)
+            passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)
+            if [ "$running" != "1" ] || [ "$one" != "1" ] || [ "$rows" != "1" ] \
+              || [ "$exact_ok" != "1" ] || [ "$summaries" != "1" ] || [ "$passed" != "1" ]; then
+              echo "::error::$t: expected exactly one named passing test"
+              exit 1
+            fi
+            n=$((n + 1))
+          done
+
       - name: Captured Dump row retention checks
         timeout-minutes: 30
         run: |
