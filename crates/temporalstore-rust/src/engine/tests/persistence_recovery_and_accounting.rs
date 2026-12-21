@@ -2867,6 +2867,9 @@ fn storage_production_readiness_blocks_corrupt_live_block_slabs() {
             .status
             .ok
     );
+    // Seal the write into its own slab: install_slab refuses to overwrite the slab a writer still
+    // has open, which otherwise would be this one -- nothing here ever rolls it.
+    engine.block_store().roll_slab_for_shard(1).unwrap();
     let slab_id = engine.live_block_slab_ids(1)[0];
     let mut bytes = engine.block_store().read_slab(slab_id).unwrap();
     let last = bytes.len() - 1;
@@ -20701,6 +20704,9 @@ fn the_bounded_readability_probe_reaches_a_block_outside_its_first_window() {
         .into_iter()
         .max()
         .expect("the fixture wrote no slabs");
+    // Seal the fixture's write into `target` itself: install_slab refuses to overwrite a slab
+    // its own writer still has open, which this one is until something rolls it.
+    engine.block_store().roll_slab_for_shard(1).unwrap();
     let mut slab = engine.block_store().read_slab(target).unwrap();
     assert!(
         !slab.is_empty(),
