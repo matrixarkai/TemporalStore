@@ -146,7 +146,14 @@ pub(crate) fn protobuf_command_key(mut input: &[u8]) -> Result<(&str, bool), pro
     let (kind, wire) = decode_key(&mut input)?;
     // Keyed string, hash, common, list, set, sorted-set and feature
     // commands carry the key at field 1 of the selected message.
-    let allowed = matches!(kind, 1..=13 | 20..=30 | 38..=42 | 44 | 63..=68 | 70..=74 | 76..=88);
+    //
+    // 139 (WindowReduceRank) joins them: one key, at field 1, same as every other single-key read
+    // here. 90 (WindowReduceFanInRank) and 91 (WindowReduceRankBatch) are deliberately left out --
+    // a fan-in read names several keys and a batch names one key PER QUERY, nested inside each
+    // query rather than at field 1 of this message, so neither fits the one-key-at-field-1 shape
+    // this fast path assumes. Routing either by a wrong guess (first key, last key) would pick a
+    // shard silently rather than refuse, which is worse than the decode error this produces today.
+    let allowed = matches!(kind, 1..=13 | 20..=30 | 38..=42 | 44 | 63..=68 | 70..=74 | 76..=88 | 139);
     if !allowed || wire != WireType::LengthDelimited {
         return Err(prost::DecodeError::new(
             "expected a key-routed protobuf command",
@@ -171,7 +178,7 @@ pub(crate) fn protobuf_command_key(mut input: &[u8]) -> Result<(&str, bool), pro
             skip_field(wire, tag, &mut body, DecodeContext::default())?;
         }
     }
-    let read = matches!(kind, 2 | 5 | 7 | 9 | 11 | 13 | 21 | 64 | 68 | 82..=88);
+    let read = matches!(kind, 2 | 5 | 7 | 9 | 11 | 13 | 21 | 64 | 68 | 82..=88 | 139);
     Ok((key, read))
 }
 

@@ -1012,6 +1012,17 @@ pub fn sdk_command_to_types(command: v1::Command) -> Result<types::Command, Toni
             let (key, spec) = window_reduce_rollup_from_proto(command)?;
             types::Command::WindowReduceRollup { key, spec }
         }
+        v1::command::Kind::WindowReduceRank(command) => {
+            let (key, spec) = window_reduce_rank_from_proto(command)?;
+            types::Command::WindowReduceRank { key, spec }
+        }
+        v1::command::Kind::WindowReduceFanInRank(command) => {
+            let (keys, spec) = window_reduce_fan_in_rank_from_proto(command)?;
+            types::Command::WindowReduceFanInRank { keys, spec }
+        }
+        v1::command::Kind::WindowReduceRankBatch(command) => {
+            types::Command::WindowReduceRankBatch { queries: window_reduce_rank_batch_from_proto(command)? }
+        }
         v1::command::Kind::SeenCheck(command) => types::Command::SeenCheck {
             key: command.key,
             member: command.member,
@@ -1682,9 +1693,10 @@ pub(crate) fn window_reduce_rollup_score_from_proto(
         Some(Kind::Member(true)) => Ok(types::WindowReduceScore::Member),
         Some(Kind::Time(true)) => Ok(types::WindowReduceScore::Time),
         Some(Kind::Weighted(w)) => Ok(types::WindowReduceScore::Weighted { lanes: w.lanes, weights: w.weights }),
-        Some(Kind::Member(false)) | Some(Kind::Time(false)) | None => Err(TonicStatus::invalid_argument(
-            "a cell rollup score names no kind this build can apply",
-        )),
+        // Decay and Recent exist only for ranked reads; a rollup cap never applies them.
+        Some(Kind::Member(false)) | Some(Kind::Time(false)) | Some(Kind::Decay(_)) | Some(Kind::Recent(_)) | None => {
+            Err(TonicStatus::invalid_argument("a cell rollup score names no kind this build can apply"))
+        }
     }
 }
 
@@ -1858,6 +1870,280 @@ pub(crate) fn window_reduce_remove_from_proto(command: v1::WindowReduceRemove) -
             filters,
         },
     ))
+}
+
+fn cell_predicate_op_from_proto(op: i32) -> Result<types::FeatureFilterOp, TonicStatus> {
+    match v1::CellPredicateOp::try_from(op) {
+        Ok(v1::CellPredicateOp::Equal) => Ok(types::FeatureFilterOp::Equal),
+        Ok(v1::CellPredicateOp::NotEqual) => Ok(types::FeatureFilterOp::NotEqual),
+        Ok(v1::CellPredicateOp::GreaterThan) => Ok(types::FeatureFilterOp::GreaterThan),
+        Ok(v1::CellPredicateOp::GreaterOrEqual) => Ok(types::FeatureFilterOp::GreaterOrEqual),
+        Ok(v1::CellPredicateOp::LessThan) => Ok(types::FeatureFilterOp::LessThan),
+        Ok(v1::CellPredicateOp::LessOrEqual) => Ok(types::FeatureFilterOp::LessOrEqual),
+        Err(_) => Err(TonicStatus::invalid_argument(format!(
+            "cell predicate operator {op} is not one this build can apply"
+        ))),
+    }
+}
+
+fn cell_predicates_to_proto(filters: &[types::FeatureFilter]) -> Vec<v1::CellPredicate> {
+    filters
+        .iter()
+        .map(|filter| v1::CellPredicate {
+            field: filter.field.clone(),
+            op: cell_predicate_op_to_proto(&filter.op) as i32,
+            value: filter.value,
+        })
+        .collect()
+}
+
+fn cell_predicates_from_proto(filters: Vec<v1::CellPredicate>) -> Result<Vec<types::FeatureFilter>, TonicStatus> {
+    filters
+        .into_iter()
+        .map(|filter| {
+            Ok(types::FeatureFilter { field: filter.field, op: cell_predicate_op_from_proto(filter.op)?, value: filter.value })
+        })
+        .collect()
+}
+
+fn cell_member_filter_to_proto(members: &types::CellMemberFilter) -> (Option<v1::CellMemberSet>, Vec<v1::CellMember>) {
+    (
+        members.include.as_ref().map(|set| v1::CellMemberSet { members: set.iter().map(cell_member_to_proto).collect() }),
+        members.exclude.iter().map(cell_member_to_proto).collect(),
+    )
+}
+
+fn cell_member_filter_from_proto(
+    include: Option<v1::CellMemberSet>,
+    exclude: Vec<v1::CellMember>,
+) -> Result<types::CellMemberFilter, TonicStatus> {
+    Ok(types::CellMemberFilter {
+        include: include
+            .map(|set| set.members.into_iter().map(cell_member_from_proto).collect::<Result<Vec<_>, _>>())
+            .transpose()?,
+        exclude: exclude.into_iter().map(cell_member_from_proto).collect::<Result<Vec<_>, _>>()?,
+    })
+}
+
+fn window_reduce_window_to_proto(window: &types::WindowReduceWindow) -> v1::WindowReduceWindowSpec {
+    use v1::window_reduce_window_spec::Kind;
+    let kind = match window {
+        types::WindowReduceWindow::Between { start_ms, end_ms } => {
+            Kind::Between(v1::WindowReduceWindowBetween { start_ms: *start_ms, end_ms: *end_ms })
+        }
+        types::WindowReduceWindow::Last { duration_ms } => Kind::Last(v1::WindowReduceWindowLast { duration_ms: *duration_ms }),
+        types::WindowReduceWindow::Since { start_ms } => Kind::Since(v1::WindowReduceWindowSince { start_ms: *start_ms }),
+        types::WindowReduceWindow::LastN { n } => Kind::LastN(*n as u64),
+        types::WindowReduceWindow::NewestRows { n } => Kind::NewestRows(*n as u64),
+    };
+    v1::WindowReduceWindowSpec { kind: Some(kind) }
+}
+
+/// REFUSED, NOT DEFAULTED: a window with no kind is not the whole series.
+fn window_reduce_window_from_proto(window: Option<v1::WindowReduceWindowSpec>) -> Result<types::WindowReduceWindow, TonicStatus> {
+    use v1::window_reduce_window_spec::Kind;
+    match window.and_then(|window| window.kind) {
+        Some(Kind::Between(between)) => Ok(types::WindowReduceWindow::Between { start_ms: between.start_ms, end_ms: between.end_ms }),
+        Some(Kind::Last(last)) => Ok(types::WindowReduceWindow::Last { duration_ms: last.duration_ms }),
+        Some(Kind::Since(since)) => Ok(types::WindowReduceWindow::Since { start_ms: since.start_ms }),
+        Some(Kind::LastN(n)) => Ok(types::WindowReduceWindow::LastN { n: platform_usize(n, "window last_n")? }),
+        Some(Kind::NewestRows(n)) => Ok(types::WindowReduceWindow::NewestRows { n: platform_usize(n, "window newest_rows")? }),
+        None => Err(TonicStatus::invalid_argument("a cell read window names no kind this build can apply")),
+    }
+}
+
+/// THE FULL SCORE, over all seven [`types::WindowReduceScore`] kinds -- a superset of
+/// `window_reduce_rollup_score_to_proto`/`_from_proto`, which only cover the five a rollup cap can
+/// use. `decay` and `recent` ride the same `WindowReduceRollupScore` message (see its doc), so one
+/// wire shape serves both a cap and a ranked read; only a ranked read's converter accepts them.
+fn window_reduce_score_to_proto(score: &types::WindowReduceScore) -> v1::WindowReduceRollupScore {
+    use v1::window_reduce_rollup_score::Kind;
+    let kind = match score {
+        types::WindowReduceScore::Decay { lane, half_life_ms } => {
+            Kind::Decay(v1::WindowReduceRankDecay { lane: lane.clone(), half_life_ms: *half_life_ms })
+        }
+        types::WindowReduceScore::Recent => Kind::Recent(true),
+        _ => return window_reduce_rollup_score_to_proto(score),
+    };
+    v1::WindowReduceRollupScore { kind: Some(kind) }
+}
+
+/// REFUSED, NOT DEFAULTED: see `window_reduce_rollup_score_from_proto`.
+fn window_reduce_score_from_proto(score: Option<v1::WindowReduceRollupScore>) -> Result<types::WindowReduceScore, TonicStatus> {
+    use v1::window_reduce_rollup_score::Kind;
+    match score.as_ref().and_then(|score| score.kind.as_ref()) {
+        Some(Kind::Decay(decay)) => {
+            Ok(types::WindowReduceScore::Decay { lane: decay.lane.clone(), half_life_ms: decay.half_life_ms })
+        }
+        Some(Kind::Recent(true)) => Ok(types::WindowReduceScore::Recent),
+        Some(Kind::Recent(false)) => Err(TonicStatus::invalid_argument(
+            "a cell read score names no kind this build can apply",
+        )),
+        _ => window_reduce_rollup_score_from_proto(score),
+    }
+}
+
+fn window_reduce_quota_to_proto(quota: &types::WindowReduceQuota) -> Option<v1::WindowReduceQuotaSpec> {
+    if quota.is_none() {
+        return None;
+    }
+    Some(v1::WindowReduceQuotaSpec {
+        lanes: quota.lanes.iter().map(|lane| v1::WindowReduceLaneQuota { lane: lane.lane.clone(), count: lane.count as u64 }).collect(),
+        others: quota.others as u64,
+    })
+}
+
+fn window_reduce_quota_from_proto(quota: Option<v1::WindowReduceQuotaSpec>) -> Result<types::WindowReduceQuota, TonicStatus> {
+    let Some(quota) = quota else { return Ok(types::WindowReduceQuota::default()) };
+    let lanes = quota
+        .lanes
+        .into_iter()
+        .map(|lane| Ok(types::WindowReduceLaneQuota { lane: lane.lane, count: platform_usize(lane.count, "quota count")? }))
+        .collect::<Result<Vec<_>, TonicStatus>>()?;
+    Ok(types::WindowReduceQuota { lanes, others: platform_usize(quota.others, "quota others")? })
+}
+
+pub(crate) fn window_reduce_rank_spec_to_proto(spec: &types::WindowReduceRankSpec) -> v1::WindowReduceRankSpec {
+    let (members_include, members_exclude) = cell_member_filter_to_proto(&spec.members);
+    v1::WindowReduceRankSpec {
+        window: Some(window_reduce_window_to_proto(&spec.window)),
+        filters: cell_predicates_to_proto(&spec.filters),
+        score: Some(window_reduce_score_to_proto(&spec.score)),
+        top_k: spec.top_k as u64,
+        project: spec.project.clone(),
+        members_include,
+        members_exclude,
+        anchor: match spec.anchor {
+            types::WindowReduceAnchor::Request => v1::WindowReduceReadAnchor::Request,
+            types::WindowReduceAnchor::Newest => v1::WindowReduceReadAnchor::Newest,
+        } as i32,
+        quota: window_reduce_quota_to_proto(&spec.quota),
+        sample_info: spec.sample_info,
+    }
+}
+
+/// REFUSED, NOT DEFAULTED: an anchor this build does not know is not the request's anchor.
+pub(crate) fn window_reduce_rank_spec_from_proto(spec: v1::WindowReduceRankSpec) -> Result<types::WindowReduceRankSpec, TonicStatus> {
+    let anchor = match v1::WindowReduceReadAnchor::try_from(spec.anchor) {
+        Ok(v1::WindowReduceReadAnchor::Request) => types::WindowReduceAnchor::Request,
+        Ok(v1::WindowReduceReadAnchor::Newest) => types::WindowReduceAnchor::Newest,
+        Err(_) => {
+            return Err(TonicStatus::invalid_argument(format!(
+                "cell read anchor {} is not one this build can apply",
+                spec.anchor
+            )))
+        }
+    };
+    Ok(types::WindowReduceRankSpec {
+        window: window_reduce_window_from_proto(spec.window)?,
+        filters: cell_predicates_from_proto(spec.filters)?,
+        score: window_reduce_score_from_proto(spec.score)?,
+        top_k: platform_usize(spec.top_k, "top_k")?,
+        project: spec.project,
+        members: cell_member_filter_from_proto(spec.members_include, spec.members_exclude)?,
+        anchor,
+        quota: window_reduce_quota_from_proto(spec.quota)?,
+        sample_info: spec.sample_info,
+    })
+}
+
+pub(crate) fn window_reduce_rank_to_proto(key: &str, spec: &types::WindowReduceRankSpec) -> v1::WindowReduceRank {
+    v1::WindowReduceRank { key: key.to_string(), spec: Some(window_reduce_rank_spec_to_proto(spec)) }
+}
+
+pub(crate) fn window_reduce_rank_from_proto(command: v1::WindowReduceRank) -> Result<(String, types::WindowReduceRankSpec), TonicStatus> {
+    let spec = command.spec.ok_or_else(|| TonicStatus::invalid_argument("a ranked cell read carries no spec"))?;
+    Ok((command.key, window_reduce_rank_spec_from_proto(spec)?))
+}
+
+pub(crate) fn window_reduce_fan_in_rank_to_proto(keys: &[String], spec: &types::WindowReduceRankSpec) -> v1::WindowReduceFanInRank {
+    v1::WindowReduceFanInRank { keys: keys.to_vec(), spec: Some(window_reduce_rank_spec_to_proto(spec)) }
+}
+
+pub(crate) fn window_reduce_fan_in_rank_from_proto(
+    command: v1::WindowReduceFanInRank,
+) -> Result<(Vec<String>, types::WindowReduceRankSpec), TonicStatus> {
+    let spec = command.spec.ok_or_else(|| TonicStatus::invalid_argument("a fan-in cell read carries no spec"))?;
+    Ok((command.keys, window_reduce_rank_spec_from_proto(spec)?))
+}
+
+pub(crate) fn window_reduce_rank_batch_to_proto(queries: &[types::WindowReduceRankBatchItem]) -> v1::WindowReduceRankBatch {
+    v1::WindowReduceRankBatch {
+        queries: queries
+            .iter()
+            .map(|item| v1::WindowReduceRankBatchItem { key: item.key.clone(), spec: Some(window_reduce_rank_spec_to_proto(&item.spec)) })
+            .collect(),
+    }
+}
+
+pub(crate) fn window_reduce_rank_batch_from_proto(
+    command: v1::WindowReduceRankBatch,
+) -> Result<Vec<types::WindowReduceRankBatchItem>, TonicStatus> {
+    command
+        .queries
+        .into_iter()
+        .map(|item| {
+            let spec = item.spec.ok_or_else(|| TonicStatus::invalid_argument("a batched cell read carries no spec"))?;
+            Ok(types::WindowReduceRankBatchItem { key: item.key, spec: window_reduce_rank_spec_from_proto(spec)? })
+        })
+        .collect()
+}
+
+fn ranked_cell_row_to_proto(row: &types::RankedCellRow) -> v1::RankedCellRow {
+    v1::RankedCellRow {
+        member: Some(cell_member_to_proto(&row.member)),
+        score: row.score,
+        last_ms: row.last_ms,
+        labels: row.labels.clone(),
+        lanes: row.lanes.clone(),
+    }
+}
+
+fn ranked_cell_row_from_proto(row: v1::RankedCellRow) -> Result<types::RankedCellRow, TonicStatus> {
+    let member = row.member.ok_or_else(|| TonicStatus::invalid_argument("a ranked cell row names no member"))?;
+    Ok(types::RankedCellRow { member: cell_member_from_proto(member)?, score: row.score, last_ms: row.last_ms, labels: row.labels, lanes: row.lanes })
+}
+
+pub(crate) fn ranked_cells_to_proto(ranked: &types::RankedCells) -> v1::RankedCells {
+    v1::RankedCells {
+        label_columns: ranked.label_columns.clone(),
+        lane_columns: ranked.lane_columns.clone(),
+        samples: ranked.samples as u64,
+        window_first_ms: ranked.window_first_ms,
+        window_last_ms: ranked.window_last_ms,
+        matched_first_ms: ranked.matched_first_ms,
+        matched_last_ms: ranked.matched_last_ms,
+        keys: ranked.keys as u64,
+        unscored: ranked.unscored,
+        rows: ranked.rows.iter().map(ranked_cell_row_to_proto).collect(),
+        refused: ranked.refused.clone(),
+        sample_info: ranked
+            .sample_info
+            .iter()
+            .map(|info| v1::WindowReduceSampleInfo { timestamp_ms: info.timestamp_ms, cells: info.cells as u64 })
+            .collect(),
+    }
+}
+
+pub(crate) fn ranked_cells_from_proto(ranked: v1::RankedCells) -> Result<types::RankedCells, TonicStatus> {
+    Ok(types::RankedCells {
+        label_columns: ranked.label_columns,
+        lane_columns: ranked.lane_columns,
+        samples: platform_usize(ranked.samples, "ranked samples")?,
+        window_first_ms: ranked.window_first_ms,
+        window_last_ms: ranked.window_last_ms,
+        matched_first_ms: ranked.matched_first_ms,
+        matched_last_ms: ranked.matched_last_ms,
+        keys: platform_usize(ranked.keys, "ranked keys")?,
+        unscored: ranked.unscored,
+        rows: ranked.rows.into_iter().map(ranked_cell_row_from_proto).collect::<Result<Vec<_>, _>>()?,
+        refused: ranked.refused,
+        sample_info: ranked
+            .sample_info
+            .into_iter()
+            .map(|info| Ok(types::WindowReduceSampleInfo { timestamp_ms: info.timestamp_ms, cells: platform_usize(info.cells, "sample info cells")? }))
+            .collect::<Result<Vec<_>, TonicStatus>>()?,
+    })
 }
 
 pub(crate) fn feature_reduce_to_proto(
@@ -2163,6 +2449,18 @@ pub fn types_command_response_to_sdk(response: types::CommandResponse) -> v1::Co
             samples_before,
             cells_before,
             cells_removed,
+            ..Default::default()
+        },
+        types::CommandResponse::WindowReduceRanking { ranked } => v1::CommandResponse {
+            result_kind: Kind::WindowReduceRanking as i32,
+            status: Some(types_status_to_sdk(types::Status::ok())),
+            ranked: Some(ranked_cells_to_proto(&ranked)),
+            ..Default::default()
+        },
+        types::CommandResponse::WindowReduceRankings { rankings } => v1::CommandResponse {
+            result_kind: Kind::WindowReduceRankings as i32,
+            status: Some(types_status_to_sdk(types::Status::ok())),
+            rankings: rankings.iter().map(ranked_cells_to_proto).collect(),
             ..Default::default()
         },
         types::CommandResponse::Members { members } => v1::CommandResponse {
@@ -2612,3 +2910,7 @@ mod tests {
 #[cfg(test)]
 #[path = "sdk_window_reduce_wire_tests.rs"]
 mod window_reduce_wire_tests;
+
+#[cfg(test)]
+#[path = "sdk_window_reduce_rank_wire_tests.rs"]
+mod window_reduce_rank_wire_tests;

@@ -628,6 +628,9 @@ message Command {
     FeatureAggregateQuery feature_agg_query = 86;
     FeatureAggregateQuery feature_proto_agg_query = 87;
     FeatureReduceQuery feature_reduce_query = 88;
+    WindowReduceRank window_reduce_rank = 139;
+    WindowReduceFanInRank window_reduce_fan_in_rank = 138;
+    WindowReduceRankBatch window_reduce_rank_batch = 140;
   }
 }
 
@@ -645,6 +648,8 @@ enum CommandResultKind {
   COMMAND_RESULT_KIND_SEQUENCE_ROWS = 10;
   COMMAND_RESULT_KIND_WINDOW_REDUCE_ROLLUP_RECEIPT = 11;
   COMMAND_RESULT_KIND_WINDOW_REDUCE_REMOVE_RECEIPT = 12;
+  COMMAND_RESULT_KIND_WINDOW_REDUCE_RANKING = 13;
+  COMMAND_RESULT_KIND_WINDOW_REDUCE_RANKINGS = 14;
 }
 
 message CommandResponse {
@@ -683,6 +688,10 @@ message CommandResponse {
   // Signed integer for numeric commands, including TTL's negative sentinel values.
   optional sint64 integer = 22;
   CommandResultKind result_kind = 23;
+  // A ranked windowed read's answer (WindowReduceRank, WindowReduceFanInRank).
+  RankedCells ranked = 24;
+  // A batch of ranked windowed reads' answers, in request order (WindowReduceRankBatch).
+  repeated RankedCells rankings = 25;
 }
 
 message StringSet {
@@ -1752,6 +1761,11 @@ message WindowReduceRollupCap {
 }
 
 // What a cap orders cells by. Lanes are named, never numbered.
+//
+// `decay` and `recent` serve only a ranked read (WindowReduceRank, WindowReduceFanInRank,
+// WindowReduceRankBatch): a rollup cap refuses both (`decay` scores a float from reduced lane
+// history a cap does not keep window bounds for, and `recent` is not an ordering of members at
+// all -- see WindowReduceScore::Recent), so the cap-side converter never emits or accepts them.
 message WindowReduceRollupScore {
   oneof kind {
     string lane = 1;
@@ -1760,7 +1774,14 @@ message WindowReduceRollupScore {
     bool member = 4;
     bool time = 5;
     WindowReduceRollupWeighted weighted = 6;
+    WindowReduceRankDecay decay = 7;
+    bool recent = 8;
   }
+}
+
+message WindowReduceRankDecay {
+  string lane = 1;
+  uint64 half_life_ms = 2;
 }
 
 message WindowReduceRollupRatio {
@@ -1777,6 +1798,117 @@ message WindowReduceRollupWilson {
 message WindowReduceRollupWeighted {
   repeated string lanes = 1;
   repeated double weights = 2;
+}
+
+// Which samples of a cell-set key a ranked read looks at. Every bound is inclusive. See
+// types::WindowReduceWindow.
+message WindowReduceWindowSpec {
+  oneof kind {
+    WindowReduceWindowBetween between = 1;
+    WindowReduceWindowLast last = 2;
+    WindowReduceWindowSince since = 3;
+    uint64 last_n = 4;
+    uint64 newest_rows = 5;
+  }
+}
+
+message WindowReduceWindowBetween {
+  uint64 start_ms = 1;
+  uint64 end_ms = 2;
+}
+
+message WindowReduceWindowLast {
+  uint64 duration_ms = 1;
+}
+
+message WindowReduceWindowSince {
+  uint64 start_ms = 1;
+}
+
+// Which instant a Last window ends at. See types::WindowReduceAnchor. Distinct from
+// WindowReduceRollupAnchor above, which answers a different question (what older_than_ms means).
+enum WindowReduceReadAnchor {
+  WINDOW_REDUCE_READ_ANCHOR_REQUEST = 0;
+  WINDOW_REDUCE_READ_ANCHOR_NEWEST = 1;
+}
+
+message WindowReduceLaneQuota {
+  string lane = 1;
+  uint64 count = 2;
+}
+
+// Members guaranteed a place among the top-k. See types::WindowReduceQuota.
+message WindowReduceQuotaSpec {
+  repeated WindowReduceLaneQuota lanes = 1;
+  uint64 others = 2;
+}
+
+// A ranked windowed read: window -> select -> reduce per member -> score -> top-k -> project.
+// See types::WindowReduceRankSpec.
+message WindowReduceRankSpec {
+  WindowReduceWindowSpec window = 1;
+  repeated CellPredicate filters = 2;
+  WindowReduceRollupScore score = 3;
+  uint64 top_k = 4;
+  repeated string project = 5;
+  CellMemberSet members_include = 6;
+  repeated CellMember members_exclude = 7;
+  WindowReduceReadAnchor anchor = 8;
+  WindowReduceQuotaSpec quota = 9;
+  bool sample_info = 10;
+}
+
+message WindowReduceRank {
+  string key = 1;
+  WindowReduceRankSpec spec = 2;
+}
+
+// The same read, merged over several keys' samples as one series.
+message WindowReduceFanInRank {
+  repeated string keys = 1;
+  WindowReduceRankSpec spec = 2;
+}
+
+message WindowReduceRankBatchItem {
+  string key = 1;
+  WindowReduceRankSpec spec = 2;
+}
+
+// A batch of independent ranked reads, answered together.
+message WindowReduceRankBatch {
+  repeated WindowReduceRankBatchItem queries = 1;
+}
+
+// One member as a ranked read returns it.
+message RankedCellRow {
+  CellMember member = 1;
+  double score = 2;
+  uint64 last_ms = 3;
+  repeated uint64 labels = 4;
+  repeated int64 lanes = 5;
+}
+
+// One sample a read used: its stamp and how many of its cells were in the window, before the
+// member set and the predicates apply.
+message WindowReduceSampleInfo {
+  uint64 timestamp_ms = 1;
+  uint64 cells = 2;
+}
+
+// What a ranked read answers. See types::RankedCells.
+message RankedCells {
+  repeated string label_columns = 1;
+  repeated string lane_columns = 2;
+  uint64 samples = 3;
+  uint64 window_first_ms = 4;
+  uint64 window_last_ms = 5;
+  uint64 matched_first_ms = 6;
+  uint64 matched_last_ms = 7;
+  uint64 keys = 8;
+  uint64 unscored = 9;
+  repeated RankedCellRow rows = 10;
+  string refused = 11;
+  repeated WindowReduceSampleInfo sample_info = 12;
 }
 
 message SeenCheck {
