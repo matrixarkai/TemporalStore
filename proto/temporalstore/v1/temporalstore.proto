@@ -675,6 +675,7 @@ message Command {
     SetIsMember set_is_member = 137;
     ControlStateManagerWrite control_state_manager_write = 150;
     ControlStateExtremumWrite control_state_extremum_write = 151;
+    ControlStateChangeCountWrite control_state_change_count_write = 152;
   }
 }
 
@@ -2120,6 +2121,16 @@ message ControlStateManagerWrite {
   string op_type = 2;
   repeated string field_list = 3;
   bool is_distinct = 4;
+}
+
+// Counts a change of value: adds 1 to the bucket when value differs from the key's last value (empty
+// when it has none) and keeps value as the new last value. At most 4096 bytes.
+message ControlStateChangeCountWrite {
+  string key = 1;
+  uint64 timestamp_ms = 2;
+  bytes value = 3;
+  optional uint64 precision_ms = 4;
+  optional uint64 ttl_ms = 5;
 }
 
 // Writes the smaller (keep_max false) or larger (keep_max true) of value and what the bucket holds.

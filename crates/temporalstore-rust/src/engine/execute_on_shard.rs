@@ -5296,6 +5296,83 @@ pub(crate) fn execute_on_shard(
             mutated = true;
             CommandResponse::Empty
         }
+        Command::ControlStateChangeCountWrite {
+            key,
+            timestamp_ms,
+            value,
+            precision_ms,
+            ttl_ms,
+        } => {
+            mutated |= drop_if_expired(cache, shard_id, shard, &key);
+            // The last value lives in the key's selection cell (occur time 0, the bytes exactly as
+            // given), the cell the dump, reload, reclaim and reopen paths already carry. A key that
+            // holds no cell, or an empty one, has no last value, so its first write counts as a
+            // change unless the value is empty too.
+            let changed = shard
+                .control_state_selection
+                .get(&key[..])
+                .map(|cell| cell.value.as_slice())
+                .unwrap_or(&[])
+                != value.as_slice();
+            if changed {
+                let bucket_ms = control_state_bucket_key(timestamp_ms, precision_ms);
+                let resulting = {
+                    let counter = slot_for_write(shard.control_state_mut(), &key)
+                        .entry(bucket_ms)
+                        .or_default();
+                    *counter += 1;
+                    *counter
+                };
+                record_counter_result(
+                    cache,
+                    block_store,
+                    shard_id,
+                    shard,
+                    &key,
+                    start_routing_bucket,
+                    end_routing_bucket,
+                    async_storage,
+                    bucket_ms,
+                    resulting,
+                );
+                stage_element_name_outcome(
+                    shard_id,
+                    "control_selection",
+                    &key,
+                    Some("last".to_string()),
+                    block_routing_bucket(&key, start_routing_bucket, end_routing_bucket),
+                    None,
+                    Some(value.clone()),
+                );
+                store_for_write(
+                    &mut shard.control_state_selection,
+                    &key,
+                    ControlStateSelectionValue {
+                        occur_time_ms: 0,
+                        value,
+                        selection_type: ControlStateSelectionType::Last,
+                    },
+                );
+                storage_bucket_internals::refresh_live_blockless_owner(shard, &key, start_routing_bucket, end_routing_bucket);
+                mutated = true;
+            }
+            if let Some(ttl_ms) = ttl_ms {
+                let expires_at = resolve_now_ms().saturating_add(ttl_ms);
+                crate::engine::set_expiry(shard, key.clone(), expires_at);
+                stage_meta_outcome(
+                    shard_id,
+                    "object",
+                    &key,
+                    start_routing_bucket,
+                    end_routing_bucket,
+                    None,
+                    Some(expires_at),
+                    false,
+                );
+                mutated = true;
+            }
+            CommandResponse::Empty
+        }
         Command::ControlStateExtremumWrite {
             key,
             timestamp_ms,

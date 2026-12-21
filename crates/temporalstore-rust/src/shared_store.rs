@@ -6901,6 +6901,19 @@ pub(crate) fn command_to_sdk_proto(command: &Command) -> Option<v1::Command> {
             field_list: field_list.clone(),
             is_distinct: *is_distinct,
         }),
+        Command::ControlStateChangeCountWrite {
+            key,
+            timestamp_ms,
+            value,
+            precision_ms,
+            ttl_ms,
+        } => v1::command::Kind::ControlStateChangeCountWrite(v1::ControlStateChangeCountWrite {
+            key: key.clone(),
+            timestamp_ms: *timestamp_ms,
+            value: value.clone(),
+            precision_ms: *precision_ms,
+            ttl_ms: *ttl_ms,
+        }),
         Command::ControlStateExtremumWrite {
             key,
             timestamp_ms,

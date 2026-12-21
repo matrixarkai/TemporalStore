@@ -202,6 +202,7 @@ pub(crate) fn command_object_keys(command: &Command) -> CommandObjectKeys {
         | Command::ControlStateChangeAdd { key, .. }
         | Command::ControlStateManagerWrite { key, .. }
         | Command::ControlStateExtremumWrite { key, .. }
+        | Command::ControlStateChangeCountWrite { key, .. }
         | Command::ControlStateSelectionSet { key, .. } => CommandObjectKeys::one(key.clone()),
         Command::TemporalAggregateIncr {
             key,
@@ -506,6 +507,7 @@ pub(super) fn command_writes_no_block(command: &Command) -> bool {
             | Command::ControlStateChangeAdd { .. }
             | Command::ControlStateManagerWrite { .. }
             | Command::ControlStateExtremumWrite { .. }
+            | Command::ControlStateChangeCountWrite { .. }
             | Command::ControlStateSelectionSet { .. }
             | Command::BucketTake { .. }
     )
@@ -562,6 +564,7 @@ pub(crate) fn is_write_command(command: &Command) -> bool {
             | Command::ControlStateChangeAdd { .. }
             | Command::TemporalAggregateIncr { .. }
             | Command::ControlStateExtremumWrite { .. }
+            | Command::ControlStateChangeCountWrite { .. }
             | Command::ControlStateSet { .. }
             | Command::ControlStateSetAndGet { .. }
             | Command::ControlStateSetAndGetWithOptions { .. }
@@ -833,6 +836,18 @@ pub(super) fn validate_command_preconditions(
                     members.len()
                 ),
             ));
+        }
+        Command::ControlStateChangeCountWrite { value, .. } => {
+            if value.len() > crate::types::CONTROL_STATE_CHANGE_VALUE_MAX_BYTES {
+                return Err(Status::error(
+                    "invalid_argument",
+                    format!(
+                        "a change-counting write's value is {} bytes; the limit is {}",
+                        value.len(),
+                        crate::types::CONTROL_STATE_CHANGE_VALUE_MAX_BYTES
+                    ),
+                ));
+            }
         }
         Command::ControlStateManagerWrite { op_type, field_list, .. } => {
             if op_type != "DEL" {
