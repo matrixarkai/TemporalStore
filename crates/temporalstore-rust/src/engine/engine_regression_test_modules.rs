@@ -810,3 +810,4 @@ mod a_temporal_aggregate_bucket_folds_under_its_own_op;
 #[path = "tests/a_cardinality_read_is_a_protobuf_message_and_comes_back_field_for_field.rs"] mod a_cardinality_read_is_a_protobuf_message_and_comes_back_field_for_field;
 #[path = "tests/a_read_command_is_a_protobuf_message_and_comes_back_field_for_field.rs"] mod a_read_command_is_a_protobuf_message_and_comes_back_field_for_field;
 #[path = "tests/the_manager_del_op_removes_named_entries_durably.rs"] mod the_manager_del_op_removes_named_entries_durably;
+#[path = "tests/a_control_state_extremum_write_keeps_the_min_or_max_durably.rs"] mod a_control_state_extremum_write_keeps_the_min_or_max_durably;

@@ -6900,6 +6900,21 @@ pub(crate) fn command_to_sdk_proto(command: &Command) -> Option<v1::Command> {
             field_list: field_list.clone(),
             is_distinct: *is_distinct,
         }),
+        Command::ControlStateExtremumWrite {
+            key,
+            timestamp_ms,
+            value,
+            mode,
+            precision_ms,
+            ttl_ms,
+        } => v1::command::Kind::ControlStateExtremumWrite(v1::ControlStateExtremumWrite {
+            key: key.clone(),
+            timestamp_ms: *timestamp_ms,
+            value: *value,
+            keep_max: matches!(mode, crate::types::ControlStateExtremum::Max),
+            precision_ms: *precision_ms,
+            ttl_ms: *ttl_ms,
+        }),
         Command::ControlStateChangeAdd {
             key,
             timestamp_ms,

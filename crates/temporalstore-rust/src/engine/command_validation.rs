@@ -201,6 +201,7 @@ pub(crate) fn command_object_keys(command: &Command) -> CommandObjectKeys {
         | Command::ControlStateIncrementWithOptions { key, .. }
         | Command::ControlStateChangeAdd { key, .. }
         | Command::ControlStateManagerWrite { key, .. }
+        | Command::ControlStateExtremumWrite { key, .. }
         | Command::ControlStateSelectionSet { key, .. } => CommandObjectKeys::one(key.clone()),
         Command::TemporalAggregateIncr {
             key,
@@ -504,6 +505,7 @@ pub(super) fn command_writes_no_block(command: &Command) -> bool {
         Command::SeenCheck { .. }
             | Command::ControlStateChangeAdd { .. }
             | Command::ControlStateManagerWrite { .. }
+            | Command::ControlStateExtremumWrite { .. }
             | Command::ControlStateSelectionSet { .. }
             | Command::BucketTake { .. }
     )
@@ -559,6 +561,7 @@ pub(crate) fn is_write_command(command: &Command) -> bool {
             | Command::ControlStateIncrementWithOptions { .. }
             | Command::ControlStateChangeAdd { .. }
             | Command::TemporalAggregateIncr { .. }
+            | Command::ControlStateExtremumWrite { .. }
             | Command::ControlStateSet { .. }
             | Command::ControlStateSetAndGet { .. }
             | Command::ControlStateSetAndGetWithOptions { .. }

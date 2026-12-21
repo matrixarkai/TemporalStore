@@ -5296,6 +5296,65 @@ pub(crate) fn execute_on_shard(
             mutated = true;
             CommandResponse::Empty
         }
+        Command::ControlStateExtremumWrite {
+            key,
+            timestamp_ms,
+            value,
+            mode,
+            precision_ms,
+            ttl_ms,
+        } => {
+            mutated |= drop_if_expired(cache, shard_id, shard, &key);
+            let bucket_ms = control_state_bucket_key(timestamp_ms, precision_ms);
+            // The bucket is created holding nothing, so the first value is taken as it is. A
+            // default of zero would make every `min` of a positive value read zero.
+            let held = shard
+                .control_state()
+                .get(&key[..])
+                .and_then(|series| series.get(&bucket_ms))
+                .copied();
+            let resulting = match (held, mode) {
+                (None, _) => value,
+                (Some(held), crate::types::ControlStateExtremum::Min) => held.min(value),
+                (Some(held), crate::types::ControlStateExtremum::Max) => held.max(value),
+            };
+            // A value that does not move the bucket writes nothing. A bucket that is being
+            // created always does, whatever the value.
+            if held != Some(resulting) {
+                *slot_for_write(shard.control_state_mut(), &key)
+                    .entry(bucket_ms)
+                    .or_default() = resulting;
+                record_counter_result(
+                    cache,
+                    block_store,
+                    shard_id,
+                    shard,
+                    &key,
+                    start_routing_bucket,
+                    end_routing_bucket,
+                    async_storage,
+                    bucket_ms,
+                    resulting,
+                );
+                mutated = true;
+            }
+            if let Some(ttl_ms) = ttl_ms {
+                let expires_at = resolve_now_ms().saturating_add(ttl_ms);
+                crate::engine::set_expiry(shard, key.clone(), expires_at);
+                stage_meta_outcome(
+                    shard_id,
+                    "object",
+                    &key,
+                    start_routing_bucket,
+                    end_routing_bucket,
+                    None,
+                    Some(expires_at),
+                    false,
+                );
+                mutated = true;
+            }
+            CommandResponse::Empty
+        }
         Command::ControlStateChangeAdd {
             key,
             timestamp_ms,
