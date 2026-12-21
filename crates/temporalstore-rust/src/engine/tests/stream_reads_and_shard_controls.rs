@@ -1047,6 +1047,9 @@ fn control_state_selection_omitted_occur_time_resolves_to_now_like_native() {
 fn live_block_slab_ids_includes_control_state_blocks() {
     // control_state_pages is block-backed; omitting it from the GC live set let a slab holding
     // only a control-state block be reclaimed while still index-referenced -> DataLoss on read.
+    //
+    // A control-state write stages its series but writes no block until the next dump (the series
+    // is part of the image a dump captures), so this forces one before checking the live set.
     let engine = TemporalEngine::default();
     engine.load_shard(1);
     let resp = engine.execute(ExecuteRequest {
@@ -1059,6 +1062,12 @@ fn live_block_slab_ids_includes_control_state_blocks() {
         },
     });
     assert!(resp.status.ok, "{:?}", resp.status);
+    engine.apply_storage_lifecycle(crate::engine::reports::StorageLifecycleRequest {
+        shard_id: 1,
+        min_undumped_wal_records: 0,
+        min_undumped_wal_bytes: 0,
+        ..crate::engine::reports::StorageLifecycleRequest::default()
+    });
     assert!(
         !engine.live_block_slab_ids(1).is_empty(),
         "the control-state block's slab must be in the GC live set, else GC can reclaim a slab \
