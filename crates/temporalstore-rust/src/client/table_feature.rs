@@ -374,20 +374,41 @@ impl TemporalStoreTable {
         }
     }
 
-    /// N independent ranked cell reads in one request, answered in request order. A read that
-    /// cannot be served carries its reason in `refused` and does not fail the others. The keys
-    /// must live on one shard (the request is routed by the first).
+    /// N independent ranked cell reads, answered in request order. A read that cannot be served
+    /// carries its reason in `refused` and does not fail the others. Each query is routed by its
+    /// OWN key: queries whose keys live on one shard travel together as one request, and a batch
+    /// that spans shards is sent as one request per shard and put back in request order.
     pub fn window_reduce_rank_batch(
         &self,
         queries: Vec<crate::types::WindowReduceRankBatchItem>,
     ) -> Result<Vec<crate::types::RankedCells>, ClientError> {
-        match self.execute(Command::WindowReduceRankBatch { queries })?.response {
-            CommandResponse::WindowReduceRankings { rankings } => Ok(rankings),
-            response => Err(ClientError::UnexpectedResponse {
-                operation: "window_reduce_rank_batch",
-                response,
-            }),
+        let mut by_shard: std::collections::BTreeMap<crate::types::ShardId, Vec<(usize, crate::types::WindowReduceRankBatchItem)>> =
+            std::collections::BTreeMap::new();
+        for (position, query) in queries.into_iter().enumerate() {
+            by_shard.entry(self.shard_id_for_key(&query.key)).or_default().push((position, query));
         }
+        let total: usize = by_shard.values().map(Vec::len).sum();
+        let mut answers: Vec<Option<crate::types::RankedCells>> = (0..total).map(|_| None).collect();
+        for group in by_shard.into_values() {
+            let (positions, queries): (Vec<usize>, Vec<_>) = group.into_iter().unzip();
+            let sent = queries.len();
+            let rankings = match self.execute(Command::WindowReduceRankBatch { queries })?.response {
+                CommandResponse::WindowReduceRankings { rankings } => rankings,
+                response => {
+                    return Err(ClientError::UnexpectedResponse { operation: "window_reduce_rank_batch", response })
+                }
+            };
+            if rankings.len() != sent {
+                return Err(ClientError::Status(format!(
+                    "a rank batch of {sent} queries was answered with {} rankings",
+                    rankings.len()
+                )));
+            }
+            for (position, ranked) in positions.into_iter().zip(rankings) {
+                answers[position] = Some(ranked);
+            }
+        }
+        Ok(answers.into_iter().map(|ranked| ranked.expect("every position is answered by exactly one group")).collect())
     }
 
     pub fn sequence_batch_query(
