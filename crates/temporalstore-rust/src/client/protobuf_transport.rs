@@ -154,6 +154,21 @@ pub(crate) fn protobuf_command_field(mut input: &[u8]) -> Option<u32> {
 /// The `Command` field number of a ranked read over several keys, named once so the proxy and its tests agree.
 pub(crate) const WINDOW_REDUCE_RANK_BATCH_FIELD: u32 = 140;
 
+/// The `Command` field number of a ranked read over several keys that is merged into one answer.
+pub(crate) const WINDOW_REDUCE_FAN_IN_RANK_FIELD: u32 = 138;
+
+/// The keys a serialized `WindowReduceFanInRank` command names, in request order. `Ok(None)` when the bytes are some
+/// other command.
+pub(crate) fn window_reduce_fan_in_keys(command: &[u8]) -> Result<Option<Vec<String>>, prost::DecodeError> {
+    if protobuf_command_field(command) != Some(WINDOW_REDUCE_FAN_IN_RANK_FIELD) {
+        return Ok(None);
+    }
+    match v1::Command::decode(command)?.kind {
+        Some(v1::command::Kind::WindowReduceFanInRank(fan_in)) => Ok(Some(fan_in.keys)),
+        _ => Err(prost::DecodeError::new("expected a window reducer fan-in rank")),
+    }
+}
+
 /// Take a serialized `WindowReduceRankBatch` command apart into one serialized `WindowReduceRank` command per
 /// query, in request order, so each can be routed by its own key. `Ok(None)` when the bytes are some other command.
 pub(crate) fn window_reduce_rank_batch_queries(command: &[u8]) -> Result<Option<Vec<Bytes>>, prost::DecodeError> {

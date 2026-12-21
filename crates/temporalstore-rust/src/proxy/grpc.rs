@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::client::{
-    protobuf_command_key, window_reduce_rank_batch_queries, ClientError, ProtobufBatchExecuteReply,
-    ProtobufExecuteReply, TemporalStoreTable,
+    protobuf_command_key, window_reduce_fan_in_keys, window_reduce_rank_batch_queries, ClientError,
+    ProtobufBatchExecuteReply, ProtobufExecuteReply, TemporalStoreTable,
 };
 use crate::sdk::v1;
 use bytes::Bytes;
@@ -292,9 +292,33 @@ impl ProxyService {
         {
             return self.relay_rank_batch(namespace, table_name, queries, request.trace_id).await;
         }
-        let routing = relay_routing(&command)?;
+        // A fan-in read names several keys and is merged across them by the shard that holds them, so it is routed
+        // by its first key and must find every key on that shard (checked below, once the table is known).
+        let fan_in = window_reduce_fan_in_keys(&command)
+            .map_err(|error| Status::error("invalid_request", error.to_string()))?;
+        let routing = match &fan_in {
+            Some(keys) => (
+                keys.first()
+                    .map(String::as_str)
+                    .ok_or_else(|| Status::error("invalid_request", "a fan-in read must name at least one key"))?,
+                true,
+            ),
+            None => relay_routing(&command)?,
+        };
         let _admitted = self.admit_relay(&namespace, &[routing])?;
         let table = self.relay_table(namespace, table_name).await?;
+        if let Some(keys) = &fan_in {
+            let first = table.shard_id_for_key(&keys[0]);
+            if let Some(other) = keys.iter().find(|key| table.shard_id_for_key(key) != first) {
+                return Err(Status::error(
+                    "cross_shard_fan_in_unsupported",
+                    format!(
+                        "a fan-in read must name keys held by one shard, but {:?} and {:?} are held by different shards",
+                        keys[0], other
+                    ),
+                ));
+            }
+        }
         let mut response = table
             .execute_routed_protobuf(&command, routing, request.trace_id)
             .await;
