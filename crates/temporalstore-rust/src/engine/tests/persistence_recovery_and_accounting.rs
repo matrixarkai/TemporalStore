@@ -2034,7 +2034,10 @@ fn storage_block_gc_blocks_all_retention_dependencies_before_reclaim() {
         },
     });
     let parent = engine.create_bucket_dump_manifest(1, Vec::new()).unwrap();
-    engine.block_store().roll_slab().unwrap();
+    // The shard's own owned slab is numbered from 1, not 0 (slab 0 is the legacy/shared
+    // writer's placeholder, never used by a per-shard write) -- so after one roll, the slab
+    // holding "v1" is 1 and the live one holding "v2" is 2, not 0 and 1.
+    engine.block_store().roll_slab_for_shard(1).unwrap();
     engine.execute(ExecuteRequest {
         shard_id: 1,
         command: Command::StringSet {
@@ -2042,20 +2045,20 @@ fn storage_block_gc_blocks_all_retention_dependencies_before_reclaim() {
             value: b"v2".to_vec(),
         },
     });
-    assert_eq!(engine.live_block_slab_ids(1), vec![1]);
+    assert_eq!(engine.live_block_slab_ids(1), vec![2]);
     let delayed = engine
         .block_store()
-        .gc_slabs_before_with_live_refs_delayed_destroy(1, engine.live_block_slab_ids(1))
+        .gc_slabs_before_with_live_refs_delayed_destroy(2, engine.live_block_slab_ids(1))
         .unwrap();
-    assert_eq!(delayed.delayed_destroy_block_slab_ids, vec![0]);
+    assert_eq!(delayed.delayed_destroy_block_slab_ids, vec![1]);
 
     let matrix = engine.storage_block_gc_dependency_plan(
         1,
-        vec![0, 1],
+        vec![1, 2],
         vec![StorageBlockGcReplayCursor {
             cursor_id: "shared-follower-a".to_string(),
             shard_id: 1,
-            retain_from_block_slab_id: 0,
+            retain_from_block_slab_id: 1,
             reason: "shared-store follower is behind segment zero".to_string(),
         }],
         vec![BucketDumpRaftSnapshotRef {
@@ -2066,12 +2069,12 @@ fn storage_block_gc_blocks_all_retention_dependencies_before_reclaim() {
             wal_sequence: parent.wal_sequence,
             index_log_sequence: 0,
         }],
-        Some(0),
-        Some(0),
+        Some(1),
+        Some(1),
         60_000,
     );
     assert!(!matrix.safe_to_reclaim, "{matrix:?}");
-    assert_eq!(matrix.candidate_block_slab_ids, vec![0, 1]);
+    assert_eq!(matrix.candidate_block_slab_ids, vec![1, 2]);
     assert_eq!(matrix.live_ref_block_count, 1);
     assert_eq!(matrix.bucket_dump_manifest_block_count, 0, "a dump manifest holds no slab");
     assert_eq!(matrix.shared_store_cursor_block_count, 2);
@@ -2095,7 +2098,7 @@ fn storage_block_gc_blocks_all_retention_dependencies_before_reclaim() {
 
     let released = engine.storage_block_gc_dependency_plan(
         1,
-        vec![0],
+        vec![1],
         Vec::<StorageBlockGcReplayCursor>::new(),
         Vec::<BucketDumpRaftSnapshotRef>::new(),
         None,
