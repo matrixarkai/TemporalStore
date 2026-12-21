@@ -6730,7 +6730,7 @@ pub(crate) fn command_to_sdk_proto(command: &Command) -> Option<v1::Command> {
             event_id_hashes: event_id_hashes.clone(),
             limit: limit.map(|v| v as u64),
         }),
-        Command::ContextQueryIndex { tenant_hash, index_name, index_value_hash, scope_hash, start_time_ms, end_time_ms, limit } => v1::command::Kind::ContextQueryIndex(v1::ContextQueryIndex {
+        Command::ContextQueryIndex { tenant_hash, index_name, index_value_hash, scope_hash, start_time_ms, end_time_ms, limit, time_bucket_ms: _ } => v1::command::Kind::ContextQueryIndex(v1::ContextQueryIndex {
             tenant_hash: *tenant_hash,
             index_name: index_name.clone(),
             index_value_hash: *index_value_hash,
