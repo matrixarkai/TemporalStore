@@ -38,6 +38,10 @@ class TemporalStoreKVStoreConformanceTest extends AnyFunSuite with BeforeAndAfte
   private var store: TemporalStoreKVStore = _
   private var rawClient: GrpcTemporalStoreClient = _
   private var config: TemporalStoreConfig = _
+  // A second adapter, over the same node, configured for tiled streaming on T_TILE_STREAMING
+  // and T_TILE2_STREAMING: separate from `store` because tiling is per-deployment config, not
+  // per-call, and `store` above deliberately has none configured.
+  private var tiledStore: TemporalStoreKVStore = _
 
   private def freePort(): Int = {
     val s = new ServerSocket(0)
@@ -117,10 +121,14 @@ class TemporalStoreKVStoreConformanceTest extends AnyFunSuite with BeforeAndAfte
     )
     store = new TemporalStoreKVStore(config)
     rawClient = new GrpcTemporalStoreClient(config)(scala.concurrent.ExecutionContext.global)
+    tiledStore = new TemporalStoreKVStore(
+      config.copy(tileBucketMs = Some(60000L), tiledDatasets = Set("T_TILE_STREAMING", "T_TILE2_STREAMING"))
+    )
   }
 
   override def afterAll(): Unit = {
     if (store != null) store.close()
+    if (tiledStore != null) tiledStore.close()
     if (rawClient != null) rawClient.close()
     processes.foreach { p =>
       p.destroy()
@@ -331,11 +339,79 @@ class TemporalStoreKVStoreConformanceTest extends AnyFunSuite with BeforeAndAfte
     assert(get1("T_ISO_B_BATCH", key).get.head.bytes.sameElements(bytes("b")))
   }
 
-  live("streaming datasets, bulkPut and multiPutWithNotification are refused, not faked") {
-    assert(get1("T_X_STREAMING", avroLike(15)).failed.get.isInstanceOf[UnsupportedOperationException])
-    val f = Await.ready(store.multiPut(Seq(PutRequest(avroLike(15), bytes("s"), "T_X_STREAMING", Some(1L)))), patience)
-    assert(f.value.get.failed.get.isInstanceOf[UnsupportedOperationException])
+  live("bulkPut and multiPutWithNotification are refused; streaming is served") {
     intercept[UnsupportedOperationException](store.bulkPut("t", "d", "p"))
     intercept[UnsupportedOperationException](store.multiPutWithNotification(Seq.empty, "topic"))
+  }
+
+  live("untiled streaming: events at different timestamps are all retained, never overwritten") {
+    store.create("T_EVT_STREAMING")
+    val key = avroLike(15)
+    val puts = Seq(
+      PutRequest(key, bytes("e1"), "T_EVT_STREAMING", Some(1000L)),
+      PutRequest(key, bytes("e2"), "T_EVT_STREAMING", Some(2000L)),
+      PutRequest(key, bytes("e3"), "T_EVT_STREAMING", Some(3000L))
+    )
+    assert(Await.result(store.multiPut(puts), patience) == Seq(true, true, true))
+    val all = get1("T_EVT_STREAMING", key).get
+    assert(all.map(_.millis).sorted == Seq(1000L, 2000L, 3000L), s"expected all three events, got $all")
+    assert(all.map(v => new String(v.bytes, StandardCharsets.UTF_8)).toSet == Set("e1", "e2", "e3"))
+  }
+
+  live("untiled streaming: afterTsMillis returns exactly the right subset") {
+    store.create("T_AFTERFILT_STREAMING")
+    val key = avroLike(16)
+    val puts = (1 to 5).map(i => PutRequest(key, bytes(s"e$i"), "T_AFTERFILT_STREAMING", Some(i * 1000L)))
+    Await.result(store.multiPut(puts), patience)
+    def afterMillis(ts: Long): Seq[Long] = get1("T_AFTERFILT_STREAMING", key, Some(ts)).get.map(_.millis).sorted
+    assert(afterMillis(0L) == Seq(1000L, 2000L, 3000L, 4000L, 5000L))
+    assert(afterMillis(2500L) == Seq(3000L, 4000L, 5000L))
+    assert(afterMillis(5000L) == Seq(5000L))
+    assert(afterMillis(5001L) == Seq.empty)
+  }
+
+  live("tiled streaming: growing re-emissions into the same bucket overwrite, not append") {
+    tiledStore.create("T_TILE_STREAMING")
+    val key = avroLike(17)
+    // Three re-emissions of one growing tile, all inside the 60s bucket starting at 120000ms.
+    val puts = Seq(
+      PutRequest(key, bytes("ir-v1"), "T_TILE_STREAMING", Some(121000L)),
+      PutRequest(key, bytes("ir-v2"), "T_TILE_STREAMING", Some(150000L)),
+      PutRequest(key, bytes("ir-v3-final"), "T_TILE_STREAMING", Some(179999L))
+    )
+    assert(Await.result(tiledStore.multiPut(puts), patience) == Seq(true, true, true))
+    val got = Await.result(tiledStore.multiGet(Seq(GetRequest(key, "T_TILE_STREAMING"))), patience).head.values.get
+    assert(got.size == 1, s"expected exactly one point for the bucket, got $got")
+    assert(got.head.millis == 120000L, "stored under the floored bucket start")
+    assert(new String(got.head.bytes, StandardCharsets.UTF_8) == "ir-v3-final")
+  }
+
+  live("tiled streaming: distinct buckets hold distinct points") {
+    tiledStore.create("T_TILE2_STREAMING")
+    val key = avroLike(18)
+    val puts = Seq(
+      PutRequest(key, bytes("bucket0"), "T_TILE2_STREAMING", Some(5000L)),
+      PutRequest(key, bytes("bucket1"), "T_TILE2_STREAMING", Some(65000L))
+    )
+    assert(Await.result(tiledStore.multiPut(puts), patience) == Seq(true, true))
+    val got = Await.result(tiledStore.multiGet(Seq(GetRequest(key, "T_TILE2_STREAMING"))), patience).head.values.get.sortBy(_.millis)
+    assert(got.map(_.millis) == Seq(0L, 60000L))
+  }
+
+  live("tiled streaming with no tile_bucket_ms refuses at construction, not on the first write") {
+    val e = intercept[IllegalArgumentException](
+      new TemporalStoreKVStore(config.copy(tiledDatasets = Set("T_UNCONFIGURED_TILE_STREAMING")))
+    )
+    assert(e.getMessage.contains(TemporalStoreConfig.TileBucketMsKey))
+    // And through the Api Chronon actually constructs.
+    val e2 = intercept[IllegalArgumentException](
+      new TemporalStoreApi(
+        Map(
+          TemporalStoreConfig.ProxyTargetKey -> config.proxyTarget,
+          TemporalStoreConfig.TiledDatasetsKey -> "T_UNCONFIGURED_TILE_STREAMING"
+        )
+      )
+    )
+    assert(e2.getMessage.contains(TemporalStoreConfig.TileBucketMsKey))
   }
 }

@@ -13,16 +13,53 @@ import scala.util.{Failure, Success, Try}
 import ai.chronon.online.KVStore
 import ai.chronon.online.KVStore.{GetRequest, GetResponse, PutRequest, TimedValue}
 import com.google.protobuf.ByteString
-import temporalstore.v1.{Command, CommandResponse, HashEntry, HashGet, HashMultiGet, HashMultiSetIfTimestampOlder}
+import temporalstore.v1.{
+  Command,
+  CommandResponse,
+  FeatureAppend,
+  FeatureAppendWithPolicy,
+  FeaturePoint,
+  FeatureQuery,
+  FeatureWritePolicy,
+  HashEntry,
+  HashGet,
+  HashMultiGet,
+  HashMultiSetIfTimestampOlder
+}
 
-/** Chronon's `KVStore` on TemporalStore, for the batch and metadata datasets.
+/** Chronon's `KVStore` on TemporalStore, for the batch, metadata and streaming datasets.
   *
-  * Layout: one table per dataset inside one namespace; one hash per Chronon key, named
-  * `<namespace>:<dataset>:` + [[KeyEncoding.encodeKey]] (the prefix because keys are shard-wide,
-  * see [[TableRef]]), with two fields: `v` (the value bytes) and `_ts` (the version
+  * Batch/metadata layout: one table per dataset inside one namespace; one hash per Chronon key,
+  * named `<namespace>:<dataset>:` + [[KeyEncoding.encodeKey]] (the prefix because keys are
+  * shard-wide, see [[TableRef]]), with two fields: `v` (the value bytes) and `_ts` (the version
   * timestamp). A write is `HashMultiSetIfTimestampOlder` on `_ts`, so the newest version wins
   * whatever order writers arrive in; a read is `HashMultiGet` of both fields. Only the latest
   * version of a key is kept, which is what Chronon serves from a batch or metadata dataset.
+  *
+  * Streaming layout (`<name>_STREAMING`): each key is a TemporalStore feature series, same table
+  * and key-prefix scheme as above but always hex-encoded (never the metadata dataset's literal
+  * branch). Two shapes, chosen per dataset by `config.tiledDatasets`:
+  *
+  *   - '''untiled''' (the default for a `_STREAMING` dataset): every `PutRequest` is a pure
+  *     `FeatureAppend` — a new point, never an overwrite, exactly what Chronon's Flink/Spark
+  *     streaming writer re-emits as events land (see `AvroCodecFn.scala`'s untiled path). A read
+  *     with `afterTsMillis` set is a `FeatureQuery{start_ms = afterTsMillis, end_ms = now}`.
+  *   - '''tiled''' (dataset name listed in `config.tiledDatasets`): Chronon's tiled Flink writer
+  *     (`TiledAvroCodecFn.scala`) re-emits the *same* tile repeatedly with a growing IR, keyed by
+  *     `tsMillis = latest event ts in the tile`, as a `PutRequest` that looks, on the wire,
+  *     '''identical''' to an untiled one — same `PutRequest(keyBytes, valueBytes, dataset,
+  *     Some(tsMillis))` shape, same dataset-name convention. There is no field in `PutRequest` or
+  *     `GetRequest` that says "this is a tile". The adapter floors `tsMillis` to
+  *     `config.tileBucketMs` and writes `FeatureAppendWithPolicy{policy = UPSERT}` keyed on the
+  *     floored timestamp. UPSERT, not REPLACE_EXISTING: the server applies REPLACE_EXISTING only
+  *     when a point already exists at that exact timestamp (confirmed by reading
+  *     `execute_on_shard.rs`'s policy match: `ReplaceExisting => exists`), so the FIRST write to a
+  *     bucket would silently do nothing under REPLACE_EXISTING -- UPSERT writes unconditionally
+  *     and overwrites in place at that timestamp, which is a growing tile's prior IR overwritten
+  *     instead of piling up one point per re-emission. See the module README's "Tiled streaming"
+  *     section for
+  *     why one fixed bucket size is a known limitation, and [[TemporalStoreConfig.validate]] for
+  *     the startup refusal when a tiled dataset is named with no bucket size configured.
   *
   * Durability: writes are issued on the server's ordinary write path, which commits durably before
   * it answers. The adapter never asks for the asynchronous-storage mode, and that mode is a
@@ -31,8 +68,6 @@ import temporalstore.v1.{Command, CommandResponse, HashEntry, HashGet, HashMulti
   * it; until then durable is the only behavior and there is nothing to configure.
   *
   * Out of scope here, and refused or left to the trait instead of half-done:
-  *   - `<name>_STREAMING` datasets (timelines and tiles): the streaming path is a separate change.
-  *     A read answers `Failure(UnsupportedOperationException)` per request, a write fails.
   *   - `bulkPut`: it is Spark-driver side; a standalone batch loader does that job.
   *   - `multiPutWithNotification`: not overridden, so the trait's default
   *     `UnsupportedOperationException` applies.
@@ -70,7 +105,6 @@ class TemporalStoreKVStore(
     */
   override def create(dataset: String): Unit = {
     val table = routing.tableFor(dataset)
-    requireServed(dataset)
     admin match {
       case Some(a) => a.ensureTable(table)
       case None =>
@@ -96,31 +130,25 @@ class TemporalStoreKVStore(
     // and, above all, so each response carries the SAME GetRequest object it was asked with.
     val byDataset = requests.zipWithIndex.groupBy(_._1.dataset)
     val perDataset: Seq[Future[Unit]] = byDataset.toSeq.map { case (dataset, indexed) =>
-      Try(requireServed(dataset)) match {
-        case Failure(e) =>
-          indexed.foreach { case (_, i) => results(i) = Failure(e) }
-          Future.successful(())
-        case Success(_) =>
-          val table = routing.tableFor(dataset)
-          val literal = DatasetRouting.kindOf(dataset) == DatasetKind.Metadata
-          val chunks = indexed.grouped(config.maxBatchCommands).toSeq
-          Future
-            .sequence(chunks.map { chunk =>
-              val commands = chunk.map { case (r, _) => readCommand(table, r, literal) }
-              client.execute(table, commands).map { responses =>
-                chunk.zip(responses).foreach { case ((request, i), response) =>
-                  results(i) = decodeRead(request, response)
-                }
-              }.recover {
-                // A table nobody has created holds nothing: every key in it is simply absent.
-                case e: TableNotFoundException =>
-                  chunk.foreach { case (r, i) => results(i) = Failure(new NoSuchElementException(e.getMessage)) }
-                case e: Throwable =>
-                  chunk.foreach { case (_, i) => results(i) = Failure(e) }
-              }
-            })
-            .map(_ => ())
-      }
+      val table = routing.tableFor(dataset)
+      val kind = DatasetRouting.kindOf(dataset)
+      val chunks = indexed.grouped(config.maxBatchCommands).toSeq
+      Future
+        .sequence(chunks.map { chunk =>
+          val commands = chunk.map { case (r, _) => readCommand(table, r, kind) }
+          client.execute(table, commands).map { responses =>
+            chunk.zip(responses).foreach { case ((request, i), response) =>
+              results(i) = decodeRead(request, response, kind)
+            }
+          }.recover {
+            // A table nobody has created holds nothing: every key in it is simply absent.
+            case e: TableNotFoundException =>
+              chunk.foreach { case (r, i) => results(i) = Failure(new NoSuchElementException(e.getMessage)) }
+            case e: Throwable =>
+              chunk.foreach { case (_, i) => results(i) = Failure(e) }
+          }
+        })
+        .map(_ => ())
     }
     Future.sequence(perDataset).map { _ =>
       requests.indices.map(i => GetResponse(requests(i), results(i)))
@@ -128,10 +156,6 @@ class TemporalStoreKVStore(
   }
 
   override def multiPut(keyValueDatasets: Seq[PutRequest]): Future[Seq[Boolean]] = {
-    Try(keyValueDatasets.map(_.dataset).distinct.foreach(requireServed)) match {
-      case Failure(e) => return Future.failed(e)
-      case Success(_) => ()
-    }
     val outcome = new Array[Boolean](keyValueDatasets.size)
     // The adapter stamps a missing timestamp itself, once per call: TemporalStore applies no
     // clock of its own to this write, so an unstamped put would have no version to order by.
@@ -140,11 +164,12 @@ class TemporalStoreKVStore(
     // Chunks of one dataset run one after another, so two puts of the same key keep their order.
     val perDataset: Seq[Future[Unit]] = byDataset.toSeq.map { case (dataset, indexed) =>
       val table = routing.tableFor(dataset)
-      val literal = DatasetRouting.kindOf(dataset) == DatasetKind.Metadata
+      val kind = DatasetRouting.kindOf(dataset)
+      val tiled = kind == DatasetKind.Streaming && config.tiledDatasets.contains(dataset)
       val chunks = chunkWrites(indexed)
       chunks.foldLeft(Future.successful(())) { (previous, chunk) =>
         previous.flatMap { _ =>
-          val commands = chunk.map { case (p, _) => writeCommand(table, p, literal, stamp) }
+          val commands = chunk.map { case (p, _) => writeCommand(table, p, kind, tiled, stamp) }
           executeCreatingTable(table, commands).map { responses =>
             chunk.zip(responses).foreach { case ((_, i), response) =>
               outcome(i) = response.status.exists(_.ok)
@@ -176,39 +201,84 @@ class TemporalStoreKVStore(
 
   // -- helpers ----------------------------------------------------------------------------
 
-  private def requireServed(dataset: String): Unit =
-    if (DatasetRouting.kindOf(dataset) == DatasetKind.Streaming)
-      throw new UnsupportedOperationException(
-        s"dataset '$dataset' is a streaming dataset; this module serves batch and metadata datasets only"
-      )
-
-  private def readCommand(table: TableRef, request: GetRequest, literal: Boolean): Command =
-    Command(
-      kind = Command.Kind.HashMultiGet(
-        HashMultiGet(
-          key = table.keyPrefix + KeyEncoding.encodeKey(request.keyBytes, literal),
-          fields = KeyEncoding.ReadFields
-        )
-      )
-    )
-
-  private def writeCommand(table: TableRef, put: PutRequest, literal: Boolean, stamp: Long): Command = {
-    val millis = put.tsMillis.getOrElse(stamp)
-    val ts = KeyEncoding.timestampOf(millis)
-    Command(
-      kind = Command.Kind.HashMultiSetIfTimestampOlder(
-        HashMultiSetIfTimestampOlder(
-          key = table.keyPrefix + KeyEncoding.encodeKey(put.keyBytes, literal),
-          timestampField = KeyEncoding.TimestampField,
-          timestampSeconds = ts.seconds,
-          timestampNanos = ts.nanos,
-          entries = Seq(
-            HashEntry(field = KeyEncoding.ValueField, value = ByteString.copyFrom(put.valueBytes)),
-            HashEntry(field = KeyEncoding.TimestampField, value = ts.toByteString)
+  private def readCommand(table: TableRef, request: GetRequest, kind: DatasetKind): Command = kind match {
+    case DatasetKind.Streaming =>
+      Command(
+        kind = Command.Kind.FeatureQuery(
+          FeatureQuery(
+            key = table.keyPrefix + KeyEncoding.encodeKey(request.keyBytes, literalAllowed = false),
+            startMs = request.afterTsMillis.getOrElse(0L),
+            endMs = clock(),
+            // 0 asks the server for its own default bound rather than the adapter guessing one;
+            // Chronon's own GetRequest carries no limit for this call to forward.
+            limit = 0
           )
         )
       )
+    case _ =>
+      val literal = kind == DatasetKind.Metadata
+      Command(
+        kind = Command.Kind.HashMultiGet(
+          HashMultiGet(
+            key = table.keyPrefix + KeyEncoding.encodeKey(request.keyBytes, literal),
+            fields = KeyEncoding.ReadFields
+          )
+        )
+      )
+  }
+
+  private def writeCommand(table: TableRef, put: PutRequest, kind: DatasetKind, tiled: Boolean, stamp: Long): Command = {
+    val millis = put.tsMillis.getOrElse(stamp)
+    kind match {
+      case DatasetKind.Streaming =>
+        val key = table.keyPrefix + KeyEncoding.encodeKey(put.keyBytes, literalAllowed = false)
+        val point = FeaturePoint(timestampMs = if (tiled) floorToBucket(millis) else millis, value = ByteString.copyFrom(put.valueBytes))
+        if (tiled)
+          Command(
+            kind = Command.Kind.FeatureAppendWithPolicy(
+              FeatureAppendWithPolicy(
+                key = key,
+                points = Seq(point),
+                policy = FeatureWritePolicy.FEATURE_WRITE_POLICY_UPSERT
+              )
+            )
+          )
+        else
+          Command(kind = Command.Kind.FeatureAppend(FeatureAppend(key = key, points = Seq(point))))
+      case _ =>
+        val literal = kind == DatasetKind.Metadata
+        val ts = KeyEncoding.timestampOf(millis)
+        Command(
+          kind = Command.Kind.HashMultiSetIfTimestampOlder(
+            HashMultiSetIfTimestampOlder(
+              key = table.keyPrefix + KeyEncoding.encodeKey(put.keyBytes, literal),
+              timestampField = KeyEncoding.TimestampField,
+              timestampSeconds = ts.seconds,
+              timestampNanos = ts.nanos,
+              entries = Seq(
+                HashEntry(field = KeyEncoding.ValueField, value = ByteString.copyFrom(put.valueBytes)),
+                HashEntry(field = KeyEncoding.TimestampField, value = ts.toByteString)
+              )
+            )
+          )
+        )
+    }
+  }
+
+  /** Floors a tiled write's timestamp to `config.tileBucketMs`, as decided in
+    * [[TemporalStoreConfig.validate]]: a tiled dataset can only reach here with `tileBucketMs` set,
+    * since the config that pairs a tiled dataset with no bucket size is refused at construction.
+    */
+  private def floorToBucket(millis: Long): Long = {
+    val bucket = config.tileBucketMs.getOrElse(
+      // Unreachable in practice: TemporalStoreConfig.validate refuses this combination eagerly,
+      // at Api/config construction, long before any write reaches here.
+      throw new IllegalStateException(
+        s"tiled streaming write with no ${TemporalStoreConfig.TileBucketMsKey} configured; " +
+          "this should have been refused at startup"
+      )
     )
+    millis - Math.floorMod(millis, bucket)
   }
 
   /** Split by command count and by payload bytes, so one call never exceeds the proxy's message limit. */
@@ -230,7 +300,7 @@ class TemporalStoreKVStore(
     chunks.toList
   }
 
-  private def decodeRead(request: GetRequest, response: CommandResponse): Try[Seq[TimedValue]] = {
+  private def decodeRead(request: GetRequest, response: CommandResponse, kind: DatasetKind): Try[Seq[TimedValue]] = {
     if (response.status.exists(st => !st.ok && st.code.contains("not_found")))
       return Failure(new NoSuchElementException(s"no value for key in dataset ${request.dataset}"))
     if (!response.status.exists(_.ok))
@@ -239,20 +309,27 @@ class TemporalStoreKVStore(
           "read refused: " + response.status.map(s => s"${s.code}: ${s.message}").getOrElse("no status")
         )
       )
-    def present(i: Int): Boolean = response.valuesPresent match {
-      case Some(bits) =>
-        val bytes = bits.toByteArray
-        i / 8 < bytes.length && ((bytes(i / 8) >> (i % 8)) & 1) == 1
-      case None => i < response.values.size
-    }
-    val valueIx = 0
-    val tsIx = 1
-    if (response.values.size < 2 || !present(valueIx) || !present(tsIx))
-      Failure(new NoSuchElementException(s"no value for key in dataset ${request.dataset}"))
-    else {
-      val millis = KeyEncoding.millisOf(response.values(tsIx).toByteArray)
-      if (request.afterTsMillis.exists(millis < _)) Success(Seq.empty)
-      else Success(Seq(TimedValue(response.values(valueIx).toByteArray, millis)))
+    kind match {
+      case DatasetKind.Streaming =>
+        // A feature query answers with however many points matched (zero is a normal, empty
+        // timeline, not a missing key: there is no single-key "exists" check for a series).
+        Success(response.featurePoints.map(p => TimedValue(p.value.toByteArray, p.timestampMs)))
+      case _ =>
+        def present(i: Int): Boolean = response.valuesPresent match {
+          case Some(bits) =>
+            val bytes = bits.toByteArray
+            i / 8 < bytes.length && ((bytes(i / 8) >> (i % 8)) & 1) == 1
+          case None => i < response.values.size
+        }
+        val valueIx = 0
+        val tsIx = 1
+        if (response.values.size < 2 || !present(valueIx) || !present(tsIx))
+          Failure(new NoSuchElementException(s"no value for key in dataset ${request.dataset}"))
+        else {
+          val millis = KeyEncoding.millisOf(response.values(tsIx).toByteArray)
+          if (request.afterTsMillis.exists(millis < _)) Success(Seq.empty)
+          else Success(Seq(TimedValue(response.values(valueIx).toByteArray, millis)))
+        }
     }
   }
 }

@@ -7,6 +7,7 @@ import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentLinkedQueue
 
 import scala.collection.JavaConverters._
+import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.duration._
 import scala.concurrent.{Await, Future}
 import scala.util.Failure
@@ -14,7 +15,7 @@ import scala.util.Failure
 import ai.chronon.online.KVStore.{GetRequest, PutRequest}
 import com.google.protobuf.ByteString
 import org.scalatest.funsuite.AnyFunSuite
-import temporalstore.v1.{Command, CommandResponse, Status}
+import temporalstore.v1.{Command, CommandResponse, FeaturePoint, FeatureWritePolicy, Status}
 
 /** Everything about the adapter that needs no node: key and timestamp encoding, routing, batching,
   * stamping, and the identity of the request echoed back. A recording client stands in for the
@@ -26,7 +27,10 @@ class AdapterOfflineTest extends AnyFunSuite {
   private def bytes(s: String): Array[Byte] = s.getBytes(StandardCharsets.UTF_8)
   private val patience = 10.seconds
 
-  /** Records every batch, and answers reads from what it was last given for that key. */
+  /** Records every batch, and answers reads from what it was last given for that key. Hash rows
+    * (batch/metadata) and feature series (streaming) are kept in separate tables, as the server
+    * itself would: a hash write never touches a feature series and vice versa.
+    */
   private class RecordingClient(failWith: Option[Throwable] = None, existing: Option[Set[String]] = None)
       extends TemporalStoreClient {
     val batches = new ConcurrentLinkedQueue[(TableRef, Seq[Command])]()
@@ -34,6 +38,9 @@ class AdapterOfflineTest extends AnyFunSuite {
     def exists(table: TableRef): Boolean =
       existing.forall(_.contains(table.table)) || created.containsKey(table.table)
     private val rows = new java.util.concurrent.ConcurrentHashMap[String, (Array[Byte], Array[Byte])]()
+    // key -> all points ever appended or replaced-in-place, in append order (an UPSERT write at
+    // a timestamp already present overwrites that entry rather than adding a new one).
+    private val series = new java.util.concurrent.ConcurrentHashMap[String, ArrayBuffer[FeaturePoint]]()
 
     override def execute(table: TableRef, commands: Seq[Command]): Future[Seq[CommandResponse]] = {
       batches.add((table, commands))
@@ -61,6 +68,24 @@ class AdapterOfflineTest extends AnyFunSuite {
                       valuesPresent = Some(ByteString.copyFrom(Array[Byte](0)))
                     )
                 }
+              case Command.Kind.FeatureAppend(a) =>
+                val buf = series.computeIfAbsent(table.table + "/" + a.key, _ => ArrayBuffer.empty)
+                buf synchronized { buf ++= a.points }
+                CommandResponse(status = ok, count = a.points.size.toLong)
+              case Command.Kind.FeatureAppendWithPolicy(a) =>
+                assert(a.policy == FeatureWritePolicy.FEATURE_WRITE_POLICY_UPSERT, "only UPSERT is used by this adapter")
+                val buf = series.computeIfAbsent(table.table + "/" + a.key, _ => ArrayBuffer.empty)
+                buf synchronized {
+                  a.points.foreach { p =>
+                    val existingIx = buf.indexWhere(_.timestampMs == p.timestampMs)
+                    if (existingIx >= 0) buf(existingIx) = p else buf += p
+                  }
+                }
+                CommandResponse(status = ok, count = a.points.size.toLong)
+              case Command.Kind.FeatureQuery(q) =>
+                val buf = Option(series.get(table.table + "/" + q.key)).getOrElse(ArrayBuffer.empty)
+                val matched = buf.filter(p => p.timestampMs >= q.startMs && p.timestampMs < q.endMs).sortBy(_.timestampMs)
+                CommandResponse(status = ok, featurePoints = matched.toSeq)
               case _ => CommandResponse(status = ok)
             }
           })
@@ -79,8 +104,9 @@ class AdapterOfflineTest extends AnyFunSuite {
       client: TemporalStoreClient,
       clock: () => Long = () => 42L,
       batch: Int = 256,
-      admin: Option[TableAdmin] = None
-  ) = new TemporalStoreKVStore(TemporalStoreConfig("unused:1", maxBatchCommands = batch), client, admin, clock)
+      admin: Option[TableAdmin] = None,
+      config: TemporalStoreConfig = TemporalStoreConfig("unused:1")
+  ) = new TemporalStoreKVStore(config.copy(maxBatchCommands = batch), client, admin, clock)
 
   test("key encoding: metadata literals stay readable, everything else is hex") {
     assert(KeyEncoding.encodeKey(bytes("group_by_serving_info/a.b"), literalAllowed = true) == "s:group_by_serving_info/a.b")
@@ -195,15 +221,136 @@ class AdapterOfflineTest extends AnyFunSuite {
     assert(resp.head.values.isInstanceOf[Failure[_]])
   }
 
-  test("streaming datasets, bulkPut and multiPutWithNotification are refused") {
+  test("bulkPut and multiPutWithNotification are refused; streaming reads and writes are not") {
     val s = store(new RecordingClient)
     val resp = Await.result(s.multiGet(Seq(GetRequest(Array[Byte](1), "T_X_STREAMING"))), patience)
-    assert(resp.head.values.failed.get.isInstanceOf[UnsupportedOperationException])
-    val f = Await.ready(s.multiPut(Seq(PutRequest(Array[Byte](1), bytes("v"), "T_X_STREAMING", Some(1L)))), patience)
-    assert(f.value.get.failed.get.isInstanceOf[UnsupportedOperationException])
+    // An unwritten streaming key is an empty timeline, not a missing-key error.
+    assert(resp.head.values.get.isEmpty)
+    val f = Await.result(s.multiPut(Seq(PutRequest(Array[Byte](1), bytes("v"), "T_X_STREAMING", Some(1L)))), patience)
+    assert(f == Seq(true))
     val e = intercept[UnsupportedOperationException](s.bulkPut("t", "d", "p"))
     assert(e.getMessage.contains("standalone batch loader"))
     intercept[UnsupportedOperationException](s.multiPutWithNotification(Seq.empty, "topic"))
+  }
+
+  test("untiled streaming: every put is a pure append, never an overwrite") {
+    val client = new RecordingClient
+    val s = store(client, clock = () => 1000000L)
+    val key = Array[Byte](5, 5)
+    Await.result(
+      s.multiPut(
+        Seq(
+          PutRequest(key, bytes("e1"), "T_EVT_STREAMING", Some(100L)),
+          PutRequest(key, bytes("e2"), "T_EVT_STREAMING", Some(200L)),
+          PutRequest(key, bytes("e3"), "T_EVT_STREAMING", Some(300L))
+        )
+      ),
+      patience
+    )
+    client.commands.flatMap(_._2).foreach(_.getFeatureAppend) // throws if any command isn't a FeatureAppend
+    val all = Await.result(s.multiGet(Seq(GetRequest(key, "T_EVT_STREAMING"))), patience).head.values.get
+    assert(all.map(_.millis).sorted == Seq(100L, 200L, 300L), "all three events must be retained, none overwritten")
+    assert(all.map(v => new String(v.bytes, StandardCharsets.UTF_8)).toSet == Set("e1", "e2", "e3"))
+  }
+
+  test("untiled streaming: afterTsMillis filters the returned subset") {
+    val client = new RecordingClient
+    val s = store(client, clock = () => 1000000L)
+    val key = Array[Byte](6, 6)
+    Await.result(
+      s.multiPut(
+        (1 to 5).map(i => PutRequest(key, bytes(s"e$i"), "T_FILT_STREAMING", Some(i * 100L)))
+      ),
+      patience
+    )
+    def after(ts: Long) =
+      Await.result(s.multiGet(Seq(GetRequest(key, "T_FILT_STREAMING", Some(ts)))), patience).head.values.get.map(_.millis).sorted
+    assert(after(0L) == Seq(100L, 200L, 300L, 400L, 500L))
+    assert(after(250L) == Seq(300L, 400L, 500L))
+    assert(after(500L) == Seq(500L))
+    assert(after(501L) == Seq.empty)
+  }
+
+  test("tiled streaming: growing writes to the same bucket overwrite in place, not append") {
+    val client = new RecordingClient
+    val config = TemporalStoreConfig("unused:1", tileBucketMs = Some(60000L), tiledDatasets = Set("T_TILE_STREAMING"))
+    val s = store(client, clock = () => 1000000L, config = config)
+    val key = Array[Byte](7, 7)
+    // Three "growing tile" re-emissions, all landing in the same 60s bucket starting at 120000.
+    Await.result(
+      s.multiPut(
+        Seq(
+          PutRequest(key, bytes("ir-v1"), "T_TILE_STREAMING", Some(121000L)),
+          PutRequest(key, bytes("ir-v2"), "T_TILE_STREAMING", Some(145000L)),
+          PutRequest(key, bytes("ir-v3-final"), "T_TILE_STREAMING", Some(179999L))
+        )
+      ),
+      patience
+    )
+    client.commands.flatMap(_._2).foreach { c =>
+      assert(c.getFeatureAppendWithPolicy.policy == FeatureWritePolicy.FEATURE_WRITE_POLICY_UPSERT)
+    }
+    val got = Await.result(s.multiGet(Seq(GetRequest(key, "T_TILE_STREAMING"))), patience).head.values.get
+    assert(got.size == 1, s"exactly one point for the bucket, got $got")
+    assert(got.head.millis == 120000L, "keyed on the floored bucket start, not the latest event ts")
+    assert(new String(got.head.bytes, StandardCharsets.UTF_8) == "ir-v3-final", "the latest re-emission wins")
+  }
+
+  test("tiled streaming: two different buckets are two different points") {
+    val client = new RecordingClient
+    val config = TemporalStoreConfig("unused:1", tileBucketMs = Some(1000L), tiledDatasets = Set("T_TILE2_STREAMING"))
+    val s = store(client, clock = () => 1000000L, config = config)
+    val key = Array[Byte](8, 8)
+    Await.result(
+      s.multiPut(
+        Seq(
+          PutRequest(key, bytes("bucket0"), "T_TILE2_STREAMING", Some(500L)),
+          PutRequest(key, bytes("bucket1"), "T_TILE2_STREAMING", Some(1500L))
+        )
+      ),
+      patience
+    )
+    val got = Await.result(s.multiGet(Seq(GetRequest(key, "T_TILE2_STREAMING"))), patience).head.values.get.sortBy(_.millis)
+    assert(got.map(_.millis) == Seq(0L, 1000L))
+  }
+
+  test("tiled streaming with no tile_bucket_ms is refused at construction, not on first write") {
+    val e = intercept[IllegalArgumentException](
+      TemporalStoreConfig("unused:1", tiledDatasets = Set("T_NOBUCKET_STREAMING"))
+    )
+    assert(e.getMessage.contains(TemporalStoreConfig.TileBucketMsKey))
+    assert(e.getMessage.contains("T_NOBUCKET_STREAMING"))
+    // Same refusal through the Chronon-facing entry point: constructing the Api itself throws.
+    val e2 = intercept[IllegalArgumentException](
+      new TemporalStoreApi(
+        Map(
+          "temporalstore.proxy.target" -> "127.0.0.1:1",
+          TemporalStoreConfig.TiledDatasetsKey -> "T_NOBUCKET_STREAMING"
+        )
+      )
+    )
+    assert(e2.getMessage.contains(TemporalStoreConfig.TileBucketMsKey))
+  }
+
+  test("a tiled dataset name must itself be a streaming dataset") {
+    val e = intercept[IllegalArgumentException](
+      TemporalStoreConfig("unused:1", tileBucketMs = Some(1000L), tiledDatasets = Set("T_NOT_STREAMING_BATCH"))
+    )
+    assert(e.getMessage.contains("T_NOT_STREAMING_BATCH"))
+  }
+
+  test("tiled_datasets and tile_bucket_ms come from the Chronon userConf map") {
+    val c = TemporalStoreConfig.fromProps(
+      Map(
+        "temporalstore.proxy.target" -> "p:1",
+        TemporalStoreConfig.TileBucketMsKey -> "60000",
+        TemporalStoreConfig.TiledDatasetsKey -> "A_STREAMING, B_STREAMING,,C_STREAMING"
+      )
+    )
+    assert(c.tileBucketMs.contains(60000L))
+    assert(c.tiledDatasets == Set("A_STREAMING", "B_STREAMING", "C_STREAMING"))
+    val d = TemporalStoreConfig.fromProps(Map("temporalstore.proxy.target" -> "p:1"))
+    assert(d.tileBucketMs.isEmpty && d.tiledDatasets.isEmpty)
   }
 
   test("the Api wires the KV store and a flag store that is never set") {
@@ -238,14 +385,14 @@ class AdapterOfflineTest extends AnyFunSuite {
     assert(e.getMessage.contains("temporalstore.meta.admin.url"))
   }
 
-  test("create asks the admin to ensure the table") {
+  test("create asks the admin to ensure the table, for any dataset kind including streaming") {
     val client = new RecordingClient()
     val admin = new RecordingAdmin(client)
     val s = store(client, admin = Some(admin))
     s.create("T_MADE_BATCH")
     s.create("T_MADE_BATCH")
-    assert(admin.ensured.asScala.toSeq == Seq.fill(2)(TableRef("chronon", "T_MADE_BATCH")))
-    intercept[UnsupportedOperationException](s.create("T_X_STREAMING"))
+    s.create("T_MADE_STREAMING")
+    assert(admin.ensured.asScala.toSeq == Seq(TableRef("chronon", "T_MADE_BATCH"), TableRef("chronon", "T_MADE_BATCH"), TableRef("chronon", "T_MADE_STREAMING")))
   }
 
   test("the admin request body and the metaserver's answers") {

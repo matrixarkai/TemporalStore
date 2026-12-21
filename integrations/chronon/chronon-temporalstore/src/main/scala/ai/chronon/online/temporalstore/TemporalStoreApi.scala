@@ -32,7 +32,13 @@ class NoOpFlagStore extends FlagStore {
 class TemporalStoreApi(userConf: Map[String, String]) extends Api(userConf) {
   setFlagStore(new NoOpFlagStore)
 
-  private lazy val store: TemporalStoreKVStore = new TemporalStoreKVStore(TemporalStoreConfig.fromProps(userConf))
+  // Eager, not a lazy val: TemporalStoreConfig validates tile configuration (a tiled streaming
+  // dataset named with no tile_bucket_ms) in its own constructor, so building this field is what
+  // makes a misconfigured deployment fail right here, at Api construction, rather than lazily on
+  // the first write to that dataset.
+  private val config: TemporalStoreConfig = TemporalStoreConfig.fromProps(userConf)
+
+  private lazy val store: TemporalStoreKVStore = new TemporalStoreKVStore(config)
 
   override def genKvStore: KVStore = store
 
