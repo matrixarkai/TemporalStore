@@ -16656,6 +16656,19 @@ fn a_list_survives_a_restart_with_its_order_across_both_ends() {
 /// from the wrong end of the list.
 #[test]
 fn a_list_push_files_its_index_item_under_the_pushed_entry() {
+    // The key-state capture this test reads back out of the delta records is gated behind
+    // FULL_INDEX_RECORD_FOR_TEST -- off by default so an ordinary write does not pay for a
+    // record it will not read -- so a test that wants it must arm it itself, the same way every
+    // other test asserting on key_states already does.
+    crate::engine::FULL_INDEX_RECORD_FOR_TEST.with(|cell| cell.set(true));
+    struct FullRecordReset;
+    impl Drop for FullRecordReset {
+        fn drop(&mut self) {
+            crate::engine::FULL_INDEX_RECORD_FOR_TEST.with(|cell| cell.set(false));
+        }
+    }
+    let _full_records = FullRecordReset;
+
     let dir = tempfile::tempdir().unwrap();
     let engine = TemporalEngine::with_local_dirs(
         16 * 1024 * 1024,
