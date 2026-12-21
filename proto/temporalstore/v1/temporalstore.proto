@@ -1793,6 +1793,8 @@ message ContextQueryIndex {
   uint64 start_time_ms = 5;
   uint64 end_time_ms = 6;
   optional uint64 limit = 7;
+  // Reads the one time bucket's series; 0 is the untagged series.
+  uint64 time_bucket_ms = 8;
 }
 
 message ContextQueryIndexIntersection {
