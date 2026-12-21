@@ -3438,6 +3438,25 @@ jobs:
           path: /tmp/image-lifecycle/*.log
           if-no-files-found: error
 
+      - name: cargo test (request intake is bounded on the Redis surface, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          # A claimed bulk length or argument count past the bound is refused before any allocation sized by it. Pinned by exact name; a filter that matches nothing exits
+          # 0, so the count is asserted too.
+          for t in \
+            redis::protocol::intake_bound_tests::a_claimed_length_beyond_the_bound_is_refused_before_any_allocation
+          do
+            CARGO_TERM_COLOR=never cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/pin-wrc-req.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-wrc-req.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -Fxq "test $t ... ok" /tmp/pin-wrc-req.log || { echo "::error::$t did not pass"; exit 1; }
+          done
+
       - name: cargo test (the WAL block locators lock one shard, hard gate)
         timeout-minutes: 20
         run: |
