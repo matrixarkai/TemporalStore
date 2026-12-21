@@ -153,7 +153,7 @@ pub(crate) fn protobuf_command_key(mut input: &[u8]) -> Result<(&str, bool), pro
     // query rather than at field 1 of this message, so neither fits the one-key-at-field-1 shape
     // this fast path assumes. Routing either by a wrong guess (first key, last key) would pick a
     // shard silently rather than refuse, which is worse than the decode error this produces today.
-    let allowed = matches!(kind, 1..=13 | 20..=30 | 38..=42 | 44 | 63..=68 | 70..=74 | 76..=88 | 139);
+    let allowed = matches!(kind, 1..=13 | 20..=30 | 38..=42 | 44 | 63..=88 | 139);
     if !allowed || wire != WireType::LengthDelimited {
         return Err(prost::DecodeError::new(
             "expected a key-routed protobuf command",
@@ -1590,5 +1590,32 @@ mod tests {
         duplicate.extend_from_slice(&command);
         assert!(protobuf_command_key(&duplicate).is_err());
         assert!(protobuf_command_key(&command[..1]).is_err());
+    }
+
+    /// A window reducer rollup (69) and removal (75) carry their key at field 1 like their neighbours, and both
+    /// are writes. Neither was routable before: the allowed range skipped exactly those two numbers.
+    #[test]
+    fn a_window_reducer_rollup_and_remove_route_by_their_key_as_writes() {
+        let rollup = v1::Command {
+            kind: Some(v1::command::Kind::WindowReduceRollup(v1::WindowReduceRollup {
+                key: "cells:rollup".to_string(),
+                older_than_ms: 60_000,
+                bucket_ms: 1_000,
+                ..Default::default()
+            })),
+        }
+        .encode_to_vec();
+        assert_eq!(protobuf_command_key(&rollup).unwrap(), ("cells:rollup", false));
+
+        let remove = v1::Command {
+            kind: Some(v1::command::Kind::WindowReduceRemove(v1::WindowReduceRemove {
+                key: "cells:remove".to_string(),
+                start_ms: Some(1),
+                end_ms: Some(2),
+                ..Default::default()
+            })),
+        }
+        .encode_to_vec();
+        assert_eq!(protobuf_command_key(&remove).unwrap(), ("cells:remove", false));
     }
 }
