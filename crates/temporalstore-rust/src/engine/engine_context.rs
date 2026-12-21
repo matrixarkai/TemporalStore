@@ -371,9 +371,10 @@ pub(super) fn context_timeline_end(timestamp_ms: u64) -> u64 {
 }
 
 pub(super) fn context_limit(limit: Option<usize>) -> usize {
+    // A limit of zero asks for nothing in particular, which is the default, not one row.
     limit
+        .filter(|limit| *limit != 0)
         .unwrap_or(CONTEXT_DEFAULT_LIMIT)
-        .max(1)
         .min(CONTEXT_MAX_LIMIT)
 }
 
@@ -528,6 +529,21 @@ pub(super) fn validate_context_limit(limit: Option<usize>) -> Result<(), Status>
         Ok(())
     } else {
         Err(Status::error("invalid_argument", "limit exceeds maximum"))
+    }
+}
+
+/// How many ids one batch command may name: the same bound a `limit` has. A command is one
+/// shard-lock hold, so the number of lookups it makes is the length of its list; the contexts that
+/// chunk their own batches already stay at this size, and a larger list is refused whole rather
+/// than truncated, because an answer for a prefix of what was asked is a wrong answer.
+pub(super) fn validate_context_id_count(name: &'static str, count: usize) -> Result<(), Status> {
+    if count <= CONTEXT_MAX_LIMIT {
+        Ok(())
+    } else {
+        Err(Status::error(
+            "invalid_argument",
+            format!("{name} exceeds maximum"),
+        ))
     }
 }
 
