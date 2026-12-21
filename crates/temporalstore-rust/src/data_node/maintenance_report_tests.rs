@@ -354,7 +354,7 @@ fn compaction_waits_until_less_than_half_the_sealed_bytes_are_live() {
 
     let dir = tempfile::tempdir().unwrap();
     let runtime = seeded(dir.path());
-    runtime.engine().block_store().roll_slab().unwrap();
+    runtime.engine().block_store().roll_slab_for_shard(1).unwrap();
     let overwrite = |keys: std::ops::Range<usize>| {
         for i in keys {
             let response = runtime.engine().execute(ExecuteRequest {
@@ -395,6 +395,12 @@ fn compaction_waits_until_less_than_half_the_sealed_bytes_are_live() {
     let idle = stage.step(1, &mut cursor, &mut budget, &context);
     assert_eq!(idle.progress, StageProgress::Idle, "a mostly live store started a pass");
     assert!(!runtime.engine().compaction_pass_in_flight(1));
+
+    // Seal what's been written so far into shard 1's own owned slab: without this, every write
+    // -- the original seed and both overwrite batches -- lands on the one Active slab the gate
+    // always excludes as the current writer's, and reclaim_gate reads a permanent 0/0 ("not
+    // ready to collect") no matter how much of it is dead.
+    runtime.engine().block_store().roll_slab_for_shard(1).unwrap();
 
     // Three quarters dead: below half, a pass starts.
     overwrite(8..24);
