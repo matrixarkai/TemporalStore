@@ -76,7 +76,7 @@ fn declared(proto: &Parsed, message: &str) -> BTreeSet<u32> {
 #[test]
 fn the_golden_bytes_of_every_touched_command_message_decode_and_re_encode_identically() {
     let values = read_golden(GOLDEN);
-    assert_eq!(values.len(), 21, "the golden file holds a line per message and per oneof alternative");
+    assert_eq!(values.len(), 23, "the golden file holds a line per message and per oneof alternative");
     for g in &values {
         assert!(g.bytes.len() >= 2, "{}: a golden value that is nearly empty proves nothing", g.name);
         assert_eq!(reencode(&g.name, &g.bytes), g.bytes, "{}: the renamed type does not write the bytes the old one did", g.name);
