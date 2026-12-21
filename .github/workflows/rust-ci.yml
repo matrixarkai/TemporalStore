@@ -3555,6 +3555,25 @@ jobs:
             fi
             grep -q 'test result: ok. 1 passed' /tmp/pin-physcell.log || { echo "::error::$t did not pass"; exit 1; }
           done
+      - name: cargo test (the newest children are read without decoding the rest, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          # A children read decodes only as many records as it returns, newest first, and answers them oldest-first. Pinned by exact name; a filter that matches nothing exits
+          # 0, so the count is asserted too.
+          for t in \
+            engine::tests::the_newest_children_are_read_without_decoding_the_rest::the_newest_children_are_read_without_decoding_the_rest
+          do
+            CARGO_TERM_COLOR=never cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/pin-wrc-kids.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-wrc-kids.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -Fxq "test $t ... ok" /tmp/pin-wrc-kids.log || { echo "::error::$t did not pass"; exit 1; }
+          done
+
       - name: cargo test (compaction model enumeration, hard gate)
         timeout-minutes: 30
         run: |

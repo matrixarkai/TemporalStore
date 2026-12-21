@@ -7115,10 +7115,12 @@ pub(crate) fn execute_on_shard(
         } => {
             let object_key = context_child_key(tenant_hash, parent_hash);
             // An expired key is hidden (no children, as a missing key answers), not removed.
+            let keep = context_limit(limit);
             let mut refs = if expired_now(shard, &object_key) {
                 Vec::new()
             } else {
-                load_context_children(cache, block_store, shard_id, shard, &object_key)
+                // Only the newest `keep` are read; the rest were about to be dropped unread-worthy.
+                load_newest_context_children(cache, block_store, shard_id, shard, &object_key, keep).0
             };
             refs.sort_by_key(|child_ref| (child_ref.updated_at_ms, child_ref.child_hash));
             // Keep the NEWEST `limit`, not the oldest. Sorting ascending and truncating handed back
@@ -7129,7 +7131,6 @@ pub(crate) fn execute_on_shard(
             // recently ingested were the first to become invisible, which is the opposite of what
             // a store keyed on time should do. The listing stays in chronological order, which is
             // what an unlimited query already returned.
-            let keep = context_limit(limit);
             if refs.len() > keep {
                 refs.drain(..refs.len() - keep);
             }
