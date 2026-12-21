@@ -6768,6 +6768,11 @@ pub(crate) fn command_to_sdk_proto(command: &Command) -> Option<v1::Command> {
         }
         Command::WindowReduceRollup { key, spec } => v1::command::Kind::WindowReduceRollup(sdk::window_reduce_rollup_to_proto(key, spec)),
         Command::WindowReduceRemove { key, spec } => v1::command::Kind::WindowReduceRemove(sdk::window_reduce_remove_to_proto(key, spec)),
+        Command::WindowReduceRank { key, spec } => v1::command::Kind::WindowReduceRank(sdk::window_reduce_rank_to_proto(key, spec)),
+        Command::WindowReduceFanInRank { keys, spec } => {
+            v1::command::Kind::WindowReduceFanInRank(sdk::window_reduce_fan_in_rank_to_proto(keys, spec))
+        }
+        Command::WindowReduceRankBatch { queries } => v1::command::Kind::WindowReduceRankBatch(sdk::window_reduce_rank_batch_to_proto(queries)),
         Command::SeenCheck {
             key,
             member,

@@ -222,6 +222,18 @@ fn decode_response(response: v1::CommandResponse) -> Result<ExecuteResponse, Cli
             cells_before: response.cells_before,
             cells_removed: response.cells_removed,
         },
+        ResultKind::WindowReduceRanking => CommandResponse::WindowReduceRanking {
+            ranked: crate::sdk::ranked_cells_from_proto(response.ranked.ok_or_else(invalid_response)?)
+                .map_err(|_| invalid_response())?,
+        },
+        ResultKind::WindowReduceRankings => CommandResponse::WindowReduceRankings {
+            rankings: response
+                .rankings
+                .into_iter()
+                .map(crate::sdk::ranked_cells_from_proto)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| invalid_response())?,
+        },
         _ => return Err(invalid_response()),
     };
     Ok(ExecuteResponse { status, response })
