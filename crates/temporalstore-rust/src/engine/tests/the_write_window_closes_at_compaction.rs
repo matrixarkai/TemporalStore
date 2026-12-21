@@ -80,6 +80,9 @@ fn ppm(numerator: u64, denominator: u64) -> u64 {
 
 #[test]
 fn the_write_window_closes_at_compaction() {
+    // The shipped slab target is a GiB; this fixture's few hundred KB never crosses it, so
+    // everything would land on one slab and no candidate could ever be drainable.
+    let _target = crate::storage_config::slab_target_scope_for_test(8 * 1024);
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = TemporalEngine::with_local_dirs(
         64 * 1024 * 1024,
