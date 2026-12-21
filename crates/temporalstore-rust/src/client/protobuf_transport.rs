@@ -148,7 +148,7 @@ pub(crate) fn protobuf_command_key(mut input: &[u8]) -> Result<(&str, bool), pro
     // commands carry the key at field 1 of the selected message.
     //
     // 139 (WindowReduceRank) joins them: one key, at field 1, same as every other single-key read
-    // here. 90 (WindowReduceFanInRank) and 91 (WindowReduceRankBatch) are deliberately left out --
+    // here. 138 (WindowReduceFanInRank) and 140 (WindowReduceRankBatch) are deliberately left out --
     // a fan-in read names several keys and a batch names one key PER QUERY, nested inside each
     // query rather than at field 1 of this message, so neither fits the one-key-at-field-1 shape
     // this fast path assumes. Routing either by a wrong guess (first key, last key) would pick a
