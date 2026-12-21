@@ -582,6 +582,8 @@ pub(super) fn validate_context_node(node: &ContextNode) -> Result<(), Status> {
         CONTEXT_MAX_CANONICAL_NAME_BYTES,
     )?;
     validate_context_byte_len("l0", node.l0.len(), CONTEXT_MAX_L0_BYTES)?;
+    validate_context_optional_vector("vector", &node.vector)?;
+    validate_context_optional_vector("summary_vector", &node.summary_vector)?;
     validate_context_byte_len("l1_ref", node.l1_ref.len(), CONTEXT_MAX_REF_BYTES)?;
     validate_context_byte_len(
         "raw_metadata_ref",
@@ -617,6 +619,7 @@ pub(super) fn validate_context_event(event: &ContextEvent) -> Result<(), Status>
     validate_context_score("confidence", event.confidence)?;
     validate_context_score("importance", event.importance)?;
     validate_context_byte_len("text", event.text.len(), CONTEXT_MAX_EVENT_TEXT_BYTES)?;
+    validate_context_optional_vector("vector", &event.vector)?;
     #[allow(deprecated)]
     validate_context_byte_len("source_ref", event.source_ref.len(), CONTEXT_MAX_REF_BYTES)?;
     #[allow(deprecated)]
@@ -789,6 +792,7 @@ pub(super) fn validate_context_entity(entity: &ContextEntity) -> Result<(), Stat
             "source_event_hashes exceeds maximum",
         ));
     }
+    validate_context_optional_vector("vector", &entity.vector)?;
     Ok(())
 }
 
@@ -821,6 +825,20 @@ pub(super) fn validate_context_embedding_vector(
     }
 }
 
+/// A vector a record MAY carry: absent is fine, present must be a real embedding. The same
+/// bound `validate_context_embedding_vector` puts on a query vector (1..=4096 finite values), so
+/// a vector the store accepts is always one the scorer can read.
+pub(super) fn validate_context_optional_vector(
+    name: &'static str,
+    vector: &[f32],
+) -> Result<(), Status> {
+    if vector.is_empty() {
+        Ok(())
+    } else {
+        validate_context_embedding_vector(name, vector)
+    }
+}
+
 pub(super) fn validate_context_summary(summary: &ContextSummary) -> Result<(), Status> {
     validate_context_required(
         summary.node_hash != 0 && summary.level != 0 && summary.valid_from_ms != 0,
@@ -831,7 +849,8 @@ pub(super) fn validate_context_summary(summary: &ContextSummary) -> Result<(), S
         "summary text",
         summary.text.len(),
         CONTEXT_MAX_SUMMARY_BYTES,
-    )
+    )?;
+    validate_context_optional_vector("vector", &summary.vector)
 }
 
 pub(super) fn validate_context_compression_event(

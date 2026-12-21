@@ -3322,6 +3322,27 @@ jobs:
           path: /tmp/streamed-summaries/*.log
           if-no-files-found: error
 
+      - name: cargo test (a stored context vector is bounded like a query vector, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          # A stored embedding, and a vector carried on a node, event, entity or summary, is held to the same size and finiteness bound as a query vector. Pinned by exact name; a filter that matches nothing exits
+          # 0, so the count is asserted too.
+          for t in \
+            engine::tests::a_context_vector_is_held_to_the_query_vector_bound::a_stored_embedding_is_bounded_in_size_and_finite \
+            engine::tests::a_context_vector_is_held_to_the_query_vector_bound::a_vector_inline_on_a_record_is_held_to_the_same_bound \
+            engine::tests::a_context_vector_is_held_to_the_query_vector_bound::an_entity_summary_and_event_vector_are_checked_by_their_validators
+          do
+            CARGO_TERM_COLOR=never cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/pin-wrc-cs.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-wrc-cs.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -Fxq "test $t ... ok" /tmp/pin-wrc-cs.log || { echo "::error::$t did not pass"; exit 1; }
+          done
+
       - name: cargo test (physical and WAL-backed image lifecycle, hard gate)
         timeout-minutes: 30
         run: |
