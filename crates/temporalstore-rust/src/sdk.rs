@@ -8,6 +8,8 @@ pub mod v1 {
 pub(crate) use batch_response_codec::BatchResponseCodec;
 mod batch_response_codec;
 mod cache_upload;
+mod cache_upload_client;
+pub use cache_upload_client::{upload_cache_rows, CacheUploadRow};
 mod segmented_string_response;
 #[doc(hidden)]
 pub use segmented_string_response::SegmentedStringReads;

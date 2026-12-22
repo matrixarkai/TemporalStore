@@ -57,6 +57,12 @@ TemporalStore places each model and parallel layout in a table and stores
 each KV chunk as one binary value. The table owns placement, expiry, and
 replication. Workers using the same model and layout reuse a shared table.
 
+Rust callers using the datanode gRPC client can call
+`temporalstore_rust::sdk::upload_cache_rows` with the shard and load version from
+the existing routing metadata. The helper sends one negotiated write RPC per
+shard and supplies missing values on that stream. Values are passed as
+`bytes::Bytes`, so slicing a value into upload fragments shares its buffer.
+
 For large async KV uploads with WAL compression enabled, set
 `TS_WAL_STREAM_LARGE_RECORDS=1` and `TS_WAL_STREAM_PARALLEL_COMPRESSION=1`
 on the datanode to opt into parallel compression. One shared pool uses up

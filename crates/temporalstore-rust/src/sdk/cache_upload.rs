@@ -6,9 +6,9 @@ use std::collections::HashSet;
 use tonic::Streaming;
 use tokio::sync::mpsc;
 
-const CHUNK_BYTES: usize = 512 * 1024;
-const MAX_BATCH_BYTES: usize = 40 * 1024 * 1024;
-const MAX_ROWS: usize = 256;
+pub(super) const CHUNK_BYTES: usize = 512 * 1024;
+pub(super) const MAX_BATCH_BYTES: usize = 40 * 1024 * 1024;
+pub(super) const MAX_ROWS: usize = 256;
 
 type Reply = Result<v1::CacheUploadResponse, TonicStatus>;
 
