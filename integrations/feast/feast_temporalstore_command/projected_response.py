@@ -172,7 +172,8 @@ def _projected_response_builder(
                 _append_empty_values(vector, output_len, empty_values)
                 columns.append(vector)
                 if last_feature[name] == index:
-                    active_columns.append((index, vector))
+                    active_columns.append((value_positions[index], vector.values))
+            wire_columns = [(positions[index], values) for index, values in active_columns]
             del empty_values
         source = iter(rows) if rows is not None else None
         while True:
@@ -224,14 +225,16 @@ def _projected_response_builder(
             exists = stamp or (
                 any(values[position] for position in positions) if use_wire_positions or stream_uses_positions else any(values)
             )
+            if stream_columns:
+                row_columns = wire_columns if stream_uses_positions else active_columns
             for destination in next(destinations_by_row, ()):
                 timestamp_slots[destination] = timestamp
                 if exists:
                     if stream_columns:
-                        for index, vector in active_columns:
-                            encoded = values[positions[index] if stream_uses_positions else value_positions[index]]
+                        for position, column in row_columns:
+                            encoded = values[position]
                             if encoded or value_slots[destination]:
-                                vector.values[destination].ParseFromString(encoded or b"")
+                                column[destination].ParseFromString(encoded or b"")
                         value_slots[destination] = True
                     else:
                         value_slots[destination] = values
