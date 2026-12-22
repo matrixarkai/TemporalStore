@@ -212,6 +212,9 @@ pub(crate) fn encode_wal_line(
 #[path = "wal/packed_frames.rs"]
 mod packed_frames;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[path = "wal/early_writeback.rs"]
+mod early_writeback;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 #[path = "wal/tail_prefetch.rs"]
 mod tail_prefetch;
 mod point_readers;
@@ -8879,6 +8882,12 @@ fn append_record_locked_observed_on(
             file.seek(SeekFrom::Start(offset + size))?;
         } else {
             write_frame(file)?;
+        }
+    }
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    if !sync && observation.is_none() && size >= 8 * 1024 * 1024 {
+        if let Some(local) = file.local_file_mut() {
+            early_writeback::schedule(local, offset, offset + size);
         }
     }
     if inner

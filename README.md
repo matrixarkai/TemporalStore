@@ -69,6 +69,9 @@ For large async writes to a local WAL on 64-bit Linux, set
 Use WAL preallocation with enough space for the next batch, for example
 `TS_WAL_PREALLOCATE=1 TS_WAL_PREALLOCATE_CHUNK=33554432` for 16 MiB batches.
 The worker reads up to 16 MiB of existing reserved space at a time.
+Set `TS_WAL_EARLY_WRITEBACK=1` to start writeback of completed 32 MiB
+ranges in the background during large async appends. The rollover still
+syncs the sealed WAL before publishing its successor.
 
 1. Install the SDK and adapter from this checkout with
    `python -m pip install ./integrations/python-sdk ./integrations/feast ./integrations/lmcache`.
