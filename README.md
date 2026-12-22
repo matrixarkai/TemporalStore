@@ -62,7 +62,9 @@ For large async KV uploads with WAL compression enabled, set
 on the datanode to opt into parallel compression. One shared pool uses up
 to four Zstd workers for isolated streamed uploads. When uploads overlap,
 the node compresses inline. The binary WAL format and shard durability
-policy are unchanged.
+policy are unchanged. Set `TS_WAL_INDEXED_PARALLEL_COMPRESSION=1` as well
+to use four workers when an isolated large async upload qualifies for
+indexed WAL compression.
 
 For large async writes to a local WAL on 64-bit Linux, set
 `TS_WAL_PREFETCH_TAIL=1` to warm reserved WAL pages in the background.

@@ -97,10 +97,121 @@ fn compress_frame(
     })
 }
 
+fn encode_parallel_large_blocks(
+    blocks: &[StagedBlock],
+    output: &mut Vec<u8>,
+    directory: &mut Directory,
+) -> Result<bool, String> {
+    use std::sync::{atomic::Ordering, Mutex, OnceLock};
+
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    static ENCODER: Mutex<()> = Mutex::new(());
+    const WORKERS: usize = 4;
+
+    if !crate::env_flag::startup_value(&ENABLED, || {
+        crate::env_flag::env_bool("TS_WAL_INDEXED_PARALLEL_COMPRESSION", false)
+    }) || !stream_parallel_compression_enabled()
+        || ACTIVE_CACHE_UPLOADS.load(Ordering::Relaxed) != 1
+        || blocks.iter().any(|block| block.bytes.len() < 256 * 1024)
+        || blocks.iter().map(|block| block.bytes.len()).sum::<usize>() < 8 * 1024 * 1024
+    {
+        return Ok(false);
+    }
+    let Ok(_one_encoder) = ENCODER.try_lock() else {
+        return Ok(false);
+    };
+
+    // A large block occupies its own frame in the existing serial layout.
+    // Reserve disjoint slots, then compact the exact frame lengths in order.
+    let decoded = blocks
+        .iter()
+        .map(|block| {
+            crate::raft::wal_proto::len_delimited_len(6, staged_block_body_len(block, None))
+        })
+        .collect::<Vec<_>>();
+    let mut lengths = vec![0; blocks.len()];
+    let bounds = decoded
+        .iter()
+        .copied()
+        .map(zstd::zstd_safe::compress_bound)
+        .collect::<Vec<_>>();
+    let start = output.len();
+    output.resize(start + bounds.iter().sum::<usize>(), 0);
+    let group = blocks.len().div_ceil(WORKERS);
+    let done = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(WORKERS);
+        let mut unused_output = &mut output[start..];
+        for ((blocks, bounds), lengths) in blocks
+            .chunks(group)
+            .zip(bounds.chunks(group))
+            .zip(lengths.chunks_mut(group))
+        {
+            let (mut buf, rest) = unused_output.split_at_mut(bounds.iter().sum());
+            unused_output = rest;
+            let handle = std::thread::Builder::new()
+                .name("wal-indexed-compress".into())
+                .spawn_scoped(scope, move || -> Result<(), String> {
+                    let mut compressor = zstd::bulk::Compressor::new(COMPRESSION_LEVEL)
+                        .map_err(|error| error.to_string())?;
+                    let mut scratch = Vec::new();
+                    for ((block, &bound), length) in blocks.iter().zip(bounds).zip(lengths) {
+                        let (slot, rest) = buf.split_at_mut(bound);
+                        buf = rest;
+                        scratch.clear();
+                        crate::raft::wal_proto::put_staged_block(6, block, None, &mut scratch);
+                        *length = compressor
+                            .compress_to_buffer(&scratch, slot)
+                            .map_err(|error| error.to_string())?;
+                    }
+                    Ok(())
+                });
+            match handle {
+                Ok(handle) => handles.push(handle),
+                Err(_) => return Ok(false),
+            }
+        }
+        for worker in handles {
+            worker
+                .join()
+                .map_err(|_| "indexed WAL compressor panicked".to_owned())??;
+        }
+        Ok::<_, String>(true)
+    })?;
+    if !done {
+        output.truncate(start);
+        return Ok(false);
+    }
+
+    let mut cursor = start;
+    let mut slot = start;
+    for (((block, &decoded), encoded), bound) in
+        blocks.iter().zip(&decoded).zip(lengths).zip(bounds)
+    {
+        output.copy_within(slot..slot + encoded, cursor);
+        let body = staged_block_body_len(block, None);
+        directory.blocks.push(Block {
+            frame: directory.frames.len() as u32,
+            start: (decoded - body) as u32,
+            length: body as u32,
+        });
+        directory.frames.push(Frame {
+            encoded: encoded as u32,
+            decoded: decoded as u32,
+            checksum: crate::checksum::crc32c(&output[cursor..cursor + encoded]),
+        });
+        cursor += encoded;
+        slot += bound;
+    }
+    output.truncate(cursor);
+    crate::durability_metrics::record_scan("wal_indexed_parallel_compression", 1);
+    Ok(true)
+}
+
 pub(super) fn encode(
     record: &WriteAheadLogRecord,
     parts: &RecordParts<'_>,
     out: &mut Vec<u8>,
+    stream_large_records: bool,
 ) -> Result<(), String> {
     ENCODE_SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
@@ -116,23 +227,27 @@ pub(super) fn encode(
             parts.put_header(record, &mut scratch)?;
             compress_frame(&scratch, out, &mut directory.frames)?;
             scratch.clear();
-            for block in &record.staged_blocks {
-                let body = staged_block_body_len(block, None);
-                let encoded = crate::raft::wal_proto::len_delimited_len(6, body);
-                if !scratch.is_empty() && scratch.len() + encoded > GROUP_BYTES {
-                    compress_frame(&scratch, out, &mut directory.frames)?;
-                    scratch.clear();
+            if !stream_large_records
+                || !encode_parallel_large_blocks(&record.staged_blocks, out, &mut directory)?
+            {
+                for block in &record.staged_blocks {
+                    let body = staged_block_body_len(block, None);
+                    let encoded = crate::raft::wal_proto::len_delimited_len(6, body);
+                    if !scratch.is_empty() && scratch.len() + encoded > GROUP_BYTES {
+                        compress_frame(&scratch, out, &mut directory.frames)?;
+                        scratch.clear();
+                    }
+                    let start = scratch.len() + encoded - body;
+                    directory.blocks.push(Block {
+                        frame: directory.frames.len() as u32,
+                        start: start as u32,
+                        length: body as u32,
+                    });
+                    crate::raft::wal_proto::put_staged_block(6, block, None, &mut scratch);
                 }
-                let start = scratch.len() + encoded - body;
-                directory.blocks.push(Block {
-                    frame: directory.frames.len() as u32,
-                    start: start as u32,
-                    length: body as u32,
-                });
-                crate::raft::wal_proto::put_staged_block(6, block, None, &mut scratch);
-            }
-            if !scratch.is_empty() {
-                compress_frame(&scratch, out, &mut directory.frames)?;
+                if !scratch.is_empty() {
+                    compress_frame(&scratch, out, &mut directory.frames)?;
+                }
             }
             let size = directory.encoded_len() + INDEX_MAGIC.len();
             if size > MAX_DIRECTORY_BYTES {
