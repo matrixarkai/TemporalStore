@@ -11785,9 +11785,14 @@ pub(super) fn repack_decoded_btrees(state: &mut ShardState) {
     // THE RE-KEY ITSELF IS STILL BYTE-NEUTRAL, as `adopt_canonical_key_allocations_in_hashed`
     // says: with the non-creating accessors below, the two encodes agree byte for byte. It was
     // never the re-key -- it was how the pass reached the table.
-    let _adopted = u64s_mut(side_tables, SideTable::Expiry)
-        .map(|table| adopt_canonical_key_allocations(table, bucket_index))
-        .unwrap_or(0);
+    //
+    // RUN AFTER THE OBJECT-ROW ADOPTIONS BELOW, NOT BEFORE. `adopt_canonical_key_allocations`
+    // asks `CoreIndex::any_shared_object_key`, which checks the String/Feature rows in
+    // `bucket_index.objects` before falling back to the lookup's own door -- so run first, it
+    // would find a key's OWN freshly-decoded row allocation (not yet adopted) and treat that
+    // as canonical, then the String/Feature term immediately below would re-point that same
+    // row at the lookup's true canonical allocation, leaving expiry pointed at a holder that
+    // is no longer the one every other holder shares.
     REPACK_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut _adopted_hashed = 0usize;
     // THE STRING ROWS ARE IN `objects` NOW, under the String kind, so this pass reaches them
@@ -11818,6 +11823,9 @@ pub(super) fn repack_decoded_btrees(state: &mut ShardState) {
         _adopted_hashed +=
             adopt_canonical_key_allocations_in_object_rows(table, &bucket_index.object_block_lookup);
     }
+    let _adopted = u64s_mut(side_tables, SideTable::Expiry)
+        .map(|table| adopt_canonical_key_allocations(table, bucket_index))
+        .unwrap_or(0);
     // Pack existing flat tables without creating absent kinds or changing String filing.
     for table in bucket_index.objects.values_mut().filter_map(ObjectRows::flat_mut) {
         repack_btree_map(table);
