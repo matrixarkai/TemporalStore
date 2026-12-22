@@ -2461,8 +2461,8 @@ fn crash_recovery_report_marks_stale_slab_density_after_overwrite() {
     let slab = report
         .block_slab_live_reports
         .iter()
-        .find(|slab| slab.block_slab_id == 0)
-        .expect("segment 0 live-density report");
+        .find(|slab| slab.block_slab_id == 1)
+        .expect("segment 1 live-density report");
 
     // The single live object is exactly the same regardless of recovery mode.
     assert_eq!(slab.live_block_refs, 1);
