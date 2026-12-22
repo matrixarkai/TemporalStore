@@ -234,6 +234,12 @@ fn decode_response(response: v1::CommandResponse) -> Result<ExecuteResponse, Cli
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|_| invalid_response())?,
         },
+        ResultKind::TemporalAggregate => CommandResponse::TemporalAggregate {
+            value: response.temporal_aggregate_value,
+            bucket_start_ms: response.temporal_aggregate_bucket_start_ms,
+            has_value: response.temporal_aggregate_has_value,
+            truncated: response.temporal_aggregate_truncated,
+        },
         ResultKind::SequenceRowGroups => CommandResponse::SequenceRowGroups {
             groups: response
                 .sequence_row_groups
@@ -597,5 +603,63 @@ mod tests {
         let proto = v1::CommandResponse::decode(wire.as_slice()).unwrap();
         let reply = decode_response(proto).unwrap();
         assert_eq!(reply.response, expected);
+    }
+
+    // ---- TemporalAggregateQuery's request, and both commands' shared response, over gRPC ------
+
+    #[test]
+    fn a_temporal_aggregate_query_command_is_a_protobuf_message_and_comes_back_field_for_field() {
+        use crate::types::TemporalAggregateOp;
+        for op in [TemporalAggregateOp::Count, TemporalAggregateOp::Sum, TemporalAggregateOp::Min, TemporalAggregateOp::Max] {
+            let command = crate::types::Command::TemporalAggregateQuery {
+                key: "k".to_string(),
+                metric: "m".to_string(),
+                dimensions: vec![("region".to_string(), "us".to_string()), ("tier".to_string(), "gold".to_string())],
+                bucket_width_ms: 60_000,
+                start_ms: 1_000,
+                end_ms: 100_000,
+                op,
+            };
+            let proto = crate::shared_store::command_to_sdk_proto(&command).expect("must have a protobuf encoding");
+            assert_eq!(crate::sdk::sdk_command_to_types(proto).unwrap(), command);
+        }
+    }
+
+    #[test]
+    fn a_temporal_aggregate_incr_command_is_still_a_protobuf_message_and_comes_back_field_for_field() {
+        use crate::types::TemporalAggregateOp;
+        let command = crate::types::Command::TemporalAggregateIncr {
+            key: "k".to_string(),
+            metric: "m".to_string(),
+            dimensions: vec![("region".to_string(), "us".to_string())],
+            timestamp_ms: 12_345,
+            bucket_width_ms: 60_000,
+            value: -9,
+            op: TemporalAggregateOp::Max,
+            ttl_ms: Some(60_000),
+        };
+        let proto = crate::shared_store::command_to_sdk_proto(&command).expect("must have a protobuf encoding");
+        assert_eq!(crate::sdk::sdk_command_to_types(proto).unwrap(), command);
+    }
+
+    #[test]
+    fn a_temporal_aggregate_answer_comes_back_field_for_field_over_the_wire() {
+        use prost::Message;
+        let answers = [
+            ("incr, a value landed", CommandResponse::TemporalAggregate { value: 42, bucket_start_ms: 60_000, has_value: true, truncated: false }),
+            ("incr, overflow answers no value", CommandResponse::TemporalAggregate { value: 0, bucket_start_ms: 60_000, has_value: false, truncated: false }),
+            ("query, not truncated", CommandResponse::TemporalAggregate { value: -7, bucket_start_ms: 0, has_value: true, truncated: false }),
+            ("query, truncated", CommandResponse::TemporalAggregate { value: 1_000, bucket_start_ms: 0, has_value: true, truncated: true }),
+            ("query, empty window", CommandResponse::TemporalAggregate { value: 0, bucket_start_ms: 0, has_value: false, truncated: false }),
+        ];
+        for (name, expected) in answers {
+            let proto = crate::sdk::types_command_response_to_sdk(expected.clone());
+            assert!(proto.status.as_ref().unwrap().ok, "{name}: {:?}", proto.status);
+            assert_eq!(proto.result_kind, v1::CommandResultKind::TemporalAggregate as i32, "{name}");
+            let wire = proto.encode_to_vec();
+            let proto = v1::CommandResponse::decode(wire.as_slice()).unwrap();
+            let reply = decode_response(proto).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            assert_eq!(reply.response, expected, "{name}");
+        }
     }
 }
