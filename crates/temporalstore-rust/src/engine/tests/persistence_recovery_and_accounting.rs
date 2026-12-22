@@ -15537,6 +15537,8 @@ fn which_commands_rebuild_the_whole_index_per_call() {
             precision_ms: None,
             ttl_ms: None,
             uuid: None,
+            values: Vec::new(),
+            dont_upgrade: None,
         })),
     ];
 
