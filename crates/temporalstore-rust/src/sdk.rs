@@ -3004,6 +3004,47 @@ pub fn types_command_response_to_sdk(response: types::CommandResponse) -> v1::Co
             Kind::ContextNodeContext,
             v1::command_response::ContextResult::NodeContext(v1::ContextNodeContextResult { node_exists, node: node.as_ref().map(context_node_record_to_proto), overall_summary_exists, overall_summary: overall_summary.as_ref().map(context_summary_record_to_proto), cold_window_summaries: cold_window_summaries.iter().map(context_compression_event_record_to_proto).collect() }),
         ),
+        types::CommandResponse::ContextObjectKey { object_key } => write_result_response(
+            Kind::ContextObjectKey,
+            v1::command_response::WriteResult::ObjectKeyResult(v1::ContextObjectKeyResult { object_key }),
+        ),
+        types::CommandResponse::ContextExtractedEventWrite { event_object_key, index_object_keys, written_index_count } => write_result_response(
+            Kind::ContextExtractedEventWrite,
+            v1::command_response::WriteResult::ExtractedEventWrite(v1::ContextExtractedEventWriteResult { event_object_key, index_object_keys, written_index_count: written_index_count as u64 }),
+        ),
+        types::CommandResponse::ContextResourceBlobUpload { upload_token, bytes_total } => write_result_response(
+            Kind::ContextResourceBlobUpload,
+            v1::command_response::WriteResult::ResourceBlobUpload(v1::ContextResourceBlobUploadResult { upload_token, bytes_total }),
+        ),
+        types::CommandResponse::ContextResourceBlobCommitted { uri, size_bytes, content_hash } => write_result_response(
+            Kind::ContextResourceBlobCommitted,
+            v1::command_response::WriteResult::ResourceBlobCommitted(v1::ContextResourceBlobCommittedResult { uri, size_bytes, content_hash }),
+        ),
+        types::CommandResponse::ContextResourceBlobSwept { scanned, deleted } => write_result_response(
+            Kind::ContextResourceBlobSwept,
+            v1::command_response::WriteResult::ResourceBlobSwept(v1::ContextResourceBlobSweptResult { scanned, deleted }),
+        ),
+        types::CommandResponse::SequenceRowGroups { groups } => v1::CommandResponse {
+            result_kind: Kind::SequenceRowGroups as i32,
+            status: Some(types_status_to_sdk(types::Status::ok())),
+            sequence_row_groups: groups
+                .into_iter()
+                .map(|(key, rows)| v1::SequenceFeatureRowGroup {
+                    key,
+                    rows: rows
+                        .into_iter()
+                        .map(|row| v1::SequenceFeatureRow {
+                            timestamp_ms: row.timestamp_ms,
+                            gid: row.gid,
+                            action_type: row.action_type,
+                            duration: row.duration,
+                            author_id: row.author_id,
+                        })
+                        .collect(),
+                })
+                .collect(),
+            ..Default::default()
+        },
         other => v1::CommandResponse {
             status: Some(types_status_to_sdk(types::Status::error(
                 "unsupported_sdk_response",
@@ -3023,6 +3064,20 @@ fn context_result_response(
         result_kind: kind as i32,
         status: Some(types_status_to_sdk(types::Status::ok())),
         context_result: Some(result),
+        ..Default::default()
+    }
+}
+
+/// A context write's answer: the result kind, and the one message that carries it. Same shape as
+/// `context_result_response` above, in the sibling `write_result` oneof.
+fn write_result_response(
+    kind: v1::CommandResultKind,
+    result: v1::command_response::WriteResult,
+) -> v1::CommandResponse {
+    v1::CommandResponse {
+        result_kind: kind as i32,
+        status: Some(types_status_to_sdk(types::Status::ok())),
+        write_result: Some(result),
         ..Default::default()
     }
 }
@@ -3109,6 +3164,29 @@ pub(crate) fn context_response_from_sdk(
         (Kind::ContextCompressionEvents, ContextResult::CompressionEvents(r)) => types::CommandResponse::ContextCompressionEvents { object_key: r.object_key, events: r.events.into_iter().map(context_compression_event_record_from_proto).collect(), source_event_count: r.source_event_count, truncated_source_events: r.truncated_source_events },
         (Kind::ContextResourceBlobChunk, ContextResult::ResourceBlobChunk(r)) => types::CommandResponse::ContextResourceBlobChunk { payload_base64: r.payload_base64, total_size: r.total_size, eof: r.eof },
         (Kind::ContextNodeContext, ContextResult::NodeContext(r)) => types::CommandResponse::ContextNodeContext { node_exists: r.node_exists, node: r.node.map(context_node_record_from_proto), overall_summary_exists: r.overall_summary_exists, overall_summary: r.overall_summary.map(context_summary_record_from_proto), cold_window_summaries: r.cold_window_summaries.into_iter().map(context_compression_event_record_from_proto).collect() },
+        _ => return None,
+    })
+}
+
+/// The reverse of `types_command_response_to_sdk` for the context writes. Same refusal rule as
+/// `context_response_from_sdk`: a kind/message mismatch, or a count that does not fit this
+/// platform, is refused rather than guessed.
+pub(crate) fn write_response_from_sdk(
+    kind: v1::CommandResultKind,
+    result: Option<v1::command_response::WriteResult>,
+) -> Option<types::CommandResponse> {
+    use v1::command_response::WriteResult;
+    use v1::CommandResultKind as Kind;
+    Some(match (kind, result?) {
+        (Kind::ContextObjectKey, WriteResult::ObjectKeyResult(r)) => types::CommandResponse::ContextObjectKey { object_key: r.object_key },
+        (Kind::ContextExtractedEventWrite, WriteResult::ExtractedEventWrite(r)) => types::CommandResponse::ContextExtractedEventWrite {
+            event_object_key: r.event_object_key,
+            index_object_keys: r.index_object_keys,
+            written_index_count: usize::try_from(r.written_index_count).ok()?,
+        },
+        (Kind::ContextResourceBlobUpload, WriteResult::ResourceBlobUpload(r)) => types::CommandResponse::ContextResourceBlobUpload { upload_token: r.upload_token, bytes_total: r.bytes_total },
+        (Kind::ContextResourceBlobCommitted, WriteResult::ResourceBlobCommitted(r)) => types::CommandResponse::ContextResourceBlobCommitted { uri: r.uri, size_bytes: r.size_bytes, content_hash: r.content_hash },
+        (Kind::ContextResourceBlobSwept, WriteResult::ResourceBlobSwept(r)) => types::CommandResponse::ContextResourceBlobSwept { scanned: r.scanned, deleted: r.deleted },
         _ => return None,
     })
 }

@@ -714,6 +714,12 @@ enum CommandResultKind {
   COMMAND_RESULT_KIND_CONTEXT_RESOURCE_BLOB_CHUNK = 46;
   COMMAND_RESULT_KIND_CONTEXT_NODE_CONTEXT = 47;
   COMMAND_RESULT_KIND_DISTINCT_DETAIL = 48;
+  COMMAND_RESULT_KIND_CONTEXT_OBJECT_KEY = 54;
+  COMMAND_RESULT_KIND_CONTEXT_EXTRACTED_EVENT_WRITE = 55;
+  COMMAND_RESULT_KIND_CONTEXT_RESOURCE_BLOB_UPLOAD = 56;
+  COMMAND_RESULT_KIND_CONTEXT_RESOURCE_BLOB_COMMITTED = 57;
+  COMMAND_RESULT_KIND_CONTEXT_RESOURCE_BLOB_SWEPT = 58;
+  COMMAND_RESULT_KIND_SEQUENCE_ROW_GROUPS = 59;
 }
 
 message CommandResponse {
@@ -781,6 +787,18 @@ message CommandResponse {
     ContextResourceBlobChunkResult resource_blob_chunk = 46;
     ContextNodeContextResult node_context = 47;
   }
+  // Context WRITE answers, same shape as `context_result` above but for the five that still had
+  // none: ContextUpsertNode's object key, an extracted-event write's event and index keys, and a
+  // resource blob's upload/commit/sweep answers.
+  oneof write_result {
+    ContextObjectKeyResult object_key_result = 54;
+    ContextExtractedEventWriteResult extracted_event_write = 55;
+    ContextResourceBlobUploadResult resource_blob_upload = 56;
+    ContextResourceBlobCommittedResult resource_blob_committed = 57;
+    ContextResourceBlobSweptResult resource_blob_swept = 58;
+  }
+  // `SequenceBatchQuery`'s answer: one group of rows per key it covered.
+  repeated SequenceFeatureRowGroup sequence_row_groups = 59;
 }
 
 message StringSet {
@@ -2125,6 +2143,38 @@ message ContextNodeContextResult {
   bool overall_summary_exists = 3;
   optional ContextSummaryRecord overall_summary = 4;
   repeated ContextCompressionEventRecord cold_window_summaries = 5;
+}
+
+message ContextObjectKeyResult {
+  string object_key = 1;
+}
+
+message ContextExtractedEventWriteResult {
+  string event_object_key = 1;
+  repeated string index_object_keys = 2;
+  uint64 written_index_count = 3;
+}
+
+message ContextResourceBlobUploadResult {
+  string upload_token = 1;
+  uint64 bytes_total = 2;
+}
+
+message ContextResourceBlobCommittedResult {
+  string uri = 1;
+  uint64 size_bytes = 2;
+  uint64 content_hash = 3;
+}
+
+message ContextResourceBlobSweptResult {
+  uint64 scanned = 1;
+  uint64 deleted = 2;
+}
+
+// `SequenceBatchQuery`'s answer groups rows by the key each came from.
+message SequenceFeatureRowGroup {
+  string key = 1;
+  repeated SequenceFeatureRow rows = 2;
 }
 
 // A manager write on a control-state series. Only DEL is defined: it removes the named bucket keys

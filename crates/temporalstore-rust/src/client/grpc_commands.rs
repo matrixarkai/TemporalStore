@@ -234,8 +234,34 @@ fn decode_response(response: v1::CommandResponse) -> Result<ExecuteResponse, Cli
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|_| invalid_response())?,
         },
-        other if (other as i32) >= 30 => {
+        ResultKind::SequenceRowGroups => CommandResponse::SequenceRowGroups {
+            groups: response
+                .sequence_row_groups
+                .into_iter()
+                .map(|group| {
+                    (
+                        group.key,
+                        group
+                            .rows
+                            .into_iter()
+                            .map(|row| crate::types::SequenceFeatureRow {
+                                timestamp_ms: row.timestamp_ms,
+                                gid: row.gid,
+                                action_type: row.action_type,
+                                duration: row.duration,
+                                author_id: row.author_id,
+                            })
+                            .collect(),
+                    )
+                })
+                .collect(),
+        },
+        other if (other as i32) >= 30 && (other as i32) <= 47 => {
             crate::sdk::context_response_from_sdk(other, response.context_result)
+                .ok_or_else(invalid_response)?
+        }
+        other if (other as i32) >= 54 && (other as i32) <= 58 => {
+            crate::sdk::write_response_from_sdk(other, response.write_result)
                 .ok_or_else(invalid_response)?
         }
         _ => return Err(invalid_response()),
@@ -479,5 +505,97 @@ mod tests {
         });
         proto.context_result = None;
         assert!(decode_response(proto).is_err());
+    }
+
+    // ---- the context WRITES and SequenceBatchQuery: the same test shape as the reads above -----
+
+    fn write_answers() -> Vec<(&'static str, CommandResponse)> {
+        vec![
+            ("object key", CommandResponse::ContextObjectKey { object_key: "ok1".into() }),
+            ("object key empty", CommandResponse::ContextObjectKey { object_key: String::new() }),
+            (
+                "extracted event write",
+                CommandResponse::ContextExtractedEventWrite {
+                    event_object_key: "ev1".into(),
+                    index_object_keys: vec!["ix1".into(), "ix2".into()],
+                    written_index_count: 2,
+                },
+            ),
+            (
+                "extracted event write no indexes",
+                CommandResponse::ContextExtractedEventWrite {
+                    event_object_key: "ev2".into(),
+                    index_object_keys: vec![],
+                    written_index_count: 0,
+                },
+            ),
+            (
+                "resource blob upload",
+                CommandResponse::ContextResourceBlobUpload { upload_token: "tok1".into(), bytes_total: 4096 },
+            ),
+            (
+                "resource blob committed",
+                CommandResponse::ContextResourceBlobCommitted { uri: "s3://b/k".into(), size_bytes: 777, content_hash: 42 },
+            ),
+            (
+                "resource blob swept",
+                CommandResponse::ContextResourceBlobSwept { scanned: 100, deleted: 7 },
+            ),
+            ("resource blob swept zero", CommandResponse::ContextResourceBlobSwept { scanned: 0, deleted: 0 }),
+        ]
+    }
+
+    #[test]
+    fn a_context_write_answer_comes_back_field_for_field_over_the_wire() {
+        use prost::Message;
+        let mut kinds = std::collections::HashSet::new();
+        let answers = write_answers();
+        assert!(answers.len() >= 5, "every context write answer is covered");
+        for (name, expected) in answers {
+            let proto = crate::sdk::types_command_response_to_sdk(expected.clone());
+            assert!(proto.status.as_ref().unwrap().ok, "{name}: {:?}", proto.status);
+            kinds.insert(proto.result_kind);
+            let wire = proto.encode_to_vec();
+            let proto = v1::CommandResponse::decode(wire.as_slice()).unwrap();
+            let reply = decode_response(proto).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            assert_eq!(reply.response, expected, "{name}");
+        }
+        assert_eq!(kinds.len(), 5, "each of the 5 write answers has its own result kind");
+    }
+
+    #[test]
+    fn a_context_write_answer_whose_kind_and_message_disagree_is_refused() {
+        let mut proto =
+            crate::sdk::types_command_response_to_sdk(CommandResponse::ContextObjectKey { object_key: "k".into() });
+        proto.result_kind = v1::CommandResultKind::ContextResourceBlobSwept as i32;
+        assert!(decode_response(proto).is_err());
+        let mut proto =
+            crate::sdk::types_command_response_to_sdk(CommandResponse::ContextObjectKey { object_key: "k".into() });
+        proto.write_result = None;
+        assert!(decode_response(proto).is_err());
+    }
+
+    #[test]
+    fn a_sequence_batch_query_answer_comes_back_field_for_field_over_the_wire() {
+        use prost::Message;
+        let expected = CommandResponse::SequenceRowGroups {
+            groups: vec![
+                (
+                    "k1".to_string(),
+                    vec![
+                        crate::types::SequenceFeatureRow { timestamp_ms: 1, gid: 2, action_type: 3, duration: 4, author_id: 5 },
+                        crate::types::SequenceFeatureRow { timestamp_ms: 6, gid: 7, action_type: 8, duration: 9, author_id: 10 },
+                    ],
+                ),
+                ("k2".to_string(), vec![]),
+            ],
+        };
+        let proto = crate::sdk::types_command_response_to_sdk(expected.clone());
+        assert!(proto.status.as_ref().unwrap().ok, "{:?}", proto.status);
+        assert_eq!(proto.result_kind, v1::CommandResultKind::SequenceRowGroups as i32);
+        let wire = proto.encode_to_vec();
+        let proto = v1::CommandResponse::decode(wire.as_slice()).unwrap();
+        let reply = decode_response(proto).unwrap();
+        assert_eq!(reply.response, expected);
     }
 }
