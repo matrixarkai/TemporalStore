@@ -510,6 +510,11 @@ pub(super) struct ShardState {
     /// the same argument `control_state`'s conversion made, so no format stamp is owed.
     pub(super) control_state_changes:
         HashMap<ModelKey, BTreeMap<u64, super::hll::DistinctBucket>>,
+    /// Keys pinned to the exact member-list representation by a write naming `dont_upgrade`.
+    /// Absence means false -- the sketch conversion runs exactly as it always has. A pinned key
+    /// still obeys `DISTINCT_DONT_UPGRADE_CAP`: past it, new members are silently not admitted.
+    #[serde(default)]
+    pub(super) control_state_distinct_dont_upgrade: HashMap<ModelKey, bool>,
     #[serde(default, alias = "control_state_fol")]
     pub(super) control_state_selection: HashMap<ModelKey, ControlStateSelectionValue>,
     // THE THREE u64 LEDGERS ARE DOMAINS OF `side_tables` NOW, behind the same six doors.
@@ -893,6 +898,7 @@ impl ShardState {
             buckets: self.buckets.clone(),
             object_block_layouts: self.object_block_layouts.clone(),
             control_state_changes: self.control_state_changes.clone(),
+            control_state_distinct_dont_upgrade: self.control_state_distinct_dont_upgrade.clone(),
             control_state_selection: self.control_state_selection.clone(),
             rollups: self.rollups.clone(),
             control_coalesce_persist: self.control_coalesce_persist,
@@ -11712,6 +11718,8 @@ pub(super) fn repack_decoded_btrees(state: &mut ShardState) {
         // immediately after this function and DRAINS it, so packing it is a pass over data that is
         // about to be dropped. The only entry in this list whose absence makes a decode cheaper.
         control_state_selection: _,
+        // A plain `HashMap<ModelKey, bool>` with no B-tree nodes to pack.
+        control_state_distinct_dont_upgrade: _,
         context_dirty_index: _,
         bucket_recency: _,
         // Not deserialized: `#[serde(skip)]`, so a decode leaves it default-empty and there is
@@ -13500,6 +13508,7 @@ impl ShardState {
         // it. Nothing failed while it owned that copy, because the characters are equal either
         // way and a clone-based byte probe cannot see a duplicate.
         moved |= adopt_key_in(&mut self.control_state_changes, object_key, &canonical);
+        moved |= adopt_key_in(&mut self.control_state_distinct_dont_upgrade, object_key, &canonical);
         if moved {
             CONTEXT_EVENT_ADOPT_MOVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }

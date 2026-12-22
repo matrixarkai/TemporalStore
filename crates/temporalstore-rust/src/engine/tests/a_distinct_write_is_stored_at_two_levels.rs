@@ -45,6 +45,7 @@ fn seed_minute_precision(engine: &TemporalEngine, key: &str) {
         engine.execute(ExecuteRequest {
             shard_id: 1,
             command: Command::ControlStateChangeAdd {
+                values: Vec::new(), dont_upgrade: None,
                 key: key.to_string(),
                 timestamp_ms: WRITE_AT_MS,
                 value: member.to_vec(),
@@ -67,6 +68,7 @@ fn distinct(
         .execute(ExecuteRequest {
             shard_id: 1,
             command: Command::ControlStateQuery {
+                with_detail: false,
                 key: key.to_string(),
                 start_ms,
                 end_ms,

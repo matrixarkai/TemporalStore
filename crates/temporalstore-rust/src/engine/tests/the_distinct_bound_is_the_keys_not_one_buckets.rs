@@ -68,6 +68,7 @@ fn engine_with_gate(on: bool) -> TemporalEngine {
             .execute(ExecuteRequest {
                 shard_id: SHARD,
                 command: Command::ControlStateChangeAdd {
+                    values: Vec::new(), dont_upgrade: None,
                     key: KEY.to_string(),
                     timestamp_ms: 0,
                     value: b"seed".to_vec(),

@@ -46,6 +46,7 @@ fn view_rebuild_log_control_state_keeps_its_slot_owned_refs() {
         flag.set(prior);
     });
     let query = || Command::ControlStateQuery {
+        with_detail: false,
         key: "counter".into(),
         start_ms: 0,
         end_ms: 200,

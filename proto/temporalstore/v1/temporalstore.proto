@@ -713,6 +713,7 @@ enum CommandResultKind {
   COMMAND_RESULT_KIND_CONTEXT_COMPRESSION_EVENTS = 45;
   COMMAND_RESULT_KIND_CONTEXT_RESOURCE_BLOB_CHUNK = 46;
   COMMAND_RESULT_KIND_CONTEXT_NODE_CONTEXT = 47;
+  COMMAND_RESULT_KIND_DISTINCT_DETAIL = 48;
 }
 
 message CommandResponse {
@@ -746,6 +747,11 @@ message CommandResponse {
   optional bool value_present = 19;
   // For a positional projection, bit i%8 of byte i/8 says whether values[i] exists.
   optional bytes values_present = 20;
+  // A distinct query's `with_detail` answer: `count` carries the count as always, and `values`
+  // carries the members only when this is true. False means a sketch somewhere in the window
+  // already folded its members away, so `values` comes back empty though `count` is still exact
+  // or estimated as usual.
+  optional bool distinct_detail_available = 48;
   // Field names in the same order as values for a hash entry response.
   repeated string entry_names = 21;
   // Signed integer for numeric commands, including TTL's negative sentinel values.
@@ -981,6 +987,11 @@ message ControlStateQuery {
   // The precision the question is asked at. 0 means none was named, and the answer then covers
   // every precision in the window -- which is what every caller predating this field gets.
   uint64 precision_ms = 5;
+  // Asks a distinct ("change") query to also return the window's members, not only the count.
+  // Unset or false answers exactly as before. Members come back only while every bucket the
+  // window touches is still held exactly; once any of them has been folded into a sketch the
+  // members are gone and the answer carries the count alone.
+  optional bool with_detail = 6;
 }
 
 // A PROJECTION FOR A CLIENT, NOT THE DURABLE NODE. DO NOT RE-UNIFY THE TWO.
@@ -2157,6 +2168,14 @@ message ControlStateChangeAdd {
   optional uint64 ttl_ms = 5;
   // Repeats of one uuid on this key inside the dedup window count once.
   optional string uuid = 6;
+  // When non-empty, every one of these members is written in this one call instead of `value`.
+  // `value` is ignored whenever this is non-empty.
+  repeated bytes values = 7;
+  // Pins the key to the exact member-list representation: once set it never folds into a
+  // sketch, regardless of how many distinct members it holds. Past a hard cap on the key's
+  // total stored members, a pinned key simply stops admitting new ones -- the call still
+  // succeeds, it just stops growing. Unset leaves whatever the key already had.
+  optional bool dont_upgrade = 8;
 }
 
 message ControlStateSet {

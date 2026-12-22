@@ -59,6 +59,7 @@ fn integer(value: i64) -> CommandResponse {
 
 fn query(key: &str, start_ms: u64, end_ms: u64, aggregator: &str) -> Command {
     Command::ControlStateQuery {
+        with_detail: false,
         key: key.into(),
         start_ms,
         end_ms,
@@ -107,6 +108,7 @@ fn seed(engine: &TemporalEngine) {
         run(
             engine,
             Command::ControlStateChangeAdd {
+                values: Vec::new(), dont_upgrade: None,
                 key: "d".into(),
                 timestamp_ms: at,
                 value: member.as_bytes().to_vec(),

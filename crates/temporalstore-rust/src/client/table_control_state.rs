@@ -51,6 +51,8 @@ impl TemporalStoreTable {
             precision_ms,
             ttl_ms,
             uuid: None,
+            values: Vec::new(),
+            dont_upgrade: None,
         })
     }
 
@@ -106,6 +108,7 @@ impl TemporalStoreTable {
                 end_ms,
                 aggregator: aggregator.into(),
                 precision_ms,
+                with_detail: false,
             })?
             .response
         {

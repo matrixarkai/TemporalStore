@@ -49,6 +49,7 @@ fn read(engine: &TemporalEngine, key: &str, aggregator: &str) -> i64 {
     match run(
         engine,
         Command::ControlStateQuery {
+            with_detail: false,
             key: key.to_string(),
             start_ms: 0,
             end_ms: u64::MAX,

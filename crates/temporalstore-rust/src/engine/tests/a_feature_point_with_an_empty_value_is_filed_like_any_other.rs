@@ -98,6 +98,7 @@ fn the_four_steps_the_oracle_fails_on_replay_exactly() {
         });
     };
     run(Command::ControlStateChangeAdd {
+        values: Vec::new(), dont_upgrade: None,
         key: "g3".to_string(),
         timestamp_ms: 33,
         value: Vec::new(),

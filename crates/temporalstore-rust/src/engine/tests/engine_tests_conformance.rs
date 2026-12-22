@@ -133,6 +133,7 @@ fn gen_command(rng: &mut Rng) -> Command {
         11 => {
             let (start_ms, end_ms) = adversarial_bounds(rng);
             Command::ControlStateQuery {
+                with_detail: false,
                 key: rng.model_key('c'),
                 start_ms,
                 end_ms,
@@ -171,6 +172,7 @@ fn gen_command(rng: &mut Rng) -> Command {
             key: rng.model_key('f'),
         },
         18 => Command::ControlStateChangeAdd {
+            values: Vec::new(), dont_upgrade: None,
             key: rng.model_key('g'),
             timestamp_ms: rng.ts(),
             value: rng.small_bytes(),
@@ -214,6 +216,7 @@ fn read_snapshot(engine: &TemporalEngine) -> Vec<String> {
         probe(
             &format!("c{n}"),
             Command::ControlStateQuery {
+                with_detail: false,
                 key: format!("c{n}"),
                 start_ms: 0,
                 end_ms: u64::MAX,
@@ -234,6 +237,7 @@ fn read_snapshot(engine: &TemporalEngine) -> Vec<String> {
         probe(
             &format!("g{n}"),
             Command::ControlStateQuery {
+                with_detail: false,
                 key: format!("g{n}"),
                 start_ms: 0,
                 end_ms: u64::MAX,
@@ -558,6 +562,7 @@ fn gen_oracle_command(rng: &mut Rng) -> Command {
             amount: (rng.below(2001) as i64) - 1000,
         },
         14 => Command::ControlStateChangeAdd {
+            values: Vec::new(), dont_upgrade: None,
             key: rng.model_key('g'),
             timestamp_ms: rng.ts(),
             value: rng.small_bytes(),
@@ -748,6 +753,7 @@ fn oracle_mismatch(engine: &TemporalEngine, model: &RefModel) -> Option<String> 
             match engine_read(
                 engine,
                 Command::ControlStateQuery {
+                    with_detail: false,
                     key: key.clone(),
                     start_ms: 0,
                     end_ms: u64::MAX,
@@ -774,6 +780,7 @@ fn oracle_mismatch(engine: &TemporalEngine, model: &RefModel) -> Option<String> 
         match engine_read(
             engine,
             Command::ControlStateQuery {
+                with_detail: false,
                 key: key.clone(),
                 start_ms: 0,
                 end_ms: u64::MAX,

@@ -872,6 +872,7 @@ pub fn sdk_command_to_types(command: v1::Command) -> Result<types::Command, Toni
             aggregator: command.family,
             // 0 is the wire's "no precision named", which is not the same request as precision 0.
             precision_ms: (command.precision_ms != 0).then_some(command.precision_ms),
+            with_detail: command.with_detail.unwrap_or(false),
         },
         v1::command::Kind::ContextNodeUpsert(command) => {
             let node = command
@@ -1197,6 +1198,8 @@ pub fn sdk_command_to_types(command: v1::Command) -> Result<types::Command, Toni
                 precision_ms: command.precision_ms,
                 ttl_ms: command.ttl_ms,
                 uuid: command.uuid,
+                values: command.values,
+                dont_upgrade: command.dont_upgrade,
             }
         }
         v1::command::Kind::ControlStateSet(command) => types::Command::ControlStateSet {
@@ -2863,6 +2866,14 @@ pub fn types_command_response_to_sdk(response: types::CommandResponse) -> v1::Co
             result_kind: Kind::Members as i32,
             status: Some(types_status_to_sdk(types::Status::ok())),
             values: members,
+            ..Default::default()
+        },
+        types::CommandResponse::DistinctDetail { count, members, detail_available } => v1::CommandResponse {
+            result_kind: Kind::DistinctDetail as i32,
+            status: Some(types_status_to_sdk(types::Status::ok())),
+            count: count as u64,
+            values: members,
+            distinct_detail_available: Some(detail_available),
             ..Default::default()
         },
         types::CommandResponse::Values { values } => {

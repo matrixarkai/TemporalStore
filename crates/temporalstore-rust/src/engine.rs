@@ -2533,6 +2533,11 @@ impl TemporalEngine {
                 // the counter rollup on, whose windowed sum is the ordinary arm's own.
                 Command::ControlStateCount { key, start_ms, end_ms }
                 | Command::ControlStateQuery { key, start_ms, end_ms, .. } => {
+                    // `with_detail` answers with the window's members, not an `Integer`, which this
+                    // fast path never builds -- decline it and let the ordinary arm answer.
+                    if matches!(&request.command, Command::ControlStateQuery { with_detail: true, .. }) {
+                        return Err(None);
+                    }
                     if control_key_lapsed(shard, key) || self.control_rollup_on(request.shard_id) {
                         return Err(None);
                     }
@@ -8812,6 +8817,7 @@ fn delete_record_exact_with_identity_batch(
     }
     removed |= shard.remove_control_state_block(key).is_some();
     removed |= shard.control_state_changes.remove(key).is_some();
+    removed |= shard.control_state_distinct_dont_upgrade.remove(key).is_some();
     removed |= shard.control_state_selection.remove(key).is_some();
     removed |= shard.context_nodes_mut().remove(key).is_some();
     removed |= shard.context_events_mut().remove(key).is_some();

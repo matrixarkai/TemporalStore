@@ -817,6 +817,7 @@ fn control_state_change_matches_distinct_field_semantics() {
         let response = engine.execute(ExecuteRequest {
             shard_id: 1,
             command: Command::ControlStateChangeAdd {
+                values: Vec::new(), dont_upgrade: None,
                 key: "control_state-change".to_string(),
                 timestamp_ms,
                 value: value.as_bytes().to_vec(),
@@ -832,6 +833,7 @@ fn control_state_change_matches_distinct_field_semantics() {
             .execute(ExecuteRequest {
                 shard_id: 1,
                 command: Command::ControlStateQuery {
+                    with_detail: false,
                     key: "control_state-change".to_string(),
                     start_ms: 0,
                     end_ms: 40,
@@ -847,6 +849,7 @@ fn control_state_change_matches_distinct_field_semantics() {
         let response = engine.execute(ExecuteRequest {
             shard_id: 1,
             command: Command::ControlStateChangeAdd {
+                values: Vec::new(), dont_upgrade: None,
                 key: control_state_family_key(ControlStateFamily::Counter, "control_state-change"),
                 timestamp_ms,
                 value: value.as_bytes().to_vec(),
@@ -894,6 +897,7 @@ fn control_state_query_supports_first_last_and_detail_list() {
                 .execute(ExecuteRequest {
                     shard_id: 1,
                     command: Command::ControlStateQuery {
+                        with_detail: false,
                         key: "control_state".to_string(),
                         start_ms: 0,
                         end_ms: 40,
@@ -1110,6 +1114,7 @@ fn control_state_values_survive_unload_reload() {
             .execute(ExecuteRequest {
                 shard_id: 1,
                 command: Command::ControlStateQuery {
+                    with_detail: false,
                     key: "cs".to_string(),
                     start_ms: 0,
                     end_ms: 40,

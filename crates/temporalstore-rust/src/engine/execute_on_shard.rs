@@ -5501,11 +5501,41 @@ pub(crate) fn execute_on_shard(
             precision_ms,
             ttl_ms,
             uuid,
+            values,
+            dont_upgrade,
         } => {
             mutated |= drop_if_expired(cache, shard_id, shard, &key);
             if control_uuid_is_duplicate(shard, shard_id, &key, &uuid, start_routing_bucket, end_routing_bucket) {
                 return ExecuteOutcome { response: CommandResponse::Empty, mutated: true };
             }
+            // Set before any member is recorded, so the pin (or its release) governs every
+            // member this call writes, not just ones after it happens to be threaded through.
+            if let Some(dont_upgrade) = dont_upgrade {
+                let changed = shard.control_state_distinct_dont_upgrade.get(&key[..]).copied()
+                    != Some(dont_upgrade);
+                if changed {
+                    if dont_upgrade {
+                        shard
+                            .control_state_distinct_dont_upgrade
+                            .insert(std::sync::Arc::from(&key[..]), true);
+                    } else {
+                        shard.control_state_distinct_dont_upgrade.remove(&key[..]);
+                    }
+                    stage_meta_outcome(
+                        shard_id,
+                        "control_change_pin",
+                        &key,
+                        start_routing_bucket,
+                        end_routing_bucket,
+                        Some(vec![dont_upgrade as u8]),
+                        None,
+                        false,
+                    );
+                }
+            }
+            // `values` carries a member list; an empty one falls back to the single `value`, so an
+            // old caller that only ever set `value` is unaffected.
+            let members: Vec<Vec<u8>> = if values.is_empty() { vec![value] } else { values };
             // A distinct add keeps no counter series, and a dump carries a key's dedup entries in that
             // series' block, so a key that only ever holds distinct members would lose its ledger at
             // the first dump and reclaim. Give it an empty series and write its block, so the entries
@@ -5544,19 +5574,21 @@ pub(crate) fn execute_on_shard(
                     .collect()
             };
             for bucket_ms in buckets {
-                // One outcome PER LEVEL. A replay that installs outcomes instead of re-executing
-                // the command rebuilds exactly what was staged, so a level that is not staged is
-                // a level that does not survive recovery.
-                stage_element_name_outcome(
-                    shard_id,
-                    "control_change",
-                    &key,
-                    Some(bucket_ms.to_string()),
-                    block_routing_bucket(&key, start_routing_bucket, end_routing_bucket),
-                    None,
-                    Some(value.clone()),
-                );
-                hll::record_change(shard, &key, bucket_ms, value.clone());
+                for member in &members {
+                    // One outcome PER LEVEL PER MEMBER. A replay that installs outcomes instead
+                    // of re-executing the command rebuilds exactly what was staged, so a level or
+                    // member that is not staged is one that does not survive recovery.
+                    stage_element_name_outcome(
+                        shard_id,
+                        "control_change",
+                        &key,
+                        Some(bucket_ms.to_string()),
+                        block_routing_bucket(&key, start_routing_bucket, end_routing_bucket),
+                        None,
+                        Some(member.clone()),
+                    );
+                    hll::record_change(shard, &key, bucket_ms, member.clone());
+                }
             }
             storage_bucket_internals::refresh_live_blockless_owner(shard, &key, start_routing_bucket, end_routing_bucket);
             if let Some(ttl_ms) = ttl_ms {
@@ -5609,23 +5641,39 @@ pub(crate) fn execute_on_shard(
             end_ms,
             aggregator,
             precision_ms,
+            with_detail,
         } => {
             if expired_now(shard, &key) {
                 return ExecuteOutcome {
-                    response: CommandResponse::Integer { value: 0 },
+                    response: if with_detail && is_control_state_change_aggregator(&aggregator) {
+                        CommandResponse::DistinctDetail { count: 0, members: Vec::new(), detail_available: true }
+                    } else {
+                        CommandResponse::Integer { value: 0 }
+                    },
                     mutated: false,
                 };
             }
             if is_control_state_change_aggregator(&aggregator) {
-                CommandResponse::Integer {
-                    // A distinct count naming a precision is covered by the coarse level the
-                    // write stored beside it, instead of merging every fine bucket in the window.
-                    value: match precision_ms.filter(|precision_ms| *precision_ms > 0) {
-                        Some(precision_ms) => count_control_state_changes_at_precision(
-                            shard, &key, precision_ms, start_ms, end_ms,
-                        ),
-                        None => count_control_state_changes(shard, &key, start_ms, end_ms),
-                    },
+                let named_precision = precision_ms.filter(|precision_ms| *precision_ms > 0);
+                if with_detail {
+                    let (count, detail_available, members) = match named_precision {
+                        Some(precision_ms) => {
+                            hll::detail_changes_at_precision(shard, &key, precision_ms, start_ms, end_ms)
+                        }
+                        None => hll::detail_changes(shard, &key, start_ms, end_ms),
+                    };
+                    CommandResponse::DistinctDetail { count, members, detail_available }
+                } else {
+                    CommandResponse::Integer {
+                        // A distinct count naming a precision is covered by the coarse level the
+                        // write stored beside it, instead of merging every fine bucket in the window.
+                        value: match named_precision {
+                            Some(precision_ms) => count_control_state_changes_at_precision(
+                                shard, &key, precision_ms, start_ms, end_ms,
+                            ),
+                            None => count_control_state_changes(shard, &key, start_ms, end_ms),
+                        },
+                    }
                 }
             } else {
                 // A NAMED PRECISION SCOPES THE READ, for every aggregator: the format's query names

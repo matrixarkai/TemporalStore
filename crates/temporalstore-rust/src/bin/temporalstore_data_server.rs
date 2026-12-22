@@ -4217,6 +4217,7 @@ mod tests {
             end_ms: 100,
             aggregator: "sum".to_string(),
             precision_ms: None,
+            with_detail: false,
         };
         assert!(
             is_raft_read_command(&read_only),

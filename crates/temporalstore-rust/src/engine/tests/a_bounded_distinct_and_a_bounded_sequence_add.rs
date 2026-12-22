@@ -59,6 +59,7 @@ fn fill_distinct(engine: &TemporalEngine) {
         let outcome = engine.execute(ExecuteRequest {
             shard_id: 1,
             command: Command::ControlStateChangeAdd {
+                values: Vec::new(), dont_upgrade: None,
                 key: KEY.to_string(),
                 timestamp_ms: BUCKET_MS,
                 value: format!("v{index}").into_bytes(),

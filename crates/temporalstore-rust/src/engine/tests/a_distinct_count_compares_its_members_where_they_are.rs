@@ -55,6 +55,7 @@ fn add(engine: &TemporalEngine, key: &str, at: u64, member: &[u8]) {
     run(
         engine,
         Command::ControlStateChangeAdd {
+            values: Vec::new(), dont_upgrade: None,
             key: key.to_string(),
             timestamp_ms: at,
             value: member.to_vec(),
@@ -69,6 +70,7 @@ fn count(engine: &TemporalEngine, key: &str, start_ms: u64, end_ms: u64) -> i64 
     match run(
         engine,
         Command::ControlStateQuery {
+            with_detail: false,
             key: key.to_string(),
             start_ms,
             end_ms,

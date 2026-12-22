@@ -2438,6 +2438,13 @@ pub enum Command {
         /// Repeats of one `uuid` on this key inside the dedup window count once.
         #[serde(default)]
         uuid: Option<String>,
+        /// When non-empty, every one of these members is written instead of `value`.
+        #[serde(default)]
+        values: Vec<Vec<u8>>,
+        /// Pins the key to the exact member-list representation, never folding into a sketch.
+        /// `None` leaves whatever the key already had; `Some(_)` sets it.
+        #[serde(default)]
+        dont_upgrade: Option<bool>,
     },
     ControlStateCount {
         key: String,
@@ -2460,6 +2467,11 @@ pub enum Command {
         /// every precision in the window.
         #[serde(default)]
         precision_ms: Option<u64>,
+        /// Asks a distinct ("change") query to also return the window's members. Ignored by
+        /// every other aggregator. Defaulted to false, so an old caller is answered exactly as
+        /// before.
+        #[serde(default)]
+        with_detail: bool,
     },
     ControlStateDetail {
         key: String,
@@ -3563,6 +3575,16 @@ pub enum CommandResponse {
     },
     Members {
         members: Vec<Vec<u8>>,
+    },
+    /// A distinct ("change") query's `with_detail` answer. `members` is only meaningful when
+    /// `detail_available` is true -- false means a sketch somewhere in the window already folded
+    /// its members away, and `members` comes back empty though `count` is still a real answer.
+    DistinctDetail {
+        count: i64,
+        #[serde(default)]
+        members: Vec<Vec<u8>>,
+        #[serde(default)]
+        detail_available: bool,
     },
     Values {
         #[serde(with = "response_values")]
