@@ -45,18 +45,19 @@ pub(super) fn encode(input: &[u8], base: u8, out: &mut Vec<u8>) {
     let start = out.len();
     // Reserve worst-case escapes up front so the planes are never shifted.
     out.reserve(words * 5 / 2);
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if input.len() % 32 == 0 && std::is_x86_feature_detected!("avx2") {
+        let (mantissas, rest) = out.spare_capacity_mut().split_at_mut(words);
+        let (exponents, escapes) = rest.split_at_mut(words / 2);
+        // Complete input groups initialize both planes and the returned escape prefix.
+        let escaped = unsafe { encode_avx2(input, base, mantissas, exponents, escapes) };
+        unsafe { out.set_len(start + words + words / 2 + escaped) };
+        return;
+    }
     out.resize(start + words + words / 2, 0);
     let (_, planes) = out.split_at_mut(start);
     let (mantissas, exponents) = planes.split_at_mut(words);
     let mut escapes = Vec::new();
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if std::is_x86_feature_detected!("avx2") {
-        // Input is visited in complete 32-byte groups. Both planes have room for
-        // all their groups, and the slices borrow distinct buffers.
-        unsafe { encode_avx2(input, base, mantissas, exponents, &mut escapes) };
-        out.extend_from_slice(&escapes);
-        return;
-    }
     for (i, pair) in input.chunks_exact(2).enumerate() {
         let word = u16::from_le_bytes([pair[0], pair[1]]);
         let exponent = ((word >> 7) & 255) as u8;
@@ -83,10 +84,11 @@ use std::arch::x86_64::*;
 unsafe fn encode_avx2(
     input: &[u8],
     base: u8,
-    mantissas: &mut [u8],
-    exponents: &mut [u8],
-    escapes: &mut Vec<u8>,
-) {
+    mantissas: &mut [std::mem::MaybeUninit<u8>],
+    exponents: &mut [std::mem::MaybeUninit<u8>],
+    escapes: &mut [std::mem::MaybeUninit<u8>],
+) -> usize {
+    let mut escape_count = 0;
     let byte_mask = _mm256_set1_epi16(255);
     let low_mask = _mm256_set1_epi16(127);
     let sign_mask = _mm256_set1_epi16(128);
@@ -121,10 +123,12 @@ unsafe fn encode_avx2(
         let mut escaped = !(_mm256_movemask_epi8(valid) as u32) & 0x5555_5555;
         while escaped != 0 {
             let i = escaped.trailing_zeros() as usize;
-            escapes.push(((u16::from_le_bytes([bytes[i], bytes[i + 1]]) >> 7) & 255) as u8);
+            escapes[escape_count].write(((u16::from_le_bytes([bytes[i], bytes[i + 1]]) >> 7) & 255) as u8);
+            escape_count += 1;
             escaped &= escaped - 1;
         }
     }
+    escape_count
 }
 
 pub(super) fn decode(input: &[u8], len: usize, base: u8, out: &mut Vec<u8>) -> Option<()> {
