@@ -103,7 +103,8 @@ pub(super) async fn receive(
             .collect();
         let commands = rows.iter_mut().map(|row| types::Command::StringSetConditional {
             key: std::mem::take(&mut row.insert.key),
-            value: row.value.take().unwrap_or_default(),
+            // Move the buffer while retaining whether the client supplied the row.
+            value: row.value.as_mut().map(std::mem::take).unwrap_or_default(),
             ttl_ms: row.insert.ttl_ms,
             condition: types::StringSetCondition::IfNotExists,
             return_old: false,
@@ -111,9 +112,8 @@ pub(super) async fn receive(
         }).collect();
         let executor = adapter.executor.clone();
         let request = types::BatchExecuteRequest { shard_id: route.shard_id, commands };
-        let (attempt, omitted) = tokio::task::spawn_blocking(move || {
-            let attempt = executor.commit_cache_upload_sdk(request, route.load_version, omitted.clone());
-            (attempt, omitted)
+        let attempt = tokio::task::spawn_blocking(move || {
+            executor.commit_cache_upload_sdk(request, route.load_version, omitted)
         }).await.map_err(|_| TonicStatus::internal("cache upload commit failed"))?;
         match attempt {
             CacheUploadCommit::Complete(result) => {
@@ -123,12 +123,12 @@ pub(super) async fn receive(
                 });
             }
             CacheUploadCommit::NeedValues { request, indexes } => {
-                for (index, (row, command)) in rows.iter_mut().zip(request.commands).enumerate() {
+                for (row, command) in rows.iter_mut().zip(request.commands) {
                     let types::Command::StringSetConditional { key, value, .. } = command else {
                         unreachable!("cache upload uses conditional string inserts");
                     };
                     row.insert.key = key;
-                    if omitted.binary_search(&index).is_err() {
+                    if row.value.is_some() {
                         row.value = Some(value);
                     }
                 }
