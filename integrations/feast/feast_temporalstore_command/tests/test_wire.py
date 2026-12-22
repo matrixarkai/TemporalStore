@@ -23,6 +23,13 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import wire_fixtures  # noqa: E402
 from feast_temporalstore_command import _wire  # noqa: E402
 
+try:
+    import temporalstore_sdk  # noqa: F401
+
+    TEMPORALSTORE_SDK_AVAILABLE = True
+except Exception:  # pragma: no cover - exercised only where the packaged SDK is absent
+    TEMPORALSTORE_SDK_AVAILABLE = False
+
 GET_REQUEST = "0807120161120262621a0266311a026632"
 SET_REQUEST = "080312026631120266321a0e0a05726f772d3112030001ff12001a070a05726f772d322000"
 SET_REQUEST_NO_TTL = "0803120266311a060a016b120176"
@@ -51,6 +58,7 @@ def encode_timestamp_rows(rows):
 
 
 class RequestEncodingTest(unittest.TestCase):
+    @unittest.skipUnless(TEMPORALSTORE_SDK_AVAILABLE, "temporalstore_sdk is not installed")
     def test_canonical_projection_decoder_preserves_values_and_falls_back(self):
         from temporalstore_sdk import commands as pb
 
@@ -119,6 +127,7 @@ class RequestEncodingTest(unittest.TestCase):
 
 
 class ResponseDecodingTest(unittest.TestCase):
+    @unittest.skipUnless(TEMPORALSTORE_SDK_AVAILABLE, "temporalstore_sdk is not installed")
     def test_canonical_proxy_projection_preserves_nested_values_and_route_fallback(self):
         from temporalstore_sdk import commands as pb
 
@@ -135,6 +144,7 @@ class ResponseDecodingTest(unittest.TestCase):
         event.route_refreshes.append("table")
         self.assertIsNone(_wire.decode_canonical_proxy_rows(event.SerializeToString(), 1))
 
+    @unittest.skipUnless(TEMPORALSTORE_SDK_AVAILABLE, "temporalstore_sdk is not installed")
     def test_canonical_grpc_projection_preserves_bitmap_and_falls_back(self):
         from temporalstore_sdk import commands as pb
 
