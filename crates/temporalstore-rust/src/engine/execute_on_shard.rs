@@ -6157,7 +6157,49 @@ pub(crate) fn execute_on_shard(
                 );
                 mutated = true;
             }
-            CommandResponse::Integer { value: removed_keys.len() as i64 }
+            // A counter key is nominally one series on two storage locations: the family-prefixed
+            // one above, and the bare key a plain `ControlStateIncrement` files it under. A DEL
+            // naming a field that series holds must remove it there too, or the manager's own
+            // delete would leave a plain increment's buckets behind it believed gone.
+            let mut removed_bare_keys = Vec::new();
+            if !is_distinct {
+                if let Some(series) = shard.control_state_mut().get_mut(&key[..]) {
+                    for field in &field_list {
+                        if let Ok(packed_key) = field.parse::<u64>() {
+                            if series.remove(&packed_key).is_some() {
+                                removed_bare_keys.push(packed_key);
+                            }
+                        }
+                    }
+                }
+            }
+            for packed_key in &removed_bare_keys {
+                stage_element_removed_outcome(
+                    shard_id,
+                    "control_counter",
+                    &key,
+                    packed_key.to_string(),
+                    block_routing_bucket(&key, start_routing_bucket, end_routing_bucket),
+                );
+            }
+            if !removed_bare_keys.is_empty() {
+                persist_control_state_block_after_increment(
+                    cache,
+                    block_store,
+                    shard_id,
+                    shard,
+                    &key,
+                    start_routing_bucket,
+                    end_routing_bucket,
+                    async_storage,
+                );
+                mutated = true;
+            }
+            // A field removed from both locations (a bucket a key held under each path) still
+            // counts once: it is one field the caller named, and removed_keys already named it.
+            let total_removed = removed_keys.len()
+                + removed_bare_keys.iter().filter(|k| !removed_keys.contains(k)).count();
+            CommandResponse::Integer { value: total_removed as i64 }
         }
         Command::ControlStateDebug {
             key,

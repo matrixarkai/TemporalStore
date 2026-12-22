@@ -663,6 +663,27 @@ fn control_state_manager_field_key(name: &str) -> Option<u64> {
     }
 }
 
+/// A counter key's manager series, read from BOTH of its storage locations: the family-prefixed
+/// key `ControlStateSet`/`ControlStateSetAndGet*` file it under, and the bare key a plain
+/// `ControlStateIncrement` files it under. The two are nominally one series on one user key, but
+/// they are stored under different map keys, so a manager question asked only of the
+/// family-prefixed one would silently miss everything a plain increment ever wrote. A bucket key
+/// present in both (a key written through both paths) keeps the family-prefixed value, which is
+/// the manager's own write path and therefore the more specific of the two.
+fn control_state_counter_rows_from_both_keys(shard: &ShardState, key: &str) -> BTreeMap<u64, i64> {
+    let mut rows = BTreeMap::new();
+    if let Some(series) = shard.control_state().get(key) {
+        rows.extend(series.iter().map(|(bucket_key, value)| (*bucket_key, *value)));
+    }
+    if let Some(series) = shard
+        .control_state()
+        .get(&control_state_family_key(ControlStateFamily::Counter, key)[..])
+    {
+        rows.extend(series.iter().map(|(bucket_key, value)| (*bucket_key, *value)));
+    }
+    rows
+}
+
 /// The rows a manager question is about, in stored-key order: each bucket's key and its value.
 /// A counter key's value is its sum; a distinct key's is how many members the bucket holds (the
 /// estimate once the bucket is sketched). A distinct write files its members in the change store,
@@ -688,11 +709,9 @@ fn control_state_manager_rows(shard: &ShardState, key: &str, is_distinct: bool) 
             })
             .unwrap_or_default();
     }
-    shard
-        .control_state()
-        .get(&control_state_family_key(ControlStateFamily::Counter, key)[..])
-        .map(|series| series.iter().map(|(bucket_key, value)| (*bucket_key, *value)).collect())
-        .unwrap_or_default()
+    control_state_counter_rows_from_both_keys(shard, key)
+        .into_iter()
+        .collect()
 }
 
 /// Dispatch a Control State MANAGER request: the read op-codes QUERY(2), FIELD_LIST(5),
@@ -756,12 +775,18 @@ fn control_state_manager_summary_entries(shard: &ShardState, key: &str) -> Vec<(
         ControlStateFamily::Distinct,
         ControlStateFamily::Selection,
     ] {
-        let family_key = control_state_family_key(family, key);
-        let values = shard
-            .control_state()
-            .get(&family_key[..])
-            .map(|series| series.values().copied().collect::<Vec<_>>())
-            .unwrap_or_default();
+        let values = if family == ControlStateFamily::Counter {
+            control_state_counter_rows_from_both_keys(shard, key)
+                .into_values()
+                .collect::<Vec<_>>()
+        } else {
+            let family_key = control_state_family_key(family, key);
+            shard
+                .control_state()
+                .get(&family_key[..])
+                .map(|series| series.values().copied().collect::<Vec<_>>())
+                .unwrap_or_default()
+        };
         entries.push((
             format!("{}_events", control_state_family_name(family)),
             values.len().to_string().into_bytes(),
