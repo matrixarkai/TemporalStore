@@ -814,3 +814,4 @@ mod a_temporal_aggregate_bucket_folds_under_its_own_op;
 #[path = "tests/a_control_state_change_count_keeps_its_last_value_durably.rs"] mod a_control_state_change_count_keeps_its_last_value_durably;
 #[path = "tests/a_repeated_uuid_on_a_plain_control_state_write_counts_once.rs"] mod a_repeated_uuid_on_a_plain_control_state_write_counts_once;
 #[path = "tests/a_distinct_member_list_and_pin_are_durable.rs"] mod a_distinct_member_list_and_pin_are_durable;
+#[path = "tests/a_manager_counter_question_sees_a_plain_increments_series.rs"] mod a_manager_counter_question_sees_a_plain_increments_series;
