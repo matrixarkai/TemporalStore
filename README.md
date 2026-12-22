@@ -63,6 +63,11 @@ the existing routing metadata. The helper sends one negotiated write RPC per
 shard and supplies missing values on that stream. Values are passed as
 `bytes::Bytes`, so slicing a value into upload fragments shares its buffer.
 
+Dedicated KV-cache datanodes can opt into larger
+[gRPC receive windows](integrations/lmcache/README.md#grpc-receive-windows-for-large-uploads)
+for batch writes. The datanode advertises a 16 MiB HTTP/2 stream window and a
+32 MiB connection window when `TS_GRPC_LARGE_RECEIVE_WINDOWS=1` is set at startup.
+
 For large async KV uploads with WAL compression enabled, set
 `TS_WAL_STREAM_LARGE_RECORDS=1` and `TS_WAL_STREAM_PARALLEL_COMPRESSION=1`
 on the datanode to opt into parallel compression. One shared pool uses up
