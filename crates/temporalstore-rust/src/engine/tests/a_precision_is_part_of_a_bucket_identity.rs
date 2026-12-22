@@ -214,6 +214,7 @@ fn a_query_that_names_a_precision_reads_only_that_precision() {
             .execute(ExecuteRequest {
                 shard_id: 1,
                 command: Command::ControlStateQuery {
+                    with_detail: false,
                     key: "cap:u4".to_string(),
                     start_ms: 0,
                     end_ms: WINDOW_END_MS,

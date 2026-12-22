@@ -84,6 +84,7 @@ fn drive(gate_on: bool, distinct: usize) -> Census {
         let outcome = engine.execute(ExecuteRequest {
             shard_id: 1,
             command: Command::ControlStateChangeAdd {
+                values: Vec::new(), dont_upgrade: None,
                 key: KEY.to_string(),
                 timestamp_ms: BUCKET_MS,
                 // Distinct by construction, and fixed width so the payload total is N * len and
@@ -101,6 +102,7 @@ fn drive(gate_on: bool, distinct: usize) -> Census {
         .execute(ExecuteRequest {
             shard_id: 1,
             command: Command::ControlStateQuery {
+                with_detail: false,
                 key: KEY.to_string(),
                 start_ms: 0,
                 end_ms: BUCKET_MS * 2,

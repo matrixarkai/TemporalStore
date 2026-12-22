@@ -403,6 +403,7 @@ fn response_kind(response: &CommandResponse) -> &'static str {
         CommandResponse::Bytes { .. } => "bytes",
         CommandResponse::Integer { .. } => "integer",
         CommandResponse::Members { .. } => "members",
+        CommandResponse::DistinctDetail { .. } => "distinct_detail",
         CommandResponse::Values { .. } => "values",
         CommandResponse::HashEntries { .. } => "hash_entries",
         CommandResponse::FeaturePoints { .. } => "feature_points",

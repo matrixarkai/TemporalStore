@@ -54,6 +54,7 @@ fn write(engine: &TemporalEngine, kind: Kind, key: &str, uuid: Option<&str>, n: 
             uuid,
         },
         Kind::Distinct => Command::ControlStateChangeAdd {
+            values: Vec::new(), dont_upgrade: None,
             key: key.to_string(),
             timestamp_ms: 5_000,
             value: [b"x".to_vec(), b"y".to_vec()][n].clone(),
@@ -91,6 +92,7 @@ fn read(engine: &TemporalEngine, kind: Kind, key: &str) -> i64 {
     match run(
         engine,
         Command::ControlStateQuery {
+            with_detail: false,
             key: key.to_string(),
             start_ms: 0,
             end_ms: u64::MAX,
@@ -305,6 +307,7 @@ fn the_uuid_rides_the_protobuf_message_and_comes_back_field_for_field() {
                 uuid: uuid.clone(),
             },
             Command::ControlStateChangeAdd {
+                values: Vec::new(), dont_upgrade: None,
                 key: "k".to_string(),
                 timestamp_ms: 1,
                 value: b"v".to_vec(),

@@ -138,6 +138,7 @@ fn a_distinct_key_is_listed_from_the_store_its_members_are_written_to() {
         run(
             &engine,
             Command::ControlStateChangeAdd {
+                values: Vec::new(), dont_upgrade: None,
                 key: KEY.to_string(),
                 timestamp_ms: T,
                 value: member.as_bytes().to_vec(),

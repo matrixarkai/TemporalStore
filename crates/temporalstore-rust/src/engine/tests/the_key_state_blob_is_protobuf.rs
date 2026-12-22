@@ -447,6 +447,7 @@ fn write_every_model(engine: &TemporalEngine) {
         amount: 3,
     });
     run(engine, Command::ControlStateChangeAdd {
+        values: Vec::new(), dont_upgrade: None,
         key: "oracle-change".to_string(),
         timestamp_ms: 1_700_000_000_000,
         value: b"distinct".to_vec(),

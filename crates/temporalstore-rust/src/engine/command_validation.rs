@@ -837,6 +837,18 @@ pub(super) fn validate_command_preconditions(
                 ),
             ));
         }
+        Command::ControlStateChangeAdd { values, .. }
+            if values.len() > crate::types::MAX_SET_MEMBERS_PER_COMMAND =>
+        {
+            return Err(Status::error(
+                "invalid_argument",
+                format!(
+                    "a distinct write names at most {} members, not {}",
+                    crate::types::MAX_SET_MEMBERS_PER_COMMAND,
+                    values.len()
+                ),
+            ));
+        }
         Command::ControlStateChangeCountWrite { value, .. } => {
             if value.len() > crate::types::CONTROL_STATE_CHANGE_VALUE_MAX_BYTES {
                 return Err(Status::error(

@@ -5480,6 +5480,7 @@ fn control_state_distinct_sketch_bounds_high_cardinality() {
             engine.execute(ExecuteRequest {
                 shard_id: 1,
                 command: Command::ControlStateChangeAdd {
+                    values: Vec::new(), dont_upgrade: None,
                     key: "d".to_string(),
                     timestamp_ms: 1000,
                     value: format!("v{i}").into_bytes(),
@@ -5493,6 +5494,7 @@ fn control_state_distinct_sketch_bounds_high_cardinality() {
             .execute(ExecuteRequest {
                 shard_id: 1,
                 command: Command::ControlStateQuery {
+                    with_detail: false,
                     key: "d".to_string(),
                     start_ms: 0,
                     end_ms: 10_000,
@@ -5546,6 +5548,7 @@ fn control_state_distinct_sketch_survives_restart() {
         engine.execute(ExecuteRequest {
             shard_id: 1,
             command: Command::ControlStateChangeAdd {
+                values: Vec::new(), dont_upgrade: None,
                 key: "d".to_string(),
                 timestamp_ms: 1000,
                 value: format!("v{i}").into_bytes(),
@@ -5569,6 +5572,7 @@ fn control_state_distinct_sketch_survives_restart() {
         .execute(ExecuteRequest {
             shard_id: 1,
             command: Command::ControlStateQuery {
+                with_detail: false,
                 key: "d".to_string(),
                 start_ms: 0,
                 end_ms: 10_000,
@@ -5915,6 +5919,7 @@ fn control_state_rollup_matches_raw_scan_through_engine() {
                     .execute(ExecuteRequest {
                         shard_id: 1,
                         command: Command::ControlStateQuery {
+                            with_detail: false,
                             key: "cs".to_string(),
                             start_ms,
                             end_ms,

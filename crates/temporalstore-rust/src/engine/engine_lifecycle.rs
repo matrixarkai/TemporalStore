@@ -2841,6 +2841,23 @@ impl TemporalEngine {
                         .insert(std::sync::Arc::from(dedup_key.as_str()), expires_at);
                     true
                 }
+                // A key pinned (or released) against the sketch conversion by `dont_upgrade`.
+                "control_change_pin" => {
+                    let Some(value) = item.value.as_ref() else {
+                        return false;
+                    };
+                    let Some(&pinned) = value.first() else {
+                        return false;
+                    };
+                    if pinned != 0 {
+                        shard
+                            .control_state_distinct_dont_upgrade
+                            .insert(std::sync::Arc::from(&item.object_key[..]), true);
+                    } else {
+                        shard.control_state_distinct_dont_upgrade.remove(&item.object_key[..]);
+                    }
+                    true
+                }
                 // A distinct member. Installed through the write path's own producer so the exact-set
                 // and sketch representations are chosen the same way they were originally.
                 "control_change" => {

@@ -128,6 +128,7 @@ fn enable_distinct_sketch(engine: &TemporalEngine) {
     let answer = engine.execute(ExecuteRequest {
         shard_id: 1,
         command: Command::ControlStateChangeAdd {
+            values: Vec::new(), dont_upgrade: None,
             key: KEY.to_string(),
             timestamp_ms: BUCKET_MS,
             value: b"seed".to_vec(),
@@ -194,6 +195,7 @@ fn all_three_maps_survive_a_reload() {
     let other = engine.execute(ExecuteRequest {
         shard_id: 1,
         command: Command::ControlStateChangeAdd {
+            values: Vec::new(), dont_upgrade: None,
             key: KEY.to_string(),
             timestamp_ms: BUCKET_MS + 60_000,
             value: b"single".to_vec(),

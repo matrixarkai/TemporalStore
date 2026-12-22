@@ -248,6 +248,7 @@ mod tests {
         run(&engine, Command::SeenCheck { key: seen.clone(), member: b"member".to_vec(), window_ms: 1000 });
         run(&engine, Command::BucketTake { key: quota.clone(), tokens: 1.0, capacity: 2.0, refill_per_sec: 0.0 });
         run(&engine, Command::ControlStateChangeAdd {
+            values: Vec::new(), dont_upgrade: None,
             key: control.clone(), timestamp_ms: 1, value: b"distinct".to_vec(), precision_ms: None, ttl_ms: None, uuid: None,
         });
         let mut snapshot = capture(&engine);

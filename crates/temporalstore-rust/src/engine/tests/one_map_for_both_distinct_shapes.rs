@@ -78,6 +78,7 @@ fn build_fixture(dir: &std::path::Path) {
         let answer = engine.execute(ExecuteRequest {
             shard_id: SHARD,
             command: Command::ControlStateChangeAdd {
+                values: Vec::new(), dont_upgrade: None,
                 key: KEY.to_string(),
                 timestamp_ms: BUCKET_MS,
                 value,
@@ -261,6 +262,7 @@ fn the_conversion_swaps_the_variant_in_place() {
             .execute(ExecuteRequest {
                 shard_id: SHARD,
                 command: Command::ControlStateChangeAdd {
+                    values: Vec::new(), dont_upgrade: None,
                     key: KEY.to_string(),
                     timestamp_ms: BUCKET_MS,
                     value: b"seed".to_vec(),
@@ -437,6 +439,7 @@ fn the_conversion_no_longer_shrinks_the_membership_sum() {
             .execute(ExecuteRequest {
                 shard_id: SHARD,
                 command: Command::ControlStateChangeAdd {
+                    values: Vec::new(), dont_upgrade: None,
                     key: KEY.to_string(),
                     timestamp_ms: BUCKET_MS,
                     value: b"seed".to_vec(),

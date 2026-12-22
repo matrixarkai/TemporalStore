@@ -15631,6 +15631,7 @@ fn a_no_block_command_leaves_the_index_matching_a_rebuild() {
             window_ms: 60_000,
         },
         Command::ControlStateChangeAdd {
+            values: Vec::new(), dont_upgrade: None,
             key: "visitors".to_string(),
             timestamp_ms: 1_000,
             value: b"v".to_vec(),

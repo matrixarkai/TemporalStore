@@ -98,6 +98,7 @@ fn a_key_held_by_several_maps_is_one_allocation() {
             // cannot see a holder that is not on the list, which is the standing risk its own
             // doc names and this is that risk arriving.
             Command::ControlStateChangeAdd {
+                values: Vec::new(), dont_upgrade: None,
                 key: raw.clone(),
                 timestamp_ms: 1_787_270_070_000 + index as u64,
                 value: format!("member-{index}").into_bytes(),

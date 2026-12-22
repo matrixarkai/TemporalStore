@@ -6614,12 +6614,14 @@ pub(crate) fn command_to_sdk_proto(command: &Command) -> Option<v1::Command> {
             end_ms,
             aggregator,
             precision_ms,
+            with_detail,
         } => v1::command::Kind::ControlStateQuery(v1::ControlStateQuery {
             key: key.clone(),
             family: aggregator.clone(),
             start_ms: *start_ms,
             end_ms: *end_ms,
             precision_ms: precision_ms.unwrap_or(0),
+            with_detail: with_detail.then_some(true),
         }),
         Command::ControlStateIncrementWithOptions {
             key,
@@ -6942,6 +6944,8 @@ pub(crate) fn command_to_sdk_proto(command: &Command) -> Option<v1::Command> {
             precision_ms,
             ttl_ms,
             uuid,
+            values,
+            dont_upgrade,
         } => v1::command::Kind::ControlStateChangeAdd(v1::ControlStateChangeAdd {
             key: key.clone(),
             timestamp_ms: *timestamp_ms,
@@ -6949,6 +6953,8 @@ pub(crate) fn command_to_sdk_proto(command: &Command) -> Option<v1::Command> {
             precision_ms: *precision_ms,
             ttl_ms: *ttl_ms,
             uuid: uuid.clone(),
+            values: values.clone(),
+            dont_upgrade: *dont_upgrade,
         }),
         Command::ControlStateSet {
             family,
@@ -16818,6 +16824,8 @@ fn the_covered_control_state_writes_are_framed_as_protobuf_and_round_trip() {
                 precision_ms: None,
                 ttl_ms: Some(0),
                 uuid: None,
+                values: Vec::new(),
+                dont_upgrade: None,
             },
         ),
         (
