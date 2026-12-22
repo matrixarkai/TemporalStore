@@ -352,3 +352,40 @@ fn point_location_reads_only_candidate_headers_in_a_segmented_log() {
     assert!(store.resolve_log_id(7, u64::MAX).unwrap().is_none());
     assert!(crate::wal::WAL_SEGMENT_HEADER_READS.with(|counter| counter.get()) <= 2);
 }
+
+#[test]
+fn packed_bf16_preserves_full_records_and_selected_blocks() {
+    let mut record = record(2, 0);
+    let mut rng = 0x2718_2818u32;
+    for block in &mut record.staged_blocks {
+        block.element_name = None;
+        block.bytes = (0..(512 * 1024))
+            .flat_map(|_| {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                let fraction = rng as u16 & 0x807f;
+                let exponent = 126 - ((rng >> 8) as u8).leading_zeros() as u16;
+                (fraction | (exponent << 7)).to_le_bytes()
+            })
+            .collect::<Vec<_>>()
+            .into();
+    }
+    let parts = record_parts(&record).unwrap();
+    let mut payload = Vec::new();
+    assert!(encode_packed_values(&record, &parts, &mut payload, vec![116; 2]).unwrap());
+    let expected = {
+        let mut raw = Vec::new();
+        parts.put(&record, &mut raw).unwrap();
+        raw
+    };
+    assert_eq!(decode_packed_record(&payload).unwrap().unwrap(), expected);
+    assert!(decode_packed_record(&payload[..payload.len()-1]).unwrap().is_err());
+    let mut framed = payload;
+    crate::log_framing::frame_binary_body_in_place(COMPRESSED_RAW_PAYLOAD_MARKER, &mut framed);
+    let file = file(&framed);
+    let mut view = file.reopen().unwrap();
+    let mut cache = Cache::default();
+    assert_eq!(selected(&mut view, &mut cache, &record, 1).unwrap().0.unwrap(),
+               record.staged_blocks[1].bytes.as_ref());
+}
