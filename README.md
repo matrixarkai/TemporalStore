@@ -72,6 +72,11 @@ policy are unchanged. Set `TS_WAL_INDEXED_PARALLEL_COMPRESSION=1` as well
 to use four workers when an isolated large async upload qualifies for
 indexed WAL compression.
 
+`TS_WAL_PACKED_BF16_EXPERIMENT=1` enables experimental lossless packing for
+qualifying large async WAL writes with compression and record streaming enabled.
+The writer defaults to off. Upgrade every WAL reader and recovery tool before
+enabling it. Keep those readers deployed while any packed WAL records are retained.
+
 For large async writes to a local WAL on 64-bit Linux, set
 `TS_WAL_PREFETCH_TAIL=1` to warm reserved WAL pages in the background.
 Use WAL preallocation with enough space for the next batch, for example

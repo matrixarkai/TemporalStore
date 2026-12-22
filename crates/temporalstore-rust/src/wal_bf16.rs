@@ -133,12 +133,42 @@ pub(super) fn decode(input: &[u8], len: usize, base: u8, out: &mut Vec<u8>) -> O
     }
     let words = len / 2;
     let (mantissas, encoded) = input.split_at_checked(words)?;
-    let (exponents, mut escapes) = encoded.split_at_checked(words / 2)?;
+    let (exponents, escapes) = encoded.split_at_checked(words / 2)?;
     if escapes.len() > words {
         return None;
     }
-    out.reserve(len);
-    for (i, &mantissa) in mantissas.iter().enumerate() {
+    let start = out.len();
+    out.resize(start.checked_add(len)?, 0);
+    let result = decode_planes(mantissas, exponents, escapes, base, &mut out[start..]);
+    if result.is_none() {
+        out.truncate(start);
+    }
+    result
+}
+
+fn decode_planes(
+    mantissas: &[u8],
+    exponents: &[u8],
+    escapes: &[u8],
+    base: u8,
+    out: &mut [u8],
+) -> Option<()> {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if std::is_x86_feature_detected!("avx2") {
+        // The caller validated the plane lengths and output is a separate buffer.
+        return unsafe { decode_avx2(mantissas, exponents, escapes, base, out) };
+    }
+    decode_scalar(mantissas, exponents, escapes, base, out)
+}
+
+fn decode_scalar(
+    mantissas: &[u8],
+    exponents: &[u8],
+    mut escapes: &[u8],
+    base: u8,
+    out: &mut [u8],
+) -> Option<()> {
+    for (i, (&mantissa, bytes)) in mantissas.iter().zip(out.chunks_exact_mut(2)).enumerate() {
         let code = (exponents[i / 2] >> (4 * (i % 2))) & ESCAPE;
         let exponent = if code == ESCAPE {
             let (&value, remaining) = escapes.split_first()?;
@@ -150,7 +180,62 @@ pub(super) fn decode(input: &[u8], len: usize, base: u8, out: &mut Vec<u8>) -> O
         let word = u16::from(mantissa & 127)
             | (u16::from(exponent) << 7)
             | (u16::from(mantissa & 128) << 8);
-        out.extend_from_slice(&word.to_le_bytes());
+        bytes.copy_from_slice(&word.to_le_bytes());
+    }
+    escapes.is_empty().then_some(())
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_avx2(
+    mantissas: &[u8],
+    exponents: &[u8],
+    mut escapes: &[u8],
+    base: u8,
+    out: &mut [u8],
+) -> Option<()> {
+    let nibble_mask = _mm_set1_epi8(15);
+    let low_mask = _mm256_set1_epi16(127);
+    let sign_mask = _mm256_set1_epi16(128);
+    let base_lanes = _mm256_set1_epi16(i16::from(base));
+    for ((mantissas, exponents), bytes) in mantissas
+        .chunks_exact(16)
+        .zip(exponents.chunks_exact(8))
+        .zip(out.chunks_exact_mut(32))
+    {
+        // Each iteration reads 16 mantissa bytes and eight nibble bytes and
+        // initializes exactly 32 bytes of output.
+        let (digits, packed) = unsafe {
+            (
+                _mm_loadu_si128(mantissas.as_ptr().cast()),
+                _mm_loadl_epi64(exponents.as_ptr().cast()),
+            )
+        };
+        let codes = _mm_unpacklo_epi8(
+            _mm_and_si128(packed, nibble_mask),
+            _mm_and_si128(_mm_srli_epi16(packed, 4), nibble_mask),
+        );
+        let escaped_codes = _mm_cmpeq_epi8(codes, nibble_mask);
+        let mut escaped = _mm_movemask_epi8(escaped_codes) as u32;
+        let codes = _mm_andnot_si128(escaped_codes, codes);
+        let data = _mm256_cvtepu8_epi16(digits);
+        let mantissas_and_signs = _mm256_or_si256(
+            _mm256_and_si256(data, low_mask),
+            _mm256_slli_epi16(_mm256_and_si256(data, sign_mask), 8),
+        );
+        let exponent = _mm256_add_epi16(_mm256_cvtepu8_epi16(codes), base_lanes);
+        let words = _mm256_or_si256(mantissas_and_signs, _mm256_slli_epi16(exponent, 7));
+        unsafe { _mm256_storeu_si256(bytes.as_mut_ptr().cast(), words) };
+        while escaped != 0 {
+            let lane = escaped.trailing_zeros() as usize;
+            let (&value, remaining) = escapes.split_first()?;
+            escapes = remaining;
+            let start = lane * 2;
+            let word = u16::from_le_bytes([bytes[start], bytes[start + 1]]);
+            let corrected = (word & 0x807f) | (u16::from(value) << 7);
+            bytes[start..start + 2].copy_from_slice(&corrected.to_le_bytes());
+            escaped &= escaped - 1;
+        }
     }
     escapes.is_empty().then_some(())
 }
@@ -159,11 +244,23 @@ pub(super) fn decode(input: &[u8], len: usize, base: u8, out: &mut Vec<u8>) -> O
 #[test]
 fn preserves_all_word_patterns_and_rejects_truncation() {
     let input: Vec<u8> = (0..=u16::MAX).flat_map(u16::to_le_bytes).collect();
-    let mut packed = Vec::new();
-    let mut decoded = Vec::new();
-    encode(&input, 116, &mut packed);
-    assert_eq!(decode(&packed, input.len(), 116, &mut decoded), Some(()));
-    assert_eq!(decoded, input);
-    packed.pop();
-    assert!(decode(&packed, input.len(), 116, &mut Vec::new()).is_none());
+    for base in [0, 116, 241] {
+        let mut packed = Vec::new();
+        let mut decoded = Vec::new();
+        encode(&input, base, &mut packed);
+        assert_eq!(decode(&packed, input.len(), base, &mut decoded), Some(()));
+        assert_eq!(decoded, input);
+        let words = input.len() / 2;
+        let (mantissas, rest) = packed.split_at(words);
+        let (exponents, escapes) = rest.split_at(words / 2);
+        let mut scalar = vec![0; input.len()];
+        assert_eq!(
+            decode_scalar(mantissas, exponents, escapes, base, &mut scalar),
+            Some(())
+        );
+        assert_eq!(scalar, input);
+        packed.pop();
+        assert!(decode(&packed, input.len(), base, &mut decoded).is_none());
+        assert_eq!(decoded, input);
+    }
 }
