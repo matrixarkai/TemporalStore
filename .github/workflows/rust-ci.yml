@@ -4257,7 +4257,9 @@ jobs:
           set -o pipefail
           cargo test --release -p temporalstore-rust --lib --features alloc-probe batch_wal_barrier \
             -- --test-threads=1 2>&1 | tee /tmp/batch-wal-barrier-gate.log
-          grep -q 'test result: ok\. 4 passed; 0 failed;' /tmp/batch-wal-barrier-gate.log
+          # The legacy mode was removed. Pin the supported recovery scenarios by name.
+          grep -qE '^test .*::batch_wal_barrier_recovers_without_any_non_wal_state \.\.\. ok$' /tmp/batch-wal-barrier-gate.log
+          grep -qE '^test .*::batch_wal_barrier_recovers_lost_index_and_post_anchor_blocks \.\.\. ok$' /tmp/batch-wal-barrier-gate.log
 
       - name: Follower catch-up cost checks
         timeout-minutes: 30
