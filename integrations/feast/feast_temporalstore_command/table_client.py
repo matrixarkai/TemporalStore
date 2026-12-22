@@ -449,19 +449,22 @@ class TableFeastClient(TemporalStoreClient):
         return await self._read_projection_batches_async(keys, fields, self._read_projection_async, _BinaryProjectionRows)
 
     async def _read_projection_async(self, group, decode=None, *, borrow_large=False):
-        decode_wire = _wire.decode_canonical_grpc_rows
-        if borrow_large:
-            decode_wire = partial(decode_wire, borrow_large=True)
         project = getattr(type(self._table), "batch_project_async", None)
         if project is not None:
-            project_wire = getattr(type(self._table), "batch_project_wire_async", None)
+            # The generated decoder is faster when the result needs owned values.
+            # Keep the wire decoder for callers that can retain large slices.
+            project_wire = getattr(type(self._table), "batch_project_wire_async", None) if borrow_large else None
             if project_wire is not None:
+                decode_wire = partial(_wire.decode_canonical_grpc_rows, borrow_large=True)
                 responses = await project_wire(self._table, group, decode_wire)
             else:
                 responses = await project(self._table, group)
             if isinstance(responses, bytes):
                 def finish_wire():
-                    rows = decode_wire(responses, len(group))
+                    rows = (
+                        _wire.decode_canonical_grpc_rows(responses, len(group), borrow_large=True)
+                        if borrow_large else None
+                    )
                     if rows is None:
                         batch = pb.BatchExecuteResponse.FromString(responses)
                         rows = self._projection_rows(_validated_batch_responses(batch, len(group)))
@@ -837,8 +840,8 @@ class _DirectGrpcCommands:
     def batch_execute(self, commands):
         return self._run(commands, acknowledge_only=False)
 
-    async def batch_project_async(self, commands):
-        project_wire = getattr(type(self._client), "batch_project_wire_async", None)
+    async def batch_project_async(self, commands, *, borrow_large=False):
+        project_wire = getattr(type(self._client), "batch_project_wire_async", None) if borrow_large else None
         if project_wire is not None:
             response = await project_wire(self._client, self._shard_id, commands)
             if isinstance(response, bytes):
@@ -846,6 +849,9 @@ class _DirectGrpcCommands:
         else:
             response = await self._client.batch_project_async(self._shard_id, commands)
         return _validated_batch_responses(response, len(commands))
+
+    async def batch_project_wire_async(self, commands, _decode_wire):
+        return await self.batch_project_async(commands, borrow_large=True)
 
     def batch_write_failures(self, commands):
         return (item for item in self._run(commands, acknowledge_only=True) if not item.status.ok)
