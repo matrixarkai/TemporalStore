@@ -932,6 +932,32 @@ pub fn sdk_command_to_types(command: v1::Command) -> Result<types::Command, Toni
                 ttl_ms: command.ttl_ms,
             }
         }
+        v1::command::Kind::TemporalAggregateQuery(command) => {
+            let op = match v1::TemporalAggregateOp::try_from(command.op) {
+                Ok(v1::TemporalAggregateOp::Count) => types::TemporalAggregateOp::Count,
+                Ok(v1::TemporalAggregateOp::Sum) => types::TemporalAggregateOp::Sum,
+                Ok(v1::TemporalAggregateOp::Min) => types::TemporalAggregateOp::Min,
+                Ok(v1::TemporalAggregateOp::Max) => types::TemporalAggregateOp::Max,
+                _ => {
+                    return Err(TonicStatus::invalid_argument(
+                        "temporal aggregate op is missing or unknown",
+                    ))
+                }
+            };
+            types::Command::TemporalAggregateQuery {
+                key: command.key,
+                metric: command.metric,
+                dimensions: command
+                    .dimensions
+                    .into_iter()
+                    .map(|dimension| (dimension.name, dimension.value))
+                    .collect(),
+                bucket_width_ms: command.bucket_width_ms,
+                start_ms: command.start_ms,
+                end_ms: command.end_ms,
+                op,
+            }
+        }
         v1::command::Kind::HashLen(command) => types::Command::HashLen { key: command.key },
         v1::command::Kind::SetCard(command) => types::Command::SetCard { key: command.key },
         v1::command::Kind::ListLen(command) => types::Command::ListLen { key: command.key },
@@ -3043,6 +3069,15 @@ pub fn types_command_response_to_sdk(response: types::CommandResponse) -> v1::Co
                         .collect(),
                 })
                 .collect(),
+            ..Default::default()
+        },
+        types::CommandResponse::TemporalAggregate { value, bucket_start_ms, has_value, truncated } => v1::CommandResponse {
+            result_kind: Kind::TemporalAggregate as i32,
+            status: Some(types_status_to_sdk(types::Status::ok())),
+            temporal_aggregate_value: value,
+            temporal_aggregate_bucket_start_ms: bucket_start_ms,
+            temporal_aggregate_has_value: has_value,
+            temporal_aggregate_truncated: truncated,
             ..Default::default()
         },
         other => v1::CommandResponse {

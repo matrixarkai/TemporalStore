@@ -676,6 +676,7 @@ message Command {
     ControlStateManagerWrite control_state_manager_write = 150;
     ControlStateExtremumWrite control_state_extremum_write = 151;
     ControlStateChangeCountWrite control_state_change_count_write = 152;
+    TemporalAggregateQuery temporal_aggregate_query = 153;
   }
 }
 
@@ -720,6 +721,7 @@ enum CommandResultKind {
   COMMAND_RESULT_KIND_CONTEXT_RESOURCE_BLOB_COMMITTED = 57;
   COMMAND_RESULT_KIND_CONTEXT_RESOURCE_BLOB_SWEPT = 58;
   COMMAND_RESULT_KIND_SEQUENCE_ROW_GROUPS = 59;
+  COMMAND_RESULT_KIND_TEMPORAL_AGGREGATE = 64;
 }
 
 message CommandResponse {
@@ -799,6 +801,12 @@ message CommandResponse {
   }
   // `SequenceBatchQuery`'s answer: one group of rows per key it covered.
   repeated SequenceFeatureRowGroup sequence_row_groups = 59;
+  // Answer to a temporal-aggregate command: the one folded value, the bucket it names (for Incr;
+  // zero for Query), and whether a Query's window held more buckets than were scanned.
+  sint64 temporal_aggregate_value = 60;
+  uint64 temporal_aggregate_bucket_start_ms = 61;
+  bool temporal_aggregate_has_value = 62;
+  bool temporal_aggregate_truncated = 63;
 }
 
 message StringSet {
@@ -1689,6 +1697,19 @@ message TemporalAggregateIncr {
   int64 value = 6;
   TemporalAggregateOp op = 7;
   optional uint64 ttl_ms = 8;
+}
+
+// Folds every bucket of one series in [start_ms, end_ms) under `op`, answering one value.
+// Bounded at TEMPORAL_AGGREGATE_MAX_BUCKETS buckets scanned (oldest first); the answer's
+// `truncated` flag says whether the window held more than that.
+message TemporalAggregateQuery {
+  string key = 1;
+  string metric = 2;
+  repeated TemporalAggregateDimension dimensions = 3;
+  uint64 bucket_width_ms = 4;
+  uint64 start_ms = 5;
+  uint64 end_ms = 6;
+  TemporalAggregateOp op = 7;
 }
 
 // A hash's field count. Response is the generic Integer result kind (already wired).
