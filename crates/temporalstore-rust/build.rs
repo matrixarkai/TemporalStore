@@ -10,6 +10,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tonic_build::configure()
         .build_client(true)
         .build_server(true)
+        .codec_path("crate::sdk::BatchResponseCodec")
         .compile_protos(&[proto, window_reduce], &["../../proto"])?;
 
     build_proxy_relay();

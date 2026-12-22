@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
+mod batch_response_codec;
+pub(crate) use batch_response_codec::BatchResponseCodec;
+
 pub mod v1 {
     tonic::include_proto!("temporalstore.v1");
 }
