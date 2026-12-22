@@ -372,18 +372,27 @@ fn packed_bf16_preserves_full_records_and_selected_blocks() {
             .into();
     }
     let parts = record_parts(&record).unwrap();
-    let mut payload = Vec::new();
-    assert!(encode_packed_values(&record, &parts, &mut payload, vec![116; 2]).unwrap());
+    let mut encoded = Vec::new();
+    let start = encode_packed_values(&record, &parts, &mut encoded, vec![116; 2])
+        .unwrap()
+        .unwrap();
+    assert!(start > 0);
+    let frame = &encoded[start..];
+    let (end, payload) = crate::log_framing::next_frame(frame).unwrap().unwrap();
+    assert_eq!(end, frame.len());
+    assert_eq!(payload[0], COMPRESSED_RAW_PAYLOAD_MARKER);
+    let payload = &payload[1..];
+    let mut reference = payload.to_vec();
+    crate::log_framing::frame_binary_body_in_place(COMPRESSED_RAW_PAYLOAD_MARKER, &mut reference);
+    assert_eq!(frame, reference);
     let expected = {
         let mut raw = Vec::new();
         parts.put(&record, &mut raw).unwrap();
         raw
     };
-    assert_eq!(decode_packed_record(&payload).unwrap().unwrap(), expected);
-    assert!(decode_packed_record(&payload[..payload.len()-1]).unwrap().is_err());
-    let mut framed = payload;
-    crate::log_framing::frame_binary_body_in_place(COMPRESSED_RAW_PAYLOAD_MARKER, &mut framed);
-    let file = file(&framed);
+    assert_eq!(decode_packed_record(payload).unwrap().unwrap(), expected);
+    assert!(decode_packed_record(&payload[..payload.len() - 1]).unwrap().is_err());
+    let file = file(frame);
     let mut view = file.reopen().unwrap();
     let mut cache = Cache::default();
     assert_eq!(selected(&mut view, &mut cache, &record, 1).unwrap().0.unwrap(),

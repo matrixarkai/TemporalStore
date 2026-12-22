@@ -283,20 +283,24 @@ fn put_directory(out: &mut Vec<u8>, directory: &Directory, size: usize) -> Resul
     let length = out.len();
     out.resize(length + prefix, 0);
     out.copy_within(0..length, prefix);
+    write_directory(&mut out[..prefix], directory, size)
+}
+
+fn write_directory(out: &mut [u8], directory: &Directory, size: usize) -> Result<(), String> {
     out[..4].copy_from_slice(&SKIP_MAGIC.to_le_bytes());
     out[4..8].copy_from_slice(&(size as u32).to_le_bytes());
     let magic = if directory.version == 2 { PACKED_INDEX_MAGIC } else { INDEX_MAGIC };
     out[8..12].copy_from_slice(magic);
-    directory.encode(&mut &mut out[12..prefix]).map_err(|error| error.to_string())
+    directory.encode(&mut &mut out[12..]).map_err(|error| error.to_string())
 }
 
 pub(super) fn encode_packed(
     record: &WriteAheadLogRecord,
     parts: &RecordParts<'_>,
     out: &mut Vec<u8>,
-) -> Result<bool, String> {
+) -> Result<Option<usize>, String> {
     if parts.len > MAX_REUSED_INFLATE_BYTES || record.staged_blocks.len() < 2 {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(bases) = record.staged_blocks.iter().map(|block| {
         if block.element_name.is_some() {
@@ -304,7 +308,7 @@ pub(super) fn encode_packed(
         }
         super::bf16::sample_base(&block.bytes)
     }).collect::<Option<Vec<_>>>() else {
-        return Ok(false);
+        return Ok(None);
     };
     encode_packed_values(record, parts, out, bases)
 }
@@ -314,7 +318,13 @@ fn encode_packed_values(
     parts: &RecordParts<'_>,
     out: &mut Vec<u8>,
     bases: Vec<u8>,
-) -> Result<bool, String> {
+) -> Result<Option<usize>, String> {
+    let blocks = record.staged_blocks.len();
+    // The directory protobuf has at most 25 bytes of scalar fields, plus up
+    // to 25 bytes per frame and 20 per block including their message envelopes.
+    let directory_headroom = 64 + blocks * 48;
+    let frames_at = crate::log_framing::MAX_BINARY_HEADER_BYTES + 1 + directory_headroom;
+    out.resize(frames_at, 0);
     let mut directory = Directory {
         version: 2,
         shard: record.shard_id,
@@ -352,12 +362,28 @@ fn encode_packed_values(
         });
     }
     let size = directory.encoded_len() + INDEX_MAGIC.len();
-    if size > MAX_DIRECTORY_BYTES {
+    if size > MAX_DIRECTORY_BYTES || size + 8 > directory_headroom {
         out.clear();
-        return Ok(false);
+        return Ok(None);
     }
-    put_directory(out, &directory, size)?;
-    Ok(true)
+    let body_at = frames_at - size - 8;
+    write_directory(&mut out[body_at..frames_at], &directory, size)?;
+    out[body_at - 1] = COMPRESSED_RAW_PAYLOAD_MARKER;
+    let mut checksum = crate::checksum::crc32c(&out[body_at - 1..frames_at]);
+    for frame in &directory.frames {
+        checksum = crate::checksum::crc32c_combine(
+            checksum,
+            frame.checksum,
+            frame.encoded as usize,
+        );
+    }
+    let start = crate::log_framing::frame_binary_body_with_headroom_and_checksum(
+        COMPRESSED_RAW_PAYLOAD_MARKER,
+        out,
+        body_at,
+        checksum,
+    );
+    Ok(Some(start))
 }
 
 fn decode_frame(frame: &Frame, compressed: &[u8], out: &mut Vec<u8>) -> Result<(), String> {

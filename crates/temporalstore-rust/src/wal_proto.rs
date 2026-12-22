@@ -1353,11 +1353,11 @@ pub(crate) fn encode_binary_frame_with_streaming(
             && crate::env_flag::startup_value(&PACKED_BF16, || {
                 crate::env_flag::env_bool("TS_WAL_PACKED_BF16_EXPERIMENT", false)
             })
-            && indexed::encode_packed(record, &prepared.parts, out)?
         {
-            crate::log_framing::frame_binary_body_in_place(COMPRESSED_RAW_PAYLOAD_MARKER, out);
-            crate::durability_metrics::record_scan("wal_packed_bf16", 1);
-            return Ok(0);
+            if let Some(start) = indexed::encode_packed(record, &prepared.parts, out)? {
+                crate::durability_metrics::record_scan("wal_packed_bf16", 1);
+                return Ok(start);
+            }
         }
         let indexed = compression && indexed::eligible(record, prepared.parts.len);
         if !compression
