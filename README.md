@@ -64,7 +64,8 @@ to four Zstd workers for isolated streamed uploads. When uploads overlap,
 the node compresses inline. The binary WAL format and shard durability
 policy are unchanged. Set `TS_WAL_INDEXED_PARALLEL_COMPRESSION=1` as well
 to use four workers when an isolated large async upload qualifies for
-indexed WAL compression.
+indexed WAL compression. The encoder runs inline when one block accounts for
+more than half of the carried block bytes.
 
 For large async writes to a local WAL on 64-bit Linux, set
 `TS_WAL_PREFETCH_TAIL=1` to warm reserved WAL pages in the background.
