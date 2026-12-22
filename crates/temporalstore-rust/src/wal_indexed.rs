@@ -113,15 +113,8 @@ fn encode_parallel_large_blocks(
     }) || !stream_parallel_compression_enabled()
         || ACTIVE_CACHE_UPLOADS.load(Ordering::Relaxed) != 1
         || blocks.iter().any(|block| block.bytes.len() < 256 * 1024)
+        || blocks.iter().map(|block| block.bytes.len()).sum::<usize>() < 8 * 1024 * 1024
     {
-        return Ok(false);
-    }
-    let (bytes, largest) = blocks.iter().fold((0, 0), |(total, largest), block| {
-        let bytes = block.bytes.len();
-        (total + bytes, largest.max(bytes))
-    });
-    // A single dominant frame would leave most workers idle before the append.
-    if bytes < 8 * 1024 * 1024 || largest > bytes / 2 {
         return Ok(false);
     }
     let Ok(_one_encoder) = ENCODER.try_lock() else {
