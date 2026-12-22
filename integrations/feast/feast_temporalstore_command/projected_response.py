@@ -225,9 +225,22 @@ def _projected_response_builder(
             exists = stamp or (
                 any(values[position] for position in positions) if use_wire_positions or stream_uses_positions else any(values)
             )
+            destinations = next(destinations_by_row, ())
             if stream_columns:
                 row_columns = wire_columns if stream_uses_positions else active_columns
-            for destination in next(destinations_by_row, ()):
+                if exists and len(destinations) >= 4:
+                    # Read the encoded cell once when several destinations share this row.
+                    for position, column in row_columns:
+                        encoded = values[position]
+                        if encoded:
+                            for destination in destinations:
+                                column[destination].ParseFromString(encoded)
+                        else:
+                            for destination in destinations:
+                                if value_slots[destination]:
+                                    column[destination].Clear()
+                    row_columns = ()
+            for destination in destinations:
                 timestamp_slots[destination] = timestamp
                 if exists:
                     if stream_columns:
