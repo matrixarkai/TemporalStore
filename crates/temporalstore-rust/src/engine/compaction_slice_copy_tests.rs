@@ -491,6 +491,10 @@ fn series_points(engine: &TemporalEngine, key: &str) -> Vec<(u64, Vec<u8>)> {
 /// drain slabs and the timestamp every series point was written at.
 fn seed_every_arm(engine: &TemporalEngine) -> (BTreeSet<u64>, u64) {
     let at = now_ms();
+    // A counter write files no block of its own: its series is written at the dump, so without this
+    // switch there are no control-state blocks for a pass to move and the seed has none on the drain
+    // slabs. The switch puts the every-write block back, which is the block this fixture needs.
+    crate::engine::ALWAYS_WRITE_COUNTER_BLOCK.with(|flag| flag.set(true));
     for i in 0..SERIES_KEYS {
         append_point(engine, &format!("series-{i}"), at, value_of(i, 0));
         let response = engine.execute(ExecuteRequest {
@@ -509,6 +513,7 @@ fn seed_every_arm(engine: &TemporalEngine) -> (BTreeSet<u64>, u64) {
         });
         assert!(response.status.ok, "{:?}", response.status);
     }
+    crate::engine::ALWAYS_WRITE_COUNTER_BLOCK.with(|flag| flag.set(false));
     engine.block_store.roll_slab_for_shard(1).unwrap();
     let newest = *engine.block_store.slab_ids().unwrap().iter().max().unwrap();
     let drain = engine
