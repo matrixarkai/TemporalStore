@@ -1633,6 +1633,8 @@ message ControlStateIncrementWithOptions {
   int64 amount = 3;
   optional uint64 precision_ms = 4;
   optional uint64 ttl_ms = 5;
+  // Repeats of one uuid on this key inside the dedup window count once.
+  optional string uuid = 6;
 }
 
 // How a temporal-aggregate bucket folds a repeated write. UNSPECIFIED is refused by name.
@@ -2131,6 +2133,8 @@ message ControlStateChangeCountWrite {
   bytes value = 3;
   optional uint64 precision_ms = 4;
   optional uint64 ttl_ms = 5;
+  // Repeats of one uuid on this key inside the dedup window count once.
+  optional string uuid = 6;
 }
 
 // Writes the smaller (keep_max false) or larger (keep_max true) of value and what the bucket holds.
@@ -2141,6 +2145,8 @@ message ControlStateExtremumWrite {
   bool keep_max = 4;
   optional uint64 precision_ms = 5;
   optional uint64 ttl_ms = 6;
+  // Repeats of one uuid on this key inside the dedup window count once.
+  optional string uuid = 7;
 }
 
 message ControlStateChangeAdd {
@@ -2149,6 +2155,8 @@ message ControlStateChangeAdd {
   bytes value = 3;
   optional uint64 precision_ms = 4;
   optional uint64 ttl_ms = 5;
+  // Repeats of one uuid on this key inside the dedup window count once.
+  optional string uuid = 6;
 }
 
 message ControlStateSet {

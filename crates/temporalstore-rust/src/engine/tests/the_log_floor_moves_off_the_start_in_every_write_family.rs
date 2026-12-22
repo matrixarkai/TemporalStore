@@ -72,7 +72,7 @@ fn families() -> Vec<(&'static str, &'static str, Writer)> {
         })),
         fam("change-add", "fam-change", |e, r| run(e, "change-add", Command::ControlStateChangeAdd {
             key: "fam-change".to_string(), timestamp_ms: 1_000 + r, value: format!("c{r}").into_bytes(),
-            precision_ms: None, ttl_ms: None,
+            precision_ms: None, ttl_ms: None, uuid: None,
         })),
     ]
 }

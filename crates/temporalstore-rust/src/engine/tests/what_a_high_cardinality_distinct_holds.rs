@@ -91,6 +91,7 @@ fn drive(gate_on: bool, distinct: usize) -> Census {
                 value: format!("{index:012}").into_bytes(),
                 precision_ms: None,
                 ttl_ms: None,
+                uuid: None,
             },
         });
         assert!(outcome.status.ok, "change add {index} failed: {:?}", outcome.response);

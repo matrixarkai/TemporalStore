@@ -64,6 +64,7 @@ fn fill_distinct(engine: &TemporalEngine) {
                 value: format!("v{index}").into_bytes(),
                 precision_ms: None,
                 ttl_ms: None,
+                uuid: None,
             },
         });
         assert!(outcome.status.ok, "change add {index} failed: {:?}", outcome.response);

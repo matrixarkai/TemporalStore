@@ -143,6 +143,7 @@ fn a_distinct_key_is_listed_from_the_store_its_members_are_written_to() {
                 value: member.as_bytes().to_vec(),
                 precision_ms: Some(60_000),
                 ttl_ms: None,
+                uuid: None,
             },
         );
     }

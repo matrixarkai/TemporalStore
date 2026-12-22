@@ -452,6 +452,7 @@ fn write_every_model(engine: &TemporalEngine) {
         value: b"distinct".to_vec(),
         precision_ms: None,
         ttl_ms: None,
+        uuid: None,
     });
 }
 

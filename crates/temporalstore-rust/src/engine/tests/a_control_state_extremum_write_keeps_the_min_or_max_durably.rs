@@ -40,6 +40,7 @@ fn write(engine: &TemporalEngine, key: &str, ts: u64, value: i64, mode: ControlS
             mode,
             precision_ms: None,
             ttl_ms: None,
+            uuid: None,
         },
     );
 }
@@ -196,6 +197,7 @@ fn the_extremum_write_is_a_protobuf_message_and_comes_back_field_for_field() {
             mode,
             precision_ms,
             ttl_ms,
+            uuid: None,
         };
         let proto = crate::shared_store::command_to_sdk_proto(&command).expect("must have a protobuf encoding");
         assert_eq!(crate::sdk::sdk_command_to_types(proto).unwrap(), command);

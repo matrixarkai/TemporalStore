@@ -50,6 +50,7 @@ fn seed_minute_precision(engine: &TemporalEngine, key: &str) {
                 value: member.to_vec(),
                 precision_ms: Some(ONE_MINUTE_MS),
                 ttl_ms: None,
+                uuid: None,
             },
         });
     }

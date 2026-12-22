@@ -112,6 +112,7 @@ fn seed(engine: &TemporalEngine) {
                 value: member.as_bytes().to_vec(),
                 precision_ms: None,
                 ttl_ms: None,
+                uuid: None,
             },
         );
     }

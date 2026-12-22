@@ -826,6 +826,7 @@ fn write_every_kind(engine: &TemporalEngine) -> EveryKind {
                     value: member.as_bytes().to_vec(),
                     precision_ms: None,
                     ttl_ms: None,
+                    uuid: None,
                 },
             );
         }

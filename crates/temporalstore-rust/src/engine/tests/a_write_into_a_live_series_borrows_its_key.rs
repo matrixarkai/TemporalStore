@@ -279,6 +279,7 @@ fn a_history_through_every_borrowing_arm_answers_what_an_oracle_answers() {
                         amount,
                         precision_ms: Some(50),
                         ttl_ms: None,
+                        uuid: None,
                     },
                 );
                 *model
@@ -343,6 +344,7 @@ fn a_history_through_every_borrowing_arm_answers_what_an_oracle_answers() {
                         value: value.clone(),
                         precision_ms: None,
                         ttl_ms: None,
+                        uuid: None,
                     },
                 );
                 model

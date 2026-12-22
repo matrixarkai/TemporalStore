@@ -60,6 +60,7 @@ fn add(engine: &TemporalEngine, key: &str, at: u64, member: &[u8]) {
             value: member.to_vec(),
             precision_ms: None,
             ttl_ms: None,
+            uuid: None,
         },
     );
 }

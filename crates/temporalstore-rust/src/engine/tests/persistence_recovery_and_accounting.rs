@@ -15536,6 +15536,7 @@ fn which_commands_rebuild_the_whole_index_per_call() {
             value: format!("v-{n}").into_bytes(),
             precision_ms: None,
             ttl_ms: None,
+            uuid: None,
         })),
     ];
 
@@ -15635,6 +15636,7 @@ fn a_no_block_command_leaves_the_index_matching_a_rebuild() {
             value: b"v".to_vec(),
             precision_ms: None,
             ttl_ms: None,
+            uuid: None,
         },
     ] {
         let out = engine.execute(ExecuteRequest { shard_id: 1, command });

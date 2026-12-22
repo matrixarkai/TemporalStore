@@ -83,6 +83,7 @@ fn build_fixture(dir: &std::path::Path) {
                 value,
                 precision_ms: None,
                 ttl_ms: None,
+                uuid: None,
             },
         });
         assert!(answer.status.ok, "a change write failed: {}", answer.status.message);
@@ -265,6 +266,7 @@ fn the_conversion_swaps_the_variant_in_place() {
                     value: b"seed".to_vec(),
                     precision_ms: None,
                     ttl_ms: None,
+                    uuid: None,
                 },
             })
             .status
@@ -440,6 +442,7 @@ fn the_conversion_no_longer_shrinks_the_membership_sum() {
                     value: b"seed".to_vec(),
                     precision_ms: None,
                     ttl_ms: None,
+                    uuid: None,
                 },
             })
             .status

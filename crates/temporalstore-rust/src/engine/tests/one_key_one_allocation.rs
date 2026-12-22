@@ -103,6 +103,7 @@ fn a_key_held_by_several_maps_is_one_allocation() {
                 value: format!("member-{index}").into_bytes(),
                 precision_ms: None,
                 ttl_ms: None,
+                uuid: None,
             },
         ] {
             let response = engine.execute(ExecuteRequest {
