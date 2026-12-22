@@ -6,7 +6,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
@@ -5073,6 +5073,10 @@ const INDEX_CODEC_ZSTD_MSGPACK: u8 = 2;
 /// the decode it is supposed to guard, and a fresh shard carries 0 there regardless.
 const INDEX_BINARY_VERSION_BYTES: usize = 4;
 
+const MAX_RETAINED_INDEX_DECODE_BYTES: usize = 2 * 1024 * 1024;
+// Keep one buffer for repeated loads. Concurrent readers without the buffer use their own.
+static INDEX_DECODE_BUFFER: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
 /// Compaction publishes this frame under the shard write guard. Favor low encoding cost;
 /// the codec and decoder are independent of the compression level.
 const INDEX_ZSTD_LEVEL: i32 = 1;
@@ -5281,10 +5285,24 @@ fn decode_index_bytes_inner(bytes: &[u8]) -> Result<ShardState, String> {
                     SHARD_INDEX_FORMAT_VERSION
                 ));
             }
-            let decoded = zstd::stream::decode_all(body)
+            let mut decoded = INDEX_DECODE_BUFFER
+                .try_lock()
+                .map(|mut buffer| std::mem::take(&mut *buffer))
+                .unwrap_or_default();
+            let mut decoder = zstd::stream::read::Decoder::with_buffer(body)
                 .map_err(|error| format!("served index payload did not decompress: {error}"))?;
-            let mut state = rmp_serde::from_slice::<ShardState>(&decoded)
-                .map_err(|error| error.to_string())?;
+            std::io::copy(&mut decoder, &mut decoded)
+                .map_err(|error| format!("served index payload did not decompress: {error}"))?;
+            let decoded_state = rmp_serde::from_slice::<ShardState>(&decoded);
+            if decoded.capacity() <= MAX_RETAINED_INDEX_DECODE_BYTES {
+                decoded.clear();
+                if let Ok(mut buffer) = INDEX_DECODE_BUFFER.try_lock() {
+                    if buffer.capacity() < decoded.capacity() {
+                        *buffer = decoded;
+                    }
+                }
+            }
+            let mut state = decoded_state.map_err(|error| error.to_string())?;
             if matches!(version, 32 | 33) {
                 // Neither format can certify the source range for the full image.
                 state.source_owner_range = None;
@@ -5302,6 +5320,26 @@ fn decode_index_bytes_inner(bytes: &[u8]) -> Result<ShardState, String> {
 #[cfg(test)]
 mod owner_rows_checkpoint_tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_decode_proceeds_when_the_shared_buffer_is_busy() {
+        let bytes = legacy_map_checkpoint(34);
+        let mut truncated = bytes.clone();
+        let extra_frame = zstd::stream::encode_all(b"trailing data".as_slice(), 1).unwrap();
+        truncated.extend_from_slice(&extra_frame[..extra_frame.len() - 1]);
+        std::thread::scope(|scope| {
+            let buffer = INDEX_DECODE_BUFFER.lock().unwrap();
+            let (send, receive) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let decoded = decode_index_bytes(&bytes).unwrap();
+                let tail_rejected = decode_index_bytes(&truncated).is_err();
+                send.send((decoded.applied_wal_sequence, tail_rejected)).unwrap();
+            });
+            let result = receive.recv_timeout(std::time::Duration::from_secs(5));
+            drop(buffer);
+            assert_eq!(result.unwrap(), (Some(77), true));
+        });
+    }
 
     fn legacy_map_checkpoint(version: u32) -> Vec<u8> {
         use super::object_record::ObjectSlot;
