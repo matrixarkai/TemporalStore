@@ -6466,6 +6466,7 @@ fn what_one_control_state_increment_costs_as_the_counter_grows() {
                     end_ms: u64::MAX,
                     aggregator: "sum".to_string(),
                     precision_ms: None,
+                    with_detail: false,
                 },
             })
             .response

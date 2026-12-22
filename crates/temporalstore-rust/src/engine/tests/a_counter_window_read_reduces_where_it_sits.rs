@@ -233,6 +233,7 @@ mod probe {
             end_ms: u64::MAX,
             aggregator: aggregator.to_string(),
             precision_ms: None,
+            with_detail: false,
         }
     }
 
