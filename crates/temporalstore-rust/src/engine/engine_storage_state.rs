@@ -1073,11 +1073,13 @@ pub(super) struct CoreIndex {
     /// test that pins it, which is the first thing in the tree asserting that digest is
     /// order-sensitive at all.
     ///
-    /// ONE RECORD PER KEY, AND THE COMPILER IS WHAT HOLDS THAT -- see #2165. A per-element
-    /// tenant needs `ObjectSlot`'s owned element array, which has no stored form, so the
-    /// only door that fills it demands a tenancy witness whose durable arm is an uninhabited
-    /// type and cannot be spelled: see [`super::object_record::OwnedElementTenancy`], which
-    /// carries the reasoning and the condition for deleting it.
+    /// A PER-ELEMENT TENANT IS NOW REGISTERABLE, NOT REFUSED -- see #2165, where this was once
+    /// held open by an uninhabited witness type. `ObjectSlot`'s owned element array has a stored
+    /// form now (carried under `e` of `ObjectSlotWire`), so a tenant that wants its elements
+    /// durable registers through `OwnedElementTenancy::DurableOnTheWire`; one that re-derives
+    /// them at load still uses `RebuiltAtLoad`. See [`super::object_record::OwnedElementTenancy`]
+    /// for which claim fits a given tenant and why the witness still matters even with both
+    /// arms constructible.
     pub(super) objects: BTreeMap<
         super::storage_bucket_internals::StoredModelKind,
         ObjectRows,
