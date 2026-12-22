@@ -1353,9 +1353,21 @@ pub(crate) fn encode_binary_frame_with_streaming(
         }
         let parts = prepared.parts;
         if indexed {
-            indexed::encode(record, &parts, out)?;
-            crate::log_framing::frame_binary_body_in_place(COMPRESSED_RAW_PAYLOAD_MARKER, out);
-            return Ok(0);
+            let frame_headroom = if stream_large_records && parts.len >= 8 * 1024 * 1024 {
+                crate::log_framing::MAX_BINARY_HEADER_BYTES + 1
+            } else {
+                0
+            };
+            let body_at = indexed::encode(record, &parts, out, frame_headroom)?;
+            let start = if body_at == 0 {
+                crate::log_framing::frame_binary_body_in_place(COMPRESSED_RAW_PAYLOAD_MARKER, out);
+                0
+            } else {
+                crate::log_framing::frame_binary_body_with_headroom(
+                    COMPRESSED_RAW_PAYLOAD_MARKER, out, body_at,
+                )
+            };
+            return Ok(start);
         }
         if stream_large_records && parts.len >= 8 * 1024 * 1024
             && record.command.is_none() && !record.staged_blocks.is_empty()
