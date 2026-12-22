@@ -164,6 +164,19 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+fn compress_payload_to_buffer<C: zstd::zstd_safe::WriteBuf + ?Sized>(
+    encoded: &[u8],
+    out: &mut C,
+) -> Option<usize> {
+    RECORD_COMPRESSOR.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = zstd::bulk::Compressor::new(COMPRESSION_LEVEL).ok();
+        }
+        slot.as_mut()?.compress_to_buffer(encoded, out).ok()
+    })
+}
+
 /// Compress `encoded` if it is worth compressing, returning None when it is not.
 ///
 /// None for a payload under the floor, and None when the compressed form is not actually smaller.
@@ -1559,13 +1572,7 @@ fn compress_payload_into(encoded: &[u8], out: &mut Vec<u8>) -> bool {
     }
     reserve_encode_capacity(out, zstd::zstd_safe::compress_bound(encoded.len())
         + crate::log_framing::MAX_BINARY_HEADER_BYTES + 1);
-    RECORD_COMPRESSOR.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot.is_none() {
-            *slot = zstd::bulk::Compressor::new(COMPRESSION_LEVEL).ok();
-        }
-        slot.as_mut()?.compress_to_buffer(encoded, out).ok()
-    }).is_some_and(|written| written < encoded.len())
+    compress_payload_to_buffer(encoded, out).is_some_and(|written| written < encoded.len())
 }
 
 #[cfg(test)]

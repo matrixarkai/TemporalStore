@@ -36,8 +36,10 @@ pub(super) fn sample_base(input: &[u8]) -> Option<u8> {
     if packed >= sampled.len() {
         return None;
     }
-    let regular = super::compress_payload(&sampled)?;
-    (packed * 100 <= regular.len() * 98).then_some(base as u8)
+    // Only the size matters. Limit the output to sizes the regular codec would keep.
+    let mut regular = [0; 4 * SAMPLE_BYTES - 1];
+    let regular_size = super::compress_payload_to_buffer(&sampled, &mut regular[..])?;
+    (packed * 100 <= regular_size * 98).then_some(base as u8)
 }
 
 pub(super) fn encode(input: &[u8], base: u8, out: &mut Vec<u8>) {
