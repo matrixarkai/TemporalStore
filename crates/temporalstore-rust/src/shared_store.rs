@@ -6627,6 +6627,7 @@ pub(crate) fn command_to_sdk_proto(command: &Command) -> Option<v1::Command> {
             amount,
             precision_ms,
             ttl_ms,
+            uuid,
         } => v1::command::Kind::ControlStateIncrementWithOptions(
             v1::ControlStateIncrementWithOptions {
                 key: key.clone(),
@@ -6634,6 +6635,7 @@ pub(crate) fn command_to_sdk_proto(command: &Command) -> Option<v1::Command> {
                 amount: *amount,
                 precision_ms: *precision_ms,
                 ttl_ms: *ttl_ms,
+                uuid: uuid.clone(),
             },
         ),
         Command::TemporalAggregateIncr {
@@ -6907,12 +6909,14 @@ pub(crate) fn command_to_sdk_proto(command: &Command) -> Option<v1::Command> {
             value,
             precision_ms,
             ttl_ms,
+            uuid,
         } => v1::command::Kind::ControlStateChangeCountWrite(v1::ControlStateChangeCountWrite {
             key: key.clone(),
             timestamp_ms: *timestamp_ms,
             value: value.clone(),
             precision_ms: *precision_ms,
             ttl_ms: *ttl_ms,
+            uuid: uuid.clone(),
         }),
         Command::ControlStateExtremumWrite {
             key,
@@ -6921,6 +6925,7 @@ pub(crate) fn command_to_sdk_proto(command: &Command) -> Option<v1::Command> {
             mode,
             precision_ms,
             ttl_ms,
+            uuid,
         } => v1::command::Kind::ControlStateExtremumWrite(v1::ControlStateExtremumWrite {
             key: key.clone(),
             timestamp_ms: *timestamp_ms,
@@ -6928,6 +6933,7 @@ pub(crate) fn command_to_sdk_proto(command: &Command) -> Option<v1::Command> {
             keep_max: matches!(mode, crate::types::ControlStateExtremum::Max),
             precision_ms: *precision_ms,
             ttl_ms: *ttl_ms,
+            uuid: uuid.clone(),
         }),
         Command::ControlStateChangeAdd {
             key,
@@ -6935,12 +6941,14 @@ pub(crate) fn command_to_sdk_proto(command: &Command) -> Option<v1::Command> {
             value,
             precision_ms,
             ttl_ms,
+            uuid,
         } => v1::command::Kind::ControlStateChangeAdd(v1::ControlStateChangeAdd {
             key: key.clone(),
             timestamp_ms: *timestamp_ms,
             value: value.clone(),
             precision_ms: *precision_ms,
             ttl_ms: *ttl_ms,
+            uuid: uuid.clone(),
         }),
         Command::ControlStateSet {
             family,
@@ -16798,6 +16806,7 @@ fn the_covered_control_state_writes_are_framed_as_protobuf_and_round_trip() {
                 // come back as None, and None must not come back as Some(0).
                 precision_ms: Some(0),
                 ttl_ms: None,
+                uuid: None,
             },
         ),
         (
@@ -16808,6 +16817,7 @@ fn the_covered_control_state_writes_are_framed_as_protobuf_and_round_trip() {
                 value: b"v".to_vec(),
                 precision_ms: None,
                 ttl_ms: Some(0),
+                uuid: None,
             },
         ),
         (

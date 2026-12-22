@@ -133,6 +133,7 @@ fn enable_distinct_sketch(engine: &TemporalEngine) {
             value: b"seed".to_vec(),
             precision_ms: None,
             ttl_ms: None,
+            uuid: None,
         },
     });
     assert!(answer.status.ok, "the seed write failed: {}", answer.status.message);
@@ -198,6 +199,7 @@ fn all_three_maps_survive_a_reload() {
             value: b"single".to_vec(),
             precision_ms: None,
             ttl_ms: None,
+            uuid: None,
         },
     });
     assert!(other.status.ok, "the second bucket write failed: {}", other.status.message);

@@ -73,6 +73,7 @@ fn engine_with_gate(on: bool) -> TemporalEngine {
                     value: b"seed".to_vec(),
                     precision_ms: None,
                     ttl_ms: None,
+                    uuid: None,
                 },
             })
             .status

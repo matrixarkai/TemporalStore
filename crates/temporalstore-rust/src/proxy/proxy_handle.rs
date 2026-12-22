@@ -491,6 +491,7 @@ impl ProxyService {
                                 amount: req.amount,
                                 precision_ms: req.precision_ms,
                                 ttl_ms: req.ttl_ms,
+                                uuid: None,
                             }
                         } else {
                             Command::ControlStateIncrement {

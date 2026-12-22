@@ -1895,6 +1895,7 @@ fn a_deadline_set_with_options_is_visible_to_the_sweep() {
             amount: 1,
             precision_ms: None,
             ttl_ms: Some(1),
+            uuid: None,
         },
     });
     assert!(increment.status.ok, "seed write failed: {:?}", increment.status);
@@ -2017,6 +2018,7 @@ fn a_with_options_deadline_costs_the_due_set_not_the_keyspace() {
                 amount: 1,
                 precision_ms: None,
                 ttl_ms: Some(1),
+                uuid: None,
             },
         });
         assert!(response.status.ok, "seed write failed: {:?}", response.status);
@@ -2132,6 +2134,7 @@ fn a_with_options_deadline_survives_recovery() {
                 amount: 1,
                 precision_ms: None,
                 ttl_ms: Some(TTL_MS),
+                uuid: None,
             },
         });
         assert!(increment.status.ok, "seed write failed: {:?}", increment.status);

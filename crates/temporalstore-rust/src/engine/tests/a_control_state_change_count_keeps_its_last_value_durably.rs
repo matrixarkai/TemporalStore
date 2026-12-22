@@ -39,6 +39,7 @@ fn change(engine: &TemporalEngine, key: &str, ts: u64, value: &[u8]) {
             value: value.to_vec(),
             precision_ms: None,
             ttl_ms: None,
+            uuid: None,
         },
     );
 }
@@ -116,6 +117,7 @@ fn a_value_over_the_cap_is_refused_and_one_at_the_cap_is_taken() {
             value: vec![2u8; 4097],
             precision_ms: None,
             ttl_ms: None,
+            uuid: None,
         },
     });
     assert!(!response.status.ok);
@@ -227,6 +229,7 @@ fn the_change_write_is_a_protobuf_message_and_comes_back_field_for_field() {
             value,
             precision_ms,
             ttl_ms,
+            uuid: None,
         };
         let proto = crate::shared_store::command_to_sdk_proto(&command).expect("must have a protobuf encoding");
         assert_eq!(crate::sdk::sdk_command_to_types(proto).unwrap(), command);

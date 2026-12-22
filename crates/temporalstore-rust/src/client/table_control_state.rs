@@ -32,6 +32,7 @@ impl TemporalStoreTable {
             amount,
             precision_ms,
             ttl_ms,
+            uuid: None,
         })
     }
 
@@ -49,6 +50,7 @@ impl TemporalStoreTable {
             value: value.into(),
             precision_ms,
             ttl_ms,
+            uuid: None,
         })
     }
 

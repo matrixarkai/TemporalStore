@@ -176,6 +176,7 @@ fn gen_command(rng: &mut Rng) -> Command {
             value: rng.small_bytes(),
             precision_ms: None,
             ttl_ms: None,
+            uuid: None,
         },
         // Large TTL only: sets the expiry path without firing during the test, so the reload
         // fidelity check stays time-independent (active expiry is covered by its own tests).
@@ -562,6 +563,7 @@ fn gen_oracle_command(rng: &mut Rng) -> Command {
             value: rng.small_bytes(),
             precision_ms: None,
             ttl_ms: None,
+            uuid: None,
         },
         15 => {
             let (start_ms, end_ms) = adversarial_bounds(rng);
@@ -591,6 +593,7 @@ fn gen_oracle_command(rng: &mut Rng) -> Command {
                 Some([2, 5, 10, 16][rng.below(4) as usize])
             },
             ttl_ms: None,
+            uuid: None,
         },
         _ => Command::CommonExpire {
             key: rng.any_key(),

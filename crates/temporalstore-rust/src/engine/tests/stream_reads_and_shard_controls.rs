@@ -822,6 +822,7 @@ fn control_state_change_matches_distinct_field_semantics() {
                 value: value.as_bytes().to_vec(),
                 precision_ms: Some(10),
                 ttl_ms: None,
+                uuid: None,
             },
         });
         assert!(response.status.ok, "{response:?}");
@@ -851,6 +852,7 @@ fn control_state_change_matches_distinct_field_semantics() {
                 value: value.as_bytes().to_vec(),
                 precision_ms: None,
                 ttl_ms: None,
+                uuid: None,
             },
         });
         assert!(response.status.ok, "{response:?}");
@@ -1427,6 +1429,7 @@ fn feature_write_policy_sequence_batch_dimensions_and_control_state_precision_wo
             amount: 3,
             precision_ms: Some(1_000),
             ttl_ms: Some(60_000),
+            uuid: None,
         },
     });
     engine.execute(ExecuteRequest {
@@ -1437,6 +1440,7 @@ fn feature_write_policy_sequence_batch_dimensions_and_control_state_precision_wo
             amount: 4,
             precision_ms: Some(1_000),
             ttl_ms: None,
+            uuid: None,
         },
     });
     assert_eq!(

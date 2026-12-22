@@ -5485,6 +5485,7 @@ fn control_state_distinct_sketch_bounds_high_cardinality() {
                     value: format!("v{i}").into_bytes(),
                     precision_ms: None,
                     ttl_ms: None,
+                    uuid: None,
                 },
             });
         }
@@ -5550,6 +5551,7 @@ fn control_state_distinct_sketch_survives_restart() {
                 value: format!("v{i}").into_bytes(),
                 precision_ms: None,
                 ttl_ms: None,
+                uuid: None,
             },
         });
     }

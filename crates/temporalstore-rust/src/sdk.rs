@@ -901,6 +901,7 @@ pub fn sdk_command_to_types(command: v1::Command) -> Result<types::Command, Toni
                 amount: command.amount,
                 precision_ms: command.precision_ms,
                 ttl_ms: command.ttl_ms,
+                uuid: command.uuid,
             }
         }
         v1::command::Kind::TemporalAggregateIncr(command) => {
@@ -1170,6 +1171,7 @@ pub fn sdk_command_to_types(command: v1::Command) -> Result<types::Command, Toni
                 value: command.value,
                 precision_ms: command.precision_ms,
                 ttl_ms: command.ttl_ms,
+                uuid: command.uuid,
             }
         }
         v1::command::Kind::ControlStateExtremumWrite(command) => {
@@ -1184,6 +1186,7 @@ pub fn sdk_command_to_types(command: v1::Command) -> Result<types::Command, Toni
                 },
                 precision_ms: command.precision_ms,
                 ttl_ms: command.ttl_ms,
+                uuid: command.uuid,
             }
         }
         v1::command::Kind::ControlStateChangeAdd(command) => {
@@ -1193,6 +1196,7 @@ pub fn sdk_command_to_types(command: v1::Command) -> Result<types::Command, Toni
                 value: command.value,
                 precision_ms: command.precision_ms,
                 ttl_ms: command.ttl_ms,
+                uuid: command.uuid,
             }
         }
         v1::command::Kind::ControlStateSet(command) => types::Command::ControlStateSet {

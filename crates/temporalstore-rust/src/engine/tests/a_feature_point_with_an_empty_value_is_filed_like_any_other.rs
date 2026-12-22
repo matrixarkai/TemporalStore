@@ -103,6 +103,7 @@ fn the_four_steps_the_oracle_fails_on_replay_exactly() {
         value: Vec::new(),
         precision_ms: None,
         ttl_ms: None,
+        uuid: None,
     });
     run(Command::CommonExpire {
         key: "h2".to_string(),

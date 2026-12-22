@@ -6024,6 +6024,30 @@ jobs:
               || { echo "::error::$t did not pass"; exit 1; }
           done
 
+      - name: cargo test (a repeated uuid on a plain write counts once, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # The ledger entry is a logged outcome, so a retry after a crash is still a repeat; the plant
+          # leaves the outcome out and the retry must then count twice. Pinned by exact name.
+          for t in \
+            engine::tests::a_repeated_uuid_on_a_plain_control_state_write_counts_once::a_repeated_uuid_counts_once_and_the_reads_can_tell \
+            engine::tests::a_repeated_uuid_on_a_plain_control_state_write_counts_once::the_ledger_is_per_key \
+            engine::tests::a_repeated_uuid_on_a_plain_control_state_write_counts_once::a_repeated_uuid_counts_once_across_a_crash_and_the_plant_proves_the_log_carried_it \
+            engine::tests::a_repeated_uuid_on_a_plain_control_state_write_counts_once::a_repeated_uuid_counts_once_across_a_dump_a_reclaim_and_a_crash \
+            engine::tests::a_repeated_uuid_on_a_plain_control_state_write_counts_once::a_uuid_adds_the_same_bytes_whatever_the_size_of_the_series \
+            engine::tests::a_repeated_uuid_on_a_plain_control_state_write_counts_once::the_uuid_rides_the_protobuf_message_and_comes_back_field_for_field
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-uuid.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-uuid.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -q 'test result: ok. 1 passed' /tmp/pin-uuid.log \
+              || { echo "::error::$t did not pass"; exit 1; }
+          done
+
       - name: cargo test (capped maintenance holds do not grow with the store, hard gate)
         timeout-minutes: 20
         run: |

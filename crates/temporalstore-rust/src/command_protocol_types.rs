@@ -2389,6 +2389,9 @@ pub enum Command {
         precision_ms: Option<u64>,
         #[serde(default)]
         ttl_ms: Option<u64>,
+        /// Repeats of one `uuid` on this key inside the dedup window count once.
+        #[serde(default)]
+        uuid: Option<String>,
     },
     /// Writes the smaller (or larger) of `value` and what the bucket already holds, instead of
     /// adding to it. A bucket that holds nothing takes `value`. The series is the Counter series
@@ -2406,6 +2409,9 @@ pub enum Command {
         precision_ms: Option<u64>,
         #[serde(default)]
         ttl_ms: Option<u64>,
+        /// Repeats of one `uuid` on this key inside the dedup window count once.
+        #[serde(default)]
+        uuid: Option<String>,
     },
     ControlStateExtremumWrite {
         key: String,
@@ -2416,6 +2422,9 @@ pub enum Command {
         precision_ms: Option<u64>,
         #[serde(default)]
         ttl_ms: Option<u64>,
+        /// Repeats of one `uuid` on this key inside the dedup window count once.
+        #[serde(default)]
+        uuid: Option<String>,
     },
     ControlStateChangeAdd {
         key: String,
@@ -2426,6 +2435,9 @@ pub enum Command {
         precision_ms: Option<u64>,
         #[serde(default)]
         ttl_ms: Option<u64>,
+        /// Repeats of one `uuid` on this key inside the dedup window count once.
+        #[serde(default)]
+        uuid: Option<String>,
     },
     ControlStateCount {
         key: String,

@@ -285,6 +285,56 @@ thread_local! {
 /// can state the total they left there, so all five stage it here and let
 /// `persist_control_state_block_after_increment` decide whether the whole series is rewritten.
 #[allow(clippy::too_many_arguments)]
+/// Records one `uuid` for `key` in the dedup ledger and says whether it was already there.
+///
+/// A repeat of a `uuid` inside the window is a duplicate: the caller writes nothing. The ledger entry
+/// is staged as a `control_uuid` outcome either way (a repeat restates the entry it matched, with its
+/// own expiry), so a crash before the next dump does not forget it and a retry after the restart is
+/// still a repeat. An absent or empty `uuid` is never a duplicate and stages nothing.
+fn control_uuid_is_duplicate(
+    shard: &mut ShardState,
+    shard_id: ShardId,
+    key: &str,
+    uuid: &Option<String>,
+    start_routing_bucket: u32,
+    end_routing_bucket: u32,
+) -> bool {
+    let Some(uuid) = uuid.as_ref().filter(|u| !u.is_empty()) else {
+        return false;
+    };
+    let now = resolve_now_ms();
+    let dedup_key = format!("{key}\u{1}{uuid}");
+    gc_control_state_uuid(shard, now);
+    let live = shard
+        .control_state_uuid()
+        .get(&dedup_key[..])
+        .copied()
+        .filter(|expiry| *expiry > now);
+    let duplicate = live.is_some();
+    let expires_at = live.unwrap_or_else(|| now.saturating_add(CONTROL_STATE_UUID_DEDUP_MS));
+    if !duplicate {
+        shard
+            .control_state_uuid_mut()
+            .insert(std::sync::Arc::from(dedup_key.as_str()), expires_at);
+    }
+    #[cfg(test)]
+    let staged = duplicate || !SKIP_CONTROL_UUID_OUTCOME.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let staged = true;
+    if staged {
+        stage_element_name_outcome(
+            shard_id,
+            "control_uuid",
+            key,
+            Some(uuid.clone()),
+            block_routing_bucket(key, start_routing_bucket, end_routing_bucket),
+            None,
+            Some(expires_at.to_le_bytes().to_vec()),
+        );
+    }
+    duplicate
+}
+
 fn record_counter_result(
     cache: &MultiLayerCache,
     block_store: &BlockStore,
@@ -5236,8 +5286,12 @@ pub(crate) fn execute_on_shard(
             amount,
             precision_ms,
             ttl_ms,
+            uuid,
         } => {
             mutated |= drop_if_expired(cache, shard_id, shard, &key);
+            if control_uuid_is_duplicate(shard, shard_id, &key, &uuid, start_routing_bucket, end_routing_bucket) {
+                return ExecuteOutcome { response: CommandResponse::Empty, mutated: true };
+            }
             // The bucket's identity is (precision, start), not start alone -- two precisions
             // used to share a cell whenever their truncations agreed. `control_state_bucket_key`
             // carries both in the `u64` the series already holds.
@@ -5302,8 +5356,12 @@ pub(crate) fn execute_on_shard(
             value,
             precision_ms,
             ttl_ms,
+            uuid,
         } => {
             mutated |= drop_if_expired(cache, shard_id, shard, &key);
+            if control_uuid_is_duplicate(shard, shard_id, &key, &uuid, start_routing_bucket, end_routing_bucket) {
+                return ExecuteOutcome { response: CommandResponse::Empty, mutated: true };
+            }
             // The last value lives in the key's selection cell (occur time 0, the bytes exactly as
             // given), the cell the dump, reload, reclaim and reopen paths already carry. A key that
             // holds no cell, or an empty one, has no last value, so its first write counts as a
@@ -5380,8 +5438,12 @@ pub(crate) fn execute_on_shard(
             mode,
             precision_ms,
             ttl_ms,
+            uuid,
         } => {
             mutated |= drop_if_expired(cache, shard_id, shard, &key);
+            if control_uuid_is_duplicate(shard, shard_id, &key, &uuid, start_routing_bucket, end_routing_bucket) {
+                return ExecuteOutcome { response: CommandResponse::Empty, mutated: true };
+            }
             let bucket_ms = control_state_bucket_key(timestamp_ms, precision_ms);
             // The bucket is created holding nothing, so the first value is taken as it is. A
             // default of zero would make every `min` of a positive value read zero.
@@ -5438,8 +5500,29 @@ pub(crate) fn execute_on_shard(
             value,
             precision_ms,
             ttl_ms,
+            uuid,
         } => {
             mutated |= drop_if_expired(cache, shard_id, shard, &key);
+            if control_uuid_is_duplicate(shard, shard_id, &key, &uuid, start_routing_bucket, end_routing_bucket) {
+                return ExecuteOutcome { response: CommandResponse::Empty, mutated: true };
+            }
+            // A distinct add keeps no counter series, and a dump carries a key's dedup entries in that
+            // series' block, so a key that only ever holds distinct members would lose its ledger at
+            // the first dump and reclaim. Give it an empty series and write its block, so the entries
+            // ride the dump as they do for the counter writes.
+            if uuid.as_ref().is_some_and(|u| !u.is_empty()) {
+                slot_for_write(shard.control_state_mut(), &key);
+                persist_control_state_block_after_increment(
+                    cache,
+                    block_store,
+                    shard_id,
+                    shard,
+                    &key,
+                    start_routing_bucket,
+                    end_routing_bucket,
+                    async_storage,
+                );
+            }
             // The bucket's identity is (precision, start), not start alone -- two precisions
             // used to share a cell whenever their truncations agreed. `control_state_bucket_key`
             // carries both in the `u64` the series already holds.

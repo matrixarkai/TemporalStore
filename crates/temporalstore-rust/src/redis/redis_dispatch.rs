@@ -1783,6 +1783,7 @@ pub fn execute_redis_command_with_state(
                 amount,
                 precision_ms: Some(precision_ms),
                 ttl_ms: Some(ttl_ms),
+                uuid: None,
             }))
         }
         "CONTROLSTATECHANGE" | "HCHANGE" if args.len() == 4 || args.len() == 6 => {
@@ -1814,6 +1815,7 @@ pub fn execute_redis_command_with_state(
                 value: args[3].clone(),
                 precision_ms,
                 ttl_ms,
+                uuid: None,
             }))
         }
         "CONTROLSTATECOUNT" if args.len() == 4 => {

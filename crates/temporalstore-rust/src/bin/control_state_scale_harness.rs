@@ -436,6 +436,7 @@ fn scenario_risk_suppression(engine: &TemporalEngine, shard: u64, opt: &Options)
                         amount: 1,
                         precision_ms: Some(MINUTE_MS),
                         ttl_ms: Some(DAY_MS),
+                        uuid: None,
                     },
                 })
                 .response;

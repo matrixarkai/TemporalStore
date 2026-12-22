@@ -60,6 +60,7 @@ fn increment_at(engine: &TemporalEngine, key: &str, amount: i64, precision_ms: u
             amount,
             precision_ms: Some(precision_ms),
             ttl_ms: None,
+            uuid: None,
         },
     });
 }
