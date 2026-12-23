@@ -79,6 +79,21 @@ def get_response(
     return b"".join(parts)
 
 
+def grpc_projection_response(
+    values: Sequence[bytes], bitmap: bytes, topology_version: int = 0,
+) -> bytes:
+    status = _field(1, 2, _status(True, "ok", ""))
+    row = status + b"".join(_field(3, 2, value) for value in values)
+    # CommandResponse.values_present and COMMAND_RESULT_KIND_VALUES.
+    row += _field(20, 2, bitmap) + _scalar(23, 5)
+    return status + _field(2, 2, row) + _scalar(3, topology_version)
+
+
+def proxy_projection_response(batch: bytes, topology_version: int) -> bytes:
+    status = _field(1, 2, _status(True, "ok", ""))
+    return status + _scalar(2, topology_version) + _field(4, 2, batch)
+
+
 def write_outcome(
     applied: int,
     errors: Iterable[Dict[str, Any]] = (),
