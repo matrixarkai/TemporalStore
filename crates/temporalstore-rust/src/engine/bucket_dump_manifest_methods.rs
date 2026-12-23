@@ -1149,7 +1149,7 @@ impl TemporalEngine {
             .unwrap_or((0, u32::MAX)));
         let summaries = super::storage_reporting::selected_bucket_storage_summaries_from_visit(
             &dump_index_state, start, end, &selected_buckets, |consume| {
-            visit_live_block_entries(&dump_index_state, |entry| {
+            visit_live_block_entries_for_selected_buckets(&dump_index_state, &selected_buckets, |entry| {
                 consume(&entry);
                 observe_entry(&entry);
                 wal_inventory.observe(entry);

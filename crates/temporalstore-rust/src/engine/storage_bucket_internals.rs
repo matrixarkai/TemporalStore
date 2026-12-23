@@ -1610,6 +1610,42 @@ pub(super) fn visit_live_block_entries(shard: &ShardState, mut visit: impl FnMut
     }
 }
 
+/// The live blocks relevant to a dump round selecting selected_buckets: a bucket-scoped walk
+/// over those buckets' own nodes, supplemented -- per selected bucket that is ALSO released --
+/// from that one bucket's own tracked released objects (or a bucket-scoped model-map fallback
+/// if the per-bucket object list was not retained). Unlike visit_live_block_entries, this
+/// never walks a bucket outside selected_buckets, so its cost is bounded by the round's own
+/// cap rather than by the whole shard. Falls back to the whole-shard walk when
+/// selected_buckets is empty, matching a bulk/full dump's existing behavior exactly.
+#[track_caller]
+pub(super) fn visit_live_block_entries_for_selected_buckets(
+    shard: &ShardState,
+    selected_buckets: &std::collections::BTreeSet<u32>,
+    mut visit: impl FnMut(LiveBlockEntry),
+) {
+    if selected_buckets.is_empty() {
+        visit_live_block_entries(shard, visit);
+        return;
+    }
+    let selected_vec: Vec<u32> = selected_buckets.iter().copied().collect();
+    let buckets_iter = selected_vec.iter().filter_map(|bucket| {
+        shard.bucket_index.bucket_map.get(bucket).map(|node| (bucket, node))
+    });
+    visit_selected_bucket_nodes_live_block_entries(shard, buckets_iter, &selected_vec, &mut visit);
+    for &bucket in &selected_vec {
+        if !shard.bucket_index.released_buckets.contains(&bucket) {
+            continue;
+        }
+        let entries = match shard.bucket_index.released_bucket_objects.get(&bucket) {
+            Some(objects) => collect_model_live_block_entries_of(shard, bucket, objects),
+            None => collect_model_live_block_entries_in_bucket(shard, bucket),
+        };
+        for entry in entries {
+            visit(entry);
+        }
+    }
+}
+
 /// Mark one object, and its bucket, dirty.
 ///
 /// # IT IS NOT ASYNC-SPECIFIC, WHATEVER ITS OLD NAME SAID
