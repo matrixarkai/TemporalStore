@@ -55,7 +55,7 @@ WIRE_FLOOR = 7
 COMMAND_FLOOR_WITH_FEAST = 29
 COMMAND_FLOOR_WITHOUT_FEAST = 12
 # The command client's protobuf bodies are pinned against bytes the schema's own encoder produced.
-# Pure standard library, so the floor does not move with Feast.
+# The SDK supplies canonical reference bytes; the floor does not move with Feast.
 COMMAND_WIRE_FLOOR = 10
 
 # The conformance tier needs a running data node, so a skip is legitimate where
@@ -190,10 +190,17 @@ def main() -> int:
             f"expected at least {command_floor}"
         )
 
-    wire_cmd_executed, wire_cmd_failed = run_unittest_style(
-        os.path.join(HERE, "feast_temporalstore_command", "tests", "test_wire.py"),
-        "test_command_wire",
-    )
+    sdk_path = os.environ.get("FEAST_COMMAND_WIRE_SDK_PATH")
+    if sdk_path:
+        sys.path.insert(0, sdk_path)
+    try:
+        wire_cmd_executed, wire_cmd_failed = run_unittest_style(
+            os.path.join(HERE, "feast_temporalstore_command", "tests", "test_wire.py"),
+            "test_command_wire",
+        )
+    finally:
+        if sdk_path:
+            sys.path.remove(sdk_path)
     print(
         f"test_command_wire: executed {wire_cmd_executed}, "
         f"failed {wire_cmd_failed}, floor {COMMAND_WIRE_FLOOR}"

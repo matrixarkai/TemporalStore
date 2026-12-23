@@ -1,7 +1,7 @@
 name: OSS readiness
 
-# Repository-level open-source readiness gate. This job is intentionally
-# dependency-free (no Rust toolchain, no private git dependencies, no secrets)
+# Repository-level open-source readiness gate. The hygiene checks need no
+# Rust toolchain, private git dependencies or secrets.
 # so it stays green on any runner and enforces the hygiene contract described
 # in docs/open_source_readiness.md on every push and pull request.
 
@@ -54,7 +54,8 @@ jobs:
       # asserted on `sys.modules` IN-PROCESS, which is false in any process that
       # has imported Feast and vacuous in any that has not.
       #
-      # The suite runs here WITHOUT Feast or packaged client codecs installed.
+      # The provider tests run without Feast or packaged client codecs installed.
+      # The command wire tier alone sees a checkout SDK for its reference messages.
       # Both providers must remain importable from a bare source checkout; the
       # command client uses its JSON route when the binary codec is unavailable.
       # The import tests also assert that importing either package does not drag
@@ -72,7 +73,11 @@ jobs:
             integrations/feast/feast_temporalstore_command/tests/*.py \
             integrations/feast/tests/*.py \
             integrations/feast/benchmarks/*.py
-          python integrations/feast/run_tests.py
+          pip_path="$RUNNER_TEMP/feast-wire-pip"
+          sdk_path="$RUNNER_TEMP/feast-command-wire-sdk"
+          python -m pip install --no-cache-dir --target "$pip_path" pip==25.3
+          PYTHONPATH="$pip_path" python -m pip install --no-cache-dir --target "$sdk_path" "$GITHUB_WORKSPACE/integrations/python-sdk"
+          FEAST_COMMAND_WIRE_SDK_PATH="$sdk_path" python integrations/feast/run_tests.py
           python -m pip install 'aiohttp>=3.9,<4'
           python integrations/feast/feast_temporalstore_command/tests/test_async_transport.py
           python integrations/feast/feast_temporalstore_command/tests/test_async_read_batches.py
