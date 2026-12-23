@@ -65,6 +65,11 @@ class TableClientTest(unittest.TestCase):
                     starts = [request.keys.window.start_ms] * len(request.keys.keys)
                 else:
                     starts = [request.indexed.windows[window].start_ms for window in request.indexed.rows[1::2]]
+                if request.packed_reply and (request.aggregator != "mixed" or request.shard_id == 73):
+                    return commands.BatchExecuteResponse(
+                        status=commands.Status(ok=True),
+                        aggregate_values=[-start for start in starts],
+                    )
                 return commands.BatchExecuteResponse(status=commands.Status(ok=True), responses=[
                     commands.CommandResponse(
                         status=commands.Status(ok=True),
@@ -105,6 +110,15 @@ class TableClientTest(unittest.TestCase):
             answer = client.routed_shared_feature_aggregate(request)
             self.assertEqual([row.count for row in answer.responses], [7402, 7302, 7402])
             self.assertEqual(list(received[74].keys.keys), [keys[74], keys[74]])
+            request.packed_reply = True
+            answer = client.routed_shared_feature_aggregate(request)
+            self.assertEqual(list(answer.aggregate_values), [-2, -2, -2])
+            self.assertFalse(answer.responses)
+            request.aggregator = "mixed"
+            answer = client.routed_shared_feature_aggregate(request)
+            self.assertFalse(answer.aggregate_values)
+            self.assertEqual([row.count for row in answer.responses], [7402, 0, 7402])
+            self.assertEqual(answer.responses[1].integer, -2)
             request.aggregator = "stale"
             with patch.object(client, "_invalidate_route") as invalidate:
                 self.assertIsNone(client.routed_shared_feature_aggregate(request))

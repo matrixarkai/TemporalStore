@@ -247,6 +247,8 @@ message BatchExecuteResponse {
   uint64 topology_version = 3;
   // Present instead of per-command responses for an explicitly requested all-success acknowledgement.
   optional uint64 acknowledged_count = 4;
+  // Ordered values for an all-success aggregate batch that requested them.
+  repeated sint64 aggregate_values = 5;
 }
 
 // The data node's shared-field hash lanes. A batch names its fields ONCE and every row carries
@@ -989,6 +991,7 @@ message SharedFeatureAggregateRequest {
     Windows windows = 6;
     Indexed indexed = 7;
   }
+  bool packed_reply = 8;
 }
 
 message FeaturePoint {

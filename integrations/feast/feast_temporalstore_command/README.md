@@ -493,6 +493,9 @@ sends each owner its compact projection and restores the original query order.
 Direct HTTP uses
 `/batch_feature_aggregate_protobuf`. Older datanodes and batches that do not
 fit a compact form use the regular protobuf batch route.
+For successful compact batches, updated datanodes can send the ordered signed
+integer results as one packed Protobuf field. Older datanodes and batches with
+errors return the per-command responses.
 Current serving nodes evaluate `last` backward from the selected window's end,
 stopping at the first readable point. A count cap still selects the earliest
 points in the window, and a readable nonnumeric last value still returns zero.

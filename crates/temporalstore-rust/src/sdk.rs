@@ -329,14 +329,22 @@ impl TemporalStoreTonicAdapter {
         load_version: Option<u64>,
         acknowledge_count: Option<usize>,
     ) -> Result<Response<v1::BatchExecuteResponse>, TonicStatus> {
+        let response = self.execute_batch_response(build, load_version).await?;
+        Ok(Response::new(sdk_batch_reply(response, acknowledge_count)))
+    }
+
+    async fn execute_batch_response(
+        &self,
+        build: impl FnOnce() -> types::BatchExecuteRequest + Send + 'static,
+        load_version: Option<u64>,
+    ) -> Result<types::BatchExecuteResponse, TonicStatus> {
         let executor = Arc::clone(&self.executor);
-        let response = tokio::task::spawn_blocking(move || match load_version {
+        tokio::task::spawn_blocking(move || match load_version {
             Some(version) => executor.batch_execute_checked_sdk(build(), version),
             None => executor.batch_execute_sdk(build()),
         })
         .await
-        .map_err(|_| TonicStatus::internal("batch execution failed"))?;
-        Ok(Response::new(sdk_batch_reply(response, acknowledge_count)))
+        .map_err(|_| TonicStatus::internal("batch execution failed"))
     }
 
     async fn execute_hash_projection(
@@ -460,8 +468,15 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
     ) -> Result<Response<v1::BatchExecuteResponse>, TonicStatus> {
         let request = request.into_inner();
         let version = request.load_version;
+        let packed = request.packed_reply;
         let request = sdk_shared_feature_aggregate_request_to_types(request)?;
-        self.execute_batch_with(move || request, version, None).await
+        let response = self.execute_batch_response(move || request, version).await?;
+        let reply = if packed {
+            sdk_packed_aggregate_reply(&response)
+        } else {
+            None
+        };
+        Ok(Response::new(reply.unwrap_or_else(|| types_batch_response_to_sdk(response))))
     }
 
     async fn batch_hash_multi_get(
@@ -2864,6 +2879,23 @@ fn shared_hash_ack_response(
     }
 }
 
+pub fn sdk_packed_aggregate_reply(response: &types::BatchExecuteResponse) -> Option<v1::BatchExecuteResponse> {
+    if !response.status.ok || response.responses.is_empty() {
+        return None;
+    }
+    let aggregate_values = response.responses.iter().map(|row| {
+        match row.response {
+            types::CommandResponse::Aggregate { value } if row.status.ok => Some(value),
+            _ => None,
+        }
+    }).collect::<Option<Vec<_>>>()?;
+    Some(v1::BatchExecuteResponse {
+        status: Some(types_status_to_sdk(response.status.clone())),
+        aggregate_values,
+        ..Default::default()
+    })
+}
+
 pub fn types_batch_response_to_sdk(
     response: types::BatchExecuteResponse,
 ) -> v1::BatchExecuteResponse {
@@ -2882,6 +2914,7 @@ pub fn types_batch_response_to_sdk(
             .collect(),
         topology_version: 0,
         acknowledged_count: None,
+        aggregate_values: Vec::new(),
     }
 }
 
