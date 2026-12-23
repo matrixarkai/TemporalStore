@@ -54,7 +54,7 @@ import struct
 import zlib
 from collections import defaultdict
 from calendar import timegm
-from datetime import datetime
+from datetime import datetime, timezone
 from functools import lru_cache
 from itertools import chain, islice
 from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Sequence, Tuple, Union
@@ -79,6 +79,20 @@ from .projected_response import (
 )
 
 logger = logging.getLogger(__name__)
+
+_UNIX_EPOCH_ORDINAL = datetime(1970, 1, 1).toordinal()
+
+
+def _write_timestamp_parts(timestamp: datetime) -> tuple[int, int]:
+    # Feast supplies Python datetimes. UTC and naive values need no calendar tuple.
+    if type(timestamp) is datetime and (timestamp.tzinfo is None or timestamp.tzinfo is timezone.utc):
+        seconds = (
+            (timestamp.toordinal() - _UNIX_EPOCH_ORDINAL) * 86400
+            + timestamp.hour * 3600 + timestamp.minute * 60 + timestamp.second
+        )
+        return seconds, timestamp.microsecond * 1000
+    aware = utils.make_tzaware(timestamp)
+    return timegm(aware.utctimetuple()), aware.microsecond * 1000
 
 _AggregateEntityKeyCacheEntry = Union[
     Tuple[EntityKeyProto, str],
@@ -562,9 +576,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         ):
             # Compare epoch parts before allocating a protobuf for the accepted row.
             if previous_timestamp is None or timestamp != previous_timestamp:
-                aware_timestamp = utils.make_tzaware(timestamp)
-                seconds = timegm(aware_timestamp.utctimetuple())
-                nanos = aware_timestamp.microsecond * 1000
+                seconds, nanos = _write_timestamp_parts(timestamp)
                 previous_timestamp = timestamp
                 previous_proto_ts = None
                 event_nanos = seconds * 1_000_000_000 + nanos
