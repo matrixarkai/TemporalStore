@@ -973,6 +973,13 @@ message SharedFeatureAggregateRequest {
     repeated FeatureAggregateWindow windows = 2;
   }
 
+  message Indexed {
+    repeated string keys = 1;
+    repeated FeatureAggregateWindow windows = 2;
+    // Alternating zero-based key and window indexes in response order.
+    repeated uint32 rows = 3;
+  }
+
   uint64 shard_id = 1;
   optional uint64 load_version = 2;
   string aggregator = 3;
@@ -980,6 +987,7 @@ message SharedFeatureAggregateRequest {
   oneof projection {
     Keys keys = 5;
     Windows windows = 6;
+    Indexed indexed = 7;
   }
 }
 

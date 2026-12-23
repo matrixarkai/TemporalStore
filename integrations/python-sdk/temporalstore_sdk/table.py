@@ -179,6 +179,8 @@ class TableClient:
             keys = (request.windows.key,)
         elif projection == "keys" and request.keys.keys:
             keys = request.keys.keys
+        elif projection == "indexed" and request.indexed.keys:
+            keys = request.indexed.keys
         else:
             return None
 
