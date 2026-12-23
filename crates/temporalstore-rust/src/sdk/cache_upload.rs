@@ -14,7 +14,6 @@ type Reply = Result<v1::CacheUploadResponse, TonicStatus>;
 
 struct Row {
     insert: v1::cache_upload_frame::Insert,
-    inline: bool,
     value: Option<Vec<u8>>,
 }
 
@@ -39,8 +38,9 @@ fn validate_offer(offer: v1::cache_upload_request::Offer) -> Result<ValidatedOff
     }
     let rows = offer.rows.into_iter().map(|row| {
         let insert = row.insert.expect("validated row");
-        let value = (insert.value_bytes == 0).then(Vec::new);
-        Row { insert, inline: row.inline_value, value }
+        // An empty buffer reserves an inline value's slot until its fragments arrive.
+        let value = (row.inline_value || insert.value_bytes == 0).then(Vec::new);
+        Row { insert, value }
     }).collect();
     Ok(ValidatedOffer { route, rows })
 }
@@ -87,7 +87,9 @@ pub(super) async fn receive(
     };
     let ValidatedOffer { route, mut rows } = validate_offer(offer)?;
     let upload = crate::wal_proto::observe_cache_upload();
-    for (index, row) in rows.iter_mut().enumerate().filter(|(_, row)| row.inline && row.value.is_none()) {
+    for (index, row) in rows.iter_mut().enumerate().filter(|(_, row)| {
+        row.value.is_some() && row.insert.value_bytes != 0
+    }) {
         row.value = Some(receive_value(&mut stream, index, row.insert.value_bytes as usize).await?);
     }
     loop {
