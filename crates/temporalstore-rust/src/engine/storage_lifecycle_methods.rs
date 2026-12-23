@@ -1675,7 +1675,11 @@ impl TemporalEngine {
             }
         }
         if wal_sequence == u64::MAX {
-            wal_sequence = self.write_ahead_log_store().stats_without_rescan(shard_id).last_sequence;
+            // Read the current serving tail without statting the directory while the owner is
+            // held. Preserve the cold discovery path if this writer has no known tail yet.
+            let wal = self.write_ahead_log_store();
+            wal_sequence = wal.known_last_sequence(shard_id)
+                .unwrap_or_else(|| wal.stats_without_rescan(shard_id).last_sequence);
         }
         if index_log_sequence == u64::MAX {
             index_log_sequence = self.index_log_store.stats_without_rescan(shard_id).last_sequence;

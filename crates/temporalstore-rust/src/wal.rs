@@ -5869,6 +5869,8 @@ impl LocalWriteAheadLogStore {
     /// piece's length there, under the lock every append needs, cost a stat per sealed piece per
     /// tick.
     pub fn stats_without_rescan(&self, shard_id: ShardId) -> WriteAheadLogStats {
+        #[cfg(test)]
+        STATS_WITHOUT_RESCAN_CALLS.with(|calls| calls.set(calls.get() + 1));
         // The directory's time is read BEFORE the lock, so the one stat a tick pays is not paid
         // while appends wait. A change landing between this read and the lock is caught one call
         // later: it moved the time, so the next call no longer matches whatever this one keeps.
@@ -19142,3 +19144,13 @@ mod dead_piece_source_lease_tests;
 #[cfg(test)]
 #[path = "wal/dump_cold_capture_tests.rs"]
 mod dump_cold_capture_tests;
+
+#[cfg(test)]
+thread_local! {
+    static STATS_WITHOUT_RESCAN_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn stats_without_rescan_calls_for_test() -> u64 {
+    STATS_WITHOUT_RESCAN_CALLS.with(std::cell::Cell::get)
+}
