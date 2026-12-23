@@ -208,7 +208,8 @@ async fn cache_upload_repairs_an_omitted_value_on_one_rpc() {
         key: format!("empty-{index}"),
         value: Bytes::new(),
         ttl_ms: None,
-        inline: false,
+        // Empty rows need no fragment under either offer flag.
+        inline: index % 2 == 0,
     }));
     // Exercise repair of the last legal index in the supplied-row table.
     rows.push(CacheUploadRow {
