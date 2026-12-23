@@ -242,9 +242,16 @@ mod tests {
     }
 
     fn source(root: &Path) -> (TemporalEngine, [String; 3]) {
+        source_with_wal_background(root, true)
+    }
+
+    fn source_with_wal_background(root: &Path, background: bool) -> (TemporalEngine, [String; 3]) {
         let engine = TemporalEngine::with_local_dirs(
             16 << 20, root.join("cache"), root.join("blocks"), root.join("indexes"),
         );
+        if !background {
+            engine.write_ahead_log_store().disable_background_flush_for_test();
+        }
         assert!(engine.load_shard_with(crate::control::LoadShardRequest {
             shard_id: 1, table_name: "selected-record".into(), shard_uri: "local://selected-record/1".into(),
             start_routing_bucket: 0, end_routing_bucket: 63, readonly: false,
@@ -407,7 +414,9 @@ mod tests {
     }
 
     fn resident_source(root: &Path) -> (TemporalEngine, [String; 3]) {
-        let (engine, keys) = source(root);
+        // This fixture drives its own WAL barrier. A background writer may otherwise
+        // race the nonblocking capture before the test can examine the chosen frame.
+        let (engine, keys) = source_with_wal_background(root, false);
         assert!(engine.set_config(crate::control::SetConfigRequest {
             shard_id: 1,
             config: crate::control::Config { version: 2, async_storage: true, ..Default::default() },
@@ -421,6 +430,7 @@ mod tests {
             command: Command::HashSet { key: keys[1].clone(), field: "field".into(), value: vec![45; 64] },
         }).status.ok);
         engine.write_ahead_log_store().flush(1).unwrap();
+        assert!(!engine.write_ahead_log_store().background_flush_started_for_test());
         engine.refresh_wal_retention_floor(1).unwrap();
         (engine, keys)
     }
