@@ -639,10 +639,17 @@ impl ShardRegistrations {
     }
 
     fn remove(&mut self, key: &BlockKey) -> Option<Registration> {
-        let at = self.part_of(key);
-        let removed = self.parts[at].remove(key);
+        let removed = self.detach(key);
         if let Some(location) = &removed {
             untrack_location(self.owner, self.shard, location);
+        }
+        removed
+    }
+
+    fn detach(&mut self, key: &BlockKey) -> Option<Registration> {
+        let at = self.part_of(key);
+        let removed = self.parts[at].remove(key);
+        if removed.is_some() {
             self.len -= 1;
         }
         if let (Some(_), Some(counts)) = (&removed, self.folded_counts.as_mut()) {
@@ -1309,9 +1316,47 @@ pub(super) fn retire_unchanged_registrations(
         Some(Err(_)) => return,
         None => None,
     };
-    apply_unchanged_registrations(retirements, logical, |retirement| {
-        physical::retire(block_store, shard_id, retirement);
-    });
+    apply_unchanged_registrations(
+        retirements, logical,
+        |retirement| {
+            physical::retire(block_store, shard_id, retirement);
+            None
+        },
+        |location| untrack_location(owner, shard_id, &location),
+    );
+}
+
+/// A detached locator still contributes to the retention floor until its owner settles it.
+/// Create this outside the serving guard and settle it after the guard is released.
+pub(super) struct CheckpointRetirements<'a> {
+    blocks: &'a crate::block_store::BlockStore,
+    shard: ShardId,
+    detached: Vec<Registration>,
+}
+
+impl<'a> CheckpointRetirements<'a> {
+    pub(super) fn new(
+        blocks: &'a crate::block_store::BlockStore, shard: ShardId, max_chunk: usize,
+    ) -> Self {
+        Self { blocks, shard, detached: Vec::with_capacity(max_chunk) }
+    }
+
+    pub(super) fn settle(&mut self) {
+        let owner = self.blocks.store_id();
+        for location in self.detached.drain(..) {
+            untrack_location(owner, self.shard, &location);
+        }
+    }
+}
+
+impl Drop for CheckpointRetirements<'_> {
+    fn drop(&mut self) {
+        // Do not attempt another ledger operation during unwind. An unsettled count safely
+        // retains its source rather than crediting a removal that did not finish.
+        if !std::thread::panicking() {
+            self.settle();
+        }
+    }
 }
 
 /// Like retire_unchanged_registrations, but never blocks on the block store's logical-cell
@@ -1319,11 +1364,24 @@ pub(super) fn retire_unchanged_registrations(
 /// later dump, instead of extending whatever guard it holds for as long as the cell is held
 /// elsewhere. Mirrors the "never wait while owning a serving view" discipline the WAL writer's
 /// own dump-input capture already uses.
+#[cfg(test)]
 pub(super) fn try_retire_unchanged_registrations(
     block_store: &crate::block_store::BlockStore,
     shard_id: ShardId,
     retirements: &[RegistrationRetirement],
 ) -> bool {
+    let mut detached = CheckpointRetirements::new(block_store, shard_id, retirements.len());
+    let applied = try_detach_checkpoint_registrations(&mut detached, retirements);
+    detached.settle();
+    applied
+}
+
+pub(super) fn try_detach_checkpoint_registrations(
+    detached: &mut CheckpointRetirements<'_>,
+    retirements: &[RegistrationRetirement],
+) -> bool {
+    let block_store = detached.blocks;
+    let shard_id = detached.shard;
     let owner = block_store.store_id();
     let cell = logical_cell(owner, shard_id);
     let logical = match cell.as_ref().map(|cell| cell.try_lock()) {
@@ -1334,10 +1392,14 @@ pub(super) fn try_retire_unchanged_registrations(
     if retirements.iter().any(|r| matches!(&r.block, RetirementKey::Physical(_))) {
         // Admit both cells before changing either half of a mixed chunk.
         physical::try_with_retirement_cell(block_store, shard_id, |retire_physical| {
-            apply_unchanged_registrations(retirements, logical, retire_physical);
+            apply_unchanged_registrations(retirements, logical, retire_physical, |location| {
+                detached.detached.push(location);
+            });
         })
     } else {
-        apply_unchanged_registrations(retirements, logical, |_| {});
+        apply_unchanged_registrations(retirements, logical, |_| None, |location| {
+            detached.detached.push(location);
+        });
         true
     }
 }
@@ -1345,18 +1407,23 @@ pub(super) fn try_retire_unchanged_registrations(
 fn apply_unchanged_registrations(
     retirements: &[RegistrationRetirement],
     mut logical: Option<std::sync::MutexGuard<'_, ShardRegistrations>>,
-    mut retire_physical: impl FnMut(&RegistrationRetirement),
+    mut retire_physical: impl FnMut(&RegistrationRetirement) -> Option<Registration>,
+    mut after_detach: impl FnMut(Registration),
 ) {
     for retirement in retirements {
         let RetirementKey::Logical(block) = &retirement.block else {
-            retire_physical(retirement);
+            if let Some(location) = retire_physical(retirement) {
+                after_detach(location);
+            }
             continue;
         };
         let Some(entries) = logical.as_deref_mut() else { continue };
         let unchanged = entries.get(block)
             .is_some_and(|current| std::sync::Arc::ptr_eq(current, &retirement.location));
         if unchanged {
-            entries.remove(block);
+            if let Some(location) = entries.detach(block) {
+                after_detach(location);
+            }
             entries.release_empty_capacity();
         }
     }
