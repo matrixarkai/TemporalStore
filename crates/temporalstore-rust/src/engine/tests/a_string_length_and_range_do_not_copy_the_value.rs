@@ -294,19 +294,31 @@ mod probe {
 
     const OPS: usize = 16;
 
-    /// Bytes allocated per operation of `command(j)` over strings of `width` bytes already in the
-    /// cache (each is read once before the span, so the block is resident).
-    fn bytes_per_op(width: usize, command: impl Fn(usize) -> Command) -> f64 {
+    /// Bytes allocated per operation of `command(j)` over strings of `width` bytes.
+    fn bytes_per_op(width: usize, resident: bool, command: impl Fn(usize) -> Command) -> f64 {
         let dir = tempfile::tempdir().expect("tempdir");
         let engine = engine_on(dir.path());
-        for key in 0..OPS {
-            set(&engine, &format!("s{key}"), &vec![b'v'; width]);
-            run(
-                &engine,
-                Command::StringGet {
-                    key: format!("s{key}"),
-                },
-            );
+        for index in 0..OPS {
+            let key = format!("s{index}");
+            set(&engine, &key, &vec![b'v'; width]);
+            // Reads of physical slabs no longer populate the engine's resident tier.
+            engine.shards.with_state(1, |shard| {
+                let shard = shard.expect("the fixture shard is loaded");
+                let address = crate::engine::bucket_store::bucket_index_block_address(
+                    shard, "string", &key, None,
+                ).expect("the fixture stored a String");
+                let (start, end) = shard.routing_range();
+                let bucket = crate::engine::hashing::block_routing_bucket(&key, start, end);
+                let cache_key = crate::engine::read_block_key(1, &address, Some(bucket));
+                if resident {
+                    let frame = engine.block_store.read(&address).expect("read the fixture frame");
+                    engine.cache.put_memory_only(cache_key.clone(), frame);
+                    assert!(engine.cache.get_shared(&cache_key).expect("read the seeded cache").is_some());
+                } else {
+                    assert!(!crate::wal_record::is_wal_resident(address.block_slab_id()));
+                    assert!(!engine.cache.peek(&cache_key));
+                }
+            });
         }
         let commands: Vec<Command> = (0..OPS).map(|j| command(j)).collect();
         let probe = Probe::start();
@@ -329,7 +341,8 @@ mod probe {
         const SMALL: usize = 4 * 1024;
         const LARGE: usize = 256 * 1024;
         let slope = |command: &dyn Fn(usize) -> Command| {
-            (bytes_per_op(LARGE, command) - bytes_per_op(SMALL, command)) / (LARGE - SMALL) as f64
+            (bytes_per_op(LARGE, true, command) - bytes_per_op(SMALL, true, command))
+                / (LARGE - SMALL) as f64
         };
         let len = slope(&|j| Command::StringLen {
             key: format!("s{j}"),
@@ -355,6 +368,25 @@ mod probe {
         assert!(
             part <= 0.05,
             "a sixteen-byte GETRANGE allocated {part:.3} bytes per byte of value: it copied it"
+        );
+    }
+
+    #[test]
+    #[ignore = "measurement: run with --features alloc-probe --ignored"]
+    fn a_cold_range_does_not_copy_the_decoded_slab_payload() {
+        const SMALL: usize = 4 * 1024;
+        const LARGE: usize = 256 * 1024;
+        let command = |j| Command::StringGetRange {
+            key: format!("s{j}"),
+            start: 0,
+            end: 15,
+        };
+        let part = (bytes_per_op(LARGE, false, command) - bytes_per_op(SMALL, false, command))
+            / (LARGE - SMALL) as f64;
+        println!("cold GETRANGE bytes allocated per byte of value: {part:.3}");
+        assert!(
+            part <= 1.1,
+            "cold GETRANGE allocated {part:.3} bytes per value byte before returning its slice"
         );
     }
 }
