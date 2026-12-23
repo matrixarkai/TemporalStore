@@ -973,22 +973,8 @@ impl AscendingCursor {
 /// One block of a run of feature points, held between them.
 struct HeldFeatureBlock {
     address: ElementEntry,
-    bytes: FeatureBlockBytes,
+    bytes: super::BlockReadBytes,
     cursor: HeldFeatureCursor,
-}
-
-enum FeatureBlockBytes {
-    Shared(std::sync::Arc<[u8]>),
-    Owned(Vec<u8>),
-}
-
-impl FeatureBlockBytes {
-    fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Shared(bytes) => bytes,
-            Self::Owned(bytes) => bytes,
-        }
-    }
 }
 
 enum HeldFeatureCursor {
@@ -1037,30 +1023,8 @@ impl FeatureRangeReader {
         let held_here = self.held.as_ref().is_some_and(|held| held.address == *address);
         if !held_here {
             let cache_key = self.keys.key(shard_id, address, routing_bucket);
-            let cached = crate::alloc_probe::in_class(
-                crate::alloc_probe::AllocClass::CacheRead,
-                || cache.get_shared(&cache_key),
-            );
-            let bytes = if let Ok(Some(frame)) = cached {
-                FeatureBlockBytes::Shared(super::select_shared_block_value(frame, identity)?)
-            } else if super::refills_engine_cache(address) {
-                let frame = super::read_block_frame_shared_after_cache_miss(
-                    cache, block_store, shard_id, address, identity, cache_key,
-                )?;
-                FeatureBlockBytes::Shared(super::select_shared_block_value(frame, identity)?)
-            } else {
-                // A slab read has already allocated its payload. Only WAL-backed
-                // misses are promoted into the resident cache and need shared bytes.
-                let frame =
-                    super::read_block_frame_from_storage(block_store, shard_id, address, identity)?;
-                let value = super::select_block_value_slice(&frame, identity)?;
-                let frame = if std::ptr::eq(value, frame.as_slice()) {
-                    frame
-                } else {
-                    value.to_vec()
-                };
-                FeatureBlockBytes::Owned(frame)
-            };
+            let bytes =
+                super::read_block_for_slice(cache, block_store, shard_id, address, identity, cache_key)?;
             self.held = Some(HeldFeatureBlock {
                 address: address.clone(),
                 bytes,

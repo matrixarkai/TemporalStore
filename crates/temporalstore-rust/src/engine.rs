@@ -342,7 +342,7 @@ use self::bucket_dump_io::*;
 use self::control_state_block::*;
 use self::sequence_row_value::*;
 use self::bucket_dump_codec::*;
-use self::bucket_store::{read_bucket_index_value, read_bucket_index_value_shared, bucket_index_element_name_block_addresses};
+use self::bucket_store::{read_bucket_index_value, read_bucket_index_string_range, bucket_index_element_name_block_addresses};
 use self::state::*;
 use crate::block_store::BlockAppendRecord;
 // FOR `set` ON A SLOT. A migrated series map's writer records a point through the write
@@ -11078,6 +11078,52 @@ fn read_block_shared_keyed(
         cache, block_store, shard_id, address, identity, cache_key,
     )?;
     select_shared_block_value(frame, identity)
+}
+
+enum BlockReadBytes {
+    Shared(Arc<[u8]>),
+    Owned(Vec<u8>),
+}
+
+impl BlockReadBytes {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Shared(bytes) => bytes,
+            Self::Owned(bytes) => bytes,
+        }
+    }
+}
+
+fn read_block_for_slice(
+    cache: &MultiLayerCache,
+    block_store: &BlockStore,
+    shard_id: ShardId,
+    address: &ElementEntry,
+    identity: BlockIdentity<'_>,
+    cache_key: CacheKey,
+) -> Option<BlockReadBytes> {
+    let cached = crate::alloc_probe::in_class(
+        crate::alloc_probe::AllocClass::CacheRead,
+        || cache.get_shared(&cache_key),
+    );
+    if let Ok(Some(frame)) = cached {
+        return select_shared_block_value(frame, identity).map(BlockReadBytes::Shared);
+    }
+    if refills_engine_cache(address) {
+        let frame = read_block_frame_shared_after_cache_miss(
+            cache, block_store, shard_id, address, identity, cache_key,
+        )?;
+        return select_shared_block_value(frame, identity).map(BlockReadBytes::Shared);
+    }
+    // A physical slab read already owns its payload. A reader that only borrows
+    // a slice can retain that allocation directly.
+    let frame = read_block_frame_from_storage(block_store, shard_id, address, identity)?;
+    let value = select_block_value_slice(&frame, identity)?;
+    if std::ptr::eq(value, frame.as_slice()) {
+        Some(BlockReadBytes::Owned(frame))
+    } else {
+        Some(BlockReadBytes::Owned(value.to_vec()))
+    }
 }
 
 struct SharedBlockRead<'a> {
