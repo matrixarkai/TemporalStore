@@ -213,13 +213,18 @@ class TableFeastClient(TemporalStoreClient):
         if len(windows) == 1 and type(self._table) is _DirectGrpcCommands:
             return [self._decode_aggregate_value(self._table.execute(next(commands(windows))))]
 
+        routed_read = (
+            self._table.routed_shared_feature_aggregate
+            if getattr(type(self._table), "routed_shared_feature_aggregate", None) is not None else None
+        )
         shared_read = (
             self._table.shared_feature_aggregate
             if getattr(type(self._table), "shared_feature_aggregate", None) is not None else None
         )
         shared_request = getattr(pb, "SharedFeatureAggregateRequest", None)
         if (
-            len(windows) > 1 and shared_read is not None and shared_request is not None
+            len(windows) > 1 and (shared_read is not None or routed_read is not None)
+            and shared_request is not None
             and getattr(self._table, "_shared_aggregate_supported", None) is not False
         ):
             key, kind, start_ms, end_ms, aggregator, count = windows[0]
@@ -255,10 +260,14 @@ class TableFeastClient(TemporalStoreClient):
                         request.keys.window.end_ms = end_ms
                         if count is not None:
                             request.keys.window.count = count
-                    responses = (
-                        shared_read(request, len(group))
-                        if request.ByteSize() <= self.max_batch_request_bytes else None
-                    )
+                    responses = None
+                    if request.ByteSize() <= self.max_batch_request_bytes:
+                        if routed_read is not None:
+                            response = routed_read(request)
+                            if response is not None:
+                                responses = _validated_batch_responses(response, len(group))
+                        else:
+                            responses = shared_read(request, len(group))
                     if responses is None:
                         if getattr(self._table, "_shared_aggregate_supported", None) is False:
                             result.extend(self._read_aggregate_commands(commands(windows[start:])))

@@ -166,12 +166,12 @@ class CommandClient:
         request = encode_wrapped_hash_write(shard_id, key, field, nested_field, payload, ttl_ms)
         return self._raw_batch_call(False)(request, timeout=self._timeout)
 
-    def shared_feature_aggregate(self, request):
+    def shared_feature_aggregate(self, request, *, timeout_seconds=None):
         call = getattr(self._service, "BatchFeatureAggregate", None)
         if call is None or getattr(self, "_shared_aggregate_supported", None) is False:
             return None
         try:
-            return call(request, timeout=self._timeout)
+            return call(request, timeout=self._timeout if timeout_seconds is None else timeout_seconds)
         except grpc.RpcError as error:
             if error.code() != grpc.StatusCode.UNIMPLEMENTED:
                 raise

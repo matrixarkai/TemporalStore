@@ -20,6 +20,45 @@ def get(key):
 
 
 class TableClientTest(unittest.TestCase):
+    def test_shared_aggregate_routes_same_shard_and_falls_back_on_stale_or_split_route(self):
+        first = Shard(73, "a", (), 17, "a")
+        second = Shard(74, "b", (), 18, "b")
+        topology = TableTopology("ns", "table", 1, 73, 2, (first, second))
+        left, right = {
+            topology.shard_for_key(str(key)).shard_id: str(key)
+            for key in range(64)
+        }.values()
+        request = commands.SharedFeatureAggregateRequest(shard_id=9, load_version=2, aggregator="sum")
+        request.windows.key = left
+        request.windows.windows.add(start_ms=1, end_ms=10, count=0)
+        reply = commands.BatchExecuteResponse(status=commands.Status(ok=True))
+
+        with TableClient(Mock(), "ns", "table") as client:
+            with (
+                patch.object(client, "_current_topology", return_value=topology),
+                patch.object(client, "_channel_for") as channel_for,
+                patch.object(client, "_invalidate_route") as invalidate,
+            ):
+                rpc = channel_for.return_value.shared_feature_aggregate
+                rpc.return_value = reply
+                self.assertIs(client.routed_shared_feature_aggregate(request), reply)
+                routed = rpc.call_args.args[0]
+                owner = topology.shard_for_key(left)
+                self.assertEqual((routed.shard_id, routed.load_version), (owner.shard_id, owner.load_version))
+                self.assertEqual(routed.windows, request.windows)
+                self.assertEqual((request.shard_id, request.load_version), (9, 2))
+
+                rpc.return_value = commands.BatchExecuteResponse(
+                    status=commands.Status(code="load_version_mismatch"),
+                )
+                self.assertIsNone(client.routed_shared_feature_aggregate(request))
+                invalidate.assert_called_once_with(topology)
+
+                rpc.reset_mock()
+                request.keys.keys.extend((left, right))
+                self.assertIsNone(client.routed_shared_feature_aggregate(request))
+                rpc.assert_not_called()
+
     def test_shared_hash_writes_keep_ttl_and_fall_back_only_before_dispatch(self):
         compact_calls = []
         timestamp_calls = []
