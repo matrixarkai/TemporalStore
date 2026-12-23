@@ -1065,3 +1065,300 @@ fn quiet_round_cost_probe_100k() {
         }
     }
 }
+
+/// THE PRODUCTION-CAPPED DUMP ROUND, ISOLATED: settles at 100,000 keys (the settle loop lifts
+/// the cap only to clear its own huge initial backlog fast -- see `settled_with`'s own comment),
+/// takes a stats snapshot, dirties exactly 500 NEW keys (more than the 200-bucket cap so the cap
+/// actually bites), runs exactly ONE round with the shipped default options (cap = 200), and
+/// prints the DELTA in per-stage timing across that one round only -- not a cumulative figure
+/// that could include the uncapped settling rounds.
+#[test]
+#[ignore = "a measurement, not a guard: run with --ignored --nocapture"]
+fn one_capped_dump_round_isolated_at_100k() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = settled_with(dir.path(), 100_000);
+    let pre = runtime.storage_manager_pressure_snapshot_with_phase_details(
+        1, &StorageManagerOptions::default(), false, false,
+    ).0;
+    println!(
+        "CAPPED ROUND ISOLATED: before dirtying, dirty_bucket_count={} undumped_wal_records={}",
+        pre.dirty_bucket_count, pre.undumped_wal_records
+    );
+    for i in 0..2000 {
+        let response = runtime.engine().execute(crate::types::ExecuteRequest {
+            shard_id: 1,
+            command: crate::types::Command::StringSet {
+                key: format!("key-{i}"),
+                value: vec![(i % 256) as u8; 96],
+            },
+        });
+        assert!(response.status.ok);
+    }
+    let mid = runtime.storage_manager_pressure_snapshot_with_phase_details(
+        1, &StorageManagerOptions::default(), false, false,
+    ).0;
+    println!(
+        "CAPPED ROUND ISOLATED: after dirtying 2000 keys, dirty_bucket_count={} undumped_wal_records={}",
+        mid.dirty_bucket_count, mid.undumped_wal_records
+    );
+    // Forces the gate open (the record-count gate is WAL_DUMP_RECORD_TRIGGER_OFF and the byte
+    // gate is 128 MiB by production default, neither of which 2,000 small records reaches) while
+    // LEAVING max_dump_buckets_per_round at its production default (200) -- this isolates the
+    // capped dump's own cost from the separate question of when the gate opens in practice.
+    let gate_open_options = StorageManagerOptions {
+        min_undumped_wal_records: 1,
+        min_undumped_wal_bytes: 1,
+        ..StorageManagerOptions::default()
+    };
+    for round_num in 0..30 {
+        let before_timing: std::collections::HashMap<_, _> = runtime
+            .stats()
+            .storage_manager_stage_timing
+            .iter()
+            .map(|(name, timing)| (name.clone(), (timing.total_us, timing.rounds_executed)))
+            .collect();
+        let started = std::time::Instant::now();
+        let report = runtime.run_storage_manager_once_with_report_details(
+            1, gate_open_options.clone(), false,
+        );
+        let elapsed = started.elapsed();
+        assert!(report.status.ok, "{:?}", report.status);
+        let dump_fired = runtime
+            .stats()
+            .storage_manager_stage_timing
+            .get("reclaim_wal")
+            .map(|t| t.rounds_executed)
+            .unwrap_or(0)
+            > before_timing.get("reclaim_wal").map(|(_, r)| *r).unwrap_or(0);
+        println!(
+            "CAPPED ROUND ISOLATED: round {round_num} wall time {:.3} ms, dump_fired={dump_fired}",
+            elapsed.as_secs_f64() * 1000.0
+        );
+        if dump_fired {
+            for (name, timing) in &runtime.stats().storage_manager_stage_timing {
+                let (before_us, before_rounds) = before_timing.get(name).copied().unwrap_or((0, 0));
+                let delta_us = timing.total_us.saturating_sub(before_us);
+                let delta_rounds = timing.rounds_executed.saturating_sub(before_rounds);
+                if delta_rounds > 0 {
+                    println!(
+                        "CAPPED ROUND ISOLATED: round {round_num} stage {name} delta {delta_us} us over {delta_rounds} round(s)"
+                    );
+                }
+            }
+            let post = runtime.storage_manager_pressure_snapshot_with_phase_details(
+                1, &StorageManagerOptions::default(), false, false,
+            ).0;
+            println!(
+                "CAPPED ROUND ISOLATED: after dump round {round_num}, dirty_bucket_count={} undumped_wal_records={}",
+                post.dirty_bucket_count, post.undumped_wal_records
+            );
+            break;
+        }
+    }
+}
+
+#[test]
+#[ignore = "a measurement, not a guard: run with --ignored --nocapture"]
+fn one_capped_dump_round_isolated_at_300k() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = settled_with(dir.path(), 300_000);
+    let pre = runtime.storage_manager_pressure_snapshot_with_phase_details(
+        1, &StorageManagerOptions::default(), false, false,
+    ).0;
+    println!(
+        "CAPPED ROUND ISOLATED: before dirtying, dirty_bucket_count={} undumped_wal_records={}",
+        pre.dirty_bucket_count, pre.undumped_wal_records
+    );
+    for i in 0..2000 {
+        let response = runtime.engine().execute(crate::types::ExecuteRequest {
+            shard_id: 1,
+            command: crate::types::Command::StringSet {
+                key: format!("key-{i}"),
+                value: vec![(i % 256) as u8; 96],
+            },
+        });
+        assert!(response.status.ok);
+    }
+    let mid = runtime.storage_manager_pressure_snapshot_with_phase_details(
+        1, &StorageManagerOptions::default(), false, false,
+    ).0;
+    println!(
+        "CAPPED ROUND ISOLATED: after dirtying 2000 keys, dirty_bucket_count={} undumped_wal_records={}",
+        mid.dirty_bucket_count, mid.undumped_wal_records
+    );
+    // Forces the gate open (the record-count gate is WAL_DUMP_RECORD_TRIGGER_OFF and the byte
+    // gate is 128 MiB by production default, neither of which 2,000 small records reaches) while
+    // LEAVING max_dump_buckets_per_round at its production default (200) -- this isolates the
+    // capped dump's own cost from the separate question of when the gate opens in practice.
+    let gate_open_options = StorageManagerOptions {
+        min_undumped_wal_records: 1,
+        min_undumped_wal_bytes: 1,
+        ..StorageManagerOptions::default()
+    };
+    for round_num in 0..30 {
+        let before_timing: std::collections::HashMap<_, _> = runtime
+            .stats()
+            .storage_manager_stage_timing
+            .iter()
+            .map(|(name, timing)| (name.clone(), (timing.total_us, timing.rounds_executed)))
+            .collect();
+        let started = std::time::Instant::now();
+        let report = runtime.run_storage_manager_once_with_report_details(
+            1, gate_open_options.clone(), false,
+        );
+        let elapsed = started.elapsed();
+        assert!(report.status.ok, "{:?}", report.status);
+        let dump_fired = runtime
+            .stats()
+            .storage_manager_stage_timing
+            .get("reclaim_wal")
+            .map(|t| t.rounds_executed)
+            .unwrap_or(0)
+            > before_timing.get("reclaim_wal").map(|(_, r)| *r).unwrap_or(0);
+        println!(
+            "CAPPED ROUND ISOLATED: round {round_num} wall time {:.3} ms, dump_fired={dump_fired}",
+            elapsed.as_secs_f64() * 1000.0
+        );
+        if dump_fired {
+            for (name, timing) in &runtime.stats().storage_manager_stage_timing {
+                let (before_us, before_rounds) = before_timing.get(name).copied().unwrap_or((0, 0));
+                let delta_us = timing.total_us.saturating_sub(before_us);
+                let delta_rounds = timing.rounds_executed.saturating_sub(before_rounds);
+                if delta_rounds > 0 {
+                    println!(
+                        "CAPPED ROUND ISOLATED: round {round_num} stage {name} delta {delta_us} us over {delta_rounds} round(s)"
+                    );
+                }
+            }
+            let post = runtime.storage_manager_pressure_snapshot_with_phase_details(
+                1, &StorageManagerOptions::default(), false, false,
+            ).0;
+            println!(
+                "CAPPED ROUND ISOLATED: after dump round {round_num}, dirty_bucket_count={} undumped_wal_records={}",
+                post.dirty_bucket_count, post.undumped_wal_records
+            );
+            break;
+        }
+    }
+}
+
+/// THE PRODUCTION-CAPPED reclaim_index ROUND, ISOLATED, AT 100,000 KEYS: same shape as the dump
+/// probe above -- settle, dirty keys, run production-default rounds until index_gc actually
+/// fires, and print that one round's delta only.
+#[test]
+#[ignore = "a measurement, not a guard: run with --ignored --nocapture"]
+fn one_capped_index_gc_round_isolated_at_100k() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = settled_with(dir.path(), 100_000);
+    for i in 0..2000 {
+        let response = runtime.engine().execute(crate::types::ExecuteRequest {
+            shard_id: 1,
+            command: crate::types::Command::StringSet {
+                key: format!("key-{i}"),
+                value: vec![(i % 256) as u8; 96],
+            },
+        });
+        assert!(response.status.ok);
+    }
+    for round_num in 0..60 {
+        let before_timing: std::collections::HashMap<_, _> = runtime
+            .stats()
+            .storage_manager_stage_timing
+            .iter()
+            .map(|(name, timing)| (name.clone(), (timing.total_us, timing.rounds_executed)))
+            .collect();
+        let started = std::time::Instant::now();
+        let report = runtime.run_storage_manager_once_with_report_details(
+            1, StorageManagerOptions::default(), false,
+        );
+        let elapsed = started.elapsed();
+        assert!(report.status.ok, "{:?}", report.status);
+        let fired = runtime
+            .stats()
+            .storage_manager_stage_timing
+            .get("reclaim_index")
+            .map(|t| t.rounds_executed)
+            .unwrap_or(0)
+            > before_timing.get("reclaim_index").map(|(_, r)| *r).unwrap_or(0);
+        println!(
+            "INDEX_GC ROUND ISOLATED: round {round_num} wall time {:.3} ms, fired={fired}",
+            elapsed.as_secs_f64() * 1000.0
+        );
+        if fired {
+            for (name, timing) in &runtime.stats().storage_manager_stage_timing {
+                let (before_us, before_rounds) = before_timing.get(name).copied().unwrap_or((0, 0));
+                let delta_us = timing.total_us.saturating_sub(before_us);
+                let delta_rounds = timing.rounds_executed.saturating_sub(before_rounds);
+                if delta_rounds > 0 {
+                    println!(
+                        "INDEX_GC ROUND ISOLATED: round {round_num} stage {name} delta {delta_us} us over {delta_rounds} round(s)"
+                    );
+                }
+            }
+            break;
+        }
+    }
+}
+
+/// THE PRODUCTION compact_pages ROUND, FORCED OPEN, AT 100,000 KEYS: overwrites 2,000 EXISTING
+/// keys (not new ones) to orphan their old blocks and create real reclaimable garbage, then
+/// forces the space-utility gate always-due (threshold=0) while leaving the round-size cap at
+/// its own default, and loops production-default rounds until compact_pages actually fires.
+#[test]
+#[ignore = "a measurement, not a guard: run with --ignored --nocapture"]
+fn one_capped_compact_round_isolated_at_100k() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = settled_with(dir.path(), 100_000);
+    for i in 0..2000 {
+        let response = runtime.engine().execute(crate::types::ExecuteRequest {
+            shard_id: 1,
+            command: crate::types::Command::StringSet {
+                key: format!("key-{i}"),
+                value: vec![((i + 1) % 256) as u8; 96],
+            },
+        });
+        assert!(response.status.ok);
+    }
+    let gate_open_options = StorageManagerOptions {
+        compaction_space_utility_threshold_basis_points: 0,
+        ..StorageManagerOptions::default()
+    };
+    for round_num in 0..60 {
+        let before_timing: std::collections::HashMap<_, _> = runtime
+            .stats()
+            .storage_manager_stage_timing
+            .iter()
+            .map(|(name, timing)| (name.clone(), (timing.total_us, timing.rounds_executed)))
+            .collect();
+        let started = std::time::Instant::now();
+        let report = runtime.run_storage_manager_once_with_report_details(
+            1, gate_open_options.clone(), false,
+        );
+        let elapsed = started.elapsed();
+        assert!(report.status.ok, "{:?}", report.status);
+        let fired = runtime
+            .stats()
+            .storage_manager_stage_timing
+            .get("compact_pages")
+            .map(|t| t.rounds_executed)
+            .unwrap_or(0)
+            > before_timing.get("compact_pages").map(|(_, r)| *r).unwrap_or(0);
+        println!(
+            "COMPACT ROUND ISOLATED: round {round_num} wall time {:.3} ms, fired={fired}",
+            elapsed.as_secs_f64() * 1000.0
+        );
+        if fired {
+            for (name, timing) in &runtime.stats().storage_manager_stage_timing {
+                let (before_us, before_rounds) = before_timing.get(name).copied().unwrap_or((0, 0));
+                let delta_us = timing.total_us.saturating_sub(before_us);
+                let delta_rounds = timing.rounds_executed.saturating_sub(before_rounds);
+                if delta_rounds > 0 {
+                    println!(
+                        "COMPACT ROUND ISOLATED: round {round_num} stage {name} delta {delta_us} us over {delta_rounds} round(s)"
+                    );
+                }
+            }
+            break;
+        }
+    }
+}
