@@ -3234,6 +3234,40 @@ class OnlineStoreTest(unittest.TestCase):
                                 self.assertEqual(actual.SerializeToString(deterministic=True),
                                                  expected.SerializeToString(deterministic=True))
 
+    def test_packed_projection_columns_preserve_values_and_roll_back(self):
+        from types import SimpleNamespace
+        from google.protobuf.message import DecodeError
+        from google.protobuf.timestamp_pb2 import Timestamp
+        from feast.protos.feast.serving.ServingService_pb2 import GetOnlineFeaturesResponse
+        from feast.protos.feast.types.Value_pb2 import Value
+        from feast_temporalstore_command import projected_response
+
+        table = SimpleNamespace(name="stats", projection=SimpleNamespace(
+            name="stats", name_alias=None, name_to_use=lambda: "stats",
+        ))
+        stamp = Timestamp(seconds=1720000000).SerializeToString()
+        little = Value(int64_val=-7).SerializeToString() + b"\xa0\x06\x01"
+        long = Value(bytes_val=b"x" * 512).SerializeToString()
+        rows = [[little, stamp], [long, stamp], [None, stamp]]
+        indexes = [list(range(1, 128, 2)), [0], list(range(2, 128, 2))]
+        module = projected_response
+
+        def build(rows, response):
+            module.populate_projected_response(rows, [0, 1], ["f"], indexes, response, True, table, 128)
+
+        actual = GetOnlineFeaturesResponse()
+        build(rows, actual)
+        expected = GetOnlineFeaturesResponse()
+        append_values = module._append_projected_values
+        with mock.patch.object(module, "_append_projected_values",
+                               side_effect=lambda v, s, p, **_: append_values(v, s, p, pack_small=False)):
+            build(rows, expected)
+        wire = actual.SerializeToString(deterministic=True)
+        self.assertEqual(wire, expected.SerializeToString(deterministic=True))
+        with self.assertRaises(DecodeError):
+            build([[b"\xff", stamp], *rows[1:]], actual)
+        self.assertEqual(actual.SerializeToString(deterministic=True), wire)
+
     def test_projected_response_matches_feast_ttl_statuses(self):
         from datetime import datetime, timedelta, timezone
         from types import SimpleNamespace
