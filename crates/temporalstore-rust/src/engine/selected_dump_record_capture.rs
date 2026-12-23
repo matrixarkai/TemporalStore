@@ -211,8 +211,9 @@ impl RetainedStringDumpCapture {
         engine.finish_completing_dump_records(CompletingDumpCapture {
             shard_id, owner: &owner, publication: &publication, captured_growth: &growth,
             manifest: &manifest, captured_wal_floor, image_wal_anchor: Some(anchor),
-            empty_owners: &empty_owners, bucket_dumps: records, bulk_capture: false, mark_items_dumped,
-        })?;
+            empty_owners: &empty_owners, bucket_dumps: records, retirements: Vec::new(),
+            bulk_capture: false, mark_items_dumped,
+        }, dump_phases)?;
         // The proof and its original retention remain alive through the durable tail above.
         drop(proof);
         drop(retention);

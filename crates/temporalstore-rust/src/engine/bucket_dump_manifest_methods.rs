@@ -85,6 +85,7 @@ struct CompletingDumpCapture<'a> {
     image_wal_anchor: Option<u64>,
     empty_owners: &'a qualified_empty_owners::Prepared,
     bucket_dumps: Vec<crate::index_log::BucketDump>,
+    retirements: Vec<block_in_wal::RegistrationRetirement>,
     bulk_capture: bool,
     mark_items_dumped: bool,
 }
@@ -1455,12 +1456,17 @@ impl TemporalEngine {
             );
         }
         drop(retained_export_slabs);
-        dump_phases.enter("dump: retirement under the shard write lock");
-        #[cfg(test)]
-        super::writer_stall_probe::set_phase("dump: retirement under the shard write lock");
-        self.finish_checkpoint_wal_retirements(
-            shard_id, &publication, wal_sequence, retirements,
-        );
+        let retirements = if completion.is_some() {
+            retirements
+        } else {
+            dump_phases.enter("dump: retirement under the shard write lock");
+            #[cfg(test)]
+            super::writer_stall_probe::set_phase("dump: retirement under the shard write lock");
+            self.finish_checkpoint_wal_retirements(
+                shard_id, &publication, wal_sequence, retirements,
+            );
+            Vec::new()
+        };
         // The manifest is durable from here, so this shard's log is dumped up to its current
         // durable length. Marked AFTER the write and behind its `?`, never before: a watermark
         // that ran ahead of the manifest would let a restart mid-dump skip records the failed
@@ -1481,8 +1487,8 @@ impl TemporalEngine {
                 shard_id, owner: &owner, publication: &publication,
                 captured_growth: &captured_growth, manifest: &manifest,
                 captured_wal_floor, image_wal_anchor, empty_owners: &empty_owners,
-                bucket_dumps, bulk_capture, mark_items_dumped,
-            })?;
+                bucket_dumps, retirements, bulk_capture, mark_items_dumped,
+            }, &mut dump_phases)?;
 
         }
         Ok(manifest)
@@ -1574,10 +1580,12 @@ impl TemporalEngine {
         pages.and(wal)
     }
 
-    fn finish_completing_dump_records(&self, capture: CompletingDumpCapture<'_>) -> Result<(), Status> {
+    fn finish_completing_dump_records(
+        &self, capture: CompletingDumpCapture<'_>, dump_phases: &mut DumpPhases,
+    ) -> Result<(), Status> {
         let CompletingDumpCapture { shard_id, owner, publication, captured_growth, manifest,
             captured_wal_floor, image_wal_anchor, empty_owners, bucket_dumps,
-            bulk_capture, mark_items_dumped } = capture;
+            retirements, bulk_capture, mark_items_dumped } = capture;
         let wal_sequence = image_wal_anchor.unwrap_or(0);
         // THE BUCKET RECORDS FIRST, THEN THE CLEAR. They are built from the captured copy and do not
         // depend on the clear. A failed append now leaves the buckets dirty, so the dump fails and
@@ -1727,7 +1735,21 @@ impl TemporalEngine {
             }).map_err(|err| Status::error("slot_dump_failed", format!(
                 "dumped frontier could not be recorded in the index log: {err}"
             )))?;
-            if published.is_none() {
+            if let Some((sequence, completed)) = published {
+                // Capture alone does not install a recovery image. Only this publication's
+                // durable bucket records and frontier can release their source registrations.
+                if sequence > 0 && bucket_records_durable && !retirements.is_empty() {
+                    dump_phases.enter("dump: retirement under the shard write lock");
+                    #[cfg(test)]
+                    super::writer_stall_probe::set_phase("dump: retirement under the shard write lock");
+                    self.finish_checkpoint_wal_retirements(
+                        shard_id, &completed, image_wal_anchor.unwrap_or(0), retirements,
+                    );
+                    dump_phases.enter("after the dump (rest of the round)");
+                    #[cfg(test)]
+                    super::writer_stall_probe::set_phase("after the dump (rest of the round)");
+                }
+            } else {
                 // Preserve the old conservative record path after an unrelated publication;
                 // it must not confer a new owner/root authority from the old capture.
                 self.index_log_store.set_dumped_wal_sequence(shard_id, wal_sequence, frontier.index_log_sequence)

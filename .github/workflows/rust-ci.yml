@@ -1992,6 +1992,22 @@ jobs:
           done
           test "$count" -eq 8
 
+      - name: cargo test (durable frontier before Dump retirement, hard gate)
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          logdir=$(mktemp -d)
+          trap 'rm -rf -- "$logdir"' EXIT
+          n=0
+          for t in engine::tests::reclaim_dump::failed_dump_publication_keeps_registration_retirements_pending engine::tests::reclaim_dump::durable_dump_retires_deleted_objects_but_keeps_live_frames_and_tombstones engine::tests::reclaim_dump::dump_registration_retirement_keeps_concurrent_writes_and_refused_publications engine::tests::reclaim_dump::dump_registration_retirement_keeps_frames_in_released_buckets
+          do
+            log="$logdir/$n.log"
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee "$log"
+            test "$(grep -Fxc "test $t ... ok" "$log")" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log")" -eq 1
+            n=$((n + 1))
+          done
+          test "$n" -eq 4
       - name: Retain Dump commit request controls
         if: always()
         uses: actions/upload-artifact@v4
