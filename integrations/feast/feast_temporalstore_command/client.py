@@ -89,6 +89,8 @@ def decode_bytes(value: Union[None, str, Sequence[int]]) -> Optional[bytes]:
 
 
 def _required_binary(value: Any) -> bytes:
+    if type(value) is bytes:
+        return value
     decoded = decode_bytes(value)
     if decoded is None:
         raise TypeError("required byte payload is null")
