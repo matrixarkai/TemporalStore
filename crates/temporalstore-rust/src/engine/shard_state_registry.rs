@@ -586,7 +586,11 @@ mod tests {
                 let (hold, holds, inside, stop) =
                     (Arc::clone(&hold), Arc::clone(&holds), Arc::clone(&inside), Arc::clone(&stop));
                 std::thread::spawn(move || {
-                    while !stop.load(Ordering::Acquire) {
+                    // Bound each trial even if the plain lock repeatedly bypasses the writer.
+                    for _ in 0..64 {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
                         hold(&holds, &inside);
                     }
                 })
