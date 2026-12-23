@@ -7926,27 +7926,77 @@ pub(crate) fn execute_on_shard(
             let source_event_key = context_event_key(tenant_hash, node_hash);
             mutated |= drop_if_expired(cache, shard_id, shard, &source_event_key);
             let source_limit = context_limit(max_source_events);
-            let mut selected = shard
+            // BOUNDED TO THE FIRST `source_limit` QUALIFYING EVENTS, PLUS THEIR WHOLE TIE GROUP,
+            // NOT THE WHOLE WINDOW. `context_event_time_range` walks the timeline in ascending
+            // `timeline_key` order, which is ascending `event_time_ms` with ties broken by
+            // `event_id_hash % CONTEXT_TIMELINE_FANOUT` -- NOT by raw `event_id_hash`, which is
+            // what the final sort below breaks ties by. Those two tie-break orders can disagree
+            // (a larger raw hash can still reduce to a smaller value mod the fanout), so stopping
+            // the instant `source_limit` qualifying events are collected could drop one that
+            // belongs ahead of one already kept, and keep one that belongs behind it, whenever a
+            // whole millisecond's worth of events straddles the cutoff.
+            //
+            // So the scan keeps going, once the count is reached, until `event_time_ms` strictly
+            // exceeds the boundary event's own time -- collecting that WHOLE tied millisecond,
+            // however many events it holds. Every event at a smaller time is already in by then
+            // (the walk is monotonic), every event at the boundary time is now in too, and
+            // anything strictly later always sorts after all of those regardless of hash, so it
+            // can never have been selected by the unbounded scan either. The final sort+truncate
+            // below therefore answers exactly what the unbounded scan would have.
+            //
+            // `truncated_source_events` still has to answer the question honestly: is there a
+            // qualifying event the window held that this did not keep. Reaching the limit and
+            // finishing the tied millisecond does not answer that on its own -- a window with
+            // many MORE distinct, un-tied milliseconds after the cutoff would otherwise be
+            // reported as not truncated, which is wrong. So once past the boundary, the scan
+            // keeps looking, but only for ONE more qualifying event: the moment it finds one (or
+            // the window ends), it has its answer and stops -- it never needs to find all of them.
+            let (mut selected, truncated_beyond_boundary) = shard
                 .context_events()
                 .get(&*context_event_key(tenant_hash, node_hash))
                 .map(|_series| {
-                    context_event_time_range(
+                    let mut collected = Vec::new();
+                    let mut boundary_time_ms: Option<u64> = None;
+                    let mut truncated_beyond_boundary = false;
+                    for (timeline_key, address) in context_event_time_range(
                         shard,
                         &context_event_key(tenant_hash, node_hash),
                         source_start_ms,
                         source_end_ms,
-                    )
-                    .filter_map(|(timeline_key, address)| {
-                        read_context_value_cold::<ContextEvent>(block_store, timeline_key, address)
-                    })
-                    .filter(|event| {
-                        event.confidence >= min_confidence && event.importance >= min_importance
-                    })
-                    .collect::<Vec<_>>()
+                    ) {
+                        let event_time_ms = timeline_key / CONTEXT_TIMELINE_FANOUT;
+                        if boundary_time_ms.is_some_and(|boundary| event_time_ms > boundary) {
+                            let qualifies = read_context_value_cold::<ContextEvent>(
+                                block_store,
+                                timeline_key,
+                                address,
+                            )
+                            .is_some_and(|event| {
+                                event.confidence >= min_confidence && event.importance >= min_importance
+                            });
+                            if qualifies {
+                                truncated_beyond_boundary = true;
+                                break;
+                            }
+                            continue;
+                        }
+                        let Some(event) =
+                            read_context_value_cold::<ContextEvent>(block_store, timeline_key, address)
+                        else {
+                            continue;
+                        };
+                        if event.confidence >= min_confidence && event.importance >= min_importance {
+                            collected.push(event);
+                            if boundary_time_ms.is_none() && collected.len() >= source_limit {
+                                boundary_time_ms = Some(event_time_ms);
+                            }
+                        }
+                    }
+                    (collected, truncated_beyond_boundary)
                 })
                 .unwrap_or_default();
             selected.sort_by_key(|event| (event.event_time_ms, event.event_id_hash));
-            let truncated = selected.len() > source_limit;
+            let truncated = truncated_beyond_boundary || selected.len() > source_limit;
             selected.truncate(source_limit);
             if selected.is_empty() {
                 CommandResponse::ContextCompressionEvents {
