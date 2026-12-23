@@ -47,7 +47,7 @@ use crate::types::{Command, ExecuteRequest};
 const KEYS: usize = 400;
 const VALUE_LEN: usize = 1024;
 
-/// Halving prefixes, so each slab keeps live blocks while accumulating different dead space.
+/// Halving prefixes leave the original slab with both live blocks and dead space.
 const REWRITE_ROUNDS: &[usize] = &[KEYS, KEYS / 2, KEYS / 4, KEYS / 8];
 
 fn key_of(index: usize) -> String {
@@ -80,9 +80,6 @@ fn ppm(numerator: u64, denominator: u64) -> u64 {
 
 #[test]
 fn the_write_window_closes_at_compaction() {
-    // The shipped slab target is a GiB; this fixture's few hundred KB never crosses it, so
-    // everything would land on one slab and no candidate could ever be drainable.
-    let _target = crate::storage_config::slab_target_scope_for_test(8 * 1024);
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = TemporalEngine::with_local_dirs(
         64 * 1024 * 1024,
@@ -112,6 +109,11 @@ fn the_write_window_closes_at_compaction() {
                 },
             });
             assert!(response.status.ok, "round {round} write {index}: {:?}", response.status);
+        }
+        if round == 0 {
+            // The fixture is smaller than the automatic slab-roll threshold. Seal the
+            // initial shard slab before the rewrites so the planner can drain it.
+            engine.block_store.roll_slab_for_shard(1).expect("seal initial shard slab");
         }
     }
 
