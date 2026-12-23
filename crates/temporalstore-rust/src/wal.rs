@@ -8648,22 +8648,35 @@ fn append_record_locked_observed_on(
     let mut bytes = std::mem::take(&mut inner.encode_scratch);
     #[cfg(test)]
     shard_writer_phase("encode", record.shard_id);
+    let binary = crate::log_framing::binary_frame_enabled();
+    let borrowed = if cfg!(target_os = "linux") && binary && !sync && observation.is_none()
+        && !crate::served_storage::is_served(path.as_path())
+    {
+        crate::wal_proto::borrow_raw_binary_frame(record)
+            .map_err(|err| WriteAheadLogError::Corruption(format!("engine wal record encode failed: {err}")))?
+    } else {
+        None
+    };
     // Binary frames can reuse their output even when compression determines the final length.
     // Line frames still require escaped payload bytes and retain their existing encoder.
-    if crate::log_framing::binary_frame_enabled() {
-        if let Err(err) = crate::wal_proto::encode_binary_frame_into(record, &mut bytes) {
-            recycle_encode_scratch(inner, bytes);
-            return Err(WriteAheadLogError::Corruption(format!(
-                "engine wal record encode failed: {err}"
-            )));
+    if borrowed.is_none() {
+        if binary {
+            if let Err(err) = crate::wal_proto::encode_binary_frame_into(record, &mut bytes) {
+                recycle_encode_scratch(inner, bytes);
+                return Err(WriteAheadLogError::Corruption(format!(
+                    "engine wal record encode failed: {err}"
+                )));
+            }
+        } else {
+            let payload = encode_wal_payload(record)?;
+            crate::log_framing::encode_record_into(&payload, &mut bytes);
         }
-    } else {
-        let payload = encode_wal_payload(record)?;
-        crate::log_framing::encode_record_into(&payload, &mut bytes);
     }
+    let logical_len = borrowed.as_ref().map_or(bytes.len(), |frame| frame.len());
     // Binary frames can span footer slots. Only a short remainder that cannot hold the
     // packed header is padded; delimited and already occupied layouts retain their old path.
     let mut close_block_and_advance: Option<(u64, Vec<u8>)> = None;
+    let mut pack_header_len = None;
     if shard_uses_blocks(inner, record.shard_id, &path)? {
         let (_, header_len) = cached_wal_base(inner, record.shard_id)?;
         if offset >= header_len {
@@ -8680,11 +8693,12 @@ fn append_record_locked_observed_on(
             // When the slot is already occupied the block simply does not get a footer. Readers
             // fall back to walking it, which is correct and only unoptimised.
             let slot_is_free = relative <= data_end;
-            if relative + bytes.len() as u64 > data_end && slot_is_free {
-                let packable = bytes.first() == Some(&crate::log_framing::FRAME_MAGIC_V3)
-                    && u32::try_from(bytes.len()).is_ok();
+            if relative + logical_len as u64 > data_end && slot_is_free {
+                let packable = (borrowed.is_some()
+                    || bytes.first() == Some(&crate::log_framing::FRAME_MAGIC_V3))
+                    && u32::try_from(logical_len).is_ok();
                 if packable && data_end - relative > packed_frames::HEADER_BYTES as u64 {
-                    bytes = packed_frames::pack(&bytes, offset, header_len, record.sequence);
+                    pack_header_len = Some(header_len);
                 } else {
                     // Close after the last complete record before moving past a short tail.
                     let (last_offset, last_sequence) = inner
@@ -8701,8 +8715,8 @@ fn append_record_locked_observed_on(
                     );
                     close_block_and_advance = Some((header_len + block_footer_at(index), slot));
                     offset = header_len + (index + 1) * WAL_BLOCK_BYTES;
-                    if packable && bytes.len() as u64 > WAL_BLOCK_BYTES - WAL_BLOCK_FOOTER_BYTES {
-                        bytes = packed_frames::pack(&bytes, offset, header_len, record.sequence);
+                    if packable && logical_len as u64 > WAL_BLOCK_BYTES - WAL_BLOCK_FOOTER_BYTES {
+                        pack_header_len = Some(header_len);
                     }
                 }
             }
@@ -8736,9 +8750,41 @@ fn append_record_locked_observed_on(
             &mut opened
         }
     };
+    let vectored = pack_header_len
+        .map(|header_len| packed_frames::WriteLayout::new(offset, header_len, logical_len))
+        .filter(|layout| {
+            !sync && observation.is_none() && layout.supports_vectored()
+                && file.local_file_mut().is_some()
+        });
+    let size = if let Some(layout) = vectored {
+        layout.physical_len() as u64
+    } else {
+        if let Some(frame) = borrowed.as_ref() {
+            bytes.clear();
+            bytes.reserve(logical_len);
+            for part in frame.parts() {
+                bytes.extend_from_slice(part);
+            }
+        }
+        if let Some(header_len) = pack_header_len {
+            packed_frames::pack_in_place(&mut bytes, offset, header_len, record.sequence);
+        }
+        bytes.len() as u64
+    };
+    let write_frame = |file: &mut StorageFile| match vectored {
+        Some(layout) => {
+            let local = file.local_file_mut().expect("vectored writes use a local WAL");
+            if let Some(frame) = borrowed.as_ref() {
+                layout.write_parts(local, frame.parts(), record.sequence)
+            } else {
+                layout.write_vectored(local, &bytes, record.sequence)
+            }
+        }
+        None => file.write_all(&bytes),
+    };
     let mut original_proof = None;
     if prealloc {
-        let needed = offset.saturating_add(bytes.len() as u64);
+        let needed = offset.saturating_add(size);
         // The batch carries the length it already knows. Nothing else can change it while the
         // append lock and the `inner` lock are both held, and the batch updates its copy below
         // whenever it grows the file -- so asking the filesystem again would be a syscall to
@@ -8779,7 +8825,7 @@ fn append_record_locked_observed_on(
             file.write_all(slot)?;
         }
         file.seek(SeekFrom::Start(offset))?;
-        file.write_all(&bytes)?;
+        write_frame(file)?;
     } else {
         if let Some((at, slot)) = close_block_and_advance.as_ref() {
             // The remaining data bytes must exist even on append-only storage.
@@ -8789,9 +8835,9 @@ fn append_record_locked_observed_on(
         }
         if observation.is_some() {
             original_proof = file.write_all_at_with_proof(&bytes, offset)?;
-            file.seek(SeekFrom::Start(offset + bytes.len() as u64))?;
+            file.seek(SeekFrom::Start(offset + size))?;
         } else {
-            file.write_all(&bytes)?;
+            write_frame(file)?;
         }
     }
     if inner
@@ -8831,7 +8877,7 @@ fn append_record_locked_observed_on(
     // preallocation the file's length is the reservation, not the records, so the record end is
     // where this write stopped.
     let persistent_bytes = if prealloc {
-        offset.saturating_add(bytes.len() as u64)
+        offset.saturating_add(size)
     } else {
         file.metadata()?.len()
     };
@@ -8841,7 +8887,7 @@ fn append_record_locked_observed_on(
         .verified_len_by_shard
         .insert(record.shard_id, persistent_bytes);
     inner.stats.writes += 1;
-    inner.stats.bytes_written += bytes.len() as u64;
+    inner.stats.bytes_written += size;
     inner.stats.persistent_bytes = persistent_bytes;
     if sync {
         // EVERY path that makes a record durable records it per shard, not just flush() and the
@@ -8854,7 +8900,6 @@ fn append_record_locked_observed_on(
             .or_default();
         *durable_sequence = (*durable_sequence).max(record.sequence);
     }
-    let size = bytes.len() as u64;
     if let Some(observation) = observation {
         *observation = original_proof;
     }
@@ -9519,7 +9564,6 @@ fn encode_block_footer(
     last_record_sequence: u64,
     block_crc: u32,
 ) -> Vec<u8> {
-    use prost::Message;
     let footer = crate::storage_descriptor::BlockFooter {
         magic: WAL_BLOCK_FOOTER_MAGIC,
         version: 2,
@@ -9539,8 +9583,13 @@ fn encode_block_footer(
 
 // Version two authenticates continuation metadata and stores a backward distance rather
 // than a file offset, so prefix reclaim can copy a packed record without changing it.
-fn encode_partial_block_footer(index: u64, back: u64, left: u32, sequence: u64) -> Vec<u8> {
-    encode_block_footer_message(&crate::storage_descriptor::BlockFooter {
+fn encode_partial_block_footer(
+    index: u64,
+    back: u64,
+    left: u32,
+    sequence: u64,
+) -> [u8; WAL_BLOCK_FOOTER_BYTES as usize] {
+    encode_block_footer_slot(&crate::storage_descriptor::BlockFooter {
         magic: WAL_BLOCK_FOOTER_MAGIC,
         version: 2,
         timestamp_ms: current_time_ms(),
@@ -9554,27 +9603,29 @@ fn encode_partial_block_footer(index: u64, back: u64, left: u32, sequence: u64) 
 }
 
 fn encode_block_footer_message(footer: &crate::storage_descriptor::BlockFooter) -> Vec<u8> {
+    encode_block_footer_slot(footer).to_vec()
+}
+
+fn encode_block_footer_slot(
+    footer: &crate::storage_descriptor::BlockFooter,
+) -> [u8; WAL_BLOCK_FOOTER_BYTES as usize] {
     use prost::Message;
-    let message = footer.encode_to_vec();
+    let message_len = footer.encoded_len();
+    let mut slot = [0; WAL_BLOCK_FOOTER_BYTES as usize];
+    let checksum_at = slot.len() - 4;
     assert!(
-        message.len() as u64 + 2 + 4 <= WAL_BLOCK_FOOTER_BYTES,
-        "a block footer must fit its slot: {} + 6 > {}",
-        message.len(),
-        WAL_BLOCK_FOOTER_BYTES
+        message_len + 2 <= checksum_at,
+        "a block footer must fit its slot: {message_len} + 6 > {}",
+        slot.len()
     );
-    // The slot says how long the message is, because the slot is a FIXED size and the message is
-    // not. Padding the message out to the slot and handing the whole thing to a decoder does not
-    // work: a trailing zero byte reads as field number 0, which is not a legal field, so every
-    // padded footer fails to decode and reads as absent. That failure is silent and total -- the
-    // footers were being written correctly and nothing could see any of them.
-    let mut slot = Vec::with_capacity(WAL_BLOCK_FOOTER_BYTES as usize);
-    slot.extend_from_slice(&(message.len() as u16).to_le_bytes());
-    slot.extend_from_slice(&message);
-    slot.resize(WAL_BLOCK_FOOTER_BYTES as usize, 0);
+    // The length prefix keeps the zero padding outside the protobuf message.
+    slot[..2].copy_from_slice(&(message_len as u16).to_le_bytes());
+    footer
+        .encode(&mut &mut slot[2..2 + message_len])
+        .expect("the footer's encoded length was checked");
     if footer.version == 2 {
-        let crc = crate::checksum::crc32c(&slot[..slot.len() - 4]);
-        let end = slot.len();
-        slot[end - 4..].copy_from_slice(&crc.to_le_bytes());
+        let crc = crate::checksum::crc32c(&slot[..checksum_at]);
+        slot[checksum_at..].copy_from_slice(&crc.to_le_bytes());
     }
     slot
 }
