@@ -455,6 +455,7 @@ fn what_one_live_item_count_costs_at_one_hundred_thousand_keys() {
 /// that floor is already in the dump a reload starts from. So a store reopened after a collection
 /// must read exactly what it read before the collection, key for key -- the pieces it gave back
 /// were never needed to rebuild it.
+#[cfg(unix)]
 #[test]
 fn a_reload_after_the_index_collection_reads_what_it_read_before() {
     const KEYS: usize = 256;
@@ -472,6 +473,15 @@ fn a_reload_after_the_index_collection_reads_what_it_read_before() {
     };
     let (before, after_collection, log_after) = {
         let engine = open(dir.path());
+        assert!(engine.set_config(crate::control::SetConfigRequest {
+            shard_id: 1,
+            config: crate::control::Config {
+                version: 2,
+                async_storage: false,
+                ..Default::default()
+            },
+        }).ok);
+        let _placement = crate::engine::value_once_in_test(false);
         // Rounds of overwrites, each dumped, so the index log fills sealed pieces whose records
         // newer ones supersede, and the whole log ends below the floor.
         let mut round = 0u8;
@@ -492,17 +502,24 @@ fn a_reload_after_the_index_collection_reads_what_it_read_before() {
         let log_before = engine.index_log_store.log_len_bytes(1);
         let request = StorageLifecycleRequest { shard_id: 1, ..Default::default() };
         let mut log_after = log_before;
+        let mut last_skip = String::new();
         for _ in 0..64 {
-            crate::engine::with_periodic_index_gc_bytes_threshold_for_test(0, || {
-                engine.apply_periodic_index_gc(request.clone(), None, 200)
-            });
+            // Drive pending prefix work the same way as the storage manager.
+            if engine.resume_periodic_index_prefix(1, 200, &[], &[]).unwrap().is_none() {
+                let report = crate::engine::with_periodic_index_gc_bytes_threshold_for_test(0, || {
+                    crate::engine::with_periodic_index_gc_trigger_for_test(10_000, || {
+                        engine.apply_periodic_index_gc(request.clone(), None, 200)
+                    })
+                });
+                last_skip = report.skipped_reason;
+            }
             log_after = engine.index_log_store.log_len_bytes(1);
             if log_after < log_before {
                 break;
             }
         }
         // CONTROL: the collection really gave pieces back, or the comparison below proves nothing.
-        assert!(log_after < log_before, "the collection removed nothing: {log_before} B before and after");
+        assert!(log_after < log_before, "the collection removed nothing: {log_before} B before and after ({last_skip})");
         (before, read_all(&engine), log_after)
     };
     assert_eq!(after_collection, before, "the collection changed what the live store reads");
