@@ -3425,6 +3425,10 @@ impl DataNodeRuntime {
             .batch_hash_multi_get_compact_protobuf(request)
     }
 
+    pub fn batch_hash_multi_get_bitmap_protobuf(&self, request: BatchHashMultiGetRequest) -> Vec<u8> {
+        self.inner.engine.batch_hash_multi_get_bitmap_protobuf(request)
+    }
+
     /// Write one shared field projection to many hashes.
     ///
     /// The data-only path moves one shared schema through every row. Duplicate

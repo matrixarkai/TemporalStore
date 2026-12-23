@@ -45,6 +45,58 @@ class TableFeastClientTest(unittest.TestCase):
         with self.assertRaisesRegex(TemporalStoreCommandError, "read 0: shard offline"):
             _DirectHttpCommands._iter_decoded_projection(response.SerializeToString(), 1)
 
+    def test_bitmap_projection_preserves_empty_and_missing_cells(self):
+        from feast_temporalstore_command.client import TemporalStoreCommandError
+        from feast_temporalstore_command.table_client import _decode_bitmap_projection
+
+        pb = temporalstore_sdk.commands
+        if not hasattr(pb, "BitmapHashProjectionResponse"):
+            self.skipTest("bitmap projection requires the new command schema")
+        response = pb.BitmapHashProjectionResponse(status=pb.Status(ok=True))
+        row = response.rows.add(presence=b"\x05", values=[b"", b"\x00\xff"])
+        self.assertEqual(
+            _decode_bitmap_projection(response.SerializeToString(), 1, 3),
+            [[b"", None, b"\x00\xff"]],
+        )
+        for presence in (b"", b"\x01", b"\x81"):
+            with self.subTest(presence=presence):
+                row.presence = presence
+                with self.assertRaisesRegex(TemporalStoreCommandError, "invalid projection presence bitmap"):
+                    _decode_bitmap_projection(response.SerializeToString(), 1, 3)
+        response.errors.add(index=0, status=pb.Status(code="offline", message="shard offline"))
+        with self.assertRaisesRegex(TemporalStoreCommandError, "read 0: shard offline"):
+            _decode_bitmap_projection(response.SerializeToString(), 1, 3)
+
+    def test_direct_grpc_async_reuses_expanded_projection_when_bitmap_is_unimplemented(self):
+        import grpc
+        from feast_temporalstore_command.table_client import DirectGrpcFeastClient
+        from temporalstore_sdk.cache_wire import HashRead
+
+        pb = temporalstore_sdk.commands
+        commands = [HashRead("first", ("field",)), HashRead("second", ("field",))]
+        client = DirectGrpcFeastClient("localhost", 17202, 1, 4)
+        self.addCleanup(client.close)
+        sdk = client._table._client
+
+        class Unsupported(grpc.RpcError):
+            def code(self):
+                return grpc.StatusCode.UNIMPLEMENTED
+
+        response = pb.BatchExecuteResponse(status=pb.Status(ok=True))
+        for value in (b"", b"abc"):
+            response.responses.add(status=pb.Status(ok=True), values=[value], values_present=b"\x01")
+
+        with patch.object(sdk, "_bitmap_projection") as bitmap, patch.object(
+            type(sdk), "batch_project_wire_async", new_callable=AsyncMock, return_value=response,
+        ) as expanded:
+            bitmap.future.return_value.add_done_callback.side_effect = lambda callback: callback(None)
+            bitmap.future.return_value.result.side_effect = Unsupported()
+            for _ in range(2):
+                self.assertEqual(asyncio.run(client._table.batch_project_async(commands)), response.responses)
+            bitmap.future.assert_called_once()
+            self.assertEqual(expanded.await_count, 2)
+            self.assertIn("timeout_seconds", expanded.await_args_list[0].kwargs)
+
     def test_projection_streaming_uses_the_same_byte_limit_as_transport(self):
         self.client.max_batch_commands = 4
         keys = ["first", "clé", "third"]

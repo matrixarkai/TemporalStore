@@ -1078,7 +1078,15 @@ impl TemporalEngine {
         &self,
         request: BatchHashMultiGetRequest,
     ) -> Vec<u8> {
-        use crate::hash_lane_wire::{push_get_errors, push_get_row, push_get_status};
+        self.encode_shared_hash_projection(request, false)
+    }
+
+    pub fn batch_hash_multi_get_bitmap_protobuf(&self, request: BatchHashMultiGetRequest) -> Vec<u8> {
+        self.encode_shared_hash_projection(request, true)
+    }
+
+    fn encode_shared_hash_projection(&self, request: BatchHashMultiGetRequest, bitmap: bool) -> Vec<u8> {
+        use crate::hash_lane_wire::{push_bitmap_get_row, push_get_errors, push_get_row, push_get_status};
         let field_count = request.fields.len();
         let row_count = request.keys.len();
         let capacity = row_count
@@ -1089,10 +1097,20 @@ impl TemporalEngine {
 
         let mut errors = Vec::new();
         let visited = self.visit_batch_hash_multi_get(request, |index, result| match result {
-            Ok(values) => push_get_row(&mut body, values.len(), |cell| values.value_at(cell)),
+            Ok(values) => {
+                if bitmap {
+                    push_bitmap_get_row(&mut body, values.len(), |cell| values.value_at(cell));
+                } else {
+                    push_get_row(&mut body, values.len(), |cell| values.value_at(cell));
+                }
+            }
             Err(status) => {
                 errors.push(BatchHashMultiGetError { index, status });
-                push_get_row(&mut body, field_count, |_| None);
+                if bitmap {
+                    push_bitmap_get_row(&mut body, field_count, |_| None);
+                } else {
+                    push_get_row(&mut body, field_count, |_| None);
+                }
             }
         });
         if let Err(status) = visited {
