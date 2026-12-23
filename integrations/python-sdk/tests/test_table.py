@@ -20,14 +20,11 @@ def get(key):
 
 
 class TableClientTest(unittest.TestCase):
-    def test_shared_aggregate_routes_same_shard_and_falls_back_on_stale_or_split_route(self):
+    def test_shared_aggregate_routes_same_shard_and_falls_back_on_stale_route(self):
         first = Shard(73, "a", (), 17, "a")
         second = Shard(74, "b", (), 18, "b")
         topology = TableTopology("ns", "table", 1, 73, 2, (first, second))
-        left, right = {
-            topology.shard_for_key(str(key)).shard_id: str(key)
-            for key in range(64)
-        }.values()
+        left = "a"
         request = commands.SharedFeatureAggregateRequest(shard_id=9, load_version=2, aggregator="sum")
         request.windows.key = left
         request.windows.windows.add(start_ms=1, end_ms=10, count=0)
@@ -54,10 +51,64 @@ class TableClientTest(unittest.TestCase):
                 self.assertIsNone(client.routed_shared_feature_aggregate(request))
                 invalidate.assert_called_once_with(topology)
 
-                rpc.reset_mock()
-                request.keys.keys.extend((left, right))
+    def test_indexed_aggregate_splits_across_shards_and_preserves_order(self):
+        dispatch = Barrier(2, timeout=5)
+        received = {}
+
+        class Receiver(TemporalStoreServiceServicer):
+            def BatchFeatureAggregate(self, request, context):
+                received[request.shard_id] = request
+                dispatch.wait()
+                if request.aggregator == "stale" and request.shard_id == 74:
+                    return commands.BatchExecuteResponse(status=commands.Status(code="load_version_mismatch"))
+                if request.WhichOneof("projection") == "keys":
+                    starts = [request.keys.window.start_ms] * len(request.keys.keys)
+                else:
+                    starts = [request.indexed.windows[window].start_ms for window in request.indexed.rows[1::2]]
+                return commands.BatchExecuteResponse(status=commands.Status(ok=True), responses=[
+                    commands.CommandResponse(
+                        status=commands.Status(ok=True),
+                        count=100 * request.shard_id + start,
+                    )
+                    for start in starts
+                ])
+
+        with ExitStack() as stack:
+            workers = stack.enter_context(ThreadPoolExecutor(max_workers=2))
+            server = grpc.server(workers)
+            add_TemporalStoreServiceServicer_to_server(Receiver(), server)
+            port = server.add_insecure_port("127.0.0.1:0")
+            endpoint = f"127.0.0.1:{port}"
+            server.start()
+            stack.callback(lambda: server.stop(0).wait())
+            first = Shard(73, endpoint, (), 17, endpoint)
+            second = Shard(74, endpoint, (), 18, endpoint)
+            topology = TableTopology("ns", "table", 1, 73, 2, (first, second))
+            keys = {topology.shard_for_key(str(i)).shard_id: str(i) for i in range(64)}
+            request = commands.SharedFeatureAggregateRequest(aggregator="sum")
+            request.indexed.keys.extend((keys[73], keys[74]))
+            request.indexed.windows.add(start_ms=4, end_ms=10)
+            request.indexed.windows.add(start_ms=8, end_ms=10, count=0)
+            request.indexed.rows.extend((1, 1, 0, 0, 1, 0))
+            client = stack.enter_context(TableClient(Mock(), "ns", "table", parallel_reads=True))
+            stack.enter_context(patch.object(client, "_current_topology", return_value=topology))
+            answer = client.routed_shared_feature_aggregate(request)
+            self.assertTrue(answer.status.ok)
+            self.assertEqual([row.count for row in answer.responses], [7408, 7304, 7404])
+            self.assertEqual(list(received[73].indexed.keys), [keys[73]])
+            self.assertEqual(list(received[74].indexed.keys), [keys[74]])
+            self.assertEqual(received[73].load_version, 17)
+            self.assertEqual(received[74].load_version, 18)
+            self.assertTrue(received[74].indexed.windows[0].HasField("count"))
+            request.keys.keys.extend((keys[74], keys[73], keys[74]))
+            request.keys.window.start_ms = 2
+            answer = client.routed_shared_feature_aggregate(request)
+            self.assertEqual([row.count for row in answer.responses], [7402, 7302, 7402])
+            self.assertEqual(list(received[74].keys.keys), [keys[74], keys[74]])
+            request.aggregator = "stale"
+            with patch.object(client, "_invalidate_route") as invalidate:
                 self.assertIsNone(client.routed_shared_feature_aggregate(request))
-                rpc.assert_not_called()
+                invalidate.assert_called_once_with(topology)
 
     def test_shared_hash_writes_keep_ttl_and_fall_back_only_before_dispatch(self):
         compact_calls = []
