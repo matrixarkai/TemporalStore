@@ -14,6 +14,7 @@ type Reply = Result<v1::CacheUploadResponse, TonicStatus>;
 
 struct Row {
     insert: v1::cache_upload_frame::Insert,
+    inline: bool,
     value: Option<Vec<u8>>,
 }
 
@@ -36,51 +37,41 @@ fn validate_offer(offer: v1::cache_upload_request::Offer) -> Result<ValidatedOff
             return Err(TonicStatus::resource_exhausted("cache upload is too large"));
         }
     }
-    let mut inline = Vec::new();
-    let rows = offer.rows.into_iter().enumerate().map(|(index, row)| {
+    let rows = offer.rows.into_iter().map(|row| {
         let insert = row.insert.expect("validated row");
         let value = (insert.value_bytes == 0).then(Vec::new);
-        if row.inline_value && value.is_none() {
-            inline.push(index);
-        }
-        Row { insert, value }
+        Row { insert, inline: row.inline_value, value }
     }).collect();
-    Ok(ValidatedOffer { route, rows, inline })
+    Ok(ValidatedOffer { route, rows })
 }
 
 struct ValidatedOffer {
     route: v1::cache_upload_frame::Route,
     rows: Vec<Row>,
-    inline: Vec<usize>,
 }
 
-async fn receive_payloads(
+async fn receive_value(
     stream: &mut Streaming<v1::CacheUploadRequest>,
-    rows: &mut [Row],
-    positions: impl IntoIterator<Item = usize>,
-) -> Result<(), TonicStatus> {
+    index: usize,
+    length: usize,
+) -> Result<Vec<u8>, TonicStatus> {
     use v1::cache_upload_request::Part;
-    for index in positions {
-        let row = &mut rows[index];
-        let length = row.insert.value_bytes as usize;
-        let mut value = Vec::new();
-        while value.len() < length {
-            let Some(Part::Payload(payload)) = stream.message().await?.and_then(|frame| frame.part) else {
-                return Err(TonicStatus::invalid_argument("incomplete cache upload payload"));
-            };
-            if payload.row_index as usize != index
-                || payload.data.len() != (length - value.len()).min(CHUNK_BYTES)
-            {
-                return Err(TonicStatus::invalid_argument("invalid cache upload fragment"));
-            }
-            if value.is_empty() {
-                value.reserve_exact(length);
-            }
-            value.extend_from_slice(&payload.data);
+    let mut value = Vec::new();
+    while value.len() < length {
+        let Some(Part::Payload(payload)) = stream.message().await?.and_then(|frame| frame.part) else {
+            return Err(TonicStatus::invalid_argument("incomplete cache upload payload"));
+        };
+        if payload.row_index as usize != index
+            || payload.data.len() != (length - value.len()).min(CHUNK_BYTES)
+        {
+            return Err(TonicStatus::invalid_argument("invalid cache upload fragment"));
         }
-        row.value = Some(value);
+        if value.is_empty() {
+            value.reserve_exact(length);
+        }
+        value.extend_from_slice(&payload.data);
     }
-    Ok(())
+    Ok(value)
 }
 
 pub(super) async fn receive(
@@ -94,9 +85,11 @@ pub(super) async fn receive(
     else {
         return Err(TonicStatus::invalid_argument("missing cache upload offer"));
     };
-    let ValidatedOffer { route, mut rows, inline } = validate_offer(offer)?;
+    let ValidatedOffer { route, mut rows } = validate_offer(offer)?;
     let upload = crate::wal_proto::observe_cache_upload();
-    receive_payloads(&mut stream, &mut rows, inline).await?;
+    for (index, row) in rows.iter_mut().enumerate().filter(|(_, row)| row.inline && row.value.is_none()) {
+        row.value = Some(receive_value(&mut stream, index, row.insert.value_bytes as usize).await?);
+    }
     loop {
         let omitted: Vec<_> = rows.iter().enumerate()
             .filter_map(|(index, row)| row.value.is_none().then_some(index))
@@ -137,7 +130,10 @@ pub(super) async fn receive(
                 });
                 replies.send(Ok(v1::CacheUploadResponse { part: Some(part) })).await
                     .map_err(|_| TonicStatus::cancelled("cache upload response closed"))?;
-                receive_payloads(&mut stream, &mut rows, indexes).await?;
+                for index in indexes {
+                    let row = &mut rows[index];
+                    row.value = Some(receive_value(&mut stream, index, row.insert.value_bytes as usize).await?);
+                }
             }
         }
     }

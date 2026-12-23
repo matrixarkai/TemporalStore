@@ -2583,17 +2583,6 @@ mod tests {
                     ttl_ms: 60_000,
                 })),
             ),
-            // The trap the arm list documents: a zero TTL cannot round-trip through the modelled
-            // form, so it must go verbatim. If the borrowing encoder ever disagreed with
-            // `command_to_proto` about which arm this takes, this case is where it would show.
-            (
-                "string set ex, zero ttl goes verbatim",
-                record_with(Some(Command::StringSetEx {
-                    key: "key".to_string(),
-                    value: vec![1, 2],
-                    ttl_ms: 0,
-                })),
-            ),
             (
                 "hash set",
                 record_with(Some(Command::HashSet {
@@ -2905,6 +2894,22 @@ mod tests {
                 "reserved length disagrees with the message for {label}"
             );
         }
+    }
+
+    /// A zero TTL on `StringSetEx` has no protobuf form (it would read back as a write with no
+    /// expiry, which is not what it means), and the modelled encoder refuses it outright rather
+    /// than writing it some other way -- there is no verbatim/JSON fallback any more. This used
+    /// to be a case in `cases()` that round-tripped through that now-removed fallback; it
+    /// couldn't any more, so it's its own test asserting the refusal directly.
+    #[test]
+    fn a_zero_ttl_string_set_ex_is_refused_not_written_some_other_way() {
+        let record = record_with(Some(Command::StringSetEx {
+            key: "key".to_string(),
+            value: vec![1, 2],
+            ttl_ms: 0,
+        }));
+        assert!(record_parts(&record).is_err());
+        assert!(encode(&record).is_err());
     }
 
     /// And what it writes still decodes to the record that went in.
