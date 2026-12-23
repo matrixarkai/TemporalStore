@@ -815,3 +815,4 @@ mod a_temporal_aggregate_bucket_folds_under_its_own_op;
 #[path = "tests/a_repeated_uuid_on_a_plain_control_state_write_counts_once.rs"] mod a_repeated_uuid_on_a_plain_control_state_write_counts_once;
 #[path = "tests/a_distinct_member_list_and_pin_are_durable.rs"] mod a_distinct_member_list_and_pin_are_durable;
 #[path = "tests/a_manager_counter_question_sees_a_plain_increments_series.rs"] mod a_manager_counter_question_sees_a_plain_increments_series;
+#[path = "tests/a_context_compress_events_scan_is_bounded_not_the_whole_window.rs"] mod a_context_compress_events_scan_is_bounded_not_the_whole_window;
