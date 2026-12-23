@@ -1248,6 +1248,9 @@ pub(super) fn validate_command_preconditions(
         } => {
             validate_context_required(*tenant_hash != 0, "tenant_hash is required")?;
             validate_context_required(!predicates.is_empty(), "predicates are required")?;
+            if predicates.len() > CONTEXT_MAX_FILTER_VALUES {
+                return Err(Status::error("invalid_argument", "too many predicates"));
+            }
             validate_context_limit(*limit)?;
             for predicate in predicates {
                 validate_context_index_lookup(predicate)?;

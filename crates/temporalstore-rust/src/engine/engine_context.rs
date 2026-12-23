@@ -739,6 +739,9 @@ pub(super) fn validate_context_extracted_indexes(
         validate_context_timestamp(indexes.event_time_bucket_ms)?;
     }
     if !context_index_disabled(indexes, InternalContextIndex::Entity) {
+        if indexes.entity_hashes.len() > CONTEXT_MAX_FILTER_VALUES {
+            return Err(Status::error("invalid_argument", "too many entity_hashes"));
+        }
         for entity_hash in &indexes.entity_hashes {
             validate_context_required(*entity_hash != 0, "entity_hashes cannot contain zero")?;
         }
