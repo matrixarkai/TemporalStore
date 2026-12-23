@@ -110,6 +110,37 @@ impl Serialize for WalResidentBlock {
     }
 }
 
+fn serialize_wal_placements<S>(
+    placements: &BTreeMap<u64, WalResidentBlock>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    if serializer.is_human_readable() {
+        return placements.serialize(serializer);
+    }
+
+    // The checkpoint's Zstd frame compresses these repeated field names. With
+    // the names present, the level-1 matcher compresses the surrounding key and
+    // coordinate data better. Existing readers accept this map and the pair.
+    #[derive(Serialize)]
+    struct NamedPlacement {
+        log_id: u64,
+        sequence: u64,
+    }
+
+    serializer.collect_map(placements.iter().map(|(key, placement)| {
+        (
+            key,
+            NamedPlacement {
+                log_id: placement.log_id,
+                sequence: placement.sequence,
+            },
+        )
+    }))
+}
+
 #[cfg(test)]
 #[path = "wal_resident_wire_tests.rs"]
 mod wal_resident_wire_tests;
@@ -322,7 +353,7 @@ pub(super) struct ShardState {
     /// A stale entry costs a miss, never wrong bytes. The resolver reads the record at that log
     /// id and looks for the object inside it, so a reclaimed record or a superseded block simply
     /// is not found, and the read falls through exactly as it did before this existed.
-    #[serde(default)]
+    #[serde(default, serialize_with = "serialize_wal_placements")]
     pub(super) wal_resident_blocks: BTreeMap<u64, WalResidentBlock>,
     /// Routing buckets whose derived runtime flags may be stale, so a write can refresh the
     /// buckets it touched instead of sweeping the shard.
