@@ -5026,8 +5026,8 @@ impl LocalWriteAheadLogStore {
                     file.seek(SeekFrom::Start(physical)).map_err(&read_error)?;
                     #[cfg(test)]
                     let file = FramePayloadReadCounter { file, position: physical };
-                    // Keep one block buffer for this captured file. Adjacent records
-                    // reuse it; a gap discards prefetched bytes and seeks directly.
+                    // Reuse bytes already prefetched from this captured extent. A gap
+                    // beyond the buffer still seeks directly without scanning its bytes.
                     let mut reader = BufReader::with_capacity(WAL_BLOCK_BYTES as usize,
                         std::io::Read::take(file, holds - (log_id - base)));
                     loop {
@@ -5064,6 +5064,13 @@ impl LocalWriteAheadLogStore {
                         }
                         if next != record_end {
                             let buffered = reader.buffer().len();
+                            if let Some(gap) = next.checked_sub(record_end)
+                                .and_then(|gap| usize::try_from(gap).ok())
+                                .filter(|&gap| gap <= buffered)
+                            {
+                                reader.consume(gap);
+                                continue;
+                            }
                             reader.consume(buffered);
                             let bounded = reader.get_mut();
                             bounded.get_mut().seek(SeekFrom::Start(header + (next - base)))
