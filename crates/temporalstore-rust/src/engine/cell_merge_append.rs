@@ -17,11 +17,20 @@
 //! command is applied to, so a follower applying the committed entry and a restart replaying it
 //! reach the bytes the leader planned. The two runs differ in one step only: validation stops
 //! after the merge ([`PlanOutput::CountOnly`]) because the value it would encode is thrown away,
-//! execution encodes it. A plan is not carried from one to the other: the state it was made
-//! against can change between a command being validated and applied, and a replay has no
-//! validation to carry it from. Replay skips validation, so a plan that fails there is a
-//! state divergence, not a bad request: it writes nothing and answers a receipt of zeros, which
-//! is what landed.
+//! execution encodes it. Replay skips validation, so a plan that fails there is a state
+//! divergence, not a bad request: it writes nothing and answers a receipt of zeros, which is
+//! what landed.
+//!
+//! # WHAT VALIDATION LEAVES FOR EXECUTION
+//!
+//! The two runs would decode the same stored samples and merge the same request into them, which
+//! is most of what a merge write into a large sample costs, so validation leaves the merged cells
+//! (not the encoded values) in a slot of its thread and the next plan on that thread may take
+//! them. It does so only if the request is the same, the key and shard are the same, and every
+//! sample the plan read is still at the address it was read at: block addresses are not rewritten
+//! in place, so then the merge would read the same bytes and return the same cells. Anything else
+//! -- a state that changed between the two, a replay with nothing left, a plan over a few thousand
+//! cells -- merges again, as before. A plan is never carried past the next plan on its thread.
 //!
 //! # ONE ENGINE WRITE PER KEY
 //!
@@ -121,6 +130,17 @@ pub(super) fn plan_cell_merge(
 ) -> Result<CellMergePlan, Status> {
     if points.is_empty() {
         return Err(refuse(key, "a merge-reduce append needs at least one point"));
+    }
+    // The plan validation left for this very command, if it did and nothing it read has changed:
+    // execution takes up where the merge ended and only encodes. Any other plan, and any plan that
+    // does not hold, drops what was left and merges from the stored samples as it always has.
+    let carried = HANDOFF.with(|slot| slot.borrow_mut().take());
+    if let (PlanOutput::Values, Some(carried)) = (output, carried) {
+        if carried.holds(shard_id, key, routing_bucket, points, series) {
+            #[cfg(test)]
+            HANDOFF_HITS.with(|hits| hits.set(hits.get() + 1));
+            return finish(key, carried.merged, carried.created, carried.folded, output);
+        }
     }
     // Every read of a stored sample in this plan shares one key for the block it sits in.
     let mut block_keys = BlockKeys::new();
@@ -230,6 +250,22 @@ pub(super) fn plan_cell_merge(
         newest = Some(Rc::clone(&effective));
         merged.insert(timestamp_ms, (effective, cells));
     }
+    if output == PlanOutput::CountOnly {
+        leave_for_execution(shard_id, key, routing_bucket, points, series, merged, created, folded);
+        return Ok(CellMergePlan { points: Vec::new(), cells_created: created, cells_merged: folded });
+    }
+    finish(key, merged, created, folded, output)
+}
+
+/// What a plan returns once the merge is done: the counts, and for [`PlanOutput::Values`] the
+/// encoded value of each sample.
+fn finish(
+    key: &str,
+    merged: BTreeMap<u64, (Rc<CellHeader>, cell_set::FlatCells)>,
+    created: u64,
+    folded: u64,
+    output: PlanOutput,
+) -> Result<CellMergePlan, Status> {
     let mut planned = Vec::new();
     if output == PlanOutput::Values {
         planned.reserve_exact(merged.len());
@@ -241,4 +277,172 @@ pub(super) fn plan_cell_merge(
         }
     }
     Ok(CellMergePlan { points: planned, cells_created: created, cells_merged: folded })
+}
+
+// ------------------------------------------------------------------------------------------
+// The plan validation leaves for execution
+// ------------------------------------------------------------------------------------------
+
+/// The most cells a left-over plan may hold. A plan past it is not kept: execution merges again, as
+/// it did before a plan was left at all, so what a thread holds between the two is bounded.
+const HANDOFF_MAX_CELLS: usize = 16_384;
+
+/// What a plan read of the key's series: whether the key had one, the address of its newest sample,
+/// and the address at each timestamp the request touches. Block addresses are never rewritten in
+/// place, so the same addresses are the same bytes, and a sample that moved or was replaced shows as
+/// a different address.
+#[derive(PartialEq)]
+struct Witness {
+    present: bool,
+    newest: Option<(u64, crate::block_store::ElementEntry)>,
+    at: Vec<(u64, Option<crate::block_store::ElementEntry>)>,
+}
+
+impl Witness {
+    fn of(series: Option<&impl TimestampedSeries>, stamps: impl Iterator<Item = u64>) -> Witness {
+        Witness {
+            present: series.is_some(),
+            newest: series
+                .and_then(|s| s.range(..).next_back())
+                .map(|(timestamp_ms, entry)| (timestamp_ms, entry.clone())),
+            at: stamps.map(|at| (at, series.and_then(|s| s.get(at)).cloned())).collect(),
+        }
+    }
+}
+
+/// A plan validation made and execution may take: the merged cells of each timestamp and the counts,
+/// with everything they were made from.
+///
+/// WHY THIS IS THE SAME PLAN. The merge is a pure function of the request and the samples it reads.
+/// The request is held and compared whole, the samples are held as the addresses they were read at
+/// and compared with the series as it stands, and the shard and the key must be the same. When all
+/// of that holds the merge would read the same bytes and return the same cells, so reusing them
+/// cannot differ from planning again; when any of it differs the plan is dropped and execution
+/// merges for itself. It is not carried across a restart or a thread: it lives in a slot of the
+/// thread that validated, and the next plan on that thread takes it, kept or not.
+struct Handoff {
+    shard_id: ShardId,
+    key: String,
+    routing_bucket: u32,
+    points: Vec<FeaturePoint>,
+    witness: Witness,
+    merged: BTreeMap<u64, (Rc<CellHeader>, cell_set::FlatCells)>,
+    created: u64,
+    folded: u64,
+}
+
+impl Handoff {
+    fn holds(
+        &self,
+        shard_id: ShardId,
+        key: &str,
+        routing_bucket: u32,
+        points: &[FeaturePoint],
+        series: Option<&impl TimestampedSeries>,
+    ) -> bool {
+        self.shard_id == shard_id
+            && self.routing_bucket == routing_bucket
+            && self.key == key
+            && self.points == points
+            && self.witness == Witness::of(series, self.witness.at.iter().map(|(at, _)| *at))
+    }
+}
+
+thread_local! {
+    static HANDOFF: std::cell::RefCell<Option<Handoff>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Plans execution took from validation on this thread.
+    pub(super) static HANDOFF_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// While set, no plan is left, so every execution merges for itself.
+    pub(super) static HANDOFF_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[allow(clippy::too_many_arguments)]
+fn leave_for_execution(
+    shard_id: ShardId,
+    key: &str,
+    routing_bucket: u32,
+    points: &[FeaturePoint],
+    series: Option<&impl TimestampedSeries>,
+    merged: BTreeMap<u64, (Rc<CellHeader>, cell_set::FlatCells)>,
+    created: u64,
+    folded: u64,
+) {
+    #[cfg(test)]
+    if HANDOFF_OFF.with(|off| off.get()) {
+        return;
+    }
+    if merged.values().map(|(_, cells)| cells.len()).sum::<usize>() > HANDOFF_MAX_CELLS {
+        return;
+    }
+    let witness = Witness::of(series, merged.keys().copied());
+    let handoff = Handoff {
+        shard_id,
+        key: key.to_string(),
+        routing_bucket,
+        points: points.to_vec(),
+        witness,
+        merged,
+        created,
+        folded,
+    };
+    HANDOFF.with(|slot| *slot.borrow_mut() = Some(handoff));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::block_store::ElementEntry;
+
+    fn left(series: Option<&BTreeMap<u64, ElementEntry>>, points: &[FeaturePoint]) -> Handoff {
+        Handoff {
+            shard_id: 1,
+            key: "k".to_string(),
+            routing_bucket: 7,
+            points: points.to_vec(),
+            witness: Witness::of(series, [100u64].into_iter()),
+            merged: BTreeMap::new(),
+            created: 0,
+            folded: 0,
+        }
+    }
+
+    fn points() -> Vec<FeaturePoint> {
+        vec![FeaturePoint { timestamp_ms: 100, value: vec![1, 2, 3] }]
+    }
+
+    #[test]
+    fn a_left_plan_holds_only_for_the_same_request_key_shard_and_series() {
+        let mut series: BTreeMap<u64, ElementEntry> = BTreeMap::new();
+        series.insert(50, ElementEntry::default());
+        let plan = left(Some(&series), &points());
+        assert!(plan.holds(1, "k", 7, &points(), Some(&series)), "the very state it was made against");
+
+        assert!(!plan.holds(2, "k", 7, &points(), Some(&series)), "another shard");
+        assert!(!plan.holds(1, "other", 7, &points(), Some(&series)), "another key");
+        assert!(!plan.holds(1, "k", 8, &points(), Some(&series)), "another routing bucket");
+        let mut changed = points();
+        changed[0].value.push(4);
+        assert!(!plan.holds(1, "k", 7, &changed, Some(&series)), "another request");
+
+        series.insert(100, ElementEntry::default());
+        assert!(!plan.holds(1, "k", 7, &points(), Some(&series)), "a sample appeared where the plan read none");
+        let newest_moved = left(Some(&series), &points());
+        series.insert(200, ElementEntry::default());
+        assert!(!newest_moved.holds(1, "k", 7, &points(), Some(&series)), "a newer sample became the newest");
+        assert!(!plan.holds(1, "k", 7, &points(), None::<&BTreeMap<u64, ElementEntry>>), "the key is gone");
+    }
+
+    #[test]
+    fn a_plan_over_a_key_that_did_not_exist_holds_only_while_it_does_not() {
+        let plan = left(None::<&BTreeMap<u64, ElementEntry>>, &points());
+        assert!(plan.holds(1, "k", 7, &points(), None::<&BTreeMap<u64, ElementEntry>>));
+        let mut series: BTreeMap<u64, ElementEntry> = BTreeMap::new();
+        assert!(!plan.holds(1, "k", 7, &points(), Some(&series)), "an empty series is not an absent key");
+        series.insert(100, ElementEntry::default());
+        assert!(!plan.holds(1, "k", 7, &points(), Some(&series)));
+    }
 }

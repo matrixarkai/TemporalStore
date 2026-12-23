@@ -996,7 +996,8 @@ pub(super) fn validate_command_preconditions(
                 ));
             }
             // Merge-reduce is refused HERE, like `Block`, so a bad request writes nothing and
-            // reaches no log. The plan is thrown away; execution plans again (see the module note).
+            // reaches no log. The merged cells are left for the plan execution makes next, which
+            // takes them only if nothing they were made from has changed (see the module note).
             if *policy == FeatureWritePolicy::MergeReduce && !replay {
                 let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
                 crate::engine::cell_merge_append::plan_cell_merge(
