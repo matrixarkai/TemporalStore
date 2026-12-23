@@ -53,6 +53,7 @@ pub async fn upload_cache_rows(
             return Err(Status::resource_exhausted("cache upload is too large"));
         }
     }
+    drop(keys);
 
     let offer = v1::CacheUploadRequest {
         part: Some(Part::Offer(Offer {
@@ -70,10 +71,11 @@ pub async fn upload_cache_rows(
                 .collect(),
         })),
     };
-    let mut supplied: Vec<_> = rows
-        .iter()
-        .map(|row| row.inline || row.value.is_empty())
-        .collect();
+    let mut supplied_rows = [false; MAX_ROWS];
+    let supplied = &mut supplied_rows[..rows.len()];
+    for (sent, row) in supplied.iter_mut().zip(rows) {
+        *sent = row.inline || row.value.is_empty();
+    }
     let initial = payloads(
         rows,
         supplied
@@ -97,21 +99,22 @@ pub async fn upload_cache_rows(
     while let Some(message) = response.message().await? {
         match message.part {
             Some(cache_upload_response::Part::NeedValues(needed)) => {
-                let indexes: Vec<_> = needed.row_indexes.into_iter().map(|i| i as usize).collect();
+                let indexes = needed.row_indexes;
                 if indexes.is_empty()
                     || indexes.windows(2).any(|pair| pair[0] >= pair[1])
                     || indexes
                         .iter()
-                        .any(|&i| supplied.get(i).copied() != Some(false))
+                        .any(|&i| supplied.get(i as usize).copied() != Some(false))
                 {
                     return Err(Status::internal(
                         "invalid negotiated cache upload payload request",
                     ));
                 }
                 for &index in &indexes {
-                    supplied[index] = true;
+                    supplied[index as usize] = true;
                 }
-                send.send(payloads(rows, indexes))
+                let frames = payloads(rows, indexes.iter().map(|&index| index as usize));
+                send.send(frames)
                     .await
                     .map_err(|_| Status::internal("negotiated cache upload request closed"))?;
             }
@@ -132,9 +135,13 @@ pub async fn upload_cache_rows(
 
 fn payloads(
     rows: &[CacheUploadRow],
-    indexes: impl IntoIterator<Item = usize>,
+    indexes: impl Iterator<Item = usize> + Clone,
 ) -> Vec<v1::CacheUploadRequest> {
-    let mut frames = Vec::new();
+    let frame_count = indexes
+        .clone()
+        .map(|index| rows[index].value.len().div_ceil(CHUNK_BYTES))
+        .sum();
+    let mut frames = Vec::with_capacity(frame_count);
     for index in indexes {
         let value = &rows[index].value;
         for start in (0..value.len()).step_by(CHUNK_BYTES) {
@@ -190,26 +197,26 @@ async fn cache_upload_repairs_an_omitted_value_on_one_rpc() {
     let mut client = TemporalStoreServiceClient::connect(format!("http://{address}"))
         .await
         .unwrap();
-    let rows = [
-        CacheUploadRow {
-            key: "inline".to_owned(),
-            value: Bytes::from_static(b"inline value"),
-            ttl_ms: None,
-            inline: true,
-        },
-        CacheUploadRow {
-            key: "repair".to_owned(),
-            value: Bytes::from(vec![87; CHUNK_BYTES + 17]),
-            ttl_ms: None,
-            inline: false,
-        },
-        CacheUploadRow {
-            key: "empty".to_owned(),
-            value: Bytes::new(),
-            ttl_ms: None,
-            inline: false,
-        },
-    ];
+    let mut rows = Vec::with_capacity(MAX_ROWS);
+    rows.push(CacheUploadRow {
+        key: "inline".to_owned(),
+        value: Bytes::from_static(b"inline value"),
+        ttl_ms: None,
+        inline: true,
+    });
+    rows.extend((1..MAX_ROWS - 1).map(|index| CacheUploadRow {
+        key: format!("empty-{index}"),
+        value: Bytes::new(),
+        ttl_ms: None,
+        inline: false,
+    }));
+    // Exercise repair of the last legal index in the supplied-row table.
+    rows.push(CacheUploadRow {
+        key: "repair".to_owned(),
+        value: Bytes::from(vec![87; CHUNK_BYTES + 17]),
+        ttl_ms: None,
+        inline: false,
+    });
     let result = upload_cache_rows(
         &mut client,
         Route {
@@ -229,7 +236,7 @@ async fn cache_upload_repairs_an_omitted_value_on_one_rpc() {
             .iter()
             .map(|row| row.count)
             .collect::<Vec<_>>(),
-        [1, 1, 1]
+        vec![1; MAX_ROWS]
     );
     for row in &rows {
         let reply = client
