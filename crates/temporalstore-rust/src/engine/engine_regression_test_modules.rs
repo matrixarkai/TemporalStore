@@ -549,6 +549,8 @@ mod a_block_ref_is_filed_only_through_the_owners_door;
 mod a_plan_lists_the_shards_blocks_once;
 #[path = "tests/a_feature_append_merges_cells_by_lane_reducer.rs"]
 mod a_feature_append_merges_cells_by_lane_reducer;
+#[path = "tests/a_validated_merge_plan_is_taken_by_execution.rs"]
+mod a_validated_merge_plan_is_taken_by_execution;
 #[path = "tests/a_retried_merge_append_answers_its_first_receipt.rs"]
 mod a_retried_merge_append_answers_its_first_receipt;
 #[path = "tests/a_logged_retry_token_is_installed_on_replay.rs"]
