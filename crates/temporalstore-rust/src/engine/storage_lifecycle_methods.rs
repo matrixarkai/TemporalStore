@@ -3834,6 +3834,14 @@ impl TemporalEngine {
             .is_some_and(|publication| publication.authority.pressure_pending())
     }
 
+    /// The shard's own live-item count, for the tick-driven index-log reclaim stage's
+    /// garbage-ratio gate (#4637). Mirrors the same read the ratio-aware cycle driver already
+    /// performs inline; exposed here because that driver's own `self.shards` access is not
+    /// reachable from `data_node`.
+    pub(crate) fn index_shard_live_item_count(&self, shard: ShardId) -> u64 {
+        self.shards.with_state(shard, |shard| shard.map(|shard| shard.index_live_item_count()).unwrap_or(0))
+    }
+
     /// Pick victims with a bounded sampled scan instead of enumerating every bucket.
     ///
     /// Reads recency and eligibility straight off the bucket index -- the same signals the full

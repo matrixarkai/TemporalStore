@@ -5251,6 +5251,25 @@ impl IndexGcStage<'_> {
         if !pressure_pending && floor != 0 && engine.index_log_store().log_len_bytes_unflushed(shard) < floor {
             return idle();
         }
+        // THE SAME GARBAGE-RATIO GATE THE SIBLING BLOCK-RECLAIM STAGE ALREADY HAS, now reachable
+        // from the tick path too (#4637): a log over the byte floor but still mostly live can be
+        // left alone, matching `block_store_gc.rs`'s `garbage_allowed` check for block reclaim.
+        // OFF BY DEFAULT (the field's own `0`), so this is purely additive: every shard that
+        // never sets the new field collects exactly as it did before this gate existed.
+        if !pressure_pending && options.index_gc_usage_ratio_trigger_basis_points != 0 {
+            let log_bytes = engine.index_log_store().log_len_bytes_unflushed(shard);
+            let live_items = engine.index_shard_live_item_count(shard);
+            let share = crate::index_log::live_share(
+                engine.index_log_store().appended_item_totals(shard),
+                live_items,
+                log_bytes,
+                options.index_gc_usage_ratio_trigger_basis_points,
+                floor,
+            );
+            if !share.share_triggered {
+                return idle();
+            }
+        }
         let frontier = engine.index_log_store().dumped_wal_sequence(shard).ok().flatten();
         let publication = engine.index_gc_image_marker(shard);
         #[cfg(test)]
