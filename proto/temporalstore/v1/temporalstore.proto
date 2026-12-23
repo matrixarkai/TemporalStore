@@ -12,6 +12,7 @@ service TemporalStoreService {
   rpc BatchExecuteChecked(BatchExecuteRequest) returns (BatchExecuteResponse);
   // May return only the acknowledged count when every command succeeded.
   rpc BatchExecuteForWrite(BatchExecuteRequest) returns (BatchExecuteResponse);
+  rpc BatchFeatureAggregate(SharedFeatureAggregateRequest) returns (BatchExecuteResponse);
   rpc BatchHashMultiGet(HashBatchGetRequest) returns (BatchExecuteResponse);
   rpc BatchHashMultiGetChecked(CheckedHashBatchGetRequest) returns (BatchExecuteResponse);
   rpc BatchHashMultiSet(SharedHashBatchSetRequest) returns (BatchExecuteResponse);
@@ -953,6 +954,33 @@ message FeatureAggregateQuery {
   uint64 end_ms = 3;
   string aggregator = 4;
   optional uint64 count = 5;
+}
+
+message FeatureAggregateWindow {
+  uint64 start_ms = 1;
+  uint64 end_ms = 2;
+  optional uint64 count = 3;
+}
+
+message SharedFeatureAggregateRequest {
+  message Keys {
+    repeated string keys = 1;
+    FeatureAggregateWindow window = 2;
+  }
+
+  message Windows {
+    string key = 1;
+    repeated FeatureAggregateWindow windows = 2;
+  }
+
+  uint64 shard_id = 1;
+  optional uint64 load_version = 2;
+  string aggregator = 3;
+  bool protobuf_values = 4;
+  oneof projection {
+    Keys keys = 5;
+    Windows windows = 6;
+  }
 }
 
 message FeaturePoint {

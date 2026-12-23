@@ -454,6 +454,16 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
         self.execute_batch_with(move || request, version, Some(count)).await
     }
 
+    async fn batch_feature_aggregate(
+        &self,
+        request: Request<v1::SharedFeatureAggregateRequest>,
+    ) -> Result<Response<v1::BatchExecuteResponse>, TonicStatus> {
+        let request = request.into_inner();
+        let version = request.load_version;
+        let request = sdk_shared_feature_aggregate_request_to_types(request)?;
+        self.execute_batch_with(move || request, version, None).await
+    }
+
     async fn batch_hash_multi_get(
         &self,
         request: Request<v1::HashBatchGetRequest>,
@@ -624,6 +634,48 @@ pub fn sdk_batch_request_to_types(
         shard_id: request.shard_id,
         commands,
     })
+}
+
+pub fn sdk_shared_feature_aggregate_request_to_types(
+    request: v1::SharedFeatureAggregateRequest,
+) -> Result<types::BatchExecuteRequest, TonicStatus> {
+    use v1::shared_feature_aggregate_request::Projection;
+    let validate_size = |count: usize, key_bytes: usize| {
+        let expanded = count
+            .saturating_mul(std::mem::size_of::<types::Command>() + request.aggregator.len())
+            .saturating_add(key_bytes);
+        if count > 4096 || expanded > 32 * 1024 * 1024 {
+            return Err(TonicStatus::resource_exhausted(
+                "shared feature aggregate exceeds the expansion limit",
+            ));
+        }
+        Ok(())
+    };
+    let make_command = |key: String, window: &v1::FeatureAggregateWindow| -> Result<types::Command, TonicStatus> {
+        let v1::FeatureAggregateWindow { start_ms, end_ms, count } = *window;
+        let count = count.map(|value| platform_usize(value, "count")).transpose()?;
+        let aggregator = request.aggregator.clone();
+        Ok(if request.protobuf_values {
+            types::Command::FeatureProtoAggQuery { key, start_ms, end_ms, aggregator, count }
+        } else {
+            types::Command::FeatureAggQuery { key, start_ms, end_ms, aggregator, count }
+        })
+    };
+    let commands = match request.projection {
+        Some(Projection::Keys(query)) => {
+            let window = query.window.ok_or_else(|| TonicStatus::invalid_argument("missing window"))?;
+            let key_bytes = query.keys.iter().fold(0usize, |total, key| total.saturating_add(key.len()));
+            validate_size(query.keys.len(), key_bytes)?;
+            query.keys.into_iter().map(|key| make_command(key, &window)).collect::<Result<Vec<_>, _>>()?
+        }
+        Some(Projection::Windows(query)) => {
+            validate_size(query.windows.len(), query.key.len().saturating_mul(query.windows.len()))?;
+            query.windows.iter().map(|window| make_command(query.key.clone(), window))
+                .collect::<Result<Vec<_>, _>>()?
+        }
+        None => return Err(TonicStatus::invalid_argument("missing projection")),
+    };
+    Ok(types::BatchExecuteRequest { shard_id: request.shard_id, commands })
 }
 
 fn required_command(command: Option<v1::Command>) -> Result<v1::Command, TonicStatus> {
@@ -3332,6 +3384,44 @@ pub(crate) fn client_error_code(err: &ClientError) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shared_aggregate_lowers_to_the_existing_commands_in_order() {
+        use super::*;
+        use v1::shared_feature_aggregate_request::{Keys, Projection, Windows};
+        let window = |start_ms, count| v1::FeatureAggregateWindow { start_ms, end_ms: 100, count };
+        let request = |projection, protobuf_values| v1::SharedFeatureAggregateRequest {
+            shard_id: 7,
+            aggregator: "sum".to_owned(),
+            projection: Some(projection),
+            protobuf_values,
+            ..Default::default()
+        };
+        let keys = sdk_shared_feature_aggregate_request_to_types(request(
+            Projection::Keys(Keys {
+                keys: vec!["b".into(), "a".into()],
+                window: Some(window(1, Some(0))),
+            }),
+            false,
+        )).unwrap();
+        assert_eq!(keys.shard_id, 7);
+        assert!(matches!(&keys.commands[..], [
+            types::Command::FeatureAggQuery { key: first, count: Some(0), .. },
+            types::Command::FeatureAggQuery { key: second, count: Some(0), .. },
+        ] if first == "b" && second == "a"));
+
+        let windows = sdk_shared_feature_aggregate_request_to_types(request(
+            Projection::Windows(Windows {
+                key: "a".into(),
+                windows: vec![window(4, None), window(0, Some(0))],
+            }),
+            true,
+        )).unwrap();
+        assert!(matches!(&windows.commands[..], [
+            types::Command::FeatureProtoAggQuery { start_ms: 4, count: None, .. },
+            types::Command::FeatureProtoAggQuery { start_ms: 0, count: Some(0), .. },
+        ]));
+    }
+
     use tonic::Request;
 
     use crate::engine::TemporalEngine;
