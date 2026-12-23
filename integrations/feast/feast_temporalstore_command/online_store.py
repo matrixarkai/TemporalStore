@@ -445,9 +445,11 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         previous = None
         event_nanos = 0
         for values, key in zip(read_rows(keys, [field]), keys):
-            raw = decode_bytes(values[0]) if values else None
+            raw = values[0] if values else None
             if raw is None:
                 continue
+            if type(raw) is not bytes:
+                raw = decode_bytes(raw)
             if raw != previous:
                 stamp = Timestamp.FromString(raw)
                 event_nanos = stamp.seconds * 1_000_000_000 + stamp.nanos
@@ -482,17 +484,19 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             # recurs after a different entity.
             recent = set()
             previous = None
-            for entity, _values, _timestamp, _created in data[:256]:
+            for entity, _values, _timestamp, _created in islice(data, 256):
                 if entity is previous:
                     continue
                 identity = id(entity)
                 if identity in recent:
+                    reuse_history_keys = True
                     break
                 recent.add(identity)
                 previous = entity
             else:
-                recent.clear()
-            if recent:
+                reuse_history_keys = False
+            del recent
+            if reuse_history_keys:
                 history_entities = {}
                 entity_key_hexes = []
                 hash_keys = []
