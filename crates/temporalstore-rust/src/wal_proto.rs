@@ -1351,11 +1351,17 @@ pub(crate) fn encode_binary_frame_into(
     encode_binary_frame_with_streaming(record, out, false).map(|_| ())
 }
 
+#[derive(Default)]
+pub(crate) struct EncodedBinaryFrame {
+    pub(crate) start: usize,
+    pub(crate) packed_values: bool,
+}
+
 pub(crate) fn encode_binary_frame_with_streaming(
     record: &WriteAheadLogRecord,
     out: &mut Vec<u8>,
     stream_large_records: bool,
-) -> Result<usize, String> {
+) -> Result<EncodedBinaryFrame, String> {
     out.clear();
     let result = crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::LogRecord, || {
         let prepared = prepare(record)?;
@@ -1369,7 +1375,7 @@ pub(crate) fn encode_binary_frame_with_streaming(
         {
             if let Some(start) = indexed::encode_packed(record, &prepared.parts, out)? {
                 crate::durability_metrics::record_scan("wal_packed_bf16", 1);
-                return Ok(start);
+                return Ok(EncodedBinaryFrame { start, packed_values: true });
             }
         }
         let indexed = compression && indexed::eligible(record, prepared.parts.len);
@@ -1379,13 +1385,13 @@ pub(crate) fn encode_binary_frame_with_streaming(
         {
             return crate::log_framing::encode_framed_into(
                 prepared.payload_len(), |out| prepared.put(record, out), out,
-            ).map_err(|err| err.to_string())?.map(|_| 0);
+            ).map_err(|err| err.to_string())?.map(|_| EncodedBinaryFrame::default());
         }
         let parts = prepared.parts;
         if indexed {
             indexed::encode(record, &parts, out, stream_large_records)?;
             crate::log_framing::frame_binary_body_in_place(COMPRESSED_RAW_PAYLOAD_MARKER, out);
-            return Ok(0);
+            return Ok(EncodedBinaryFrame::default());
         }
         if stream_large_records && parts.len >= 8 * 1024 * 1024
             && record.command.is_none() && !record.staged_blocks.is_empty()
@@ -1396,7 +1402,7 @@ pub(crate) fn encode_binary_frame_with_streaming(
                     COMPRESSED_RAW_PAYLOAD_MARKER, out, body_at,
                 );
                 crate::durability_metrics::record_scan("wal_stream_compressed", 1);
-                return Ok(start);
+                return Ok(EncodedBinaryFrame { start, packed_values: false });
             }
             out.clear();
         }
@@ -1423,7 +1429,7 @@ pub(crate) fn encode_binary_frame_with_streaming(
             if scratch.capacity() > MAX_ENCODE_SCRATCH_BYTES {
                 *scratch = Vec::new();
             }
-            result.map(|_| 0)
+            result.map(|_| EncodedBinaryFrame::default())
         })
     });
     if result.is_err() {
