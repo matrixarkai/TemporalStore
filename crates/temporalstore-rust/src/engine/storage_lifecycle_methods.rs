@@ -1755,7 +1755,16 @@ impl TemporalEngine {
         request: StorageLifecycleRequest,
         detailed_report: bool,
     ) -> StorageLifecycleReport {
-        self.apply_storage_lifecycle_in(request, detailed_report, false)
+        self.apply_storage_lifecycle_in(request, detailed_report, false, false)
+            .expect("ordinary storage lifecycle does not surface a stream abort")
+    }
+
+    pub(crate) fn apply_storage_wal_stage_lifecycle(
+        &self,
+        request: StorageLifecycleRequest,
+        detailed_report: bool,
+    ) -> Result<StorageLifecycleReport, Status> {
+        self.apply_storage_lifecycle_in(request, detailed_report, false, true)
     }
 
     pub(crate) fn apply_planned_page_relocation_lifecycle(
@@ -1770,7 +1779,8 @@ impl TemporalEngine {
             && !request.selected_dump_buckets.is_empty()
             && request.selected_dump_buckets == relocation_plan.selected_dump_buckets
             && relocation_plan.reasons.iter().any(|reason| reason == "slot_dump_refresh_after_relocation");
-        self.apply_storage_lifecycle_in(request, detailed_report, planned_relocation)
+        self.apply_storage_lifecycle_in(request, detailed_report, planned_relocation, false)
+            .expect("page relocation lifecycle does not surface a stream abort")
     }
 
     fn apply_storage_lifecycle_in(
@@ -1778,7 +1788,8 @@ impl TemporalEngine {
         request: StorageLifecycleRequest,
         detailed_report: bool,
         planned_page_relocation: bool,
-    ) -> StorageLifecycleReport {
+        surface_stream_abort: bool,
+    ) -> Result<StorageLifecycleReport, Status> {
         let plan_started = std::time::Instant::now();
         let mut plan = self.storage_lifecycle_plan_with_report_details(request.clone(), detailed_report);
         let has_relocation_reason = plan.reasons.iter().any(|reason| reason == "slot_dump_refresh_after_relocation");
@@ -1794,8 +1805,8 @@ impl TemporalEngine {
         let capture_us = capture_started.elapsed().as_micros() as u64;
         let dump_phases = super::bucket_dump_manifest_methods::take_last_dump_phases();
         let mut relocation_export_timing = None;
-        let dump_manifest = dump_result.and_then(|result| {
-            match result.and_then(|manifest| {
+        let dump_result = dump_result.map(|result| {
+            result.and_then(|manifest| {
                 if refresh_stored_export {
                     let started = std::time::Instant::now();
                     let export = self.refresh_stored_relocation_export(request.shard_id, &plan.selected_dump_buckets);
@@ -1812,44 +1823,41 @@ impl TemporalEngine {
                     export?;
                 }
                 Ok(manifest)
-            }) {
-                Ok(manifest) => Some(manifest),
-                // A DUMP THAT FAILED IN ITS IO ENDS THE PROCESS. `slot_dump_failed` is the code every
-                // IO step of a dump returns -- the block and log durability barriers, the image and
-                // record writes, the image read-back -- and a store that cannot make a dump durable
-                // is not one to keep acknowledging writes on. So the failure is logged with its
-                // whole context and the process aborts at this point, as a failed slot dump does.
-                // A dump that REFUSED (any other code: a capture that is not yet coverable, a
-                // concurrent change) is not a failure, and the next round retries it below.
-                Err(status) if status.code == "slot_dump_failed" => {
-                    let context = format!(
-                        "storage dump failed in its IO; aborting: shard {} buckets {:?} code {} error {}",
-                        request.shard_id, plan.selected_dump_buckets, status.code, status.message,
-                    );
-                    tracing::error!(
-                        shard_id = request.shard_id,
-                        buckets = ?plan.selected_dump_buckets,
-                        code = %status.code,
-                        error = %status.message,
-                        "storage dump failed in its IO; aborting",
-                    );
-                    eprintln!("{context}");
-                    std::process::abort();
-                }
-                Err(status) => {
-                    // The next round replans from dirty buckets or still-uncovered exports.
-                    self.dump_failures
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    tracing::warn!(
-                        shard_id = request.shard_id,
-                        error = %status.message,
-                        relocation_export_attempted = relocation_export_timing.is_some(),
-                        "storage dump or stored export refused; the next round replans",
-                    );
-                    None
-                }
-            }
+            })
         });
+        let dump_manifest = match dump_result.transpose() {
+            Ok(manifest) => manifest,
+            // The owning loop consumes a proven stream abort before any cleanup or later stage.
+            Err(status) if surface_stream_abort && Self::is_dump_stream_aborted(&status) => return Err(status),
+            // Other I/O failures remain fatal. Ordinary capture refusals are safe to replan.
+            Err(status) if status.code == "slot_dump_failed" || Self::is_dump_stream_aborted(&status) => {
+                let context = format!(
+                    "storage dump failed in its IO; aborting: shard {} buckets {:?} code {} error {}",
+                    request.shard_id, plan.selected_dump_buckets, status.code, status.message,
+                );
+                tracing::error!(
+                    shard_id = request.shard_id,
+                    buckets = ?plan.selected_dump_buckets,
+                    code = %status.code,
+                    error = %status.message,
+                    "storage dump failed in its IO; aborting",
+                );
+                eprintln!("{context}");
+                std::process::abort();
+            }
+            Err(status) => {
+                // The next round replans from dirty buckets or still-uncovered exports.
+                self.dump_failures
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(
+                    shard_id = request.shard_id,
+                    error = %status.message,
+                    relocation_export_attempted = relocation_export_timing.is_some(),
+                    "storage dump or stored export refused; the next round replans",
+                );
+                None
+            }
+        };
         let after_started = std::time::Instant::now();
         // A LIFECYCLE STEP DROPS NO RESIDENT VALUE. Resident values leave the engine cache when the
         // dump writes their blocks, never by a whole-shard drop.
@@ -2001,7 +2009,7 @@ impl TemporalEngine {
             }
         }
         report.storage_lifecycle_metrics.insert("timing_after_dump_us".to_string(), after_us);
-        report
+        Ok(report)
     }
 
     pub(crate) fn purge_storage_delayed_destroy(

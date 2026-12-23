@@ -1012,6 +1012,39 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      - name: Verify typed Dump stream abort controls
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE
+          export CARGO_TERM_COLOR=never
+          mkdir -p "$RUNNER_TEMP/dump-stream-abort"
+          n=0
+          for selector in \
+            served_storage::a_sync_on_a_fenced_root_is_refused_tests::a_directory_cas_takeover_preserves_ownership_loss_on_the_first_and_later_errors \
+            served_storage::a_sync_on_a_fenced_root_is_refused_tests::uncertain_layout_refusal_is_not_evidence_of_transferred_ownership \
+            wal::dump_commit_request_tests::both_wal_commit_policies_preserve_a_real_served_root_takeover \
+            engine::bucket_dump_manifest_methods::dump_recipient_join_never_masks_a_hard_failure_with_a_fence_loss \
+            data_node::runtime_storage::wal_dump_stage_tests::productive_dump_stream_takeover_stops_the_tick_before_later_stages
+          do
+            n=$((n + 1))
+            log="$RUNNER_TEMP/dump-stream-abort/$n.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" = 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured;' "$log" || true)" = 1
+          done
+          test "$n" = 5
+
+      - name: Retain typed Dump stream abort controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dump-stream-abort
+          path: ${{ runner.temp }}/dump-stream-abort
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: cargo build (release service binaries)
         run: |
           cargo build --release -p temporalstore-rust --bin matrixark_rust_metaserver \

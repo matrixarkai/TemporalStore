@@ -10,6 +10,30 @@ mod selected_dump_record_capture;
 #[path = "selected_dump_wal_rows.rs"]
 mod selected_dump_wal_rows;
 
+#[cfg(test)]
+#[test]
+fn dump_recipient_join_never_masks_a_hard_failure_with_a_fence_loss() {
+    use std::io::{Error, ErrorKind};
+
+    let lost = Error::new(
+        ErrorKind::PermissionDenied, crate::served_storage::ServedRootOwnershipLost::PreviouslyObserved,
+    );
+    let generic = Error::new(ErrorKind::PermissionDenied, "ordinary I/O failure");
+    assert!(TemporalEngine::served_root_ownership_lost(&lost));
+    assert!(!TemporalEngine::served_root_ownership_lost(&generic));
+    let fence = |name| Err(TemporalEngine::dump_recipient_failure(name, true, &lost));
+    let fatal = |name| Err(TemporalEngine::dump_recipient_failure(name, false, &generic));
+    let join = TemporalEngine::finish_dump_recipient_join;
+    assert!(join(Ok(()), Ok(())).is_ok());
+    for result in [join(Ok(()), fence("wal")), join(fence("page"), Ok(())),
+        join(fence("page"), fence("wal"))] {
+        assert!(TemporalEngine::is_dump_stream_aborted(&result.unwrap_err()));
+    }
+    for result in [join(fence("page"), fatal("wal")), join(fatal("page"), fence("wal"))] {
+        assert_eq!(result.unwrap_err().code, "slot_dump_failed");
+    }
+}
+
 /// Both capture forms join the same durable-record and conditional-clear protocol.
 enum CapturedDumpWalProof {
     Image(super::dump_wal_dependencies::VerifiedDumpWal),
@@ -1480,7 +1504,9 @@ impl TemporalEngine {
         super::writer_stall_probe::set_phase("dump: block store sync_durable");
         // THIS SHARD'S WRITER ONLY: the image names blocks this shard's writer appended.
         let pages = self.block_store.sync_durable_shard(shard_id).map_err(|err| {
-            Status::error("slot_dump_failed", format!("block durability barrier failed before dump publication: {err}"))
+            let ownership_lost = matches!(&err, crate::block_store::BlockStoreError::Io(error)
+                if Self::served_root_ownership_lost(error));
+            Self::dump_recipient_failure("block durability", ownership_lost, err)
         });
         dump_phases.enter("dump: wal flush");
         #[cfg(test)]
@@ -1514,9 +1540,37 @@ impl TemporalEngine {
             self.wal_store.commit_barrier(shard_id, image_wal_anchor.unwrap_or(0))
         }
         .map_err(|err| {
-            Status::error("slot_dump_failed", format!("wal barrier failed before dump publication: {err}"))
+            let ownership_lost = matches!(&err, crate::wal::WriteAheadLogError::Io(error)
+                if Self::served_root_ownership_lost(error));
+            Self::dump_recipient_failure("wal", ownership_lost, err)
         });
         // An error from either recipient refuses publication, but does not skip the join.
+        Self::finish_dump_recipient_join(pages, wal)
+    }
+
+    fn served_root_ownership_lost(error: &std::io::Error) -> bool {
+        error.get_ref().is_some_and(|source| {
+            source.is::<crate::served_storage::ServedRootOwnershipLost>()
+        })
+    }
+
+    fn dump_recipient_failure(recipient: &str, ownership_lost: bool, error: impl std::fmt::Display) -> Status {
+        let code = if ownership_lost { "slot_dump_stream_aborted" } else { "slot_dump_failed" };
+        Status::error(code, format!("{recipient} barrier failed before dump publication: {error}"))
+    }
+
+    pub(crate) fn is_dump_stream_aborted(status: &Status) -> bool {
+        status.code == "slot_dump_stream_aborted"
+    }
+
+    fn finish_dump_recipient_join(pages: Result<(), Status>, wal: Result<(), Status>) -> Result<(), Status> {
+        // Losing ownership on one recipient must not hide the other recipient's
+        // uncertain write. Those failures still take the fatal path.
+        if matches!((&pages, &wal), (Err(page), Err(log))
+            if Self::is_dump_stream_aborted(page) && !Self::is_dump_stream_aborted(log))
+        {
+            return wal;
+        }
         pages.and(wal)
     }
 
