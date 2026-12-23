@@ -424,16 +424,16 @@ mod probe {
         // Synchronous writes now publish slab blocks without filling the resident
         // cache. Seed the exact frames so this probe measures the borrowed read path.
         let (start, end) = engine.shard_routing_range(1);
-        let bucket = crate::engine::engine_hashing::block_routing_bucket("s", start, end);
+        let bucket = crate::engine::hashing::block_routing_bucket("s", start, end);
         let mut keys = crate::engine::BlockKeys::new();
         engine.shards.with_state(1, |shard| {
             let shard = shard.expect("the fixture shard is loaded");
             let series = shard.features().get("s").expect("the fixture wrote a series");
             assert_eq!(series.len(), points);
-            for (_, address) in series.points() {
+            for address in series.addresses() {
                 let key = keys.key(1, address, Some(bucket));
                 let frame = engine.block_store.read(address).expect("read the fixture frame");
-                let _ = engine.cache.put_shared(key.clone(), frame.into());
+                engine.cache.put_memory_only(key.clone(), frame);
                 assert!(engine.cache.get_shared(&key).expect("read the seeded cache").is_some());
             }
         });
