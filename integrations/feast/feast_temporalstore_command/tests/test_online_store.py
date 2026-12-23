@@ -2380,6 +2380,23 @@ class OnlineStoreTest(unittest.TestCase):
         self.assertEqual(names, ["trips"])
         self.assertEqual(indexes, [0, 0, 1, 0, 0])
 
+    def test_direct_read_restores_order_after_late_duplicate(self):
+        from feast.protos.feast.types.Value_pb2 import Value as ValueProto
+
+        entities = [self._entity_key(index) for index in range(300)]
+        requested = [*entities, self._entity_key(0), self._entity_key(300), entities[-1]]
+        keys, _, _, indexes = self.store._prepare_online_read(
+            self.config, self.view, requested, ["trips"]
+        )
+        self.assertEqual(len(keys), 301)
+        rows = [(None, {"trips": ValueProto(int64_val=index)}) for index in range(len(keys))]
+        restored = self.store._restore_online_row_order(rows, indexes)
+        self.assertEqual(
+            [result["trips"].int64_val for _, result in restored],
+            [*range(300), 0, 300, 299],
+        )
+        self.assertIsNot(restored[0][1]["trips"], restored[300][1]["trips"])
+
     def test_int64_read_plan_matches_feast_keys_and_duplicate_order(self):
         from types import SimpleNamespace
         from feast import utils
