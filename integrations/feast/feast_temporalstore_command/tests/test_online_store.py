@@ -2873,6 +2873,24 @@ class OnlineStoreTest(unittest.TestCase):
         self.assertEqual([cmd["aggregator"] for cmd in client.sent[0][1]["commands"]],
                          ["sum", "avg", "count"])
 
+    def test_late_duplicate_aggregate_windows_keep_request_order(self):
+        self.config.online_store.write_feature_history = True
+        key = self._entity_key(1)
+        windows = [(key, "trips", index, index + 1, "sum", None) for index in range(300)]
+
+        class RecordingClient:
+            def batch_feature_aggregate_windows(self, requests):
+                self.requests = list(requests)
+                return [request[2] for request in requests]
+
+        client = RecordingClient()
+        with mock.patch.object(self.store, "_get_client", return_value=client):
+            values = self.store.query_feature_aggregates(
+                self.config, self.view, [*windows, windows[7], windows[-1], windows[0]],
+            )
+        self.assertEqual([request[2] for request in client.requests], list(range(300)))
+        self.assertEqual(values, [*range(300), 7, 299, 0])
+
     def test_list_history_keeps_original_value_without_numeric_projection(self):
         from feast.protos.feast.types.Value_pb2 import Value as ValueProto
 

@@ -949,6 +949,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         if not queries:
             return []
         response_indexes = None
+        unique_prefix = 0
         feature_types: Dict[str, Any] = {}
         for feature in table.features:
             feature_types.setdefault(feature.name, feature.dtype)
@@ -969,7 +970,12 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                     command_indexes[identity] = command_index
                     windows.append(identity)
                 elif response_indexes is None:
-                    response_indexes = list(range(position))
+                    if position > 256:
+                        # The prefix is already in request order.
+                        unique_prefix = position
+                        response_indexes = []
+                    else:
+                        response_indexes = list(range(position))
                 if response_indexes is not None:
                     response_indexes.append(command_index)
 
@@ -1002,6 +1008,8 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             if len(unique_values) == len(windows):
                 return unique_values
             response_indexes = range(len(windows))
+        elif unique_prefix:
+            response_indexes = chain(range(unique_prefix), response_indexes)
         return [unique_values[index] for index in response_indexes]
 
     def _feature_aggregate_identity(
