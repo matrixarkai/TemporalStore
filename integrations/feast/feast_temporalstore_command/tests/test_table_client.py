@@ -631,6 +631,61 @@ class TableFeastClientTest(unittest.TestCase):
 
 @unittest.skipUnless(temporalstore_sdk is not None, "the TemporalStore Python SDK is required")
 class TableFeastWireTest(unittest.TestCase):
+    def test_direct_grpc_caches_legacy_timestamp_fallback_for_three_fields(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        import grpc
+        from temporalstore.v1.temporalstore_pb2_grpc import (
+            TemporalStoreServiceServicer, add_TemporalStoreServiceServicer_to_server,
+        )
+
+        from feast_temporalstore_command.table_client import DirectGrpcFeastClient
+
+        pb = temporalstore_sdk.commands
+        shared, expanded = [], []
+
+        class LegacyNode(TemporalStoreServiceServicer):
+            def BatchHashTimestampSet(self, request, context):
+                shared.append(request)
+                context.abort(grpc.StatusCode.UNIMPLEMENTED, "legacy datanode")
+
+            def BatchExecute(self, request, context):
+                expanded.append(request)
+                return pb.BatchExecuteResponse(status=pb.Status(ok=True), responses=[
+                    pb.CommandResponse(status=pb.Status(ok=True), integer=1),
+                    pb.CommandResponse(status=pb.Status(ok=True), integer=0),
+                ])
+
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            server = grpc.server(workers)
+            add_TemporalStoreServiceServicer_to_server(LegacyNode(), server)
+            port = server.add_insecure_port("127.0.0.1:0")
+            server.start()
+            try:
+                client = DirectGrpcFeastClient("127.0.0.1", port, 7, 4)
+                try:
+                    rows = [("current", 20, 1, [b"stamp", b"", b"\xff"]),
+                            ("old", 10, 0, [b"old", b"value", b""])]
+                    for _ in range(2):
+                        self.assertEqual(client.batch_hash_timestamp_set(
+                            ["_ts", "first", "second"], "_ts", rows, ttl_ms=0,
+                        ), (1, 1))
+                finally:
+                    client.close()
+            finally:
+                server.stop(0).wait(timeout=3)
+
+        self.assertEqual(len(shared), 1)
+        self.assertEqual(shared[0].shard_id, 7)
+        self.assertEqual(len(expanded), 2)
+        self.assertEqual(expanded[0], expanded[1])
+        for command, (key, seconds, nanos, values) in zip(expanded[0].commands, rows, strict=True):
+            write = command.hash_multi_set_if_timestamp_older
+            self.assertEqual((write.key, write.timestamp_seconds, write.timestamp_nanos), (key, seconds, nanos))
+            self.assertTrue(write.HasField("ttl_ms"))
+            self.assertEqual(write.ttl_ms, 0)
+            self.assertEqual([entry.value for entry in write.entries], values)
+
     def test_routes_projected_reads_and_conditional_writes_to_the_elected_shards(self):
         from concurrent.futures import ThreadPoolExecutor
         from contextlib import ExitStack
