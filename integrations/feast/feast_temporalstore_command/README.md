@@ -213,8 +213,18 @@ For successful vector-search cases, use a separate environment with Feast
 
     python integrations/feast/benchmarks/serve_vector_http_fixture.py /tmp/feast-vector-cases
 
+For Feast 0.67, the Milvus Lite fixture exercises the same vector API cases.
+The following commands were verified on Linux.
+
+```bash
+python -m pip install "feast[milvus]==0.67.0" "pymilvus==2.5.18" \
+  "milvus-lite==2.5.1" "setuptools<81" uvicorn
+python integrations/feast/benchmarks/serve_vector_http_fixture.py \
+  /tmp/feast-vector-cases --backend milvus
+```
+
 Point the gateway upstream at 127.0.0.1:25023 and pass the generated
-cases.json to the benchmark. The fixture seeds a Qdrant local-mode store and
+cases.json to the benchmark. The fixture seeds the selected local vector store and
 uses fixed embeddings to exercise real search results without a remote model.
 
 ### Gateway TCP behavior
