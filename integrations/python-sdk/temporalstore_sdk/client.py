@@ -364,6 +364,23 @@ class CommandClient:
     def supports_bitmap_projection(self):
         return self._bitmap_projection is not None
 
+    def bitmap_projection_request(self, shard_id, commands, *, load_version=None):
+        if not self.supports_bitmap_projection or not commands or len(commands) > 4096:
+            return None
+        first = commands[0]
+        if not isinstance(first, HashRead):
+            return None
+        fields = first.fields
+        width = len(fields)
+        if width > 4096 or len(commands) * width > 1_000_000:
+            return None
+        if not all(isinstance(row, HashRead) and row.fields == fields for row in commands):
+            return None
+        return pb.CheckedHashBatchGetRequest(
+            shard_id=shard_id, keys=[row.key for row in commands], fields=fields,
+            load_version=load_version,
+        )
+
     async def batch_project_bitmap_async(self, request, *, timeout_seconds=None):
         """Read a shared hash projection, or return None on older servers."""
         call = self._bitmap_projection

@@ -119,8 +119,8 @@ def _projected_response_builder(
             if stamp:
                 if stamp != previous_stamp:
                     timestamp = Timestamp.FromString(stamp)
-                    # Keep datetime validation and microsecond normalization.
-                    timestamp.ToDatetime()
+                    # Validate the timestamp without constructing a Python datetime.
+                    timestamp.ToMicroseconds()
                     timestamp.DiscardUnknownFields()
                     timestamp.nanos -= timestamp.nanos % 1000
                     previous_stamp, previous_timestamp = stamp, timestamp

@@ -17,6 +17,7 @@ from .cache_load_wire import LoadReply
 from .cache_wire import BatchCommand, CacheInsert, DeleteCommand, HashRead, HashWrite, WrappedHashField
 from .client import CommandClient, write_outcome_is_unknown
 from .metadata import MetadataClient, MetadataError, RaftPrimaryUnavailable, Shard, TableTopology
+from .values import decode_bitmap_projection
 
 
 _ELECTION_TOPOLOGY_TTL_SECONDS = 0.25
@@ -260,7 +261,11 @@ class TableClient:
         """Decode large, successful projected rows before merging shard order."""
         return await self.batch_project_async(commands, _decode_wire=decode_wire)
 
-    async def batch_project_async(self, commands, *, _decode_wire=None):
+    async def batch_project_bitmap_wire_async(self, commands, decode_wire):
+        """Use bitmap rows on eligible nodes and preserve the expanded fallback."""
+        return await self.batch_project_async(commands, _decode_wire=decode_wire, _prefer_bitmap=True)
+
+    async def batch_project_async(self, commands, *, _decode_wire=None, _prefer_bitmap=False):
         """Use native gRPC completion while table routes and channels are warm."""
         commands = list(commands)
         if not all(
@@ -286,16 +291,34 @@ class TableClient:
 
         async def read(shard, channel, group):
             try:
-                project_wire = getattr(type(channel), "batch_project_wire_async", None)
-                project = (
-                    channel.batch_project_wire_async if _decode_wire is not None and project_wire is not None
-                    else channel.batch_project_async
-                )
-                response = await project(
-                    shard.shard_id, (command for _, command in group),
-                    load_version=shard.load_version or None,
-                    timeout_seconds=_remaining_batch_timeout(deadline),
-                )
+                projection = None
+                load_version = shard.load_version or None
+                if _prefer_bitmap and getattr(channel, "supports_bitmap_projection", False) is True:
+                    projection = channel.bitmap_projection_request(
+                        shard.shard_id, [command for _, command in group], load_version=shard.load_version,
+                    )
+                response = None
+                if projection is not None:
+                    raw = await channel.batch_project_bitmap_async(
+                        projection, timeout_seconds=_remaining_batch_timeout(deadline),
+                    )
+                    if raw is not None:
+                        width = len(projection.fields)
+                        if len(raw) > 256 * 1024 or len(group) * width > 256:
+                            response = await asyncio.to_thread(decode_bitmap_projection, raw, len(group), width)
+                        else:
+                            response = decode_bitmap_projection(raw, len(group), width)
+                if response is None:
+                    project_wire = getattr(type(channel), "batch_project_wire_async", None)
+                    project = (
+                        channel.batch_project_wire_async if _decode_wire is not None and project_wire is not None
+                        else channel.batch_project_async
+                    )
+                    response = await project(
+                        shard.shard_id, (command for _, command in group),
+                        load_version=load_version,
+                        timeout_seconds=_remaining_batch_timeout(deadline),
+                    )
             except grpc.RpcError as error:
                 if error.code() == grpc.StatusCode.UNAVAILABLE:
                     self._invalidate_route(topology)
@@ -308,10 +331,10 @@ class TableClient:
                     return pb.BatchExecuteResponse.FromString(response) if rows is None else rows
 
                 response = await asyncio.to_thread(decode_or_parse)
-                if isinstance(response, list):
-                    for (position, _), row in zip(group, response, strict=True):
-                        ordered[position] = row
-                    return True
+            if isinstance(response, list):
+                for (position, _), row in zip(group, response, strict=True):
+                    ordered[position] = row
+                return True
             statuses = {response.status.code}
             statuses.update(item.status.code for item in response.responses)
             if statuses & _ROUTE_ERROR_CODES:
