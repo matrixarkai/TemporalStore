@@ -2,6 +2,7 @@
 """gRPC transport for one TemporalStore endpoint."""
 
 import asyncio
+from io import BytesIO
 from time import monotonic
 from typing import Iterable, Optional
 
@@ -332,7 +333,10 @@ class CommandClient:
                 )
                 self._raw_shared_write[method] = raw_call
             call = raw_call
-            request = b"".join(_shared_hash_write_parts(request_type, rows, fields))
+            with BytesIO() as wire:
+                for part in _shared_hash_write_parts(request_type, rows, fields):
+                    wire.write(part)
+                request = wire.getvalue()
         else:
             request = request_type(rows=rows, **fields)
         return (method, call, "expanded hash write metadata is too large"), request
