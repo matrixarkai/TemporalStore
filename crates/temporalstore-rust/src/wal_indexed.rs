@@ -217,7 +217,6 @@ pub(super) fn encode(
     parts: &RecordParts<'_>,
     out: &mut Vec<u8>,
     frame_headroom: usize,
-    stream_large_records: bool,
 ) -> Result<usize, String> {
     ENCODE_SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
@@ -246,9 +245,9 @@ pub(super) fn encode(
             parts.put_header(record, &mut scratch)?;
             compress_frame(&scratch, out, &mut directory.frames)?;
             scratch.clear();
-            if !stream_large_records
-                || !encode_parallel_large_blocks(&record.staged_blocks, out, &mut directory)?
-            {
+            let parallel = frame_headroom != 0
+                && encode_parallel_large_blocks(&record.staged_blocks, out, &mut directory)?;
+            if !parallel {
                 for block in &record.staged_blocks {
                     let body = staged_block_body_len(block, None);
                     let encoded = crate::raft::wal_proto::len_delimited_len(6, body);
@@ -290,8 +289,7 @@ pub(super) fn encode(
                 out.copy_within(0..length, prefix);
                 0
             };
-            let header = &mut out[start..start + prefix];
-            write_directory(header, &directory, size)?;
+            write_directory(&mut out[start..start + prefix], &directory, size)?;
             Ok(start)
         })();
         scratch.clear();

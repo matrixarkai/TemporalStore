@@ -49,10 +49,6 @@ others; choose the API and acknowledgement policy before measuring a workload.
 TemporalStore provides a shared L2 cache for LMCache and vLLM. vLLM's
 `LMCacheMPConnector` exchanges KV blocks with its local LMCache server.
 LMCache uses the same TemporalStore Python SDK as the Feast integration.
-
-With async storage enabled, a large upload buffer can be shared between the
-datanode's memory cache and WAL staging. Async writes use the shard's
-configured durability policy.
 TemporalStore places each model and parallel layout in a table and stores
 each KV chunk as one binary value. The table owns placement, expiry, and
 replication. Workers using the same model and layout reuse a shared table.
@@ -63,36 +59,18 @@ the existing routing metadata. The helper sends one negotiated write RPC per
 shard and supplies missing values on that stream. Values are passed as
 `bytes::Bytes`, so slicing a value into upload fragments shares its buffer.
 
-Dedicated KV-cache datanodes can opt into larger
-[gRPC receive windows](integrations/lmcache/README.md#grpc-receive-windows-for-large-uploads)
-for batch writes. The datanode advertises a 16 MiB HTTP/2 stream window and a
-32 MiB connection window when `TS_GRPC_LARGE_RECEIVE_WINDOWS=1` is set at startup.
+Set `TS_WAL_PREFETCH_TAIL=1` with local WAL preallocation on 64-bit Linux to warm
+reserved pages in the background after async appends of physical frames of at
+least 4 MiB. The flag defaults to off and does not change WAL durability.
 
-For large async KV uploads with WAL compression enabled, set
-`TS_WAL_STREAM_LARGE_RECORDS=1` and `TS_WAL_STREAM_PARALLEL_COMPRESSION=1`
-on the datanode to opt into parallel compression. One shared pool uses up
-to four Zstd workers for isolated streamed uploads. When uploads overlap,
-the node compresses inline. The binary WAL format and shard durability
-policy are unchanged. Set `TS_WAL_INDEXED_PARALLEL_COMPRESSION=1` as well
-to use four workers when an isolated large async upload qualifies for
-indexed WAL compression.
+Set `TS_WAL_EARLY_WRITEBACK=1` on a dedicated Linux datanode to start
+writeback of completed 32 MiB ranges during large async local WAL appends.
+WAL rollover still syncs the sealed file before publishing its successor.
 
 `TS_WAL_PACKED_BF16_EXPERIMENT=1` enables experimental lossless packing for
 qualifying large async WAL writes with compression and record streaming enabled.
 The writer defaults to off. Upgrade every WAL reader and recovery tool before
 enabling it. Keep those readers deployed while any packed WAL records are retained.
-
-For large async writes to a local WAL on 64-bit Linux, set
-`TS_WAL_PREFETCH_TAIL=1` to warm reserved WAL pages in the background.
-The worker is opt-in and considers physical WAL frames of 4 MiB or larger,
-including compressed frames for partially reused KV batches. Measure tail
-latency under your expected I/O load before enabling it in production.
-Use WAL preallocation with enough space for the next batch, for example
-`TS_WAL_PREALLOCATE=1 TS_WAL_PREALLOCATE_CHUNK=33554432` for 16 MiB batches.
-The worker reads up to 16 MiB of existing reserved space at a time.
-Set `TS_WAL_EARLY_WRITEBACK=1` to start writeback of completed 32 MiB
-ranges in the background during large async appends. The rollover still
-syncs the sealed WAL before publishing its successor.
 
 1. Install the SDK and adapter from this checkout with
    `python -m pip install ./integrations/python-sdk ./integrations/feast ./integrations/lmcache`.

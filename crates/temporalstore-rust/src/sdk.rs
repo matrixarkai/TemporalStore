@@ -616,8 +616,10 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
         if commands.is_empty() {
             return Err(TonicStatus::invalid_argument("cache upload is empty"));
         }
-        let request = types::BatchExecuteRequest { shard_id: route.shard_id, commands };
-        self.execute_batch_with(move || request, route.load_version, None, upload).await
+        self.execute_batch_with(move || types::BatchExecuteRequest {
+            shard_id: route.shard_id,
+            commands,
+        }, route.load_version, None, upload).await
     }
 
     type NegotiateCacheUploadStream = std::pin::Pin<Box<
