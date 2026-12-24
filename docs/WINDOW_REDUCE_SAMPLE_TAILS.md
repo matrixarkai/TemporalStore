@@ -1,7 +1,21 @@
 # Window Reducer: sample tails
 
-Design note. Nothing here is built yet; it fixes the shape before the code so the reader, the writer
-and the retention changes agree on one record.
+Design note. It fixes the shape of the record so the reader, the writer and the retention changes
+agree on one.
+
+## Status
+
+**Designed, partly built, not wired in, and not scheduled.** The pure part exists and is tested:
+`engine/sample_tail.rs` holds the tail and its bounds, the fold, the write plan and the canonical byte
+forms of a tail and of a logged tail write, and `engine/sample_tail_tests.rs` checks the fold against
+a whole-sample write byte for byte. Nothing in the engine calls it. No write goes to a tail, no read
+folds one, and the side-table domain and the `sample_tail` log item described below do not exist. The
+figures in this note are the cost wiring it in would remove, not a cost it has removed.
+
+Wiring it in changes what is stored, so it is a decision of its own, not a cleanup. It moves cost
+from the write to the read: a key that is written and then read at once pays the fold on that read,
+so a workload with a read after every write gains little or loses, and one with many writes between
+reads gains most. A before and after measurement has to include that case.
 
 ## The cost this removes
 
@@ -10,6 +24,12 @@ encodes the whole result and stores it again. The bytes written and the CPU ther
 size of the sample, not with the number of cells the request carried. Measured through the engine,
 one cell written into a sample of 64, 1,024 and 4,096 cells writes 897, 2,935 and 6,554 bytes
 (write-ahead log, index log and block store together) and takes 2.3, 4.3 and 6.4 ms at the median.
+
+Where the work goes, from an instruction-count profile of one cell merged into a sample of 4,096
+cells: about 38% compressing the merged sample (once for the block store, once for the log), about
+19% encoding it, and the rest decoding and merging the stored sample. Decoding and merging used to
+run twice, once to validate the request and once to execute it; validation now leaves its merged
+cells for execution to take, so they run once.
 
 ## The idea
 

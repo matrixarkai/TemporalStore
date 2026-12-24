@@ -169,3 +169,39 @@ def test_wrapped_write_acknowledgement_preserves_the_checked_request(ack_support
             assert all(request == expected for _, request in received)
         finally:
             server.stop(0).wait()
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_shared_aggregate_preserves_the_request_and_caches_old_server(supported):
+    received = []
+
+    class Receiver(TemporalStoreServiceServicer):
+        def BatchFeatureAggregate(self, request, context):
+            received.append(request)
+            if not supported:
+                context.abort(grpc.StatusCode.UNIMPLEMENTED, "old server")
+            return pb.BatchExecuteResponse(
+                status=pb.Status(ok=True),
+                responses=[pb.CommandResponse(status=pb.Status(ok=True), integer=0)],
+            )
+
+    request = pb.SharedFeatureAggregateRequest(shard_id=3, load_version=17, aggregator="sum")
+    request.windows.key = "history"
+    request.windows.windows.add(start_ms=1, end_ms=8, count=0)
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        server = grpc.server(workers)
+        add_TemporalStoreServiceServicer_to_server(Receiver(), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        server.start()
+        try:
+            with CommandClient(f"127.0.0.1:{port}") as client:
+                for _ in range(2):
+                    reply = client.shared_feature_aggregate(request)
+                    if supported:
+                        assert reply.status.ok
+                        assert reply.responses[0].integer == 0
+                    else:
+                        assert reply is None
+            assert received == [request] * (2 if supported else 1)
+        finally:
+            server.stop(0).wait()

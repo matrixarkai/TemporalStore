@@ -22,7 +22,7 @@ pub(super) const CONTEXT_MAX_PROPAGATE_DEPTH: u32 = 8;
 pub(super) const CONTEXT_MAX_INDEX_NAME_BYTES: usize = 64;
 pub(super) const CONTEXT_MAX_CANONICAL_NAME_BYTES: usize = 512;
 pub(super) const CONTEXT_MAX_ENTITY_NAME_BYTES: usize = 512;
-pub(super) const CONTEXT_MAX_ENTITY_VALUE_BYTES: usize = 4096;
+pub(super) const CONTEXT_MAX_ENTITY_VALUE_BYTES: usize = 16 * 1024;
 pub(super) const CONTEXT_MAX_EMBEDDING_DIM: usize = 4096;
 pub(super) const CONTEXT_MAX_SUMMARY_BYTES: usize = 16 * 1024;
 pub(super) const CONTEXT_MAX_COMPRESSION_SNIPPET_BYTES: usize = 256;
@@ -48,3 +48,8 @@ pub(super) const CONTEXT_NODE_FIELD: &str = "meta";
 /// below it.
 pub(crate) const HOT_BLOCK_SLAB_ID: u64 = u32::MAX as u64;
 pub(super) static HOT_BLOCK_OFFSET: AtomicU64 = AtomicU64::new(1);
+
+/// The most buckets a `TemporalAggregateQuery` folds in one call, oldest first. A query reads
+/// at most this many buckets whatever the window width, so its cost and its response do not
+/// grow with the window; it reports `truncated` when the window held more.
+pub(super) const TEMPORAL_AGGREGATE_MAX_BUCKETS: usize = 1000;

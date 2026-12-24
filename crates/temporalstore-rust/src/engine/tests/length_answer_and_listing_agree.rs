@@ -55,8 +55,8 @@
 //! `#[serde(default)]` now and IS durable, so "it is not persisted" is no longer a reason for
 //! anything. The conclusion below does not rest on it.
 //!
-//! THE HALF THAT HOLDS IS THE DELTA-FOLD ROUTE, and it is worth stating exactly, because it is
-//! the mechanism and not the slogan. `fold_index_log_deltas` applies a record's block items
+//! THE HALF THAT HOLDS IS THE FOLD ROUTE, and it is worth stating exactly, because it is
+//! the mechanism and not the slogan. The fold of a record (once the per-write one, now the dump's) applies a record's block items
 //! through `fold_delta_block_items` for EVERY record, but it adds container elements only from
 //! the `key_states` blobs that carry one of `CARRIED_CONTAINER_FIELDS` -- and the fold's own
 //! comment says a fold of records that predate the carry holds nothing. So a pre-carry delta
@@ -702,7 +702,7 @@ fn the_equality_check_refuses_a_row_whose_floor_is_zero() {
 /// # THE HOLE THIS CLOSES, STATED NARROWLY
 ///
 /// The header argues that a hash count must not move onto the model map, and the surviving half of
-/// that argument is the delta-fold route: `fold_index_log_deltas` applies a record's block items for
+/// that argument is the fold route: the fold of a record applies its block items for
 /// EVERY record but adds container elements only from the `key_states` blobs carrying one of
 /// `CARRIED_CONTAINER_FIELDS`, so a record written before the carry existed leaves the block index an
 /// entry and the container nothing.
@@ -863,7 +863,7 @@ fn the_two_sources_of_a_hash_length_part_on_the_pre_carry_route_and_a_reload_res
     //
     // AND THE MODULE CONTRACT IS NOT WEAKENED BY SAYING SO. `assert_count_matches_listing` holds
     // wherever the two sources hold the same number, which is every state a request can be served
-    // on: this one exists between `fold_index_log_deltas` and
+    // on: this one exists between the bucket-dump fold and
     // `reconcile_secondary_views_from_bucket_index`, both inside `load_shard_with` and both before
     // the shard is installed, which is why the fixture has to reach it by mutating the resident map
     // directly. The reload stage below is what carries that, and it is load-bearing now rather than
@@ -940,7 +940,7 @@ fn the_two_sources_of_a_hash_length_part_on_the_pre_carry_route_and_a_reload_res
     //
     // THE FIXTURE'S SHORT STATE IS ARTIFICIAL, which is why preserving it is safe to assert. It is
     // reached by mutating the resident map directly, because the state it imitates exists only
-    // between `fold_index_log_deltas` and `reconcile_secondary_views_from_bucket_index`, both
+    // between the bucket-dump fold and `reconcile_secondary_views_from_bucket_index`, both
     // inside `load_shard_with` and both before the shard is installed. No request can be served on
     // it. What this stage now measures is the PRECEDENCE -- durable over derived -- on a store
     // where the two provably disagree.

@@ -6,7 +6,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
@@ -28,6 +28,8 @@ mod context;
 mod context_embedding_index;
 mod context_series_index;
 #[cfg(test)]
+mod wal_placement_columns;
+#[cfg(test)]
 mod all_shard_walk_tests;
 #[cfg(test)]
 mod dump_growth_tests;
@@ -36,7 +38,7 @@ mod async_stream_tests;
 #[cfg(test)]
 mod view_rebuild_log_tests;
 mod index_delta_plan;
-use index_delta_plan::{BatchIndexDeltaPlan, fold_planned_index_delta};
+use index_delta_plan::fold_planned_index_delta;
 #[cfg(test)]
 mod series_state_identity_tests;
 #[path = "engine/engine_lifecycle.rs"]
@@ -81,6 +83,10 @@ mod cell_set;
 // route is a separate change, so nothing calls it yet.
 #[allow(dead_code)]
 mod window_reduce_protocol;
+// The table profiles of that translator, read from one JSON file. The route that calls the loader is a
+// separate change, so nothing outside the tests calls it yet.
+#[allow(dead_code)]
+mod window_reduce_profile_config;
 // Step one of three: the container lands with nothing using it, so the design can be reviewed
 // without a call-site conversion riding on it. The allow is the honest consequence and comes off
 // in the step that converts a map to it.
@@ -497,9 +503,8 @@ pub struct TemporalEngine {
     /// everything, measured in the same process on the same fixture. Without it a guard
     /// asserting flat bytes would pass just as well against a round that stopped writing.
     expiry_index_flush_whole: Arc<std::sync::atomic::AtomicBool>,
-    /// Test switch: an expiry round writes its index-log delta even on the single-barrier path,
-    /// as the legacy-recovery path does, so the tests of that delta's admission keep a subject.
-    /// The legacy switch itself is read once per process and cannot be set per test.
+    /// Test switch: an expiry round writes its index-log delta, so the tests of that delta's
+    /// admission keep a subject.
     expiry_index_delta_forced: Arc<std::sync::atomic::AtomicBool>,
     /// Whether loading a shard warms the in-memory cache tier from the block store as part of
     /// the load, rather than leaving it to be warmed in the background.
@@ -1434,33 +1439,28 @@ impl TemporalEngine {
         // Start this write with nothing staged, so a block put aside by a command that never
         // appended cannot ride along on the next command's record.
         block_in_wal::begin_write();
-        // What the touched keys held before this command, so the capture below can be
-        // skipped when nothing was removed. Sizes and one `u64` -- no allocation.
-        //
-        // THE DEADLINE'S VALUE IS CARRIED SEPARATELY BECAUSE `key_membership_size` ONLY COUNTS
-        // ITS PRESENCE. It adds `expires_at_ms.contains_key(key)` as one unit, which notices a
-        // deadline being removed (a shrink) but not one being ARMED (a growth) or MOVED (no
-        // change at all). Keeping the millisecond itself is what lets those two be seen. See
-        // `delta_key_state_change` below.
         let object_keys = command_object_keys(&command);
-        let context_before = context_series_index::ContextSeriesBefore::capture(shard, &object_keys);
-        let context_outcome_start = context_before.outcome_start();
+        // Captured BEFORE this command applies, for the same reason the FULL_INDEX_RECORD_FOR_TEST
+        // plant below needs it: the key-state capture it restores only fires on a membership
+        // shrink or a deadline change, exactly as the removed per-write fold did, and both of
+        // those are before/after comparisons.
+        #[cfg(test)]
         let membership_before = key_state_before(shard, &object_keys);
+        #[cfg(test)]
         let feature_trimmed_membership = command_will_trim_feature_membership(
             &command,
             shard,
             config.feature_max_size,
         );
-        // A WRITE THAT REPLACES A RANGE OF A SERIES takes points out and puts others in, so the size
-        // after it can equal or exceed the size before while the MEMBERSHIP is not the one the blocks
-        // give back: `delta_key_state_change` compares sizes and misses it. These commands state the
-        // series they leave.
+        #[cfg(test)]
         let feature_range_replaced = matches!(
             &command,
             Command::FeatureReplace { .. }
                 | Command::WindowReduceRollup { .. }
                 | Command::WindowReduceRemove { .. }
         );
+        let context_before = context_series_index::ContextSeriesBefore::capture(shard, &object_keys);
+        let context_outcome_start = context_before.outcome_start();
         let context_embedding_command =
             Self::command_updates_context_embedding(&command).then(|| command.clone());
         let read_recency_bucket = if object_keys.is_empty() {
@@ -1558,16 +1558,13 @@ impl TemporalEngine {
             let command = retained_command.expect(
                 "a mutating command must be retained for WAL and index-log metadata",
             );
-            // Captured here for the same reason as the keys above: the command is moved into
-            // the WAL append before the index-log items are built, so anything the items need
-            // from it has to be taken while it is still owned.
+            #[cfg(test)]
             let removed_element_name = command_removed_element_name(&command);
-            let upsert_element_names = command_upsert_element_names(&command, shard);
-            // Taken here, beside the element names, for the same ownership reason and -- for a list
-            // push -- at the same point, because the sequence it files under is only knowable
-            // post-apply.
-            let touched_container_elements =
-                command_touched_container_elements(&command, shard);
+            // Captured here, before `command` moves into the WAL append below: the
+            // FULL_INDEX_RECORD_FOR_TEST plant needs this to restore the key-state capture that
+            // read a real per-write record, and `command` is gone by the time that plant runs.
+            #[cfg(test)]
+            let touched_container_elements = command_touched_container_elements(&command, shard);
             // A mutating TTL has already filed its lazy-expiry deletions.
             let expiry_maintained_index = matches!(&command, Command::CommonTtl { .. });
             if object_keys.is_empty() && !expiry_maintained_index {
@@ -1935,91 +1932,58 @@ impl TemporalEngine {
                 // stream. The whole base index is NOT rewritten per write (that O(store) path
                 // is gone); the base is materialized at compaction/unload, the funnel serves
                 // the live in-memory shard between them, and cold reload folds base + deltas.
-                // Collected only when something folds the record; see
-                // `command_index_record_is_foldable`.
-                let foldable = command_index_record_is_foldable();
-                let (items, upsert_record) = if !foldable {
-                    (Vec::new(), false)
-                } else { match upsert_element_names
-                    .as_ref()
-                {
-                    Some(element_names) => (
-                        collect_upsert_index_items(
-                            shard,
-                            request.shard_id,
-                            element_names,
-                            start_routing_bucket,
-                            end_routing_bucket,
-                        ),
-                        true,
-                    ),
-                    None => (
-                        collect_command_index_items_for(
-                            shard,
-                            &delta_command_keys,
-                            start_routing_bucket,
-                            end_routing_bucket,
-                            // A removal that can name its element name states that one block, not
-                            // every block the object holds.
-                            removed_element_name
-                                .as_ref()
-                                .map(|(kind, element_name)| (*kind, element_name.as_deref())),
-                        ),
-                        false,
-                    ),
-                } };
-                // Capture the authoritative per-key state only when this write produced some
-                // that reconstruction from blocks cannot redo: a membership SHRINK, or a
-                // DEADLINE CHANGE. See `delta_key_state_change` for both halves and for why
-                // the second one has to be asked separately.
-                //
-                // The capture exists so a reload after WAL replay does not resurrect an entry
-                // the write evicted or tombstoned -- reconstruction from physical blocks would
-                // otherwise find it again. A write that only ADDED leaves nothing to resurrect:
-                // replay rebuilds the same membership from the same blocks.
-                //
-                // It is not free. Capturing serializes every entry the per-key maps hold for the
-                // key, so appending to a node that held 850 events serialized all 850 -- 8,647 of
-                // the 8,838 allocations a message write cost, and the reason filling a node cost
-                // the square of its length.
-                let key_state_changed = foldable && (feature_trimmed_membership
-                    || feature_range_replaced
-                    || delta_key_state_change(
+                // The record is EMPTY. It still advances the index-log sequence and stamps the
+                // bucket's claim below, so nothing that bounds either log moves, but no load
+                // reads a per-write record -- recovery is the base image plus a WAL replay --
+                // so nothing is collected, captured or encoded for it.
+                #[cfg(test)]
+                let items = if FULL_INDEX_RECORD_FOR_TEST.with(std::cell::Cell::get) {
+                    collect_command_index_items_for(
                         shard,
                         &delta_command_keys,
-                        membership_before.as_slice(),
-                    ));
-                let mut key_states = if key_state_changed {
-                    capture_key_states(shard, &delta_command_keys)
+                        start_routing_bucket,
+                        end_routing_bucket,
+                        removed_element_name
+                            .as_ref()
+                            .map(|(kind, element_name)| (*kind, element_name.as_deref())),
+                    )
                 } else {
                     Vec::new()
                 };
-                // The container elements this write touched, carried whether or not the capture
-                // above ran. NOT gated on `key_state_changed`, and that is the point: that gate
-                // asks whether membership SHRANK or a deadline moved, and a pure ADD -- which is
-                // the write whose element the fold could not restore -- answers no. The gate's own
-                // reasoning is that an add "leaves nothing to resurrect: replay rebuilds the same
-                // membership from the same blocks", which is true only because rebuilding decodes
-                // the member out of the element name. This is what stops that being load-bearing.
-                //
-                // It costs one blob per touched key holding one entry per touched element, so it
-                // does not reintroduce the whole-collection capture that gate exists to avoid.
-                if foldable {
+                #[cfg(not(test))]
+                let items = Vec::new();
+                // Same plant as `items` above: the test flag restores the key-state half of the
+                // record the fold used to read, so the index-log collection controls still have a
+                // real record (with real block items and real key states) to collect.
+                #[cfg(test)]
+                let key_states = if FULL_INDEX_RECORD_FOR_TEST.with(std::cell::Cell::get) {
+                    // Same gate the removed per-write fold used: only a membership SHRINK or a
+                    // DEADLINE CHANGE captures. A pure add leaves this empty, exactly as before --
+                    // see `delta_key_state_change` and the tests that plant a record with items
+                    // but no key states.
+                    let key_state_changed = feature_trimmed_membership
+                        || feature_range_replaced
+                        || delta_key_state_change(
+                            shard,
+                            &delta_command_keys,
+                            membership_before.as_slice(),
+                        );
+                    let mut key_states = if key_state_changed {
+                        capture_key_states(shard, &delta_command_keys)
+                    } else {
+                        Vec::new()
+                    };
                     key_states.extend(
                         capture_container_element_states(shard, &touched_container_elements)
                             .into_iter()
                             .map(crate::index_log::KeyState::from),
                     );
-                }
-                // `durable` fsyncs the delta record before returning. Deferred on the raft
-                // apply path (raft log is the durability source) and, under the single-barrier
-                // default, on the single-node path too: the record is still written (so the
-                // served-index stream is unchanged), but the durable WAL barrier already
-                // committed above makes the lost delta tail recoverable by base-only WAL replay,
-                // so its fdatasync leaves the ack critical path. Restored to a synchronous
-                // barrier only under the TS_WAL_LEGACY_RECOVERY escape hatch (wal_single_barrier
-                // false -> delta-fold recovery, which trusts the durable delta).
-                let index_log_durable = !raft_applying() && !wal_single_barrier();
+                    key_states
+                } else {
+                    Vec::new()
+                };
+                #[cfg(not(test))]
+                let key_states = Vec::new();
                 let appended_index_log_sequence = self
                     .index_log_store
                     .append_delta(
@@ -2028,8 +1992,9 @@ impl TemporalEngine {
                         key_states,
                         shard.applied_wal_sequence,
                         None,
-                        upsert_record,
-                        index_log_durable,
+                        false,
+                        // Deferred: the WAL barrier above is the durable one.
+                        false,
                     )
                     .unwrap_or(0);
                 // The index-log half of what each dirtied bucket holds, stamped the same way as
@@ -2570,6 +2535,11 @@ impl TemporalEngine {
                 // the counter rollup on, whose windowed sum is the ordinary arm's own.
                 Command::ControlStateCount { key, start_ms, end_ms }
                 | Command::ControlStateQuery { key, start_ms, end_ms, .. } => {
+                    // `with_detail` answers with the window's members, not an `Integer`, which this
+                    // fast path never builds -- decline it and let the ordinary arm answer.
+                    if matches!(&request.command, Command::ControlStateQuery { with_detail: true, .. }) {
+                        return Err(None);
+                    }
                     if control_key_lapsed(shard, key) || self.control_rollup_on(request.shard_id) {
                         return Err(None);
                     }
@@ -5102,6 +5072,12 @@ const INDEX_CONTAINER_MAGIC: &[u8] = b"TSIDX\x01";
 /// exactly the semantics JSON had, which is the only way those attributes stay honest.
 const INDEX_CODEC_ZSTD_MSGPACK: u8 = 2;
 
+// Reader-first: the stock encoder still emits codec 2 and the existing version.
+#[cfg(test)]
+const INDEX_CODEC_WAL_PLACEMENT_COLUMNS: u8 = 4;
+#[cfg(test)]
+const INDEX_WAL_PLACEMENT_COLUMNS_VERSION: u32 = 36;
+
 /// Binary payloads carry the struct version they were written from, big-endian, right after the
 /// codec id. A name-free encoding read against a different struct does not fail, it MIS-READS --
 /// so the version is checked before a byte is decoded, and a mismatch is refused. This is also the
@@ -5109,6 +5085,10 @@ const INDEX_CODEC_ZSTD_MSGPACK: u8 = 2;
 /// `index_format_version` field lives INSIDE the payload, so it cannot be consulted until after
 /// the decode it is supposed to guard, and a fresh shard carries 0 there regardless.
 const INDEX_BINARY_VERSION_BYTES: usize = 4;
+
+const MAX_RETAINED_INDEX_DECODE_BYTES: usize = 2 * 1024 * 1024;
+// Keep one buffer for repeated loads. Concurrent readers without the buffer use their own.
+static INDEX_DECODE_BUFFER: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
 /// Compaction publishes this frame under the shard write guard. Favor low encoding cost;
 /// the codec and decoder are independent of the compression level.
@@ -5318,10 +5298,24 @@ fn decode_index_bytes_inner(bytes: &[u8]) -> Result<ShardState, String> {
                     SHARD_INDEX_FORMAT_VERSION
                 ));
             }
-            let decoded = zstd::stream::decode_all(body)
+            let mut decoded = INDEX_DECODE_BUFFER
+                .try_lock()
+                .map(|mut buffer| std::mem::take(&mut *buffer))
+                .unwrap_or_default();
+            let mut decoder = zstd::stream::read::Decoder::with_buffer(body)
                 .map_err(|error| format!("served index payload did not decompress: {error}"))?;
-            let mut state = rmp_serde::from_slice::<ShardState>(&decoded)
-                .map_err(|error| error.to_string())?;
+            std::io::copy(&mut decoder, &mut decoded)
+                .map_err(|error| format!("served index payload did not decompress: {error}"))?;
+            let decoded_state = rmp_serde::from_slice::<ShardState>(&decoded);
+            if decoded.capacity() <= MAX_RETAINED_INDEX_DECODE_BYTES {
+                decoded.clear();
+                if let Ok(mut buffer) = INDEX_DECODE_BUFFER.try_lock() {
+                    if buffer.capacity() < decoded.capacity() {
+                        *buffer = decoded;
+                    }
+                }
+            }
+            let mut state = decoded_state.map_err(|error| error.to_string())?;
             if matches!(version, 32 | 33) {
                 // Neither format can certify the source range for the full image.
                 state.source_owner_range = None;
@@ -5330,6 +5324,8 @@ fn decode_index_bytes_inner(bytes: &[u8]) -> Result<ShardState, String> {
             state.index_format_version = SHARD_INDEX_FORMAT_VERSION;
             Ok(state)
         }
+        #[cfg(test)]
+        INDEX_CODEC_WAL_PLACEMENT_COLUMNS => decode_index_wal_placement_columns(payload),
         other => Err(format!(
             "served index uses payload codec {other}, which this binary cannot read"
         )),
@@ -5337,8 +5333,45 @@ fn decode_index_bytes_inner(bytes: &[u8]) -> Result<ShardState, String> {
 }
 
 #[cfg(test)]
+fn decode_index_wal_placement_columns(payload: &[u8]) -> Result<ShardState, String> {
+    let body = payload.strip_prefix(&INDEX_WAL_PLACEMENT_COLUMNS_VERSION.to_be_bytes())
+        .ok_or_else(|| "unsupported served index WAL placement column version".to_string())?;
+    let decoded = zstd::stream::decode_all(body)
+        .map_err(|error| format!("served index payload did not decompress: {error}"))?;
+    let (columns, image) = wal_placement_columns::split_payload(&decoded).map_err(str::to_string)?;
+    let mut state = rmp_serde::from_slice::<ShardState>(image).map_err(|error| error.to_string())?;
+    if !state.wal_resident_blocks.is_empty() {
+        return Err("served index contains both legacy WAL placements and placement columns".to_string());
+    }
+    state.wal_resident_blocks = wal_placement_columns::decode(columns)
+        .ok_or_else(|| "invalid served index WAL placement columns".to_string())?;
+    state.index_format_version = SHARD_INDEX_FORMAT_VERSION;
+    Ok(state)
+}
+
+#[cfg(test)]
 mod owner_rows_checkpoint_tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_decode_proceeds_when_the_shared_buffer_is_busy() {
+        let bytes = legacy_map_checkpoint(34);
+        let mut truncated = bytes.clone();
+        let extra_frame = zstd::stream::encode_all(b"trailing data".as_slice(), 1).unwrap();
+        truncated.extend_from_slice(&extra_frame[..extra_frame.len() - 1]);
+        std::thread::scope(|scope| {
+            let buffer = INDEX_DECODE_BUFFER.lock().unwrap();
+            let (send, receive) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let decoded = decode_index_bytes(&bytes).unwrap();
+                let tail_rejected = decode_index_bytes(&truncated).is_err();
+                send.send((decoded.applied_wal_sequence, tail_rejected)).unwrap();
+            });
+            let result = receive.recv_timeout(std::time::Duration::from_secs(5));
+            drop(buffer);
+            assert_eq!(result.unwrap(), (Some(77), true));
+        });
+    }
 
     fn legacy_map_checkpoint(version: u32) -> Vec<u8> {
         use super::object_record::ObjectSlot;
@@ -5722,6 +5755,7 @@ fn command_upsert_element_names(
 /// element name's address is read back from the map the write just updated, so the logged block is
 /// precisely the one a reload must serve. An element name absent from the map (its append failed)
 /// is skipped -- it produced no block to pin.
+#[cfg(test)]
 fn collect_upsert_index_items(
     shard: &ShardState,
     shard_id: ShardId,
@@ -5868,6 +5902,7 @@ fn collect_upsert_index_items(
 /// from the command like a set's. ListPop's is the sequence it just took, which does not survive
 /// the operation and cannot be named from the command afterwards -- and need not be, for the reason
 /// above, so it answers with an empty name.
+#[cfg(test)]
 fn command_removed_element_name(command: &Command) -> Option<(&'static str, Option<String>)> {
     match command {
         Command::ZSetRemove { member, .. } => Some((
@@ -5890,6 +5925,7 @@ fn command_removed_element_name(command: &Command) -> Option<(&'static str, Opti
     }
 }
 
+#[cfg(test)]
 fn collect_command_index_items(
     shard: &ShardState,
     command_keys: &[String],
@@ -5910,6 +5946,7 @@ fn collect_command_index_items(
 /// The block is still found: a typed removal marks its block deleted in the bucket index rather
 /// than dropping it, so the item this emits carries `deleted: true` and the deletion is recorded
 /// exactly as before -- the guarantee that keeps a replay from resurrecting it.
+#[cfg(test)]
 fn collect_command_index_items_for(
     shard: &ShardState,
     command_keys: &[String],
@@ -6072,6 +6109,7 @@ fn collect_index_items_for_filed_bucket(
 ///
 /// Counting, not capturing: twelve `len()` calls and no allocation, against serializing every
 /// entry those maps hold for the key. Used to decide whether the capture below is needed at all.
+#[cfg(test)]
 fn key_membership_size(shard: &ShardState, key: &str) -> usize {
     shard.features().get(key).map_or(0, |v| v.len())
         + usize::from(shard.expires_at_ms().contains_key(key))
@@ -6087,9 +6125,13 @@ fn key_membership_size(shard: &ShardState, key: &str) -> usize {
         + shard.context_entities().get(key).map_or(0, |v| v.len())
 }
 
-/// Whether applying this command can exceed the retained feature count and remove timestamps.
-/// A trim can replace one timestamp with another without changing the series length, so the
-/// ordinary before/after membership count cannot identify it.
+/// Test-only restoration of the removed per-write fold's gate: whether applying this command can
+/// exceed the retained feature count and remove timestamps. A trim can replace one timestamp with
+/// another without changing the series length, so the ordinary before/after membership count
+/// cannot identify it. Used only by the FULL_INDEX_RECORD_FOR_TEST plant, which needs the same
+/// key-state capture the removed fold made so the index-log collection controls keep a record
+/// that carries real key states, not just block items.
+#[cfg(test)]
 fn command_will_trim_feature_membership(
     command: &Command,
     shard: &ShardState,
@@ -6143,45 +6185,17 @@ fn command_will_trim_feature_membership(
     current_len.saturating_add(new_timestamps.len()) > feature_max_size
 }
 
-/// Did this write produce per-key state that reconstruction from physical blocks cannot redo?
-///
-/// TWO REASONS, AND THE SECOND ONE COVERS THE HALF THE FIRST CANNOT SEE.
-///
-/// The first is a MEMBERSHIP SHRINK: an entry was evicted or tombstoned, and rebuilding the
-/// index from the blocks on disk would find it again and resurrect it. That is what this used
-/// to ask on its own, and it is still asked first because it is the cheap half.
-///
-/// The second is a DEADLINE CHANGE. `key_membership_size` DOES count the deadline -- but only
-/// as `expires_at_ms.contains_key(key)`, one unit of presence. That is enough to notice a
-/// deadline being REMOVED (1 -> 0 is a shrink, so `CommonPersist` and `SET` without `KEEPTTL`
-/// were always captured) and blind to the other two directions:
-///
-///   * ARMING a deadline where there was none is 0 -> 1, a GROWTH, and the gate only fires on
-///     a shrink;
-///   * MOVING a deadline to a different millisecond leaves `contains_key` true on both sides,
-///     so the size does not move at all.
-///
-/// Either of those left `key_states` empty while the delta record it rode on still advanced
-/// `applied_wal_sequence` to cover the WAL entry that set the deadline. On the legacy-recovery
-/// load path the fold trusts that anchor and replays only the WAL tail BEYOND it, so the
-/// command that armed the deadline is replayed by nobody, and the deadline is recovered from
-/// neither the base, nor the record, nor the log. The anchor advance is what makes this a loss
-/// rather than a slow path.
-///
-/// WHY THIS DOES NOT REINTRODUCE THE CAPTURE COST. Capturing serializes every entry the
-/// per-key maps hold, which is why it is gated at all -- on a real corpus the unconditional
-/// version wrote 3.53 GB of index log against 16 MB for the same 20,001 messages. That cost
-/// came from APPENDS to long postings, and an append does not move a deadline, so it still
-/// takes the cheap path. What newly captures is a write that armed or moved a key's deadline,
-/// which is a deliberate and far rarer act than appending to a node.
-///
-/// The comparison is on `Option<u64>`, so a re-arm to the SAME millisecond correctly is not a
-/// change and does not capture.
+/// Test-only restoration of the removed per-write fold's other gate half: did this write produce
+/// per-key state that reconstruction from physical blocks cannot redo (a membership shrink, or a
+/// deadline change `key_membership_size` alone cannot see)? See `command_will_trim_feature_membership`
+/// for why this is test-only now: the FULL_INDEX_RECORD_FOR_TEST plant is its only caller.
+#[cfg(test)]
 enum KeyStateBefore {
     One([(usize, Option<u64>); 1]),
     Many(Vec<(usize, Option<u64>)>),
 }
 
+#[cfg(test)]
 impl KeyStateBefore {
     fn as_slice(&self) -> &[(usize, Option<u64>)] {
         match self {
@@ -6192,6 +6206,7 @@ impl KeyStateBefore {
 }
 
 /// Capture pre-write membership without allocating for the ordinary one-key command.
+#[cfg(test)]
 fn key_state_before(shard: &ShardState, keys: &[String]) -> KeyStateBefore {
     let state = |key: &String| {
         (
@@ -6205,6 +6220,7 @@ fn key_state_before(shard: &ShardState, keys: &[String]) -> KeyStateBefore {
     }
 }
 
+#[cfg(test)]
 fn delta_key_state_change(
     shard: &ShardState,
     keys: &[String],
@@ -6266,6 +6282,7 @@ impl TouchedContainerElement {
 /// finished fold still holds a block at the address it was carried with, so a removal needs to say
 /// nothing: taking the block away is already the whole answer. See
 /// [`fold_carried_container_elements`].
+#[cfg(test)]
 fn command_touched_container_elements(
     command: &Command,
     shard: &ShardState,
@@ -6908,6 +6925,7 @@ fn merge_container_elements<M>(
 /// correct however the block went away -- a covered-key wipe, a tombstone, or an upsert record
 /// replacing its predecessor at a new address (in which case the stale carry is skipped and the
 /// fresh one applied, with no reliance on record order).
+#[cfg(test)]
 fn fold_carried_container_elements(shard: &mut ShardState, carried: &[serde_json::Value]) {
     fold_carried_container_elements_with_mode(shard, carried, false);
 }
@@ -7690,24 +7708,6 @@ fn fold_delta_block_items_replacing(
     }
 }
 
-/// Collect the object keys a delta record touched, read from its per-key state blobs.
-fn delta_record_covered_keys(record: &crate::index_log::IndexDeltaRecord) -> BTreeSet<String> {
-    let mut keys: BTreeSet<String> = record
-        .key_states
-        .iter()
-        .filter_map(|blob| blob.get("key").and_then(|value| value.as_str()))
-        .map(str::to_string)
-        .collect();
-    if let Some(replacements) = record.upsert.replacement_keys() {
-        keys.extend(replacements.iter().cloned());
-    }
-    // Fall back to the items' own object keys if a record carried block items but no blobs.
-    for item in &record.items {
-        keys.insert(item.object_key.to_string());
-    }
-    keys
-}
-
 thread_local! {
     // Set while replaying the WAL into a shard on load. Writes issued during replay
     // must NOT re-append to the WAL (they are already logged) and must not re-persist
@@ -8022,79 +8022,13 @@ fn sync_parent_dir(path: &Path) -> Result<(), std::io::Error> {
     Ok(())
 }
 
-/// TS_WAL_LEGACY_RECOVERY: emergency escape hatch. When set, the engine falls back to the
-/// legacy multi-barrier write path (WAL + data-block + served-index delta all fsync'd on the ack
-/// path) AND delta-fold recovery. Default OFF -> the single write-path durability barrier
-/// (WAL-only fsync) + base-only recovery is the DEFAULT. This exists solely so an operator can
-/// revert the default in the field without a rebuild; steady state runs single-barrier.
-pub(crate) fn wal_legacy_recovery() -> bool {
-    // Asked several times on every write; read once per process (`startup_value`).
-    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    crate::env_flag::startup_value(&LEGACY, || env_flag_on("TS_WAL_LEGACY_RECOVERY"))
-}
-
-/// On the write/ack path only the WAL takes a synchronous durability barrier; the served-index
-/// checkpoint write is issued but its fsync is deferred to the background flush / OS writeback
-/// (reconstructable from the WAL on recovery). Implied by the single-barrier default; disabled
-/// only by the TS_WAL_LEGACY_RECOVERY escape hatch.
-pub(super) fn wal_only_sync() -> bool {
-    wal_single_barrier()
-}
-
-/// The true SINGLE write-path durability barrier. Only the WAL takes a
-/// synchronous fdatasync per write (1.00/write); the data-block fdatasync, the served-index
-/// delta-log fdatasync, the slab-manifest persist, and the base-index sync are all deferred.
-/// Correctness rests on the WAL + the durable dump checkpoint being a COMPLETE source of truth:
-///  - config changes (feature_max_size etc.) become durable and WAL-sequence-ordered via a
-///    per-shard config-log, so replay re-derives config-driven eviction (trims) at the exact
-///    frontier they took effect (see `append_config_log_entry` / `config_log_entries`). Without
-///    this, WAL-only replay re-executed feature appends with the default config and resurrected
-///    evicted points.
-///  - expiry (TTL) resolves against the leader timestamp captured in each WAL record (replay
-///    clock) and applies lazily; compaction is background + non-destructive to logical
-///    membership -- both already WAL-re-derivable.
-///  - `flush_shard_index` fsyncs every data block (and the WAL) BEFORE advancing the dump
-///    watermark, so every block at/below the watermark is durable. Recovery is BASE-ONLY: it
-///    trusts only the durable base/manifest checkpoint (never the un-synced delta or the anchor
-///    it advances), then replays the WAL tail from the watermark, re-deriving every post-dump
-///    block EXACTLY ONCE. A block written but never fsync'd is rebuilt from its WAL command rather
-///    than left dangling -- no block loss, no double-apply.
-/// Default ON (the productionized write/recovery path). Set TS_WAL_LEGACY_RECOVERY=1 to fall
-/// back to the legacy multi-barrier write path + delta-fold recovery.
-///
-/// This block used to open by naming `TS_WAL_SINGLE_BARRIER`, which is read by nothing -- the
-/// only variable in it is TS_WAL_LEGACY_RECOVERY, two lines up. The two halves of one comment
-/// named two different variables, and `tools/deploy_profile_common.sh` exported the dead one on
-/// every deploy profile. Same shape as the two notes below about `TS_ENGINE_CONCURRENT_COMMIT`
-/// and `TS_RAFT_APPLY_COALESCE`: the name is recorded rather than removed, so setting it still
-/// finds an explanation.
-pub(super) fn wal_single_barrier() -> bool {
-    !wal_legacy_recovery()
-}
-
 #[cfg(test)]
 thread_local! {
-    /// A default-mode write appends the full record again (items and key states), as before. The
-    /// plant for `a_default_write_appends_an_empty_index_record`, and the fixture for the tests
-    /// whose subject needs records of real size or content (index-GC byte gates, collection cost).
+    /// Test fixture, absent from every non-test build: a single-command write appends the block
+    /// items it changed, as the per-write record once did. The index-log collection controls need
+    /// records that carry superseded items, and a default write appends an empty one. Removed when
+    /// those controls are driven by the dump's own records instead.
     pub(crate) static FULL_INDEX_RECORD_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Whether a command's index-log record carries the blocks and key states it changed.
-///
-/// ONLY WHEN SOMETHING FOLDS IT. The default load is the base image, the relocation and catalog
-/// records above it, and a WAL replay from the base anchor; it applies no command's record. Only the
-/// legacy-recovery escape hatch folds them. A write in the default mode therefore appends an EMPTY
-/// record: it still advances the index-log sequence and still stamps its bucket's claim, so nothing
-/// that bounds either log moves, but it no longer collects, encodes and appends the items and key
-/// states nothing reads. A foreground write in the format this follows writes no index record at
-/// all; that last step waits for the claims to stop depending on this record.
-pub(super) fn command_index_record_is_foldable() -> bool {
-    #[cfg(test)]
-    if FULL_INDEX_RECORD_FOR_TEST.with(std::cell::Cell::get) {
-        return true;
-    }
-    !wal_single_barrier()
 }
 
 /// Whether a synchronous string write keeps its value in its WAL record ALONE.
@@ -8118,8 +8052,6 @@ pub(super) fn command_index_record_is_foldable() -> bool {
 /// sustained write rate above the cap should set `TS_SYNC_VALUE_ONCE=0` until the loop drains
 /// log-resident values at the write rate.
 ///
-/// Only under the single-barrier recovery default: the legacy delta-fold recovery trusts the
-/// index log, and a value-once write records no per-write index delta.
 impl TemporalEngine {
     /// Whether a synchronous string write keeps its value in its WAL record alone, for THIS engine:
     /// read once, when it was built, instead of through the process-wide environment lock on every
@@ -8142,7 +8074,7 @@ pub(super) fn sync_value_once_enabled() -> bool {
     let default_on = VALUE_ONCE_IN_TEST.with(std::cell::Cell::get);
     #[cfg(not(test))]
     let default_on = SYNC_VALUE_ONCE_DEFAULT_ON;
-    wal_single_barrier() && crate::env_flag::env_bool("TS_SYNC_VALUE_ONCE", default_on)
+    crate::env_flag::env_bool("TS_SYNC_VALUE_ONCE", default_on)
 }
 
 /// The shipped default of `TS_SYNC_VALUE_ONCE`. A test pins it; see the note on
@@ -8193,10 +8125,6 @@ pub(crate) fn value_once_in_test(on: bool) -> impl Drop {
 // This is the `raft_apply_coalesce` field, per engine, true everywhere but the test that measures
 // the per-entry loop. `TS_RAFT_APPLY_COALESCE` used to decide it for every engine in the process
 // at once; it is read by nothing now, so setting it does nothing.
-
-fn env_flag_on(name: &str) -> bool {
-    crate::env_flag::env_bool(name, false)
-}
 
 
 /// THE ONE-ENTRY-A-PAGE GATE IS RETIRED, AND THIS IS WHERE IT WAS.
@@ -8954,6 +8882,7 @@ fn delete_record_exact_with_identity_batch(
     }
     removed |= shard.remove_control_state_block(key).is_some();
     removed |= shard.control_state_changes.remove(key).is_some();
+    removed |= shard.control_state_distinct_dont_upgrade.remove(key).is_some();
     removed |= shard.control_state_selection.remove(key).is_some();
     removed |= shard.context_nodes_mut().remove(key).is_some();
     removed |= shard.context_events_mut().remove(key).is_some();

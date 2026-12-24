@@ -660,6 +660,16 @@ pub enum ControlStateFamily {
     Selection,
 }
 
+/// The longest last value a change-counting write accepts.
+pub const CONTROL_STATE_CHANGE_VALUE_MAX_BYTES: usize = 4096;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlStateExtremum {
+    Min,
+    Max,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ControlStateSelectionType {
@@ -1791,9 +1801,53 @@ pub struct ZSetScoredMember {
     pub score: f64,
 }
 
+/// How a temporal-aggregate bucket folds repeated writes. COUNT and SUM overflow-check like `StringIncrBy`; MIN and MAX compare against the
+/// bucket's current value (absent reads as the written value itself, so the first write to a
+/// bucket always lands).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TemporalAggregateOp {
+    Count,
+    Sum,
+    Min,
+    Max,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Command {
+    /// Fold `value` into one bucket of a dimensioned metric series: `(metric, dimensions,
+    /// bucket_width_ms)` names the series, `timestamp_ms` picks the bucket by truncation, and
+    /// `op` says how repeated writes to the same bucket combine. Answers the bucket's resulting
+    /// value and the bucket's own start. `dimensions` order does not matter: the series name
+    /// sorts them.
+    TemporalAggregateIncr {
+        key: String,
+        metric: String,
+        #[serde(default)]
+        dimensions: Vec<(String, String)>,
+        timestamp_ms: u64,
+        bucket_width_ms: u64,
+        value: i64,
+        op: TemporalAggregateOp,
+        #[serde(default)]
+        ttl_ms: Option<u64>,
+    },
+    /// Folds every bucket of one series in `[start_ms, end_ms)` under `op`, answering one value.
+    /// Bounded at `TEMPORAL_AGGREGATE_MAX_BUCKETS` buckets scanned (oldest first): a window
+    /// wider than that answers from its first `TEMPORAL_AGGREGATE_MAX_BUCKETS` buckets alone and
+    /// says so in `truncated`, rather than folding a response of unbounded size.
+    TemporalAggregateQuery {
+        key: String,
+        metric: String,
+        #[serde(default)]
+        dimensions: Vec<(String, String)>,
+        bucket_width_ms: u64,
+        start_ms: u64,
+        end_ms: u64,
+        op: TemporalAggregateOp,
+    },
+
     /// Appended by a leader when it takes office, and applied as nothing.
     ///
     /// A leader may not conclude that entries from an earlier term are committed just because a
@@ -2335,6 +2389,42 @@ pub enum Command {
         precision_ms: Option<u64>,
         #[serde(default)]
         ttl_ms: Option<u64>,
+        /// Repeats of one `uuid` on this key inside the dedup window count once.
+        #[serde(default)]
+        uuid: Option<String>,
+    },
+    /// Writes the smaller (or larger) of `value` and what the bucket already holds, instead of
+    /// adding to it. A bucket that holds nothing takes `value`. The series is the Counter series
+    /// the sum writes use, so `ControlStateQuery` with the `min` or `max` verb reads it back.
+    /// Counts a change of value. The key holds the last value it was given (empty means none);
+    /// a write whose value differs from it adds 1 to the bucket and becomes the new last value, a
+    /// write with the same value changes nothing. The last value is capped at
+    /// [`CONTROL_STATE_CHANGE_VALUE_MAX_BYTES`].
+    ControlStateChangeCountWrite {
+        key: String,
+        timestamp_ms: u64,
+        #[serde(with = "crate::bytes_serde")]
+        value: Vec<u8>,
+        #[serde(default)]
+        precision_ms: Option<u64>,
+        #[serde(default)]
+        ttl_ms: Option<u64>,
+        /// Repeats of one `uuid` on this key inside the dedup window count once.
+        #[serde(default)]
+        uuid: Option<String>,
+    },
+    ControlStateExtremumWrite {
+        key: String,
+        timestamp_ms: u64,
+        value: i64,
+        mode: ControlStateExtremum,
+        #[serde(default)]
+        precision_ms: Option<u64>,
+        #[serde(default)]
+        ttl_ms: Option<u64>,
+        /// Repeats of one `uuid` on this key inside the dedup window count once.
+        #[serde(default)]
+        uuid: Option<String>,
     },
     ControlStateChangeAdd {
         key: String,
@@ -2345,6 +2435,16 @@ pub enum Command {
         precision_ms: Option<u64>,
         #[serde(default)]
         ttl_ms: Option<u64>,
+        /// Repeats of one `uuid` on this key inside the dedup window count once.
+        #[serde(default)]
+        uuid: Option<String>,
+        /// When non-empty, every one of these members is written instead of `value`.
+        #[serde(default)]
+        values: Vec<Vec<u8>>,
+        /// Pins the key to the exact member-list representation, never folding into a sketch.
+        /// `None` leaves whatever the key already had; `Some(_)` sets it.
+        #[serde(default)]
+        dont_upgrade: Option<bool>,
     },
     ControlStateCount {
         key: String,
@@ -2367,6 +2467,11 @@ pub enum Command {
         /// every precision in the window.
         #[serde(default)]
         precision_ms: Option<u64>,
+        /// Asks a distinct ("change") query to also return the window's members. Ignored by
+        /// every other aggregator. Defaulted to false, so an old caller is answered exactly as
+        /// before.
+        #[serde(default)]
+        with_detail: bool,
     },
     ControlStateDetail {
         key: String,
@@ -2430,6 +2535,19 @@ pub enum Command {
     #[serde(alias = "control_state_fol_query")]
     ControlStateSelectionQuery {
         key: String,
+    },
+    /// DEL: removes exact field keys (the packed series keys, as `FIELD_LIST`/`QUERY` on
+    /// `ControlStateManager` already read and write them) from the chosen family's series.
+    /// Mirrors the other implementation's `Manager`/`CPCManager` DEL op. A durable write, unlike
+    /// the read-only `ControlStateManager`, kept separate so the read command's routing and
+    /// validation stay untouched.
+    ControlStateManagerWrite {
+        key: String,
+        /// Only "DEL" is implemented. Any other value is refused by `command_validation`.
+        op_type: String,
+        field_list: Vec<String>,
+        #[serde(default, alias = "is_cpc")]
+        is_distinct: bool,
     },
     ControlStateManager {
         key: String,
@@ -2620,6 +2738,13 @@ pub enum Command {
         scope_hash: u64,
         event_time_ms: u64,
         index_ref: ContextIndexRef,
+        /// Compact, time-bucketed index storage, mirroring the other implementation's
+        /// `IndexStorageKey(... , time_bucket_ms)`. Zero (the default, and every record written
+        /// before this field existed) is the single untagged series this command has always kept;
+        /// a non-zero value files the ref into one compact series per bucket instead, so a query
+        /// naming the same bucket reads only that bucket's refs rather than the whole index.
+        #[serde(default)]
+        time_bucket_ms: u64,
     },
     ContextQueryIndex {
         tenant_hash: u64,
@@ -2631,6 +2756,9 @@ pub enum Command {
         end_time_ms: u64,
         #[serde(default)]
         limit: Option<usize>,
+        /// Reads the one bucket's compact series. Zero reads the untagged series, as before.
+        #[serde(default)]
+        time_bucket_ms: u64,
     },
     ContextQueryIndexIntersection {
         tenant_hash: u64,
@@ -3413,6 +3541,16 @@ mod response_values {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CommandResponse {
+    /// Answer to a temporal-aggregate command: the one folded value, the bucket it names (for
+    /// Incr; zero for Query), and whether a Query's window held more buckets than were scanned.
+    TemporalAggregate {
+        value: i64,
+        bucket_start_ms: u64,
+        has_value: bool,
+        #[serde(default)]
+        truncated: bool,
+    },
+
     Empty,
     Bytes {
         /// Encoded as a msgpack BYTE STRING, not an array of integers.
@@ -3437,6 +3575,16 @@ pub enum CommandResponse {
     },
     Members {
         members: Vec<Vec<u8>>,
+    },
+    /// A distinct ("change") query's `with_detail` answer. `members` is only meaningful when
+    /// `detail_available` is true -- false means a sketch somewhere in the window already folded
+    /// its members away, and `members` comes back empty though `count` is still a real answer.
+    DistinctDetail {
+        count: i64,
+        #[serde(default)]
+        members: Vec<Vec<u8>>,
+        #[serde(default)]
+        detail_available: bool,
     },
     Values {
         #[serde(with = "response_values")]

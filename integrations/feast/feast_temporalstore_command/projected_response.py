@@ -77,6 +77,43 @@ def _append_batched_values(vector, rows, position):
         vector.MergeFromString(wire)
 
 
+_VALUE_FIELD = GetOnlineFeaturesResponse.FeatureVector.DESCRIPTOR.fields_by_name["values"].number
+_VALUE_TAG = (_VALUE_FIELD << 3) | 2
+_SMALL_VALUE_HEADERS = tuple(bytes((_VALUE_TAG, size)) for size in range(128))
+_COLUMN_WIRE_BYTES = 4096
+
+
+def _append_projected_values(vector, slots, position, *, pack_small):
+    if pack_small:
+        # A bounded column frame avoids allocating a Python protobuf wrapper per scalar.
+        slots = iter(slots)
+        wire = bytearray()
+        merge = vector.MergeFromString
+        for values in slots:
+            encoded = values[position] if values is not None else None
+            length = len(encoded) if encoded else 0
+            if length >= len(_SMALL_VALUE_HEADERS):
+                if wire:
+                    merge(bytes(wire))
+                vector.values.add().ParseFromString(encoded)
+                break
+            wire.extend(_SMALL_VALUE_HEADERS[length])
+            if length:
+                wire.extend(encoded)
+            if len(wire) >= _COLUMN_WIRE_BYTES:
+                merge(bytes(wire))
+                wire.clear()
+        else:
+            if wire:
+                merge(bytes(wire))
+            return
+    append_value = vector.values.add
+    for values in slots:
+        value = append_value()
+        if values is not None and (encoded := values[position]):
+            value.ParseFromString(encoded)
+
+
 try:
     from feast.metrics import track_feature_statuses as _track_feature_statuses
 
@@ -149,12 +186,16 @@ def _projected_response_builder(
             empty_values = None if batch_values else [ValueProto()] * output_len
             columns = []
             active_columns = []
+            reordered_columns = None if in_wire_order else []
             for index, name in enumerate(feature_names):
                 vector = response.results.add()
                 _append_empty_values(vector, output_len, empty_values)
+                destination_values = vector.values
                 columns.append(vector)
                 if last_feature[name] == index:
-                    active_columns.append((index, vector))
+                    active_columns.append((index, destination_values))
+                    if reordered_columns is not None:
+                        reordered_columns.append((positions[index], destination_values))
             del empty_values
         source = iter(rows) if rows is not None else None
         while True:
@@ -203,14 +244,20 @@ def _projected_response_builder(
             exists = stamp or (
                 any(values[position] for position in positions) if use_wire_positions or stream_uses_positions else any(values)
             )
+            if stream_columns:
+                row_columns = (
+                    reordered_columns if stream_uses_positions and reordered_columns is not None
+                    else active_columns
+                )
             for destination in next(destinations_by_row, ()):
                 timestamp_slots[destination] = timestamp
                 if exists:
                     if stream_columns:
-                        for index, vector in active_columns:
-                            encoded = values[positions[index] if stream_uses_positions else value_positions[index]]
-                            if encoded or value_slots[destination]:
-                                vector.values[destination].ParseFromString(encoded or b"")
+                        overwrites = value_slots[destination]
+                        for position, destination_values in row_columns:
+                            encoded = values[position]
+                            if encoded or overwrites:
+                                destination_values[destination].ParseFromString(encoded or b"")
                         value_slots[destination] = True
                     else:
                         value_slots[destination] = values
@@ -253,11 +300,9 @@ def _projected_response_builder(
                 if batch_values:
                     _append_batched_values(vector, value_slots, value_position)
                 else:
-                    append_value = vector.values.add
-                    for values in value_slots:
-                        value = append_value()
-                        if values is not None and (encoded := values[value_position]):
-                            value.ParseFromString(encoded)
+                    _append_projected_values(
+                        vector, value_slots, value_position, pack_small=output_len >= 64,
+                    )
             elif not stream_columns:
                 _append_empty_values(vector, output_len, null_values)
             if template is None:

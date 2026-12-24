@@ -15,6 +15,9 @@ requires-python = ">=3.9"
 # would force a version on a user who already has one.
 dependencies = ["redis>=4.6.0", "aiohttp>=3.9,<4"]
 
+[project.scripts]
+feast-temporalstore = "feast_temporalstore_command.serving:main"
+
 [project.optional-dependencies]
 grpc = ["temporalstore-sdk>=0.1,<0.2"]
 feast = ["feast>=0.40"]

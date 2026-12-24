@@ -76,8 +76,6 @@ mod page_and_block_counter_ratio;
 mod page_and_block_name_one_tier;
 #[path = "tests/manifest_restore_model_maps.rs"]
 mod manifest_restore_model_maps;
-#[path = "tests/index_log_replay_reach.rs"]
-mod index_log_replay_reach;
 #[path = "tests/round_scale.rs"]
 mod round_scale;
 #[path = "tests/round_stage_cost.rs"]
@@ -397,16 +395,12 @@ mod the_expiry_pair_shares_one_allocation;
 mod one_key_two_kinds;
 #[path = "tests/context_node_map_arrival.rs"]
 mod context_node_map_arrival;
-#[path = "tests/the_third_door_stays_shut.rs"]
-mod the_third_door_stays_shut;
 #[path = "tests/context_node_arrival_with_no_base_index.rs"]
 mod context_node_arrival_with_no_base_index;
 #[path = "tests/where_the_control_state_values_can_live.rs"]
 mod where_the_control_state_values_can_live;
 #[path = "tests/the_consolidated_object_map.rs"]
 mod the_consolidated_object_map;
-#[path = "tests/the_fold_reaching_loaders_stay_gated.rs"]
-mod the_fold_reaching_loaders_stay_gated;
 #[path = "tests/no_signature_names_the_series.rs"]
 mod no_signature_names_the_series;
 #[path = "tests/a_field_that_stops_being_written.rs"]
@@ -555,6 +549,8 @@ mod a_block_ref_is_filed_only_through_the_owners_door;
 mod a_plan_lists_the_shards_blocks_once;
 #[path = "tests/a_feature_append_merges_cells_by_lane_reducer.rs"]
 mod a_feature_append_merges_cells_by_lane_reducer;
+#[path = "tests/a_validated_merge_plan_is_taken_by_execution.rs"]
+mod a_validated_merge_plan_is_taken_by_execution;
 #[path = "tests/a_retried_merge_append_answers_its_first_receipt.rs"]
 mod a_retried_merge_append_answers_its_first_receipt;
 #[path = "tests/a_logged_retry_token_is_installed_on_replay.rs"]
@@ -677,6 +673,8 @@ mod a_dump_manifest_lists_the_shard_once;
 mod a_string_length_and_range_do_not_copy_the_value;
 #[path = "tests/a_latency_and_throughput_harness.rs"]
 mod a_latency_and_throughput_harness;
+#[path = "tests/a_window_reduce_scale_measurement.rs"]
+mod a_window_reduce_scale_measurement;
 #[path = "tests/a_hash_and_string_point_read_takes_the_shared_lock.rs"]
 mod a_hash_and_string_point_read_takes_the_shared_lock;
 #[path = "tests/a_feature_range_read_takes_the_shared_lock.rs"]
@@ -795,3 +793,31 @@ mod a_moved_value_claims_its_source_record;
 mod every_key_reads_back_wherever_a_slab_comes_from;
 #[path = "tests/the_index_log_is_protobuf_only.rs"]
 mod the_index_log_is_protobuf_only;
+#[path = "tests/every_model_survives_a_dump_a_log_trim_and_a_reopen.rs"]
+mod every_model_survives_a_dump_a_log_trim_and_a_reopen;
+#[path = "tests/a_context_vector_is_held_to_the_query_vector_bound.rs"]
+mod a_context_vector_is_held_to_the_query_vector_bound;
+#[path = "tests/the_latest_summary_is_served_past_a_hundred_versions.rs"]
+mod the_latest_summary_is_served_past_a_hundred_versions;
+#[path = "tests/a_batch_of_ids_is_bounded_and_a_zero_limit_is_the_default.rs"]
+mod a_batch_of_ids_is_bounded_and_a_zero_limit_is_the_default;
+#[path = "tests/an_entity_value_is_served_to_sixteen_kib_and_refused_past_it.rs"]
+mod an_entity_value_is_served_to_sixteen_kib_and_refused_past_it;
+#[path = "tests/the_newest_children_are_read_without_decoding_the_rest.rs"]
+mod the_newest_children_are_read_without_decoding_the_rest;
+#[path = "tests/the_manager_names_a_bucket_by_its_start_and_reads_the_distinct_store.rs"]
+mod the_manager_names_a_bucket_by_its_start_and_reads_the_distinct_store;
+#[path = "tests/a_bucketed_index_ref_is_isolated_from_the_untagged_series.rs"]
+mod a_bucketed_index_ref_is_isolated_from_the_untagged_series;
+#[path = "tests/a_temporal_aggregate_bucket_folds_under_its_own_op.rs"]
+mod a_temporal_aggregate_bucket_folds_under_its_own_op;
+#[path = "tests/a_cardinality_read_is_a_protobuf_message_and_comes_back_field_for_field.rs"] mod a_cardinality_read_is_a_protobuf_message_and_comes_back_field_for_field;
+#[path = "tests/a_read_command_is_a_protobuf_message_and_comes_back_field_for_field.rs"] mod a_read_command_is_a_protobuf_message_and_comes_back_field_for_field;
+#[path = "tests/the_manager_del_op_removes_named_entries_durably.rs"] mod the_manager_del_op_removes_named_entries_durably;
+#[path = "tests/a_control_state_extremum_write_keeps_the_min_or_max_durably.rs"] mod a_control_state_extremum_write_keeps_the_min_or_max_durably;
+#[path = "tests/a_control_state_change_count_keeps_its_last_value_durably.rs"] mod a_control_state_change_count_keeps_its_last_value_durably;
+#[path = "tests/a_repeated_uuid_on_a_plain_control_state_write_counts_once.rs"] mod a_repeated_uuid_on_a_plain_control_state_write_counts_once;
+#[path = "tests/a_distinct_member_list_and_pin_are_durable.rs"] mod a_distinct_member_list_and_pin_are_durable;
+#[path = "tests/a_manager_counter_question_sees_a_plain_increments_series.rs"] mod a_manager_counter_question_sees_a_plain_increments_series;
+#[path = "tests/a_context_compress_events_scan_is_bounded_not_the_whole_window.rs"] mod a_context_compress_events_scan_is_bounded_not_the_whole_window;
+#[path = "tests/a_too_many_entity_hashes_or_predicates_is_refused.rs"] mod a_too_many_entity_hashes_or_predicates_is_refused;

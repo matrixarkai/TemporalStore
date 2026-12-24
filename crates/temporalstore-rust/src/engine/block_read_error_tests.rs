@@ -34,7 +34,11 @@ fn address(engine: &TemporalEngine, key: &str) -> ElementEntry {
 /// and every other block of the slab, its header included, is untouched.
 fn damage_one_block(blocks: &std::path::Path, address: &ElementEntry) {
     use std::io::{Seek, SeekFrom, Write};
-    let path = blocks.join(format!("block_segment_{:020}.seg", address.block_slab_id()));
+    // An owned slab lives in its shard's own directory (block_store_paths::slab_path_of /
+    // shard_dir), not at the blocks root.
+    let path = blocks
+        .join(format!("shard-{:020}", 1u64))
+        .join(format!("block_segment_{:020}.seg", address.block_slab_id()));
     let mut file = std::fs::OpenOptions::new().write(true).open(&path).expect("the slab file exists");
     let middle = address.offset() + address.length() / 2;
     file.seek(SeekFrom::Start(middle)).unwrap();

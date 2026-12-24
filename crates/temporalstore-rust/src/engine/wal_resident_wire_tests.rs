@@ -158,4 +158,26 @@ fn full_index_codec_keeps_registry_coordinates() {
     let bytes = crate::engine::encode_index_bytes(&state);
     let restored = crate::engine::decode_index_bytes(&bytes).unwrap();
     assert_eq!(restored.wal_resident_blocks, state.wal_resident_blocks);
+
+    #[derive(Deserialize)]
+    struct LegacyCheckpoint {
+        wal_resident_blocks: BTreeMap<u64, LegacyCoordinates>,
+    }
+
+    let frame_start = crate::engine::INDEX_CONTAINER_MAGIC.len()
+        + 1
+        + crate::engine::INDEX_BINARY_VERSION_BYTES;
+    let payload = zstd::stream::decode_all(&bytes[frame_start..]).unwrap();
+    let legacy: LegacyCheckpoint = rmp_serde::from_slice(&payload).unwrap();
+    for (key, coordinates) in &state.wal_resident_blocks {
+        assert_eq!(
+            legacy.wal_resident_blocks[key],
+            LegacyCoordinates {
+                log_id: coordinates.log_id,
+                sequence: coordinates.sequence,
+            },
+        );
+    }
+    let diagnostic = serde_json::to_value(&state).unwrap();
+    assert_eq!(diagnostic["wal_resident_blocks"]["41"], serde_json::json!([321, 777]));
 }

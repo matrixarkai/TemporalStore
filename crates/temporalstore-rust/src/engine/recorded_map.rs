@@ -438,8 +438,8 @@ pub(super) struct RecordedObjectRemoval<K: RecordedKind> {
 //
 // Both callers that needed a `ShardState` turned out to have one. `install_reconstructed` has a
 // single production caller, `rebuild_bucket_first_index`, which already holds `shard`; and
-// `fold_delta_block_items` takes a `&mut CoreIndex` but its only caller,
-// `fold_index_log_deltas(.., shard: &mut ShardState)`, holds the shard. **I had read both
+// `fold_delta_block_items` takes a `&mut CoreIndex` but its callers
+// (the bucket-dump fold, `fold_bucket_dump_records(.., shard: &mut ShardState)`) hold the shard. **I had read both
 // signatures and concluded no shard was in scope -- the signature is not the call site.**
 // =============================================================================================
 
