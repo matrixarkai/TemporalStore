@@ -19,6 +19,7 @@ service TemporalStoreService {
   // The complete stream is validated before execution as a single batch.
   rpc BatchInsertCacheStream(stream BatchExecuteRequest) returns (BatchExecuteResponse);
   rpc BatchInsertCacheChunks(stream CacheUploadFrame) returns (BatchExecuteResponse);
+  rpc NegotiateCacheUpload(stream CacheUploadRequest) returns (stream CacheUploadResponse);
   rpc BatchHashMultiGet(HashBatchGetRequest) returns (BatchExecuteResponse);
   rpc BatchHashMultiGetChecked(CheckedHashBatchGetRequest) returns (BatchExecuteResponse);
   rpc BatchHashMultiSet(SharedHashBatchSetRequest) returns (BatchExecuteResponse);
@@ -263,6 +264,42 @@ message CacheUploadFrame {
     Route route = 1;
     Insert insert = 2;
     bytes data = 3;
+  }
+}
+
+// Frames for a negotiated upload. The offer is sent once, followed by the
+// announced inline values in row order. Each subsequent payload request asks
+// for additional rows on the same stream. A row's value is sent at most once.
+message CacheUploadRequest {
+  message Row {
+    CacheUploadFrame.Insert insert = 1;
+    bool inline_value = 2;
+  }
+  message Offer {
+    CacheUploadFrame.Route route = 1;
+    repeated Row rows = 2;
+  }
+  message Payload {
+    // Zero-based index in Offer.rows.
+    uint32 row_index = 1;
+    bytes data = 2;
+  }
+  oneof part {
+    Offer offer = 1;
+    Payload payload = 2;
+  }
+}
+
+message CacheUploadResponse {
+  message NeedValues {
+    // Distinct row indexes in ascending order, with at least one row requested.
+    repeated uint32 row_indexes = 1;
+  }
+  oneof part {
+    NeedValues need_values = 1;
+    // The only terminal response. The server validates omitted values at the
+    // shard's commit point before returning successful conditional results.
+    BatchExecuteResponse result = 2;
   }
 }
 
