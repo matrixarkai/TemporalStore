@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
+mod batch_response_codec;
+pub(crate) use batch_response_codec::BatchResponseCodec;
+
 pub mod v1 {
     tonic::include_proto!("temporalstore.v1");
 }
@@ -59,6 +62,15 @@ pub trait TemporalStoreSdkExecutor: Send + Sync + 'static {
             .map(|response| response.status.clone())
             .unwrap_or_else(types::Status::ok);
         types::BatchExecuteResponse { status, responses }
+    }
+
+    /// Keep the projection shared when the executor can preserve its normal read semantics.
+    fn try_batch_hash_multi_get_sdk(
+        &self,
+        request: types::BatchHashMultiGetRequest,
+        _load_version: Option<u64>,
+    ) -> Result<types::BatchExecuteResponse, types::BatchHashMultiGetRequest> {
+        Err(request)
     }
 
     /// Return the untouched request when the executor cannot use the packed writer.
@@ -360,6 +372,12 @@ impl TemporalStoreTonicAdapter {
         }
         let executor = Arc::clone(&self.executor);
         let response = tokio::task::spawn_blocking(move || {
+            let request = types::BatchHashMultiGetRequest { shard_id, keys, fields };
+            let types::BatchHashMultiGetRequest { shard_id, keys, fields } =
+                match executor.try_batch_hash_multi_get_sdk(request, load_version) {
+                    Ok(response) => return response,
+                    Err(request) => request,
+                };
             let commands = keys.into_iter().map(|key| types::Command::HashMultiGet {
                 key,
                 fields: fields.clone(),

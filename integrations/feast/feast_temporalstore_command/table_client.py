@@ -5,6 +5,7 @@ import asyncio
 import os
 from collections import deque
 from dataclasses import dataclass
+from functools import partial
 from itertools import chain, islice
 
 from google.protobuf.message import DecodeError
@@ -447,17 +448,23 @@ class TableFeastClient(TemporalStoreClient):
     async def batch_hash_multi_get_async(self, keys, fields):
         return await self._read_projection_batches_async(keys, fields, self._read_projection_async, _BinaryProjectionRows)
 
-    async def _read_projection_async(self, group, decode=None):
+    async def _read_projection_async(self, group, decode=None, *, borrow_large=False):
         project = getattr(type(self._table), "batch_project_async", None)
         if project is not None:
-            project_wire = getattr(type(self._table), "batch_project_wire_async", None)
+            # The generated decoder is faster when the result needs owned values.
+            # Keep the wire decoder for callers that can retain large slices.
+            project_wire = getattr(type(self._table), "batch_project_wire_async", None) if borrow_large else None
             if project_wire is not None:
-                responses = await project_wire(self._table, group, _wire.decode_canonical_grpc_rows)
+                decode_wire = partial(_wire.decode_canonical_grpc_rows, borrow_large=True)
+                responses = await project_wire(self._table, group, decode_wire)
             else:
                 responses = await project(self._table, group)
             if isinstance(responses, bytes):
                 def finish_wire():
-                    rows = _wire.decode_canonical_grpc_rows(responses, len(group))
+                    rows = (
+                        _wire.decode_canonical_grpc_rows(responses, len(group), borrow_large=True)
+                        if borrow_large else None
+                    )
                     if rows is None:
                         batch = pb.BatchExecuteResponse.FromString(responses)
                         rows = self._projection_rows(_validated_batch_responses(batch, len(group)))
@@ -491,25 +498,30 @@ class TableFeastClient(TemporalStoreClient):
             is TableFeastClient.batch_hash_multi_get_async
         )
 
-    async def iter_projection_batches_async(self, keys, fields):
+    def _iter_online_projection_batches_async(self, keys, fields):
+        read = self._read_online_projection_async if self.max_async_read_batches > 1 else None
+        return self.iter_projection_batches_async(keys, fields, _read_group=read)
+
+    async def iter_projection_batches_async(self, keys, fields, *, _read_group=None):
+        read = _read_group or self._read_projection_async
         groups = self._projection_groups(keys, fields)
         if self.max_async_read_batches == 1:
             for group in groups:
-                yield await self._read_projection_async(group)
+                yield await read(group)
             return
 
         # Keep only the configured number of RPCs ahead of the ordered consumer.
         pending = deque()
         try:
             pending.extend(
-                asyncio.create_task(self._read_projection_async(group))
+                asyncio.create_task(read(group))
                 for group in islice(groups, self.max_async_read_batches)
             )
             while pending:
                 yield await pending.popleft()
                 group = next(groups, None)
                 if group is not None:
-                    pending.append(asyncio.create_task(self._read_projection_async(group)))
+                    pending.append(asyncio.create_task(read(group)))
         finally:
             for task in pending:
                 task.cancel()
@@ -530,6 +542,21 @@ class TableFeastClient(TemporalStoreClient):
             return await project(group, decode)
 
         return await self._read_projection_batches_async(keys, fields, read, list)
+
+    async def _read_online_projection_async(self, group, decode=None):
+        return await self._read_projection_async(group, decode, borrow_large=True)
+
+    async def _batch_online_projection_async(self, keys, fields):
+        if not self.supports_async_projection_stream:
+            return await self.batch_hash_multi_get_async(keys, fields)
+        return await self._read_projection_batches_async(
+            keys, fields, self._read_online_projection_async, _BinaryProjectionRows,
+        )
+
+    async def _decode_online_projection_async(self, keys, fields, decode):
+        return await self.decode_hash_multi_get_async(
+            keys, fields, decode, _read_group=self._read_online_projection_async,
+        )
 
     async def _read_projection_batches_async(self, keys, fields, read, result_type):
         groups = self._projection_groups(keys, fields)
@@ -762,11 +789,12 @@ class _ProxyGrpcCommands:
     def batch_execute(self, commands):
         return self._table.batch_execute(self._proxy_commands(commands))
 
-    async def batch_project_wire_async(self, commands, _decode_wire):
+    async def batch_project_wire_async(self, commands, decode_wire):
         project_wire = getattr(type(self._table), "batch_project_wire_async", None)
         if project_wire is None:
             return await self._table.batch_project_async(commands)
-        return await project_wire(self._table, commands, _wire.decode_canonical_proxy_rows)
+        decode_proxy = partial(_wire.decode_canonical_proxy_rows, decode_batch=decode_wire)
+        return await project_wire(self._table, commands, decode_proxy)
 
     async def batch_project_async(self, commands):
         return await self._table.batch_project_async(commands)
@@ -812,8 +840,8 @@ class _DirectGrpcCommands:
     def batch_execute(self, commands):
         return self._run(commands, acknowledge_only=False)
 
-    async def batch_project_async(self, commands):
-        project_wire = getattr(type(self._client), "batch_project_wire_async", None)
+    async def batch_project_async(self, commands, *, borrow_large=False):
+        project_wire = getattr(type(self._client), "batch_project_wire_async", None) if borrow_large else None
         if project_wire is not None:
             response = await project_wire(self._client, self._shard_id, commands)
             if isinstance(response, bytes):
@@ -821,6 +849,9 @@ class _DirectGrpcCommands:
         else:
             response = await self._client.batch_project_async(self._shard_id, commands)
         return _validated_batch_responses(response, len(commands))
+
+    async def batch_project_wire_async(self, commands, _decode_wire):
+        return await self.batch_project_async(commands, borrow_large=True)
 
     def batch_write_failures(self, commands):
         return (item for item in self._run(commands, acknowledge_only=True) if not item.status.ok)
@@ -1057,20 +1088,8 @@ class DirectHttpFeastClient(TableFeastClient):
         for group in self._projection_groups(keys, fields):
             yield from self._iter_projection(group, borrow_large=True)
 
-    async def _read_online_projection_async(self, group, decode=None):
-        return await self._read_projection_async(group, decode, borrow_large=True)
-
-    async def _batch_online_projection_async(self, keys, fields):
-        if not self.supports_async_projection_stream:
-            return await self.batch_hash_multi_get_async(keys, fields)
-        return await self._read_projection_batches_async(
-            keys, fields, self._read_online_projection_async, _BinaryProjectionRows,
-        )
-
-    async def _decode_online_projection_async(self, keys, fields, decode):
-        return await self.decode_hash_multi_get_async(
-            keys, fields, decode, _read_group=self._read_online_projection_async,
-        )
+    def _iter_online_projection_batches_async(self, keys, fields):
+        return self.iter_projection_batches_async(keys, fields)
 
     async def _read_projection_async(self, group, decode=None, *, borrow_large=False):
         raw = (await self._table.read_projection_wire_async(group, use_body_buffer=True)

@@ -3403,6 +3403,37 @@ impl DataNodeRuntime {
         self.inner.engine.batch_hash_multi_get(request)
     }
 
+    /// Keep the ordinary batch path when lazy expiry could need the shared WAL mirror.
+    #[doc(hidden)]
+    pub fn try_batch_hash_multi_get_sdk(
+        &self,
+        request: BatchHashMultiGetRequest,
+        load_version: Option<u64>,
+    ) -> Result<BatchExecuteResponse, BatchHashMultiGetRequest> {
+        if self.inner.shared_wal_sink.get().is_some() {
+            return Err(request);
+        }
+        let shard_id = request.shard_id;
+        let read = || {
+            let started = std::time::Instant::now();
+            let response = self.batch_hash_multi_get(request);
+            slow_requests::observe_request(
+                slow_requests::RequestKind::BatchExecute,
+                started.elapsed(),
+            );
+            response
+        };
+        Ok(match load_version {
+            Some(version) => self
+                .with_load_version(shard_id, version, read)
+                .unwrap_or_else(|status| BatchExecuteResponse {
+                    status,
+                    responses: Vec::new(),
+                }),
+            None => read(),
+        })
+    }
+
     /// Read one shared projection with a compact success response.
     ///
     /// This removes repeated successful statuses and response tags from the

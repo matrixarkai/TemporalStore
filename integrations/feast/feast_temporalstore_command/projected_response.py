@@ -26,6 +26,24 @@ _VALUE_FIELD_TAG = _varint(
 
 _EMPTY_VALUE_FIELD = _VALUE_FIELD_TAG + b"\x00"
 
+_TIMESTAMP_FIELD_TAG = _varint(
+    (GetOnlineFeaturesResponse.FeatureVector.DESCRIPTOR.fields_by_name["event_timestamps"].number << 3) | 2
+)
+_TIMESTAMP_WIRE_BUDGET = 1024
+
+
+def _uniform_timestamp_wire(timestamps):
+    # Repeated timestamps can be parsed in blocks instead of copied one message
+    # at a time. Compare identity because the response builder reuses its stamps.
+    first = timestamps[0]
+    if timestamps[-1] is not first or not all(timestamp is first for timestamp in timestamps):
+        return None
+    encoded = first.SerializeToString()
+    field = _TIMESTAMP_FIELD_TAG + _varint(len(encoded)) + encoded
+    entries = _TIMESTAMP_WIRE_BUDGET // len(field)
+    blocks, remainder = divmod(len(timestamps), entries)
+    return field * entries if blocks else b"", blocks, field * remainder
+
 
 def _append_empty_values(vector, count, fallback):
     if fallback is not None:
@@ -154,7 +172,8 @@ def _projected_response_builder(
                 _append_empty_values(vector, output_len, empty_values)
                 columns.append(vector)
                 if last_feature[name] == index:
-                    active_columns.append((index, vector))
+                    active_columns.append((value_positions[index], vector.values))
+            wire_columns = [(positions[index], values) for index, values in active_columns]
             del empty_values
         source = iter(rows) if rows is not None else None
         while True:
@@ -180,10 +199,10 @@ def _projected_response_builder(
             status = present_status
             stamp = values[positions[-1] if stream_uses_positions else stamp_position]
             if stamp:
-                if isinstance(stamp, memoryview):
-                    # A cached timestamp must not pin its full response batch.
-                    stamp = bytes(stamp)
                 if stamp != previous_stamp:
+                    if isinstance(stamp, memoryview):
+                        # A cached timestamp must not pin its full response batch.
+                        stamp = bytes(stamp)
                     cached = stamp_cache.get(stamp) if stamp_cache is not None else None
                     if cached is None:
                         timestamp = Timestamp.FromString(stamp)
@@ -206,14 +225,29 @@ def _projected_response_builder(
             exists = stamp or (
                 any(values[position] for position in positions) if use_wire_positions or stream_uses_positions else any(values)
             )
-            for destination in next(destinations_by_row, ()):
+            destinations = next(destinations_by_row, ())
+            if stream_columns:
+                row_columns = wire_columns if stream_uses_positions else active_columns
+                if exists and len(destinations) >= 4:
+                    # Read the encoded cell once when several destinations share this row.
+                    for position, column in row_columns:
+                        encoded = values[position]
+                        if encoded:
+                            for destination in destinations:
+                                column[destination].ParseFromString(encoded)
+                        else:
+                            for destination in destinations:
+                                if value_slots[destination]:
+                                    column[destination].Clear()
+                    row_columns = ()
+            for destination in destinations:
                 timestamp_slots[destination] = timestamp
                 if exists:
                     if stream_columns:
-                        for index, vector in active_columns:
-                            encoded = values[positions[index] if stream_uses_positions else value_positions[index]]
+                        for position, column in row_columns:
+                            encoded = values[position]
                             if encoded or value_slots[destination]:
-                                vector.values[destination].ParseFromString(encoded or b"")
+                                column[destination].ParseFromString(encoded or b"")
                         value_slots[destination] = True
                     else:
                         value_slots[destination] = values
@@ -234,6 +268,7 @@ def _projected_response_builder(
         template = GetOnlineFeaturesResponse.FeatureVector(
             statuses=statuses, event_timestamps=timestamp_slots,
         ) if len(feature_names) >= 4 else None
+        timestamp_wire = _uniform_timestamp_wire(timestamp_slots) if template is None and batch_values else None
         missing_template = None
         for feature_index, feature_name in enumerate(feature_names):
             vector = columns[feature_index] if stream_columns else response.results.add()
@@ -265,7 +300,14 @@ def _projected_response_builder(
                 _append_empty_values(vector, output_len, null_values)
             if template is None:
                 vector.statuses.extend(statuses if active else missing_statuses)
-                vector.event_timestamps.extend(timestamp_slots)
+                if timestamp_wire is None:
+                    vector.event_timestamps.extend(timestamp_slots)
+                else:
+                    block, count, tail = timestamp_wire
+                    for _ in range(count):
+                        vector.MergeFromString(block)
+                    if tail:
+                        vector.MergeFromString(tail)
         metadata.feature_names.val.extend(names)
         if versions is not None and all(item.name != clean_name for item in versions):
             entry = versions.add()
