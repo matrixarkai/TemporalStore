@@ -258,3 +258,46 @@ def test_wrapped_write_acknowledgement_preserves_the_checked_request(ack_support
             assert all(request == expected for _, request in received)
         finally:
             server.stop(0).wait()
+
+
+@pytest.mark.parametrize("reply", ["valid", "unsupported", "missing_status"])
+def test_streamed_http_cache_upload_preserves_fencing_and_reports_transport_errors(monkeypatch, reply):
+    from unittest.mock import MagicMock
+    from temporalstore_sdk import cache_upload
+
+    if not hasattr(pb, "CacheInlineHttpUpload"):
+        pytest.skip("streamed cache upload bindings unavailable")
+    connection = Mock()
+    factory = Mock(return_value=connection)
+    monkeypatch.setattr(cache_upload, "HTTPConnection", factory)
+    response = MagicMock()
+    response.__enter__.return_value = response
+    response.status = 404 if reply == "unsupported" else 200
+    expected = pb.BatchExecuteResponse(
+        status=pb.Status(ok=True),
+        responses=[pb.CommandResponse(status=pb.Status(ok=True), count=1)] * 2,
+    )
+    response.read.return_value = expected.SerializeToString() if reply == "valid" else b""
+    connection.getresponse.return_value = response
+    upload = cache_upload.StreamedHttpCacheUpload()
+    commands = [CacheInsert("first", memoryview(b"payload"), 10), CacheInsert("empty", memoryview(b""), None)]
+    try:
+        if reply == "valid":
+            assert upload.upload("127.0.0.1:7000", 5, 0, commands, 1.0) == expected
+        else:
+            with pytest.raises(grpc.RpcError) as error:
+                upload.upload("127.0.0.1:7000", 5, 0, commands, 1.0)
+            code = grpc.StatusCode.UNIMPLEMENTED if reply == "unsupported" else grpc.StatusCode.UNAVAILABLE
+            assert error.value.code() == code
+        connection.putrequest.assert_called_once_with(
+            "POST", "/batch_insert_cache_protobuf", skip_accept_encoding=True,
+        )
+        wire = b"".join(call.args[0] for call in connection.send.call_args_list)
+        sent = pb.CacheInlineHttpUpload.FromString(wire)
+        assert sent.offer.route.shard_id == 5
+        assert sent.offer.route.HasField("load_version") and sent.offer.route.load_version == 0
+        assert [row.insert.key for row in sent.offer.rows] == ["first", "empty"]
+        assert sent.offer.rows[0].insert.ttl_ms == 10
+        assert list(sent.values) == [b"payload", b""]
+    finally:
+        upload.close()

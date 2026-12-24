@@ -213,6 +213,17 @@ impl<'a> StreamTransfer<'a> {
         self.stream.write_all(header.as_bytes())
     }
 
+    /// Send an already encoded protobuf reply with a gathered header/body write.
+    pub fn send_protobuf_response(&mut self, status: u16, body: &[u8]) -> Result<(), HttpError> {
+        write_buffered_response_to(
+            &mut *self.stream,
+            status,
+            body,
+            self.keep_alive && status == 200,
+            true,
+        )
+    }
+
     /// Write a slice of the response body straight to the socket.
     pub fn write_chunk(&mut self, buf: &[u8]) -> std::io::Result<()> {
         self.stream.write_all(buf)
@@ -590,8 +601,8 @@ fn write_buffered_response(
 }
 
 /// `protobuf` is the route's claim, not a guess from the body: a protobuf message can begin with
-/// any byte, so the first byte settles nothing. Only a successful reply carries the claim, since
-/// a refusal is a JSON `Status` whatever the route was.
+/// any byte, so the first byte settles nothing. The generic buffered dispatcher claims protobuf
+/// only on success; an explicit streaming route can also encode protobuf errors.
 fn write_buffered_response_to<W: Write>(
     writer: &mut W,
     status: u16,

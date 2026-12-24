@@ -682,10 +682,13 @@ class TableClient:
                 try:
                     channel = channels[shard]
                     checked_cache = recoverable_inserts and getattr(channel, "_negotiated_cache", None) is not None
+                    upload_options = options
+                    if checked_cache and not shard.uses_raft_route and getattr(channel, "_streamed_http_cache", None):
+                        upload_options = {**options, "cache_http_target": shard.primary}
                     response = channel.batch_execute(
                         shard.shard_id, (command for _, command in group),
                         load_version=shard.load_version if checked_cache else (shard.load_version or None),
-                        **options,
+                        **upload_options,
                     )
                 except grpc.RpcError as error:
                     if not preserve_rpc_error:

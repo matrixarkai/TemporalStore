@@ -45,3 +45,25 @@ on one bidirectional RPC. The datanode revalidates missing values at commit
 time and requests any needed payload on that same RPC. Batches below the
 threshold use the existing chunked upload. An older datanode that reports the
 negotiated RPC as unimplemented also uses the chunked upload.
+
+### Streamed HTTP cache writes
+
+A datanode without a local Raft executor can opt in to
+`POST /batch_insert_cache_protobuf` by setting `TS_HTTP_CACHE_STREAMED_WRITES=1`.
+This endpoint accepts one `CacheInlineHttpUpload` in a binary HTTP body with a
+`Content-Length` header. Encode the offer before the values and supply one
+value per row, including empty values. Set every row to inline and include
+the shard ID and load version from the table topology. A request supports at
+most 256 rows and 40 MiB. The reply is a protobuf `BatchExecuteResponse` and
+reports the usual conditional insert results in request order. HTTP 400 and
+413 responses from this endpoint use the same protobuf with an error status
+and no row results.
+
+Set `TEMPORALSTORE_STREAM_CACHE_INSERTS=adaptive` on the worker to select
+between this route and negotiated gRPC uploads. For large synchronous cache
+batches, the SDK uses the primary's advertised HTTP endpoint when fewer than
+half of the value bytes are predicted to be repeats. It uses negotiated gRPC
+when at least half are predicted to be repeats. Enable
+`TS_HTTP_CACHE_STREAMED_WRITES=1` on the local datanodes before enabling the
+worker mode. Routes with Raft placement and connections with gRPC credentials
+continue to use gRPC. Small batches keep their existing write path.
