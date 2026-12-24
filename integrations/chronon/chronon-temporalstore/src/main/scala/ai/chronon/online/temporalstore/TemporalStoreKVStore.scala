@@ -125,18 +125,34 @@ class TemporalStoreKVStore(
   }
 
   override def multiGet(requests: Seq[GetRequest]): Future[Seq[GetResponse]] = {
+    if (requests.isEmpty) return Future.successful(Seq.empty)
     val results = new Array[Try[Seq[TimedValue]]](requests.size)
     // Group by dataset, remembering each request's position so the answer can be put back in order
     // and, above all, so each response carries the SAME GetRequest object it was asked with.
     val byDataset = requests.zipWithIndex.groupBy(_._1.dataset)
-    val perDataset: Seq[Future[Unit]] = byDataset.toSeq.map { case (dataset, indexed) =>
+    val batches = byDataset.iterator.flatMap { case (dataset, indexed) =>
       val table = routing.tableFor(dataset)
       val kind = DatasetRouting.kindOf(dataset)
-      val chunks = indexed.grouped(config.maxBatchCommands).toSeq
-      Future
-        .sequence(chunks.map { chunk =>
-          val commands = chunk.map { case (r, _) => readCommand(table, r, kind) }
-          client.execute(table, commands).map { responses =>
+      indexed.grouped(config.maxBatchCommands).map(chunk => (table, kind, chunk))
+    }
+    // Each worker constructs only its next batch. Dataset grouping retains the input positions,
+    // but command graphs and RPC futures are bounded across all datasets in this call.
+    def worker(): Future[Unit] = {
+      val next = batches.synchronized {
+        if (batches.hasNext) Some(batches.next()) else None
+      }
+      next match {
+        case None => Future.successful(())
+        case Some((table, kind, chunk)) =>
+          val read = kind match {
+            case DatasetKind.Streaming =>
+              client.execute(table, chunk.map { case (r, _) => readCommand(table, r, kind) })
+            case _ =>
+              val literal = kind == DatasetKind.Metadata
+              val keys = chunk.map { case (r, _) => table.keyPrefix + KeyEncoding.encodeKey(r.keyBytes, literal) }
+              client.readHashProjection(table, keys, KeyEncoding.ReadFields)
+          }
+          read.map { responses =>
             chunk.zip(responses).foreach { case ((request, i), response) =>
               results(i) = decodeRead(request, response, kind)
             }
@@ -146,12 +162,12 @@ class TemporalStoreKVStore(
               chunk.foreach { case (r, i) => results(i) = Failure(new NoSuchElementException(e.getMessage)) }
             case e: Throwable =>
               chunk.foreach { case (_, i) => results(i) = Failure(e) }
-          }
-        })
-        .map(_ => ())
+          }.flatMap(_ => worker())
+      }
     }
-    Future.sequence(perDataset).map { _ =>
-      requests.indices.map(i => GetResponse(requests(i), results(i)))
+    val workers = Seq.fill(math.min(config.maxConcurrentReadBatches, requests.size))(worker())
+    Future.sequence(workers).map { _ =>
+      requests.iterator.zip(results.iterator).map { case (request, result) => GetResponse(request, result) }.toVector
     }
   }
 
