@@ -214,9 +214,6 @@ mod packed_frames;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 #[path = "wal/early_writeback.rs"]
 mod early_writeback;
-#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-#[path = "wal/tail_prefetch.rs"]
-mod tail_prefetch;
 mod point_readers;
 #[path = "wal/point_reads.rs"]
 mod point_reads;
@@ -721,7 +718,7 @@ mod every_result_can_be_found_again_tests {
         StagedBlock {
             object_id,
             element_name: Some(std::sync::Arc::from(element_name)),
-            bytes: vec![b'p'; 8].into(),
+            bytes: vec![b'p'; 8],
         }
     }
 
@@ -1099,16 +1096,9 @@ pub struct StagedBlock {
     /// Carried beside the document when that is smaller, and encoded into it otherwise -- the same
     /// choice every other payload gets. A block is the whole point of this record, so it is the
     /// field where the difference between carrying bytes and encoding them shows up most.
-    #[serde(serialize_with = "crate::bytes_serde::serialize", deserialize_with = "staged_payload_from_json")]
-    pub bytes: bytes::Bytes,
+    #[serde(with = "crate::bytes_serde")]
+    pub bytes: Vec<u8>,
 }
-
-fn staged_payload_from_json<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<bytes::Bytes, D::Error> {
-    crate::bytes_serde::deserialize(deserializer).map(bytes::Bytes::from)
-}
-
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WriteAheadLogRecordMetadata {
@@ -8625,11 +8615,6 @@ fn append_record_locked_on(
     append_record_locked_observed_on(inner, record, sync, known_offset, reuse, None)
 }
 
-#[cfg(test)]
-thread_local! {
-    static BORROW_WAL_FRAME_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 fn append_record_locked_observed_on(
     inner: &mut WriteAheadLogInner,
     record: &WriteAheadLogRecord,
@@ -8674,13 +8659,7 @@ fn append_record_locked_observed_on(
     #[cfg(test)]
     shard_writer_phase("encode", record.shard_id);
     let binary = crate::log_framing::binary_frame_enabled();
-    static BORROW_WAL_FRAME: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let borrow_frame = crate::env_flag::startup_value(&BORROW_WAL_FRAME, || {
-        crate::env_flag::env_bool("KV_WAL_BORROWED_WRITE", true)
-    });
-    #[cfg(test)]
-    let borrow_frame = borrow_frame || BORROW_WAL_FRAME_FOR_TEST.with(std::cell::Cell::get);
-    let borrowed = if borrow_frame && cfg!(target_os = "linux") && binary && !sync && observation.is_none()
+    let borrowed = if cfg!(target_os = "linux") && binary && !sync && observation.is_none()
         && !crate::served_storage::is_served(path.as_path())
     {
         crate::wal_proto::borrow_raw_binary_frame(record)
@@ -8877,10 +8856,6 @@ fn append_record_locked_observed_on(
         }
         file.seek(SeekFrom::Start(offset))?;
         write_frame(file)?;
-        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-        if !sync && observation.is_none() && size >= 8 * 1024 * 1024 && file.local_file_mut().is_some() {
-            tail_prefetch::schedule(&path, needed, physical);
-        }
     } else {
         if let Some((at, slot)) = close_block_and_advance.as_ref() {
             // The remaining data bytes must exist even on append-only storage.
@@ -15126,7 +15101,7 @@ mod tests {
             staged_blocks: vec![StagedBlock {
                 object_id: 7,
                 element_name: None,
-                bytes: block.clone().into(),
+                bytes: block.clone(),
             }],
             outcomes: Vec::new(),
         };
