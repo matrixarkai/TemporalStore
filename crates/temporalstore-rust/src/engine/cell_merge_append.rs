@@ -397,7 +397,7 @@ mod tests {
     use super::*;
     use crate::block_store::ElementEntry;
 
-    fn left(series: Option<&BTreeMap<u64, ElementEntry>>, points: &[FeaturePoint]) -> Handoff {
+    fn left(series: Option<&impl TimestampedSeries>, points: &[FeaturePoint]) -> Handoff {
         Handoff {
             shard_id: 1,
             key: "k".to_string(),

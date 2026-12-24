@@ -47,7 +47,7 @@ use crate::types::{Command, ExecuteRequest};
 const KEYS: usize = 400;
 const VALUE_LEN: usize = 1024;
 
-/// Halving prefixes, so each slab keeps live blocks while accumulating different dead space.
+/// Halving prefixes leave the original slab with both live blocks and dead space.
 const REWRITE_ROUNDS: &[usize] = &[KEYS, KEYS / 2, KEYS / 4, KEYS / 8];
 
 fn key_of(index: usize) -> String {
@@ -112,6 +112,11 @@ fn the_write_window_closes_at_compaction() {
                 },
             });
             assert!(response.status.ok, "round {round} write {index}: {:?}", response.status);
+        }
+        if round == 0 {
+            // The fixture is smaller than the automatic slab-roll threshold. Seal the
+            // initial shard slab before the rewrites so the planner can drain it.
+            engine.block_store.roll_slab_for_shard(1).expect("seal initial shard slab");
         }
     }
 

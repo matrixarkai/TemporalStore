@@ -323,9 +323,15 @@ fn scenario(model: &Model) {
     let name = model.name;
     let dir = tempfile::tempdir().unwrap();
     let mut engine = open(dir.path());
-    for i in 0..3u64 {
-        must(&engine, "first write", (model.put)(i, 1));
-    }
+    // Seed physical counter blocks so the tally still covers existing slabs from
+    // before counter writes began keeping increments in the log.
+    crate::engine::ALWAYS_WRITE_COUNTER_BLOCK.with(|flag| {
+        let prior = flag.replace(matches!(name, "control_state_counter" | "control_state_distinct"));
+        for i in 0..3u64 {
+            must(&engine, "first write", (model.put)(i, 1));
+        }
+        flag.set(prior);
+    });
     let first = agree(&engine, name, "written");
     // A model whose first write leaves no block (written to the log only, or coalesced until it is
     // due) compares two empty sets: that proves nothing, so it is NAMED rather than passed quietly.

@@ -21382,15 +21382,13 @@ fn the_pressure_snapshot_reads_cache_stats_without_listing_the_cache() {
             ..Default::default()
         });
     }
-    // WARM BY READING. The write path leaves the record cache empty, and a listing of an empty
-    // cache returns nothing -- which would make the entry counts below prove nothing at all.
+    // Warm the resident cache directly. Reads of physical slab values now use the
+    // separate block cache, so reading the fixture would leave this cache empty.
     for index in 0..KEYS {
-        engine.execute(ExecuteRequest {
-            shard_id: 1,
-            command: Command::StringGet {
-                key: format!("k{index:06}"),
-            },
-        });
+        engine.cache().put_memory_only(
+            matrixcache::CacheKey::string(1, &format!("k{index:06}")),
+            vec![118u8; 128],
+        );
     }
     let occupancy = engine.cache().entries_for_shard(1).len() as u64;
     assert!(
