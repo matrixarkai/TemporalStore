@@ -9,6 +9,8 @@ from functools import lru_cache
 from threading import Lock
 from time import monotonic
 
+from google.protobuf.message import DecodeError
+
 from temporalstore.v1 import temporalstore_pb2 as pb
 
 
@@ -29,6 +31,13 @@ def _library(path):
         lib.native_read_grouped.restype = c.c_int
         lib.native_read_close.argtypes = [c.c_void_p]
         lib.native_read_close.restype = None
+        lookup = getattr(lib, "native_read_lookup", None)
+        if lookup is not None:
+            lookup.argtypes = [
+                c.c_void_p, c.c_bool, c.c_char_p, c.c_size_t,
+                c.c_void_p, c.c_size_t, c.c_uint64,
+            ]
+            lookup.restype = c.c_size_t
         return lib
     except (AttributeError, OSError):
         return None
@@ -67,6 +76,8 @@ class NativeCacheRead:
         self._lock = Lock()
         self._handle = None
         self._closed = False
+        self._lookup = getattr(lib, "native_read_lookup", None)
+        self._lookup_buffer = None
 
     def read(self, shard_id, commands, destinations, load_version, deadline, *, grouped=False):
         if grouped:
@@ -109,6 +120,38 @@ class NativeCacheRead:
                 self._handle, wire, len(wire), outputs, len(outputs), remaining_ms, hits, widths, len(widths),
             ):
                 return [bool(hit) for hit in hits]
+            self._lib.native_read_close(self._handle)
+            self._handle = None
+            return None
+        finally:
+            self._lock.release()
+
+    def lookup(self, request, deadline):
+        # Reuse a warm native stream connection without waiting behind a load.
+        if self._lookup is None or not self._lock.acquire(blocking=False):
+            return None
+        try:
+            if self._closed or self._handle is None:
+                return None
+            wire = request.SerializeToString()
+            remaining_ms = int((deadline - monotonic()) * 1000)
+            if remaining_ms <= 0:
+                return None
+            # Reserve space for the envelope and one status and count per command.
+            # Larger replies follow the same fallback as other native read failures.
+            capacity = 256 + 64 * len(request.commands)
+            if self._lookup_buffer is None or len(self._lookup_buffer) < capacity:
+                self._lookup_buffer = bytearray(capacity)
+            pin = c.c_char.from_buffer(self._lookup_buffer)
+            size = self._lookup(
+                self._handle, request.HasField("load_version"), wire, len(wire),
+                c.addressof(pin), len(self._lookup_buffer), remaining_ms,
+            )
+            if size:
+                try:
+                    return pb.BatchExecuteResponse.FromString(memoryview(self._lookup_buffer)[5:size])
+                except DecodeError:
+                    pass
             self._lib.native_read_close(self._handle)
             self._handle = None
             return None

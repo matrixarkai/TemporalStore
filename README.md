@@ -57,6 +57,13 @@ TemporalStore places each model and parallel layout in a table and stores
 each KV chunk as one binary value. The table owns placement, expiry, and
 replication. Workers using the same model and layout reuse a shared table.
 
+For large async KV uploads with WAL compression enabled, set
+`TS_WAL_STREAM_LARGE_RECORDS=1` and `TS_WAL_STREAM_PARALLEL_COMPRESSION=1`
+on the datanode to opt into parallel compression. One shared pool uses up
+to four Zstd workers for isolated streamed uploads. When uploads overlap,
+the node compresses inline. The binary WAL format and shard durability
+policy are unchanged.
+
 1. Install the SDK and adapter from this checkout with
    `python -m pip install ./integrations/python-sdk ./integrations/feast ./integrations/lmcache`.
 2. Create a namespace and a replicated table for the model layout. Configure

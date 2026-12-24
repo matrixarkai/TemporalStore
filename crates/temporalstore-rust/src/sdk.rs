@@ -338,7 +338,7 @@ impl TemporalStoreTonicAdapter {
         request: types::BatchExecuteRequest,
         load_version: Option<u64>,
     ) -> Result<Response<v1::BatchExecuteResponse>, TonicStatus> {
-        self.execute_batch_with(move || request, load_version, None).await
+        self.execute_batch_with(move || request, load_version, None, None).await
     }
 
     async fn execute_batch_with(
@@ -346,11 +346,15 @@ impl TemporalStoreTonicAdapter {
         build: impl FnOnce() -> types::BatchExecuteRequest + Send + 'static,
         load_version: Option<u64>,
         acknowledge_count: Option<usize>,
+        upload: Option<crate::wal_proto::CacheUploadActivity<'static>>,
     ) -> Result<Response<v1::BatchExecuteResponse>, TonicStatus> {
         let executor = Arc::clone(&self.executor);
-        let response = tokio::task::spawn_blocking(move || match load_version {
-            Some(version) => executor.batch_execute_checked_sdk(build(), version),
-            None => executor.batch_execute_sdk(build()),
+        let response = tokio::task::spawn_blocking(move || {
+            let _upload = upload;
+            match load_version {
+                Some(version) => executor.batch_execute_checked_sdk(build(), version),
+                None => executor.batch_execute_sdk(build()),
+            }
         })
         .await
         .map_err(|_| TonicStatus::internal("batch execution failed"))?;
@@ -469,7 +473,7 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
         let version = request.load_version;
         let request = sdk_batch_request_to_types(request)?;
         let count = request.commands.len();
-        self.execute_batch_with(move || request, version, Some(count)).await
+        self.execute_batch_with(move || request, version, Some(count), None).await
     }
 
     async fn batch_insert_cache_stream(
@@ -483,6 +487,7 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
         let mut stream = request.into_inner();
         let mut part = stream.message().await?
             .ok_or_else(|| TonicStatus::invalid_argument("cache insert stream is empty"))?;
+        let upload = crate::wal_proto::observe_cache_upload();
         let (shard_id, trace_id, load_version) = (part.shard_id, part.trace_id, part.load_version);
         let mut encoded_bytes = 0;
         let mut commands = Vec::new();
@@ -505,10 +510,10 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
             let Some(next) = stream.message().await? else { break };
             part = next;
         }
-        self.execute_batch(
+        let request = sdk_batch_request_to_types(
             v1::BatchExecuteRequest { shard_id, trace_id, load_version, commands },
-            load_version,
-        ).await
+        )?;
+        self.execute_batch_with(move || request, load_version, None, upload).await
     }
 
     async fn batch_insert_cache_chunks(
@@ -523,6 +528,7 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
         let Some(Part::Route(route)) = stream.message().await?.and_then(|frame| frame.part) else {
             return Err(TonicStatus::invalid_argument("missing cache upload route"));
         };
+        let upload = crate::wal_proto::observe_cache_upload();
         let mut commands = Vec::new();
         let mut declared_bytes = 0usize;
         while let Some(frame) = stream.message().await? {
@@ -559,10 +565,8 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
         if commands.is_empty() {
             return Err(TonicStatus::invalid_argument("cache upload is empty"));
         }
-        self.execute_typed_batch(types::BatchExecuteRequest {
-            shard_id: route.shard_id,
-            commands,
-        }, route.load_version).await
+        let request = types::BatchExecuteRequest { shard_id: route.shard_id, commands };
+        self.execute_batch_with(move || request, route.load_version, None, upload).await
     }
 
     async fn batch_read_strings(
@@ -771,7 +775,7 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
                 }
             }).collect();
             types::BatchExecuteRequest { shard_id: request.shard_id, commands }
-        }, version, acknowledge_count).await
+        }, version, acknowledge_count, None).await
     }
 
     async fn open_table(

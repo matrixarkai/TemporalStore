@@ -405,6 +405,17 @@ class CommandClient:
                         raise
                 timeout = max(0.0, deadline - monotonic())
         call, request = self._batch_call(shard_id, commands, load_version, borrowed_load=borrowed_load)
+        if (
+            self._native_cache_read is not None
+            and isinstance(request, pb.BatchExecuteRequest)
+            and 1 <= len(request.commands) <= 128
+            and all(command.HasField("string_len") for command in request.commands)
+        ):
+            deadline = monotonic() + timeout
+            response = self._native_cache_read.lookup(request, deadline)
+            if response is not None:
+                return response
+            timeout = max(0.0, deadline - monotonic())
         retained_read = self._retained_string_batch_call(request) if borrowed_load else None
         if retained_read is not None:
             deadline = monotonic() + timeout
