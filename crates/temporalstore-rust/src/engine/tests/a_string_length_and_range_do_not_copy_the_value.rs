@@ -301,10 +301,17 @@ mod probe {
 
     const OPS: usize = 16;
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ReadSource {
+        Resident,
+        Slab,
+        BlockCache,
+    }
+
     /// Bytes allocated per operation of `command(j)` over strings of `width` bytes.
-    fn bytes_per_op(width: usize, resident: bool, command: impl Fn(usize) -> Command) -> f64 {
+    fn bytes_per_op(width: usize, source: ReadSource, command: impl Fn(usize) -> Command) -> f64 {
         let dir = tempfile::tempdir().expect("tempdir");
-        let engine = if resident {
+        let engine = if source == ReadSource::Resident {
             engine_on(dir.path())
         } else {
             let root = dir.path();
@@ -320,6 +327,11 @@ mod probe {
             assert!(engine.block_store.block_cache().is_none());
             engine
         };
+        let block_cache = (source == ReadSource::BlockCache).then(|| {
+            let cache = crate::block_store::block_cache::BlockCache::for_test(&dir.path().join("slab-cache"));
+            assert!(engine.block_store.attach_block_cache(cache.clone()));
+            cache
+        });
         for index in 0..OPS {
             let key = format!("s{index}");
             set(&engine, &key, &vec![b'v'; width]);
@@ -332,7 +344,7 @@ mod probe {
                 let (start, end) = shard.routing_range();
                 let bucket = crate::engine::hashing::block_routing_bucket(&key, start, end);
                 let cache_key = crate::engine::read_block_key(1, &address, Some(bucket));
-                if resident {
+                if source == ReadSource::Resident {
                     let frame = engine.block_store.read(&address).expect("read the fixture frame");
                     engine.cache.put_memory_only(cache_key.clone(), frame);
                     assert!(engine.cache.get_shared(&cache_key).expect("read the seeded cache").is_some());
@@ -340,6 +352,9 @@ mod probe {
                     assert!(!crate::wal_record::is_wal_resident(address.block_slab_id()));
                     assert!(address.length() >= width as u64);
                     assert!(!engine.cache.peek(&cache_key));
+                    if block_cache.is_some() {
+                        engine.block_store.read_block_cached(1, &address).expect("seed the raw record cache");
+                    }
                 }
             });
         }
@@ -352,7 +367,11 @@ mod probe {
             });
             assert!(outcome.status.ok);
         }
-        probe.stop().alloc_bytes as f64 / OPS as f64
+        let allocated = probe.stop().alloc_bytes;
+        if let Some(cache) = block_cache {
+            assert_eq!(cache.stats().hits, OPS as u64);
+        }
+        allocated as f64 / OPS as f64
     }
 
     /// What each command allocates PER BYTE of the value, as the slope between two widths. A
@@ -364,7 +383,8 @@ mod probe {
         const SMALL: usize = 4 * 1024;
         const LARGE: usize = 256 * 1024;
         let slope = |command: &dyn Fn(usize) -> Command| {
-            (bytes_per_op(LARGE, true, command) - bytes_per_op(SMALL, true, command))
+            (bytes_per_op(LARGE, ReadSource::Resident, command)
+                - bytes_per_op(SMALL, ReadSource::Resident, command))
                 / (LARGE - SMALL) as f64
         };
         let len = slope(&|j| Command::StringLen {
@@ -404,12 +424,29 @@ mod probe {
             start: 0,
             end: 15,
         };
-        let part = (bytes_per_op(LARGE, false, command) - bytes_per_op(SMALL, false, command))
+        let part = (bytes_per_op(LARGE, ReadSource::Slab, command)
+            - bytes_per_op(SMALL, ReadSource::Slab, command))
             / (LARGE - SMALL) as f64;
         println!("cold GETRANGE bytes allocated per byte of value: {part:.3}");
         assert!(
             part <= 1.1,
             "cold GETRANGE allocated {part:.3} bytes per value byte before returning its slice"
         );
+    }
+
+    #[test]
+    #[ignore = "measurement: run with --features alloc-probe --ignored"]
+    fn a_cached_slab_range_does_not_allocate_per_value_byte() {
+        const SMALL: usize = 4 * 1024;
+        const LARGE: usize = 256 * 1024;
+        let command = |j| Command::StringGetRange {
+            key: format!("s{j}"),
+            start: 0,
+            end: 15,
+        };
+        let part = (bytes_per_op(LARGE, ReadSource::BlockCache, command)
+            - bytes_per_op(SMALL, ReadSource::BlockCache, command)) / (LARGE - SMALL) as f64;
+        println!("cached slab GETRANGE bytes allocated per byte of value: {part:.3}");
+        assert!(part <= 0.05, "cached slab GETRANGE allocated {part:.3} bytes per value byte");
     }
 }
