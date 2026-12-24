@@ -22,7 +22,7 @@ fn record(count: usize, size: usize) -> WriteAheadLogRecord {
                 },
                 bytes: (0..size)
                     .map(|offset| ((offset * 19 + index * 43) % 251) as u8)
-                    .collect::<Vec<_>>().into(),
+                    .collect(),
             })
             .collect(),
     }
@@ -299,9 +299,7 @@ fn indexed_store_reads_follow_reclaim_after_a_directory_was_cached() {
     store.append_replayed_record(first.clone()).unwrap();
     let mut next = first;
     next.sequence = 12;
-    let mut replacement = next.staged_blocks[499].bytes.to_vec();
-    replacement[0] = 77;
-    next.staged_blocks[499].bytes = replacement.into();
+    next.staged_blocks[499].bytes[0] = 77;
     let report = store.append_replayed_record(next.clone()).unwrap();
     let log_id = store.log_id_at(7, report.offset).unwrap();
     let before = store.resolve_log_id(7, log_id).unwrap().unwrap();
