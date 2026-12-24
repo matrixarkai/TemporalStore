@@ -11,6 +11,38 @@ import org.scalatest.funsuite.AnyFunSuite
   */
 class BenchStatsTest extends AnyFunSuite {
 
+  test("batch plans are lazy and retain only the requested iteration's random draws") {
+    val one = new java.util.SplittableRandom(123L)
+    val many = new java.util.SplittableRandom(123L)
+    val untouched = new java.util.SplittableRandom(123L)
+    val pending = ScaleBench.batchPlans(many, 1000000L, 5000, mixed = true, count = 53)
+    assert(many.nextLong() == untouched.nextLong(), "constructing the iterator must not draw keys")
+    one.nextLong()
+    val expected = ScaleBench.batchPlans(one, 1000000L, 5000, mixed = true, count = 1).next()
+    val actual = pending.next()
+    assert(actual._2 == expected._2 && actual._3 == expected._3)
+    assert(actual._1.map(r => (r.dataset, r.keyBytes.toSeq, r.afterTsMillis)) ==
+      expected._1.map(r => (r.dataset, r.keyBytes.toSeq, r.afterTsMillis)))
+    assert(many.nextLong() == one.nextLong(), "later batches were generated eagerly")
+    assert(actual._1.size == 10000)
+  }
+
+  test("streaming batch plans preserve every iteration and both request shapes") {
+    for (mixed <- Seq(false, true)) {
+      val plans = ScaleBench.batchPlans(new java.util.SplittableRandom(99L),
+        1000000L, 100, mixed, 53)
+      var visited = 0
+      plans.foreach { case (requests, indices, streaming) =>
+        assert(requests.size == (if (mixed) 200 else 100))
+        assert(indices.size == requests.size && streaming.size == requests.size)
+        assert(indices.distinct.size == 100)
+        assert(streaming.count(identity) == (if (mixed) 100 else 0))
+        visited += 1
+      }
+      assert(visited == 53)
+    }
+  }
+
   test("percentile is nearest-rank over the sorted samples") {
     val s = (1L to 100L).toArray
     assert(BenchStats.percentile(s, 50.0) == 50L)
