@@ -59,7 +59,7 @@ fn assert_same(frame: Vec<u8>) {
         for (actual, expected) in actual.staged_blocks.iter().zip(&expected.staged_blocks) {
             assert_eq!(actual.object_id, expected.object_id);
             assert_eq!(actual.element_name, expected.element_name);
-            assert_eq!(actual.bytes.as_ref(), expected.bytes.as_slice());
+            assert_eq!(actual.bytes.as_ref(), expected.bytes.as_ref());
         }
     }
 }
@@ -185,7 +185,7 @@ fn dump_view_does_not_allocate_a_second_staged_payload() {
     assert_eq!(payload_bytes, 1 << 20);
     assert_eq!(view.staged_blocks.len(), 4);
     for (actual, expected) in view.staged_blocks.iter().zip(&owned.staged_blocks) {
-        assert_eq!(actual.bytes.as_ref(), expected.bytes.as_slice());
+        assert_eq!(actual.bytes.as_ref(), expected.bytes.as_ref());
     }
     assert!(owned_bytes >= payload_bytes as u64);
     assert!(view_bytes + ((payload_bytes / 2) as u64) < owned_bytes,

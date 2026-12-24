@@ -715,7 +715,7 @@ mod every_result_can_be_found_again_tests {
         StagedBlock {
             object_id,
             element_name: Some(std::sync::Arc::from(element_name)),
-            bytes: vec![b'p'; 8],
+            bytes: vec![b'p'; 8].into(),
         }
     }
 
@@ -1093,9 +1093,16 @@ pub struct StagedBlock {
     /// Carried beside the document when that is smaller, and encoded into it otherwise -- the same
     /// choice every other payload gets. A block is the whole point of this record, so it is the
     /// field where the difference between carrying bytes and encoding them shows up most.
-    #[serde(with = "crate::bytes_serde")]
-    pub bytes: Vec<u8>,
+    #[serde(serialize_with = "crate::bytes_serde::serialize", deserialize_with = "staged_payload_from_json")]
+    pub bytes: bytes::Bytes,
 }
+
+fn staged_payload_from_json<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<bytes::Bytes, D::Error> {
+    crate::bytes_serde::deserialize(deserializer).map(bytes::Bytes::from)
+}
+
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WriteAheadLogRecordMetadata {
@@ -15018,7 +15025,7 @@ mod tests {
             staged_blocks: vec![StagedBlock {
                 object_id: 7,
                 element_name: None,
-                bytes: block.clone(),
+                bytes: block.clone().into(),
             }],
             outcomes: Vec::new(),
         };

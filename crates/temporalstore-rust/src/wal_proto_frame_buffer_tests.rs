@@ -34,13 +34,13 @@ fn record(blocks: usize, length: usize, repetitive: bool) -> WriteAheadLogRecord
         shard_id: 1, sequence: 17, command: None, metadata: None, outcomes: Vec::new(),
         staged_blocks: (0..blocks).map(|index| {
             let mut state = (index as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15);
-            let bytes = (0..length).map(|offset| {
+            let bytes: Vec<_> = (0..length).map(|offset| {
                 state ^= state << 13;
                 state ^= state >> 7;
                 state ^= state << 17;
                 if repetitive && offset % 64 < 16 { (offset % 16) as u8 } else { state as u8 }
             }).collect();
-            StagedBlock { object_id: index as u64 + 1, element_name: None, bytes }
+            StagedBlock { object_id: index as u64 + 1, element_name: None, bytes: bytes.into() }
         }).collect(),
     }
 }
@@ -162,7 +162,7 @@ fn large_string_frames_bypass_unproductive_compression() {
     assert!(decoded.staged_blocks == record.staged_blocks);
     assert_eq!(decoded.outcomes, record.outcomes);
 
-    record.staged_blocks[1].bytes.fill(0);
+    record.staged_blocks[1].bytes = vec![0; record.staged_blocks[1].bytes.len()].into();
     assert!(!large_string_samples_do_not_shrink(&record));
     encode_binary_frame_into(&record, &mut framed).unwrap();
     assert!(framed.len() < 13 * 1024 * 1024);

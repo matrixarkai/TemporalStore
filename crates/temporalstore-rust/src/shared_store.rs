@@ -5488,7 +5488,7 @@ fn encode_wal_proto_frame_with_metadata(
             .iter()
             .map(|block| SharedStoreStagedBlockProto {
                 object_id: block.object_id,
-                bytes: block.bytes.clone(),
+                bytes: block.bytes.to_vec(),
                 element_name: block.element_name.as_deref().map(str::to_string),
             })
             .collect(),
@@ -5845,7 +5845,7 @@ fn wal_entry_from_parts(
                 // Never defaulted: an absent element MEANS a whole-object block, and
                 // inventing one would make a string block claim to be an element.
                 element_name: block.element_name.map(std::sync::Arc::from),
-                bytes: block.bytes,
+                bytes: block.bytes.into(),
             })
             .collect(),
     }
@@ -5960,7 +5960,7 @@ fn encode_wal_batch_container(
                 .iter()
                 .map(|block| SharedStoreStagedBlockProto {
                     object_id: block.object_id,
-                    bytes: block.bytes.clone(),
+                    bytes: block.bytes.to_vec(),
                     element_name: block.element_name.as_deref().map(str::to_string),
                 })
                 .collect(),
@@ -7301,7 +7301,7 @@ mod tests {
                         staged_blocks.push(crate::wal::StagedBlock {
                             object_id: item.object_id,
                             element_name: item.element_name.as_deref().map(Arc::from),
-                            bytes: primary.block_store().read(&address).unwrap(),
+                            bytes: primary.block_store().read(&address).unwrap().into(),
                         });
                     }
                 }
@@ -9653,7 +9653,7 @@ mod tests {
                                     .element_name
                                     .as_deref()
                                     .map(std::sync::Arc::from),
-                                bytes,
+                                bytes: bytes.into(),
                             });
                         }
                     }
@@ -9784,7 +9784,7 @@ mod tests {
                                 .element_name
                                 .as_deref()
                                 .map(std::sync::Arc::from),
-                            bytes,
+                            bytes: bytes.into(),
                         });
                     }
                 }
@@ -11256,7 +11256,7 @@ mod tests {
             staged_blocks: vec![crate::wal::StagedBlock {
                 object_id: 77,
                 element_name: None,
-                bytes: b"derived-block-bytes".to_vec(),
+                bytes: b"derived-block-bytes".to_vec().into(),
             }],
                     outcomes: Vec::new(),
         };
@@ -13326,7 +13326,7 @@ mod tests {
                             carried.push(crate::wal::StagedBlock {
                                 object_id: item.object_id,
                                 element_name: item.element_name.as_deref().map(std::sync::Arc::from),
-                                bytes,
+                                bytes: bytes.into(),
                             });
                         }
                     }

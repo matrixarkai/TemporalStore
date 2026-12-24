@@ -103,17 +103,23 @@ pub(super) fn stage(object_id: u64, element_name: Option<&str>, bytes: &[u8]) {
     // is `16 + 2n` characters -- and it belongs beside the block copy it travels with rather than
     // against whichever caller happened to render the name.
     crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::CarriedBlock, || {
-        stage_inner(object_id, element_name, bytes.to_vec());
+        stage_inner(object_id, element_name, bytes::Bytes::copy_from_slice(bytes));
     });
 }
 
 pub(super) fn stage_owned(object_id: u64, element_name: Option<&str>, bytes: Vec<u8>) {
     crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::CarriedBlock, || {
+        stage_inner(object_id, element_name, bytes.into());
+    });
+}
+
+pub(super) fn stage_shared(object_id: u64, element_name: Option<&str>, bytes: bytes::Bytes) {
+    crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::CarriedBlock, || {
         stage_inner(object_id, element_name, bytes);
     });
 }
 
-fn stage_inner(object_id: u64, element_name: Option<&str>, bytes: Vec<u8>) {
+fn stage_inner(object_id: u64, element_name: Option<&str>, bytes: bytes::Bytes) {
     STAGED.with(|staged| {
         staged.borrow_mut().push(StagedBlock {
             object_id,
@@ -218,6 +224,10 @@ pub(super) fn visit_outcomes_for_key_since(
 /// Take what this write staged, leaving nothing behind.
 pub(super) fn take_staged() -> Vec<StagedBlock> {
     STAGED.with(|staged| std::mem::take(&mut *staged.borrow_mut()))
+}
+
+pub(super) fn staged_block_count() -> usize {
+    STAGED.with(|staged| staged.borrow().len())
 }
 
 /// (shard, object id) -> the log holding that block, where in it, and the WAL sequence of the
@@ -1426,7 +1436,7 @@ mod shared_registration_tests {
         let block = StagedBlock {
             object_id: 42,
             element_name: None,
-            bytes: encode_utf8_container_block(&[("first", b"one"), ("second", b"two")]),
+            bytes: encode_utf8_container_block(&[("first", b"one"), ("second", b"two")]).into(),
         };
         let packed = HashSet::from([42]);
         let fields: Vec<Arc<str>> = ["first", "second"].into_iter().map(Arc::from).collect();
@@ -1458,7 +1468,7 @@ mod shared_registration_tests {
         for bytes in [Vec::new(), b"not framed".to_vec(),
             encode_utf8_container_block(&[("first", b"one")])[..10].to_vec(),
             encode_utf8_container_block::<&str, &[u8]>(&[])] {
-            let block = StagedBlock { object_id: 42, element_name: None, bytes };
+            let block = StagedBlock { object_id: 42, element_name: None, bytes: bytes.into() };
             let RegistrationNames::Owned(names) = select_registration_names(&block, &packed, Some(&fields), &mut pool)
                 else { panic!("invalid or empty frames must retain generic behavior") };
             assert_eq!(names, [None]);
@@ -1609,7 +1619,7 @@ pub(super) fn read_block_from_checkpoint_record(
     if selected.is_some_and(|selected| selected != index) { return None; }
     let block = record.staged_blocks.get(index)?;
     (names_block(block, object_id, element_name) || names_block(block, object_id, None))
-        .then(|| block.bytes.clone())
+        .then(|| block.bytes.to_vec())
 }
 
 fn read_registration(
@@ -1627,14 +1637,14 @@ fn read_registration(
     if let Some(blocks) = cached {
         if let Some(index) = index {
             return blocks.get(*index).filter(|block| block.object_id == object_id)
-                .map(|block| block.bytes.clone());
+                .map(|block| block.bytes.to_vec());
         }
         if let Some(block) = blocks
             .iter()
             .find(|block| names_block(block, object_id, element_name))
             .or_else(|| blocks.iter().find(|block| names_block(block, object_id, None)))
         {
-            return Some(block.bytes.clone());
+            return Some(block.bytes.to_vec());
         }
     }
     // Read the carrying frame once, without fetching unrelated records after it or retrying
@@ -1652,13 +1662,13 @@ fn read_registration(
     let blocks = cache_record(store, shard_id, *log_id, blocks);
     if let Some(index) = index {
         return blocks.get(*index).filter(|block| block.object_id == object_id)
-            .map(|block| block.bytes.clone());
+            .map(|block| block.bytes.to_vec());
     }
     blocks
         .iter()
         .find(|block| names_block(block, object_id, element_name))
         .or_else(|| blocks.iter().find(|block| names_block(block, object_id, None)))
-        .map(|block| block.bytes.clone())
+        .map(|block| block.bytes.to_vec())
 }
 
 /// Whether this carried block is the one the read asked for.

@@ -93,7 +93,7 @@ fn indexed_carried_reads_select_from_a_large_packed_transport() {
         .map(|index| StagedBlock {
             object_id: index,
             element_name: None,
-            bytes: payload(1320, index),
+            bytes: payload(1320, index).into(),
         })
         .collect();
     let (record, log_id) = store
