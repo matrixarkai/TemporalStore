@@ -33,11 +33,9 @@
 //!
 //! # THE FINDING: A RECOVERY READS THE WHOLE INDEX LOG, AND IT IS NOT THE FOLD THAT READS IT
 //!
-//! `index_log_replay_reach` establishes that the DEFAULT load path does not FOLD the index log:
-//! `load_shard_with` branches on `wal_single_barrier()`, which is `!wal_legacy_recovery()` and so
-//! TRUE unless an operator sets `TS_WAL_LEGACY_RECOVERY`, and that arm calls
-//! `load_index_base_only` -- `fold_deltas: false`. `the_fold_reaching_loaders_stay_gated` guards
-//! the call-site set that keeps it closed. Both are correct and neither is re-derived here.
+//! The load path does not FOLD per-write index-log records: `load_shard_with` has one arm, which
+//! reads the durable image and the relocation and catalog records above it, and no loader that
+//! folds a per-write record exists. That is not re-derived here.
 //!
 //! DOES NOT FOLD IS NOT DOES NOT READ, and nobody had asked the second question. The default arm
 //! reads EVERY BYTE of the index log, in the same `load_shard_with` call, through
@@ -426,9 +424,9 @@ struct Recovery {
     /// Process-global, printed, never asserted.
     records_decoded: u64,
     records_behind_checkpoint: u64,
-    /// Pieces a fold declined by name. Only `fold_index_log_deltas` passes a non-zero anchor, so
+    /// Pieces a fold declined by name. Only the bucket-dump fold passes a non-zero anchor, so
     /// this moves for no other entry point -- which is why it is the column that says the whole-log
-    /// read was NOT the delta fold. PROCESS-GLOBAL, printed, never asserted.
+    /// read was NOT a record fold. PROCESS-GLOBAL, printed, never asserted.
     fold_pieces_declined: u64,
     replay_scans: u64,
     // ---- TIME. REPORTED, NOT CLAIMED.
@@ -809,8 +807,8 @@ fn show_recovery(reading: &Recovery) {
     );
     eprintln!(
         "        pieces a FOLD declined by name: {} -- process-global, printed only. Only \
-         `fold_index_log_deltas` passes an anchor, so this is what says the whole-log read above \
-         was not the delta fold",
+         the bucket-dump fold passes an anchor, so this is what says the whole-log read above \
+         was not a record fold",
         reading.fold_pieces_declined,
     );
     eprintln!(
@@ -1376,10 +1374,6 @@ fn the_recovery_a_budget_buys_grows_with_the_store() {
 /// FOOTPRINT, read back in full, and not an artefact a decline could remove. What could remove it
 /// is a different property of the same walk -- `latest_slab_catalog` wants only the LAST record
 /// carrying a catalog and reads every record to find it.
-///
-/// This does NOT set `TS_WAL_LEGACY_RECOVERY` to reach the fold through the engine. That variable
-/// is read from the environment of the whole process, which this suite shares, so flipping it here
-/// would change the load path under every test running beside this one.
 ///
 /// rust-internal: compares the engine's own index-log walks over one store, no product behaviour
 #[test]

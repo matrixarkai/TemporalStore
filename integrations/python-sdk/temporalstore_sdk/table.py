@@ -172,6 +172,151 @@ class TableClient:
             if self._topology is topology:
                 self._expires_at = 0.0
 
+    def routed_shared_feature_aggregate(self, request):
+        """Send compact projections to their owners and preserve result order."""
+        projection = request.WhichOneof("projection")
+        if projection == "windows":
+            keys = (request.windows.key,)
+        elif projection == "keys" and request.keys.keys:
+            keys = request.keys.keys
+        elif projection == "indexed" and request.indexed.keys:
+            keys = request.indexed.keys
+        else:
+            return None
+
+        deadline = monotonic() + self._timeout
+        topology = self._current_topology(deadline)
+        shard = topology.shard_for_key(keys[0])
+        remaining = islice(keys, 1, None)
+        for position, key in enumerate(remaining, 1):
+            owner = topology.shard_for_key(key)
+            if owner != shard:
+                owners = [shard] * position
+                owners.append(owner)
+                owners.extend(map(topology.shard_for_key, remaining))
+                return self._shared_aggregate_across_shards(request, projection, owners, topology, deadline)
+        routed = type(request)()
+        routed.CopyFrom(request)
+        routed.shard_id = shard.shard_id
+        routed.ClearField("load_version")
+        if shard.load_version:
+            routed.load_version = shard.load_version
+        try:
+            response = self._channel_for(shard, deadline).shared_feature_aggregate(
+                routed, timeout_seconds=_remaining_batch_timeout(deadline),
+            )
+        except RaftPrimaryUnavailable:
+            self._invalidate_route(topology)
+            return None
+        except grpc.RpcError as error:
+            if error.code() != grpc.StatusCode.UNAVAILABLE:
+                raise
+            self._invalidate_route(topology)
+            return None
+        if response is not None and (
+            response.status.code in _READ_ROUTE_ERRORS
+            or any(item.status.code in _READ_ROUTE_ERRORS for item in response.responses)
+        ):
+            self._invalidate_route(topology)
+            return None
+        return response
+
+    def _shared_aggregate_across_shards(self, request, projection, owners, topology, deadline):
+        groups = {}
+        if projection == "keys":
+            if not request.keys.HasField("window"):
+                return None
+            for position, owner in enumerate(owners):
+                groups.setdefault(owner, []).append((position, position, None))
+        else:
+            indexed = request.indexed
+            indexes = indexed.rows
+            if len(indexes) % 2:
+                return None
+            for offset in range(0, len(indexes), 2):
+                key, window = indexes[offset], indexes[offset + 1]
+                if key >= len(owners) or window >= len(indexed.windows):
+                    return None
+                groups.setdefault(owners[key], []).append((offset // 2, key, window))
+        if not groups:
+            return None
+
+        def project(shard, group):
+            part = type(request)(
+                shard_id=shard.shard_id, aggregator=request.aggregator,
+                protobuf_values=request.protobuf_values,
+            )
+            if "packed_reply" in request.DESCRIPTOR.fields_by_name:
+                part.packed_reply = request.packed_reply
+            if shard.load_version:
+                part.load_version = shard.load_version
+            if projection == "keys":
+                part.keys.keys.extend(request.keys.keys[key] for _, key, _ in group)
+                part.keys.window.CopyFrom(request.keys.window)
+            else:
+                remap_keys = {}
+                remap_windows = {}
+                for _, key, window in group:
+                    part.indexed.rows.append(remap_keys.setdefault(key, len(remap_keys)))
+                    part.indexed.rows.append(remap_windows.setdefault(window, len(remap_windows)))
+                part.indexed.keys.extend(request.indexed.keys[key] for key in remap_keys)
+                part.indexed.windows.extend(request.indexed.windows[window] for window in remap_windows)
+            return part
+
+        ordered = [None] * sum(map(len, groups.values()))
+        pending = iter(groups.items())
+        width = _MAX_INFLIGHT_READ_SHARDS if self._parallel_reads else 1
+        while window := list(islice(pending, width)):
+            calls = []
+            try:
+                for shard, group in window:
+                    part = project(shard, group)
+                    channel = self._channel_for(shard, deadline)
+                    call = channel._start_shared_aggregate(part, _remaining_batch_timeout(deadline))
+                    if call is None:
+                        return None
+                    calls.append((group, channel, part, call))
+                for group, channel, part, call in calls:
+                    try:
+                        response = call.result()
+                    except grpc.RpcError as error:
+                        channel._shared_aggregate_refusal(part, error)
+                        return None
+                    if (response.status.code in _READ_ROUTE_ERRORS
+                            or any(row.status.code in _READ_ROUTE_ERRORS for row in response.responses)):
+                        self._invalidate_route(topology)
+                        return None
+                    if not response.status.ok:
+                        return response
+                    values = getattr(response, "aggregate_values", ())
+                    if values and (response.responses or response.HasField("acknowledged_count")):
+                        raise MetadataError("invalid_batch", "invalid packed aggregate values")
+                    rows = values or response.responses
+                    if len(rows) != len(group):
+                        raise MetadataError("invalid_batch", "datanode returned the wrong response count")
+                    for (position, _, _), row in zip(group, rows):
+                        ordered[position] = row
+            except RaftPrimaryUnavailable:
+                self._invalidate_route(topology)
+                return None
+            except grpc.RpcError as error:
+                if error.code() != grpc.StatusCode.UNAVAILABLE:
+                    raise
+                self._invalidate_route(topology)
+                return None
+            finally:
+                for _, _, _, call in calls:
+                    call.cancel()
+        status = pb.Status(ok=True)
+        if all(type(row) is int for row in ordered):
+            return pb.BatchExecuteResponse(status=status, aggregate_values=ordered)
+        return pb.BatchExecuteResponse(status=status, responses=[
+            pb.CommandResponse(status=status, integer=row, count=max(0, row),
+                               result_kind=pb.COMMAND_RESULT_KIND_AGGREGATE)
+            if type(row) is int else row
+            for row in ordered
+        ])
+
     def read_string_chunks_into(self, commands, destinations, *, grouped=False):
         """Read into caller-owned buffers when all keys have the same shard."""
         deadline = monotonic() + self._timeout

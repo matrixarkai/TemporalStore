@@ -72,7 +72,14 @@ fn exempt_lines(source: &str, exempt: &[&str]) -> Vec<usize> {
     covered
 }
 
-const EXEMPT: [&str; 2] = ["pub fn with_options(", "use std::fs::OpenOptions;"];
+const EXEMPT: [&str; 3] = [
+    "pub fn with_options(",
+    "use std::fs::OpenOptions;",
+    // A test-only helper, not gated by a `mod tests` block the scanner can skip whole --
+    // named here the same way `with_options` is, rather than by teaching the scanner a
+    // second shape of test code to recognize.
+    "pub(crate) fn writer_slab_and_len_for_test(",
+];
 
 /// Direct storage calls in `source`'s production lines outside the exempt ones, and how many
 /// production lines it read.
