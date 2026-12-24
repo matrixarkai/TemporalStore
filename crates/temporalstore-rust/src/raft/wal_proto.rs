@@ -744,14 +744,8 @@ pub(crate) fn put_staged_block(
     implied_object_id: Option<u64>,
     out: &mut Vec<u8>,
 ) {
-    let object_id = staged_block_object_id(block, implied_object_id);
-    let body = staged_block_body_len(block, implied_object_id);
-    prost::encoding::encode_key(tag, prost::encoding::WireType::LengthDelimited, out);
-    prost::encoding::encode_varint(body as u64, out);
-    if let Some(object_id) = object_id {
-        put_fixed64_field(1, object_id, out);
-    }
-    put_len_delimited(2, &block.bytes, out);
+    put_staged_block_prefix(tag, block, implied_object_id, out);
+    out.extend_from_slice(&block.bytes);
     // Ascending field order, the order prost would have written them, which is the property
     // `the_borrowing_encoder_writes_the_same_bytes` checks. Written unconditionally when present
     // rather than elided against an implied value the way the object id is: there is no second
@@ -765,6 +759,24 @@ pub(crate) fn put_staged_block(
         prost::encoding::encode_key(4, prost::encoding::WireType::LengthDelimited, out);
         prost::encoding::encode_varint(element_name.len() as u64, out);
         out.extend_from_slice(element_name.as_bytes());
+    }
+}
+
+/// Write the fields and lengths preceding a staged block's borrowed payload.
+pub(crate) fn put_staged_block_prefix(
+    tag: u32,
+    block: &crate::wal::StagedBlock,
+    implied_object_id: Option<u64>,
+    out: &mut Vec<u8>,
+) {
+    prost::encoding::encode_key(tag, prost::encoding::WireType::LengthDelimited, out);
+    prost::encoding::encode_varint(staged_block_body_len(block, implied_object_id) as u64, out);
+    if let Some(object_id) = staged_block_object_id(block, implied_object_id) {
+        put_fixed64_field(1, object_id, out);
+    }
+    if !block.bytes.is_empty() {
+        prost::encoding::encode_key(2, prost::encoding::WireType::LengthDelimited, out);
+        prost::encoding::encode_varint(block.bytes.len() as u64, out);
     }
 }
 

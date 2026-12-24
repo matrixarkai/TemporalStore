@@ -19,6 +19,138 @@ pub(super) use layouts::Cache as LayoutCache;
 pub(super) const MAGIC: u8 = 0xB4;
 pub(super) const HEADER_BYTES: usize = 1 + 8 + 4 + 4;
 const DATA_BYTES: usize = (WAL_BLOCK_BYTES - WAL_BLOCK_FOOTER_BYTES) as usize;
+const MAX_VECTORED_FOOTERS: usize = 256;
+const MAX_BORROWED_FRAME_PARTS: usize = 65;
+const VECTORED_MIN_BYTES: usize = 8 * 1024 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static VECTORED_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct WriteLayout {
+    offset: u64,
+    header_len: u64,
+    first: usize,
+    logical_len: usize,
+}
+
+impl WriteLayout {
+    pub(super) fn new(offset: u64, header_len: u64, logical_len: usize) -> Self {
+        let block_offset = ((offset - header_len) % WAL_BLOCK_BYTES) as usize;
+        let first = DATA_BYTES - block_offset - HEADER_BYTES;
+        debug_assert!(first > 0 && first < logical_len);
+        Self { offset, header_len, first, logical_len }
+    }
+
+    fn footer_count(self) -> usize {
+        (self.logical_len - self.first).div_ceil(DATA_BYTES)
+    }
+
+    pub(super) fn physical_len(self) -> usize {
+        HEADER_BYTES + self.logical_len + self.footer_count() * WAL_BLOCK_FOOTER_BYTES as usize
+    }
+
+    pub(super) fn supports_vectored(self) -> bool {
+        // Linux supports 1024 iovecs. A frame can cross one boundary per footer.
+        cfg!(target_os = "linux")
+            && self.logical_len >= VECTORED_MIN_BYTES
+            && self.footer_count() <= MAX_VECTORED_FOOTERS
+    }
+
+    fn header(self) -> [u8; HEADER_BYTES] {
+        let mut header = [0; HEADER_BYTES];
+        header[0] = MAGIC;
+        header[1..9].copy_from_slice(&(self.logical_len as u64).to_le_bytes());
+        header[9..13].copy_from_slice(&(self.first as u32).to_le_bytes());
+        let crc = crate::checksum::crc32c(&header[..13]);
+        header[13..].copy_from_slice(&crc.to_le_bytes());
+        header
+    }
+
+    pub(super) fn write_vectored(
+        self,
+        file: &mut impl io::Write,
+        frame: &[u8],
+        sequence: u64,
+    ) -> io::Result<()> {
+        self.write_parts(file, std::iter::once(frame), sequence)
+    }
+
+    #[inline(never)]
+    pub(super) fn write_parts<'a>(
+        self,
+        file: &mut impl io::Write,
+        parts: impl Iterator<Item = &'a [u8]>,
+        sequence: u64,
+    ) -> io::Result<()> {
+        use io::{ErrorKind, IoSlice};
+        let header = self.header();
+        let mut footers = [[0; WAL_BLOCK_FOOTER_BYTES as usize]; MAX_VECTORED_FOOTERS];
+        let mut physical = HEADER_BYTES + self.first;
+        let mut remaining = self.logical_len - self.first;
+        for footer in &mut footers[..self.footer_count()] {
+            *footer = encode_partial_block_footer(
+                block_of(self.offset + physical as u64 - self.header_len),
+                physical as u64,
+                remaining as u32,
+                sequence.saturating_sub(1),
+            );
+            let chunk_len = remaining.min(DATA_BYTES);
+            physical += footer.len() + chunk_len;
+            remaining -= chunk_len;
+        }
+        debug_assert_eq!(physical, self.physical_len());
+        let mut slices = [IoSlice::new(&[]); 1 + 2 * MAX_VECTORED_FOOTERS + MAX_BORROWED_FRAME_PARTS];
+        slices[0] = IoSlice::new(&header);
+        let capacity = slices.len();
+        let mut slots = slices[1..].iter_mut();
+        let mut parts = parts.filter(|part| !part.is_empty());
+        let mut part = &[][..];
+        remaining = self.logical_len;
+        let mut chunk_len = self.first;
+        for block in 0..=self.footer_count() {
+            if block > 0 {
+                let slot = slots
+                    .next()
+                    .ok_or_else(|| invalid("too many vectored WAL frame parts"))?;
+                *slot = IoSlice::new(&footers[block - 1]);
+            }
+            remaining -= chunk_len;
+            while chunk_len > 0 {
+                if part.is_empty() {
+                    part = parts.next().ok_or_else(|| invalid("short vectored WAL frame"))?;
+                }
+                let split = part.len().min(chunk_len);
+                let (ready, rest) = part.split_at(split);
+                let slot = slots
+                    .next()
+                    .ok_or_else(|| invalid("too many vectored WAL frame parts"))?;
+                *slot = IoSlice::new(ready);
+                part = rest;
+                chunk_len -= split;
+            }
+            chunk_len = remaining.min(DATA_BYTES);
+        }
+        if !part.is_empty() || parts.next().is_some() {
+            return Err(invalid("vectored WAL frame contains trailing bytes"));
+        }
+        let count = capacity - slots.len();
+        let mut pending = &mut slices[..count];
+        while !pending.is_empty() {
+            match file.write_vectored(pending) {
+                Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                Ok(count) => IoSlice::advance_slices(&mut pending, count),
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        #[cfg(test)]
+        VECTORED_WRITES.with(|count| count.set(count.get() + 1));
+        Ok(())
+    }
+}
 
 pub(super) struct ReadRecord {
     pub bytes: Vec<u8>,
@@ -110,7 +242,66 @@ pub(super) fn project_owned(mut raw: Vec<u8>) -> io::Result<OwnedProjection> {
     }
 }
 
+pub(super) fn pack_in_place(
+    frame: &mut Vec<u8>,
+    offset: u64,
+    header_len: u64,
+    sequence: u64,
+) {
+    pack_with_footer(frame, offset, header_len, sequence, encode_partial_block_footer);
+}
+
+fn pack_with_footer(
+    frame: &mut Vec<u8>,
+    offset: u64,
+    header_len: u64,
+    sequence: u64,
+    encode_footer: impl Fn(u64, u64, u32, u64) -> [u8; WAL_BLOCK_FOOTER_BYTES as usize],
+) {
+    let logical_len = frame.len();
+    let layout = WriteLayout::new(offset, header_len, logical_len);
+    let first = layout.first;
+    let footer_bytes = WAL_BLOCK_FOOTER_BYTES as usize;
+    let continuation_blocks = layout.footer_count();
+    let packed_len = layout.physical_len();
+    // Walk backwards so moving each chunk cannot overwrite bytes still to be moved.
+    if frame.capacity() < packed_len {
+        frame.reserve_exact(packed_len - logical_len);
+    }
+    frame.resize(packed_len, 0);
+    for block in (0..continuation_blocks).rev() {
+        let source = first + block * DATA_BYTES;
+        let length = DATA_BYTES.min(logical_len - source);
+        let footer = HEADER_BYTES + source + block * footer_bytes;
+        let destination = footer + footer_bytes;
+        frame.copy_within(source..source + length, destination);
+        let footer_at = offset + footer as u64;
+        frame[footer..destination].copy_from_slice(&encode_footer(
+            block_of(footer_at - header_len),
+            footer as u64,
+            (logical_len - source) as u32,
+            sequence.saturating_sub(1),
+        ));
+    }
+    frame.copy_within(0..first, HEADER_BYTES);
+    frame[..HEADER_BYTES].copy_from_slice(&layout.header());
+}
+
+#[cfg(test)]
 pub(super) fn pack(frame: &[u8], offset: u64, header_len: u64, sequence: u64) -> Vec<u8> {
+    let mut frame = frame.to_vec();
+    pack_in_place(&mut frame, offset, header_len, sequence);
+    frame
+}
+
+#[cfg(test)]
+fn pack_reference(
+    frame: &[u8],
+    offset: u64,
+    header_len: u64,
+    sequence: u64,
+    encode_footer: impl Fn(u64, u64, u32, u64) -> [u8; WAL_BLOCK_FOOTER_BYTES as usize],
+) -> Vec<u8> {
     let block_offset = ((offset - header_len) % WAL_BLOCK_BYTES) as usize;
     let first = DATA_BYTES - block_offset - HEADER_BYTES;
     debug_assert!(first > 0 && first < frame.len());
@@ -131,13 +322,87 @@ pub(super) fn pack(frame: &[u8], offset: u64, header_len: u64, sequence: u64) ->
             return out;
         }
         let footer_at = offset + out.len() as u64;
-        out.extend_from_slice(&encode_partial_block_footer(
+        out.extend_from_slice(&encode_footer(
             block_of(footer_at - header_len),
             out.len() as u64,
             (frame.len() - used) as u32,
             sequence.saturating_sub(1),
         ));
         chunk = DATA_BYTES.min(frame.len() - used);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn vectored_pack_replays_after_interrupted_and_partial_writes() {
+    struct PartialWriter {
+        bytes: Vec<u8>,
+        interrupt: bool,
+    }
+    impl io::Write for PartialWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if std::mem::take(&mut self.interrupt) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let written = bytes.len().min(8191);
+            self.bytes.extend_from_slice(&bytes[..written]);
+            Ok(written)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let frame: Vec<u8> = (0..(DATA_BYTES * 3)).map(|index| (index % 251) as u8).collect();
+    let offset = (32 + DATA_BYTES - HEADER_BYTES - 1) as u64;
+    let layout = WriteLayout::new(offset, 32, frame.len());
+    for multipart in [false, true] {
+        let mut writer = PartialWriter {
+            bytes: Vec::new(),
+            interrupt: true,
+        };
+        if multipart {
+            layout
+                .write_parts(&mut writer, frame.chunks(24_577), 19)
+                .unwrap();
+        } else {
+            layout.write_vectored(&mut writer, &frame, 19).unwrap();
+        }
+        let mut reader = io::Cursor::new(writer.bytes.as_slice());
+        let record = read_inner(&mut reader, false).unwrap().unwrap();
+        assert_eq!(record.bytes, frame);
+        assert_eq!(record.physical_bytes, layout.physical_len() as u64);
+        assert_eq!(reader.position(), writer.bytes.len() as u64);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn in_place_pack_keeps_the_existing_wire_bytes_and_reuses_capacity() {
+    // The production footer reads the wall clock. Use deterministic bytes here
+    // so the two packing orders can be compared without pinning a global clock.
+    let encode_footer = |block: u64, back: u64, left: u32, sequence: u64| {
+        let mut bytes = [0; WAL_BLOCK_FOOTER_BYTES as usize];
+        bytes[..8].copy_from_slice(&block.to_le_bytes());
+        bytes[8..16].copy_from_slice(&back.to_le_bytes());
+        bytes[16..20].copy_from_slice(&left.to_le_bytes());
+        bytes[20..28].copy_from_slice(&sequence.to_le_bytes());
+        bytes
+    };
+    let header_len = 37;
+    for block_offset in [0, 1, DATA_BYTES / 2, DATA_BYTES - HEADER_BYTES - 1] {
+        let first = DATA_BYTES - block_offset - HEADER_BYTES;
+        let offset = header_len + 2 * WAL_BLOCK_BYTES + block_offset as u64;
+        for continuation in [1, DATA_BYTES, DATA_BYTES + 1, 16 * 1024 * 1024] {
+            let mut frame: Vec<_> = (0..first + continuation).map(|i| (i % 251) as u8).collect();
+            let expected = pack_reference(&frame, offset, header_len, 19, encode_footer);
+            frame.reserve_exact(expected.len() - frame.len());
+            let original_allocation = frame.as_ptr();
+            pack_with_footer(&mut frame, offset, header_len, 19, encode_footer);
+            assert!(frame == expected, "offset={block_offset}, continuation={continuation}");
+            assert_eq!(frame.as_ptr(), original_allocation);
+        }
     }
 }
 
@@ -452,15 +717,15 @@ fn read_inner_reusing(
     reader: &mut impl BufRead, keep_transport: bool, mut bytes: Vec<u8>,
     projection: Option<&mut Option<ProjectionTransport>>,
 ) -> io::Result<Option<ReadRecord>> {
-    bytes.clear();
     if reader.fill_buf()?.first() != Some(&MAGIC) {
-        return crate::log_framing::read_raw_record(reader).map(|record| {
+        return crate::log_framing::read_raw_record_reusing(reader, bytes).map(|record| {
             record.map(|bytes| ReadRecord {
                 physical_bytes: bytes.len() as u64,
                 bytes,
             })
         });
     }
+    bytes.clear();
     let mut header = [0u8; HEADER_BYTES];
     if !read_complete(reader, &mut header)? {
         return Ok(None);

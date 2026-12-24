@@ -99,7 +99,6 @@ fn kill_and_reopen(sync_tail: bool) {
             ])
             .env("TS_TEST_SLAB_KILL_ROOT", &root)
             .env("TS_TEST_SLAB_KILL_SYNC", if sync_tail { "1" } else { "0" })
-            .env("TS_WAL_LEGACY_RECOVERY", "0")
             .env("MATRIXARK_BULK_INGEST", "0")
             .stdout(Stdio::from(log.try_clone().unwrap()))
             .stderr(Stdio::from(log))

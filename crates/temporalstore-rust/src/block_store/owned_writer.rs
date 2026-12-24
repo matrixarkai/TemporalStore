@@ -1473,9 +1473,6 @@ impl BlockStore {
             block_id,
             object_id,
         )?;
-        if !bulk_relaxed_durability() && !block_wal_single_barrier() {
-            writer.sync(&self.read_view.root)?;
-        }
         drop(writer);
         if let Some(started) = write_started {
             add_append_split(0, started.elapsed().as_nanos() as u64);
@@ -1494,9 +1491,6 @@ impl BlockStore {
         let mut addresses = Vec::with_capacity(records.len());
         for record in records {
             addresses.push(self.append_owned_record(shard_id, &mut writer, accounting, options, record)?);
-        }
-        if !bulk_relaxed_durability() && !block_wal_single_barrier() {
-            writer.sync(&self.read_view.root)?;
         }
         Ok(addresses)
     }
@@ -1569,9 +1563,6 @@ impl BlockStore {
             }
             addresses.extend(written);
             start = end;
-        }
-        if !bulk_relaxed_durability() && !block_wal_single_barrier() {
-            writer.sync(&self.read_view.root)?;
         }
         drop(writer);
         if let Some(started) = write_started {

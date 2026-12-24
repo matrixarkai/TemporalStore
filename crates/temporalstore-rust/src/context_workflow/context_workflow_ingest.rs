@@ -1139,7 +1139,7 @@ pub(crate) fn query_missing_secondary_index_refs(
         .filter_map(|value| {
             let response = engine.execute(ExecuteRequest {
                 shard_id,
-                command: Command::ContextQueryIndex {
+                command: Command::ContextQueryIndex { time_bucket_ms: 0,
                     tenant_hash,
                     index_name: index_name.to_string(),
                     index_value_hash: stable_hash64(value),
