@@ -57,13 +57,6 @@ TemporalStore places each model and parallel layout in a table and stores
 each KV chunk as one binary value. The table owns placement, expiry, and
 replication. Workers using the same model and layout reuse a shared table.
 
-For large async KV uploads with WAL compression enabled, set
-`TS_WAL_STREAM_LARGE_RECORDS=1` and `TS_WAL_STREAM_PARALLEL_COMPRESSION=1`
-on the datanode to opt into parallel compression. One shared pool uses up
-to four Zstd workers for isolated streamed uploads. When uploads overlap,
-the node compresses inline. The binary WAL format and shard durability
-policy are unchanged.
-
 1. Install the SDK and adapter from this checkout with
    `python -m pip install ./integrations/python-sdk ./integrations/feast ./integrations/lmcache`.
 2. Create a namespace and a replicated table for the model layout. Configure
@@ -212,6 +205,12 @@ feast serve
 TS_FEAST_UPSTREAM=127.0.0.1:6566 TS_FEAST_GATEWAY_BIND=127.0.0.1:17103 \
   cargo run --locked --release -p temporalstore-feast-gateway
 ```
+
+For repeated event timestamps, use `feast-temporalstore serve` in the Feast
+repository after installing the TemporalStore Feast integration. It runs
+Feast's standard server with a bounded per-response cache for formatted
+timestamps. The HTTP routes, authentication, and JSON schemas follow the
+installed Feast release.
 
 Call the standard Feast paths at the gateway using the usual Feast schema.
 
