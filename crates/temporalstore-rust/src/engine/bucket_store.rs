@@ -385,14 +385,9 @@ pub(super) fn read_bucket_index_string_range(
     let bucket = crate::engine::hashing::block_routing_bucket(
         object_key, start_routing_bucket, end_routing_bucket,
     );
-    let cache_key = super::read_block_key(shard_id, &address, Some(bucket));
-    let bytes = super::read_block_for_slice(
-        cache, block_store, shard_id, &address,
-        BlockIdentity::of(shard_id, "string", object_key, None), cache_key,
-    )?;
-    let bytes = bytes.as_slice();
-    let (from, to) = crate::redis::normalize_range(start, end, bytes.len());
-    Some(bytes[from..to].to_vec())
+    super::read_string_range(
+        cache, block_store, shard_id, &address, object_key, bucket, (start, end),
+    )
 }
 
 pub(super) fn read_bucket_index_string_length(

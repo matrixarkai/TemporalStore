@@ -3004,18 +3004,15 @@ impl TemporalEngine {
                     },
                     Some((start, end)) => {
                         let value = match address {
-                            Some(address) => {
-                                let bytes = read_block_shared(
-                                    &self.cache.for_shard(request.shard_id),
-                                    &self.block_store,
-                                    request.shard_id,
-                                    &address,
-                                    BlockIdentity::of(request.shard_id, "string", key, None),
-                                    Some(routing_bucket),
-                                )?;
-                                let (from, to) = crate::redis::normalize_range(start, end, bytes.len());
-                                Some(bytes[from..to].to_vec())
-                            }
+                            Some(address) => Some(read_string_range(
+                                &self.cache.for_shard(request.shard_id),
+                                &self.block_store,
+                                request.shard_id,
+                                &address,
+                                key,
+                                routing_bucket,
+                                (start, end),
+                            )?),
                             None => None,
                         };
                         CommandResponse::Bytes { value }
@@ -11008,6 +11005,28 @@ pub fn reset_corrupt_container_block_count() {
 /// blocks and picks one out of itself by identity; handed only the object id it answers with the
 /// FIRST block of that object, which is another element's bytes rather than a miss.
 #[allow(clippy::too_many_arguments)]
+fn read_string_range(
+    cache: &MultiLayerCache,
+    block_store: &BlockStore,
+    shard_id: ShardId,
+    address: &ElementEntry,
+    key: &str,
+    routing_bucket: u32,
+    (start, end): (i64, i64),
+) -> Option<Vec<u8>> {
+    let bytes = read_block_for_slice(
+        cache,
+        block_store,
+        shard_id,
+        address,
+        BlockIdentity::of(shard_id, "string", key, None),
+        read_block_key(shard_id, address, Some(routing_bucket)),
+    )?;
+    let bytes = bytes.as_slice();
+    let (from, to) = crate::redis::normalize_range(start, end, bytes.len());
+    Some(bytes[from..to].to_vec())
+}
+
 fn read_string_length(
     cache: &MultiLayerCache,
     block_store: &BlockStore,
