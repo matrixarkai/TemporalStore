@@ -895,6 +895,7 @@ fn main() {
     let handler_block_runtime = Arc::clone(&blob_runtime);
     let stream_chunk_bytes = blob_chunk_bytes;
     let stream_context_engine = engine.clone();
+    let stream_aggregate_runtime = runtime.clone();
     let rebalance_admin_token = temporalstore_rust::meta::admin_auth_token();
     let raft_peer_token = raft_groups.as_ref()
         .and_then(|groups| groups.primary().runtime.peer_auth_token())
@@ -942,6 +943,10 @@ fn main() {
                 return StreamAction::Handled;
             }
             if let StreamAction::Handled = context_explicit_route::handle(&stream_context_engine, head, transfer) {
+                return StreamAction::Handled;
+            }
+            if head.method == "POST" && head.path == "/batch_feature_aggregate_protobuf" {
+                handle_shared_feature_aggregate(&stream_aggregate_runtime, transfer);
                 return StreamAction::Handled;
             }
             handle_blob_stream(
@@ -2224,6 +2229,60 @@ fn write_stream_json<T: Serialize>(transfer: &mut StreamTransfer, status: u16, v
     let _ = transfer.send_head(status, "application/json", body.len());
     let _ = transfer.write_chunk(&body);
     let _ = transfer.flush();
+}
+
+fn handle_shared_feature_aggregate(runtime: &DataNodeRuntime, transfer: &mut StreamTransfer) {
+    use prost::Message;
+    use temporalstore_rust::sdk::{sdk_packed_aggregate_reply, sdk_shared_feature_aggregate_request_to_types, v1};
+    use temporalstore_rust::types::BatchExecuteResponse;
+
+    let decoded = (|| -> Result<_, String> {
+        if transfer.body_len() > 32 * 1024 * 1024 {
+            return Err("shared feature aggregate request exceeds the body limit".into());
+        }
+        let mut body = vec![0; transfer.body_len()];
+        let mut received = 0;
+        while received < body.len() {
+            let count = transfer.read_body(&mut body[received..]).map_err(|error| error.to_string())?;
+            if count == 0 {
+                return Err("incomplete shared feature aggregate request".into());
+            }
+            received += count;
+        }
+        let request = v1::SharedFeatureAggregateRequest::decode(body.as_slice())
+            .map_err(|error| error.to_string())?;
+        let version = request.load_version;
+        let packed = request.packed_reply;
+        let request = sdk_shared_feature_aggregate_request_to_types(request)
+            .map_err(|error| error.message().to_owned())?;
+        Ok((request, version, packed))
+    })();
+    let (code, reply, packed) = match decoded {
+        Ok((request, Some(load_version), packed)) => (
+            200,
+            runtime.batch_execute_checked(CheckedBatchExecuteRequest {
+                shard_id: request.shard_id,
+                commands: request.commands,
+                load_version,
+            }).response,
+            packed,
+        ),
+        Ok((request, None, packed)) => (200, runtime.batch_execute(request), packed),
+        Err(error) => {
+            let _ = transfer.drain_body();
+            (400, BatchExecuteResponse {
+                status: Status::error("bad_request", error),
+                responses: Vec::new(),
+            }, false)
+        }
+    };
+    let compact = if packed { sdk_packed_aggregate_reply(&reply) } else { None };
+    let body = compact.map(|response| response.encode_to_vec())
+        .unwrap_or_else(|| hash_lane_wire::encode_batch_response(reply));
+    if transfer.send_head(code, "application/x-protobuf", body.len()).is_ok() {
+        let _ = transfer.write_chunk(&body);
+        let _ = transfer.flush();
+    }
 }
 
 /// Stream a `POST|PUT /blob/<key>` body from the socket into the object store in
@@ -4217,6 +4276,7 @@ mod tests {
             end_ms: 100,
             aggregator: "sum".to_string(),
             precision_ms: None,
+            with_detail: false,
         };
         assert!(
             is_raft_read_command(&read_only),

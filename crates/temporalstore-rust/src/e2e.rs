@@ -441,6 +441,7 @@ fn is_write(command: &Command) -> bool {
             | Command::ControlStateSet { .. }
             | Command::ControlStateSetAndGet { .. }
             | Command::ControlStateSetAndGetWithOptions { .. }
+            | Command::TemporalAggregateIncr { .. }
     )
 }
 

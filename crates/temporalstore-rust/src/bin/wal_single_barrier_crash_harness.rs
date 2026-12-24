@@ -5,8 +5,7 @@
 //! only the WAL takes a synchronous fdatasync per write; the data-block fdatasync and the
 //! served-index delta fdatasync are both deferred, and recovery is base-only) and proves the WAL
 //! alone is self-sufficient: the WAL record embeds the full command payload, so startup replay
-//! from the last durable watermark rebuilds the served index and the block state. Set
-//! TS_WAL_LEGACY_RECOVERY=1 to exercise the legacy multi-barrier write path + delta-fold recovery.
+//! from the last durable watermark rebuilds the served index and the block state.
 //!
 //! A plain SIGKILL / process::abort preserves the OS page cache, so un-fsync'd bytes survive it
 //! and would not exercise recovery. To faithfully model real power loss this harness also drops

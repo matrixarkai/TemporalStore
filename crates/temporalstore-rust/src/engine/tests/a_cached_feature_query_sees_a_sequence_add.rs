@@ -86,6 +86,8 @@ fn a_cached_feature_query_sees_a_sequence_add() {
 fn a_cached_feature_query_sees_a_sequence_add_after_expiry() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = engine_on(dir.path());
+    let start = crate::engine::resolve_now_ms();
+    let _clock = crate::engine::ReplayClockGuard::enter(Some(start));
     run(
         &engine,
         Command::FeatureAppendWithTtl {
@@ -95,7 +97,7 @@ fn a_cached_feature_query_sees_a_sequence_add_after_expiry() {
         },
     );
     assert_eq!(vec![10], seen(&engine, "e"));
-    std::thread::sleep(std::time::Duration::from_millis(600));
+    let _expired = crate::engine::ReplayClockGuard::enter(Some(start + 400));
     assert!(seen(&engine, "e").is_empty(), "the expired series still answered");
     add(&engine, "e", 5_000);
     assert_eq!(vec![5_000], seen(&engine, "e"), "an add after expiry was not seen");

@@ -134,6 +134,10 @@ fn unrelated_open_errors_do_not_evict_an_idle_peer() {
     let root = tempfile::tempdir().unwrap();
     let store = LocalWriteAheadLogStore::new(root.path());
     let first = seed(&store, 1);
+    // A record's piece seals only once something rolls past it -- the next write to the SAME
+    // shard, not a different one. Without this, `first`'s reader is still active when loaded,
+    // and point_readers::put() quietly skips caching an unsealed reader.
+    seed(&store, 1);
     let second = seed(&store, 2);
     load_exact(&store, 1, first);
     point_readers::FAIL_NEXT_OPEN.with(|slot| slot.set(Some(13)));
