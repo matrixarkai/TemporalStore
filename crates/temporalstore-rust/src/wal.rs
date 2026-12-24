@@ -8670,20 +8670,23 @@ fn append_record_locked_observed_on(
     // Binary frames can reuse their output even when compression determines the final length.
     // Line frames still require escaped payload bytes and retain their existing encoder.
     let mut frame_start = 0;
+    let mut packed_values = false;
     if borrowed.is_none() {
         if binary {
             static STREAM_LARGE_RECORDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let stream_large_records = !sync && observation.is_none() && *STREAM_LARGE_RECORDS
                 .get_or_init(|| crate::env_flag::env_bool("TS_WAL_STREAM_LARGE_RECORDS", false));
-            frame_start = match crate::wal_proto::encode_binary_frame_with_streaming(
+            let frame = match crate::wal_proto::encode_binary_frame_with_streaming(
                 record, &mut bytes, stream_large_records,
             ) {
-                Ok(start) => start,
+                Ok(frame) => frame,
                 Err(err) => {
                     recycle_encode_scratch(inner, bytes);
                     return Err(WriteAheadLogError::Corruption(format!("engine wal record encode failed: {err}")));
                 }
             };
+            frame_start = frame.start;
+            packed_values = frame.packed_values;
         } else {
             let payload = encode_wal_payload(record)?;
             crate::log_framing::encode_record_into(&payload, &mut bytes);
@@ -8770,7 +8773,7 @@ fn append_record_locked_observed_on(
     let vectored = pack_header_len
         .map(|header_len| packed_frames::WriteLayout::new(offset, header_len, logical_len))
         .filter(|layout| {
-            !sync && observation.is_none() && layout.supports_vectored()
+            !sync && observation.is_none() && layout.supports_vectored(packed_values)
                 && file.local_file_mut().is_some()
         });
     let size = if let Some(layout) = vectored {

@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 const SKIP_MAGIC: u32 = 0x184d2a5e;
 const INDEX_MAGIC: &[u8; 4] = b"TSIX";
+const PACKED_INDEX_MAGIC: &[u8; 4] = b"TSI2";
 const GROUP_BYTES: usize = 4096;
 const MAX_DIRECTORY_BYTES: usize = 512 * 1024;
 const CACHE_BYTES: usize = 4 * 1024 * 1024;
@@ -24,6 +25,8 @@ struct Frame {
     decoded: u32,
     #[prost(fixed32, tag = "3")]
     checksum: u32,
+    #[prost(uint32, tag = "4")]
+    packed_value_bytes: u32,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -92,9 +95,121 @@ fn compress_frame(
             encoded: length as u32,
             decoded: bytes.len() as u32,
             checksum: crate::checksum::crc32c(&output[start..]),
+            packed_value_bytes: 0,
         });
         Ok(())
     })
+}
+
+fn encode_parallel_large_blocks(
+    blocks: &[StagedBlock],
+    output: &mut Vec<u8>,
+    directory: &mut Directory,
+) -> Result<bool, String> {
+    use std::sync::{atomic::Ordering, Mutex, OnceLock};
+
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    static ENCODER: Mutex<()> = Mutex::new(());
+    const WORKERS: usize = 4;
+
+    if !crate::env_flag::startup_value(&ENABLED, || {
+        crate::env_flag::env_bool("TS_WAL_INDEXED_PARALLEL_COMPRESSION", false)
+    }) || !stream_parallel_compression_enabled()
+        || ACTIVE_CACHE_UPLOADS.load(Ordering::Relaxed) != 1
+        || blocks.iter().any(|block| block.bytes.len() < 256 * 1024)
+        || blocks.iter().map(|block| block.bytes.len()).sum::<usize>() < 8 * 1024 * 1024
+    {
+        return Ok(false);
+    }
+    let Ok(_one_encoder) = ENCODER.try_lock() else {
+        return Ok(false);
+    };
+
+    // A large block occupies its own frame in the existing serial layout.
+    // Reserve disjoint slots, then compact the exact frame lengths in order.
+    let decoded = blocks
+        .iter()
+        .map(|block| {
+            crate::raft::wal_proto::len_delimited_len(6, staged_block_body_len(block, None))
+        })
+        .collect::<Vec<_>>();
+    let mut lengths = vec![0; blocks.len()];
+    let bounds = decoded
+        .iter()
+        .copied()
+        .map(zstd::zstd_safe::compress_bound)
+        .collect::<Vec<_>>();
+    let start = output.len();
+    output.resize(start + bounds.iter().sum::<usize>(), 0);
+    let group = blocks.len().div_ceil(WORKERS);
+    let done = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(WORKERS);
+        let mut unused_output = &mut output[start..];
+        for ((blocks, bounds), lengths) in blocks
+            .chunks(group)
+            .zip(bounds.chunks(group))
+            .zip(lengths.chunks_mut(group))
+        {
+            let (mut buf, rest) = unused_output.split_at_mut(bounds.iter().sum());
+            unused_output = rest;
+            let handle = std::thread::Builder::new()
+                .name("wal-indexed-compress".into())
+                .spawn_scoped(scope, move || -> Result<(), String> {
+                    let mut compressor = zstd::bulk::Compressor::new(COMPRESSION_LEVEL)
+                        .map_err(|error| error.to_string())?;
+                    let mut scratch = Vec::new();
+                    for ((block, &bound), length) in blocks.iter().zip(bounds).zip(lengths) {
+                        let (slot, rest) = buf.split_at_mut(bound);
+                        buf = rest;
+                        scratch.clear();
+                        crate::raft::wal_proto::put_staged_block(6, block, None, &mut scratch);
+                        *length = compressor
+                            .compress_to_buffer(&scratch, slot)
+                            .map_err(|error| error.to_string())?;
+                    }
+                    Ok(())
+                });
+            match handle {
+                Ok(handle) => handles.push(handle),
+                Err(_) => return Ok(false),
+            }
+        }
+        for worker in handles {
+            worker
+                .join()
+                .map_err(|_| "indexed WAL compressor panicked".to_owned())??;
+        }
+        Ok::<_, String>(true)
+    })?;
+    if !done {
+        output.truncate(start);
+        return Ok(false);
+    }
+
+    let mut cursor = start;
+    let mut slot = start;
+    for (((block, &decoded), encoded), bound) in
+        blocks.iter().zip(&decoded).zip(lengths).zip(bounds)
+    {
+        output.copy_within(slot..slot + encoded, cursor);
+        let body = staged_block_body_len(block, None);
+        directory.blocks.push(Block {
+            frame: directory.frames.len() as u32,
+            start: (decoded - body) as u32,
+            length: body as u32,
+        });
+        directory.frames.push(Frame {
+            encoded: encoded as u32,
+            decoded: decoded as u32,
+            checksum: crate::checksum::crc32c(&output[cursor..cursor + encoded]),
+            packed_value_bytes: 0,
+        });
+        cursor += encoded;
+        slot += bound;
+    }
+    output.truncate(cursor);
+    crate::durability_metrics::record_scan("wal_indexed_parallel_compression", 1);
+    Ok(true)
 }
 
 pub(super) fn encode(
@@ -130,23 +245,27 @@ pub(super) fn encode(
             parts.put_header(record, &mut scratch)?;
             compress_frame(&scratch, out, &mut directory.frames)?;
             scratch.clear();
-            for block in &record.staged_blocks {
-                let body = staged_block_body_len(block, None);
-                let encoded = crate::raft::wal_proto::len_delimited_len(6, body);
-                if !scratch.is_empty() && scratch.len() + encoded > GROUP_BYTES {
-                    compress_frame(&scratch, out, &mut directory.frames)?;
-                    scratch.clear();
+            let parallel = frame_headroom != 0
+                && encode_parallel_large_blocks(&record.staged_blocks, out, &mut directory)?;
+            if !parallel {
+                for block in &record.staged_blocks {
+                    let body = staged_block_body_len(block, None);
+                    let encoded = crate::raft::wal_proto::len_delimited_len(6, body);
+                    if !scratch.is_empty() && scratch.len() + encoded > GROUP_BYTES {
+                        compress_frame(&scratch, out, &mut directory.frames)?;
+                        scratch.clear();
+                    }
+                    let start = scratch.len() + encoded - body;
+                    directory.blocks.push(Block {
+                        frame: directory.frames.len() as u32,
+                        start: start as u32,
+                        length: body as u32,
+                    });
+                    crate::raft::wal_proto::put_staged_block(6, block, None, &mut scratch);
                 }
-                let start = scratch.len() + encoded - body;
-                directory.blocks.push(Block {
-                    frame: directory.frames.len() as u32,
-                    start: start as u32,
-                    length: body as u32,
-                });
-                crate::raft::wal_proto::put_staged_block(6, block, None, &mut scratch);
-            }
-            if !scratch.is_empty() {
-                compress_frame(&scratch, out, &mut directory.frames)?;
+                if !scratch.is_empty() {
+                    compress_frame(&scratch, out, &mut directory.frames)?;
+                }
             }
             let size = directory.encoded_len() + INDEX_MAGIC.len();
             if size > MAX_DIRECTORY_BYTES {
@@ -170,14 +289,7 @@ pub(super) fn encode(
                 out.copy_within(0..length, prefix);
                 0
             };
-            let header = &mut out[start..start + prefix];
-            header[..4].copy_from_slice(&SKIP_MAGIC.to_le_bytes());
-            header[4..8].copy_from_slice(&(size as u32).to_le_bytes());
-            header[8..12].copy_from_slice(INDEX_MAGIC);
-            let mut directory_bytes = &mut header[12..];
-            directory
-                .encode(&mut directory_bytes)
-                .map_err(|e| e.to_string())?;
+            write_directory(&mut out[start..start + prefix], &directory, size)?;
             Ok(start)
         })();
         scratch.clear();
@@ -188,16 +300,172 @@ pub(super) fn encode(
     })
 }
 
-fn parse(bytes: &[u8]) -> Option<Directory> {
-    if bytes.len() < 12 || bytes[..4] != SKIP_MAGIC.to_le_bytes() || &bytes[8..12] != INDEX_MAGIC {
+fn write_directory(out: &mut [u8], directory: &Directory, size: usize) -> Result<(), String> {
+    out[..4].copy_from_slice(&SKIP_MAGIC.to_le_bytes());
+    out[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+    let magic = if directory.version == 2 { PACKED_INDEX_MAGIC } else { INDEX_MAGIC };
+    out[8..12].copy_from_slice(magic);
+    directory.encode(&mut &mut out[12..]).map_err(|error| error.to_string())
+}
+
+pub(super) fn encode_packed(
+    record: &WriteAheadLogRecord,
+    parts: &RecordParts<'_>,
+    out: &mut Vec<u8>,
+) -> Result<Option<usize>, String> {
+    if parts.len > MAX_REUSED_INFLATE_BYTES || record.staged_blocks.len() < 2 {
+        return Ok(None);
+    }
+    let Some(bases) = record.staged_blocks.iter().map(|block| {
+        if block.element_name.is_some() {
+            return None;
+        }
+        super::bf16::sample_base(&block.bytes)
+    }).collect::<Option<Vec<_>>>() else {
+        return Ok(None);
+    };
+    encode_packed_values(record, parts, out, bases)
+}
+
+fn encode_packed_values(
+    record: &WriteAheadLogRecord,
+    parts: &RecordParts<'_>,
+    out: &mut Vec<u8>,
+    bases: Vec<u8>,
+) -> Result<Option<usize>, String> {
+    let blocks = record.staged_blocks.len();
+    // The directory protobuf has at most 25 bytes of scalar fields, plus up
+    // to 25 bytes per frame and 20 per block including their message envelopes.
+    let directory_headroom = 64 + blocks * 48;
+    let frames_at = crate::log_framing::MAX_BINARY_HEADER_BYTES + 1 + directory_headroom;
+    out.resize(frames_at, 0);
+    let mut directory = Directory {
+        version: 2,
+        shard: record.shard_id,
+        sequence: record.sequence,
+        frames: Vec::with_capacity(record.staged_blocks.len() + 1),
+        blocks: Vec::with_capacity(record.staged_blocks.len()),
+    };
+    ENCODE_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.clear();
+        parts.put_header(record, &mut scratch)?;
+        compress_frame(&scratch, out, &mut directory.frames)?;
+        scratch.clear();
+        Ok::<_, String>(())
+    })?;
+    for (block, base) in record.staged_blocks.iter().zip(bases) {
+        let start = out.len();
+        out.push(base);
+        crate::raft::wal_proto::put_staged_block_prefix(6, block, None, out);
+        let prefix = out.len() - start - 1;
+        super::bf16::encode(&block.bytes, base, out);
+        let encoded = out.len() - start;
+        let decoded = prefix + block.bytes.len();
+        let body = staged_block_body_len(block, None);
+        directory.blocks.push(Block {
+            frame: directory.frames.len() as u32,
+            start: (decoded - body) as u32,
+            length: body as u32,
+        });
+        directory.frames.push(Frame {
+            encoded: encoded as u32,
+            decoded: decoded as u32,
+            checksum: crate::checksum::crc32c(&out[start..]),
+            packed_value_bytes: block.bytes.len() as u32,
+        });
+    }
+    let size = directory.encoded_len() + INDEX_MAGIC.len();
+    if size > MAX_DIRECTORY_BYTES || size + 8 > directory_headroom {
+        out.clear();
+        return Ok(None);
+    }
+    let body_at = frames_at - size - 8;
+    write_directory(&mut out[body_at..frames_at], &directory, size)?;
+    out[body_at - 1] = COMPRESSED_RAW_PAYLOAD_MARKER;
+    let mut checksum = crate::checksum::crc32c(&out[body_at - 1..frames_at]);
+    for frame in &directory.frames {
+        checksum = crate::checksum::crc32c_combine(
+            checksum,
+            frame.checksum,
+            frame.encoded as usize,
+        );
+    }
+    let start = crate::log_framing::frame_binary_body_with_headroom_and_checksum(
+        COMPRESSED_RAW_PAYLOAD_MARKER,
+        out,
+        body_at,
+        checksum,
+    );
+    Ok(Some(start))
+}
+
+fn decode_frame(frame: &Frame, compressed: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
+    let before = out.len();
+    if frame.packed_value_bytes == 0 {
+        let decoder = zstd::stream::read::Decoder::with_buffer(compressed)
+            .map_err(|error| error.to_string())?;
+        std::io::copy(&mut decoder.take(u64::from(frame.decoded) + 1), out)
+            .map_err(|error| error.to_string())?;
+    } else {
+        let values = frame.packed_value_bytes as usize;
+        let prefix = (frame.decoded as usize).checked_sub(values).ok_or("invalid packed WAL prefix")?;
+        let (&base, body) = compressed.split_first().ok_or("missing packed WAL base")?;
+        let (prefix, packed) = body.split_at_checked(prefix).ok_or("short packed WAL prefix")?;
+        out.extend_from_slice(prefix);
+        super::bf16::decode(packed, values, base, out).ok_or("invalid packed WAL values")?;
+    }
+    if out.len() - before != frame.decoded as usize {
+        return Err("indexed WAL decoded length mismatch".into());
+    }
+    Ok(())
+}
+
+pub(super) fn decode_packed_record(bytes: &[u8]) -> Option<Result<Vec<u8>, String>> {
+    if bytes.get(8..12) != Some(PACKED_INDEX_MAGIC.as_slice()) {
         return None;
     }
+    Some((|| {
+        let directory = parse(bytes).ok_or("invalid packed WAL directory")?;
+        let total: u64 = directory.frames.iter().map(|frame| u64::from(frame.decoded)).sum();
+        if total > MAX_REUSED_INFLATE_BYTES as u64 {
+            return Err("packed WAL decoded size is out of bounds".into());
+        }
+        let size = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        let mut remaining = bytes.get(8 + size..).ok_or("short packed WAL directory")?;
+        let mut out = Vec::with_capacity(total as usize);
+        for frame in &directory.frames {
+            let (data, tail) = remaining.split_at_checked(frame.encoded as usize)
+                .ok_or("short packed WAL data")?;
+            if data.is_empty() || crate::checksum::crc32c(data) != frame.checksum {
+                return Err("packed WAL checksum mismatch".into());
+            }
+            decode_frame(frame, data, &mut out)?;
+            remaining = tail;
+        }
+        if !remaining.is_empty() {
+            return Err("trailing packed WAL bytes".into());
+        }
+        Ok(out)
+    })())
+}
+
+fn parse(bytes: &[u8]) -> Option<Directory> {
+    if bytes.len() < 12 || bytes[..4] != SKIP_MAGIC.to_le_bytes() {
+        return None;
+    }
+    let magic = &bytes[8..12];
     let size = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
     if !(4..=MAX_DIRECTORY_BYTES).contains(&size) {
         return None;
     }
     let directory = Directory::decode(bytes.get(12..8 + size)?).ok()?;
-    (directory.version == 1).then_some(directory)
+    match directory.version {
+        1 if magic == INDEX_MAGIC && directory.frames.iter().all(|frame| frame.packed_value_bytes == 0) => Some(directory),
+        2 if magic == PACKED_INDEX_MAGIC && directory.frames.first().is_some_and(|frame| frame.packed_value_bytes == 0)
+            && directory.frames.iter().skip(1).all(|frame| frame.packed_value_bytes != 0) => Some(directory),
+        _ => None,
+    }
 }
 
 pub(super) fn inflated_len(bytes: &[u8]) -> Option<u64> {
@@ -390,12 +658,17 @@ pub(crate) fn read<R: Read + Seek>(
             )?;
             let Some(directory) = parse(&encoded[1..]) else {
                 // An unknown application/version remains a normal Zstd stream for older readers.
-                if &encoded[9..13] != INDEX_MAGIC {
+                if &encoded[9..13] != INDEX_MAGIC && &encoded[9..13] != PACKED_INDEX_MAGIC {
                     return Ok(None);
                 }
                 let decoded = Directory::decode(&encoded[13..])
                     .map_err(|_| invalid("invalid indexed WAL directory"))?;
-                if decoded.version != 1 {
+                let known_version = if &encoded[9..13] == PACKED_INDEX_MAGIC {
+                    decoded.version == 2
+                } else {
+                    decoded.version == 1
+                };
+                if !known_version {
                     return Ok(None);
                 }
                 return Err(invalid("invalid indexed WAL directory"));
@@ -403,7 +676,7 @@ pub(crate) fn read<R: Read + Seek>(
             if directory.shard != shard
                 || directory.sequence != sequence
                 || directory.frames.len() < 2
-                || directory.blocks.len() < 8
+                || directory.blocks.len() < if directory.version == 2 { 2 } else { 8 }
             {
                 return Err(invalid("indexed WAL identity mismatch"));
             }
@@ -475,10 +748,17 @@ pub(crate) fn read<R: Read + Seek>(
     if crate::checksum::crc32c(&compressed) != frame.checksum {
         return Err(invalid("indexed WAL data checksum mismatch"));
     }
-    let inflated = decompress_payload(&compressed).map_err(|e| invalid(&e))?;
-    if inflated.len() != frame.decoded as usize {
-        return Err(invalid("indexed WAL decoded length mismatch"));
-    }
+    let inflated = if frame.packed_value_bytes == 0 {
+        let inflated = decompress_payload(&compressed).map_err(|e| invalid(&e))?;
+        if inflated.len() != frame.decoded as usize {
+            return Err(invalid("indexed WAL decoded length mismatch"));
+        }
+        inflated
+    } else {
+        let mut inflated = Vec::with_capacity(frame.decoded as usize);
+        decode_frame(frame, &compressed, &mut inflated).map_err(|e| invalid(&e))?;
+        inflated
+    };
     let start = block.start as usize;
     let decoded = v1::WalStagedBlock::decode(&inflated[start..start + block.length as usize])
         .map_err(|_| invalid("invalid indexed WAL block"))?;

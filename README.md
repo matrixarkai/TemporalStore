@@ -63,6 +63,11 @@ Set `TS_WAL_EARLY_WRITEBACK=1` on a dedicated Linux datanode to start
 writeback of completed 32 MiB ranges during large async local WAL appends.
 WAL rollover still syncs the sealed file before publishing its successor.
 
+`TS_WAL_PACKED_BF16_EXPERIMENT=1` enables experimental lossless packing for
+qualifying large async WAL writes with compression and record streaming enabled.
+The writer defaults to off. Upgrade every WAL reader and recovery tool before
+enabling it. Keep those readers deployed while any packed WAL records are retained.
+
 1. Install the SDK and adapter from this checkout with
    `python -m pip install ./integrations/python-sdk ./integrations/feast ./integrations/lmcache`.
 2. Create a namespace and a replicated table for the model layout. Configure
