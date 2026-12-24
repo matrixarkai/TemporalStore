@@ -257,6 +257,11 @@ fn a_compaction_round_folds_a_containers_blocks_and_folds_its_entry_count_with_t
     // ungated half has no off position to be in: the collapsed shape is the only shape.
     // `projection_names_a_block` holds entries == blocks with none named at occupancies 1, 4 and 40,
     // and `gated_corpus_across_a_store_boundary` holds it across a reload.
+    // The shipped slab target is a GiB; this fixture's small corpus never crosses it, so
+    // every element's block would be the writer's current slab, which compaction never
+    // relocates off of -- stage_container_blocks_batched's should_relocate check has nothing
+    // to say yes to, and the round folds zero batches.
+    let _target = crate::storage_config::slab_target_scope_for_test(8 * 1024);
     let dir = tempfile::tempdir().expect("tempdir");
     println!(
         "\n=== blocks and entries per container, before and after one round ===\n  store path {} characters",
@@ -397,6 +402,11 @@ fn a_compaction_round_folds_a_containers_blocks_and_folds_its_entry_count_with_t
 /// rust-internal: drives the engine's own command surface
 #[test]
 fn every_element_reads_back_its_own_value_after_the_fold_and_after_a_reload() {
+    // The shipped slab target is a GiB; this fixture's small corpus never crosses it, so
+    // every element's block would be the writer's current slab, which compaction never
+    // relocates off of -- stage_container_blocks_batched's should_relocate check has nothing
+    // to say yes to, and the round folds zero batches.
+    let _target = crate::storage_config::slab_target_scope_for_test(8 * 1024);
     let dir = tempfile::tempdir().expect("tempdir");
     let blocks = dir.path().join("blocks");
     let indexes = dir.path().join("indexes");
@@ -651,6 +661,11 @@ fn every_element_reads_back_its_own_value_after_the_fold_and_after_a_reload() {
 /// rust-internal: drives the engine's own command surface
 #[test]
 fn the_element_cap_binds_so_one_block_never_holds_a_whole_large_container() {
+    // The shipped slab target is a GiB; this fixture's small corpus never crosses it, so
+    // every element's block would be the writer's current slab, which compaction never
+    // relocates off of -- stage_container_blocks_batched's should_relocate check has nothing
+    // to say yes to, and the round folds zero batches.
+    let _target = crate::storage_config::slab_target_scope_for_test(8 * 1024);
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = engine_on(dir.path());
     load_on(&engine);
@@ -738,6 +753,11 @@ fn the_element_cap_binds_so_one_block_never_holds_a_whole_large_container() {
 #[test]
 fn a_container_element_whose_block_cannot_be_read_fails_the_round_rather_than_folding_an_empty_value()
 {
+    // The shipped slab target is a GiB; this fixture's small corpus never crosses it, so
+    // every element's block would be the writer's current slab, which compaction never
+    // relocates off of -- stage_container_blocks_batched's should_relocate check has nothing
+    // to say yes to, and the round folds zero batches.
+    let _target = crate::storage_config::slab_target_scope_for_test(8 * 1024);
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = engine_on(dir.path());
     load_on(&engine);
@@ -859,6 +879,11 @@ fn incompressible_of(width: usize, index: usize) -> Vec<u8> {
 /// rust-internal: drives the engine's own command surface
 #[test]
 fn what_the_fold_is_worth_per_element_in_bytes() {
+    // The shipped slab target is a GiB; this fixture's small corpus never crosses it, so
+    // every element's block would be the writer's current slab, which compaction never
+    // relocates off of -- stage_container_blocks_batched's should_relocate check has nothing
+    // to say yes to, and the round folds zero batches.
+    let _target = crate::storage_config::slab_target_scope_for_test(8 * 1024);
     println!(
         "\n=== stored bytes per element over a fold of {FOLDABLE_ELEMENTS} elements, by value shape ==="
     );

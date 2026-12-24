@@ -1,0 +1,722 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 MatrixArkAI
+
+//! MEASUREMENT APPARATUS: the Window Reducer at scale -- many keys, wide windows, tens of thousands
+//! of members in one key, and many concurrent readers beside steady writers. Release build.
+//!
+//! This is a measurement and not a gate. It prints one `SCALE` line per case: latency percentiles,
+//! operations per second, and the CPU the rest of the machine used during the case (in percent of
+//! one core), so a case that ran beside another process's compile can be seen and discarded. A
+//! comparison between two settings is interleaved: the settings alternate round by round.
+//!
+//! Every size comes from an environment variable so a tier is chosen without a rebuild:
+//!   WRX_PHASES   comma list of: pilot write rank batch fanin rollup conc  (default pilot)
+//!   WRX_KEYS     keys in the shard                                        (default 200)
+//!   WRX_SAMPLES  samples per key                                          (default 16)
+//!   WRX_CELLS    cells per sample, at most 4096                           (default 1024)
+//!   WRX_UNIVERSE distinct members per key                                 (default 20000)
+//!   WRX_RUNS     timed operations per case                                (default 30)
+//!   WRX_READERS  comma list of reader thread counts for `conc`            (default 1,4,16,64)
+//!   WRX_WRITERS  writer threads for `conc`                                (default 2)
+//!   WRX_SECS     seconds per `conc` case                                  (default 10)
+//!   WRX_ROUNDS   interleaved rounds for `conc` and `batch`                (default 3)
+//!   WRX_DIR      where the data directory goes                            (default /tmp)
+//!
+//!   WRX_PHASES=pilot cargo test --release --lib window_reduce_scale_measurement -- --ignored --nocapture --test-threads=1
+//!
+//! # What was measured, and how far to trust it
+//!
+//! Two tiers and a cap case, one shard, in process (no proxy, no network), local durability, the
+//! synchronous acknowledgement default, release build, one box of 16 cores, other processes kept
+//! off it where they could be (a freeze on builds; the column `other_cpu` says how well that held).
+//! The cells are pseudo-random (members scattered over the universe, wide lane spreads), because a
+//! formula's cells compress far better than real ones. A cell costs about 22-30 bytes on disk.
+//!
+//!   tier M   200 keys x 16 samples x 1024 cells   (3.3M cells; 16,384 rows a key; universe 20,000)
+//!   tier L   2,000 keys x 16 samples x 4096 cells (131M cells; 65,536 rows a key; universe 50,000)
+//!   cap      1 key x 64 samples x 4096 cells      (262,144 rows, the engine's window bound)
+//!
+//! Medians (p50) with the 99th percentile in brackets, milliseconds. 30 timed runs a case unless
+//! stated; each case follows two untimed runs.
+//!
+//! Merge write (one request, MergeReduce, into a stored sample)       tier M            tier L
+//!   64 cells, over 200 / 2,000 keys                                  0.86 (2.1)        0.87 (2.2)
+//!   256 cells                                                        1.77 (4.6)        1.84 (4.6)
+//!   1024 cells                                                       2.63 (5.8)        2.77 (6.2)
+//!   one cell into a sample of 64 / 1024 / 4096 cells (L column)      0.78 / 2.01 / 2.99 ms (p99 1.9 / 5.8 / 6.5)
+//!
+//! Ranked read of one key, top 100                                    16,384 rows       65,536 rows       262,144 rows
+//!   Lane                                                             2.97 (3.7)        9.58 (10.8)       44.9 (46.9)
+//!   Ratio                                                            3.01 (3.2)        8.99 (9.7)        45.6 (51.2)
+//!   Wilson                                                           3.19 (3.8)        9.14 (9.3)        46.4 (49.5)
+//!   Decay                                                            3.08 (3.5)        9.09 (9.5)        48.4 (53.1)
+//!   Lane, top 1000                                                   3.31 (3.4)        9.14 (10.1)       47.1 (51.5)
+//!   members restricted to a set of 1024                              2.10 (2.4)        4.43 (4.8)        25.2 (26.0)
+//!   quota (others = 10)                                              2.94 (3.4)        8.80 (10.0)       46.2 (47.9)
+//!
+//! A batch of 64 ranked reads against the same 64 sent one at a time (interleaved, 3 rounds)
+//!   no member lists: batch / singles, one pair a round
+//!     tier M 190.7 / 191.7, 193.3 / 195.0, 194.4 / 195.1             tier L 564.7 / 565.4, 551.7 / 564.9, 551.5 / 559.0
+//!   1024 included + 1024 excluded members: batch / singles
+//!     tier M 136.6 / 137.5, 136.9 / 136.9, 137.0 / 138.3             tier L 289.4 / 371.3, 286.5 / 370.8, 289.3 / 376.9
+//!
+//! A merged read over several keys on one shard (all about a quarter million cells, the engine's bound)
+//!   64 keys x 16 samples x 250 cells                                 132.7 (135.6)     132.5 (136.1)
+//!   16 keys x 16 samples x 1000 cells                                56.2 (60.5)       57.4 (62.1)
+//!   3 keys x 16 samples x 4096 cells                                 33.7 (35.9)       33.1 (35.6)
+//!
+//! Rollup of 1024 samples of 64 cells into 32 buckets, one key a run  5.2 (8.3)         5.3 (8.5)
+//!
+//! Concurrent readers beside 2 writers (one write per 5 ms each), 10 s a case, 3 rounds, the reader
+//! counts alternating order. Reads a second (read p50 ms, read p99 ms):
+//!   readers   tier M (other_cpu 50-230%)      tier M, earlier run (other_cpu 3-30%)    tier L (other_cpu 0-61%)
+//!   1         245-250   (3.7, 7.7)            302 (3.1, 6.1)                           64-77    (12.0-12.5, 21-66)
+//!   4         798-815   (4.5, 9.0)            929 (4.0, 8.2)                           218-258  (14.8-16.8, 24-48)
+//!   16        1483-1509 (9.1, 24)             1757 (8.5, 15.6)                         469-530  (28.9-31.3, 50-85)
+//!   64        1652-1669 (36.2-36.8, 82-85)    1745 (34, 80)                            514-535  (116-121, 226-257)
+//! Writers slow as readers are added: tier L write p50 4.4-7.0 ms with one reader and 47-51 ms with 64
+//! (about 140-150 writes a second down to 28-33); tier M, 3.0 ms down to 37.5-39.4 ms (230 down to 41).
+//! The earlier tier M run's writers added new members to a sample, the later runs' rewrite members it
+//! already holds (a 4096-cell sample refuses a new one), so write columns compare only within the later runs.
+//!
+//! # Against docs/WINDOW_REDUCE_SAMPLE_TAILS.md
+//!
+//! That note gives the cost of one cell merged into a sample of 64 / 1024 / 4096 cells as 2.3 / 4.3 /
+//! 6.4 ms at the median. Measured here: 0.78 / 2.0 / 3.0 ms. The absolute figures are 2-3 times lower
+//! (a different box and build), but the cost still grows with the sample's size, 3.8 times from 64 to
+//! 4096 cells against the note's 2.8. That is what to expect: `engine/sample_tail.rs` is on main as a
+//! pure module with tests and says of itself that nothing calls into it until the engine wires it in. No
+//! write path uses tails yet, so this table is the cost without them, not with them.
+//!
+//! # Observations to leave open
+//!
+//! * Throughput stops growing near 16 readers in both tiers (about 1,750 reads a second at tier M,
+//!   about 530 at tier L): in single-read work that is roughly 5 cores' worth on a 16-core box. The
+//!   cause is not known (a shared lock, the allocator and the host's CPU limit are all possible) and
+//!   was not chased.
+//! * A batch of reads with member lists is reproducibly about 22% faster than the same reads sent
+//!   one at a time at tier L (289 against 371 ms, all three rounds, other_cpu 6-10%) and no faster at
+//!   tier M or without lists. It is unexplained.
+//! * A batch gives no saving over single reads inside the engine (no lists: equal at both tiers). Any
+//!   saving would be at the wire, which this does not measure.
+//!
+//! # Caveats
+//!
+//! * No figure from another implementation exists to compare with, so none is made. Every comparison
+//!   here is against this crate's own earlier note.
+//! * The data is synthetic. Real cells would compress differently, repeat members differently across
+//!   samples, and be read in different mixes.
+//! * Everything runs in process on one shard: no proxy, no network, no replication, no routing.
+//! * Other processes were on the box for part of the runs. The tier M concurrent figures in the left
+//!   column were taken beside another session's compile (other_cpu 50-230%) and agree with the earlier
+//!   quieter run to within 5-20%; the other cases show 0-40% unless a row says otherwise.
+//! * Each case is one process and 30 runs. The concurrent cases are 3 rounds; where a range is given
+//!   it is the spread of those rounds.
+//!
+//! rust-internal: measures this crate's own request paths, no product behaviour
+
+#![allow(clippy::all)]
+use super::the_window_reduce_bytes_are_counted_per_operation as base;
+use super::*;
+use crate::engine::cell_set::{
+    encode_value, Cell, CellHeader, DimSpec, DimType, EntityType, KeySpec, LaneReducer, LaneSpec, Member,
+    HEADER_VERSION,
+};
+use crate::types::{
+    CellMemberFilter, CellMemberId, FeatureWritePolicy, WindowReduceQuota, WindowReduceRankBatchItem,
+    WindowReduceRankSpec, WindowReduceRollupSpec, WindowReduceScore, WindowReduceWindow,
+};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const SLOTS: u64 = 7;
+
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+}
+
+fn env_list(name: &str, default: &[usize]) -> Vec<usize> {
+    match std::env::var(name) {
+        Ok(v) => v.split(',').filter_map(|s| s.trim().parse().ok()).collect(),
+        Err(_) => default.to_vec(),
+    }
+}
+
+fn exec(engine: &TemporalEngine, command: Command) -> ExecuteResponse {
+    engine.execute(ExecuteRequest { shard_id: 1, command })
+}
+
+fn key_spec() -> KeySpec {
+    KeySpec {
+        namespace: "ns".to_string(),
+        entity: EntityType::U64,
+        dimensions: vec![DimSpec { name: "channel".to_string(), ty: DimType::U16, required: true }],
+    }
+}
+
+/// One label and three lanes: impressions and clicks (summed, clicks never above impressions, so a
+/// ratio and a Wilson bound are both defined) and a peak.
+fn header() -> CellHeader {
+    CellHeader {
+        version: HEADER_VERSION,
+        key: key_spec(),
+        labels: vec!["slot".to_string()],
+        lanes: vec![
+            LaneSpec { name: "impressions".to_string(), reducer: LaneReducer::Sum },
+            LaneSpec { name: "clicks".to_string(), reducer: LaneReducer::Sum },
+            LaneSpec { name: "peak".to_string(), reducer: LaneReducer::Max },
+        ],
+    }
+}
+
+/// `count` distinct members of a universe of `universe`, a slice of it that moves with `sample`, so
+/// the samples of one key overlap and a read has to reduce a member across samples.
+fn make_cells(sample: u64, count: usize, universe: u64) -> Vec<Cell> {
+    assert!(count as u64 <= universe, "a sample holds distinct members, so the universe must hold them");
+    // Members step through the universe by a large odd stride, so the ids a sample holds are
+    // scattered (spacings differ) and not a run of consecutive numbers; the lanes are pseudo-random with
+    // a wide spread. Both keep the encoded bytes close to what real traffic would compress to,
+    // instead of the near-constant bytes a formula gives.
+    fn mix(mut x: u64) -> u64 {
+        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    }
+    fn gcd(a: u64, b: u64) -> u64 {
+        if b == 0 { a } else { gcd(b, a % b) }
+    }
+    let mut stride = (mix(sample) % universe) | 1;
+    while gcd(stride, universe) != 1 {
+        stride += 2;
+    }
+    let start = mix(sample ^ 0xABCD) % universe;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut cells = Vec::with_capacity(count);
+    let mut m = start;
+    let mut guard = 0u64;
+    while cells.len() < count {
+        let member = m % universe;
+        if seen.insert(member) {
+            let r = mix(member ^ (sample << 40));
+            let impressions = 10 + (r % 2000) as i64;
+            let clicks = (impressions as u64 * ((r >> 20) % 90) / 100) as i64;
+            cells.push(Cell {
+                member: Member::U64(member),
+                labels: vec![(r >> 40) % SLOTS],
+                lanes: vec![impressions, clicks, ((r >> 50) % 500) as i64],
+            });
+        }
+        m = m.wrapping_add(stride);
+        guard += 1;
+        assert!(guard < 64 * universe + 1024, "the stride must reach enough distinct members");
+    }
+    cells.sort_by_key(|c| match &c.member {
+        Member::U64(m) => *m,
+        _ => 0,
+    });
+    cells
+}
+
+fn value(sample: u64, count: usize, universe: u64) -> Vec<u8> {
+    encode_value(&header(), &make_cells(sample, count, universe)).unwrap()
+}
+
+/// `samples` samples at stamps 100, 200, ... appended in groups of 16.
+fn seed(engine: &TemporalEngine, key: &str, samples: usize, cells: usize, universe: u64) {
+    let mut at = 0usize;
+    while at < samples {
+        let end = (at + 16).min(samples);
+        let points: Vec<FeaturePoint> = (at..end)
+            .map(|s| FeaturePoint { timestamp_ms: 100 * (s as u64 + 1), value: value(s as u64, cells, universe) })
+            .collect();
+        let response = exec(engine, Command::FeatureAppend { key: key.to_string(), points });
+        assert!(response.status.ok, "seeding {key}: {:?}", response.status);
+        at = end;
+    }
+}
+
+fn merge(engine: &TemporalEngine, key: &str, stamp: u64, value: Vec<u8>) -> bool {
+    exec(
+        engine,
+        Command::FeatureAppendWithPolicy {
+            key: key.to_string(),
+            points: vec![FeaturePoint { timestamp_ms: stamp, value }],
+            policy: FeatureWritePolicy::MergeReduce,
+            retry_token: None,
+        },
+    )
+    .status
+    .ok
+}
+
+fn whole_window() -> WindowReduceWindow {
+    WindowReduceWindow::Between { start_ms: 0, end_ms: u64::MAX }
+}
+
+fn rank(score: WindowReduceScore, top_k: usize) -> WindowReduceRankSpec {
+    WindowReduceRankSpec::new(whole_window(), score, top_k)
+}
+
+fn lane(name: &str) -> WindowReduceScore {
+    WindowReduceScore::Lane { lane: name.to_string() }
+}
+
+fn ratio() -> WindowReduceScore {
+    WindowReduceScore::Ratio { numerator: "clicks".to_string(), denominator: "impressions".to_string() }
+}
+
+fn wilson() -> WindowReduceScore {
+    WindowReduceScore::Wilson { successes: "clicks".to_string(), trials: "impressions".to_string(), z: 1.96 }
+}
+
+fn decay() -> WindowReduceScore {
+    WindowReduceScore::Decay { lane: "impressions".to_string(), half_life_ms: 400 }
+}
+
+/// A read that really answered: an OK status AND no refusal AND rows. A refused read comes back as
+/// an answer with `refused` set and an OK status, so the status alone would time a refusal.
+fn answered(response: &ExecuteResponse) -> bool {
+    use crate::types::CommandResponse;
+    if !response.status.ok {
+        return false;
+    }
+    match &response.response {
+        CommandResponse::WindowReduceRanking { ranked } => ranked.refused.is_empty() && !ranked.rows.is_empty(),
+        CommandResponse::WindowReduceRankings { rankings } => {
+            !rankings.is_empty() && rankings.iter().all(|r| r.refused.is_empty() && !r.rows.is_empty())
+        }
+        _ => true,
+    }
+}
+
+fn read(engine: &TemporalEngine, key: &str, spec: WindowReduceRankSpec) -> bool {
+    answered(&exec(engine, Command::WindowReduceRank { key: key.to_string(), spec }))
+}
+
+fn tree_bytes(root: &std::path::Path) -> u64 {
+    fn walk(path: &std::path::Path, total: &mut u64) {
+        let Ok(entries) = std::fs::read_dir(path) else { return };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() {
+                walk(&entry.path(), total);
+            } else {
+                *total += meta.len();
+            }
+        }
+    }
+    let mut total = 0;
+    walk(root, &mut total);
+    total
+}
+
+fn rss_mb() -> f64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmRSS:"))
+                .and_then(|l| l.split_whitespace().nth(1).and_then(|v| v.parse::<f64>().ok()))
+        })
+        .map(|kb| kb / 1024.0)
+        .unwrap_or(0.0)
+}
+
+/// (jiffies the whole machine was busy, jiffies this process used). The difference is what every
+/// other process used.
+fn cpu_now() -> (u64, u64) {
+    let busy = std::fs::read_to_string("/proc/stat")
+        .ok()
+        .and_then(|s| s.lines().next().map(|l| l.to_string()))
+        .map(|l| {
+            let f: Vec<u64> = l.split_whitespace().skip(1).filter_map(|v| v.parse().ok()).collect();
+            let at = |i: usize| f.get(i).copied().unwrap_or(0);
+            at(0) + at(1) + at(2) + at(5) + at(6) + at(7)
+        })
+        .unwrap_or(0);
+    let own = std::fs::read_to_string("/proc/self/stat")
+        .ok()
+        .and_then(|s| {
+            let after = s.rsplit(')').next()?.to_string();
+            let f: Vec<u64> = after.split_whitespace().skip(11).take(2).filter_map(|v| v.parse().ok()).collect();
+            Some(f.iter().sum::<u64>())
+        })
+        .unwrap_or(0);
+    (busy, own)
+}
+
+struct Probe {
+    started: Instant,
+    cpu: (u64, u64),
+}
+
+impl Probe {
+    fn start() -> Probe {
+        Probe { started: Instant::now(), cpu: cpu_now() }
+    }
+    /// The CPU the rest of the machine used while this probe ran, in percent of one core.
+    fn other_cpu_percent(&self) -> f64 {
+        let now = cpu_now();
+        let wall = self.started.elapsed().as_secs_f64().max(1e-9);
+        let busy = now.0.saturating_sub(self.cpu.0) as f64;
+        let own = now.1.saturating_sub(self.cpu.1) as f64;
+        (busy - own).max(0.0) / wall
+    }
+}
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let at = ((sorted.len() as f64 - 1.0) * p).round() as usize;
+    sorted[at.min(sorted.len() - 1)]
+}
+
+fn report(phase: &str, params: &str, mut micros: Vec<f64>, probe: &Probe) {
+    micros.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let wall = probe.started.elapsed().as_secs_f64().max(1e-9);
+    eprintln!(
+        "SCALE {phase:<24} {params:<46} n={:<6} p50={:>11.1}us p99={:>11.1}us max={:>11.1}us ops/s={:>9.1} other_cpu={:>5.0}%",
+        micros.len(),
+        percentile(&micros, 0.5),
+        percentile(&micros, 0.99),
+        micros.last().copied().unwrap_or(0.0),
+        micros.len() as f64 / wall,
+        probe.other_cpu_percent()
+    );
+}
+
+/// Runs `op` twice untimed, then `n` times timed.
+fn timed(n: usize, mut op: impl FnMut(usize)) -> (Vec<f64>, Probe) {
+    op(usize::MAX - 1);
+    op(usize::MAX);
+    let probe = Probe::start();
+    let micros = (0..n)
+        .map(|i| {
+            let started = Instant::now();
+            op(i);
+            started.elapsed().as_nanos() as f64 / 1_000.0
+        })
+        .collect();
+    (micros, probe)
+}
+
+fn engine_in(dir: &std::path::Path) -> Arc<TemporalEngine> {
+    Arc::new(base::open(dir, None))
+}
+
+/// How big is a cell, and how long does it take to load one. Sizes the other tiers.
+fn pilot(dir: &std::path::Path) {
+    let samples = env_usize("WRX_SAMPLES", 16);
+    let cells = env_usize("WRX_CELLS", 1024);
+    let universe = env_usize("WRX_UNIVERSE", 20_000) as u64;
+    let keys = env_usize("WRX_KEYS", 200);
+    let engine = engine_in(dir);
+    let rss0 = rss_mb();
+    let dir0 = tree_bytes(dir);
+    let started = Instant::now();
+    seed(&engine, &base::stored_key(1), samples, cells, universe);
+    let one = started.elapsed().as_secs_f64();
+    let total = (samples * cells) as f64;
+    eprintln!(
+        "SCALE pilot_one_key  samples={samples} cells={cells} universe={universe} total_cells={} seed={:.2}s ({:.0} cells/s) dir={:.1}MB ({:.0} B/cell) rss+={:.1}MB ({:.0} B/cell)",
+        samples * cells,
+        one,
+        total / one.max(1e-9),
+        (tree_bytes(dir) - dir0) as f64 / 1e6,
+        (tree_bytes(dir) - dir0) as f64 / total,
+        rss_mb() - rss0,
+        (rss_mb() - rss0) * 1e6 / total
+    );
+    let rss1 = rss_mb();
+    let dir1 = tree_bytes(dir);
+    let started = Instant::now();
+    for k in 0..keys as u64 {
+        seed(&engine, &base::stored_key(100 + k), samples, cells, universe);
+    }
+    let many = started.elapsed().as_secs_f64();
+    let total = (keys * samples * cells) as f64;
+    eprintln!(
+        "SCALE pilot_many_keys keys={keys} samples={samples} cells={cells} total_cells={} seed={:.2}s ({:.0} cells/s) dir={:.1}MB ({:.0} B/cell) rss+={:.1}MB ({:.0} B/cell)",
+        keys * samples * cells,
+        many,
+        total / many.max(1e-9),
+        (tree_bytes(dir) - dir1) as f64 / 1e6,
+        (tree_bytes(dir) - dir1) as f64 / total,
+        rss_mb() - rss1,
+        (rss_mb() - rss1) * 1e6 / total
+    );
+    let key = base::stored_key(1);
+    let (us, probe) = timed(10, |_| assert!(read(&engine, &key, rank(lane("impressions"), 100))));
+    report("pilot_rank", &format!("rows={} universe={universe}", samples * cells), us, &probe);
+}
+
+/// A write is one request: many cells over many keys, and one cell into a stored sample (the figure
+/// docs/WINDOW_REDUCE_SAMPLE_TAILS.md gives for samples of 64, 1024 and 4096 cells).
+fn write(dir: &std::path::Path) {
+    let keys = env_usize("WRX_KEYS", 200);
+    let runs = env_usize("WRX_RUNS", 30);
+    let engine = engine_in(dir);
+    for k in 0..keys as u64 {
+        seed(&engine, &base::stored_key(1000 + k), 4, 64, 4096);
+    }
+    for cells in [64usize, 256, 1024] {
+        let (us, probe) = timed(runs.max(keys), |i| {
+            let key = base::stored_key(1000 + (i % keys) as u64);
+            assert!(merge(&engine, &key, 400, value(9 + (i % 7) as u64, cells, 4096)));
+        });
+        report("merge_cells_over_keys", &format!("cells={cells} keys={keys}"), us, &probe);
+    }
+    for size in [64usize, 1024, 4096] {
+        let key = base::stored_key(5);
+        let fresh = engine_in(&dir.join(format!("one_cell_{size}")));
+        seed(&fresh, &key, 1, size, 8192);
+        let (us, probe) = timed(50, |i| {
+            let one = encode_value(&header(), &make_cells(3, 1, 8192)).unwrap();
+            assert!(merge(&fresh, &key, 100, one));
+            let _ = i;
+        });
+        report("merge_one_cell", &format!("sample_cells={size}"), us, &probe);
+    }
+}
+
+/// A ranked read of one key with tens of thousands of members, by score and by option.
+fn rank_phase(dir: &std::path::Path) {
+    let samples = env_usize("WRX_SAMPLES", 16);
+    let cells = env_usize("WRX_CELLS", 4096);
+    let universe = env_usize("WRX_UNIVERSE", 20_000) as u64;
+    let runs = env_usize("WRX_RUNS", 30);
+    let engine = engine_in(dir);
+    let key = base::stored_key(1);
+    seed(&engine, &key, samples, cells, universe);
+    let rows = samples * cells;
+    let include: Vec<CellMemberId> = (0..1024u64).map(|m| CellMemberId::U64(m * 7 % universe)).collect();
+    let cases: Vec<(&str, WindowReduceRankSpec)> = vec![
+        ("lane", rank(lane("impressions"), 100)),
+        ("ratio", rank(ratio(), 100)),
+        ("wilson", rank(wilson(), 100)),
+        ("decay", rank(decay(), 100)),
+        ("lane_top1000", rank(lane("impressions"), 1000)),
+        ("member_set_1024", {
+            let mut spec = rank(lane("impressions"), 100);
+            spec.members = CellMemberFilter { include: Some(include), exclude: Vec::new() };
+            spec
+        }),
+        ("quota_others_10", {
+            let mut spec = rank(lane("impressions"), 100);
+            spec.quota = WindowReduceQuota { lanes: Vec::new(), others: 10 };
+            spec
+        }),
+    ];
+    for (name, spec) in cases {
+        let ok = read(&engine, &key, spec.clone());
+        if !ok {
+            eprintln!("SCALE rank_{name:<19} refused by the engine at rows={rows}; not measured");
+            continue;
+        }
+        let (us, probe) = timed(runs, |_| assert!(read(&engine, &key, spec.clone())));
+        report(&format!("rank_{name}"), &format!("rows={rows} universe={universe}"), us, &probe);
+    }
+}
+
+/// A batch of 64 reads and a merged read over 64 keys, each against the same 64 reads sent one at
+/// a time. The settings alternate round by round.
+fn batch_phase(dir: &std::path::Path) {
+    let samples = env_usize("WRX_SAMPLES", 16);
+    let cells = env_usize("WRX_CELLS", 1024);
+    let universe = env_usize("WRX_UNIVERSE", 20_000) as u64;
+    let runs = env_usize("WRX_RUNS", 20);
+    let rounds = env_usize("WRX_ROUNDS", 3);
+    let engine = engine_in(dir);
+    let keys: Vec<String> = (0..64u64).map(|k| base::stored_key(k + 1)).collect();
+    for key in &keys {
+        seed(&engine, key, samples, cells, universe);
+    }
+    let include: Vec<CellMemberId> = (0..1024u64).map(|m| CellMemberId::U64(m * 2 % universe)).collect();
+    let exclude: Vec<CellMemberId> = (0..1024u64).map(|m| CellMemberId::U64((m * 2 + 1) % universe)).collect();
+    let make = |lists: bool| -> WindowReduceRankSpec {
+        let mut spec = rank(ratio(), 100);
+        if lists {
+            spec.members = CellMemberFilter { include: Some(include.clone()), exclude: exclude.clone() };
+        }
+        spec
+    };
+    for lists in [false, true] {
+        let items: Vec<WindowReduceRankBatchItem> =
+            keys.iter().map(|k| WindowReduceRankBatchItem { key: k.clone(), spec: make(lists) }).collect();
+        if !answered(&exec(&engine, Command::WindowReduceRankBatch { queries: items.clone() })) {
+            eprintln!("SCALE batch_64 lists={lists} refused or empty; not measured");
+            continue;
+        }
+        for round in 0..rounds {
+            let order: [bool; 2] = if round % 2 == 0 { [true, false] } else { [false, true] };
+            for batched in order {
+                let (us, probe) = if batched {
+                    timed(runs, |_| assert!(answered(&exec(&engine, Command::WindowReduceRankBatch { queries: items.clone() }))))
+                } else {
+                    timed(runs, |_| {
+                        for key in &keys {
+                            assert!(read(&engine, key, make(lists)));
+                        }
+                    })
+                };
+                let how = if batched { "batch_of_64" } else { "64_singles" };
+                report(&format!("{how}_r{round}"), &format!("member_lists={lists} rows/key={}", samples * cells), us, &probe);
+            }
+        }
+    }
+}
+
+/// A merged read over several keys on one shard. The engine refuses a read that selects more than
+/// 262,144 cells or 1024 samples over all its keys, so each case here sits just under that: 64 keys
+/// of 16 samples x 250 cells, 16 keys of 16 x 1000, and 3 keys of 16 x 4096 are all about a quarter
+/// million cells. A case the engine refuses is reported as refused and not timed.
+fn fanin_phase(dir: &std::path::Path) {
+    let runs = env_usize("WRX_RUNS", 20);
+    let samples = 16usize;
+    let engine = engine_in(dir);
+    for (n_keys, cells) in [(64usize, 250usize), (16, 1000), (3, 4096)] {
+        let keys: Vec<String> = (0..n_keys as u64).map(|k| base::stored_key(10_000 + k)).collect();
+        for key in &keys {
+            seed(&engine, key, samples, cells, 50_000);
+        }
+        let command = || Command::WindowReduceFanInRank { keys: keys.clone(), spec: rank(lane("impressions"), 100) };
+        if !answered(&exec(&engine, command())) {
+            eprintln!("SCALE fan_in keys={n_keys} cells/sample={cells} refused or empty at {} cells; not measured", n_keys * samples * cells);
+            continue;
+        }
+        let (us, probe) = timed(runs, |_| assert!(answered(&exec(&engine, command()))));
+        report("fan_in", &format!("keys={n_keys} cells_total={}", n_keys * samples * cells), us, &probe);
+    }
+}
+
+/// A rollup of 1024 samples (the engine's bound), each run on a key of its own.
+fn rollup_phase(dir: &std::path::Path) {
+    let cells = env_usize("WRX_ROLLUP_CELLS", 64);
+    let universe = env_usize("WRX_UNIVERSE", 20_000) as u64;
+    let n = env_usize("WRX_RUNS", 10);
+    let engine = engine_in(dir);
+    let samples = 1024usize;
+    for k in 0..(n + 2) as u64 {
+        seed(&engine, &base::stored_key(k + 1), samples, cells, universe);
+    }
+    let span = 100 * (samples as u64 + 1);
+    let (us, probe) = timed(n, |i| {
+        let key = base::stored_key(i.min(n + 1) as u64 + 1);
+        let response = exec(
+            &engine,
+            Command::WindowReduceRollup {
+                key,
+                spec: WindowReduceRollupSpec {
+                    older_than_ms: span,
+                    bucket_ms: span / env_usize("WRX_ROLLUP_BUCKETS", 32) as u64,
+                    cap: None,
+                    anchor: Default::default(),
+                    coarser_tiers: Vec::new(),
+                    truncate: None,
+                },
+            },
+        );
+        assert!(response.status.ok, "{:?}", response.status);
+    });
+    report("rollup_1024_samples", &format!("cells/sample={cells} buckets=8"), us, &probe);
+}
+
+/// Many concurrent readers beside steady writers. The reader counts alternate order round by round.
+fn conc_phase(dir: &std::path::Path) {
+    let keys = env_usize("WRX_KEYS", 200);
+    let samples = env_usize("WRX_SAMPLES", 16);
+    let cells = env_usize("WRX_CELLS", 1024);
+    let universe = env_usize("WRX_UNIVERSE", 20_000) as u64;
+    let readers = env_list("WRX_READERS", &[1, 4, 16, 64]);
+    let writers = env_usize("WRX_WRITERS", 2);
+    let secs = env_usize("WRX_SECS", 10) as u64;
+    let rounds = env_usize("WRX_ROUNDS", 3);
+    let engine = engine_in(dir);
+    for k in 0..keys as u64 {
+        seed(&engine, &base::stored_key(k + 1), samples, cells, universe);
+    }
+    let newest = 100 * samples as u64;
+    for round in 0..rounds {
+        let mut order = readers.clone();
+        if round % 2 == 1 {
+            order.reverse();
+        }
+        for r in order {
+            let stop = AtomicBool::new(false);
+            let probe = Probe::start();
+            let (read_us, write_us) = std::thread::scope(|scope| {
+                let mut read_handles = Vec::new();
+                for t in 0..r {
+                    let (engine, stop) = (&engine, &stop);
+                    read_handles.push(scope.spawn(move || {
+                        let mut us = Vec::new();
+                        let mut i = t * 7919;
+                        while !stop.load(Ordering::Relaxed) {
+                            let key = base::stored_key((i % keys) as u64 + 1);
+                            let score = if i % 2 == 0 { lane("impressions") } else { ratio() };
+                            let started = Instant::now();
+                            let ok = read(engine, &key, rank(score, 100));
+                            us.push(started.elapsed().as_nanos() as f64 / 1_000.0);
+                            assert!(ok);
+                            i += 1;
+                        }
+                        us
+                    }));
+                }
+                let mut write_handles = Vec::new();
+                for t in 0..writers {
+                    let (engine, stop) = (&engine, &stop);
+                    write_handles.push(scope.spawn(move || {
+                        let mut us = Vec::new();
+                        let mut i = t * 104_729;
+                        while !stop.load(Ordering::Relaxed) {
+                            let key = base::stored_key((i % keys) as u64 + 1);
+                            let started = Instant::now();
+                            // The first 64 members of the newest sample's own walk: cells it already
+                            // holds, so the write merges into the sample without growing it (a
+                            // sample of 4096 cells refuses one more member).
+                            let ok = merge(engine, &key, newest, value((samples - 1) as u64, 64, universe));
+                            us.push(started.elapsed().as_nanos() as f64 / 1_000.0);
+                            assert!(ok);
+                            i += 1;
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        us
+                    }));
+                }
+                std::thread::sleep(Duration::from_secs(secs));
+                stop.store(true, Ordering::Relaxed);
+                let reads: Vec<f64> = read_handles.into_iter().flat_map(|h| h.join().unwrap()).collect();
+                let writes: Vec<f64> = write_handles.into_iter().flat_map(|h| h.join().unwrap()).collect();
+                (reads, writes)
+            });
+            report(&format!("conc_reads_r{round}"), &format!("readers={r} writers={writers} keys={keys}"), read_us, &probe);
+            report(&format!("conc_writes_r{round}"), &format!("readers={r} writers={writers} keys={keys}"), write_us, &probe);
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn window_reduce_scale_measurement() {
+    let phases = std::env::var("WRX_PHASES").unwrap_or_else(|_| "pilot".to_string());
+    let root = std::env::var("WRX_DIR").unwrap_or_else(|_| "/tmp".to_string());
+    for phase in phases.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        // A data directory per phase, removed when the phase ends.
+        let dir = tempfile::tempdir_in(&root).unwrap();
+        eprintln!("SCALE ---- phase {phase} (rss {:.0}MB)", rss_mb());
+        match phase {
+            "pilot" => pilot(dir.path()),
+            "write" => write(dir.path()),
+            "rank" => rank_phase(dir.path()),
+            "batch" => batch_phase(dir.path()),
+            "fanin" => fanin_phase(dir.path()),
+            "rollup" => rollup_phase(dir.path()),
+            "conc" => conc_phase(dir.path()),
+            other => panic!("unknown phase {other}"),
+        }
+    }
+}

@@ -505,6 +505,62 @@ class TableFeastClientTest(unittest.TestCase):
             with self.assertRaisesRegex(TemporalStoreCommandError, "offline"):
                 client.batch_feature_aggregate_windows(windows)
 
+    def test_grpc_aggregate_shares_a_key_and_preserves_empty_count(self):
+        from feast_temporalstore_command.table_client import DirectGrpcFeastClient
+
+        pb = temporalstore_sdk.commands
+        with patch("feast_temporalstore_command.table_client.CommandClient") as connect:
+            rpc = connect.return_value
+            client = DirectGrpcFeastClient("localhost", 17202, 7, 4)
+            self.addCleanup(client.close)
+            rpc.shared_feature_aggregate.return_value = pb.BatchExecuteResponse(
+                status=pb.Status(ok=True),
+                responses=[
+                    pb.CommandResponse(status=pb.Status(ok=True), integer=-8),
+                    pb.CommandResponse(status=pb.Status(ok=True), integer=0),
+                ],
+            )
+            windows = [
+                ("series", "feature_proto_agg_query", 1000, 2000, "sum", None),
+                ("series", "feature_proto_agg_query", 1001, 2000, "sum", 0),
+            ]
+            self.assertEqual(client.batch_feature_aggregate_windows(windows), [-8, 0])
+            request, = rpc.shared_feature_aggregate.call_args.args
+            self.assertEqual((request.shard_id, request.aggregator, request.windows.key), (7, "sum", "series"))
+            self.assertTrue(request.protobuf_values)
+            self.assertFalse(request.windows.windows[0].HasField("count"))
+            self.assertTrue(request.windows.windows[1].HasField("count"))
+            self.assertEqual(request.windows.windows[1].count, 0)
+            rpc.batch_execute.assert_not_called()
+
+    def test_http_aggregate_shares_a_window_and_falls_back_once(self):
+        from feast_temporalstore_command.client import TemporalStoreCommandError
+        from feast_temporalstore_command.table_client import DirectHttpFeastClient
+
+        pb = temporalstore_sdk.commands
+        client = DirectHttpFeastClient("localhost", 17102, 7, 4)
+        self.addCleanup(client.close)
+        raw = pb.BatchExecuteResponse(
+            status=pb.Status(ok=True),
+            responses=[
+                pb.CommandResponse(status=pb.Status(ok=True), integer=4),
+                pb.CommandResponse(status=pb.Status(ok=True), integer=2),
+            ],
+        ).SerializeToString()
+        windows = [(key, "feature_agg_query", 1000, 2000, "count", 0) for key in ("a", "b")]
+        with patch.object(client._table, "_request_read_encoded", side_effect=TemporalStoreCommandError(
+            "http_404", "old datanode",
+        )) as projected, patch.object(client._table, "_request_encoded", return_value=raw) as legacy:
+            self.assertEqual(client.batch_feature_aggregate_windows(windows), [4, 2])
+            self.assertEqual(client.batch_feature_aggregate_windows(windows), [4, 2])
+        projected.assert_called_once()
+        path, wire, _ = projected.call_args.args
+        self.assertEqual(path, "/batch_feature_aggregate_protobuf")
+        request = pb.SharedFeatureAggregateRequest.FromString(wire)
+        self.assertEqual(list(request.keys.keys), ["a", "b"])
+        self.assertTrue(request.keys.window.HasField("count"))
+        self.assertEqual(legacy.call_count, 2)
+
     def test_aggregate_preserves_negative_values_and_response_kind(self):
         pb = temporalstore_sdk.commands
         self.table.batch_execute.return_value = [

@@ -200,7 +200,24 @@ pub(crate) fn command_object_keys(command: &Command) -> CommandObjectKeys {
         | Command::ControlStateIncrement { key, .. }
         | Command::ControlStateIncrementWithOptions { key, .. }
         | Command::ControlStateChangeAdd { key, .. }
+        | Command::ControlStateManagerWrite { key, .. }
+        | Command::ControlStateExtremumWrite { key, .. }
+        | Command::ControlStateChangeCountWrite { key, .. }
         | Command::ControlStateSelectionSet { key, .. } => CommandObjectKeys::one(key.clone()),
+        Command::TemporalAggregateIncr {
+            key,
+            metric,
+            dimensions,
+            bucket_width_ms,
+            ..
+        } => CommandObjectKeys::one(temporal_aggregate_series_key(key, metric, dimensions, *bucket_width_ms)),
+        Command::TemporalAggregateQuery {
+            key,
+            metric,
+            dimensions,
+            bucket_width_ms,
+            ..
+        } => CommandObjectKeys::one(temporal_aggregate_series_key(key, metric, dimensions, *bucket_width_ms)),
         Command::ControlStateSet { family, key, .. }
         | Command::ControlStateSetAndGet { family, key, .. }
         | Command::ControlStateSetAndGetWithOptions { family, key, .. } => {
@@ -283,13 +300,15 @@ pub(crate) fn command_object_keys(command: &Command) -> CommandObjectKeys {
             tenant_hash,
             index_name,
             index_value_hash,
+            time_bucket_ms,
             scope_hash,
             ..
-        } => CommandObjectKeys::one(context_index_key(
+        } => CommandObjectKeys::one(context_index_bucketed_key(
             *tenant_hash,
             index_name,
             *index_value_hash,
             *scope_hash,
+            *time_bucket_ms,
         )),
         Command::ContextWritePackAudit { tenant_hash, audit } => {
             CommandObjectKeys::one(context_audit_key(*tenant_hash, audit.session_hash))
@@ -452,6 +471,7 @@ pub(super) fn command_updates_bucket_index_directly(command: &Command) -> bool {
             | Command::ZSetPop { .. }
             | Command::ControlStateIncrement { .. }
             | Command::ControlStateIncrementWithOptions { .. }
+            | Command::TemporalAggregateIncr { .. }
             | Command::ControlStateSet { .. }
             | Command::ControlStateSetAndGet { .. }
             | Command::ControlStateSetAndGetWithOptions { .. }
@@ -485,6 +505,9 @@ pub(super) fn command_writes_no_block(command: &Command) -> bool {
         command,
         Command::SeenCheck { .. }
             | Command::ControlStateChangeAdd { .. }
+            | Command::ControlStateManagerWrite { .. }
+            | Command::ControlStateExtremumWrite { .. }
+            | Command::ControlStateChangeCountWrite { .. }
             | Command::ControlStateSelectionSet { .. }
             | Command::BucketTake { .. }
     )
@@ -539,9 +562,13 @@ pub(crate) fn is_write_command(command: &Command) -> bool {
             | Command::ControlStateIncrement { .. }
             | Command::ControlStateIncrementWithOptions { .. }
             | Command::ControlStateChangeAdd { .. }
+            | Command::TemporalAggregateIncr { .. }
+            | Command::ControlStateExtremumWrite { .. }
+            | Command::ControlStateChangeCountWrite { .. }
             | Command::ControlStateSet { .. }
             | Command::ControlStateSetAndGet { .. }
             | Command::ControlStateSetAndGetWithOptions { .. }
+            | Command::ControlStateManagerWrite { .. }
             | Command::ControlStateSelectionSet { .. }
             | Command::ContextResourceBlobBegin { .. }
             | Command::ContextResourceBlobAppend { .. }
@@ -695,6 +722,61 @@ pub(super) fn validate_command_preconditions(
     command: &Command,
 ) -> Result<(), Status> {
     match command {
+        Command::TemporalAggregateIncr {
+            key,
+            metric,
+            bucket_width_ms,
+            dimensions,
+            ..
+        } => {
+            if key.is_empty() || metric.is_empty() {
+                return Err(Status::error(
+                    "invalid_argument",
+                    "key and metric must be non-empty",
+                ));
+            }
+            if *bucket_width_ms == 0 {
+                return Err(Status::error(
+                    "invalid_argument",
+                    "bucket_width_ms must be non-zero",
+                ));
+            }
+            if dimensions.len() > crate::types::MAX_SET_MEMBERS_PER_COMMAND {
+                return Err(Status::error("invalid_argument", "too many dimensions"));
+            }
+        }
+        Command::TemporalAggregateQuery {
+            key,
+            metric,
+            bucket_width_ms,
+            start_ms,
+            end_ms,
+            dimensions,
+            ..
+        } => {
+            if key.is_empty() || metric.is_empty() {
+                return Err(Status::error(
+                    "invalid_argument",
+                    "key and metric must be non-empty",
+                ));
+            }
+            if *bucket_width_ms == 0 {
+                return Err(Status::error(
+                    "invalid_argument",
+                    "bucket_width_ms must be non-zero",
+                ));
+            }
+            if *end_ms <= *start_ms {
+                return Err(Status::error(
+                    "invalid_argument",
+                    "end_ms must be greater than start_ms",
+                ));
+            }
+            if dimensions.len() > crate::types::MAX_SET_MEMBERS_PER_COMMAND {
+                return Err(Status::error("invalid_argument", "too many dimensions"));
+            }
+        }
+
         Command::ListPushMany { members, .. }
             if members.is_empty() || members.len() > crate::types::MAX_LIST_ELEMENTS_PER_COMMAND =>
         {
@@ -754,6 +836,41 @@ pub(super) fn validate_command_preconditions(
                     members.len()
                 ),
             ));
+        }
+        Command::ControlStateChangeAdd { values, .. }
+            if values.len() > crate::types::MAX_SET_MEMBERS_PER_COMMAND =>
+        {
+            return Err(Status::error(
+                "invalid_argument",
+                format!(
+                    "a distinct write names at most {} members, not {}",
+                    crate::types::MAX_SET_MEMBERS_PER_COMMAND,
+                    values.len()
+                ),
+            ));
+        }
+        Command::ControlStateChangeCountWrite { value, .. } => {
+            if value.len() > crate::types::CONTROL_STATE_CHANGE_VALUE_MAX_BYTES {
+                return Err(Status::error(
+                    "invalid_argument",
+                    format!(
+                        "a change-counting write's value is {} bytes; the limit is {}",
+                        value.len(),
+                        crate::types::CONTROL_STATE_CHANGE_VALUE_MAX_BYTES
+                    ),
+                ));
+            }
+        }
+        Command::ControlStateManagerWrite { op_type, field_list, .. } => {
+            if op_type != "DEL" {
+                return Err(Status::error(
+                    "invalid_argument",
+                    format!("control-state manager write op {op_type:?} is not known; only DEL is implemented"),
+                ));
+            }
+            if field_list.is_empty() {
+                return Err(Status::error("invalid_argument", "field list is empty"));
+            }
         }
         Command::SetScan { .. } | Command::ZSetScan { .. } => {
             if let Some(status) = scan_limit_error(command) {
@@ -879,7 +996,8 @@ pub(super) fn validate_command_preconditions(
                 ));
             }
             // Merge-reduce is refused HERE, like `Block`, so a bad request writes nothing and
-            // reaches no log. The plan is thrown away; execution plans again (see the module note).
+            // reaches no log. The merged cells are left for the plan execution makes next, which
+            // takes them only if nothing they were made from has changed (see the module note).
             if *policy == FeatureWritePolicy::MergeReduce && !replay {
                 let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
                 crate::engine::cell_merge_append::plan_cell_merge(
@@ -982,6 +1100,16 @@ pub(super) fn validate_command_preconditions(
             validate_context_required(*tenant_hash != 0, "tenant_hash is required")?;
             validate_context_node(node)?;
         }
+        Command::ContextSetNodeEmbedding {
+            tenant_hash,
+            node_hash,
+            vector,
+            ..
+        } => {
+            validate_context_required(*tenant_hash != 0, "tenant_hash is required")?;
+            validate_context_required(*node_hash != 0, "node_hash is required")?;
+            validate_context_embedding_vector("vector", vector)?;
+        }
         Command::ContextGetNode {
             tenant_hash,
             node_hash,
@@ -995,9 +1123,21 @@ pub(super) fn validate_command_preconditions(
         } => {
             validate_context_required(*tenant_hash != 0, "tenant_hash is required")?;
             validate_context_required(!node_hashes.is_empty(), "node_hashes are required")?;
+            validate_context_id_count("node_hashes", node_hashes.len())?;
             for node_hash in node_hashes {
                 validate_context_required(*node_hash != 0, "node_hash is required")?;
             }
+        }
+        Command::ContextQueryNodeEmbeddings {
+            tenant_hash,
+            node_hashes,
+        }
+        | Command::ContextQueryNodeVectorProjections {
+            tenant_hash,
+            node_hashes,
+        } => {
+            validate_context_required(*tenant_hash != 0, "tenant_hash is required")?;
+            validate_context_id_count("node_hashes", node_hashes.len())?;
         }
         Command::ContextQuerySummaryVectors {
             tenant_hash,
@@ -1009,6 +1149,7 @@ pub(super) fn validate_command_preconditions(
             validate_context_required(!node_hashes.is_empty(), "node_hashes are required")?;
             validate_context_required(*level != 0, "level is required")?;
             validate_context_required(*as_of_ms != 0, "as_of_ms is required")?;
+            validate_context_id_count("node_hashes", node_hashes.len())?;
             for node_hash in node_hashes {
                 validate_context_required(*node_hash != 0, "node_hash is required")?;
             }
@@ -1064,6 +1205,7 @@ pub(super) fn validate_command_preconditions(
             validate_context_required(*tenant_hash != 0, "tenant_hash is required")?;
             validate_context_required(*node_hash != 0, "node_hash is required")?;
             validate_context_required(!event_id_hashes.is_empty(), "event ids are required")?;
+            validate_context_id_count("event_id_hashes", event_id_hashes.len())?;
             validate_context_limit(*limit)?;
             for event_id_hash in event_id_hashes {
                 validate_context_required(*event_id_hash != 0, "event id is required")?;
@@ -1088,6 +1230,7 @@ pub(super) fn validate_command_preconditions(
             tenant_hash,
             index_name,
             index_value_hash,
+            time_bucket_ms,
             start_time_ms,
             end_time_ms,
             limit,
@@ -1106,6 +1249,9 @@ pub(super) fn validate_command_preconditions(
         } => {
             validate_context_required(*tenant_hash != 0, "tenant_hash is required")?;
             validate_context_required(!predicates.is_empty(), "predicates are required")?;
+            if predicates.len() > CONTEXT_MAX_FILTER_VALUES {
+                return Err(Status::error("invalid_argument", "too many predicates"));
+            }
             validate_context_limit(*limit)?;
             for predicate in predicates {
                 validate_context_index_lookup(predicate)?;

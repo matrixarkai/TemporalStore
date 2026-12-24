@@ -88,7 +88,7 @@ class FeastPublicApiConformanceTest(unittest.TestCase):
 
     # -- fixture -------------------------------------------------------------
 
-    def _repo(self, project):
+    def _repo(self, project, online_store=None):
         from feast import Entity, FeatureView, Field, FileSource, FeatureStore, RepoConfig
         from feast.types import Int64, String
 
@@ -112,7 +112,7 @@ class FeastPublicApiConformanceTest(unittest.TestCase):
             provider="local",
             registry=os.path.join(directory, "registry.db"),
             entity_key_serialization_version=3,
-            online_store=dict(self._online_store),
+            online_store=dict(self._online_store if online_store is None else online_store),
         )
         source = FileSource(name="src", path=source_path, timestamp_field="ts")
         entity = Entity(name="driver", join_keys=["driver_id"])
@@ -181,39 +181,55 @@ class FeastPublicApiConformanceTest(unittest.TestCase):
             "wrong feature rather than a missing one",
         )
 
-    def test_get_online_features_async_works_at_all(self):
-        """The async endpoint, which the base class leaves raising.
+    def test_get_online_features_async_over_grpc(self):
+        self._assert_async_online_read("grpc", self._online_store)
 
-        `OnlineStore.online_read_async` is `raise NotImplementedError` in Feast
-        0.67.0, so a provider that implements only the four abstract methods
-        fails here. This is the test that says whether the async serving path is
-        usable, and it goes through `get_online_features_async`, not through our
-        own coroutine, so Feast's own async plumbing is what is exercised.
-        """
+    def test_get_online_features_async_over_http(self):
+        host, _, port = self._creator._addr.rpartition(":")
+        config = {**self._online_store, "transport": "http", "host": host, "port": int(port)}
+        self._assert_async_online_read("http", config)
+
+    def _assert_async_online_read(self, transport, config):
         import asyncio
+        from unittest.mock import patch
 
-        store, _e, _v = self._repo("conf_async")
+        from feast_temporalstore_command.async_transport import AsyncReadTransport
+
+        store, _e, _v = self._repo(f"conf_async_{transport}", online_store=config)
         count = 10
         store.write_to_online_store("driver_stats", self._rows(count))
+        online_store = store._get_provider().online_store
+        commands = online_store._client._table
+        method_name = "read_projection_wire_async" if transport == "http" else "batch_project_async"
+        project = getattr(type(commands), method_name)
+        calls = 0
+
+        async def observe(table, *args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return await project(table, *args, **kwargs)
 
         async def ask():
-            answer = (
-                await store.get_online_features_async(
-                    features=["driver_stats:trips"],
-                    entity_rows=[{"driver_id": i} for i in range(count)],
-                )
-            ).to_dict()
-            from feast_temporalstore_command.async_transport import AsyncReadTransport
-            if AsyncReadTransport.available():
-                client = store._get_provider().online_store._client
-                self.assertIsNotNone(client._async_read_transport)
-                self.assertIn(asyncio.get_running_loop(), client._async_read_transport._sessions)
-            return answer
+            try:
+                with patch.object(type(commands), method_name, observe):
+                    answer = (
+                        await store.get_online_features_async(
+                            features=["driver_stats:trips"],
+                            entity_rows=[{"driver_id": i} for i in range(count)],
+                        )
+                    ).to_dict()
+                self.assertGreater(calls, 0)
+                if transport == "http" and AsyncReadTransport.available():
+                    pool = commands._async_read_transport
+                    self.assertIsNotNone(pool)
+                    self.assertIn(asyncio.get_running_loop(), pool._sessions)
+                return answer
+            finally:
+                await online_store.aclose()
 
         answer = asyncio.run(ask())
-        client = store._get_provider().online_store._client
-        if client._async_read_transport is not None:
-            self.assertFalse(client._async_read_transport._sessions)
+        if transport == "http" and commands._async_read_transport is not None:
+            self.assertFalse(commands._async_read_transport._sessions)
         self.assertEqual(len(answer["trips"]), count)
         served = sum(1 for v in answer["trips"] if v is not None)
         self.assertEqual(served, count, f"async served {served} of {count}")
