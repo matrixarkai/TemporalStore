@@ -16,6 +16,54 @@ from temporalstore_sdk.cache_wire import (
     encode_wrapped_hash_write,
 )
 
+@pytest.mark.parametrize("supported", [True, False])
+@pytest.mark.parametrize("future", [True, False])
+def test_retained_string_load_preserves_fencing_and_falls_back_once(supported, future):
+    calls = []
+    status = pb.Status(ok=True)
+
+    class Receiver(TemporalStoreServiceServicer):
+        def BatchReadStrings(self, request, context):
+            calls.append(("retained", request.shard_id, request.load_version))
+            if not supported:
+                context.abort(grpc.StatusCode.UNIMPLEMENTED, "old server")
+            return pb.RetainedStringBatchResponse(
+                status=status,
+                responses=[pb.RetainedStringResponse(
+                    status=status, value=b"", value_present=True,
+                    result_kind=pb.COMMAND_RESULT_KIND_BYTES,
+                )],
+            )
+
+        def BatchExecuteChecked(self, request, context):
+            calls.append(("legacy", request.shard_id, request.load_version))
+            return pb.BatchExecuteResponse(
+                status=status,
+                responses=[pb.CommandResponse(
+                    status=status, value=b"", value_present=True,
+                    result_kind=pb.COMMAND_RESULT_KIND_BYTES,
+                )],
+            )
+
+    with ExitStack() as stack:
+        workers = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+        server = grpc.server(workers)
+        add_TemporalStoreServiceServicer_to_server(Receiver(), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        server.start()
+        stack.callback(lambda: server.stop(0).wait())
+        client = stack.enter_context(CommandClient(f"127.0.0.1:{port}"))
+        commands = [pb.Command(string_get=pb.StringGet(key="stored-empty"))]
+        for _ in range(2):
+            if future:
+                reply = client._start_batch(3, commands, load_version=17, borrowed_load=True).result()
+            else:
+                reply = client.batch_execute(3, commands, load_version=17, borrowed_load=True)
+            assert reply.status.ok and len(reply.responses) == 1
+            assert reply.responses[0].value_present and reply.responses[0].value == b""
+    routes = ("retained", "retained") if supported else ("retained", "legacy", "legacy")
+    assert calls == [(route, 3, 17) for route in routes]
+
 
 def test_borrowed_insert_matches_generated_request_with_mixed_commands():
     for key in ("", "kvcache/模型"):

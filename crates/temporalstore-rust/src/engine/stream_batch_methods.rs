@@ -109,6 +109,7 @@ struct BatchExecutionResult {
     skipped: usize,
     errors: Vec<BatchWriteError>,
     pending_barrier_sequence: Option<u64>,
+    retained_strings: Vec<(usize, bytes::Bytes)>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -116,6 +117,7 @@ struct BatchExecutionOptions<'a> {
     max_commands: Option<usize>,
     defer_barrier: bool,
     shared_hash_fields: Option<&'a container_blocks::SharedHashFields>,
+    retain_string_values: bool,
 }
 
 struct BatchResultCollector {
@@ -125,6 +127,7 @@ struct BatchResultCollector {
     skipped: usize,
     errors: Vec<BatchWriteError>,
     next_index: usize,
+    retained_strings: Vec<(usize, bytes::Bytes)>,
 }
 
 impl BatchResultCollector {
@@ -140,6 +143,7 @@ impl BatchResultCollector {
             skipped: 0,
             errors: Vec::new(),
             next_index: 0,
+            retained_strings: Vec::new(),
         }
     }
 
@@ -191,6 +195,7 @@ impl BatchResultCollector {
             skipped: self.skipped,
             errors: self.errors,
             pending_barrier_sequence: None,
+            retained_strings: self.retained_strings,
         }
     }
 }
@@ -1114,6 +1119,22 @@ impl TemporalEngine {
         .into_full()
     }
 
+    pub(crate) fn batch_read_strings(
+        &self,
+        request: BatchExecuteRequest,
+    ) -> (BatchExecuteResponse, Vec<(usize, bytes::Bytes)>) {
+        let mut result = self.batch_execute_inner(
+            request.shard_id,
+            &mut BatchCommandSource::Commands(request.commands.into_iter()),
+            false,
+            None,
+            None,
+            BatchExecutionOptions { retain_string_values: true, ..Default::default() },
+        );
+        let strings = std::mem::take(&mut result.retained_strings);
+        (result.into_full(), strings)
+    }
+
     /// Execute a batch with synchronous storage regardless of the shard's async setting.
     ///
     /// This is the batch counterpart to `execute_durable`: commands share one shard lock,
@@ -1594,8 +1615,28 @@ impl TemporalEngine {
                     );
                 let cloned_post_write = (!reuse_consumed_metadata).then(|| command.clone());
                 shard.feature_max_age_ms = config.feature_max_age_ms();
-                let (outcome, returned_post_write, hash_index_filed) = match command {
-                    Command::HashMultiSet { key, entries } if reuse_consumed_metadata => {
+                let retained_string = match &command {
+                    Command::StringGet { key }
+                        if options.retain_string_values && !expired_now(shard, key) =>
+                    {
+                        bucket_store::bucket_index_block_address(shard, "string", key, None)
+                            .and_then(|address| {
+                                let bucket = block_routing_bucket(key, start_routing_bucket, end_routing_bucket);
+                                let cache_key = read_block_key(shard_id, &address, Some(bucket));
+                                self.cache.for_shard(shard_id).get_memory_bytes(&cache_key)
+                            })
+                    }
+                    _ => None,
+                };
+                let (outcome, returned_post_write, hash_index_filed) = match (retained_string, command) {
+                    (Some(value), _) => {
+                        results.retained_strings.push((results.next_index, value));
+                        (super::state::ExecuteOutcome {
+                            response: CommandResponse::Bytes { value: None },
+                            mutated: false,
+                        }, None, None)
+                    }
+                    (None, Command::HashMultiSet { key, entries }) if reuse_consumed_metadata => {
                         let (outcome, metadata, filed) =
                             execute_on_shard::execute_hash_multi_set_reusing_metadata_at_bucket(
                                 &self.cache.for_shard(shard_id),
@@ -1615,14 +1656,14 @@ impl TemporalEngine {
                             );
                         (outcome, Some(metadata), filed)
                     }
-                    Command::HashMultiSetIfTimestampOlder {
+                    (None, Command::HashMultiSetIfTimestampOlder {
                         key,
                         timestamp_field,
                         timestamp_seconds,
                         timestamp_nanos,
                         ttl_ms,
                         entries,
-                    } if reuse_consumed_metadata => {
+                    }) if reuse_consumed_metadata => {
                         let (outcome, metadata, filed) =
                             execute_on_shard::execute_packed_conditional_hash_write_at_bucket(
                                 &self.cache.for_shard(shard_id),
@@ -1646,7 +1687,7 @@ impl TemporalEngine {
                             );
                         (outcome, Some(metadata), filed)
                     }
-                    Command::HashMultiSet { key, entries } => {
+                    (None, Command::HashMultiSet { key, entries }) => {
                         // Preserve the per-execute hints normally published by execute_on_shard.
                         shard.control_coalesce_persist = config.control_coalesce_persist_enabled();
                         shard.control_state_max_size = config.control_state_max_size();
@@ -1668,7 +1709,7 @@ impl TemporalEngine {
                         // Keep the original retained command for WAL and post-write metadata.
                         (outcome, None, filed)
                     }
-                    command => (
+                    (None, command) => (
                         execute_on_shard(
                             &self.cache.for_shard(shard_id),
                             &self.block_store,
