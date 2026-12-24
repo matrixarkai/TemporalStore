@@ -1394,7 +1394,7 @@ pub(crate) fn encode_binary_frame_with_streaming(
             } else {
                 0
             };
-            let body_at = indexed::encode(record, &parts, out, frame_headroom, stream_large_records)?;
+            let body_at = indexed::encode(record, &parts, out, frame_headroom)?;
             let start = if body_at == 0 {
                 crate::log_framing::frame_binary_body_in_place(COMPRESSED_RAW_PAYLOAD_MARKER, out);
                 0
@@ -1471,7 +1471,7 @@ impl BorrowedBinaryFrame<'_> {
                 .windows(2)
                 .zip(self.blocks)
                 .flat_map(|(offsets, block)| {
-                    [&self.metadata[offsets[0]..offsets[1]], block.bytes.as_ref()]
+                    [&self.metadata[offsets[0]..offsets[1]], block.bytes.as_slice()]
                 }),
         )
     }
@@ -1769,7 +1769,7 @@ fn staged_blocks_from_proto(blocks: Vec<v1::WalStagedBlock>, implied: Option<u64
         object_id: block.object_id.or(implied).unwrap_or_default(),
         // An absent name denotes the whole object, not an unnamed container element.
         element_name: block.element_name.map(std::sync::Arc::from),
-        bytes: block.block.into(),
+        bytes: block.block,
     }).collect()
 }
 
@@ -1986,7 +1986,7 @@ mod tests {
                         block,
                         implied_staged_object_id(record),
                     ),
-                    block: block.bytes.to_vec(),
+                    block: block.bytes.clone(),
                     routing_bucket: None,
                     element_name: block.element_name.as_deref().map(str::to_string),
                 })
@@ -2495,7 +2495,7 @@ mod tests {
         with_blocks.staged_blocks = vec![StagedBlock {
             object_id: 900,
             element_name: None,
-            bytes: vec![7; 4096].into(),
+            bytes: vec![7; 4096],
         }];
         let mut with_outcomes = record_with(Some(Command::StringSet {
             key: "o".to_string(),
@@ -2542,12 +2542,12 @@ mod tests {
             StagedBlock {
                 object_id: 10,
                 element_name: None,
-                bytes: vec![1; 4096].into(),
+                bytes: vec![1; 4096],
             },
             StagedBlock {
                 object_id: 11,
                 element_name: None,
-                bytes: Vec::new().into(),
+                bytes: Vec::new(),
             },
         ];
         let mut zeroed = record_with(Some(Command::StringSet {
@@ -2707,7 +2707,7 @@ mod tests {
         record.staged_blocks = vec![crate::wal::StagedBlock {
             object_id: 0x1234_5678_9ABC_DEF0,
             element_name: None,
-            bytes: bytes.into(),
+            bytes,
         }];
 
         let encoded = encode(&record).expect("encode");
@@ -2800,7 +2800,7 @@ mod tests {
         record.staged_blocks = vec![crate::wal::StagedBlock {
             object_id: derivable,
             element_name: None,
-            bytes: vec![3; 64].into(),
+            bytes: vec![3; 64],
         }];
 
         let encoded = encode(&record).expect("encode");
@@ -2847,7 +2847,7 @@ mod tests {
         record.staged_blocks = vec![crate::wal::StagedBlock {
             object_id: 0x1234_5678_9ABC_DEF0,
             element_name: None,
-            bytes: vec![3; 64].into(),
+            bytes: vec![3; 64],
         }];
 
         let encoded = encode(&record).expect("encode");
@@ -2882,12 +2882,12 @@ mod tests {
             crate::wal::StagedBlock {
                 object_id: 11,
                 element_name: None,
-                bytes: vec![1; 8].into(),
+                bytes: vec![1; 8],
             },
             crate::wal::StagedBlock {
                 object_id: 22,
                 element_name: None,
-                bytes: vec![2; 8].into(),
+                bytes: vec![2; 8],
             },
         ];
         let back = decode(&encode(&record).expect("encode")).expect("decode");

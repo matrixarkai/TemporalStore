@@ -2006,7 +2006,7 @@ impl TemporalEngine {
             .iter()
             .filter(|block| block.object_id == item.object_id);
         let bytes = match (of_this_object.next(), of_this_object.next()) {
-            (Some(only), None) => only.bytes.to_vec(),
+            (Some(only), None) => only.bytes.clone(),
             // READ THROUGH THE STORE AND NOT THE READ FUNNEL, deliberately. The funnel resolves a
             // log-resident block through `wal_resident_blocks`, which is keyed by (object id,
             // ELEMENT NAME) -- so asking it would need the very name this is recovering. The store
