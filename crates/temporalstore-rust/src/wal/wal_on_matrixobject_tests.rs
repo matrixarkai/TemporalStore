@@ -87,8 +87,9 @@ fn every_record_on_matrixobject_reads_back_after_a_new_owner_reopens_the_log() {
     let store = crate::served_storage::tests::matrixobject();
     let served = Served::new(&store);
     let root = served.root.clone();
-    // Small pieces, so the hundred records seal several of them.
-    set_wal_segment_bytes_for_test(Some(4 * 1024));
+    // Measure rollover with small pieces even when the repeated fixture
+    // values compress to much less than their logical size.
+    set_wal_segment_bytes_for_test(Some(1024));
 
     let mut written = Vec::new();
     {

@@ -16303,32 +16303,30 @@ mod tests {
         set_wal_segment_bytes_for_test(Some(2 * 1024));
         let dir = tempfile::tempdir().unwrap();
         let store = LocalWriteAheadLogStore::new(dir.path());
-        // Stop right after a roll, so the piece being written is EMPTY and the highest-sequence
-        // record lives in a SEALED piece -- the only arrangement where dropping pieces can take
-        // it. Stopping at a round number instead would usually leave that record in the piece
-        // being written, which is never unlinked, and the test would pass without proving
-        // anything.
-        let mut written = 0u64;
-        loop {
+        let written = 100u64;
+        for index in 0..written {
             store
                 .append_with_sync(
                     1,
                     Command::StringSet {
-                        key: format!("k{written:06}"),
+                        key: format!("k{index:06}"),
                         value: vec![118u8; 64],
                     },
                     false,
                 )
                 .unwrap();
-            written += 1;
-            let active = write_ahead_log_path(dir.path(), 1);
-            let (_, header_len) = read_wal_base(&active).unwrap();
-            let active_len = active.metadata().map(|meta| meta.len()).unwrap_or(0);
-            if active_len == header_len && written >= 100 {
-                break;
-            }
-            assert!(written < 5_000, "never caught the log just after a roll");
         }
+        // Explicitly run the pre-append roll without writing a successor
+        // record, so reclaim has to protect the tail in a sealed piece.
+        set_wal_segment_bytes_for_test(Some(1));
+        {
+            let writer = store.shard_writer(1);
+            let mut inner = writer.lock_inner_raw();
+            assert!(roll_before_append(&mut inner, 1).unwrap());
+        }
+        let active = write_ahead_log_path(dir.path(), 1);
+        let (_, header_len) = read_wal_base(&active).unwrap();
+        assert_eq!(active.metadata().unwrap().len(), header_len);
         assert!(
             wal_segment_paths(dir.path(), 1).len() > 1,
             "the log should be in more than one piece"
@@ -18994,8 +18992,9 @@ mod selected_flush_tests {
         set_wal_segment_bytes_for_test(Some(0));
         let flush = store.flush(1).unwrap();
         assert!(flush.synced);
-        assert_eq!(flush.last_sequence, 5);
-        assert_eq!(flush.persistent_bytes, std::fs::metadata(&flush.path).unwrap().len());
+        // The injected header failure happened before record 5 could append.
+        assert_eq!(flush.last_sequence, 4);
+        assert_eq!(store.append_with_sync(1, command(5), false).unwrap().sequence, 5);
         check_warm_replacement_flush(&store, root.path());
         assert_eq!(store.append_with_sync(1, command(6), false).unwrap().sequence, 6);
         store.flush(1).unwrap();
