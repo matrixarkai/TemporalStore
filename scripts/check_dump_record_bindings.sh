@@ -8,12 +8,14 @@ mkdir -p "$out"
 tests=(
   wal::packed_frames::dump_projection_tests::projection_reuses_the_payload_allocation_and_restores_every_transport_byte
   wal::packed_frames::dump_projection_tests::an_unpacked_projection_borrows_its_original_bytes
+  wal::packed_frames::dump_projection_tests::unpacked_frame_visits_reuse_the_supplied_allocation_and_keep_exact_bytes
   wal::packed_frames::dump_projection_tests::projection_refuses_changed_transport_headers_and_footers
   wal::packed_frames::dump_projection_tests::projection_refuses_truncated_and_extra_transport_bytes
   wal::packed_frames::dump_projection_tests::binding_decode_keeps_staged_bytes_in_the_projected_frame
   wal::packed_frames::dump_projection_tests::binding_projection_still_rejects_an_inner_checksum_failure
   wal::packed_frames::dump_projection_tests::projection_refuses_a_second_transport_envelope
   wal::frame_visit_tests::adjacent_frame_reads_reuse_one_block_buffer_for_actual_file_reads
+  wal::frame_visit_tests::nearby_sparse_frames_reuse_already_prefetched_bytes
   wal::frame_visit_tests::sparse_frame_reads_seek_without_scanning_the_gaps
   wal::frame_visit_tests::buffered_prefetch_stays_inside_the_captured_extent_while_the_writer_grows_it
   wal::frame_visit_tests::a_truncated_captured_file_is_not_a_successful_buffered_visit
@@ -53,6 +55,7 @@ tests=(
   engine::dump_wal_dependencies::tests::container_selector_inventory_borrows_owner_and_hash_field_bytes
   engine::dump_wal_dependencies::tests::resident_inventory_validation_borrows_captured_owner_names
   engine::dump_wal_dependencies::record_binding_tests::a_single_outcome_does_not_build_address_indexes
+  engine::dump_wal_dependencies::record_binding_tests::a_single_carrier_binding_matches_the_full_address_inventory
   engine::dump_wal_dependencies::record_binding_tests::record_bindings_verify_real_frames_without_export_digests
   engine::dump_wal_dependencies::record_binding_tests::record_bindings_still_refuse_a_replaced_physical_frame
   engine::dump_wal_dependencies::record_binding_tests::committed_image_proof_cannot_use_record_only_verification
@@ -84,7 +87,7 @@ tests=(
   engine::bucket_dump_manifest_methods::wal_inventory_tests::a_completing_dump_reuses_its_verified_whole_image_floor
   engine::bucket_dump_manifest_methods::wal_inventory_tests::an_unproved_physical_dump_keeps_its_image_floor_scan
 )
-[[ ${#tests[@]} -eq 77 ]]
+[[ ${#tests[@]} -eq 80 ]]
 cargo test --locked -r -p temporalstore-rust --features alloc-probe --lib \
   -- --list --color never 2>&1 | tee "$out/list.log"
 for test in "${tests[@]}"; do

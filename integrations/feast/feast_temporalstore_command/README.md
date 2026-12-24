@@ -136,6 +136,10 @@ Public Feast reads populate their final protobuf response columns directly rathe
 than retaining an intermediate feature dictionary per entity and copying a second
 set of response vectors. Duplicate destinations still own independent messages;
 timestamp normalization, missing-value statuses, and view metadata are preserved.
+Ordered streamed projections assemble small values in bounded 4 KiB column frames,
+avoiding a Python protobuf wrapper lookup and parser call for each cell. Reordered
+or repeated destinations use indexed slots when needed; large values retain their
+ordinary parser path. Frame decode failures still roll back the whole response.
 The common bounded binary request path also sizes its initial encoding arena to
 the estimated request size, capped at 256 KiB. The encoder can grow when needed,
 and the existing encoded-byte limit remains enforced. These changes reduce
@@ -485,6 +489,17 @@ records its name; reports marked `void` must not support performance claims.
 `query_feature_aggregates` sends many windows through bounded ordered batches.
 Each batch prepares the feature-type lookup and versioned view name once;
 window bounds, feature types, and aggregate names are still validated per query.
+The provider can encode a common history key or time window once per protobuf
+batch. When both keys and windows repeat, it can send each distinct key and
+window once and preserve query order with pairs of indexes. Direct gRPC and
+metadata-routed reads use `BatchFeatureAggregate`. Across shards, the client
+sends each owner its compact projection and restores the original query order.
+Direct HTTP uses
+`/batch_feature_aggregate_protobuf`. Older datanodes and batches that do not
+fit a compact form use the regular protobuf batch route.
+For successful compact batches, updated datanodes can send the ordered signed
+integer results as one packed Protobuf field. Older datanodes and batches with
+errors return the per-command responses.
 Current serving nodes evaluate `last` backward from the selected window's end,
 stopping at the first readable point. A count cap still selects the earliest
 points in the window, and a readable nonnumeric last value still returns zero.
@@ -650,7 +665,7 @@ With synchronous storage, a successful response still waits for the batch's WAL
 barrier. Under default recovery, packed frames below 8 KiB can remain WAL-backed
 under WAL retention instead of being written immediately to a block slab and a
 served-index delta. Cache eviction resolves these frames through retained WAL
-records. Larger frames use physical storage; legacy recovery and explicit
+records. Larger frames use physical storage; explicit
 physical-storage quotas keep the physical write path. No timestamp-ordering
 check or synchronous acknowledgement barrier is disabled.
 

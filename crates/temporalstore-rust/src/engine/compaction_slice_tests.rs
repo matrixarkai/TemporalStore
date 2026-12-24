@@ -1166,17 +1166,20 @@ fn finishing_a_pass_recomputes_expiry_minima_without_rebuilding_object_lists() {
     engine.compact_shard_blocks_draining_sliced(1, drain, 8).unwrap();
     let finished = super::super::now_ms();
     assert_eq!(super::super::storage_bucket_internals::bucket_visit_sites::snapshot().0, 0);
-    engine.shards.with_state_mut(1, |owner_state| {
-        let shard = owner_state.as_deref().unwrap();
-        let mut checked = 0;
-        for bucket in shard.bucket_index.bucket_map.values() {
-            if bucket.block_index.is_empty() { continue; }
-            let ttl = bucket.ttl_ms.ms().expect("publication must compute a numeric TTL");
-            assert!((DEADLINE - finished..=DEADLINE - started).contains(&ttl));
-            checked += 1;
+    // Off-guard publication refreshes the captured index. Inspect it before reopening,
+    // since recovery also recomputes the TTL.
+    let published = std::fs::read(engine.index_path(1)).unwrap();
+    let shard = super::super::decode_index_bytes(&published).unwrap();
+    let mut checked = 0;
+    for bucket in shard.bucket_index.bucket_map.values() {
+        if bucket.block_index.is_empty() {
+            continue;
         }
-        assert!(checked > 0);
-    });
+        let ttl = bucket.ttl_ms.ms().expect("publication must compute a numeric TTL");
+        assert!((DEADLINE - finished..=DEADLINE - started).contains(&ttl));
+        checked += 1;
+    }
+    assert!(checked > 0);
     assert_every_key_reads(&engine, &expected, "after expiring publication");
     drop(engine);
     let reopened = open(dir.path());
@@ -1288,7 +1291,11 @@ fn a_writer_waits_less_for_a_sliced_pass_than_for_a_whole_round() {
             if sliced {
                 engine.compact_shard_blocks_draining_sliced(1, drain.clone(), 32).unwrap();
             } else {
-                engine.compact_shard_blocks_draining_background(1, drain.clone()).unwrap();
+                // THE WHOLE ROUND ITSELF. `compact_shard_blocks_draining_background` is a sliced
+                // pass now (every compaction entry point runs one, #3730 and #3737), so timing it
+                // here compared two slice sizes of the same pass and the longest waits came out
+                // equal. The round that holds the shard guard across its block IO is this one.
+                engine.compact_shard_blocks_relocating(1, u64::MAX, usize::MAX, Some(drain.clone())).unwrap();
             }
         });
         eprintln!("STALL sliced={sliced} {stall:?}");

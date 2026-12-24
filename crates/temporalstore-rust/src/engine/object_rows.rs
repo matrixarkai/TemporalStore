@@ -647,7 +647,7 @@ mod tests {
     }
 
     #[test]
-    fn real_feature_batch_preserves_payload_and_the_seven_route_bound() {
+    fn real_feature_batch_preserves_payload_and_the_six_route_bound() {
         use crate::engine::TemporalEngine;
         use crate::types::{Command, CommandResponse, ExecuteRequest, FeaturePoint};
         let dir = tempfile::tempdir().unwrap();
@@ -666,8 +666,8 @@ mod tests {
         let routes = crate::engine::hashing::routing_bucket_derivations();
         let identities = crate::engine::hashing::object_id_derivations();
         assert!(stored.status.ok, "{:?}", stored.status);
-        assert_eq!(routes, (7, 7 * key.len() as u64));
-        assert_eq!(identities, (5, 5 * ("feature".len() + key.len()) as u64));
+        assert_eq!(routes, (6, 6 * key.len() as u64));
+        assert_eq!(identities, (3, 3 * ("feature".len() + key.len()) as u64));
         engine.shards.with_state(1, |shard| assert!(shard.unwrap().strings().is_empty()));
         let read = engine.execute(ExecuteRequest {
             shard_id: 1, command: Command::FeatureQuery {

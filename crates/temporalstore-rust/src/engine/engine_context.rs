@@ -77,6 +77,26 @@ pub(super) fn context_index_key(
     format!("ctxidx:{tenant_hash}:{index_name}:{index_value_hash}:{scope_hash}")
 }
 
+/// The compact, time-bucketed index key: one series per bucket instead of one series for the
+/// whole index. `time_bucket_ms == 0` is the untagged series above, byte-for-byte what every
+/// record written before this existed used -- so an old key is never renamed by this field
+/// existing.
+pub(super) fn context_index_bucketed_key(
+    tenant_hash: u64,
+    index_name: &str,
+    index_value_hash: u64,
+    scope_hash: u64,
+    time_bucket_ms: u64,
+) -> String {
+    if time_bucket_ms == 0 {
+        context_index_key(tenant_hash, index_name, index_value_hash, scope_hash)
+    } else {
+        format!(
+            "ctxidx2:{tenant_hash}:{index_name}:{index_value_hash}:{scope_hash}:{time_bucket_ms}"
+        )
+    }
+}
+
 pub(super) fn context_index_disabled(
     indexes: &ContextExtractedEventIndexes,
     index: InternalContextIndex,
@@ -371,9 +391,10 @@ pub(super) fn context_timeline_end(timestamp_ms: u64) -> u64 {
 }
 
 pub(super) fn context_limit(limit: Option<usize>) -> usize {
+    // A limit of zero asks for nothing in particular, which is the default, not one row.
     limit
+        .filter(|limit| *limit != 0)
         .unwrap_or(CONTEXT_DEFAULT_LIMIT)
-        .max(1)
         .min(CONTEXT_MAX_LIMIT)
 }
 
@@ -531,6 +552,21 @@ pub(super) fn validate_context_limit(limit: Option<usize>) -> Result<(), Status>
     }
 }
 
+/// How many ids one batch command may name: the same bound a `limit` has. A command is one
+/// shard-lock hold, so the number of lookups it makes is the length of its list; the contexts that
+/// chunk their own batches already stay at this size, and a larger list is refused whole rather
+/// than truncated, because an answer for a prefix of what was asked is a wrong answer.
+pub(super) fn validate_context_id_count(name: &'static str, count: usize) -> Result<(), Status> {
+    if count <= CONTEXT_MAX_LIMIT {
+        Ok(())
+    } else {
+        Err(Status::error(
+            "invalid_argument",
+            format!("{name} exceeds maximum"),
+        ))
+    }
+}
+
 pub(super) fn validate_context_range(start_time_ms: u64, end_time_ms: u64) -> Result<(), Status> {
     if end_time_ms > start_time_ms {
         validate_context_timestamp(start_time_ms)?;
@@ -582,6 +618,8 @@ pub(super) fn validate_context_node(node: &ContextNode) -> Result<(), Status> {
         CONTEXT_MAX_CANONICAL_NAME_BYTES,
     )?;
     validate_context_byte_len("l0", node.l0.len(), CONTEXT_MAX_L0_BYTES)?;
+    validate_context_optional_vector("vector", &node.vector)?;
+    validate_context_optional_vector("summary_vector", &node.summary_vector)?;
     validate_context_byte_len("l1_ref", node.l1_ref.len(), CONTEXT_MAX_REF_BYTES)?;
     validate_context_byte_len(
         "raw_metadata_ref",
@@ -617,6 +655,7 @@ pub(super) fn validate_context_event(event: &ContextEvent) -> Result<(), Status>
     validate_context_score("confidence", event.confidence)?;
     validate_context_score("importance", event.importance)?;
     validate_context_byte_len("text", event.text.len(), CONTEXT_MAX_EVENT_TEXT_BYTES)?;
+    validate_context_optional_vector("vector", &event.vector)?;
     #[allow(deprecated)]
     validate_context_byte_len("source_ref", event.source_ref.len(), CONTEXT_MAX_REF_BYTES)?;
     #[allow(deprecated)]
@@ -700,6 +739,9 @@ pub(super) fn validate_context_extracted_indexes(
         validate_context_timestamp(indexes.event_time_bucket_ms)?;
     }
     if !context_index_disabled(indexes, InternalContextIndex::Entity) {
+        if indexes.entity_hashes.len() > CONTEXT_MAX_FILTER_VALUES {
+            return Err(Status::error("invalid_argument", "too many entity_hashes"));
+        }
         for entity_hash in &indexes.entity_hashes {
             validate_context_required(*entity_hash != 0, "entity_hashes cannot contain zero")?;
         }
@@ -789,6 +831,7 @@ pub(super) fn validate_context_entity(entity: &ContextEntity) -> Result<(), Stat
             "source_event_hashes exceeds maximum",
         ));
     }
+    validate_context_optional_vector("vector", &entity.vector)?;
     Ok(())
 }
 
@@ -821,6 +864,20 @@ pub(super) fn validate_context_embedding_vector(
     }
 }
 
+/// A vector a record MAY carry: absent is fine, present must be a real embedding. The same
+/// bound `validate_context_embedding_vector` puts on a query vector (1..=4096 finite values), so
+/// a vector the store accepts is always one the scorer can read.
+pub(super) fn validate_context_optional_vector(
+    name: &'static str,
+    vector: &[f32],
+) -> Result<(), Status> {
+    if vector.is_empty() {
+        Ok(())
+    } else {
+        validate_context_embedding_vector(name, vector)
+    }
+}
+
 pub(super) fn validate_context_summary(summary: &ContextSummary) -> Result<(), Status> {
     validate_context_required(
         summary.node_hash != 0 && summary.level != 0 && summary.valid_from_ms != 0,
@@ -831,7 +888,8 @@ pub(super) fn validate_context_summary(summary: &ContextSummary) -> Result<(), S
         "summary text",
         summary.text.len(),
         CONTEXT_MAX_SUMMARY_BYTES,
-    )
+    )?;
+    validate_context_optional_vector("vector", &summary.vector)
 }
 
 pub(super) fn validate_context_compression_event(
@@ -852,6 +910,50 @@ pub(super) fn validate_context_compression_event(
         event.summary.len(),
         CONTEXT_MAX_SUMMARY_BYTES,
     )
+}
+
+/// Child records decoded by the loaders below, for a test that asks how many a read decoded.
+#[cfg(test)]
+pub(crate) static CONTEXT_CHILD_DECODES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// The NEWEST `limit` children of a parent in time order (oldest of them first), and how many the
+/// parent holds in all. Walks the series from its newest end and stops after `limit` decodes, so a
+/// parent with a hundred thousand children costs `limit` record reads for a question that wants
+/// ten, where `load_context_children` decoded every one of them to keep the last ten.
+pub(super) fn load_newest_context_children(
+    cache: &MultiLayerCache,
+    block_store: &BlockStore,
+    shard_id: ShardId,
+    shard: &ShardState,
+    object_key: &str,
+    limit: usize,
+) -> (Vec<ContextChildRef>, usize) {
+    let routing_bucket = shard_block_routing_bucket(shard, object_key);
+    let Some(series) = shard.context_children().get(object_key) else {
+        return (Vec::new(), 0);
+    };
+    let total = series.len();
+    let mut newest: Vec<ContextChildRef> = series
+        .range(0..u64::MAX)
+        .rev()
+        .filter_map(|(timeline_key, address)| {
+            #[cfg(test)]
+            CONTEXT_CHILD_DECODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            read_context_value::<ContextChildRef>(
+                cache,
+                block_store,
+                shard_id,
+                timeline_key,
+                address,
+                BlockIdentity::of(shard_id, "context_child", object_key, None),
+                routing_bucket,
+            )
+        })
+        .take(limit)
+        .collect();
+    newest.reverse();
+    (newest, total)
 }
 
 pub(super) fn load_context_children(
@@ -1161,11 +1263,10 @@ pub(super) fn load_latest_context_summary(
     object_key: &str,
     as_of_ms: u64,
 ) -> Option<ContextSummary> {
-    load_context_summaries(
-        cache, block_store, shard_id, shard, object_key, as_of_ms, None,
-    )
-    .into_iter()
-    .max_by_key(|summary| summary.valid_from_ms)
+    // THE NEWEST ENTRY, NOT THE LARGEST OF THE FIRST HUNDRED. The load this used to call is
+    // bounded to the first `context_limit` entries in time order, so once a node held more
+    // versions than that the "latest" it picked was the last one inside the bound.
+    load_newest_context_summary(cache, block_store, shard_id, shard, object_key, as_of_ms)
 }
 
 pub(super) fn load_context_compression_events(
@@ -1290,8 +1391,16 @@ pub(super) fn traverse_context_tree(
         let mut scored_layer = Vec::new();
         for parent in &frontier {
             let child_key = context_child_key(tenant_hash, parent.node_hash);
-            let mut children =
-                load_context_children(cache, block_store, shard_id, shard, &child_key);
+            // ONLY THE NEWEST `child_limit` ARE READ: the cut below keeps exactly those, so the
+            // rest need not be decoded to be counted -- the series already knows how many it holds.
+            let (mut children, held) = load_newest_context_children(
+                cache,
+                block_store,
+                shard_id,
+                shard,
+                &child_key,
+                child_limit,
+            );
             // NEWEST first, not oldest. This cut happens BEFORE any scoring, so whatever it
             // drops is unreachable by any query however well it matches -- and it used to sort
             // ascending, which kept the oldest children and made the most recently ingested the
@@ -1309,7 +1418,7 @@ pub(super) fn traverse_context_tree(
                     child_ref.child_hash,
                 )
             });
-            let considered = children.len();
+            let considered = held.max(children.len());
             children.truncate(child_limit);
             if considered > child_limit {
                 children_dropped_before_scoring += considered - child_limit;

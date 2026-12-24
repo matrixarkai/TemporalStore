@@ -187,6 +187,7 @@ fn captured_dump_preserves_growth_after_its_image_and_recovers_every_tail_value(
             execute(
                 &restored,
                 Command::ControlStateQuery {
+                    with_detail: false,
                     key: "counter".into(),
                     start_ms: 0,
                     end_ms: 3,

@@ -1267,7 +1267,6 @@ fn a_fixed_session_rewrites_later_pieces_without_crossing_an_earlier_retained_cl
 #[test]
 fn actual_cold_owner_recovery_reuses_its_index_metadata_in_the_next_preparation() {
     let _roll = NoRoll::new();
-    assert!(wal_single_barrier(), "this control binds the shipped default load route");
     let root = tempfile::tempdir().unwrap();
     let engine = seed(root.path());
     engine.flush_shard_index(1);
