@@ -9,6 +9,7 @@ from temporalstore import Receipt, Runtime, Service
 class RuntimeTests(unittest.TestCase):
     def setUp(self):
         self.runtime = Runtime(app, ["a", "b"], initial=2)
+        self.addCleanup(self.runtime.close)
 
     def reserve(self, request, tenant="a", key="sku"):
         return self.runtime.call("/reserve", tenant, key, request)
@@ -28,6 +29,33 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(sum(r.status == 200 for r in results), 2)
         self.assertEqual(results.count(Receipt(409, 0)), 28)
         self.assertEqual(len(self.runtime.outbox), 2)
+
+    def test_native_failure_leaves_record_unchanged(self):
+        service = Service("batch")
+
+        @service.post("/change")
+        def change(ctx, key, request_id):
+            ctx.authorize_tenant()
+            with ctx.atomic(key=key, dedup=request_id) as tx:
+                if request_id == "overflow":
+                    tx.put(2**63 - 1)
+                    tx.increment(1)
+                elif request_id == "conflict":
+                    tx.put(3)
+                    tx.reserve(4)
+                else:
+                    tx.increment(1)
+                tx.emit("changed")
+                return tx.receipt()
+
+        with Runtime(service, ["a"], initial=10) as runtime:
+            with self.assertRaisesRegex(RuntimeError, "overflow"):
+                runtime.call("/change", "a", "sku", "overflow")
+            denied = runtime.call("/change", "a", "sku", "conflict")
+            self.assertEqual(denied, Receipt(409, 10))
+            self.assertEqual(runtime.call("/change", "a", "sku", "next").value, 11)
+            self.assertEqual(runtime.call("/change", "a", "sku", "conflict"), denied)
+            self.assertEqual(len(runtime.outbox), 1)
 
     def test_invalid_requests(self):
         with self.assertRaises(PermissionError):
@@ -54,6 +82,7 @@ class RuntimeTests(unittest.TestCase):
                 return tx.receipt()
 
         runtime = Runtime(service, ["a"])
+        self.addCleanup(runtime.close)
         with self.assertRaises(RuntimeError):
             runtime.call("/write", "a", "k", "fail")
         self.assertFalse(runtime.outbox)

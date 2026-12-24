@@ -1,6 +1,6 @@
 # TemporalStore Distributed Services
 
-Build tenant-aware services over TemporalStore. This directory is the home of the general service platform inside TemporalStore and can be copied into a standalone repository.
+Build tenant-aware services over TemporalStore. This directory is the home of the general service platform inside TemporalStore and currently builds against the engine in this workspace.
 
 ## Run Studio
 
@@ -14,21 +14,50 @@ The prototype stores draft settings in browser storage when available. Test reco
 
 - This directory owns Studio, the service definition and future runtime adapters, deployment controller and service examples.
 - TemporalStore owns consensus, shard placement, replication, shared storage and the core KV APIs.
-- Keep platform-specific code here. Use versioned client interfaces across the boundary. Avoid relative imports from the parent workspace.
+- Keep platform-specific code here. The runtime Cargo manifest is the only path dependency on the parent engine. Replace it with a versioned dependency before extraction.
 
 See the [implementation and extraction plan](docs/architecture.md).
 
-## Run a service locally
+## Run a single-node service
 
-From this directory with Python 3.10 or newer, run the following. No dependencies are needed.
+Use Python 3.10+ and the repository Rust build prerequisites on Linux or WSL (including a C++ compiler, CMake, libclang and protobuf). Run both steps in the same environment from this directory.
 
 ```sh
-python inventory.py
-python -m unittest -v test_runtime
+cargo build --locked -p temporal-service-local
+python3 inventory.py
+python3 -m unittest -v test_runtime
 ```
 
-[Inventory](inventory.py) uses the decorator and transaction syntax shown in Studio. To try a different quantity, edit tx.reserve(1) in the example and rerun it. Studio and the Python process have separate state. Only run trusted Python code.
+For a release build or custom target directory, set TEMPORAL_SERVICE_BIN to the absolute executable path. The default is the workspace target/debug/temporal-service-local binary.
 
-The [runtime](temporalstore.py) calls handlers directly with a context, key and request ID. It serializes calls under one lock. State belongs to a tenant and key within one runtime. Retries replay the original receipt for the same route, tenant, key and request ID, including a rejected reservation. Use a new ID for new work. Events accumulate in a list for inspection. Restarting discards everything.
+[Inventory](inventory.py) uses the same decorator and transaction syntax as Studio. The example prints values 9, 9, 8 and 9. The repeated request returns the original receipt, and the last request uses a different tenant. Change tx.reserve(1) to experiment. Studio is a separate simulation.
 
-This first version has no network listener, authentication, persistent storage, quota enforcement, event delivery or cluster connection. The tenant allowlist is a local test fixture. Receipts and events have no eviction policy.
+### Execution boundary
+
+- [Python](temporalstore.py) runs trusted handler code on each call and records an ordered list of integer operations. Keep handlers free of external side effects because retries rebuild the plan. The context manager closes the child process on exit.
+- [Rust](runtime/src/main.rs) receives newline-delimited JSON over private process pipes. One process owns one TemporalEngine shard. It checks tenant membership, loads a record with StringGet, evaluates reserve, put and checked increment, then commits state and receipts together with StringSet.
+- Each tenant and key pair shares state across routes. A route and request ID identify a retry within that pair. Success and insufficient-stock receipts replay until shutdown. Invalid plans and arithmetic errors do not commit. The Python outbox is a local inspection list, with no delivery guarantee.
+
+This is a local demo. It serializes operations in a single writer loop. No other writer may share the shard. Temporary storage, receipts and events are discarded on exit. Receipts grow with request count and rewrite the record each time. The tenant allowlist assumes trusted input. Authentication, quotas, persistent recovery, network serving and Raft are outside this version.
+
+## Cell Window Reducer example
+
+Open [Studio ranking](studio/cells.html) for an offline preview. To populate the view from Rust, run these commands here after the build above.
+
+```sh
+python3 cell_window.py
+python3 -m unittest -v test_window
+python3 export_cells.py
+```
+
+Open the generated cell-ranking.html. It holds native rankings for two tenants, three windows and two scores. Its placement diagram is illustrative. No cluster is contacted.
+
+The [Python example](cell_window.py) follows the [engine walkthrough](../docs/WINDOW_REDUCE_WORKED_EXAMPLE.md). For user 42 on channel 3 of kind 2, each item has two summed lanes, impressions and clicks. The service, tenant, user, channel and kind form a single logical key. Both writes for item 2 use the exact same millisecond, so the engine merges 60 + 40 impressions and 50 + 30 clicks. Appends are additive and do not deduplicate retries.
+
+- At 25 seconds only item 3 remains.
+- At 60 seconds the engine integer ratio ranks item 1 first. Fractional ratios truncate to zero and tie by member ID. Wilson rewards the larger sample and ranks item 2 first.
+- At 900 seconds another 1,000 impressions without a click enter item 1's denominator.
+
+### From local to distributed
+
+The working path uses a single owner and shard 1. The three-node Studio preview illustrates a possible deployment with 12 logical shards and three replicas each. Its example hash is independent of production routing. In a cluster, route the entire key via the proxy and current metadata, write through its Raft leader, and read a single authoritative ranking. Never sum replicas. Add shard capacity for more independent keys. Splitting a single hot key requires a separate aggregation design that merges counters before ranking, since combining top-K scores can lose candidates.

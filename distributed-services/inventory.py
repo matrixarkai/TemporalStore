@@ -14,7 +14,7 @@ def handle(ctx, sku, request_id):
 
 
 if __name__ == "__main__":
-    runtime = Runtime(app, ["acme", "orbit"], initial=10)
-    for tenant, request in [("acme", "a"), ("acme", "a"), ("acme", "b"), ("orbit", "a")]:
-        print(tenant, request, runtime.call("/reserve", tenant, "sku-42", request))
-    print("Events:", runtime.outbox)
+    with Runtime(app, ["acme", "orbit"], initial=10) as runtime:
+        for tenant, request in [("acme", "a"), ("acme", "a"), ("acme", "b"), ("orbit", "a")]:
+            print(tenant, request, runtime.call("/reserve", tenant, "sku-42", request))
+        print("Events:", runtime.outbox)
