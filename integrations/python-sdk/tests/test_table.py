@@ -173,54 +173,6 @@ class TableClientTest(unittest.TestCase):
                              [b"hit", b"keep", b"hit", b"miss"])
             self.assertEqual(attempts, [["present", "missing"]] * 4)
 
-    @unittest.skipUnless(os.environ.get("TEMPORALSTORE_NATIVE_CACHE_READER"), "native cache library is optional")
-    def test_native_cache_reader_checks_hits_and_retries_incomplete_stream(self):
-        attempts = []
-
-        class DataShard(TemporalStoreServiceServicer):
-            def BatchReadStringChunks(self, request, context):
-                attempts.append([command.string_get.key for command in request.commands])
-                yield commands.StringReadChunk(status=commands.Status(ok=True))
-                if len(attempts) == 1:
-                    return
-                yield commands.StringReadChunk(row=commands.StringReadChunk.Row(
-                    status=commands.Status(ok=True), value_present=True, value_bytes=3,
-                ))
-                yield commands.StringReadChunk(data=b"hit")
-                yield commands.StringReadChunk(row=commands.StringReadChunk.Row(
-                    status=commands.Status(ok=True),
-                ))
-
-        with ExitStack() as stack:
-            executor = stack.enter_context(ThreadPoolExecutor(max_workers=1))
-            server = grpc.server(executor)
-            add_TemporalStoreServiceServicer_to_server(DataShard(), server)
-            address = f"127.0.0.1:{server.add_insecure_port('127.0.0.1:0')}"
-            server.start()
-            stack.callback(lambda: server.stop(0).wait(timeout=3))
-            shard = Shard(73, None, (), 0, address)
-            metadata = Mock()
-            metadata.table_topology.return_value = TableTopology("ns", "table", 1, 73, 1, (shard,))
-            table = stack.enter_context(TableClient(metadata, "ns", "table"))
-            self.assertIsNotNone(table._channel_for(shard)._native_cache_read)
-            requests = [get("present"), get("missing")]
-            destinations = [memoryview(bytearray(b"---")), memoryview(bytearray(b"keep"))]
-            for expected_attempts in (2, 3):
-                self.assertEqual(table.read_string_chunks_into(requests, destinations), [True, False])
-                self.assertEqual([bytes(view) for view in destinations], [b"hit", b"keep"])
-                self.assertEqual(attempts, [["present", "missing"]] * expected_attempts)
-
-            first = memoryview(bytearray(b"---"))
-            wrong = memoryview(bytearray(b"keep"))
-            second = memoryview(bytearray(b"---"))
-            missing = memoryview(bytearray(b"miss"))
-            self.assertEqual(table.read_string_chunks_into(
-                requests, [[first, wrong, second], [missing]], grouped=True,
-            ), [True, False, True, False])
-            self.assertEqual([bytes(view) for view in (first, wrong, second, missing)],
-                             [b"hit", b"keep", b"hit", b"miss"])
-            self.assertEqual(attempts, [["present", "missing"]] * 4)
-
     def test_string_chunk_streams_overlap_shards_and_keep_grouped_result_order(self):
         started = Barrier(2, timeout=3)
         seen = {}

@@ -26,7 +26,7 @@ fn blocks(count: usize) -> Vec<StagedBlock> {
     (0..count).map(|index| StagedBlock {
         object_id: index as u64 + 1000,
         element_name: None,
-        bytes: vec![index as u8; 1024].into(),
+        bytes: vec![index as u8; 1024],
     }).collect()
 }
 
@@ -120,7 +120,7 @@ fn carried_reads_reuse_one_decoded_batch_and_select_new_record_positions() {
         assert!(Arc::ptr_eq(&cached, &cached_record(&wal, 1, log_id).unwrap()));
     }
     assert_eq!(wal.stats(1).bytes_read, after);
-    let next = vec![StagedBlock { object_id: 1000, element_name: None, bytes: vec![9; 2048].into() }];
+    let next = vec![StagedBlock { object_id: 1000, element_name: None, bytes: vec![9; 2048] }];
     let (record, next_id) = wal.append_with_sync_staged(1, marker(), true, next.clone()).unwrap();
     register_record(&engine.block_store, 1, &next, next_id, record.sequence, &wal);
     assert_eq!(read_block(&engine.block_store, 1, 1000, None), Some(vec![9; 2048]));
@@ -146,7 +146,7 @@ fn indexed_carried_reads_select_without_retaining_decoded_batches() {
                    Some(vec![index as u8; 1024]));
         assert!(cached_record(&wal, 1, log_id).is_none());
     }
-    let next = vec![StagedBlock { object_id: 1000, element_name: None, bytes: vec![9; 2048].into() }];
+    let next = vec![StagedBlock { object_id: 1000, element_name: None, bytes: vec![9; 2048] }];
     let (record, next_id) = wal.append_with_sync_staged(1, marker(), true, next.clone()).unwrap();
     register_record(&engine.block_store, 1, &next, next_id, record.sequence, &wal);
     assert_eq!(read_block(&engine.block_store, 1, 1000, None), Some(vec![9; 2048]));
