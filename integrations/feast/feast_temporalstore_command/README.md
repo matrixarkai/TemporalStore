@@ -136,6 +136,14 @@ Public Feast reads populate their final protobuf response columns directly rathe
 than retaining an intermediate feature dictionary per entity and copying a second
 set of response vectors. Duplicate destinations still own independent messages;
 timestamp normalization, missing-value statuses, and view metadata are preserved.
+The provider's `online_read` and the public projection builder each reuse up
+to 64 decoded timestamp encodings within a batch or projection. In two local
+`get_online_features` runs with 2,048 rows, two integer features, and four
+interleaved timestamps, median latency fell by 14–16% over HTTP and 11–12%
+over gRPC. With a distinct timestamp per row, HTTP median latency rose by
+1.6–4.1% and gRPC median was nearly unchanged. Peak Python allocation for
+the public projection was flat in these runs.
+
 Ordered streamed projections assemble small values in bounded 4 KiB column frames,
 avoiding a Python protobuf wrapper lookup and parser call for each cell. Reordered
 or repeated destinations use indexed slots when needed; large values retain their
