@@ -205,6 +205,12 @@ path, and their write latency also depends on the configured persistence policy.
 Warm-load measurements describe successful reads from a seeded cache. Measure
 restart and replay separately if recovery latency matters.
 
+When testing cross-shard gRPC reads, record the number of distinct datanode
+owners as well as the batch size. Seed keys on each owner and alternate ordinary
+and streamed loads over the same keys and destination sizes. Use
+`TEMPORALSTORE_STREAM_CACHE_LOADS=1` to exercise the streamed path, and verify
+exact readback across owners before comparing p50 and p95.
+
 ### Raft write sizing
 
 For Raft-backed tables, size the replication and apply budgets on every
