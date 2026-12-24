@@ -32,15 +32,19 @@ def _append_empty_values(vector, count, fallback):
         vector.values.extend(fallback)
         return
 
+    _merge_empty_values(vector.MergeFromString, count)
+
+
+def _merge_empty_values(merge, count):
     # A zero-length embedded message is an explicit empty value in this column.
     entries_per_buffer = _VALUE_WIRE_BUDGET // len(_EMPTY_VALUE_FIELD)
     full, remainder = divmod(count, entries_per_buffer)
     if full:
         wire = _EMPTY_VALUE_FIELD * entries_per_buffer
         for _ in range(full):
-            vector.MergeFromString(wire)
+            merge(wire)
     if remainder:
-        vector.MergeFromString(_EMPTY_VALUE_FIELD * remainder)
+        merge(_EMPTY_VALUE_FIELD * remainder)
 
 
 def _append_batched_values(vector, rows, position):
@@ -127,7 +131,9 @@ class _StreamedValues:
     def finish(self):
         self.flush()
         remaining = self.size - len(self.values)
-        if remaining:
+        if remaining >= _BATCHED_VALUE_ROWS:
+            _merge_empty_values(self.merge, remaining)
+        elif remaining:
             self.values.extend([ValueProto()] * remaining)
 
 
