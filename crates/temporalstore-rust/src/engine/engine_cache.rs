@@ -192,10 +192,6 @@ impl EngineCache {
         self.for_key(&key).put(key, value)
     }
 
-    pub fn put_memory_only_bytes(&self, key: CacheKey, value: bytes::Bytes) {
-        self.for_key(&key).put_memory_only_bytes(key, value);
-    }
-
     pub fn put_memory_only(&self, key: CacheKey, value: Vec<u8>) {
         self.for_key(&key).put_memory_only(key, value);
     }
