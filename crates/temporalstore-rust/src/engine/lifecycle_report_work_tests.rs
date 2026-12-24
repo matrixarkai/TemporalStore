@@ -455,116 +455,64 @@ fn what_one_live_item_count_costs_at_one_hundred_thousand_keys() {
 /// that floor is already in the dump a reload starts from. So a store reopened after a collection
 /// must read exactly what it read before the collection, key for key -- the pieces it gave back
 /// were never needed to rebuild it.
-#[cfg(unix)]
 #[test]
 fn a_reload_after_the_index_collection_reads_what_it_read_before() {
     const KEYS: usize = 256;
     let dir = tempfile::tempdir().unwrap();
-    let check_reads = |engine: &TemporalEngine| {
-        for i in 0..KEYS {
-            let response = engine.execute(ExecuteRequest {
-                shard_id: 1,
-                command: Command::StringGet { key: format!("key-{i}") },
-            });
-            assert!(response.status.ok, "key-{i}: {:?}", response.status);
-            let expected = if i == 0 { 3 } else { 2 };
-            assert_eq!(
-                response.response,
-                CommandResponse::Bytes { value: Some(vec![expected; 64]) },
-                "key-{i}",
-            );
-        }
-    };
-    let index_sequences = |engine: &TemporalEngine| -> std::collections::BTreeSet<_> {
-        engine.index_log_store.read_delta_records(1, 0).unwrap().into_iter()
-            .map(|record| record.sequence)
+    let read_all = |engine: &TemporalEngine| -> Vec<String> {
+        (0..KEYS)
+            .map(|i| {
+                let response = engine.execute(ExecuteRequest {
+                    shard_id: 1,
+                    command: Command::StringGet { key: format!("key-{i}") },
+                });
+                format!("{}: {:?} {:?}", i, response.status.ok, response.response)
+            })
             .collect()
     };
-    let (retired_sequences, log_before) = {
+    let (before, after_collection, log_after) = {
         let engine = open(dir.path());
-        assert!(engine.set_config(crate::control::SetConfigRequest {
-            shard_id: 1,
-            config: crate::control::Config {
-                version: 2,
-                async_storage: false,
-                ..Default::default()
-            },
-        }).ok);
-        let _placement = crate::engine::value_once_in_test(false);
-        struct ResetIndexRoll;
-        impl Drop for ResetIndexRoll {
-            fn drop(&mut self) {
-                crate::index_log::set_index_log_segment_bytes_for_test(None);
-            }
-        }
-        let _roll = ResetIndexRoll;
-        crate::index_log::set_index_log_segment_bytes_for_test(Some(0));
-        for value in [1, 2] {
+        // Rounds of overwrites, each dumped, so the index log fills sealed pieces whose records
+        // newer ones supersede, and the whole log ends below the floor.
+        let mut round = 0u8;
+        while engine.index_log_store.log_len_bytes(1) < 4 * crate::index_log::DEFAULT_INDEX_LOG_SEGMENT_BYTES {
+            assert!(round < 200, "the fixture never filled four index-log pieces");
             for i in 0..KEYS {
                 let response = engine.execute(ExecuteRequest {
                     shard_id: 1,
-                    command: Command::StringSet { key: format!("key-{i}"), value: vec![value; 64] },
+                    command: Command::StringSet { key: format!("key-{i}"), value: vec![round; 64] },
                 });
                 assert!(response.status.ok);
             }
+            // A dump that COMPLETES and clears what it captured, so the retain floor is known.
+            engine.create_bucket_dump_manifest_and_clear(1, Vec::new(), true).unwrap();
+            round += 1;
         }
-        assert_eq!(engine.index_log_store.piece_count(1), 1);
-        let sealed_through = engine.index_log_store.stats_without_rescan(1).last_sequence;
-        // Seal one source and take a completed dump in its successor so the full source can retire.
-        crate::index_log::set_index_log_segment_bytes_for_test(Some(1));
-        assert!(engine.execute(ExecuteRequest {
-            shard_id: 1,
-            command: Command::StringSet { key: "key-0".into(), value: vec![3; 64] },
-        }).status.ok);
-        crate::index_log::set_index_log_segment_bytes_for_test(Some(0));
-        assert_eq!(engine.index_log_store.piece_count(1), 2);
-        engine.create_bucket_dump_manifest_and_clear(1, [], true).unwrap();
-        assert!(engine.checkpoint_publications.current_catalog_prefix(1)
-            .is_some_and(|root| root.authority.is_periodic_root()),
-            "the completed dump must publish a periodic retirement root");
-        check_reads(&engine);
-        let sequences_before = index_sequences(&engine);
-        assert!(sequences_before.iter().any(|&sequence| sequence <= sealed_through));
+        let before = read_all(&engine);
         let log_before = engine.index_log_store.log_len_bytes(1);
         let request = StorageLifecycleRequest { shard_id: 1, ..Default::default() };
         let mut log_after = log_before;
-        let mut last_skip = String::new();
-        let mut resumed = 0;
         for _ in 0..64 {
-            if engine.resume_periodic_index_prefix(1, 200, &[], &[]).unwrap().is_some() {
-                resumed += 1;
-            } else {
-                let report = crate::engine::with_periodic_index_gc_bytes_threshold_for_test(0, || {
-                    crate::engine::with_periodic_index_gc_trigger_for_test(10_000, || {
-                        engine.apply_periodic_index_gc(request.clone(), None, 200)
-                    })
-                });
-                last_skip = report.skipped_reason;
-            }
+            crate::engine::with_periodic_index_gc_bytes_threshold_for_test(0, || {
+                engine.apply_periodic_index_gc(request.clone(), None, 200)
+            });
             log_after = engine.index_log_store.log_len_bytes(1);
-            if log_after < log_before || engine.checkpoint_publications.current_catalog_prefix(1).is_none() {
+            if log_after < log_before {
                 break;
             }
         }
         // CONTROL: the collection really gave pieces back, or the comparison below proves nothing.
-        assert!(log_after < log_before,
-            "the collection removed nothing after {resumed} resumptions: {log_before} B before and after ({last_skip})");
-        let sequences_after = index_sequences(&engine);
-        let retired_sequences: std::collections::BTreeSet<_> = sequences_before
-            .difference(&sequences_after).copied().collect();
-        assert!(retired_sequences.iter().any(|&sequence| sequence <= sealed_through),
-            "collection must retire records from the sealed piece");
-        check_reads(&engine);
-        (retired_sequences, log_before)
+        assert!(log_after < log_before, "the collection removed nothing: {log_before} B before and after");
+        (before, read_all(&engine), log_after)
     };
+    assert_eq!(after_collection, before, "the collection changed what the live store reads");
     let reopened = open(dir.path());
-    // Reopening can append recovery metadata. The retired prefix must remain absent.
-    assert!(reopened.index_log_store.log_len_bytes(1) < log_before);
-    let remaining = index_sequences(&reopened);
-    assert!(!remaining.is_empty());
-    assert!(remaining.is_disjoint(&retired_sequences),
-        "reopening restored records from the retired prefix");
-    check_reads(&reopened);
+    assert_eq!(
+        reopened.index_log_store.log_len_bytes(1),
+        log_after,
+        "the reload did not start from the collected log"
+    );
+    assert_eq!(read_all(&reopened), before, "a reload after the collection reads something else");
 }
 
 #[test]

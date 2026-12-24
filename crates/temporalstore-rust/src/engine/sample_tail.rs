@@ -28,7 +28,8 @@
 //! [`MAX_TAIL_WRITES`] writes and at most `max(`[`MIN_TAIL_CELLS`]`, base cells / 8)` cells as the
 //! requests carried them. A write that would pass a bound is stored whole, which folds the tail.
 
-// Nothing calls into this module until the engine wires it in; the allowance goes with that change.
+// Nothing calls into this module until the engine wires it in, which is not scheduled (see the
+// Status section of the design note); the allowance goes with that change.
 #![allow(dead_code)]
 
 use std::collections::BTreeSet;

@@ -1980,7 +1980,7 @@ fn ingest_external_benchmark_sources(
             first_write_only: false,
             cold_storage: false,
         });
-        commands.push(Command::ContextWriteIndexRef {
+        commands.push(Command::ContextWriteIndexRef { time_bucket_ms: 0,
             tenant_hash,
             index_name: "source".to_string(),
             index_value_hash: stable_hash64(&source.source_id),
@@ -2911,7 +2911,7 @@ fn context_pipeline_commands(extract: &temporalstore_rust::ContextExtractReport)
             first_write_only: false,
             cold_storage: false,
         },
-        Command::ContextWriteIndexRef {
+        Command::ContextWriteIndexRef { time_bucket_ms: 0,
             tenant_hash: 20260616,
             index_name: "source".to_string(),
             index_value_hash: stable_hash64(&extract.source_ref),

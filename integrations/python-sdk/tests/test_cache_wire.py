@@ -260,44 +260,37 @@ def test_wrapped_write_acknowledgement_preserves_the_checked_request(ack_support
             server.stop(0).wait()
 
 
-@pytest.mark.parametrize("reply", ["valid", "unsupported", "missing_status"])
-def test_streamed_http_cache_upload_preserves_fencing_and_reports_transport_errors(monkeypatch, reply):
-    from unittest.mock import MagicMock
-    from temporalstore_sdk import cache_upload
+@pytest.mark.parametrize("supported", [True, False])
+def test_shared_aggregate_preserves_the_request_and_caches_old_server(supported):
+    received = []
 
-    if not hasattr(pb, "CacheInlineHttpUpload"):
-        pytest.skip("streamed cache upload bindings unavailable")
-    connection = Mock()
-    factory = Mock(return_value=connection)
-    monkeypatch.setattr(cache_upload, "HTTPConnection", factory)
-    response = MagicMock()
-    response.__enter__.return_value = response
-    response.status = 404 if reply == "unsupported" else 200
-    expected = pb.BatchExecuteResponse(
-        status=pb.Status(ok=True),
-        responses=[pb.CommandResponse(status=pb.Status(ok=True), count=1)] * 2,
-    )
-    response.read.return_value = expected.SerializeToString() if reply == "valid" else b""
-    connection.getresponse.return_value = response
-    upload = cache_upload.StreamedHttpCacheUpload()
-    commands = [CacheInsert("first", memoryview(b"payload"), 10), CacheInsert("empty", memoryview(b""), None)]
-    try:
-        if reply == "valid":
-            assert upload.upload("127.0.0.1:7000", 5, 0, commands, 1.0) == expected
-        else:
-            with pytest.raises(grpc.RpcError) as error:
-                upload.upload("127.0.0.1:7000", 5, 0, commands, 1.0)
-            code = grpc.StatusCode.UNIMPLEMENTED if reply == "unsupported" else grpc.StatusCode.UNAVAILABLE
-            assert error.value.code() == code
-        connection.putrequest.assert_called_once_with(
-            "POST", "/batch_insert_cache_protobuf", skip_accept_encoding=True,
-        )
-        wire = b"".join(call.args[0] for call in connection.send.call_args_list)
-        sent = pb.CacheInlineHttpUpload.FromString(wire)
-        assert sent.offer.route.shard_id == 5
-        assert sent.offer.route.HasField("load_version") and sent.offer.route.load_version == 0
-        assert [row.insert.key for row in sent.offer.rows] == ["first", "empty"]
-        assert sent.offer.rows[0].insert.ttl_ms == 10
-        assert list(sent.values) == [b"payload", b""]
-    finally:
-        upload.close()
+    class Receiver(TemporalStoreServiceServicer):
+        def BatchFeatureAggregate(self, request, context):
+            received.append(request)
+            if not supported:
+                context.abort(grpc.StatusCode.UNIMPLEMENTED, "old server")
+            return pb.BatchExecuteResponse(
+                status=pb.Status(ok=True),
+                responses=[pb.CommandResponse(status=pb.Status(ok=True), integer=0)],
+            )
+
+    request = pb.SharedFeatureAggregateRequest(shard_id=3, load_version=17, aggregator="sum")
+    request.windows.key = "history"
+    request.windows.windows.add(start_ms=1, end_ms=8, count=0)
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        server = grpc.server(workers)
+        add_TemporalStoreServiceServicer_to_server(Receiver(), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        server.start()
+        try:
+            with CommandClient(f"127.0.0.1:{port}") as client:
+                for _ in range(2):
+                    reply = client.shared_feature_aggregate(request)
+                    if supported:
+                        assert reply.status.ok
+                        assert reply.responses[0].integer == 0
+                    else:
+                        assert reply is None
+            assert received == [request] * (2 if supported else 1)
+        finally:
+            server.stop(0).wait()

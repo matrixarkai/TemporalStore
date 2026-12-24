@@ -5039,8 +5039,8 @@ impl LocalWriteAheadLogStore {
                     file.seek(SeekFrom::Start(physical)).map_err(&read_error)?;
                     #[cfg(test)]
                     let file = FramePayloadReadCounter { file, position: physical };
-                    // Keep one block buffer for this captured file. Adjacent records
-                    // reuse it; a gap discards prefetched bytes and seeks directly.
+                    // Reuse bytes already prefetched from this captured extent. A gap
+                    // beyond the buffer still seeks directly without scanning its bytes.
                     let mut reader = BufReader::with_capacity(WAL_BLOCK_BYTES as usize,
                         std::io::Read::take(file, holds - (log_id - base)));
                     loop {
@@ -5077,6 +5077,13 @@ impl LocalWriteAheadLogStore {
                         }
                         if next != record_end {
                             let buffered = reader.buffer().len();
+                            if let Some(gap) = next.checked_sub(record_end)
+                                .and_then(|gap| usize::try_from(gap).ok())
+                                .filter(|&gap| gap <= buffered)
+                            {
+                                reader.consume(gap);
+                                continue;
+                            }
                             reader.consume(buffered);
                             let bounded = reader.get_mut();
                             bounded.get_mut().seek(SeekFrom::Start(header + (next - base)))
@@ -7918,10 +7925,6 @@ pub fn adaptive_group_commit_hold() -> std::time::Duration {
 
 /// The redundant per-append WAL parent-dir fsync is always skipped -- it is safe once the file
 /// exists, and group commit is unconditional.
-///
-/// This read `!TS_WAL_LEGACY_RECOVERY || group_commit_enabled()`. With group commit always on the
-/// disjunction was already always true, so the legacy-recovery hatch had no effect here even
-/// before the gate was removed.
 fn wal_relaxed_dir_sync() -> bool {
     true
 }
@@ -8673,7 +8676,7 @@ fn append_record_locked_observed_on(
     let binary = crate::log_framing::binary_frame_enabled();
     static BORROW_WAL_FRAME: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let borrow_frame = crate::env_flag::startup_value(&BORROW_WAL_FRAME, || {
-        crate::env_flag::env_bool("KV_WAL_BORROWED_WRITE", false)
+        crate::env_flag::env_bool("KV_WAL_BORROWED_WRITE", true)
     });
     #[cfg(test)]
     let borrow_frame = borrow_frame || BORROW_WAL_FRAME_FOR_TEST.with(std::cell::Cell::get);
@@ -8788,9 +8791,12 @@ fn append_record_locked_observed_on(
             &mut opened
         }
     };
-    let vectored = pack_header_len.filter(|_| borrowed.is_some() || frame_start > 0)
+    let vectored = pack_header_len
         .map(|header_len| packed_frames::WriteLayout::new(offset, header_len, logical_len))
-        .filter(|layout| layout.supports_vectored(packed_values) && file.local_file_mut().is_some());
+        .filter(|layout| {
+            !sync && observation.is_none() && layout.supports_vectored(packed_values)
+                && file.local_file_mut().is_some()
+        });
     let size = if let Some(layout) = vectored {
         layout.physical_len() as u64
     } else {
@@ -8818,8 +8824,10 @@ fn append_record_locked_observed_on(
                 layout.write_parts(local, frame.parts(), record.sequence)?;
                 crate::durability_metrics::record_scan("wal_borrowed_frame_write", 1);
             } else {
-                layout.write_parts(local, std::iter::once(&bytes[frame_start..]), record.sequence)?;
-                crate::durability_metrics::record_scan("wal_stream_headroom_write", 1);
+                layout.write_vectored(local, &bytes[frame_start..], record.sequence)?;
+                if frame_start > 0 {
+                    crate::durability_metrics::record_scan("wal_stream_headroom_write", 1);
+                }
             }
             Ok(())
         }

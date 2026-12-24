@@ -184,3 +184,23 @@ fn large_string_frames_bypass_unproductive_compression() {
     assert!(decoded.staged_blocks == record.staged_blocks);
     assert_eq!(decoded.outcomes, record.outcomes);
 }
+
+#[test]
+fn indexed_stream_headroom_preserves_the_complete_wal_frame() {
+    let _settings = Settings::binary(true);
+    std::env::set_var("TS_WAL_INDEXED_BLOCKS", "1");
+    let record = record(12, 1024 * 1024, true);
+    let prepared = prepare(&record).unwrap();
+    assert!(indexed::eligible(&record, prepared.parts.len));
+
+    let mut normal = Vec::new();
+    encode_binary_frame_into(&record, &mut normal).unwrap();
+    let mut streamed = Vec::new();
+    let offset = encode_binary_frame_with_streaming(&record, &mut streamed, true).unwrap().start;
+
+    assert!(offset > 0);
+    assert!(normal.windows(4).any(|bytes| bytes == b"TSIX"));
+    assert_eq!(&streamed[offset..], normal.as_slice());
+    let decoded = crate::wal::decode_wal_line(&streamed[offset..]).unwrap();
+    assert_eq!(decoded.staged_blocks, record.staged_blocks);
+}
