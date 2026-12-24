@@ -106,19 +106,11 @@ fn walk(async_storage: bool, plant_moved_claim_unknown: bool, with_expiry: bool,
         );
         let engine = &runtime.inner.engine;
         check("a fresh shard", engine, &mut left);
-        write_every_model(engine, 0);
-        check("a write of every model", engine, &mut left);
-        write_every_model(engine, 1);
-        check("an overwrite of every model", engine, &mut left);
-        for item in 0..40 {
-            for prefix in ["s", "h", "l", "st", "z", "c"] {
-                ok(engine, &["DEL", &format!("{prefix}:{item}")]);
-            }
-        }
-        check("a delete of every model", engine, &mut left);
         if with_expiry {
-            for item in 40..80 {
-                ok(engine, &["PEXPIRE", &format!("s:{item}"), "100"]);
+            for item in 0..40 {
+                let key = format!("expiry-claim:{item}");
+                ok(engine, &["SET", &key, "expires"]);
+                ok(engine, &["PEXPIRE", &key, "100"]);
             }
             engine.write_ahead_log_store().flush(SHARD).unwrap();
             let dirty = engine.dirty_bucket_plan_inputs(SHARD).claims;
@@ -141,6 +133,16 @@ fn walk(async_storage: bool, plant_moved_claim_unknown: bool, with_expiry: bool,
             }
             check("an expiry", engine, &mut left);
         }
+        write_every_model(engine, 0);
+        check("a write of every model", engine, &mut left);
+        write_every_model(engine, 1);
+        check("an overwrite of every model", engine, &mut left);
+        for item in 0..40 {
+            for prefix in ["s", "h", "l", "st", "z", "c"] {
+                ok(engine, &["DEL", &format!("{prefix}:{item}")]);
+            }
+        }
+        check("a delete of every model", engine, &mut left);
         for round in 0..3 {
             cycle(engine);
             check(&format!("a dump cycle round {round}"), engine, &mut left);
