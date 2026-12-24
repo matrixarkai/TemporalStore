@@ -1,0 +1,123 @@
+<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>TemporalStore Studio</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#101112;color:#efefef;font:14px/1.5 "Segoe UI",sans-serif;--line:#303234;--green:#55dfa6}button,input,select,textarea{font:inherit;color:inherit;background:#202224;border:1px solid #393c3f;border-radius:7px;padding:8px 13px;max-width:100%}button,select{cursor:pointer}button:hover{background:#303335;border-color:#666}button:focus-visible,input:focus,textarea:focus,select:focus{outline:2px solid var(--green)}button:disabled{opacity:.45;cursor:default}.primary{background:var(--green);color:#092b20;border-color:#45bc89;font-weight:600}.primary:hover{background:#85eabf}header,.row,nav,.brand{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header{padding:14px 2%;border-bottom:1px solid var(--line);background:#151617}.brand{font-size:17px;letter-spacing:-.6px;font-weight:600}.mark{width:27px;height:31px;background:var(--green);clip-path:polygon(0 19%,50% 0,100% 19%,100% 39%,50% 20%,0 39%,0 48%,50% 29%,100% 48%,100% 68%,50% 49%,0 68%,0 77%,50% 58%,100% 77%,50% 100%,0 77%)}.push{margin-left:auto}.muted,small,label,p{color:#a1a6ad}small,.tag{font-size:12px}.tag{background:#18352b;color:var(--green);padding:4px 9px;border-radius:6px}main{max-width:1430px;margin:auto;padding:24px 3%}h1,h2,h3,p{margin:0}h1{font-size:26px;letter-spacing:-.9px;font-weight:600}h2{font-size:17px;font-weight:600}h3{font-size:14px}nav{margin:19px 0 20px;border-bottom:1px solid var(--line);gap:22px}nav button{background:none;border:0;border-bottom:2px solid transparent;border-radius:0;padding:11px 0;color:#aaa}nav .active{border-color:var(--green);color:white}.panel{background:#171819;border:1px solid var(--line);border-radius:10px;min-width:0;overflow:hidden}.bar,.pad{padding:16px 20px}.bar{border-bottom:1px solid var(--line)}.grid{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:16px}.toggle{display:flex;gap:3px;padding:3px;border:1px solid var(--line);border-radius:8px;background:#101112}.toggle button{background:none;border:0;color:#aaa;padding:5px 11px;font-size:13px}.toggle .active{background:#323437;color:white}.canvas{background:radial-gradient(#2a2e30 1px,transparent 1px) center/18px 18px,#111314;min-height:394px;display:grid;align-content:center;padding:38px 6%;grid-template-columns:1fr 12% 1fr;row-gap:56px}.node{position:relative;text-align:left;padding:17px;background:#1d2022;border:1px solid #414346;box-shadow:0 4px 12px #0004;min-width:0;overflow-wrap:anywhere}.node.selected{border-color:var(--green);box-shadow:0 0 0 3px #55dfa61c}.node b{display:block;font-weight:600;margin:10px 0 2px;font-size:15px}.icon{padding:5px 8px;border-radius:6px;font:600 14px monospace;color:var(--c);background:color-mix(in srgb,var(--c) 13%,transparent)}.node small{font-family:monospace}.node:after{position:absolute;color:#79bca0;font-size:18px;line-height:18px}.right:after,.left:after{content:'›';width:28%;background:linear-gradient(#598574,#598574) center/100% 1px no-repeat;left:100%;top:50%;text-align:right}.left:after{left:auto;right:100%;transform:rotate(180deg)}.down:after{content:'⌄';top:100%;height:57px;left:50%;background:linear-gradient(#598574,#598574) center/1px 100% no-repeat;display:flex;align-items:end}.eyebrow{font-size:11px;font-weight:600;letter-spacing:1.2px;color:#9ca1a6;text-transform:uppercase}label{display:block;margin:14px 0 5px;font-size:13px}input,select{width:100%;background:#101213}input[type=range]{padding:0;accent-color:var(--green)}.stack>*+*{margin-top:14px}.line{border-top:1px solid var(--line);padding-top:15px;margin-top:18px}.green{color:var(--green)}.error{color:#ffb485}pre,textarea,code{font:13px/1.8 Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}pre,textarea{display:block;padding:20px;margin:0;background:#101213;color:#a2ebcc}textarea{width:100%;height:394px;border:0;resize:vertical;border-radius:0}pre{max-height:470px;overflow:auto}.stat{font-size:28px;letter-spacing:-1px}.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:14px;margin:20px 0}.tile{padding:17px;background:#111314;border-radius:8px}.track{height:9px;border-radius:10px;background:#393b3f;overflow:hidden}.track div{background:var(--green);height:100%}dialog{width:500px;max-width:94%;color:inherit;background:#191b1d;border:1px solid #434649;border-radius:12px;padding:24px}dialog::backdrop{background:#0009}#notice{margin-top:14px}#notice:empty{display:none}footer{margin-top:17px;color:#959a9f;font-size:12px} @media(max-width:900px){.grid{grid-template-columns:1fr}nav{gap:12px}.canvas{padding:28px 4%}.node{padding:12px}.bar,.pad{padding:14px}.brand{width:100%}header{padding:14px}.push{margin-left:0}.node b{font-size:13px}nav button{font-size:13px}.row{gap:8px}}
+</style>
+<header><div class=brand><div class=mark></div>TemporalStore <span class=muted>Studio</span></div><span class=muted>/</span> Northwind <span class=muted>/</span> Commerce <span class=tag>Staging</span><small class=push>Local prototype</small><button onclick="if(!$('editor')||applyDSL())download('service.json',JSON.stringify(s,null,2))">Export project ↓</button></header>
+<main><div class=row><div><h1 id=title></h1><p>Stateful API · Rust runtime · v1 draft</p></div><button class=push onclick="test()">▷ &nbsp;Test request</button><button class=primary onclick="go(3)">Deploy &nbsp;↗</button></div><nav></nav><section id=view></section><div id=notice role=status></div><footer>Local simulation only &nbsp;·&nbsp; Illustrative capacity values &nbsp;·&nbsp; Proposed TemporalStore APIs and Kubernetes resources</footer></main>
+<dialog id=modal></dialog>
+<script>
+const $=id=>document.getElementById(id),view=$('view'),modal=$('modal')
+let s={name:'inventory',path:'/reserve',key:'sku',op:'reserve',amount:1,emit:false,tenants:[{id:'acme',pool:'Shared',limit:4000,rps:2500},{id:'orbit',pool:'Shared',limit:1500,rps:900}],min:2,max:10,target:800,ns:'commerce',cluster:'staging-west'}
+try{let old=JSON.parse(localStorage.tsStudioV1);if(old?.tenants)s=old}catch{}
+let page=0,selected=2,python=false,t=0,stock={},revision=0
+const ops={reserve:'Reserve stock',increment:'Increment counter',put:'Write value'},tabs=['Service builder','Tenants','Autoscaling','Kubernetes']
+function save(){try{localStorage.tsStudioV1=JSON.stringify(s)}catch{}}
+function msg(x){$('notice').textContent=x}
+function download(name,body){let a=document.createElement('a');a.href=URL.createObjectURL(new Blob([body]));a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)}
+function go(i){if($('editor')&&$('editor').value!==dsl()&&!applyDSL())return;page=i;render()}
+function field(k,label,v=s[k],num=false){return '<label for="'+k+'">'+label+'</label><input id="'+k+'" '+(num?'type=number min=1':'')+' value="'+v+'">'}
+function select(k,label,options,v){return '<label for="'+k+'">'+label+'</label><select id="'+k+'">'+Object.entries(options).map(([x,y])=>'<option value="'+x+'" '+(x==v?'selected':'')+'>'+y+'</option>').join('')+'</select>'}
+function panel(title,body){return '<div class=panel><div class=bar><h2>'+title+'</h2></div><div class="pad stack">'+body+'</div></div>'}
+const action='<button class=primary onclick="apply()">Apply changes</button>'
+function render(){
+msg('');$('title').textContent=s.name+' / '+s.path.slice(1)
+document.querySelector('nav').innerHTML=tabs.map((x,i)=>'<button class="'+(i===page?'active':'')+'" onclick="go('+i+')">'+x+'</button>').join('')
+view.innerHTML='<div class=grid>'+[builder,tenants,scale,kube][page]()+'</div>'
+}
+function dsl(){return `from temporalstore import Service
+
+app = Service("${s.name}")
+
+@app.post("${s.path}")
+def handle(ctx, ${s.key}, request_id):
+    ctx.authorize_tenant()
+    with ctx.atomic(key=${s.key}, dedup=request_id) as tx:
+        tx.${s.op}(${s.amount})
+${s.emit?'        tx.emit("updated")\n':''}        return tx.receipt()`}
+function builder(){
+let names=['HTTP endpoint','Tenant gate',ops[s.op],s.emit?'Queue + response':'Return receipt'],desc=['POST '+s.path,'Identity + quota','tenant / '+s.key,s.emit?'outbox · updated':'200 · JSON']
+let nodes=names.map((n,i)=>'<button class="node '+['right','down','left',''][i]+(selected===i?' selected':'')+'" style="grid-area:'+['1/1','1/3','2/3','2/1'][i]+';--c:'+['#70b8ff','#c6a0ff','#55dfa6','#f1bd74'][i]+'" onclick="selected='+i+';render()"><span class=icon>'+['↗','◎','KV','{ }'][i]+'</span><small style="float:right">0'+(i+1)+'</small><b>'+n+'</b><small>'+desc[i]+'</small></button>').join('')
+return '<div class=panel><div class="bar row"><div class=toggle><button class="'+(!python?'active':'')+'" onclick="if(!python||applyDSL()){python=false;render()}">⤨ Visual graph</button><button class="'+(python?'active':'')+'" onclick="if(!python){python=true;render()}">Python DSL</button></div><small class="push green">● &nbsp;Single shard</small></div>'+(python?'<textarea spellcheck=false aria-label="Python DSL" id=editor>'+dsl()+'</textarea>':'<div class=canvas>'+nodes+'</div>')+'</div>'+ (python?panel('DSL editor','<p>Edit the service name, route, key, operation and number in this template. Use the same key in both places.</p><code>tx.reserve(1)<br>tx.increment(1)<br>tx.put(42)</code><p>Optional before return</p><code>tx.emit("updated")</code><button class=primary onclick="if(applyDSL()){render();msg(\'Graph updated\')}">Apply Python</button> <button onclick="render()">Revert</button><small>Restricted syntax · No Python execution</small>'):panel(names[selected],'<div class=eyebrow>Node 0'+(selected+1)+' / 04</div>'+[
+field('name','Service name')+field('path','POST route')+action,
+'<p>Bind the verified tenant to every operation. Reject unknown tenants before routing.</p><button onclick="go(1)">Manage '+s.tenants.length+' tenants →</button>',
+select('op','Operation',ops,s.op)+field('key','Partition key')+field('amount','Quantity or value',s.amount,true)+action+'<p class=line>Atomic mutation scoped to one tenant and key. Request ID guards retries.</p>',
+select('emit','Success action',{off:'Return JSON',on:'Queue updated event + JSON'},s.emit?'on':'off')+action+'<p>Queued events use a same-shard outbox. Consumers must handle retries.</p>'][selected]))
+}
+function valid(x){return /^[a-z][a-z0-9-]{0,29}$/.test(x)&&!x.endsWith('-')}
+function positive(x){return Number.isInteger(x)&&x>0&&x<=1000000}
+function update(o){let n={...s,...o};if(!valid(n.name)||!/^\/[a-z][a-z0-9-]{0,29}$/.test(n.path)||!(/^[a-z][a-z0-9_]{0,29}$/.test(n.key))||['ctx','request_id','tx','class','def','return','with','if','else','for','in','as','from','import','pass','and','or','not','try','except','finally','while','break','continue','raise','yield','lambda','async','await','assert','del','global','is','nonlocal'].includes(n.key)||!positive(n.amount)){msg('Use lowercase names, a /route, a valid key and a positive integer up to 1,000,000.');return false}s=n;save();return true}
+function applyDSL(){
+let m=$('editor').value.trim().match(/^from temporalstore import Service\s+app = Service\("([a-z0-9-]+)"\)\s+@app\.post\("(\/[a-z0-9-]+)"\)\ndef handle\(ctx, (\w+), request_id\):\n    ctx\.authorize_tenant\(\)\n    with ctx\.atomic\(key=\3, dedup=request_id\) as tx:\n        tx\.(reserve|increment|put)\((\d+)\)\n(        tx\.emit\("updated"\)\n)?        return tx\.receipt\(\)$/)
+if(!m){msg('Template mismatch. Check indentation, key names and supported operations.');return false}
+return update({name:m[1],path:m[2],key:m[3],op:m[4],amount:+m[5],emit:!!m[6]})}
+function tenants(){
+let a=s.tenants[t]||{id:'',pool:'Shared',limit:1000,rps:500}
+return panel('Tenant policies',s.tenants.map((x,i)=>'<div class="row line"><button class="'+(t===i?'primary':'')+'" onclick="t='+i+';render()">'+x.id+'</button><span>'+x.pool+'</span><small class=push>'+x.rps+' offered / '+x.limit+' allowed per second</small></div>').join('')+'<button onclick="t=s.tenants.length;render()">＋ Add tenant</button><p class=line>Shared tenants use a common worker pool. Dedicated tenants get their own worker pool. All keys include the tenant ID. Storage remains shared.</p>')+panel(a.id||'New tenant',(a.id?'<p>Tenant ID · '+a.id+'</p>':field('tid','Tenant ID',''))+select('pool','Worker isolation',{Shared:'Shared',Dedicated:'Dedicated'},a.pool)+field('limit','Requests per second',a.limit,true)+field('rps','Simulated traffic / second',a.rps,true)+action+(a.id&&s.tenants.length>1?' <button onclick="s.tenants.splice(t,1);t=0;save();render()">Remove</button>':''))
+}
+function apply(){
+let o={}
+for(let k of ['name','path','key','op','amount','emit','min','max','target','ns','cluster'])if($(k))o[k]=k==='emit'?$(k).value==='on':$(k).type==='number'?+$(k).value:$(k).value
+if(page===1){let a={id:$('tid')?.value??s.tenants[t].id,pool:$('pool').value,limit:+$('limit').value,rps:+$('rps').value}
+if(!valid(a.id)||s.tenants.some((x,i)=>i!==t&&x.id===a.id)||!positive(a.limit)||!(positive(a.rps)||a.rps===0)||!$('rps').value)return msg('Use a unique lowercase ID, positive quota and nonnegative integer traffic up to 1,000,000.')
+s.tenants[t]=a}
+if(page===2&&(![o.min,o.max,o.target].every(positive)||o.max<o.min||o.max>500))return msg('Use positive integers with min ≤ max ≤ 500 and target ≤ 1,000,000.')
+if(page===3&&(!valid(o.ns)||!valid(o.cluster)))return msg('Use lowercase DNS labels up to 30 characters.')
+if(update(o)){render();msg('Changes applied to local draft.');return true}
+}
+function capacity(){
+let pools=new Map(),blocked=0
+for(let a of s.tenants){let k=a.pool==='Shared'?'Shared':'Dedicated / '+a.id;let q=Math.min(a.rps,a.limit);blocked+=a.rps-q;pools.set(k,(pools.get(k)||0)+q)}
+let rows=Array.from(pools,([name,q])=>({name,q,n:Math.min(s.max,Math.max(s.min,Math.ceil(q/s.target)))}))
+return {rows,blocked,total:rows.reduce((sum,x)=>sum+x.n,0)}
+}
+function forecast(){
+let {rows,blocked,total}=capacity()
+return '<div class=tiles><div class=tile>Target workers<div class="stat green">'+total+'</div></div><div class=tile>Quota rejects / s<div class=stat>'+blocked+'</div></div></div>'+rows.map(x=>'<div class="line stack"><div class=row><b>'+x.name+'</b><span class=push>'+x.n+' workers</span></div><div class=track><div style="width:'+100*x.n/s.max+'%"></div></div><p>'+x.q+' admitted / s · '+x.n*s.target+' target capacity / s</p>'+(x.q>x.n*s.target?'<div class=error>At maximum · '+(x.q-x.n*s.target)+' requests/s above target</div>':'')+'</div>').join('')
+}
+function scale(){return panel('Worker forecast',forecast()+'<button onclick="go(1)">Change tenant traffic →</button><p class=line>Each pool scales independently on admitted traffic. Storage scaling requires a separate replica health check and shard evacuation before scale-in.</p>')+panel('Per-pool policy',field('min','Minimum workers',s.min,true)+field('max','Maximum workers',s.max,true)+field('target','Target requests / worker / s',s.target,true)+action)}
+function manifest(){
+return `apiVersion: temporalstore.io/v1alpha1
+kind: TemporalService
+metadata:
+  name: "${s.name}"
+  namespace: "${s.ns}"
+spec:
+  clusterRef: "${s.cluster}"
+  runtime: rust
+  route: "POST ${s.path}"
+  tenantIdentity: verified
+  partitionKey: ["tenant", "${s.key}"]
+  deduplicateBy: request_id
+  mutation:
+    op: ${s.op}
+    value: ${s.amount}
+  outbox: ${s.emit?'[updated]':'[]'}
+  tenants:
+${s.tenants.map(a=>`    - id: "${a.id}"
+      pool: ${a.pool.toLowerCase()}
+      requestsPerSecond: ${a.limit}`).join('\n')}
+  workersPerPool:
+    min: ${s.min}
+    max: ${s.max}
+    targetRps: ${s.target}
+`}
+function kube(){return '<div class=panel><div class="bar row"><h2>TemporalService</h2><small>Proposed CRD</small><button class=push onclick="if(apply())download(s.name+\'.yaml\',manifest())">↓ YAML</button></div><pre id=yml></pre></div>'+panel('Deployment target',field('cluster','Cluster reference')+field('ns','Namespace')+action+forecast()+'<button class=primary onclick="deploy()">Simulate deployment →</button><p>Requires a future TemporalStore Operator. No cluster connection.</p>')}
+let draw=render
+render=function(){draw();if($('yml'))$('yml').textContent=manifest()}
+function deploy(){if(!apply())return
+modal.innerHTML='<div class=stack><h2>Deployment rehearsal · '+s.name+'</h2><p>'+s.cluster+' / '+s.ns+'</p><div class=green>✓ Local configuration validated</div><div>1. Register tenant policies<br>2. Provision '+capacity().total+' workers across '+capacity().rows.length+' pools<br>3. Check shard quorum and readiness<br>4. Publish POST '+s.path+'</div><p>Simulation '+(++revision)+' · No resources created or cluster health verified.</p><button onclick="modal.close()">Done</button></div>';modal.showModal()}
+function test(){
+if($('editor')&&!applyDSL())return
+modal.innerHTML='<h2>POST '+s.path+'</h2><p>In-memory test · Initial stock 10, other values 0</p>'+select('who','Verified tenant',Object.fromEntries(s.tenants.map(a=>[a.id,a.id])),s.tenants[0].id)+field('item',s.key,'sku-42')+field('rid','Request ID','req-1')+'<div class="row line"><button class=primary onclick="run()">Run request</button><button onclick="modal.close()">Close</button></div><pre id=result role=status>Ready</pre>'
+modal.showModal()}
+function run(){
+let id=$('rid').value,k=$('item').value,a=$('who').value
+if(!id||!k)return $('result').textContent='Enter a key and request ID.'
+let key=JSON.stringify([s.name,s.key,s.op,a,k]),r=stock[key]??={v:s.op==='reserve'?10:0,seen:new Map()}
+let reply=r.seen.get(id),duplicate=!!reply
+if(!reply){let ok=s.op!=='reserve'||r.v>=s.amount
+if(ok)r.v=s.op==='put'?s.amount:r.v+(s.op==='reserve'?-1:1)*s.amount
+reply={status:ok?200:409,tenant:a,key:k,value:r.v,event:ok&&s.emit?'updated':null};r.seen.set(id,reply)}
+$('result').textContent=JSON.stringify({...reply,duplicate},null,2)}
+render()
+</script></html>
