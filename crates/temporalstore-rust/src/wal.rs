@@ -715,7 +715,7 @@ mod every_result_can_be_found_again_tests {
         StagedBlock {
             object_id,
             element_name: Some(std::sync::Arc::from(element_name)),
-            bytes: vec![b'p'; 8].into(),
+            bytes: vec![b'p'; 8],
         }
     }
 
@@ -1093,16 +1093,9 @@ pub struct StagedBlock {
     /// Carried beside the document when that is smaller, and encoded into it otherwise -- the same
     /// choice every other payload gets. A block is the whole point of this record, so it is the
     /// field where the difference between carrying bytes and encoding them shows up most.
-    #[serde(serialize_with = "crate::bytes_serde::serialize", deserialize_with = "staged_payload_from_json")]
-    pub bytes: bytes::Bytes,
+    #[serde(with = "crate::bytes_serde")]
+    pub bytes: Vec<u8>,
 }
-
-fn staged_payload_from_json<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<bytes::Bytes, D::Error> {
-    crate::bytes_serde::deserialize(deserializer).map(bytes::Bytes::from)
-}
-
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WriteAheadLogRecordMetadata {
@@ -8619,11 +8612,6 @@ fn append_record_locked_on(
     append_record_locked_observed_on(inner, record, sync, known_offset, reuse, None)
 }
 
-#[cfg(test)]
-thread_local! {
-    static BORROW_WAL_FRAME_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 fn append_record_locked_observed_on(
     inner: &mut WriteAheadLogInner,
     record: &WriteAheadLogRecord,
@@ -8668,13 +8656,7 @@ fn append_record_locked_observed_on(
     #[cfg(test)]
     shard_writer_phase("encode", record.shard_id);
     let binary = crate::log_framing::binary_frame_enabled();
-    static BORROW_WAL_FRAME: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let borrow_frame = crate::env_flag::startup_value(&BORROW_WAL_FRAME, || {
-        crate::env_flag::env_bool("KV_WAL_BORROWED_WRITE", true)
-    });
-    #[cfg(test)]
-    let borrow_frame = borrow_frame || BORROW_WAL_FRAME_FOR_TEST.with(std::cell::Cell::get);
-    let borrowed = if borrow_frame && cfg!(target_os = "linux") && binary && !sync && observation.is_none()
+    let borrowed = if cfg!(target_os = "linux") && binary && !sync && observation.is_none()
         && !crate::served_storage::is_served(path.as_path())
     {
         crate::wal_proto::borrow_raw_binary_frame(record)
@@ -8684,27 +8666,20 @@ fn append_record_locked_observed_on(
     };
     // Binary frames can reuse their output even when compression determines the final length.
     // Line frames still require escaped payload bytes and retain their existing encoder.
-    let mut frame_start = 0;
     if borrowed.is_none() {
         if binary {
-            static STREAM_LARGE_RECORDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let stream_large_records = !sync && observation.is_none() && *STREAM_LARGE_RECORDS
-                .get_or_init(|| crate::env_flag::env_bool("TS_WAL_STREAM_LARGE_RECORDS", false));
-            frame_start = match crate::wal_proto::encode_binary_frame_with_streaming(
-                record, &mut bytes, stream_large_records,
-            ) {
-                Ok(start) => start,
-                Err(err) => {
-                    recycle_encode_scratch(inner, bytes);
-                    return Err(WriteAheadLogError::Corruption(format!("engine wal record encode failed: {err}")));
-                }
-            };
+            if let Err(err) = crate::wal_proto::encode_binary_frame_into(record, &mut bytes) {
+                recycle_encode_scratch(inner, bytes);
+                return Err(WriteAheadLogError::Corruption(format!(
+                    "engine wal record encode failed: {err}"
+                )));
+            }
         } else {
             let payload = encode_wal_payload(record)?;
             crate::log_framing::encode_record_into(&payload, &mut bytes);
         }
     }
-    let logical_len = borrowed.as_ref().map_or(bytes.len() - frame_start, |frame| frame.len());
+    let logical_len = borrowed.as_ref().map_or(bytes.len(), |frame| frame.len());
     // Binary frames can span footer slots. Only a short remainder that cannot hold the
     // packed header is padded; delimited and already occupied layouts retain their old path.
     let mut close_block_and_advance: Option<(u64, Vec<u8>)> = None;
@@ -8727,7 +8702,7 @@ fn append_record_locked_observed_on(
             let slot_is_free = relative <= data_end;
             if relative + logical_len as u64 > data_end && slot_is_free {
                 let packable = (borrowed.is_some()
-                    || bytes.get(frame_start) == Some(&crate::log_framing::FRAME_MAGIC_V3))
+                    || bytes.first() == Some(&crate::log_framing::FRAME_MAGIC_V3))
                     && u32::try_from(logical_len).is_ok();
                 if packable && data_end - relative > packed_frames::HEADER_BYTES as u64 {
                     pack_header_len = Some(header_len);
@@ -8799,30 +8774,20 @@ fn append_record_locked_observed_on(
             }
         }
         if let Some(header_len) = pack_header_len {
-            if frame_start > 0 {
-                bytes.copy_within(frame_start.., 0);
-                bytes.truncate(logical_len);
-                frame_start = 0;
-            }
             packed_frames::pack_in_place(&mut bytes, offset, header_len, record.sequence);
         }
-        (bytes.len() - frame_start) as u64
+        bytes.len() as u64
     };
     let write_frame = |file: &mut StorageFile| match vectored {
         Some(layout) => {
             let local = file.local_file_mut().expect("vectored writes use a local WAL");
             if let Some(frame) = borrowed.as_ref() {
-                layout.write_parts(local, frame.parts(), record.sequence)?;
-                crate::durability_metrics::record_scan("wal_borrowed_frame_write", 1);
+                layout.write_parts(local, frame.parts(), record.sequence)
             } else {
-                layout.write_vectored(local, &bytes[frame_start..], record.sequence)?;
-                if frame_start > 0 {
-                    crate::durability_metrics::record_scan("wal_stream_headroom_write", 1);
-                }
+                layout.write_vectored(local, &bytes, record.sequence)
             }
-            Ok(())
         }
-        None => file.write_all(&bytes[frame_start..]),
+        None => file.write_all(&bytes),
     };
     let mut original_proof = None;
     if prealloc {
@@ -15107,7 +15072,7 @@ mod tests {
             staged_blocks: vec![StagedBlock {
                 object_id: 7,
                 element_name: None,
-                bytes: block.clone().into(),
+                bytes: block.clone(),
             }],
             outcomes: Vec::new(),
         };

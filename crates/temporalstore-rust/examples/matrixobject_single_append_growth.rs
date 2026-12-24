@@ -81,7 +81,7 @@ fn outcome_template(value_bytes: usize) -> SharedStoreWalEntry {
                 blocks.push(temporalstore_rust::wal::StagedBlock {
                     object_id: item.object_id,
                     element_name: item.element_name.as_deref().map(Arc::from),
-                    bytes: engine.block_store().read(&address).expect("outcome block").into(),
+                    bytes: engine.block_store().read(&address).expect("outcome block"),
                 });
             }
         }

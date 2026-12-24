@@ -205,20 +205,6 @@ pub(crate) fn frame_binary_body_in_place(payload_marker: u8, out: &mut Vec<u8>) 
     out[checksum_at..payload_at].copy_from_slice(&checksum.to_le_bytes());
 }
 
-pub(crate) fn frame_binary_body_with_headroom(marker: u8, out: &mut [u8], body_at: usize) -> usize {
-    let mut header = [0; MAX_BINARY_HEADER_BYTES];
-    header[0] = FRAME_MAGIC_V3;
-    let mut tail = &mut header[1..];
-    write_varint((out.len() - body_at + 1) as u64, &mut tail);
-    let checksum_at = MAX_BINARY_HEADER_BYTES - tail.len();
-    let start = body_at - (checksum_at + 5);
-    out[start..start + checksum_at].copy_from_slice(&header[..checksum_at]);
-    out[body_at - 1] = marker;
-    let checksum = crate::checksum::crc32c(&out[body_at - 1..]);
-    out[body_at - 5..body_at - 1].copy_from_slice(&checksum.to_le_bytes());
-    start
-}
-
 #[cfg(test)]
 #[path = "log_framing_in_place_tests.rs"]
 mod in_place_tests;

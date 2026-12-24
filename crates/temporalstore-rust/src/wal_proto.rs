@@ -1198,73 +1198,11 @@ pub(crate) fn encode(record: &WriteAheadLogRecord) -> Result<Vec<u8>, String> {
     })
 }
 
-thread_local! {
-    static STREAMING_COMPRESSOR: std::cell::RefCell<zstd::zstd_safe::CCtx<'static>> =
-        std::cell::RefCell::new(zstd::zstd_safe::CCtx::create());
-}
-
-/// Compress the existing protobuf header and staged values into a single frame.
-fn compress_staged_record(
-    record: &WriteAheadLogRecord,
-    parts: &RecordParts<'_>,
-    out: &mut Vec<u8>,
-    body_at: usize,
-) -> Result<bool, String> {
-    use zstd::zstd_safe::{zstd_sys::ZSTD_EndDirective, CParameter, InBuffer, OutBuffer, ResetDirective};
-
-    reserve_encode_capacity(
-        out,
-        zstd::zstd_safe::compress_bound(parts.len) + crate::log_framing::MAX_BINARY_HEADER_BYTES + 1,
-    );
-    let mut header = Vec::new();
-    parts.put_header(record, &mut header)?;
-    STREAMING_COMPRESSOR.with(|cell| {
-        let mut context = cell.borrow_mut();
-        let error = |code| zstd::zstd_safe::get_error_name(code).to_string();
-        context.reset(ResetDirective::SessionOnly).map_err(error)?;
-        context.set_parameter(CParameter::CompressionLevel(COMPRESSION_LEVEL)).map_err(error)?;
-        context.set_pledged_src_size(Some(parts.len as u64)).map_err(error)?;
-        let mut output = OutBuffer::around_pos(out, body_at);
-        let mut push = |bytes: &[u8], end: ZSTD_EndDirective| -> Result<(), String> {
-            let mut input = InBuffer { src: bytes, pos: 0 };
-            loop {
-                let remaining = context.compress_stream2(&mut output, &mut input, end).map_err(error)?;
-                if input.pos == bytes.len()
-                    && (end == ZSTD_EndDirective::ZSTD_e_continue || remaining == 0)
-                {
-                    return Ok(());
-                }
-                if output.pos() == output.capacity() {
-                    return Err("streaming WAL compression exceeded its output capacity".to_owned());
-                }
-            }
-        };
-        push(&header, ZSTD_EndDirective::ZSTD_e_continue)?;
-        let implied = implied_staged_object_id(record);
-        for block in &record.staged_blocks {
-            header.clear();
-            crate::raft::wal_proto::put_staged_block_prefix(6, block, implied, &mut header);
-            push(&header, ZSTD_EndDirective::ZSTD_e_continue)?;
-            push(&block.bytes, ZSTD_EndDirective::ZSTD_e_continue)?;
-        }
-        push(&[], ZSTD_EndDirective::ZSTD_e_end)?;
-        Ok(output.pos() - body_at < parts.len)
-    })
-}
-
 /// Encode a complete binary frame while retaining the caller's output allocation.
 pub(crate) fn encode_binary_frame_into(
     record: &WriteAheadLogRecord,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
-    encode_binary_frame_with_streaming(record, out, false).map(|_| ())
-}
-
-pub(crate) fn encode_binary_frame_with_streaming(
-    record: &WriteAheadLogRecord,
-    out: &mut Vec<u8>,
-    stream_large_records: bool,
-) -> Result<usize, String> {
     out.clear();
     let result = crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::LogRecord, || {
         let prepared = prepare(record)?;
@@ -1277,26 +1215,13 @@ pub(crate) fn encode_binary_frame_with_streaming(
         {
             return crate::log_framing::encode_framed_into(
                 prepared.payload_len(), |out| prepared.put(record, out), out,
-            ).map_err(|err| err.to_string())?.map(|_| 0);
+            ).map_err(|err| err.to_string())?;
         }
         let parts = prepared.parts;
         if indexed {
             indexed::encode(record, &parts, out)?;
             crate::log_framing::frame_binary_body_in_place(COMPRESSED_RAW_PAYLOAD_MARKER, out);
-            return Ok(0);
-        }
-        if stream_large_records && parts.len >= 8 * 1024 * 1024
-            && record.command.is_none() && !record.staged_blocks.is_empty()
-        {
-            let body_at = crate::log_framing::MAX_BINARY_HEADER_BYTES + 1;
-            if compress_staged_record(record, &parts, out, body_at).unwrap_or(false) {
-                let start = crate::log_framing::frame_binary_body_with_headroom(
-                    COMPRESSED_RAW_PAYLOAD_MARKER, out, body_at,
-                );
-                crate::durability_metrics::record_scan("wal_stream_compressed", 1);
-                return Ok(start);
-            }
-            out.clear();
+            return Ok(());
         }
         ENCODE_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
@@ -1321,7 +1246,7 @@ pub(crate) fn encode_binary_frame_with_streaming(
             if scratch.capacity() > MAX_ENCODE_SCRATCH_BYTES {
                 *scratch = Vec::new();
             }
-            result.map(|_| 0)
+            result
         })
     });
     if result.is_err() {
@@ -1348,7 +1273,7 @@ impl BorrowedBinaryFrame<'_> {
             self.prefixes
                 .iter()
                 .zip(self.blocks)
-                .flat_map(|(prefix, block)| [prefix.as_slice(), block.bytes.as_ref()]),
+                .flat_map(|(prefix, block)| [prefix.as_slice(), block.bytes.as_slice()]),
         )
     }
 }
@@ -1647,7 +1572,7 @@ fn staged_blocks_from_proto(blocks: Vec<v1::WalStagedBlock>, implied: Option<u64
         object_id: block.object_id.or(implied).unwrap_or_default(),
         // An absent name denotes the whole object, not an unnamed container element.
         element_name: block.element_name.map(std::sync::Arc::from),
-        bytes: block.block.into(),
+        bytes: block.block,
     }).collect()
 }
 
@@ -1864,7 +1789,7 @@ mod tests {
                         block,
                         implied_staged_object_id(record),
                     ),
-                    block: block.bytes.to_vec(),
+                    block: block.bytes.clone(),
                     routing_bucket: None,
                     element_name: block.element_name.as_deref().map(str::to_string),
                 })
@@ -2373,7 +2298,7 @@ mod tests {
         with_blocks.staged_blocks = vec![StagedBlock {
             object_id: 900,
             element_name: None,
-            bytes: vec![7; 4096].into(),
+            bytes: vec![7; 4096],
         }];
         let mut with_outcomes = record_with(Some(Command::StringSet {
             key: "o".to_string(),
@@ -2420,12 +2345,12 @@ mod tests {
             StagedBlock {
                 object_id: 10,
                 element_name: None,
-                bytes: vec![1; 4096].into(),
+                bytes: vec![1; 4096],
             },
             StagedBlock {
                 object_id: 11,
                 element_name: None,
-                bytes: Vec::new().into(),
+                bytes: Vec::new(),
             },
         ];
         let mut zeroed = record_with(Some(Command::StringSet {
@@ -2585,7 +2510,7 @@ mod tests {
         record.staged_blocks = vec![crate::wal::StagedBlock {
             object_id: 0x1234_5678_9ABC_DEF0,
             element_name: None,
-            bytes: bytes.into(),
+            bytes,
         }];
 
         let encoded = encode(&record).expect("encode");
@@ -2678,7 +2603,7 @@ mod tests {
         record.staged_blocks = vec![crate::wal::StagedBlock {
             object_id: derivable,
             element_name: None,
-            bytes: vec![3; 64].into(),
+            bytes: vec![3; 64],
         }];
 
         let encoded = encode(&record).expect("encode");
@@ -2725,7 +2650,7 @@ mod tests {
         record.staged_blocks = vec![crate::wal::StagedBlock {
             object_id: 0x1234_5678_9ABC_DEF0,
             element_name: None,
-            bytes: vec![3; 64].into(),
+            bytes: vec![3; 64],
         }];
 
         let encoded = encode(&record).expect("encode");
@@ -2760,12 +2685,12 @@ mod tests {
             crate::wal::StagedBlock {
                 object_id: 11,
                 element_name: None,
-                bytes: vec![1; 8].into(),
+                bytes: vec![1; 8],
             },
             crate::wal::StagedBlock {
                 object_id: 22,
                 element_name: None,
-                bytes: vec![2; 8].into(),
+                bytes: vec![2; 8],
             },
         ];
         let back = decode(&encode(&record).expect("encode")).expect("decode");
