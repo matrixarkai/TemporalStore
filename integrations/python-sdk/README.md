@@ -36,12 +36,3 @@ Set TS_SERVER_GRPC_BIND_ADDR on the datanodes. Set
 TS_SERVER_GRPC_ADVERTISE_ADDR when binding a wildcard address or when clients
 must use a different hostname. TableClient sends nonzero load versions to
 the checked gRPC methods, which require a datanode that supports fencing.
-
-Set `TEMPORALSTORE_STREAM_CACHE_INSERTS=negotiated` to enable negotiated
-uploads for large synchronous cache batches. The SDK keeps a bounded history
-of confirmed keys by shard and load version. When that history predicts that
-at least half of a batch's value bytes can be skipped, the SDK offers the keys
-on one bidirectional RPC. The datanode revalidates missing values at commit
-time and requests any needed payload on that same RPC. Batches below the
-threshold use the existing chunked upload. An older datanode that reports the
-negotiated RPC as unimplemented also uses the chunked upload.

@@ -115,7 +115,7 @@ impl TemporalEngine {
                     max_commands: Some(count),
                     defer_barrier: true,
                     shared_hash_fields: Some(&shared_fields),
-                    ..Default::default()
+                    retain_string_values: false,
                 },
             );
             if let Some(sequence) = partial.pending_barrier_sequence {
