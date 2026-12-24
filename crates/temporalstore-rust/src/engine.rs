@@ -9904,7 +9904,14 @@ fn append_owned_value_of_object(
     frame_cache: execute_on_shard::PackedFrameCache,
     block_ordinal: impl FnOnce() -> u32,
 ) -> Result<ElementEntry, BlockStoreError> {
-    if let Some(offset) = (async_storage && bytes.len() < 8 * 1024)
+    // Read-through shared rows can source larger values from the WAL without
+    // retaining a second payload in the resident cache at write time.
+    let resident_limit = if frame_cache == execute_on_shard::PackedFrameCache::ReadThrough {
+        128 * 1024
+    } else {
+        8 * 1024 - 1
+    };
+    if let Some(offset) = (async_storage && bytes.len() <= resident_limit)
         .then(|| reserve_hot_block_offset(&HOT_BLOCK_OFFSET)).flatten()
     {
         return crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::SlabAppend, || {
