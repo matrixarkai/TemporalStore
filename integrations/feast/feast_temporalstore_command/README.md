@@ -136,6 +136,10 @@ Public Feast reads populate their final protobuf response columns directly rathe
 than retaining an intermediate feature dictionary per entity and copying a second
 set of response vectors. Duplicate destinations still own independent messages;
 timestamp normalization, missing-value statuses, and view metadata are preserved.
+Ordered streamed projections assemble small values in bounded 4 KiB column frames,
+avoiding a Python protobuf wrapper lookup and parser call for each cell. Reordered
+or repeated destinations use indexed slots when needed; large values retain their
+ordinary parser path. Frame decode failures still roll back the whole response.
 The common bounded binary request path also sizes its initial encoding arena to
 the estimated request size, capped at 256 KiB. The encoder can grow when needed,
 and the existing encoded-byte limit remains enforced. These changes reduce
