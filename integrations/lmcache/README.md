@@ -175,6 +175,11 @@ This avoids assembling a second uncompressed record before compression. The
 setting is off by default and preserves the existing WAL format. Indexed
 records continue to use the indexed encoder.
 
+Set `TS_WAL_STREAM_PARALLEL_COMPRESSION=1` with `TS_WAL_STREAM_LARGE_RECORDS=1` to allow
+the shared four-worker compressor when exactly one cache upload is active. If the
+shared compressor is busy or uploads overlap, compression stays on the calling
+thread. Parallel compression is off by default.
+
 A direct gRPC cache write can send up to 16 MiB of chunk payload in one
 batch to the owning shard, with up to 64 KiB reserved for command framing.
 The SDK resolves the table and shard placement through TemporalStore metadata.

@@ -1265,11 +1265,13 @@ fn compress_staged_record(
     );
     let mut header = Vec::new();
     parts.put_header(record, &mut header)?;
-    STREAMING_COMPRESSOR.with(|cell| {
-        let mut context = cell.borrow_mut();
+    let mut encode = |context: &mut zstd::zstd_safe::CCtx<'static>, workers| {
         let error = |code| zstd::zstd_safe::get_error_name(code).to_string();
         context.reset(ResetDirective::SessionOnly).map_err(error)?;
         context.set_parameter(CParameter::CompressionLevel(COMPRESSION_LEVEL)).map_err(error)?;
+        if workers != 0 {
+            context.set_parameter(CParameter::NbWorkers(workers)).map_err(error)?;
+        }
         context.set_pledged_src_size(Some(parts.len as u64)).map_err(error)?;
         let mut output = OutBuffer::around_pos(out, body_at);
         let mut push = |bytes: &[u8], end: ZSTD_EndDirective| -> Result<(), String> {
@@ -1296,7 +1298,30 @@ fn compress_staged_record(
         }
         push(&[], ZSTD_EndDirective::ZSTD_e_end)?;
         Ok(output.pos() - body_at < parts.len)
-    })
+    };
+
+    if stream_parallel_compression_enabled() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::sync::{Mutex, OnceLock};
+        use zstd::zstd_safe::CCtx;
+
+        static SHARED_COMPRESSOR: OnceLock<Mutex<CCtx<'static>>> = OnceLock::new();
+        const STREAM_COMPRESSION_WORKERS: u32 = 4;
+        match ACTIVE_CACHE_UPLOADS.load(Relaxed) {
+            1 => {
+                let shared = SHARED_COMPRESSOR.get_or_init(|| Mutex::new(CCtx::create()));
+                // A competing write can always continue on its own thread.
+                if let Ok(mut context) = shared.try_lock() {
+                    let result = encode(&mut context, STREAM_COMPRESSION_WORKERS);
+                    crate::durability_metrics::record_scan("wal_stream_parallel_compression", 1);
+                    return result;
+                }
+            }
+            0 => {}
+            _ => crate::durability_metrics::record_scan("wal_stream_compression_upload_overlap", 1),
+        }
+    }
+    STREAMING_COMPRESSOR.with(|cell| encode(&mut cell.borrow_mut(), 0))
 }
 
 /// Encode a complete binary frame while retaining the caller's output allocation.
