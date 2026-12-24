@@ -84,6 +84,9 @@ enabling it. Keep those readers deployed while any packed WAL records are retain
 
 For large async writes to a local WAL on 64-bit Linux, set
 `TS_WAL_PREFETCH_TAIL=1` to warm reserved WAL pages in the background.
+The worker is opt-in and considers physical WAL frames of 4 MiB or larger,
+including compressed frames for partially reused KV batches. Measure tail
+latency under your expected I/O load before enabling it in production.
 Use WAL preallocation with enough space for the next batch, for example
 `TS_WAL_PREALLOCATE=1 TS_WAL_PREALLOCATE_CHUNK=33554432` for 16 MiB batches.
 The worker reads up to 16 MiB of existing reserved space at a time.
