@@ -201,7 +201,9 @@ fn length_and_range_answer_what_the_whole_read_answers() {
 #[test]
 fn cold_string_lengths_use_only_address_or_header_bytes() {
     const VALUE_BYTES: usize = (2 << 20) + 51;
-    let payload = vec![0xff; VALUE_BYTES];
+    let mut payload = vec![0xff; VALUE_BYTES];
+    let tail = [0x00, 0x11, 0x80, 0x22, 0xfe, 0x33, 0x44, 0x55];
+    payload[VALUE_BYTES - tail.len()..].copy_from_slice(&tail);
     for (async_storage, compression_enabled) in [(true, false), (false, false), (false, true)] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -257,6 +259,11 @@ fn cold_string_lengths_use_only_address_or_header_bytes() {
         assert_eq!(wal.stats(1).bytes_read, wal_before);
         assert_eq!(engine.block_store().stats().bytes_read - before, expected);
 
+        assert_eq!(
+            range(&engine, "chunk", -7, -3),
+            Some(tail[1..6].to_vec()),
+            "cold GETRANGE with async storage {async_storage} and compression {compression_enabled}",
+        );
         assert_eq!(
             run(&engine, Command::StringGet { key: "chunk".to_string() }),
             CommandResponse::Bytes { value: Some(payload.clone()) }
