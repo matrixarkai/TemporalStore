@@ -217,14 +217,24 @@ class TemporalStoreClient:
         self._conditional_shared_field_ttl_write_supported: Optional[bool] = None
         self._interleaved_conditional_write_supported: Optional[bool] = None
 
-    def timestamp_prefetch_preferred(self) -> bool:
-        """Whether this thread recently observed mostly stale bulk writes."""
-        return getattr(self._local, "prefer_timestamp_prefetch", False)
+    def timestamp_prefetch_preferred(self, rows=None) -> bool:
+        """Use recent stale counts and a bounded sample of the current batch."""
+        if getattr(self._local, "prefer_timestamp_prefetch", False):
+            return True
+        if (not getattr(self._local, "wide_prefetch_candidate", False)
+                or rows is None or len(rows) < 8):
+            return False
+        wide_rows = 0
+        for index in range(4):
+            values = rows[index * len(rows) // 4][1]
+            wide_rows += sum(value.ByteSize() for value in values.values()) >= 4096
+        return wide_rows >= 3
 
     def observe_timestamp_dedup(self, total_rows: int, skipped_rows: int) -> None:
         """Keep a routing hint, never cached timestamps or feature values."""
         if total_rows <= 0 or skipped_rows < 0 or skipped_rows > total_rows:
             return
+        self._local.wide_prefetch_candidate = total_rows >= 8 and skipped_rows * 2 >= total_rows
         if total_rows >= 8 and skipped_rows * 4 >= total_rows * 3:
             self._local.prefer_timestamp_prefetch = True
         elif skipped_rows * 4 <= total_rows:

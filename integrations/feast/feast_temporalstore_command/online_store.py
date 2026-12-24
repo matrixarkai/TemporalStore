@@ -551,7 +551,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             defer_stored_dedup and online_config.adaptive_timestamp_prefetch
         )
         prefetch_timestamps = (
-            adaptive_dedup and client.timestamp_prefetch_preferred()
+            adaptive_dedup and client.timestamp_prefetch_preferred(data)
         )
         prefetch_total = 0
         stored_nanos: Dict[str, int] = {}

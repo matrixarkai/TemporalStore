@@ -176,6 +176,19 @@ class ByteEncodingTest(unittest.TestCase):
 
 
 class TimestampPrefetchPolicyTest(unittest.TestCase):
+    def test_half_stale_hint_only_prefetches_wide_batches(self):
+        from feast.protos.feast.types.Value_pb2 import Value
+
+        client = TemporalStoreClient()
+        wide = (None, {"feature": Value(string_val="x" * 4096)}, None, None)
+        narrow = (None, {"feature": Value(string_val="x")}, None, None)
+        client.observe_timestamp_dedup(8, 4)
+        self.assertFalse(client.timestamp_prefetch_preferred([narrow] * 8))
+        self.assertFalse(client.timestamp_prefetch_preferred([wide, narrow] * 4 + [narrow] * 8))
+        self.assertTrue(client.timestamp_prefetch_preferred([wide] * 8))
+        client.observe_timestamp_dedup(8, 3)
+        self.assertFalse(client.timestamp_prefetch_preferred([wide] * 8))
+
     def test_bulk_threshold_and_hysteresis(self):
         client = TemporalStoreClient()
         for total, skipped, expected in (
@@ -206,7 +219,10 @@ class TimestampPrefetchPolicyTest(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=1) as pool:
             self.assertEqual(pool.submit(other_thread).result(), (False, False))
         self.assertTrue(client.timestamp_prefetch_preferred())
-        self.assertEqual(vars(client._local), {"prefer_timestamp_prefetch": True})
+        self.assertEqual(vars(client._local), {
+            "prefer_timestamp_prefetch": True,
+            "wide_prefetch_candidate": True,
+        })
         client.close()
         self.assertFalse(client.timestamp_prefetch_preferred())
 
