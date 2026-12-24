@@ -98,11 +98,13 @@ fn a_key_held_by_several_maps_is_one_allocation() {
             // cannot see a holder that is not on the list, which is the standing risk its own
             // doc names and this is that risk arriving.
             Command::ControlStateChangeAdd {
+                values: Vec::new(), dont_upgrade: None,
                 key: raw.clone(),
                 timestamp_ms: 1_787_270_070_000 + index as u64,
                 value: format!("member-{index}").into_bytes(),
                 precision_ms: None,
                 ttl_ms: None,
+                uuid: None,
             },
         ] {
             let response = engine.execute(ExecuteRequest {
@@ -326,7 +328,7 @@ fn every_adopted_context_map_holds_the_block_index_own_key() {
                 first_write_only: false,
                 cold_storage: false,
             },
-            Command::ContextWriteIndexRef {
+            Command::ContextWriteIndexRef { time_bucket_ms: 0,
                 tenant_hash: TENANT,
                 index_name: "kind".to_string(),
                 index_value_hash: 200 + node,

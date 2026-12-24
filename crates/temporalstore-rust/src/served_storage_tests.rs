@@ -413,10 +413,15 @@ fn creation_and_modification_times_on_a_served_root_are_real_and_survive_a_new_o
     let after = metadata(&path).unwrap();
     assert!(after.is_file() && !after.is_dir());
 
-    // A truncation copies the file to a new object but keeps when it was created.
+    // A truncation copies the retained bytes to a new underlying object, but identity() is
+    // keyed on the file's own slot, not its extents -- it answers "is this still the same
+    // file", which a truncation never changes, not "does it still hold the same object", which
+    // it does. That's the contract the one real caller (same_observed_wal_metadata, detecting a
+    // path replaced out from under it) needs: a legitimate truncation of the SAME file must not
+    // read as a different one.
     open_write(&path).unwrap().set_len(2).unwrap();
     let cut = metadata(&path).unwrap();
-    assert_ne!(cut.identity(), after.identity());
+    assert_eq!(cut.identity(), after.identity());
     assert_eq!(cut.created().unwrap(), created);
     assert!(cut.modified().unwrap() > modified);
 }

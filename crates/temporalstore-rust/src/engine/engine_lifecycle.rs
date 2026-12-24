@@ -869,8 +869,7 @@ impl TemporalEngine {
     /// needs an arm that still pays it. `an_expiry_round_persists_what_changed` runs both in one
     /// process against the same fixture, so the flat bytes it asserts are measured against a
     /// number that still grows with the shard rather than against nothing.
-    /// Make this engine's expiry rounds write their index-log delta on the single-barrier path too,
-    /// as legacy recovery does. See `expiry_index_delta_forced`.
+    /// Make this engine's expiry rounds write their index-log delta. See `expiry_index_delta_forced`.
     #[cfg(test)]
     pub(crate) fn write_expiry_index_delta_for_test(&self) {
         self.expiry_index_delta_forced
@@ -1287,39 +1286,15 @@ impl TemporalEngine {
                 ))
             })
         };
-        let (loaded, replay_watermark, _catalog, _wal_proof) = if wal_single_barrier() {
-            // Only the selected durable image sets the replay frontier. Ordinary unsynced
-            // deltas cannot advance it; the same scan recovers relocations and slab metadata.
-            match self.load_durable_index_with_prepared_catalog(request.shard_id, self.eager_cache_warm(), prepare_catalog) {
-                Ok(loaded) => loaded,
-                Err(status) => return LoadShardResponse { status },
-            }
-        } else {
-            // No dump manifest is installed: the base image a dump made durable is the load base,
-            // and the log is never truncated past the frontier that dump recorded.
-            let installed_manifest_watermark: Option<u64> = None;
-            // Fold-aware load: a corrupt served-index delta log is fatal here. Silently
-            // folding a holed delta prefix would advance the anchor past a removal/eviction
-            // recorded only in the delta -> silent loss. Refuse the load instead.
-            let (loaded, catalog) = match self.load_index_with_prepared_catalog(request.shard_id, self.eager_cache_warm(), prepare_catalog) {
-                Ok(loaded) => loaded,
-                Err(status) => return LoadShardResponse { status },
-            };
-            // WAL replay watermark, from the dumped-log id read on startup load:
-            // installed manifest -> its wal_sequence; no index
-            // file -> 0 (fresh/async-only shard, replay whole retained WAL); anchored index
-            // -> its anchor; unanchored (pre-field) index -> current last_sequence (replay
-            // nothing, safe upgrade).
-            let replay_watermark = match installed_manifest_watermark {
-                Some(manifest_watermark) => manifest_watermark,
-                None => match &loaded {
-                    None => 0,
-                    Some(state) => state
-                        .applied_wal_sequence
-                        .unwrap_or_else(|| self.wal_store.stats(request.shard_id).last_sequence),
-                },
-            };
-            (loaded, replay_watermark, catalog, None)
+        // Only the selected durable image sets the replay frontier. Ordinary unsynced
+        // deltas cannot advance it; the same scan recovers relocations and slab metadata.
+        let (loaded, replay_watermark, _catalog, _wal_proof) = match self
+            .load_durable_index_with_prepared_catalog(
+                request.shard_id, self.eager_cache_warm(), prepare_catalog,
+            )
+        {
+            Ok(loaded) => loaded,
+            Err(status) => return LoadShardResponse { status },
         };
         // What this load decided to SKIP. A recovery that loses a write loses it by choosing a
         // watermark, and that choice is invisible from outside: the shard loads clean, no error
@@ -2809,6 +2784,21 @@ impl TemporalEngine {
                 // The counter's RESULTING value at one bucket. Installing a result twice is the same
                 // result; replaying an increment twice is not, which is the whole reason the record
                 // carries the total rather than the delta.
+                "control_counter" if item.deleted => {
+                    #[cfg(test)]
+                    if super::execute_on_shard::REPLAY_IGNORES_CONTROL_REMOVAL.with(|cell| cell.get()) {
+                        return true;
+                    }
+                    // A bucket removed by a manager DEL. Removing an absent bucket is the same
+                    // series, which is what lets the record replay more than once.
+                    let Some(Ok(bucket_ms)) = item.element_name.as_deref().map(str::parse::<u64>) else {
+                        return false;
+                    };
+                    if let Some(series) = shard.control_state_mut().get_mut(&item.object_key[..]) {
+                        series.remove(&bucket_ms);
+                    }
+                    true
+                }
                 "control_counter" => {
                     let (Some(bytes), Some(element_name)) = (item.value.as_ref(), item.element_name.clone())
                     else {
@@ -2849,6 +2839,23 @@ impl TemporalEngine {
                     shard
                         .control_state_uuid_mut()
                         .insert(std::sync::Arc::from(dedup_key.as_str()), expires_at);
+                    true
+                }
+                // A key pinned (or released) against the sketch conversion by `dont_upgrade`.
+                "control_change_pin" => {
+                    let Some(value) = item.value.as_ref() else {
+                        return false;
+                    };
+                    let Some(&pinned) = value.first() else {
+                        return false;
+                    };
+                    if pinned != 0 {
+                        shard
+                            .control_state_distinct_dont_upgrade
+                            .insert(std::sync::Arc::from(&item.object_key[..]), true);
+                    } else {
+                        shard.control_state_distinct_dont_upgrade.remove(&item.object_key[..]);
+                    }
                     true
                 }
                 // A distinct member. Installed through the write path's own producer so the exact-set
@@ -4471,22 +4478,11 @@ impl TemporalEngine {
                 ))
             })
         };
-        let (loaded, replay_watermark, _catalog, _wal_proof) = if wal_single_barrier() {
-            self.load_durable_index_with_prepared_catalog(
+        let (loaded, replay_watermark, _catalog, _wal_proof) = self
+            .load_durable_index_with_prepared_catalog(
                 shard_id, self.eager_cache_warm(), prepare_catalog,
-            ).expect("durable recovery base should load in test")
-        } else {
-            let (loaded, catalog) = self.load_index_with_prepared_catalog(
-                shard_id, self.eager_cache_warm(), prepare_catalog,
-            ).expect("recovery base should load in test");
-            let watermark = match &loaded {
-                None => 0,
-                Some(state) => state
-                    .applied_wal_sequence
-                    .unwrap_or_else(|| self.wal_store.stats(shard_id).last_sequence),
-            };
-            (loaded, watermark, catalog, None)
-        };
+            )
+            .expect("durable recovery base should load in test");
         let mut state = loaded.unwrap_or_default();
         promote_model_maps_to_bucket_index_authority(shard_id, &mut state, 0, u32::MAX);
         crate::engine::storage_bucket_internals::seed_block_slab_live(&mut state);

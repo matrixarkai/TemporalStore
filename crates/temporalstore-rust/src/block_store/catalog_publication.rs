@@ -7,7 +7,8 @@ use std::sync::MutexGuard;
 
 #[derive(Debug, Default)]
 pub(super) struct ManifestPublisher {
-    durable_generation: u64,
+    // Physical manifest durability alone cannot satisfy a waiting publisher.
+    completed_generation: u64,
     /// Each shard's owned slab list as last recorded in its index-log meta. Changed only under the
     /// publisher lock, so records reach the meta in the order their snapshots were taken.
     recorded: std::collections::BTreeMap<u64, Vec<crate::index_log::SlabCatalogEntry>>,
@@ -85,7 +86,7 @@ impl<'a> CatalogGuard<'a> {
         let owner = self.store.manifest_publisher.clone();
         let mut publisher = owner.lock().expect("slab manifest publisher poisoned");
         self.resume();
-        if publisher.durable_generation >= required {
+        if publisher.completed_generation >= required {
             return Ok(());
         }
         // Capture only after acquiring the publisher. A delayed request cannot
@@ -101,16 +102,23 @@ impl<'a> CatalogGuard<'a> {
         let result = slab_manifest::persist_slab_manifest_with_identity(&root, &snapshot, &namespace, &mut stats);
         // Every change to a shard's owned slabs reaches that shard's index-log meta, with no
         // block store lock held.
-        let recorded = result.as_ref().ok().map(|_| self.store.record_changed_shards(&mut publisher, &snapshot));
+        let recorded = if result.is_ok() {
+            self.store.record_changed_shards(&mut publisher, &snapshot)
+        } else {
+            Ok(())
+        };
         self.resume();
         if result.is_ok() {
-            publisher.durable_generation = generation;
-            self.manifest_committed = self.manifest_committed.max(generation);
             self.stats.slab_manifest_writes = self.stats.slab_manifest_writes
                 .saturating_add(stats.slab_manifest_writes);
         }
         result?;
-        recorded.unwrap_or(Ok(()))
+        recorded?;
+        // The public sync retry reads this watermark without taking the publisher lock.
+        // A manifest write that failed its Index acknowledgement must still be retried.
+        self.manifest_committed = self.manifest_committed.max(generation);
+        publisher.completed_generation = generation;
+        Ok(())
     }
 }
 
@@ -254,6 +262,107 @@ mod tests {
         assert_eq!(durable.get(&store.current_block_slab_id()).unwrap().logical_bytes, 991);
         let inner = store.catalog();
         assert_eq!(inner.manifest_committed, inner.manifest_requested);
+    }
+
+    #[test]
+    fn a_coalesced_catalog_request_retries_an_unacknowledged_index() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        let address = store.append_block_of_object_for_shard(7, b"selected", None, None, 0).unwrap();
+        store.sync_durable().unwrap();
+        let index = crate::index_log::LocalIndexLogStore::new(logs.path());
+        let sink = index.clone();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let sink_attempts = Arc::clone(&attempts);
+        store.set_slab_meta_sink(move |shard, rows| {
+            assert_eq!(shard, 7);
+            if sink_attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Err("injected Index acknowledgement failure".into());
+            }
+            sink.set_slabs(shard, rows).map(|_| ()).map_err(|error| format!("{error:?}"))
+        });
+
+        let (paused, ready) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let delayed = store.clone();
+        let older = std::thread::spawn(move || {
+            PUBLICATION_HOOK.with(|slot| *slot.borrow_mut() = Some(("before_publisher", Box::new(move || {
+                paused.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(15)).unwrap();
+            }))));
+            delayed.catalog().persist_slab_manifest_counted()
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        let failure = store.catalog().persist_slab_manifest_counted().unwrap_err();
+        assert!(failure.to_string().contains("injected Index acknowledgement failure"));
+        assert!(index.latest_slab_catalog(7).unwrap().is_none());
+        {
+            let inner = store.catalog();
+            assert!(inner.manifest_committed < inner.manifest_requested);
+        }
+        release.send(()).unwrap();
+        older.join().unwrap().unwrap();
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        drop(store);
+        drop(index);
+
+        let index = crate::index_log::LocalIndexLogStore::new(logs.path());
+        let catalog = index.latest_slab_catalog(7).unwrap().unwrap();
+        assert!(catalog.slabs.iter().any(|row| row.block_slab_id == address.block_slab_id()
+            && row.owner_shard_id == Some(7)));
+        let reopened = BlockStore::new(root.path());
+        reopened.adopt_shard_slabs(7, &catalog.slabs).unwrap();
+        assert_eq!(reopened.read(&address).unwrap(), b"selected");
+    }
+
+    #[test]
+    fn public_sync_retries_a_manifest_with_an_unacknowledged_index() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = tempfile::tempdir().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        let address = store.append_block_of_object_for_shard(7, b"selected", None, None, 0).unwrap();
+        store.sync_durable().unwrap();
+        let index = crate::index_log::LocalIndexLogStore::new(logs.path());
+        let sink = index.clone();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let sink_attempts = Arc::clone(&attempts);
+        store.set_slab_meta_sink(move |shard, rows| {
+            assert_eq!(shard, 7);
+            if sink_attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Err("injected Index acknowledgement failure".into());
+            }
+            sink.set_slabs(shard, rows).map(|_| ()).map_err(|error| format!("{error:?}"))
+        });
+
+        let failure = store.catalog().persist_slab_manifest_counted().unwrap_err();
+        assert!(failure.to_string().contains("injected Index acknowledgement failure"));
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        assert!(index.latest_slab_catalog(7).unwrap().is_none());
+        assert!(!store.catalog().relaxed_dirty, "no legacy data writes to force publication");
+
+        store.sync_durable().unwrap();
+        assert_eq!(attempts.load(Ordering::Relaxed), 2, "sync must settle the pending catalog");
+        store.sync_durable().unwrap();
+        assert_eq!(attempts.load(Ordering::Relaxed), 2, "a completed generation is not republished");
+        {
+            let inner = store.catalog();
+            assert_eq!(inner.manifest_committed, inner.manifest_requested);
+        }
+        drop(store);
+        drop(index);
+
+        let index = crate::index_log::LocalIndexLogStore::new(logs.path());
+        let catalog = index.latest_slab_catalog(7).unwrap().unwrap();
+        assert!(catalog.slabs.iter().any(|row| row.block_slab_id == address.block_slab_id()
+            && row.owner_shard_id == Some(7)));
+        let reopened = BlockStore::new(root.path());
+        reopened.adopt_shard_slabs(7, &catalog.slabs).unwrap();
+        assert_eq!(reopened.read(&address).unwrap(), b"selected");
     }
 
     #[test]

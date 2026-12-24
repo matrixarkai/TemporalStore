@@ -171,6 +171,18 @@ impl<'a> OutcomesByAddress<'a> {
     }
 }
 
+/// One outcome and one staged block have no ordering or alias ambiguity.
+/// Keep the resident byte-length check from the general address inventory.
+fn single_carrier_binding(
+    outcomes: &OutcomesByAddress<'_>, object: u64, bytes: usize,
+) -> Option<(u64, LiveBlockKey)> {
+    let [item] = outcomes.items else { return None };
+    let locator = outcomes.single_locator?;
+    (item.object_id == object
+        && (!crate::wal_record::is_wal_resident(locator.0) || locator.2 == bytes as u64))
+        .then_some((object, locator))
+}
+
 // Used by the Dump verifier after taking a read lease covering the group.
 pub(super) fn verify_hot_tombstone(
     state: &ShardState,
@@ -812,10 +824,13 @@ impl PreparedDumpWal<'_> {
                         }
                     }
                 }
-                let bindings = block_in_wal::outcome_block_bindings_with(
-                    &record.outcomes, &record.staged_blocks, |block| (block.object_id, block.bytes.len()),
-                );
                 let outcomes = OutcomesByAddress::of(&record.outcomes);
+                let (single, bindings) = match (record.outcomes.as_slice(), record.staged_blocks.as_slice()) {
+                    ([_], [block]) => (single_carrier_binding(&outcomes, block.object_id, block.bytes.len()), None),
+                    _ => (None, Some(block_in_wal::outcome_block_bindings_with(
+                        &record.outcomes, &record.staged_blocks, |block| (block.object_id, block.bytes.len()),
+                    ))),
+                };
                 let names = block_in_wal::ManifestElementNames::new(&record.outcomes);
                 let mut packed_hashes = std::collections::BTreeMap::new();
                 let mut feature_points = std::collections::BTreeMap::new();
@@ -824,9 +839,13 @@ impl PreparedDumpWal<'_> {
                     if record.sequence != *sequence {
                         return Err(bad("dump contains an unsupported or inconsistent resident binding"));
                     }
-                    let row = bindings.get(&(*object, *locator))
+                    let address = (*object, *locator);
+                    let row = match &bindings {
+                        Some(bindings) => bindings.get(&address).copied(),
+                        None => (single == Some(address)).then_some(0),
+                    }
                         .ok_or_else(|| bad("resident locator has no unique carried block"))?;
-                    let block = &record.staged_blocks[*row];
+                    let block = &record.staged_blocks[row];
                     if *deleted {
                         let name = field.as_deref().ok_or_else(|| bad("tombstone has no element name"))?;
                         // Removal outcomes use the unscoped routing hash. The bucket is already
@@ -848,13 +867,13 @@ impl PreparedDumpWal<'_> {
                         continue;
                     }
                     let packed = if *kind == "hash" && block.element_name.is_none() {
-                        Some(packed_hashes.entry(*row).or_insert_with(|| packed_hash_selectors(&block.bytes))
+                        Some(packed_hashes.entry(row).or_insert_with(|| packed_hash_selectors(&block.bytes))
                             .as_ref().ok_or_else(|| bad("invalid packed Hash field inventory"))?)
                     } else {
                         None
                     };
                     let matches_field = if *kind == "feature" {
-                        let timestamps = feature_points.entry(*row).or_insert_with(|| {
+                        let timestamps = feature_points.entry(row).or_insert_with(|| {
                             let super::state::PackedFeatureBlockDecode::Packed(points) =
                                 super::packed_blocks::decode_feature_block_strict(&block.bytes)
                             else {

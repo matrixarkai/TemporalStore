@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use crate::block_store::{ElementEntry, BlockStore};
 use crate::types::{
     FeatureFilter, FeatureFilterOp, ControlStateFamily,
-    ControlStateSelectionType, SequenceFeatureRow, ShardId,
+    ControlStateSelectionType, SequenceFeatureRow, ShardId, Status, TemporalAggregateOp,
 };
 use matrixcache::MultiLayerCache;
 
@@ -637,22 +637,85 @@ pub(super) fn control_state_manager_op_code(op_type: Option<&str>) -> Option<i64
     })
 }
 
-fn control_state_manager_series<'a>(
-    shard: &'a ShardState,
-    key: &str,
-    is_distinct: bool,
-) -> Option<&'a BTreeMap<u64, i64>> {
-    let family = if is_distinct {
-        ControlStateFamily::Distinct
+/// A bucket's field name as the manager shows it: its START in milliseconds when it is untagged
+/// (what it has always been), and `<precision code>:<start>` when it carries a precision code. The
+/// key it is stored under packs the code into the high bits, and printing that packed number named
+/// an instant in the year 10889; two precisions that cut a bucket at the same instant are also two
+/// fields, which the bare start could not say.
+fn control_state_manager_field_name(bucket_key: u64) -> String {
+    let code = bucket_key >> CONTROL_STATE_PRECISION_SHIFT;
+    let start_ms = control_state_bucket_start_ms(bucket_key);
+    if code == 0 {
+        start_ms.to_string()
     } else {
-        ControlStateFamily::Counter
-    };
-    shard.control_state().get(&control_state_family_key(family, key)[..])
+        format!("{code}:{start_ms}")
+    }
 }
 
-/// Dispatch a Control State MANAGER request. Mirrors the `Manager`/`CPCManager`
-/// read op-codes QUERY(2), FIELD_LIST(5), FIELD_COUNT(6), ALL_DATA_VALUE(7); any
-/// other op (or `None`) returns the cross-family summary.
+/// The inverse of `control_state_manager_field_name`: the stored key a field name stands for.
+fn control_state_manager_field_key(name: &str) -> Option<u64> {
+    match name.split_once(':') {
+        Some((code, start_ms)) => Some(control_state_pack_bucket(
+            code.parse::<u64>().ok()?,
+            start_ms.parse::<u64>().ok()?,
+        )),
+        None => Some(control_state_pack_bucket(0, name.parse::<u64>().ok()?)),
+    }
+}
+
+/// A counter key's manager series, read from BOTH of its storage locations: the family-prefixed
+/// key `ControlStateSet`/`ControlStateSetAndGet*` file it under, and the bare key a plain
+/// `ControlStateIncrement` files it under. The two are nominally one series on one user key, but
+/// they are stored under different map keys, so a manager question asked only of the
+/// family-prefixed one would silently miss everything a plain increment ever wrote. A bucket key
+/// present in both (a key written through both paths) keeps the family-prefixed value, which is
+/// the manager's own write path and therefore the more specific of the two.
+fn control_state_counter_rows_from_both_keys(shard: &ShardState, key: &str) -> BTreeMap<u64, i64> {
+    let mut rows = BTreeMap::new();
+    if let Some(series) = shard.control_state().get(key) {
+        rows.extend(series.iter().map(|(bucket_key, value)| (*bucket_key, *value)));
+    }
+    if let Some(series) = shard
+        .control_state()
+        .get(&control_state_family_key(ControlStateFamily::Counter, key)[..])
+    {
+        rows.extend(series.iter().map(|(bucket_key, value)| (*bucket_key, *value)));
+    }
+    rows
+}
+
+/// The rows a manager question is about, in stored-key order: each bucket's key and its value.
+/// A counter key's value is its sum; a distinct key's is how many members the bucket holds (the
+/// estimate once the bucket is sketched). A distinct write files its members in the change store,
+/// so that is where the distinct rows are read from -- the counter-family series of the same key
+/// is a different store and holds nothing a distinct write put there.
+fn control_state_manager_rows(shard: &ShardState, key: &str, is_distinct: bool) -> Vec<(u64, i64)> {
+    use super::hll::DistinctBucket;
+    if is_distinct {
+        return shard
+            .control_state_changes
+            .get(key)
+            .map(|series| {
+                series
+                    .iter()
+                    .map(|(bucket_key, bucket)| {
+                        let count = match bucket {
+                            DistinctBucket::Exact(members) => members.len() as u64,
+                            DistinctBucket::Sketch(sketch) => sketch.estimate(),
+                        };
+                        (*bucket_key, count as i64)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+    control_state_counter_rows_from_both_keys(shard, key)
+        .into_iter()
+        .collect()
+}
+
+/// Dispatch a Control State MANAGER request: the read op-codes QUERY(2), FIELD_LIST(5),
+/// FIELD_COUNT(6), ALL_DATA_VALUE(7); any other op (or `None`) returns the cross-family summary.
 pub(super) fn control_state_manager_entries(
     shard: &ShardState,
     key: &str,
@@ -664,49 +727,43 @@ pub(super) fn control_state_manager_entries(
 ) -> Vec<(String, Vec<u8>)> {
     match control_state_manager_op_code(op_type) {
         Some(2) => {
-            let Some(series) = control_state_manager_series(shard, key, is_distinct) else {
-                return Vec::new();
-            };
+            let rows: BTreeMap<u64, i64> = control_state_manager_rows(shard, key, is_distinct)
+                .into_iter()
+                .collect();
             field_list
                 .iter()
                 .filter_map(|(field, _)| {
-                    field
-                        .parse::<u64>()
-                        .ok()
-                        .and_then(|timestamp_ms| series.get(&timestamp_ms))
+                    control_state_manager_field_key(field)
+                        .and_then(|bucket_key| rows.get(&bucket_key))
                         .map(|value| (field.clone(), value.to_string().into_bytes()))
                 })
                 .collect()
         }
         Some(5) => {
-            let Some(series) = control_state_manager_series(shard, key, is_distinct) else {
-                return vec![("key_list".to_string(), Vec::new())];
-            };
             let start = start_offset.parse::<u64>().unwrap_or(0);
             let end = end_offset.parse::<u64>().unwrap_or(u64::MAX);
-            let value = series
-                .range(crate::engine::timestamp_range_bounds(start, end))
-                .map(|(timestamp_ms, _)| timestamp_ms.to_string())
+            // Bounds are on the bucket START, whatever precision the bucket carries.
+            let value = control_state_manager_rows(shard, key, is_distinct)
+                .into_iter()
+                .filter(|(bucket_key, _)| {
+                    let at = control_state_bucket_start_ms(*bucket_key);
+                    at >= start && at <= end
+                })
+                .map(|(bucket_key, _)| control_state_manager_field_name(bucket_key))
                 .collect::<Vec<_>>()
                 .join(",");
             vec![("key_list".to_string(), value.into_bytes())]
         }
         Some(6) => {
-            let size = control_state_manager_series(shard, key, is_distinct)
-                .map(BTreeMap::len)
-                .unwrap_or_default();
+            let size = control_state_manager_rows(shard, key, is_distinct).len();
             vec![("size".to_string(), size.to_string().into_bytes())]
         }
-        Some(7) => control_state_manager_series(shard, key, is_distinct)
-            .map(|series| {
-                series
-                    .iter()
-                    .map(|(timestamp_ms, value)| {
-                        (timestamp_ms.to_string(), value.to_string().into_bytes())
-                    })
-                    .collect()
+        Some(7) => control_state_manager_rows(shard, key, is_distinct)
+            .into_iter()
+            .map(|(bucket_key, value)| {
+                (control_state_manager_field_name(bucket_key), value.to_string().into_bytes())
             })
-            .unwrap_or_default(),
+            .collect(),
         _ => control_state_manager_summary_entries(shard, key),
     }
 }
@@ -718,12 +775,18 @@ fn control_state_manager_summary_entries(shard: &ShardState, key: &str) -> Vec<(
         ControlStateFamily::Distinct,
         ControlStateFamily::Selection,
     ] {
-        let family_key = control_state_family_key(family, key);
-        let values = shard
-            .control_state()
-            .get(&family_key[..])
-            .map(|series| series.values().copied().collect::<Vec<_>>())
-            .unwrap_or_default();
+        let values = if family == ControlStateFamily::Counter {
+            control_state_counter_rows_from_both_keys(shard, key)
+                .into_values()
+                .collect::<Vec<_>>()
+        } else {
+            let family_key = control_state_family_key(family, key);
+            shard
+                .control_state()
+                .get(&family_key[..])
+                .map(|series| series.values().copied().collect::<Vec<_>>())
+                .unwrap_or_default()
+        };
         entries.push((
             format!("{}_events", control_state_family_name(family)),
             values.len().to_string().into_bytes(),
@@ -748,4 +811,69 @@ fn control_state_manager_summary_entries(shard: &ShardState, key: &str) -> Vec<(
         ));
     }
     entries
+}
+
+/// The series name a temporal-aggregate command addresses: `key`, `metric`, `bucket_width_ms`,
+/// and the dimensions sorted by name so that two requests naming the same dimensions in a
+/// different order land in the same series.
+pub(super) fn temporal_aggregate_series_key(
+    key: &str,
+    metric: &str,
+    dimensions: &[(String, String)],
+    bucket_width_ms: u64,
+) -> String {
+    let mut sorted: Vec<&(String, String)> = dimensions.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut out = format!("ta:{key}:{metric}:{bucket_width_ms}");
+    for (name, value) in sorted {
+        out.push('\x1f');
+        out.push_str(name);
+        out.push('=');
+        out.push_str(value);
+    }
+    out
+}
+
+/// Fold `value` into `current` (absent reads as "no prior value") under `op`. `Count` and `Sum`
+/// overflow-check like `StringIncrBy`; `Min`/`Max` compare, and a first write always lands.
+pub(super) fn temporal_aggregate_apply(
+    current: Option<i64>,
+    value: i64,
+    op: TemporalAggregateOp,
+) -> Result<i64, Status> {
+    let add = |a: i64, b: i64| -> Result<i64, Status> {
+        a.checked_add(b).ok_or_else(|| {
+            Status::error("out_of_range", "increment or decrement would overflow")
+        })
+    };
+    Ok(match (op, current) {
+        (TemporalAggregateOp::Count, None) => {
+            if value == 0 { 1 } else { add(1, value)? }
+        }
+        (TemporalAggregateOp::Count, Some(existing)) => {
+            add(existing, if value == 0 { 1 } else { value })?
+        }
+        (TemporalAggregateOp::Sum, None) => value,
+        (TemporalAggregateOp::Sum, Some(existing)) => add(existing, value)?,
+        (TemporalAggregateOp::Min, None) => value,
+        (TemporalAggregateOp::Min, Some(existing)) => existing.min(value),
+        (TemporalAggregateOp::Max, None) => value,
+        (TemporalAggregateOp::Max, Some(existing)) => existing.max(value),
+    })
+}
+
+/// Fold a run of bucket values under `op`: the read-side counterpart of `temporal_aggregate_apply`.
+pub(super) fn temporal_aggregate_fold(
+    op: TemporalAggregateOp,
+    values: impl Iterator<Item = i64>,
+) -> Option<i64> {
+    values.fold(None, |acc, value| {
+        Some(match (op, acc) {
+            (_, None) => value,
+            (TemporalAggregateOp::Count, Some(acc)) => acc + value,
+            (TemporalAggregateOp::Sum, Some(acc)) => acc + value,
+            (TemporalAggregateOp::Min, Some(acc)) => acc.min(value),
+            (TemporalAggregateOp::Max, Some(acc)) => acc.max(value),
+        })
+    })
 }

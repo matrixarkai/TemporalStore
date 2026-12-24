@@ -198,6 +198,39 @@ class CommandClient:
         request = encode_wrapped_hash_write(shard_id, key, field, nested_field, payload, ttl_ms)
         return self._raw_batch_call(False)(request, timeout=self._timeout)
 
+    def _shared_aggregate_call(self, request):
+        call = getattr(self._service, "BatchFeatureAggregate", None)
+        if call is None or getattr(self, "_shared_aggregate_supported", None) is False:
+            return None
+        if (request.WhichOneof("projection") == "indexed"
+                and getattr(self, "_indexed_aggregate_supported", None) is False):
+            return None
+        return call
+
+    def _shared_aggregate_refusal(self, request, error):
+        if (request.WhichOneof("projection") == "indexed"
+                and error.code() == grpc.StatusCode.INVALID_ARGUMENT
+                and error.details() == "missing projection"):
+            self._indexed_aggregate_supported = False
+        elif error.code() == grpc.StatusCode.UNIMPLEMENTED:
+            self._shared_aggregate_supported = False
+        else:
+            raise error
+
+    def shared_feature_aggregate(self, request, *, timeout_seconds=None):
+        call = self._shared_aggregate_call(request)
+        if call is None:
+            return None
+        try:
+            return call(request, timeout=self._timeout if timeout_seconds is None else timeout_seconds)
+        except grpc.RpcError as error:
+            self._shared_aggregate_refusal(request, error)
+            return None
+
+    def _start_shared_aggregate(self, request, timeout_seconds):
+        call = self._shared_aggregate_call(request)
+        return call.future(request, timeout=timeout_seconds) if call is not None else None
+
     def read_string_chunks_into(self, shard_id, commands, destinations, *, load_version, timeout_seconds, grouped=False):
         replies = self._start_string_chunks(shard_id, commands, load_version, timeout_seconds)
         if replies is None:

@@ -174,10 +174,10 @@ large insert-if-absent string values until the WAL needs a command record.
 Data-only records reuse the payload already staged by the engine. The
 setting is off by default and applies to values of at least 1 MiB.
 
-For Linux datanodes with a local WAL, set `KV_WAL_BORROWED_WRITE=1` to write
-eligible large async data-only frames directly from staged payload buffers.
-This opt-in uses the existing WAL format. With WAL compression enabled,
-compressible batches still use the compressed frame encoder.
+Linux datanodes with a local WAL write eligible large async data-only frames
+directly from staged payload buffers by default. Set `KV_WAL_BORROWED_WRITE=0`
+to disable this path. It uses the existing WAL format. With WAL compression
+enabled, compressible batches still use the compressed frame encoder.
 
 Set `TS_WAL_STREAM_LARGE_RECORDS=1` on the datanode to compress eligible
 async data-only WAL records of at least 8 MiB from their staged value buffers.

@@ -222,6 +222,7 @@ fn main() {
             precision_ms: args
                 .get(6)
                 .map(|value| value.parse().expect("precision must be u64")),
+            with_detail: false,
         },
         "control_statedetail" if args.len() == 5 || args.len() == 6 => Command::ControlStateDetail {
             key: args[2].clone(),

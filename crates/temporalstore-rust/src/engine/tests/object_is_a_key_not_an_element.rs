@@ -454,17 +454,13 @@ fn deleting_one_element_tombstones_the_object_only_at_its_last_element() {
     );
     // THE REMOVAL IS READ OFF THE RESIDENT MAP, AND THE BLOCK COUNT IS READ AS THE COST.
     //
-    // This asserted `after_one.len() == FIELDS - 1` -- one fewer live block per deleted field -- and
-    // measured 25 for 24. The removal happened; the live ENTRY is retained on purpose. A removal
-    // reaches the index through `mark_bucket_index_block_deleted_recording`, whose `retain` cannot
-    // match a block-named entry, so it adds a tombstone and leaves the live entry standing, on the
-    // stated grounds that the block may still hold the object's other members. That is a footprint
-    // cost -- an entry per removal that nothing collects -- and NOT a membership error:
-    // `container_membership` folds by append position and the tombstone is the later block.
+    // The removal happened, and once reached `mark_bucket_index_block_deleted_recording`'s own
+    // entry retirement has landed: a removal retires the vacated block's own live entry instead of
+    // leaving it standing beside the tombstone that records the removal. So the live block count
+    // drops by one per deleted field, the same as the resident map does.
     //
-    // So the membership claim is asked of `shard.bucket_index.hashes`, which is the authority and is what
-    // `HashLen` and `HashGetAll` answer from, and the retained entry is asserted as the cost rather
-    // than left to look like a bug nobody noticed. The arm that owns the retained entry as its own
+    // The membership claim is asked of `shard.bucket_index.hashes`, which is the authority and is
+    // what `HashLen` and `HashGetAll` answer from. The arm that owns the retired entry as its own
     // subject is `container_block_ordinal::the_ordinal_names_a_position_and_a_delete_frees_it`.
     assert_eq!(
         resident_after_one.len(),
@@ -479,17 +475,11 @@ fn deleting_one_element_tombstones_the_object_only_at_its_last_element() {
          question of the index listing and could only ever pass once that listing stopped naming \
          elements -- the map is where the answer is"
     );
-    // AND THE BLOCK-COUNT ASSERTION BELOW IS A TRIPWIRE, NOT A DRIVEN GUARD. Widening
-    // `mark_bucket_index_block_deleted_recording`'s retain from `element_name.is_none()` to `true`
-    // leaves it GREEN, because for a container that retain never runs at all: `target_buckets`
-    // comes from `block_refs_for(model_id, key, element_name)` and a container removal resolves no
-    // bucket there. So the number below is pinned to make someone come and read this when the
-    // retirement lands, and the only thing that moves it is the retirement itself.
     assert_eq!(
-        FIELDS, after_one,
-        "{after_one} live blocks after one of {FIELDS} fields was deleted. {FIELDS} is the expected \
-         number and the cost described above: if this is {} the retirement of a vacated block's \
-         entry has been implemented, and this assertion is the one to come and restate",
+        FIELDS - 1, after_one,
+        "{after_one} live blocks after one of {FIELDS} fields was deleted. {} is the expected \
+         number now that a vacated block's own entry is retired along with the removal, matching \
+         the resident map one-for-one",
         FIELDS - 1
     );
     assert!(
