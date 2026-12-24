@@ -317,7 +317,7 @@ class TableClient:
             for row in ordered
         ])
 
-    def read_string_chunks_into(self, commands, destinations):
+    def read_string_chunks_into(self, commands, destinations, *, grouped=False):
         """Read into caller-owned buffers when all keys have the same shard."""
         deadline = monotonic() + self._timeout
         topology = self._current_topology(deadline)
@@ -327,7 +327,7 @@ class TableClient:
         try:
             return self._channel_for(shard, deadline).read_string_chunks_into(
                 shard.shard_id, commands, destinations, load_version=shard.load_version,
-                timeout_seconds=_remaining_batch_timeout(deadline),
+                timeout_seconds=_remaining_batch_timeout(deadline), grouped=grouped,
             )
         except RaftPrimaryUnavailable:
             self._invalidate_route(topology)

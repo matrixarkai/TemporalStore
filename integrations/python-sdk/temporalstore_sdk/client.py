@@ -225,7 +225,7 @@ class CommandClient:
         call = self._shared_aggregate_call(request)
         return call.future(request, timeout=timeout_seconds) if call is not None else None
 
-    def read_string_chunks_into(self, shard_id, commands, destinations, *, load_version, timeout_seconds):
+    def read_string_chunks_into(self, shard_id, commands, destinations, *, load_version, timeout_seconds, grouped=False):
         if not self._string_chunk_read_supported:
             return None
         call = self._string_chunk_read
@@ -241,7 +241,7 @@ class CommandClient:
             request.load_version = load_version
         replies = call(request, timeout=timeout_seconds)
         try:
-            return copy_string_chunks(replies, destinations)
+            return copy_string_chunks(replies, destinations, grouped=grouped)
         except grpc.RpcError as error:
             if error.code() != grpc.StatusCode.UNIMPLEMENTED:
                 raise
