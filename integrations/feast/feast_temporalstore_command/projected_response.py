@@ -140,7 +140,6 @@ class _StreamedValues:
 def _append_projected_values(vector, slots, position, *, pack_small):
     if pack_small:
         # A bounded column frame avoids allocating a Python protobuf wrapper per scalar.
-        slots = iter(slots)
         wire = bytearray()
         merge = vector.MergeFromString
         for values in slots:
@@ -149,18 +148,18 @@ def _append_projected_values(vector, slots, position, *, pack_small):
             if length >= len(_SMALL_VALUE_HEADERS):
                 if wire:
                     merge(bytes(wire))
+                    wire.clear()
                 vector.values.add().ParseFromString(encoded)
-                break
+                continue
             wire.extend(_SMALL_VALUE_HEADERS[length])
             if length:
                 wire.extend(encoded)
             if len(wire) >= _COLUMN_WIRE_BYTES:
                 merge(bytes(wire))
                 wire.clear()
-        else:
-            if wire:
-                merge(bytes(wire))
-            return
+        if wire:
+            merge(bytes(wire))
+        return
     append_value = vector.values.add
     for values in slots:
         value = append_value()
