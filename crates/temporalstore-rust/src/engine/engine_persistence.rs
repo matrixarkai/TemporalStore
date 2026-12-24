@@ -624,49 +624,21 @@ impl TemporalEngine {
         Ok(())
     }
 
-    pub(super) fn load_index(&self, shard_id: ShardId, warm_cache: bool) -> Option<ShardState> {
-        // Tolerant wrapper for probe/report callers (manifest-anchor probe, recovery reports):
-        // a corrupt index-log delta yields None here. The authoritative load path
-        // (`load_shard_with`) calls `load_index_checked` instead so it can REFUSE the load on
-        // corruption rather than silently serving a base-only prefix.
-        self.load_index_inner(shard_id, warm_cache, true)
-            .ok()
-            .flatten()
-    }
-
-    /// Fold-aware load that surfaces a corrupt served-index delta as `Err` so the caller can
-    /// refuse the load. Used by the authoritative recovery path.
-    pub(super) fn load_index_checked(
-        &self,
-        shard_id: ShardId,
-        warm_cache: bool,
-    ) -> Result<Option<ShardState>, Status> {
-        self.load_index_inner(shard_id, warm_cache, true)
-    }
-
-    /// Load ONLY the durable base snapshot (materialized at the last dump/unload), WITHOUT
-    /// folding the served-index delta. Used by single-barrier recovery: the delta-log fdatasync
-    /// is deferred, so the delta tail (and the anchor it advances) may reference blocks that were
-    /// never fsync'd -- trusting it could skip WAL replay and leave dangling references. The base
-    /// is a durable checkpoint at its own watermark (flush_shard_index fsyncs every block before
-    /// advancing that watermark); the WAL tail beyond it is re-derived by replaying each record
-    /// exactly once (no delta fold means no double-apply of non-idempotent commands).
+    /// Load ONLY the durable base image (materialized at the last dump/unload) and the relocation
+    /// records above it. The recovery base: the log tail beyond the image is re-derived by
+    /// replaying each WAL record exactly once, so no per-write record is ever folded.
     pub(super) fn load_index_base_only(
         &self,
         shard_id: ShardId,
         warm_cache: bool,
     ) -> Option<ShardState> {
-        // base_only never folds the delta log, so this never fails on delta corruption.
-        self.load_index_inner(shard_id, warm_cache, false)
-            .ok()
-            .flatten()
+        self.load_index_base(shard_id, warm_cache).ok().flatten()
     }
 
-    fn load_index_inner(
+    pub(super) fn load_index_base(
         &self,
         shard_id: ShardId,
         warm_cache: bool,
-        fold_deltas: bool,
     ) -> Result<Option<ShardState>, Status> {
         let Some((mut shard, base_present)) = self.read_index_base(shard_id)? else {
             return Ok(None);
@@ -674,11 +646,7 @@ impl TemporalEngine {
         if base_present {
             qualified_empty_owners::reconcile_covered_image(&mut shard);
         }
-        if fold_deltas {
-            self.fold_index_log_deltas(shard_id, &mut shard, false)?;
-        } else {
-            self.fold_relocation_records(shard_id, &mut shard, true);
-        }
+        self.fold_relocation_records(shard_id, &mut shard, true);
         Ok(self.finish_index_load(shard_id, shard, base_present, warm_cache))
     }
 
@@ -857,33 +825,6 @@ impl TemporalEngine {
             }
         }
         Ok((loaded, watermark, catalog, wal_proof))
-    }
-
-    pub(super) fn load_index_checked_with_catalog(
-        &self,
-        shard_id: ShardId,
-        warm_cache: bool,
-    ) -> Result<(Option<ShardState>, Option<crate::index_log::MetaItem>), Status> {
-        self.load_index_with_prepared_catalog(shard_id, warm_cache, |_| Ok(()))
-    }
-
-    pub(super) fn load_index_with_prepared_catalog(
-        &self,
-        shard_id: ShardId,
-        warm_cache: bool,
-        prepare_catalog: impl FnOnce(Option<&crate::index_log::MetaItem>) -> Result<(), Status>,
-    ) -> Result<(Option<ShardState>, Option<crate::index_log::MetaItem>), Status> {
-        let Some((mut state, present)) = self.read_index_base(shard_id)? else {
-            let catalog = self.index_log_store.recover_delta_records(shard_id, |_| {}).ok().flatten();
-            prepare_catalog(catalog.as_ref())?;
-            return Ok((None, catalog));
-        };
-        if present {
-            qualified_empty_owners::reconcile_covered_image(&mut state);
-        }
-        let catalog = self.fold_index_log_deltas(shard_id, &mut state, true)?;
-        prepare_catalog(catalog.as_ref())?;
-        Ok((self.finish_index_load(shard_id, state, present, warm_cache), catalog))
     }
 
     /// Fold every bucket dump record whose dumped WAL sequence is above the base's anchor, oldest
@@ -1078,209 +1019,6 @@ impl TemporalEngine {
         for bucket in index.bucket_map.values_mut() {
             update_bucket_layout(shard_id, bucket, &keys);
         }
-    }
-
-    /// Fold the append-only index-log deltas onto a (possibly empty) base `ShardState`,
-    /// reconstructing the served index for the delta path. Only deltas with a WAL anchor
-    /// beyond the base snapshot's own anchor are applied -- deltas already captured by the
-    /// base are skipped (their blocks may have been relocated/reclaimed by the compaction
-    /// that produced the base). Each delta's block items are re-attached at their ORIGINAL
-    /// addresses (authoritative replace per covered key) and its per-key non-block state is
-    /// applied, then the reconstructed anchor advances so WAL replay re-executes only the
-    /// uncaptured (e.g. async) tail rather than relocating the blocks the deltas already pin.
-    fn fold_index_log_deltas(
-        &self,
-        shard_id: ShardId,
-        shard: &mut ShardState,
-        recover_catalog: bool,
-    ) -> Result<Option<crate::index_log::MetaItem>, Status> {
-        // Propagate a corrupt/holed delta stream instead of silently folding a prefix. A
-        // silently-skipped delta advances the reconstructed anchor past a removal/eviction that
-        // lives ONLY in the delta (not the WAL), so it is recovered from neither source -- a
-        // silent loss / dangling ref. The caller (load_shard_with) refuses the load on Err.
-        let base_anchor = shard.applied_wal_sequence.unwrap_or(0);
-        let mut max_anchor = base_anchor;
-        let mut applied = false;
-        // Every carried container-element blob this fold meets, applied once at the end. Only the
-        // blobs that carry one are kept, so a fold of records that predate the carry holds nothing.
-        let mut carried_container_elements: Vec<serde_json::Value> = Vec::new();
-        // STREAM the records rather than collecting them.
-        //
-        // `read_delta_records` decodes the whole log into a vector and hands it over. This caller
-        // folds each record into `shard` and drops it, so that vector was the ENTIRE DECODED LOG
-        // held live for the length of the fold -- which is larger than the file, because a
-        // decoded record carries its items as owned values. `for_each_delta_record` was written
-        // for this caller and its own note says the folding caller is the load path; it simply
-        // was never wired to it. Measured over 10,000 one-item records, the collecting shape
-        // leaves the whole log outstanding and the streaming shape leaves one record; see
-        // `index_log_scale::what_the_two_fold_shapes_hold_at_two_corpus_sizes`.
-        //
-        // Nothing else moves. The walk, the decode, the per-record integrity check and the
-        // sequence-continuity refusal are the same code either way -- `read_delta_records` is
-        // that same walk with a vector on top -- so a corrupt or holed stream is still refused
-        // here, below, exactly as it was.
-        //
-        // The old `records.is_empty()` early return is gone rather than translated: with no
-        // record the closure never runs, `applied` stays false, and the block below is skipped.
-        //
-        // ONE DIFFERENCE IS REAL AND IS WHY THIS IS SAFE HERE RATHER THAN IN GENERAL. Collecting
-        // first meant a corrupt stream was refused before a single record had been folded;
-        // streaming folds records into `shard` as it goes and can be refused part-way through, so
-        // `shard` may be half-folded when the error is returned. It never escapes: `shard` is a
-        // local of `load_shard_with`, the `?` at that call site returns before it is published,
-        // and the load then falls back to replay exactly as a refusal always did. A caller that
-        // folded into something it did not own would not have this property.
-        let mut fold_record = |record: &crate::index_log::IndexDeltaRecord| {
-                // A present base already reflects everything at/below its anchor; fold only
-                // the suffix. An absent base (anchor 0) folds the whole log. This read
-                // `applied_wal_sequence.unwrap_or(0) <= base_anchor` inline, which made a
-                // MISSING anchor into anchor 0 -- at or below every anchor -- and skipped every
-                // anchor-less record. That is the reading #1832 took out of the post-dump record
-                // walk and #1842 out of the piece name, surviving at the third site: #1842 holds
-                // a piece of anchor-less deltas OPEN so this fold can see them, and this fold
-                // then dropped them. `delta_record_is_reflected_by` is the predicate all three
-                // now ask, so they cannot disagree about a record again.
-                if crate::index_log::delta_record_is_reflected_by(&record, base_anchor) {
-                    return;
-                }
-                // A RELOCATION RECORD IS NOT AN UPSERT OF ITS ITEMS. Folded as one it would file the new
-                // block beside the old (the upsert supersedes the block at the NEW address, which does
-                // not exist yet), so it goes through the conditional relocation fold, in log order
-                // with the ordinary records around it.
-                if !record.relocated_from.is_empty() {
-                    if fold_relocation_record(
-                        shard,
-                        &record.relocated_from,
-                        &record.items,
-                        &record.relocated_elements,
-                        true,
-                    ) > 0
-                    {
-                        applied = true;
-                    }
-                    return;
-                }
-                let covered = delta_record_covered_keys(&record);
-                fold_planned_index_delta(
-                    &mut shard.bucket_index,
-                    &covered,
-                    &record.items,
-                    &record.upsert,
-                );
-                // An upsert can append feature points without a full key-state snapshot.
-                // Recover those points before applying this record's explicit drops and edits.
-                if record.upsert.legacy_upsert() != Some(false) {
-                    for item in &record.items {
-                        if item.kind != crate::index_log::IndexItemKind::Block
-                            || item.deleted
-                            || item.model_id != "feature"
-                        {
-                            continue;
-                        }
-                        if let Some(address) = &item.entry {
-                            storage_bucket_internals::insert_timestamped_secondary_view(
-                                &self.block_store,
-                                None,
-                                shard.features_mut(),
-                                item.object_key.to_string(),
-                                address.clone(),
-                                None,
-                            );
-                        }
-                    }
-                }
-                apply_key_states(shard, &record.key_states);
-                // The carried container elements are COLLECTED here and applied once the fold has
-                // finished, not folded in as they arrive. A fold replays a suffix of the log, so one
-                // fold can both add an element and take its block away again; applying per record
-                // would leave the element in the durable map, and `fill_absent_elements` would then
-                // serve it after it was deleted. `fold_carried_container_elements` states the whole
-                // argument, including why matching the record's tombstones does not substitute.
-                for blob in &record.key_states {
-                    if CARRIED_CONTAINER_FIELDS
-                        .iter()
-                        .any(|field| blob.get(field).is_some())
-                    {
-                        carried_container_elements.push(blob.clone());
-                    }
-                }
-                // A MISSING anchor takes no part in this max, and must not be given one. The
-                // reconstructed anchor is where WAL replay starts ABOVE, so a record that says
-                // nothing about the WAL must not move it -- in either direction. (`unwrap_or(0)`
-                // happened to be harmless here; `unwrap_or(u64::MAX)`, the shape #1842 chose for
-                // a piece NAME, would suppress replay of the entire tail.)
-                if let Some(anchor) = record.applied_wal_sequence {
-                    max_anchor = max_anchor.max(anchor);
-                }
-                #[cfg(test)]
-                crate::index_log::probe::note_fold_applied(shard_id, record.sequence);
-                applied = true;
-            };
-        let read = if recover_catalog {
-            self.index_log_store.recover_delta_records(shard_id, &mut fold_record)
-        } else {
-            self.index_log_store.for_each_delta_record_above_anchor(shard_id, 0, base_anchor,
-                |record| fold_record(&record)).map(|_| None)
-        };
-        drop(fold_record);
-        let catalog = match read {
-            Ok(catalog) => catalog,
-            Err(err) => {
-                return Err(Status::error(
-                    "index_log_delta_corruption",
-                    format!(
-                        "served-index delta log for shard {shard_id} is corrupt; refusing load: {err}"
-                    ),
-                ));
-            }
-        };
-        if applied {
-            // THE LOOKUP IS REBUILT BEFORE THE LAYOUT PASS NOW, NOT AFTER IT.
-            //
-            // The pass below derives each bucket's live object set from the identity held beside
-            // its blocks, and the lookup IS that identity -- so it has to describe the index AS
-            // FOLDED. It does: the fold files what it places and un-files what it drops, in that
-            // order, so there is no window between the fold and this pass in which a position
-            // names a block that has gone or a block has no position. A whole-shard rebuild stood
-            // here to close that window and is no longer closing anything.
-            //
-            // AND THE DEBUG CROSS-CHECK IS SPENT TOO, for the reason `engine_storage_state.rs` records: it read
-            // the blocks' own copies of the identity, which are gone.
-            // THE INVERSION IS HOISTED, AND THE TWO BORROWS ARE SPLIT BY NAMING THE FIELDS. The derive
-            // reads the object lookup while this loop holds the bucket map mutably, and both are fields of
-            // one index -- so the split has to be written where the places are named, rather than inside a
-            // method that would borrow the whole index. Built ONCE above a whole-shard pass, which is the
-            // order that pass already pays; built per bucket it would be that order per bucket.
-            // AFTER the block index has settled, because this asks of every carried element whether
-            // the fold left a block at its address -- a question only the finished index can answer.
-            fold_carried_container_elements(shard, &carried_container_elements);
-            // THE ROW HOME, WHICH THE FOLD ITSELF COULD NOT REACH.
-            //
-            // `fold_delta_block_items` un-files refs through `CoreIndex` alone, and the carried
-            // container elements just applied may have CREATED rows for objects whose refs the
-            // fold filed into the lookup. A `RecordedMap` is a sibling of `bucket_index`, so
-            // neither step can touch a row.
-            //
-            // ONE SWEEP AFTER THE WHOLE FOLD, NOT ONE PER RECORD. A fold replays a suffix of the
-            // log, so only the final state is meaningful -- the same argument
-            // `fold_carried_container_elements` makes for collecting blobs and applying them once
-            // -- and a per-record sweep would cost O(rows) per record.
-            //
-            // Adopt before prune, which is the order the index's own install uses: the prune is
-            // the step that knows which blocks survived.
-            let _ = crate::engine::recorded_map::adopt_every_lookup_ref_into_its_row(shard);
-            let _ = crate::engine::recorded_map::prune_row_refs_to_the_blocks_the_index_holds(shard);
-            let index = &mut shard.bucket_index;
-            let keys = crate::engine::state::BlockKeysByPosition::from_homes(
-                &index.objects, &index.object_block_lookup,
-                &index.hashes, &index.sets, &index.zsets, &index.lists,
-            );
-            for bucket in index.bucket_map.values_mut() {
-                update_bucket_layout(shard_id, bucket, &keys);
-            }
-            shard.applied_wal_sequence = Some(max_anchor);
-        }
-        Ok(catalog)
     }
 
     /// Persist the in-memory shard index to disk once (used by bulk backfill
@@ -2133,7 +1871,7 @@ impl TemporalEngine {
         }
         self.checkpoint_publications.publish(publication, || {
             fs::create_dir_all(&self.index_dir)?;
-            atomic_write_bytes_synced(&self.index_path(shard_id), bytes, !wal_only_sync())?;
+            atomic_write_bytes_synced(&self.index_path(shard_id), bytes, false)?;
             self.index_log_store.append_index_bytes(shard_id, bytes)
                 .map_err(|err| std::io::Error::new(std::io::ErrorKind::Other, err.to_string()))?;
             Ok(())
@@ -2157,7 +1895,7 @@ impl TemporalEngine {
         // fsync removed from the write critical path.
         self.checkpoint_publications.publish_current(shard_id, || {
             fs::create_dir_all(&self.index_dir)?;
-            atomic_write_bytes_synced(&self.index_path(shard_id), bytes, !wal_only_sync())
+            atomic_write_bytes_synced(&self.index_path(shard_id), bytes, false)
         })
     }
 

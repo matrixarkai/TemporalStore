@@ -50,6 +50,30 @@ fn an_unpacked_projection_borrows_its_original_bytes() {
 }
 
 #[test]
+fn unpacked_frame_visits_reuse_the_supplied_allocation_and_keep_exact_bytes() {
+    let payload = b"ordinary-frame";
+    for raw in [crate::log_framing::encode_record(payload), crate::log_framing::encode_line(payload)] {
+        assert_ne!(raw[0], MAGIC);
+        let mut spare = Vec::with_capacity(4096);
+        spare.extend_from_slice(b"stale data");
+        let pointer = spare.as_ptr();
+        let mut reader = std::io::Cursor::new(&raw);
+        let frame = read_reusing(&mut reader, spare).unwrap().unwrap();
+        assert_eq!(frame.bytes, raw);
+        assert_eq!(frame.bytes.as_ptr(), pointer);
+        assert_eq!(frame.physical_bytes, frame.bytes.len() as u64);
+        let mut reader = std::io::Cursor::new(&raw);
+        let (projected, bytes) = read_projected_reusing(&mut reader, frame.bytes).unwrap().unwrap();
+        assert_eq!(projected.logical.as_ptr(), pointer);
+        assert_eq!(projected.original_bytes().as_ref(), raw);
+        assert_eq!(bytes, raw.len() as u64);
+        assert_eq!(crate::log_framing::decode_line(&projected.logical()).unwrap(), payload);
+        let mut torn = std::io::Cursor::new(&raw[..raw.len() - 1]);
+        assert!(read_reusing(&mut torn, projected.into_reusable_buffer()).unwrap().is_none());
+    }
+}
+
+#[test]
 fn projection_refuses_changed_transport_headers_and_footers() {
     let original = packed(&payload(2 * DATA_BYTES + 71));
     for at in [1, 9, 13, HEADER_BYTES + 3, HEADER_BYTES + 3 + 7] {

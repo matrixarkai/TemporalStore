@@ -79,6 +79,7 @@ fn filed_day_start_ms(plant_utc: bool) -> u64 {
             amount: 1,
             precision_ms: Some(DAY_MS),
             ttl_ms: None,
+            uuid: None,
         },
     });
     assert!(response.status.ok, "{:?}", response.status);

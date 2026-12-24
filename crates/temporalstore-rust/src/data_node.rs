@@ -1354,6 +1354,20 @@ pub struct StorageManagerOptions {
     /// makes the knob reachable.
     #[serde(default = "default_storage_manager_index_gc_max_entries_per_round")]
     pub index_gc_max_entries_per_round: usize,
+    /// The live-share a round must be AT OR UNDER before it collects, in basis points
+    /// (10,000ths). Zero disables the check (the shipped default): every round that clears the
+    /// byte floor below collects regardless of live share, the behavior this field did not
+    /// change from.
+    ///
+    /// The tick-driven index-log reclaim stage gated purely on an absolute unflushed-byte floor,
+    /// unlike its sibling block-reclaim stage (`block_gc_min_slab_garbage_basis_points`), which
+    /// also requires the garbage fraction to clear a floor before reclaiming. A ratio-aware
+    /// variant of this gate already existed (`storage_index_gc_report`), wired to a different
+    /// driver (`run_storage_manager_cycle`) than the per-shard tick. This field reaches the same
+    /// [`crate::index_log::live_share`] computation from the tick path too, for a caller that
+    /// wants it -- `0` keeps every existing fixture and deployment byte-only, exactly as before.
+    #[serde(default = "default_storage_manager_index_gc_usage_ratio_trigger_basis_points")]
+    pub index_gc_usage_ratio_trigger_basis_points: u64,
     /// How many dirty buckets the reclaim_index stage may dump in one round. 0 = unbounded.
     ///
     /// This stage dumps the WHOLE dirty set, and that is ~68% of a maintenance round: measured at
@@ -1467,6 +1481,10 @@ fn default_storage_manager_eviction_batch_limit() -> usize {
 
 fn default_storage_manager_index_gc_max_entries_per_round() -> usize {
     crate::engine::reports::DEFAULT_INDEX_GC_MAX_ENTRIES_PER_ROUND
+}
+
+fn default_storage_manager_index_gc_usage_ratio_trigger_basis_points() -> u64 {
+    0
 }
 
 /// `min_undumped_wal_records` value that takes the record count out of the dump gate entirely.
@@ -1632,6 +1650,7 @@ impl Default for StorageManagerOptions {
             expire_round_budget_micros: crate::engine::reports::DEFAULT_EXPIRE_ROUND_BUDGET_MICROS,
             index_gc_max_entries_per_round:
                 crate::engine::reports::DEFAULT_INDEX_GC_MAX_ENTRIES_PER_ROUND,
+            index_gc_usage_ratio_trigger_basis_points: 0,
             index_gc_max_dump_buckets_per_round: 0,
             // Empty, which is what every call site under this loop already passed. The change is
             // that the value is now the caller's to set rather than a literal in six places --

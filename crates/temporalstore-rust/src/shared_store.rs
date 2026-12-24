@@ -6614,12 +6614,14 @@ pub(crate) fn command_to_sdk_proto(command: &Command) -> Option<v1::Command> {
             end_ms,
             aggregator,
             precision_ms,
+            with_detail,
         } => v1::command::Kind::ControlStateQuery(v1::ControlStateQuery {
             key: key.clone(),
             family: aggregator.clone(),
             start_ms: *start_ms,
             end_ms: *end_ms,
             precision_ms: precision_ms.unwrap_or(0),
+            with_detail: with_detail.then_some(true),
         }),
         Command::ControlStateIncrementWithOptions {
             key,
@@ -6627,6 +6629,7 @@ pub(crate) fn command_to_sdk_proto(command: &Command) -> Option<v1::Command> {
             amount,
             precision_ms,
             ttl_ms,
+            uuid,
         } => v1::command::Kind::ControlStateIncrementWithOptions(
             v1::ControlStateIncrementWithOptions {
                 key: key.clone(),
@@ -6634,20 +6637,349 @@ pub(crate) fn command_to_sdk_proto(command: &Command) -> Option<v1::Command> {
                 amount: *amount,
                 precision_ms: *precision_ms,
                 ttl_ms: *ttl_ms,
+                uuid: uuid.clone(),
             },
         ),
+        Command::TemporalAggregateIncr {
+            key,
+            metric,
+            dimensions,
+            timestamp_ms,
+            bucket_width_ms,
+            value,
+            op,
+            ttl_ms,
+        } => v1::command::Kind::TemporalAggregateIncr(v1::TemporalAggregateIncr {
+            key: key.clone(),
+            metric: metric.clone(),
+            dimensions: dimensions
+                .iter()
+                .map(|(n, v)| v1::TemporalAggregateDimension { name: n.clone(), value: v.clone() })
+                .collect(),
+            timestamp_ms: *timestamp_ms,
+            bucket_width_ms: *bucket_width_ms,
+            value: *value,
+            op: match op {
+                crate::types::TemporalAggregateOp::Count => v1::TemporalAggregateOp::Count,
+                crate::types::TemporalAggregateOp::Sum => v1::TemporalAggregateOp::Sum,
+                crate::types::TemporalAggregateOp::Min => v1::TemporalAggregateOp::Min,
+                crate::types::TemporalAggregateOp::Max => v1::TemporalAggregateOp::Max,
+            } as i32,
+            ttl_ms: *ttl_ms,
+        }),
+        Command::TemporalAggregateQuery {
+            key,
+            metric,
+            dimensions,
+            bucket_width_ms,
+            start_ms,
+            end_ms,
+            op,
+        } => v1::command::Kind::TemporalAggregateQuery(v1::TemporalAggregateQuery {
+            key: key.clone(),
+            metric: metric.clone(),
+            dimensions: dimensions
+                .iter()
+                .map(|(n, v)| v1::TemporalAggregateDimension { name: n.clone(), value: v.clone() })
+                .collect(),
+            bucket_width_ms: *bucket_width_ms,
+            start_ms: *start_ms,
+            end_ms: *end_ms,
+            op: match op {
+                crate::types::TemporalAggregateOp::Count => v1::TemporalAggregateOp::Count,
+                crate::types::TemporalAggregateOp::Sum => v1::TemporalAggregateOp::Sum,
+                crate::types::TemporalAggregateOp::Min => v1::TemporalAggregateOp::Min,
+                crate::types::TemporalAggregateOp::Max => v1::TemporalAggregateOp::Max,
+            } as i32,
+        }),
+        Command::HashLen { key } => v1::command::Kind::HashLen(v1::HashLen { key: key.clone() }),
+        Command::SetCard { key } => v1::command::Kind::SetCard(v1::SetCard { key: key.clone() }),
+        Command::ListLen { key } => v1::command::Kind::ListLen(v1::ListLen { key: key.clone() }),
+        Command::BucketPeek { key, tokens, capacity, refill_per_sec } => v1::command::Kind::BucketPeek(v1::BucketPeek {
+            key: key.clone(),
+            tokens: *tokens,
+            capacity: *capacity,
+            refill_per_sec: *refill_per_sec,
+        }),
+        Command::ContextGetEntity { tenant_hash, node_hash, entity_hash } => v1::command::Kind::ContextGetEntity(v1::ContextGetEntity {
+            tenant_hash: *tenant_hash,
+            node_hash: *node_hash,
+            entity_hash: *entity_hash,
+        }),
+        Command::ContextGetNode { tenant_hash, node_hash } => v1::command::Kind::ContextGetNode(v1::ContextGetNode {
+            tenant_hash: *tenant_hash,
+            node_hash: *node_hash,
+        }),
+        Command::ContextGetNodes { tenant_hash, node_hashes } => v1::command::Kind::ContextGetNodes(v1::ContextGetNodes {
+            tenant_hash: *tenant_hash,
+            node_hashes: node_hashes.clone(),
+        }),
+        Command::ContextQueryChildren { tenant_hash, parent_hash, limit } => v1::command::Kind::ContextQueryChildren(v1::ContextQueryChildren {
+            tenant_hash: *tenant_hash,
+            parent_hash: *parent_hash,
+            limit: limit.map(|v| v as u64),
+        }),
+        Command::ContextQueryCompressionEvents { tenant_hash, node_hashes, start_time_ms, end_time_ms, limit } => v1::command::Kind::ContextQueryCompressionEvents(v1::ContextQueryCompressionEvents {
+            tenant_hash: *tenant_hash,
+            node_hashes: node_hashes.clone(),
+            start_time_ms: *start_time_ms,
+            end_time_ms: *end_time_ms,
+            limit: limit.map(|v| v as u64),
+        }),
+        Command::ContextQueryEmbeddingDirty { tenant_hash, node_hash, start_time_ms, end_time_ms, limit } => v1::command::Kind::ContextQueryEmbeddingDirty(v1::ContextQueryEmbeddingDirty {
+            tenant_hash: *tenant_hash,
+            node_hash: *node_hash,
+            start_time_ms: *start_time_ms,
+            end_time_ms: *end_time_ms,
+            limit: limit.map(|v| v as u64),
+        }),
+        Command::ContextQueryEntities { tenant_hash, node_hash, entity_hashes, limit } => v1::command::Kind::ContextQueryEntities(v1::ContextQueryEntities {
+            tenant_hash: *tenant_hash,
+            node_hash: *node_hash,
+            entity_hashes: entity_hashes.clone(),
+            limit: limit.map(|v| v as u64),
+        }),
+        Command::ContextQueryEvents { tenant_hash, node_hash, start_time_ms, end_time_ms, limit, max_scan, current_valid_only, as_of_ms, kinds, statuses, min_confidence, min_importance } => v1::command::Kind::ContextQueryEvents(v1::ContextQueryEvents {
+            tenant_hash: *tenant_hash,
+            node_hash: *node_hash,
+            start_time_ms: *start_time_ms,
+            end_time_ms: *end_time_ms,
+            limit: limit.map(|v| v as u64),
+            max_scan: max_scan.map(|v| v as u64),
+            current_valid_only: *current_valid_only,
+            as_of_ms: *as_of_ms,
+            kinds: kinds.clone(),
+            statuses: statuses.clone(),
+            min_confidence: *min_confidence,
+            min_importance: *min_importance,
+        }),
+        Command::ContextQueryEventsByIds { tenant_hash, node_hash, event_id_hashes, limit } => v1::command::Kind::ContextQueryEventsByIds(v1::ContextQueryEventsByIds {
+            tenant_hash: *tenant_hash,
+            node_hash: *node_hash,
+            event_id_hashes: event_id_hashes.clone(),
+            limit: limit.map(|v| v as u64),
+        }),
+        Command::ContextQueryIndex { tenant_hash, index_name, index_value_hash, scope_hash, start_time_ms, end_time_ms, limit, time_bucket_ms } => v1::command::Kind::ContextQueryIndex(v1::ContextQueryIndex {
+            tenant_hash: *tenant_hash,
+            index_name: index_name.clone(),
+            index_value_hash: *index_value_hash,
+            scope_hash: *scope_hash,
+            start_time_ms: *start_time_ms,
+            end_time_ms: *end_time_ms,
+            limit: limit.map(|v| v as u64),
+            time_bucket_ms: *time_bucket_ms,
+        }),
+        Command::ContextQueryIndexIntersection { tenant_hash, predicates, limit } => v1::command::Kind::ContextQueryIndexIntersection(v1::ContextQueryIndexIntersection {
+            tenant_hash: *tenant_hash,
+            predicates: predicates.iter().map(sdk::context_index_lookup_to_proto).collect(),
+            limit: limit.map(|v| v as u64),
+        }),
+        Command::ContextQueryNodeContext { tenant_hash, node_hash, summary_level, as_of_ms, cold_start_time_ms, cold_end_time_ms, compression_limit } => v1::command::Kind::ContextQueryNodeContext(v1::ContextQueryNodeContext {
+            tenant_hash: *tenant_hash,
+            node_hash: *node_hash,
+            summary_level: *summary_level,
+            as_of_ms: *as_of_ms,
+            cold_start_time_ms: *cold_start_time_ms,
+            cold_end_time_ms: *cold_end_time_ms,
+            compression_limit: compression_limit.map(|v| v as u64),
+        }),
+        Command::ContextQueryNodeEmbeddings { tenant_hash, node_hashes } => v1::command::Kind::ContextQueryNodeEmbeddings(v1::ContextQueryNodeEmbeddings {
+            tenant_hash: *tenant_hash,
+            node_hashes: node_hashes.clone(),
+        }),
+        Command::ContextQueryNodeVectorProjections { tenant_hash, node_hashes } => v1::command::Kind::ContextQueryNodeVectorProjections(v1::ContextQueryNodeVectorProjections {
+            tenant_hash: *tenant_hash,
+            node_hashes: node_hashes.clone(),
+        }),
+        Command::ContextQueryPackAudit { tenant_hash, session_hash, start_time_ms, end_time_ms, limit } => v1::command::Kind::ContextQueryPackAudit(v1::ContextQueryPackAudit {
+            tenant_hash: *tenant_hash,
+            session_hash: *session_hash,
+            start_time_ms: *start_time_ms,
+            end_time_ms: *end_time_ms,
+            limit: limit.map(|v| v as u64),
+        }),
+        Command::ContextQuerySummaries { tenant_hash, node_hash, level, as_of_ms, limit } => v1::command::Kind::ContextQuerySummaries(v1::ContextQuerySummaries {
+            tenant_hash: *tenant_hash,
+            node_hash: *node_hash,
+            level: *level,
+            as_of_ms: *as_of_ms,
+            limit: limit.map(|v| v as u64),
+        }),
+        Command::ContextQuerySummaryDirty { tenant_hash, node_hash, start_time_ms, end_time_ms, limit } => v1::command::Kind::ContextQuerySummaryDirty(v1::ContextQuerySummaryDirty {
+            tenant_hash: *tenant_hash,
+            node_hash: *node_hash,
+            start_time_ms: *start_time_ms,
+            end_time_ms: *end_time_ms,
+            limit: limit.map(|v| v as u64),
+        }),
+        Command::ContextQuerySummaryVectors { tenant_hash, node_hashes, level, as_of_ms } => v1::command::Kind::ContextQuerySummaryVectors(v1::ContextQuerySummaryVectors {
+            tenant_hash: *tenant_hash,
+            node_hashes: node_hashes.clone(),
+            level: *level,
+            as_of_ms: *as_of_ms,
+        }),
+        Command::ContextResourceBlobFetch { uri, offset, length } => v1::command::Kind::ContextResourceBlobFetch(v1::ContextResourceBlobFetch {
+            uri: uri.clone(),
+            offset: *offset,
+            length: *length,
+        }),
+        Command::ContextTraverseTree { tenant_hash, start_node_hash, query_vector, max_depth, top_k_per_depth, max_children_scored_per_parent, max_candidate_nodes, leaf_only } => v1::command::Kind::ContextTraverseTree(v1::ContextTraverseTree {
+            tenant_hash: *tenant_hash,
+            start_node_hash: *start_node_hash,
+            query_vector: query_vector.clone(),
+            max_depth: *max_depth,
+            top_k_per_depth: top_k_per_depth.map(|v| v as u64),
+            max_children_scored_per_parent: max_children_scored_per_parent.map(|v| v as u64),
+            max_candidate_nodes: max_candidate_nodes.map(|v| v as u64),
+            leaf_only: *leaf_only,
+        }),
+        Command::ControlStateCount { key, start_ms, end_ms } => v1::command::Kind::ControlStateCount(v1::ControlStateCount {
+            key: key.clone(),
+            start_ms: *start_ms,
+            end_ms: *end_ms,
+        }),
+        Command::ControlStateDebug { key, start_ms, end_ms } => v1::command::Kind::ControlStateDebug(v1::ControlStateDebug {
+            key: key.clone(),
+            start_ms: *start_ms,
+            end_ms: *end_ms,
+        }),
+        Command::ControlStateDetail { key, start_ms, end_ms, count } => v1::command::Kind::ControlStateDetail(v1::ControlStateDetail {
+            key: key.clone(),
+            start_ms: *start_ms,
+            end_ms: *end_ms,
+            count: count.map(|v| v as u64),
+        }),
+        Command::ControlStateFamilyQuery { family, key, start_ms, end_ms, aggregator } => v1::command::Kind::ControlStateFamilyQuery(v1::ControlStateFamilyQuery {
+            family: sdk::control_state_family_to_proto(*family) as i32,
+            key: key.clone(),
+            start_ms: *start_ms,
+            end_ms: *end_ms,
+            aggregator: aggregator.clone(),
+        }),
+        Command::ControlStateManager { key, op_type, field_list, start_offset, end_offset, is_distinct } => v1::command::Kind::ControlStateManager(v1::ControlStateManager {
+            key: key.clone(),
+            op_type: op_type.clone(),
+            field_list: field_list.iter().map(sdk::kv_pair_to_proto).collect(),
+            start_offset: start_offset.clone(),
+            end_offset: end_offset.clone(),
+            is_distinct: *is_distinct,
+        }),
+        Command::ControlStateSelectionQuery { key } => v1::command::Kind::ControlStateSelectionQuery(v1::ControlStateSelectionQuery {
+            key: key.clone(),
+        }),
+        Command::FeatureQueryFiltered { key, start_ms, end_ms, count, filters } => v1::command::Kind::FeatureQueryFiltered(v1::FeatureQueryFiltered {
+            key: key.clone(),
+            start_ms: *start_ms,
+            end_ms: *end_ms,
+            count: count.map(|v| v as u64),
+            filters: filters.iter().map(sdk::feature_filter_to_proto).collect(),
+        }),
+        Command::HashFieldExists { key, field } => v1::command::Kind::HashFieldExists(v1::HashFieldExists {
+            key: key.clone(),
+            field: field.clone(),
+        }),
+        Command::SeenCard { key } => v1::command::Kind::SeenCard(v1::SeenCard {
+            key: key.clone(),
+        }),
+        Command::SequenceBatchQuery { queries } => v1::command::Kind::SequenceBatchQuery(v1::SequenceBatchQuery {
+            queries: queries.iter().map(sdk::sequence_query_spec_to_proto).collect(),
+        }),
+        Command::ZSetCard { key } => v1::command::Kind::ZsetCard(v1::ZSetCard {
+            key: key.clone(),
+        }),
+        Command::ZSetRange { key, start, stop, rev } => v1::command::Kind::ZsetRange(v1::ZSetRange {
+            key: key.clone(),
+            start: *start,
+            stop: *stop,
+            rev: *rev,
+        }),
+        Command::ZSetRangeByScore { key, min, max, min_exclusive, max_exclusive, rev } => v1::command::Kind::ZsetRangeByScore(v1::ZSetRangeByScore {
+            key: key.clone(),
+            min: *min,
+            max: *max,
+            min_exclusive: *min_exclusive,
+            max_exclusive: *max_exclusive,
+            rev: *rev,
+        }),
+        Command::ZSetRank { key, member, rev } => v1::command::Kind::ZsetRank(v1::ZSetRank {
+            key: key.clone(),
+            member: member.clone(),
+            rev: *rev,
+        }),
+        Command::ZSetScore { key, member } => v1::command::Kind::ZsetScore(v1::ZSetScore {
+            key: key.clone(),
+            member: member.clone(),
+        }),
+        Command::ListRange { key, start, stop } => v1::command::Kind::ListRange(v1::ListRange {
+            key: key.clone(),
+            start: *start,
+            stop: *stop,
+        }),
+        Command::SetIsMember { key, member } => v1::command::Kind::SetIsMember(v1::SetIsMember {
+            key: key.clone(),
+            member: member.clone(),
+        }),
+        Command::ControlStateManagerWrite {
+            key,
+            op_type,
+            field_list,
+            is_distinct,
+        } => v1::command::Kind::ControlStateManagerWrite(v1::ControlStateManagerWrite {
+            key: key.clone(),
+            op_type: op_type.clone(),
+            field_list: field_list.clone(),
+            is_distinct: *is_distinct,
+        }),
+        Command::ControlStateChangeCountWrite {
+            key,
+            timestamp_ms,
+            value,
+            precision_ms,
+            ttl_ms,
+            uuid,
+        } => v1::command::Kind::ControlStateChangeCountWrite(v1::ControlStateChangeCountWrite {
+            key: key.clone(),
+            timestamp_ms: *timestamp_ms,
+            value: value.clone(),
+            precision_ms: *precision_ms,
+            ttl_ms: *ttl_ms,
+            uuid: uuid.clone(),
+        }),
+        Command::ControlStateExtremumWrite {
+            key,
+            timestamp_ms,
+            value,
+            mode,
+            precision_ms,
+            ttl_ms,
+            uuid,
+        } => v1::command::Kind::ControlStateExtremumWrite(v1::ControlStateExtremumWrite {
+            key: key.clone(),
+            timestamp_ms: *timestamp_ms,
+            value: *value,
+            keep_max: matches!(mode, crate::types::ControlStateExtremum::Max),
+            precision_ms: *precision_ms,
+            ttl_ms: *ttl_ms,
+            uuid: uuid.clone(),
+        }),
         Command::ControlStateChangeAdd {
             key,
             timestamp_ms,
             value,
             precision_ms,
             ttl_ms,
+            uuid,
+            values,
+            dont_upgrade,
         } => v1::command::Kind::ControlStateChangeAdd(v1::ControlStateChangeAdd {
             key: key.clone(),
             timestamp_ms: *timestamp_ms,
             value: value.clone(),
             precision_ms: *precision_ms,
             ttl_ms: *ttl_ms,
+            uuid: uuid.clone(),
+            values: values.clone(),
+            dont_upgrade: *dont_upgrade,
         }),
         Command::ControlStateSet {
             family,
@@ -6768,6 +7100,11 @@ pub(crate) fn command_to_sdk_proto(command: &Command) -> Option<v1::Command> {
         }
         Command::WindowReduceRollup { key, spec } => v1::command::Kind::WindowReduceRollup(sdk::window_reduce_rollup_to_proto(key, spec)),
         Command::WindowReduceRemove { key, spec } => v1::command::Kind::WindowReduceRemove(sdk::window_reduce_remove_to_proto(key, spec)),
+        Command::WindowReduceRank { key, spec } => v1::command::Kind::WindowReduceRank(sdk::window_reduce_rank_to_proto(key, spec)),
+        Command::WindowReduceFanInRank { keys, spec } => {
+            v1::command::Kind::WindowReduceFanInRank(sdk::window_reduce_fan_in_rank_to_proto(keys, spec))
+        }
+        Command::WindowReduceRankBatch { queries } => v1::command::Kind::WindowReduceRankBatch(sdk::window_reduce_rank_batch_to_proto(queries)),
         Command::SeenCheck {
             key,
             member,
@@ -6910,6 +7247,7 @@ pub(crate) fn command_to_sdk_proto(command: &Command) -> Option<v1::Command> {
             scope_hash,
             event_time_ms,
             index_ref,
+            time_bucket_ms,
         } => v1::command::Kind::ContextWriteIndexRef(v1::ContextWriteIndexRef {
             tenant_hash: *tenant_hash,
             index_name: index_name.clone(),
@@ -6921,6 +7259,7 @@ pub(crate) fn command_to_sdk_proto(command: &Command) -> Option<v1::Command> {
                 primary_event_time_ms: index_ref.primary_event_time_ms,
                 event_id_hash: index_ref.event_id_hash,
             }),
+            time_bucket_ms: *time_bucket_ms,
         }),
         Command::ContextUpsertNode { tenant_hash, node } => {
             v1::command::Kind::ContextUpsertNode(v1::ContextUpsertNode {
@@ -9319,7 +9658,7 @@ mod tests {
             .restore_index_and_blocks(1, &follower, &follower.block_store())
             .await
             .unwrap();
-        assert_eq!(restored, vec![0]);
+        assert_eq!(restored, vec![1]);
         follower.load_shard(1);
 
         assert_eq!(
@@ -10213,7 +10552,10 @@ mod tests {
         let image = primary.export_portable_checkpoint_index(1).unwrap();
         assert_eq!(image.block_slab_ids.len(), 1);
         let missing = *image.block_slab_ids.first().unwrap();
+        // An owned slab lives in its shard's own directory (`block_store_paths::slab_path_of`),
+        // not at the blocks root.
         let path = dir.path().join("primary-blocks")
+            .join(format!("shard-{:020}", 1u64))
             .join(format!("block_segment_{missing:020}.seg"));
         // Remove an actual captured physical slab and keep its live reference.
         std::fs::remove_file(&path).unwrap();
@@ -10255,8 +10597,8 @@ mod tests {
             .block_store()
             .slab_descriptors()
             .into_iter()
-            .find(|b| b.block_slab_id == 0)
-            .expect("primary must have a descriptor for slab 0");
+            .find(|b| b.block_slab_id == 1)
+            .expect("primary must have a descriptor for slab 1");
         assert!(primary_slab.logical_bytes > 0);
 
         let (_store, replicator) = test_shared_store(dir.path());
@@ -10268,8 +10610,8 @@ mod tests {
         let slab0 = manifest
             .block_slabs
             .iter()
-            .find(|s| s.block_slab_id == 0)
-            .expect("manifest must record slab 0");
+            .find(|s| s.block_slab_id == 1)
+            .expect("manifest must record slab 1");
         assert_eq!(slab0.logical_bytes, primary_slab.logical_bytes);
 
         let follower = test_engine(dir.path(), "follower");
@@ -10281,16 +10623,16 @@ mod tests {
         // No slab has been fetched yet...
         assert_eq!(follower.block_store().stats().shared_slab_fetches, 0);
         assert!(
-            !follower.block_store().slab_ids().unwrap().contains(&0),
-            "checkpoint slab 0 must not be materialized locally yet"
+            !follower.block_store().slab_ids().unwrap().contains(&1),
+            "checkpoint slab 1 must not be materialized locally yet"
         );
-        // ...but the sealed slab descriptor for slab 0 is already present and complete.
+        // ...but the sealed slab descriptor for slab 1 is already present and complete.
         let follower_slab = follower
             .block_store()
             .slab_descriptors()
             .into_iter()
-            .find(|b| b.block_slab_id == 0)
-            .expect("restore must install a slab descriptor for the lazily-backed slab 0");
+            .find(|b| b.block_slab_id == 1)
+            .expect("restore must install a slab descriptor for the lazily-backed slab 1");
         assert_eq!(follower_slab.state, crate::block_store::BlockStoreSlabState::Sealed);
         assert_eq!(follower_slab.logical_bytes, primary_slab.logical_bytes);
         assert_eq!(follower_slab.physical_bytes, slab0.byte_size);
@@ -16495,6 +16837,7 @@ fn the_covered_control_state_writes_are_framed_as_protobuf_and_round_trip() {
                 // come back as None, and None must not come back as Some(0).
                 precision_ms: Some(0),
                 ttl_ms: None,
+                uuid: None,
             },
         ),
         (
@@ -16505,6 +16848,9 @@ fn the_covered_control_state_writes_are_framed_as_protobuf_and_round_trip() {
                 value: b"v".to_vec(),
                 precision_ms: None,
                 ttl_ms: Some(0),
+                uuid: None,
+                values: Vec::new(),
+                dont_upgrade: None,
             },
         ),
         (
@@ -17110,7 +17456,7 @@ fn the_scalar_context_writes_are_framed_as_protobuf_and_round_trip() {
         ),
         (
             "ContextWriteIndexRef",
-            Command::ContextWriteIndexRef {
+            Command::ContextWriteIndexRef { time_bucket_ms: 3_600_000,
                 tenant_hash: 7,
                 index_name: "by-name".into(),
                 index_value_hash: 21,
@@ -17200,6 +17546,7 @@ fn an_absent_nested_context_record_is_refused() {
                 scope_hash: 22,
                 event_time_ms: 105,
                 index_ref: None,
+                time_bucket_ms: 0,
             },
         )),
     };

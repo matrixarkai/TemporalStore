@@ -11,20 +11,12 @@
 //! removed + budget + restart reconstruction).
 //!
 //! WHAT THESE TWO TESTS DO NOT COVER, SO NOBODY READS THE FILENAME AND ASSUMES THEY DO. They do
-//! not exercise the load-time delta FOLD. Under the single-barrier default -- which is what runs
-//! here, and in production -- `load_shard_with` calls `load_index_base_only`, which passes
-//! `fold_deltas = false`; `fold_index_log_deltas` is not on that path at all. Reconstruction
-//! below is the durable base plus a WAL replay of the tail beyond its anchor, and the delta
-//! records are written, retained, GC'd and never read. Measured, not inferred: replacing the body
-//! of `fold_index_log_deltas` with `panic!` leaves both tests green.
-//!
-//! The fold is reached only through `load_index_checked`, i.e. only under the
-//! `TS_WAL_LEGACY_RECOVERY` escape hatch, and what it does is asserted by the lib test
-//! `a_delta_fold_recovery_applies_the_tombstones_a_stale_base_still_denies` (engine::tests::
-//! expiry_scale), which folds an expiry delta onto a deliberately stale base and fails when the
-//! fold applies nothing. Add a fold claim HERE only with a fixture that makes the delta the only
-//! source of its answer -- against a fresh base and a live WAL, replay produces the same answer
-//! with the fold deleted.
+//! not exercise the content of a write's own record: it is empty, and `load_shard_with` calls
+//! `load_index_base_only`. Reconstruction below is the durable base plus a WAL replay of the tail
+//! beyond its anchor. The records a load folds are the dump's own, which carry the blocks and key
+//! states of what a dump captured. Add a claim about a record's content HERE only with a fixture
+//! that makes that record the only source of its answer -- against a fresh base and a live WAL,
+//! replay produces the same answer without it.
 
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -1783,6 +1783,7 @@ pub fn execute_redis_command_with_state(
                 amount,
                 precision_ms: Some(precision_ms),
                 ttl_ms: Some(ttl_ms),
+                uuid: None,
             }))
         }
         "CONTROLSTATECHANGE" | "HCHANGE" if args.len() == 4 || args.len() == 6 => {
@@ -1814,6 +1815,9 @@ pub fn execute_redis_command_with_state(
                 value: args[3].clone(),
                 precision_ms,
                 ttl_ms,
+                uuid: None,
+                values: Vec::new(),
+                dont_upgrade: None,
             }))
         }
         "CONTROLSTATECOUNT" if args.len() == 4 => {
@@ -1856,6 +1860,7 @@ pub fn execute_redis_command_with_state(
                 end_ms,
                 aggregator: text_arg(&args[4]),
                 precision_ms,
+                with_detail: false,
             }))
         }
         "CONTROLSTATEDETAIL" if args.len() == 4 || args.len() == 5 => {

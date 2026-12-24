@@ -65,7 +65,9 @@ pub(super) fn decode_control_state_block(bytes: &[u8]) -> Result<DecodedControlS
             proto.values.len()
         ));
     }
-    if proto.timestamps_ms.is_empty() {
+    // A key that has only counted uuids (a distinct add) has a ledger and no points. A block with
+    // neither is still refused: that is what damage decoding to nothing looks like.
+    if proto.timestamps_ms.is_empty() && proto.dedup_uuids.is_empty() {
         return Err("the block holds no points".to_string());
     }
     // Strictly ascending: the writer iterates a `BTreeMap`, so anything else is damage, and

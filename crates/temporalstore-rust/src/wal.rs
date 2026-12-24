@@ -5026,8 +5026,8 @@ impl LocalWriteAheadLogStore {
                     file.seek(SeekFrom::Start(physical)).map_err(&read_error)?;
                     #[cfg(test)]
                     let file = FramePayloadReadCounter { file, position: physical };
-                    // Keep one block buffer for this captured file. Adjacent records
-                    // reuse it; a gap discards prefetched bytes and seeks directly.
+                    // Reuse bytes already prefetched from this captured extent. A gap
+                    // beyond the buffer still seeks directly without scanning its bytes.
                     let mut reader = BufReader::with_capacity(WAL_BLOCK_BYTES as usize,
                         std::io::Read::take(file, holds - (log_id - base)));
                     loop {
@@ -5064,6 +5064,13 @@ impl LocalWriteAheadLogStore {
                         }
                         if next != record_end {
                             let buffered = reader.buffer().len();
+                            if let Some(gap) = next.checked_sub(record_end)
+                                .and_then(|gap| usize::try_from(gap).ok())
+                                .filter(|&gap| gap <= buffered)
+                            {
+                                reader.consume(gap);
+                                continue;
+                            }
                             reader.consume(buffered);
                             let bounded = reader.get_mut();
                             bounded.get_mut().seek(SeekFrom::Start(header + (next - base)))
@@ -7905,10 +7912,6 @@ pub fn adaptive_group_commit_hold() -> std::time::Duration {
 
 /// The redundant per-append WAL parent-dir fsync is always skipped -- it is safe once the file
 /// exists, and group commit is unconditional.
-///
-/// This read `!TS_WAL_LEGACY_RECOVERY || group_commit_enabled()`. With group commit always on the
-/// disjunction was already always true, so the legacy-recovery hatch had no effect here even
-/// before the gate was removed.
 fn wal_relaxed_dir_sync() -> bool {
     true
 }
@@ -8652,22 +8655,35 @@ fn append_record_locked_observed_on(
     let mut bytes = std::mem::take(&mut inner.encode_scratch);
     #[cfg(test)]
     shard_writer_phase("encode", record.shard_id);
+    let binary = crate::log_framing::binary_frame_enabled();
+    let borrowed = if cfg!(target_os = "linux") && binary && !sync && observation.is_none()
+        && !crate::served_storage::is_served(path.as_path())
+    {
+        crate::wal_proto::borrow_raw_binary_frame(record)
+            .map_err(|err| WriteAheadLogError::Corruption(format!("engine wal record encode failed: {err}")))?
+    } else {
+        None
+    };
     // Binary frames can reuse their output even when compression determines the final length.
     // Line frames still require escaped payload bytes and retain their existing encoder.
-    if crate::log_framing::binary_frame_enabled() {
-        if let Err(err) = crate::wal_proto::encode_binary_frame_into(record, &mut bytes) {
-            recycle_encode_scratch(inner, bytes);
-            return Err(WriteAheadLogError::Corruption(format!(
-                "engine wal record encode failed: {err}"
-            )));
+    if borrowed.is_none() {
+        if binary {
+            if let Err(err) = crate::wal_proto::encode_binary_frame_into(record, &mut bytes) {
+                recycle_encode_scratch(inner, bytes);
+                return Err(WriteAheadLogError::Corruption(format!(
+                    "engine wal record encode failed: {err}"
+                )));
+            }
+        } else {
+            let payload = encode_wal_payload(record)?;
+            crate::log_framing::encode_record_into(&payload, &mut bytes);
         }
-    } else {
-        let payload = encode_wal_payload(record)?;
-        crate::log_framing::encode_record_into(&payload, &mut bytes);
     }
+    let logical_len = borrowed.as_ref().map_or(bytes.len(), |frame| frame.len());
     // Binary frames can span footer slots. Only a short remainder that cannot hold the
     // packed header is padded; delimited and already occupied layouts retain their old path.
     let mut close_block_and_advance: Option<(u64, Vec<u8>)> = None;
+    let mut pack_header_len = None;
     if shard_uses_blocks(inner, record.shard_id, &path)? {
         let (_, header_len) = cached_wal_base(inner, record.shard_id)?;
         if offset >= header_len {
@@ -8684,11 +8700,12 @@ fn append_record_locked_observed_on(
             // When the slot is already occupied the block simply does not get a footer. Readers
             // fall back to walking it, which is correct and only unoptimised.
             let slot_is_free = relative <= data_end;
-            if relative + bytes.len() as u64 > data_end && slot_is_free {
-                let packable = bytes.first() == Some(&crate::log_framing::FRAME_MAGIC_V3)
-                    && u32::try_from(bytes.len()).is_ok();
+            if relative + logical_len as u64 > data_end && slot_is_free {
+                let packable = (borrowed.is_some()
+                    || bytes.first() == Some(&crate::log_framing::FRAME_MAGIC_V3))
+                    && u32::try_from(logical_len).is_ok();
                 if packable && data_end - relative > packed_frames::HEADER_BYTES as u64 {
-                    packed_frames::pack_in_place(&mut bytes, offset, header_len, record.sequence);
+                    pack_header_len = Some(header_len);
                 } else {
                     // Close after the last complete record before moving past a short tail.
                     let (last_offset, last_sequence) = inner
@@ -8705,8 +8722,8 @@ fn append_record_locked_observed_on(
                     );
                     close_block_and_advance = Some((header_len + block_footer_at(index), slot));
                     offset = header_len + (index + 1) * WAL_BLOCK_BYTES;
-                    if packable && bytes.len() as u64 > WAL_BLOCK_BYTES - WAL_BLOCK_FOOTER_BYTES {
-                        packed_frames::pack_in_place(&mut bytes, offset, header_len, record.sequence);
+                    if packable && logical_len as u64 > WAL_BLOCK_BYTES - WAL_BLOCK_FOOTER_BYTES {
+                        pack_header_len = Some(header_len);
                     }
                 }
             }
@@ -8740,9 +8757,41 @@ fn append_record_locked_observed_on(
             &mut opened
         }
     };
+    let vectored = pack_header_len
+        .map(|header_len| packed_frames::WriteLayout::new(offset, header_len, logical_len))
+        .filter(|layout| {
+            !sync && observation.is_none() && layout.supports_vectored()
+                && file.local_file_mut().is_some()
+        });
+    let size = if let Some(layout) = vectored {
+        layout.physical_len() as u64
+    } else {
+        if let Some(frame) = borrowed.as_ref() {
+            bytes.clear();
+            bytes.reserve(logical_len);
+            for part in frame.parts() {
+                bytes.extend_from_slice(part);
+            }
+        }
+        if let Some(header_len) = pack_header_len {
+            packed_frames::pack_in_place(&mut bytes, offset, header_len, record.sequence);
+        }
+        bytes.len() as u64
+    };
+    let write_frame = |file: &mut StorageFile| match vectored {
+        Some(layout) => {
+            let local = file.local_file_mut().expect("vectored writes use a local WAL");
+            if let Some(frame) = borrowed.as_ref() {
+                layout.write_parts(local, frame.parts(), record.sequence)
+            } else {
+                layout.write_vectored(local, &bytes, record.sequence)
+            }
+        }
+        None => file.write_all(&bytes),
+    };
     let mut original_proof = None;
     if prealloc {
-        let needed = offset.saturating_add(bytes.len() as u64);
+        let needed = offset.saturating_add(size);
         // The batch carries the length it already knows. Nothing else can change it while the
         // append lock and the `inner` lock are both held, and the batch updates its copy below
         // whenever it grows the file -- so asking the filesystem again would be a syscall to
@@ -8783,7 +8832,7 @@ fn append_record_locked_observed_on(
             file.write_all(slot)?;
         }
         file.seek(SeekFrom::Start(offset))?;
-        file.write_all(&bytes)?;
+        write_frame(file)?;
     } else {
         if let Some((at, slot)) = close_block_and_advance.as_ref() {
             // The remaining data bytes must exist even on append-only storage.
@@ -8793,9 +8842,9 @@ fn append_record_locked_observed_on(
         }
         if observation.is_some() {
             original_proof = file.write_all_at_with_proof(&bytes, offset)?;
-            file.seek(SeekFrom::Start(offset + bytes.len() as u64))?;
+            file.seek(SeekFrom::Start(offset + size))?;
         } else {
-            file.write_all(&bytes)?;
+            write_frame(file)?;
         }
     }
     if inner
@@ -8835,7 +8884,7 @@ fn append_record_locked_observed_on(
     // preallocation the file's length is the reservation, not the records, so the record end is
     // where this write stopped.
     let persistent_bytes = if prealloc {
-        offset.saturating_add(bytes.len() as u64)
+        offset.saturating_add(size)
     } else {
         file.metadata()?.len()
     };
@@ -8845,7 +8894,7 @@ fn append_record_locked_observed_on(
         .verified_len_by_shard
         .insert(record.shard_id, persistent_bytes);
     inner.stats.writes += 1;
-    inner.stats.bytes_written += bytes.len() as u64;
+    inner.stats.bytes_written += size;
     inner.stats.persistent_bytes = persistent_bytes;
     if sync {
         // EVERY path that makes a record durable records it per shard, not just flush() and the
@@ -8858,7 +8907,6 @@ fn append_record_locked_observed_on(
             .or_default();
         *durable_sequence = (*durable_sequence).max(record.sequence);
     }
-    let size = bytes.len() as u64;
     if let Some(observation) = observation {
         *observation = original_proof;
     }
