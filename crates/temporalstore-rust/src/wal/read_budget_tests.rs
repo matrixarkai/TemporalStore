@@ -25,6 +25,15 @@ fn seed(store: &LocalWriteAheadLogStore, shard: ShardId) -> (u64, u64) {
     (record.sequence, id)
 }
 
+#[cfg(unix)]
+fn seed_sealed(store: &LocalWriteAheadLogStore, shard: ShardId) -> (u64, u64) {
+    let position = seed(store, shard);
+    // Rollover precedes the next append on this shard. The point-read cache
+    // admits only sealed pieces, so the first record needs a successor.
+    seed(store, shard);
+    position
+}
+
 fn load_exact(store: &LocalWriteAheadLogStore, shard: ShardId, position: (u64, u64)) {
     let result = read(store, shard, position.1, position.0, 63, 63, None).unwrap().unwrap();
     let CarriedBlockRead::Block(bytes) = result else { panic!("expected indexed payload"); };
@@ -84,8 +93,8 @@ fn descriptor_pressure_evicts_peer_idle_cache_after_releasing_own_writer() {
     let _policy = RollPolicy::sealed();
     let root = tempfile::tempdir().unwrap();
     let store = LocalWriteAheadLogStore::new(root.path());
-    let first = seed(&store, 1);
-    let second = seed(&store, 2);
+    let first = seed_sealed(&store, 1);
+    let second = seed_sealed(&store, 2);
     load_exact(&store, 1, first);
     assert_eq!(store.inner.reader_budget.snapshot()[0], 1);
     point_readers::FAIL_NEXT_OPEN.with(|slot| slot.set(Some(24)));
@@ -104,7 +113,7 @@ fn busy_peer_or_directory_is_never_waited_on_and_failed_read_releases_resources(
     let _policy = RollPolicy::sealed();
     let root = tempfile::tempdir().unwrap();
     let store = LocalWriteAheadLogStore::new(root.path());
-    let first = seed(&store, 1);
+    let first = seed_sealed(&store, 1);
     let second = seed(&store, 2);
     load_exact(&store, 1, first);
     let owner = store.shard_writer(1);
@@ -192,8 +201,8 @@ fn descriptor_pressure_reaches_idle_owner_after_more_than_32_empty_owners() {
     let root = tempfile::tempdir().unwrap();
     let store = LocalWriteAheadLogStore::new(root.path());
     for shard in 2..=48 { store.set_block_retention_floor(shard, 1); }
-    let target = seed(&store, 1);
-    let late = seed(&store, 100);
+    let target = seed_sealed(&store, 1);
+    let late = seed_sealed(&store, 100);
     load_exact(&store, 100, late);
     assert_eq!(store.inner.reader_budget.snapshot()[0], 1);
     point_readers::FAIL_NEXT_OPEN.with(|slot| slot.set(Some(24)));
