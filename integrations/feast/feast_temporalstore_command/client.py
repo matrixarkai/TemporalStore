@@ -27,9 +27,15 @@ import http.client
 import json
 from itertools import chain
 import threading
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple, Union
 
 from . import _wire
+
+
+class _SizedHttpBody(Protocol):
+    def __len__(self) -> int: ...
+    def __iter__(self) -> Iterator[bytes]: ...
+
 
 _PROTOBUF = "application/x-protobuf"
 _HASH_GET_ROUTE = "/batch_hash_multi_get_protobuf"
@@ -310,7 +316,7 @@ class TemporalStoreClient:
             return self._async_read_transport
 
     def _request_encoded(
-        self, path: str, body: Union[bytes, bytearray], content_type: str = "application/json"
+        self, path: str, body: Union[bytes, bytearray, _SizedHttpBody], content_type: str = "application/json"
     ) -> bytes:
         headers = {"Content-Type": content_type, "Content-Length": str(len(body))}
         # A timeout can happen after the server applied a write but before its

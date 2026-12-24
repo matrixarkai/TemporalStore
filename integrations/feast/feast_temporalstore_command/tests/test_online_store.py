@@ -1294,8 +1294,13 @@ class OnlineStoreTest(unittest.TestCase):
                         fields = {"shard_id": 1, "fields": ["first", "second"], "ttl_ms": ttl, **extra}
                         expected = request(rows=rows, **fields).SerializeToString()
                         body = _http_hash_write_body(request, rows, **fields)
-                        self.assertEqual(body, expected)
-                        self.assertIsInstance(body, bytearray if size > 8 else bytes)
+                        self.assertEqual(len(body), len(expected))
+                        if size > 8:
+                            self.assertNotIsInstance(body, (bytes, bytearray))
+                            self.assertEqual(b"".join(body), expected)
+                            self.assertEqual(b"".join(body), expected)
+                        else:
+                            self.assertEqual(body, expected)
 
     """The commands the online store emits for a write and for a read."""
 

@@ -16,7 +16,7 @@ from temporalstore_sdk import (
 )
 
 from temporalstore_sdk.cache_wire import (
-    HashRead, HashWrite, WrappedHashField, _shared_hash_write_parts, _wide_hash_write, encode_cache_batch,
+    HashRead, HashWrite, WrappedHashField, _length_field, _shared_hash_write_parts, _wide_hash_write, encode_cache_batch,
 )
 
 from . import _wire
@@ -875,14 +875,31 @@ class DirectGrpcFeastClient(TableFeastClient):
         self._table.close()
 
 
+class _WideHashWriteBody:
+    def __init__(self, request_type, rows, fields):
+        self._request_type = request_type
+        self._rows = rows
+        self._fields = fields
+        row_number = request_type.DESCRIPTOR.fields_by_name["rows"].number
+        size = request_type(**fields).ByteSize()
+        for row in rows:
+            row_size = row.ByteSize()
+            size += len(_length_field(row_number, row_size)) + row_size
+        self._size = size
+
+    def __len__(self):
+        return self._size
+
+    def __iter__(self):
+        # A fresh iterator also supports the 404 capability fallback.
+        return _shared_hash_write_parts(self._request_type, self._rows, self._fields)
+
+
 def _http_hash_write_body(request_type, rows, **fields):
     if not _wide_hash_write(rows):
         return request_type(rows=rows, **fields).SerializeToString()
 
-    body = bytearray()
-    for part in _shared_hash_write_parts(request_type, rows, fields):
-        body.extend(part)
-    return body
+    return _WideHashWriteBody(request_type, rows, fields)
 
 
 class _DirectHttpCommands(TemporalStoreClient):
