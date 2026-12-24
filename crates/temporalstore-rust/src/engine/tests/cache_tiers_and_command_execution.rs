@@ -1398,10 +1398,10 @@ fn control_state_coalesced_write_survives_restart_via_wal_replay() {
         0,
         "coalesced control-state writes must not materialize a per-write block"
     );
-    assert!(
-        engine.write_ahead_log_store().stats(1).writes >= 4,
-        "each coalesced increment must still be recorded in the WAL"
-    );
+    let wal = engine.write_ahead_log_store();
+    wal.flush(1).unwrap();
+    let (records, truncated) = wal.scan_decoded(1, 0, u64::MAX, 1 << 20).unwrap();
+    assert!(!truncated && records.len() >= 4, "each coalesced increment must still be recorded in the WAL");
     drop(engine);
 
     let restarted = TemporalEngine::with_local_dirs(
@@ -1910,15 +1910,13 @@ fn wal_replay_conditional_write_uses_leader_clock_for_lazy_expiry_like_native() 
     // it is not a barrier either -- the successor below can open the log before the last
     // record lands in it, and a replay test whose log is missing its last record fails
     // looking exactly like a recovery defect. Flush, then check there is something to replay.
-    let flushed = engine
-        .write_ahead_log_store()
-        .flush(1)
-        .expect("flush the log before the engine goes away");
-    let _ = flushed;
+    let wal = engine.write_ahead_log_store();
+    wal.flush(1).expect("flush the log before the engine goes away");
+    let (records, truncated) = wal.scan_decoded(1, 0, u64::MAX, 1 << 20).unwrap();
     assert!(
-        engine.write_ahead_log_store().stats(1).writes >= 2,
+        !truncated && records.len() >= 2,
         "premise: the log must hold the writes this test is about to replay, got {}",
-        engine.write_ahead_log_store().stats(1).writes
+        records.len()
     );
     drop(engine);
 
@@ -2046,15 +2044,13 @@ fn wal_replay_rearmed_expire_does_not_abort_recovery_like_native() {
     // it is not a barrier either -- the successor below can open the log before the last
     // record lands in it, and a replay test whose log is missing its last record fails
     // looking exactly like a recovery defect. Flush, then check there is something to replay.
-    let flushed = engine
-        .write_ahead_log_store()
-        .flush(1)
-        .expect("flush the log before the engine goes away");
-    let _ = flushed;
+    let wal = engine.write_ahead_log_store();
+    wal.flush(1).expect("flush the log before the engine goes away");
+    let (records, truncated) = wal.scan_decoded(1, 0, u64::MAX, 1 << 20).unwrap();
     assert!(
-        engine.write_ahead_log_store().stats(1).writes >= 3,
+        !truncated && records.len() >= 3,
         "premise: the log must hold the writes this test is about to replay, got {}",
-        engine.write_ahead_log_store().stats(1).writes
+        records.len()
     );
     drop(engine);
 

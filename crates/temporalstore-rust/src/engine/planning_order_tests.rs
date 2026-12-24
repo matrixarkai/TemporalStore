@@ -469,9 +469,7 @@ fn wal_reclaim_refuses_a_plan_from_before_a_durable_base_replacement() {
     assert!(engine.storage_lifecycle_plan(StorageLifecycleRequest {
         shard_id: 1, ..Default::default()
     }).dirty_buckets.is_empty());
-    // Remove the redundant manifest from this fixture while the durable base
-    // still covers the same records, leaving that base as the sole replay image.
-    std::fs::remove_file(bucket_dump_manifest_path(&engine.index_dir, 1, &current.manifest_id)).unwrap();
+    // The dump writes Index records, and the durable base supplies the replay image.
     assert!(engine.list_bucket_dump_manifests(1).is_empty());
     let stale = engine.storage_wal_reclaim_plan(1, [], []);
     assert!(stale.safe_to_reclaim, "{stale:?}");

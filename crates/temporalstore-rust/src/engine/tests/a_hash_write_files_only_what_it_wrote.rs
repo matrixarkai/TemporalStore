@@ -454,18 +454,26 @@ fn durable_shared_rows_recover_mixed_large_and_wal_resident_frames() {
     assert_eq!(engine.block_store.stats().writes, 1);
     engine.cache.invalidate_shard(1).unwrap();
     drop(engine);
+    let check_values = |engine: &TemporalEngine| {
+        for (key, expected) in [("large", vec![9; 16 * 1024]), ("small", vec![7; 48])] {
+            let response = engine.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::HashGet { key: key.to_string(), field: "payload".to_string() },
+            });
+            assert!(response.status.ok);
+            let CommandResponse::Bytes { value } = response.response else { panic!("hash bytes") };
+            assert_eq!(value, Some(expected));
+        }
+    };
     let recovered = engine_on(dir.path());
-    for (key, expected) in [("large", vec![9; 16 * 1024]), ("small", vec![7; 48])] {
-        let response = recovered.execute(ExecuteRequest {
-            shard_id: 1,
-            command: Command::HashGet { key: key.to_string(), field: "payload".to_string() },
-        });
-        assert!(response.status.ok);
-        let CommandResponse::Bytes { value } = response.response else { panic!("hash bytes") };
-        assert_eq!(value, Some(expected));
-    }
-    recovered.compact_shard_blocks(1).unwrap();
+    check_values(&recovered);
+    let compaction = recovered.compact_shard_blocks(1).unwrap();
+    assert!(compaction.rewritten_block_refs > 0);
+    // The durable catalog publication retires the remaining WAL fallback.
+    recovered.dump_and_reclaim_index_logs_with_min_reclaimable(1, 0).unwrap();
     assert_eq!(recovered.registration_count_for_test(1), 0);
+    drop(recovered);
+    check_values(&engine_on(dir.path()));
 }
 
 #[test]
