@@ -169,6 +169,12 @@ For tensor payloads, measure compression before setting
 `TS_BLOCK_STORE_COMPRESSION_ENABLED=false` on dedicated nodes. These flags
 apply to the cache, WAL, and block store respectively.
 
+Set `TS_WAL_STREAM_LARGE_RECORDS=1` on the datanode to compress eligible
+async data-only WAL records of at least 8 MiB from their staged value buffers.
+This avoids assembling a second uncompressed record before compression. The
+setting is off by default and preserves the existing WAL format. Indexed
+records continue to use the indexed encoder.
+
 A direct gRPC cache write can send up to 16 MiB of chunk payload in one
 batch to the owning shard, with up to 64 KiB reserved for command framing.
 The SDK resolves the table and shard placement through TemporalStore metadata.

@@ -31,7 +31,7 @@ fn record(count: usize, size: usize) -> WriteAheadLogRecord {
 fn encode_record(record: &WriteAheadLogRecord) -> Vec<u8> {
     let parts = record_parts(record).unwrap();
     let mut encoded = Vec::new();
-    encode(record, &parts, &mut encoded).unwrap();
+    assert_eq!(encode(record, &parts, &mut encoded, 0).unwrap(), 0);
     crate::log_framing::frame_binary_body_in_place(COMPRESSED_RAW_PAYLOAD_MARKER, &mut encoded);
     encoded
 }
@@ -207,7 +207,7 @@ fn older_payloads_and_unknown_skippable_indexes_use_the_legacy_reader() {
     .is_none());
     let parts = record_parts(&record).unwrap();
     let mut stream = Vec::new();
-    encode(&record, &parts, &mut stream).unwrap();
+    assert_eq!(encode(&record, &parts, &mut stream, 0).unwrap(), 0);
     assert_eq!(stream[12], 8); // version field tag
     stream[13] = 2;
     crate::log_framing::frame_binary_body_in_place(COMPRESSED_RAW_PAYLOAD_MARKER, &mut stream);

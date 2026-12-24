@@ -8666,20 +8666,27 @@ fn append_record_locked_observed_on(
     };
     // Binary frames can reuse their output even when compression determines the final length.
     // Line frames still require escaped payload bytes and retain their existing encoder.
+    let mut frame_start = 0;
     if borrowed.is_none() {
         if binary {
-            if let Err(err) = crate::wal_proto::encode_binary_frame_into(record, &mut bytes) {
-                recycle_encode_scratch(inner, bytes);
-                return Err(WriteAheadLogError::Corruption(format!(
-                    "engine wal record encode failed: {err}"
-                )));
-            }
+            static STREAM_LARGE_RECORDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let stream_large_records = !sync && observation.is_none() && *STREAM_LARGE_RECORDS
+                .get_or_init(|| crate::env_flag::env_bool("TS_WAL_STREAM_LARGE_RECORDS", false));
+            frame_start = match crate::wal_proto::encode_binary_frame_with_streaming(
+                record, &mut bytes, stream_large_records,
+            ) {
+                Ok(start) => start,
+                Err(err) => {
+                    recycle_encode_scratch(inner, bytes);
+                    return Err(WriteAheadLogError::Corruption(format!("engine wal record encode failed: {err}")));
+                }
+            };
         } else {
             let payload = encode_wal_payload(record)?;
             crate::log_framing::encode_record_into(&payload, &mut bytes);
         }
     }
-    let logical_len = borrowed.as_ref().map_or(bytes.len(), |frame| frame.len());
+    let logical_len = borrowed.as_ref().map_or(bytes.len() - frame_start, |frame| frame.len());
     // Binary frames can span footer slots. Only a short remainder that cannot hold the
     // packed header is padded; delimited and already occupied layouts retain their old path.
     let mut close_block_and_advance: Option<(u64, Vec<u8>)> = None;
@@ -8702,7 +8709,7 @@ fn append_record_locked_observed_on(
             let slot_is_free = relative <= data_end;
             if relative + logical_len as u64 > data_end && slot_is_free {
                 let packable = (borrowed.is_some()
-                    || bytes.first() == Some(&crate::log_framing::FRAME_MAGIC_V3))
+                    || bytes.get(frame_start) == Some(&crate::log_framing::FRAME_MAGIC_V3))
                     && u32::try_from(logical_len).is_ok();
                 if packable && data_end - relative > packed_frames::HEADER_BYTES as u64 {
                     pack_header_len = Some(header_len);
@@ -8774,20 +8781,30 @@ fn append_record_locked_observed_on(
             }
         }
         if let Some(header_len) = pack_header_len {
+            if frame_start > 0 {
+                bytes.copy_within(frame_start.., 0);
+                bytes.truncate(logical_len);
+                frame_start = 0;
+            }
             packed_frames::pack_in_place(&mut bytes, offset, header_len, record.sequence);
         }
-        bytes.len() as u64
+        (bytes.len() - frame_start) as u64
     };
     let write_frame = |file: &mut StorageFile| match vectored {
         Some(layout) => {
             let local = file.local_file_mut().expect("vectored writes use a local WAL");
             if let Some(frame) = borrowed.as_ref() {
-                layout.write_parts(local, frame.parts(), record.sequence)
+                layout.write_parts(local, frame.parts(), record.sequence)?;
+                crate::durability_metrics::record_scan("wal_borrowed_frame_write", 1);
             } else {
-                layout.write_vectored(local, &bytes, record.sequence)
+                layout.write_vectored(local, &bytes[frame_start..], record.sequence)?;
+                if frame_start > 0 {
+                    crate::durability_metrics::record_scan("wal_stream_headroom_write", 1);
+                }
             }
+            Ok(())
         }
-        None => file.write_all(&bytes),
+        None => file.write_all(&bytes[frame_start..]),
     };
     let mut original_proof = None;
     if prealloc {
