@@ -211,7 +211,8 @@ def _projected_response_builder(
     value_slots = bytearray(output_len) if stream_columns else [None] * output_len
     present_status = FieldStatus.PRESENT
     missing_status = FieldStatus.NOT_FOUND
-    statuses = [missing_status] * output_len
+    batch_values = output_len >= _BATCHED_VALUE_ROWS
+    statuses = (bytearray((missing_status,)) if batch_values else [missing_status]) * output_len
     present_rows = 0
     destinations_by_row = iter(indexes)
     previous_stamp = None
@@ -233,7 +234,6 @@ def _projected_response_builder(
     start_names = len(metadata.feature_names.val)
     start_versions = len(versions) if versions is not None else 0
     had_metadata = response.HasField("metadata")
-    batch_values = output_len >= _BATCHED_VALUE_ROWS
     stamp_cache = {} if batch_values else None
     try:
         if stream_columns:
@@ -333,7 +333,9 @@ def _projected_response_builder(
         null_values = None
         if not stream_columns and not batch_values and (not has_values or len(last_feature) != len(feature_names)):
             null_values = [ValueProto()] * output_len
-        missing_statuses = [FieldStatus.NOT_FOUND] * output_len if len(last_feature) != len(feature_names) else None
+        missing_statuses = None
+        if len(last_feature) != len(feature_names):
+            missing_statuses = (bytes((missing_status,)) if batch_values else [missing_status]) * output_len
         # Amortize shared timestamp/status setup across wider projections.
         template = GetOnlineFeaturesResponse.FeatureVector(
             statuses=statuses, event_timestamps=timestamp_slots,

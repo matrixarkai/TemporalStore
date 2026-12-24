@@ -140,6 +140,13 @@ Ordered streamed projections assemble small values in bounded 4 KiB column frame
 avoiding a Python protobuf wrapper lookup and parser call for each cell. Reordered
 or repeated destinations use indexed slots when needed; large values retain their
 ordinary parser path. Frame decode failures still roll back the whole response.
+Large runs of missing values are filled with bounded protobuf frames. Wide
+responses also hold intermediate status codes in a byte buffer before populating
+the protobuf status column. Missing values and their status codes remain
+explicit in the response. These changes reduce temporary Python allocation
+during projection. Peak memory for an entire request also depends on transport,
+entity planning, and the response itself.
+
 The common bounded binary request path also sizes its initial encoding arena to
 the estimated request size, capped at 256 KiB. The encoder can grow when needed,
 and the existing encoded-byte limit remains enforced. These changes reduce
