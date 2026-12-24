@@ -68,6 +68,12 @@ qualifying large async WAL writes with compression and record streaming enabled.
 The writer defaults to off. Upgrade every WAL reader and recovery tool before
 enabling it. Keep those readers deployed while any packed WAL records are retained.
 
+`TS_WAL_PACKED_BF16_FULL_BATCH=1` allows the packed encoder to accept up to
+64 KiB of decoded record headroom above the 16 MiB limit, so a 16 MiB KV payload
+can still be packed after adding its WAL metadata. It requires packed BF16
+encoding to be enabled. Upgrade every reader of the same WAL before enabling
+the setting and keep those versions deployed while the larger records are retained.
+
 1. Install the SDK and adapter from this checkout with
    `python -m pip install ./integrations/python-sdk ./integrations/feast ./integrations/lmcache`.
 2. Create a namespace and a replicated table for the model layout. Configure
