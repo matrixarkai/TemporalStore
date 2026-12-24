@@ -135,8 +135,15 @@ class TemporalStoreKVStore(
       val chunks = indexed.grouped(config.maxBatchCommands).toSeq
       Future
         .sequence(chunks.map { chunk =>
-          val commands = chunk.map { case (r, _) => readCommand(table, r, kind) }
-          client.execute(table, commands).map { responses =>
+          val read = kind match {
+            case DatasetKind.Streaming =>
+              client.execute(table, chunk.map { case (r, _) => readCommand(table, r, kind) })
+            case _ =>
+              val literal = kind == DatasetKind.Metadata
+              val keys = chunk.map { case (r, _) => table.keyPrefix + KeyEncoding.encodeKey(r.keyBytes, literal) }
+              client.readHashProjection(table, keys, KeyEncoding.ReadFields)
+          }
+          read.map { responses =>
             chunk.zip(responses).foreach { case ((request, i), response) =>
               results(i) = decodeRead(request, response, kind)
             }
