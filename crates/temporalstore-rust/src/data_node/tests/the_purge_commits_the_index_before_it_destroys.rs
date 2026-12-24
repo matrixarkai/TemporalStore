@@ -136,6 +136,15 @@ fn scenario() -> Seen {
             commits_at_first_destroy: crate::snapshot_probe::take_commits_at_first_destroy(),
         };
         assert!(wrong_keys(&engine, 2).is_empty(), "a key changed across the purge");
+        // The purge observations above are taken while the writes are asynchronous.
+        // Make the WAL durable before reopening so recovery does not race the group flusher.
+        let wal = engine.write_ahead_log_store();
+        let accepted = wal.cached_last_sequence(1);
+        let flushed = wal.flush(1).unwrap();
+        assert!(
+            flushed.synced && flushed.last_sequence >= accepted,
+            "the fixture did not make its writes durable"
+        );
     }
     let reopened = open(dir.path());
     let wrong = wrong_keys(&reopened, 2);
