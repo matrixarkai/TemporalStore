@@ -170,6 +170,59 @@ class TableFeastClientTest(unittest.TestCase):
         ])
         self.assertEqual(calls[0][1], calls[1][1])
 
+    def test_wide_http_body_replays_on_the_legacy_timestamp_route(self):
+        import http.server
+        import threading
+
+        from feast_temporalstore_command.table_client import DirectHttpFeastClient
+        from temporalstore_sdk.cache_wire import HashWrite
+
+        pb = temporalstore_sdk.commands
+        interleaved = "/batch_hash_timestamp_set_interleaved_protobuf"
+        legacy = "/batch_hash_timestamp_set_protobuf"
+        received = []
+        outcome = pb.BatchConditionalOutcome(status=pb.Status(ok=True), applied=2).SerializeToString()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers["Content-Length"])
+                body = self.rfile.read(length)
+                received.append((self.path, length, self.headers.get("Transfer-Encoding"), body))
+                reply = b"" if self.path == interleaved else outcome
+                self.send_response(404 if self.path == interleaved else 200)
+                self.send_header("Content-Length", str(len(reply)))
+                self.end_headers()
+                self.wfile.write(reply)
+
+        fields = ("value",)
+        rows = [
+            pb.HashBatchTimestampRow(key=key, timestamp_seconds=4, values=[b"x" * (2 * 1024 * 1024)])
+            for key in ("a", "b")
+        ]
+        commands = [HashWrite(fields, row, None, "_ts") for row in rows]
+        expected = pb.HashBatchTimestampRequest(
+            shard_id=7, fields=fields, timestamp_field="_ts", rows=rows,
+        ).SerializeToString()
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            worker.start()
+            client = DirectHttpFeastClient("127.0.0.1", server.server_port, 7, 4)
+            try:
+                self.assertEqual(client._table.batch_timestamp_counts(commands, interleaved=True), (2, 0))
+                self.assertEqual(client._table.batch_timestamp_counts(commands, interleaved=True), (2, 0))
+            finally:
+                client.close()
+                server.shutdown()
+                worker.join()
+        self.assertEqual(received, [
+            (path, len(expected), None, expected) for path in (interleaved, legacy, legacy)
+        ])
+
     def test_client_selects_transport_and_respects_explicit_ports(self):
         from feast_temporalstore_command.online_store import (
             TemporalStoreCommandOnlineStore, TemporalStoreCommandOnlineStoreConfig,
