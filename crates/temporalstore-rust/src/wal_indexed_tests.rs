@@ -393,6 +393,6 @@ fn packed_bf16_preserves_full_records_and_selected_blocks() {
     let file = file(frame);
     let mut view = file.reopen().unwrap();
     let mut cache = Cache::default();
-    assert_eq!(selected(&mut view, &mut cache, &record, 1).unwrap().0.unwrap(),
-               record.staged_blocks[1].bytes.as_ref());
+    let restored = selected(&mut view, &mut cache, &record, 1).unwrap().0.unwrap();
+    assert_eq!(restored.as_slice(), record.staged_blocks[1].bytes.as_slice());
 }

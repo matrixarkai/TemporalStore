@@ -196,7 +196,9 @@ fn indexed_stream_headroom_preserves_the_complete_wal_frame() {
     let mut normal = Vec::new();
     encode_binary_frame_into(&record, &mut normal).unwrap();
     let mut streamed = Vec::new();
-    let offset = encode_binary_frame_with_streaming(&record, &mut streamed, true).unwrap();
+    let offset = encode_binary_frame_with_streaming(&record, &mut streamed, true)
+        .unwrap()
+        .start;
 
     assert!(offset > 0);
     assert!(normal.windows(4).any(|bytes| bytes == b"TSIX"));
