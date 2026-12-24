@@ -297,7 +297,22 @@ mod probe {
     /// Bytes allocated per operation of `command(j)` over strings of `width` bytes.
     fn bytes_per_op(width: usize, resident: bool, command: impl Fn(usize) -> Command) -> f64 {
         let dir = tempfile::tempdir().expect("tempdir");
-        let engine = engine_on(dir.path());
+        let engine = if resident {
+            engine_on(dir.path())
+        } else {
+            let root = dir.path();
+            let engine = TemporalEngine::with_local_dirs_block_store_options_and_disk_cache(
+                64 << 20,
+                root.join("cache"),
+                root.join("blocks"),
+                root.join("indexes"),
+                BlockStoreOptions { compression_enabled: false, ..BlockStoreOptions::default() },
+                false,
+            );
+            engine.load_shard(1);
+            assert!(engine.block_store.block_cache().is_none());
+            engine
+        };
         for index in 0..OPS {
             let key = format!("s{index}");
             set(&engine, &key, &vec![b'v'; width]);
@@ -316,6 +331,7 @@ mod probe {
                     assert!(engine.cache.get_shared(&cache_key).expect("read the seeded cache").is_some());
                 } else {
                     assert!(!crate::wal_record::is_wal_resident(address.block_slab_id()));
+                    assert!(address.length() >= width as u64);
                     assert!(!engine.cache.peek(&cache_key));
                 }
             });

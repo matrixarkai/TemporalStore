@@ -11082,7 +11082,7 @@ fn read_block_shared_keyed(
 
 enum BlockReadBytes {
     Shared(Arc<[u8]>),
-    Owned(Vec<u8>),
+    Owned(bytes::Bytes),
 }
 
 impl BlockReadBytes {
@@ -11115,15 +11115,16 @@ fn read_block_for_slice(
         )?;
         return select_shared_block_value(frame, identity).map(BlockReadBytes::Shared);
     }
-    // A physical slab read already owns its payload. A reader that only borrows
-    // a slice can retain that allocation directly.
-    let frame = read_block_frame_from_storage(block_store, shard_id, address, identity)?;
+    shard_write_guard::note_block_read();
+    let frame = finish_physical_block_read(
+        block_store,
+        shard_id,
+        address,
+        identity,
+        block_store.read_block_slice_bytes(shard_id, address),
+    )?;
     let value = select_block_value_slice(&frame, identity)?;
-    if std::ptr::eq(value, frame.as_slice()) {
-        Some(BlockReadBytes::Owned(frame))
-    } else {
-        Some(BlockReadBytes::Owned(value.to_vec()))
-    }
+    Some(BlockReadBytes::Owned(frame.slice_ref(value)))
 }
 
 struct SharedBlockRead<'a> {

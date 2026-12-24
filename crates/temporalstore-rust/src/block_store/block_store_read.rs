@@ -15,6 +15,24 @@ impl BlockStore {
         self.decode_read_record(&record, address)
     }
 
+    /// Retain the validated record allocation when a slice reader needs an uncompressed payload.
+    pub(crate) fn read_block_slice_bytes(
+        &self,
+        shard_id: crate::types::ShardId,
+        address: &ElementEntry,
+    ) -> Result<Bytes, BlockStoreError> {
+        if self.block_cache().is_some() {
+            return self.read_block_cached(shard_id, address).map(Bytes::from);
+        }
+        let record = Bytes::from(self.read_record(address)?);
+        let decoded = decode_block_record_view(&record, address)?;
+        self.charge_decoded_record(&decoded);
+        Ok(match decoded.payload {
+            Cow::Borrowed(payload) => record.slice_ref(payload),
+            Cow::Owned(payload) => Bytes::from(payload),
+        })
+    }
+
     /// Check the exact file before converting its read authority to a staged census pin.
     #[cfg(target_os = "linux")]
     pub(crate) fn validate_cold_export_entry(
