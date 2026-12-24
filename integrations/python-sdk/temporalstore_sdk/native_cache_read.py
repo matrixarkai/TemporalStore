@@ -64,6 +64,8 @@ class NativeCacheRead:
     def __init__(self, lib, target):
         self._lib = lib
         self._target = target.encode()
+        large_window = os.getenv("TEMPORALSTORE_NATIVE_CACHE_READ_LARGE_WINDOW") == "1"
+        self._window = (16 if large_window else 4) << 20
         self._lock = Lock()
         self._handle = None
         self._closed = False
@@ -98,7 +100,7 @@ class NativeCacheRead:
                 if remaining_ms <= 0:
                     return None
                 self._handle = self._lib.native_read_open(
-                    self._target, 4 << 20, 256 << 10, remaining_ms,
+                    self._target, self._window, 256 << 10, remaining_ms,
                 )
                 if not self._handle:
                     return None

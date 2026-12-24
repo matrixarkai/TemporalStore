@@ -209,6 +209,10 @@ Set `TEMPORALSTORE_NATIVE_CACHE_READER` to the absolute path of the resulting
 `integrations/python-sdk/native-read/target/release`. Keep
 `TEMPORALSTORE_STREAM_CACHE_LOADS=1` enabled. The Rust reader uses the same
 protobuf stream and metadata routing, with a 4 MiB HTTP/2 receive window.
+For large streamed loads, set `TEMPORALSTORE_NATIVE_CACHE_READ_LARGE_WINDOW=1`
+before creating the client to advertise 16 MiB of HTTP/2 receive credit for
+the connection and each stream. The larger window can allow more data in
+flight on each connection.
 The Rust reader also fans out repeated keys into non-overlapping destinations.
 The SDK uses its standard transport for credentialed channels and falls back
 when a native read fails with time remaining.
