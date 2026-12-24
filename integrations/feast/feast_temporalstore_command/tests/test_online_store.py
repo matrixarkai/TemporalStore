@@ -3286,6 +3286,22 @@ class OnlineStoreTest(unittest.TestCase):
             build([[b"\xff", stamp], *rows[1:]], actual)
         self.assertEqual(actual.SerializeToString(deterministic=True), wire)
 
+    def test_online_batch_reuses_interleaved_timestamps_without_sharing_values(self):
+        from feast.protos.feast.types.Value_pb2 import Value
+        from google.protobuf.timestamp_pb2 import Timestamp
+
+        timestamps = [Timestamp(seconds=second) for second in range(1, 71)]
+        sequence = [timestamps[0], *timestamps[1:], timestamps[0]]
+        rows = [
+            [Value(int64_val=index).SerializeToString(), timestamp.SerializeToString()]
+            for index, timestamp in enumerate(sequence)
+        ]
+        decoded = self.store._decode_online_batch(rows, ["feature", "timestamp"], ["feature"], binary=True)
+        self.assertEqual([stamp for stamp, _ in decoded], [timestamp.ToDatetime() for timestamp in sequence])
+        self.assertIs(decoded[0][0], decoded[-1][0])
+        self.assertEqual([row["feature"].int64_val for _, row in decoded], list(range(len(rows))))
+        self.assertIsNot(decoded[0][1]["feature"], decoded[-1][1]["feature"])
+
     def test_projected_response_matches_feast_ttl_statuses(self):
         from datetime import datetime, timedelta, timezone
         from types import SimpleNamespace
@@ -3307,15 +3323,16 @@ class OnlineStoreTest(unittest.TestCase):
             timestamp.FromDatetime(now - timedelta(seconds=offset))
             rows.append([Value(int64_val=offset).SerializeToString(), timestamp.SerializeToString()])
         rows.extend(([Value(int64_val=1).SerializeToString(), None], [None, None]))
+        rows.extend((rows[0], rows[1]))
         names, fields = ["feature"], ["feature", "timestamp"]
-        indexes = [[0, 1], [2], [3], [4]]
+        indexes = [[0, 1], [2], [3], [4], [5], [6]]
         decoded = [self.store._decode_online_response(row, fields, names) for row in rows]
         expected, actual = GetOnlineFeaturesResponse(), GetOnlineFeaturesResponse()
         with mock.patch("feast.metrics.track_feature_statuses") as tracked:
-            utils._populate_response_from_feature_data(names, decoded, indexes, expected, False, table, 5)
+            utils._populate_response_from_feature_data(names, decoded, indexes, expected, False, table, 7)
             expected_counts = tracked.call_args_list
         with mock.patch("feast.metrics.track_feature_statuses") as tracked:
-            populate_projected_response(rows, [0, 1], names, indexes, actual, False, table, 5)
+            populate_projected_response(rows, [0, 1], names, indexes, actual, False, table, 7)
             self.assertEqual(tracked.call_args_list, expected_counts)
         self.assertEqual(actual, expected)
 
@@ -3334,6 +3351,7 @@ class OnlineStoreTest(unittest.TestCase):
         for existing in (False, True):
             for rows, error in (([[good, b""], [b"\xff", b""]], DecodeError),
                                 ([[good, b"\xff"]], DecodeError),
+                                ([[good, Timestamp(seconds=253402300800).SerializeToString()]], ValueError),
                                 ([[good, Timestamp(nanos=1000000001).SerializeToString()]], ValueError)):
                 response = GetOnlineFeaturesResponse()
                 if existing:

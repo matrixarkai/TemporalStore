@@ -1189,7 +1189,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         fields: Sequence[str],
         feature_names: Sequence[str],
         binary: bool = False,
-        timestamp_cache: Optional[List[Any]] = None,
+        timestamp_cache: Optional[Dict[bytes, datetime]] = None,
     ) -> Tuple[Optional[datetime], Optional[Dict[str, ValueProto]]]:
         if not raw_values or (
             raw_values[-1] is None and raw_values.count(None) == len(raw_values)
@@ -1209,13 +1209,12 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         ts_bytes = decoded[-1]
         event_timestamp: Optional[datetime] = None
         if ts_bytes:
-            if timestamp_cache is not None and ts_bytes == timestamp_cache[0]:
-                event_timestamp = timestamp_cache[1]
-            else:
+            if timestamp_cache is not None and type(ts_bytes) is bytes:
+                event_timestamp = timestamp_cache.get(ts_bytes)
+            if event_timestamp is None:
                 event_timestamp = Timestamp.FromString(ts_bytes).ToDatetime()
-                if timestamp_cache is not None:
-                    timestamp_cache[0] = ts_bytes
-                    timestamp_cache[1] = event_timestamp
+                if timestamp_cache is not None and type(ts_bytes) is bytes and len(timestamp_cache) < 64:
+                    timestamp_cache[ts_bytes] = event_timestamp
 
         if event_timestamp is None and not any(decoded):
             return None, None
@@ -1321,9 +1320,9 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         # unique cardinality instead of reparsing every protobuf for every repeated
         # requested position.
         binary = binary or type(responses) is _BinaryProjectionRows
-        # A materialization often gives adjacent rows the same event timestamp.
-        # Each row still parses its own mutable feature messages.
-        timestamp_cache = [None, None]
+        # Shard grouping can interleave rows from several materialization timestamps.
+        # Share immutable datetimes within this batch and keep feature messages distinct.
+        timestamp_cache: Dict[bytes, datetime] = {}
         if consume:
             # The native async client returns a fresh list. Release wire cells as rows are decoded.
             decoded_rows = []
