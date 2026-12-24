@@ -1120,6 +1120,10 @@ impl TemporalEngine {
         let mut legacy_deleted = ObjectLifecycleAccumulator::default();
         let mut coverage_digests = crate::engine::storage_reporting::BucketDigestBuilder::default();
         let mut wal_inventory = DumpWalInventory::new();
+        // A transient completion proves only its selected buckets. An installable
+        // manifest inventories every slab and WAL frame in its whole-shard image.
+        let completion_scope = (completion.is_some() && !bulk_capture && !selected_buckets.is_empty())
+            .then_some(&selected_buckets);
         // Retain only WAL rows for the later proof, not physical rows in the shard.
         let mut observe_entry = |entry: &LiveBlockEntry| {
             let slab = entry.address.block_slab_id();
@@ -1149,11 +1153,16 @@ impl TemporalEngine {
             .unwrap_or((0, u32::MAX)));
         let summaries = super::storage_reporting::selected_bucket_storage_summaries_from_visit(
             &dump_index_state, start, end, &selected_buckets, |consume| {
-            visit_live_block_entries_for_selected_buckets(&dump_index_state, &selected_buckets, |entry| {
-                consume(&entry);
-                observe_entry(&entry);
-                wal_inventory.observe(entry);
-            });
+                let observe = |entry: LiveBlockEntry| {
+                    consume(&entry);
+                    observe_entry(&entry);
+                    wal_inventory.observe(entry);
+                };
+                if let Some(scope) = completion_scope {
+                    visit_live_block_entries_for_selected_buckets(&dump_index_state, scope, observe);
+                } else {
+                    visit_live_block_entries(&dump_index_state, observe);
+                }
         });
         let mut bucket_summaries = summaries
             .into_iter()
@@ -1303,11 +1312,9 @@ impl TemporalEngine {
             // bound to its frames. A bucket it does not select was proven by the dump that wrote it.
             // Re-reading every resident frame of the shard on each dump was the cost of a dump round.
             // Empty at the Dump API means every bucket, whereas an empty proof scope means none.
-            let scope = (completion.is_some() && !bulk_capture && !selected_buckets.is_empty())
-                .then_some(&selected_buckets);
             let prepared = self.prepare_local_dump_wal_dependencies_scoped(
                 shard_id, wal_sequence, &dump_index_state, &entries,
-                super::dump_wal_dependencies::DumpWalSource::RecoveryCapture, scope,
+                super::dump_wal_dependencies::DumpWalSource::RecoveryCapture, completion_scope,
             )?;
             let proof = if completion.is_some() && !bulk_capture {
                 prepared.verify_record_bindings()?.map(CapturedDumpWalProof::Records)
