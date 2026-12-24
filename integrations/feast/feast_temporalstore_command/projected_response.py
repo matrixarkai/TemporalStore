@@ -100,7 +100,7 @@ class _StreamedValues:
 
     def flush(self):
         if self.wire:
-            self.merge(bytes(self.wire))
+            self.merge(self.wire)
             self.wire.clear()
 
     def make_indexed(self):
@@ -147,7 +147,7 @@ def _append_projected_values(vector, slots, position, *, pack_small):
             length = len(encoded) if encoded else 0
             if length >= len(_SMALL_VALUE_HEADERS):
                 if wire:
-                    merge(bytes(wire))
+                    merge(wire)
                     wire.clear()
                 vector.values.add().ParseFromString(encoded)
                 continue
@@ -155,10 +155,10 @@ def _append_projected_values(vector, slots, position, *, pack_small):
             if length:
                 wire.extend(encoded)
             if len(wire) >= _COLUMN_WIRE_BYTES:
-                merge(bytes(wire))
+                merge(wire)
                 wire.clear()
         if wire:
-            merge(bytes(wire))
+            merge(wire)
         return
     append_value = vector.values.add
     for values in slots:
