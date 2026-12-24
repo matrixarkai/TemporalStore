@@ -32,6 +32,7 @@ struct Reader {
     runtime: tokio::runtime::Runtime,
     client: h2::client::SendRequest<Bytes>,
     uri: String,
+    authority: http::uri::Authority,
 }
 
 #[no_mangle]
@@ -77,6 +78,7 @@ unsafe extern "C" fn native_read_open(
             runtime,
             client,
             uri,
+            authority,
         })))
     })
     .ok()
@@ -175,6 +177,81 @@ unsafe extern "C" fn native_read_grouped(
         }
         unsafe { slice::from_raw_parts_mut(hit_bytes, count) }.copy_from_slice(&hits);
         1
+    }))
+    .unwrap_or(0)
+}
+
+// The caller pins both buffers and serializes calls and close for this reader.
+#[no_mangle]
+unsafe extern "C" fn native_read_lookup(
+    reader: *mut Reader,
+    checked: bool,
+    source: *const u8,
+    length: usize,
+    output: *mut u8,
+    capacity: usize,
+    timeout_ms: u64,
+) -> usize {
+    if reader.is_null() || source.is_null() || output.is_null() {
+        return 0;
+    }
+    let Ok(wire_length) = u32::try_from(length) else {
+        return 0;
+    };
+    catch_unwind(AssertUnwindSafe(|| {
+        let reader = unsafe { &mut *reader };
+        let source = unsafe { slice::from_raw_parts(source, length) };
+        let output = unsafe { slice::from_raw_parts_mut(output, capacity) };
+        let mut framed = Vec::with_capacity(length + 5);
+        framed.push(0);
+        framed.extend_from_slice(&wire_length.to_be_bytes());
+        framed.extend_from_slice(source);
+        let method = if checked {
+            "BatchExecuteChecked"
+        } else {
+            "BatchExecute"
+        };
+        reader.runtime.block_on(async {
+            tokio::time::timeout(Duration::from_millis(timeout_ms), async {
+                let uri = format!(
+                    "http://{}/temporalstore.v1.TemporalStoreService/{method}",
+                    reader.authority
+                );
+                let request = Request::post(uri)
+                    .version(Version::HTTP_2)
+                    .header("content-type", "application/grpc")
+                    .header("te", "trailers")
+                    .header("grpc-timeout", format!("{timeout_ms}m"))
+                    .body(())
+                    .ok()?;
+                let mut client = reader.client.clone().ready().await.ok()?;
+                let (reply, mut send) = client.send_request(request, false).ok()?;
+                send.send_data(framed.into(), true).ok()?;
+                let reply = reply.await.ok()?;
+                if reply.status() != 200 {
+                    return None;
+                }
+                let mut body = reply.into_body();
+                let mut used = 0;
+                while let Some(data) = body.data().await {
+                    let data = data.ok()?;
+                    let end = used + data.len();
+                    output.get_mut(used..end)?.copy_from_slice(&data);
+                    used = end;
+                    body.flow_control().release_capacity(data.len()).ok()?;
+                }
+                let trailers = body.trailers().await.ok()??;
+                if trailers.get("grpc-status")? != "0" || used < 5 || output[0] != 0 {
+                    return None;
+                }
+                let len = u32::from_be_bytes(output[1..5].try_into().ok()?) as usize;
+                (len == used - 5).then_some(used)
+            })
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(0)
+        })
     }))
     .unwrap_or(0)
 }
