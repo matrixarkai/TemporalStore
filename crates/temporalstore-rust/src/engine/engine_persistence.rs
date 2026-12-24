@@ -2452,7 +2452,7 @@ fn selected_durable_manifest_load_is_clean_before_replaying_a_real_suffix() {
             let record = crate::wal::decode_wal_line(&frame).unwrap();
             assert_eq!(record.sequence, *sequence);
             assert!(record.outcomes.iter().any(|item| item.object_key == *key && item.resolved_address().as_ref() == Some(address)));
-            assert_eq!(super::block_in_wal::read_block_at(&engine.block_store, 1, *object_id, Some(name.as_str()), address), Some(bytes.clone()));
+            assert_eq!(super::block_in_wal::read_block_at(&engine.block_store, 1, *object_id, Some(name.as_str()), address), Some(bytes.to_vec()));
         }
     };
     assert_suffix_records(&restarted);

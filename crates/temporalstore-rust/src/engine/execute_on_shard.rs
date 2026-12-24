@@ -2134,19 +2134,9 @@ pub(crate) fn execute_on_shard(
             // ONLY THE SLICE IS COPIED. The whole value used to be copied out of the cache and the
             // door then copied the range out of that copy.
             CommandResponse::Bytes {
-                value: read_bucket_index_value_shared(
-                    cache,
-                    block_store,
-                    shard_id,
-                    shard,
-                    "string",
-                    &key,
-                    None,
-                )
-                .map(|bytes| {
-                    let (from, to) = crate::redis::normalize_range(start, end, bytes.len());
-                    bytes[from..to].to_vec()
-                }),
+                value: bucket_store::read_bucket_index_string_range(
+                    cache, block_store, shard_id, shard, &key, (start, end),
+                ),
             }
         }
         Command::StringDelete { key } => {

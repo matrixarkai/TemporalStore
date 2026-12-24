@@ -342,7 +342,7 @@ use self::bucket_dump_io::*;
 use self::control_state_block::*;
 use self::sequence_row_value::*;
 use self::bucket_dump_codec::*;
-use self::bucket_store::{read_bucket_index_value, read_bucket_index_value_shared, bucket_index_element_name_block_addresses};
+use self::bucket_store::{read_bucket_index_value, bucket_index_element_name_block_addresses};
 use self::state::*;
 use crate::block_store::BlockAppendRecord;
 // FOR `set` ON A SLOT. A migrated series map's writer records a point through the write
@@ -3005,16 +3005,15 @@ impl TemporalEngine {
                     Some((start, end)) => {
                         let value = match address {
                             Some(address) => {
-                                let bytes = read_block_shared(
+                                Some(read_string_range(
                                     &self.cache.for_shard(request.shard_id),
                                     &self.block_store,
                                     request.shard_id,
                                     &address,
-                                    BlockIdentity::of(request.shard_id, "string", key, None),
-                                    Some(routing_bucket),
-                                )?;
-                                let (from, to) = crate::redis::normalize_range(start, end, bytes.len());
-                                Some(bytes[from..to].to_vec())
+                                    key,
+                                    routing_bucket,
+                                    (start, end),
+                                )?)
                             }
                             None => None,
                         };
@@ -10010,6 +10009,27 @@ fn append_value_inner(
     // Tickets fit the address word's 32-bit offset. Exhaustion selects the physical append
     // above, without wrapping onto a live frame; recovery raises the counter past retained tickets.
     let address = ElementEntry::try_from_parts(HOT_BLOCK_SLAB_ID, hot_offset.expect("reserved hot offset"), bytes.len() as u64, None, object_id)?;
+    // Large upload buffers are shared by the resident cache and WAL staging.
+    // Require an exact allocation so cache accounting cannot hide spare capacity.
+    if let (Some(object_id), std::borrow::Cow::Owned(owned)) = (object_id, &bytes) {
+        if owned.len() >= RETAINED_STRING_MIN_BYTES && owned.capacity() == owned.len() {
+            let payload = bytes::Bytes::from(bytes.into_owned());
+            crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::BlockBytes, || {
+                cache.put_memory_only_bytes(
+                    CacheKey::page_with_slot(
+                        shard_id,
+                        address.block_slab_id(),
+                        address.offset(),
+                        address.length(),
+                        routing_bucket,
+                    ),
+                    payload.clone(),
+                );
+            });
+            block_in_wal::stage_shared(object_id, element_name, payload);
+            return Ok(address);
+        }
+    }
     crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::BlockBytes, || {
         let bytes = bytes.to_vec();
         cache.put_memory_only(
@@ -11044,6 +11064,41 @@ fn read_string_length(
         cache_key,
     )
     .map(|bytes| bytes.len() as i64)
+}
+
+const RETAINED_STRING_MIN_BYTES: usize = 1024 * 1024;
+
+fn read_string_range(
+    cache: &MultiLayerCache,
+    block_store: &BlockStore,
+    shard_id: ShardId,
+    address: &ElementEntry,
+    key: &str,
+    routing_bucket: u32,
+    (start, end): (i64, i64),
+) -> Option<Vec<u8>> {
+    let cache_key = read_block_key(shard_id, address, Some(routing_bucket));
+    let slice = |bytes: &[u8]| {
+        let (from, to) = crate::redis::normalize_range(start, end, bytes.len());
+        bytes[from..to].to_vec()
+    };
+    // The resident buffer already owns the full string. Avoid asking the cache
+    // to materialize an Arc copy of it for a read that only returns a slice.
+    if address.block_slab_id() == HOT_BLOCK_SLAB_ID
+        && address.length() >= RETAINED_STRING_MIN_BYTES as u64
+    {
+        if let Some(bytes) = cache.get_memory_bytes(&cache_key) {
+            return Some(slice(&bytes));
+        }
+    }
+    read_block_shared_keyed(
+        cache,
+        block_store,
+        shard_id,
+        address,
+        BlockIdentity::of(shard_id, "string", key, None),
+        cache_key,
+    ).map(|bytes| slice(&bytes))
 }
 
 fn read_block_shared(

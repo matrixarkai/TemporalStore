@@ -28,6 +28,7 @@ mod fallback_batch_claim_tests;
 
 #[cfg(test)]
 thread_local! {
+    static DEFER_STRING_WAL_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FORCE_STRING_COMMAND_WAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static DEFERRED_STRING_WAL_PAYLOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -115,6 +116,7 @@ struct BatchExecutionResult {
     skipped: usize,
     errors: Vec<BatchWriteError>,
     pending_barrier_sequence: Option<u64>,
+    retained_strings: Vec<(usize, bytes::Bytes)>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -122,6 +124,8 @@ struct BatchExecutionOptions<'a> {
     max_commands: Option<usize>,
     defer_barrier: bool,
     shared_hash_fields: Option<&'a container_blocks::SharedHashFields>,
+    retain_string_values: bool,
+    omitted_cache_rows: Option<(&'a [usize], &'a std::cell::RefCell<Vec<usize>>)>,
 }
 
 struct BatchResultCollector {
@@ -131,6 +135,7 @@ struct BatchResultCollector {
     skipped: usize,
     errors: Vec<BatchWriteError>,
     next_index: usize,
+    retained_strings: Vec<(usize, bytes::Bytes)>,
 }
 
 impl BatchResultCollector {
@@ -146,6 +151,7 @@ impl BatchResultCollector {
             skipped: 0,
             errors: Vec::new(),
             next_index: 0,
+            retained_strings: Vec::new(),
         }
     }
 
@@ -197,6 +203,7 @@ impl BatchResultCollector {
             skipped: self.skipped,
             errors: self.errors,
             pending_barrier_sequence: None,
+            retained_strings: self.retained_strings,
         }
     }
 }
@@ -1120,6 +1127,52 @@ impl TemporalEngine {
         .into_full()
     }
 
+    pub(crate) fn batch_insert_cache_if_present(
+        &self,
+        request: BatchExecuteRequest,
+        omitted: Vec<usize>,
+    ) -> crate::sdk::CacheUploadCommit {
+        let shard_id = request.shard_id;
+        let missing = std::cell::RefCell::new(Vec::new());
+        let mut commands = BatchCommandSource::Commands(request.commands.into_iter());
+        let result = self.batch_execute_inner(
+            shard_id,
+            &mut commands,
+            false,
+            None,
+            None,
+            BatchExecutionOptions {
+                omitted_cache_rows: Some((&omitted, &missing)),
+                ..Default::default()
+            },
+        );
+        let needed = missing.into_inner();
+        if needed.is_empty() {
+            return crate::sdk::CacheUploadCommit::Complete(result.into_full());
+        }
+        let BatchCommandSource::Commands(commands) = commands else { unreachable!() };
+        crate::sdk::CacheUploadCommit::NeedValues {
+            request: BatchExecuteRequest { shard_id, commands: commands.collect() },
+            indexes: needed,
+        }
+    }
+
+    pub(crate) fn batch_read_strings(
+        &self,
+        request: BatchExecuteRequest,
+    ) -> (BatchExecuteResponse, Vec<(usize, bytes::Bytes)>) {
+        let mut result = self.batch_execute_inner(
+            request.shard_id,
+            &mut BatchCommandSource::Commands(request.commands.into_iter()),
+            false,
+            None,
+            None,
+            BatchExecutionOptions { retain_string_values: true, ..Default::default() },
+        );
+        let strings = std::mem::take(&mut result.retained_strings);
+        (result.into_full(), strings)
+    }
+
     /// Execute a batch with synchronous storage regardless of the shard's async setting.
     ///
     /// This is the batch counterpart to `execute_durable`: commands share one shard lock,
@@ -1372,8 +1425,40 @@ impl TemporalEngine {
             // per-batch record of touched buckets and forces the full sweep below.
             let mut rebuilt_bucket_index = false;
             let mut wal_commands = Vec::new();
+            if let Some((omitted, missing)) = options.omitted_cache_rows {
+                let BatchCommandSource::Commands(commands) = &*command_source else {
+                    unreachable!("cache upload uses owned commands");
+                };
+                let commands = commands.as_slice();
+                // A control-state row could add a related deadline to another
+                // row in this batch. Require all payloads for that key space.
+                let related_keys = commands.iter().any(|command| matches!(
+                    command, Command::StringSetConditional { key, .. }
+                        if key.starts_with("control_state:")
+                ));
+                let mut missing = missing.borrow_mut();
+                missing.extend(omitted.iter().copied().filter(|&index| {
+                    let Command::StringSetConditional { key, .. } = &commands[index] else {
+                        unreachable!("cache upload uses conditional string inserts");
+                    };
+                    related_keys
+                        || shard.string_address(key.as_str()).is_none()
+                        || expired_now(shard, key)
+                }));
+                if !missing.is_empty() {
+                    // No commands or payloads have been consumed yet. Do not
+                    // prepare or apply any row while a payload is outstanding.
+                    return Err(results.finish(Status::ok()));
+                }
+            }
             let mut staged_string_payloads = Vec::new();
             let wal_data_only = crate::wal::wal_data_only_enabled();
+            static DEFER_STRING_WAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let defer_string_wal = crate::env_flag::startup_value(&DEFER_STRING_WAL, || {
+                crate::env_flag::env_bool("TS_WAL_DEFER_STRING_PAYLOAD", true)
+            });
+            #[cfg(test)]
+            let defer_string_wal = defer_string_wal || DEFER_STRING_WAL_FOR_TEST.with(std::cell::Cell::get);
             let mut fallback_prior_claims = BTreeMap::<u32, (bool, u64, bool)>::new();
             let mut wal_payloads_elided = false;
             let mut context_embedding_commands = Vec::new();
@@ -1416,7 +1501,7 @@ impl TemporalEngine {
             } else {
                 execute_on_shard::PackedFrameCache::Eager
             };
-            for _ in 0..command_count {
+            for command_index in 0..command_count {
                 let Some(mut command) = command_source.next_command() else { break };
                 if !reuse_hash_command_metadata {
                     if let (Command::HashMultiSetIfTimestampOlder { entries, .. }, Some(values)) =
@@ -1582,7 +1667,7 @@ impl TemporalEngine {
                     Command::StringSetConditional {
                         key, value, ttl_ms, condition: StringSetCondition::IfNotExists,
                         return_old: false, keep_ttl,
-                    } if wal_data_only && config.async_storage && value.len() >= 256 * 1024
+                    } if defer_string_wal && wal_data_only && config.async_storage && value.len() >= 256 * 1024
                         && (shard.expires_at_ms().is_empty() || associated_record_keys(key)
                             .iter().all(|key| !shard.expires_at_ms().contains_key(key.as_str()))) =>
                     {
@@ -1599,8 +1684,40 @@ impl TemporalEngine {
                     _ => Some(command.clone()),
                 };
                 shard.feature_max_age_ms = config.feature_max_age_ms();
-                let (outcome, returned_post_write, hash_index_filed) = match command {
-                    Command::HashMultiSet { key, entries } if reuse_consumed_metadata => {
+                let retained_string = match &command {
+                    Command::StringGet { key }
+                        if options.retain_string_values && !expired_now(shard, key) =>
+                    {
+                        bucket_store::bucket_index_block_address(shard, "string", key, None)
+                            .and_then(|address| {
+                                let bucket = block_routing_bucket(key, start_routing_bucket, end_routing_bucket);
+                                let cache_key = read_block_key(shard_id, &address, Some(bucket));
+                                self.cache.for_shard(shard_id).get_memory_bytes(&cache_key)
+                            })
+                    }
+                    _ => None,
+                };
+                let omitted_cache_value = options.omitted_cache_rows
+                    .is_some_and(|(indexes, _)| indexes.binary_search(&command_index).is_ok());
+                let (outcome, returned_post_write, hash_index_filed) = match (retained_string, command) {
+                    // The commit check resolved this NX at the beginning of the
+                    // locked batch. An omitted value must never enter the writer.
+                    (_, _) if omitted_cache_value => (
+                        super::state::ExecuteOutcome {
+                            response: CommandResponse::Integer { value: 0 },
+                            mutated: false,
+                        },
+                        None,
+                        None,
+                    ),
+                    (Some(value), _) => {
+                        results.retained_strings.push((results.next_index, value));
+                        (super::state::ExecuteOutcome {
+                            response: CommandResponse::Bytes { value: None },
+                            mutated: false,
+                        }, None, None)
+                    }
+                    (None, Command::HashMultiSet { key, entries }) if reuse_consumed_metadata => {
                         let (outcome, metadata, filed) =
                             execute_on_shard::execute_hash_multi_set_reusing_metadata_at_bucket(
                                 &self.cache.for_shard(shard_id),
@@ -1620,14 +1737,14 @@ impl TemporalEngine {
                             );
                         (outcome, Some(metadata), filed)
                     }
-                    Command::HashMultiSetIfTimestampOlder {
+                    (None, Command::HashMultiSetIfTimestampOlder {
                         key,
                         timestamp_field,
                         timestamp_seconds,
                         timestamp_nanos,
                         ttl_ms,
                         entries,
-                    } if reuse_consumed_metadata => {
+                    }) if reuse_consumed_metadata => {
                         let (outcome, metadata, filed) =
                             execute_on_shard::execute_packed_conditional_hash_write_at_bucket(
                                 &self.cache.for_shard(shard_id),
@@ -1651,7 +1768,7 @@ impl TemporalEngine {
                             );
                         (outcome, Some(metadata), filed)
                     }
-                    Command::HashMultiSet { key, entries } => {
+                    (None, Command::HashMultiSet { key, entries }) => {
                         // Preserve the per-execute hints normally published by execute_on_shard.
                         shard.control_coalesce_persist = config.control_coalesce_persist_enabled();
                         shard.control_state_max_size = config.control_state_max_size();
@@ -1673,7 +1790,7 @@ impl TemporalEngine {
                         // Keep the original retained command for WAL and post-write metadata.
                         (outcome, None, filed)
                     }
-                    command => (
+                    (None, command) => (
                         execute_on_shard(
                             &self.cache.for_shard(shard_id),
                             &self.block_store,
@@ -2073,7 +2190,7 @@ impl TemporalEngine {
                         else {
                             unreachable!("only conditional string inserts defer payload copies");
                         };
-                        value.clone_from(&staged_blocks[staged_index].bytes);
+                        value.extend_from_slice(&staged_blocks[staged_index].bytes);
                     }
                     self.wal_store
                         .append_batch_atomic_recorded(shard_id, wal_commands, sync, staged_blocks, staged_outcomes)

@@ -8324,7 +8324,7 @@ fn a_carried_block_is_what_reaches_the_log_record() {
     let carried = vec![crate::wal::StagedBlock {
         object_id: 4242,
         element_name: None,
-        bytes: b"pages-from-somewhere-else".to_vec(),
+        bytes: b"pages-from-somewhere-else".to_vec().into(),
     }];
     let write = engine.execute_with_carried_blocks(
         ExecuteRequest {

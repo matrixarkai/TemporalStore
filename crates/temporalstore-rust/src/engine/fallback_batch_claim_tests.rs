@@ -143,6 +143,7 @@ fn async_insert_replays_with_data_only_and_command_wal() {
         let second_key = "fallback-clone-second";
         let second_value = vec![0x2d; stored.len()];
         DEFERRED_STRING_WAL_PAYLOADS.with(|count| count.set(0));
+        DEFER_STRING_WAL_FOR_TEST.with(|defer| defer.set(true));
         let response = FORCE_STRING_COMMAND_WAL.with(|force| {
             force.set(force_commands);
             let response = engine.batch_execute(BatchExecuteRequest {
@@ -156,6 +157,7 @@ fn async_insert_replays_with_data_only_and_command_wal() {
             force.set(false);
             response
         });
+        DEFER_STRING_WAL_FOR_TEST.with(|defer| defer.set(false));
         assert!(response.status.ok);
         assert!(response.responses.iter().all(|item| item.status.ok));
         assert_eq!(DEFERRED_STRING_WAL_PAYLOADS.with(std::cell::Cell::get), 2);

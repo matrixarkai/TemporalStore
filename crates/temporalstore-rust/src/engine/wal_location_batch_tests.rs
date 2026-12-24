@@ -66,7 +66,7 @@ fn mixed_record_keeps_logical_names_and_exact_physical_positions() {
         staged.push(StagedBlock {
             object_id: 42,
             element_name: Some(name.as_str().into()),
-            bytes: vec![at as u8; 8],
+            bytes: vec![at as u8; 8].into(),
         });
         outcomes.push(WalOutcomeItem {
             kind: "feature".into(),
@@ -110,12 +110,12 @@ fn mixed_record_keeps_logical_names_and_exact_physical_positions() {
     staged.push(StagedBlock {
         object_id: 99,
         element_name: None,
-        bytes: hash_bytes,
+        bytes: hash_bytes.into(),
     });
     staged.push(StagedBlock {
         object_id: 777,
         element_name: None,
-        bytes: b"unbound".to_vec(),
+        bytes: b"unbound".to_vec().into(),
     });
     let keys = register_record_with_outcomes(&blocks, 1, &staged, &outcomes, 7, 19, &wal);
     assert_eq!(keys.len(), 130);

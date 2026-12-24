@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import asyncio
+import os
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from contextlib import ExitStack
 from threading import Barrier, Event
@@ -123,6 +124,152 @@ class TableClientTest(unittest.TestCase):
             with patch.object(client, "_invalidate_route") as invalidate:
                 self.assertIsNone(client.routed_shared_feature_aggregate(request))
                 invalidate.assert_called_once_with(topology)
+
+    @unittest.skipUnless(os.environ.get("TEMPORALSTORE_NATIVE_CACHE_READER"), "native cache library is optional")
+    def test_native_cache_reader_checks_hits_and_retries_incomplete_stream(self):
+        attempts = []
+
+        class DataShard(TemporalStoreServiceServicer):
+            def BatchReadStringChunks(self, request, context):
+                attempts.append([command.string_get.key for command in request.commands])
+                yield commands.StringReadChunk(status=commands.Status(ok=True))
+                if len(attempts) == 1:
+                    return
+                yield commands.StringReadChunk(row=commands.StringReadChunk.Row(
+                    status=commands.Status(ok=True), value_present=True, value_bytes=3,
+                ))
+                yield commands.StringReadChunk(data=b"hit")
+                yield commands.StringReadChunk(row=commands.StringReadChunk.Row(
+                    status=commands.Status(ok=True),
+                ))
+
+        with ExitStack() as stack:
+            executor = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+            server = grpc.server(executor)
+            add_TemporalStoreServiceServicer_to_server(DataShard(), server)
+            address = f"127.0.0.1:{server.add_insecure_port('127.0.0.1:0')}"
+            server.start()
+            stack.callback(lambda: server.stop(0).wait(timeout=3))
+            shard = Shard(73, None, (), 0, address)
+            metadata = Mock()
+            metadata.table_topology.return_value = TableTopology("ns", "table", 1, 73, 1, (shard,))
+            table = stack.enter_context(TableClient(metadata, "ns", "table"))
+            self.assertIsNotNone(table._channel_for(shard)._native_cache_read)
+            requests = [get("present"), get("missing")]
+            destinations = [memoryview(bytearray(b"---")), memoryview(bytearray(b"keep"))]
+            for expected_attempts in (2, 3):
+                self.assertEqual(table.read_string_chunks_into(requests, destinations), [True, False])
+                self.assertEqual([bytes(view) for view in destinations], [b"hit", b"keep"])
+                self.assertEqual(attempts, [["present", "missing"]] * expected_attempts)
+
+            first = memoryview(bytearray(b"---"))
+            wrong = memoryview(bytearray(b"keep"))
+            second = memoryview(bytearray(b"---"))
+            missing = memoryview(bytearray(b"miss"))
+            self.assertEqual(table.read_string_chunks_into(
+                requests, [[first, wrong, second], [missing]], grouped=True,
+            ), [True, False, True, False])
+            self.assertEqual([bytes(view) for view in (first, wrong, second, missing)],
+                             [b"hit", b"keep", b"hit", b"miss"])
+            self.assertEqual(attempts, [["present", "missing"]] * 4)
+
+    @unittest.skipUnless(os.environ.get("TEMPORALSTORE_NATIVE_CACHE_READER"), "native cache library is optional")
+    def test_native_cache_reader_checks_hits_and_retries_incomplete_stream(self):
+        attempts = []
+
+        class DataShard(TemporalStoreServiceServicer):
+            def BatchReadStringChunks(self, request, context):
+                attempts.append([command.string_get.key for command in request.commands])
+                yield commands.StringReadChunk(status=commands.Status(ok=True))
+                if len(attempts) == 1:
+                    return
+                yield commands.StringReadChunk(row=commands.StringReadChunk.Row(
+                    status=commands.Status(ok=True), value_present=True, value_bytes=3,
+                ))
+                yield commands.StringReadChunk(data=b"hit")
+                yield commands.StringReadChunk(row=commands.StringReadChunk.Row(
+                    status=commands.Status(ok=True),
+                ))
+
+        with ExitStack() as stack:
+            executor = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+            server = grpc.server(executor)
+            add_TemporalStoreServiceServicer_to_server(DataShard(), server)
+            address = f"127.0.0.1:{server.add_insecure_port('127.0.0.1:0')}"
+            server.start()
+            stack.callback(lambda: server.stop(0).wait(timeout=3))
+            shard = Shard(73, None, (), 0, address)
+            metadata = Mock()
+            metadata.table_topology.return_value = TableTopology("ns", "table", 1, 73, 1, (shard,))
+            table = stack.enter_context(TableClient(metadata, "ns", "table"))
+            self.assertIsNotNone(table._channel_for(shard)._native_cache_read)
+            requests = [get("present"), get("missing")]
+            destinations = [memoryview(bytearray(b"---")), memoryview(bytearray(b"keep"))]
+            for expected_attempts in (2, 3):
+                self.assertEqual(table.read_string_chunks_into(requests, destinations), [True, False])
+                self.assertEqual([bytes(view) for view in destinations], [b"hit", b"keep"])
+                self.assertEqual(attempts, [["present", "missing"]] * expected_attempts)
+
+            first = memoryview(bytearray(b"---"))
+            wrong = memoryview(bytearray(b"keep"))
+            second = memoryview(bytearray(b"---"))
+            missing = memoryview(bytearray(b"miss"))
+            self.assertEqual(table.read_string_chunks_into(
+                requests, [[first, wrong, second], [missing]], grouped=True,
+            ), [True, False, True, False])
+            self.assertEqual([bytes(view) for view in (first, wrong, second, missing)],
+                             [b"hit", b"keep", b"hit", b"miss"])
+            self.assertEqual(attempts, [["present", "missing"]] * 4)
+
+    def test_string_chunk_streams_overlap_shards_and_keep_grouped_result_order(self):
+        started = Barrier(2, timeout=3)
+        seen = {}
+
+        class DataShard(TemporalStoreServiceServicer):
+            def BatchReadStringChunks(self, request, context):
+                keys = [command.string_get.key for command in request.commands]
+                seen[request.shard_id] = (request.HasField("load_version"), request.load_version, keys)
+                started.wait()
+                yield commands.StringReadChunk(status=commands.Status(ok=True))
+                for key in keys:
+                    value = key.encode()
+                    yield commands.StringReadChunk(row=commands.StringReadChunk.Row(
+                        status=commands.Status(ok=True), value_present=True, value_bytes=len(value),
+                    ))
+                    yield commands.StringReadChunk(data=value)
+
+        with ExitStack() as stack:
+            executor = stack.enter_context(ThreadPoolExecutor(max_workers=2))
+            server = grpc.server(executor)
+            add_TemporalStoreServiceServicer_to_server(DataShard(), server)
+            address = f"127.0.0.1:{server.add_insecure_port('127.0.0.1:0')}"
+            server.start()
+            stack.callback(lambda: server.stop(0).wait(timeout=3))
+            topology = TableTopology("ns", "table", 1, 73, 2, (
+                Shard(73, None, (), 0, address), Shard(74, None, (), 10, address),
+            ))
+            metadata = Mock()
+            metadata.table_topology.return_value = topology
+            table = stack.enter_context(TableClient(metadata, "ns", "table", parallel_reads=True))
+            by_owner = {73: [], 74: []}
+            for i in range(32):
+                key = f"key-{i:02}"
+                by_owner[topology.shard_for_key(key).shard_id].append(key)
+            keys = [by_owner[73][0], by_owner[74][0], by_owner[73][1]]
+            requests = [get(key) for key in keys]
+            slots = [memoryview(bytearray(n)) for n in (6, 5, 6, 6, 6)]
+            overlapping = [[slots[0]], [slots[0]], [slots[4]]]
+            self.assertIsNone(table.read_string_chunks_into(requests, overlapping, grouped=True))
+            self.assertEqual(seen, {})
+            groups = [slots[:2], slots[2:4], slots[4:]]
+            hits = table.read_string_chunks_into(requests, groups, grouped=True)
+            self.assertEqual(hits, [True, False, True, True, True])
+            self.assertEqual([bytes(slot) for slot in slots], [
+                keys[0].encode(), bytes(5), keys[1].encode(), keys[1].encode(), keys[2].encode(),
+            ])
+            self.assertEqual(seen, {
+                73: (True, 0, [keys[0], keys[2]]), 74: (True, 10, [keys[1]]),
+            })
 
     def test_shared_hash_writes_keep_ttl_and_fall_back_only_before_dispatch(self):
         compact_calls = []

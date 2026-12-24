@@ -2065,7 +2065,7 @@ fn a_container_tombstone_retains_its_wal_record_after_restart() {
         ), Some(2));
         let bytes = assert_tombstone_frame(engine);
         assert_eq!(block_in_wal::read_block_at(&engine.block_store, RECLAIM_DUMP_SHARD,
-            object_id, Some(&element_name), &address), Some(bytes));
+            object_id, Some(&element_name), &address), Some(bytes.to_vec()));
     };
     let assert_recorded_tombstone = |engine: &TemporalEngine| {
         let mut recorded = 0;

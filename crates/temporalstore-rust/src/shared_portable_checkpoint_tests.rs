@@ -56,7 +56,7 @@ fn shared_wal_cannot_install_an_unbound_address_that_reads_wrong_local_bytes() {
         staged_blocks: vec![StagedBlock {
             object_id: 1,
             element_name: None,
-            bytes: b"first".to_vec(),
+            bytes: b"first".to_vec().into(),
         }],
     };
     let read = |key: &str| recipient.execute(ExecuteRequest {
@@ -79,7 +79,7 @@ fn shared_wal_cannot_install_an_unbound_address_that_reads_wrong_local_bytes() {
     entry.staged_blocks.push(StagedBlock {
         object_id: 2,
         element_name: None,
-        bytes: b"right".to_vec(),
+        bytes: b"right".to_vec().into(),
     });
     replay(entry).unwrap();
     assert_eq!(read("first"), CommandResponse::Bytes { value: Some(b"first".to_vec()) });

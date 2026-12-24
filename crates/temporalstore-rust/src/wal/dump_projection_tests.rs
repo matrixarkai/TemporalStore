@@ -113,7 +113,7 @@ fn record(atomic: bool) -> WriteAheadLogRecord {
         staged_blocks: vec![StagedBlock {
             object_id: 42,
             element_name: Some("field".into()),
-            bytes: payload(1 << 20),
+            bytes: payload(1 << 20).into(),
         }],
     }
 }

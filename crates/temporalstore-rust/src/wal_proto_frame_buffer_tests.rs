@@ -34,14 +34,28 @@ fn record(blocks: usize, length: usize, repetitive: bool) -> WriteAheadLogRecord
         shard_id: 1, sequence: 17, command: None, metadata: None, outcomes: Vec::new(),
         staged_blocks: (0..blocks).map(|index| {
             let mut state = (index as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15);
-            let bytes = (0..length).map(|offset| {
+            let bytes: Vec<_> = (0..length).map(|offset| {
                 state ^= state << 13;
                 state ^= state >> 7;
                 state ^= state << 17;
                 if repetitive && offset % 64 < 16 { (offset % 16) as u8 } else { state as u8 }
             }).collect();
-            StagedBlock { object_id: index as u64 + 1, element_name: None, bytes }
+            StagedBlock { object_id: index as u64 + 1, element_name: None, bytes: bytes.into() }
         }).collect(),
+    }
+}
+
+#[test]
+fn streamed_binary_frame_round_trips_multiple_large_staged_records() {
+    let _settings = Settings::binary(true);
+    let mut output = Vec::new();
+    for (blocks, length) in [(16, 1024 * 1024), (4, 4 * 1024 * 1024)] {
+        let input = record(blocks, length, true);
+        let start = encode_binary_frame_with_streaming(&input, &mut output, true).unwrap().start;
+        assert!(start > 0, "expected a streamed frame with reserved headroom");
+        let frame = &output[start..];
+        assert!(frame.len() < blocks * length);
+        assert_eq!(crate::wal::decode_wal_line(frame).unwrap(), input);
     }
 }
 
@@ -162,11 +176,31 @@ fn large_string_frames_bypass_unproductive_compression() {
     assert!(decoded.staged_blocks == record.staged_blocks);
     assert_eq!(decoded.outcomes, record.outcomes);
 
-    record.staged_blocks[1].bytes.fill(0);
+    record.staged_blocks[1].bytes = vec![0; record.staged_blocks[1].bytes.len()].into();
     assert!(!large_string_samples_do_not_shrink(&record));
     encode_binary_frame_into(&record, &mut framed).unwrap();
     assert!(framed.len() < 13 * 1024 * 1024);
     let decoded = crate::wal::decode_wal_line(&framed).unwrap();
     assert!(decoded.staged_blocks == record.staged_blocks);
     assert_eq!(decoded.outcomes, record.outcomes);
+}
+
+#[test]
+fn indexed_stream_headroom_preserves_the_complete_wal_frame() {
+    let _settings = Settings::binary(true);
+    std::env::set_var("TS_WAL_INDEXED_BLOCKS", "1");
+    let record = record(12, 1024 * 1024, true);
+    let prepared = prepare(&record).unwrap();
+    assert!(indexed::eligible(&record, prepared.parts.len));
+
+    let mut normal = Vec::new();
+    encode_binary_frame_into(&record, &mut normal).unwrap();
+    let mut streamed = Vec::new();
+    let offset = encode_binary_frame_with_streaming(&record, &mut streamed, true).unwrap().start;
+
+    assert!(offset > 0);
+    assert!(normal.windows(4).any(|bytes| bytes == b"TSIX"));
+    assert_eq!(&streamed[offset..], normal.as_slice());
+    let decoded = crate::wal::decode_wal_line(&streamed[offset..]).unwrap();
+    assert_eq!(decoded.staged_blocks, record.staged_blocks);
 }

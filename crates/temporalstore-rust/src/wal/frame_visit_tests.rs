@@ -17,7 +17,7 @@ impl Drop for OnePiece {
 fn seed(store: &LocalWriteAheadLogStore, shard: ShardId, count: usize) -> Vec<u64> {
     let ids = (0..count).map(|index| {
         store.append_batch_as_one_record_at(shard, Vec::new(), vec![StagedBlock {
-            object_id: index as u64 + 1, element_name: None, bytes: vec![index as u8; 128],
+            object_id: index as u64 + 1, element_name: None, bytes: vec![index as u8; 128].into(),
         }], false).unwrap().1
     }).collect();
     store.flush(shard).unwrap();
@@ -319,12 +319,12 @@ fn sparse_frame_reads_seek_without_scanning_the_gaps() {
     let store = LocalWriteAheadLogStore::new(root.path());
     let all: Vec<_> = (0..512u64).map(|index| {
         let mut state = index + 1;
-        let bytes = (0..2048).map(|_| {
+        let bytes: Vec<_> = (0..2048).map(|_| {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
             (state >> 32) as u8
         }).collect();
         store.append_batch_as_one_record_at(1, Vec::new(), vec![StagedBlock {
-            object_id: index + 1, element_name: None, bytes,
+            object_id: index + 1, element_name: None, bytes: bytes.into(),
         }], false).unwrap().1
     }).collect();
     store.flush(1).unwrap();

@@ -2345,7 +2345,9 @@ fn a_recorded_outcome_without_its_element_name_replays_no_hash_field_at_all() {
             if break_the_frame {
                 for block in record.staged_blocks.iter_mut() {
                     if !block.bytes.is_empty() {
-                        block.bytes[0] ^= 0xFF;
+                        let mut corrupted = block.bytes.to_vec();
+                        corrupted[0] ^= 0xFF;
+                        block.bytes = corrupted.into();
                     }
                 }
             }

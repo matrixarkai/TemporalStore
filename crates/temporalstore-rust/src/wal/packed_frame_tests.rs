@@ -93,7 +93,7 @@ fn indexed_carried_reads_select_from_a_large_packed_transport() {
         .map(|index| StagedBlock {
             object_id: index,
             element_name: None,
-            bytes: payload(1320, index),
+            bytes: payload(1320, index).into(),
         })
         .collect();
     let (record, log_id) = store
@@ -126,7 +126,7 @@ fn async_vectored_batch_and_following_append_replay_after_reopen() {
     let staged = StagedBlock {
         object_id: 42,
         element_name: None,
-        bytes: expected.clone(),
+        bytes: expected.clone().into(),
     };
     let (log_id, sequence) = {
         let store = LocalWriteAheadLogStore::new(dir.path());
@@ -134,6 +134,70 @@ fn async_vectored_batch_and_following_append_replay_after_reopen() {
         let (record, log_id) = store
             .append_batch_as_one_record_at(7, Vec::new(), vec![staged], false)
             .unwrap();
+        assert_eq!(
+            packed_frames::VECTORED_WRITES.with(std::cell::Cell::get),
+            before + 1
+        );
+        store
+            .append_with_sync(
+                7,
+                Command::StringSet {
+                    key: "after-large-batch".into(),
+                    value: vec![1, 2, 3],
+                },
+                false,
+            )
+            .unwrap();
+        (log_id, record.sequence)
+    };
+
+    let reopened = LocalWriteAheadLogStore::new(dir.path());
+    let records = reopened.scan(7, 0, u64::MAX, u64::MAX).unwrap();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].0, log_id);
+    let first = decode_wal_line(&records[0].1).unwrap();
+    assert_eq!(first.sequence, sequence);
+    assert_eq!(first.staged_blocks[0].bytes, expected);
+    let second = decode_wal_line(&records[1].1).unwrap();
+    assert_eq!(second.sequence, sequence + 1);
+    assert!(matches!(
+        second.command,
+        Some(Command::StringSet { key, value })
+            if key == "after-large-batch" && value == [1, 2, 3]
+    ));
+}
+
+
+#[cfg(target_os = "linux")]
+#[test]
+fn async_borrowed_vectored_batch_and_following_append_replay_after_reopen() {
+    let _policy = SegmentPolicy::enter(0);
+    let dir = tempfile::tempdir().unwrap();
+    let expected = payload(9 * 1024 * 1024, 9);
+    let staged = StagedBlock {
+        object_id: 42,
+        element_name: None,
+        bytes: expected.clone().into(),
+    };
+    let (log_id, sequence) = {
+        let store = LocalWriteAheadLogStore::new(dir.path());
+        let before = packed_frames::VECTORED_WRITES.with(std::cell::Cell::get);
+        let outcome = WalOutcomeItem {
+            kind: "string".into(),
+            object_key: "large-batch".into(),
+            element_name: None,
+            object_id: 42,
+            routing_bucket: 0,
+            address: None,
+            value: None,
+            ttl: None,
+            deleted: false,
+            meta: false,
+        };
+        let previous = BORROW_WAL_FRAME_FOR_TEST.with(|enabled| enabled.replace(true));
+        let appended = store.append_batch_as_one_record_at(7, vec![outcome], vec![staged], false);
+        BORROW_WAL_FRAME_FOR_TEST.with(|enabled| enabled.set(previous));
+        let (record, log_id) = appended.unwrap();
         assert_eq!(
             packed_frames::VECTORED_WRITES.with(std::cell::Cell::get),
             before + 1
@@ -446,7 +510,8 @@ fn atomic_batches_and_rolled_replay_windows_use_physical_spans() {
             )
             .unwrap();
     }
-    assert!(wal_segment_paths(dir.path(), 1).len() >= 3);
+    // The second atomic batch starts the second piece; it does not roll itself.
+    assert_eq!(wal_segment_paths(dir.path(), 1).len(), 2);
     assert_eq!(store.info(1).unwrap().current_sequence, 24);
     let expected = store.scan(1, 0, u64::MAX, u64::MAX).unwrap();
     assert_eq!(expected.len(), 24);
@@ -496,6 +561,14 @@ fn atomic_batches_and_rolled_replay_windows_use_physical_spans() {
             .map(|(id, raw)| (*id, decode_wal_line(raw).unwrap().sequence))
             .collect::<Vec<_>>()
     );
+    // A subsequent append seals the second batch and leaves only its probe
+    // record in the active piece. Remove that piece to test reopen from sealed
+    // segments alone, with both original atomic batches still present.
+    let probe = store.append_with_sync(
+        1, Command::StringSet { key: "roll-probe".to_string(), value: vec![1] }, true,
+    ).unwrap();
+    assert_eq!(probe.sequence, 25);
+    assert_eq!(wal_segment_paths(dir.path(), 1).len(), 3);
     drop(store);
     std::fs::remove_file(write_ahead_log_path(dir.path(), 1)).unwrap();
     let reopened = LocalWriteAheadLogStore::new(dir.path());
