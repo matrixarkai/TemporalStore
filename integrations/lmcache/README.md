@@ -173,6 +173,11 @@ For [experimental packed BF16 WAL records](../../README.md#llm-kv-cache-with-lmc
 enable WAL compression with `TS_WAL_COMPRESS_RECORDS=1` and use async storage
 on the target shard. Cache and block-store compression can be tuned separately.
 
+Set `TS_WAL_DEFER_STRING_PAYLOAD=1` on an async datanode to defer copying
+large insert-if-absent string values until the WAL needs a command record.
+Data-only records reuse the payload already staged by the engine. The
+setting is off by default and applies to values of at least 1 MiB.
+
 Set `TS_WAL_STREAM_LARGE_RECORDS=1` on the datanode to compress eligible
 async data-only WAL records of at least 8 MiB from their staged value buffers.
 This avoids assembling a second uncompressed record before compression. The
@@ -224,6 +229,10 @@ Set `TEMPORALSTORE_NATIVE_CACHE_READER` to the absolute path of the resulting
 `integrations/python-sdk/native-read/target/release`. Keep
 `TEMPORALSTORE_STREAM_CACHE_LOADS=1` enabled. The Rust reader uses the same
 protobuf stream and metadata routing, with a 4 MiB HTTP/2 receive window.
+For large streamed loads, set `TEMPORALSTORE_NATIVE_CACHE_READ_LARGE_WINDOW=1`
+before creating the client to advertise 16 MiB of HTTP/2 receive credit for
+the connection and each stream. The larger window can allow more data in
+flight on each connection.
 The Rust reader also fans out repeated keys into non-overlapping destinations.
 The SDK uses its standard transport for credentialed channels and falls back
 when a native read fails with time remaining.
@@ -259,6 +268,28 @@ Larger segments reduce rollover frequency while keeping the same WAL
 synchronization policy. They also make whole-segment reclamation coarser.
 Measure retained WAL bytes and restart time alongside store latency before
 rolling the setting out to a production fleet.
+
+#### Comparing warm-load latency
+
+Keep the WAL policy and cache tier fixed when comparing load latency. The
+loopback KV benchmark used asynchronous shard storage, WAL compression, 16 MiB
+WAL segments, a 512 MiB memory-only datanode block cache, and the TemporalStore
+native reader. The 4 × 4 MiB and 16 × 1 MiB cases each transfer 16 MiB of values.
+Those settings describe the benchmark. Segment size and cache capacity are
+independent tuning knobs.
+
+Measure lookup, warm load, and write latency separately, and record the number
+of RPCs per shard, encoded WAL bytes, and cache residency. LMCache host memory
+is a process-local reference. Mooncake TCP and TemporalStore exercise a network
+path, and their write latency also depends on the configured persistence policy.
+Warm-load measurements describe successful reads from a seeded cache. Measure
+restart and replay separately if recovery latency matters.
+
+When testing cross-shard gRPC reads, record the number of distinct datanode
+owners as well as the batch size. Seed keys on each owner and alternate ordinary
+and streamed loads over the same keys and destination sizes. Use
+`TEMPORALSTORE_STREAM_CACHE_LOADS=1` to exercise the streamed path, and verify
+exact readback across owners before comparing p50 and p95.
 
 ### Raft write sizing
 

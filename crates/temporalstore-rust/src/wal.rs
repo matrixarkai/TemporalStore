@@ -214,6 +214,9 @@ mod packed_frames;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 #[path = "wal/early_writeback.rs"]
 mod early_writeback;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[path = "wal/tail_prefetch.rs"]
+mod tail_prefetch;
 mod point_readers;
 #[path = "wal/point_reads.rs"]
 mod point_reads;
@@ -8856,6 +8859,10 @@ fn append_record_locked_observed_on(
         }
         file.seek(SeekFrom::Start(offset))?;
         write_frame(file)?;
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        if !sync && observation.is_none() && size >= 4 * 1024 * 1024 && file.local_file_mut().is_some() {
+            tail_prefetch::schedule(&path, needed, physical);
+        }
     } else {
         if let Some((at, slot)) = close_block_and_advance.as_ref() {
             // The remaining data bytes must exist even on append-only storage.

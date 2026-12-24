@@ -45,37 +45,54 @@ pub(super) fn sample_base(input: &[u8]) -> Option<u8> {
 }
 
 pub(super) fn encode(input: &[u8], base: u8, out: &mut Vec<u8>) {
+    assert_eq!(input.len() % 4, 0, "packed exponents require complete word pairs");
     let words = input.len() / 2;
     let start = out.len();
     // Reserve worst-case escapes up front so the planes are never shifted.
     out.reserve(words * 5 / 2);
+    let (mantissas, rest) = out.spare_capacity_mut().split_at_mut(words);
+    let (exponents, escapes) = rest.split_at_mut(words / 2);
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if input.len() % 32 == 0 && std::is_x86_feature_detected!("avx2") {
-        let (mantissas, rest) = out.spare_capacity_mut().split_at_mut(words);
-        let (exponents, escapes) = rest.split_at_mut(words / 2);
-        // Complete input groups initialize both planes and the returned escape prefix.
-        let escaped = unsafe { encode_avx2(input, base, mantissas, exponents, escapes) };
-        unsafe { out.set_len(start + words + words / 2 + escaped) };
-        return;
+    let escaped = if input.len() % 32 == 0 && std::is_x86_feature_detected!("avx2") {
+        unsafe { encode_avx2(input, base, mantissas, exponents, escapes) }
+    } else {
+        encode_scalar(input, base, mantissas, exponents, escapes)
+    };
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    let escaped = encode_scalar(input, base, mantissas, exponents, escapes);
+    // Both encoders initialize the fixed planes and exactly this escape prefix.
+    unsafe { out.set_len(start + words + words / 2 + escaped) };
+}
+
+fn encode_scalar(
+    input: &[u8],
+    base: u8,
+    mantissas: &mut [MaybeUninit<u8>],
+    exponents: &mut [MaybeUninit<u8>],
+    escapes: &mut [MaybeUninit<u8>],
+) -> usize {
+    let mut escaped = 0;
+    for ((pair, digits), exponent_codes) in input.chunks_exact(4)
+        .zip(mantissas.chunks_exact_mut(2))
+        .zip(exponents)
+    {
+        let mut packed = 0;
+        for (i, (word, digit)) in pair.chunks_exact(2).zip(digits).enumerate() {
+            let exponent = (word[0] >> 7) | (word[1] << 1);
+            digit.write((word[0] & 127) | (word[1] & 128));
+            let code = exponent.wrapping_sub(base);
+            let nibble = if code < ESCAPE {
+                code
+            } else {
+                escapes[escaped].write(exponent);
+                escaped += 1;
+                ESCAPE
+            };
+            packed |= nibble << (4 * i);
+        }
+        exponent_codes.write(packed);
     }
-    out.resize(start + words + words / 2, 0);
-    let (_, planes) = out.split_at_mut(start);
-    let (mantissas, exponents) = planes.split_at_mut(words);
-    let mut escapes = Vec::new();
-    for (i, pair) in input.chunks_exact(2).enumerate() {
-        let word = u16::from_le_bytes([pair[0], pair[1]]);
-        let exponent = ((word >> 7) & 255) as u8;
-        mantissas[i] = (word as u8 & 127) | ((word >> 8) as u8 & 128);
-        let code = exponent.wrapping_sub(base);
-        let nibble = if code < ESCAPE {
-            code
-        } else {
-            escapes.push(exponent);
-            ESCAPE
-        };
-        exponents[i / 2] |= nibble << (4 * (i % 2));
-    }
-    out.extend_from_slice(&escapes);
+    escaped
 }
 
 #[cfg(target_arch = "x86")]
@@ -263,6 +280,13 @@ fn preserves_all_word_patterns_and_rejects_truncation() {
         assert_eq!(decode(&packed, input.len(), base, &mut decoded), Some(()));
         assert_eq!(decoded, input);
         let words = input.len() / 2;
+        let mut scalar_packed = Vec::with_capacity(words * 5 / 2);
+        let (mantissas, rest) = scalar_packed.spare_capacity_mut().split_at_mut(words);
+        let (exponents, escapes) = rest.split_at_mut(words / 2);
+        let escaped = encode_scalar(&input, base, mantissas, exponents, escapes);
+        // The scalar encoder initialized the fixed planes and its escape prefix.
+        unsafe { scalar_packed.set_len(words + words / 2 + escaped) };
+        assert_eq!(scalar_packed, packed);
         let (mantissas, rest) = packed.split_at(words);
         let (exponents, escapes) = rest.split_at(words / 2);
         let mut scalar = Vec::with_capacity(input.len());
