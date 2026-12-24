@@ -238,6 +238,44 @@ mod wal_inventory_tests {
     }
 
     #[test]
+    fn selected_full_capture_keeps_the_unselected_wal_inventory() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = source(root.path());
+        let selected = engine.routing_bucket_for_key(1, "resident-a");
+        let unselected = engine.routing_bucket_for_key(1, "resident-b");
+        assert_ne!(selected, unselected);
+
+        struct RestoreFullCapture(bool);
+        impl Drop for RestoreFullCapture {
+            fn drop(&mut self) { FORCE_FULL_COMPLETING_CAPTURE.with(|flag| flag.set(self.0)); }
+        }
+        let force_full = RestoreFullCapture(FORCE_FULL_COMPLETING_CAPTURE.with(|flag| flag.replace(true)));
+        let (result, work) = measure_dump_wal_inventory(|| {
+            engine.create_bucket_dump_manifest_and_clear(1, [selected], true)
+        });
+        drop(force_full);
+        let report = result.unwrap();
+        assert_eq!(work, (0, 1));
+        assert!(report.index_bytes.is_empty());
+        assert!(report.wal_frames.is_empty());
+        assert!(engine.index_log_store.latest_noted_bucket_record(1, selected).is_some());
+        assert!(engine.index_log_store.latest_noted_bucket_record(1, unselected).is_none());
+
+        drop(engine);
+        let reopened = TemporalEngine::with_local_dirs(
+            16 << 20, root.path().join("cache"), root.path().join("blocks"), root.path().join("indexes"),
+        );
+        reopened.load_shard(1);
+        for key in ["resident-a", "resident-b"] {
+            let read = reopened.execute(ExecuteRequest {
+                shard_id: 1, command: Command::StringGet { key: key.into() },
+            });
+            assert!(read.status.ok, "{:?}", read.status);
+            assert_eq!(read.response, CommandResponse::Bytes { value: Some(vec![7; 64]) });
+        }
+    }
+
+    #[test]
     fn an_invalidated_inventory_rebuilds_from_the_current_capture() {
         let root = tempfile::tempdir().unwrap();
         let engine = source(root.path());
@@ -1305,6 +1343,11 @@ impl TemporalEngine {
         let mut wal_proof = if block_slab_ids.iter().copied().any(crate::wal_record::is_wal_resident) {
             // A reused bulk image was decoded before capture. A new image
             // was encoded from this completed owned state.
+            // Coverage visits only the requested buckets, but the proof still checks the
+            // whole captured image and retains its minimum WAL sequence.
+            if completion_scope.is_some() {
+                wal_inventory.invalidate();
+            }
             let entries = wal_inventory.finish(&dump_index_state);
             // A COMPLETING DUMP PROVES THE LOG FRAMES OF THE BUCKETS IT DUMPS. It publishes no manifest,
             // so there is no commitment for an installer to compare; what it owes the log is the floor,
