@@ -53,6 +53,10 @@ TemporalStore places each model and parallel layout in a table and stores
 each KV chunk as one binary value. The table owns placement, expiry, and
 replication. Workers using the same model and layout reuse a shared table.
 
+Set `TS_WAL_EARLY_WRITEBACK=1` on a dedicated Linux datanode to start
+writeback of completed 32 MiB ranges during large async local WAL appends.
+WAL rollover still syncs the sealed file before publishing its successor.
+
 1. Install the SDK and adapter from this checkout with
    `python -m pip install ./integrations/python-sdk ./integrations/feast ./integrations/lmcache`.
 2. Create a namespace and a replicated table for the model layout. Configure
