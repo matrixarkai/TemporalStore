@@ -2729,8 +2729,17 @@ mod tests {
             value: vec![1, 2],
             ttl_ms: 0,
         }));
-        assert!(record_parts(&record).is_err());
-        assert!(encode(&record).is_err());
+        let borrowing_error = record_parts(&record)
+            .err()
+            .expect("the borrowing encoder must reject zero TTL");
+        let owned_error = encode(&record).expect_err("the owned encoder must reject zero TTL");
+        let expected = crate::shared_store::command_protobuf_bytes(
+            record.command.as_ref().expect("the record has a command"),
+        )
+        .expect_err("the SDK command encoding must reject zero TTL")
+        .to_string();
+        assert_eq!(borrowing_error, expected);
+        assert_eq!(owned_error, expected);
     }
 
     /// And what it writes still decodes to the record that went in.
