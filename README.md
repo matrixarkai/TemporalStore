@@ -53,6 +53,12 @@ TemporalStore places each model and parallel layout in a table and stores
 each KV chunk as one binary value. The table owns placement, expiry, and
 replication. Workers using the same model and layout reuse a shared table.
 
+Rust callers using the datanode gRPC client can call
+`temporalstore_rust::sdk::upload_cache_rows` with the shard and load version from
+the existing routing metadata. The helper sends one negotiated write RPC per
+shard and supplies missing values on that stream. Values are passed as
+`bytes::Bytes`, so slicing a value into upload fragments shares its buffer.
+
 Set `TS_WAL_EARLY_WRITEBACK=1` on a dedicated Linux datanode to start
 writeback of completed 32 MiB ranges during large async local WAL appends.
 WAL rollover still syncs the sealed file before publishing its successor.

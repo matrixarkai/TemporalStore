@@ -1203,6 +1203,53 @@ thread_local! {
         std::cell::RefCell::new(zstd::zstd_safe::CCtx::create());
 }
 
+static ACTIVE_CACHE_UPLOADS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn stream_parallel_compression_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::env_flag::startup_value(&ENABLED, || {
+        crate::env_flag::env_bool("TS_WAL_STREAM_LARGE_RECORDS", false)
+            && crate::env_flag::env_bool("TS_WAL_STREAM_PARALLEL_COMPRESSION", false)
+    })
+}
+
+pub(crate) struct CacheUploadActivity<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> CacheUploadActivity<'a> {
+    fn begin(active: &'a std::sync::atomic::AtomicUsize) -> Self {
+        active.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(active)
+    }
+}
+
+impl Drop for CacheUploadActivity<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Track the upload until its blocking write finishes, including after client cancellation.
+pub(crate) fn observe_cache_upload() -> Option<CacheUploadActivity<'static>> {
+    stream_parallel_compression_enabled().then(|| CacheUploadActivity::begin(&ACTIVE_CACHE_UPLOADS))
+}
+
+#[cfg(test)]
+#[test]
+fn cache_upload_activity_releases_each_upload_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    let active = AtomicUsize::new(0);
+    let first = CacheUploadActivity::begin(&active);
+    {
+        let _second = CacheUploadActivity::begin(&active);
+        assert_eq!(active.load(Relaxed), 2);
+    }
+    assert_eq!(active.load(Relaxed), 1);
+    drop(first);
+    assert_eq!(active.load(Relaxed), 0);
+}
+
 /// Compress the existing protobuf header and staged values into a single frame.
 fn compress_staged_record(
     record: &WriteAheadLogRecord,

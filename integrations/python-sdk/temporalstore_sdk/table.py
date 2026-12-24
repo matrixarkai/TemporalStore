@@ -825,9 +825,11 @@ class TableClient:
                             yield group, _undispatched_reads(group)
                         continue
                 try:
-                    response = channels[shard].batch_execute(
+                    channel = channels[shard]
+                    checked_cache = recoverable_inserts and getattr(channel, "_negotiated_cache", None) is not None
+                    response = channel.batch_execute(
                         shard.shard_id, (command for _, command in group),
-                        load_version=shard.load_version or None,
+                        load_version=shard.load_version if checked_cache else (shard.load_version or None),
                         **options,
                     )
                 except grpc.RpcError as error:

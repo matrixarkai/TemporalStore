@@ -118,6 +118,7 @@ struct BatchExecutionOptions<'a> {
     defer_barrier: bool,
     shared_hash_fields: Option<&'a container_blocks::SharedHashFields>,
     retain_string_values: bool,
+    omitted_cache_rows: Option<(&'a [usize], &'a std::cell::RefCell<Vec<usize>>)>,
 }
 
 struct BatchResultCollector {
@@ -1119,6 +1120,36 @@ impl TemporalEngine {
         .into_full()
     }
 
+    pub(crate) fn batch_insert_cache_if_present(
+        &self,
+        request: BatchExecuteRequest,
+        omitted: Vec<usize>,
+    ) -> crate::sdk::CacheUploadCommit {
+        let shard_id = request.shard_id;
+        let missing = std::cell::RefCell::new(Vec::new());
+        let mut commands = BatchCommandSource::Commands(request.commands.into_iter());
+        let result = self.batch_execute_inner(
+            shard_id,
+            &mut commands,
+            false,
+            None,
+            None,
+            BatchExecutionOptions {
+                omitted_cache_rows: Some((&omitted, &missing)),
+                ..Default::default()
+            },
+        );
+        let needed = missing.into_inner();
+        if needed.is_empty() {
+            return crate::sdk::CacheUploadCommit::Complete(result.into_full());
+        }
+        let BatchCommandSource::Commands(commands) = commands else { unreachable!() };
+        crate::sdk::CacheUploadCommit::NeedValues {
+            request: BatchExecuteRequest { shard_id, commands: commands.collect() },
+            indexes: needed,
+        }
+    }
+
     pub(crate) fn batch_read_strings(
         &self,
         request: BatchExecuteRequest,
@@ -1387,6 +1418,32 @@ impl TemporalEngine {
             // per-batch record of touched buckets and forces the full sweep below.
             let mut rebuilt_bucket_index = false;
             let mut wal_commands = Vec::new();
+            if let Some((omitted, missing)) = options.omitted_cache_rows {
+                let BatchCommandSource::Commands(commands) = &*command_source else {
+                    unreachable!("cache upload uses owned commands");
+                };
+                let commands = commands.as_slice();
+                // A control-state row could add a related deadline to another
+                // row in this batch. Require all payloads for that key space.
+                let related_keys = commands.iter().any(|command| matches!(
+                    command, Command::StringSetConditional { key, .. }
+                        if key.starts_with("control_state:")
+                ));
+                let mut missing = missing.borrow_mut();
+                missing.extend(omitted.iter().copied().filter(|&index| {
+                    let Command::StringSetConditional { key, .. } = &commands[index] else {
+                        unreachable!("cache upload uses conditional string inserts");
+                    };
+                    related_keys
+                        || shard.string_address(key.as_str()).is_none()
+                        || expired_now(shard, key)
+                }));
+                if !missing.is_empty() {
+                    // No commands or payloads have been consumed yet. Do not
+                    // prepare or apply any row while a payload is outstanding.
+                    return Err(results.finish(Status::ok()));
+                }
+            }
             let mut fallback_prior_claims = BTreeMap::<u32, (bool, u64, bool)>::new();
             let mut wal_payloads_elided = false;
             let mut context_embedding_commands = Vec::new();
@@ -1429,7 +1486,7 @@ impl TemporalEngine {
             } else {
                 execute_on_shard::PackedFrameCache::Eager
             };
-            for _ in 0..command_count {
+            for command_index in 0..command_count {
                 let Some(mut command) = command_source.next_command() else { break };
                 if !reuse_hash_command_metadata {
                     if let (Command::HashMultiSetIfTimestampOlder { entries, .. }, Some(values)) =
@@ -1601,7 +1658,19 @@ impl TemporalEngine {
                     }
                     _ => None,
                 };
+                let omitted_cache_value = options.omitted_cache_rows
+                    .is_some_and(|(indexes, _)| indexes.binary_search(&command_index).is_ok());
                 let (outcome, returned_post_write, hash_index_filed) = match (retained_string, command) {
+                    // The commit check resolved this NX at the beginning of the
+                    // locked batch. An omitted value must never enter the writer.
+                    (_, _) if omitted_cache_value => (
+                        super::state::ExecuteOutcome {
+                            response: CommandResponse::Integer { value: 0 },
+                            mutated: false,
+                        },
+                        None,
+                        None,
+                    ),
                     (Some(value), _) => {
                         results.retained_strings.push((results.next_index, value));
                         (super::state::ExecuteOutcome {
