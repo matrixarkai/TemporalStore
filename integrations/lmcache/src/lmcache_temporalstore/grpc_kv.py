@@ -18,6 +18,7 @@ from temporalstore_sdk import (
     MetadataClient, MetadataError, ProxyCommandClient, ProxyTableClient,
     RaftPrimaryUnavailable, TableClient, commands as pb,
 )
+from temporalstore_sdk.cache_load_wire import nonoverlapping_destinations
 from temporalstore_sdk.cache_wire import CacheInsert
 
 from .kv import ValueBackend
@@ -309,21 +310,8 @@ class TableValueBackend(ValueBackend):
             ordered[index] = {"value": value}
         return ordered
 
-    @staticmethod
-    def _nonoverlapping_load_destinations(batch):
-        ranges = []
-        try:
-            for _, destination in batch:
-                if destination.nbytes:
-                    start = addressof(c_char.from_buffer(destination))
-                    ranges.append((start, start + destination.nbytes))
-        except (TypeError, BufferError):
-            return False
-        ranges.sort()
-        return all(end <= following for (_, end), (following, _) in zip(ranges, ranges[1:]))
-
     def _load_duplicate_chunks(self, batch, entries, client):
-        if not self._nonoverlapping_load_destinations(batch):
+        if not nonoverlapping_destinations(destination for _, destination in batch):
             return None
         commands = [_command(document) for _, document in entries]
         destinations_by_key = {key: [] for key, _ in entries}

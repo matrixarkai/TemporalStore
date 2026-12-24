@@ -9,6 +9,7 @@ from typing import Iterable, Optional
 import grpc
 from temporalstore.v1 import temporalstore_pb2 as pb
 
+from .native_cache_read import NativeCacheRead
 from .cache_load_wire import LoadBatch, copy_string_chunks, decode_load_batch
 from .cache_wire import BatchCommand, CacheInsert, DeleteCommand, HashRead, HashWrite, WrappedHashField, encode_cache_batch, encode_cache_chunks, encode_wrapped_hash_write
 from temporalstore.v1.temporalstore_pb2_grpc import TemporalStoreServiceStub
@@ -92,6 +93,7 @@ class CommandClient:
         timeout_seconds: float = 10.0,
         credentials: Optional[grpc.ChannelCredentials] = None,
     ):
+        self._native_cache_read = NativeCacheRead.create(target, credentials)
         self._channel = command_channel(target, credentials)
         self._service = TemporalStoreServiceStub(self._channel)
         self._timeout = timeout_seconds
@@ -226,6 +228,15 @@ class CommandClient:
         return call.future(request, timeout=timeout_seconds) if call is not None else None
 
     def read_string_chunks_into(self, shard_id, commands, destinations, *, load_version, timeout_seconds, grouped=False):
+        replies = self._start_string_chunks(shard_id, commands, load_version, timeout_seconds)
+        if replies is None:
+            return None
+        try:
+            return self._copy_string_chunks(replies, destinations, grouped=grouped)
+        finally:
+            replies.cancel()
+
+    def _start_string_chunks(self, shard_id, commands, load_version, timeout_seconds):
         if not self._string_chunk_read_supported:
             return None
         call = self._string_chunk_read
@@ -239,7 +250,9 @@ class CommandClient:
         request = pb.BatchExecuteRequest(shard_id=shard_id, commands=commands)
         if load_version is not None:
             request.load_version = load_version
-        replies = call(request, timeout=timeout_seconds)
+        return call(request, timeout=timeout_seconds)
+
+    def _copy_string_chunks(self, replies, destinations, *, grouped):
         try:
             return copy_string_chunks(replies, destinations, grouped=grouped)
         except grpc.RpcError as error:
@@ -247,8 +260,6 @@ class CommandClient:
                 raise
             self._string_chunk_read_supported = False
             return None
-        finally:
-            replies.cancel()
 
     def _retained_string_batch_call(self, request):
         if not self._retained_string_load_supported or not all(
@@ -542,6 +553,8 @@ class CommandClient:
         )
 
     def close(self) -> None:
+        if self._native_cache_read is not None:
+            self._native_cache_read.close()
         self._channel.close()
 
     def __enter__(self):
