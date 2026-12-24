@@ -60,6 +60,11 @@ Notes on behavior you may not expect:
   per-key errors are preserved. An older proxy that returns gRPC `UNIMPLEMENTED` uses ordinary
   `HashMultiGet` commands for that client thereafter. Other failures do not trigger this fallback.
   Streaming reads continue to use feature timeline commands.
+* Each `multiGet` keeps at most `temporalstore.read.max.concurrent.batches` RPCs in flight across
+  all its datasets (default 8, range 1–32). Chunks and their commands are created as worker slots
+  become available, not all at once. The limit is per call; concurrent callers have independent
+  limits. Response order and request identity remain unchanged. List inputs are traversed once
+  when assembling responses rather than repeatedly indexed. Writes retain their existing order.
 
 * **Ties keep the first write** (batch/metadata only). The server skips a write whose timestamp is
   not strictly newer than the stored one, so two writes at the same millisecond leave the first.
@@ -162,6 +167,7 @@ marks where an explicit opt-out would go; it is not built yet.
 | `temporalstore.namespace` | `chronon` | namespace every dataset's table lives in |
 | `temporalstore.timeout.millis` | `10000` | per-call deadline |
 | `temporalstore.batch.max.commands` | `256` | commands per proxy call |
+| `temporalstore.read.max.concurrent.batches` | `8` | in-flight read batches per `multiGet`, across all datasets; 1–32 |
 | `temporalstore.batch.max.bytes` | `4194304` | payload bytes per proxy call |
 | `temporalstore.meta.admin.url` | unset | metaserver HTTP address (`http://host:port`), used only to create tables |
 | `temporalstore.meta.admin.token` | unset | the metaserver's `TS_META_ADMIN_TOKEN`, if it has one |
@@ -225,6 +231,34 @@ The client is generated with `sbt-protoc` + ScalaPB (`grpc = true`), not hand-wr
 `KVStore`'s `Future` signatures want. The wire contract has one source of truth: the build reads the
 repository's own `.proto` in place (`PB.protoSources` points at `../../../proto`), so there is no
 copy to drift.
+
+### Corpus-size benchmark
+
+With the three release binaries configured as above, run from this module:
+
+```sh
+sbt "Test/runMain ai.chronon.online.temporalstore.bench.ScaleBench --sizes 1000,100000,1000000 --read-concurrency 8 --out-dir target/scale-c8"
+```
+
+`--read-concurrency` sets the adapter's per-`multiGet` outstanding-batch limit (1 through 32,
+default 8). Use separate fresh output directories for controls such as 1, 8 and 32. It does not
+change corpus sizes, deterministic request generation, warm-up/sample counts or value verification.
+This is a local single-shard, three-process benchmark, not a multi-host scalability result.
+
+Each arm writes buffered `samples/*.csv` containing every read call in execution order, including
+warm-ups, pre/post-load verification, failed calls and all latency outliers. Each row records the
+corpus, phase, shape, iteration, measured flag, request count, planned logical proxy-call count,
+read concurrency, arm-relative start and duration in nanoseconds, status and error. `call_error`
+and `verification_error` abort the arm; its sample file is closed before propagating the failure.
+Existing sample files are never overwritten. Error newlines are escaped as `\n` and `\r`.
+
+Within each arm, `measured=true` and `status=ok` identify latency-summary samples. The entire
+`warmup.csv` arm is excluded from `results.md`; warm-up and verification rows in other files also
+have `measured=false`. Value checks, logical fanout counting and sample serialization are outside
+request clocks. Logical proxy-call counts do not include transport retries or measure bytes.
+The harness retains its pressure, resource and control-drift guards; failing a guard does not
+turn the run into a qualified performance result. No throughput or latency improvement follows
+from these controls alone.
 
 ## Dependency note
 
