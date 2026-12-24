@@ -23,7 +23,7 @@ fn staged(seed: u8) -> Vec<StagedBlock> {
     (0..128u64).map(|index| StagedBlock {
         object_id: index,
         element_name: None,
-        bytes: (0..1024u64).map(|offset| ((offset + index * 17 + u64::from(seed)) % 251) as u8).collect(),
+        bytes: (0..1024u64).map(|offset| ((offset + index * 17 + u64::from(seed)) % 251) as u8).collect::<Vec<_>>().into(),
     }).collect()
 }
 
@@ -165,7 +165,7 @@ fn older_record_encodings_keep_the_checked_fallback() {
     let store = LocalWriteAheadLogStore::new(dir.path());
     let expected = vec![7; 64];
     let (record, id) = store.append_batch_as_one_record_at(1, Vec::new(), vec![StagedBlock {
-        object_id: 9, element_name: None, bytes: expected.clone(),
+        object_id: 9, element_name: None, bytes: expected.clone().into(),
     }], false).unwrap();
     let Some(CarriedBlockRead::Record(bytes)) = read(&store, 1, id, record.sequence, 0, 9, None).unwrap() else {
         panic!("expected the existing record fallback");

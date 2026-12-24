@@ -29,9 +29,9 @@
 //! so with this field deleted the rows were written away irrecoverably. That hole is what the
 //! change before this one closed, and arm 3 is the arm that failed before it and passes now.
 //!
-//! **Door 3 -- the base index file being ABSENT.** `load_index_inner`'s `Err(_)` arm takes
+//! **Door 3 -- the base index file being ABSENT.** `load_index_base`'s `Err(_)` arm takes
 //! `ShardState::default()` and never reaches the stamp comparison at all, and
-//! `fold_index_log_deltas` then runs with `base_anchor` 0 and folds the whole index log. Nothing
+//! the load then replays the WAL from anchor 0. Nothing
 //! decodes on that path, so neither the stamp nor any decode-time fold fires there. Arms 5 and 6.
 //!
 //! Door 3 is shut by what the log can CARRY rather than by a gate, and that is checked at the
@@ -189,7 +189,7 @@ fn door_one_the_base_index_refuses_a_stale_stamp_carrying_the_retired_map() {
     std::fs::write(index_dir.join(format!("shard-{SHARD}.index.json")), &image).expect("plant");
     crate::engine::persistence::reset_index_load_path_counts();
     let loaded = engine
-        .load_index_checked(SHARD, false)
+        .load_index_base(SHARD, false)
         .expect("a refusal is Ok(None), not Err");
     let (accepted, absent, undecodable) = crate::engine::persistence::index_load_path_counts();
     println!(
@@ -212,7 +212,7 @@ fn door_one_control_the_same_image_at_the_current_stamp_is_accepted() {
     let (engine, index_dir) = engine_over_dirs(dir.path(), "indexes");
     std::fs::write(index_dir.join(format!("shard-{SHARD}.index.json")), &image).expect("plant");
     let state = engine
-        .load_index_checked(SHARD, false)
+        .load_index_base(SHARD, false)
         .expect("the load must not error")
         .expect("a current-stamped image must be ACCEPTED, or the refusal arm beside this one is \
                  about a fixture the loader never opens");

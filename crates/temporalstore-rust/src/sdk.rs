@@ -5,6 +5,15 @@ pub mod v1 {
     tonic::include_proto!("temporalstore.v1");
 }
 
+pub(crate) use batch_response_codec::BatchResponseCodec;
+mod batch_response_codec;
+mod cache_upload;
+mod cache_upload_client;
+pub use cache_upload_client::{upload_cache_rows, CacheUploadRow};
+mod segmented_string_response;
+#[doc(hidden)]
+pub use segmented_string_response::SegmentedStringReads;
+
 use std::sync::Arc;
 
 use tonic::{Request, Response, Status as TonicStatus};
@@ -14,8 +23,42 @@ use crate::engine::TemporalEngine;
 use crate::types;
 use crate::{ClientError, TableOptions, TemporalStoreClient};
 
+#[doc(hidden)]
+pub enum CacheUploadCommit {
+    Complete(types::BatchExecuteResponse),
+    NeedValues { request: types::BatchExecuteRequest, indexes: Vec<usize> },
+}
+
 pub trait TemporalStoreSdkExecutor: Send + Sync + 'static {
     fn execute_sdk(&self, request: types::ExecuteRequest) -> types::ExecuteResponse;
+
+    #[doc(hidden)]
+    fn commit_cache_upload_sdk(
+        &self,
+        request: types::BatchExecuteRequest,
+        load_version: Option<u64>,
+        omitted: Vec<usize>,
+    ) -> CacheUploadCommit {
+        if !omitted.is_empty() {
+            return CacheUploadCommit::NeedValues { request, indexes: omitted };
+        }
+        CacheUploadCommit::Complete(match load_version {
+            Some(version) => self.batch_execute_checked_sdk(request, version),
+            None => self.batch_execute_sdk(request),
+        })
+    }
+
+    fn batch_read_strings_sdk(
+        &self,
+        request: types::BatchExecuteRequest,
+        load_version: Option<u64>,
+    ) -> (types::BatchExecuteResponse, Vec<(usize, bytes::Bytes)>) {
+        let result = match load_version {
+            Some(version) => self.batch_execute_checked_sdk(request, version),
+            None => self.batch_execute_sdk(request),
+        };
+        (result, Vec::new())
+    }
 
     fn execute_checked_sdk(
         &self,
@@ -320,7 +363,7 @@ impl TemporalStoreTonicAdapter {
         request: types::BatchExecuteRequest,
         load_version: Option<u64>,
     ) -> Result<Response<v1::BatchExecuteResponse>, TonicStatus> {
-        self.execute_batch_with(move || request, load_version, None).await
+        self.execute_batch_with(move || request, load_version, None, None).await
     }
 
     async fn execute_batch_with(
@@ -328,15 +371,28 @@ impl TemporalStoreTonicAdapter {
         build: impl FnOnce() -> types::BatchExecuteRequest + Send + 'static,
         load_version: Option<u64>,
         acknowledge_count: Option<usize>,
+        upload: Option<crate::wal_proto::CacheUploadActivity<'static>>,
     ) -> Result<Response<v1::BatchExecuteResponse>, TonicStatus> {
+        let response = self.execute_batch_response(build, load_version, upload).await?;
+        Ok(Response::new(sdk_batch_reply(response, acknowledge_count)))
+    }
+
+    async fn execute_batch_response(
+        &self,
+        build: impl FnOnce() -> types::BatchExecuteRequest + Send + 'static,
+        load_version: Option<u64>,
+        upload: Option<crate::wal_proto::CacheUploadActivity<'static>>,
+    ) -> Result<types::BatchExecuteResponse, TonicStatus> {
         let executor = Arc::clone(&self.executor);
-        let response = tokio::task::spawn_blocking(move || match load_version {
-            Some(version) => executor.batch_execute_checked_sdk(build(), version),
-            None => executor.batch_execute_sdk(build()),
+        tokio::task::spawn_blocking(move || {
+            let _upload = upload;
+            match load_version {
+                Some(version) => executor.batch_execute_checked_sdk(build(), version),
+                None => executor.batch_execute_sdk(build()),
+            }
         })
         .await
-        .map_err(|_| TonicStatus::internal("batch execution failed"))?;
-        Ok(Response::new(sdk_batch_reply(response, acknowledge_count)))
+        .map_err(|_| TonicStatus::internal("batch execution failed"))
     }
 
     async fn execute_hash_projection(
@@ -451,7 +507,229 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
         let version = request.load_version;
         let request = sdk_batch_request_to_types(request)?;
         let count = request.commands.len();
-        self.execute_batch_with(move || request, version, Some(count)).await
+        self.execute_batch_with(move || request, version, Some(count), None).await
+    }
+
+    async fn batch_feature_aggregate(
+        &self,
+        request: Request<v1::SharedFeatureAggregateRequest>,
+    ) -> Result<Response<v1::BatchExecuteResponse>, TonicStatus> {
+        let request = request.into_inner();
+        let version = request.load_version;
+        let packed = request.packed_reply;
+        let request = sdk_shared_feature_aggregate_request_to_types(request)?;
+        let response = self.execute_batch_response(move || request, version, None).await?;
+        let reply = if packed {
+            sdk_packed_aggregate_reply(&response)
+        } else {
+            None
+        };
+        Ok(Response::new(reply.unwrap_or_else(|| types_batch_response_to_sdk(response))))
+    }
+
+    async fn batch_insert_cache_stream(
+        &self,
+        request: Request<tonic::Streaming<v1::BatchExecuteRequest>>,
+    ) -> Result<Response<v1::BatchExecuteResponse>, TonicStatus> {
+        use prost::Message;
+        const MAX_BATCH_BYTES: usize = 40 * 1024 * 1024;
+        const MAX_STREAM_COMMANDS: usize = 256;
+
+        let mut stream = request.into_inner();
+        let mut part = stream.message().await?
+            .ok_or_else(|| TonicStatus::invalid_argument("cache insert stream is empty"))?;
+        let upload = crate::wal_proto::observe_cache_upload();
+        let (shard_id, trace_id, load_version) = (part.shard_id, part.trace_id, part.load_version);
+        let mut encoded_bytes = 0;
+        let mut commands = Vec::new();
+        loop {
+            if (part.shard_id, part.trace_id, part.load_version)
+                != (shard_id, trace_id, load_version)
+            {
+                return Err(TonicStatus::invalid_argument("cache insert stream routing changed"));
+            }
+            if !matches!(part.commands.as_slice(), [v1::Command {
+                kind: Some(v1::command::Kind::StringSetConditional(command)),
+            }] if command.condition == v1::StringSetCondition::IfNotExists as i32) {
+                return Err(TonicStatus::invalid_argument("expected one conditional cache insert"));
+            }
+            encoded_bytes += part.encoded_len();
+            if encoded_bytes > MAX_BATCH_BYTES || commands.len() == MAX_STREAM_COMMANDS {
+                return Err(TonicStatus::resource_exhausted("cache insert stream is too large"));
+            }
+            commands.append(&mut part.commands);
+            let Some(next) = stream.message().await? else { break };
+            part = next;
+        }
+        let request = sdk_batch_request_to_types(
+            v1::BatchExecuteRequest { shard_id, trace_id, load_version, commands },
+        )?;
+        self.execute_batch_with(move || request, load_version, None, upload).await
+    }
+
+    async fn batch_insert_cache_chunks(
+        &self,
+        request: Request<tonic::Streaming<v1::CacheUploadFrame>>,
+    ) -> Result<Response<v1::BatchExecuteResponse>, TonicStatus> {
+        use v1::cache_upload_frame::Part;
+        const CHUNK_BYTES: usize = 512 * 1024;
+        const MAX_BATCH_BYTES: usize = 40 * 1024 * 1024;
+        const MAX_COMMANDS: usize = 256;
+        let mut stream = request.into_inner();
+        let Some(Part::Route(route)) = stream.message().await?.and_then(|frame| frame.part) else {
+            return Err(TonicStatus::invalid_argument("missing cache upload route"));
+        };
+        let upload = crate::wal_proto::observe_cache_upload();
+        let mut commands = Vec::new();
+        let mut declared_bytes = 0usize;
+        while let Some(frame) = stream.message().await? {
+            let Some(Part::Insert(insert)) = frame.part else {
+                return Err(TonicStatus::invalid_argument("expected cache insert header"));
+            };
+            let length = insert.value_bytes as usize;
+            declared_bytes = declared_bytes.saturating_add(insert.key.len()).saturating_add(length);
+            if declared_bytes > MAX_BATCH_BYTES || commands.len() == MAX_COMMANDS {
+                return Err(TonicStatus::resource_exhausted("cache upload is too large"));
+            }
+            let mut value = Vec::new();
+            while value.len() < length {
+                let Some(Part::Data(data)) = stream.message().await?.and_then(|frame| frame.part) else {
+                    return Err(TonicStatus::invalid_argument("incomplete cache insert"));
+                };
+                if data.len() != (length - value.len()).min(CHUNK_BYTES) {
+                    return Err(TonicStatus::invalid_argument("invalid cache fragment size"));
+                }
+                if value.is_empty() {
+                    value.reserve_exact(length);
+                }
+                value.extend_from_slice(&data);
+            }
+            commands.push(types::Command::StringSetConditional {
+                key: insert.key,
+                value,
+                ttl_ms: insert.ttl_ms,
+                condition: types::StringSetCondition::IfNotExists,
+                return_old: false,
+                keep_ttl: false,
+            });
+        }
+        if commands.is_empty() {
+            return Err(TonicStatus::invalid_argument("cache upload is empty"));
+        }
+        let request = types::BatchExecuteRequest { shard_id: route.shard_id, commands };
+        self.execute_batch_with(move || request, route.load_version, None, upload).await
+    }
+
+    type NegotiateCacheUploadStream = std::pin::Pin<Box<
+        dyn futures_util::Stream<Item = Result<v1::CacheUploadResponse, TonicStatus>> + Send,
+    >>;
+
+    async fn negotiate_cache_upload(
+        &self,
+        request: Request<tonic::Streaming<v1::CacheUploadRequest>>,
+    ) -> Result<Response<Self::NegotiateCacheUploadStream>, TonicStatus> {
+        let adapter = self.clone();
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        tokio::spawn(async move {
+            let result = tokio::select! {
+                biased;
+                _ = sender.closed() => return,
+                result = cache_upload::receive(&adapter, request.into_inner(), &sender) => result,
+            };
+            let _ = sender.send(result).await;
+        });
+        let stream = futures_util::stream::unfold(receiver, |mut receiver| async move {
+            receiver.recv().await.map(|item| (item, receiver))
+        });
+        Ok(Response::new(Box::pin(stream)))
+    }
+
+    async fn batch_read_strings(
+        &self,
+        request: Request<v1::BatchExecuteRequest>,
+    ) -> Result<Response<v1::RetainedStringBatchResponse>, TonicStatus> {
+        let segmented = request.extensions().get::<segmented_string_response::SegmentedLimit>().copied();
+        let request = request.into_inner();
+        let load_version = request.load_version;
+        let request = sdk_batch_request_to_types(request)?;
+        if !request.commands.iter().all(|command| matches!(command, types::Command::StringGet { .. })) {
+            return Err(TonicStatus::invalid_argument("expected string reads"));
+        }
+        let executor = Arc::clone(&self.executor);
+        let (response, retained) = tokio::task::spawn_blocking(move || {
+            executor.batch_read_strings_sdk(request, load_version)
+        }).await.map_err(|_| TonicStatus::internal("batch execution failed"))?;
+        let mut retained = retained.into_iter().peekable();
+        let responses = response.responses.into_iter().enumerate().map(|(index, row)| {
+            let value = if retained.peek().is_some_and(|(position, _)| *position == index) {
+                retained.next().map(|(_, value)| value)
+            } else if let types::CommandResponse::Bytes { value } = row.response {
+                value.map(bytes::Bytes::from)
+            } else {
+                return v1::RetainedStringResponse {
+                    status: Some(types_status_to_sdk(row.status)),
+                    ..Default::default()
+                };
+            };
+            v1::RetainedStringResponse {
+                status: Some(types_status_to_sdk(row.status)),
+                value_present: Some(value.is_some()),
+                result_kind: v1::CommandResultKind::Bytes as i32,
+                value: value.unwrap_or_default(),
+            }
+        }).collect();
+        let mut reply = Response::new(v1::RetainedStringBatchResponse {
+            status: Some(types_status_to_sdk(response.status)),
+            responses,
+        });
+        if let Some(limit) = segmented {
+            if let Some(body) = segmented_string_response::encode(reply.get_ref(), limit) {
+                reply.extensions_mut().insert(body);
+            }
+        }
+        Ok(reply)
+    }
+
+    type BatchReadStringChunksStream = std::pin::Pin<Box<
+        dyn futures_util::Stream<Item = Result<v1::StringReadChunk, TonicStatus>> + Send,
+    >>;
+
+    async fn batch_read_string_chunks(
+        &self,
+        mut request: Request<v1::BatchExecuteRequest>,
+    ) -> Result<Response<Self::BatchReadStringChunksStream>, TonicStatus> {
+        use v1::string_read_chunk::{Part, Row};
+        const CHUNK_BYTES: usize = 512 * 1024;
+        const MAX_RESPONSE_BYTES: usize = 40 * 1024 * 1024;
+        let limit = request.extensions_mut().remove::<segmented_string_response::SegmentedLimit>();
+        let response = self.batch_read_strings(request).await?.into_inner();
+        if prost::Message::encoded_len(&response) > MAX_RESPONSE_BYTES {
+            return Err(TonicStatus::resource_exhausted("string read batch exceeds response limit"));
+        }
+        let segmented = limit.and_then(|limit| {
+            segmented_string_response::encode_chunks(&response, limit, CHUNK_BYTES)
+        });
+        let status = Part::Status(response.status.unwrap_or_default());
+        let parts = std::iter::once(status).chain(response.responses.into_iter().flat_map(|row| {
+            let header = Part::Row(Row {
+                status: row.status,
+                value_present: row.value_present.unwrap_or_default(),
+                value_bytes: row.value.len() as u32,
+            });
+            let length = row.value.len();
+            let data = (0..length).step_by(CHUNK_BYTES).map(move |first| {
+                Part::Data(row.value.slice(first..(first + CHUNK_BYTES).min(length)))
+            });
+            std::iter::once(header).chain(data)
+        }));
+        let stream = futures_util::stream::iter(
+            parts.map(|part| Ok(v1::StringReadChunk { part: Some(part) })),
+        );
+        let mut reply: Response<Self::BatchReadStringChunksStream> = Response::new(Box::pin(stream));
+        if let Some(segmented) = segmented {
+            reply.extensions_mut().insert(segmented);
+        }
+        Ok(reply)
     }
 
     async fn batch_hash_multi_get(
@@ -572,7 +850,7 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
                 }
             }).collect();
             types::BatchExecuteRequest { shard_id: request.shard_id, commands }
-        }, version, acknowledge_count).await
+        }, version, acknowledge_count, None).await
     }
 
     async fn open_table(
@@ -624,6 +902,70 @@ pub fn sdk_batch_request_to_types(
         shard_id: request.shard_id,
         commands,
     })
+}
+
+pub fn sdk_shared_feature_aggregate_request_to_types(
+    request: v1::SharedFeatureAggregateRequest,
+) -> Result<types::BatchExecuteRequest, TonicStatus> {
+    use v1::shared_feature_aggregate_request::Projection;
+    let validate_size = |count: usize, key_bytes: usize| {
+        let expanded = count
+            .saturating_mul(std::mem::size_of::<types::Command>() + request.aggregator.len())
+            .saturating_add(key_bytes);
+        if count > 4096 || expanded > 32 * 1024 * 1024 {
+            return Err(TonicStatus::resource_exhausted(
+                "shared feature aggregate exceeds the expansion limit",
+            ));
+        }
+        Ok(())
+    };
+    let make_command = |key: String, window: &v1::FeatureAggregateWindow| -> Result<types::Command, TonicStatus> {
+        let v1::FeatureAggregateWindow { start_ms, end_ms, count } = *window;
+        let count = count.map(|value| platform_usize(value, "count")).transpose()?;
+        let aggregator = request.aggregator.clone();
+        Ok(if request.protobuf_values {
+            types::Command::FeatureProtoAggQuery { key, start_ms, end_ms, aggregator, count }
+        } else {
+            types::Command::FeatureAggQuery { key, start_ms, end_ms, aggregator, count }
+        })
+    };
+    let commands = match request.projection {
+        Some(Projection::Keys(query)) => {
+            let window = query.window.ok_or_else(|| TonicStatus::invalid_argument("missing window"))?;
+            let key_bytes = query.keys.iter().fold(0usize, |total, key| total.saturating_add(key.len()));
+            validate_size(query.keys.len(), key_bytes)?;
+            query.keys.into_iter().map(|key| make_command(key, &window)).collect::<Result<Vec<_>, _>>()?
+        }
+        Some(Projection::Windows(query)) => {
+            validate_size(query.windows.len(), query.key.len().saturating_mul(query.windows.len()))?;
+            query.windows.iter().map(|window| make_command(query.key.clone(), window))
+                .collect::<Result<Vec<_>, _>>()?
+        }
+        Some(Projection::Indexed(query)) => {
+            let rows = query.rows.chunks_exact(2);
+            if !rows.remainder().is_empty() {
+                return Err(TonicStatus::invalid_argument("incomplete aggregate index pair"));
+            }
+            validate_size(rows.len(), 0)?;
+            let resolve = |pair: &[u32]| {
+                let key = query.keys.get(pair[0] as usize)
+                    .ok_or_else(|| TonicStatus::invalid_argument("invalid aggregate key index"))?;
+                let window = query.windows.get(pair[1] as usize)
+                    .ok_or_else(|| TonicStatus::invalid_argument("invalid aggregate window index"))?;
+                Ok::<_, TonicStatus>((key, window))
+            };
+            let key_bytes = rows.clone().try_fold(0usize, |total, pair| {
+                resolve(pair).map(|(key, _)| total.saturating_add(key.len()))
+            })?;
+            validate_size(rows.len(), key_bytes)?;
+            rows.map(|pair| {
+                let (key, window) = resolve(pair)?;
+                make_command(key.clone(), window)
+            }).collect::<Result<Vec<_>, _>>()?
+        }
+        None => return Err(TonicStatus::invalid_argument("missing projection")),
+    };
+    Ok(types::BatchExecuteRequest { shard_id: request.shard_id, commands })
 }
 
 fn required_command(command: Option<v1::Command>) -> Result<v1::Command, TonicStatus> {
@@ -872,6 +1214,7 @@ pub fn sdk_command_to_types(command: v1::Command) -> Result<types::Command, Toni
             aggregator: command.family,
             // 0 is the wire's "no precision named", which is not the same request as precision 0.
             precision_ms: (command.precision_ms != 0).then_some(command.precision_ms),
+            with_detail: command.with_detail.unwrap_or(false),
         },
         v1::command::Kind::ContextNodeUpsert(command) => {
             let node = command
@@ -901,6 +1244,318 @@ pub fn sdk_command_to_types(command: v1::Command) -> Result<types::Command, Toni
                 amount: command.amount,
                 precision_ms: command.precision_ms,
                 ttl_ms: command.ttl_ms,
+                uuid: command.uuid,
+            }
+        }
+        v1::command::Kind::TemporalAggregateIncr(command) => {
+            let op = match v1::TemporalAggregateOp::try_from(command.op) {
+                Ok(v1::TemporalAggregateOp::Count) => types::TemporalAggregateOp::Count,
+                Ok(v1::TemporalAggregateOp::Sum) => types::TemporalAggregateOp::Sum,
+                Ok(v1::TemporalAggregateOp::Min) => types::TemporalAggregateOp::Min,
+                Ok(v1::TemporalAggregateOp::Max) => types::TemporalAggregateOp::Max,
+                _ => {
+                    return Err(TonicStatus::invalid_argument(
+                        "temporal aggregate op is missing or unknown",
+                    ))
+                }
+            };
+            types::Command::TemporalAggregateIncr {
+                key: command.key,
+                metric: command.metric,
+                dimensions: command
+                    .dimensions
+                    .into_iter()
+                    .map(|dimension| (dimension.name, dimension.value))
+                    .collect(),
+                timestamp_ms: command.timestamp_ms,
+                bucket_width_ms: command.bucket_width_ms,
+                value: command.value,
+                op,
+                ttl_ms: command.ttl_ms,
+            }
+        }
+        v1::command::Kind::TemporalAggregateQuery(command) => {
+            let op = match v1::TemporalAggregateOp::try_from(command.op) {
+                Ok(v1::TemporalAggregateOp::Count) => types::TemporalAggregateOp::Count,
+                Ok(v1::TemporalAggregateOp::Sum) => types::TemporalAggregateOp::Sum,
+                Ok(v1::TemporalAggregateOp::Min) => types::TemporalAggregateOp::Min,
+                Ok(v1::TemporalAggregateOp::Max) => types::TemporalAggregateOp::Max,
+                _ => {
+                    return Err(TonicStatus::invalid_argument(
+                        "temporal aggregate op is missing or unknown",
+                    ))
+                }
+            };
+            types::Command::TemporalAggregateQuery {
+                key: command.key,
+                metric: command.metric,
+                dimensions: command
+                    .dimensions
+                    .into_iter()
+                    .map(|dimension| (dimension.name, dimension.value))
+                    .collect(),
+                bucket_width_ms: command.bucket_width_ms,
+                start_ms: command.start_ms,
+                end_ms: command.end_ms,
+                op,
+            }
+        }
+        v1::command::Kind::HashLen(command) => types::Command::HashLen { key: command.key },
+        v1::command::Kind::SetCard(command) => types::Command::SetCard { key: command.key },
+        v1::command::Kind::ListLen(command) => types::Command::ListLen { key: command.key },
+        v1::command::Kind::BucketPeek(command) => types::Command::BucketPeek {
+            key: command.key,
+            tokens: command.tokens,
+            capacity: command.capacity,
+            refill_per_sec: command.refill_per_sec,
+        },
+        v1::command::Kind::ContextGetEntity(command) => types::Command::ContextGetEntity {
+            tenant_hash: command.tenant_hash,
+            node_hash: command.node_hash,
+            entity_hash: command.entity_hash,
+        },
+        v1::command::Kind::ContextGetNode(command) => types::Command::ContextGetNode {
+            tenant_hash: command.tenant_hash,
+            node_hash: command.node_hash,
+        },
+        v1::command::Kind::ContextGetNodes(command) => types::Command::ContextGetNodes {
+            tenant_hash: command.tenant_hash,
+            node_hashes: command.node_hashes,
+        },
+        v1::command::Kind::ContextQueryChildren(command) => types::Command::ContextQueryChildren {
+            tenant_hash: command.tenant_hash,
+            parent_hash: command.parent_hash,
+            limit: request_opt_usize(command.limit, "limit")?,
+        },
+        v1::command::Kind::ContextQueryCompressionEvents(command) => types::Command::ContextQueryCompressionEvents {
+            tenant_hash: command.tenant_hash,
+            node_hashes: command.node_hashes,
+            start_time_ms: command.start_time_ms,
+            end_time_ms: command.end_time_ms,
+            limit: request_opt_usize(command.limit, "limit")?,
+        },
+        v1::command::Kind::ContextQueryEmbeddingDirty(command) => types::Command::ContextQueryEmbeddingDirty {
+            tenant_hash: command.tenant_hash,
+            node_hash: command.node_hash,
+            start_time_ms: command.start_time_ms,
+            end_time_ms: command.end_time_ms,
+            limit: request_opt_usize(command.limit, "limit")?,
+        },
+        v1::command::Kind::ContextQueryEntities(command) => types::Command::ContextQueryEntities {
+            tenant_hash: command.tenant_hash,
+            node_hash: command.node_hash,
+            entity_hashes: command.entity_hashes,
+            limit: request_opt_usize(command.limit, "limit")?,
+        },
+        v1::command::Kind::ContextQueryEvents(command) => types::Command::ContextQueryEvents {
+            tenant_hash: command.tenant_hash,
+            node_hash: command.node_hash,
+            start_time_ms: command.start_time_ms,
+            end_time_ms: command.end_time_ms,
+            limit: request_opt_usize(command.limit, "limit")?,
+            max_scan: request_opt_usize(command.max_scan, "max_scan")?,
+            current_valid_only: command.current_valid_only,
+            as_of_ms: command.as_of_ms,
+            kinds: command.kinds,
+            statuses: command.statuses,
+            min_confidence: command.min_confidence,
+            min_importance: command.min_importance,
+        },
+        v1::command::Kind::ContextQueryEventsByIds(command) => types::Command::ContextQueryEventsByIds {
+            tenant_hash: command.tenant_hash,
+            node_hash: command.node_hash,
+            event_id_hashes: command.event_id_hashes,
+            limit: request_opt_usize(command.limit, "limit")?,
+        },
+        v1::command::Kind::ContextQueryIndex(command) => types::Command::ContextQueryIndex {
+            tenant_hash: command.tenant_hash,
+            index_name: command.index_name,
+            index_value_hash: command.index_value_hash,
+            scope_hash: command.scope_hash,
+            start_time_ms: command.start_time_ms,
+            end_time_ms: command.end_time_ms,
+            limit: request_opt_usize(command.limit, "limit")?,
+            time_bucket_ms: command.time_bucket_ms,
+        },
+        v1::command::Kind::ContextQueryIndexIntersection(command) => types::Command::ContextQueryIndexIntersection {
+            tenant_hash: command.tenant_hash,
+            predicates: command.predicates.into_iter().map(context_index_lookup_from_proto).collect::<Result<Vec<_>, _>>()?,
+            limit: request_opt_usize(command.limit, "limit")?,
+        },
+        v1::command::Kind::ContextQueryNodeContext(command) => types::Command::ContextQueryNodeContext {
+            tenant_hash: command.tenant_hash,
+            node_hash: command.node_hash,
+            summary_level: command.summary_level,
+            as_of_ms: command.as_of_ms,
+            cold_start_time_ms: command.cold_start_time_ms,
+            cold_end_time_ms: command.cold_end_time_ms,
+            compression_limit: request_opt_usize(command.compression_limit, "compression_limit")?,
+        },
+        v1::command::Kind::ContextQueryNodeEmbeddings(command) => types::Command::ContextQueryNodeEmbeddings {
+            tenant_hash: command.tenant_hash,
+            node_hashes: command.node_hashes,
+        },
+        v1::command::Kind::ContextQueryNodeVectorProjections(command) => types::Command::ContextQueryNodeVectorProjections {
+            tenant_hash: command.tenant_hash,
+            node_hashes: command.node_hashes,
+        },
+        v1::command::Kind::ContextQueryPackAudit(command) => types::Command::ContextQueryPackAudit {
+            tenant_hash: command.tenant_hash,
+            session_hash: command.session_hash,
+            start_time_ms: command.start_time_ms,
+            end_time_ms: command.end_time_ms,
+            limit: request_opt_usize(command.limit, "limit")?,
+        },
+        v1::command::Kind::ContextQuerySummaries(command) => types::Command::ContextQuerySummaries {
+            tenant_hash: command.tenant_hash,
+            node_hash: command.node_hash,
+            level: command.level,
+            as_of_ms: command.as_of_ms,
+            limit: request_opt_usize(command.limit, "limit")?,
+        },
+        v1::command::Kind::ContextQuerySummaryDirty(command) => types::Command::ContextQuerySummaryDirty {
+            tenant_hash: command.tenant_hash,
+            node_hash: command.node_hash,
+            start_time_ms: command.start_time_ms,
+            end_time_ms: command.end_time_ms,
+            limit: request_opt_usize(command.limit, "limit")?,
+        },
+        v1::command::Kind::ContextQuerySummaryVectors(command) => types::Command::ContextQuerySummaryVectors {
+            tenant_hash: command.tenant_hash,
+            node_hashes: command.node_hashes,
+            level: command.level,
+            as_of_ms: command.as_of_ms,
+        },
+        v1::command::Kind::ContextResourceBlobFetch(command) => types::Command::ContextResourceBlobFetch {
+            uri: command.uri,
+            offset: command.offset,
+            length: command.length,
+        },
+        v1::command::Kind::ContextTraverseTree(command) => types::Command::ContextTraverseTree {
+            tenant_hash: command.tenant_hash,
+            start_node_hash: command.start_node_hash,
+            query_vector: command.query_vector,
+            max_depth: command.max_depth,
+            top_k_per_depth: request_opt_usize(command.top_k_per_depth, "top_k_per_depth")?,
+            max_children_scored_per_parent: request_opt_usize(command.max_children_scored_per_parent, "max_children_scored_per_parent")?,
+            max_candidate_nodes: request_opt_usize(command.max_candidate_nodes, "max_candidate_nodes")?,
+            leaf_only: command.leaf_only,
+        },
+        v1::command::Kind::ControlStateCount(command) => types::Command::ControlStateCount {
+            key: command.key,
+            start_ms: command.start_ms,
+            end_ms: command.end_ms,
+        },
+        v1::command::Kind::ControlStateDebug(command) => types::Command::ControlStateDebug {
+            key: command.key,
+            start_ms: command.start_ms,
+            end_ms: command.end_ms,
+        },
+        v1::command::Kind::ControlStateDetail(command) => types::Command::ControlStateDetail {
+            key: command.key,
+            start_ms: command.start_ms,
+            end_ms: command.end_ms,
+            count: request_opt_usize(command.count, "count")?,
+        },
+        v1::command::Kind::ControlStateFamilyQuery(command) => types::Command::ControlStateFamilyQuery {
+            family: control_state_family_from_proto(command.family)?,
+            key: command.key,
+            start_ms: command.start_ms,
+            end_ms: command.end_ms,
+            aggregator: command.aggregator,
+        },
+        v1::command::Kind::ControlStateManager(command) => types::Command::ControlStateManager {
+            key: command.key,
+            op_type: command.op_type,
+            field_list: command.field_list.into_iter().map(kv_pair_from_proto).collect::<Result<Vec<_>, _>>()?,
+            start_offset: command.start_offset,
+            end_offset: command.end_offset,
+            is_distinct: command.is_distinct,
+        },
+        v1::command::Kind::ControlStateSelectionQuery(command) => types::Command::ControlStateSelectionQuery {
+            key: command.key,
+        },
+        v1::command::Kind::FeatureQueryFiltered(command) => types::Command::FeatureQueryFiltered {
+            key: command.key,
+            start_ms: command.start_ms,
+            end_ms: command.end_ms,
+            count: request_opt_usize(command.count, "count")?,
+            filters: command.filters.into_iter().map(feature_filter_from_proto).collect::<Result<Vec<_>, _>>()?,
+        },
+        v1::command::Kind::HashFieldExists(command) => types::Command::HashFieldExists {
+            key: command.key,
+            field: command.field,
+        },
+        v1::command::Kind::SeenCard(command) => types::Command::SeenCard {
+            key: command.key,
+        },
+        v1::command::Kind::SequenceBatchQuery(command) => types::Command::SequenceBatchQuery {
+            queries: command.queries.into_iter().map(sequence_query_spec_from_proto).collect::<Result<Vec<_>, _>>()?,
+        },
+        v1::command::Kind::ZsetCard(command) => types::Command::ZSetCard {
+            key: command.key,
+        },
+        v1::command::Kind::ZsetRange(command) => types::Command::ZSetRange {
+            key: command.key,
+            start: command.start,
+            stop: command.stop,
+            rev: command.rev,
+        },
+        v1::command::Kind::ZsetRangeByScore(command) => types::Command::ZSetRangeByScore {
+            key: command.key,
+            min: command.min,
+            max: command.max,
+            min_exclusive: command.min_exclusive,
+            max_exclusive: command.max_exclusive,
+            rev: command.rev,
+        },
+        v1::command::Kind::ZsetRank(command) => types::Command::ZSetRank {
+            key: command.key,
+            member: command.member,
+            rev: command.rev,
+        },
+        v1::command::Kind::ZsetScore(command) => types::Command::ZSetScore {
+            key: command.key,
+            member: command.member,
+        },
+        v1::command::Kind::ListRange(command) => types::Command::ListRange {
+            key: command.key,
+            start: command.start,
+            stop: command.stop,
+        },
+        v1::command::Kind::SetIsMember(command) => types::Command::SetIsMember {
+            key: command.key,
+            member: command.member,
+        },
+        v1::command::Kind::ControlStateManagerWrite(command) => types::Command::ControlStateManagerWrite {
+            key: command.key,
+            op_type: command.op_type,
+            field_list: command.field_list,
+            is_distinct: command.is_distinct,
+        },
+        v1::command::Kind::ControlStateChangeCountWrite(command) => {
+            types::Command::ControlStateChangeCountWrite {
+                key: command.key,
+                timestamp_ms: command.timestamp_ms,
+                value: command.value,
+                precision_ms: command.precision_ms,
+                ttl_ms: command.ttl_ms,
+                uuid: command.uuid,
+            }
+        }
+        v1::command::Kind::ControlStateExtremumWrite(command) => {
+            types::Command::ControlStateExtremumWrite {
+                key: command.key,
+                timestamp_ms: command.timestamp_ms,
+                value: command.value,
+                mode: if command.keep_max {
+                    types::ControlStateExtremum::Max
+                } else {
+                    types::ControlStateExtremum::Min
+                },
+                precision_ms: command.precision_ms,
+                ttl_ms: command.ttl_ms,
+                uuid: command.uuid,
             }
         }
         v1::command::Kind::ControlStateChangeAdd(command) => {
@@ -910,6 +1565,9 @@ pub fn sdk_command_to_types(command: v1::Command) -> Result<types::Command, Toni
                 value: command.value,
                 precision_ms: command.precision_ms,
                 ttl_ms: command.ttl_ms,
+                uuid: command.uuid,
+                values: command.values,
+                dont_upgrade: command.dont_upgrade,
             }
         }
         v1::command::Kind::ControlStateSet(command) => types::Command::ControlStateSet {
@@ -1011,6 +1669,17 @@ pub fn sdk_command_to_types(command: v1::Command) -> Result<types::Command, Toni
         v1::command::Kind::WindowReduceRollup(command) => {
             let (key, spec) = window_reduce_rollup_from_proto(command)?;
             types::Command::WindowReduceRollup { key, spec }
+        }
+        v1::command::Kind::WindowReduceRank(command) => {
+            let (key, spec) = window_reduce_rank_from_proto(command)?;
+            types::Command::WindowReduceRank { key, spec }
+        }
+        v1::command::Kind::WindowReduceFanInRank(command) => {
+            let (keys, spec) = window_reduce_fan_in_rank_from_proto(command)?;
+            types::Command::WindowReduceFanInRank { keys, spec }
+        }
+        v1::command::Kind::WindowReduceRankBatch(command) => {
+            types::Command::WindowReduceRankBatch { queries: window_reduce_rank_batch_from_proto(command)? }
         }
         v1::command::Kind::SeenCheck(command) => types::Command::SeenCheck {
             key: command.key,
@@ -1226,6 +1895,7 @@ pub fn sdk_command_to_types(command: v1::Command) -> Result<types::Command, Toni
                     primary_event_time_ms: index_ref.primary_event_time_ms,
                     event_id_hash: index_ref.event_id_hash,
                 },
+                time_bucket_ms: command.time_bucket_ms,
             }
         }
     })
@@ -1682,9 +2352,10 @@ pub(crate) fn window_reduce_rollup_score_from_proto(
         Some(Kind::Member(true)) => Ok(types::WindowReduceScore::Member),
         Some(Kind::Time(true)) => Ok(types::WindowReduceScore::Time),
         Some(Kind::Weighted(w)) => Ok(types::WindowReduceScore::Weighted { lanes: w.lanes, weights: w.weights }),
-        Some(Kind::Member(false)) | Some(Kind::Time(false)) | None => Err(TonicStatus::invalid_argument(
-            "a cell rollup score names no kind this build can apply",
-        )),
+        // Decay and Recent exist only for ranked reads; a rollup cap never applies them.
+        Some(Kind::Member(false)) | Some(Kind::Time(false)) | Some(Kind::Decay(_)) | Some(Kind::Recent(_)) | None => {
+            Err(TonicStatus::invalid_argument("a cell rollup score names no kind this build can apply"))
+        }
     }
 }
 
@@ -1860,6 +2531,280 @@ pub(crate) fn window_reduce_remove_from_proto(command: v1::WindowReduceRemove) -
     ))
 }
 
+fn cell_predicate_op_from_proto(op: i32) -> Result<types::FeatureFilterOp, TonicStatus> {
+    match v1::CellPredicateOp::try_from(op) {
+        Ok(v1::CellPredicateOp::Equal) => Ok(types::FeatureFilterOp::Equal),
+        Ok(v1::CellPredicateOp::NotEqual) => Ok(types::FeatureFilterOp::NotEqual),
+        Ok(v1::CellPredicateOp::GreaterThan) => Ok(types::FeatureFilterOp::GreaterThan),
+        Ok(v1::CellPredicateOp::GreaterOrEqual) => Ok(types::FeatureFilterOp::GreaterOrEqual),
+        Ok(v1::CellPredicateOp::LessThan) => Ok(types::FeatureFilterOp::LessThan),
+        Ok(v1::CellPredicateOp::LessOrEqual) => Ok(types::FeatureFilterOp::LessOrEqual),
+        Err(_) => Err(TonicStatus::invalid_argument(format!(
+            "cell predicate operator {op} is not one this build can apply"
+        ))),
+    }
+}
+
+fn cell_predicates_to_proto(filters: &[types::FeatureFilter]) -> Vec<v1::CellPredicate> {
+    filters
+        .iter()
+        .map(|filter| v1::CellPredicate {
+            field: filter.field.clone(),
+            op: cell_predicate_op_to_proto(&filter.op) as i32,
+            value: filter.value,
+        })
+        .collect()
+}
+
+fn cell_predicates_from_proto(filters: Vec<v1::CellPredicate>) -> Result<Vec<types::FeatureFilter>, TonicStatus> {
+    filters
+        .into_iter()
+        .map(|filter| {
+            Ok(types::FeatureFilter { field: filter.field, op: cell_predicate_op_from_proto(filter.op)?, value: filter.value })
+        })
+        .collect()
+}
+
+fn cell_member_filter_to_proto(members: &types::CellMemberFilter) -> (Option<v1::CellMemberSet>, Vec<v1::CellMember>) {
+    (
+        members.include.as_ref().map(|set| v1::CellMemberSet { members: set.iter().map(cell_member_to_proto).collect() }),
+        members.exclude.iter().map(cell_member_to_proto).collect(),
+    )
+}
+
+fn cell_member_filter_from_proto(
+    include: Option<v1::CellMemberSet>,
+    exclude: Vec<v1::CellMember>,
+) -> Result<types::CellMemberFilter, TonicStatus> {
+    Ok(types::CellMemberFilter {
+        include: include
+            .map(|set| set.members.into_iter().map(cell_member_from_proto).collect::<Result<Vec<_>, _>>())
+            .transpose()?,
+        exclude: exclude.into_iter().map(cell_member_from_proto).collect::<Result<Vec<_>, _>>()?,
+    })
+}
+
+fn window_reduce_window_to_proto(window: &types::WindowReduceWindow) -> v1::WindowReduceWindowSpec {
+    use v1::window_reduce_window_spec::Kind;
+    let kind = match window {
+        types::WindowReduceWindow::Between { start_ms, end_ms } => {
+            Kind::Between(v1::WindowReduceWindowBetween { start_ms: *start_ms, end_ms: *end_ms })
+        }
+        types::WindowReduceWindow::Last { duration_ms } => Kind::Last(v1::WindowReduceWindowLast { duration_ms: *duration_ms }),
+        types::WindowReduceWindow::Since { start_ms } => Kind::Since(v1::WindowReduceWindowSince { start_ms: *start_ms }),
+        types::WindowReduceWindow::LastN { n } => Kind::LastN(*n as u64),
+        types::WindowReduceWindow::NewestRows { n } => Kind::NewestRows(*n as u64),
+    };
+    v1::WindowReduceWindowSpec { kind: Some(kind) }
+}
+
+/// REFUSED, NOT DEFAULTED: a window with no kind is not the whole series.
+fn window_reduce_window_from_proto(window: Option<v1::WindowReduceWindowSpec>) -> Result<types::WindowReduceWindow, TonicStatus> {
+    use v1::window_reduce_window_spec::Kind;
+    match window.and_then(|window| window.kind) {
+        Some(Kind::Between(between)) => Ok(types::WindowReduceWindow::Between { start_ms: between.start_ms, end_ms: between.end_ms }),
+        Some(Kind::Last(last)) => Ok(types::WindowReduceWindow::Last { duration_ms: last.duration_ms }),
+        Some(Kind::Since(since)) => Ok(types::WindowReduceWindow::Since { start_ms: since.start_ms }),
+        Some(Kind::LastN(n)) => Ok(types::WindowReduceWindow::LastN { n: platform_usize(n, "window last_n")? }),
+        Some(Kind::NewestRows(n)) => Ok(types::WindowReduceWindow::NewestRows { n: platform_usize(n, "window newest_rows")? }),
+        None => Err(TonicStatus::invalid_argument("a cell read window names no kind this build can apply")),
+    }
+}
+
+/// THE FULL SCORE, over all seven [`types::WindowReduceScore`] kinds -- a superset of
+/// `window_reduce_rollup_score_to_proto`/`_from_proto`, which only cover the five a rollup cap can
+/// use. `decay` and `recent` ride the same `WindowReduceRollupScore` message (see its doc), so one
+/// wire shape serves both a cap and a ranked read; only a ranked read's converter accepts them.
+fn window_reduce_score_to_proto(score: &types::WindowReduceScore) -> v1::WindowReduceRollupScore {
+    use v1::window_reduce_rollup_score::Kind;
+    let kind = match score {
+        types::WindowReduceScore::Decay { lane, half_life_ms } => {
+            Kind::Decay(v1::WindowReduceRankDecay { lane: lane.clone(), half_life_ms: *half_life_ms })
+        }
+        types::WindowReduceScore::Recent => Kind::Recent(true),
+        _ => return window_reduce_rollup_score_to_proto(score),
+    };
+    v1::WindowReduceRollupScore { kind: Some(kind) }
+}
+
+/// REFUSED, NOT DEFAULTED: see `window_reduce_rollup_score_from_proto`.
+fn window_reduce_score_from_proto(score: Option<v1::WindowReduceRollupScore>) -> Result<types::WindowReduceScore, TonicStatus> {
+    use v1::window_reduce_rollup_score::Kind;
+    match score.as_ref().and_then(|score| score.kind.as_ref()) {
+        Some(Kind::Decay(decay)) => {
+            Ok(types::WindowReduceScore::Decay { lane: decay.lane.clone(), half_life_ms: decay.half_life_ms })
+        }
+        Some(Kind::Recent(true)) => Ok(types::WindowReduceScore::Recent),
+        Some(Kind::Recent(false)) => Err(TonicStatus::invalid_argument(
+            "a cell read score names no kind this build can apply",
+        )),
+        _ => window_reduce_rollup_score_from_proto(score),
+    }
+}
+
+fn window_reduce_quota_to_proto(quota: &types::WindowReduceQuota) -> Option<v1::WindowReduceQuotaSpec> {
+    if quota.is_none() {
+        return None;
+    }
+    Some(v1::WindowReduceQuotaSpec {
+        lanes: quota.lanes.iter().map(|lane| v1::WindowReduceLaneQuota { lane: lane.lane.clone(), count: lane.count as u64 }).collect(),
+        others: quota.others as u64,
+    })
+}
+
+fn window_reduce_quota_from_proto(quota: Option<v1::WindowReduceQuotaSpec>) -> Result<types::WindowReduceQuota, TonicStatus> {
+    let Some(quota) = quota else { return Ok(types::WindowReduceQuota::default()) };
+    let lanes = quota
+        .lanes
+        .into_iter()
+        .map(|lane| Ok(types::WindowReduceLaneQuota { lane: lane.lane, count: platform_usize(lane.count, "quota count")? }))
+        .collect::<Result<Vec<_>, TonicStatus>>()?;
+    Ok(types::WindowReduceQuota { lanes, others: platform_usize(quota.others, "quota others")? })
+}
+
+pub(crate) fn window_reduce_rank_spec_to_proto(spec: &types::WindowReduceRankSpec) -> v1::WindowReduceRankSpec {
+    let (members_include, members_exclude) = cell_member_filter_to_proto(&spec.members);
+    v1::WindowReduceRankSpec {
+        window: Some(window_reduce_window_to_proto(&spec.window)),
+        filters: cell_predicates_to_proto(&spec.filters),
+        score: Some(window_reduce_score_to_proto(&spec.score)),
+        top_k: spec.top_k as u64,
+        project: spec.project.clone(),
+        members_include,
+        members_exclude,
+        anchor: match spec.anchor {
+            types::WindowReduceAnchor::Request => v1::WindowReduceReadAnchor::Request,
+            types::WindowReduceAnchor::Newest => v1::WindowReduceReadAnchor::Newest,
+        } as i32,
+        quota: window_reduce_quota_to_proto(&spec.quota),
+        sample_info: spec.sample_info,
+    }
+}
+
+/// REFUSED, NOT DEFAULTED: an anchor this build does not know is not the request's anchor.
+pub(crate) fn window_reduce_rank_spec_from_proto(spec: v1::WindowReduceRankSpec) -> Result<types::WindowReduceRankSpec, TonicStatus> {
+    let anchor = match v1::WindowReduceReadAnchor::try_from(spec.anchor) {
+        Ok(v1::WindowReduceReadAnchor::Request) => types::WindowReduceAnchor::Request,
+        Ok(v1::WindowReduceReadAnchor::Newest) => types::WindowReduceAnchor::Newest,
+        Err(_) => {
+            return Err(TonicStatus::invalid_argument(format!(
+                "cell read anchor {} is not one this build can apply",
+                spec.anchor
+            )))
+        }
+    };
+    Ok(types::WindowReduceRankSpec {
+        window: window_reduce_window_from_proto(spec.window)?,
+        filters: cell_predicates_from_proto(spec.filters)?,
+        score: window_reduce_score_from_proto(spec.score)?,
+        top_k: platform_usize(spec.top_k, "top_k")?,
+        project: spec.project,
+        members: cell_member_filter_from_proto(spec.members_include, spec.members_exclude)?,
+        anchor,
+        quota: window_reduce_quota_from_proto(spec.quota)?,
+        sample_info: spec.sample_info,
+    })
+}
+
+pub(crate) fn window_reduce_rank_to_proto(key: &str, spec: &types::WindowReduceRankSpec) -> v1::WindowReduceRank {
+    v1::WindowReduceRank { key: key.to_string(), spec: Some(window_reduce_rank_spec_to_proto(spec)) }
+}
+
+pub(crate) fn window_reduce_rank_from_proto(command: v1::WindowReduceRank) -> Result<(String, types::WindowReduceRankSpec), TonicStatus> {
+    let spec = command.spec.ok_or_else(|| TonicStatus::invalid_argument("a ranked cell read carries no spec"))?;
+    Ok((command.key, window_reduce_rank_spec_from_proto(spec)?))
+}
+
+pub(crate) fn window_reduce_fan_in_rank_to_proto(keys: &[String], spec: &types::WindowReduceRankSpec) -> v1::WindowReduceFanInRank {
+    v1::WindowReduceFanInRank { keys: keys.to_vec(), spec: Some(window_reduce_rank_spec_to_proto(spec)) }
+}
+
+pub(crate) fn window_reduce_fan_in_rank_from_proto(
+    command: v1::WindowReduceFanInRank,
+) -> Result<(Vec<String>, types::WindowReduceRankSpec), TonicStatus> {
+    let spec = command.spec.ok_or_else(|| TonicStatus::invalid_argument("a fan-in cell read carries no spec"))?;
+    Ok((command.keys, window_reduce_rank_spec_from_proto(spec)?))
+}
+
+pub(crate) fn window_reduce_rank_batch_to_proto(queries: &[types::WindowReduceRankBatchItem]) -> v1::WindowReduceRankBatch {
+    v1::WindowReduceRankBatch {
+        queries: queries
+            .iter()
+            .map(|item| v1::WindowReduceRankBatchItem { key: item.key.clone(), spec: Some(window_reduce_rank_spec_to_proto(&item.spec)) })
+            .collect(),
+    }
+}
+
+pub(crate) fn window_reduce_rank_batch_from_proto(
+    command: v1::WindowReduceRankBatch,
+) -> Result<Vec<types::WindowReduceRankBatchItem>, TonicStatus> {
+    command
+        .queries
+        .into_iter()
+        .map(|item| {
+            let spec = item.spec.ok_or_else(|| TonicStatus::invalid_argument("a batched cell read carries no spec"))?;
+            Ok(types::WindowReduceRankBatchItem { key: item.key, spec: window_reduce_rank_spec_from_proto(spec)? })
+        })
+        .collect()
+}
+
+fn ranked_cell_row_to_proto(row: &types::RankedCellRow) -> v1::RankedCellRow {
+    v1::RankedCellRow {
+        member: Some(cell_member_to_proto(&row.member)),
+        score: row.score,
+        last_ms: row.last_ms,
+        labels: row.labels.clone(),
+        lanes: row.lanes.clone(),
+    }
+}
+
+fn ranked_cell_row_from_proto(row: v1::RankedCellRow) -> Result<types::RankedCellRow, TonicStatus> {
+    let member = row.member.ok_or_else(|| TonicStatus::invalid_argument("a ranked cell row names no member"))?;
+    Ok(types::RankedCellRow { member: cell_member_from_proto(member)?, score: row.score, last_ms: row.last_ms, labels: row.labels, lanes: row.lanes })
+}
+
+pub(crate) fn ranked_cells_to_proto(ranked: &types::RankedCells) -> v1::RankedCells {
+    v1::RankedCells {
+        label_columns: ranked.label_columns.clone(),
+        lane_columns: ranked.lane_columns.clone(),
+        samples: ranked.samples as u64,
+        window_first_ms: ranked.window_first_ms,
+        window_last_ms: ranked.window_last_ms,
+        matched_first_ms: ranked.matched_first_ms,
+        matched_last_ms: ranked.matched_last_ms,
+        keys: ranked.keys as u64,
+        unscored: ranked.unscored,
+        rows: ranked.rows.iter().map(ranked_cell_row_to_proto).collect(),
+        refused: ranked.refused.clone(),
+        sample_info: ranked
+            .sample_info
+            .iter()
+            .map(|info| v1::WindowReduceSampleInfo { timestamp_ms: info.timestamp_ms, cells: info.cells as u64 })
+            .collect(),
+    }
+}
+
+pub(crate) fn ranked_cells_from_proto(ranked: v1::RankedCells) -> Result<types::RankedCells, TonicStatus> {
+    Ok(types::RankedCells {
+        label_columns: ranked.label_columns,
+        lane_columns: ranked.lane_columns,
+        samples: platform_usize(ranked.samples, "ranked samples")?,
+        window_first_ms: ranked.window_first_ms,
+        window_last_ms: ranked.window_last_ms,
+        matched_first_ms: ranked.matched_first_ms,
+        matched_last_ms: ranked.matched_last_ms,
+        keys: platform_usize(ranked.keys, "ranked keys")?,
+        unscored: ranked.unscored,
+        rows: ranked.rows.into_iter().map(ranked_cell_row_from_proto).collect::<Result<Vec<_>, _>>()?,
+        refused: ranked.refused,
+        sample_info: ranked
+            .sample_info
+            .into_iter()
+            .map(|info| Ok(types::WindowReduceSampleInfo { timestamp_ms: info.timestamp_ms, cells: platform_usize(info.cells, "sample info cells")? }))
+            .collect::<Result<Vec<_>, TonicStatus>>()?,
+    })
+}
+
 pub(crate) fn feature_reduce_to_proto(
     key: &str,
     start_ms: u64,
@@ -1984,6 +2929,114 @@ pub(crate) fn control_state_selection_type_from_proto(
     }
 }
 
+fn request_usize(value: u64, what: &str) -> Result<usize, TonicStatus> {
+    usize::try_from(value)
+        .map_err(|_| TonicStatus::invalid_argument(format!("{what} does not fit this platform")))
+}
+
+fn request_opt_usize(value: Option<u64>, what: &str) -> Result<Option<usize>, TonicStatus> {
+    value.map(|v| request_usize(v, what)).transpose()
+}
+
+pub(crate) fn feature_filter_to_proto(filter: &types::FeatureFilter) -> v1::FeatureFilter {
+    let op = match filter.op {
+        types::FeatureFilterOp::Equal => v1::FeatureFilterOp::Equal,
+        types::FeatureFilterOp::NotEqual => v1::FeatureFilterOp::NotEqual,
+        types::FeatureFilterOp::GreaterThan => v1::FeatureFilterOp::GreaterThan,
+        types::FeatureFilterOp::GreaterOrEqual => v1::FeatureFilterOp::GreaterOrEqual,
+        types::FeatureFilterOp::LessThan => v1::FeatureFilterOp::LessThan,
+        types::FeatureFilterOp::LessOrEqual => v1::FeatureFilterOp::LessOrEqual,
+    };
+    v1::FeatureFilter {
+        field: filter.field.clone(),
+        op: op as i32,
+        value: filter.value,
+    }
+}
+
+fn feature_filter_from_proto(filter: v1::FeatureFilter) -> Result<types::FeatureFilter, TonicStatus> {
+    let op = match v1::FeatureFilterOp::try_from(filter.op) {
+        Ok(v1::FeatureFilterOp::Equal) => types::FeatureFilterOp::Equal,
+        Ok(v1::FeatureFilterOp::NotEqual) => types::FeatureFilterOp::NotEqual,
+        Ok(v1::FeatureFilterOp::GreaterThan) => types::FeatureFilterOp::GreaterThan,
+        Ok(v1::FeatureFilterOp::GreaterOrEqual) => types::FeatureFilterOp::GreaterOrEqual,
+        Ok(v1::FeatureFilterOp::LessThan) => types::FeatureFilterOp::LessThan,
+        Ok(v1::FeatureFilterOp::LessOrEqual) => types::FeatureFilterOp::LessOrEqual,
+        Ok(v1::FeatureFilterOp::Unspecified) | Err(_) => {
+            return Err(TonicStatus::invalid_argument(format!(
+                "feature filter operator {} is not known",
+                filter.op
+            )))
+        }
+    };
+    Ok(types::FeatureFilter {
+        field: filter.field,
+        op,
+        value: filter.value,
+    })
+}
+
+pub(crate) fn sequence_query_spec_to_proto(spec: &types::SequenceQuerySpec) -> v1::SequenceQuerySpec {
+    v1::SequenceQuerySpec {
+        key: spec.key.clone(),
+        start_ms: spec.start_ms,
+        end_ms: spec.end_ms,
+        count: spec.count as u64,
+        filters: spec.filters.iter().map(feature_filter_to_proto).collect(),
+    }
+}
+
+fn sequence_query_spec_from_proto(
+    spec: v1::SequenceQuerySpec,
+) -> Result<types::SequenceQuerySpec, TonicStatus> {
+    Ok(types::SequenceQuerySpec {
+        key: spec.key,
+        start_ms: spec.start_ms,
+        end_ms: spec.end_ms,
+        count: request_usize(spec.count, "sequence query count")?,
+        filters: spec
+            .filters
+            .into_iter()
+            .map(feature_filter_from_proto)
+            .collect::<Result<Vec<_>, _>>()?,
+    })
+}
+
+pub(crate) fn context_index_lookup_to_proto(
+    lookup: &types::ContextIndexLookup,
+) -> v1::ContextIndexLookup {
+    v1::ContextIndexLookup {
+        index_name: lookup.index_name.clone(),
+        index_value_hash: lookup.index_value_hash,
+        scope_hash: lookup.scope_hash,
+        start_time_ms: lookup.start_time_ms,
+        end_time_ms: lookup.end_time_ms,
+    }
+}
+
+fn context_index_lookup_from_proto(
+    lookup: v1::ContextIndexLookup,
+) -> Result<types::ContextIndexLookup, TonicStatus> {
+    Ok(types::ContextIndexLookup {
+        index_name: lookup.index_name,
+        index_value_hash: lookup.index_value_hash,
+        scope_hash: lookup.scope_hash,
+        start_time_ms: lookup.start_time_ms,
+        end_time_ms: lookup.end_time_ms,
+    })
+}
+
+pub(crate) fn kv_pair_to_proto(pair: &(String, String)) -> v1::KvPair {
+    v1::KvPair {
+        name: pair.0.clone(),
+        value: pair.1.clone(),
+    }
+}
+
+fn kv_pair_from_proto(pair: v1::KvPair) -> Result<(String, String), TonicStatus> {
+    Ok((pair.name, pair.value))
+}
+
 fn nonzero_limit(limit: u32) -> Option<usize> {
     (limit > 0).then_some(limit as usize)
 }
@@ -2079,6 +3132,23 @@ fn shared_hash_ack_response(
     }
 }
 
+pub fn sdk_packed_aggregate_reply(response: &types::BatchExecuteResponse) -> Option<v1::BatchExecuteResponse> {
+    if !response.status.ok || response.responses.is_empty() {
+        return None;
+    }
+    let aggregate_values = response.responses.iter().map(|row| {
+        match row.response {
+            types::CommandResponse::Aggregate { value } if row.status.ok => Some(value),
+            _ => None,
+        }
+    }).collect::<Option<Vec<_>>>()?;
+    Some(v1::BatchExecuteResponse {
+        status: Some(types_status_to_sdk(response.status.clone())),
+        aggregate_values,
+        ..Default::default()
+    })
+}
+
 pub fn types_batch_response_to_sdk(
     response: types::BatchExecuteResponse,
 ) -> v1::BatchExecuteResponse {
@@ -2097,6 +3167,7 @@ pub fn types_batch_response_to_sdk(
             .collect(),
         topology_version: 0,
         acknowledged_count: None,
+        aggregate_values: Vec::new(),
     }
 }
 
@@ -2165,10 +3236,30 @@ pub fn types_command_response_to_sdk(response: types::CommandResponse) -> v1::Co
             cells_removed,
             ..Default::default()
         },
+        types::CommandResponse::WindowReduceRanking { ranked } => v1::CommandResponse {
+            result_kind: Kind::WindowReduceRanking as i32,
+            status: Some(types_status_to_sdk(types::Status::ok())),
+            ranked: Some(ranked_cells_to_proto(&ranked)),
+            ..Default::default()
+        },
+        types::CommandResponse::WindowReduceRankings { rankings } => v1::CommandResponse {
+            result_kind: Kind::WindowReduceRankings as i32,
+            status: Some(types_status_to_sdk(types::Status::ok())),
+            rankings: rankings.iter().map(ranked_cells_to_proto).collect(),
+            ..Default::default()
+        },
         types::CommandResponse::Members { members } => v1::CommandResponse {
             result_kind: Kind::Members as i32,
             status: Some(types_status_to_sdk(types::Status::ok())),
             values: members,
+            ..Default::default()
+        },
+        types::CommandResponse::DistinctDetail { count, members, detail_available } => v1::CommandResponse {
+            result_kind: Kind::DistinctDetail as i32,
+            status: Some(types_status_to_sdk(types::Status::ok())),
+            count: count as u64,
+            values: members,
+            distinct_detail_available: Some(detail_available),
             ..Default::default()
         },
         types::CommandResponse::Values { values } => {
@@ -2227,6 +3318,128 @@ pub fn types_command_response_to_sdk(response: types::CommandResponse) -> v1::Co
             context_nodes: node.into_iter().map(types_context_node_to_sdk).collect(),
             ..Default::default()
         },
+        types::CommandResponse::ContextNodes { nodes } => context_result_response(
+            Kind::ContextNodes,
+            v1::command_response::ContextResult::Nodes(v1::ContextNodesResult { nodes: nodes.iter().map(context_node_record_to_proto).collect() }),
+        ),
+        types::CommandResponse::ContextEvents { object_key, events } => context_result_response(
+            Kind::ContextEvents,
+            v1::command_response::ContextResult::Events(v1::ContextEventsResult { object_key, events: events.iter().map(context_event_record_to_proto).collect() }),
+        ),
+        types::CommandResponse::ContextIndexRefs { object_key, refs } => context_result_response(
+            Kind::ContextIndexRefs,
+            v1::command_response::ContextResult::IndexRefs(v1::ContextIndexRefsResult { object_key, refs: refs.iter().map(context_index_ref_to_proto).collect() }),
+        ),
+        types::CommandResponse::ContextIndexIntersection { refs, matched_index_count, scanned_ref_count, deduped_ref_count } => context_result_response(
+            Kind::ContextIndexIntersection,
+            v1::command_response::ContextResult::IndexIntersection(v1::ContextIndexIntersectionResult { refs: refs.iter().map(context_index_ref_to_proto).collect(), matched_index_count: matched_index_count as u64, scanned_ref_count: scanned_ref_count as u64, deduped_ref_count: deduped_ref_count as u64 }),
+        ),
+        types::CommandResponse::ContextPackAudits { object_key, audits } => context_result_response(
+            Kind::ContextPackAudits,
+            v1::command_response::ContextResult::PackAudits(v1::ContextPackAuditsResult { object_key, audits: audits.iter().map(context_pack_audit_record_to_proto).collect() }),
+        ),
+        types::CommandResponse::ContextSummaryDirtyNodes { object_key, nodes } => context_result_response(
+            Kind::ContextSummaryDirtyNodes,
+            v1::command_response::ContextResult::SummaryDirtyNodes(v1::ContextSummaryDirtyNodesResult { object_key, nodes: nodes.iter().map(context_dirty_node_to_proto).collect() }),
+        ),
+        types::CommandResponse::ContextEmbeddingDirtyNodes { object_key, nodes, tenant_hashes } => context_result_response(
+            Kind::ContextEmbeddingDirtyNodes,
+            v1::command_response::ContextResult::EmbeddingDirtyNodes(v1::ContextEmbeddingDirtyNodesResult { object_key, nodes: nodes.iter().map(context_dirty_node_to_proto).collect(), tenant_hashes }),
+        ),
+        types::CommandResponse::ContextEntity { object_key, entity } => context_result_response(
+            Kind::ContextEntity,
+            v1::command_response::ContextResult::Entity(v1::ContextEntityResult { object_key, entity: entity.as_ref().map(context_entity_record_to_proto) }),
+        ),
+        types::CommandResponse::ContextEntities { object_key, entities } => context_result_response(
+            Kind::ContextEntities,
+            v1::command_response::ContextResult::Entities(v1::ContextEntitiesResult { object_key, entities: entities.iter().map(context_entity_record_to_proto).collect() }),
+        ),
+        types::CommandResponse::ContextChildRefs { object_key, refs, created } => context_result_response(
+            Kind::ContextChildRefs,
+            v1::command_response::ContextResult::ChildRefs(v1::ContextChildRefsResult { object_key, refs: refs.iter().map(context_child_ref_to_proto).collect(), created }),
+        ),
+        types::CommandResponse::ContextNodeEmbeddings { embeddings } => context_result_response(
+            Kind::ContextNodeEmbeddings,
+            v1::command_response::ContextResult::NodeEmbeddings(v1::ContextNodeEmbeddingsResult { embeddings: embeddings.into_iter().map(|(node_hash, vector)| v1::ContextNodeEmbedding { node_hash, vector }).collect() }),
+        ),
+        types::CommandResponse::ContextNodeVectorProjections { projections } => context_result_response(
+            Kind::ContextNodeVectorProjections,
+            v1::command_response::ContextResult::NodeVectorProjections(v1::ContextNodeVectorProjectionsResult { projections: projections.into_iter().map(|p| v1::ContextNodeVectorProjection { node_hash: p.node_hash, vector: p.vector, embedding_model_hash: p.embedding_model_hash, summary_vector: p.summary_vector, summary_vector_same_as_node: p.summary_vector_same_as_node, summary_vector_valid_from_ms: p.summary_vector_valid_from_ms, summary_vector_model_hash: p.summary_vector_model_hash }).collect() }),
+        ),
+        types::CommandResponse::ContextTraversedNodes { nodes, children_dropped_before_scoring } => context_result_response(
+            Kind::ContextTraversedNodes,
+            v1::command_response::ContextResult::TraversedNodes(v1::ContextTraversedNodesResult { nodes: nodes.into_iter().map(|n| v1::ContextTraversedNode { node_hash: n.node_hash, depth: n.depth, score: n.score }).collect(), children_dropped_before_scoring: children_dropped_before_scoring as u64 }),
+        ),
+        types::CommandResponse::ContextSummaries { object_key, summaries } => context_result_response(
+            Kind::ContextSummaries,
+            v1::command_response::ContextResult::Summaries(v1::ContextSummariesResult { object_key, summaries: summaries.iter().map(context_summary_record_to_proto).collect() }),
+        ),
+        types::CommandResponse::ContextSummaryVectors { vectors } => context_result_response(
+            Kind::ContextSummaryVectors,
+            v1::command_response::ContextResult::SummaryVectors(v1::ContextSummaryVectorsResult { vectors: vectors.into_iter().map(|v| v1::ContextSummaryVector { node_hash: v.node_hash, vector: v.vector, embedding_model_hash: v.embedding_model_hash }).collect() }),
+        ),
+        types::CommandResponse::ContextCompressionEvents { object_key, events, source_event_count, truncated_source_events } => context_result_response(
+            Kind::ContextCompressionEvents,
+            v1::command_response::ContextResult::CompressionEvents(v1::ContextCompressionEventsResult { object_key, events: events.iter().map(context_compression_event_record_to_proto).collect(), source_event_count, truncated_source_events }),
+        ),
+        types::CommandResponse::ContextResourceBlobChunk { payload_base64, total_size, eof } => context_result_response(
+            Kind::ContextResourceBlobChunk,
+            v1::command_response::ContextResult::ResourceBlobChunk(v1::ContextResourceBlobChunkResult { payload_base64, total_size, eof }),
+        ),
+        types::CommandResponse::ContextNodeContext { node_exists, node, overall_summary_exists, overall_summary, cold_window_summaries } => context_result_response(
+            Kind::ContextNodeContext,
+            v1::command_response::ContextResult::NodeContext(v1::ContextNodeContextResult { node_exists, node: node.as_ref().map(context_node_record_to_proto), overall_summary_exists, overall_summary: overall_summary.as_ref().map(context_summary_record_to_proto), cold_window_summaries: cold_window_summaries.iter().map(context_compression_event_record_to_proto).collect() }),
+        ),
+        types::CommandResponse::ContextObjectKey { object_key } => write_result_response(
+            Kind::ContextObjectKey,
+            v1::command_response::WriteResult::ObjectKeyResult(v1::ContextObjectKeyResult { object_key }),
+        ),
+        types::CommandResponse::ContextExtractedEventWrite { event_object_key, index_object_keys, written_index_count } => write_result_response(
+            Kind::ContextExtractedEventWrite,
+            v1::command_response::WriteResult::ExtractedEventWrite(v1::ContextExtractedEventWriteResult { event_object_key, index_object_keys, written_index_count: written_index_count as u64 }),
+        ),
+        types::CommandResponse::ContextResourceBlobUpload { upload_token, bytes_total } => write_result_response(
+            Kind::ContextResourceBlobUpload,
+            v1::command_response::WriteResult::ResourceBlobUpload(v1::ContextResourceBlobUploadResult { upload_token, bytes_total }),
+        ),
+        types::CommandResponse::ContextResourceBlobCommitted { uri, size_bytes, content_hash } => write_result_response(
+            Kind::ContextResourceBlobCommitted,
+            v1::command_response::WriteResult::ResourceBlobCommitted(v1::ContextResourceBlobCommittedResult { uri, size_bytes, content_hash }),
+        ),
+        types::CommandResponse::ContextResourceBlobSwept { scanned, deleted } => write_result_response(
+            Kind::ContextResourceBlobSwept,
+            v1::command_response::WriteResult::ResourceBlobSwept(v1::ContextResourceBlobSweptResult { scanned, deleted }),
+        ),
+        types::CommandResponse::SequenceRowGroups { groups } => v1::CommandResponse {
+            result_kind: Kind::SequenceRowGroups as i32,
+            status: Some(types_status_to_sdk(types::Status::ok())),
+            sequence_row_groups: groups
+                .into_iter()
+                .map(|(key, rows)| v1::SequenceFeatureRowGroup {
+                    key,
+                    rows: rows
+                        .into_iter()
+                        .map(|row| v1::SequenceFeatureRow {
+                            timestamp_ms: row.timestamp_ms,
+                            gid: row.gid,
+                            action_type: row.action_type,
+                            duration: row.duration,
+                            author_id: row.author_id,
+                        })
+                        .collect(),
+                })
+                .collect(),
+            ..Default::default()
+        },
+        types::CommandResponse::TemporalAggregate { value, bucket_start_ms, has_value, truncated } => v1::CommandResponse {
+            result_kind: Kind::TemporalAggregate as i32,
+            status: Some(types_status_to_sdk(types::Status::ok())),
+            temporal_aggregate_value: value,
+            temporal_aggregate_bucket_start_ms: bucket_start_ms,
+            temporal_aggregate_has_value: has_value,
+            temporal_aggregate_truncated: truncated,
+            ..Default::default()
+        },
         other => v1::CommandResponse {
             status: Some(types_status_to_sdk(types::Status::error(
                 "unsupported_sdk_response",
@@ -2235,6 +3448,142 @@ pub fn types_command_response_to_sdk(response: types::CommandResponse) -> v1::Co
             ..Default::default()
         },
     }
+}
+
+/// A context read's answer: the result kind, and the one message that carries it.
+fn context_result_response(
+    kind: v1::CommandResultKind,
+    result: v1::command_response::ContextResult,
+) -> v1::CommandResponse {
+    v1::CommandResponse {
+        result_kind: kind as i32,
+        status: Some(types_status_to_sdk(types::Status::ok())),
+        context_result: Some(result),
+        ..Default::default()
+    }
+}
+
+/// A context write's answer: the result kind, and the one message that carries it. Same shape as
+/// `context_result_response` above, in the sibling `write_result` oneof.
+fn write_result_response(
+    kind: v1::CommandResultKind,
+    result: v1::command_response::WriteResult,
+) -> v1::CommandResponse {
+    v1::CommandResponse {
+        result_kind: kind as i32,
+        status: Some(types_status_to_sdk(types::Status::ok())),
+        write_result: Some(result),
+        ..Default::default()
+    }
+}
+
+fn context_index_ref_to_proto(item: &types::ContextIndexRef) -> v1::ContextIndexRef {
+    v1::ContextIndexRef {
+        primary_node_hash: item.primary_node_hash,
+        primary_event_time_ms: item.primary_event_time_ms,
+        event_id_hash: item.event_id_hash,
+    }
+}
+
+fn context_index_ref_from_proto(item: v1::ContextIndexRef) -> types::ContextIndexRef {
+    types::ContextIndexRef {
+        primary_node_hash: item.primary_node_hash,
+        primary_event_time_ms: item.primary_event_time_ms,
+        event_id_hash: item.event_id_hash,
+    }
+}
+
+fn context_child_ref_to_proto(item: &types::ContextChildRef) -> v1::ContextChildRef {
+    v1::ContextChildRef {
+        parent_hash: item.parent_hash,
+        child_hash: item.child_hash,
+        updated_at_ms: item.updated_at_ms,
+    }
+}
+
+fn context_child_ref_from_proto(item: v1::ContextChildRef) -> types::ContextChildRef {
+    types::ContextChildRef {
+        parent_hash: item.parent_hash,
+        child_hash: item.child_hash,
+        updated_at_ms: item.updated_at_ms,
+    }
+}
+
+fn context_dirty_node_to_proto(item: &types::ContextDirtyNode) -> v1::ContextDirtyNode {
+    v1::ContextDirtyNode {
+        node_hash: item.node_hash,
+        first_event_time_ms: item.first_event_time_ms,
+        last_event_time_ms: item.last_event_time_ms,
+        reason: item.reason,
+        propagate_depth: item.propagate_depth,
+        mark_count: item.mark_count,
+    }
+}
+
+fn context_dirty_node_from_proto(item: v1::ContextDirtyNode) -> types::ContextDirtyNode {
+    types::ContextDirtyNode {
+        node_hash: item.node_hash,
+        first_event_time_ms: item.first_event_time_ms,
+        last_event_time_ms: item.last_event_time_ms,
+        reason: item.reason,
+        propagate_depth: item.propagate_depth,
+        mark_count: item.mark_count,
+    }
+}
+
+/// The reverse of `types_command_response_to_sdk` for the context reads. `None` when the result
+/// kind and the message it carries disagree, or a count does not fit this platform: the caller
+/// refuses the response rather than guess.
+pub(crate) fn context_response_from_sdk(
+    kind: v1::CommandResultKind,
+    result: Option<v1::command_response::ContextResult>,
+) -> Option<types::CommandResponse> {
+    use v1::command_response::ContextResult;
+    use v1::CommandResultKind as Kind;
+    Some(match (kind, result?) {
+        (Kind::ContextNodes, ContextResult::Nodes(r)) => types::CommandResponse::ContextNodes { nodes: r.nodes.into_iter().map(context_node_record_from_proto).collect() },
+        (Kind::ContextEvents, ContextResult::Events(r)) => types::CommandResponse::ContextEvents { object_key: r.object_key, events: r.events.into_iter().map(context_event_record_from_proto).collect() },
+        (Kind::ContextIndexRefs, ContextResult::IndexRefs(r)) => types::CommandResponse::ContextIndexRefs { object_key: r.object_key, refs: r.refs.into_iter().map(context_index_ref_from_proto).collect() },
+        (Kind::ContextIndexIntersection, ContextResult::IndexIntersection(r)) => types::CommandResponse::ContextIndexIntersection { refs: r.refs.into_iter().map(context_index_ref_from_proto).collect(), matched_index_count: usize::try_from(r.matched_index_count).ok()?, scanned_ref_count: usize::try_from(r.scanned_ref_count).ok()?, deduped_ref_count: usize::try_from(r.deduped_ref_count).ok()? },
+        (Kind::ContextPackAudits, ContextResult::PackAudits(r)) => types::CommandResponse::ContextPackAudits { object_key: r.object_key, audits: r.audits.into_iter().map(context_pack_audit_record_from_proto).collect() },
+        (Kind::ContextSummaryDirtyNodes, ContextResult::SummaryDirtyNodes(r)) => types::CommandResponse::ContextSummaryDirtyNodes { object_key: r.object_key, nodes: r.nodes.into_iter().map(context_dirty_node_from_proto).collect() },
+        (Kind::ContextEmbeddingDirtyNodes, ContextResult::EmbeddingDirtyNodes(r)) => types::CommandResponse::ContextEmbeddingDirtyNodes { object_key: r.object_key, nodes: r.nodes.into_iter().map(context_dirty_node_from_proto).collect(), tenant_hashes: r.tenant_hashes },
+        (Kind::ContextEntity, ContextResult::Entity(r)) => types::CommandResponse::ContextEntity { object_key: r.object_key, entity: r.entity.map(context_entity_record_from_proto) },
+        (Kind::ContextEntities, ContextResult::Entities(r)) => types::CommandResponse::ContextEntities { object_key: r.object_key, entities: r.entities.into_iter().map(context_entity_record_from_proto).collect() },
+        (Kind::ContextChildRefs, ContextResult::ChildRefs(r)) => types::CommandResponse::ContextChildRefs { object_key: r.object_key, refs: r.refs.into_iter().map(context_child_ref_from_proto).collect(), created: r.created },
+        (Kind::ContextNodeEmbeddings, ContextResult::NodeEmbeddings(r)) => types::CommandResponse::ContextNodeEmbeddings { embeddings: r.embeddings.into_iter().map(|e| (e.node_hash, e.vector)).collect() },
+        (Kind::ContextNodeVectorProjections, ContextResult::NodeVectorProjections(r)) => types::CommandResponse::ContextNodeVectorProjections { projections: r.projections.into_iter().map(|p| types::ContextNodeVectorProjection { node_hash: p.node_hash, vector: p.vector, embedding_model_hash: p.embedding_model_hash, summary_vector: p.summary_vector, summary_vector_same_as_node: p.summary_vector_same_as_node, summary_vector_valid_from_ms: p.summary_vector_valid_from_ms, summary_vector_model_hash: p.summary_vector_model_hash }).collect() },
+        (Kind::ContextTraversedNodes, ContextResult::TraversedNodes(r)) => types::CommandResponse::ContextTraversedNodes { nodes: r.nodes.into_iter().map(|n| types::ContextTraversedNode { node_hash: n.node_hash, depth: n.depth, score: n.score }).collect(), children_dropped_before_scoring: usize::try_from(r.children_dropped_before_scoring).ok()? },
+        (Kind::ContextSummaries, ContextResult::Summaries(r)) => types::CommandResponse::ContextSummaries { object_key: r.object_key, summaries: r.summaries.into_iter().map(context_summary_record_from_proto).collect() },
+        (Kind::ContextSummaryVectors, ContextResult::SummaryVectors(r)) => types::CommandResponse::ContextSummaryVectors { vectors: r.vectors.into_iter().map(|v| types::ContextSummaryVector { node_hash: v.node_hash, vector: v.vector, embedding_model_hash: v.embedding_model_hash }).collect() },
+        (Kind::ContextCompressionEvents, ContextResult::CompressionEvents(r)) => types::CommandResponse::ContextCompressionEvents { object_key: r.object_key, events: r.events.into_iter().map(context_compression_event_record_from_proto).collect(), source_event_count: r.source_event_count, truncated_source_events: r.truncated_source_events },
+        (Kind::ContextResourceBlobChunk, ContextResult::ResourceBlobChunk(r)) => types::CommandResponse::ContextResourceBlobChunk { payload_base64: r.payload_base64, total_size: r.total_size, eof: r.eof },
+        (Kind::ContextNodeContext, ContextResult::NodeContext(r)) => types::CommandResponse::ContextNodeContext { node_exists: r.node_exists, node: r.node.map(context_node_record_from_proto), overall_summary_exists: r.overall_summary_exists, overall_summary: r.overall_summary.map(context_summary_record_from_proto), cold_window_summaries: r.cold_window_summaries.into_iter().map(context_compression_event_record_from_proto).collect() },
+        _ => return None,
+    })
+}
+
+/// The reverse of `types_command_response_to_sdk` for the context writes. Same refusal rule as
+/// `context_response_from_sdk`: a kind/message mismatch, or a count that does not fit this
+/// platform, is refused rather than guessed.
+pub(crate) fn write_response_from_sdk(
+    kind: v1::CommandResultKind,
+    result: Option<v1::command_response::WriteResult>,
+) -> Option<types::CommandResponse> {
+    use v1::command_response::WriteResult;
+    use v1::CommandResultKind as Kind;
+    Some(match (kind, result?) {
+        (Kind::ContextObjectKey, WriteResult::ObjectKeyResult(r)) => types::CommandResponse::ContextObjectKey { object_key: r.object_key },
+        (Kind::ContextExtractedEventWrite, WriteResult::ExtractedEventWrite(r)) => types::CommandResponse::ContextExtractedEventWrite {
+            event_object_key: r.event_object_key,
+            index_object_keys: r.index_object_keys,
+            written_index_count: usize::try_from(r.written_index_count).ok()?,
+        },
+        (Kind::ContextResourceBlobUpload, WriteResult::ResourceBlobUpload(r)) => types::CommandResponse::ContextResourceBlobUpload { upload_token: r.upload_token, bytes_total: r.bytes_total },
+        (Kind::ContextResourceBlobCommitted, WriteResult::ResourceBlobCommitted(r)) => types::CommandResponse::ContextResourceBlobCommitted { uri: r.uri, size_bytes: r.size_bytes, content_hash: r.content_hash },
+        (Kind::ContextResourceBlobSwept, WriteResult::ResourceBlobSwept(r)) => types::CommandResponse::ContextResourceBlobSwept { scanned: r.scanned, deleted: r.deleted },
+        _ => return None,
+    })
 }
 
 fn sdk_integer_response(value: i64, kind: v1::CommandResultKind) -> v1::CommandResponse {
@@ -2343,6 +3692,60 @@ pub(crate) fn client_error_code(err: &ClientError) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shared_aggregate_lowers_to_the_existing_commands_in_order() {
+        use super::*;
+        use v1::shared_feature_aggregate_request::{Indexed, Keys, Projection, Windows};
+        let window = |start_ms, count| v1::FeatureAggregateWindow { start_ms, end_ms: 100, count };
+        let request = |projection, protobuf_values| v1::SharedFeatureAggregateRequest {
+            shard_id: 7,
+            aggregator: "sum".to_owned(),
+            projection: Some(projection),
+            protobuf_values,
+            ..Default::default()
+        };
+        let keys = sdk_shared_feature_aggregate_request_to_types(request(
+            Projection::Keys(Keys {
+                keys: vec!["b".into(), "a".into()],
+                window: Some(window(1, Some(0))),
+            }),
+            false,
+        )).unwrap();
+        assert_eq!(keys.shard_id, 7);
+        assert!(matches!(&keys.commands[..], [
+            types::Command::FeatureAggQuery { key: first, count: Some(0), .. },
+            types::Command::FeatureAggQuery { key: second, count: Some(0), .. },
+        ] if first == "b" && second == "a"));
+
+        let windows = sdk_shared_feature_aggregate_request_to_types(request(
+            Projection::Windows(Windows {
+                key: "a".into(),
+                windows: vec![window(4, None), window(0, Some(0))],
+            }),
+            true,
+        )).unwrap();
+        assert!(matches!(&windows.commands[..], [
+            types::Command::FeatureProtoAggQuery { start_ms: 4, count: None, .. },
+            types::Command::FeatureProtoAggQuery { start_ms: 0, count: Some(0), .. },
+        ]));
+
+        let indexed = |rows| request(Projection::Indexed(Indexed {
+            keys: vec!["a".into(), "b".into()],
+            windows: vec![window(4, None), window(0, Some(0))],
+            rows,
+        }), true);
+        let decoded = sdk_shared_feature_aggregate_request_to_types(indexed(vec![1, 0, 0, 1, 1, 0])).unwrap();
+        assert!(matches!(&decoded.commands[..], [
+            types::Command::FeatureProtoAggQuery { key: first, start_ms: 4, count: None, .. },
+            types::Command::FeatureProtoAggQuery { key: second, start_ms: 0, count: Some(0), .. },
+            types::Command::FeatureProtoAggQuery { key: third, start_ms: 4, count: None, .. },
+        ] if first == "b" && second == "a" && third == "b"));
+        for rows in [vec![0], vec![2, 0], vec![0, 2]] {
+            assert!(matches!(sdk_shared_feature_aggregate_request_to_types(indexed(rows)),
+                Err(error) if error.code() == tonic::Code::InvalidArgument));
+        }
+    }
+
     use tonic::Request;
 
     use crate::engine::TemporalEngine;
@@ -2471,7 +3874,10 @@ mod tests {
 
         let _client_type =
             std::any::type_name::<TemporalStoreServiceClient<tonic::transport::Channel>>();
-        let _server_trait = std::any::type_name::<dyn TemporalStoreService>();
+        let _server_trait = std::any::type_name::<dyn TemporalStoreService<
+            NegotiateCacheUploadStream = <TemporalStoreTonicAdapter as TemporalStoreService>::NegotiateCacheUploadStream,
+            BatchReadStringChunksStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<v1::StringReadChunk, TonicStatus>> + Send>>,
+        >>();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2612,3 +4018,7 @@ mod tests {
 #[cfg(test)]
 #[path = "sdk_window_reduce_wire_tests.rs"]
 mod window_reduce_wire_tests;
+
+#[cfg(test)]
+#[path = "sdk_window_reduce_rank_wire_tests.rs"]
+mod window_reduce_rank_wire_tests;

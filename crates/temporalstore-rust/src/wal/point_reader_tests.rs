@@ -22,7 +22,7 @@ fn staged(seed: u8) -> Vec<StagedBlock> {
             element_name: None,
             bytes: (0..1024)
                 .map(|offset| ((offset + index * 17 + u64::from(seed)) % 251) as u8)
-                .collect(),
+                .collect::<Vec<_>>().into(),
         })
         .collect()
 }

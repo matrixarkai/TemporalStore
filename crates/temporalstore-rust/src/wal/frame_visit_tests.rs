@@ -17,7 +17,7 @@ impl Drop for OnePiece {
 fn seed(store: &LocalWriteAheadLogStore, shard: ShardId, count: usize) -> Vec<u64> {
     let ids = (0..count).map(|index| {
         store.append_batch_as_one_record_at(shard, Vec::new(), vec![StagedBlock {
-            object_id: index as u64 + 1, element_name: None, bytes: vec![index as u8; 128],
+            object_id: index as u64 + 1, element_name: None, bytes: vec![index as u8; 128].into(),
         }], false).unwrap().1
     }).collect();
     store.flush(shard).unwrap();
@@ -287,18 +287,44 @@ fn adjacent_frame_reads_reuse_one_block_buffer_for_actual_file_reads() {
 }
 
 #[test]
+fn nearby_sparse_frames_reuse_already_prefetched_bytes() {
+    let _piece = OnePiece::begin();
+    let root = tempfile::tempdir().unwrap();
+    let store = LocalWriteAheadLogStore::new(root.path());
+    let all = seed(&store, 1, 8);
+    let ids = [all[0], all[2], all[4], all[6]];
+    let expected: Vec<_> = store.read_frames_with_ends(1, &ids).unwrap()
+        .into_iter().map(Option::unwrap).collect();
+    assert!(expected.windows(2).zip(&ids[1..]).all(|(pair, next)| pair[0].1.log_id() < *next));
+    let extent = expected.last().unwrap().1.log_id() - ids[0];
+    assert!(extent <= WAL_BLOCK_BYTES, "the selected frames must fit in one read");
+    let lease = store.try_retain_unprotected_read_sequence(1, 1).unwrap();
+    take_frame_payload_reads_for_test();
+    let mut seen = Vec::new();
+    assert!(store.visit_frames_with_ends(1, &ids, &lease, |id, bytes, end| {
+        assert_eq!(id, ids[seen.len()]);
+        seen.push((bytes, end));
+        Ok::<_, ()>(())
+    }).unwrap());
+    let (calls, bytes, _) = take_frame_payload_reads_for_test();
+    assert_eq!(seen, expected);
+    assert_eq!(calls, 1, "do not fetch the same captured block again after a short gap");
+    assert!(bytes >= extent && bytes <= WAL_BLOCK_BYTES);
+}
+
+#[test]
 fn sparse_frame_reads_seek_without_scanning_the_gaps() {
     let _piece = OnePiece::begin();
     let root = tempfile::tempdir().unwrap();
     let store = LocalWriteAheadLogStore::new(root.path());
     let all: Vec<_> = (0..512u64).map(|index| {
         let mut state = index + 1;
-        let bytes = (0..2048).map(|_| {
+        let bytes: Vec<_> = (0..2048).map(|_| {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
             (state >> 32) as u8
         }).collect();
         store.append_batch_as_one_record_at(1, Vec::new(), vec![StagedBlock {
-            object_id: index + 1, element_name: None, bytes,
+            object_id: index + 1, element_name: None, bytes: bytes.into(),
         }], false).unwrap().1
     }).collect();
     store.flush(1).unwrap();

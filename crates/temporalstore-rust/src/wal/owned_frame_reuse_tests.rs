@@ -8,7 +8,7 @@ use std::io::Cursor;
 
 fn record(seed: u64) -> WriteAheadLogRecord {
     let mut state = seed;
-    let bytes = (0..1 << 20).map(|_| {
+    let bytes: Vec<_> = (0..1 << 20).map(|_| {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
@@ -16,7 +16,7 @@ fn record(seed: u64) -> WriteAheadLogRecord {
     }).collect();
     WriteAheadLogRecord {
         shard_id: 1, sequence: seed, command: None, metadata: None, outcomes: Vec::new(),
-        staged_blocks: vec![StagedBlock { object_id: 42, element_name: None, bytes }],
+        staged_blocks: vec![StagedBlock { object_id: 42, element_name: None, bytes: bytes.into() }],
     }
 }
 

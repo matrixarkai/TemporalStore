@@ -25,7 +25,9 @@ mod client_routing;
 mod response_json;
 #[path = "client/protobuf_transport.rs"]
 mod protobuf_transport;
-pub(crate) use protobuf_transport::{protobuf_command_key, ProtobufBatchExecuteReply};
+pub(crate) use protobuf_transport::{
+    protobuf_command_key, window_reduce_fan_in_keys, window_reduce_rank_batch_queries, ProtobufBatchExecuteReply,
+};
 #[cfg(test)]
 pub(crate) use protobuf_transport::encode_legacy_hash_write;
 pub use protobuf_transport::ProtobufExecuteReply;

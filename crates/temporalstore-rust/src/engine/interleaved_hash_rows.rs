@@ -47,7 +47,6 @@ impl TemporalEngine {
         let config = self.configs.get(request.shard_id).unwrap_or_default();
         if config.maxmemory_bytes.is_some()
             || !crate::wal::wal_data_only_enabled()
-            || wal_legacy_recovery()
             || bulk_ingest_mode()
             || raft_applying()
             || replaying_wal()
@@ -116,6 +115,7 @@ impl TemporalEngine {
                     max_commands: Some(count),
                     defer_barrier: true,
                     shared_hash_fields: Some(&shared_fields),
+                    ..Default::default()
                 },
             );
             if let Some(sequence) = partial.pending_barrier_sequence {

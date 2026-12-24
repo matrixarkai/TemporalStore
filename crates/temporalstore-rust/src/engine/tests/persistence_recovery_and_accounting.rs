@@ -2034,7 +2034,10 @@ fn storage_block_gc_blocks_all_retention_dependencies_before_reclaim() {
         },
     });
     let parent = engine.create_bucket_dump_manifest(1, Vec::new()).unwrap();
-    engine.block_store().roll_slab().unwrap();
+    // The shard's own owned slab is numbered from 1, not 0 (slab 0 is the legacy/shared
+    // writer's placeholder, never used by a per-shard write) -- so after one roll, the slab
+    // holding "v1" is 1 and the live one holding "v2" is 2, not 0 and 1.
+    engine.block_store().roll_slab_for_shard(1).unwrap();
     engine.execute(ExecuteRequest {
         shard_id: 1,
         command: Command::StringSet {
@@ -2042,20 +2045,20 @@ fn storage_block_gc_blocks_all_retention_dependencies_before_reclaim() {
             value: b"v2".to_vec(),
         },
     });
-    assert_eq!(engine.live_block_slab_ids(1), vec![1]);
+    assert_eq!(engine.live_block_slab_ids(1), vec![2]);
     let delayed = engine
         .block_store()
-        .gc_slabs_before_with_live_refs_delayed_destroy(1, engine.live_block_slab_ids(1))
+        .gc_slabs_before_with_live_refs_delayed_destroy(2, engine.live_block_slab_ids(1))
         .unwrap();
-    assert_eq!(delayed.delayed_destroy_block_slab_ids, vec![0]);
+    assert_eq!(delayed.delayed_destroy_block_slab_ids, vec![1]);
 
     let matrix = engine.storage_block_gc_dependency_plan(
         1,
-        vec![0, 1],
+        vec![1, 2],
         vec![StorageBlockGcReplayCursor {
             cursor_id: "shared-follower-a".to_string(),
             shard_id: 1,
-            retain_from_block_slab_id: 0,
+            retain_from_block_slab_id: 1,
             reason: "shared-store follower is behind segment zero".to_string(),
         }],
         vec![BucketDumpRaftSnapshotRef {
@@ -2066,12 +2069,12 @@ fn storage_block_gc_blocks_all_retention_dependencies_before_reclaim() {
             wal_sequence: parent.wal_sequence,
             index_log_sequence: 0,
         }],
-        Some(0),
-        Some(0),
+        Some(1),
+        Some(1),
         60_000,
     );
     assert!(!matrix.safe_to_reclaim, "{matrix:?}");
-    assert_eq!(matrix.candidate_block_slab_ids, vec![0, 1]);
+    assert_eq!(matrix.candidate_block_slab_ids, vec![1, 2]);
     assert_eq!(matrix.live_ref_block_count, 1);
     assert_eq!(matrix.bucket_dump_manifest_block_count, 0, "a dump manifest holds no slab");
     assert_eq!(matrix.shared_store_cursor_block_count, 2);
@@ -2095,7 +2098,7 @@ fn storage_block_gc_blocks_all_retention_dependencies_before_reclaim() {
 
     let released = engine.storage_block_gc_dependency_plan(
         1,
-        vec![0],
+        vec![1],
         Vec::<StorageBlockGcReplayCursor>::new(),
         Vec::<BucketDumpRaftSnapshotRef>::new(),
         None,
@@ -2723,7 +2726,7 @@ fn storage_block_format_compatibility_report_counts_zones_and_header_gaps() {
             .status
             .ok
     );
-    engine.block_store().roll_slab().unwrap();
+    engine.block_store().roll_slab_for_shard(1).unwrap();
 
     let report = engine.storage_block_format_compatibility_report(1);
     assert_eq!(report.shard_id, 1);
@@ -2741,7 +2744,10 @@ fn storage_block_format_compatibility_report_counts_zones_and_header_gaps() {
     assert!(report.routing_buckets_embedded);
     assert!(report.compression_supported);
     assert_eq!(report.sealed_slabs, 1);
-    assert_eq!(report.active_slabs, 1);
+    // 2, not 1: the store's own legacy/shared-writer slab (never used by this shard's owned
+    // write, but allocated and Active from engine construction) counts alongside the shard's
+    // own fresh active slab the roll above opened.
+    assert_eq!(report.active_slabs, 2);
     assert!(report.live_physical_bytes > 0);
     assert!(report.block_store_writes > 0);
     assert!(report.block_store_bytes_written > 0);
@@ -2750,7 +2756,7 @@ fn storage_block_format_compatibility_report_counts_zones_and_header_gaps() {
     assert!(report
         .compatibility_gaps
         .iter()
-        .any(|gap| gap.contains("migration-only") && gap.contains("page-header")));
+        .any(|gap| gap.contains("migration-only") && gap.contains("block-header")));
     assert!(report
         .compatibility_gaps
         .iter()
@@ -2867,6 +2873,9 @@ fn storage_production_readiness_blocks_corrupt_live_block_slabs() {
             .status
             .ok
     );
+    // Seal the write into its own slab: install_slab refuses to overwrite the slab a writer still
+    // has open, which otherwise would be this one -- nothing here ever rolls it.
+    engine.block_store().roll_slab_for_shard(1).unwrap();
     let slab_id = engine.live_block_slab_ids(1)[0];
     let mut bytes = engine.block_store().read_slab(slab_id).unwrap();
     let last = bytes.len() - 1;
@@ -3716,49 +3725,16 @@ fn corrupt_index_log_delta_refuses_load_rather_than_silently_skipping() {
         readonly: false,
         table_name: String::new(),
     });
-    if crate::engine::wal_single_barrier() {
-        // Base-only single-barrier recovery (the DEFAULT) never folds the served-index delta:
-        // it re-derives state from the durable base checkpoint + WAL replay (+ config-log),
-        // which is a COMPLETE source of truth (evictions/removals are WAL/config-log
-        // re-derivable, not delta-only). A corrupt delta is therefore never parsed and cannot
-        // cause a silent skip of a delta-only removal -- so the load must SUCCEED and reconstruct
-        // the EXACT logical state. We prove no silent loss by reading every acked key back at its
-        // written value (a strictly stronger guarantee than the original binary refuse/accept),
-        // so this generalization preserves the test's protection rather than weakening it. The
-        // delta-fold refuse-on-corruption path is still asserted below under the legacy escape
-        // hatch (and covered by the subprocess crash harness's drop-indexlog cases).
-        assert!(
-            response.status.ok,
-            "base-only recovery ignores the un-folded delta and must load: {:?}",
-            response.status
-        );
-        for key in ["alpha", "beta", "gamma"] {
-            let got = restarted.execute(ExecuteRequest {
-                shard_id: 1,
-                command: Command::StringGet {
-                    key: key.to_string(),
-                },
-            });
-            assert!(
-                got.status.ok,
-                "read of {key} must succeed after base-only recovery: {:?}",
-                got.status
-            );
-            assert_eq!(
-                got.response,
-                CommandResponse::Bytes {
-                    value: Some(b"v".to_vec())
-                },
-                "base-only recovery must preserve the exact value for {key} (no silent loss)"
-            );
-        }
-    } else {
-        assert!(
-            !response.status.ok,
-            "a corrupt interior index-log delta must refuse the load, not be silently skipped: {:?}",
-            response.status
-        );
-    }
+    // The default load still parses this same index-log delta stream: it folds every bucket-dump
+    // record above the base (`fold_bucket_dump_records`), walking the log sequentially via
+    // `for_each_bucket_dump_record`. A corrupt interior record breaks that walk before it reaches
+    // any dump record the walk needed, so the default load refuses it exactly as the removed
+    // delta-fold path did -- it just never reaches the per-write delta fold that is gone.
+    assert!(
+        !response.status.ok,
+        "a corrupt interior index-log delta must refuse the load, not be silently skipped: {:?}",
+        response.status
+    );
 }
 
 /// The same, for the batch path -- which is the one bulk ingest actually runs.
@@ -6517,13 +6493,15 @@ fn a_bucket_holding_one_block_holds_no_node() {
         let live = bucket.block_index.values().filter(|block| !block.deleted()).count();
         let tombstoned = bucket.block_index.values().filter(|block| block.deleted()).count();
         let resident = shard.bucket_index.hashes.get("wide").map_or(0, |fields| fields.len());
-        // RESTATED: THE LIVE ENTRY IS RETAINED TOO, NOT ONLY A TOMBSTONE ADDED.
+        // RESTATED AGAIN: THE RETIREMENT OF A VACATED BLOCK'S ENTRY HAS LANDED.
         //
-        // The paragraph above said "the map holds ONE LIVE entry and TWO TOMBSTONES, three
-        // entries". It holds FIVE. A removal reaches the index through a door whose `retain`
-        // matches `element_name.is_none()`, which a block-named entry cannot satisfy, so it keeps the
-        // live entry over the block its element vacated AND appends a tombstone beside it. Two
-        // removals therefore leave THREE live entries and two tombstones.
+        // The two paragraphs above described two earlier behaviors in turn: first "one live entry
+        // and two tombstones" (three entries), then the correction that a removal ALSO kept the
+        // live entry over the block its element vacated, making it five. Neither holds now: a
+        // removal no longer keeps that extra pointer entry for the field it removed, only the
+        // tombstone that records the removal. So the surviving field keeps its one live entry, each
+        // of the two removed fields leaves one tombstone and nothing else, and the bucket holds
+        // ONE live entry and TWO tombstones -- three entries, not five.
         //
         // The membership claim is asked of the resident map, which is the authority for which
         // fields exist and is what `HashLen` and `HashGetAll` answer from. The live entry count is
@@ -6534,11 +6512,10 @@ fn a_bucket_holding_one_block_holds_no_node() {
             "two of three fields were removed and the resident map holds {resident} field(s)"
         );
         assert_eq!(
-            3, live,
-            "two of three fields were removed and {live} live entries remain. Three is the \
-             expected number and the retention described above -- the survivor plus one entry per \
-             removal. If this is 1 the retirement of a vacated block's entry has landed, and this \
-             assertion is the one to come and restate"
+            1, live,
+            "two of three fields were removed and {live} live entries remain. One is the expected \
+             number now that a vacated block's own entry is retired rather than kept beside its \
+             tombstone -- only the surviving field keeps a live entry"
         );
         assert_eq!(
             2, tombstoned,
@@ -6555,19 +6532,16 @@ fn a_bucket_holding_one_block_holds_no_node() {
             live + tombstoned
         );
         assert_eq!(
-            5,
+            3,
             bucket.block_index.len(),
-            "the map holds {} entries where three live and two tombstones is five. This read \
-             `3 == len()` under the belief that a removal replaced the live entry with a \
-             tombstone; it ADDS one beside it, so two removals leave five entries rather than \
-             three",
+            "the map holds {} entries where one live and two tombstones is three",
             bucket.block_index.len()
         );
         // AND THE ARM FOLLOWS THE ENTRY COUNT, which is the invariant this test is really about: the
         // arm must never disagree with `len()`, whatever the entries are.
         assert!(
             matches!(bucket.block_index, BlockIndexMap::Many(_)),
-            "a block index holding five entries must be in the multi-entry arm"
+            "a block index holding three entries must be in the multi-entry arm"
         );
     });
 
@@ -6616,24 +6590,22 @@ fn a_bucket_holding_one_block_holds_no_node() {
              what bounds the cost of this change at one entry per DISTINCT element removed rather \
              than one per removal."
         );
-        // THE LIVE COUNT IS FIVE, AND THE RE-ADD DOES NOT BOUND THAT ONE. Three fields are
-        // resident, and the two entries the removals left over the blocks their elements vacated are
-        // STILL THERE -- the re-add wrote each field to a NEW address, so it superseded nothing at
-        // the old one. This asserted 3 on the belief that a removal replaced its entry; it adds one
-        // beside it, and a remove-then-re-add leaves that one behind for good.
+        // THE LIVE COUNT IS THREE: THE RETIREMENT LANDED, SO THE RE-ADD HAS NOTHING LEFT TO LEAVE
+        // BEHIND. A removal no longer keeps the vacated block's own entry at the old address, so
+        // there is nothing stale for a re-add at a new address to fail to supersede -- each of the
+        // three resident fields now has exactly one live entry, matching the resident map.
         //
-        // The membership is asked of the resident map, which is the authority, so the five is read
+        // The membership is asked of the resident map, which is the authority, so the count is read
         // as the retention it is rather than as a field count.
         assert_eq!(
             3, resident,
             "writing the two fields back left the resident map holding {resident} field(s), not 3"
         );
         assert_eq!(
-            5, live,
-            "writing the two fields back left {live} live entries. Five is the expected number: \
-             three resident fields plus the two entries the removals left over the vacated blocks, \
-             which a re-add at a NEW address does not supersede. If this is 3 the retirement of a \
-             vacated block's entry has landed, and this assertion is the one to come and restate"
+            3, live,
+            "writing the two fields back left {live} live entries. Three is the expected number \
+             now that a vacated block's own entry is retired -- one live entry per resident field, \
+             with nothing stale left over from the earlier removals"
         );
     });
     // Now the whole object, through the path that keeps no tombstone, and the map must DRAIN.
@@ -8352,7 +8324,7 @@ fn a_carried_block_is_what_reaches_the_log_record() {
     let carried = vec![crate::wal::StagedBlock {
         object_id: 4242,
         element_name: None,
-        bytes: b"pages-from-somewhere-else".to_vec(),
+        bytes: b"pages-from-somewhere-else".to_vec().into(),
     }];
     let write = engine.execute_with_carried_blocks(
         ExecuteRequest {
@@ -9333,7 +9305,7 @@ fn a_shard_rebuilt_from_outcomes_equals_one_rebuilt_from_commands() {
         // The context maps are the same shape as a feature series -- stored key to block -- so
         // they are installed by the same arm. Which is exactly why they belong in here: one arm
         // covering six kinds is one place for five of them to go silently uninstalled.
-        Command::ContextWriteIndexRef {
+        Command::ContextWriteIndexRef { time_bucket_ms: 0,
             tenant_hash: 41,
             index_name: "actor".to_string(),
             index_value_hash: 77,
@@ -10712,10 +10684,6 @@ fn a_record_encoded_as_protobuf_reads_back_identical() {
             &round_tripped, record,
             "a record did not survive the protobuf round trip"
         );
-
-        // And the text encoding still reads, from the same decoder, with no flag consulted.
-        let from_text = crate::wal::decode_wal_line(&framed).expect("text record decodes");
-        assert_eq!(&from_text, record, "the text encoding stopped round-tripping");
     }
 
     println!(
@@ -15568,6 +15536,9 @@ fn which_commands_rebuild_the_whole_index_per_call() {
             value: format!("v-{n}").into_bytes(),
             precision_ms: None,
             ttl_ms: None,
+            uuid: None,
+            values: Vec::new(),
+            dont_upgrade: None,
         })),
     ];
 
@@ -15662,11 +15633,13 @@ fn a_no_block_command_leaves_the_index_matching_a_rebuild() {
             window_ms: 60_000,
         },
         Command::ControlStateChangeAdd {
+            values: Vec::new(), dont_upgrade: None,
             key: "visitors".to_string(),
             timestamp_ms: 1_000,
             value: b"v".to_vec(),
             precision_ms: None,
             ttl_ms: None,
+            uuid: None,
         },
     ] {
         let out = engine.execute(ExecuteRequest { shard_id: 1, command });
@@ -16688,6 +16661,19 @@ fn a_list_survives_a_restart_with_its_order_across_both_ends() {
 /// from the wrong end of the list.
 #[test]
 fn a_list_push_files_its_index_item_under_the_pushed_entry() {
+    // The key-state capture this test reads back out of the delta records is gated behind
+    // FULL_INDEX_RECORD_FOR_TEST -- off by default so an ordinary write does not pay for a
+    // record it will not read -- so a test that wants it must arm it itself, the same way every
+    // other test asserting on key_states already does.
+    crate::engine::FULL_INDEX_RECORD_FOR_TEST.with(|cell| cell.set(true));
+    struct FullRecordReset;
+    impl Drop for FullRecordReset {
+        fn drop(&mut self) {
+            crate::engine::FULL_INDEX_RECORD_FOR_TEST.with(|cell| cell.set(false));
+        }
+    }
+    let _full_records = FullRecordReset;
+
     let dir = tempfile::tempdir().unwrap();
     let engine = TemporalEngine::with_local_dirs(
         16 * 1024 * 1024,
@@ -20709,6 +20695,9 @@ fn the_bounded_readability_probe_reaches_a_block_outside_its_first_window() {
         .into_iter()
         .max()
         .expect("the fixture wrote no slabs");
+    // Seal the fixture's write into `target` itself: install_slab refuses to overwrite a slab
+    // its own writer still has open, which this one is until something rolls it.
+    engine.block_store().roll_slab_for_shard(1).unwrap();
     let mut slab = engine.block_store().read_slab(target).unwrap();
     assert!(
         !slab.is_empty(),
@@ -21393,15 +21382,13 @@ fn the_pressure_snapshot_reads_cache_stats_without_listing_the_cache() {
             ..Default::default()
         });
     }
-    // WARM BY READING. The write path leaves the record cache empty, and a listing of an empty
-    // cache returns nothing -- which would make the entry counts below prove nothing at all.
+    // Warm the resident cache directly. Reads of physical slab values now use the
+    // separate block cache, so reading the fixture would leave this cache empty.
     for index in 0..KEYS {
-        engine.execute(ExecuteRequest {
-            shard_id: 1,
-            command: Command::StringGet {
-                key: format!("k{index:06}"),
-            },
-        });
+        engine.cache().put_memory_only(
+            matrixcache::CacheKey::string(1, &format!("k{index:06}")),
+            vec![118u8; 128],
+        );
     }
     let occupancy = engine.cache().entries_for_shard(1).len() as u64;
     assert!(

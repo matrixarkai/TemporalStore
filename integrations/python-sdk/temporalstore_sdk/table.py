@@ -2,6 +2,7 @@
 """Table-scoped data routing through the metaserver."""
 
 import asyncio
+import os
 from contextlib import closing, contextmanager, ExitStack
 from itertools import chain, count, islice
 from math import isfinite
@@ -13,10 +14,11 @@ from typing import Iterable, Iterator
 import grpc
 from temporalstore.v1 import temporalstore_pb2 as pb
 
-from .cache_load_wire import LoadReply
+from .cache_load_wire import LoadReply, nonoverlapping_destinations
 from .cache_wire import BatchCommand, CacheInsert, DeleteCommand, HashRead, HashWrite, WrappedHashField
 from .client import CommandClient, write_outcome_is_unknown
 from .metadata import MetadataClient, MetadataError, RaftPrimaryUnavailable, Shard, TableTopology
+from .native_cache_read import read_window
 
 
 _ELECTION_TOPOLOGY_TTL_SECONDS = 0.25
@@ -86,6 +88,7 @@ class TableClient:
         self._topology_ttl = topology_ttl_seconds
         self._timeout = timeout_seconds
         self._parallel_reads = parallel_reads
+        self._native_cache_reads = bool(os.environ.get("TEMPORALSTORE_NATIVE_CACHE_READER"))
         self._preserve_insert_outcomes = preserve_insert_outcomes
         self._lookup_failure_cooldown = lookup_failure_cooldown_seconds
         self._lookup_cooldowns: dict[tuple[int, int, str | None], float] = {}
@@ -171,6 +174,273 @@ class TableClient:
         with self._route_state_lock:
             if self._topology is topology:
                 self._expires_at = 0.0
+
+    def routed_shared_feature_aggregate(self, request):
+        """Send compact projections to their owners and preserve result order."""
+        projection = request.WhichOneof("projection")
+        if projection == "windows":
+            keys = (request.windows.key,)
+        elif projection == "keys" and request.keys.keys:
+            keys = request.keys.keys
+        elif projection == "indexed" and request.indexed.keys:
+            keys = request.indexed.keys
+        else:
+            return None
+
+        deadline = monotonic() + self._timeout
+        topology = self._current_topology(deadline)
+        shard = topology.shard_for_key(keys[0])
+        remaining = islice(keys, 1, None)
+        for position, key in enumerate(remaining, 1):
+            owner = topology.shard_for_key(key)
+            if owner != shard:
+                owners = [shard] * position
+                owners.append(owner)
+                owners.extend(map(topology.shard_for_key, remaining))
+                return self._shared_aggregate_across_shards(request, projection, owners, topology, deadline)
+        routed = type(request)()
+        routed.CopyFrom(request)
+        routed.shard_id = shard.shard_id
+        routed.ClearField("load_version")
+        if shard.load_version:
+            routed.load_version = shard.load_version
+        try:
+            response = self._channel_for(shard, deadline).shared_feature_aggregate(
+                routed, timeout_seconds=_remaining_batch_timeout(deadline),
+            )
+        except RaftPrimaryUnavailable:
+            self._invalidate_route(topology)
+            return None
+        except grpc.RpcError as error:
+            if error.code() != grpc.StatusCode.UNAVAILABLE:
+                raise
+            self._invalidate_route(topology)
+            return None
+        if response is not None and (
+            response.status.code in _READ_ROUTE_ERRORS
+            or any(item.status.code in _READ_ROUTE_ERRORS for item in response.responses)
+        ):
+            self._invalidate_route(topology)
+            return None
+        return response
+
+    def _shared_aggregate_across_shards(self, request, projection, owners, topology, deadline):
+        groups = {}
+        if projection == "keys":
+            if not request.keys.HasField("window"):
+                return None
+            for position, owner in enumerate(owners):
+                groups.setdefault(owner, []).append((position, position, None))
+        else:
+            indexed = request.indexed
+            indexes = indexed.rows
+            if len(indexes) % 2:
+                return None
+            for offset in range(0, len(indexes), 2):
+                key, window = indexes[offset], indexes[offset + 1]
+                if key >= len(owners) or window >= len(indexed.windows):
+                    return None
+                groups.setdefault(owners[key], []).append((offset // 2, key, window))
+        if not groups:
+            return None
+
+        def project(shard, group):
+            part = type(request)(
+                shard_id=shard.shard_id, aggregator=request.aggregator,
+                protobuf_values=request.protobuf_values,
+            )
+            if "packed_reply" in request.DESCRIPTOR.fields_by_name:
+                part.packed_reply = request.packed_reply
+            if shard.load_version:
+                part.load_version = shard.load_version
+            if projection == "keys":
+                part.keys.keys.extend(request.keys.keys[key] for _, key, _ in group)
+                part.keys.window.CopyFrom(request.keys.window)
+            else:
+                remap_keys = {}
+                remap_windows = {}
+                for _, key, window in group:
+                    part.indexed.rows.append(remap_keys.setdefault(key, len(remap_keys)))
+                    part.indexed.rows.append(remap_windows.setdefault(window, len(remap_windows)))
+                part.indexed.keys.extend(request.indexed.keys[key] for key in remap_keys)
+                part.indexed.windows.extend(request.indexed.windows[window] for window in remap_windows)
+            return part
+
+        ordered = [None] * sum(map(len, groups.values()))
+        pending = iter(groups.items())
+        width = _MAX_INFLIGHT_READ_SHARDS if self._parallel_reads else 1
+        while window := list(islice(pending, width)):
+            calls = []
+            try:
+                for shard, group in window:
+                    part = project(shard, group)
+                    channel = self._channel_for(shard, deadline)
+                    call = channel._start_shared_aggregate(part, _remaining_batch_timeout(deadline))
+                    if call is None:
+                        return None
+                    calls.append((group, channel, part, call))
+                for group, channel, part, call in calls:
+                    try:
+                        response = call.result()
+                    except grpc.RpcError as error:
+                        channel._shared_aggregate_refusal(part, error)
+                        return None
+                    if (response.status.code in _READ_ROUTE_ERRORS
+                            or any(row.status.code in _READ_ROUTE_ERRORS for row in response.responses)):
+                        self._invalidate_route(topology)
+                        return None
+                    if not response.status.ok:
+                        return response
+                    values = getattr(response, "aggregate_values", ())
+                    if values and (response.responses or response.HasField("acknowledged_count")):
+                        raise MetadataError("invalid_batch", "invalid packed aggregate values")
+                    rows = values or response.responses
+                    if len(rows) != len(group):
+                        raise MetadataError("invalid_batch", "datanode returned the wrong response count")
+                    for (position, _, _), row in zip(group, rows):
+                        ordered[position] = row
+            except RaftPrimaryUnavailable:
+                self._invalidate_route(topology)
+                return None
+            except grpc.RpcError as error:
+                if error.code() != grpc.StatusCode.UNAVAILABLE:
+                    raise
+                self._invalidate_route(topology)
+                return None
+            finally:
+                for _, _, _, call in calls:
+                    call.cancel()
+        status = pb.Status(ok=True)
+        if all(type(row) is int for row in ordered):
+            return pb.BatchExecuteResponse(status=status, aggregate_values=ordered)
+        return pb.BatchExecuteResponse(status=status, responses=[
+            pb.CommandResponse(status=status, integer=row, count=max(0, row),
+                               result_kind=pb.COMMAND_RESULT_KIND_AGGREGATE)
+            if type(row) is int else row
+            for row in ordered
+        ])
+
+    def read_string_chunks_into(self, commands, destinations, *, grouped=False):
+        """Read into caller-owned buffers using one stream per shard."""
+        if not commands:
+            return []
+        deadline = monotonic() + self._timeout
+        topology = self._current_topology(deadline)
+        shard = self._shard_for_command(topology, commands[0])
+        try:
+            for index, command in enumerate(islice(commands, 1, None), 1):
+                owner = self._shard_for_command(topology, command)
+                if owner != shard:
+                    return self._read_string_chunk_shards(
+                        topology, commands, destinations, index, shard, owner, deadline, grouped,
+                    )
+            channel = self._channel_for(shard, deadline)
+            if self._native_cache_reads and channel._native_cache_read is not None:
+                buffers = chain.from_iterable(destinations) if grouped else destinations
+                if nonoverlapping_destinations(buffers):
+                    result = channel._native_cache_read.read(
+                        shard.shard_id, commands, destinations, shard.load_version, deadline, grouped=grouped,
+                    )
+                    if result is not None:
+                        return result
+            return channel.read_string_chunks_into(
+                shard.shard_id, commands, destinations, load_version=shard.load_version,
+                timeout_seconds=_remaining_batch_timeout(deadline), grouped=grouped,
+            )
+        except RaftPrimaryUnavailable:
+            self._invalidate_route(topology)
+            return None
+        except grpc.RpcError as error:
+            if error.code() != grpc.StatusCode.UNAVAILABLE:
+                raise
+            self._invalidate_route(topology)
+            return None
+        except MetadataError as error:
+            if error.code not in _READ_ROUTE_ERRORS:
+                raise
+            self._invalidate_route(topology)
+            return None
+
+    def _read_string_chunk_shards(
+        self, topology, commands, destinations, split, first_shard, next_shard, deadline, grouped,
+    ):
+        # Owners may be drained in a different order from the caller's rows.
+        # Preserve the ordinary read path for destination buffers that alias.
+        buffers = chain.from_iterable(destinations) if grouped else destinations
+        if not nonoverlapping_destinations(buffers):
+            return None
+
+        owners = chain(
+            (first_shard for _ in range(split)), (next_shard,),
+            (self._shard_for_command(topology, command) for command in islice(commands, split + 1, None)),
+        )
+        groups = {}
+        offset = 0
+        for owner, command, destination in zip(owners, commands, destinations, strict=True):
+            end = offset + (len(destination) if grouped else 1)
+            groups.setdefault(owner, []).append((command, destination, offset, end))
+            offset = end
+
+        if self._native_cache_reads:
+            result = self._read_native_chunk_shards(groups, offset, deadline, grouped)
+            if result is not None:
+                return result
+        hits = [False] * offset
+        pending = iter(groups.items())
+        width = _MAX_INFLIGHT_READ_SHARDS if self._parallel_reads else 1
+        while window := list(islice(pending, width)):
+            with ExitStack() as inflight:
+                streams = []
+                for shard, rows in window:
+                    channel = self._channel_for(shard, deadline)
+                    replies = channel._start_string_chunks(
+                        shard.shard_id, (row[0] for row in rows),
+                        shard.load_version, _remaining_batch_timeout(deadline),
+                    )
+                    if replies is None:
+                        return None
+                    inflight.callback(replies.cancel)
+                    streams.append((channel, replies, rows))
+                for channel, replies, rows in streams:
+                    result = channel._copy_string_chunks(
+                        replies, [row[1] for row in rows], grouped=grouped,
+                    )
+                    if result is None:
+                        return None
+                    local = 0
+                    for _, _, start, end in rows:
+                        following = local + end - start
+                        hits[start:end] = result[local:following]
+                        local = following
+        return hits
+
+    def _read_native_chunk_shards(self, groups, count, deadline, grouped):
+        channels = {shard: self._channel_for(shard, deadline)._native_cache_read for shard in groups}
+        if None in channels.values() or len(set(channels.values())) != len(channels):
+            # A native reader serializes calls on its connection. Let gRPC
+            # multiplex streams when several logical shards share an endpoint.
+            return None
+
+        def read_shard(shard, rows):
+            return channels[shard].read(
+                shard.shard_id, [row[0] for row in rows], [row[1] for row in rows],
+                shard.load_version, deadline, grouped=grouped,
+            )
+
+        hits = [False] * count
+        pending = iter(groups.items())
+        width = _MAX_INFLIGHT_READ_SHARDS if self._parallel_reads else 1
+        while window := list(islice(pending, width)):
+            results = read_window(window, read_shard, parallel=self._parallel_reads)
+            for (_, rows), result in zip(window, results):
+                if result is None:
+                    return None
+                local = 0
+                for _, _, start, end in rows:
+                    following = local + end - start
+                    hits[start:end] = result[local:following]
+                    local = following
+        return hits
 
     def execute(self, command: pb.Command) -> pb.ExecuteResponse:
         is_read = command.WhichOneof("kind") in _PARALLEL_READ_KINDS
@@ -555,9 +825,11 @@ class TableClient:
                             yield group, _undispatched_reads(group)
                         continue
                 try:
-                    response = channels[shard].batch_execute(
+                    channel = channels[shard]
+                    checked_cache = recoverable_inserts and getattr(channel, "_negotiated_cache", None) is not None
+                    response = channel.batch_execute(
                         shard.shard_id, (command for _, command in group),
-                        load_version=shard.load_version or None,
+                        load_version=shard.load_version if checked_cache else (shard.load_version or None),
                         **options,
                     )
                 except grpc.RpcError as error:
