@@ -687,7 +687,9 @@ class TableFeastClient(TemporalStoreClient):
     def _write_timestamp_rows(self, fields, timestamp_field, rows, ttl_ms, *, interleaved):
         hash_write = getattr(temporalstore_sdk, "HashWrite", None)
         compact_counts = getattr(type(self._table), "batch_timestamp_counts", None)
-        if (hash_write is not None and (len(fields) >= 4 or compact_counts is not None)
+        if (hash_write is not None
+                and (len(fields) >= 4 or compact_counts is not None
+                     or isinstance(self._table, _DirectGrpcCommands))
                 and "load_version" in pb.HashBatchTimestampRequest.DESCRIPTOR.fields_by_name):
             template = pb.HashBatchTimestampRequest(
                 fields=fields, timestamp_field=timestamp_field, ttl_ms=ttl_ms,
