@@ -33,12 +33,12 @@ from __future__ import annotations
 # quietly issuing an unbounded number of requests.
 MEM0_BATCH_LIMIT = 1000
 
+import http.client
 import json
 import os
+import threading
 from typing import Any, Optional
-from urllib.error import HTTPError
-from urllib.parse import quote
-from urllib.request import Request, urlopen
+from urllib.parse import quote, urlsplit
 
 Json = dict[str, Any]
 
@@ -55,6 +55,64 @@ def _resolve_api_key(api_key: Optional[str]) -> Optional[str]:
     return api_key or os.environ.get("TEMPORALSTORE_API_KEY") or None
 
 
+# One connection per endpoint, kept open between calls.
+#
+# `urlopen` cannot reuse a connection: it opens one per request and closes it, so a client making
+# N calls pays N TCP handshakes. Measured against a local server, ten calls were ten accepts.
+# `http.client` speaks keep-alive, so the same connection carries the next request.
+#
+# Keyed by the endpoint rather than held on the client, because the module-level helpers below
+# are called with a base_url rather than from an instance, and two clients on one endpoint should
+# share. Guarded by a lock: a connection cannot carry two requests at once.
+_CONNECTIONS: dict[tuple[str, str, Optional[int], float], http.client.HTTPConnection] = {}
+_CONNECTIONS_LOCK = threading.Lock()
+
+# Raised when a pooled connection turns out to be one the server has already closed. The request
+# has not been delivered in that case, so it is safe to send it again on a fresh connection.
+_STALE = (
+    http.client.BadStatusLine,
+    http.client.CannotSendRequest,
+    http.client.RemoteDisconnected,
+    http.client.ResponseNotReady,
+    ConnectionError,
+)
+
+
+def _connection_key(base_url: str, timeout: float) -> tuple[str, str, Optional[int], float]:
+    parts = urlsplit(base_url)
+    return (parts.scheme or "http", parts.hostname or "127.0.0.1", parts.port, timeout)
+
+
+def _open_connection(key: tuple[str, str, Optional[int], float]) -> http.client.HTTPConnection:
+    scheme, host, port, timeout = key
+    if scheme == "https":
+        return http.client.HTTPSConnection(host, port, timeout=timeout)
+    return http.client.HTTPConnection(host, port, timeout=timeout)
+
+
+def _release(key: tuple[str, str, Optional[int], float],
+             connection: http.client.HTTPConnection) -> None:
+    with _CONNECTIONS_LOCK:
+        if _CONNECTIONS.get(key) is connection:
+            del _CONNECTIONS[key]
+    try:
+        connection.close()
+    except Exception:
+        pass
+
+
+def close_connections() -> None:
+    """Closes every pooled connection. Called by tests, and usable at shutdown."""
+    with _CONNECTIONS_LOCK:
+        connections = list(_CONNECTIONS.values())
+        _CONNECTIONS.clear()
+    for connection in connections:
+        try:
+            connection.close()
+        except Exception:
+            pass
+
+
 def _request_json(base_url: str, api_key: Optional[str], method: str, path: str,
                   body: Optional[Json], timeout: float) -> Json:
     data = json.dumps(body, separators=(",", ":")).encode("utf-8") if body is not None else None
@@ -63,15 +121,48 @@ def _request_json(base_url: str, api_key: Optional[str], method: str, path: str,
         headers["Content-Type"] = "application/json"
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    request = Request(base_url + path, data=data, headers=headers, method=method)
-    try:
-        with urlopen(request, timeout=timeout) as response:
+
+    key = _connection_key(base_url, timeout)
+    request_path = urlsplit(base_url).path.rstrip("/") + path
+    for attempt in (0, 1):
+        with _CONNECTIONS_LOCK:
+            connection = _CONNECTIONS.pop(key, None)
+        if connection is None:
+            connection = _open_connection(key)
+        try:
+            connection.request(method, request_path, body=data, headers=headers)
+            response = connection.getresponse()
+            status = response.status
+            # Read to the end before reusing: an unread body leaves the connection mid-message.
             raw = response.read()
-    except HTTPError as error:
-        raw = error.read()
-        if error.code != 404:
-            raise RuntimeError(f"{method} {path} failed: HTTP {error.code}: {raw[:256]!r}") from error
-    return json.loads(raw) if raw else {}
+        except _STALE:
+            _release(key, connection)
+            if attempt == 0:
+                # The request was never delivered, so sending it again is not a replay.
+                continue
+            raise
+        except Exception:
+            _release(key, connection)
+            raise
+
+        if response.will_close:
+            _release(key, connection)
+        else:
+            with _CONNECTIONS_LOCK:
+                existing = _CONNECTIONS.get(key)
+                if existing is None:
+                    _CONNECTIONS[key] = connection
+                else:
+                    connection.close()
+
+        if status >= 400 and status != 404:
+            raise RuntimeError(f"{method} {path} failed: HTTP {status}: {raw[:256]!r}")
+        if 300 <= status < 400:
+            # `urlopen` used to follow these. Nothing in this API answers a redirect, and the
+            # Rust client already refuses them outright, so this reports rather than chases one.
+            raise RuntimeError(f"{method} {path} failed: HTTP {status}: {raw[:256]!r}")
+        return json.loads(raw) if raw else {}
+    raise RuntimeError(f"{method} {path} failed: no response")
 
 
 def _post_json(base_url: str, api_key: Optional[str], path: str, body: Json,
