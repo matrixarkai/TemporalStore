@@ -1353,7 +1353,7 @@ pub(crate) fn encode_binary_frame_with_streaming(
         }
         let parts = prepared.parts;
         if indexed {
-            indexed::encode(record, &parts, out)?;
+            indexed::encode(record, &parts, out, stream_large_records)?;
             crate::log_framing::frame_binary_body_in_place(COMPRESSED_RAW_PAYLOAD_MARKER, out);
             return Ok(0);
         }
