@@ -7,6 +7,9 @@ pub mod v1 {
 
 pub(crate) use batch_response_codec::BatchResponseCodec;
 mod batch_response_codec;
+mod segmented_string_response;
+#[doc(hidden)]
+pub use segmented_string_response::SegmentedStringReads;
 
 use std::sync::Arc;
 
@@ -494,10 +497,50 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
         Ok(Response::new(reply.unwrap_or_else(|| types_batch_response_to_sdk(response))))
     }
 
+    async fn batch_insert_cache_stream(
+        &self,
+        request: Request<tonic::Streaming<v1::BatchExecuteRequest>>,
+    ) -> Result<Response<v1::BatchExecuteResponse>, TonicStatus> {
+        use prost::Message;
+        const MAX_BATCH_BYTES: usize = 40 * 1024 * 1024;
+        const MAX_STREAM_COMMANDS: usize = 256;
+
+        let mut stream = request.into_inner();
+        let mut part = stream.message().await?
+            .ok_or_else(|| TonicStatus::invalid_argument("cache insert stream is empty"))?;
+        let (shard_id, trace_id, load_version) = (part.shard_id, part.trace_id, part.load_version);
+        let mut encoded_bytes = 0;
+        let mut commands = Vec::new();
+        loop {
+            if (part.shard_id, part.trace_id, part.load_version)
+                != (shard_id, trace_id, load_version)
+            {
+                return Err(TonicStatus::invalid_argument("cache insert stream routing changed"));
+            }
+            if !matches!(part.commands.as_slice(), [v1::Command {
+                kind: Some(v1::command::Kind::StringSetConditional(command)),
+            }] if command.condition == v1::StringSetCondition::IfNotExists as i32) {
+                return Err(TonicStatus::invalid_argument("expected one conditional cache insert"));
+            }
+            encoded_bytes += part.encoded_len();
+            if encoded_bytes > MAX_BATCH_BYTES || commands.len() == MAX_STREAM_COMMANDS {
+                return Err(TonicStatus::resource_exhausted("cache insert stream is too large"));
+            }
+            commands.append(&mut part.commands);
+            let Some(next) = stream.message().await? else { break };
+            part = next;
+        }
+        self.execute_batch(
+            v1::BatchExecuteRequest { shard_id, trace_id, load_version, commands },
+            load_version,
+        ).await
+    }
+
     async fn batch_read_strings(
         &self,
         request: Request<v1::BatchExecuteRequest>,
     ) -> Result<Response<v1::RetainedStringBatchResponse>, TonicStatus> {
+        let segmented = request.extensions().get::<segmented_string_response::SegmentedLimit>().copied();
         let request = request.into_inner();
         let load_version = request.load_version;
         let request = sdk_batch_request_to_types(request)?;
@@ -527,10 +570,16 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
                 value: value.unwrap_or_default(),
             }
         }).collect();
-        Ok(Response::new(v1::RetainedStringBatchResponse {
+        let mut reply = Response::new(v1::RetainedStringBatchResponse {
             status: Some(types_status_to_sdk(response.status)),
             responses,
-        }))
+        });
+        if let Some(limit) = segmented {
+            if let Some(body) = segmented_string_response::encode(reply.get_ref(), limit) {
+                reply.extensions_mut().insert(body);
+            }
+        }
+        Ok(reply)
     }
 
     async fn batch_hash_multi_get(
