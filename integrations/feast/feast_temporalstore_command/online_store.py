@@ -314,6 +314,24 @@ def _view_projection(view_name: str, features: Tuple[str, ...]):
     return _cached_view_projection.__wrapped__(view_name, features)
 
 
+def _group_projection(views):
+    projection = []
+    indexes = {}
+    layouts = []
+    for view_name, features in views:
+        fields = [_feature_field(view_name, name) for name in features] + [_ts_field(view_name)]
+        positions = []
+        for field in fields:
+            position = indexes.get(field)
+            if position is None:
+                position = len(projection)
+                indexes[field] = position
+                projection.append(field)
+            positions.append(position)
+        layouts.append(positions)
+    return projection, layouts
+
+
 _INT64_ENTITY_VALUE = struct.Struct("<q")
 
 
@@ -332,6 +350,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
 
     _client: Optional[TemporalStoreClient] = None
     _client_signature: Optional[Tuple[Any, ...]] = None
+    _last_group_projection = None
 
     # -- plumbing ------------------------------------------------------------
 
@@ -1454,24 +1473,24 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
 
         for identity, specs in groups.items():
             hash_keys = list(identity)
-            projection: List[str] = []
-            projection_index: Dict[str, int] = {}
-            layouts: List[Tuple[List[str], List[int]]] = []
-            for table, requested_features, *_rest in specs:
-                view_name = self._view_name(table, config)
-                fields = [
-                    _feature_field(view_name, name) for name in requested_features
-                ] + [_ts_field(view_name)]
-                positions = []
-                for field in fields:
-                    position = projection_index.get(field)
-                    if position is None:
-                        position = len(projection)
-                        projection_index[field] = position
-                        projection.append(field)
-                    positions.append(position)
-                layouts.append((requested_features, positions))
-
+            views = [
+                (self._view_name(table, config), features)
+                for table, features, _, _ in specs
+            ]
+            cached = self._last_group_projection
+            signature = tuple((name, tuple(features)) for name, features in views) if len(views) <= 8 else None
+            if signature is not None and cached is not None and signature == cached[0]:
+                projection = list(cached[1])
+                positions = [list(layout) for layout in cached[2]]
+            else:
+                projection, positions = _group_projection(views)
+                # Keep only the most recent bounded layout. Keys and destinations belong
+                # to this request, and callers may mutate the returned lists.
+                if signature is not None and all(_cacheable_view_projection(*view) for view in views):
+                    self._last_group_projection = (
+                        signature, tuple(projection), tuple(map(tuple, positions)),
+                    )
+            layouts = [(spec[1], layout) for spec, layout in zip(specs, positions)]
             yield hash_keys, projection, specs, layouts
 
     @staticmethod

@@ -2397,6 +2397,24 @@ class OnlineStoreTest(unittest.TestCase):
         )
         self.assertIsNot(restored[0][1]["trips"], restored[300][1]["trips"])
 
+    def test_grouped_projection_cache_leaves_keys_and_mutable_layouts_with_each_request(self):
+        refs = [(self.view, ["trips", "trips"]), (self.view, ["other", "trips"])]
+        with mock.patch.object(self.store, "_read_entity_plan", side_effect=[
+            (["first"], [[0, 1]], 2), (["second"], [[0]], 1),
+        ]):
+            first, = self.store._grouped_read_plans(self.config, refs, {}, {})
+            first[1].clear()
+            first[3][0][1].clear()
+            with mock.patch("feast_temporalstore_command.online_store._group_projection",
+                            side_effect=AssertionError("expected layout cache hit")):
+                second, = self.store._grouped_read_plans(self.config, refs, {}, {})
+
+        keys, fields, specs, layouts = second
+        self.assertEqual(keys, ["second"])
+        self.assertEqual(fields, ["stats:trips", "_ts:stats", "stats:other"])
+        self.assertEqual(layouts, [(["trips", "trips"], [0, 0, 1]), (["other", "trips"], [2, 0, 1])])
+        self.assertEqual([(spec[2], spec[3]) for spec in specs], [([[0]], 1), ([[0]], 1)])
+
     def test_int64_read_plan_matches_feast_keys_and_duplicate_order(self):
         from types import SimpleNamespace
         from feast import utils
