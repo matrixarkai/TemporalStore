@@ -248,7 +248,7 @@ to configure these independently; enabling latest-value serving does not enable 
 | Expire entity state | Set `key_ttl_seconds`; rejected stale rows do not refresh expiry on the conditional TTL route. |
 | Retain feature history | Enable `write_feature_history`; this adds writes and uses a different path from latest-only materialization. |
 | Enumerate keys during teardown | Enable `track_keys_for_teardown` before materializing; without tracking, teardown cannot enumerate existing rows. |
-| Reduce serialization for mostly stale batches | Keep `adaptive_timestamp_prefetch: true`; a per-thread routing hint can add a fresh timestamp pre-read, while eligible survivors still use server-side conditional writes. |
+| Reduce serialization for stale batches | Keep `adaptive_timestamp_prefetch: true`. The client can pre-read timestamps after a mostly stale batch or after observing at least half stale rows followed by a batch with wide values. Eligible survivors still use server-side conditional writes. |
 
 History, tracking, mixed layouts, and older-node fallbacks can use a separate
 timestamp-read and write sequence. That fallback is not an atomic conditional
