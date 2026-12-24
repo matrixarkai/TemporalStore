@@ -328,7 +328,19 @@ mod probe {
             engine
         };
         let block_cache = (source == ReadSource::BlockCache).then(|| {
-            let cache = crate::block_store::block_cache::BlockCache::for_test(&dir.path().join("slab-cache"));
+            use crate::block_store::block_cache::{BlockCache, BlockCacheConfig};
+
+            // The cache splits its budget into 256 segments. Leave enough room
+            // for every wide fixture record even if they all land in one segment.
+            let cache = BlockCache::open(&BlockCacheConfig {
+                enabled: true,
+                memory_bytes: 2 << 30,
+                pmem_bytes: 0,
+                ssd_bytes: 0,
+                dir: dir.path().join("slab-cache"),
+            })
+            .expect("open the raw record cache")
+            .expect("enable the raw record cache");
             assert!(engine.block_store.attach_block_cache(cache.clone()));
             cache
         });
@@ -352,8 +364,13 @@ mod probe {
                     assert!(!crate::wal_record::is_wal_resident(address.block_slab_id()));
                     assert!(address.length() >= width as u64);
                     assert!(!engine.cache.peek(&cache_key));
-                    if block_cache.is_some() {
+                    if let Some(cache) = &block_cache {
                         engine.block_store.read_block_cached(1, &address).expect("seed the raw record cache");
+                        let key = crate::block_store::block_cache::BlockCache::key(
+                            engine.block_store.store_id(), 1, address.block_slab_id(),
+                            address.offset(), address.length(),
+                        );
+                        assert!(cache.contains(&key), "the seeded record must fit its segment");
                     }
                 }
             });
