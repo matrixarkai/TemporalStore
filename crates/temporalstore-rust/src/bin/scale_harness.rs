@@ -17,6 +17,7 @@ use temporalstore_rust::types::{
 };
 use temporalstore_snapshot::object_store::{
     AppendBlobReceipt, FileObjectStore, MatrixObjectHttpStore, ObjectStore, ObjectStoreError,
+    ObservedAppendBlob,
 };
 
 #[derive(Debug, Clone)]
@@ -661,6 +662,21 @@ impl ObjectStore for ScaleObjectStore {
         match self {
             Self::File(store) => store.compare_and_swap(key, expected, new).await,
             Self::MatrixObject(store) => store.compare_and_swap(key, expected, new).await,
+        }
+    }
+
+    // The default forwards to `append_blob` (already forwarded above), so this still appends --
+    // it just reports `proof: None` always, losing `NetworkedMatrixObject`'s real original-
+    // publication proof whenever this enum wraps one. Forwarded so the MatrixObject-backed case
+    // reports that evidence instead of discarding it.
+    async fn append_blob_with_proof(
+        &self,
+        key: &str,
+        bytes: Bytes,
+    ) -> Result<ObservedAppendBlob, ObjectStoreError> {
+        match self {
+            Self::File(store) => store.append_blob_with_proof(key, bytes).await,
+            Self::MatrixObject(store) => store.append_blob_with_proof(key, bytes).await,
         }
     }
 

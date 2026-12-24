@@ -57,17 +57,6 @@ TemporalStore places each model and parallel layout in a table and stores
 each KV chunk as one binary value. The table owns placement, expiry, and
 replication. Workers using the same model and layout reuse a shared table.
 
-Rust callers using the datanode gRPC client can call
-`temporalstore_rust::sdk::upload_cache_rows` with the shard and load version from
-the existing routing metadata. The helper sends one negotiated write RPC per
-shard and supplies missing values on that stream. Values are passed as
-`bytes::Bytes`, so slicing a value into upload fragments shares its buffer.
-
-Dedicated KV-cache datanodes can opt into larger
-[gRPC receive windows](integrations/lmcache/README.md#grpc-receive-windows-for-large-uploads)
-for batch writes. The datanode advertises a 16 MiB HTTP/2 stream window and a
-32 MiB connection window when `TS_GRPC_LARGE_RECEIVE_WINDOWS=1` is set at startup.
-
 For large async KV uploads with WAL compression enabled, set
 `TS_WAL_STREAM_LARGE_RECORDS=1` and `TS_WAL_STREAM_PARALLEL_COMPRESSION=1`
 on the datanode to opt into parallel compression. One shared pool uses up
@@ -76,11 +65,6 @@ the node compresses inline. The binary WAL format and shard durability
 policy are unchanged. Set `TS_WAL_INDEXED_PARALLEL_COMPRESSION=1` as well
 to use four workers when an isolated large async upload qualifies for
 indexed WAL compression.
-
-`TS_WAL_PACKED_BF16_EXPERIMENT=1` enables experimental lossless packing for
-qualifying large async WAL writes with compression and record streaming enabled.
-The writer defaults to off. Upgrade every WAL reader and recovery tool before
-enabling it. Keep those readers deployed while any packed WAL records are retained.
 
 For large async writes to a local WAL on 64-bit Linux, set
 `TS_WAL_PREFETCH_TAIL=1` to warm reserved WAL pages in the background.
@@ -239,6 +223,12 @@ feast serve
 TS_FEAST_UPSTREAM=127.0.0.1:6566 TS_FEAST_GATEWAY_BIND=127.0.0.1:17103 \
   cargo run --locked --release -p temporalstore-feast-gateway
 ```
+
+For repeated event timestamps, use `feast-temporalstore serve` in the Feast
+repository after installing the TemporalStore Feast integration. It runs
+Feast's standard server with a bounded per-response cache for formatted
+timestamps. The HTTP routes, authentication, and JSON schemas follow the
+installed Feast release.
 
 Call the standard Feast paths at the gateway using the usual Feast schema.
 

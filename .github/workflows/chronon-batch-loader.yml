@@ -1,0 +1,79 @@
+name: Chronon batch loader
+
+# The standalone batch loader for Chronon upload tables (integrations/chronon/chronon-batch-loader).
+# Two jobs, split the same way the KVStore adapter's are: a cheap one on every pull request, and a
+# live one that starts a real node, which is manual only.
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Compiles the module, generates the gRPC client from proto/temporalstore/v1/temporalstore.proto,
+  # and runs the tests that need no node. The tests that start a real node are CANCELLED (not
+  # failed) when TEMPORALSTORE_BIN_DIR is unset, which is the case here, so this job costs minutes,
+  # not a Rust build.
+  chronon-batch-loader:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: integrations/chronon/chronon-batch-loader
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: sbt
+          cache-dependency-path: |
+            integrations/chronon/chronon-batch-loader/build.sbt
+            integrations/chronon/chronon-batch-loader/project/plugins.sbt
+            integrations/chronon/chronon-batch-loader/project/build.properties
+
+      - name: Set up sbt
+        uses: sbt/setup-sbt@v1
+
+      - name: Compile and run the offline tests
+        run: sbt -batch test
+
+  # The same module against a real node. Manual only (Actions -> Chronon batch loader -> Run
+  # workflow): it builds three release binaries, so it must not gate every pull request.
+  chronon-batch-loader-live:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.89.0 --profile minimal --no-self-update && rustup default 1.89.0
+
+      - name: Build the node binaries
+        run: |
+          cargo build --locked --release -p temporalstore-rust \
+            --bin matrixark_rust_metaserver --bin matrixark_rust_datanode --bin matrixark_rust_service_proxy
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up sbt
+        uses: sbt/setup-sbt@v1
+
+      - name: Run the loader tests against a live node
+        working-directory: integrations/chronon/chronon-batch-loader
+        env:
+          TEMPORALSTORE_BIN_DIR: ${{ github.workspace }}/target/release
+        run: sbt -batch test

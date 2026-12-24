@@ -995,3 +995,110 @@ fn client_opens_table_from_metaserver_topology() {
     assert!((10..14).contains(&routed));
 }
 
+#[test]
+fn a_rank_batch_across_shards_is_sent_per_owning_shard_and_answered_in_request_order() {
+    use crate::types::{
+        RankedCells, WindowReduceRankBatchItem, WindowReduceRankSpec, WindowReduceScore, WindowReduceWindow,
+    };
+    use std::sync::{Arc, Mutex};
+    // What each shard was asked: (shard, the keys of the batch it received).
+    let asked_log: Arc<Mutex<Vec<(u64, Vec<String>)>>> = Arc::new(Mutex::new(Vec::new()));
+    let server_addr = free_local_addr();
+    let proxy_addr = free_local_addr();
+    let asked_by_server = asked_log.clone();
+    let server_addr_for_listener = server_addr.clone();
+    std::thread::spawn(move || {
+        serve(&server_addr_for_listener, move |request| match (request.method.as_str(), request.path.as_str()) {
+            ("POST", "/execute") => {
+                let req = parse_json::<ExecuteRequest>(&request.body).unwrap();
+                let Command::WindowReduceRankBatch { queries } = req.command else {
+                    panic!("expected a rank batch");
+                };
+                asked_by_server.lock().unwrap().push((req.shard_id, queries.iter().map(|q| q.key.clone()).collect()));
+                // `samples` is the number after the `q` in the key; `keys` is the shard that answered.
+                let rankings = queries
+                    .iter()
+                    .map(|query| RankedCells {
+                        samples: query.key.rsplit('q').next().unwrap().parse().unwrap(),
+                        keys: req.shard_id as usize,
+                        ..Default::default()
+                    })
+                    .collect();
+                json_response(
+                    200,
+                    &ExecuteResponse {
+                        status: Status::ok(),
+                        response: CommandResponse::WindowReduceRankings { rankings },
+                    },
+                )
+            }
+            _ => json_response(404, &Status::error("not_found", "not found")),
+        })
+        .unwrap();
+    });
+    let server_addr_for_proxy = server_addr.clone();
+    let proxy_addr_for_listener = proxy_addr.clone();
+    std::thread::spawn(move || {
+        serve(&proxy_addr_for_listener, move |request| {
+            if request.method == "GET" {
+                if let Some(shard_id) = request.path.strip_prefix("/shards/").and_then(|id| id.parse::<u64>().ok()) {
+                    // Every other field of a shard location has a default, so only the two that name it are given.
+                    return json_response(
+                        200,
+                        &serde_json::json!({
+                            "status": Status::ok(),
+                            "location": { "shard_id": shard_id, "server_addr": server_addr_for_proxy.clone() },
+                        }),
+                    );
+                }
+            }
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/execute") => {
+                    let req = parse_json::<ExecuteRequest>(&request.body).unwrap();
+                    let resp: ExecuteResponse = post_json(&server_addr_for_proxy, "/execute", &req).unwrap();
+                    json_response(200, &resp)
+                }
+                _ => json_response(404, &Status::error("not_found", "not found")),
+            }
+        })
+        .unwrap();
+    });
+    wait_for_http(&proxy_addr);
+
+    let client = TemporalStoreClient::with_options(ClientOptions {
+        proxy_addr: proxy_addr.clone(),
+        max_retries: 1,
+        ..ClientOptions::default()
+    });
+    let table = client.open_table("ns", "ranked", TableOptions { shard_count: 2, first_shard_id: 100, ..TableOptions::default() });
+    let key_on = |shard: u64, index: usize| -> String {
+        (0..).map(|n| format!("cells{n}q{index}")).find(|key| table.shard_id_for_key(key) == shard).unwrap()
+    };
+    // Queries alternate between the two shards, so the answer order cannot be the order the shards were visited.
+    let keys: Vec<String> = (0..6).map(|i| key_on(100 + (i as u64 % 2), i)).collect();
+    let spec = WindowReduceRankSpec::new(WindowReduceWindow::LastN { n: 4 }, WindowReduceScore::Time, 3);
+    let queries: Vec<_> =
+        keys.iter().map(|key| WindowReduceRankBatchItem { key: key.clone(), spec: spec.clone() }).collect();
+
+    let rankings = table.window_reduce_rank_batch(queries).unwrap();
+    assert_eq!(rankings.len(), 6);
+    for (index, ranked) in rankings.iter().enumerate() {
+        assert_eq!(ranked.samples, index, "answer {index} is out of request order");
+        assert_eq!(ranked.keys as u64, 100 + (index as u64 % 2), "query {index} went to a shard that does not own its key");
+    }
+    let asked = asked_log.lock().unwrap().clone();
+    assert_eq!(asked.len(), 2, "one request per owning shard: {asked:?}");
+    for (shard, sent) in &asked {
+        assert_eq!(sent.len(), 3, "each shard receives only its own three queries");
+        assert!(sent.iter().all(|key| table.shard_id_for_key(key) == *shard), "{shard}: {sent:?}");
+    }
+
+    // A batch whose keys all live on one shard still travels as one request.
+    let one_shard: Vec<_> = (6..9)
+        .map(|i| WindowReduceRankBatchItem { key: key_on(101, i), spec: spec.clone() })
+        .collect();
+    assert_eq!(table.window_reduce_rank_batch(one_shard).unwrap().len(), 3);
+    let log = asked_log.lock().unwrap();
+    assert_eq!(log.len(), 3, "a one-shard batch is one more request, not one per query: {log:?}");
+    assert_eq!((log[2].0, log[2].1.len()), (101, 3));
+}

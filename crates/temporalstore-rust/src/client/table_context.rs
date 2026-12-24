@@ -117,7 +117,7 @@ impl TemporalStoreTable {
         index_ref: ContextIndexRef,
     ) -> Result<String, ClientError> {
         match self
-            .execute(Command::ContextWriteIndexRef {
+            .execute(Command::ContextWriteIndexRef { time_bucket_ms: 0,
                 tenant_hash,
                 index_name: index_name.into(),
                 index_value_hash,
@@ -146,7 +146,7 @@ impl TemporalStoreTable {
         limit: Option<usize>,
     ) -> Result<Vec<ContextIndexRef>, ClientError> {
         match self
-            .execute(Command::ContextQueryIndex {
+            .execute(Command::ContextQueryIndex { time_bucket_ms: 0,
                 tenant_hash,
                 index_name: index_name.into(),
                 index_value_hash,

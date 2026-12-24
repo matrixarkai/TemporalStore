@@ -29,7 +29,6 @@ fn invoke(root: &Path, case: &str, phase: &str) {
         .env("TS_FALLBACK_BATCH_CLAIM_CASE", case)
         .env("TS_FALLBACK_BATCH_CLAIM_PHASE", phase)
         .env("TS_WAL_DATA_ONLY", "0")
-        .env("TS_WAL_LEGACY_RECOVERY", "0")
         .env("MATRIXARK_BULK_INGEST", if case == "bulk" && phase == "write" { "1" } else { "0" })
         .env_remove("RUST_TEST_NOCAPTURE")
         .env_remove("TS_TEST_STORE")

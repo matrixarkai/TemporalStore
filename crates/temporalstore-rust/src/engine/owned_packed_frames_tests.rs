@@ -50,6 +50,9 @@ fn physical_append_funnels_keep_shard_zero_separate_from_legacy() {
     engine.block_store.sync_durable().unwrap();
     drop(engine);
     let reopened = open(dir.path());
+    // An owned slab's descriptor is populated when its owning shard loads, not on open alone.
+    reopened.load_shard(0);
+    reopened.load_shard(9);
     let descriptors = reopened.block_store.slab_descriptors();
     for (shard_id, address, bytes) in written {
         let slab = descriptors.iter().find(|slab| slab.block_slab_id == address.block_slab_id()).unwrap();
@@ -86,6 +89,9 @@ fn timestamped_batch_append_uses_the_requested_shard_cursor() {
     engine.block_store.sync_durable().unwrap();
     drop(engine);
     let reopened = open(dir.path());
+    // An owned slab's descriptor is populated when its owning shard loads, not on open alone.
+    reopened.load_shard(0);
+    reopened.load_shard(9);
     let descriptors = reopened.block_store.slab_descriptors();
     for (shard_id, timestamp, address, points) in written {
         let slab = descriptors.iter().find(|slab| slab.block_slab_id == address.block_slab_id()).unwrap();

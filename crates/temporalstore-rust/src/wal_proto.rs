@@ -164,19 +164,6 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn compress_payload_to_buffer<C: zstd::zstd_safe::WriteBuf + ?Sized>(
-    encoded: &[u8],
-    out: &mut C,
-) -> Option<usize> {
-    RECORD_COMPRESSOR.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot.is_none() {
-            *slot = zstd::bulk::Compressor::new(COMPRESSION_LEVEL).ok();
-        }
-        slot.as_mut()?.compress_to_buffer(encoded, out).ok()
-    })
-}
-
 /// Compress `encoded` if it is worth compressing, returning None when it is not.
 ///
 /// None for a payload under the floor, and None when the compressed form is not actually smaller.
@@ -226,13 +213,7 @@ thread_local! {
 /// older than this -- do not, and neither do frames declaring more than the bound above. Those
 /// fall through to the decoder that shipped, so no record inflates differently than it used to and
 /// none can fail to inflate that would have succeeded.
-#[path = "wal_bf16.rs"]
-mod bf16;
-
 fn decompress_payload(framed: &[u8]) -> Result<Vec<u8>, String> {
-    if let Some(decoded) = indexed::decode_packed_record(framed) {
-        return decoded;
-    }
     if let Some(capacity) = declared_inflated_len(framed) {
         let reused = RECORD_DECOMPRESSOR.with(|cell| {
             let mut slot = cell.borrow_mut();
@@ -1361,17 +1342,6 @@ pub(crate) fn encode_binary_frame_with_streaming(
         let prepared = prepare(record)?;
         let compression = compress_records_enabled()
             && prepared.parts.len >= COMPRESSION_MIN_BYTES;
-        static PACKED_BF16: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if compression && stream_large_records
-            && crate::env_flag::startup_value(&PACKED_BF16, || {
-                crate::env_flag::env_bool("TS_WAL_PACKED_BF16_EXPERIMENT", false)
-            })
-        {
-            if let Some(start) = indexed::encode_packed(record, &prepared.parts, out)? {
-                crate::durability_metrics::record_scan("wal_packed_bf16", 1);
-                return Ok(start);
-            }
-        }
         let indexed = compression && indexed::eligible(record, prepared.parts.len);
         if !compression
             || (!indexed && prepared.parts.len >= 8 * 1024 * 1024
@@ -1383,9 +1353,21 @@ pub(crate) fn encode_binary_frame_with_streaming(
         }
         let parts = prepared.parts;
         if indexed {
-            indexed::encode(record, &parts, out, stream_large_records)?;
-            crate::log_framing::frame_binary_body_in_place(COMPRESSED_RAW_PAYLOAD_MARKER, out);
-            return Ok(0);
+            let frame_headroom = if stream_large_records && parts.len >= 8 * 1024 * 1024 {
+                crate::log_framing::MAX_BINARY_HEADER_BYTES + 1
+            } else {
+                0
+            };
+            let body_at = indexed::encode(record, &parts, out, frame_headroom, stream_large_records)?;
+            let start = if body_at == 0 {
+                crate::log_framing::frame_binary_body_in_place(COMPRESSED_RAW_PAYLOAD_MARKER, out);
+                0
+            } else {
+                crate::log_framing::frame_binary_body_with_headroom(
+                    COMPRESSED_RAW_PAYLOAD_MARKER, out, body_at,
+                )
+            };
+            return Ok(start);
         }
         if stream_large_records && parts.len >= 8 * 1024 * 1024
             && record.command.is_none() && !record.staged_blocks.is_empty()
@@ -1572,7 +1554,13 @@ fn compress_payload_into(encoded: &[u8], out: &mut Vec<u8>) -> bool {
     }
     reserve_encode_capacity(out, zstd::zstd_safe::compress_bound(encoded.len())
         + crate::log_framing::MAX_BINARY_HEADER_BYTES + 1);
-    compress_payload_to_buffer(encoded, out).is_some_and(|written| written < encoded.len())
+    RECORD_COMPRESSOR.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = zstd::bulk::Compressor::new(COMPRESSION_LEVEL).ok();
+        }
+        slot.as_mut()?.compress_to_buffer(encoded, out).ok()
+    }).is_some_and(|written| written < encoded.len())
 }
 
 #[cfg(test)]
@@ -2908,8 +2896,17 @@ mod tests {
             value: vec![1, 2],
             ttl_ms: 0,
         }));
-        assert!(record_parts(&record).is_err());
-        assert!(encode(&record).is_err());
+        let borrowing_error = record_parts(&record)
+            .err()
+            .expect("the borrowing encoder must reject zero TTL");
+        let owned_error = encode(&record).expect_err("the owned encoder must reject zero TTL");
+        let expected = crate::shared_store::command_protobuf_bytes(
+            record.command.as_ref().expect("the record has a command"),
+        )
+        .expect_err("the SDK command encoding must reject zero TTL")
+        .to_string();
+        assert_eq!(borrowing_error, expected);
+        assert_eq!(owned_error, expected);
     }
 
     /// And what it writes still decodes to the record that went in.

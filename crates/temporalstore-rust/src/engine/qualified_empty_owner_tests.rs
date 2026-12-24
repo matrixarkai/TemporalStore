@@ -34,7 +34,7 @@ fn actual_index_receipt(engine: &TemporalEngine, _key: &str, before: u64, wal: u
     let receipt = records.iter().find(|record| record.sequence == sequence)
         .expect("the stats coordinate must name an actual emitted IndexLog record");
     assert_eq!(receipt.applied_wal_sequence, Some(wal));
-    // A default-mode write's record carries no items (`command_index_record_is_foldable`); the
+    // A default-mode write's record carries no items (the empty per-write record); the
     // receipt's anchor is what names the write.
     sequence
 }
