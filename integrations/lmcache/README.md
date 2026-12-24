@@ -169,31 +169,25 @@ For tensor payloads, measure compression before setting
 `TS_BLOCK_STORE_COMPRESSION_ENABLED=false` on dedicated nodes. These flags
 apply to the cache, WAL, and block store respectively.
 
-With WAL compression enabled, set `TS_WAL_PARALLEL_COMPRESSION=1` to opt in
-to four-worker Zstd compression for large asynchronous string batches. The
-datanode has one shared compressor pool. If that pool is busy, the append
-uses serial compression. The WAL format and durability policy are unchanged.
-Measure CPU use and tail latency under concurrent shard load before enabling it.
-
 For [experimental packed BF16 WAL records](../../README.md#llm-kv-cache-with-lmcache-and-vllm),
 enable WAL compression with `TS_WAL_COMPRESS_RECORDS=1` and use async storage
 on the target shard. Cache and block-store compression can be tuned separately.
 
-For eligible async insert-if-absent strings of at least 256 KiB, the datanode
-defers payload copies until the WAL needs a command record. Data-only records
-reuse the payload already staged by the engine. Set
-`TS_WAL_DEFER_STRING_PAYLOAD=0` to disable deferral.
-
-Linux datanodes with a local WAL write eligible large async data-only frames
-directly from staged payload buffers by default. Set `KV_WAL_BORROWED_WRITE=0`
-to disable this path. It uses the existing WAL format. With WAL compression
-enabled, compressible batches still use the compressed frame encoder.
+Set `TS_WAL_DEFER_STRING_PAYLOAD=1` on an async datanode to defer copying
+large insert-if-absent string values until the WAL needs a command record.
+Data-only records reuse the payload already staged by the engine. The
+setting is off by default and applies to values of at least 1 MiB.
 
 Set `TS_WAL_STREAM_LARGE_RECORDS=1` on the datanode to compress eligible
 async data-only WAL records of at least 8 MiB from their staged value buffers.
 This avoids assembling a second uncompressed record before compression. The
 setting is off by default and preserves the existing WAL format. Indexed
 records continue to use the indexed encoder.
+
+Set `TS_WAL_STREAM_PARALLEL_COMPRESSION=1` with `TS_WAL_STREAM_LARGE_RECORDS=1` to allow
+the shared four-worker compressor when exactly one cache upload is active. If the
+shared compressor is busy or uploads overlap, compression stays on the calling
+thread. Parallel compression is off by default.
 
 A direct gRPC cache write can send up to 16 MiB of chunk payload in one
 batch to the owning shard, with up to 64 KiB reserved for command framing.

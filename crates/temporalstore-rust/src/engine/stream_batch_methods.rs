@@ -1455,7 +1455,7 @@ impl TemporalEngine {
             let wal_data_only = crate::wal::wal_data_only_enabled();
             static DEFER_STRING_WAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let defer_string_wal = crate::env_flag::startup_value(&DEFER_STRING_WAL, || {
-                crate::env_flag::env_bool("TS_WAL_DEFER_STRING_PAYLOAD", true)
+                crate::env_flag::env_bool("TS_WAL_DEFER_STRING_PAYLOAD", false)
             });
             #[cfg(test)]
             let defer_string_wal = defer_string_wal || DEFER_STRING_WAL_FOR_TEST.with(std::cell::Cell::get);
@@ -1667,7 +1667,7 @@ impl TemporalEngine {
                     Command::StringSetConditional {
                         key, value, ttl_ms, condition: StringSetCondition::IfNotExists,
                         return_old: false, keep_ttl,
-                    } if defer_string_wal && wal_data_only && config.async_storage && value.len() >= 256 * 1024
+                    } if defer_string_wal && wal_data_only && config.async_storage && value.len() >= 1024 * 1024
                         && (shard.expires_at_ms().is_empty() || associated_record_keys(key)
                             .iter().all(|key| !shard.expires_at_ms().contains_key(key.as_str()))) =>
                     {

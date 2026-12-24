@@ -1362,15 +1362,6 @@ pub(crate) fn encode_binary_frame_with_streaming(
     out: &mut Vec<u8>,
     stream_large_records: bool,
 ) -> Result<EncodedBinaryFrame, String> {
-    encode_binary_frame_for_append(record, out, stream_large_records, false)
-}
-
-pub(crate) fn encode_binary_frame_for_append(
-    record: &WriteAheadLogRecord,
-    out: &mut Vec<u8>,
-    stream_large_records: bool,
-    async_append: bool,
-) -> Result<EncodedBinaryFrame, String> {
     out.clear();
     let result = crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::LogRecord, || {
         let prepared = prepare(record)?;
@@ -1388,9 +1379,10 @@ pub(crate) fn encode_binary_frame_for_append(
             }
         }
         let indexed = compression && indexed::eligible(record, prepared.parts.len);
-        let large_strings = compression && !indexed && prepared.parts.len >= 8 * 1024 * 1024
-            && is_large_string_batch(record);
-        if !compression || (large_strings && large_string_samples_do_not_shrink(record)) {
+        if !compression
+            || (!indexed && prepared.parts.len >= 8 * 1024 * 1024
+                && large_string_samples_do_not_shrink(record))
+        {
             return crate::log_framing::encode_framed_into(
                 prepared.payload_len(), |out| prepared.put(record, out), out,
             ).map_err(|err| err.to_string())?.map(|_| EncodedBinaryFrame::default());
@@ -1402,7 +1394,7 @@ pub(crate) fn encode_binary_frame_for_append(
             } else {
                 0
             };
-            let body_at = indexed::encode(record, &parts, out, frame_headroom, stream_large_records)?;
+            let body_at = indexed::encode(record, &parts, out, frame_headroom)?;
             let start = if body_at == 0 {
                 crate::log_framing::frame_binary_body_in_place(COMPRESSED_RAW_PAYLOAD_MARKER, out);
                 0
@@ -1432,13 +1424,7 @@ pub(crate) fn encode_binary_frame_for_append(
             reserve_encode_capacity(&mut scratch, parts.len);
             let result = (|| {
                 parts.put(record, &mut scratch)?;
-                let compressed = if large_strings && async_append {
-                    try_parallel_compression(&scratch, out)
-                        .unwrap_or_else(|| compress_payload_into(&scratch, out))
-                } else {
-                    compress_payload_into(&scratch, out)
-                };
-                if compressed {
+                if compress_payload_into(&scratch, out) {
                     crate::log_framing::frame_binary_body_in_place(COMPRESSED_RAW_PAYLOAD_MARKER, out);
                     Ok(())
                 } else {
@@ -1485,7 +1471,7 @@ impl BorrowedBinaryFrame<'_> {
                 .windows(2)
                 .zip(self.blocks)
                 .flat_map(|(offsets, block)| {
-                    [&self.metadata[offsets[0]..offsets[1]], block.bytes.as_ref()]
+                    [&self.metadata[offsets[0]..offsets[1]], block.bytes.as_slice()]
                 }),
         )
     }
@@ -1553,16 +1539,16 @@ pub(crate) fn borrow_raw_binary_frame(
 // Large, data-only string writes can carry high-entropy tensors. Try small windows
 // before spending a full compression pass and a second encode buffer on those records.
 // Indexed frames keep their per-block read path even when their samples do not shrink.
-fn is_large_string_batch(record: &WriteAheadLogRecord) -> bool {
-    record.command.is_none()
-        && matches!(record.staged_blocks.len(), 1..=32)
-        && record.staged_blocks.iter().all(|block| block.bytes.len() >= 256 * 1024)
-        && record.outcomes.iter().any(|item| item.kind == "string")
-        && record.outcomes.iter().all(|item| item.kind == "string" || (item.kind == "object" && item.meta))
-}
-
 fn large_string_samples_do_not_shrink(record: &WriteAheadLogRecord) -> bool {
     const SAMPLE_BYTES: usize = 4 * 1024;
+    if record.command.is_some()
+        || !matches!(record.staged_blocks.len(), 1..=32)
+        || record.staged_blocks.iter().any(|block| block.bytes.len() < 256 * 1024)
+        || !record.outcomes.iter().any(|item| item.kind == "string")
+        || record.outcomes.iter().any(|item| item.kind != "string" && !(item.kind == "object" && item.meta))
+    {
+        return false;
+    }
     RECORD_COMPRESSOR.with(|cell| {
         let mut slot = cell.borrow_mut();
         if slot.is_none() {
@@ -1595,28 +1581,6 @@ fn reserve_encode_capacity(out: &mut Vec<u8>, required: usize) {
         // Avoid doubling a nearly full scratch past its retention limit for a few extra bytes.
         out.reserve_exact(capacity.saturating_sub(out.len()));
     }
-}
-
-fn try_parallel_compression(encoded: &[u8], out: &mut Vec<u8>) -> Option<bool> {
-    // One pool per process bounds the extra workers. Another shard can keep appending
-    // with its serial compressor while the pool is busy.
-    static POOL: std::sync::OnceLock<Option<std::sync::Mutex<zstd::bulk::Compressor<'static>>>> =
-        std::sync::OnceLock::new();
-    let pool = POOL.get_or_init(|| {
-        if !crate::env_flag::env_bool("TS_WAL_PARALLEL_COMPRESSION", false) {
-            return None;
-        }
-        let mut compressor = zstd::bulk::Compressor::new(COMPRESSION_LEVEL).ok()?;
-        compressor.set_parameter(zstd::zstd_safe::CParameter::NbWorkers(4)).ok()?;
-        Some(std::sync::Mutex::new(compressor))
-    });
-    let mut compressor = pool.as_ref()?.try_lock().ok()?;
-    out.clear();
-    reserve_encode_capacity(out, zstd::zstd_safe::compress_bound(encoded.len())
-        + crate::log_framing::MAX_BINARY_HEADER_BYTES + 1);
-    let written = compressor.compress_to_buffer(encoded, out).ok()?;
-    crate::durability_metrics::record_scan("wal_parallel_compress", 1);
-    Some(written < encoded.len())
 }
 
 fn compress_payload_into(encoded: &[u8], out: &mut Vec<u8>) -> bool {
@@ -1805,7 +1769,7 @@ fn staged_blocks_from_proto(blocks: Vec<v1::WalStagedBlock>, implied: Option<u64
         object_id: block.object_id.or(implied).unwrap_or_default(),
         // An absent name denotes the whole object, not an unnamed container element.
         element_name: block.element_name.map(std::sync::Arc::from),
-        bytes: block.block.into(),
+        bytes: block.block,
     }).collect()
 }
 
@@ -2022,7 +1986,7 @@ mod tests {
                         block,
                         implied_staged_object_id(record),
                     ),
-                    block: block.bytes.to_vec(),
+                    block: block.bytes.clone(),
                     routing_bucket: None,
                     element_name: block.element_name.as_deref().map(str::to_string),
                 })
@@ -2531,7 +2495,7 @@ mod tests {
         with_blocks.staged_blocks = vec![StagedBlock {
             object_id: 900,
             element_name: None,
-            bytes: vec![7; 4096].into(),
+            bytes: vec![7; 4096],
         }];
         let mut with_outcomes = record_with(Some(Command::StringSet {
             key: "o".to_string(),
@@ -2578,12 +2542,12 @@ mod tests {
             StagedBlock {
                 object_id: 10,
                 element_name: None,
-                bytes: vec![1; 4096].into(),
+                bytes: vec![1; 4096],
             },
             StagedBlock {
                 object_id: 11,
                 element_name: None,
-                bytes: Vec::new().into(),
+                bytes: Vec::new(),
             },
         ];
         let mut zeroed = record_with(Some(Command::StringSet {
@@ -2743,7 +2707,7 @@ mod tests {
         record.staged_blocks = vec![crate::wal::StagedBlock {
             object_id: 0x1234_5678_9ABC_DEF0,
             element_name: None,
-            bytes: bytes.into(),
+            bytes,
         }];
 
         let encoded = encode(&record).expect("encode");
@@ -2836,7 +2800,7 @@ mod tests {
         record.staged_blocks = vec![crate::wal::StagedBlock {
             object_id: derivable,
             element_name: None,
-            bytes: vec![3; 64].into(),
+            bytes: vec![3; 64],
         }];
 
         let encoded = encode(&record).expect("encode");
@@ -2883,7 +2847,7 @@ mod tests {
         record.staged_blocks = vec![crate::wal::StagedBlock {
             object_id: 0x1234_5678_9ABC_DEF0,
             element_name: None,
-            bytes: vec![3; 64].into(),
+            bytes: vec![3; 64],
         }];
 
         let encoded = encode(&record).expect("encode");
@@ -2918,12 +2882,12 @@ mod tests {
             crate::wal::StagedBlock {
                 object_id: 11,
                 element_name: None,
-                bytes: vec![1; 8].into(),
+                bytes: vec![1; 8],
             },
             crate::wal::StagedBlock {
                 object_id: 22,
                 element_name: None,
-                bytes: vec![2; 8].into(),
+                bytes: vec![2; 8],
             },
         ];
         let back = decode(&encode(&record).expect("encode")).expect("decode");

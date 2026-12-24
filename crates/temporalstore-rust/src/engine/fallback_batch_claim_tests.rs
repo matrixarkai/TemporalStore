@@ -109,7 +109,7 @@ fn declined_and_invalid_commands_cannot_qualify_fallback_claims() {
 
 #[test]
 fn async_insert_replays_with_data_only_and_command_wal() {
-    let mut stored = vec![0x35; 512 * 1024];
+    let mut stored = vec![0x35; 1024 * 1024];
     stored[0] = 7;
     for force_commands in [false, true] {
         let dir = tempfile::tempdir().unwrap();

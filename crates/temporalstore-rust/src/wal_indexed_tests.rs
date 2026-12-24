@@ -22,7 +22,7 @@ fn record(count: usize, size: usize) -> WriteAheadLogRecord {
                 },
                 bytes: (0..size)
                     .map(|offset| ((offset * 19 + index * 43) % 251) as u8)
-                    .collect::<Vec<_>>().into(),
+                    .collect(),
             })
             .collect(),
     }
@@ -31,7 +31,7 @@ fn record(count: usize, size: usize) -> WriteAheadLogRecord {
 fn encode_record(record: &WriteAheadLogRecord) -> Vec<u8> {
     let parts = record_parts(record).unwrap();
     let mut encoded = Vec::new();
-    assert_eq!(encode(record, &parts, &mut encoded, 0, false).unwrap(), 0);
+    assert_eq!(encode(record, &parts, &mut encoded, 0).unwrap(), 0);
     crate::log_framing::frame_binary_body_in_place(COMPRESSED_RAW_PAYLOAD_MARKER, &mut encoded);
     encoded
 }
@@ -207,7 +207,7 @@ fn older_payloads_and_unknown_skippable_indexes_use_the_legacy_reader() {
     .is_none());
     let parts = record_parts(&record).unwrap();
     let mut stream = Vec::new();
-    assert_eq!(encode(&record, &parts, &mut stream, 0, false).unwrap(), 0);
+    assert_eq!(encode(&record, &parts, &mut stream, 0).unwrap(), 0);
     assert_eq!(stream[12], 8); // version field tag
     stream[13] = 2;
     crate::log_framing::frame_binary_body_in_place(COMPRESSED_RAW_PAYLOAD_MARKER, &mut stream);
@@ -299,9 +299,7 @@ fn indexed_store_reads_follow_reclaim_after_a_directory_was_cached() {
     store.append_replayed_record(first.clone()).unwrap();
     let mut next = first;
     next.sequence = 12;
-    let mut replacement = next.staged_blocks[499].bytes.to_vec();
-    replacement[0] = 77;
-    next.staged_blocks[499].bytes = replacement.into();
+    next.staged_blocks[499].bytes[0] = 77;
     let report = store.append_replayed_record(next.clone()).unwrap();
     let log_id = store.log_id_at(7, report.offset).unwrap();
     let before = store.resolve_log_id(7, log_id).unwrap().unwrap();
@@ -395,6 +393,6 @@ fn packed_bf16_preserves_full_records_and_selected_blocks() {
     let file = file(frame);
     let mut view = file.reopen().unwrap();
     let mut cache = Cache::default();
-    assert_eq!(selected(&mut view, &mut cache, &record, 1).unwrap().0.unwrap(),
-               record.staged_blocks[1].bytes.as_ref());
+    let restored = selected(&mut view, &mut cache, &record, 1).unwrap().0.unwrap();
+    assert_eq!(restored.as_slice(), record.staged_blocks[1].bytes.as_slice());
 }
