@@ -71,3 +71,22 @@ The working path uses a single owner and shard 1. The three-node Studio preview 
 5. Download Python, save it alongside temporalstore.py, then run it with Python 3 after building the Rust binary. It reproduces the selected tenant, observations and rank query on one fresh local shard. Time advances during execution, so values on a window boundary can differ.
 
 Only the original dataset in the exported page uses captured engine scores. Changes use browser calculations. The chart and ranking preview use relative ages and edits are session-only.
+
+## Developer workspace
+
+Open [Studio](studio/index.html) directly for offline simulation or use the localhost bridge for Rust-backed requests. After building the binary as described above, run the following from distributed-services.
+
+```sh
+python3 -m unittest -v test_studio
+python3 studio_server.py
+```
+
+Open http://127.0.0.1:8787/ and look for **Local · Rust replay**. Stop the server with Ctrl+C. This trusted development tool binds to IPv4 loopback. It accepts structured operations only. Keep it local and use synthetic data.
+
+1. **Project overview** → **Run sample traffic**. A fresh inventory project makes four calls against two keys, including one duplicate.
+2. **KV explorer** shows the latest receipt value per tenant and key. Filter for sku-42. Two distinct reservations leave eight units.
+3. **Request logs** → **Inspect** → **Reuse request ID**. Replay demo-1. Its receipt still returns nine, while the explorer retains eight. Use a new ID for a new mutation.
+4. **Service builder** edits the graph or constrained Python template. Apply changes. **API reference** generates a runnable example for a fresh shard with the active configuration.
+5. **API playground** tests the service. The initial value is fixed by the first operation for a service. Its existing state survives draft changes in the same tab. Ctrl+K opens tool search.
+
+The browser holds at most 100 requests per service per session. Every live call replays that service’s history in order on a fresh temporary TemporalEngine shard. Elapsed times include startup and replay. The explorer reconstructs values from receipts and does not enumerate an external database. Changes to tenant quotas affect only the sizing forecast. Reload clears requests and keys, while applied settings remain in browser storage. Export logs before reloading. The local bridge provides a demo replay endpoint only. The generated service route is a Python runtime route.
