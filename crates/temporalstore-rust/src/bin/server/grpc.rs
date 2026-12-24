@@ -11,7 +11,7 @@ use temporalstore_rust::sdk::{
     v1::{self, data_node_service_server::{DataNodeService, DataNodeServiceServer}},
     v1::temporal_store_service_server::TemporalStoreService,
     v1::temporal_store_service_server::TemporalStoreServiceServer, TemporalStoreSdkExecutor,
-    TemporalStoreTonicAdapter,
+    SegmentedStringReads, TemporalStoreTonicAdapter,
 };
 use temporalstore_rust::types::{
     BatchExecuteResponse, BatchHashMultiSetRequest, BatchHashMultiSetRow,
@@ -257,6 +257,26 @@ impl TemporalStoreSdkExecutor for DataNodeExecutor {
             })
     }
 
+    fn batch_read_strings_sdk(
+        &self,
+        request: BatchExecuteRequest,
+        load_version: Option<u64>,
+    ) -> (BatchExecuteResponse, Vec<(usize, bytes::Bytes)>) {
+        let shard_id = request.shard_id;
+        let read = || {
+            if self.raft.is_none() {
+                self.runtime.batch_read_strings(request)
+            } else {
+                (self.batch_execute_sdk(request), Vec::new())
+            }
+        };
+        match load_version {
+            None => read(),
+            Some(version) => self.runtime.with_load_version(shard_id, version, read)
+                .unwrap_or_else(|status| (BatchExecuteResponse { status, responses: Vec::new() }, Vec::new())),
+        }
+    }
+
     fn execute_sdk(&self, request: ExecuteRequest) -> ExecuteResponse {
         let Some(groups) = &self.raft else {
             return self.runtime.execute(request);
@@ -360,7 +380,7 @@ pub(super) fn start(
                         .max_encoding_message_size(MAX_MESSAGE_BYTES);
                 tracing::info!(%address, "temporalstore gRPC listener ready");
                 Server::builder()
-                    .add_service(service)
+                    .add_service(SegmentedStringReads::new(service, MAX_MESSAGE_BYTES))
                     .add_service(DataNodeServiceServer::new(ReadStream(adapter))
                         .max_decoding_message_size(MAX_MESSAGE_BYTES)
                         .max_encoding_message_size(MAX_MESSAGE_BYTES))
