@@ -10,6 +10,7 @@ service TemporalStoreService {
   rpc BatchExecute(BatchExecuteRequest) returns (BatchExecuteResponse);
   rpc ExecuteChecked(ExecuteRequest) returns (ExecuteResponse);
   rpc BatchExecuteChecked(BatchExecuteRequest) returns (BatchExecuteResponse);
+  rpc BatchReadStrings(BatchExecuteRequest) returns (RetainedStringBatchResponse);
   // May return only the acknowledged count when every command succeeded.
   rpc BatchExecuteForWrite(BatchExecuteRequest) returns (BatchExecuteResponse);
   rpc BatchFeatureAggregate(SharedFeatureAggregateRequest) returns (BatchExecuteResponse);
@@ -249,6 +250,20 @@ message BatchExecuteResponse {
   optional uint64 acknowledged_count = 4;
   // Ordered values for an all-success aggregate batch that requested them.
   repeated sint64 aggregate_values = 5;
+}
+
+// The string-read subset of BatchExecuteResponse. Tags match the regular
+// response so clients can use the same protobuf reader for both routes.
+message RetainedStringBatchResponse {
+  Status status = 1;
+  repeated RetainedStringResponse responses = 2;
+}
+
+message RetainedStringResponse {
+  Status status = 1;
+  bytes value = 2;
+  optional bool value_present = 19;
+  CommandResultKind result_kind = 23;
 }
 
 // The data node's shared-field hash lanes. A batch names its fields ONCE and every row carries
