@@ -241,6 +241,7 @@ curl http://127.0.0.1:17103/get-online-features \
 | Feature pushes and online writes | `POST /push`, `POST /write-to-online-store` |
 | Full and incremental materialization | `POST /materialize`, `POST /materialize-incremental` |
 | Search and vector APIs, where supported by the configured provider | `POST /search` and the vector-store routes in the upstream schema |
+| Chat, when exposed by Feast | `GET /chat`, `POST /chat` |
 | Health and schema discovery | `GET /health`, `GET /openapi.json` |
 
 Use `/openapi.json` on the gateway for the complete endpoint list and schemas
@@ -255,6 +256,13 @@ Across successful cases, median request and response body sizes and median peak
 Python client memory matched direct Feast. Median latency through the gateway
 was 0.25 ms higher for online features and 0.15–0.44 ms higher for the two search
 routes. [HTTP benchmark runner](integrations/feast/benchmarks/bench_http_gateway.py)
+
+The Feast 0.67.0 compatibility run used a Milvus Lite fixture for the vector
+routes and a TemporalStore-backed fixture for the feature workflows. The
+gateway served all 12 advertised operations across those fixtures, including
+both chat methods, and also forwarded the legacy `POST /retrieve-online-documents`
+alias. The installed Feast release and configured provider determine which
+operations a single deployment can serve.
 
 ### Choose a Feast materialization path
 
