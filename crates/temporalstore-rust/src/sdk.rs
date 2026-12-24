@@ -536,6 +536,60 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
         ).await
     }
 
+    async fn batch_insert_cache_chunks(
+        &self,
+        request: Request<tonic::Streaming<v1::CacheUploadFrame>>,
+    ) -> Result<Response<v1::BatchExecuteResponse>, TonicStatus> {
+        use v1::cache_upload_frame::Part;
+        const CHUNK_BYTES: usize = 512 * 1024;
+        const MAX_BATCH_BYTES: usize = 40 * 1024 * 1024;
+        const MAX_COMMANDS: usize = 256;
+        let mut stream = request.into_inner();
+        let Some(Part::Route(route)) = stream.message().await?.and_then(|frame| frame.part) else {
+            return Err(TonicStatus::invalid_argument("missing cache upload route"));
+        };
+        let mut commands = Vec::new();
+        let mut declared_bytes = 0usize;
+        while let Some(frame) = stream.message().await? {
+            let Some(Part::Insert(insert)) = frame.part else {
+                return Err(TonicStatus::invalid_argument("expected cache insert header"));
+            };
+            let length = insert.value_bytes as usize;
+            declared_bytes = declared_bytes.saturating_add(insert.key.len()).saturating_add(length);
+            if declared_bytes > MAX_BATCH_BYTES || commands.len() == MAX_COMMANDS {
+                return Err(TonicStatus::resource_exhausted("cache upload is too large"));
+            }
+            let mut value = Vec::new();
+            while value.len() < length {
+                let Some(Part::Data(data)) = stream.message().await?.and_then(|frame| frame.part) else {
+                    return Err(TonicStatus::invalid_argument("incomplete cache insert"));
+                };
+                if data.len() != (length - value.len()).min(CHUNK_BYTES) {
+                    return Err(TonicStatus::invalid_argument("invalid cache fragment size"));
+                }
+                if value.is_empty() {
+                    value.reserve_exact(length);
+                }
+                value.extend_from_slice(&data);
+            }
+            commands.push(types::Command::StringSetConditional {
+                key: insert.key,
+                value,
+                ttl_ms: insert.ttl_ms,
+                condition: types::StringSetCondition::IfNotExists,
+                return_old: false,
+                keep_ttl: false,
+            });
+        }
+        if commands.is_empty() {
+            return Err(TonicStatus::invalid_argument("cache upload is empty"));
+        }
+        self.execute_typed_batch(types::BatchExecuteRequest {
+            shard_id: route.shard_id,
+            commands,
+        }, route.load_version).await
+    }
+
     async fn batch_read_strings(
         &self,
         request: Request<v1::BatchExecuteRequest>,
@@ -578,6 +632,48 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
             if let Some(body) = segmented_string_response::encode(reply.get_ref(), limit) {
                 reply.extensions_mut().insert(body);
             }
+        }
+        Ok(reply)
+    }
+
+    type BatchReadStringChunksStream = std::pin::Pin<Box<
+        dyn futures_util::Stream<Item = Result<v1::StringReadChunk, TonicStatus>> + Send,
+    >>;
+
+    async fn batch_read_string_chunks(
+        &self,
+        mut request: Request<v1::BatchExecuteRequest>,
+    ) -> Result<Response<Self::BatchReadStringChunksStream>, TonicStatus> {
+        use v1::string_read_chunk::{Part, Row};
+        const CHUNK_BYTES: usize = 512 * 1024;
+        const MAX_RESPONSE_BYTES: usize = 40 * 1024 * 1024;
+        let limit = request.extensions_mut().remove::<segmented_string_response::SegmentedLimit>();
+        let response = self.batch_read_strings(request).await?.into_inner();
+        if prost::Message::encoded_len(&response) > MAX_RESPONSE_BYTES {
+            return Err(TonicStatus::resource_exhausted("string read batch exceeds response limit"));
+        }
+        let segmented = limit.and_then(|limit| {
+            segmented_string_response::encode_chunks(&response, limit, CHUNK_BYTES)
+        });
+        let status = Part::Status(response.status.unwrap_or_default());
+        let parts = std::iter::once(status).chain(response.responses.into_iter().flat_map(|row| {
+            let header = Part::Row(Row {
+                status: row.status,
+                value_present: row.value_present.unwrap_or_default(),
+                value_bytes: row.value.len() as u32,
+            });
+            let length = row.value.len();
+            let data = (0..length).step_by(CHUNK_BYTES).map(move |first| {
+                Part::Data(row.value.slice(first..(first + CHUNK_BYTES).min(length)))
+            });
+            std::iter::once(header).chain(data)
+        }));
+        let stream = futures_util::stream::iter(
+            parts.map(|part| Ok(v1::StringReadChunk { part: Some(part) })),
+        );
+        let mut reply: Response<Self::BatchReadStringChunksStream> = Response::new(Box::pin(stream));
+        if let Some(segmented) = segmented {
+            reply.extensions_mut().insert(segmented);
         }
         Ok(reply)
     }
@@ -3724,7 +3820,9 @@ mod tests {
 
         let _client_type =
             std::any::type_name::<TemporalStoreServiceClient<tonic::transport::Channel>>();
-        let _server_trait = std::any::type_name::<dyn TemporalStoreService>();
+        let _server_trait = std::any::type_name::<dyn TemporalStoreService<
+            BatchReadStringChunksStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<v1::StringReadChunk, TonicStatus>> + Send>>,
+        >>();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
