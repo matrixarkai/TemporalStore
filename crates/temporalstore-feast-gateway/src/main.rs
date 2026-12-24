@@ -62,25 +62,37 @@ const FORWARDED_HEADERS: [HeaderName; 5] = [
 ];
 
 fn remove_connection_headers(headers: &mut HeaderMap) {
-    let nominated: Vec<_> = headers
-        .get_all(CONNECTION)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .filter_map(|name| {
-            let name = name.trim();
-            if name.eq_ignore_ascii_case("keep-alive") || name.eq_ignore_ascii_case("upgrade") {
-                return None;
+    if headers.get_all(CONNECTION).iter().nth(1).is_none() {
+        // Own the single value so its tokens can be processed in place.
+        if let Some(value) = headers.remove(CONNECTION) {
+            for name in nominated_headers(value.to_str().ok()) {
+                headers.remove(name);
             }
-            HeaderName::from_bytes(name.as_bytes()).ok()
-        })
-        .collect();
-    for name in nominated {
-        headers.remove(name);
+        }
+    } else {
+        let nominated: Vec<_> = headers
+            .get_all(CONNECTION)
+            .iter()
+            .flat_map(|value| nominated_headers(value.to_str().ok()))
+            .filter_map(|name| HeaderName::from_bytes(name.as_bytes()).ok())
+            .collect();
+        for name in nominated {
+            headers.remove(name);
+        }
     }
     for name in &HOP_BY_HOP_HEADERS {
         headers.remove(name);
     }
+}
+
+fn nominated_headers(value: Option<&str>) -> impl Iterator<Item = &str> {
+    value
+        .into_iter()
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .filter(|name| {
+            !name.eq_ignore_ascii_case("keep-alive") && !name.eq_ignore_ascii_case("upgrade")
+        })
 }
 
 fn gateway_error(status: StatusCode, detail: &'static str) -> Response {
