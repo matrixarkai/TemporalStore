@@ -60,6 +60,11 @@ Notes on behavior you may not expect:
   per-key errors are preserved. An older proxy that returns gRPC `UNIMPLEMENTED` uses ordinary
   `HashMultiGet` commands for that client thereafter. Other failures do not trigger this fallback.
   Streaming reads continue to use feature timeline commands.
+* Each `multiGet` keeps at most `temporalstore.read.max.concurrent.batches` RPCs in flight across
+  all its datasets (default 8, range 1–32). Chunks and their commands are created as worker slots
+  become available, not all at once. The limit is per call; concurrent callers have independent
+  limits. Response order and request identity remain unchanged. List inputs are traversed once
+  when assembling responses rather than repeatedly indexed. Writes retain their existing order.
 
 * **Ties keep the first write** (batch/metadata only). The server skips a write whose timestamp is
   not strictly newer than the stored one, so two writes at the same millisecond leave the first.
@@ -162,6 +167,7 @@ marks where an explicit opt-out would go; it is not built yet.
 | `temporalstore.namespace` | `chronon` | namespace every dataset's table lives in |
 | `temporalstore.timeout.millis` | `10000` | per-call deadline |
 | `temporalstore.batch.max.commands` | `256` | commands per proxy call |
+| `temporalstore.read.max.concurrent.batches` | `8` | in-flight read batches per `multiGet`, across all datasets; 1–32 |
 | `temporalstore.batch.max.bytes` | `4194304` | payload bytes per proxy call |
 | `temporalstore.meta.admin.url` | unset | metaserver HTTP address (`http://host:port`), used only to create tables |
 | `temporalstore.meta.admin.token` | unset | the metaserver's `TS_META_ADMIN_TOKEN`, if it has one |

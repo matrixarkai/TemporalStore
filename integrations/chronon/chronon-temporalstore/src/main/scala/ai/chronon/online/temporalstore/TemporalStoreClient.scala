@@ -48,7 +48,8 @@ final case class TemporalStoreConfig(
     shardCount: Long = 1L,
     replicaCount: Long = 1L,
     tileBucketMs: Option[Long] = None,
-    tiledDatasets: Set[String] = Set.empty
+    tiledDatasets: Set[String] = Set.empty,
+    maxConcurrentReadBatches: Int = 8
 ) {
 
   /** Eager so a bad combination is caught at construction, not on first use (`TemporalStoreApi`
@@ -63,6 +64,7 @@ object TemporalStoreConfig {
   val TimeoutKey = "temporalstore.timeout.millis"
   val MaxBatchCommandsKey = "temporalstore.batch.max.commands"
   val MaxBatchBytesKey = "temporalstore.batch.max.bytes"
+  val MaxConcurrentReadBatchesKey = "temporalstore.read.max.concurrent.batches"
   val MetaAdminUrlKey = "temporalstore.meta.admin.url"
   val MetaAdminTokenKey = "temporalstore.meta.admin.token"
   val FirstShardIdKey = "temporalstore.table.first.shard.id"
@@ -100,7 +102,8 @@ object TemporalStoreConfig {
       shardCount = props.get(ShardCountKey).map(_.toLong).getOrElse(defaults.shardCount),
       replicaCount = props.get(ReplicaCountKey).map(_.toLong).getOrElse(defaults.replicaCount),
       tileBucketMs = props.get(TileBucketMsKey).map(_.toLong).filter(_ > 0),
-      tiledDatasets = props.get(TiledDatasetsKey).map(parseTiledDatasets).getOrElse(defaults.tiledDatasets)
+      tiledDatasets = props.get(TiledDatasetsKey).map(parseTiledDatasets).getOrElse(defaults.tiledDatasets),
+      maxConcurrentReadBatches = props.get(MaxConcurrentReadBatchesKey).map(_.toInt).getOrElse(defaults.maxConcurrentReadBatches)
     )
   }
 
@@ -113,6 +116,9 @@ object TemporalStoreConfig {
     * elsewhere. Called eagerly by [[TemporalStoreConfig]]'s own constructor.
     */
   def validate(config: TemporalStoreConfig): Unit = {
+    require(config.maxBatchCommands > 0, s"$MaxBatchCommandsKey must be positive")
+    require(config.maxConcurrentReadBatches >= 1 && config.maxConcurrentReadBatches <= 32,
+      s"$MaxConcurrentReadBatchesKey must be between 1 and 32")
     if (config.tiledDatasets.nonEmpty && config.tileBucketMs.isEmpty)
       throw new IllegalArgumentException(
         s"$TiledDatasetsKey names tiled streaming dataset(s) (${config.tiledDatasets.mkString(", ")}) " +
