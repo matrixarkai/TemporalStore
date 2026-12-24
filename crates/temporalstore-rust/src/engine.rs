@@ -3527,9 +3527,9 @@ impl TemporalEngine {
     fn dirty_buckets_that_moved(
         &self,
         shard_id: ShardId,
-        claims: &BTreeMap<u32, (u64, u64)>,
+        claims: &BTreeMap<u32, (u64, u64, u64)>,
         generations: &BTreeMap<u32, u64>,
-    ) -> (Vec<u32>, BTreeMap<u32, (u64, u64)>) {
+    ) -> (Vec<u32>, BTreeMap<u32, (u64, u64, u64)>) {
         self.shards.with_state(shard_id, |shard| {
             let Some(shard) = shard else { return (claims.keys().copied().collect(), BTreeMap::new()) };
             let mut late = storage_reporting::dirty_bucket_claims(shard);
@@ -3539,7 +3539,7 @@ impl TemporalEngine {
                 .filter(|(routing_bucket, claim)| {
                     let Some(node) = shard.bucket_index.bucket_map.get(*routing_bucket) else { return true };
                     !node.dirty()
-                        || (node.first_dirty_wal_sequence, node.first_dirty_index_log_sequence) != **claim
+                        || (node.first_dirty_wal_sequence, node.first_dirty_index_log_sequence) != (claim.0, claim.1)
                         || generations.get(*routing_bucket) != Some(&node.dirty_generation)
                 })
                 .map(|(routing_bucket, _)| *routing_bucket)
@@ -11704,7 +11704,7 @@ mod key_state_shape_tests {
 /// `TemporalEngine::dirty_bucket_plan_inputs`.
 #[derive(Default)]
 pub(crate) struct DirtyBucketPlanInputs {
-    pub(crate) claims: BTreeMap<u32, (u64, u64)>,
+    pub(crate) claims: BTreeMap<u32, (u64, u64, u64)>,
     pub(crate) summaries: Vec<BucketStorageSummary>,
     pub(crate) digests: BTreeMap<u32, BucketFingerprintDigest>,
     pub(crate) bucket_node_count: usize,
@@ -11714,7 +11714,7 @@ pub(crate) struct DirtyBucketPlanInputs {
     /// Claims of buckets that were clean at the first hold and dirty at the last. Not listed; the
     /// plan keeps its frontiers below each of them, so an append that landed while the listing
     /// was taken is never behind the floor.
-    pub(crate) late_claims: BTreeMap<u32, (u64, u64)>,
+    pub(crate) late_claims: BTreeMap<u32, (u64, u64, u64)>,
 }
 
 /// The most blocks one read of the shard lists for the reclaim plan. A read hold blocks every

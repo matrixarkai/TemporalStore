@@ -409,6 +409,7 @@ impl DataNodeRuntime {
             shard_id,
             selected_dump_buckets: Vec::new(),
             max_dump_buckets_per_round: dump_cap,
+            max_dump_objects_per_round: options.max_dump_objects_per_round,
             // Thresholds of zero when the gate was shut, which the plan's own gate
             // (`dump_gate_delays`) reads
             // as "never wait".
@@ -1170,6 +1171,7 @@ fn record_pressure_phases(
             shard_id,
             selected_dump_buckets: Vec::new(),
             max_dump_buckets_per_round: options.max_dump_buckets_per_round,
+            max_dump_objects_per_round: options.max_dump_objects_per_round,
             min_undumped_wal_records: options.min_undumped_wal_records,
             min_undumped_wal_bytes: options.min_undumped_wal_bytes,
             purge_delayed_destroy: options.enable_block_gc,
@@ -2287,6 +2289,7 @@ fn record_pressure_phases(
                 shard_id,
                 selected_dump_buckets: Vec::new(),
                 max_dump_buckets_per_round: 0,
+                max_dump_objects_per_round: 0,
                 min_undumped_wal_records: u64::MAX,
                 min_undumped_wal_bytes: 0,
                 purge_delayed_destroy: false,
@@ -5146,6 +5149,7 @@ fn periodic_index_gc_request(shard_id: ShardId, options: &StorageManagerOptions)
         shard_id,
         selected_dump_buckets: Vec::new(),
         max_dump_buckets_per_round: 0,
+        max_dump_objects_per_round: 0,
         min_undumped_wal_records: u64::MAX,
         min_undumped_wal_bytes: 0,
         purge_delayed_destroy: false,
