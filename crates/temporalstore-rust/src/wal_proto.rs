@@ -1255,6 +1255,84 @@ pub(crate) fn encode_binary_frame_into(
     result
 }
 
+/// The raw V3 WAL frame with staged values referenced in place.
+pub(crate) struct BorrowedBinaryFrame<'a> {
+    header: Vec<u8>,
+    blocks: &'a [StagedBlock],
+    prefixes: Vec<Vec<u8>>,
+    len: usize,
+}
+
+impl BorrowedBinaryFrame<'_> {
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn parts(&self) -> impl Iterator<Item = &[u8]> {
+        std::iter::once(self.header.as_slice()).chain(
+            self.prefixes
+                .iter()
+                .zip(self.blocks)
+                .flat_map(|(prefix, block)| [prefix.as_slice(), block.bytes.as_slice()]),
+        )
+    }
+}
+
+pub(crate) fn borrow_raw_binary_frame(
+    record: &WriteAheadLogRecord,
+) -> Result<Option<BorrowedBinaryFrame<'_>>, String> {
+    if record.command.is_some()
+        || !matches!(record.staged_blocks.len(), 1..=32)
+        || record
+            .staged_blocks
+            .iter()
+            .any(|block| block.element_name.is_some() || block.bytes.is_empty())
+        || record
+            .staged_blocks
+            .iter()
+            .map(|block| block.bytes.len())
+            .sum::<usize>()
+            < 8 * 1024 * 1024
+    {
+        return Ok(None);
+    }
+    let prepared = prepare(record)?;
+    let payload_len = prepared.payload_len();
+    if payload_len > 32 * 1024 * 1024
+        || (compress_records_enabled()
+            && (indexed::eligible(record, prepared.parts.len)
+                || !large_string_samples_do_not_shrink(record)))
+    {
+        return Ok(None);
+    }
+    let mut header = vec![crate::log_framing::FRAME_MAGIC_V3];
+    prost::encoding::encode_varint(payload_len as u64, &mut header);
+    let checksum_at = header.len();
+    header.extend_from_slice(&[0; 4]);
+    let len = header.len() + payload_len;
+    header.push(RAW_PAYLOAD_MARKER);
+    prepared.parts.put_header(record, &mut header)?;
+    let implied_id = implied_staged_object_id(record);
+    let mut prefixes = Vec::with_capacity(record.staged_blocks.len());
+    let mut checksum = crate::checksum::crc32c(&header[checksum_at + 4..]);
+    for block in &record.staged_blocks {
+        let mut prefix = Vec::with_capacity(24);
+        crate::raft::wal_proto::put_staged_block_prefix(6, block, implied_id, &mut prefix);
+        checksum = crate::checksum::crc32c_update(checksum, &prefix);
+        checksum = crate::checksum::crc32c_update(checksum, &block.bytes);
+        prefixes.push(prefix);
+    }
+    header[checksum_at..checksum_at + 4].copy_from_slice(&checksum.to_le_bytes());
+    let borrowed = BorrowedBinaryFrame {
+        header,
+        blocks: &record.staged_blocks,
+        prefixes,
+        len,
+    };
+    debug_assert_eq!(borrowed.parts().map(<[u8]>::len).sum::<usize>(), len);
+    Ok(Some(borrowed))
+}
+
 // Large, data-only string writes can carry high-entropy tensors. Try small windows
 // before spending a full compression pass and a second encode buffer on those records.
 // Indexed frames keep their per-block read path even when their samples do not shrink.
@@ -2326,17 +2404,6 @@ mod tests {
                     ttl_ms: 60_000,
                 })),
             ),
-            // The trap the arm list documents: a zero TTL cannot round-trip through the modelled
-            // form, so it must go verbatim. If the borrowing encoder ever disagreed with
-            // `command_to_proto` about which arm this takes, this case is where it would show.
-            (
-                "string set ex, zero ttl goes verbatim",
-                record_with(Some(Command::StringSetEx {
-                    key: "key".to_string(),
-                    value: vec![1, 2],
-                    ttl_ms: 0,
-                })),
-            ),
             (
                 "hash set",
                 record_with(Some(Command::HashSet {
@@ -2387,6 +2454,33 @@ mod tests {
             ttl: None,
             deleted: false,
             meta: false,
+        }
+    }
+
+    #[test]
+    fn borrowed_large_binary_frame_matches_existing_raw_encoder() {
+        let mut record = record_with(None);
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        for object_id in [7, 9] {
+            let bytes = (0..4 * 1024 * 1024).map(|_| {
+                state ^= state >> 12;
+                state ^= state << 25;
+                state ^= state >> 27;
+                (state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 32) as u8
+            }).collect();
+            record.staged_blocks.push(StagedBlock { object_id, element_name: None, bytes });
+            let mut outcome = outcome_with_object_id(object_id);
+            outcome.kind = "string".into();
+            record.outcomes.push(outcome);
+        }
+        let borrowed = borrow_raw_binary_frame(&record).unwrap().unwrap();
+        let mut encoded = Vec::new();
+        encode_binary_frame_into(&record, &mut encoded).unwrap();
+        assert_eq!(borrowed.len(), encoded.len());
+        assert!(borrowed.parts().flatten().copied().eq(encoded.iter().copied()));
+        let mut parts = borrowed.parts().skip(2).step_by(2);
+        for block in &record.staged_blocks {
+            assert_eq!(parts.next().unwrap().as_ptr(), block.bytes.as_ptr());
         }
     }
 
@@ -2621,6 +2715,22 @@ mod tests {
                 "reserved length disagrees with the message for {label}"
             );
         }
+    }
+
+    /// A zero TTL on `StringSetEx` has no protobuf form (it would read back as a write with no
+    /// expiry, which is not what it means), and the modelled encoder refuses it outright rather
+    /// than writing it some other way -- there is no verbatim/JSON fallback any more. This used
+    /// to be a case in `cases()` that round-tripped through that now-removed fallback; it
+    /// couldn't any more, so it's its own test asserting the refusal directly.
+    #[test]
+    fn a_zero_ttl_string_set_ex_is_refused_not_written_some_other_way() {
+        let record = record_with(Some(Command::StringSetEx {
+            key: "key".to_string(),
+            value: vec![1, 2],
+            ttl_ms: 0,
+        }));
+        assert!(record_parts(&record).is_err());
+        assert!(encode(&record).is_err());
     }
 
     /// And what it writes still decodes to the record that went in.

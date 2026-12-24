@@ -821,11 +821,13 @@ fn write_every_kind(engine: &TemporalEngine) -> EveryKind {
             run(
                 engine,
                 Command::ControlStateChangeAdd {
+                    values: Vec::new(), dont_upgrade: None,
                     key: distinct.clone(),
                     timestamp_ms: SERIES_AT_MS,
                     value: member.as_bytes().to_vec(),
                     precision_ms: None,
                     ttl_ms: None,
+                    uuid: None,
                 },
             );
         }
@@ -836,6 +838,7 @@ fn write_every_kind(engine: &TemporalEngine) -> EveryKind {
                 integer(
                     engine,
                     Command::ControlStateQuery {
+                        with_detail: false,
                         key: distinct.clone(),
                         start_ms: 0,
                         end_ms: SERIES_UNTIL_MS,

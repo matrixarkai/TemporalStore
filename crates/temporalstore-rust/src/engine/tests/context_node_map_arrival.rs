@@ -43,10 +43,9 @@
 //!
 //! #2150 then stamped that door, and #2151/#2152 measured the remaining one -- a load with no
 //! base index, which reads no stamp because it reads nothing. That one is held shut by the
-//! recovery arm (`load_shard` reaches `load_index_base_only` with `fold_deltas: false`) rather
-//! than by anything about this map, which makes the closure structural but conditional on
-//! `TS_WAL_LEGACY_RECOVERY` staying unset. The verdict of NOT REMOVABLE therefore stands on that
-//! condition rather than on this door.
+//! recovery arm (`load_shard` reaches the durable-image load, which folds no per-write record)
+//! rather than by anything about this map, which makes the closure structural. The verdict of
+//! NOT REMOVABLE therefore stands on that arm rather than on this door.
 
 #![allow(clippy::all)]
 use super::*;

@@ -414,14 +414,17 @@ pub(super) fn run_gc_inner(inner: &DataNodeRuntimeInner, request: GcRequest) -> 
     // served index is rewritten per write but its barrier is deferred, so a crash shortly after
     // a generous /gc could lose the index update while the records backing it were already
     // gone. One plan answers both -- resolved once, and only when something is actually asked
-    // for, since it deserializes every retained manifest.
+    // for. `storage_wal_reclaim_plan_for_round` is the periodic loop's own call, not
+    // `storage_wal_reclaim_plan` directly: that one still matches against the dump-manifest
+    // files no ordinary dump writes any more (see the recorded-frontier and claims plans it
+    // prefers), and calling it here refused this operator request unconditionally.
     let reclaim_plan_started = std::time::Instant::now();
     let reclaim_plan = (request.retain_wal_from_sequence.is_some()
         || request.retain_index_log_from_sequence.is_some())
     .then(|| {
         inner
             .engine
-            .storage_wal_reclaim_plan(request.shard_id, Vec::new(), Vec::new())
+            .storage_wal_reclaim_plan_for_round(request.shard_id, Vec::new(), Vec::new())
     });
     if let Some(plan) = reclaim_plan.as_ref() {
         record_gc_phase(inner, "wal_reclaim_plan", reclaim_plan_started);

@@ -2380,6 +2380,41 @@ class OnlineStoreTest(unittest.TestCase):
         self.assertEqual(names, ["trips"])
         self.assertEqual(indexes, [0, 0, 1, 0, 0])
 
+    def test_direct_read_restores_order_after_late_duplicate(self):
+        from feast.protos.feast.types.Value_pb2 import Value as ValueProto
+
+        entities = [self._entity_key(index) for index in range(300)]
+        requested = [*entities, self._entity_key(0), self._entity_key(300), entities[-1]]
+        keys, _, _, indexes = self.store._prepare_online_read(
+            self.config, self.view, requested, ["trips"]
+        )
+        self.assertEqual(len(keys), 301)
+        rows = [(None, {"trips": ValueProto(int64_val=index)}) for index in range(len(keys))]
+        restored = self.store._restore_online_row_order(rows, indexes)
+        self.assertEqual(
+            [result["trips"].int64_val for _, result in restored],
+            [*range(300), 0, 300, 299],
+        )
+        self.assertIsNot(restored[0][1]["trips"], restored[300][1]["trips"])
+
+    def test_grouped_projection_cache_leaves_keys_and_mutable_layouts_with_each_request(self):
+        refs = [(self.view, ["trips", "trips"]), (self.view, ["other", "trips"])]
+        with mock.patch.object(self.store, "_read_entity_plan", side_effect=[
+            (["first"], [[0, 1]], 2), (["second"], [[0]], 1),
+        ]):
+            first, = self.store._grouped_read_plans(self.config, refs, {}, {})
+            first[1].clear()
+            first[3][0][1].clear()
+            with mock.patch("feast_temporalstore_command.online_store._group_projection",
+                            side_effect=AssertionError("expected layout cache hit")):
+                second, = self.store._grouped_read_plans(self.config, refs, {}, {})
+
+        keys, fields, specs, layouts = second
+        self.assertEqual(keys, ["second"])
+        self.assertEqual(fields, ["stats:trips", "_ts:stats", "stats:other"])
+        self.assertEqual(layouts, [(["trips", "trips"], [0, 0, 1]), (["other", "trips"], [2, 0, 1])])
+        self.assertEqual([(spec[2], spec[3]) for spec in specs], [([[0]], 1), ([[0]], 1)])
+
     def test_int64_read_plan_matches_feast_keys_and_duplicate_order(self):
         from types import SimpleNamespace
         from feast import utils
@@ -2856,6 +2891,24 @@ class OnlineStoreTest(unittest.TestCase):
         self.assertEqual([cmd["aggregator"] for cmd in client.sent[0][1]["commands"]],
                          ["sum", "avg", "count"])
 
+    def test_late_duplicate_aggregate_windows_keep_request_order(self):
+        self.config.online_store.write_feature_history = True
+        key = self._entity_key(1)
+        windows = [(key, "trips", index, index + 1, "sum", None) for index in range(300)]
+
+        class RecordingClient:
+            def batch_feature_aggregate_windows(self, requests):
+                self.requests = list(requests)
+                return [request[2] for request in requests]
+
+        client = RecordingClient()
+        with mock.patch.object(self.store, "_get_client", return_value=client):
+            values = self.store.query_feature_aggregates(
+                self.config, self.view, [*windows, windows[7], windows[-1], windows[0]],
+            )
+        self.assertEqual([request[2] for request in client.requests], list(range(300)))
+        self.assertEqual(values, [*range(300), 7, 299, 0])
+
     def test_list_history_keeps_original_value_without_numeric_projection(self):
         from feast.protos.feast.types.Value_pb2 import Value as ValueProto
 
@@ -3198,6 +3251,40 @@ class OnlineStoreTest(unittest.TestCase):
                                     self.assertEqual(tracked.call_args_list, expected_counts)
                                 self.assertEqual(actual.SerializeToString(deterministic=True),
                                                  expected.SerializeToString(deterministic=True))
+
+    def test_packed_projection_columns_preserve_values_and_roll_back(self):
+        from types import SimpleNamespace
+        from google.protobuf.message import DecodeError
+        from google.protobuf.timestamp_pb2 import Timestamp
+        from feast.protos.feast.serving.ServingService_pb2 import GetOnlineFeaturesResponse
+        from feast.protos.feast.types.Value_pb2 import Value
+        from feast_temporalstore_command import projected_response
+
+        table = SimpleNamespace(name="stats", projection=SimpleNamespace(
+            name="stats", name_alias=None, name_to_use=lambda: "stats",
+        ))
+        stamp = Timestamp(seconds=1720000000).SerializeToString()
+        little = Value(int64_val=-7).SerializeToString() + b"\xa0\x06\x01"
+        long = Value(bytes_val=b"x" * 512).SerializeToString()
+        rows = [[little, stamp], [long, stamp], [None, stamp]]
+        indexes = [list(range(1, 128, 2)), [0], list(range(2, 128, 2))]
+        module = projected_response
+
+        def build(rows, response):
+            module.populate_projected_response(rows, [0, 1], ["f"], indexes, response, True, table, 128)
+
+        actual = GetOnlineFeaturesResponse()
+        build(rows, actual)
+        expected = GetOnlineFeaturesResponse()
+        append_values = module._append_projected_values
+        with mock.patch.object(module, "_append_projected_values",
+                               side_effect=lambda v, s, p, **_: append_values(v, s, p, pack_small=False)):
+            build(rows, expected)
+        wire = actual.SerializeToString(deterministic=True)
+        self.assertEqual(wire, expected.SerializeToString(deterministic=True))
+        with self.assertRaises(DecodeError):
+            build([[b"\xff", stamp], *rows[1:]], actual)
+        self.assertEqual(actual.SerializeToString(deterministic=True), wire)
 
     def test_projected_response_matches_feast_ttl_statuses(self):
         from datetime import datetime, timedelta, timezone
