@@ -244,6 +244,16 @@ object ScaleBench {
   private def proxyCalls(reqs: Seq[GetRequest], maxCommands: Int): Int =
     reqs.groupBy(_.dataset).values.map(g => (g.size + maxCommands - 1) / maxCommands).sum
 
+  private[bench] def batchPlans(rng: java.util.SplittableRandom, n: Long, entities: Int,
+                               mixed: Boolean, count: Int): Iterator[(Seq[GetRequest], Seq[Long], Seq[Boolean])] =
+    (0 until count).iterator.map { _ =>
+      val idx = sampleDistinct(rng, n, entities, Set.empty[Long])
+      if (mixed) {
+        val reqs = idx.flatMap(i => Seq(batchReq(i), streamReq(i))).toSeq
+        (reqs, idx.flatMap(i => Seq(i, i)).toSeq, idx.flatMap(_ => Seq(false, true)).toSeq)
+      } else (idx.map(batchReq).toSeq, idx.toSeq, idx.map(_ => false).toSeq)
+    }
+
   // ---------------------------------------------------------------------------------------------
   // one arm
 
@@ -430,21 +440,17 @@ object ScaleBench {
         else stamp(s"$shape B=$b") {
           val iters = iterations(b)
           val warmIters = 3
-          val plan = (0 until (iters + warmIters)).map { _ =>
-            val idx = sampleDistinct(rng, n, entities, Set.empty[Long])
-            if (shape == "mixed") {
-              val reqs = idx.flatMap(i => Seq(batchReq(i), streamReq(i))).toSeq
-              (reqs, idx.flatMap(i => Seq(i, i)).toSeq, idx.flatMap(_ => Seq(false, true)).toSeq)
-            } else (idx.map(batchReq).toSeq, idx.toSeq, idx.map(_ => false).toSeq)
-          }
+          val plan = batchPlans(rng, n, entities, shape == "mixed", iters + warmIters)
           val samples = new Array[Long](iters)
           val starts = new Array[Long](iters)
+          var callsPerBatch = 0
           plan.zipWithIndex.foreach { case ((reqs, idx, isStream), k) =>
+            if (k == 0) callsPerBatch = proxyCalls(reqs, config.maxBatchCommands)
             val (ns, resp) = timed(reqs)
             verify(reqs, resp, idx, isStream)
             if (k >= warmIters) { samples(k - warmIters) = ns; starts(k - warmIters) = lastStartNs }
           }
-          rows += Cell(label, n, "batch", shape, b, proxyCalls(plan.head._1, config.maxBatchCommands), BenchStats.summarizeAt(samples, starts))
+          rows += Cell(label, n, "batch", shape, b, callsPerBatch, BenchStats.summarizeAt(samples, starts))
         }
       }
 
