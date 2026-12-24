@@ -120,6 +120,10 @@ fn walk(async_storage: bool, plant_moved_claim_unknown: bool, with_expiry: bool,
             for item in 40..80 {
                 ok(engine, &["PEXPIRE", &format!("s:{item}"), "100"]);
             }
+            engine.write_ahead_log_store().flush(SHARD).unwrap();
+            let dirty = engine.dirty_bucket_plan_inputs(SHARD).claims;
+            engine.dump_without_moving_for_test(SHARD, dirty.into_keys());
+            assert_eq!(engine.dirty_bucket_count(SHARD), 0);
             std::thread::sleep(std::time::Duration::from_millis(250));
             {
                 struct RestoreExpiry(bool);
@@ -132,7 +136,8 @@ fn walk(async_storage: bool, plant_moved_claim_unknown: bool, with_expiry: bool,
                 let _plant = RestoreExpiry(
                     crate::engine::MAINTENANCE_DELETION_LEAVES_ITS_BUCKETS_UNCLAIMED_FOR_PLANT
                         .with(|cell| cell.replace(plant_expiry_unclaimed)));
-                cycle(engine);
+                let sweep = engine.sweep_expired_records(SHARD).unwrap();
+                assert_eq!(sweep.expired_records_removed, 40);
             }
             check("an expiry", engine, &mut left);
         }
