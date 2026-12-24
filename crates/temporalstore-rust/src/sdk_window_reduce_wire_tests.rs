@@ -184,9 +184,21 @@ fn a_new_command_alternative_above_the_historical_numbers_is_accepted() {
     assert_historical_schema_with_exact_typed_extension(&parse_proto(&text), &text);
 }
 
+fn change_command_response_result_field(replacement: &str) -> String {
+    const MESSAGE: &str = "message CommandResponse {\n";
+    const FIELD: &str = "  CommandResultKind result_kind = 23;";
+    let (before, response) = PROTO.split_once(MESSAGE).expect("CommandResponse is present");
+    let (body, after) = response.split_once("\n}\n").expect("CommandResponse has a closing brace");
+    assert_eq!(body.matches(FIELD).count(), 1, "expected one CommandResponse result field");
+    let body = body.replacen(FIELD, replacement, 1);
+    format!("{before}{MESSAGE}{body}\n}}\n{after}")
+}
+
 #[test]
 fn a_new_response_field_above_the_historical_numbers_is_accepted() {
-    let text = PROTO.replacen("  CommandResultKind result_kind = 23;", "  CommandResultKind result_kind = 23;\n  int64 an_added_answer = 4244;", 1);
+    let text = change_command_response_result_field(
+        "  CommandResultKind result_kind = 23;\n  int64 an_added_answer = 4244;",
+    );
     assert_ne!(text, PROTO, "the plant did not apply");
     assert_historical_schema_with_exact_typed_extension(&parse_proto(&text), &text);
 }
@@ -194,7 +206,7 @@ fn a_new_response_field_above_the_historical_numbers_is_accepted() {
 #[test]
 #[should_panic(expected = "a field number, wire type or label changed")]
 fn a_historical_response_number_that_moves_is_refused() {
-    let text = PROTO.replacen("  CommandResultKind result_kind = 23;", "  CommandResultKind result_kind = 223;", 1);
+    let text = change_command_response_result_field("  CommandResultKind result_kind = 223;");
     assert_ne!(text, PROTO, "the plant did not apply");
     assert_historical_schema_with_exact_typed_extension(&parse_proto(&text), &text);
 }
