@@ -15,6 +15,38 @@ impl BlockStore {
         self.decode_read_record(&record, address)
     }
 
+    /// Retain the validated record allocation when a slice reader needs an uncompressed payload.
+    pub(crate) fn read_block_slice_bytes(
+        &self,
+        shard_id: crate::types::ShardId,
+        address: &ElementEntry,
+    ) -> Result<Bytes, BlockStoreError> {
+        if let Some(cache) = self.block_cache() {
+            #[cfg(all(any(test, feature = "navy-recovery"), target_os = "linux"))]
+            if cache.has_durable_navy() {
+                return self.read_block_cached_durable(cache, shard_id, address).map(Bytes::from);
+            }
+            let key = block_cache::BlockCache::key(
+                self.store_id(),
+                shard_id,
+                address.block_slab_id(),
+                address.offset(),
+                address.length(),
+            );
+            let record = cache.get(&key);
+            return self.read_block_with_cached_bytes(cache, key, address, record, || {
+                self.read_record(address)
+            }).map(|decoded| decoded.payload);
+        }
+        let record = Bytes::from(self.read_record(address)?);
+        let decoded = decode_block_record_view(&record, address)?;
+        self.charge_decoded_record(&decoded);
+        Ok(match decoded.payload {
+            Cow::Borrowed(payload) => record.slice_ref(payload),
+            Cow::Owned(payload) => Bytes::from(payload),
+        })
+    }
+
     /// Check the exact file before converting its read authority to a staged census pin.
     #[cfg(target_os = "linux")]
     pub(crate) fn validate_cold_export_entry(
@@ -30,11 +62,9 @@ impl BlockStore {
 
     /// One block, for a client read of `shard_id`: the block cache first, when one is attached.
     ///
-    /// THE ONLY READ THAT GOES THROUGH THE BLOCK CACHE. A hit is the raw record, decoded and
-    /// checked exactly as a slab read is; a hit that does not decode is removed and the read goes
-    /// to the slab. A miss reads the slab and, once the record decodes, caches the raw record --
-    /// the one fill the block cache has. [`BlockStore::read`] stays uncached for every other
-    /// reader: recovery, compaction, warm-up and reports read the slab and leave the cache alone.
+    /// A hit is the raw record, checked exactly as a slab read is. A corrupt hit is removed and
+    /// read again from the slab. A successful miss caches the raw record. [`BlockStore::read`]
+    /// stays uncached for readers such as recovery, compaction, warm-up and reports.
     pub(crate) fn read_block_cached(
         &self,
         shard_id: crate::types::ShardId,

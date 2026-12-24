@@ -342,7 +342,7 @@ use self::bucket_dump_io::*;
 use self::control_state_block::*;
 use self::sequence_row_value::*;
 use self::bucket_dump_codec::*;
-use self::bucket_store::{read_bucket_index_value, read_bucket_index_value_shared, bucket_index_element_name_block_addresses};
+use self::bucket_store::{read_bucket_index_value, read_bucket_index_string_range, bucket_index_element_name_block_addresses};
 use self::state::*;
 use crate::block_store::BlockAppendRecord;
 // FOR `set` ON A SLOT. A migrated series map's writer records a point through the write
@@ -3004,18 +3004,15 @@ impl TemporalEngine {
                     },
                     Some((start, end)) => {
                         let value = match address {
-                            Some(address) => {
-                                let bytes = read_block_shared(
-                                    &self.cache.for_shard(request.shard_id),
-                                    &self.block_store,
-                                    request.shard_id,
-                                    &address,
-                                    BlockIdentity::of(request.shard_id, "string", key, None),
-                                    Some(routing_bucket),
-                                )?;
-                                let (from, to) = crate::redis::normalize_range(start, end, bytes.len());
-                                Some(bytes[from..to].to_vec())
-                            }
+                            Some(address) => Some(read_string_range(
+                                &self.cache.for_shard(request.shard_id),
+                                &self.block_store,
+                                request.shard_id,
+                                &address,
+                                key,
+                                routing_bucket,
+                                (start, end),
+                            )?),
                             None => None,
                         };
                         CommandResponse::Bytes { value }
@@ -11008,6 +11005,28 @@ pub fn reset_corrupt_container_block_count() {
 /// blocks and picks one out of itself by identity; handed only the object id it answers with the
 /// FIRST block of that object, which is another element's bytes rather than a miss.
 #[allow(clippy::too_many_arguments)]
+fn read_string_range(
+    cache: &MultiLayerCache,
+    block_store: &BlockStore,
+    shard_id: ShardId,
+    address: &ElementEntry,
+    key: &str,
+    routing_bucket: u32,
+    (start, end): (i64, i64),
+) -> Option<Vec<u8>> {
+    let bytes = read_block_for_slice(
+        cache,
+        block_store,
+        shard_id,
+        address,
+        BlockIdentity::of(shard_id, "string", key, None),
+        read_block_key(shard_id, address, Some(routing_bucket)),
+    )?;
+    let bytes = bytes.as_slice();
+    let (from, to) = crate::redis::normalize_range(start, end, bytes.len());
+    Some(bytes[from..to].to_vec())
+}
+
 fn read_string_length(
     cache: &MultiLayerCache,
     block_store: &BlockStore,
@@ -11078,6 +11097,53 @@ fn read_block_shared_keyed(
         cache, block_store, shard_id, address, identity, cache_key,
     )?;
     select_shared_block_value(frame, identity)
+}
+
+enum BlockReadBytes {
+    Shared(Arc<[u8]>),
+    Owned(bytes::Bytes),
+}
+
+impl BlockReadBytes {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Shared(bytes) => bytes,
+            Self::Owned(bytes) => bytes,
+        }
+    }
+}
+
+fn read_block_for_slice(
+    cache: &MultiLayerCache,
+    block_store: &BlockStore,
+    shard_id: ShardId,
+    address: &ElementEntry,
+    identity: BlockIdentity<'_>,
+    cache_key: CacheKey,
+) -> Option<BlockReadBytes> {
+    let cached = crate::alloc_probe::in_class(
+        crate::alloc_probe::AllocClass::CacheRead,
+        || cache.get_shared(&cache_key),
+    );
+    if let Ok(Some(frame)) = cached {
+        return select_shared_block_value(frame, identity).map(BlockReadBytes::Shared);
+    }
+    if refills_engine_cache(address) {
+        let frame = read_block_frame_shared_after_cache_miss(
+            cache, block_store, shard_id, address, identity, cache_key,
+        )?;
+        return select_shared_block_value(frame, identity).map(BlockReadBytes::Shared);
+    }
+    shard_write_guard::note_block_read();
+    let frame = finish_physical_block_read(
+        block_store,
+        shard_id,
+        address,
+        identity,
+        block_store.read_block_slice_bytes(shard_id, address),
+    )?;
+    let value = select_block_value_slice(&frame, identity)?;
+    Some(BlockReadBytes::Owned(frame.slice_ref(value)))
 }
 
 struct SharedBlockRead<'a> {
