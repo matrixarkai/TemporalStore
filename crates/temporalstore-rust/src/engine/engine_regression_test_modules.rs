@@ -675,6 +675,10 @@ mod a_string_length_and_range_do_not_copy_the_value;
 mod a_latency_and_throughput_harness;
 #[path = "tests/a_window_reduce_scale_measurement.rs"]
 mod a_window_reduce_scale_measurement;
+#[path = "tests/scale_measurement_support.rs"]
+mod scale_measurement_support;
+#[path = "tests/a_container_scale_measurement.rs"]
+mod a_container_scale_measurement;
 #[path = "tests/a_hash_and_string_point_read_takes_the_shared_lock.rs"]
 mod a_hash_and_string_point_read_takes_the_shared_lock;
 #[path = "tests/a_feature_range_read_takes_the_shared_lock.rs"]
