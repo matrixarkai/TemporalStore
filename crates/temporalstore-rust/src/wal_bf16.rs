@@ -3,6 +3,8 @@
 
 //! Lossless packing of bytes whose little-endian 16-bit words have a narrow exponent range.
 
+use std::mem::MaybeUninit;
+
 const ESCAPE: u8 = 15;
 const SAMPLE_BYTES: usize = 512;
 
@@ -143,13 +145,12 @@ pub(super) fn decode(input: &[u8], len: usize, base: u8, out: &mut Vec<u8>) -> O
     if escapes.len() > words {
         return None;
     }
-    let start = out.len();
-    out.resize(start.checked_add(len)?, 0);
-    let result = decode_planes(mantissas, exponents, escapes, base, &mut out[start..]);
-    if result.is_none() {
-        out.truncate(start);
-    }
-    result
+    let end = out.len().checked_add(len)?;
+    out.reserve(len);
+    decode_planes(mantissas, exponents, escapes, base, &mut out.spare_capacity_mut()[..len])?;
+    // On success both decoders have written every byte of the requested suffix.
+    unsafe { out.set_len(end) };
+    Some(())
 }
 
 fn decode_planes(
@@ -157,7 +158,7 @@ fn decode_planes(
     exponents: &[u8],
     escapes: &[u8],
     base: u8,
-    out: &mut [u8],
+    out: &mut [MaybeUninit<u8>],
 ) -> Option<()> {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if std::is_x86_feature_detected!("avx2") {
@@ -172,7 +173,7 @@ fn decode_scalar(
     exponents: &[u8],
     mut escapes: &[u8],
     base: u8,
-    out: &mut [u8],
+    out: &mut [MaybeUninit<u8>],
 ) -> Option<()> {
     for (i, (&mantissa, bytes)) in mantissas.iter().zip(out.chunks_exact_mut(2)).enumerate() {
         let code = (exponents[i / 2] >> (4 * (i % 2))) & ESCAPE;
@@ -186,7 +187,9 @@ fn decode_scalar(
         let word = u16::from(mantissa & 127)
             | (u16::from(exponent) << 7)
             | (u16::from(mantissa & 128) << 8);
-        bytes.copy_from_slice(&word.to_le_bytes());
+        let [low, high] = word.to_le_bytes();
+        bytes[0].write(low);
+        bytes[1].write(high);
     }
     escapes.is_empty().then_some(())
 }
@@ -198,7 +201,7 @@ unsafe fn decode_avx2(
     exponents: &[u8],
     mut escapes: &[u8],
     base: u8,
-    out: &mut [u8],
+    out: &mut [MaybeUninit<u8>],
 ) -> Option<()> {
     let nibble_mask = _mm_set1_epi8(15);
     let low_mask = _mm256_set1_epi16(127);
@@ -223,7 +226,6 @@ unsafe fn decode_avx2(
         );
         let escaped_codes = _mm_cmpeq_epi8(codes, nibble_mask);
         let mut escaped = _mm_movemask_epi8(escaped_codes) as u32;
-        let codes = _mm_andnot_si128(escaped_codes, codes);
         let data = _mm256_cvtepu8_epi16(digits);
         let mantissas_and_signs = _mm256_or_si256(
             _mm256_and_si256(data, low_mask),
@@ -237,9 +239,13 @@ unsafe fn decode_avx2(
             let (&value, remaining) = escapes.split_first()?;
             escapes = remaining;
             let start = lane * 2;
-            let word = u16::from_le_bytes([bytes[start], bytes[start + 1]]);
-            let corrected = (word & 0x807f) | (u16::from(value) << 7);
-            bytes[start..start + 2].copy_from_slice(&corrected.to_le_bytes());
+            let digit = mantissas[lane];
+            let corrected = u16::from(digit & 127)
+                | (u16::from(value) << 7)
+                | (u16::from(digit & 128) << 8);
+            let [low, high] = corrected.to_le_bytes();
+            bytes[start].write(low);
+            bytes[start + 1].write(high);
             escaped &= escaped - 1;
         }
     }
@@ -259,11 +265,13 @@ fn preserves_all_word_patterns_and_rejects_truncation() {
         let words = input.len() / 2;
         let (mantissas, rest) = packed.split_at(words);
         let (exponents, escapes) = rest.split_at(words / 2);
-        let mut scalar = vec![0; input.len()];
+        let mut scalar = Vec::with_capacity(input.len());
         assert_eq!(
-            decode_scalar(mantissas, exponents, escapes, base, &mut scalar),
+            decode_scalar(mantissas, exponents, escapes, base, &mut scalar.spare_capacity_mut()[..input.len()]),
             Some(())
         );
+        // The scalar decoder initialized exactly input.len() bytes on success.
+        unsafe { scalar.set_len(input.len()) };
         assert_eq!(scalar, input);
         packed.pop();
         assert!(decode(&packed, input.len(), base, &mut decoded).is_none());
