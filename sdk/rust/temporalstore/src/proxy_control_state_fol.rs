@@ -37,7 +37,8 @@ impl ProxyClient {
 
     pub fn control_state_fol_query(&self, key: &str) -> Result<Option<String>> {
         let body = self.proxy_service_body(key, &[]);
-        let mut response = self.proxy_service_execute("/ProxyService/ControlStateFolQuery", body)?;
+        let mut response =
+            self.proxy_service_execute("/ProxyService/ControlStateFolQuery", body)?;
         Ok(take_member(&mut response, "value")
             .filter(|value| !value.is_null())
             .map(json_byte_array_to_string))

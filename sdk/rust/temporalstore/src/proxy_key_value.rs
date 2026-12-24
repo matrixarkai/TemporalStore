@@ -32,5 +32,4 @@ impl ProxyClient {
             .filter(|value| !value.is_null())
             .map(json_byte_array_to_string))
     }
-
 }

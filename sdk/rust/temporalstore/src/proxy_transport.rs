@@ -4,7 +4,7 @@
 use std::io::Read;
 
 use crate::proxy_client::ProxyClient;
-use crate::proxy_helpers::{json_error, parse_http_endpoint};
+use crate::proxy_helpers::json_error;
 use crate::{Error, Result};
 
 #[cfg(feature = "proxy")]
@@ -81,18 +81,26 @@ impl ProxyClient {
         path: &str,
         body: Option<serde_json::Value>,
     ) -> Result<serde_json::Value> {
-        let (host, port, base_path) = parse_http_endpoint(&self.endpoint)?;
+        // Both were worked out once at connect: the endpoint is not re-parsed and the
+        // Authorization value is not rebuilt for every request.
+        let prefix = self.uri_prefix.as_deref().map_err(|message| Error {
+            code: 0,
+            message: message.to_string(),
+        })?;
         let payload = match body {
             Some(body) => serde_json::to_string(&body).map_err(json_error)?,
             None => String::new(),
         };
+        let mut uri = String::with_capacity(prefix.len() + path.len());
+        uri.push_str(prefix);
+        uri.push_str(path);
         let mut request = ureq::http::Request::builder()
             .method(method)
-            .uri(format!("http://{host}:{port}{base_path}{path}"))
+            .uri(uri)
             .header("Content-Type", "application/json")
             .header("Content-Length", payload.len());
-        if !self.options.api_key.is_empty() {
-            request = request.header("Authorization", format!("Bearer {}", self.options.api_key));
+        if let Some(authorization) = self.authorization.as_deref() {
+            request = request.header("Authorization", authorization);
         }
         let request = request.body(payload.as_bytes()).map_err(|error| Error {
             code: 0,
@@ -155,35 +163,74 @@ mod tests {
         socket.read_exact(&mut vec![0; length]).unwrap();
     }
 
+    /// A malformed endpoint still fails on the first REQUEST, with the message it always gave.
+    ///
+    /// The endpoint is parsed once at `connect` now, but `connect` does not return a `Result`,
+    /// so the error is carried and raised where it was raised before. Parsing eagerly and
+    /// panicking, or silently falling back to a default host, would both be visible changes.
+    #[test]
+    fn a_malformed_endpoint_still_fails_on_the_first_request() {
+        for (endpoint, expected) in [
+            (
+                "https://example.invalid/gateway",
+                "Rust proxy SDK currently expects an http:// endpoint",
+            ),
+            (
+                "http://example.invalid:not-a-port",
+                "invalid proxy endpoint port",
+            ),
+        ] {
+            let client = ProxyClient::connect(ProxyOptions::new(endpoint, "ns", "table"));
+            let error = client
+                .get_proxy_config()
+                .expect_err("a malformed endpoint must not reach the network");
+            assert_eq!(error.message, expected, "endpoint {endpoint}");
+            // Still failing the same way on a second call, since nothing was consumed.
+            assert_eq!(
+                client
+                    .get_proxy_config()
+                    .expect_err("still an error")
+                    .message,
+                expected
+            );
+        }
+    }
+
     #[test]
     fn pools_proxy_requests_and_does_not_replay_a_post_after_delivery() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}/gateway", listener.local_addr().unwrap());
-        let server = thread::spawn(move || {
-            let (socket, _) = listener.accept().unwrap();
-            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            let mut socket = BufReader::new(socket);
-            for _ in 0..2 {
-                read_request(&mut socket, "GET /gateway/ProxyService/GetConfig HTTP/1.1");
-                socket.get_mut().write_all(
+        let server =
+            thread::spawn(move || {
+                let (socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut socket = BufReader::new(socket);
+                for _ in 0..2 {
+                    read_request(&mut socket, "GET /gateway/ProxyService/GetConfig HTTP/1.1");
+                    socket.get_mut().write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n{}",
                 ).unwrap();
-            }
-            read_request(&mut socket, "POST /gateway/ProxyService/RefreshTopology HTTP/1.1");
-            drop(socket);
-
-            listener.set_nonblocking(true).unwrap();
-            let deadline = Instant::now() + Duration::from_millis(250);
-            while Instant::now() < deadline {
-                match listener.accept() {
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(error) => panic!("accept failed: {error}"),
-                    Ok(_) => panic!("client reconnected after sending a POST"),
                 }
-            }
-        });
+                read_request(
+                    &mut socket,
+                    "POST /gateway/ProxyService/RefreshTopology HTTP/1.1",
+                );
+                drop(socket);
+
+                listener.set_nonblocking(true).unwrap();
+                let deadline = Instant::now() + Duration::from_millis(250);
+                while Instant::now() < deadline {
+                    match listener.accept() {
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("accept failed: {error}"),
+                        Ok(_) => panic!("client reconnected after sending a POST"),
+                    }
+                }
+            });
         let mut options = ProxyOptions::new(endpoint, "ns", "table");
         options.api_key = "test-key".into();
         let client = ProxyClient::connect(options);

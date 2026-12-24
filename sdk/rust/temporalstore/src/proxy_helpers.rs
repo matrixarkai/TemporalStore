@@ -18,10 +18,7 @@ pub(crate) fn json_error(err: serde_json::Error) -> Error {
 /// line. On this client every call lifts `response` out of the envelope that way, and the
 /// decoders then lift a member out of THAT copy, so a payload is copied twice before anything
 /// reads it. Taking leaves the member where it was and moves it out.
-pub(crate) fn take_member(
-    value: &mut serde_json::Value,
-    name: &str,
-) -> Option<serde_json::Value> {
+pub(crate) fn take_member(value: &mut serde_json::Value, name: &str) -> Option<serde_json::Value> {
     // No null filtering here: `.get(name).cloned()` yields `Some(Null)` for a member that is
     // present and null, and two call sites below depend on telling that apart from absent. The
     // sites that want null treated as absent keep their own filter.
@@ -40,7 +37,11 @@ pub(crate) fn json_byte_array_to_string(value: serde_json::Value) -> String {
         _ => return String::new(),
     };
     let mut bytes = Vec::with_capacity(items.len());
-    bytes.extend(items.into_iter().map(|item| item.as_u64().unwrap_or_default() as u8));
+    bytes.extend(
+        items
+            .into_iter()
+            .map(|item| item.as_u64().unwrap_or_default() as u8),
+    );
     match String::from_utf8(bytes) {
         Ok(text) => text,
         Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
@@ -77,7 +78,9 @@ pub(crate) fn response_hash_entries_to_strings(
     pairs
 }
 
-pub(crate) fn response_feature_points(mut response: serde_json::Value) -> Result<Vec<FeaturePoint>> {
+pub(crate) fn response_feature_points(
+    mut response: serde_json::Value,
+) -> Result<Vec<FeaturePoint>> {
     serde_json::from_value(
         take_member(&mut response, "points").unwrap_or_else(|| serde_json::json!([])),
     )
@@ -156,7 +159,6 @@ pub(crate) fn parse_http_endpoint(endpoint: &str) -> Result<(String, u16, String
     Ok((host, port, base_path))
 }
 
-
 #[cfg(all(test, feature = "proxy"))]
 mod response_decode_equivalence {
     use super::*;
@@ -226,7 +228,10 @@ mod response_decode_equivalence {
         let payload = take_member(&mut envelope, "response").expect("the payload is there");
         assert_eq!(payload, serde_json::json!({"a": 1}));
         assert_eq!(envelope["status"]["ok"], serde_json::json!(true));
-        assert!(envelope["response"].is_null(), "the member should be left null");
+        assert!(
+            envelope["response"].is_null(),
+            "the member should be left null"
+        );
         assert_eq!(
             take_member(&mut envelope, "response"),
             Some(serde_json::Value::Null),
@@ -337,19 +342,66 @@ mod response_decode_cost {
         for len in [64usize, 1024] {
             let value = byte_array(len);
             let (a, b) = measure(|| json_byte_array_to_string(value));
-            println!("    {:<44} {a:>8} {b:>10}", format!("byte array -> String, {len} B"));
+            println!(
+                "    {:<44} {a:>8} {b:>10}",
+                format!("byte array -> String, {len} B")
+            );
         }
 
         for entries in [1usize, 8, 64] {
             let response = hash_response(entries, 64);
             let (a, b) = measure(|| response_hash_entries_to_strings(response));
-            println!("    {:<44} {a:>8} {b:>10}", format!("hash entries -> Vec, {entries} fields"));
+            println!(
+                "    {:<44} {a:>8} {b:>10}",
+                format!("hash entries -> Vec, {entries} fields")
+            );
         }
 
         for points in [1usize, 64] {
             let response = points_response(points);
             let (a, b) = measure(|| response_feature_points(response));
-            println!("    {:<44} {a:>8} {b:>10}", format!("feature points, {points}"));
+            println!(
+                "    {:<44} {a:>8} {b:>10}",
+                format!("feature points, {points}")
+            );
+        }
+
+        // Preparing a request, before any payload is touched. The first two now happen ONCE at
+        // connect; they are measured here because they used to happen on every request, and the
+        // third is what a request still pays.
+        {
+            let endpoint = "http://10.0.0.7:8080/gateway";
+            let key = "an-api-key-of-ordinary-length";
+            let (a, b) = measure(|| parse_http_endpoint(endpoint));
+            println!(
+                "    {:<44} {a:>8} {b:>10}",
+                "endpoint parse (now once, at connect)"
+            );
+            let (a, b) = measure(|| format!("Bearer {key}"));
+            println!(
+                "    {:<44} {a:>8} {b:>10}",
+                "Authorization (now once, at connect)"
+            );
+
+            let (host, port, base) = parse_http_endpoint(endpoint).expect("parses");
+            let path = "/ProxyService/HGet";
+            let (a, b) = measure(|| format!("http://{host}:{port}{base}{path}"));
+            println!(
+                "    {:<44} {a:>8} {b:>10}",
+                "request URI, as it was formatted"
+            );
+
+            let prefix = format!("http://{host}:{port}{base}");
+            let (a, b) = measure(|| {
+                let mut uri = String::with_capacity(prefix.len() + path.len());
+                uri.push_str(&prefix);
+                uri.push_str(path);
+                uri
+            });
+            println!(
+                "    {:<44} {a:>8} {b:>10}",
+                "request URI, as it is built now"
+            );
         }
 
         // The step EVERY call goes through: lift one member out of an owned response envelope.
@@ -364,15 +416,19 @@ mod response_decode_cost {
                     .cloned()
                     .unwrap_or_else(|| serde_json::json!({}))
             });
-            println!("    {:<44} {a:>8} {b:>10}",
-                     format!("lift member by CLONE, {fields} fields"));
+            println!(
+                "    {:<44} {a:>8} {b:>10}",
+                format!("lift member by CLONE, {fields} fields")
+            );
 
             let mut by_take = envelope.clone();
             let (a, b) = measure(|| {
                 take_member(&mut by_take, "response").unwrap_or_else(|| serde_json::json!({}))
             });
-            println!("    {:<44} {a:>8} {b:>10}",
-                     format!("lift member by TAKE, {fields} fields"));
+            println!(
+                "    {:<44} {a:>8} {b:>10}",
+                format!("lift member by TAKE, {fields} fields")
+            );
         }
     }
 }
