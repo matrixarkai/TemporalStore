@@ -694,7 +694,7 @@ fn dump_selection_prioritizes_the_least_recently_dumped_bucket_not_the_lowest_id
 }
 
 #[test]
-fn a_compaction_that_cannot_read_a_block_leaves_the_durable_index_as_it_was() {
+fn a_compaction_that_cannot_read_a_block_preserves_its_recovery_source() {
     truncated_slab_compaction_recovers_on_restart(true);
 }
 
@@ -704,103 +704,88 @@ fn compaction_repairs_a_truncated_slab_from_its_wal_frame() {
 }
 
 fn truncated_slab_compaction_recovers_on_restart(inject_failure: bool) {
-    // CP4 regression. A mid-compaction read failure used to return with the in-memory index
-    // half-advanced (relocated blocks point at the fresh slab) but UNPERSISTED, so it diverged from
-    // the on-disk index -- and the independent reclaim path could then physically purge a
-    // fully-vacated old slab the durable index still referenced -> silent data loss on reload. A
-    // round now reads every block before it moves any, so a read failure leaves the in-memory index
-    // unchanged and there is nothing to diverge: the on-disk index must be byte-identical after it.
-    //
-    // Setup: k1 (string, relocated FIRST by compact_shard_blocks) lives in an earlier slab; k2 (hash,
-    // relocated after) lives in a later slab. We corrupt ONLY the latest slab (k2's). An injected
-    // read failure prevents WAL repair for k2, so the round must fail with k1 unmoved and the on-disk
-    // index unchanged; otherwise the WAL repairs k2's slab, both move, and the on-disk index changes.
-    // A tiny cache forces reads to hit disk.
+    // Corrupt the hash block on its own sealed slab. A failed slice must leave that
+    // block recoverable from the WAL even if the pass publishes earlier slices.
+    // The tiny cache forces block reads to hit disk.
     let dir = tempfile::tempdir().unwrap();
     let blocks = dir.path().join("blocks");
     let indexes = dir.path().join("indexes");
     let engine = TemporalEngine::with_local_dirs(16, dir.path().join("cache"), &blocks, &indexes);
     engine.load_shard(1);
-    engine.execute(ExecuteRequest {
+    let _slab_backed = crate::engine::value_once_in_test(false);
+    assert!(engine.set_config(SetConfigRequest {
+        shard_id: 1,
+        config: Config { version: 2, async_storage: false, ..Default::default() },
+    }).ok);
+    assert!(engine.execute(ExecuteRequest {
         shard_id: 1,
         command: Command::StringSet {
             key: "k1".to_string(),
             value: b"v1".to_vec(),
         },
-    });
+    }).status.ok);
     // Force k2 into a later slab than k1 so corrupting it cannot touch k1's slab.
-    engine.block_store().roll_slab().unwrap();
-    engine.execute(ExecuteRequest {
+    let roll = engine.block_store().roll_slab_for_shard(1).unwrap();
+    assert!(engine.execute(ExecuteRequest {
         shard_id: 1,
         command: Command::HashSet {
             key: "h".to_string(),
             field: "f".to_string(),
             value: b"v2".to_vec(),
         },
-    });
+    }).status.ok);
 
-    // On the delta served-index path the per-write base rewrite is deferred, so the base file
-    // may not exist yet before the first compaction (the served index is the live shard; a
-    // compaction is what materializes the base). Tolerate an absent base here: the assertion
-    // below still holds -- compaction must durably write the relocated partial index, so
-    // `index_after` differs from an absent/empty `index_before` exactly as it differs from a
-    // per-write-persisted one on the default path.
-    let index_before = fs::read(engine.index_path(1)).unwrap_or_default();
-
-    // Corrupt only the newest block slab (k2's): truncate it to empty so k2's block cannot be read.
-    let mut slabs = fs::read_dir(&blocks)
+    // Seal k2's slab before truncation so this exercises payload repair without
+    // invalidating the active writer cursor.
+    let sealed = engine.block_store().roll_slab_for_shard(1).unwrap();
+    assert_eq!(sealed.previous_block_slab_id, roll.new_block_slab_id);
+    let k1_slab = engine.block_store().slab_file(roll.previous_block_slab_id);
+    let k2_slab = engine.block_store().slab_file(roll.new_block_slab_id);
+    let header_len = crate::block_store::owned_slab_header_len_for_test() as u64;
+    assert_ne!(k1_slab, k2_slab);
+    assert!(fs::metadata(&k1_slab).unwrap().len() > header_len);
+    assert!(fs::metadata(&k2_slab).unwrap().len() > header_len);
+    assert!(engine.live_block_slab_ids(1).contains(&roll.new_block_slab_id));
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&k2_slab)
         .unwrap()
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .map(|name| name.starts_with("block_segment_") && name.ends_with(".seg"))
-                .unwrap_or(false)
-        })
-        .collect::<Vec<_>>();
-    slabs.sort();
-    // A non-zero denominator. The filter above names a file ON DISK; if that name moves it
-    // matches nothing, and everything below would run over an empty set.
-    assert!(
-        slabs.len() >= 2,
-        "expected at least two slab files under {} after the roll, found {}",
-        blocks.display(),
-        slabs.len()
-    );
-    let k2_slab = slabs.last().expect("at least two block slabs after the roll").clone();
-    fs::write(&k2_slab, b"").unwrap();
+        .set_len(header_len)
+        .unwrap();
 
     if inject_failure {
         crate::engine::fail_only_compaction_block_read_at_for_test(Some(1));
     }
     let result = engine.compact_shard_blocks(1);
     crate::engine::fail_only_compaction_block_read_at_for_test(None);
-    assert!(
-        result.is_err() == inject_failure,
-        "compaction must report an injected failure, or repair from WAL, got {result:?}"
-    );
-    let index_after = fs::read(engine.index_path(1)).unwrap_or_default();
     if inject_failure {
-        assert_eq!(
-            index_before, index_after,
-            "a compaction that could not read a block moved some of the others and published them"
+        let failure = result.expect_err("the injected read failure must reach the caller");
+        assert_eq!(failure.code, "block_compaction_failed", "{failure:?}");
+        assert!(
+            engine.live_block_slab_ids(1).contains(&roll.new_block_slab_id),
+            "a failed read must leave the original block address live"
         );
+        assert!(engine.wal_resident_block_count(1) > 0, "the unreadable hash must retain its WAL fallback");
     } else {
-        assert_ne!(
-            index_before, index_after,
-            "a compaction that relocated every block must durably publish the index naming them"
-        );
-    }
-    if inject_failure {
-        assert!(engine.wal_resident_block_count(1) > 0,
-            "the unmoved, unreadable hash slab must retain its WAL fallback");
+        let report = result.expect("compaction should repair the missing payload from the WAL");
+        assert!(report.rewritten_block_refs > 0);
+        assert!(!engine.live_block_slab_ids(1).contains(&roll.new_block_slab_id));
     }
     drop(engine);
     let restored = TemporalEngine::with_local_dirs(
         16, dir.path().join("cache-restored"), &blocks, &indexes,
     );
-    restored.load_shard(1);
+    let load = restored.load_shard_with(LoadShardRequest {
+        shard_id: 1,
+        load_version: 0,
+        local_node_id: None,
+        shard_uri: String::new(),
+        start_routing_bucket: 0,
+        end_routing_bucket: u32::MAX,
+        readonly: false,
+        table_name: String::new(),
+    });
+    assert!(load.status.ok, "load after truncated-slab compaction: {:?}", load.status);
     for (command, expected) in [
         (Command::StringGet { key: "k1".into() }, b"v1".to_vec()),
         (Command::HashGet { key: "h".into(), field: "f".into() }, b"v2".to_vec()),
