@@ -2,6 +2,7 @@
 """gRPC transport for one TemporalStore endpoint."""
 
 import asyncio
+import os
 from time import monotonic
 from typing import Iterable, Optional
 
@@ -95,6 +96,13 @@ class CommandClient:
         self._service = TemporalStoreServiceStub(self._channel)
         self._timeout = timeout_seconds
         self._raw_batch = {}
+        self._stream_cache_inserts = None
+        if os.getenv("TEMPORALSTORE_STREAM_CACHE_INSERTS") == "1":
+            service = pb.DESCRIPTOR.services_by_name["TemporalStoreService"]
+            self._stream_cache_inserts = self._channel.stream_unary(
+                f"/{service.full_name}/BatchInsertCacheStream",
+                response_deserializer=pb.BatchExecuteResponse.FromString,
+            )
         self._raw_projection = {}
         self._borrowed_load = {}
         self._retained_string_load = None
@@ -141,6 +149,15 @@ class CommandClient:
                 command.legacy_command() if isinstance(command, (DeleteCommand, HashRead, HashWrite)) else command
                 for command in commands
             ]
+        stream = self._stream_cache_inserts
+        if (
+            stream is not None and 1 < len(commands) <= 256
+            and all(isinstance(command, CacheInsert) for command in commands)
+            and sum(command.value.nbytes for command in commands) >= 8 * 1024 * 1024
+        ):
+            return stream, (
+                encode_cache_batch(shard_id, [command], load_version) for command in commands
+            )
         if any(isinstance(command, (CacheInsert, WrappedHashField)) for command in commands):
             checked = load_version is not None
             return self._raw_batch_call(checked), encode_cache_batch(shard_id, commands, load_version)
@@ -387,7 +404,8 @@ class CommandClient:
                 self._retained_string_fallback(error)
             timeout = max(0.0, deadline - monotonic())
         acknowledged_write = self._acknowledged_write
-        if acknowledge_only and not borrowed_load and acknowledged_write is not None:
+        if (acknowledge_only and not borrowed_load and acknowledged_write is not None
+                and call is not self._stream_cache_inserts):
             if isinstance(request, bytes):
                 acknowledged_write = self._raw_batch_call(load_version is not None, acknowledge_only=True)
             deadline = monotonic() + timeout
