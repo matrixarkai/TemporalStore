@@ -14,6 +14,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .bytes([
             ".temporalstore.v1.RetainedStringResponse.value",
             ".temporalstore.v1.CacheUploadFrame.data",
+            ".temporalstore.v1.StringReadChunk.data",
         ])
         .compile_protos(&[proto, window_reduce], &["../../proto"])?;
 

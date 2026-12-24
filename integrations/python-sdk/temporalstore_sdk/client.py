@@ -9,7 +9,7 @@ from typing import Iterable, Optional
 import grpc
 from temporalstore.v1 import temporalstore_pb2 as pb
 
-from .cache_load_wire import LoadBatch, decode_load_batch
+from .cache_load_wire import LoadBatch, copy_string_chunks, decode_load_batch
 from .cache_wire import BatchCommand, CacheInsert, DeleteCommand, HashRead, HashWrite, WrappedHashField, encode_cache_batch, encode_cache_chunks, encode_wrapped_hash_write
 from temporalstore.v1.temporalstore_pb2_grpc import TemporalStoreServiceStub
 
@@ -96,6 +96,8 @@ class CommandClient:
         self._service = TemporalStoreServiceStub(self._channel)
         self._timeout = timeout_seconds
         self._raw_batch = {}
+        self._string_chunk_read = None
+        self._string_chunk_read_supported = hasattr(pb, "StringReadChunk")
         self._stream_cache_inserts = None
         stream_mode = os.getenv("TEMPORALSTORE_STREAM_CACHE_INSERTS")
         self._chunk_cache_inserts = stream_mode == "chunks"
@@ -189,6 +191,31 @@ class CommandClient:
     def write_wrapped_hash_field(self, shard_id, key, field, nested_field, payload, ttl_ms=None):
         request = encode_wrapped_hash_write(shard_id, key, field, nested_field, payload, ttl_ms)
         return self._raw_batch_call(False)(request, timeout=self._timeout)
+
+    def read_string_chunks_into(self, shard_id, commands, destinations, *, load_version, timeout_seconds):
+        if not self._string_chunk_read_supported:
+            return None
+        call = self._string_chunk_read
+        if call is None:
+            service = pb.DESCRIPTOR.services_by_name["TemporalStoreService"]
+            call = self._channel.unary_stream(
+                f"/{service.full_name}/BatchReadStringChunks",
+                request_serializer=pb.BatchExecuteRequest.SerializeToString,
+            )
+            self._string_chunk_read = call
+        request = pb.BatchExecuteRequest(shard_id=shard_id, commands=commands)
+        if load_version is not None:
+            request.load_version = load_version
+        replies = call(request, timeout=timeout_seconds)
+        try:
+            return copy_string_chunks(replies, destinations)
+        except grpc.RpcError as error:
+            if error.code() != grpc.StatusCode.UNIMPLEMENTED:
+                raise
+            self._string_chunk_read_supported = False
+            return None
+        finally:
+            replies.cancel()
 
     def _retained_string_batch_call(self, request):
         if not self._retained_string_load_supported or not all(

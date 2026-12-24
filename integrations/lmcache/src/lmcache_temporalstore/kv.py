@@ -62,15 +62,17 @@ class ValueBackend:
         ]
 
     @staticmethod
-    def _load_batches(items, *, direct_grpc=False):
+    def _load_batches(items, *, direct_grpc=False, streamed=False):
         offset = 0
         while offset < len(items):
             end, size = offset, 0
             # Bound the transient gRPC reply buffer by expected response bytes.
             byte_limit = _DIRECT_LOAD_BATCH_BYTES if direct_grpc else _LOAD_BATCH_BYTES
+            if streamed:
+                byte_limit = 16 * 1024 * 1024
             count_limit = 128
             first_length = items[offset][1].nbytes
-            if direct_grpc and offset + 1 < len(items) and first_length > _LOAD_BATCH_BYTES:
+            if direct_grpc and not streamed and offset + 1 < len(items) and first_length > _LOAD_BATCH_BYTES:
                 second_length = items[offset + 1][1].nbytes
                 if second_length > _LOAD_BATCH_BYTES and first_length + second_length <= 18 * 1024 * 1024:
                     byte_limit = 18 * 1024 * 1024

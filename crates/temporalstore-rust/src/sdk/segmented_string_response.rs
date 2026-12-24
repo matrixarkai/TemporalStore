@@ -13,9 +13,13 @@ use tonic::codegen::{http, BoxFuture, Service};
 use tonic::server::NamedService;
 use tonic::Status;
 
-use super::v1::RetainedStringBatchResponse;
+use super::v1::{
+    string_read_chunk::{Part, Row},
+    RetainedStringBatchResponse, StringReadChunk,
+};
 
 const STRING_READ_PATH: &str = "/temporalstore.v1.TemporalStoreService/BatchReadStrings";
+const STRING_READ_CHUNKS_PATH: &str = "/temporalstore.v1.TemporalStoreService/BatchReadStringChunks";
 const MIN_SEGMENTED_RESPONSE_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Copy)]
@@ -67,6 +71,46 @@ pub(super) fn encode(
         5 + encoded_len
     );
     Some(Segments(chunks))
+}
+
+pub(super) fn encode_chunks(
+    response: &RetainedStringBatchResponse,
+    limit: SegmentedLimit,
+    payload_limit: usize,
+) -> Option<Segments> {
+    let size = response.encoded_len();
+    if size < MIN_SEGMENTED_RESPONSE_BYTES || size > limit.0 {
+        return None;
+    }
+    fn header(part: Part) -> Bytes {
+        let message = StringReadChunk { part: Some(part) };
+        let size = message.encoded_len();
+        let mut wire = BytesMut::with_capacity(size + 5);
+        wire.put_u8(0);
+        wire.put_u32(size as u32);
+        message.encode_raw(&mut wire);
+        wire.freeze()
+    }
+    let mut frames = vec![header(Part::Status(response.status.clone().unwrap_or_default()))];
+    for row in &response.responses {
+        frames.push(header(Part::Row(Row {
+            status: row.status.clone(),
+            value_present: row.value_present.unwrap_or_default(),
+            value_bytes: row.value.len() as u32,
+        })));
+        for first in (0..row.value.len()).step_by(payload_limit) {
+            let piece = row.value.slice(first..(first + payload_limit).min(row.value.len()));
+            let size = 1 + encoding::encoded_len_varint(piece.len() as u64) + piece.len();
+            let mut wire = BytesMut::with_capacity(16);
+            wire.put_u8(0);
+            wire.put_u32(size as u32);
+            encoding::encode_key(3, WireType::LengthDelimited, &mut wire);
+            encoding::encode_varint(piece.len() as u64, &mut wire);
+            frames.push(wire.freeze());
+            frames.push(piece);
+        }
+    }
+    Some(Segments(frames))
 }
 
 struct SegmentedBody {
@@ -136,7 +180,7 @@ where
     }
 
     fn call(&mut self, mut request: http::Request<B>) -> Self::Future {
-        if request.uri().path() != STRING_READ_PATH {
+        if !matches!(request.uri().path(), STRING_READ_PATH | STRING_READ_CHUNKS_PATH) {
             return self.service.call(request);
         }
         request.extensions_mut().insert(self.limit);
@@ -164,6 +208,43 @@ where
 mod tests {
     use super::*;
     use crate::sdk::v1::{RetainedStringResponse, Status as RowStatus};
+
+    #[test]
+    fn streamed_frames_match_prost_and_keep_the_original_payload() {
+        let value = Bytes::from(vec![5; 512 * 1024 + 1]);
+        let status = RowStatus { ok: true, ..Default::default() };
+        let response = RetainedStringBatchResponse {
+            status: Some(status.clone()),
+            responses: vec![RetainedStringResponse {
+                status: Some(status.clone()),
+                value: value.clone(),
+                value_present: Some(true),
+                ..Default::default()
+            }],
+        };
+        let limit = 512 * 1024;
+        let segments = encode_chunks(&response, SegmentedLimit(1024 * 1024), limit).unwrap();
+        assert!(segments.0.iter().any(|part| part.as_ptr() == value.as_ptr()));
+        let bytes: Vec<_> = segments.0.into_iter().flatten().collect();
+        let mut wire = bytes.as_slice();
+        let expected = [
+            Part::Status(status.clone()),
+            Part::Row(Row {
+                status: Some(status),
+                value_present: true,
+                value_bytes: value.len() as u32,
+            }),
+            Part::Data(value.slice(..limit)),
+            Part::Data(value.slice(limit..)),
+        ];
+        for part in expected {
+            assert_eq!(wire[0], 0);
+            let size = u32::from_be_bytes(wire[1..5].try_into().unwrap()) as usize;
+            assert_eq!(&wire[5..5 + size], &StringReadChunk { part: Some(part) }.encode_to_vec());
+            wire = &wire[5 + size..];
+        }
+        assert!(wire.is_empty());
+    }
 
     #[test]
     fn segmented_frame_matches_prost_and_reuses_payload_storage() {
