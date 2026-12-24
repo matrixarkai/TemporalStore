@@ -137,6 +137,79 @@ def _prepare_write(document):
     return _command(document)
 
 
+_LARGE_TRACKING_BYTES = 256 * 1024
+_BATCH_COMMAND_TAG = pb.BatchExecuteRequest.DESCRIPTOR.fields_by_name["commands"].number
+_TRACKING_COMMAND_TAG = pb.Command.DESCRIPTOR.fields_by_name["set_add_many"].number
+_TRACKING_FIELDS = pb.SetAddMany.DESCRIPTOR.fields_by_name
+
+
+def _length_prefix(field: int, length: int) -> bytes:
+    return _wire._varint((field << 3) | 2) + _wire._varint(length)
+
+
+@dataclass(frozen=True, slots=True)
+class _LargeTrackingWrite:
+    key: str
+    members: tuple[bytes, ...]
+    prefixes: tuple[bytes, ...]
+    command_size: int
+    body_prefix: bytes
+
+    def ByteSize(self) -> int:
+        return self.command_size
+
+    def legacy_command(self) -> pb.Command:
+        return pb.Command(set_add_many=pb.SetAddMany(key=self.key, members=self.members))
+
+
+def _prepare_direct_http_write(document):
+    if type(document) is dict and document.get("kind") == "set_add_many" and len(document) == 3:
+        key, members = document.get("key"), document.get("members")
+        if (type(key) is str and type(members) is list
+                and all(type(member) is bytes for member in members)
+                and sum(map(len, members)) >= _LARGE_TRACKING_BYTES):
+            members = tuple(members)
+            # Reuse the protobuf prefix for members of the same size.
+            by_length = {}
+            prefixes = []
+            payload_size = 0
+            member_tag = _TRACKING_FIELDS["members"].number
+            for member in members:
+                length = len(member)
+                prefix = by_length.get(length)
+                if prefix is None:
+                    prefix = _length_prefix(member_tag, length)
+                    by_length[length] = prefix
+                prefixes.append(prefix)
+                payload_size += len(prefix) + length
+            key_wire = _wire._optional_text(_TRACKING_FIELDS["key"].number, key)
+            body_size = len(key_wire) + payload_size
+            command_prefix = _length_prefix(_TRACKING_COMMAND_TAG, body_size)
+            command_size = len(command_prefix) + body_size
+            body_prefix = _length_prefix(_BATCH_COMMAND_TAG, command_size) + command_prefix + key_wire
+            return _LargeTrackingWrite(key, members, tuple(prefixes), command_size, body_prefix)
+    return _prepare_write(document)
+
+
+def _encode_large_tracking_batch(shard_id, commands):
+    prefix = pb.BatchExecuteRequest(shard_id=shard_id).SerializeToString()
+    sizes = [command.ByteSize() for command in commands]
+    headers = [_length_prefix(_BATCH_COMMAND_TAG, size) for size in sizes]
+    body = bytearray(len(prefix) + sum(size + len(header) for size, header in zip(sizes, headers)))
+    body[:len(prefix)] = prefix
+    offset = len(prefix)
+    for command, header in zip(commands, headers):
+        if type(command) is _LargeTrackingWrite:
+            parts = chain((command.body_prefix,), chain.from_iterable(zip(command.prefixes, command.members)))
+        else:
+            parts = (header, command.SerializeToString())
+        for part in parts:
+            end = offset + len(part)
+            body[offset:end] = part
+            offset = end
+    return body
+
+
 class TableFeastClient(TemporalStoreClient):
     """Use TemporalStore table placement for Feast reads and writes."""
 
@@ -242,7 +315,8 @@ class TableFeastClient(TemporalStoreClient):
             isinstance(commands, list)
             and commands[0].get("kind") not in ("hash_delete", "feature_delete")
         ):
-            prepared = [_prepare_write(document) for document in commands]
+            prepare = _prepare_direct_http_write if type(self._table) is _DirectHttpCommands else _prepare_write
+            prepared = [prepare(document) for document in commands]
             self._write_commands(
                 (row.command() if type(row) is _SingleHistoryWrite else row for row in prepared),
                 acknowledge_only=True,
@@ -779,11 +853,18 @@ def _http_hash_write_body(request_type, rows, **fields):
 class _DirectHttpCommands(TemporalStoreClient):
     def _batch_body(self, commands):
         commands = [
-            command if isinstance(command, (pb.Command, WrappedHashField)) else command.legacy_command()
+            command if isinstance(command, (pb.Command, WrappedHashField, _LargeTrackingWrite))
+            else command.legacy_command()
             for command in commands
         ]
         if any(isinstance(command, WrappedHashField) for command in commands):
+            commands = [
+                command.legacy_command() if type(command) is _LargeTrackingWrite else command
+                for command in commands
+            ]
             return encode_cache_batch(self.shard_id, commands, None)
+        if any(type(command) is _LargeTrackingWrite for command in commands):
+            return _encode_large_tracking_batch(self.shard_id, commands)
         return pb.BatchExecuteRequest(shard_id=self.shard_id, commands=commands).SerializeToString()
 
     def batch_execute(self, commands):

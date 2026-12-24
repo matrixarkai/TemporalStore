@@ -95,6 +95,32 @@ _VECTOR_BYTES_FIELD = ValueProto.DESCRIPTOR.fields_by_name["bytes_val"].number
 _VECTOR_BYTES_TAG = (_VECTOR_BYTES_FIELD << 3) | 2
 
 
+def _tracking_member_groups(members: List[bytes], available: int) -> Iterable[List[bytes]]:
+    largest = max(map(len, members))
+    # HTTP uses base64 strings. Reserve both quotes and a possible comma per member.
+    largest_bytes = 4 * ((largest + 2) // 3) + 3
+    limit = max(1, min(_MAX_TRACKING_MEMBERS, available // largest_bytes))
+    if len(members) <= limit:
+        yield members
+        return
+    if limit == _MAX_TRACKING_MEMBERS or available <= 0 or min(map(len, members)) == largest:
+        for start in range(0, len(members), limit):
+            yield members[start : start + limit]
+        return
+
+    # Charge a large member to its own group while retaining the key and envelope allowance.
+    start = 0
+    remaining = available
+    for end, member in enumerate(members):
+        cost = 4 * ((len(member) + 2) // 3) + 3
+        if end > start and (cost > remaining or end - start == _MAX_TRACKING_MEMBERS):
+            yield members[start:end]
+            start = end
+            remaining = available
+        remaining -= cost
+    yield members[start:]
+
+
 def _decode_precomputed_vector(raw: bytes) -> Optional[bytes]:
     # Vectors written here contain one bytes field. Copy its payload directly.
     if raw and raw[0] == _VECTOR_BYTES_TAG:
@@ -1111,10 +1137,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             key = f"{prefix}{shard:03x}" if use_default_sharding else shard
             # Bound the combined command even when entity or view names are large.
             available = config.online_store.max_batch_request_bytes - 128 - 12 * len(key)
-            member_budget = 2 * max(map(len, members)) + 8
-            limit = max(1, min(_MAX_TRACKING_MEMBERS, available // member_budget))
-            for start in range(0, len(members), limit):
-                group = members[start : start + limit]
+            for group in _tracking_member_groups(members, available):
                 if len(group) == 1:
                     yield {"kind": "set_add", "key": key, "member": group[0]}
                 else:
