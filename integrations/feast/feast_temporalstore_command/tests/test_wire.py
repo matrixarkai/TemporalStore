@@ -115,6 +115,18 @@ class RequestEncodingTest(unittest.TestCase):
 
 
 class ResponseDecodingTest(unittest.TestCase):
+    def test_canonical_message_spans_enforce_length_encoding_and_row_bounds(self):
+        for length in (0, 127, 128, 16384):
+            with self.subTest(length=length):
+                length_prefix = _wire._varint(length)
+                wire = b"\x0a" + length_prefix + b"x" * length
+                reader = _wire._Reader(wire + b"suffix", end=len(wire))
+                self.assertEqual(_wire._canonical_message_span(reader, 10), (1 + len(length_prefix), len(wire)))
+                self.assertTrue(reader.done())
+        for wire in (b"\x0a", b"\x0a\x05x", b"\x0a\x81\x00x", b"\x0a\x80"):
+            with self.subTest(wire=wire), self.assertRaises(_wire.WireError):
+                _wire._canonical_message_span(_wire._Reader(wire + b"suffix", end=len(wire)), 10)
+
     def test_canonical_proxy_projection_preserves_nested_values_and_route_fallback(self):
         values = [b"", b"ignored", b"x" * (1024 * 1024)]
         # The nested reply doesn't carry its own topology on this route.
@@ -133,6 +145,19 @@ class ResponseDecodingTest(unittest.TestCase):
         self.assertIsNone(_wire.decode_canonical_grpc_rows(wire[:-1], 1))
         acknowledged_count_one = b"\x20\x01"
         self.assertIsNone(_wire.decode_canonical_grpc_rows(wire + acknowledged_count_one, 1))
+
+    def test_canonical_wide_grpc_projection_preserves_empty_and_missing_cells(self):
+        for width in (96, 97, 128):
+            values = [str(i).encode() for i in range(width - 1)] + [b""]
+            for last_present in (True, False):
+                with self.subTest(width=width, last_present=last_present):
+                    bitmap = bytearray(b"\xff" * ((width + 7) // 8))
+                    expected = values
+                    if not last_present:
+                        bitmap[-1] &= ~(1 << ((width - 1) % 8))
+                        expected = values[:-1] + [None]
+                    wire = wire_fixtures.command_projection_response(values, bytes(bitmap), topology=7)
+                    self.assertEqual(_wire.decode_canonical_grpc_rows(wire, 1), [expected])
 
     def test_a_read_response_keeps_missing_and_empty_cells_apart(self):
         decoded = _wire.decode_get_response(bytes.fromhex(GET_RESPONSE))
