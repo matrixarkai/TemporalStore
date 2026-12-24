@@ -71,6 +71,20 @@ class RequestEncodingTest(unittest.TestCase):
             wire_fixtures.get_response(values, [row_error]), 1,
         ))
 
+    def test_borrowed_projection_keeps_public_values_as_bytes(self):
+        expected = [[None, b"", b"s" * 511, b"l" * 512]]
+        raw = wire_fixtures.get_response(expected)
+        copied = _wire.decode_canonical_get_rows(raw, 1)
+        borrowed = _wire.decode_canonical_get_rows(raw, 1, borrow_large=True)
+        self.assertEqual(copied, expected)
+        self.assertEqual(borrowed, expected)
+        self.assertIs(type(copied[0][3]), bytes)
+        self.assertIs(type(borrowed[0][2]), bytes)
+        self.assertIs(type(borrowed[0][3]), memoryview)
+        self.assertTrue(borrowed[0][3].readonly)
+        self.assertIs(borrowed[0][3].obj, raw)
+        self.assertIsNone(_wire.decode_canonical_get_rows(raw[:-1], 1, borrow_large=True))
+
     def test_a_read_request_is_the_schemas_encoding(self):
         body = _wire.encode_get_request(7, ["a", "bb"], ["f1", "f2"])
         self.assertEqual(body.hex(), GET_REQUEST)
@@ -143,6 +157,42 @@ class ResponseDecodingTest(unittest.TestCase):
         self.assertIsNone(_wire.decode_canonical_grpc_rows(wire[:-1], 1))
         acknowledged_count_one = b"\x20\x01"
         self.assertIsNone(_wire.decode_canonical_grpc_rows(wire + acknowledged_count_one, 1))
+
+    def test_canonical_grpc_projection_borrows_only_present_large_values(self):
+        values = [b"", b"x" * 1024, b"y" * (1024 * 1024), b"short"]
+        batch = wire_fixtures.command_projection_response(values, b"\x0d", topology=0)
+        proxy = wire_fixtures.proxy_projection_event(batch, topology=7)
+        read_batch = lambda raw, count, *bounds: _wire.decode_canonical_grpc_rows(
+            raw, count, *bounds, borrow_large=True,
+        )
+        for wire, decode in (
+            (batch, read_batch),
+            (proxy, lambda raw, count: _wire.decode_canonical_proxy_rows(raw, count, read_batch)),
+        ):
+            with self.subTest(wire_size=len(wire)):
+                row, = decode(wire, 1)
+                self.assertEqual(row, [b"", None, values[2], b"short"])
+                self.assertIs(type(row[0]), bytes)
+                self.assertIs(type(row[3]), bytes)
+                self.assertIs(type(row[2]), memoryview)
+                self.assertTrue(row[2].readonly)
+                self.assertIs(row[2].obj, wire)
+                self.assertIsNone(decode(wire[:-1], 1))
+        ordinary, = _wire.decode_canonical_grpc_rows(batch, 1)
+        self.assertIs(type(ordinary[2]), bytes)
+
+    def test_canonical_wide_grpc_projection_preserves_empty_and_missing_cells(self):
+        for width in (96, 97, 128):
+            values = [str(i).encode() for i in range(width - 1)] + [b""]
+            for last_present in (True, False):
+                with self.subTest(width=width, last_present=last_present):
+                    bitmap = bytearray(b"\xff" * ((width + 7) // 8))
+                    expected = values
+                    if not last_present:
+                        bitmap[-1] &= ~(1 << ((width - 1) % 8))
+                        expected = values[:-1] + [None]
+                    wire = wire_fixtures.command_projection_response(values, bytes(bitmap), topology=7)
+                    self.assertEqual(_wire.decode_canonical_grpc_rows(wire, 1), [expected])
 
     def test_a_read_response_keeps_missing_and_empty_cells_apart(self):
         decoded = _wire.decode_get_response(bytes.fromhex(GET_RESPONSE))

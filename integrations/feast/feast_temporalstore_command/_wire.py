@@ -23,7 +23,7 @@ element is always written, and an ``optional`` field is written whenever it is s
 from __future__ import annotations
 
 from itertools import chain
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union, cast
 
 __all__ = [
     "WireError",
@@ -397,11 +397,16 @@ def _canonical_message_span(reader: _Reader, tag: int) -> Tuple[int, int]:
     return start, end
 
 
-def decode_canonical_get_rows(raw: bytes, count: int) -> Optional[List[List[Optional[bytes]]]]:
-    """Copy each value once for canonical successful projection responses."""
+def decode_canonical_get_rows(
+    raw: Union[bytes, bytearray], count: int, *, borrow_large: bool = False,
+) -> Optional[List[List[Optional[Union[bytes, memoryview]]]]]:
+    """Decode canonical rows, optionally borrowing large values for internal consumers."""
     if not raw.startswith(_OK_GET_PREFIX):
         return None
     envelope = _Reader(raw, len(_OK_GET_PREFIX))
+    cell = _Reader(raw)
+    mutable = isinstance(raw, bytearray)
+    view = memoryview(raw).toreadonly() if borrow_large or mutable else None
     rows = []
     try:
         while not envelope.done() and len(rows) < count:
@@ -413,18 +418,28 @@ def decode_canonical_get_rows(raw: bytes, count: int) -> Optional[List[List[Opti
                 if start == end:
                     cells.append(None)
                     continue
-                cell = _Reader(raw, start, end)
+                # A short, canonical value fills the cell after its tag and length.
+                size = end - start - 2
+                if 0 <= size < 128 and raw[start] == 10 and raw[start + 1] == size:
+                    cells.append(bytes(view[start + 2:end]) if mutable else raw[start + 2:end])
+                    continue
+                cell.pos, cell.end = start, end
                 start, end = _canonical_message_span(cell, 10)
                 if not cell.done():
                     return None
-                cells.append(raw[start:end])
+                if borrow_large and end - start >= 512:
+                    cells.append(view[start:end])
+                else:
+                    cells.append(bytes(view[start:end]) if mutable else raw[start:end])
             rows.append(cells)
     except WireError:
         return None
     return rows if envelope.done() and len(rows) == count else None
 
 
-def _canonical_projection_values(raw: bytes, start: int, end: int) -> Optional[List[Optional[bytes]]]:
+def _canonical_projection_values(
+    raw: bytes, start: int, end: int, view: Optional[memoryview],
+) -> Optional[List[Optional[Union[bytes, memoryview]]]]:
     row = _Reader(raw, start, end)
     if not raw.startswith(_OK_GET_PREFIX, start, end):
         return None
@@ -445,6 +460,20 @@ def _canonical_projection_values(raw: bytes, start: int, end: int) -> Optional[L
             return None
     if present is None or len(present) != (len(spans) + 7) // 8:
         return None
+    if view is not None:
+        return [
+            (view[start:end] if end - start >= 512 else raw[start:end])
+            if present[i // 8] & (1 << (i % 8)) else None
+            for i, (start, end) in enumerate(spans)
+        ]
+    if len(spans) >= 96:
+        last_mask = (1 << (len(spans) % 8 or 8)) - 1
+        if present[-1] & last_mask == last_mask and present.count(0xff, 0, -1) == len(present) - 1:
+            # Every span is present. Replace its slot directly without testing a bit per cell.
+            values = cast(List[Optional[bytes]], spans)
+            for i, (start, end) in enumerate(spans):
+                values[i] = raw[start:end]
+            return values
     return [
         raw[start:end] if present[i // 8] & (1 << (i % 8)) else None
         for i, (start, end) in enumerate(spans)
@@ -452,12 +481,13 @@ def _canonical_projection_values(raw: bytes, start: int, end: int) -> Optional[L
 
 
 def decode_canonical_grpc_rows(
-    raw: bytes, count: int, start: int = 0, end: Optional[int] = None,
-) -> Optional[List[List[Optional[bytes]]]]:
-    """Copy values out of a successful BatchExecuteResponse without an intermediate message."""
+    raw: bytes, count: int, start: int = 0, end: Optional[int] = None, *, borrow_large: bool = False,
+) -> Optional[List[List[Optional[Union[bytes, memoryview]]]]]:
+    """Read a successful batch, optionally borrowing large values for internal consumers."""
     if not raw.startswith(_OK_GET_PREFIX, start, end):
         return None
     batch = _Reader(raw, start + len(_OK_GET_PREFIX), end)
+    view = memoryview(raw) if borrow_large and len(raw) >= 1024 * 1024 else None
     rows = []
     try:
         while not batch.done():
@@ -468,7 +498,7 @@ def decode_canonical_grpc_rows(
             if len(rows) == count:
                 return None
             start, end = _canonical_message_span(batch, 18)
-            values = _canonical_projection_values(raw, start, end)
+            values = _canonical_projection_values(raw, start, end, view)
             if values is None:
                 return None
             rows.append(values)
@@ -477,7 +507,9 @@ def decode_canonical_grpc_rows(
     return rows if len(rows) == count else None
 
 
-def decode_canonical_proxy_rows(raw: bytes, count: int) -> Optional[List[List[Optional[bytes]]]]:
+def decode_canonical_proxy_rows(
+    raw: bytes, count: int, decode_batch=decode_canonical_grpc_rows,
+) -> Optional[List[List[Optional[Union[bytes, memoryview]]]]]:
     """Read a plain successful ProxyStreamEvent without copying its nested batch."""
     if not raw.startswith(_OK_GET_PREFIX):
         return None
@@ -488,7 +520,7 @@ def decode_canonical_proxy_rows(raw: bytes, count: int) -> Optional[List[List[Op
             event.varint()
         start, end = _canonical_message_span(event, 34)  # batch_execute, field 4
         if event.done():
-            return decode_canonical_grpc_rows(raw, count, start, end)
+            return decode_batch(raw, count, start, end)
     except WireError:
         return None
     return None

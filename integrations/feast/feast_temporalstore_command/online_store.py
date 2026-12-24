@@ -1214,7 +1214,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             else:
                 event_timestamp = Timestamp.FromString(ts_bytes).ToDatetime()
                 if timestamp_cache is not None:
-                    timestamp_cache[0] = ts_bytes
+                    timestamp_cache[0] = bytes(ts_bytes)
                     timestamp_cache[1] = event_timestamp
 
         if event_timestamp is None and not any(decoded):
@@ -1252,7 +1252,8 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             and getattr(client.batch_hash_multi_get, "__func__", None)
             is TemporalStoreClient.batch_hash_multi_get
         ):
-            rows = client.iter_hash_multi_get(keys, fields)
+            project = getattr(client, "_iter_online_projection", client.iter_hash_multi_get)
+            rows = project(keys, fields)
             return self._decode_online_rows(rows, fields, names, indices, binary=True)
         return self._decode_online_rows(client.batch_hash_multi_get(keys, fields), fields, names, indices)
 
@@ -1510,16 +1511,23 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         if not grouped_refs:
             return
         client = self._get_client(config)
+        project = (
+            getattr(client, "_iter_online_projection", None)
+            if self._populate_grouped_response is TemporalStoreCommandOnlineStore._populate_grouped_response
+            and getattr(client.batch_hash_multi_get, "__func__", None) is TemporalStoreClient.batch_hash_multi_get
+            else None
+        )
         for keys, fields, specs, layouts in self._grouped_read_plans(
             config, grouped_refs, join_key_values, entity_name_to_join_key_map,
         ):
             if self._can_stream_provider_projection(client, keys, fields):
                 populate_streamed_projections(
-                    client.iter_hash_multi_get(keys, fields), specs, layouts,
+                    (project or client.iter_hash_multi_get)(keys, fields), specs, layouts,
                     online_features_response, full_feature_names, include_feature_view_version_metadata,
                 )
                 continue
-            rows = client.batch_hash_multi_get(keys, fields)
+            rows = (_BinaryProjectionRows(project(keys, fields)) if project is not None
+                    else client.batch_hash_multi_get(keys, fields))
             self._populate_grouped_response(rows, specs, layouts, online_features_response,
                 full_feature_names, include_feature_view_version_metadata)
             del rows
@@ -1631,12 +1639,26 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                 and getattr(self._populate_grouped_response_async, "__func__", None)
                 is TemporalStoreCommandOnlineStore._populate_grouped_response_async
             ):
+                project_batches = getattr(
+                    client, "_iter_online_projection_batches_async", client.iter_projection_batches_async,
+                )
                 await self._stream_provider_projection_async(
-                    client.iter_projection_batches_async(keys, fields), specs, layouts,
+                    project_batches(keys, fields), specs, layouts,
                     online_features_response, full_feature_names, include_feature_view_version_metadata,
                 )
                 continue
-            rows = await self._read_hash_rows_async(client, keys, fields)
+            project = (
+                getattr(client, "_batch_online_projection_async", None)
+                if self._populate_grouped_response is TemporalStoreCommandOnlineStore._populate_grouped_response
+                and getattr(self._populate_grouped_response_async, "__func__", None)
+                is TemporalStoreCommandOnlineStore._populate_grouped_response_async
+                and getattr(client.batch_hash_multi_get, "__func__", None)
+                is TemporalStoreClient.batch_hash_multi_get
+                and not self._projection_spans_batches(client, keys, fields)
+                else None
+            )
+            rows = await (project(keys, fields) if project is not None
+                          else self._read_hash_rows_async(client, keys, fields))
             await self._populate_grouped_response_async(rows, specs, layouts, online_features_response,
                 full_feature_names, include_feature_view_version_metadata)
             # A later projection may return another large wire reply.
@@ -1887,13 +1909,15 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             return []
         client = self._get_client(config)
         keys, fields, names, indices = self._prepare_online_read(config, table, entity_keys, requested_features)
-        decode_batches = getattr(type(client), "decode_hash_multi_get_async", None)
+        decode_batches = getattr(type(client), "_decode_online_projection_async", None)
+        if decode_batches is None:
+            decode_batches = getattr(type(client), "decode_hash_multi_get_async", None)
         if decode_batches is not None and (
             (getattr(type(client), "streams_large_async_projections", False) and len(keys) * len(fields) > 256)
             or self._projection_spans_batches(client, keys, fields)
         ):
-            decoded = await client.decode_hash_multi_get_async(
-                keys, fields, lambda rows: self._decode_online_batch(rows, fields, names, binary=True),
+            decoded = await decode_batches(
+                client, keys, fields, lambda rows: self._decode_online_batch(rows, fields, names, binary=True),
             )
             if decoded is not None:
                 if isinstance(indices, range) and len(indices) == len(decoded):

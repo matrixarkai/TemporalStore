@@ -262,7 +262,15 @@ Large async reads can overlap up to `max_async_read_batches` projection batches 
 1 to 32). The default 1 preserves serial dispatch; increase it only when workload
 measurements show a benefit, since parallel requests can contend at a busy node.
 Single-batch reads use a direct path without child tasks or an extra result-list
-copy. Results retain input order, including repeated keys.
+copy. Results retain input order, including repeated keys. During prefetched
+gRPC reads, the provider can borrow large cells from a canonical reply while
+building its public response. Raw client projection methods still return bytes.
+
+In a local async gRPC read of 384 entities with one approximately 8 KiB
+feature per entity, splitting into three 128-row requests with two in flight
+reduced peak traced Python allocation from about 6.6 MB for a single reply
+to about 3.5 MB with borrowing. At those same batch settings, borrowing
+reduced p95 from 17.0 ms to 14.4 ms in a separate paired run.
 Set `max_vector_read_batch_commands` to cap the number of unique vector keys per
 precomputed-vector projection. This optional cap works alongside
 `max_batch_commands` and defaults to the existing read batching. A smaller cap
