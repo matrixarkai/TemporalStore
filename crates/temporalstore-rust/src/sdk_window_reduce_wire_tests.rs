@@ -186,16 +186,25 @@ fn a_new_command_alternative_above_the_historical_numbers_is_accepted() {
 
 #[test]
 fn a_new_response_field_above_the_historical_numbers_is_accepted() {
-    let text = PROTO.replacen("  CommandResultKind result_kind = 23;", "  CommandResultKind result_kind = 23;\n  int64 an_added_answer = 4244;", 1);
-    assert_ne!(text, PROTO, "the plant did not apply");
+    let text = replace_command_response_result_kind(
+        "  CommandResultKind result_kind = 23;\n  int64 an_added_answer = 4244;",
+    );
     assert_historical_schema_with_exact_typed_extension(&parse_proto(&text), &text);
+}
+
+fn replace_command_response_result_kind(replacement: &str) -> String {
+    let (prefix, response) = PROTO.split_once("message CommandResponse {").unwrap();
+    let (body, suffix) = response.split_once("\n}").unwrap();
+    let field = "  CommandResultKind result_kind = 23;";
+    assert_eq!(body.matches(field).count(), 1, "CommandResponse fixture field");
+    let body = body.replacen(field, replacement, 1);
+    format!("{prefix}message CommandResponse {{{body}\n}}{suffix}")
 }
 
 #[test]
 #[should_panic(expected = "a field number, wire type or label changed")]
 fn a_historical_response_number_that_moves_is_refused() {
-    let text = PROTO.replacen("  CommandResultKind result_kind = 23;", "  CommandResultKind result_kind = 223;", 1);
-    assert_ne!(text, PROTO, "the plant did not apply");
+    let text = replace_command_response_result_kind("  CommandResultKind result_kind = 223;");
     assert_historical_schema_with_exact_typed_extension(&parse_proto(&text), &text);
 }
 
