@@ -1198,7 +1198,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             else:
                 event_timestamp = Timestamp.FromString(ts_bytes).ToDatetime()
                 if timestamp_cache is not None:
-                    timestamp_cache[0] = ts_bytes
+                    timestamp_cache[0] = bytes(ts_bytes)
                     timestamp_cache[1] = event_timestamp
 
         if event_timestamp is None and not any(decoded):
@@ -1236,7 +1236,8 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             and getattr(client.batch_hash_multi_get, "__func__", None)
             is TemporalStoreClient.batch_hash_multi_get
         ):
-            rows = client.iter_hash_multi_get(keys, fields)
+            project = getattr(client, "_iter_online_projection", client.iter_hash_multi_get)
+            rows = project(keys, fields)
             return self._decode_online_rows(rows, fields, names, indices, binary=True)
         return self._decode_online_rows(client.batch_hash_multi_get(keys, fields), fields, names, indices)
 
@@ -1486,16 +1487,23 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         if not grouped_refs:
             return
         client = self._get_client(config)
+        project = (
+            getattr(client, "_iter_online_projection", None)
+            if self._populate_grouped_response is TemporalStoreCommandOnlineStore._populate_grouped_response
+            and getattr(client.batch_hash_multi_get, "__func__", None) is TemporalStoreClient.batch_hash_multi_get
+            else None
+        )
         for keys, fields, specs, layouts in self._grouped_read_plans(
             config, grouped_refs, join_key_values, entity_name_to_join_key_map,
         ):
             if self._can_stream_provider_projection(client, keys, fields):
                 populate_streamed_projections(
-                    client.iter_hash_multi_get(keys, fields), specs, layouts,
+                    (project or client.iter_hash_multi_get)(keys, fields), specs, layouts,
                     online_features_response, full_feature_names, include_feature_view_version_metadata,
                 )
                 continue
-            rows = client.batch_hash_multi_get(keys, fields)
+            rows = (_BinaryProjectionRows(project(keys, fields)) if project is not None
+                    else client.batch_hash_multi_get(keys, fields))
             self._populate_grouped_response(rows, specs, layouts, online_features_response,
                 full_feature_names, include_feature_view_version_metadata)
             del rows
