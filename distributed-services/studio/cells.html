@@ -39,6 +39,25 @@ td:first-child,th:first-child{text-align:left}
 pre{background:#101213;color:#9ceacb;border-radius:8px;padding:14px;white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.65 Consolas,monospace}
 code{color:#aad9ff}
 @media(max-width:800px){.split{grid-template-columns:1fr}.flow{display:grid;grid-template-columns:1fr 1fr}.arrow{display:none}.stage{min-width:0}.push{margin:0}main{padding:18px 3%}}
+input{width:100%;min-width:0;accent-color:#68e2ac;background:#101415;color:#f1f6f5;border:1px solid #414646;border-radius:6px;font:inherit;padding:8px}
+.editor{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:14px 0}
+.editor label{min-width:0}
+button:hover{border-color:#69e3ad}
+button.primary{background:#69e3ad;color:#102a21;font-weight:600}
+button:disabled{opacity:.45}
+#timeline{overflow-x:auto;display:flex;align-items:end;height:96px;gap:6px;margin-top:15px}
+#timeline div{flex:1;text-align:center;min-width:66px}
+#timeline i{display:block;width:75%;background:#69e3ad;margin:4px auto;border-radius:4px 4px 0 0}
+#timeline small{display:block;font-size:11px}
+#timeline .old i{background:#495353}
+.warn{color:#ffc681}
+.kill{border-color:#bc725c}
+td button{display:inline;padding:3px 7px}
+.rack{display:grid;grid-template-columns:repeat(6,1fr);gap:5px;margin:12px 0}
+.rack span{padding:6px 0;text-align:center;background:#272e31;border-radius:5px;font-size:12px}
+.rack .chosen{background:#75dcb2;color:#0c261b;font-weight:bold}
+#source{max-height:350px;overflow:auto}
+@media(max-width:460px){.editor{grid-template-columns:repeat(2,1fr)}.bars{gap:6px}.box{padding:12px}td,th{font-size:12px}.row{gap:8px}}
 </style>
 <header><b>TemporalStore Studio</b><a href="index.html" id="back">← Service builder</a><span class="push muted">Worked example · Placement preview</span></header>
 <main>
@@ -52,75 +71,169 @@ code{color:#aad9ff}
 <label>Topology<select id="mode"><option value="1">Local · 1 node</option><option value="3">Preview · 3 nodes</option></select></label>
 </div>
 <div class="flow">
-<div class="stage"><small>01 / Ingest</small><b>5 observations</b><p>Impressions + clicks</p></div><span class="arrow">→</span>
+<div class="stage"><small>01 / Ingest</small><b><span id="total"></span> observations</b><p>Impressions + clicks</p></div><span class="arrow">→</span>
 <div class="stage"><small>02 / Partition</small><b id="partition"></b><p>Channel 3 · Kind 2</p></div><span class="arrow">→</span>
-<div class="stage"><small>03 / MergeReduce</small><b>3 timestamp samples</b><p>Sum both lanes by item</p></div><span class="arrow">→</span>
+<div class="stage"><small>03 / MergeReduce</small><b><span id="times"></span> timestamp samples</b><p>Sum both lanes by item</p></div><span class="arrow">→</span>
 <div class="stage"><small>04 / WindowReduceRank</small><b id="winner"></b><p id="summary"></p></div>
 </div>
 <div class="split">
-<section class="box"><h2>Input deltas</h2><table><thead><tr><th>Age</th><th>Item</th><th>Shown</th><th>Clicks</th><th>Write</th></tr></thead><tbody id="events"></tbody></table>
-<p>Item 2 at −30 s merges to 100 impressions and 80 clicks. Crossed-out writes fall outside the read window.</p></section>
-<section class="box" aria-live="polite"><h2>Ranked items</h2><small id="badge">Browser preview · Clicks / shown · Score</small><div id="results"></div><p id="explain"></p></section>
-<section class="box"><h2>Routing &amp; placement</h2><pre id="key"></pre><div id="nodes" class="nodes"></div><p id="placement"></p><p>Each tenant gets the same fixture in a separate key. All items for that key stay together.</p></section>
-<section class="box"><h2>Python DSL</h2><pre id="source"></pre><p>Run from <code>distributed-services/</code> after building the Rust binary. The Python example always runs locally.</p></section>
+<section class="box"><h2>Input deltas</h2><table><thead><tr><th>Age</th><th>Item</th><th>Shown</th><th>Clicks</th><th>Write</th><th>Drop</th></tr></thead><tbody id="events"></tbody></table>
+<form id="add">
+<div class="editor">
+<label>Base age (s)<input id="age" type="number" required min="1" max="3600" value="10"></label>
+<label>Item ID<input id="item" type="number" required min="1" max="9999" value="4"></label>
+<label>Shown<input id="shown" type="number" required min="1" max="1000000" value="100"></label>
+<label>Clicks<input id="clicks" type="number" required min="0" max="1000000" value="95"></label>
 </div>
+<div class="row"><button class="primary">+ Add observation</button><button type="button" id="reset">Reset tenant</button></div>
+<p id="error" class="warn" role="alert"></p></form>
+<div id="timeline"></div><small>Impressions per timestamp · Gray falls outside the window</small></section>
+<section class="box" aria-live="polite"><h2>Ranked items</h2><small id="badge">Browser preview · Clicks / shown · Score</small><div id="results"></div><p id="explain"></p>
+<h2 style="margin-top:22px">Compare scores</h2>
+<table><thead><tr><th>Item</th><th>Click rate</th><th>Ratio</th><th>Wilson</th></tr></thead><tbody id="compare"></tbody></table>
+<label>Advance clock · <output id="clock"></output><input type="range" id="advance" min="0" max="120" value="0"></label>
+<small>Advance event ages without changing the stored deltas.</small></section>
+<section class="box"><h2>Routing &amp; placement</h2><pre id="key"></pre><div id="rack" class="rack"></div>
+<div id="nodes" class="nodes"></div>
+<div class="row" id="drill"><button id="fail">Stop leader</button><button id="recover">Restore nodes</button></div><p id="placement"></p><p>Each tenant starts with an independent copy of the same observations. All items for that key stay together.</p></section>
+<section class="box"><h2>Worker capacity · Simulation</h2>
+<label>Offered load · <output id="loadText"></output><input id="load" type="range" min="0" max="12000" step="100"></label>
+<label>Tenant quota · <output id="quotaText"></output><input id="quota" type="range" min="0" max="12000" step="100"></label>
+<label>Pool<select id="pool"><option>Shared</option><option>Dedicated</option></select></label>
+<div id="capacity"></div>
+<small>800 admitted requests/s per worker · 2–10 workers per pool. Scaling workers does not split a hot key.</small></section>
+</div>
+<section class="box"><div class="row"><h2>Python DSL</h2><button class="push" id="download">Download Python ↓</button></div><pre id="source"></pre><p>Run from <code>distributed-services/</code> after building the Rust binary. The Python example always runs locally.</p></section>
 <small id="origin">Browser preview · Fixed example data · No traffic is sent to a cluster.</small>
 </main>
 <script>
 const byId=id=>document.getElementById(id)
 const nativeResults=null
-if(nativeResults){
-  byId("back").hidden=true
-  byId("badge").textContent="TemporalEngine snapshot · Clicks / shown · Score"
-  byId("origin").textContent="Native rankings captured on one local shard. Routing and replication are simulated."
+const fixture=[[600,1,1000,0],[30,1,1,1],[30,2,60,50],[30,2,40,30],[20,3,10,9]]
+const defaults=tenant=>({data:fixture.slice(),advance:0,load:tenant==='acme'?3500:1200,quota:tenant==='acme'?4000:2000,pool:'Shared'})
+const tenants={acme:defaults('acme'),orbit:defaults('orbit')}
+const value=id=>byId(id).value
+const current=()=>tenants[value('tenant')]
+const set=(id,v)=>byId(id).textContent=v
+const offline=new Set()
+let leader=0
+if(nativeResults)byId('back').hidden=true
+function chooseTenant(){
+  for(const k of ['advance','load','quota','pool'])byId(k).value=current()[k]
+  set('error','')
+  draw()
 }
-const observations=[[600,1,1000,0],[30,1,1,1],[30,2,60,50],[30,2,40,30],[20,3,10,9]]
-function rank(n,c,method){
-  if(method==='ratio')return Math.floor(c/n)
+function wilson(n,c){
   const z=1.96,p=c/n
-  return Math.floor(10000*(p+z*z/(2*n)-z*Math.sqrt((p*(1-p)+z*z/(4*n))/n))/(1+z*z/n))
+  return Math.max(0,Math.floor(10000*(p+z*z/(2*n)-z*Math.sqrt((p*(1-p)+z*z/(4*n))/n))/(1+z*z/n)))
+}
+function routing(tenant){
+  const distributed=value('mode')==='3'
+  const key=JSON.stringify(['shown',tenant,42,3,2])
+  let shard=0
+  for(const ch of key)shard=(31*shard+ch.charCodeAt(0))%12
+  const quorum=offline.size<2
+  leader=[0,1,2].map(i=>(shard+i)%3).find(i=>!offline.has(i))
+  set('key',key+' → shard '+(distributed?shard+1:1))
+  byId('drill').style.display=distributed?'flex':'none'
+  byId('rack').innerHTML=distributed?Array.from({length:12},(_,i)=>'<span class="'+(i===shard?'chosen':'')+'">S'+(i+1)+'</span>').join(''):''
+  byId('nodes').innerHTML=Array.from({length:distributed?3:1},(_,i)=>{
+    const role=!distributed?'Local engine':offline.has(i)?'Offline':!quorum?'No quorum':i===leader?'Leader':'Follower'
+    return '<div class="node '+(['Local engine','Leader'].includes(role)?'lead':role==='Offline'?'kill':'')+'"><small>Node '+(i+1)+'</small><b>'+role+'</b></div>'
+  }).join('')
+  byId('fail').disabled=!quorum
+  byId('recover').disabled=!offline.size
+  set('placement',!distributed?'One process owns shard 1.':!quorum?'1 of 3 available · Simulated writes paused. Results show the last accepted dataset.':
+    (3-offline.size)+' of 3 available · '+(offline.size?'Replacement leader selected. ':'')+'Proxy → node '+(leader+1)+'. Two votes required. Shard assignment is illustrative.')
+  byId('add').querySelector('button').disabled=distributed&&!quorum
+  return !distributed||quorum
+}
+function capacity(){
+  const selected=current(),pools=new Map()
+  for(const [tenant,t] of Object.entries(tenants)){
+    const name=t.pool==='Shared'?'Shared':tenant+' dedicated'
+    pools.set(name,(pools.get(name)||0)+Math.min(t.load,t.quota))
+  }
+  set('loadText',selected.load+' req/s')
+  set('quotaText',selected.quota+' req/s')
+  byId('capacity').innerHTML='<p style="margin:14px 0">'+Math.min(selected.load,selected.quota)+' admitted · '+Math.max(0,selected.load-selected.quota)+' throttled / s for '+value('tenant')+'</p>'+Array.from(pools,([name,q])=>{
+    const n=Math.max(2,Math.min(10,Math.ceil(q/800)))
+    return '<div class="row"><b>'+name+'</b><span class="push">'+q+' req/s · '+n+' workers</span></div><div class="track" style="margin:8px 0"><div class="fill" style="width:'+n*10+'%"></div></div>'+(q>8000?'<p class="warn">'+(q-8000)+' req/s over target</p>':'')
+  }).join('')
 }
 function draw(){
-  const tenant=byId('tenant').value,seconds=+byId('windowSize').value,method=byId('score').value
-  const k=+byId('count').value,distributed=byId('mode').value==='3'
-  const items=new Map(),samples=new Set(),seen=new Set()
-  byId('events').innerHTML=observations.map(([age,item,n,c])=>{
+  const tenant=value('tenant'),seconds=+value('windowSize'),method=value('score'),k=+value('count')
+  const t=current(),canWrite=routing(tenant)
+  const input=t.data.map(([age,...rest])=>[age+t.advance,...rest])
+  const captured=nativeResults&&JSON.stringify(input)===JSON.stringify(fixture)?nativeResults[tenant][seconds]:null
+  const items=new Map(),samples=new Set(),seen=new Set(),timeline=new Map()
+  byId('events').innerHTML=input.map(([age,item,n,c],i)=>{
     const id=age+'/'+item,merge=seen.has(id)
     seen.add(id)
-    if(age<=seconds){
+    timeline.set(age,(timeline.get(age)||0)+n)
+    if(age<seconds){
       samples.add(age)
       const row=items.get(item)||{item,n:0,c:0}
       row.n+=n;row.c+=c;items.set(item,row)
     }
-    return '<tr class="'+(age>seconds?'off':'')+'"><td>'+age+' s</td><td>'+item+'</td><td>'+n+'</td><td>'+c+'</td><td>'+(merge?'Merge':'Create')+'</td></tr>'
+    return '<tr class="'+(age>=seconds?'off':'')+'"><td>'+age+' s</td><td>'+item+'</td><td>'+n+'</td><td>'+c+'</td><td>'+(merge?'Merge':'Create')+'</td><td><button aria-label="Remove observation '+(i+1)+'" data-index="'+i+'" '+(!canWrite||input.length===1?'disabled':'')+'>×</button></td></tr>'
   }).join('')
-  const rows=nativeResults ? nativeResults[tenant][seconds][method].rows.slice(0,k).map(r=>({...r,n:r.impressions,c:r.clicks})) : [...items.values()].map(r=>({...r,score:rank(r.n,r.c,method)}))
-    .sort((a,b)=>b.score-a.score||a.item-b.item).slice(0,k)
-  byId('partition').textContent=tenant+' / user 42'
-  byId('winner').textContent='Item '+rows[0].item+' leads'
-  byId('summary').textContent=samples.size+' samples · '+rows.length+' shown'
-  byId('results').innerHTML=rows.map(r=>'<div class="bars"><b>Item '+r.item+'</b><span>'+r.c+' / '+r.n+'</span><div class="track"><div class="fill" style="width:'+100*r.score/(method==='wilson'?10000:1)+'%"></div></div><b class="green">'+r.score+'</b></div>').join('')
-  byId('explain').textContent=method==='ratio'?'Integer division drops the fraction. Ties favor the smaller item ID.':'Wilson uses a 95% lower confidence bound scaled to 10,000. A larger sample reduces uncertainty.'
-  const key=JSON.stringify(['shown',tenant,42,3,2])
-  let shard=0
-  for(const ch of key)shard=(31*shard+ch.charCodeAt(0))%12
-  byId('key').textContent=key+' → shard '+(distributed?shard+1:1)
-  byId('nodes').innerHTML=Array.from({length:distributed?3:1},(_,i)=>{
-    const leader=!distributed||i===shard%3
-    return '<div class="node '+(leader?'lead':'')+'"><small>Node '+(i+1)+'</small><b>'+(distributed?(leader?'Leader':'Follower'):'Local engine')+'</b></div>'
-  }).join('')
-  byId('placement').textContent=distributed?'Illustrative hash over 12 shards. Proxy routes to the leader. Three replicas require two votes for a majority. Replicas hold copies and do not contribute additional counts.':'One Rust process owns shard 1. Reads and writes use the embedded engine.'
-  byId('source').textContent=`from temporalstore import Runtime, Service
-from cell_window import seed
+  const max=Math.max(...timeline.values())
+  byId('timeline').innerHTML=[...timeline].sort(([a],[b])=>b-a).map(([age,n])=>'<div class="'+(age>=seconds?'old':'')+'"><small>'+n+'</small><i style="height:'+Math.max(2,Math.round(50*n/max))+'px"></i><small>'+age+'s</small></div>').join('')
+  const all=[...items.values()].map(r=>({...r,ratio:Math.floor(r.c/r.n),wilson:wilson(r.n,r.c)}))
+  if(captured)for(const row of all)for(const m of ['ratio','wilson'])row[m]=captured[m].rows.find(r=>r.item===row.item).score
+  all.sort((a,b)=>b[method]-a[method]||a.item-b.item)
+  const rows=all.slice(0,k)
+  set('badge',(captured?'TemporalEngine snapshot':'Browser preview')+' · Clicks / shown · Score')
+  set('origin','Placement and capacity are simulated. Edits stay in this tab. '+(nativeResults?'Reset a tenant to restore captured native results.':'Run export_cells.py for native snapshots.'))
+  set('total',input.length);set('times',timeline.size);set('clock','+'+t.advance+' s')
+  set('partition',tenant+' / user 42')
+  set('winner',rows.length?'Item '+rows[0].item+' leads':'Empty window')
+  set('summary',samples.size+' samples · '+rows.length+' shown')
+  byId('results').innerHTML=rows.map(r=>'<div class="bars"><b>Item '+r.item+'</b><span>'+r.c+' / '+r.n+'</span><div class="track"><div class="fill" style="width:'+100*r[method]/(method==='wilson'?10000:1)+'%"></div></div><b class="green">'+r[method]+'</b></div>').join('')||'<p>No recent observations. Widen the window or rewind the clock.</p>'
+  byId('compare').innerHTML=all.map(r=>'<tr><td>'+r.item+'</td><td>'+(100*r.c/r.n).toFixed(1)+'%</td><td>'+r.ratio+'</td><td>'+r.wilson+'</td></tr>').join('')
+  set('explain',method==='ratio'?'Integer division drops the fraction. Ties favor the smaller item ID.':'Wilson uses a 95% lower confidence bound scaled to 10,000. Larger samples reduce uncertainty.')
+  capacity()
+  const writes=input.map(([age,item,n,c])=>'    cells.add(now - '+age*1000+', item='+item+', impressions='+n+', clicks='+c+')').join('\n')
+  set('source',`from temporalstore import Runtime, Service
+from time import time_ns
 
 with Runtime(Service("shown"), ["${tenant}"]) as rt:
-    cells = rt.cells("${tenant}", user=42,
-                     channel=3, kind=2)
-    seed(cells)
-    print(cells.rank(seconds=${seconds}, top_k=${k},
-                     score="${method}"))`
+    cells = rt.cells("${tenant}", user=42, channel=3, kind=2)
+    now = time_ns() // 1_000_000
+${writes}
+    print(cells.rank(seconds=${seconds}, top_k=${k}, score="${method}"))`)
 }
-document.addEventListener('change',draw)
-draw()
+byId('tenant').onchange=chooseTenant
+for(const id of ['mode','windowSize','count','score'])byId(id).onchange=draw
+for(const id of ['advance','load','quota','pool'])byId(id).oninput=()=>{
+  current()[id]=id==='pool'?value(id):+value(id)
+  draw()
+}
+byId('fail').onclick=()=>{offline.add(leader);draw()}
+byId('recover').onclick=()=>{offline.clear();draw()}
+byId('add').onsubmit=e=>{
+  e.preventDefault()
+  if(!routing(value('tenant')))return
+  const [age,item,n,c]=['age','item','shown','clicks'].map(id=>+value(id))
+  if(c>n)return set('error','Clicks cannot exceed impressions.')
+  if(current().data.length>=32)return set('error','Demo limit reached. Remove a write first.')
+  current().data.push([age,item,n,c])
+  set('error','');draw()
+}
+byId('events').onclick=e=>{
+  if(e.target.dataset.index===undefined||!routing(value('tenant')))return
+  current().data.splice(+e.target.dataset.index,1)
+  set('error','');draw()
+}
+byId('reset').onclick=()=>{tenants[value('tenant')]=defaults(value('tenant'));chooseTenant()}
+byId('download').onclick=()=>{
+  const a=document.createElement('a')
+  a.href=URL.createObjectURL(new Blob([byId('source').textContent],{type:'text/plain'}))
+  a.download='rank_'+value('tenant')+'.py'
+  a.click()
+  setTimeout(()=>URL.revokeObjectURL(a.href),1000)
+}
+chooseTenant()
 </script>
 </html>

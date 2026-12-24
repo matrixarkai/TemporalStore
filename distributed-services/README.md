@@ -61,3 +61,13 @@ The [Python example](cell_window.py) follows the [engine walkthrough](../docs/WI
 ### From local to distributed
 
 The working path uses a single owner and shard 1. The three-node Studio preview illustrates a possible deployment with 12 logical shards and three replicas each. Its example hash is independent of production routing. In a cluster, route the entire key via the proxy and current metadata, write through its Raft leader, and read a single authoritative ranking. Never sum replicas. Add shard capacity for more independent keys. Splitting a single hot key requires a separate aggregation design that merges counters before ranking, since combining top-K scores can lose candidates.
+
+### Interactive demo
+
+1. Open cell-ranking.html. Add the suggested observation for item 4. Its Wilson score rises to 8,882. Switch tenants to see that edits are isolated.
+2. Advance the clock to age out observations. The timeline shows impressions grouped by timestamp. New entries use the base clock plus the selected age offset. Reset the tenant to restore the snapshot.
+3. Select the three-node preview and stop the leader twice. One failure elects a replacement in this simulation. Two failures pause writes. Restore the nodes to resume.
+4. Change the tenant quota and switch between shared and dedicated worker pools. The forecast models admitted demand independently of the simulated storage outage.
+5. Download Python, save it alongside temporalstore.py, then run it with Python 3 after building the Rust binary. It reproduces the selected tenant, observations and rank query on one fresh local shard. Time advances during execution, so values on a window boundary can differ.
+
+Only the original dataset in the exported page uses captured engine scores. Changes use browser calculations. The chart and ranking preview use relative ages and edits are session-only.
