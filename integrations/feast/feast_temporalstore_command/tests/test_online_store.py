@@ -3323,15 +3323,16 @@ class OnlineStoreTest(unittest.TestCase):
             timestamp.FromDatetime(now - timedelta(seconds=offset))
             rows.append([Value(int64_val=offset).SerializeToString(), timestamp.SerializeToString()])
         rows.extend(([Value(int64_val=1).SerializeToString(), None], [None, None]))
+        rows.extend((rows[0], rows[1]))
         names, fields = ["feature"], ["feature", "timestamp"]
-        indexes = [[0, 1], [2], [3], [4]]
+        indexes = [[0, 1], [2], [3], [4], [5], [6]]
         decoded = [self.store._decode_online_response(row, fields, names) for row in rows]
         expected, actual = GetOnlineFeaturesResponse(), GetOnlineFeaturesResponse()
         with mock.patch("feast.metrics.track_feature_statuses") as tracked:
-            utils._populate_response_from_feature_data(names, decoded, indexes, expected, False, table, 5)
+            utils._populate_response_from_feature_data(names, decoded, indexes, expected, False, table, 7)
             expected_counts = tracked.call_args_list
         with mock.patch("feast.metrics.track_feature_statuses") as tracked:
-            populate_projected_response(rows, [0, 1], names, indexes, actual, False, table, 5)
+            populate_projected_response(rows, [0, 1], names, indexes, actual, False, table, 7)
             self.assertEqual(tracked.call_args_list, expected_counts)
         self.assertEqual(actual, expected)
 

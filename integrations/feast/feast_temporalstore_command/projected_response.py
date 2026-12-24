@@ -150,6 +150,7 @@ def _projected_response_builder(
     previous_stamp = None
     previous_timestamp = null_timestamp
     previous_status = present_status
+    timestamp_cache = {}
     binary_rows = stream_columns or type(rows) is _BinaryProjectionRows
     projection_width = len(positions)
     max_position = max(positions)
@@ -207,19 +208,26 @@ def _projected_response_builder(
             stamp = values[positions[-1] if stream_uses_positions else stamp_position]
             if stamp:
                 if stamp != previous_stamp:
-                    timestamp = Timestamp.FromString(stamp)
-                    # Keep datetime validation and microsecond normalization.
-                    timestamp.ToDatetime()
-                    timestamp.DiscardUnknownFields()
-                    timestamp.nanos -= timestamp.nanos % 1000
-                    previous_stamp, previous_timestamp = stamp, timestamp
-                    previous_status = (
-                        FieldStatus.OUTSIDE_MAX_AGE if cutoff is not None and timestamp.seconds < cutoff
-                        else present_status
-                    )
+                    cacheable = type(stamp) is bytes
+                    cached = timestamp_cache.get(stamp) if cacheable else None
+                    if cached is None:
+                        timestamp = Timestamp.FromString(stamp)
+                        # Keep datetime validation and microsecond normalization.
+                        timestamp.ToDatetime()
+                        timestamp.DiscardUnknownFields()
+                        timestamp.nanos -= timestamp.nanos % 1000
+                        status = (
+                            FieldStatus.OUTSIDE_MAX_AGE if cutoff is not None and timestamp.seconds < cutoff
+                            else present_status
+                        )
+                        if cacheable and len(timestamp_cache) < 64:
+                            timestamp_cache[stamp] = (timestamp, status)
+                    else:
+                        timestamp, status = cached
+                    previous_stamp, previous_timestamp, previous_status = stamp, timestamp, status
                 else:
                     timestamp = previous_timestamp
-                status = previous_status
+                    status = previous_status
             exists = stamp or (
                 any(values[position] for position in positions) if use_wire_positions or stream_uses_positions else any(values)
             )
