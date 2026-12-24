@@ -77,6 +77,15 @@ impl WriteLayout {
         header
     }
 
+    pub(super) fn write_vectored(
+        self,
+        file: &mut impl io::Write,
+        frame: &[u8],
+        sequence: u64,
+    ) -> io::Result<()> {
+        self.write_parts(file, std::iter::once(frame), sequence)
+    }
+
     #[inline(never)]
     pub(super) fn write_parts<'a>(
         self,
@@ -379,7 +388,7 @@ fn vectored_pack_replays_after_interrupted_and_partial_writes() {
                 .write_parts(&mut writer, frame.chunks(24_577), 19)
                 .unwrap();
         } else {
-            layout.write_parts(&mut writer, std::iter::once(frame.as_slice()), 19).unwrap();
+            layout.write_vectored(&mut writer, &frame, 19).unwrap();
         }
         let mut reader = io::Cursor::new(writer.bytes.as_slice());
         let record = read_inner(&mut reader, false).unwrap().unwrap();
@@ -729,15 +738,15 @@ fn read_inner_reusing(
     reader: &mut impl BufRead, keep_transport: bool, mut bytes: Vec<u8>,
     projection: Option<&mut Option<ProjectionTransport>>,
 ) -> io::Result<Option<ReadRecord>> {
-    bytes.clear();
     if reader.fill_buf()?.first() != Some(&MAGIC) {
-        return crate::log_framing::read_raw_record(reader).map(|record| {
+        return crate::log_framing::read_raw_record_reusing(reader, bytes).map(|record| {
             record.map(|bytes| ReadRecord {
                 physical_bytes: bytes.len() as u64,
                 bytes,
             })
         });
     }
+    bytes.clear();
     let mut header = [0u8; HEADER_BYTES];
     if !read_complete(reader, &mut header)? {
         return Ok(None);

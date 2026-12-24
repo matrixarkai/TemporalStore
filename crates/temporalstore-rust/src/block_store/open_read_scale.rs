@@ -504,6 +504,9 @@ const MODULES: &[(&str, &str)] = &[
     ("durable_slab_backend.rs", include_str!("durable_slab_backend.rs")),
     ("slab_operations.rs", include_str!("slab_operations.rs")),
     ("slab_restore_bindings.rs", include_str!("slab_restore_bindings.rs")),
+    ("slab_log_fence.rs", include_str!("slab_log_fence.rs")),
+    ("slab_log_reclaim.rs", include_str!("slab_log_reclaim.rs")),
+    ("stored_export_namespace.rs", include_str!("stored_export_namespace.rs")),
 ];
 
 /// Modules that read a file, and are not about the slab files this guard protects.
@@ -527,10 +530,26 @@ const CACHE_FILE_MODULES: &[&str] = &[
 /// module's file primitives live in them; a guard that read the whole file would be reading test
 /// fixtures as production reads.
 fn production_half(source: &str) -> &str {
-    match source.find("#[cfg(test)]\nmod ") {
-        Some(at) => &source[..at],
-        None => source,
+    // LINE-TRIMMED, NOT A LITERAL BYTE OFFSET SEARCH: a test module nested inside an `impl` or
+    // another module is indented, so `#[cfg(test)]` and `mod ` do not sit at column zero or
+    // share a line boundary with no leading whitespace. A byte-literal search for the unindented
+    // form silently returns the WHOLE file -- test code included -- for every file whose test
+    // module is nested rather than top-level, which is how a test's own `std::fs::read` read as
+    // a production offender.
+    let mut offset = 0;
+    let mut lines = source.lines().peekable();
+    while let Some(line) = lines.next() {
+        let consumed = line.len() + 1; // the newline this `.lines()` call does not return
+        if line.trim() == "#[cfg(test)]" {
+            if let Some(next) = lines.peek() {
+                if next.trim_start().starts_with("mod ") {
+                    return &source[..offset];
+                }
+            }
+        }
+        offset += consumed;
     }
+    source
 }
 
 /// Lines that read the CONTENT of a file without going through the counted door.
@@ -600,7 +619,11 @@ fn every_production_read_of_a_block_store_file_goes_through_the_counted_door() {
                 | "quarantine_scan_tests.rs"
                 | "restore_only_tests.rs"
                 | "durable_slab_backend_tests.rs"
-                | "slab_backend_on_served_root_tests.rs"))
+                | "slab_backend_on_served_root_tests.rs"
+                | "durable_slab_mode_tests.rs"
+                | "owned_directory_tests.rs"
+                | "slab_log_crash_tests.rs"
+                | "slab_log_reclaim_tests.rs"))
         // The block cache's own file, which is not a slab file.
         .filter(|name| !CACHE_FILE_MODULES.contains(&name.as_str()))
         .collect();

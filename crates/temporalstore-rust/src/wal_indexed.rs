@@ -216,8 +216,9 @@ pub(super) fn encode(
     record: &WriteAheadLogRecord,
     parts: &RecordParts<'_>,
     out: &mut Vec<u8>,
+    frame_headroom: usize,
     stream_large_records: bool,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     ENCODE_SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
         scratch.clear();
@@ -229,6 +230,19 @@ pub(super) fn encode(
                 frames: Vec::new(),
                 blocks: Vec::with_capacity(record.staged_blocks.len()),
             };
+            let reserved = if frame_headroom == 0 {
+                0
+            } else {
+                // Frame and Block each have three small-numbered fields. Include the
+                // two bytes for the enclosing repeated message tag and length.
+                const FRAME_ENTRY_BOUND: usize = 2 + 6 + 6 + 5;
+                const BLOCK_ENTRY_BOUND: usize = 2 + 6 + 6 + 6;
+                let blocks = record.staged_blocks.len();
+                let directory_bound = directory.encoded_len() + INDEX_MAGIC.len()
+                    + (blocks + 1) * FRAME_ENTRY_BOUND + blocks * BLOCK_ENTRY_BOUND;
+                frame_headroom + 8 + directory_bound.min(MAX_DIRECTORY_BYTES)
+            };
+            out.resize(reserved, 0);
             parts.put_header(record, &mut scratch)?;
             compress_frame(&scratch, out, &mut directory.frames)?;
             scratch.clear();
@@ -265,10 +279,20 @@ pub(super) fn encode(
                     out.clear();
                     compress_frame(&scratch, out, &mut Vec::new())?;
                 }
-                return Ok(());
+                return Ok(0);
             }
-            put_directory(out, &directory, size)?;
-            Ok(())
+            let prefix = size + 8;
+            let start = if reserved != 0 {
+                reserved - prefix
+            } else {
+                let length = out.len();
+                out.resize(length + prefix, 0);
+                out.copy_within(0..length, prefix);
+                0
+            };
+            let header = &mut out[start..start + prefix];
+            write_directory(header, &directory, size)?;
+            Ok(start)
         })();
         scratch.clear();
         if scratch.capacity() > MAX_ENCODE_SCRATCH_BYTES {
@@ -276,14 +300,6 @@ pub(super) fn encode(
         }
         result
     })
-}
-
-fn put_directory(out: &mut Vec<u8>, directory: &Directory, size: usize) -> Result<(), String> {
-    let prefix = size + 8;
-    let length = out.len();
-    out.resize(length + prefix, 0);
-    out.copy_within(0..length, prefix);
-    write_directory(&mut out[..prefix], directory, size)
 }
 
 fn write_directory(out: &mut [u8], directory: &Directory, size: usize) -> Result<(), String> {

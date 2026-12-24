@@ -14,6 +14,7 @@ service TemporalStoreService {
   rpc BatchReadStringChunks(BatchExecuteRequest) returns (stream StringReadChunk);
   // May return only the acknowledged count when every command succeeded.
   rpc BatchExecuteForWrite(BatchExecuteRequest) returns (BatchExecuteResponse);
+  rpc BatchFeatureAggregate(SharedFeatureAggregateRequest) returns (BatchExecuteResponse);
   // Each message carries one conditional string insert and repeats the routing fields.
   // The complete stream is validated before execution as a single batch.
   rpc BatchInsertCacheStream(stream BatchExecuteRequest) returns (BatchExecuteResponse);
@@ -289,14 +290,6 @@ message CacheUploadRequest {
   }
 }
 
-// A streamed HTTP cache upload encodes the offer first, followed by one
-// value per row in offer order, including empty values. All rows are inline
-// and the route includes the checked shard load version.
-message CacheInlineHttpUpload {
-  CacheUploadRequest.Offer offer = 1;
-  repeated bytes values = 2;
-}
-
 message CacheUploadResponse {
   message NeedValues {
     // Distinct row indexes in ascending order, with at least one row requested.
@@ -316,6 +309,8 @@ message BatchExecuteResponse {
   uint64 topology_version = 3;
   // Present instead of per-command responses for an explicitly requested all-success acknowledgement.
   optional uint64 acknowledged_count = 4;
+  // Ordered values for an all-success aggregate batch that requested them.
+  repeated sint64 aggregate_values = 5;
 }
 
 // The string-read subset of BatchExecuteResponse. Tags match the regular
@@ -725,6 +720,55 @@ message Command {
     FeatureAggregateQuery feature_agg_query = 86;
     FeatureAggregateQuery feature_proto_agg_query = 87;
     FeatureReduceQuery feature_reduce_query = 88;
+    WindowReduceRank window_reduce_rank = 139;
+    WindowReduceFanInRank window_reduce_fan_in_rank = 138;
+    WindowReduceRankBatch window_reduce_rank_batch = 140;
+    TemporalAggregateIncr temporal_aggregate_incr = 89;
+    HashLen hash_len = 90;
+    SetCard set_card = 91;
+    ListLen list_len = 92;
+    BucketPeek bucket_peek = 100;
+    ContextGetEntity context_get_entity = 101;
+    ContextGetNode context_get_node = 102;
+    ContextGetNodes context_get_nodes = 103;
+    ContextQueryChildren context_query_children = 104;
+    ContextQueryCompressionEvents context_query_compression_events = 105;
+    ContextQueryEmbeddingDirty context_query_embedding_dirty = 106;
+    ContextQueryEntities context_query_entities = 107;
+    ContextQueryEvents context_query_events = 108;
+    ContextQueryEventsByIds context_query_events_by_ids = 109;
+    ContextQueryIndex context_query_index = 110;
+    ContextQueryIndexIntersection context_query_index_intersection = 111;
+    ContextQueryNodeContext context_query_node_context = 112;
+    ContextQueryNodeEmbeddings context_query_node_embeddings = 113;
+    ContextQueryNodeVectorProjections context_query_node_vector_projections = 114;
+    ContextQueryPackAudit context_query_pack_audit = 115;
+    ContextQuerySummaries context_query_summaries = 116;
+    ContextQuerySummaryDirty context_query_summary_dirty = 117;
+    ContextQuerySummaryVectors context_query_summary_vectors = 118;
+    ContextResourceBlobFetch context_resource_blob_fetch = 119;
+    ContextTraverseTree context_traverse_tree = 120;
+    ControlStateCount control_state_count = 121;
+    ControlStateDebug control_state_debug = 122;
+    ControlStateDetail control_state_detail = 123;
+    ControlStateFamilyQuery control_state_family_query = 124;
+    ControlStateManager control_state_manager = 125;
+    ControlStateSelectionQuery control_state_selection_query = 126;
+    FeatureQueryFiltered feature_query_filtered = 127;
+    HashFieldExists hash_field_exists = 128;
+    SeenCard seen_card = 129;
+    SequenceBatchQuery sequence_batch_query = 130;
+    ZSetCard zset_card = 131;
+    ZSetRange zset_range = 132;
+    ZSetRangeByScore zset_range_by_score = 133;
+    ZSetRank zset_rank = 134;
+    ZSetScore zset_score = 135;
+    ListRange list_range = 136;
+    SetIsMember set_is_member = 137;
+    ControlStateManagerWrite control_state_manager_write = 150;
+    ControlStateExtremumWrite control_state_extremum_write = 151;
+    ControlStateChangeCountWrite control_state_change_count_write = 152;
+    TemporalAggregateQuery temporal_aggregate_query = 153;
   }
 }
 
@@ -742,6 +786,34 @@ enum CommandResultKind {
   COMMAND_RESULT_KIND_SEQUENCE_ROWS = 10;
   COMMAND_RESULT_KIND_WINDOW_REDUCE_ROLLUP_RECEIPT = 11;
   COMMAND_RESULT_KIND_WINDOW_REDUCE_REMOVE_RECEIPT = 12;
+  COMMAND_RESULT_KIND_WINDOW_REDUCE_RANKING = 13;
+  COMMAND_RESULT_KIND_WINDOW_REDUCE_RANKINGS = 14;
+  COMMAND_RESULT_KIND_CONTEXT_NODES = 30;
+  COMMAND_RESULT_KIND_CONTEXT_EVENTS = 31;
+  COMMAND_RESULT_KIND_CONTEXT_INDEX_REFS = 32;
+  COMMAND_RESULT_KIND_CONTEXT_INDEX_INTERSECTION = 33;
+  COMMAND_RESULT_KIND_CONTEXT_PACK_AUDITS = 34;
+  COMMAND_RESULT_KIND_CONTEXT_SUMMARY_DIRTY_NODES = 35;
+  COMMAND_RESULT_KIND_CONTEXT_EMBEDDING_DIRTY_NODES = 36;
+  COMMAND_RESULT_KIND_CONTEXT_ENTITY = 37;
+  COMMAND_RESULT_KIND_CONTEXT_ENTITIES = 38;
+  COMMAND_RESULT_KIND_CONTEXT_CHILD_REFS = 39;
+  COMMAND_RESULT_KIND_CONTEXT_NODE_EMBEDDINGS = 40;
+  COMMAND_RESULT_KIND_CONTEXT_NODE_VECTOR_PROJECTIONS = 41;
+  COMMAND_RESULT_KIND_CONTEXT_TRAVERSED_NODES = 42;
+  COMMAND_RESULT_KIND_CONTEXT_SUMMARIES = 43;
+  COMMAND_RESULT_KIND_CONTEXT_SUMMARY_VECTORS = 44;
+  COMMAND_RESULT_KIND_CONTEXT_COMPRESSION_EVENTS = 45;
+  COMMAND_RESULT_KIND_CONTEXT_RESOURCE_BLOB_CHUNK = 46;
+  COMMAND_RESULT_KIND_CONTEXT_NODE_CONTEXT = 47;
+  COMMAND_RESULT_KIND_DISTINCT_DETAIL = 48;
+  COMMAND_RESULT_KIND_CONTEXT_OBJECT_KEY = 54;
+  COMMAND_RESULT_KIND_CONTEXT_EXTRACTED_EVENT_WRITE = 55;
+  COMMAND_RESULT_KIND_CONTEXT_RESOURCE_BLOB_UPLOAD = 56;
+  COMMAND_RESULT_KIND_CONTEXT_RESOURCE_BLOB_COMMITTED = 57;
+  COMMAND_RESULT_KIND_CONTEXT_RESOURCE_BLOB_SWEPT = 58;
+  COMMAND_RESULT_KIND_SEQUENCE_ROW_GROUPS = 59;
+  COMMAND_RESULT_KIND_TEMPORAL_AGGREGATE = 64;
 }
 
 message CommandResponse {
@@ -775,11 +847,58 @@ message CommandResponse {
   optional bool value_present = 19;
   // For a positional projection, bit i%8 of byte i/8 says whether values[i] exists.
   optional bytes values_present = 20;
+  // A distinct query's `with_detail` answer: `count` carries the count as always, and `values`
+  // carries the members only when this is true. False means a sketch somewhere in the window
+  // already folded its members away, so `values` comes back empty though `count` is still exact
+  // or estimated as usual.
+  optional bool distinct_detail_available = 48;
   // Field names in the same order as values for a hash entry response.
   repeated string entry_names = 21;
   // Signed integer for numeric commands, including TTL's negative sentinel values.
   optional sint64 integer = 22;
   CommandResultKind result_kind = 23;
+  // A ranked windowed read's answer (WindowReduceRank, WindowReduceFanInRank).
+  RankedCells ranked = 24;
+  // A batch of ranked windowed reads' answers, in request order (WindowReduceRankBatch).
+  repeated RankedCells rankings = 25;
+  oneof context_result {
+    ContextNodesResult nodes = 30;
+    ContextEventsResult events = 31;
+    ContextIndexRefsResult index_refs = 32;
+    ContextIndexIntersectionResult index_intersection = 33;
+    ContextPackAuditsResult pack_audits = 34;
+    ContextSummaryDirtyNodesResult summary_dirty_nodes = 35;
+    ContextEmbeddingDirtyNodesResult embedding_dirty_nodes = 36;
+    ContextEntityResult entity = 37;
+    ContextEntitiesResult entities = 38;
+    ContextChildRefsResult child_refs = 39;
+    ContextNodeEmbeddingsResult node_embeddings = 40;
+    ContextNodeVectorProjectionsResult node_vector_projections = 41;
+    ContextTraversedNodesResult traversed_nodes = 42;
+    ContextSummariesResult summaries = 43;
+    ContextSummaryVectorsResult summary_vectors = 44;
+    ContextCompressionEventsResult compression_events = 45;
+    ContextResourceBlobChunkResult resource_blob_chunk = 46;
+    ContextNodeContextResult node_context = 47;
+  }
+  // Context WRITE answers, same shape as `context_result` above but for the five that still had
+  // none: ContextUpsertNode's object key, an extracted-event write's event and index keys, and a
+  // resource blob's upload/commit/sweep answers.
+  oneof write_result {
+    ContextObjectKeyResult object_key_result = 54;
+    ContextExtractedEventWriteResult extracted_event_write = 55;
+    ContextResourceBlobUploadResult resource_blob_upload = 56;
+    ContextResourceBlobCommittedResult resource_blob_committed = 57;
+    ContextResourceBlobSweptResult resource_blob_swept = 58;
+  }
+  // `SequenceBatchQuery`'s answer: one group of rows per key it covered.
+  repeated SequenceFeatureRowGroup sequence_row_groups = 59;
+  // Answer to a temporal-aggregate command: the one folded value, the bucket it names (for Incr;
+  // zero for Query), and whether a Query's window held more buckets than were scanned.
+  sint64 temporal_aggregate_value = 60;
+  uint64 temporal_aggregate_bucket_start_ms = 61;
+  bool temporal_aggregate_has_value = 62;
+  bool temporal_aggregate_truncated = 63;
 }
 
 message StringSet {
@@ -928,6 +1047,42 @@ message FeatureAggregateQuery {
   optional uint64 count = 5;
 }
 
+message FeatureAggregateWindow {
+  uint64 start_ms = 1;
+  uint64 end_ms = 2;
+  optional uint64 count = 3;
+}
+
+message SharedFeatureAggregateRequest {
+  message Keys {
+    repeated string keys = 1;
+    FeatureAggregateWindow window = 2;
+  }
+
+  message Windows {
+    string key = 1;
+    repeated FeatureAggregateWindow windows = 2;
+  }
+
+  message Indexed {
+    repeated string keys = 1;
+    repeated FeatureAggregateWindow windows = 2;
+    // Alternating zero-based key and window indexes in response order.
+    repeated uint32 rows = 3;
+  }
+
+  uint64 shard_id = 1;
+  optional uint64 load_version = 2;
+  string aggregator = 3;
+  bool protobuf_values = 4;
+  oneof projection {
+    Keys keys = 5;
+    Windows windows = 6;
+    Indexed indexed = 7;
+  }
+  bool packed_reply = 8;
+}
+
 message FeaturePoint {
   uint64 timestamp_ms = 1;
   bytes value = 2;
@@ -986,6 +1141,11 @@ message ControlStateQuery {
   // The precision the question is asked at. 0 means none was named, and the answer then covers
   // every precision in the window -- which is what every caller predating this field gets.
   uint64 precision_ms = 5;
+  // Asks a distinct ("change") query to also return the window's members, not only the count.
+  // Unset or false answers exactly as before. Members come back only while every bucket the
+  // window touches is still held exactly; once any of them has been folded into a sketch the
+  // members are gone and the answer carries the count alone.
+  optional bool with_detail = 6;
 }
 
 // A PROJECTION FOR A CLIENT, NOT THE DURABLE NODE. DO NOT RE-UNIFY THE TWO.
@@ -1638,6 +1798,565 @@ message ControlStateIncrementWithOptions {
   int64 amount = 3;
   optional uint64 precision_ms = 4;
   optional uint64 ttl_ms = 5;
+  // Repeats of one uuid on this key inside the dedup window count once.
+  optional string uuid = 6;
+}
+
+// How a temporal-aggregate bucket folds a repeated write. UNSPECIFIED is refused by name.
+enum TemporalAggregateOp {
+  TEMPORAL_AGGREGATE_OP_UNSPECIFIED = 0;
+  TEMPORAL_AGGREGATE_OP_COUNT = 1;
+  TEMPORAL_AGGREGATE_OP_SUM = 2;
+  TEMPORAL_AGGREGATE_OP_MIN = 3;
+  TEMPORAL_AGGREGATE_OP_MAX = 4;
+}
+
+message TemporalAggregateDimension {
+  string name = 1;
+  string value = 2;
+}
+
+message TemporalAggregateIncr {
+  string key = 1;
+  string metric = 2;
+  repeated TemporalAggregateDimension dimensions = 3;
+  uint64 timestamp_ms = 4;
+  uint64 bucket_width_ms = 5;
+  int64 value = 6;
+  TemporalAggregateOp op = 7;
+  optional uint64 ttl_ms = 8;
+}
+
+// Folds every bucket of one series in [start_ms, end_ms) under `op`, answering one value.
+// Bounded at TEMPORAL_AGGREGATE_MAX_BUCKETS buckets scanned (oldest first); the answer's
+// `truncated` flag says whether the window held more than that.
+message TemporalAggregateQuery {
+  string key = 1;
+  string metric = 2;
+  repeated TemporalAggregateDimension dimensions = 3;
+  uint64 bucket_width_ms = 4;
+  uint64 start_ms = 5;
+  uint64 end_ms = 6;
+  TemporalAggregateOp op = 7;
+}
+
+// A hash's field count. Response is the generic Integer result kind (already wired).
+message HashLen {
+  string key = 1;
+}
+
+// A set's member count. Response is the generic Integer result kind.
+message SetCard {
+  string key = 1;
+}
+
+// A list's element count. Response is the generic Integer result kind.
+message ListLen {
+  string key = 1;
+}
+
+enum FeatureFilterOp {
+  FEATURE_FILTER_OP_UNSPECIFIED = 0;
+  FEATURE_FILTER_OP_EQUAL = 1;
+  FEATURE_FILTER_OP_NOT_EQUAL = 2;
+  FEATURE_FILTER_OP_GREATER_THAN = 3;
+  FEATURE_FILTER_OP_GREATER_OR_EQUAL = 4;
+  FEATURE_FILTER_OP_LESS_THAN = 5;
+  FEATURE_FILTER_OP_LESS_OR_EQUAL = 6;
+}
+
+message FeatureFilter {
+  string field = 1;
+  FeatureFilterOp op = 2;
+  uint64 value = 3;
+}
+
+message SequenceQuerySpec {
+  string key = 1;
+  uint64 start_ms = 2;
+  uint64 end_ms = 3;
+  uint64 count = 4;
+  repeated FeatureFilter filters = 5;
+}
+
+message ContextIndexLookup {
+  string index_name = 1;
+  uint64 index_value_hash = 2;
+  uint64 scope_hash = 3;
+  uint64 start_time_ms = 4;
+  uint64 end_time_ms = 5;
+}
+
+message KvPair {
+  string name = 1;
+  string value = 2;
+}
+
+message BucketPeek {
+  string key = 1;
+  double tokens = 2;
+  double capacity = 3;
+  double refill_per_sec = 4;
+}
+
+message ContextGetEntity {
+  uint64 tenant_hash = 1;
+  uint64 node_hash = 2;
+  uint64 entity_hash = 3;
+}
+
+message ContextGetNode {
+  uint64 tenant_hash = 1;
+  uint64 node_hash = 2;
+}
+
+message ContextGetNodes {
+  uint64 tenant_hash = 1;
+  repeated uint64 node_hashes = 2;
+}
+
+message ContextQueryChildren {
+  uint64 tenant_hash = 1;
+  uint64 parent_hash = 2;
+  optional uint64 limit = 3;
+}
+
+message ContextQueryCompressionEvents {
+  uint64 tenant_hash = 1;
+  repeated uint64 node_hashes = 2;
+  uint64 start_time_ms = 3;
+  uint64 end_time_ms = 4;
+  optional uint64 limit = 5;
+}
+
+message ContextQueryEmbeddingDirty {
+  uint64 tenant_hash = 1;
+  uint64 node_hash = 2;
+  uint64 start_time_ms = 3;
+  uint64 end_time_ms = 4;
+  optional uint64 limit = 5;
+}
+
+message ContextQueryEntities {
+  uint64 tenant_hash = 1;
+  uint64 node_hash = 2;
+  repeated uint64 entity_hashes = 3;
+  optional uint64 limit = 4;
+}
+
+message ContextQueryEvents {
+  uint64 tenant_hash = 1;
+  uint64 node_hash = 2;
+  uint64 start_time_ms = 3;
+  uint64 end_time_ms = 4;
+  optional uint64 limit = 5;
+  optional uint64 max_scan = 6;
+  bool current_valid_only = 7;
+  uint64 as_of_ms = 8;
+  repeated uint32 kinds = 9;
+  repeated uint32 statuses = 10;
+  float min_confidence = 11;
+  float min_importance = 12;
+}
+
+message ContextQueryEventsByIds {
+  uint64 tenant_hash = 1;
+  uint64 node_hash = 2;
+  repeated uint64 event_id_hashes = 3;
+  optional uint64 limit = 4;
+}
+
+message ContextQueryIndex {
+  uint64 tenant_hash = 1;
+  string index_name = 2;
+  uint64 index_value_hash = 3;
+  uint64 scope_hash = 4;
+  uint64 start_time_ms = 5;
+  uint64 end_time_ms = 6;
+  optional uint64 limit = 7;
+  // Reads the one time bucket's series; 0 is the untagged series.
+  uint64 time_bucket_ms = 8;
+}
+
+message ContextQueryIndexIntersection {
+  uint64 tenant_hash = 1;
+  repeated ContextIndexLookup predicates = 2;
+  optional uint64 limit = 3;
+}
+
+message ContextQueryNodeContext {
+  uint64 tenant_hash = 1;
+  uint64 node_hash = 2;
+  optional uint32 summary_level = 3;
+  uint64 as_of_ms = 4;
+  uint64 cold_start_time_ms = 5;
+  uint64 cold_end_time_ms = 6;
+  optional uint64 compression_limit = 7;
+}
+
+message ContextQueryNodeEmbeddings {
+  uint64 tenant_hash = 1;
+  repeated uint64 node_hashes = 2;
+}
+
+message ContextQueryNodeVectorProjections {
+  uint64 tenant_hash = 1;
+  repeated uint64 node_hashes = 2;
+}
+
+message ContextQueryPackAudit {
+  uint64 tenant_hash = 1;
+  uint64 session_hash = 2;
+  uint64 start_time_ms = 3;
+  uint64 end_time_ms = 4;
+  optional uint64 limit = 5;
+}
+
+message ContextQuerySummaries {
+  uint64 tenant_hash = 1;
+  uint64 node_hash = 2;
+  uint32 level = 3;
+  uint64 as_of_ms = 4;
+  optional uint64 limit = 5;
+}
+
+message ContextQuerySummaryDirty {
+  uint64 tenant_hash = 1;
+  uint64 node_hash = 2;
+  uint64 start_time_ms = 3;
+  uint64 end_time_ms = 4;
+  optional uint64 limit = 5;
+}
+
+message ContextQuerySummaryVectors {
+  uint64 tenant_hash = 1;
+  repeated uint64 node_hashes = 2;
+  uint32 level = 3;
+  uint64 as_of_ms = 4;
+}
+
+message ContextResourceBlobFetch {
+  string uri = 1;
+  uint64 offset = 2;
+  uint64 length = 3;
+}
+
+message ContextTraverseTree {
+  uint64 tenant_hash = 1;
+  uint64 start_node_hash = 2;
+  repeated float query_vector = 3;
+  optional uint32 max_depth = 4;
+  optional uint64 top_k_per_depth = 5;
+  optional uint64 max_children_scored_per_parent = 6;
+  optional uint64 max_candidate_nodes = 7;
+  bool leaf_only = 8;
+}
+
+message ControlStateCount {
+  string key = 1;
+  uint64 start_ms = 2;
+  uint64 end_ms = 3;
+}
+
+message ControlStateDebug {
+  string key = 1;
+  uint64 start_ms = 2;
+  uint64 end_ms = 3;
+}
+
+message ControlStateDetail {
+  string key = 1;
+  uint64 start_ms = 2;
+  uint64 end_ms = 3;
+  optional uint64 count = 4;
+}
+
+message ControlStateFamilyQuery {
+  ControlStateFamily family = 1;
+  string key = 2;
+  uint64 start_ms = 3;
+  uint64 end_ms = 4;
+  string aggregator = 5;
+}
+
+message ControlStateManager {
+  string key = 1;
+  optional string op_type = 2;
+  repeated KvPair field_list = 3;
+  string start_offset = 4;
+  string end_offset = 5;
+  bool is_distinct = 6;
+}
+
+message ControlStateSelectionQuery {
+  string key = 1;
+}
+
+message FeatureQueryFiltered {
+  string key = 1;
+  uint64 start_ms = 2;
+  uint64 end_ms = 3;
+  optional uint64 count = 4;
+  repeated FeatureFilter filters = 5;
+}
+
+message HashFieldExists {
+  string key = 1;
+  string field = 2;
+}
+
+message SeenCard {
+  string key = 1;
+}
+
+message SequenceBatchQuery {
+  repeated SequenceQuerySpec queries = 1;
+}
+
+message ZSetCard {
+  string key = 1;
+}
+
+message ZSetRange {
+  string key = 1;
+  int64 start = 2;
+  int64 stop = 3;
+  bool rev = 4;
+}
+
+message ZSetRangeByScore {
+  string key = 1;
+  double min = 2;
+  double max = 3;
+  bool min_exclusive = 4;
+  bool max_exclusive = 5;
+  bool rev = 6;
+}
+
+message ZSetRank {
+  string key = 1;
+  bytes member = 2;
+  bool rev = 3;
+}
+
+message ZSetScore {
+  string key = 1;
+  bytes member = 2;
+}
+
+message ListRange {
+  string key = 1;
+  int64 start = 2;
+  int64 stop = 3;
+}
+
+message SetIsMember {
+  string key = 1;
+  bytes member = 2;
+}
+
+message ContextDirtyNode {
+  uint64 node_hash = 1;
+  uint64 first_event_time_ms = 2;
+  uint64 last_event_time_ms = 3;
+  uint32 reason = 4;
+  uint32 propagate_depth = 5;
+  uint64 mark_count = 6;
+}
+
+message ContextNodeEmbedding {
+  uint64 node_hash = 1;
+  repeated float vector = 2;
+}
+
+message ContextNodeVectorProjection {
+  uint64 node_hash = 1;
+  repeated float vector = 2;
+  uint64 embedding_model_hash = 3;
+  repeated float summary_vector = 4;
+  bool summary_vector_same_as_node = 5;
+  uint64 summary_vector_valid_from_ms = 6;
+  uint64 summary_vector_model_hash = 7;
+}
+
+message ContextSummaryVector {
+  uint64 node_hash = 1;
+  repeated float vector = 2;
+  uint64 embedding_model_hash = 3;
+}
+
+message ContextTraversedNode {
+  uint64 node_hash = 1;
+  uint32 depth = 2;
+  float score = 3;
+}
+
+message ContextNodesResult {
+  repeated ContextNodeRecord nodes = 1;
+}
+
+message ContextEventsResult {
+  string object_key = 1;
+  repeated ContextEventRecord events = 2;
+}
+
+message ContextIndexRefsResult {
+  string object_key = 1;
+  repeated ContextIndexRef refs = 2;
+}
+
+message ContextIndexIntersectionResult {
+  repeated ContextIndexRef refs = 1;
+  uint64 matched_index_count = 2;
+  uint64 scanned_ref_count = 3;
+  uint64 deduped_ref_count = 4;
+}
+
+message ContextPackAuditsResult {
+  string object_key = 1;
+  repeated ContextPackAuditRecord audits = 2;
+}
+
+message ContextSummaryDirtyNodesResult {
+  string object_key = 1;
+  repeated ContextDirtyNode nodes = 2;
+}
+
+// `tenant_hashes` runs parallel to `nodes` for the all-pending scan, and may be empty for a
+// single-node query.
+message ContextEmbeddingDirtyNodesResult {
+  string object_key = 1;
+  repeated ContextDirtyNode nodes = 2;
+  repeated uint64 tenant_hashes = 3;
+}
+
+// `entity` is absent when the entity does not exist, which is different from an empty one.
+message ContextEntityResult {
+  string object_key = 1;
+  optional ContextEntityRecord entity = 2;
+}
+
+message ContextEntitiesResult {
+  string object_key = 1;
+  repeated ContextEntityRecord entities = 2;
+}
+
+message ContextChildRefsResult {
+  string object_key = 1;
+  repeated ContextChildRef refs = 2;
+  optional bool created = 3;
+}
+
+// Nodes with no vector of their own are left out, so "not embedded yet" differs from "embedded to
+// the zero vector".
+message ContextNodeEmbeddingsResult {
+  repeated ContextNodeEmbedding embeddings = 1;
+}
+
+message ContextNodeVectorProjectionsResult {
+  repeated ContextNodeVectorProjection projections = 1;
+}
+
+message ContextTraversedNodesResult {
+  repeated ContextTraversedNode nodes = 1;
+  // Children skipped by the per-parent cap before any scoring; non-zero means the result is bounded
+  // by the cap and not by relevance.
+  uint64 children_dropped_before_scoring = 2;
+}
+
+message ContextSummariesResult {
+  string object_key = 1;
+  repeated ContextSummaryRecord summaries = 2;
+}
+
+message ContextSummaryVectorsResult {
+  repeated ContextSummaryVector vectors = 1;
+}
+
+message ContextCompressionEventsResult {
+  string object_key = 1;
+  repeated ContextCompressionEventRecord events = 2;
+  optional uint32 source_event_count = 3;
+  optional bool truncated_source_events = 4;
+}
+
+message ContextResourceBlobChunkResult {
+  string payload_base64 = 1;
+  uint64 total_size = 2;
+  bool eof = 3;
+}
+
+message ContextNodeContextResult {
+  bool node_exists = 1;
+  optional ContextNodeRecord node = 2;
+  bool overall_summary_exists = 3;
+  optional ContextSummaryRecord overall_summary = 4;
+  repeated ContextCompressionEventRecord cold_window_summaries = 5;
+}
+
+message ContextObjectKeyResult {
+  string object_key = 1;
+}
+
+message ContextExtractedEventWriteResult {
+  string event_object_key = 1;
+  repeated string index_object_keys = 2;
+  uint64 written_index_count = 3;
+}
+
+message ContextResourceBlobUploadResult {
+  string upload_token = 1;
+  uint64 bytes_total = 2;
+}
+
+message ContextResourceBlobCommittedResult {
+  string uri = 1;
+  uint64 size_bytes = 2;
+  uint64 content_hash = 3;
+}
+
+message ContextResourceBlobSweptResult {
+  uint64 scanned = 1;
+  uint64 deleted = 2;
+}
+
+// `SequenceBatchQuery`'s answer groups rows by the key each came from.
+message SequenceFeatureRowGroup {
+  string key = 1;
+  repeated SequenceFeatureRow rows = 2;
+}
+
+// A manager write on a control-state series. Only DEL is defined: it removes the named bucket keys
+// (the packed series keys the manager's field list already reads) from the chosen family.
+message ControlStateManagerWrite {
+  string key = 1;
+  string op_type = 2;
+  repeated string field_list = 3;
+  bool is_distinct = 4;
+}
+
+// Counts a change of value: adds 1 to the bucket when value differs from the key's last value (empty
+// when it has none) and keeps value as the new last value. At most 4096 bytes.
+message ControlStateChangeCountWrite {
+  string key = 1;
+  uint64 timestamp_ms = 2;
+  bytes value = 3;
+  optional uint64 precision_ms = 4;
+  optional uint64 ttl_ms = 5;
+  // Repeats of one uuid on this key inside the dedup window count once.
+  optional string uuid = 6;
+}
+
+// Writes the smaller (keep_max false) or larger (keep_max true) of value and what the bucket holds.
+message ControlStateExtremumWrite {
+  string key = 1;
+  uint64 timestamp_ms = 2;
+  int64 value = 3;
+  bool keep_max = 4;
+  optional uint64 precision_ms = 5;
+  optional uint64 ttl_ms = 6;
+  // Repeats of one uuid on this key inside the dedup window count once.
+  optional string uuid = 7;
 }
 
 message ControlStateChangeAdd {
@@ -1646,6 +2365,16 @@ message ControlStateChangeAdd {
   bytes value = 3;
   optional uint64 precision_ms = 4;
   optional uint64 ttl_ms = 5;
+  // Repeats of one uuid on this key inside the dedup window count once.
+  optional string uuid = 6;
+  // When non-empty, every one of these members is written in this one call instead of `value`.
+  // `value` is ignored whenever this is non-empty.
+  repeated bytes values = 7;
+  // Pins the key to the exact member-list representation: once set it never folds into a
+  // sketch, regardless of how many distinct members it holds. Past a hard cap on the key's
+  // total stored members, a pinned key simply stops admitting new ones -- the call still
+  // succeeds, it just stops growing. Unset leaves whatever the key already had.
+  optional bool dont_upgrade = 8;
 }
 
 message ControlStateSet {
@@ -1849,6 +2578,11 @@ message WindowReduceRollupCap {
 }
 
 // What a cap orders cells by. Lanes are named, never numbered.
+//
+// `decay` and `recent` serve only a ranked read (WindowReduceRank, WindowReduceFanInRank,
+// WindowReduceRankBatch): a rollup cap refuses both (`decay` scores a float from reduced lane
+// history a cap does not keep window bounds for, and `recent` is not an ordering of members at
+// all -- see WindowReduceScore::Recent), so the cap-side converter never emits or accepts them.
 message WindowReduceRollupScore {
   oneof kind {
     string lane = 1;
@@ -1857,7 +2591,14 @@ message WindowReduceRollupScore {
     bool member = 4;
     bool time = 5;
     WindowReduceRollupWeighted weighted = 6;
+    WindowReduceRankDecay decay = 7;
+    bool recent = 8;
   }
+}
+
+message WindowReduceRankDecay {
+  string lane = 1;
+  uint64 half_life_ms = 2;
 }
 
 message WindowReduceRollupRatio {
@@ -1874,6 +2615,117 @@ message WindowReduceRollupWilson {
 message WindowReduceRollupWeighted {
   repeated string lanes = 1;
   repeated double weights = 2;
+}
+
+// Which samples of a cell-set key a ranked read looks at. Every bound is inclusive. See
+// types::WindowReduceWindow.
+message WindowReduceWindowSpec {
+  oneof kind {
+    WindowReduceWindowBetween between = 1;
+    WindowReduceWindowLast last = 2;
+    WindowReduceWindowSince since = 3;
+    uint64 last_n = 4;
+    uint64 newest_rows = 5;
+  }
+}
+
+message WindowReduceWindowBetween {
+  uint64 start_ms = 1;
+  uint64 end_ms = 2;
+}
+
+message WindowReduceWindowLast {
+  uint64 duration_ms = 1;
+}
+
+message WindowReduceWindowSince {
+  uint64 start_ms = 1;
+}
+
+// Which instant a Last window ends at. See types::WindowReduceAnchor. Distinct from
+// WindowReduceRollupAnchor above, which answers a different question (what older_than_ms means).
+enum WindowReduceReadAnchor {
+  WINDOW_REDUCE_READ_ANCHOR_REQUEST = 0;
+  WINDOW_REDUCE_READ_ANCHOR_NEWEST = 1;
+}
+
+message WindowReduceLaneQuota {
+  string lane = 1;
+  uint64 count = 2;
+}
+
+// Members guaranteed a place among the top-k. See types::WindowReduceQuota.
+message WindowReduceQuotaSpec {
+  repeated WindowReduceLaneQuota lanes = 1;
+  uint64 others = 2;
+}
+
+// A ranked windowed read: window -> select -> reduce per member -> score -> top-k -> project.
+// See types::WindowReduceRankSpec.
+message WindowReduceRankSpec {
+  WindowReduceWindowSpec window = 1;
+  repeated CellPredicate filters = 2;
+  WindowReduceRollupScore score = 3;
+  uint64 top_k = 4;
+  repeated string project = 5;
+  CellMemberSet members_include = 6;
+  repeated CellMember members_exclude = 7;
+  WindowReduceReadAnchor anchor = 8;
+  WindowReduceQuotaSpec quota = 9;
+  bool sample_info = 10;
+}
+
+message WindowReduceRank {
+  string key = 1;
+  WindowReduceRankSpec spec = 2;
+}
+
+// The same read, merged over several keys' samples as one series.
+message WindowReduceFanInRank {
+  repeated string keys = 1;
+  WindowReduceRankSpec spec = 2;
+}
+
+message WindowReduceRankBatchItem {
+  string key = 1;
+  WindowReduceRankSpec spec = 2;
+}
+
+// A batch of independent ranked reads, answered together.
+message WindowReduceRankBatch {
+  repeated WindowReduceRankBatchItem queries = 1;
+}
+
+// One member as a ranked read returns it.
+message RankedCellRow {
+  CellMember member = 1;
+  double score = 2;
+  uint64 last_ms = 3;
+  repeated uint64 labels = 4;
+  repeated int64 lanes = 5;
+}
+
+// One sample a read used: its stamp and how many of its cells were in the window, before the
+// member set and the predicates apply.
+message WindowReduceSampleInfo {
+  uint64 timestamp_ms = 1;
+  uint64 cells = 2;
+}
+
+// What a ranked read answers. See types::RankedCells.
+message RankedCells {
+  repeated string label_columns = 1;
+  repeated string lane_columns = 2;
+  uint64 samples = 3;
+  uint64 window_first_ms = 4;
+  uint64 window_last_ms = 5;
+  uint64 matched_first_ms = 6;
+  uint64 matched_last_ms = 7;
+  uint64 keys = 8;
+  uint64 unscored = 9;
+  repeated RankedCellRow rows = 10;
+  string refused = 11;
+  repeated WindowReduceSampleInfo sample_info = 12;
 }
 
 message SeenCheck {
@@ -2033,6 +2885,8 @@ message ContextWriteIndexRef {
   uint64 scope_hash = 4;
   uint64 event_time_ms = 5;
   ContextIndexRef index_ref = 6;
+  // Which time bucket of the index series this ref files under; 0 is the untagged series.
+  uint64 time_bucket_ms = 7;
 }
 
 // ===========================================================================================

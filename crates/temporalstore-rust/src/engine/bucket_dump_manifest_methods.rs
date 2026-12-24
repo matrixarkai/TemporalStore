@@ -10,6 +10,30 @@ mod selected_dump_record_capture;
 #[path = "selected_dump_wal_rows.rs"]
 mod selected_dump_wal_rows;
 
+#[cfg(test)]
+#[test]
+fn dump_recipient_join_never_masks_a_hard_failure_with_a_fence_loss() {
+    use std::io::{Error, ErrorKind};
+
+    let lost = Error::new(
+        ErrorKind::PermissionDenied, crate::served_storage::ServedRootOwnershipLost::PreviouslyObserved,
+    );
+    let generic = Error::new(ErrorKind::PermissionDenied, "ordinary I/O failure");
+    assert!(TemporalEngine::served_root_ownership_lost(&lost));
+    assert!(!TemporalEngine::served_root_ownership_lost(&generic));
+    let fence = |name| Err(TemporalEngine::dump_recipient_failure(name, true, &lost));
+    let fatal = |name| Err(TemporalEngine::dump_recipient_failure(name, false, &generic));
+    let join = TemporalEngine::finish_dump_recipient_join;
+    assert!(join(Ok(()), Ok(())).is_ok());
+    for result in [join(Ok(()), fence("wal")), join(fence("page"), Ok(())),
+        join(fence("page"), fence("wal"))] {
+        assert!(TemporalEngine::is_dump_stream_aborted(&result.unwrap_err()));
+    }
+    for result in [join(fence("page"), fatal("wal")), join(fatal("page"), fence("wal"))] {
+        assert_eq!(result.unwrap_err().code, "slot_dump_failed");
+    }
+}
+
 /// Both capture forms join the same durable-record and conditional-clear protocol.
 enum CapturedDumpWalProof {
     Image(super::dump_wal_dependencies::VerifiedDumpWal),
@@ -61,6 +85,7 @@ struct CompletingDumpCapture<'a> {
     image_wal_anchor: Option<u64>,
     empty_owners: &'a qualified_empty_owners::Prepared,
     bucket_dumps: Vec<crate::index_log::BucketDump>,
+    retirements: Vec<block_in_wal::RegistrationRetirement>,
     bulk_capture: bool,
     mark_items_dumped: bool,
 }
@@ -744,6 +769,9 @@ impl TemporalEngine {
         // a later chunk is skipped the chunks that did land moved the floor as far as they could.
         retirements.sort_unstable_by_key(|retirement| (retirement.sequence, retirement.log_id));
         let per_hold = retirements_per_hold();
+        let mut detached = block_in_wal::CheckpointRetirements::new(
+            &self.block_store, shard_id, per_hold.min(retirements.len()),
+        );
         let mut remaining = retirements.into_iter().peekable();
         while remaining.peek().is_some() {
             let mut chunk: Vec<_> = remaining.by_ref().take(per_hold).collect();
@@ -767,7 +795,7 @@ impl TemporalEngine {
                 // same as the staleness check above: do not touch the shard's own bookkeeping
                 // until the logical-cell side has actually retired, or these registrations would
                 // never be retried.
-                if !block_in_wal::try_retire_unchanged_registrations(&self.block_store, shard_id, &chunk) {
+                if !block_in_wal::try_detach_checkpoint_registrations(&mut detached, &chunk) {
                     return false;
                 }
                 for retirement in &chunk {
@@ -775,6 +803,7 @@ impl TemporalEngine {
                 }
                 true
             });
+            detached.settle();
             if !applied {
                 let left = chunk.len() + remaining.count();
                 note_retirements_left(left);
@@ -1120,7 +1149,7 @@ impl TemporalEngine {
             .unwrap_or((0, u32::MAX)));
         let summaries = super::storage_reporting::selected_bucket_storage_summaries_from_visit(
             &dump_index_state, start, end, &selected_buckets, |consume| {
-            visit_live_block_entries(&dump_index_state, |entry| {
+            visit_live_block_entries_for_selected_buckets(&dump_index_state, &selected_buckets, |entry| {
                 consume(&entry);
                 observe_entry(&entry);
                 wal_inventory.observe(entry);
@@ -1431,12 +1460,17 @@ impl TemporalEngine {
             );
         }
         drop(retained_export_slabs);
-        dump_phases.enter("dump: retirement under the shard write lock");
-        #[cfg(test)]
-        super::writer_stall_probe::set_phase("dump: retirement under the shard write lock");
-        self.finish_checkpoint_wal_retirements(
-            shard_id, &publication, wal_sequence, retirements,
-        );
+        let retirements = if completion.is_some() {
+            retirements
+        } else {
+            dump_phases.enter("dump: retirement under the shard write lock");
+            #[cfg(test)]
+            super::writer_stall_probe::set_phase("dump: retirement under the shard write lock");
+            self.finish_checkpoint_wal_retirements(
+                shard_id, &publication, wal_sequence, retirements,
+            );
+            Vec::new()
+        };
         // The manifest is durable from here, so this shard's log is dumped up to its current
         // durable length. Marked AFTER the write and behind its `?`, never before: a watermark
         // that ran ahead of the manifest would let a restart mid-dump skip records the failed
@@ -1457,8 +1491,8 @@ impl TemporalEngine {
                 shard_id, owner: &owner, publication: &publication,
                 captured_growth: &captured_growth, manifest: &manifest,
                 captured_wal_floor, image_wal_anchor, empty_owners: &empty_owners,
-                bucket_dumps, bulk_capture, mark_items_dumped,
-            })?;
+                bucket_dumps, retirements, bulk_capture, mark_items_dumped,
+            }, &mut dump_phases)?;
 
         }
         Ok(manifest)
@@ -1480,7 +1514,9 @@ impl TemporalEngine {
         super::writer_stall_probe::set_phase("dump: block store sync_durable");
         // THIS SHARD'S WRITER ONLY: the image names blocks this shard's writer appended.
         let pages = self.block_store.sync_durable_shard(shard_id).map_err(|err| {
-            Status::error("slot_dump_failed", format!("block durability barrier failed before dump publication: {err}"))
+            let ownership_lost = matches!(&err, crate::block_store::BlockStoreError::Io(error)
+                if Self::served_root_ownership_lost(error));
+            Self::dump_recipient_failure("block durability", ownership_lost, err)
         });
         dump_phases.enter("dump: wal flush");
         #[cfg(test)]
@@ -1514,16 +1550,46 @@ impl TemporalEngine {
             self.wal_store.commit_barrier(shard_id, image_wal_anchor.unwrap_or(0))
         }
         .map_err(|err| {
-            Status::error("slot_dump_failed", format!("wal barrier failed before dump publication: {err}"))
+            let ownership_lost = matches!(&err, crate::wal::WriteAheadLogError::Io(error)
+                if Self::served_root_ownership_lost(error));
+            Self::dump_recipient_failure("wal", ownership_lost, err)
         });
         // An error from either recipient refuses publication, but does not skip the join.
+        Self::finish_dump_recipient_join(pages, wal)
+    }
+
+    fn served_root_ownership_lost(error: &std::io::Error) -> bool {
+        error.get_ref().is_some_and(|source| {
+            source.is::<crate::served_storage::ServedRootOwnershipLost>()
+        })
+    }
+
+    fn dump_recipient_failure(recipient: &str, ownership_lost: bool, error: impl std::fmt::Display) -> Status {
+        let code = if ownership_lost { "slot_dump_stream_aborted" } else { "slot_dump_failed" };
+        Status::error(code, format!("{recipient} barrier failed before dump publication: {error}"))
+    }
+
+    pub(crate) fn is_dump_stream_aborted(status: &Status) -> bool {
+        status.code == "slot_dump_stream_aborted"
+    }
+
+    fn finish_dump_recipient_join(pages: Result<(), Status>, wal: Result<(), Status>) -> Result<(), Status> {
+        // Losing ownership on one recipient must not hide the other recipient's
+        // uncertain write. Those failures still take the fatal path.
+        if matches!((&pages, &wal), (Err(page), Err(log))
+            if Self::is_dump_stream_aborted(page) && !Self::is_dump_stream_aborted(log))
+        {
+            return wal;
+        }
         pages.and(wal)
     }
 
-    fn finish_completing_dump_records(&self, capture: CompletingDumpCapture<'_>) -> Result<(), Status> {
+    fn finish_completing_dump_records(
+        &self, capture: CompletingDumpCapture<'_>, dump_phases: &mut DumpPhases,
+    ) -> Result<(), Status> {
         let CompletingDumpCapture { shard_id, owner, publication, captured_growth, manifest,
             captured_wal_floor, image_wal_anchor, empty_owners, bucket_dumps,
-            bulk_capture, mark_items_dumped } = capture;
+            retirements, bulk_capture, mark_items_dumped } = capture;
         let wal_sequence = image_wal_anchor.unwrap_or(0);
         // THE BUCKET RECORDS FIRST, THEN THE CLEAR. They are built from the captured copy and do not
         // depend on the clear. A failed append now leaves the buckets dirty, so the dump fails and
@@ -1673,7 +1739,21 @@ impl TemporalEngine {
             }).map_err(|err| Status::error("slot_dump_failed", format!(
                 "dumped frontier could not be recorded in the index log: {err}"
             )))?;
-            if published.is_none() {
+            if let Some((sequence, completed)) = published {
+                // Capture alone does not install a recovery image. Only this publication's
+                // durable bucket records and frontier can release their source registrations.
+                if sequence > 0 && bucket_records_durable && !retirements.is_empty() {
+                    dump_phases.enter("dump: retirement under the shard write lock");
+                    #[cfg(test)]
+                    super::writer_stall_probe::set_phase("dump: retirement under the shard write lock");
+                    self.finish_checkpoint_wal_retirements(
+                        shard_id, &completed, image_wal_anchor.unwrap_or(0), retirements,
+                    );
+                    dump_phases.enter("after the dump (rest of the round)");
+                    #[cfg(test)]
+                    super::writer_stall_probe::set_phase("after the dump (rest of the round)");
+                }
+            } else {
                 // Preserve the old conservative record path after an unrelated publication;
                 // it must not confer a new owner/root authority from the old capture.
                 self.index_log_store.set_dumped_wal_sequence(shard_id, wal_sequence, frontier.index_log_sequence)

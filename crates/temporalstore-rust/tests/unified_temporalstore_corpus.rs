@@ -403,6 +403,7 @@ fn response_kind(response: &CommandResponse) -> &'static str {
         CommandResponse::Bytes { .. } => "bytes",
         CommandResponse::Integer { .. } => "integer",
         CommandResponse::Members { .. } => "members",
+        CommandResponse::DistinctDetail { .. } => "distinct_detail",
         CommandResponse::Values { .. } => "values",
         CommandResponse::HashEntries { .. } => "hash_entries",
         CommandResponse::FeaturePoints { .. } => "feature_points",
@@ -439,6 +440,7 @@ fn response_kind(response: &CommandResponse) -> &'static str {
         CommandResponse::ContextNodeContext { .. } => "context_node_context",
         CommandResponse::ContextNodes { .. } => "context_nodes",
         CommandResponse::ContextNodeVectorProjections { .. } => "context_node_vector_projections",
+        CommandResponse::TemporalAggregate { .. } => "temporal_aggregate",
     }
 }
 

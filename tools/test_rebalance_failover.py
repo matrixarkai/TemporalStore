@@ -450,29 +450,10 @@ def main():
                  lambda: verifies_value(leader, updated_value))
         print(f"Committed {old_voters} to {new_voters}, restarted peer 3, and elected peer {elected} after stopping peer {leader}.")
     except Exception:
-        if metaserver:
-            for node, addr in meta_addresses.items():
-                process = processes.get(node)
-                if process is not None and process.poll() is None:
-                    try:
-                        leader = request(addr, "/meta/raft/leader")
-                        location = request(addr, f"/shards/{shard_id}")
-                        owner = (location.get("location") or {}).get("server_addr")
-                        print(f"metadata peer {node}: leader={leader.get('is_local')}, "
-                              f"shard={shard_id}, owner={owner}, "
-                              f"status={(location.get('status') or {}).get('code')}", flush=True)
-                    except (OSError, ValueError) as error:
-                        print(f"metadata peer {node}: {error}", flush=True)
         for node, process in processes.items():
             if node in addresses and process.poll() is None:
                 try:
                     print(node, request(addresses[node], "/raft/status"), flush=True)
-                    print(node, request(addresses[node], "/raft/rebalance/membership"), flush=True)
-                    info_reply = request(addresses[node], f"/get_info/{shard_id}")
-                    info = info_reply.get("info") or {}
-                    fields = ("loaded", "recovering", "local_node_id", "shard_id")
-                    readiness = {field: info.get(field) for field in fields}
-                    print(f"datanode {node}: shard admission fields {readiness}", flush=True)
                     if args.extra_raft_shard:
                         print(node, request(addresses[node],
                                            f"/raft/shards/{extra_shard}/rebalance/membership"), flush=True)

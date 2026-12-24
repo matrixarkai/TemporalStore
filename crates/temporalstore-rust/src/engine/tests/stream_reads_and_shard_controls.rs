@@ -4,6 +4,7 @@
 //! Part 3 of engine tests, split from engine/engine_regression_tests.rs.
 #![allow(clippy::all)]
 use super::*;
+use crate::engine::product_model::CUT_IN_UTC_FOR_PLANT;
 
 #[test]
 fn control_api_reads_block_and_index_streams() {
@@ -23,10 +24,11 @@ fn control_api_reads_block_and_index_streams() {
         },
     });
 
+    // Slab ids are allocated starting at 1, not 0 -- a fresh store's first physical slab is 1.
     let block = engine.read_stream(StreamReadRequest {
         shard_id: 1,
         stream_kind: StreamKind::Block,
-        block_slab_id: 0,
+        block_slab_id: 1,
         offset: 0,
         size: 12,
     });
@@ -35,7 +37,7 @@ fn control_api_reads_block_and_index_streams() {
     let index = engine.read_stream(StreamReadRequest {
         shard_id: 1,
         stream_kind: StreamKind::Index,
-        block_slab_id: 0,
+        block_slab_id: 1,
         offset: 0,
         size: 32,
     });
@@ -45,7 +47,7 @@ fn control_api_reads_block_and_index_streams() {
     let scan = engine.scan_stream(ScanStreamRequest {
         shard_id: 1,
         stream_kind: StreamKind::Block,
-        block_slab_id: 0,
+        block_slab_id: 1,
         start_offset: 0,
         end_offset: 12,
         max_bytes: 12,
@@ -56,7 +58,7 @@ fn control_api_reads_block_and_index_streams() {
     let invalid = engine.scan_stream(ScanStreamRequest {
         shard_id: 1,
         stream_kind: StreamKind::Block,
-        block_slab_id: 0,
+        block_slab_id: 1,
         start_offset: 12,
         end_offset: 1,
         max_bytes: 12,
@@ -634,7 +636,7 @@ fn recovery_validates_all_timestamped_kv_block_families() {
         engine
             .execute(ExecuteRequest {
                 shard_id: 1,
-                command: Command::ContextWriteIndexRef {
+                command: Command::ContextWriteIndexRef { time_bucket_ms: 0,
                     tenant_hash: 44,
                     index_name: "actor".to_string(),
                     index_value_hash: 77,
@@ -815,11 +817,13 @@ fn control_state_change_matches_distinct_field_semantics() {
         let response = engine.execute(ExecuteRequest {
             shard_id: 1,
             command: Command::ControlStateChangeAdd {
+                values: Vec::new(), dont_upgrade: None,
                 key: "control_state-change".to_string(),
                 timestamp_ms,
                 value: value.as_bytes().to_vec(),
                 precision_ms: Some(10),
                 ttl_ms: None,
+                uuid: None,
             },
         });
         assert!(response.status.ok, "{response:?}");
@@ -829,6 +833,7 @@ fn control_state_change_matches_distinct_field_semantics() {
             .execute(ExecuteRequest {
                 shard_id: 1,
                 command: Command::ControlStateQuery {
+                    with_detail: false,
                     key: "control_state-change".to_string(),
                     start_ms: 0,
                     end_ms: 40,
@@ -844,11 +849,13 @@ fn control_state_change_matches_distinct_field_semantics() {
         let response = engine.execute(ExecuteRequest {
             shard_id: 1,
             command: Command::ControlStateChangeAdd {
+                values: Vec::new(), dont_upgrade: None,
                 key: control_state_family_key(ControlStateFamily::Counter, "control_state-change"),
                 timestamp_ms,
                 value: value.as_bytes().to_vec(),
                 precision_ms: None,
                 ttl_ms: None,
+                uuid: None,
             },
         });
         assert!(response.status.ok, "{response:?}");
@@ -890,6 +897,7 @@ fn control_state_query_supports_first_last_and_detail_list() {
                 .execute(ExecuteRequest {
                     shard_id: 1,
                     command: Command::ControlStateQuery {
+                        with_detail: false,
                         key: "control_state".to_string(),
                         start_ms: 0,
                         end_ms: 40,
@@ -1047,6 +1055,9 @@ fn control_state_selection_omitted_occur_time_resolves_to_now_like_native() {
 fn live_block_slab_ids_includes_control_state_blocks() {
     // control_state_pages is block-backed; omitting it from the GC live set let a slab holding
     // only a control-state block be reclaimed while still index-referenced -> DataLoss on read.
+    //
+    // A control-state write stages its series but writes no block until the next dump (the series
+    // is part of the image a dump captures), so this forces one before checking the live set.
     let engine = TemporalEngine::default();
     engine.load_shard(1);
     let resp = engine.execute(ExecuteRequest {
@@ -1059,6 +1070,12 @@ fn live_block_slab_ids_includes_control_state_blocks() {
         },
     });
     assert!(resp.status.ok, "{:?}", resp.status);
+    engine.apply_storage_lifecycle(crate::engine::reports::StorageLifecycleRequest {
+        shard_id: 1,
+        min_undumped_wal_records: 0,
+        min_undumped_wal_bytes: 0,
+        ..crate::engine::reports::StorageLifecycleRequest::default()
+    });
     assert!(
         !engine.live_block_slab_ids(1).is_empty(),
         "the control-state block's slab must be in the GC live set, else GC can reclaim a slab \
@@ -1097,6 +1114,7 @@ fn control_state_values_survive_unload_reload() {
             .execute(ExecuteRequest {
                 shard_id: 1,
                 command: Command::ControlStateQuery {
+                    with_detail: false,
                     key: "cs".to_string(),
                     start_ms: 0,
                     end_ms: 40,
@@ -1416,6 +1434,7 @@ fn feature_write_policy_sequence_batch_dimensions_and_control_state_precision_wo
             amount: 3,
             precision_ms: Some(1_000),
             ttl_ms: Some(60_000),
+            uuid: None,
         },
     });
     engine.execute(ExecuteRequest {
@@ -1426,6 +1445,7 @@ fn feature_write_policy_sequence_batch_dimensions_and_control_state_precision_wo
             amount: 4,
             precision_ms: Some(1_000),
             ttl_ms: None,
+            uuid: None,
         },
     });
     assert_eq!(
@@ -2200,6 +2220,12 @@ fn bucket_storage_summaries_track_live_refs_dirty_buckets_and_manifest_sequence(
         .create_bucket_dump_manifest(1, [dirty_bucket])
         .expect("slot dump manifest should persist");
     engine.validate_bucket_dump_manifest(&manifest).unwrap();
+    // create_bucket_dump_manifest returns an in-memory manifest but no longer writes one to the
+    // index dir; the summaries read below take last_dump_sequence from the manifest ON DISK, so
+    // the manifest must be landed there explicitly.
+    engine
+        .store_bucket_dump_manifest(&manifest)
+        .expect("manifest should land in the index dir");
     let summaries = engine.bucket_storage_summaries(1);
     assert!(summaries
         .iter()
@@ -2779,6 +2805,18 @@ fn bucket_store_reports_all_layout_states_and_runtime_flags() {
 fn control_state_set_and_get_with_options_buckets_by_precision() {
     // HSETANDGET conformance: precision floors the write into a single bucket, and
     // the atomic increment-then-read returns the post-increment windowed aggregate.
+    //
+    // Day buckets are cut on the server's LOCAL clock, but this test's window is a UTC
+    // midnight: plant UTC-epoch cutting so the write lands in the window regardless of the
+    // runner's own timezone.
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CUT_IN_UTC_FOR_PLANT.with(|cell| cell.set(false));
+        }
+    }
+    let _reset = Reset;
+    CUT_IN_UTC_FOR_PLANT.with(|cell| cell.set(true));
     let engine = TemporalEngine::default();
     engine.load_shard(1);
     let day = 1_784_851_200_000u64;
@@ -2830,6 +2868,18 @@ fn control_state_set_and_get_with_options_buckets_by_precision() {
 fn control_state_set_and_get_with_options_is_idempotent_on_uuid_replay() {
     // At-least-once queue replay: the same uuid within the dedup window must not
     // double-count, and must return the current windowed aggregate unchanged.
+    //
+    // Day buckets are cut on the server's LOCAL clock, but this test's window is a UTC
+    // midnight: plant UTC-epoch cutting so the write lands in the window regardless of the
+    // runner's own timezone.
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CUT_IN_UTC_FOR_PLANT.with(|cell| cell.set(false));
+        }
+    }
+    let _reset = Reset;
+    CUT_IN_UTC_FOR_PLANT.with(|cell| cell.set(true));
     let engine = TemporalEngine::default();
     engine.load_shard(1);
     let day = 1_784_851_200_000u64;
@@ -3059,7 +3109,7 @@ fn a_scan_with_no_budget_named_advances_on_every_stream_kind() {
     let block_all = engine.scan_stream(ScanStreamRequest {
         shard_id: 1,
         stream_kind: StreamKind::Block,
-        block_slab_id: 0,
+        block_slab_id: 1,
         start_offset: 0,
         end_offset: 64,
         max_bytes: u64::MAX,
@@ -3079,7 +3129,7 @@ fn a_scan_with_no_budget_named_advances_on_every_stream_kind() {
     let index_all = engine.scan_stream(ScanStreamRequest {
         shard_id: 1,
         stream_kind: StreamKind::Index,
-        block_slab_id: 0,
+        block_slab_id: 1,
         start_offset: 0,
         end_offset: 64,
         max_bytes: u64::MAX,
@@ -3117,7 +3167,7 @@ fn a_scan_with_no_budget_named_advances_on_every_stream_kind() {
     let block_zero = engine.scan_stream(ScanStreamRequest {
         shard_id: 1,
         stream_kind: StreamKind::Block,
-        block_slab_id: 0,
+        block_slab_id: 1,
         start_offset: 0,
         end_offset: 64,
         max_bytes: 0,
@@ -3143,7 +3193,7 @@ fn a_scan_with_no_budget_named_advances_on_every_stream_kind() {
     let index_zero = engine.scan_stream(ScanStreamRequest {
         shard_id: 1,
         stream_kind: StreamKind::Index,
-        block_slab_id: 0,
+        block_slab_id: 1,
         start_offset: 0,
         end_offset: 64,
         max_bytes: 0,
@@ -3165,7 +3215,7 @@ fn a_scan_with_no_budget_named_advances_on_every_stream_kind() {
     let block_one = engine.scan_stream(ScanStreamRequest {
         shard_id: 1,
         stream_kind: StreamKind::Block,
-        block_slab_id: 0,
+        block_slab_id: 1,
         start_offset: 0,
         end_offset: 64,
         max_bytes: 1,
@@ -3226,7 +3276,7 @@ fn a_scan_past_the_end_of_a_stream_says_it_is_done() {
     let block_here = engine.scan_stream(ScanStreamRequest {
         shard_id: 1,
         stream_kind: StreamKind::Block,
-        block_slab_id: 0,
+        block_slab_id: 1,
         start_offset: 0,
         end_offset: 64,
         max_bytes: u64::MAX,
@@ -3245,7 +3295,7 @@ fn a_scan_past_the_end_of_a_stream_says_it_is_done() {
     let block_here = engine.scan_stream(ScanStreamRequest {
         shard_id: 1,
         stream_kind: StreamKind::Block,
-        block_slab_id: 0,
+        block_slab_id: 1,
         start_offset: 0,
         end_offset: 64,
         max_bytes: u64::MAX,
@@ -3260,7 +3310,7 @@ fn a_scan_past_the_end_of_a_stream_says_it_is_done() {
     let index_here = engine.scan_stream(ScanStreamRequest {
         shard_id: 1,
         stream_kind: StreamKind::Index,
-        block_slab_id: 0,
+        block_slab_id: 1,
         start_offset: 0,
         end_offset: 64,
         max_bytes: u64::MAX,
@@ -3276,7 +3326,7 @@ fn a_scan_past_the_end_of_a_stream_says_it_is_done() {
     let block_past = engine.scan_stream(ScanStreamRequest {
         shard_id: 1,
         stream_kind: StreamKind::Block,
-        block_slab_id: 0,
+        block_slab_id: 1,
         start_offset: PAST,
         end_offset: PAST + 64,
         max_bytes: u64::MAX,
@@ -3298,7 +3348,7 @@ fn a_scan_past_the_end_of_a_stream_says_it_is_done() {
     let block_past = engine.scan_stream(ScanStreamRequest {
         shard_id: 1,
         stream_kind: StreamKind::Block,
-        block_slab_id: 0,
+        block_slab_id: 1,
         start_offset: PAST,
         end_offset: PAST + 64,
         max_bytes: u64::MAX,
@@ -3320,7 +3370,7 @@ fn a_scan_past_the_end_of_a_stream_says_it_is_done() {
     let index_past = engine.scan_stream(ScanStreamRequest {
         shard_id: 1,
         stream_kind: StreamKind::Index,
-        block_slab_id: 0,
+        block_slab_id: 1,
         start_offset: PAST,
         end_offset: PAST + 64,
         max_bytes: u64::MAX,
@@ -3373,7 +3423,7 @@ fn a_scan_past_the_end_of_a_stream_says_it_is_done() {
     let partial = engine.scan_stream(ScanStreamRequest {
         shard_id: 1,
         stream_kind: StreamKind::Block,
-        block_slab_id: 0,
+        block_slab_id: 1,
         start_offset: 0,
         end_offset: 8,
         max_bytes: 4,

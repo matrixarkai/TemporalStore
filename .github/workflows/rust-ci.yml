@@ -423,7 +423,6 @@ jobs:
             lib:engine::recorded_map::container_owner_cache_tests:::8 \
             lib:engine::recorded_map::ordinals::tests:::3 \
             lib:engine::series_state_identity_tests:::3 \
-            lib:engine::index_delta_plan::tests:::3 \
             lib:index_log::apply_mode::tests:::3 \
             lib:engine::storage_bucket_internals::set_batch_work_tests:::11 \
             lib:llm_context::embedding_index::retained_capacity_tests:::4 \
@@ -433,7 +432,7 @@ jobs:
             lib:index_log::tests::a_bucket_dump_record_at_exactly_the_base_anchor_is_covered_and_one_above_is_kept:1 \
             lib:index_log_wire::tests::the_protobuf_encoder_carries_keyed_snapshots:1 \
             lib:index_log_wire::tests::every_field_the_live_record_adds_is_load_bearing:1 \
-            lib:index_log::index_log_dumped_frontier_tests:::5 \
+            lib:index_log::index_log_dumped_frontier_tests:::8 \
             bin:read_receipts::tests:::4 \
             bin:growth::tests:::5 \
             bin:memory_add_tests:::2 \
@@ -466,7 +465,7 @@ jobs:
               passed_tests=$((passed_tests + 1))
             done < "/tmp/serving-buffer-checks/names-$group"
           done
-          [ "$passed_tests" = 82 ]
+          [ "$passed_tests" = 89 ]
 
       - name: Retain serving buffer execution evidence
         if: always()
@@ -568,6 +567,50 @@ jobs:
         # Keep cold-cache compilation outside the stream controls' runtime budget.
         timeout-minutes: 45
         run: cargo test --locked --release -p temporalstore-rust --lib --no-run
+
+      - name: Window Reducer profile loader checks
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE
+          export CARGO_TERM_COLOR=never
+          n=0
+          for t in \
+            engine::window_reduce_profile_config::tests::a_file_loads_to_the_profile_written_by_hand \
+            engine::window_reduce_profile_config::tests::a_list_table_with_every_reducer_and_a_text_entity_loads_with_the_defaults_it_names \
+            engine::window_reduce_profile_config::tests::two_tables_load_and_each_is_found_by_its_own_name \
+            engine::window_reduce_profile_config::tests::a_file_with_no_table_is_valid_and_every_name_is_unknown \
+            engine::window_reduce_profile_config::tests::a_table_declared_twice_is_refused_and_named \
+            engine::window_reduce_profile_config::tests::an_unknown_field_is_refused_at_every_level \
+            engine::window_reduce_profile_config::tests::a_second_spelling_of_a_field_is_not_accepted \
+            engine::window_reduce_profile_config::tests::a_value_that_names_no_known_kind_is_refused \
+            engine::window_reduce_profile_config::tests::the_fields_that_change_what_is_stored_cannot_be_left_out \
+            engine::window_reduce_profile_config::tests::a_pair_table_must_have_exactly_two_lanes_and_the_error_names_the_table \
+            engine::window_reduce_profile_config::tests::a_channel_or_kind_that_names_no_dimension_is_refused \
+            engine::window_reduce_profile_config::tests::channel_and_kind_cannot_share_a_dimension \
+            engine::window_reduce_profile_config::tests::a_required_dimension_that_nothing_on_the_wire_fills_is_refused \
+            engine::window_reduce_profile_config::tests::a_text_dimension_cannot_carry_the_channel \
+            engine::window_reduce_profile_config::tests::a_timestamp_range_that_is_not_positive_on_both_sides_is_refused \
+            engine::window_reduce_profile_config::tests::text_that_is_not_an_object_of_tables_is_refused \
+            engine::window_reduce_profile_config::tests::a_file_is_read_from_its_path_and_a_missing_one_names_the_path \
+            engine::window_reduce_profile_config::tests::a_loaded_profile_writes_the_key_its_fields_name
+          do
+            log="/tmp/window-profile-loader-$n.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            running=$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)
+            one=$(grep -Fxc 'running 1 test' "$log" || true)
+            rows=$(grep -Ec '^test .* \.\.\. ' "$log" || true)
+            exact_ok=$(grep -Fxc "test $t ... ok" "$log" || true)
+            summaries=$(grep -Ec '^test result:' "$log" || true)
+            passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)
+            if [ "$running" != "1" ] || [ "$one" != "1" ] || [ "$rows" != "1" ] \
+              || [ "$exact_ok" != "1" ] || [ "$summaries" != "1" ] || [ "$passed" != "1" ]; then
+              echo "::error::$t: expected exactly one named passing test"
+              exit 1
+            fi
+            n=$((n + 1))
+          done
 
       - name: Captured Dump row retention checks
         timeout-minutes: 30
@@ -801,6 +844,22 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      - name: Check the alternate WAL placement reader without enabling writes
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          logdir=$(mktemp -d)
+          trap 'rm -rf -- "$logdir"' EXIT
+          n=0
+          for t in engine::wal_placement_columns::tests::column_payload_bounds_and_exact_locators engine::wal_placement_columns::tests::placement_column_reader_accepts_only_the_explicit_codec_and_one_map engine::wal_placement_columns::tests::placement_column_manifest_installs_real_carriers_and_reopens
+          do
+            log="$logdir/$n.log"
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee "$log"
+            test "$(grep -Fxc "test $t ... ok" "$log")" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log")" -eq 1
+            n=$((n + 1))
+          done
+          test "$n" -eq 3
       - name: Verify catalog relocation recovery on pull requests
         timeout-minutes: 45
         env:
@@ -966,6 +1025,39 @@ jobs:
         with:
           name: dump-prework-controls
           path: /tmp/dump-prework-*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Verify typed Dump stream abort controls
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE
+          export CARGO_TERM_COLOR=never
+          mkdir -p "$RUNNER_TEMP/dump-stream-abort"
+          n=0
+          for selector in \
+            served_storage::a_sync_on_a_fenced_root_is_refused_tests::a_directory_cas_takeover_preserves_ownership_loss_on_the_first_and_later_errors \
+            served_storage::a_sync_on_a_fenced_root_is_refused_tests::uncertain_layout_refusal_is_not_evidence_of_transferred_ownership \
+            wal::dump_commit_request_tests::both_wal_commit_policies_preserve_a_real_served_root_takeover \
+            engine::bucket_dump_manifest_methods::dump_recipient_join_never_masks_a_hard_failure_with_a_fence_loss \
+            data_node::runtime_storage::wal_dump_stage_tests::productive_dump_stream_takeover_stops_the_tick_before_later_stages
+          do
+            n=$((n + 1))
+            log="$RUNNER_TEMP/dump-stream-abort/$n.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" = 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured;' "$log" || true)" = 1
+          done
+          test "$n" = 5
+
+      - name: Retain typed Dump stream abort controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dump-stream-abort
+          path: ${{ runner.temp }}/dump-stream-abort
           if-no-files-found: ignore
           retention-days: 7
 
@@ -1845,6 +1937,22 @@ jobs:
           done
           test "$count" -eq 11
 
+      - name: cargo test (busy physical WAL retirement, hard gate)
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          logdir=$(mktemp -d)
+          trap 'rm -rf -- "$logdir"' EXIT
+          n=0
+          for t in engine::block_in_wal::physical::tests::a_busy_physical_cell_leaves_the_mixed_retirement_chunk_unchanged
+          do
+            log="$logdir/$n.log"
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee "$log"
+            test "$(grep -Fxc "test $t ... ok" "$log")" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log")" -eq 1
+            n=$((n + 1))
+          done
+          test "$n" -eq 1
       - name: Retain admitted owner capture controls
         if: always()
         uses: actions/upload-artifact@v4
@@ -1853,6 +1961,22 @@ jobs:
           path: ${{ runner.temp }}/dump-owner-capture-controls/
           if-no-files-found: error
 
+      - name: cargo test (poisoned checkpoint retirement preserves registrations, hard gate)
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          logdir=$(mktemp -d)
+          trap 'rm -rf -- "$logdir"' EXIT
+          n=0
+          for t in engine::block_in_wal::registration_scope_tests::a_poisoned_logical_cell_does_not_acknowledge_retirement
+          do
+            log="$logdir/$n.log"
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee "$log"
+            test "$(grep -Fxc "test $t ... ok" "$log")" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log")" -eq 1
+            n=$((n + 1))
+          done
+          test "$n" -eq 1
       - name: Dump dispatches its captured log before the page barrier returns
         timeout-minutes: 10
         run: |
@@ -1884,6 +2008,22 @@ jobs:
           done
           test "$count" -eq 8
 
+      - name: cargo test (durable frontier before Dump retirement, hard gate)
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          logdir=$(mktemp -d)
+          trap 'rm -rf -- "$logdir"' EXIT
+          n=0
+          for t in engine::tests::reclaim_dump::failed_dump_publication_keeps_registration_retirements_pending engine::tests::reclaim_dump::durable_dump_retires_deleted_objects_but_keeps_live_frames_and_tombstones engine::tests::reclaim_dump::dump_registration_retirement_keeps_concurrent_writes_and_refused_publications engine::tests::reclaim_dump::dump_registration_retirement_keeps_frames_in_released_buckets
+          do
+            log="$logdir/$n.log"
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee "$log"
+            test "$(grep -Fxc "test $t ... ok" "$log")" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log")" -eq 1
+            n=$((n + 1))
+          done
+          test "$n" -eq 4
       - name: Retain Dump commit request controls
         if: always()
         uses: actions/upload-artifact@v4
@@ -2878,8 +3018,6 @@ jobs:
       - name: Buffered maintenance outcome controls
         if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 30
-        env:
-          TS_WAL_LEGACY_RECOVERY: 'false'
         run: |
           set -euo pipefail
           export CARGO_TERM_COLOR=never
@@ -3165,6 +3303,29 @@ jobs:
             -- --test-threads=1 2>&1 | tee /tmp/storage-tick-isolation.log
           grep -q 'test result: ok\. 7 passed; 0 failed;' /tmp/storage-tick-isolation.log
 
+      - name: cargo test (a temporal-aggregate bucket folds under its own op and survives a reopen, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          # A temporal-aggregate write is a protobuf record that replays after a reopen, folds under its own op, refuses an overflowing sum, and a query window is bounded. Pinned by exact name; a filter that matches nothing exits
+          # 0, so the count is asserted too.
+          for t in \
+            engine::tests::a_temporal_aggregate_bucket_folds_under_its_own_op::a_bucket_folds_under_its_own_op_regardless_of_dimension_order \
+            engine::tests::a_temporal_aggregate_bucket_folds_under_its_own_op::a_query_window_past_the_bound_is_truncated_not_grown \
+            engine::tests::a_temporal_aggregate_bucket_folds_under_its_own_op::an_overflowing_sum_leaves_the_bucket_untouched \
+            engine::tests::a_temporal_aggregate_bucket_folds_under_its_own_op::an_incr_is_a_protobuf_message_and_comes_back_field_for_field \
+            engine::tests::a_temporal_aggregate_bucket_folds_under_its_own_op::every_bucket_written_is_read_back_after_a_reopen
+          do
+            CARGO_TERM_COLOR=never cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/pin-wrc-ta.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-wrc-ta.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -Fxq "test $t ... ok" /tmp/pin-wrc-ta.log || { echo "::error::$t did not pass"; exit 1; }
+          done
+
       - name: cargo test (typed key-state records, hard gate)
         timeout-minutes: 30
         run: |
@@ -3243,6 +3404,28 @@ jobs:
           path: /tmp/maintenance-captures/*.log
           if-no-files-found: error
 
+      - name: cargo test (a bucketed index ref is its own series and survives a reopen, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          # A context index ref written under a time bucket is filed in that bucket alone, carried in the protobuf record, and read back after a reopen. Pinned by exact name; a filter that matches nothing exits
+          # 0, so the count is asserted too.
+          for t in \
+            engine::tests::a_bucketed_index_ref_is_isolated_from_the_untagged_series::a_bucketed_ref_is_isolated_from_the_untagged_series_and_other_buckets \
+            engine::tests::a_bucketed_index_ref_is_isolated_from_the_untagged_series::the_bucket_is_carried_in_the_record_and_costs_seven_bytes_only_when_present \
+            engine::tests::a_bucketed_index_ref_is_isolated_from_the_untagged_series::every_ref_is_read_back_from_its_own_bucket_after_a_reopen \
+            shared_store::tests::the_scalar_context_writes_are_framed_as_protobuf_and_round_trip
+          do
+            CARGO_TERM_COLOR=never cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/pin-wrc-tb.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-wrc-tb.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -Fxq "test $t ... ok" /tmp/pin-wrc-tb.log || { echo "::error::$t did not pass"; exit 1; }
+          done
+
       - name: cargo test (streamed bucket summaries, hard gate)
         timeout-minutes: 30
         run: |
@@ -3279,6 +3462,27 @@ jobs:
           path: /tmp/streamed-summaries/*.log
           if-no-files-found: error
 
+      - name: cargo test (a stored context vector is bounded like a query vector, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          # A stored embedding, and a vector carried on a node, event, entity or summary, is held to the same size and finiteness bound as a query vector. Pinned by exact name; a filter that matches nothing exits
+          # 0, so the count is asserted too.
+          for t in \
+            engine::tests::a_context_vector_is_held_to_the_query_vector_bound::a_stored_embedding_is_bounded_in_size_and_finite \
+            engine::tests::a_context_vector_is_held_to_the_query_vector_bound::a_vector_inline_on_a_record_is_held_to_the_same_bound \
+            engine::tests::a_context_vector_is_held_to_the_query_vector_bound::an_entity_summary_and_event_vector_are_checked_by_their_validators
+          do
+            CARGO_TERM_COLOR=never cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/pin-wrc-cs.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-wrc-cs.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -Fxq "test $t ... ok" /tmp/pin-wrc-cs.log || { echo "::error::$t did not pass"; exit 1; }
+          done
+
       - name: cargo test (physical and WAL-backed image lifecycle, hard gate)
         timeout-minutes: 30
         run: |
@@ -3305,6 +3509,25 @@ jobs:
           done
           [ "$passed_tests" = 2 ]
 
+      - name: cargo test (the newest context summary is served past a hundred versions, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          # The latest summary of a node is the newest version at or before the asked time, however many versions the node holds. Pinned by exact name; a filter that matches nothing exits
+          # 0, so the count is asserted too.
+          for t in \
+            engine::tests::the_latest_summary_is_served_past_a_hundred_versions::the_newest_summary_is_served_past_a_hundred_versions
+          do
+            CARGO_TERM_COLOR=never cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/pin-wrc-qnc.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-wrc-qnc.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -Fxq "test $t ... ok" /tmp/pin-wrc-qnc.log || { echo "::error::$t did not pass"; exit 1; }
+          done
+
       - name: cargo test (removed slab collected without a cache scan, hard gate)
         timeout-minutes: 30
         run: |
@@ -3318,6 +3541,25 @@ jobs:
           [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
           [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
           [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+
+      - name: cargo test (an id batch is bounded at a thousand and a zero limit is the default, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          # A batch of ids is served at 1,000 and refused at 1,001, and a limit of 0 reads as no limit given. Pinned by exact name; a filter that matches nothing exits
+          # 0, so the count is asserted too.
+          for t in \
+            engine::tests::a_batch_of_ids_is_bounded_and_a_zero_limit_is_the_default::a_batch_of_ids_is_served_at_a_thousand_and_refused_at_a_thousand_and_one
+          do
+            CARGO_TERM_COLOR=never cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/pin-wrc-cap.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-wrc-cap.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -Fxq "test $t ... ok" /tmp/pin-wrc-cap.log || { echo "::error::$t did not pass"; exit 1; }
+          done
 
       - name: cargo test (the block cache holds only blocks reads fetched, hard gate)
         timeout-minutes: 30
@@ -3368,6 +3610,25 @@ jobs:
             [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ] || { echo "::error::$t did not pass"; exit 1; }
           done
 
+      - name: cargo test (an entity value is served to 16 KiB, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          # An entity value up to 16 KiB is stored and served; one byte past it is refused. Pinned by exact name; a filter that matches nothing exits
+          # 0, so the count is asserted too.
+          for t in \
+            engine::tests::an_entity_value_is_served_to_sixteen_kib_and_refused_past_it::an_entity_value_is_served_to_sixteen_kib_and_refused_past_it
+          do
+            CARGO_TERM_COLOR=never cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/pin-wrc-ent.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-wrc-ent.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -Fxq "test $t ... ok" /tmp/pin-wrc-ent.log || { echo "::error::$t did not pass"; exit 1; }
+          done
+
       - name: cargo test (collection leaves the heap trim to the trimmer thread, hard gate)
         timeout-minutes: 30
         run: |
@@ -3395,6 +3656,25 @@ jobs:
           path: /tmp/image-lifecycle/*.log
           if-no-files-found: error
 
+      - name: cargo test (request intake is bounded on the Redis surface, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          # A claimed bulk length or argument count past the bound is refused before any allocation sized by it. Pinned by exact name; a filter that matches nothing exits
+          # 0, so the count is asserted too.
+          for t in \
+            redis::protocol::intake_bound_tests::a_claimed_length_beyond_the_bound_is_refused_before_any_allocation
+          do
+            CARGO_TERM_COLOR=never cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/pin-wrc-req.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-wrc-req.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -Fxq "test $t ... ok" /tmp/pin-wrc-req.log || { echo "::error::$t did not pass"; exit 1; }
+          done
+
       - name: cargo test (the WAL block locators lock one shard, hard gate)
         timeout-minutes: 20
         run: |
@@ -3415,6 +3695,25 @@ jobs:
             fi
             grep -q 'test result: ok. 1 passed' /tmp/pin-physcell.log || { echo "::error::$t did not pass"; exit 1; }
           done
+      - name: cargo test (the newest children are read without decoding the rest, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          # A children read decodes only as many records as it returns, newest first, and answers them oldest-first. Pinned by exact name; a filter that matches nothing exits
+          # 0, so the count is asserted too.
+          for t in \
+            engine::tests::the_newest_children_are_read_without_decoding_the_rest::the_newest_children_are_read_without_decoding_the_rest
+          do
+            CARGO_TERM_COLOR=never cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/pin-wrc-kids.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-wrc-kids.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -Fxq "test $t ... ok" /tmp/pin-wrc-kids.log || { echo "::error::$t did not pass"; exit 1; }
+          done
+
       - name: cargo test (compaction model enumeration, hard gate)
         timeout-minutes: 30
         run: |
@@ -3451,6 +3750,26 @@ jobs:
           name: compaction-model-work-execution
           path: /tmp/compaction-model-work/*.log
           if-no-files-found: error
+
+      - name: cargo test (the manager lists a bucket by its start and reads the distinct store, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          # A precision-tagged counter bucket is listed and asked for by its start, and a distinct key is listed from the store its members are written to. Pinned by exact name; a filter that matches nothing exits
+          # 0, so the count is asserted too.
+          for t in \
+            engine::tests::the_manager_names_a_bucket_by_its_start_and_reads_the_distinct_store::a_tagged_counter_bucket_is_listed_and_asked_for_by_its_start \
+            engine::tests::the_manager_names_a_bucket_by_its_start_and_reads_the_distinct_store::a_distinct_key_is_listed_from_the_store_its_members_are_written_to
+          do
+            CARGO_TERM_COLOR=never cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/pin-wrc-cm.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-wrc-cm.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -Fxq "test $t ... ok" /tmp/pin-wrc-cm.log || { echo "::error::$t did not pass"; exit 1; }
+          done
 
       - name: cargo test (slab lifecycle admission and recovery, hard gate)
         timeout-minutes: 30
@@ -4258,7 +4577,9 @@ jobs:
           set -o pipefail
           cargo test --release -p temporalstore-rust --lib --features alloc-probe batch_wal_barrier \
             -- --test-threads=1 2>&1 | tee /tmp/batch-wal-barrier-gate.log
-          grep -q 'test result: ok\. 4 passed; 0 failed;' /tmp/batch-wal-barrier-gate.log
+          # The legacy mode was removed. Pin the supported recovery scenarios by name.
+          grep -qE '^test .*::batch_wal_barrier_recovers_without_any_non_wal_state \.\.\. ok$' /tmp/batch-wal-barrier-gate.log
+          grep -qE '^test .*::batch_wal_barrier_recovers_lost_index_and_post_anchor_blocks \.\.\. ok$' /tmp/batch-wal-barrier-gate.log
 
       - name: Follower catch-up cost checks
         timeout-minutes: 30
@@ -4413,7 +4734,6 @@ jobs:
           export CARGO_TERM_COLOR=never
           unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
           mkdir -p "$RUNNER_TEMP/active-index-validation-controls"
-          export TS_WAL_LEGACY_RECOVERY=false
           passed=0
           for selector in \
             engine::persistence::active_validation_controls::a_real_base_grant_validates_a_fixed_extent_before_any_mark \
@@ -4817,6 +5137,22 @@ jobs:
           done
           [ "$(grep -Ec '^test result: ok\. 33 passed; 0 failed; 0 ignored;' "$log" || true)" = 1 ]
 
+      - name: Require Index acknowledgement for slab catalog publication
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          logdir=$(mktemp -d)
+          trap 'rm -rf -- "$logdir"' EXIT
+          n=0
+          for t in block_store::catalog_publication::tests::a_coalesced_catalog_request_retries_an_unacknowledged_index block_store::catalog_publication::tests::public_sync_retries_a_manifest_with_an_unacknowledged_index
+          do
+            log="$logdir/$n.log"
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee "$log"
+            test "$(grep -Fxc "test $t ... ok" "$log")" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log")" -eq 1
+            n=$((n + 1))
+          done
+          test "$n" -eq 2
       - name: cargo test (snapshot slab catalog publication, three exact controls)
         timeout-minutes: 20
         run: |
@@ -5727,6 +6063,106 @@ jobs:
               || { echo "::error::$t did not pass"; exit 1; }
           done
 
+      - name: cargo test (the manager delete is durable, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # A manager DEL stages one removal per bucket and a replay removes it again. The plant makes
+          # the replay ignore the removal: the deleted bucket must come back under it, and stay gone
+          # without it, so the reopen tests below cannot pass by reading the live series. Pinned by
+          # exact name.
+          for t in \
+            engine::tests::the_manager_del_op_removes_named_entries_durably::del_removes_the_named_entries_and_leaves_the_rest \
+            engine::tests::the_manager_del_op_removes_named_entries_durably::del_survives_a_crash_and_a_reopen \
+            engine::tests::the_manager_del_op_removes_named_entries_durably::a_replay_that_ignores_the_removal_brings_the_deleted_bucket_back \
+            engine::tests::the_manager_del_op_removes_named_entries_durably::a_delete_before_a_dump_and_a_delete_after_one_both_survive_a_reopen \
+            engine::tests::the_manager_del_op_removes_named_entries_durably::a_delete_writes_the_same_bytes_whatever_the_size_of_the_series \
+            engine::tests::the_manager_del_op_removes_named_entries_durably::the_manager_write_is_a_protobuf_message_and_comes_back_field_for_field \
+            engine::tests::the_manager_del_op_removes_named_entries_durably::an_unknown_op_and_an_empty_field_list_are_refused
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-manager-del.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-manager-del.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -q 'test result: ok. 1 passed' /tmp/pin-manager-del.log \
+              || { echo "::error::$t did not pass"; exit 1; }
+          done
+
+      - name: cargo test (a min or max write is durable, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # A min or max write logs the bucket's resulting value, so the reopen test reads back what the
+          # log carried, for every key, before and after a dump. Pinned by exact name.
+          for t in \
+            engine::tests::a_control_state_extremum_write_keeps_the_min_or_max_durably::min_keeps_the_smaller_value_and_max_the_larger \
+            engine::tests::a_control_state_extremum_write_keeps_the_min_or_max_durably::the_first_value_is_taken_as_it_is_not_compared_with_zero \
+            engine::tests::a_control_state_extremum_write_keeps_the_min_or_max_durably::different_buckets_keep_their_own_extremum \
+            engine::tests::a_control_state_extremum_write_keeps_the_min_or_max_durably::every_key_reads_back_the_same_after_a_reopen_and_after_a_dump \
+            engine::tests::a_control_state_extremum_write_keeps_the_min_or_max_durably::a_write_adds_the_same_bytes_whatever_the_size_of_the_series \
+            engine::tests::a_control_state_extremum_write_keeps_the_min_or_max_durably::the_extremum_write_is_a_protobuf_message_and_comes_back_field_for_field
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-extremum.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-extremum.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -q 'test result: ok. 1 passed' /tmp/pin-extremum.log \
+              || { echo "::error::$t did not pass"; exit 1; }
+          done
+
+      - name: cargo test (a change-counting write is durable, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # The last value is the key's selection cell, so the reopen test reads back what the dump and the
+          # log carried, for every key, before and after a dump. Pinned by exact name.
+          for t in \
+            engine::tests::a_control_state_change_count_keeps_its_last_value_durably::a_write_counts_only_when_its_value_differs_from_the_last \
+            engine::tests::a_control_state_change_count_keeps_its_last_value_durably::an_empty_value_is_unset_so_it_never_counts_against_an_unset_key \
+            engine::tests::a_control_state_change_count_keeps_its_last_value_durably::values_that_differ_by_one_byte_or_by_length_are_different \
+            engine::tests::a_control_state_change_count_keeps_its_last_value_durably::a_value_over_the_cap_is_refused_and_one_at_the_cap_is_taken \
+            engine::tests::a_control_state_change_count_keeps_its_last_value_durably::every_key_remembers_its_last_value_across_a_reopen_and_a_dump \
+            engine::tests::a_control_state_change_count_keeps_its_last_value_durably::a_change_adds_the_same_bytes_whatever_the_size_of_the_series \
+            engine::tests::a_control_state_change_count_keeps_its_last_value_durably::the_change_write_is_a_protobuf_message_and_comes_back_field_for_field
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-change.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-change.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -q 'test result: ok. 1 passed' /tmp/pin-change.log \
+              || { echo "::error::$t did not pass"; exit 1; }
+          done
+
+      - name: cargo test (a repeated uuid on a plain write counts once, hard gate)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # The ledger entry is a logged outcome, so a retry after a crash is still a repeat; the plant
+          # leaves the outcome out and the retry must then count twice. Pinned by exact name.
+          for t in \
+            engine::tests::a_repeated_uuid_on_a_plain_control_state_write_counts_once::a_repeated_uuid_counts_once_and_the_reads_can_tell \
+            engine::tests::a_repeated_uuid_on_a_plain_control_state_write_counts_once::the_ledger_is_per_key \
+            engine::tests::a_repeated_uuid_on_a_plain_control_state_write_counts_once::a_repeated_uuid_counts_once_across_a_crash_and_the_plant_proves_the_log_carried_it \
+            engine::tests::a_repeated_uuid_on_a_plain_control_state_write_counts_once::a_repeated_uuid_counts_once_across_a_dump_a_reclaim_and_a_crash \
+            engine::tests::a_repeated_uuid_on_a_plain_control_state_write_counts_once::a_uuid_adds_the_same_bytes_whatever_the_size_of_the_series \
+            engine::tests::a_repeated_uuid_on_a_plain_control_state_write_counts_once::the_uuid_rides_the_protobuf_message_and_comes_back_field_for_field
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-uuid.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-uuid.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -q 'test result: ok. 1 passed' /tmp/pin-uuid.log \
+              || { echo "::error::$t did not pass"; exit 1; }
+          done
+
       - name: cargo test (capped maintenance holds do not grow with the store, hard gate)
         timeout-minutes: 20
         run: |
@@ -5982,7 +6418,7 @@ jobs:
             engine::tests::a_removal_states_no_block_rows::a_removed_member_stays_removed_and_the_rest_stay_across_a_cold_reload \
             engine::tests::a_removal_states_no_block_rows::a_named_removal_builds_no_identity_inversion \
             engine::tests::a_default_write_appends_an_empty_index_record::a_default_write_appends_an_empty_index_record \
-            engine::tests::a_default_write_appends_an_empty_index_record::a_foldable_record_fails_the_empty_record_guard \
+            engine::tests::a_default_write_appends_an_empty_index_record::a_record_carrying_a_key_state_fails_the_empty_record_guard \
             engine::tests::a_hash_delete_files_nothing::a_hash_delete_leaves_the_index_as_the_whole_object_sync_left_it \
             engine::tests::a_hash_delete_files_nothing::a_hash_delete_files_no_block \
             engine::tests::a_compaction_does_not_lose_a_dirty_objects_dump::a_compaction_round_does_not_lose_a_dirty_objects_dump \
