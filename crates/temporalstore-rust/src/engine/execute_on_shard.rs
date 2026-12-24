@@ -582,6 +582,7 @@ fn delete_whole_feature_series(
     mutated |= mark_bucket_index_object_deleted(shard, key);
     mutated |= shard.features_mut().remove(key).is_some();
     shard.forget_retry_ring(key);
+    shard.forget_sample_tails(key);
     control_rollup::feature_forget(shard, key);
     mutated
 }
@@ -4214,6 +4215,7 @@ pub(crate) fn execute_on_shard(
                     block_store,
                     shard_id,
                     shard.features().get(&key[..]),
+                    shard.sample_tails(&key),
                     &key,
                     routing_bucket,
                     &points,
@@ -4335,6 +4337,7 @@ pub(crate) fn execute_on_shard(
                 let live = shard.features().get(&key[..]).is_some_and(|series| series.len() > 0);
                 if !live {
                     shard.forget_retry_ring(&key);
+                    shard.forget_sample_tails(&key);
                 } else if appended {
                     let filed = crate::engine::cell_retry_ring::RetryReceipt {
                         samples_written,
@@ -4414,7 +4417,7 @@ pub(crate) fn execute_on_shard(
                             // each point is read out of the block it sits in, so a large single
                             // timestamped value remains readable when it occupies its own block.
                             // The value is copied once, into the point the answer keeps.
-                            let mut reader = crate::engine::packed_blocks::FeatureRangeReader::new();
+                            let mut reader = crate::engine::packed_blocks::FeatureRangeReader::over(shard.sample_tails(&key));
                             series
                                 .range(crate::engine::timestamp_range_bounds(start_ms, end_ms))
                                 // Default read bound follows feature_max_size so raising the
@@ -4473,7 +4476,7 @@ pub(crate) fn execute_on_shard(
                     // copied -- and then dropped. The row is read straight from the cached block's
                     // bytes and the point's value is copied only if every filter holds. The window
                     // is still `limit` points BEFORE the filters, exactly as it was.
-                    let mut reader = crate::engine::packed_blocks::FeatureRangeReader::new();
+                    let mut reader = crate::engine::packed_blocks::FeatureRangeReader::over(shard.sample_tails(&key));
                     series
                         .range(crate::engine::timestamp_range_bounds(start_ms, end_ms))
                         .take(limit)
@@ -4607,7 +4610,7 @@ pub(crate) fn execute_on_shard(
                 };
                 if stale {
                     // Parse each point in place. An unreadable numeric value contributes zero.
-                    let mut reader = crate::engine::packed_blocks::FeatureRangeReader::new();
+                    let mut reader = crate::engine::packed_blocks::FeatureRangeReader::over(shard.sample_tails(&key));
                     let identity = BlockIdentity::of(shard_id, "feature", &key, None);
                     let routing_bucket = Some(block_routing_bucket(
                         &key,
@@ -4660,7 +4663,7 @@ pub(crate) fn execute_on_shard(
                 };
                 CommandResponse::Aggregate { value }
             } else {
-                let mut reader = crate::engine::packed_blocks::FeatureRangeReader::new();
+                let mut reader = crate::engine::packed_blocks::FeatureRangeReader::over(shard.sample_tails(&key));
                 let count_only = matches!(
                     crate::engine::window_aggregate::AggName::parse(&aggregator),
                     None | Some(
@@ -4741,7 +4744,7 @@ pub(crate) fn execute_on_shard(
             }
             // The same points the name-based aggregate reads, in the same order, each parsed in
             // place and dropped when it is not a number.
-            let mut reader = crate::engine::packed_blocks::FeatureRangeReader::new();
+            let mut reader = crate::engine::packed_blocks::FeatureRangeReader::over(shard.sample_tails(&key));
             let value = shard
                 .features()
                 .get(&key[..])
@@ -4962,6 +4965,7 @@ pub(crate) fn execute_on_shard(
                 block_store,
                 shard_id,
                 shard.features().get(&key[..]),
+                shard.sample_tails(&key),
                 &key,
                 routing_bucket,
                 &spec,
@@ -5027,6 +5031,7 @@ pub(crate) fn execute_on_shard(
                 block_store,
                 shard_id,
                 shard.features().get(&key[..]),
+                shard.sample_tails(&key),
                 &key,
                 routing_bucket,
                 &spec,

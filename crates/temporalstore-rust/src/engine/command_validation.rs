@@ -1005,6 +1005,7 @@ pub(super) fn validate_command_preconditions(
                     block_store,
                     shard_id,
                     shard.features().get(&key[..]).filter(|_| !expired),
+                    shard.sample_tails(key),
                     key,
                     crate::engine::hashing::block_routing_bucket(
                         key,
@@ -1033,6 +1034,7 @@ pub(super) fn validate_command_preconditions(
                 block_store,
                 shard_id,
                 shard.features().get(&key[..]).filter(|_| !expired),
+                shard.sample_tails(key),
                 key,
                 crate::engine::hashing::block_routing_bucket(key, start_routing_bucket, end_routing_bucket),
                 spec,
@@ -1054,6 +1056,7 @@ pub(super) fn validate_command_preconditions(
                 block_store,
                 shard_id,
                 shard.features().get(&key[..]).filter(|_| !expired),
+                shard.sample_tails(key),
                 key,
                 crate::engine::hashing::block_routing_bucket(key, start_routing_bucket, end_routing_bucket),
                 spec,

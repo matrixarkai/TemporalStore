@@ -428,6 +428,24 @@ pub(crate) fn fold_value(base: &[u8], tail: &Tail) -> Result<Vec<u8>, String> {
     folded_cells(&header, packed, Some(tail))?.encode_value(&header)
 }
 
+/// THE ONE DOOR EVERY READ OF A STORED CELL SAMPLE GOES THROUGH.
+///
+/// `stored` is the sample's bytes as the block holds them. A stamp with no tail answers them
+/// untouched; a stamp with one answers the fold -- the bytes a whole-sample write of the same
+/// requests would have stored -- so no reader needs to know tails exist. `None` for a tail that does
+/// not fold: the stored sample cannot be read, which every reader already treats as lost data.
+pub(crate) fn sample_value<R>(
+    tails: Option<&SampleTails>,
+    stamp: u64,
+    stored: &[u8],
+    with: impl FnOnce(&[u8]) -> R,
+) -> Option<R> {
+    match tails.and_then(|tails| tails.tail(stamp)) {
+        None => Some(with(stored)),
+        Some(tail) => fold_value(stored, tail).ok().map(|folded| with(&folded)),
+    }
+}
+
 /// The member set of a stored sample with its tail.
 fn member_set(cells: &FlatCells) -> BTreeSet<Member> {
     (0..cells.len()).map(|i| owned(cells.cell(i).member)).collect()

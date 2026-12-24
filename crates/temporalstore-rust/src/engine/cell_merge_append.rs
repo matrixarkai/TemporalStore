@@ -72,6 +72,7 @@ fn stored_value(
     timestamp_ms: u64,
     routing_bucket: u32,
     block_keys: &mut BlockKeys,
+    tails: Option<&super::sample_tail::SampleTails>,
 ) -> Result<Option<Vec<u8>>, Status> {
     let Some(address) = series.get(timestamp_ms) else {
         return Ok(None);
@@ -85,6 +86,7 @@ fn stored_value(
         BlockIdentity::of(shard_id, "feature", key, None),
         Some(routing_bucket),
         block_keys,
+        tails,
         |value| value.to_vec(),
     )
     .map(Some)
@@ -123,6 +125,7 @@ pub(super) fn plan_cell_merge(
     block_store: &BlockStore,
     shard_id: ShardId,
     series: Option<&impl TimestampedSeries>,
+    tails: Option<&super::sample_tail::SampleTails>,
     key: &str,
     routing_bucket: u32,
     points: &[FeaturePoint],
@@ -158,6 +161,7 @@ pub(super) fn plan_cell_merge(
                 timestamp_ms,
                 routing_bucket,
                 &mut block_keys,
+                tails,
             )?
             .expect("the newest timestamp has an address");
             let (header_bytes, _) = cell_set::split_value_raw(&value).map_err(|err| {
@@ -205,6 +209,7 @@ pub(super) fn plan_cell_merge(
                             timestamp_ms,
                             routing_bucket,
                             &mut block_keys,
+                            tails,
                         )?;
                         match loaded.as_deref() {
                             None => cell_set::Existing::Nothing,
