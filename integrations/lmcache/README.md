@@ -183,6 +183,43 @@ shard. Each protobuf message carries one insert. The data node validates the
 complete stream before handing the batch to the existing shard executor, which
 applies the configured WAL mode. The complete upload is limited to 40 MiB.
 
+For multi-MiB cache values, set `TEMPORALSTORE_STREAM_CACHE_INSERTS=chunks`
+after upgrading the serving data nodes to support `BatchInsertCacheChunks`.
+The client sends each value as 512 KiB fragments within the same shard RPC.
+The data node checks fragment lengths and the complete batch before executing
+any insert.
+
+Set `TEMPORALSTORE_STREAM_CACHE_LOADS=1` for direct gRPC warm reads. The
+client groups batches of at least 8 MiB by shard, opens one read stream per
+shard with up to eight active streams, and copies each fragment into the
+caller's destination. If a data node lacks the streamed read RPC, the client
+retries through the ordinary load path. Treat a destination as loaded only
+when its load reports success.
+
+For direct plaintext gRPC cache reads, you can also build the optional Rust
+reader from the repository root:
+
+```sh
+cargo build --release --locked --manifest-path integrations/python-sdk/native-read/Cargo.toml
+```
+
+Set `TEMPORALSTORE_NATIVE_CACHE_READER` to the absolute path of the resulting
+`libwarm_bridge.so` (Linux), `libwarm_bridge.dylib` (macOS), or
+`warm_bridge.dll` (Windows) in
+`integrations/python-sdk/native-read/target/release`. Keep
+`TEMPORALSTORE_STREAM_CACHE_LOADS=1` enabled. The Rust reader uses the same
+protobuf stream and metadata routing, with a 4 MiB HTTP/2 receive window.
+The Rust reader also fans out repeated keys into non-overlapping destinations.
+The SDK uses its standard transport for credentialed channels and falls back
+when a native read fails with time remaining.
+The regular Python installation does not build or require the Rust library.
+
+Ordinary gRPC loads fetch repeated keys once within each bounded batch, then
+check and fill each destination in request order. Length lookups also send
+one query per distinct key.
+Streamed loads can copy one response into multiple non-overlapping
+destinations. Overlapping buffers use the ordinary load path.
+
 ### WAL segment sizing for tensor-heavy datanodes
 
 The local WAL defaults to 256 KiB segments. A batch of large KV tensors can

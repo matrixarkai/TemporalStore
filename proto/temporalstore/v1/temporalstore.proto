@@ -11,12 +11,14 @@ service TemporalStoreService {
   rpc ExecuteChecked(ExecuteRequest) returns (ExecuteResponse);
   rpc BatchExecuteChecked(BatchExecuteRequest) returns (BatchExecuteResponse);
   rpc BatchReadStrings(BatchExecuteRequest) returns (RetainedStringBatchResponse);
+  rpc BatchReadStringChunks(BatchExecuteRequest) returns (stream StringReadChunk);
   // May return only the acknowledged count when every command succeeded.
   rpc BatchExecuteForWrite(BatchExecuteRequest) returns (BatchExecuteResponse);
   rpc BatchFeatureAggregate(SharedFeatureAggregateRequest) returns (BatchExecuteResponse);
   // Each message carries one conditional string insert and repeats the routing fields.
   // The complete stream is validated before execution as a single batch.
   rpc BatchInsertCacheStream(stream BatchExecuteRequest) returns (BatchExecuteResponse);
+  rpc BatchInsertCacheChunks(stream CacheUploadFrame) returns (BatchExecuteResponse);
   rpc BatchHashMultiGet(HashBatchGetRequest) returns (BatchExecuteResponse);
   rpc BatchHashMultiGetChecked(CheckedHashBatchGetRequest) returns (BatchExecuteResponse);
   rpc BatchHashMultiSet(SharedHashBatchSetRequest) returns (BatchExecuteResponse);
@@ -245,6 +247,25 @@ message BatchExecuteRequest {
   optional uint64 load_version = 4;
 }
 
+// Start with routing information, then send each insert header followed by its
+// value in 512 KiB fragments. The final fragment may be shorter.
+message CacheUploadFrame {
+  message Route {
+    uint64 shard_id = 1;
+    optional uint64 load_version = 2;
+  }
+  message Insert {
+    string key = 1;
+    optional uint64 ttl_ms = 2;
+    uint32 value_bytes = 3;
+  }
+  oneof part {
+    Route route = 1;
+    Insert insert = 2;
+    bytes data = 3;
+  }
+}
+
 message BatchExecuteResponse {
   Status status = 1;
   repeated CommandResponse responses = 2;
@@ -267,6 +288,19 @@ message RetainedStringResponse {
   bytes value = 2;
   optional bool value_present = 19;
   CommandResultKind result_kind = 23;
+}
+
+message StringReadChunk {
+  message Row {
+    Status status = 1;
+    bool value_present = 2;
+    uint32 value_bytes = 3;
+  }
+  oneof part {
+    Status status = 1;
+    Row row = 2;
+    bytes data = 3;
+  }
 }
 
 // The data node's shared-field hash lanes. A batch names its fields ONCE and every row carries
