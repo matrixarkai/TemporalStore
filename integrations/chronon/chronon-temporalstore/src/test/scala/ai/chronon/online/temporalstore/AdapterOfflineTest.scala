@@ -118,6 +118,42 @@ class AdapterOfflineTest extends AnyFunSuite {
     assert(KeyEncoding.encodeKey(Array.emptyByteArray, literalAllowed = true) == "h:")
   }
 
+  test("batch and metadata use shared projections while streaming keeps timeline commands") {
+    val projections = new ConcurrentLinkedQueue[(TableRef, Seq[String], Seq[String])]()
+    val client = new RecordingClient {
+      override def readHashProjection(table: TableRef, keys: Seq[String], fields: Seq[String]): Future[Seq[CommandResponse]] = {
+        projections.add((table, keys, fields))
+        super.readHashProjection(table, keys, fields)
+      }
+    }
+    val s = store(client, batch = 2)
+    val binary = Array[Byte](0, 0xff.toByte)
+    val puts = Seq(
+      PutRequest(binary, bytes("batch"), "T_GB_BATCH", Some(10L)),
+      PutRequest(bytes("info"), bytes("meta"), "CHRONON_METADATA", Some(11L)),
+      PutRequest(binary, bytes("stream"), "T_GB_STREAMING", Some(12L))
+    )
+    assert(Await.result(s.multiPut(puts), patience).forall(identity))
+    val requests = Seq(
+      GetRequest(binary, "T_GB_BATCH"),
+      GetRequest(binary, "T_GB_STREAMING"),
+      GetRequest(bytes("info"), "CHRONON_METADATA"),
+      GetRequest(binary, "T_GB_BATCH", Some(20L))
+    )
+    val responses = Await.result(s.multiGet(requests), patience)
+    assert(responses.size == requests.size)
+    responses.zip(requests).foreach { case (response, request) => assert(response.request eq request) }
+    assert(new String(responses(0).values.get.head.bytes, StandardCharsets.UTF_8) == "batch")
+    assert(new String(responses(1).values.get.head.bytes, StandardCharsets.UTF_8) == "stream")
+    assert(new String(responses(2).values.get.head.bytes, StandardCharsets.UTF_8) == "meta")
+    assert(responses(3).values.get.isEmpty)
+    val recorded = projections.asScala.toSeq
+    assert(recorded.size == 2)
+    assert(recorded.forall(_._3 == KeyEncoding.ReadFields))
+    assert(recorded.find(_._1.table == "T_GB_BATCH").get._2 == Seq.fill(2)("chronon:T_GB_BATCH:h:00ff"))
+    assert(recorded.find(_._1.table == "CHRONON_METADATA").get._2 == Seq("chronon:CHRONON_METADATA:s:info"))
+  }
+
   test("key encoding is injective over a spread of keys") {
     val keys = (for (a <- 0 to 255; b <- Seq(0, 0x41, 0x7f, 0xff)) yield Array[Byte](a.toByte, b.toByte)) ++
       Seq(Array.emptyByteArray, bytes("s:x"), bytes("h:78"), bytes("x"))

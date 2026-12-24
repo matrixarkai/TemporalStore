@@ -39,7 +39,7 @@ and `Api`. No Chronon source file is copied into this tree.
 | key bytes | one row per key, named `<namespace>:<dataset>:` + `"s:" + literal` (metadata-dataset keys that are printable ASCII) or `"h:" + lowercase hex` (every other key, including every streaming key). The prefix is needed because **a table chooses shards, not a key space**: keys are shard-wide, so two tables on one shard that both held `h:00` would share one row |
 | batch/metadata value + version | two hash fields: `v` = the value bytes, `_ts` = the version timestamp as a protobuf `Timestamp` |
 | batch/metadata `multiPut` | `HashMultiSetIfTimestampOlder` on `_ts`: the newest version wins whatever order writers arrive in |
-| batch/metadata `multiGet` | `HashMultiGet` of `v` and `_ts`; one `TimedValue(v, millis)` per key |
+| batch/metadata `multiGet` | shared `ProxyBatchHashMultiGet` projection of `v` and `_ts`; one `TimedValue(v, millis)` per key |
 | batch/metadata missing key | `Failure(NoSuchElementException)` in that key's `GetResponse.values` |
 | streaming (untiled) `multiPut` | `FeatureAppend{key, points: [{timestamp_ms, value}]}` — a pure append, never an overwrite |
 | streaming (tiled) `multiPut` | `FeatureAppendWithPolicy{key, points, policy = UPSERT}`, keyed on `tsMillis` floored to `temporalstore.chronon.tile_bucket_ms` — see [Tiled streaming](#tiled-streaming) |
@@ -54,6 +54,12 @@ and `Api`. No Chronon source file is copied into this tree.
 | `GetResponse.request` | the **same object** that was passed in, never a rebuilt `GetRequest` (Chronon's `Fetcher` keys a map on it) |
 
 Notes on behavior you may not expect:
+
+* Batch and metadata reads send the field projection once per proxy batch instead of rebuilding
+  a hash command for every key. Duplicate keys, response order, missing-value presence bits and
+  per-key errors are preserved. An older proxy that returns gRPC `UNIMPLEMENTED` uses ordinary
+  `HashMultiGet` commands for that client thereafter. Other failures do not trigger this fallback.
+  Streaming reads continue to use feature timeline commands.
 
 * **Ties keep the first write** (batch/metadata only). The server skips a write whose timestamp is
   not strictly newer than the stored one, so two writes at the same millisecond leave the first.
