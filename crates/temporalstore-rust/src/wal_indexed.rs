@@ -84,13 +84,16 @@ fn compress_frame(
         }
         let start = output.len();
         let bound = zstd::zstd_safe::compress_bound(bytes.len());
-        output.resize(start + bound, 0);
+        output.reserve(bound);
+        // The prefix is already initialized. Zstd extends the vector only over
+        // the bytes it writes after the cursor.
+        let mut destination = std::io::Cursor::new(&mut *output);
+        destination.set_position(start as u64);
         let length = slot
             .as_mut()
             .unwrap()
-            .compress_to_buffer(bytes, &mut output[start..])
+            .compress_to_buffer(bytes, &mut destination)
             .map_err(|e| e.to_string())?;
-        output.truncate(start + length);
         frames.push(Frame {
             encoded: length as u32,
             decoded: bytes.len() as u32,
