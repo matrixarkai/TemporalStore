@@ -58,7 +58,8 @@ object ScaleBench {
       minMemAvailGb: Double,
       minDiskFreeGb: Double,
       jitWarm: Boolean,
-      dataNodeEnv: Map[String, String]
+      dataNodeEnv: Map[String, String],
+      readConcurrency: Int = 8
   )
 
   def parse(args: Array[String]): Options = {
@@ -66,6 +67,8 @@ object ScaleBench {
     def d(k: String, default: String) = m.getOrElse(k, default)
     val bin = sys.env.get("TEMPORALSTORE_BIN_DIR").filter(_.nonEmpty).orElse(m.get("bin-dir"))
     require(bin.isDefined, "set TEMPORALSTORE_BIN_DIR (or --bin-dir) to a directory with the three node binaries")
+    val readConcurrency = d("read-concurrency", "8").toInt
+    require(readConcurrency >= 1 && readConcurrency <= 32, "--read-concurrency must be between 1 and 32")
     Options(
       sizes = d("sizes", "1000,100000").split(',').map(_.trim.replace("_", "").toLong).toSeq,
       binDir = new File(bin.get),
@@ -87,7 +90,8 @@ object ScaleBench {
       // e.g. --node-env MATRIXARK_STORAGE_MANAGER_TICK_MS=0 ; comma-separated KEY=VALUE pairs for the data node
       dataNodeEnv = d("node-env", "").split(',').map(_.trim).filter(_.contains("=")).map { kv =>
         val i = kv.indexOf('='); kv.take(i) -> kv.drop(i + 1)
-      }.toMap
+      }.toMap,
+      readConcurrency = readConcurrency
     )
   }
 
@@ -260,6 +264,15 @@ object ScaleBench {
   private val Await60 = 120.seconds
 
   def runArm(o: Options, label: String, n: Long, rows: ArrayBuffer[Cell], keepLogs: File): ArmMeta = {
+    val sampleDir = new File(o.outDir, "samples")
+    Files.createDirectories(sampleDir.toPath)
+    val samples = new ReadSamples(new File(sampleDir, label.replaceAll("[^A-Za-z0-9_.=-]", "_") + ".csv"), n, o.readConcurrency)
+    try runArmWithSamples(o, label, n, rows, keepLogs, samples)
+    finally samples.close()
+  }
+
+  private def runArmWithSamples(o: Options, label: String, n: Long, rows: ArrayBuffer[Cell],
+                                keepLogs: File, samples: ReadSamples): ArmMeta = {
     println(s"\n=== arm $label: corpus $n entities ===")
     checkGuards(o, s"$label before start")
     val peaks = new Peaks
@@ -267,7 +280,8 @@ object ScaleBench {
     val armT0 = System.nanoTime()
     var lastStartNs = 0L // when the most recent timed call began, relative to the arm's start
     val node = BenchNode.start(o.binDir, o.workDir, o.cacheBytes, o.dataNodeEnv)
-    val config = TemporalStoreConfig(proxyTarget = node.proxyTarget, metaAdminUrl = Some(node.metaAdminUrl), timeoutMillis = 30000L)
+    val config = TemporalStoreConfig(proxyTarget = node.proxyTarget, metaAdminUrl = Some(node.metaAdminUrl),
+      timeoutMillis = 30000L, maxConcurrentReadBatches = o.readConcurrency)
     val store = new TemporalStoreKVStore(config)
     val pool = Executors.newFixedThreadPool(o.loadConcurrency)
     implicit val ec: ExecutionContext = ExecutionContext.fromExecutor(pool)
@@ -289,13 +303,6 @@ object ScaleBench {
 
     def fail(msg: String): Nothing = throw new IllegalStateException(s"arm $label: $msg")
 
-    def timed(reqs: Seq[GetRequest]): (Long, Seq[GetResponse]) = {
-      val t0 = System.nanoTime()
-      lastStartNs = t0 - armT0
-      val resp = Await.result(store.multiGet(reqs), Await60)
-      (System.nanoTime() - t0, resp)
-    }
-
     /** Checks that `resp` answers `reqs` in order and, for the entity indices in `idx`, correctly. */
     def verify(reqs: Seq[GetRequest], resp: Seq[GetResponse], idx: Seq[Long], isStream: Seq[Boolean]): Unit = {
       if (resp.size != reqs.size) fail(s"asked ${reqs.size} got ${resp.size}")
@@ -305,6 +312,31 @@ object ScaleBench {
         val err = if (isStream(k)) checkStream(idx(k), resp(k)) else checkBatch(idx(k), resp(k))
         err.foreach(fail)
         k += 1
+      }
+    }
+
+    def checked(phase: String, shape: String, iteration: Int, measured: Boolean,
+                reqs: Seq[GetRequest], idx: Seq[Long], isStream: Seq[Boolean]): Long = {
+      val calls = proxyCalls(reqs, config.maxBatchCommands)
+      val t0 = System.nanoTime()
+      lastStartNs = t0 - armT0
+      var elapsed = 0L
+      var status = "call_error"
+      var error = ""
+      try {
+        val resp = Await.result(store.multiGet(reqs), Await60)
+        elapsed = System.nanoTime() - t0
+        status = "verification_error"
+        verify(reqs, resp, idx, isStream)
+        status = "ok"
+        elapsed
+      } catch {
+        case t: Throwable =>
+          if (status == "call_error") elapsed = System.nanoTime() - t0
+          error = t.getClass.getName + ": " + Option(t.getMessage).getOrElse("")
+          throw t
+      } finally {
+        samples.record(phase, shape, iteration, measured, reqs.size, calls, lastStartNs, elapsed, status, error)
       }
     }
 
@@ -387,10 +419,10 @@ object ScaleBench {
       val verifyN = math.max(math.min(2000L, n / 10), math.min(100L, n)).toInt
       val verifySet = sampleDistinct(rng, n, verifyN, Set.empty[Long])
       stamp("verify-sample") {
-        verifySet.grouped(500).foreach { g =>
+        verifySet.grouped(500).zipWithIndex.foreach { case (g, k) =>
           val reqs = g.flatMap(i => Seq(batchReq(i), streamReq(i))).toSeq
-          val (_, resp) = timed(reqs)
-          verify(reqs, resp, g.flatMap(i => Seq(i, i)).toSeq, g.flatMap(_ => Seq(false, true)).toSeq)
+          checked("verify-sample", "mixed", k, false, reqs,
+            g.flatMap(i => Seq(i, i)).toSeq, g.flatMap(_ => Seq(false, true)).toSeq)
         }
       }
       verifiedBefore = verifySet.length
@@ -405,10 +437,9 @@ object ScaleBench {
         val starts = new Array[Long](coldN)
         var k = 0
         while (k < coldN) {
-          val (ns, resp) = timed(Seq(reqs(k)))
+          val ns = checked("single", "cold", k, true, Seq(reqs(k)), Seq(idx(k)), Seq(false))
           samples(k) = ns
           starts(k) = lastStartNs
-          verify(Seq(reqs(k)), resp, Seq(idx(k)), Seq(false))
           k += 1
         }
         rows += Cell(label, n, "single", "cold (each key touched once)", 1, 1, BenchStats.summarizeAt(samples, starts))
@@ -417,16 +448,16 @@ object ScaleBench {
         val hotN = math.max(1, math.min(512L, n / 2)).toInt
         val hot = sampleDistinct(rng, n, hotN, Set.empty[Long])
         val hotReqs = hot.map(batchReq)
-        for (_ <- 0 until 2; k <- 0 until hotN) { val (_, resp) = timed(Seq(hotReqs(k))); verify(Seq(hotReqs(k)), resp, Seq(hot(k)), Seq(false)) }
+        for (pass <- 0 until 2; k <- 0 until hotN)
+          checked("single", "warm", pass * hotN + k, false, Seq(hotReqs(k)), Seq(hot(k)), Seq(false))
         val samples = new Array[Long](o.warmReads)
         val starts = new Array[Long](o.warmReads)
         var k = 0
         while (k < o.warmReads) {
           val h = rng.nextInt(hotN)
-          val (ns, resp) = timed(Seq(hotReqs(h)))
+          val ns = checked("single", "warm", k, true, Seq(hotReqs(h)), Seq(hot(h)), Seq(false))
           samples(k) = ns
           starts(k) = lastStartNs
-          verify(Seq(hotReqs(h)), resp, Seq(hot(h)), Seq(false))
           k += 1
         }
         rows += Cell(label, n, "single", s"warm (hot set $hotN)", 1, 1, BenchStats.summarizeAt(samples, starts))
@@ -446,8 +477,7 @@ object ScaleBench {
           var callsPerBatch = 0
           plan.zipWithIndex.foreach { case ((reqs, idx, isStream), k) =>
             if (k == 0) callsPerBatch = proxyCalls(reqs, config.maxBatchCommands)
-            val (ns, resp) = timed(reqs)
-            verify(reqs, resp, idx, isStream)
+            val ns = checked("batch", shape, k, k >= warmIters, reqs, idx, isStream)
             if (k >= warmIters) { samples(k - warmIters) = ns; starts(k - warmIters) = lastStartNs }
           }
           rows += Cell(label, n, "batch", shape, b, callsPerBatch, BenchStats.summarizeAt(samples, starts))
@@ -456,10 +486,9 @@ object ScaleBench {
 
       // -- read EVERY key back after the last clock stopped
       stamp("verify-all") {
-        (0L until n).grouped(2500).foreach { g =>
+        (0L until n).grouped(2500).zipWithIndex.foreach { case (g, k) =>
           val reqs = g.flatMap(i => Seq(batchReq(i), streamReq(i)))
-          val (_, resp) = timed(reqs)
-          verify(reqs, resp, g.flatMap(i => Seq(i, i)), g.flatMap(_ => Seq(false, true)))
+          checked("verify-all", "mixed", k, false, reqs, g.flatMap(i => Seq(i, i)), g.flatMap(_ => Seq(false, true)))
           verifiedAfter += g.size
         }
       }
@@ -561,6 +590,10 @@ object ScaleBench {
       val rate = if (m.loadSeconds > 0) (m.batchRows + m.streamPoints) / m.loadSeconds else 0.0
       out ++= f"| ${m.arm} | ${m.batchRows} | ${m.streamPoints} | ${m.loadSeconds}%.1f | $rate%.0f | ${m.rssAfterLoadKb / 1024} | ${m.diskAfterLoadBytes / 1048576.0}%.1f | ${m.rssEndKb / 1024} | ${m.diskEndBytes / 1048576.0}%.1f | ${m.payloadBytes} | ${m.verifiedBeforeClock} | ${m.verifiedAfter} | ${m.peakIo}%.1f | ${m.peakCpu}%.1f | ${m.peakMemPressure}%.1f | ${m.peakLoad1}%.1f | ${m.minMemAvailGb}%.1f | ${m.maxSwapMiB}%.0f | ${m.nodeSlowRequests} | ${m.nodeWorstSlowUs} | ${m.loadRetriedRows} | ${m.stopped.getOrElse("no")} |\n"
     }
+    out ++= s"\nRead concurrency: ${o.readConcurrency} batches per multiGet. Raw read calls, including warm-ups, verification calls and failures, are in samples/*.csv. " +
+      "Within each arm, measured=true and status=ok identify summary samples; the entire warmup arm is excluded from results.md. " +
+      "proxy_calls is the planned logical fanout, not observed retries or transport bytes. " +
+      "Sample serialization and value verification are outside request clocks.\n"
     if (o.dataNodeEnv.nonEmpty) out ++= s"\ndata node environment added: ${o.dataNodeEnv.map { case (k, v) => s"$k=$v" }.mkString(", ")}\n"
     out ++= "\ncontrol drift (control_b vs control_a, p50):\n"
     drifts.foreach { case (k, d, x, y) => out ++= f"  ${k._1} ${k._2} B=${k._3}: $x us -> $y us (${d * 100}%.1f%%)\n" }

@@ -96,3 +96,50 @@ def decode_load_batch(encoded: bytes) -> LoadBatch | pb.BatchExecuteResponse:
     except ValueError:
         return pb.BatchExecuteResponse.FromString(encoded)
     return LoadBatch(status, replies)
+
+
+def copy_string_chunks(replies, destinations):
+    """Copy complete rows into caller-owned destinations as fragments arrive."""
+    from .metadata import MetadataError
+
+    def check(status):
+        if not status.ok:
+            raise MetadataError(status.code, status.message)
+
+    def header(kind):
+        encoded = next(replies, None)
+        if encoded is None:
+            raise ValueError("incomplete string read stream")
+        frame = pb.StringReadChunk.FromString(encoded)
+        if frame.WhichOneof("part") != kind:
+            raise ValueError("unexpected string read frame")
+        return getattr(frame, kind)
+
+    replies = iter(replies)
+    check(header("status"))
+    hits = []
+    for destination in destinations:
+        row = header("row")
+        check(row.status)
+        length = row.value_bytes
+        if length and not row.value_present:
+            raise ValueError("string read supplied bytes for a missing value")
+        found = row.value_present and length > 0 and length == len(destination)
+        offset = 0
+        while offset < length:
+            encoded = next(replies, None)
+            if encoded is None:
+                raise ValueError("incomplete string read value")
+            body = memoryview(encoded)
+            ((field, data),) = _length_fields(body, 0, len(body))
+            if field != 3 or len(data) != min(512 * 1024, length - offset):
+                raise ValueError("invalid string read fragment")
+            end = offset + len(data)
+            if found:
+                destination[offset:end] = data
+            offset = end
+            del data, body, encoded
+        hits.append(found)
+    if next(replies, None) is not None:
+        raise ValueError("unexpected trailing string read frame")
+    return hits

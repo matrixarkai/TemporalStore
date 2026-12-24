@@ -173,6 +173,28 @@ A direct gRPC cache write can send up to 16 MiB of chunk payload in one
 batch to the owning shard, with up to 64 KiB reserved for command framing.
 The SDK resolves the table and shard placement through TemporalStore metadata.
 
+### Streaming large KV cache writes
+
+Set `TEMPORALSTORE_STREAM_CACHE_INSERTS=1` in the LMCache client process after
+upgrading the serving data nodes to a version that supports
+`BatchInsertCacheStream`. Direct gRPC writes with at least 8 MiB of payload and
+2–256 conditional cache inserts per shard use one client-streaming RPC per
+shard. Each protobuf message carries one insert. The data node validates the
+complete stream before handing the batch to the existing shard executor, which
+applies the configured WAL mode. The complete upload is limited to 40 MiB.
+
+For multi-MiB cache values, set `TEMPORALSTORE_STREAM_CACHE_INSERTS=chunks`
+after upgrading the serving data nodes to support `BatchInsertCacheChunks`.
+The client sends each value as 512 KiB fragments within the same shard RPC.
+The data node checks fragment lengths and the complete batch before executing
+any insert.
+
+Set `TEMPORALSTORE_STREAM_CACHE_LOADS=1` for direct gRPC warm reads. The
+client uses the streamed read RPC for batches of at least 8 MiB whose keys
+share one shard, and copies each fragment into the caller's destination.
+Older data nodes and batches spanning multiple shards still use the existing
+load path. Treat a destination as loaded only when its load reports success.
+
 ### WAL segment sizing for tensor-heavy datanodes
 
 The local WAL defaults to 256 KiB segments. A batch of large KV tensors can

@@ -232,6 +232,34 @@ The client is generated with `sbt-protoc` + ScalaPB (`grpc = true`), not hand-wr
 repository's own `.proto` in place (`PB.protoSources` points at `../../../proto`), so there is no
 copy to drift.
 
+### Corpus-size benchmark
+
+With the three release binaries configured as above, run from this module:
+
+```sh
+sbt "Test/runMain ai.chronon.online.temporalstore.bench.ScaleBench --sizes 1000,100000,1000000 --read-concurrency 8 --out-dir target/scale-c8"
+```
+
+`--read-concurrency` sets the adapter's per-`multiGet` outstanding-batch limit (1 through 32,
+default 8). Use separate fresh output directories for controls such as 1, 8 and 32. It does not
+change corpus sizes, deterministic request generation, warm-up/sample counts or value verification.
+This is a local single-shard, three-process benchmark, not a multi-host scalability result.
+
+Each arm writes buffered `samples/*.csv` containing every read call in execution order, including
+warm-ups, pre/post-load verification, failed calls and all latency outliers. Each row records the
+corpus, phase, shape, iteration, measured flag, request count, planned logical proxy-call count,
+read concurrency, arm-relative start and duration in nanoseconds, status and error. `call_error`
+and `verification_error` abort the arm; its sample file is closed before propagating the failure.
+Existing sample files are never overwritten. Error newlines are escaped as `\n` and `\r`.
+
+Within each arm, `measured=true` and `status=ok` identify latency-summary samples. The entire
+`warmup.csv` arm is excluded from `results.md`; warm-up and verification rows in other files also
+have `measured=false`. Value checks, logical fanout counting and sample serialization are outside
+request clocks. Logical proxy-call counts do not include transport retries or measure bytes.
+The harness retains its pressure, resource and control-drift guards; failing a guard does not
+turn the run into a qualified performance result. No throughput or latency improvement follows
+from these controls alone.
+
 ## Dependency note
 
 `ai.chronon:online` declares Spark 3.1 as a compile-scope dependency, so a build of this module

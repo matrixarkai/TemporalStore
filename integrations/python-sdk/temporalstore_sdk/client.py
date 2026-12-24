@@ -2,14 +2,15 @@
 """gRPC transport for one TemporalStore endpoint."""
 
 import asyncio
+import os
 from time import monotonic
 from typing import Iterable, Optional
 
 import grpc
 from temporalstore.v1 import temporalstore_pb2 as pb
 
-from .cache_load_wire import LoadBatch, decode_load_batch
-from .cache_wire import BatchCommand, CacheInsert, DeleteCommand, HashRead, HashWrite, WrappedHashField, encode_cache_batch, encode_wrapped_hash_write
+from .cache_load_wire import LoadBatch, copy_string_chunks, decode_load_batch
+from .cache_wire import BatchCommand, CacheInsert, DeleteCommand, HashRead, HashWrite, WrappedHashField, encode_cache_batch, encode_cache_chunks, encode_wrapped_hash_write
 from temporalstore.v1.temporalstore_pb2_grpc import TemporalStoreServiceStub
 
 
@@ -95,8 +96,22 @@ class CommandClient:
         self._service = TemporalStoreServiceStub(self._channel)
         self._timeout = timeout_seconds
         self._raw_batch = {}
+        self._string_chunk_read = None
+        self._string_chunk_read_supported = hasattr(pb, "StringReadChunk")
+        self._stream_cache_inserts = None
+        stream_mode = os.getenv("TEMPORALSTORE_STREAM_CACHE_INSERTS")
+        self._chunk_cache_inserts = stream_mode == "chunks"
+        if stream_mode in ("1", "chunks"):
+            service = pb.DESCRIPTOR.services_by_name["TemporalStoreService"]
+            method = "BatchInsertCacheChunks" if self._chunk_cache_inserts else "BatchInsertCacheStream"
+            self._stream_cache_inserts = self._channel.stream_unary(
+                f"/{service.full_name}/{method}",
+                response_deserializer=pb.BatchExecuteResponse.FromString,
+            )
         self._raw_projection = {}
         self._borrowed_load = {}
+        self._retained_string_load = None
+        self._retained_string_load_supported = hasattr(self._service, "BatchReadStrings")
         self._hash_projection = getattr(self._service, "BatchHashMultiGet", None)
         self._checked_hash_projection = getattr(self._service, "BatchHashMultiGetChecked", None)
         self._shared_hash_write = getattr(self._service, "BatchHashMultiSet", None)
@@ -139,6 +154,17 @@ class CommandClient:
                 command.legacy_command() if isinstance(command, (DeleteCommand, HashRead, HashWrite)) else command
                 for command in commands
             ]
+        stream = self._stream_cache_inserts
+        if (
+            stream is not None and 1 < len(commands) <= 256
+            and all(isinstance(command, CacheInsert) for command in commands)
+            and sum(command.value.nbytes for command in commands) >= 8 * 1024 * 1024
+        ):
+            if self._chunk_cache_inserts:
+                return stream, encode_cache_chunks(shard_id, commands, load_version)
+            return stream, (
+                encode_cache_batch(shard_id, [command], load_version) for command in commands
+            )
         if any(isinstance(command, (CacheInsert, WrappedHashField)) for command in commands):
             checked = load_version is not None
             return self._raw_batch_call(checked), encode_cache_batch(shard_id, commands, load_version)
@@ -198,6 +224,50 @@ class CommandClient:
     def _start_shared_aggregate(self, request, timeout_seconds):
         call = self._shared_aggregate_call(request)
         return call.future(request, timeout=timeout_seconds) if call is not None else None
+
+    def read_string_chunks_into(self, shard_id, commands, destinations, *, load_version, timeout_seconds):
+        if not self._string_chunk_read_supported:
+            return None
+        call = self._string_chunk_read
+        if call is None:
+            service = pb.DESCRIPTOR.services_by_name["TemporalStoreService"]
+            call = self._channel.unary_stream(
+                f"/{service.full_name}/BatchReadStringChunks",
+                request_serializer=pb.BatchExecuteRequest.SerializeToString,
+            )
+            self._string_chunk_read = call
+        request = pb.BatchExecuteRequest(shard_id=shard_id, commands=commands)
+        if load_version is not None:
+            request.load_version = load_version
+        replies = call(request, timeout=timeout_seconds)
+        try:
+            return copy_string_chunks(replies, destinations)
+        except grpc.RpcError as error:
+            if error.code() != grpc.StatusCode.UNIMPLEMENTED:
+                raise
+            self._string_chunk_read_supported = False
+            return None
+        finally:
+            replies.cancel()
+
+    def _retained_string_batch_call(self, request):
+        if not self._retained_string_load_supported or not all(
+            command.WhichOneof("kind") == "string_get" for command in request.commands
+        ):
+            return None
+        if self._retained_string_load is None:
+            service = pb.DESCRIPTOR.services_by_name["TemporalStoreService"]
+            self._retained_string_load = self._channel.unary_unary(
+                f"/{service.full_name}/BatchReadStrings",
+                request_serializer=pb.BatchExecuteRequest.SerializeToString,
+                response_deserializer=decode_load_batch,
+            )
+        return self._retained_string_load
+
+    def _retained_string_fallback(self, error):
+        if error.code() != grpc.StatusCode.UNIMPLEMENTED:
+            raise error
+        self._retained_string_load_supported = False
 
     def _prepare_projection(self, shard_id, commands, load_version, borrowed_load):
         checked = load_version is not None
@@ -357,8 +427,17 @@ class CommandClient:
                         raise
                 timeout = max(0.0, deadline - monotonic())
         call, request = self._batch_call(shard_id, commands, load_version, borrowed_load=borrowed_load)
+        retained_read = self._retained_string_batch_call(request) if borrowed_load else None
+        if retained_read is not None:
+            deadline = monotonic() + timeout
+            try:
+                return retained_read(request, timeout=timeout)
+            except grpc.RpcError as error:
+                self._retained_string_fallback(error)
+            timeout = max(0.0, deadline - monotonic())
         acknowledged_write = self._acknowledged_write
-        if acknowledge_only and not borrowed_load and acknowledged_write is not None:
+        if (acknowledge_only and not borrowed_load and acknowledged_write is not None
+                and call is not self._stream_cache_inserts):
             if isinstance(request, bytes):
                 acknowledged_write = self._raw_batch_call(load_version is not None, acknowledge_only=True)
             deadline = monotonic() + timeout
@@ -436,6 +515,15 @@ class CommandClient:
 
             return _ProjectionFuture(compact.future(request, timeout=timeout), fallback)
         call, request = self._batch_call(shard_id, commands, load_version, borrowed_load=borrowed_load)
+        retained_read = self._retained_string_batch_call(request) if borrowed_load else None
+        if retained_read is not None:
+            deadline = monotonic() + timeout
+
+            def fallback(error):
+                self._retained_string_fallback(error)
+                return call.future(request, timeout=max(0.0, deadline - monotonic()))
+
+            return _ProjectionFuture(retained_read.future(request, timeout=timeout), fallback)
         return call.future(request, timeout=timeout)
 
     def open_table(self, namespace: str, table: str, location: str = "") -> pb.OpenTableResponse:

@@ -1300,6 +1300,62 @@ fn one_capped_index_gc_round_isolated_at_100k() {
     }
 }
 
+#[test]
+#[ignore = "a measurement, not a guard: run with --ignored --nocapture"]
+fn one_capped_index_gc_round_isolated_at_300k() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = settled_with(dir.path(), 300_000);
+    for i in 0..2000 {
+        let response = runtime.engine().execute(crate::types::ExecuteRequest {
+            shard_id: 1,
+            command: crate::types::Command::StringSet {
+                key: format!("key-{i}"),
+                value: vec![(i % 256) as u8; 96],
+            },
+        });
+        assert!(response.status.ok);
+    }
+    for round_num in 0..60 {
+        let before_timing: std::collections::HashMap<_, _> = runtime
+            .stats()
+            .storage_manager_stage_timing
+            .iter()
+            .map(|(name, timing)| (name.clone(), (timing.total_us, timing.rounds_executed)))
+            .collect();
+        let started = std::time::Instant::now();
+        let report = runtime.run_storage_manager_once_with_report_details(
+            1, StorageManagerOptions::default(), false,
+        );
+        let elapsed = started.elapsed();
+        assert!(report.status.ok, "{:?}", report.status);
+        let fired = runtime
+            .stats()
+            .storage_manager_stage_timing
+            .get("reclaim_index")
+            .map(|t| t.rounds_executed)
+            .unwrap_or(0)
+            > before_timing.get("reclaim_index").map(|(_, r)| *r).unwrap_or(0);
+        println!(
+            "INDEX_GC ROUND ISOLATED: round {round_num} wall time {:.3} ms, fired={fired}",
+            elapsed.as_secs_f64() * 1000.0
+        );
+        if fired {
+            for (name, timing) in &runtime.stats().storage_manager_stage_timing {
+                let (before_us, before_rounds) = before_timing.get(name).copied().unwrap_or((0, 0));
+                let delta_us = timing.total_us.saturating_sub(before_us);
+                let delta_rounds = timing.rounds_executed.saturating_sub(before_rounds);
+                if delta_rounds > 0 {
+                    println!(
+                        "INDEX_GC ROUND ISOLATED: round {round_num} stage {name} delta {delta_us} us over {delta_rounds} round(s)"
+                    );
+                }
+            }
+            break;
+        }
+    }
+}
+
+
 /// THE PRODUCTION compact_pages ROUND, FORCED OPEN, AT 100,000 KEYS: overwrites 2,000 EXISTING
 /// keys (not new ones) to orphan their old blocks and create real reclaimable garbage, then
 /// forces the space-utility gate always-due (threshold=0) while leaving the round-size cap at
