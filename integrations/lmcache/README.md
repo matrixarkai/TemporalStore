@@ -174,6 +174,11 @@ large insert-if-absent string values until the WAL needs a command record.
 Data-only records reuse the payload already staged by the engine. The
 setting is off by default and applies to values of at least 1 MiB.
 
+For Linux datanodes with a local WAL, set `KV_WAL_BORROWED_WRITE=1` to write
+eligible large async data-only frames directly from staged payload buffers.
+This opt-in uses the existing WAL format. With WAL compression enabled,
+compressible batches still use the compressed frame encoder.
+
 A direct gRPC cache write can send up to 16 MiB of chunk payload in one
 batch to the owning shard, with up to 64 KiB reserved for command framing.
 The SDK resolves the table and shard placement through TemporalStore metadata.

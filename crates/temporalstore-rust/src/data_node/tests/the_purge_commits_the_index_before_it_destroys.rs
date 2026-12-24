@@ -78,7 +78,7 @@ struct Seen {
     commits_at_first_destroy: Option<u64>,
 }
 
-fn scenario() -> Seen {
+fn scenario() -> (Seen, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let seen;
     {
@@ -137,15 +137,12 @@ fn scenario() -> Seen {
         };
         assert!(wrong_keys(&engine, 2).is_empty(), "a key changed across the purge");
     }
-    let reopened = open(dir.path());
-    let wrong = wrong_keys(&reopened, 2);
-    assert!(wrong.is_empty(), "{} keys wrong after the purge and a reopen, first {:?}", wrong.len(), &wrong[..wrong.len().min(5)]);
-    seen
+    (seen, dir)
 }
 
 #[test]
 fn the_purge_commits_the_index_before_it_destroys() {
-    let seen = scenario();
+    let (seen, dir) = scenario();
     // THE ORDER, NOT THE TOTAL: how many commits the purge had made at the moment it destroyed its
     // first slab. A commit made after the destroy would leave the total at one and this at zero.
     assert!(
@@ -162,14 +159,23 @@ fn the_purge_commits_the_index_before_it_destroys() {
         seen.written_before,
         seen.written_after
     );
+    let reopened = open(dir.path());
+    let wrong = wrong_keys(&reopened, 2);
+    assert!(
+        wrong.is_empty(),
+        "{} keys wrong after the purge and a reopen, first {:?}",
+        wrong.len(),
+        &wrong[..wrong.len().min(5)]
+    );
 }
 
 /// The plant, in-process: with the commit skipped the purge still destroys its slab, having made no
-/// commit by then, so the count the test above requires at the first destroy is zero, not one or more.
+/// commit by then, so the count at the first destroy must be zero. Recovery of the latest values
+/// is required by the test that runs with commits enabled.
 #[test]
 fn with_the_planted_skip_the_purge_makes_no_index_commit() {
     crate::snapshot_probe::plant_purge_skips_index_commit(true);
-    let seen = scenario();
+    let (seen, _dir) = scenario();
     crate::snapshot_probe::plant_purge_skips_index_commit(false);
     assert_eq!(seen.commits, 0, "the planted skip still committed");
     assert_eq!(seen.commits_at_first_destroy, Some(0), "the planted skip did not reach a destroy with no commit");
