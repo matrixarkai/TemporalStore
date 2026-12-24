@@ -662,12 +662,11 @@ PYTEST_PLUGINS=feast_temporalstore_command.feast_online_store_creator \
 
 The shared-field write routes separate WAL durability from block materialization.
 With synchronous storage, a successful response still waits for the batch's WAL
-barrier. Under default recovery, packed frames below 8 KiB can remain WAL-backed
-under WAL retention instead of being written immediately to a block slab and a
-served-index delta. Cache eviction resolves these frames through retained WAL
-records. Larger frames use physical storage; explicit
-physical-storage quotas keep the physical write path. No timestamp-ordering
-check or synchronous acknowledgement barrier is disabled.
+barrier. Eligible read-through shared rows can retain packed frames up to
+128 KiB in the WAL. The eager cache path retains frames below 8 KiB. A cache
+miss resolves a retained frame through its WAL record. Frames above the
+applicable limit and writes with explicit physical-storage quotas use physical
+storage. Timestamp-conditioned writes continue to compare each row's event time.
 
 Checkpoint images can retain WAL-backed locations. Reclamation keeps their
 carrying records until durable materialization makes those locations unnecessary.

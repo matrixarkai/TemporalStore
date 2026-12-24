@@ -140,6 +140,30 @@ fn interleaved_stale_rows_do_not_add_records_or_barriers() {
 }
 
 #[test]
+fn interleaved_wide_rows_reopen_from_wal_without_eager_block_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path(), false);
+    let width = 64 * 1024;
+    let request = body(6, width);
+    let before = engine.block_store.stats().bytes_written;
+    let response = apply(&engine, &request);
+    assert!(response.status.ok && response.errors.is_empty());
+    assert_eq!((response.applied, response.skipped), (6, 0));
+    assert_eq!(engine.block_store.stats().bytes_written, before);
+    let wal = engine.wal_store.stats_without_rescan(1);
+    assert_eq!(wal.syncs, 1);
+    assert_eq!(wal.last_flushed_sequence, wal.last_sequence);
+    read(&engine, 6, width);
+    drop(engine);
+
+    let reopened = open(dir.path(), false);
+    read(&reopened, 6, width);
+    let stale = apply(&reopened, &request);
+    assert!(stale.status.ok && stale.errors.is_empty());
+    assert_eq!((stale.applied, stale.skipped), (0, 6));
+}
+
+#[test]
 fn interleaved_byte_budget_splits_large_rows_without_splitting_a_row() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path(), false);
