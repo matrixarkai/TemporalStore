@@ -132,7 +132,7 @@ pub fn remember_context_scope_node(
     let candidate_written = engine
         .execute(ExecuteRequest {
             shard_id,
-            command: Command::ContextWriteIndexRef {
+            command: Command::ContextWriteIndexRef { time_bucket_ms: 0,
                 tenant_hash,
                 index_name: CONTEXT_SCOPE_NODE_INDEX_NAME.to_string(),
                 index_value_hash: CONTEXT_SCOPE_NODE_INDEX_VALUE_HASH,
@@ -164,7 +164,7 @@ pub fn context_scope_nodes(
 ) -> Vec<u64> {
     let response = engine.execute(ExecuteRequest {
         shard_id,
-        command: Command::ContextQueryIndex {
+        command: Command::ContextQueryIndex { time_bucket_ms: 0,
             tenant_hash,
             index_name: CONTEXT_SCOPE_NODE_INDEX_NAME.to_string(),
             index_value_hash: CONTEXT_SCOPE_NODE_INDEX_VALUE_HASH,

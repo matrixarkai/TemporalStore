@@ -642,7 +642,7 @@ fn write_raw_sources(
             first_write_only: true,
             cold_storage: false,
         });
-        commands.push(Command::ContextWriteIndexRef {
+        commands.push(Command::ContextWriteIndexRef { time_bucket_ms: 0,
             tenant_hash,
             index_name: "source".to_string(),
             index_value_hash: stable_hash64(&source.source_id),

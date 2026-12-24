@@ -569,10 +569,19 @@ fn the_stamp_this_adoption_was_costed_against() {
     let current = crate::engine::SHARD_INDEX_FORMAT_VERSION;
     println!("SHARD_INDEX_FORMAT_VERSION at the base = {current}");
     assert_eq!(
-        current, 33,
-        "audited at 33; if this is red the stamp moved and the adoption's cost has to be \
+        current, 35,
+        "audited at 35; if this is red the stamp moved and the adoption's cost has to be \
          re-read rather than re-goldened"
     );
+    // Re-audited at 33 -> 35 in one move: the served String table's row shape changed again
+    // (versions 32 and 34 use flat String maps; 33 and 35 use the same ordered String rows,
+    // 35 additionally carrying source-range authority the served image did not have at 33),
+    // and `decode_index_bytes_inner` widened to accept 32, 33 and 34 alongside the current
+    // stamp. None of that touches `IndexItemRow`'s positional fields, `index_log::
+    // INDEX_ITEM_SLOTS`, or the index-log binary framing -- it is entirely a served-checkpoint-
+    // image and provenance change, the same category already ruled "no cost change" for 29,
+    // 31 and the earlier move to 33 below. The 550-against-595 comparison for eight block items
+    // stands unaltered.
     // Re-audited at 33: the served String table now carries a versioned owner-row tuple,
     // bounds and filed/verified row metadata. That is an intentional served-image change.
     // This changes the served image, not IndexItemRow's positional shape, IndexDeltaRecord
