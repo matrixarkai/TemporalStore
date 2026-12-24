@@ -201,6 +201,7 @@ What is written, when it is flushed, and what is reclaimed. The escape hatches h
 | `TS_WAL_OUTCOME_ITEMS` | on | launch, test | 1 | — |
 | `TS_WAL_PREALLOCATE` | on | launch, test | 1 | yes |
 | `TS_WAL_PREALLOCATE_CHUNK` | — | nothing | 1 | — |
+| `TS_WAL_PREFETCH_TAIL` | off | launch, test | 1 | yes |
 | `TS_WAL_RECLAIM_MAX_SEGMENTS_PER_PASS` | — | test | 1 | — |
 | `TS_WAL_RECLAIM_MIN_COPY_BYTES` | — | nothing | 1 | — |
 | `TS_WAL_RECLAIM_MIN_FREED_PERCENT` | 25 | nothing | 1 | — |

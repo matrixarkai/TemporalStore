@@ -64,6 +64,12 @@ to four Zstd workers for isolated streamed uploads. When uploads overlap,
 the node compresses inline. The binary WAL format and shard durability
 policy are unchanged.
 
+For large async writes to a local WAL on 64-bit Linux, set
+`TS_WAL_PREFETCH_TAIL=1` to warm reserved WAL pages in the background.
+Use WAL preallocation with enough space for the next batch, for example
+`TS_WAL_PREALLOCATE=1 TS_WAL_PREALLOCATE_CHUNK=33554432` for 16 MiB batches.
+The worker reads up to 16 MiB of existing reserved space at a time.
+
 1. Install the SDK and adapter from this checkout with
    `python -m pip install ./integrations/python-sdk ./integrations/feast ./integrations/lmcache`.
 2. Create a namespace and a replicated table for the model layout. Configure
