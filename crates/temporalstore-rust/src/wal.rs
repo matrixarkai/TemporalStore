@@ -8878,7 +8878,7 @@ fn append_record_locked_observed_on(
         file.seek(SeekFrom::Start(offset))?;
         write_frame(file)?;
         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-        if !sync && observation.is_none() && size >= 8 * 1024 * 1024 && file.local_file_mut().is_some() {
+        if !sync && observation.is_none() && size >= 4 * 1024 * 1024 && file.local_file_mut().is_some() {
             tail_prefetch::schedule(&path, needed, physical);
         }
     } else {
