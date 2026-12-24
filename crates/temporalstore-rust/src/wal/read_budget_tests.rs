@@ -19,7 +19,7 @@ impl Drop for RollPolicy {
 fn seed(store: &LocalWriteAheadLogStore, shard: ShardId) -> (u64, u64) {
     let blocks = (0..128).map(|object_id| StagedBlock {
         object_id, element_name: None,
-        bytes: (0..1024).map(|offset| ((offset + object_id * 17 + shard) % 251) as u8).collect::<Vec<_>>().into(),
+        bytes: (0..1024).map(|offset| ((offset + object_id * 17 + shard) % 251) as u8).collect(),
     }).collect();
     let (record, id) = store.append_batch_as_one_record_at(shard, Vec::new(), blocks, false).unwrap();
     (record.sequence, id)

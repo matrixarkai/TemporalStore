@@ -10,7 +10,7 @@ fn dump_retention_capture_keeps_old_record_roots_after_live_registration_moves()
     let mut positions = Vec::new();
     for seed in 1..=4 {
         let (record, log_id) = store.append_batch_as_one_record_at(1, Vec::new(), vec![StagedBlock {
-            object_id: seed, element_name: None, bytes: vec![seed as u8; 128].into(),
+            object_id: seed, element_name: None, bytes: vec![seed as u8; 128],
         }], false).unwrap();
         positions.push((record.sequence, log_id));
     }
@@ -89,7 +89,7 @@ fn unknown_dump_capture_keeps_original_frames_after_retention_becomes_known() {
     let mut positions = Vec::new();
     for seed in 1..=4 {
         let (record, log_id) = store.append_batch_as_one_record_at(1, Vec::new(), vec![StagedBlock {
-            object_id: seed, element_name: None, bytes: vec![seed as u8; 128].into(),
+            object_id: seed, element_name: None, bytes: vec![seed as u8; 128],
         }], false).unwrap();
         positions.push((record.sequence, log_id));
     }
@@ -124,7 +124,7 @@ fn dump_retention_capture_declines_busy_shard_locks_without_waiting_or_holding_a
     let worker = std::thread::spawn(move || {
         let capture = copy.try_capture_dump_inputs(1, 5);
         let peer = copy.append_batch_as_one_record_at(2, Vec::new(), vec![StagedBlock {
-            object_id: 7, element_name: None, bytes: vec![7; 128].into(),
+            object_id: 7, element_name: None, bytes: vec![7; 128],
         }], false);
         let _ = send.send((capture, peer));
     });
@@ -254,7 +254,7 @@ fn reclaim_preserves_a_leased_record_and_advances_after_release() {
                 vec![StagedBlock {
                     object_id: seed,
                     element_name: None,
-                    bytes: vec![seed as u8; 1024].into(),
+                    bytes: vec![seed as u8; 1024],
                 }],
                 false,
             )

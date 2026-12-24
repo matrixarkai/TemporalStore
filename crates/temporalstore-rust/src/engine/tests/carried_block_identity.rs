@@ -328,12 +328,12 @@ fn two_carried_blocks_of_one_key_each_serve_their_own_bytes_under_an_element_nam
             StagedBlock {
                 object_id: first.0,
                 element_name: first.1.map(std::sync::Arc::from),
-                bytes: first_bytes.clone().into(),
+                bytes: first_bytes.clone(),
             },
             StagedBlock {
                 object_id: second.0,
                 element_name: second.1.map(std::sync::Arc::from),
-                bytes: second_bytes.clone().into(),
+                bytes: second_bytes.clone(),
             },
         ];
         let (record, log_id) = engine
@@ -418,7 +418,7 @@ fn a_carried_block_read_does_not_fetch_the_following_records() {
     let staged = vec![StagedBlock {
         object_id,
         element_name: Some(std::sync::Arc::from("field")),
-        bytes: vec![b'v'; 64].into(),
+        bytes: vec![b'v'; 64],
     }];
     let (record, log_id) = engine.wal_store
         .append_with_sync_staged(1, carrier("small"), true, staged.clone()).unwrap();
@@ -431,7 +431,7 @@ fn a_carried_block_read_does_not_fetch_the_following_records() {
             vec![StagedBlock {
                 object_id: object_id.wrapping_add(index + 1),
                 element_name: None,
-                bytes: vec![b't'; 4096].into(),
+                bytes: vec![b't'; 4096],
             }],
         ).unwrap();
     }
@@ -703,7 +703,7 @@ fn what_an_element_named_block_adds_to_the_record() {
             bytes: vec![b'v'; payload]
                 .into_iter()
                 .chain(format!("{i:04}").into_bytes())
-                .collect::<Vec<_>>().into(),
+                .collect(),
         }
     }
 
@@ -1015,7 +1015,7 @@ fn every_carried_block_keeps_its_bytes_and_gains_an_element_through_both_encoder
     .map(|(element_name, bytes)| StagedBlock {
         object_id: stable_block_object_id(1, "hash", "hk"),
         element_name: element_name.map(std::sync::Arc::from),
-        bytes: bytes.into(),
+        bytes,
     })
     .collect();
 
