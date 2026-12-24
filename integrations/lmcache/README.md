@@ -169,6 +169,10 @@ For tensor payloads, measure compression before setting
 `TS_BLOCK_STORE_COMPRESSION_ENABLED=false` on dedicated nodes. These flags
 apply to the cache, WAL, and block store respectively.
 
+For [experimental packed BF16 WAL records](../../README.md#llm-kv-cache-with-lmcache-and-vllm),
+enable WAL compression with `TS_WAL_COMPRESS_RECORDS=1` and use async storage
+on the target shard. Cache and block-store compression can be tuned separately.
+
 Set `TS_WAL_DEFER_STRING_PAYLOAD=1` on an async datanode to defer copying
 large insert-if-absent string values until the WAL needs a command record.
 Data-only records reuse the payload already staged by the engine. The
