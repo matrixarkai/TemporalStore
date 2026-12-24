@@ -2,7 +2,7 @@
 // Copyright 2026 MatrixArkAI
 
 use crate::proxy_client::ProxyClient;
-use crate::proxy_helpers::json_byte_array_to_string;
+use crate::proxy_helpers::{json_byte_array_to_string, take_member};
 use crate::Result;
 
 #[cfg(feature = "proxy")]
@@ -27,12 +27,9 @@ impl ProxyClient {
 
     pub fn get(&self, key: &str) -> Result<Option<String>> {
         let body = self.proxy_service_body(key, &[]);
-        let response = self.proxy_service_execute("/ProxyService/Get", body)?;
-        Ok(response
-            .get("value")
-            .cloned()
+        let mut response = self.proxy_service_execute("/ProxyService/Get", body)?;
+        Ok(take_member(&mut response, "value")
             .filter(|value| !value.is_null())
             .map(json_byte_array_to_string))
     }
-
 }
