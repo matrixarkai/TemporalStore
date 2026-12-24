@@ -140,9 +140,11 @@ The provider's `online_read` and the public projection builder each reuse up
 to 64 decoded timestamp encodings within a batch or projection. In two local
 `get_online_features` runs with 2,048 rows, two integer features, and four
 interleaved timestamps, median latency fell by 14–16% over HTTP and 11–12%
-over gRPC. With a distinct timestamp per row, HTTP median latency rose by
-1.6–4.1% and gRPC median was nearly unchanged. Peak Python allocation for
-the public projection was flat in these runs.
+over gRPC. In the initial cache-only runs with a distinct timestamp per row,
+HTTP median latency rose by 1.6–4.1% and gRPC median was nearly unchanged.
+Avoiding a temporary datetime during validation then reduced median latency
+for that distinct-timestamp workload by 3–5% over HTTP and 2–3% over gRPC
+relative to the cache-only version. Peak Python allocation was flat.
 
 Ordered streamed projections assemble small values in bounded 4 KiB column frames,
 avoiding a Python protobuf wrapper lookup and parser call for each cell. Reordered
