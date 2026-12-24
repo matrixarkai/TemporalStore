@@ -3246,6 +3246,47 @@ impl DataNodeRuntime {
         response
     }
 
+    #[doc(hidden)]
+    pub fn commit_cache_upload(
+        &self,
+        request: BatchExecuteRequest,
+        load_version: u64,
+        omitted: Vec<usize>,
+    ) -> crate::sdk::CacheUploadCommit {
+        use crate::sdk::CacheUploadCommit;
+        let started = std::time::Instant::now();
+        let result = self.with_load_version(request.shard_id, load_version, || {
+            if let Err(status) = self.validate_foreground_write_allowed(request.shard_id, &request.commands) {
+                return CacheUploadCommit::Complete(BatchExecuteResponse { status, responses: Vec::new() });
+            }
+            if self.inner.shared_wal_sink.get().is_some() {
+                return CacheUploadCommit::NeedValues { request, indexes: omitted };
+            }
+            self.inner.engine.batch_insert_cache_if_present(request, omitted)
+        });
+        slow_requests::observe_request(slow_requests::RequestKind::BatchExecute, started.elapsed());
+        result.unwrap_or_else(|status| {
+            CacheUploadCommit::Complete(BatchExecuteResponse { status, responses: Vec::new() })
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn batch_read_strings(
+        &self,
+        request: BatchExecuteRequest,
+    ) -> (BatchExecuteResponse, Vec<(usize, bytes::Bytes)>) {
+        if self.inner.shared_wal_sink.get().is_some() {
+            return (self.batch_execute(request), Vec::new());
+        }
+        let started = std::time::Instant::now();
+        let response = match validate_foreground_write_allowed_inner(&self.inner, request.shard_id, &request.commands) {
+            Ok(()) => self.inner.engine.batch_read_strings(request),
+            Err(status) => (BatchExecuteResponse { status, responses: Vec::new() }, Vec::new()),
+        };
+        slow_requests::observe_request(slow_requests::RequestKind::BatchExecute, started.elapsed());
+        response
+    }
+
     fn batch_execute_packed_hash_rows(
         &self,
         request: BatchHashTimestampSetRequest,

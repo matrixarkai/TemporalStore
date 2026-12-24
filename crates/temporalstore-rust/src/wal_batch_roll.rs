@@ -51,10 +51,9 @@
 //! element, against the same replay of a log holding the same batches in one piece -- at six
 //! watermarks, with the boundary asserted to fall inside the compared span.
 //!
-//! That comparison is available at all because a roll preserves log ids exactly: a log id is
-//! cumulative RECORD bytes, the base header is not a record, and a piece starts at
-//! `base + holds`. A rolled log and an unrolled log holding the same records address them
-//! identically, so "the same records" can be asserted as equality rather than as a count.
+//! Across layouts the test compares decoded records, because packing or padding
+//! at a block boundary can shift physical addresses. Across scans of the same
+//! log it compares addresses and bytes exactly.
 
 #![cfg(test)]
 
@@ -538,18 +537,6 @@ fn skip_free(store: &LocalWriteAheadLogStore, watermark: u64) -> Vec<Element> {
         .collect()
 }
 
-/// Which log id and which sequence each record has, and how long it is.
-///
-/// What a roll could change, without the one thing it cannot: a record carries
-/// `timestamp_ms: current_time_ms()`, so two logs built from the same batches at different
-/// moments hold different bytes for the same record. That is a property of the record.
-fn addressing(records: &[Element]) -> Vec<(u64, u64, usize)> {
-    records
-        .iter()
-        .map(|(log_id, sequence, bytes)| (*log_id, *sequence, bytes.len()))
-        .collect()
-}
-
 fn thousands(value: u64) -> String {
     let text = value.to_string();
     let mut out = String::new();
@@ -962,9 +949,8 @@ fn a_crash_inside_the_roll_leaves_no_two_records_sharing_a_log_id() {
 /// Every assertion about a COUNT passes just as happily on a walk that replayed the wrong
 /// records, so this compares the `(log id, sequence, record bytes)` SEQUENCE.
 ///
-/// Log ids are comparable across the two shapes because a roll preserves them exactly: a log id
-/// is cumulative RECORD bytes, the base header is not a record, and a piece starts at
-/// `base + holds`. That is the property that makes "the same records" an equality.
+/// The two layouts contain the same records, while addresses also reflect the
+/// block overhead incurred by each layout.
 #[test]
 fn the_records_a_rolled_batch_log_replays_are_the_ones_an_unrolled_one_holds() {
     let dir_rolled = tempfile::tempdir().expect("tempdir");
@@ -991,46 +977,27 @@ fn the_records_a_rolled_batch_log_replays_are_the_ones_an_unrolled_one_holds() {
     );
     let _threshold = SegmentBytes::set(TEST_SEGMENT_BYTES);
 
-    // The whole logs first: the two shapes must hold the same records at the same addresses.
     let whole_rolled = elements(&rolled);
     let whole_flat = elements(&flat);
-    assert!(!whole_flat.is_empty(), "the control must not be empty");
-    assert_eq!(
-        whole_rolled.len(),
-        whole_flat.len(),
-        "the two shapes must hold the same number of records"
-    );
-    // WHAT A ROLL PRESERVES: the records, their order, their sequences and their lengths.
-    let rolled_addressing = addressing(&whole_rolled);
-    let flat_addressing = addressing(&whole_flat);
-    for (index, (left, right)) in rolled_addressing.iter().zip(&flat_addressing).enumerate() {
-        assert_eq!(
-            (left.1, left.2),
-            (right.1, right.2),
-            "a roll must not change which record is where in the order: record {index} is \
-             (sequence, bytes) ({}, {}) in the rolled log and ({}, {}) in the one-piece log",
-            left.1,
-            left.2,
-            right.1,
-            right.2
-        );
-    }
-    assert_eq!(
-        rolled_addressing.len(),
-        flat_addressing.len(),
-        "the two shapes agree for {} records and then one of them stops",
-        rolled_addressing.len().min(flat_addressing.len())
-    );
+    assert_eq!(whole_rolled.len(), BIG);
+    assert_eq!(whole_flat.len(), BIG);
 
-    // WHAT IT DOES NOT PRESERVE, measured rather than assumed. A log id is cumulative record
-    // bytes plus whatever BLOCK padding the piece accumulated: a piece is written in
-    // `WAL_BLOCK_BYTES` (128 KiB) blocks, each ending in a footer slot, and a record that would
-    // cross that slot starts in the next block. A piece that rolls before it reaches 128 KiB
-    // never reaches a boundary, so the rolled log's records are exactly contiguous and the
-    // one-piece log's are not.
-    //
-    // Production rolls at 256 KiB against 128 KiB blocks, so a production piece still crosses
-    // one boundary. This fixture's 32 KiB pieces do not, which is a property of its scale.
+    // A frame crossing a block boundary in the flat log may carry a packed
+    // envelope. Compare replayed records across layouts; compare raw bytes
+    // later when both scans read the same log.
+    for (index, (rolled, flat)) in whole_rolled.iter().zip(&whole_flat).enumerate() {
+        let mut rolled = crate::wal::decode_wal_line(&rolled.2).unwrap();
+        let mut flat = crate::wal::decode_wal_line(&flat.2).unwrap();
+        for record in [&mut rolled, &mut flat] {
+            if let Some(metadata) = &mut record.metadata {
+                metadata.timestamp_ms = 0;
+            }
+        }
+        assert!(rolled == flat, "decoded record {index} differs across layouts");
+    }
+
+    // The rolled pieces fit in one block apiece. The flat log crosses
+    // block boundaries and can add padding or a packed-frame envelope.
     for pair in whole_rolled.windows(2) {
         assert_eq!(
             pair[1].0,
@@ -1044,28 +1011,12 @@ fn the_records_a_rolled_batch_log_replays_are_the_ones_an_unrolled_one_holds() {
             pair[1].0
         );
     }
-    let flat_padding: u64 = whole_flat
-        .windows(2)
-        .map(|pair| pair[1].0 - (pair[0].0 + pair[0].2.len() as u64))
-        .sum();
-    assert!(
-        flat_padding > 0,
-        "the one-piece control must cross a block boundary at this corpus, or the difference \
-         being explained here is absent and the explanation is untested"
-    );
-    println!(
-        "\n  a roll does not preserve log ids: the one-piece control padded {} B past block \
-         boundaries over {} records; the rolled log padded 0\n",
-        thousands(flat_padding),
-        whole_flat.len()
-    );
-    // Padding only ever pushes a record FORWARD, so the one-piece log addresses every record at
-    // or past where the rolled log does, and the difference never shrinks.
+    // Block overhead can only push a record forward.
     let mut previous_shift = 0u64;
     for (rolled, flat) in whole_rolled.iter().zip(&whole_flat) {
         assert!(
             flat.0 >= rolled.0,
-            "block padding can only push a record forward: seq {} is at {} in the one-piece log \
+            "block overhead can only push a record forward: seq {} is at {} in the one-piece log \
              and {} in the rolled one",
             rolled.1,
             flat.0,
@@ -1079,6 +1030,11 @@ fn the_records_a_rolled_batch_log_replays_are_the_ones_an_unrolled_one_holds() {
         );
         previous_shift = shift;
     }
+
+    assert!(
+        previous_shift > 0,
+        "the flat control must incur block overhead for this fixture to check both layouts"
+    );
 
     // EVERY RECORD ADDRESSED EXACTLY ONCE, ASCENDING, IN BOTH. This is what replay depends on,
     // and it is the property the log ids being different does not touch.
