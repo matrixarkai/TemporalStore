@@ -190,6 +190,7 @@ pub(super) fn execute_task(inner: &DataNodeRuntimeInner, task: &QueuedTask) -> D
                         shard_id: request.shard_id,
                         selected_dump_buckets: Vec::new(),
                         max_dump_buckets_per_round: 0,
+                max_dump_objects_per_round: 0,
                         min_undumped_wal_records: 0,
                         min_undumped_wal_bytes: 0,
                         purge_delayed_destroy: false,

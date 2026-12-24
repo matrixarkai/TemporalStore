@@ -74,7 +74,7 @@ struct State {
     logical: BTreeSet<String>,
     flags: BTreeSet<u32>,
     cached: BTreeSet<u32>,
-    claims: BTreeMap<u32, (u64, u64)>,
+    claims: BTreeMap<u32, (u64, u64, u64)>,
 }
 
 fn state(engine: &TemporalEngine) -> State {
