@@ -294,19 +294,26 @@ mod probe {
 
     const OPS: usize = 16;
 
-    /// Bytes allocated per operation of `command(j)` over strings of `width` bytes already in the
-    /// cache (each is read once before the span, so the block is resident).
+    /// Bytes allocated per operation of `command(j)` over resident strings of `width` bytes.
     fn bytes_per_op(width: usize, command: impl Fn(usize) -> Command) -> f64 {
         let dir = tempfile::tempdir().expect("tempdir");
         let engine = engine_on(dir.path());
-        for key in 0..OPS {
-            set(&engine, &format!("s{key}"), &vec![b'v'; width]);
-            run(
-                &engine,
-                Command::StringGet {
-                    key: format!("s{key}"),
-                },
-            );
+        for index in 0..OPS {
+            let key = format!("s{index}");
+            set(&engine, &key, &vec![b'v'; width]);
+            // Reads of physical slabs no longer populate the engine's resident tier.
+            engine.shards.with_state(1, |shard| {
+                let shard = shard.expect("the fixture shard is loaded");
+                let address = crate::engine::bucket_store::bucket_index_block_address(
+                    shard, "string", &key, None,
+                ).expect("the fixture stored a String");
+                let (start, end) = shard.routing_range();
+                let bucket = crate::engine::hashing::block_routing_bucket(&key, start, end);
+                let cache_key = crate::engine::read_block_key(1, &address, Some(bucket));
+                let frame = engine.block_store.read(&address).expect("read the fixture frame");
+                engine.cache.put_memory_only(cache_key.clone(), frame);
+                assert!(engine.cache.get_shared(&cache_key).expect("read the seeded cache").is_some());
+            });
         }
         let commands: Vec<Command> = (0..OPS).map(|j| command(j)).collect();
         let probe = Probe::start();

@@ -275,6 +275,71 @@ class TableFeastClientTest(unittest.TestCase):
                 shard_id=7, keys=["a", "b"], fields=["f"],
             ))
 
+    def test_direct_grpc_selects_generated_or_borrowing_decoder(self):
+        from feast_temporalstore_command.table_client import DirectGrpcFeastClient
+        import wire_fixtures
+
+        pb = temporalstore_sdk.commands
+        large = b"x" * (1024 * 1024)
+        wire = wire_fixtures.command_projection_response([b"", b"", large], b"\x05", topology=0)
+        client = DirectGrpcFeastClient("localhost", 17102, 7, 4)
+        self.addCleanup(client.close)
+        rpc = client._table._client
+        group = next(iter(client._projection_groups(["key"], ["empty", "missing", "large"])))
+
+        async def run():
+            with (
+                patch.object(type(rpc), "batch_project_async", autospec=True) as typed,
+                patch.object(type(rpc), "batch_project_wire_async", autospec=True) as raw,
+            ):
+                typed.return_value = pb.BatchExecuteResponse.FromString(wire)
+                raw.return_value = wire
+                owned, = await client._read_projection_async(group)
+                borrowed, = await client._read_projection_async(group, borrow_large=True)
+                typed.assert_awaited_once_with(rpc, 7, group)
+                raw.assert_awaited_once_with(rpc, 7, group)
+                self.assertEqual(owned, [b"", None, large])
+                self.assertEqual(borrowed, owned)
+                self.assertIs(type(owned[2]), bytes)
+                self.assertIsInstance(borrowed[2], memoryview)
+
+        asyncio.run(run())
+
+    def test_online_stream_borrows_only_with_grpc_prefetch(self):
+        from feast_temporalstore_command.table_client import DirectGrpcFeastClient, DirectHttpFeastClient
+
+        async def run():
+            for client_type, prefetch, expected_borrow in (
+                (DirectGrpcFeastClient, 1, False),
+                (DirectGrpcFeastClient, 2, True),
+                (DirectHttpFeastClient, 2, False),
+            ):
+                client = client_type("localhost", 17102, 7, 4)
+                client.max_batch_commands = 1
+                client.max_async_read_batches = prefetch
+                read = AsyncMock(return_value=[[b"value"]])
+                try:
+                    with patch.object(client, "_read_projection_async", read):
+                        result = [rows async for rows in client._iter_online_projection_batches_async(
+                            ["first", "second"], ["feature"],
+                        )]
+                        self.assertEqual(result, [[[b"value"]], [[b"value"]]])
+                        self.assertEqual(read.await_count, 2)
+                        self.assertEqual(
+                            [call.kwargs.get("borrow_large", False) for call in read.await_args_list],
+                            [expected_borrow, expected_borrow],
+                        )
+                        read.reset_mock()
+                        result = [rows async for rows in client.iter_projection_batches_async(
+                            ["first", "second"], ["feature"],
+                        )]
+                        self.assertEqual(result, [[[b"value"]], [[b"value"]]])
+                        self.assertTrue(all(not call.kwargs for call in read.await_args_list))
+                finally:
+                    await client.aclose()
+
+        asyncio.run(run())
+
     def test_direct_grpc_shard_uses_typed_commands_and_write_acknowledgements(self):
         from feast_temporalstore_command.table_client import DirectGrpcFeastClient
 

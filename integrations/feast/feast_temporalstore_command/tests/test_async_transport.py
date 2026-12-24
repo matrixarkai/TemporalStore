@@ -69,6 +69,12 @@ class _Handler(BaseHTTPRequestHandler):
                 self.wfile.flush()
                 self.close_connection = True
                 self.connection.shutdown(socket.SHUT_RDWR)
+            elif action == "pause_body":
+                self.wfile.write(payload[:4096])
+                self.wfile.flush()
+                self.server.arrived.set()
+                self.server.release.wait(timeout=5)
+                self.wfile.write(payload[4096:])
             elif action == "long_error":
                 self.wfile.write(payload)
                 self.wfile.flush()
@@ -116,6 +122,54 @@ class AsyncReadTransportTests(unittest.IsolatedAsyncioTestCase):
         rows = await self.client.batch_hash_multi_get_async(["a", "b", "a"], ["f", "missing", "f"])
         self.assertEqual(rows, [[b"a/f", None, b"a/f"], [b"b/f", None, b"b/f"], [b"a/f", None, b"a/f"]])
         self.assertIsNotNone(self.client._async_read_transport)
+
+    async def test_known_length_buffer_retries_truncated_body(self):
+        self.server.actions[:] = ["partial", "ok"]
+        transport = self.transport()
+        field = "x" * (1024 * 1024)
+        request = _wire.encode_get_request(1, ["a"], [field])
+        raw = await transport.read("/batch_hash_multi_get_protobuf", request, use_body_buffer=True)
+        self.assertEqual(len(self.server.requests), 2)
+        self.assertEqual((transport._requests, transport._bytes), (0, 0))
+        self.assertIs(type(raw), bytearray)
+        copied = _wire.decode_canonical_get_rows(raw, 1)
+        borrowed = _wire.decode_canonical_get_rows(raw, 1, borrow_large=True)
+        expected = [[b"a/" + field.encode()]]
+        self.assertEqual(copied, expected)
+        self.assertEqual(borrowed, expected)
+        self.assertIs(type(copied[0][0]), bytes)
+        self.assertTrue(borrowed[0][0].readonly)
+
+    async def test_cancel_known_length_body_releases_admission(self):
+        self.server.actions[:] = ["pause_body", "ok"]
+        transport = self.transport(max_requests=1)
+        route = "/batch_hash_multi_get_protobuf"
+        field = "x" * (1024 * 1024)
+        request = _wire.encode_get_request(1, ["a"], [field])
+        reading = asyncio.Event()
+        read_body = AsyncReadTransport._read_known_length
+
+        async def observe(response, length):
+            reading.set()
+            return await read_body(response, length)
+
+        try:
+            with mock.patch.object(AsyncReadTransport, "_read_known_length", staticmethod(observe)):
+                pending = asyncio.create_task(transport.read(route, request, use_body_buffer=True))
+                try:
+                    await asyncio.wait_for(reading.wait(), 2)
+                    self.assertTrue(await asyncio.to_thread(self.server.arrived.wait, 2))
+                    self.assertFalse(pending.done())
+                finally:
+                    pending.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await pending
+            self.assertEqual((transport._requests, transport._bytes), (0, 0))
+        finally:
+            self.server.release.set()
+        raw = await transport.read(route, request, use_body_buffer=True)
+        self.assertEqual(_wire.decode_canonical_get_rows(raw, 1), [[b"a/" + field.encode()]])
+        self.assertEqual(len(self.server.requests), 2)
 
     async def test_bounded_chunks_reuse_the_loop_connection(self):
         self.client.max_batch_commands = 1
