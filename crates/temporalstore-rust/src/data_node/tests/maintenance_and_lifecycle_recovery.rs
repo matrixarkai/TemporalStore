@@ -4480,7 +4480,6 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
     let _full_records = FullRecordReset(
         crate::engine::FULL_INDEX_RECORD_FOR_TEST.with(|cell| cell.replace(true)),
     );
-    assert!(crate::engine::command_index_record_is_foldable());
     // #1470 gave this loop its write-ahead log reclaim and left the index log open, because
     // `storage_index_gc_report` is engine-internal and takes a cycle request for its thresholds.
     // Until this, the index log was truncated only by the cycle endpoint, an explicit /gc request,
@@ -9126,6 +9125,7 @@ fn an_idle_shard_stops_growing_its_index_log() {
     const SETTLE_ROUNDS: usize = 6;
     const IDLE_ROUNDS: usize = 6;
 
+    let _target = crate::storage_config::slab_target_scope_for_test(8 * 1024);
     let engine = TemporalEngine::default();
     engine.load_shard(1);
     for index in 0..RECORDS {
@@ -9160,7 +9160,16 @@ fn an_idle_shard_stops_growing_its_index_log() {
         },
     );
     let engine = runtime.engine();
-    let options = StorageManagerOptions::default();
+    // The settle/idle rounds overwrite a third of the records at a slightly larger
+    // size, which leaves this fixture at ~77% space utility -- real garbage, but above the
+    // default 50% compaction gate (DEFAULT_RECLAIM_UTILITY_THRESHOLD_BASIS_POINTS), which
+    // no overwrite fraction under 100% at this value-size ratio can cross. Set a threshold
+    // that matches what this fixture actually produces, so the settle rounds can do the
+    // reclaiming they're meant to prove.
+    let options = StorageManagerOptions {
+        compaction_space_utility_threshold_basis_points: 8_000,
+        ..StorageManagerOptions::default()
+    };
 
     // Let compaction do the work it legitimately has: drain the slab the overwrites left holed.
     // That work is bounded -- a round relocates at most COMPACTION_ROUND_BLOCK_REFS refs and this

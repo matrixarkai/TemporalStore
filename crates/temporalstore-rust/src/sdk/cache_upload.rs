@@ -95,7 +95,7 @@ pub(super) async fn receive(
         return Err(TonicStatus::invalid_argument("missing cache upload offer"));
     };
     let ValidatedOffer { route, mut rows, inline } = validate_offer(offer)?;
-    let upload = crate::wal_proto::observe_cache_upload();
+    let mut upload = crate::wal_proto::observe_cache_upload();
     receive_payloads(&mut stream, &mut rows, inline).await?;
     loop {
         let omitted: Vec<_> = rows.iter().enumerate()
@@ -111,10 +111,11 @@ pub(super) async fn receive(
         }).collect();
         let executor = adapter.executor.clone();
         let request = types::BatchExecuteRequest { shard_id: route.shard_id, commands };
-        let (attempt, omitted) = tokio::task::spawn_blocking(move || {
+        let (attempt, omitted, upload_activity) = tokio::task::spawn_blocking(move || {
             let attempt = executor.commit_cache_upload_sdk(request, route.load_version, omitted.clone());
-            (attempt, omitted)
+            (attempt, omitted, upload)
         }).await.map_err(|_| TonicStatus::internal("cache upload commit failed"))?;
+        upload = upload_activity;
         match attempt {
             CacheUploadCommit::Complete(result) => {
                 drop(upload);

@@ -136,9 +136,6 @@ fn scenario() -> Seen {
             commits_at_first_destroy: crate::snapshot_probe::take_commits_at_first_destroy(),
         };
         assert!(wrong_keys(&engine, 2).is_empty(), "a key changed across the purge");
-        // Make the final async writes durable for the reopen check without relying on the
-        // background flusher. The purge's index commit and destroy were measured above.
-        engine.write_ahead_log_store().flush(1).unwrap();
     }
     let reopened = open(dir.path());
     let wrong = wrong_keys(&reopened, 2);

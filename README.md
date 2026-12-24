@@ -224,6 +224,12 @@ TS_FEAST_UPSTREAM=127.0.0.1:6566 TS_FEAST_GATEWAY_BIND=127.0.0.1:17103 \
   cargo run --locked --release -p temporalstore-feast-gateway
 ```
 
+For repeated event timestamps, use `feast-temporalstore serve` in the Feast
+repository after installing the TemporalStore Feast integration. It runs
+Feast's standard server with a bounded per-response cache for formatted
+timestamps. The HTTP routes, authentication, and JSON schemas follow the
+installed Feast release.
+
 Call the standard Feast paths at the gateway using the usual Feast schema.
 
 ```sh

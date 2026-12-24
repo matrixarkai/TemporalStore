@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Iterator, Mapping
+from ctypes import addressof, c_char
 from hashlib import sha256
 from threading import Lock
 from time import monotonic, sleep

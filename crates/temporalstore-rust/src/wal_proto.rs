@@ -1353,9 +1353,21 @@ pub(crate) fn encode_binary_frame_with_streaming(
         }
         let parts = prepared.parts;
         if indexed {
-            indexed::encode(record, &parts, out, stream_large_records)?;
-            crate::log_framing::frame_binary_body_in_place(COMPRESSED_RAW_PAYLOAD_MARKER, out);
-            return Ok(0);
+            let frame_headroom = if stream_large_records && parts.len >= 8 * 1024 * 1024 {
+                crate::log_framing::MAX_BINARY_HEADER_BYTES + 1
+            } else {
+                0
+            };
+            let body_at = indexed::encode(record, &parts, out, frame_headroom, stream_large_records)?;
+            let start = if body_at == 0 {
+                crate::log_framing::frame_binary_body_in_place(COMPRESSED_RAW_PAYLOAD_MARKER, out);
+                0
+            } else {
+                crate::log_framing::frame_binary_body_with_headroom(
+                    COMPRESSED_RAW_PAYLOAD_MARKER, out, body_at,
+                )
+            };
+            return Ok(start);
         }
         if stream_large_records && parts.len >= 8 * 1024 * 1024
             && record.command.is_none() && !record.staged_blocks.is_empty()
@@ -2559,17 +2571,6 @@ mod tests {
                     ttl_ms: 60_000,
                 })),
             ),
-            // The trap the arm list documents: a zero TTL cannot round-trip through the modelled
-            // form, so it must go verbatim. If the borrowing encoder ever disagreed with
-            // `command_to_proto` about which arm this takes, this case is where it would show.
-            (
-                "string set ex, zero ttl goes verbatim",
-                record_with(Some(Command::StringSetEx {
-                    key: "key".to_string(),
-                    value: vec![1, 2],
-                    ttl_ms: 0,
-                })),
-            ),
             (
                 "hash set",
                 record_with(Some(Command::HashSet {
@@ -2881,6 +2882,31 @@ mod tests {
                 "reserved length disagrees with the message for {label}"
             );
         }
+    }
+
+    /// A zero TTL on `StringSetEx` has no protobuf form (it would read back as a write with no
+    /// expiry, which is not what it means), and the modelled encoder refuses it outright rather
+    /// than writing it some other way -- there is no verbatim/JSON fallback any more. This used
+    /// to be a case in `cases()` that round-tripped through that now-removed fallback; it
+    /// couldn't any more, so it's its own test asserting the refusal directly.
+    #[test]
+    fn a_zero_ttl_string_set_ex_is_refused_not_written_some_other_way() {
+        let record = record_with(Some(Command::StringSetEx {
+            key: "key".to_string(),
+            value: vec![1, 2],
+            ttl_ms: 0,
+        }));
+        let borrowing_error = record_parts(&record)
+            .err()
+            .expect("the borrowing encoder must reject zero TTL");
+        let owned_error = encode(&record).expect_err("the owned encoder must reject zero TTL");
+        let expected = crate::shared_store::command_protobuf_bytes(
+            record.command.as_ref().expect("the record has a command"),
+        )
+        .expect_err("the SDK command encoding must reject zero TTL")
+        .to_string();
+        assert_eq!(borrowing_error, expected);
+        assert_eq!(owned_error, expected);
     }
 
     /// And what it writes still decodes to the record that went in.

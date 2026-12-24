@@ -46,6 +46,7 @@ fn view_rebuild_log_control_state_keeps_its_slot_owned_refs() {
         flag.set(prior);
     });
     let query = || Command::ControlStateQuery {
+        with_detail: false,
         key: "counter".into(),
         start_ms: 0,
         end_ms: 200,
@@ -327,7 +328,7 @@ fn queries() -> Vec<Command> {
             min_confidence: 0.0,
             min_importance: 0.0,
         },
-        Command::ContextQueryIndex {
+        Command::ContextQueryIndex { time_bucket_ms: 0,
             tenant_hash: 7,
             index_name: "source".into(),
             index_value_hash: 9,
@@ -367,7 +368,7 @@ fn event_write(id: u64, at: u64, first_write_only: bool) -> Command {
 }
 
 fn index_write(id: u64, at: u64) -> Command {
-    Command::ContextWriteIndexRef {
+    Command::ContextWriteIndexRef { time_bucket_ms: 0,
         tenant_hash: 7,
         index_name: "source".into(),
         index_value_hash: 9,
@@ -564,7 +565,7 @@ fn view_rebuild_log_empty_base_and_checked_loaders_return_no_state() {
     let dir = tempfile::tempdir().unwrap();
     let source = engine(dir.path(), "cache-source");
     assert!(source.load_index_base_only(1, false).is_none());
-    assert!(source.load_index_checked(1, false).unwrap().is_none());
+    assert!(source.load_index_base(1, false).unwrap().is_none());
 }
 
 #[test]
@@ -604,7 +605,7 @@ fn view_rebuild_log_contexts_survive_base_and_manifest_recovery() {
             );
             execute(
                 &source,
-                Command::ContextWriteIndexRef {
+                Command::ContextWriteIndexRef { time_bucket_ms: 0,
                     tenant_hash: 7,
                     index_name: "source".into(),
                     index_value_hash: 9,

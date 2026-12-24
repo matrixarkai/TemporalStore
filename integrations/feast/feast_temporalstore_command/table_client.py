@@ -198,8 +198,8 @@ class TableFeastClient(TemporalStoreClient):
         return None
 
     def _read_aggregate_windows(self, windows):
-        def commands():
-            for key, kind, start_ms, end_ms, aggregator, count in windows:
+        def commands(group):
+            for key, kind, start_ms, end_ms, aggregator, count in group:
                 command = pb.Command()
                 query = getattr(command, kind)
                 query.key = key
@@ -210,13 +210,102 @@ class TableFeastClient(TemporalStoreClient):
                     query.count = count
                 yield command
 
-        planned = commands()
         if len(windows) == 1 and type(self._table) is _DirectGrpcCommands:
-            return [self._decode_aggregate_value(self._table.execute(next(planned)))]
-        return self._read_aggregate_commands(planned)
+            return [self._decode_aggregate_value(self._table.execute(next(commands(windows))))]
+
+        routed_read = (
+            self._table.routed_shared_feature_aggregate
+            if getattr(type(self._table), "routed_shared_feature_aggregate", None) is not None else None
+        )
+        shared_read = (
+            self._table.shared_feature_aggregate
+            if getattr(type(self._table), "shared_feature_aggregate", None) is not None else None
+        )
+        shared_request = getattr(pb, "SharedFeatureAggregateRequest", None)
+        if (
+            len(windows) > 1 and (shared_read is not None or routed_read is not None)
+            and shared_request is not None
+            and getattr(self._table, "_shared_aggregate_supported", None) is not False
+        ):
+            key, kind, start_ms, end_ms, aggregator, count = windows[0]
+            same_key = all(
+                row[0] == key and row[1] == kind and row[4] == aggregator
+                for row in windows
+            )
+            shared_options = windows[0][1:]
+            same_window = not same_key and all(row[1:] == shared_options for row in windows)
+            can_index = (
+                hasattr(shared_request, "Indexed")
+                and getattr(self._table, "_indexed_aggregate_supported", None) is not False
+                and all(row[1] == kind and row[4] == aggregator for row in windows)
+            )
+            if same_key or same_window or can_index:
+                max_rows = min(4096, self.max_batch_commands)
+                result = []
+                for start in range(0, len(windows), max_rows):
+                    group = windows[start:start + max_rows]
+                    key_chars = len(key) * len(group) if same_key else sum(len(row[0]) for row in group)
+                    # Bound expansion on the server even when a shared key is large.
+                    if 4 * key_chars + 4096 * len(group) > 32 * 1024 * 1024:
+                        result.extend(self._read_aggregate_commands(commands(group)))
+                        continue
+                    request = shared_request(
+                        shard_id=self.shard_id, aggregator=aggregator,
+                        protobuf_values=kind == "feature_proto_agg_query",
+                    )
+                    if "packed_reply" in request.DESCRIPTOR.fields_by_name:
+                        request.packed_reply = True
+                    if same_key:
+                        request.windows.key = key
+                        for _, _, start_at, end_at, _, limit in group:
+                            window = request.windows.windows.add(start_ms=start_at, end_ms=end_at)
+                            if limit is not None:
+                                window.count = limit
+                    elif same_window:
+                        request.keys.keys.extend(row[0] for row in group)
+                        request.keys.window.start_ms = start_ms
+                        request.keys.window.end_ms = end_ms
+                        if count is not None:
+                            request.keys.window.count = count
+                    else:
+                        keys = {}
+                        coordinates = {}
+                        rows = []
+                        for key_at, _, start_at, end_at, _, limit in group:
+                            rows.append(keys.setdefault(key_at, len(keys)))
+                            window = (start_at, end_at, limit)
+                            rows.append(coordinates.setdefault(window, len(coordinates)))
+                        if len(keys) + len(coordinates) >= len(group):
+                            result.extend(self._read_aggregate_commands(commands(group)))
+                            continue
+                        request.indexed.keys.extend(keys)
+                        for start_at, end_at, limit in coordinates:
+                            window = request.indexed.windows.add(start_ms=start_at, end_ms=end_at)
+                            if limit is not None:
+                                window.count = limit
+                        request.indexed.rows.extend(rows)
+                    responses = None
+                    if request.ByteSize() <= self.max_batch_request_bytes:
+                        if routed_read is not None:
+                            response = routed_read(request)
+                            if response is not None:
+                                responses = _validated_aggregate_responses(response, len(group))
+                        else:
+                            responses = shared_read(request, len(group))
+                    if responses is None:
+                        if getattr(self._table, "_shared_aggregate_supported", None) is False:
+                            result.extend(self._read_aggregate_commands(commands(windows[start:])))
+                            break
+                        result.extend(self._read_aggregate_commands(commands(group)))
+                    else:
+                        result.extend(self._decode_aggregate_value(response) for response in responses)
+                return result
+        return self._read_aggregate_commands(commands(windows))
 
     @staticmethod
     def _decode_aggregate_value(response):
+        if type(response) is int:
+            return response
         if not response.status.ok:
             raise TemporalStoreCommandError(response.status.code, response.status.message)
         if response.HasField("values_present") or response.HasField("value_present"):
@@ -700,6 +789,15 @@ class _ProxyGrpcCommands:
         self._table.close()
 
 
+def _validated_aggregate_responses(response, count):
+    values = getattr(response, "aggregate_values", ())
+    if values and response.status.ok:
+        if response.responses or response.HasField("acknowledged_count") or len(values) != count:
+            raise TemporalStoreCommandError("invalid_batch", "invalid packed aggregate values")
+        return values
+    return _validated_batch_responses(response, count)
+
+
 def _validated_batch_responses(response, count, *, acknowledge_only=False):
     if not response.status.ok:
         raise TemporalStoreCommandError(response.status.code, response.status.message)
@@ -733,6 +831,17 @@ class _DirectGrpcCommands:
 
     def batch_execute(self, commands):
         return self._run(commands, acknowledge_only=False)
+
+    def shared_feature_aggregate(self, request, count):
+        read = getattr(self._client, "shared_feature_aggregate", None)
+        response = read(request) if read is not None else None
+        if response is None:
+            if request.WhichOneof("projection") == "indexed":
+                self._indexed_aggregate_supported = False
+            else:
+                self._shared_aggregate_supported = False
+            return None
+        return _validated_aggregate_responses(response, count)
 
     async def batch_project_async(self, commands):
         project_wire = getattr(type(self._client), "batch_project_wire_async", None)
@@ -778,6 +887,27 @@ class _DirectHttpCommands(TemporalStoreClient):
         body = self._batch_body(commands)
         raw = self._request_encoded("/batch_execute_protobuf", body, "application/x-protobuf")
         return _validated_batch_responses(pb.BatchExecuteResponse.FromString(raw), len(commands))
+
+    def shared_feature_aggregate(self, request, count):
+        if getattr(self, "_shared_aggregate_supported", None) is False:
+            return None
+        indexed = request.WhichOneof("projection") == "indexed"
+        if indexed and getattr(self, "_indexed_aggregate_supported", None) is False:
+            return None
+        try:
+            raw = self._request_read_encoded(
+                "/batch_feature_aggregate_protobuf", request.SerializeToString(), "application/x-protobuf"
+            )
+        except TemporalStoreCommandError as error:
+            # Older nodes return a binary bad_request with this message.
+            if indexed and error.code == "http_400" and error.message.endswith("missing projection"):
+                self._indexed_aggregate_supported = False
+                return None
+            if error.code != "http_404":
+                raise
+            self._shared_aggregate_supported = False
+            return None
+        return _validated_aggregate_responses(pb.BatchExecuteResponse.FromString(raw), count)
 
     @staticmethod
     def _hash_batch_fits(count, field_count):

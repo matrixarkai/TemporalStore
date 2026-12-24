@@ -131,6 +131,57 @@ fn async_vectored_batch_and_following_append_replay_after_reopen() {
     let (log_id, sequence) = {
         let store = LocalWriteAheadLogStore::new(dir.path());
         let before = packed_frames::VECTORED_WRITES.with(std::cell::Cell::get);
+        let (record, log_id) = store
+            .append_batch_as_one_record_at(7, Vec::new(), vec![staged], false)
+            .unwrap();
+        assert_eq!(
+            packed_frames::VECTORED_WRITES.with(std::cell::Cell::get),
+            before + 1
+        );
+        store
+            .append_with_sync(
+                7,
+                Command::StringSet {
+                    key: "after-large-batch".into(),
+                    value: vec![1, 2, 3],
+                },
+                false,
+            )
+            .unwrap();
+        (log_id, record.sequence)
+    };
+
+    let reopened = LocalWriteAheadLogStore::new(dir.path());
+    let records = reopened.scan(7, 0, u64::MAX, u64::MAX).unwrap();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].0, log_id);
+    let first = decode_wal_line(&records[0].1).unwrap();
+    assert_eq!(first.sequence, sequence);
+    assert_eq!(first.staged_blocks[0].bytes, expected);
+    let second = decode_wal_line(&records[1].1).unwrap();
+    assert_eq!(second.sequence, sequence + 1);
+    assert!(matches!(
+        second.command,
+        Some(Command::StringSet { key, value })
+            if key == "after-large-batch" && value == [1, 2, 3]
+    ));
+}
+
+
+#[cfg(target_os = "linux")]
+#[test]
+fn async_borrowed_vectored_batch_and_following_append_replay_after_reopen() {
+    let _policy = SegmentPolicy::enter(0);
+    let dir = tempfile::tempdir().unwrap();
+    let expected = payload(9 * 1024 * 1024, 9);
+    let staged = StagedBlock {
+        object_id: 42,
+        element_name: None,
+        bytes: expected.clone().into(),
+    };
+    let (log_id, sequence) = {
+        let store = LocalWriteAheadLogStore::new(dir.path());
+        let before = packed_frames::VECTORED_WRITES.with(std::cell::Cell::get);
         let outcome = WalOutcomeItem {
             kind: "string".into(),
             object_key: "large-batch".into(),

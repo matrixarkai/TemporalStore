@@ -1610,6 +1610,42 @@ pub(super) fn visit_live_block_entries(shard: &ShardState, mut visit: impl FnMut
     }
 }
 
+/// The live blocks relevant to a dump round selecting selected_buckets: a bucket-scoped walk
+/// over those buckets' own nodes, supplemented -- per selected bucket that is ALSO released --
+/// from that one bucket's own tracked released objects (or a bucket-scoped model-map fallback
+/// if the per-bucket object list was not retained). Unlike visit_live_block_entries, this
+/// never walks a bucket outside selected_buckets, so its cost is bounded by the round's own
+/// cap rather than by the whole shard. Falls back to the whole-shard walk when
+/// selected_buckets is empty, matching a bulk/full dump's existing behavior exactly.
+#[track_caller]
+pub(super) fn visit_live_block_entries_for_selected_buckets(
+    shard: &ShardState,
+    selected_buckets: &std::collections::BTreeSet<u32>,
+    mut visit: impl FnMut(LiveBlockEntry),
+) {
+    if selected_buckets.is_empty() {
+        visit_live_block_entries(shard, visit);
+        return;
+    }
+    let selected_vec: Vec<u32> = selected_buckets.iter().copied().collect();
+    let buckets_iter = selected_vec.iter().filter_map(|bucket| {
+        shard.bucket_index.bucket_map.get(bucket).map(|node| (bucket, node))
+    });
+    visit_selected_bucket_nodes_live_block_entries(shard, buckets_iter, &selected_vec, &mut visit);
+    for &bucket in &selected_vec {
+        if !shard.bucket_index.released_buckets.contains(&bucket) {
+            continue;
+        }
+        let entries = match shard.bucket_index.released_bucket_objects.get(&bucket) {
+            Some(objects) => collect_model_live_block_entries_of(shard, bucket, objects),
+            None => collect_model_live_block_entries_in_bucket(shard, bucket),
+        };
+        for entry in entries {
+            visit(entry);
+        }
+    }
+}
+
 /// Mark one object, and its bucket, dirty.
 ///
 /// # IT IS NOT ASYNC-SPECIFIC, WHATEVER ITS OLD NAME SAID
@@ -4030,6 +4066,7 @@ fn assert_scoped_reload_matches_the_shard(
     scoped: &[LiveBlockEntry],
 ) {
     let scoped_visits = LAST_MODEL_WALK_VISITS.with(std::cell::Cell::get);
+    let scoped_entries = bucket_scoped_model_entries();
     let project = |entries: &[LiveBlockEntry]| {
         let mut facts = entries
             .iter()
@@ -4059,6 +4096,7 @@ fn assert_scoped_reload_matches_the_shard(
         "bucket {routing_bucket}: the reload from its own objects differs from a walk of the shard"
     );
     LAST_MODEL_WALK_VISITS.with(|last| last.set(scoped_visits));
+    BUCKET_SCOPED_MODEL_ENTRIES.store(scoped_entries, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Complete an owned checkpoint before memory-only release markers leave its stored form.
@@ -9348,8 +9386,8 @@ fn reconcile_timestamped_series_membership_with_current<K, S>(
 ///
 /// `set_index_serde` and its siblings persist these maps as part of the BASE INDEX, written at
 /// compaction or unload. The bucket index this function's derived view is built from is newer than
-/// that: `fold_index_log_deltas` has already replayed the delta suffix over it by the time the
-/// reconcile runs (`load_index_inner` folds at one statement and reconciles at the next), and
+/// that: the bucket-dump fold has already replayed the dumped suffix over it by the time the
+/// reconcile runs (`load_index_base` folds at one statement and reconciles at the next), and
 /// `fold_delta_block_items` makes the delta authoritative for every key it covers -- "every existing
 /// live block entry for a covered key is removed first ... then the delta's live items are inserted".
 ///

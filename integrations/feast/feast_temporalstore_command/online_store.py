@@ -314,6 +314,24 @@ def _view_projection(view_name: str, features: Tuple[str, ...]):
     return _cached_view_projection.__wrapped__(view_name, features)
 
 
+def _group_projection(views):
+    projection = []
+    indexes = {}
+    layouts = []
+    for view_name, features in views:
+        fields = [_feature_field(view_name, name) for name in features] + [_ts_field(view_name)]
+        positions = []
+        for field in fields:
+            position = indexes.get(field)
+            if position is None:
+                position = len(projection)
+                indexes[field] = position
+                projection.append(field)
+            positions.append(position)
+        layouts.append(positions)
+    return projection, layouts
+
+
 _INT64_ENTITY_VALUE = struct.Struct("<q")
 
 
@@ -332,6 +350,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
 
     _client: Optional[TemporalStoreClient] = None
     _client_signature: Optional[Tuple[Any, ...]] = None
+    _last_group_projection = None
 
     # -- plumbing ------------------------------------------------------------
 
@@ -445,9 +464,11 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         previous = None
         event_nanos = 0
         for values, key in zip(read_rows(keys, [field]), keys):
-            raw = decode_bytes(values[0]) if values else None
+            raw = values[0] if values else None
             if raw is None:
                 continue
+            if type(raw) is not bytes:
+                raw = decode_bytes(raw)
             if raw != previous:
                 stamp = Timestamp.FromString(raw)
                 event_nanos = stamp.seconds * 1_000_000_000 + stamp.nanos
@@ -482,17 +503,19 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             # recurs after a different entity.
             recent = set()
             previous = None
-            for entity, _values, _timestamp, _created in data[:256]:
+            for entity, _values, _timestamp, _created in islice(data, 256):
                 if entity is previous:
                     continue
                 identity = id(entity)
                 if identity in recent:
+                    reuse_history_keys = True
                     break
                 recent.add(identity)
                 previous = entity
             else:
-                recent.clear()
-            if recent:
+                reuse_history_keys = False
+            del recent
+            if reuse_history_keys:
                 history_entities = {}
                 entity_key_hexes = []
                 hash_keys = []
@@ -945,6 +968,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         if not queries:
             return []
         response_indexes = None
+        unique_prefix = 0
         feature_types: Dict[str, Any] = {}
         for feature in table.features:
             feature_types.setdefault(feature.name, feature.dtype)
@@ -965,7 +989,12 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                     command_indexes[identity] = command_index
                     windows.append(identity)
                 elif response_indexes is None:
-                    response_indexes = list(range(position))
+                    if position > 256:
+                        # The prefix is already in request order.
+                        unique_prefix = position
+                        response_indexes = []
+                    else:
+                        response_indexes = list(range(position))
                 if response_indexes is not None:
                     response_indexes.append(command_index)
 
@@ -998,6 +1027,8 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             if len(unique_values) == len(windows):
                 return unique_values
             response_indexes = range(len(windows))
+        elif unique_prefix:
+            response_indexes = chain(range(unique_prefix), response_indexes)
         return [unique_values[index] for index in response_indexes]
 
     def _feature_aggregate_identity(
@@ -1097,28 +1128,36 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                 yield {"kind": "set_add", "key": set_key, "member": member}
             return
 
-        members_by_shard: Dict[Union[int, str], List[bytes]] = {}
+        members_by_shard: Dict[Union[int, str], Union[bytes, List[bytes]]] = {}
         for key in unique_keys:
             member = key.encode("utf-8")
             shard = (self._teardown_shard(member) & shard_mask if use_default_sharding
                      else shard_key(config, view_name, key))
             members = members_by_shard.get(shard)
-            if members is None:
-                members_by_shard[shard] = [member]
-            else:
+            if type(members) is list:
                 members.append(member)
+            elif members is None:
+                members_by_shard[shard] = member
+            else:
+                members_by_shard[shard] = [members, member]
         for shard, members in members_by_shard.items():
             key = f"{prefix}{shard:03x}" if use_default_sharding else shard
+            if type(members) is bytes:
+                yield {"kind": "set_add", "key": key, "member": members}
+                continue
+            count = len(members)
             # Bound the combined command even when entity or view names are large.
             available = config.online_store.max_batch_request_bytes - 128 - 12 * len(key)
             member_budget = 2 * max(map(len, members)) + 8
             limit = max(1, min(_MAX_TRACKING_MEMBERS, available // member_budget))
-            for start in range(0, len(members), limit):
-                group = members[start : start + limit]
-                if len(group) == 1:
-                    yield {"kind": "set_add", "key": key, "member": group[0]}
+            if count <= limit:
+                yield {"kind": "set_add_many", "key": key, "members": members}
+                continue
+            for start in range(0, count, limit):
+                if limit == 1 or start + 1 == count:
+                    yield {"kind": "set_add", "key": key, "member": members[start]}
                 else:
-                    yield {"kind": "set_add_many", "key": key, "members": group}
+                    yield {"kind": "set_add_many", "key": key, "members": members[start : start + limit]}
 
     @staticmethod
     def _teardown_shard(member: bytes) -> int:
@@ -1247,6 +1286,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         first_key = encode(config, previous) if project is None else encode(config, project, previous)
         unique_keys = [first_key]
         response_indexes = None
+        unique_prefix = 0
         if len(entity_keys) > 1:
             index_by_key = {first_key: 0}
             index = 0
@@ -1263,10 +1303,17 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                             response_indexes.append(index)
                         continue
                 if response_indexes is None:
-                    response_indexes = list(range(position))
+                    # Positions before the first duplicate map to themselves.
+                    if position > 256:
+                        unique_prefix = position
+                        response_indexes = []
+                    else:
+                        response_indexes = list(range(position))
                 response_indexes.append(index)
             index_by_key.clear()
 
+        if unique_prefix:
+            return unique_keys, chain(range(unique_prefix), response_indexes)
         return unique_keys, response_indexes
 
     def _decode_online_batch(self, responses, fields, feature_names, *, consume=False, binary=False):
@@ -1426,24 +1473,24 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
 
         for identity, specs in groups.items():
             hash_keys = list(identity)
-            projection: List[str] = []
-            projection_index: Dict[str, int] = {}
-            layouts: List[Tuple[List[str], List[int]]] = []
-            for table, requested_features, *_rest in specs:
-                view_name = self._view_name(table, config)
-                fields = [
-                    _feature_field(view_name, name) for name in requested_features
-                ] + [_ts_field(view_name)]
-                positions = []
-                for field in fields:
-                    position = projection_index.get(field)
-                    if position is None:
-                        position = len(projection)
-                        projection_index[field] = position
-                        projection.append(field)
-                    positions.append(position)
-                layouts.append((requested_features, positions))
-
+            views = [
+                (self._view_name(table, config), features)
+                for table, features, _, _ in specs
+            ]
+            cached = self._last_group_projection
+            signature = tuple((name, tuple(features)) for name, features in views) if len(views) <= 8 else None
+            if signature is not None and cached is not None and signature == cached[0]:
+                projection = list(cached[1])
+                positions = [list(layout) for layout in cached[2]]
+            else:
+                projection, positions = _group_projection(views)
+                # Keep only the most recent bounded layout. Keys and destinations belong
+                # to this request, and callers may mutate the returned lists.
+                if signature is not None and all(_cacheable_view_projection(*view) for view in views):
+                    self._last_group_projection = (
+                        signature, tuple(projection), tuple(map(tuple, positions)),
+                    )
+            layouts = [(spec[1], layout) for spec, layout in zip(specs, positions)]
             yield hash_keys, projection, specs, layouts
 
     @staticmethod

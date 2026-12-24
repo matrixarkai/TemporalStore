@@ -541,6 +541,11 @@ pub(super) struct ShardState {
     /// the same argument `control_state`'s conversion made, so no format stamp is owed.
     pub(super) control_state_changes:
         HashMap<ModelKey, BTreeMap<u64, super::hll::DistinctBucket>>,
+    /// Keys pinned to the exact member-list representation by a write naming `dont_upgrade`.
+    /// Absence means false -- the sketch conversion runs exactly as it always has. A pinned key
+    /// still obeys `DISTINCT_DONT_UPGRADE_CAP`: past it, new members are silently not admitted.
+    #[serde(default)]
+    pub(super) control_state_distinct_dont_upgrade: HashMap<ModelKey, bool>,
     #[serde(default, alias = "control_state_fol")]
     pub(super) control_state_selection: HashMap<ModelKey, ControlStateSelectionValue>,
     // THE THREE u64 LEDGERS ARE DOMAINS OF `side_tables` NOW, behind the same six doors.
@@ -924,6 +929,7 @@ impl ShardState {
             buckets: self.buckets.clone(),
             object_block_layouts: self.object_block_layouts.clone(),
             control_state_changes: self.control_state_changes.clone(),
+            control_state_distinct_dont_upgrade: self.control_state_distinct_dont_upgrade.clone(),
             control_state_selection: self.control_state_selection.clone(),
             rollups: self.rollups.clone(),
             control_coalesce_persist: self.control_coalesce_persist,
@@ -1104,11 +1110,13 @@ pub(super) struct CoreIndex {
     /// test that pins it, which is the first thing in the tree asserting that digest is
     /// order-sensitive at all.
     ///
-    /// ONE RECORD PER KEY, AND THE COMPILER IS WHAT HOLDS THAT -- see #2165. A per-element
-    /// tenant needs `ObjectSlot`'s owned element array, which has no stored form, so the
-    /// only door that fills it demands a tenancy witness whose durable arm is an uninhabited
-    /// type and cannot be spelled: see [`super::object_record::OwnedElementTenancy`], which
-    /// carries the reasoning and the condition for deleting it.
+    /// A PER-ELEMENT TENANT IS NOW REGISTERABLE, NOT REFUSED -- see #2165, where this was once
+    /// held open by an uninhabited witness type. `ObjectSlot`'s owned element array has a stored
+    /// form now (carried under `e` of `ObjectSlotWire`), so a tenant that wants its elements
+    /// durable registers through `OwnedElementTenancy::DurableOnTheWire`; one that re-derives
+    /// them at load still uses `RebuiltAtLoad`. See [`super::object_record::OwnedElementTenancy`]
+    /// for which claim fits a given tenant and why the witness still matters even with both
+    /// arms constructible.
     pub(super) objects: BTreeMap<
         super::storage_bucket_internals::StoredModelKind,
         ObjectRows,
@@ -11741,6 +11749,8 @@ pub(super) fn repack_decoded_btrees(state: &mut ShardState) {
         // immediately after this function and DRAINS it, so packing it is a pass over data that is
         // about to be dropped. The only entry in this list whose absence makes a decode cheaper.
         control_state_selection: _,
+        // A plain `HashMap<ModelKey, bool>` with no B-tree nodes to pack.
+        control_state_distinct_dont_upgrade: _,
         context_dirty_index: _,
         bucket_recency: _,
         // Not deserialized: `#[serde(skip)]`, so a decode leaves it default-empty and there is
@@ -11816,9 +11826,14 @@ pub(super) fn repack_decoded_btrees(state: &mut ShardState) {
     // THE RE-KEY ITSELF IS STILL BYTE-NEUTRAL, as `adopt_canonical_key_allocations_in_hashed`
     // says: with the non-creating accessors below, the two encodes agree byte for byte. It was
     // never the re-key -- it was how the pass reached the table.
-    let _adopted = u64s_mut(side_tables, SideTable::Expiry)
-        .map(|table| adopt_canonical_key_allocations(table, bucket_index))
-        .unwrap_or(0);
+    //
+    // RUN AFTER THE OBJECT-ROW ADOPTIONS BELOW, NOT BEFORE. `adopt_canonical_key_allocations`
+    // asks `CoreIndex::any_shared_object_key`, which checks the String/Feature rows in
+    // `bucket_index.objects` before falling back to the lookup's own door -- so run first, it
+    // would find a key's OWN freshly-decoded row allocation (not yet adopted) and treat that
+    // as canonical, then the String/Feature term immediately below would re-point that same
+    // row at the lookup's true canonical allocation, leaving expiry pointed at a holder that
+    // is no longer the one every other holder shares.
     REPACK_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut _adopted_hashed = 0usize;
     // THE STRING ROWS ARE IN `objects` NOW, under the String kind, so this pass reaches them
@@ -11849,6 +11864,9 @@ pub(super) fn repack_decoded_btrees(state: &mut ShardState) {
         _adopted_hashed +=
             adopt_canonical_key_allocations_in_object_rows(table, &bucket_index.object_block_lookup);
     }
+    let _adopted = u64s_mut(side_tables, SideTable::Expiry)
+        .map(|table| adopt_canonical_key_allocations(table, bucket_index))
+        .unwrap_or(0);
     // Pack existing flat tables without creating absent kinds or changing String filing.
     for table in bucket_index.objects.values_mut().filter_map(ObjectRows::flat_mut) {
         repack_btree_map(table);
@@ -13521,6 +13539,7 @@ impl ShardState {
         // it. Nothing failed while it owned that copy, because the characters are equal either
         // way and a clone-based byte probe cannot see a duplicate.
         moved |= adopt_key_in(&mut self.control_state_changes, object_key, &canonical);
+        moved |= adopt_key_in(&mut self.control_state_distinct_dont_upgrade, object_key, &canonical);
         if moved {
             CONTEXT_EVENT_ADOPT_MOVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
