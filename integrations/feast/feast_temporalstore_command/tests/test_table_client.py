@@ -283,6 +283,39 @@ class TableFeastClientTest(unittest.TestCase):
         self.assertTrue(write.args[1][0].HasField("feature_append"))
         self.assertFalse(read.kwargs["acknowledge_only"])
 
+    def test_direct_grpc_uses_shared_rows_for_three_timestamped_fields(self):
+        from feast_temporalstore_command.table_client import DirectGrpcFeastClient
+        from temporalstore_sdk.cache_wire import HashWrite
+
+        pb = temporalstore_sdk.commands
+        with patch("feast_temporalstore_command.table_client.CommandClient") as connect:
+            rpc = connect.return_value
+            rpc.batch_execute.return_value = pb.BatchExecuteResponse(
+                status=pb.Status(ok=True),
+                responses=[
+                    pb.CommandResponse(status=pb.Status(ok=True), integer=1),
+                    pb.CommandResponse(status=pb.Status(ok=True), integer=0),
+                ],
+            )
+            client = DirectGrpcFeastClient("localhost", 17202, 9, 4)
+            self.addCleanup(client.close)
+            fields = ("_ts", "first", "second")
+            rows = [("a", 4, 5, [b"ts", b"x", b""]), ("b", 3, 0, [b"old", b"y", b"z"])]
+            self.assertEqual(client.batch_hash_timestamp_set(fields, "_ts", rows, ttl_ms=0), (1, 1))
+        shard, commands = rpc.batch_execute.call_args.args
+        self.assertEqual(shard, 9)
+        self.assertEqual(commands, [
+            HashWrite(
+                fields,
+                pb.HashBatchTimestampRow(
+                    key=key, timestamp_seconds=seconds, timestamp_nanos=nanos, values=values,
+                ),
+                0,
+                "_ts",
+            )
+            for key, seconds, nanos, values in rows
+        ])
+
     def test_prepared_history_validates_before_dispatch_and_keeps_command_order(self):
         from feast.protos.feast.types.Value_pb2 import Value
 

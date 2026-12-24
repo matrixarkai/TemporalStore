@@ -68,6 +68,9 @@ its transport in `online_store`. The default is `grpc`. For direct HTTP, set
 `transport: http`, `port: 17102`, and the datanode's `shard_id`.
 Both transports use protobuf for reads, writes, history, aggregates and teardown.
 Metadata-routed and proxy-routed tables use gRPC.
+Direct gRPC timestamp-conditioned writes can share the field list across rows,
+including feature views with only one or two features. Older datanodes continue
+to use the SDK's expanded-command fallback.
 
 Applications can call Feast's public HTTP API through the
 [TemporalStore Feast gateway](../../../README.md#serve-feasts-http-api-through-temporalstore).
