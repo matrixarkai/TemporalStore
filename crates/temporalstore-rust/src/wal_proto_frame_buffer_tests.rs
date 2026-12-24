@@ -51,9 +51,11 @@ fn streamed_binary_frame_round_trips_multiple_large_staged_records() {
     let mut output = Vec::new();
     for (blocks, length) in [(16, 1024 * 1024), (4, 4 * 1024 * 1024)] {
         let input = record(blocks, length, true);
-        encode_binary_frame_with_streaming(&input, &mut output, true).unwrap();
-        assert!(output.len() < blocks * length);
-        assert_eq!(crate::wal::decode_wal_line(&output).unwrap(), input);
+        let start = encode_binary_frame_with_streaming(&input, &mut output, true).unwrap();
+        assert!(start > 0, "expected a streamed frame with reserved headroom");
+        let frame = &output[start..];
+        assert!(frame.len() < blocks * length);
+        assert_eq!(crate::wal::decode_wal_line(frame).unwrap(), input);
     }
 }
 

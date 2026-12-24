@@ -1208,6 +1208,7 @@ fn compress_staged_record(
     record: &WriteAheadLogRecord,
     parts: &RecordParts<'_>,
     out: &mut Vec<u8>,
+    body_at: usize,
 ) -> Result<bool, String> {
     use zstd::zstd_safe::{zstd_sys::ZSTD_EndDirective, CParameter, InBuffer, OutBuffer, ResetDirective};
 
@@ -1223,7 +1224,7 @@ fn compress_staged_record(
         context.reset(ResetDirective::SessionOnly).map_err(error)?;
         context.set_parameter(CParameter::CompressionLevel(COMPRESSION_LEVEL)).map_err(error)?;
         context.set_pledged_src_size(Some(parts.len as u64)).map_err(error)?;
-        let mut output = OutBuffer::around(out);
+        let mut output = OutBuffer::around_pos(out, body_at);
         let mut push = |bytes: &[u8], end: ZSTD_EndDirective| -> Result<(), String> {
             let mut input = InBuffer { src: bytes, pos: 0 };
             loop {
@@ -1247,7 +1248,7 @@ fn compress_staged_record(
             push(&block.bytes, ZSTD_EndDirective::ZSTD_e_continue)?;
         }
         push(&[], ZSTD_EndDirective::ZSTD_e_end)?;
-        Ok(output.pos() < parts.len)
+        Ok(output.pos() - body_at < parts.len)
     })
 }
 
@@ -1256,14 +1257,14 @@ pub(crate) fn encode_binary_frame_into(
     record: &WriteAheadLogRecord,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
-    encode_binary_frame_with_streaming(record, out, false)
+    encode_binary_frame_with_streaming(record, out, false).map(|_| ())
 }
 
 pub(crate) fn encode_binary_frame_with_streaming(
     record: &WriteAheadLogRecord,
     out: &mut Vec<u8>,
     stream_large_records: bool,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     out.clear();
     let result = crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::LogRecord, || {
         let prepared = prepare(record)?;
@@ -1276,21 +1277,24 @@ pub(crate) fn encode_binary_frame_with_streaming(
         {
             return crate::log_framing::encode_framed_into(
                 prepared.payload_len(), |out| prepared.put(record, out), out,
-            ).map_err(|err| err.to_string())?;
+            ).map_err(|err| err.to_string())?.map(|_| 0);
         }
         let parts = prepared.parts;
         if indexed {
             indexed::encode(record, &parts, out)?;
             crate::log_framing::frame_binary_body_in_place(COMPRESSED_RAW_PAYLOAD_MARKER, out);
-            return Ok(());
+            return Ok(0);
         }
         if stream_large_records && parts.len >= 8 * 1024 * 1024
             && record.command.is_none() && !record.staged_blocks.is_empty()
         {
-            if compress_staged_record(record, &parts, out).unwrap_or(false) {
-                crate::log_framing::frame_binary_body_in_place(COMPRESSED_RAW_PAYLOAD_MARKER, out);
+            let body_at = crate::log_framing::MAX_BINARY_HEADER_BYTES + 1;
+            if compress_staged_record(record, &parts, out, body_at).unwrap_or(false) {
+                let start = crate::log_framing::frame_binary_body_with_headroom(
+                    COMPRESSED_RAW_PAYLOAD_MARKER, out, body_at,
+                );
                 crate::durability_metrics::record_scan("wal_stream_compressed", 1);
-                return Ok(());
+                return Ok(start);
             }
             out.clear();
         }
@@ -1317,7 +1321,7 @@ pub(crate) fn encode_binary_frame_with_streaming(
             if scratch.capacity() > MAX_ENCODE_SCRATCH_BYTES {
                 *scratch = Vec::new();
             }
-            result
+            result.map(|_| 0)
         })
     });
     if result.is_err() {
