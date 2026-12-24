@@ -22,10 +22,10 @@ pub(crate) fn take_member(
     value: &mut serde_json::Value,
     name: &str,
 ) -> Option<serde_json::Value> {
-    value
-        .get_mut(name)
-        .map(serde_json::Value::take)
-        .filter(|member| !member.is_null())
+    // No null filtering here: `.get(name).cloned()` yields `Some(Null)` for a member that is
+    // present and null, and two call sites below depend on telling that apart from absent. The
+    // sites that want null treated as absent keep their own filter.
+    value.get_mut(name).map(serde_json::Value::take)
 }
 
 /// Decodes a JSON array of byte values into the string it stands for.
@@ -62,30 +62,24 @@ pub(crate) fn response_hash_entries_to_strings(
     };
     let mut pairs = Vec::with_capacity(entries.len());
     for entry in entries {
-        let mut entry = match entry {
+        let entry = match entry {
             serde_json::Value::Array(entry) => entry,
             _ => continue,
         };
-        if entry.len() < 2 {
-            continue;
-        }
-        // Back to front, so neither removal shifts the other.
-        let value = entry.remove(1);
-        let field = match entry.remove(0) {
-            serde_json::Value::String(field) => field,
+        let mut parts = entry.into_iter();
+        let field = match parts.next() {
+            Some(serde_json::Value::String(field)) => field,
             _ => continue,
         };
+        let Some(value) = parts.next() else { continue };
         pairs.push((field, json_byte_array_to_string(value)));
     }
     pairs
 }
 
-pub(crate) fn response_feature_points(response: serde_json::Value) -> Result<Vec<FeaturePoint>> {
+pub(crate) fn response_feature_points(mut response: serde_json::Value) -> Result<Vec<FeaturePoint>> {
     serde_json::from_value(
-        response
-            .get("points")
-            .cloned()
-            .unwrap_or_else(|| serde_json::json!([])),
+        take_member(&mut response, "points").unwrap_or_else(|| serde_json::json!([])),
     )
     .map_err(json_error)
 }
@@ -197,6 +191,47 @@ mod response_decode_equivalence {
                 })
                 .collect()
         }
+    }
+
+    /// Taking a member answers what cloning it answered.
+    ///
+    /// Every decode path lifts its payload through this now, so it has to agree with
+    /// `.get(name).cloned()` on every shape -- including a member that is PRESENT AND NULL,
+    /// which two call sites tell apart from absent. It also has to leave the source usable,
+    /// since the envelope is read for its status before the payload is lifted out.
+    #[test]
+    fn taking_a_member_answers_what_cloning_it_answered() {
+        let shapes = vec![
+            serde_json::json!({"response": {"value": [104]}}),
+            serde_json::json!({"response": null}),
+            serde_json::json!({"other": 1}),
+            serde_json::json!({}),
+            serde_json::json!({"response": []}),
+            serde_json::json!({"response": "text"}),
+            // Not an object: both forms answer None.
+            serde_json::json!([1, 2]),
+            serde_json::json!(null),
+            serde_json::json!(7),
+        ];
+        for shape in shapes {
+            let cloned = shape.get("response").cloned();
+            let mut taken_from = shape.clone();
+            let taken = take_member(&mut taken_from, "response");
+            assert_eq!(taken, cloned, "take disagreed with clone for {shape}");
+        }
+
+        // The member is left as Null rather than removed, so the rest of the envelope still
+        // reads normally after the payload has been lifted out.
+        let mut envelope = serde_json::json!({"status": {"ok": true}, "response": {"a": 1}});
+        let payload = take_member(&mut envelope, "response").expect("the payload is there");
+        assert_eq!(payload, serde_json::json!({"a": 1}));
+        assert_eq!(envelope["status"]["ok"], serde_json::json!(true));
+        assert!(envelope["response"].is_null(), "the member should be left null");
+        assert_eq!(
+            take_member(&mut envelope, "response"),
+            Some(serde_json::Value::Null),
+            "a second take answers what a clone of the now-null member would"
+        );
     }
 
     /// A byte array decodes to the string it always decoded to.

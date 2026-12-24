@@ -2,7 +2,7 @@
 // Copyright 2026 MatrixArkAI
 
 use crate::proxy_client::ProxyClient;
-use crate::proxy_helpers::json_byte_array_to_string;
+use crate::proxy_helpers::{json_byte_array_to_string, take_member};
 use crate::Result;
 
 #[cfg(feature = "proxy")]
@@ -21,12 +21,9 @@ impl ProxyClient {
 
     pub fn hget(&self, key: &str, field: &str) -> Result<String> {
         let body = self.proxy_service_body(key, &[("field", serde_json::json!(field))]);
-        let response = self.proxy_service_execute("/ProxyService/HGet", body)?;
+        let mut response = self.proxy_service_execute("/ProxyService/HGet", body)?;
         Ok(json_byte_array_to_string(
-            response
-                .get("value")
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!([])),
+            take_member(&mut response, "value").unwrap_or_else(|| serde_json::json!([])),
         ))
     }
 
@@ -42,7 +39,7 @@ impl ProxyClient {
 
     pub fn hmget(&self, key: &str, fields: &[&str]) -> Result<Vec<Option<String>>> {
         let body = self.proxy_service_body(key, &[("fields", serde_json::json!(fields))]);
-        let response = self.proxy_service_execute("/ProxyService/HMGet", body)?;
+        let mut response = self.proxy_service_execute("/ProxyService/HMGet", body)?;
         let raw_values = response
             .get("values")
             .and_then(|value| value.as_array())
@@ -73,7 +70,7 @@ impl ProxyClient {
 
     pub fn hgetall(&self, key: &str) -> Result<Vec<(String, String)>> {
         let body = self.proxy_service_body(key, &[]);
-        let response = self.proxy_service_execute("/ProxyService/HGetAll", body)?;
+        let mut response = self.proxy_service_execute("/ProxyService/HGetAll", body)?;
         let entries = response
             .get("entries")
             .and_then(|value| value.as_array())
@@ -96,7 +93,7 @@ impl ProxyClient {
 
     pub fn hlen(&self, key: &str) -> Result<u64> {
         let body = self.proxy_service_body(key, &[]);
-        let response = self.proxy_service_execute("/ProxyService/HLen", body)?;
+        let mut response = self.proxy_service_execute("/ProxyService/HLen", body)?;
         Ok(response
             .get("value")
             .and_then(|value| value.as_u64())

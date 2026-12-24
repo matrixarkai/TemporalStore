@@ -2,7 +2,7 @@
 // Copyright 2026 MatrixArkAI
 
 use crate::proxy_client::ProxyClient;
-use crate::proxy_helpers::json_error;
+use crate::proxy_helpers::{json_error, take_member};
 use crate::{FeatureFilter, Result, SequenceFeatureRow};
 
 #[cfg(feature = "proxy")]
@@ -43,11 +43,9 @@ impl ProxyClient {
                 ("filters", serde_json::json!(encoded_filters)),
             ],
         );
-        let data = self.proxy_service_execute("/ProxyService/SequenceQuery", body)?;
+        let mut data = self.proxy_service_execute("/ProxyService/SequenceQuery", body)?;
         serde_json::from_value(
-            data.get("rows")
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!([])),
+            take_member(&mut data, "rows").unwrap_or_else(|| serde_json::json!([])),
         )
         .map_err(json_error)
     }

@@ -31,10 +31,10 @@ impl ProxyClient {
         path: &str,
         body: serde_json::Value,
     ) -> Result<serde_json::Value> {
-        let response = self.proxy_service_request(path, body)?;
-        Ok(response
-            .get("response")
-            .cloned()
+        let mut response = self.proxy_service_request(path, body)?;
+        // Taken, not cloned: `response` is dropped on return, and this member is the whole
+        // payload. Every call on this client goes through here.
+        Ok(crate::proxy_helpers::take_member(&mut response, "response")
             .unwrap_or_else(|| serde_json::json!({})))
     }
 
