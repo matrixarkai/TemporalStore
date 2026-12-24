@@ -13,6 +13,7 @@ from temporalstore.v1.temporalstore_pb2_grpc import (
 )
 
 from temporalstore_sdk import DeleteCommand, HashRead, MetadataError, Shard, TableClient, TableTopology, commands, decode_values
+from temporalstore_sdk.cache_wire import _wide_hash_write
 from temporalstore_sdk.client import CommandClient
 
 
@@ -21,6 +22,17 @@ def get(key):
 
 
 class TableClientTest(unittest.TestCase):
+    def test_wide_hash_write_uses_the_encoder_for_three_mib_batches(self):
+        small = commands.HashBatchSetRow(key="driver", values=[bytes(16)] * 12)
+        wide = commands.HashBatchSetRow(key="driver", values=[bytes(4096)] * 12)
+        self.assertFalse(_wide_hash_write([small] * 64))
+        self.assertFalse(_wide_hash_write([wide] * 63))
+        self.assertTrue(_wide_hash_write([wide] * 64))
+        larger = commands.HashBatchSetRow(key="driver", values=[bytes(8192)] * 12)
+        self.assertTrue(_wide_hash_write([small] * 8 + [larger] * 48 + [small] * 8))
+        self.assertFalse(_wide_hash_write([small] * 32 + [larger] + [small] * 31))
+        self.assertFalse(_wide_hash_write([larger] + [small] * 63))
+
     def test_shared_aggregate_routes_same_shard_and_falls_back_on_stale_route(self):
         first = Shard(73, "a", (), 17, "a")
         second = Shard(74, "b", (), 18, "b")
@@ -224,6 +236,13 @@ class TableClientTest(unittest.TestCase):
             })
 
     def test_shared_hash_writes_keep_ttl_and_fall_back_only_before_dispatch(self):
+        self._check_shared_hash_write_transport()
+
+    def test_raw_shared_hash_writes_keep_ttl_and_fall_back_only_before_dispatch(self):
+        with patch("temporalstore_sdk.client._wide_hash_write", return_value=True):
+            self._check_shared_hash_write_transport()
+
+    def _check_shared_hash_write_transport(self):
         compact_calls = []
         timestamp_calls = []
         legacy_calls = []

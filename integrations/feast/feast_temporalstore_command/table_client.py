@@ -15,7 +15,9 @@ from temporalstore_sdk import (
     decode_value, decode_values,
 )
 
-from temporalstore_sdk.cache_wire import HashRead, HashWrite, WrappedHashField, encode_cache_batch
+from temporalstore_sdk.cache_wire import (
+    HashRead, HashWrite, WrappedHashField, _shared_hash_write_parts, _wide_hash_write, encode_cache_batch,
+)
 
 from . import _wire
 from .client import TemporalStoreClient, TemporalStoreCommandError, _BinaryProjectionRows, _required_binary
@@ -873,6 +875,16 @@ class DirectGrpcFeastClient(TableFeastClient):
         self._table.close()
 
 
+def _http_hash_write_body(request_type, rows, **fields):
+    if not _wide_hash_write(rows):
+        return request_type(rows=rows, **fields).SerializeToString()
+
+    body = bytearray()
+    for part in _shared_hash_write_parts(request_type, rows, fields):
+        body.extend(part)
+    return body
+
+
 class _DirectHttpCommands(TemporalStoreClient):
     def _batch_body(self, commands):
         commands = [
@@ -948,10 +960,10 @@ class _DirectHttpCommands(TemporalStoreClient):
                     and command.fields == first.fields and command.ttl_ms == first.ttl_ms
                     for command in commands)
         ):
-            body = pb.HashBatchSetRequest(
+            body = _http_hash_write_body(
+                pb.HashBatchSetRequest, [command.row for command in commands],
                 shard_id=self.shard_id, fields=first.fields, ttl_ms=first.ttl_ms,
-                rows=[command.row for command in commands],
-            ).SerializeToString()
+            )
             if self._write_outcome(
                 "/batch_hash_multi_set_protobuf", body, pb.BatchWriteOutcome,
                 "_shared_field_write_supported", count,
@@ -972,10 +984,11 @@ class _DirectHttpCommands(TemporalStoreClient):
         if (self._conditional_shared_field_write_supported is False
                 and (not interleaved or self._interleaved_conditional_write_supported is False)):
             return None
-        body = pb.HashBatchTimestampRequest(
+        body = _http_hash_write_body(
+            pb.HashBatchTimestampRequest, [command.row for command in commands],
             shard_id=self.shard_id, fields=first.fields, timestamp_field=first.timestamp_field,
-            ttl_ms=first.ttl_ms, rows=[command.row for command in commands],
-        ).SerializeToString()
+            ttl_ms=first.ttl_ms,
+        )
         if interleaved and self._interleaved_conditional_write_supported is not False:
             outcome = self._write_outcome(
                 "/batch_hash_timestamp_set_interleaved_protobuf", body, pb.BatchConditionalOutcome,

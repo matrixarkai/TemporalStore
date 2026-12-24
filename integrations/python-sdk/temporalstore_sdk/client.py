@@ -12,7 +12,11 @@ from temporalstore.v1 import temporalstore_pb2 as pb
 from .native_cache_read import NativeCacheRead
 from .cache_upload import NegotiatedCacheUpload
 from .cache_load_wire import LoadBatch, copy_string_chunks, decode_load_batch
-from .cache_wire import BatchCommand, CacheInsert, DeleteCommand, HashRead, HashWrite, WrappedHashField, encode_cache_batch, encode_cache_chunks, encode_wrapped_hash_write
+from .cache_wire import (
+    BatchCommand, CacheInsert, DeleteCommand, HashRead, HashWrite, WrappedHashField,
+    _shared_hash_write_parts, _wide_hash_write, encode_cache_batch, encode_cache_chunks,
+    encode_wrapped_hash_write,
+)
 from temporalstore.v1.temporalstore_pb2_grpc import TemporalStoreServiceStub
 
 
@@ -99,6 +103,7 @@ class CommandClient:
         self._service = TemporalStoreServiceStub(self._channel)
         self._timeout = timeout_seconds
         self._raw_batch = {}
+        self._raw_shared_write = {}
         self._string_chunk_read = None
         self._string_chunk_read_supported = hasattr(pb, "StringReadChunk")
         self._stream_cache_inserts = None
@@ -399,10 +404,23 @@ class CommandClient:
             for command in commands
         ):
             return None, None
-        request = request_type(
-            shard_id=shard_id, fields=first.fields, ttl_ms=first.ttl_ms,
-            load_version=load_version, rows=[command.row for command in commands], **options,
-        )
+        rows = [command.row for command in commands]
+        fields = dict(shard_id=shard_id, fields=first.fields, ttl_ms=first.ttl_ms,
+                      load_version=load_version, **options)
+        if _wide_hash_write(rows):
+            raw_call = self._raw_shared_write.get(method)
+            if raw_call is None:
+                service = pb.DESCRIPTOR.services_by_name["TemporalStoreService"]
+                endpoint = "BatchHashMultiSet" if timestamp_field is None else "BatchHashTimestampSet"
+                raw_call = self._channel.unary_unary(
+                    f"/{service.full_name}/{endpoint}",
+                    response_deserializer=pb.BatchExecuteResponse.FromString,
+                )
+                self._raw_shared_write[method] = raw_call
+            call = raw_call
+            request = b"".join(_shared_hash_write_parts(request_type, rows, fields))
+        else:
+            request = request_type(rows=rows, **fields)
         return (method, call, "expanded hash write metadata is too large"), request
 
     def batch_execute(

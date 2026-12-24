@@ -11,9 +11,70 @@ from google.protobuf.timestamp_pb2 import Timestamp
 from feast.protos.feast.serving.ServingService_pb2 import FieldStatus, GetOnlineFeaturesResponse
 from feast.protos.feast.types.Value_pb2 import Value as ValueProto
 
+from ._wire import _varint
 from .client import _BinaryProjectionRows, decode_bytes
 
 _END_OF_PROJECTION = object()
+_BATCHED_VALUE_ROWS = 256
+_MAX_CACHED_TIMESTAMPS = 32
+_VALUE_WIRE_BUDGET = 32 * 1024
+_VALUE_DIRECT_PARSE_MIN_BYTES = 1024
+_VALUE_FIELD_TAG = _varint(
+    (GetOnlineFeaturesResponse.FeatureVector.DESCRIPTOR.fields_by_name["values"].number << 3) | 2
+)
+
+
+_EMPTY_VALUE_FIELD = _VALUE_FIELD_TAG + b"\x00"
+
+
+def _append_empty_values(vector, count, fallback):
+    if fallback is not None:
+        vector.values.extend(fallback)
+        return
+
+    # A zero-length embedded message is an explicit empty value in this column.
+    entries_per_buffer = _VALUE_WIRE_BUDGET // len(_EMPTY_VALUE_FIELD)
+    full, remainder = divmod(count, entries_per_buffer)
+    if full:
+        wire = _EMPTY_VALUE_FIELD * entries_per_buffer
+        for _ in range(full):
+            vector.MergeFromString(wire)
+    if remainder:
+        vector.MergeFromString(_EMPTY_VALUE_FIELD * remainder)
+
+
+def _append_batched_values(vector, rows, position):
+    # Parse repeated values together without allocating a Python message for
+    # each cell. Large cells still use the in-place message parser.
+    wire = bytearray()
+    header_budget = len(_VALUE_FIELD_TAG) + 5
+    max_batched_cell = min(_VALUE_DIRECT_PARSE_MIN_BYTES - 1, _VALUE_WIRE_BUDGET - header_budget)
+    empty_field_length = len(_EMPTY_VALUE_FIELD)
+    for row in rows:
+        encoded = row[position] if row is not None else None
+        if not encoded:
+            if len(wire) + empty_field_length > _VALUE_WIRE_BUDGET:
+                vector.MergeFromString(wire)
+                wire.clear()
+            wire.extend(_EMPTY_VALUE_FIELD)
+            continue
+        length = len(encoded)
+        direct = length > max_batched_cell
+        if direct or len(wire) + header_budget + length > _VALUE_WIRE_BUDGET:
+            if wire:
+                vector.MergeFromString(wire)
+                wire.clear()
+            if direct:
+                vector.values.add().ParseFromString(encoded)
+                continue
+        wire.extend(_VALUE_FIELD_TAG)
+        if length < 128:
+            wire.append(length)
+        else:
+            wire.extend(_varint(length))
+        wire.extend(encoded)
+    if wire:
+        vector.MergeFromString(wire)
 
 
 _VALUE_FIELD = GetOnlineFeaturesResponse.FeatureVector.DESCRIPTOR.fields_by_name["values"].number
@@ -166,6 +227,8 @@ def _projected_response_builder(
     start_names = len(metadata.feature_names.val)
     start_versions = len(versions) if versions is not None else 0
     had_metadata = response.HasField("metadata")
+    batch_values = output_len >= _BATCHED_VALUE_ROWS
+    stamp_cache = {} if batch_values else None
     try:
         if stream_columns:
             columns = []
@@ -207,16 +270,22 @@ def _projected_response_builder(
             stamp = values[positions[-1] if stream_uses_positions else stamp_position]
             if stamp:
                 if stamp != previous_stamp:
-                    timestamp = Timestamp.FromString(stamp)
-                    # Keep datetime validation and microsecond normalization.
-                    timestamp.ToDatetime()
-                    timestamp.DiscardUnknownFields()
-                    timestamp.nanos -= timestamp.nanos % 1000
-                    previous_stamp, previous_timestamp = stamp, timestamp
-                    previous_status = (
-                        FieldStatus.OUTSIDE_MAX_AGE if cutoff is not None and timestamp.seconds < cutoff
-                        else present_status
-                    )
+                    cached = stamp_cache.get(stamp) if stamp_cache is not None else None
+                    if cached is None:
+                        timestamp = Timestamp.FromString(stamp)
+                        # Validate protobuf bounds without constructing a datetime.
+                        timestamp.ToMicroseconds()
+                        timestamp.DiscardUnknownFields()
+                        timestamp.nanos -= timestamp.nanos % 1000
+                        status = (
+                            FieldStatus.OUTSIDE_MAX_AGE if cutoff is not None and timestamp.seconds < cutoff
+                            else present_status
+                        )
+                        if stamp_cache is not None and len(stamp_cache) < _MAX_CACHED_TIMESTAMPS:
+                            stamp_cache[stamp] = timestamp, status
+                    else:
+                        timestamp, status = cached
+                    previous_stamp, previous_timestamp, previous_status = stamp, timestamp, status
                 else:
                     timestamp = previous_timestamp
                 status = previous_status
@@ -255,7 +324,9 @@ def _projected_response_builder(
 
         outside_max_age_rows = statuses.count(FieldStatus.OUTSIDE_MAX_AGE) if cutoff is not None else 0
         has_values = present_rows != 0
-        null_values = [ValueProto()] * output_len if not has_values or len(last_feature) != len(feature_names) else None
+        null_values = None
+        if not stream_columns and not batch_values and (not has_values or len(last_feature) != len(feature_names)):
+            null_values = [ValueProto()] * output_len
         missing_statuses = [FieldStatus.NOT_FOUND] * output_len if len(last_feature) != len(feature_names) else None
         # Amortize shared timestamp/status setup across wider projections.
         template = GetOnlineFeaturesResponse.FeatureVector(
@@ -279,11 +350,15 @@ def _projected_response_builder(
                 else:
                     vector.CopyFrom(metadata_template)
             if not stream_columns and active and has_values:
-                _append_projected_values(
-                    vector, value_slots, value_positions[feature_index], pack_small=output_len >= 64,
-                )
+                value_position = value_positions[feature_index]
+                if batch_values:
+                    _append_batched_values(vector, value_slots, value_position)
+                else:
+                    _append_projected_values(
+                        vector, value_slots, value_position, pack_small=output_len >= 64,
+                    )
             elif not stream_columns:
-                vector.values.extend(null_values)
+                _append_empty_values(vector, output_len, null_values)
             if template is None:
                 vector.statuses.extend(statuses if active else missing_statuses)
                 vector.event_timestamps.extend(timestamp_slots)

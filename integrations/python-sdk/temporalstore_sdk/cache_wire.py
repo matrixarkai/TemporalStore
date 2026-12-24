@@ -116,6 +116,36 @@ def _length_field(number: int, length: int) -> bytes:
     return _varint((number << 3) | 2) + _varint(length)
 
 
+def _wide_hash_write(rows) -> bool:
+    if not rows:
+        return False
+    count = len(rows)
+    threshold = 3 * 1024 * 1024
+    sampled = (rows[0].ByteSize(), rows[count // 2].ByteSize(), rows[-1].ByteSize())
+    if min(sampled) * count >= threshold:
+        return True
+    if max(sampled) * count < threshold:
+        return False
+    # The samples disagree. Size the batch so that a single wide row cannot
+    # make an otherwise small request take the large-body path.
+    return sum(row.ByteSize() for row in rows) >= threshold
+
+
+def _shared_hash_write_parts(request_type, rows, fields):
+    """Serialize rows without copying them into a second protobuf message."""
+    descriptors = request_type.DESCRIPTOR.fields_by_name
+    row_number = descriptors["rows"].number
+    prefix = {name: value for name, value in fields.items() if descriptors[name].number < row_number}
+    suffix = {name: value for name, value in fields.items() if descriptors[name].number > row_number}
+    yield request_type(**prefix).SerializeToString()
+    for row in rows:
+        encoded = row.SerializeToString()
+        yield _length_field(row_number, len(encoded))
+        yield encoded
+    if suffix:
+        yield request_type(**suffix).SerializeToString()
+
+
 def encode_cache_batch(
     shard_id: int, commands: Iterable[BatchCommand], load_version: int | None,
 ) -> bytes:
