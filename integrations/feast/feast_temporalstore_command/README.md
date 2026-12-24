@@ -146,6 +146,10 @@ Avoiding a temporary datetime during validation then reduced median latency
 for that distinct-timestamp workload by 3–5% over HTTP and 2–3% over gRPC
 relative to the cache-only version. Peak Python allocation was flat.
 
+The TemporalStore Feast serving wrapper uses faster RFC 3339 timestamp formatting
+on response-cache misses with Feast 0.67.0. The installed formatter handles other
+Feast releases and dates before year 1000, preserving the HTTP response schema.
+
 Ordered streamed projections assemble small values in bounded 4 KiB column frames,
 avoiding a Python protobuf wrapper lookup and parser call for each cell. Reordered
 or repeated destinations use indexed slots when needed; large values retain their

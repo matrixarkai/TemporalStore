@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from importlib.metadata import version
 from unittest.mock import patch
+
+from google.protobuf.timestamp_pb2 import Timestamp
 
 try:
     from feast import feature_server, feature_server_utils
@@ -10,7 +13,7 @@ try:
 except ImportError:
     feature_server = None
 
-from feast_temporalstore_command.serving import cached_feast_timestamps
+from feast_temporalstore_command.serving import _format_feast_067_timestamp, cached_feast_timestamps
 
 
 @unittest.skipUnless(
@@ -19,6 +22,19 @@ from feast_temporalstore_command.serving import cached_feast_timestamps
     "Feast HTTP converter is unavailable",
 )
 class ServingTimestampTest(unittest.TestCase):
+    def test_isoformat_preserves_stock_precision_and_calendar_boundaries(self):
+        if version("feast") != "0.67.0":
+            self.skipTest("The fast formatter is selected for Feast 0.67.0")
+        stock = feature_server_utils._timestamp_to_str
+        for seconds in (-62_135_596_800, -30_610_224_000, -1, 0, 1, 253_402_300_799):
+            for nanos in (0, 1, 1_000, 1_000_000, 123_456_789, 999_999_999):
+                with self.subTest(seconds=seconds, nanos=nanos):
+                    stamp = Timestamp(seconds=seconds, nanos=nanos)
+                    self.assertEqual(
+                        _format_feast_067_timestamp(seconds, nanos, stamp, stock),
+                        stock(stamp),
+                    )
+
     @staticmethod
     def response(seconds):
         response = GetOnlineFeaturesResponse()
@@ -38,6 +54,12 @@ class ServingTimestampTest(unittest.TestCase):
         inputs = [self.response(1_700_000_000 + i) for i in range(4)]
         original = feature_server.convert_response_to_dict
         expected = [JSONResponse(original(response)).body for response in inputs]
+        with cached_feast_timestamps():
+            self.assertEqual(
+                [JSONResponse(feature_server.convert_response_to_dict(response)).body
+                 for response in inputs],
+                expected,
+            )
 
         with patch.object(feature_server_utils, "_timestamp_to_str",
                           wraps=feature_server_utils._timestamp_to_str) as format_timestamp:
