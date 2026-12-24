@@ -13,7 +13,10 @@ import temporalstore.v1.{
   BatchExecuteRequest,
   Command,
   CommandResponse,
+  HashMultiGet,
+  ProxyHashBatchGetRequest,
   ProxyServiceGrpc,
+  ProxyStreamEvent,
   ProxyStreamRequest
 }
 
@@ -140,6 +143,10 @@ trait TemporalStoreClient extends AutoCloseable {
     * Fails the future if the call itself is refused or the reply is malformed.
     */
   def execute(table: TableRef, commands: Seq[Command]): Future[Seq[CommandResponse]]
+
+  /** Read a shared field projection, preserving key order and duplicate keys. */
+  def readHashProjection(table: TableRef, keys: Seq[String], fields: Seq[String]): Future[Seq[CommandResponse]] =
+    execute(table, keys.map(key => Command(kind = Command.Kind.HashMultiGet(HashMultiGet(key = key, fields = fields)))))
 }
 
 /** gRPC client for `temporalstore.v1.ProxyService`. The proxy derives the owning shard of every
@@ -154,6 +161,29 @@ final class GrpcTemporalStoreClient(config: TemporalStoreConfig)(implicit ec: Ex
     NettyChannelBuilder.forTarget(config.proxyTarget).usePlaintext().maxInboundMessageSize(64 * 1024 * 1024).build()
 
   private val stub = ProxyServiceGrpc.stub(channel)
+  @volatile private var projectionSupported = true
+
+  override def readHashProjection(
+      table: TableRef,
+      keys: Seq[String],
+      fields: Seq[String]
+  ): Future[Seq[CommandResponse]] = {
+    if (keys.isEmpty) return Future.successful(Seq.empty)
+    if (!projectionSupported) return super.readHashProjection(table, keys, fields)
+    val request = ProxyHashBatchGetRequest(
+      namespaceName = table.namespace,
+      tableName = table.table,
+      keys = keys,
+      fields = fields
+    )
+    stub.withDeadlineAfter(config.timeoutMillis, TimeUnit.MILLISECONDS).proxyBatchHashMultiGet(request)
+      .map(event => decodeBatch(table, keys.size, event))
+      .recoverWith {
+        case error if io.grpc.Status.fromThrowable(error).getCode == io.grpc.Status.Code.UNIMPLEMENTED =>
+          projectionSupported = false
+          super.readHashProjection(table, keys, fields)
+      }
+  }
 
   override def execute(table: TableRef, commands: Seq[Command]): Future[Seq[CommandResponse]] = {
     if (commands.isEmpty) return Future.successful(Seq.empty)
@@ -162,29 +192,32 @@ final class GrpcTemporalStoreClient(config: TemporalStoreConfig)(implicit ec: Ex
       namespaceName = table.namespace,
       tableName = table.table
     )
-    stub.withDeadlineAfter(config.timeoutMillis, TimeUnit.MILLISECONDS).proxyExecute(request).map { event =>
-      val status = event.status
-      if (!status.exists(_.ok)) {
-        val text = status.map(s => s"${s.code}: ${s.message}").getOrElse("no status")
-        val message = s"proxy refused batch on ${table.namespace}/${table.table}: $text"
-        if (text.contains("table not found")) throw new TableNotFoundException(message)
-        throw new TemporalStoreException(message)
-      }
-      val batch = event.batchExecute.getOrElse(
-        throw new TemporalStoreException("proxy reply carried no batch_execute payload")
-      )
-      val inner = batch.status
-      if (inner.exists(!_.ok))
-        throw new TemporalStoreException(
-          s"data node refused batch on ${table.namespace}/${table.table}: " +
-            inner.map(s => s"${s.code}: ${s.message}").getOrElse("")
-        )
-      if (batch.responses.size != commands.size)
-        throw new TemporalStoreException(
-          s"proxy returned ${batch.responses.size} responses for ${commands.size} commands"
-        )
-      batch.responses
+    stub.withDeadlineAfter(config.timeoutMillis, TimeUnit.MILLISECONDS).proxyExecute(request)
+      .map(event => decodeBatch(table, commands.size, event))
+  }
+
+  private def decodeBatch(table: TableRef, expected: Int, event: ProxyStreamEvent): Seq[CommandResponse] = {
+    val status = event.status
+    if (!status.exists(_.ok)) {
+      val text = status.map(s => s"${s.code}: ${s.message}").getOrElse("no status")
+      val message = s"proxy refused batch on ${table.namespace}/${table.table}: $text"
+      if (text.contains("table not found")) throw new TableNotFoundException(message)
+      throw new TemporalStoreException(message)
     }
+    val batch = event.batchExecute.getOrElse(
+      throw new TemporalStoreException("proxy reply carried no batch_execute payload")
+    )
+    val inner = batch.status
+    if (inner.exists(!_.ok))
+      throw new TemporalStoreException(
+        s"data node refused batch on ${table.namespace}/${table.table}: " +
+          inner.map(s => s"${s.code}: ${s.message}").getOrElse("")
+      )
+    if (batch.responses.size != expected)
+      throw new TemporalStoreException(
+        s"proxy returned ${batch.responses.size} responses for $expected commands"
+      )
+    batch.responses
   }
 
   override def close(): Unit = {
