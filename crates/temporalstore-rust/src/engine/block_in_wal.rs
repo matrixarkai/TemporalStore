@@ -226,6 +226,10 @@ pub(super) fn take_staged() -> Vec<StagedBlock> {
     STAGED.with(|staged| std::mem::take(&mut *staged.borrow_mut()))
 }
 
+pub(super) fn staged_block_count() -> usize {
+    STAGED.with(|staged| staged.borrow().len())
+}
+
 /// (shard, object id) -> the log holding that block, where in it, and the WAL sequence of the
 /// record carrying it.
 ///

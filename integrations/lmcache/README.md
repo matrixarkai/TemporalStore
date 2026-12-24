@@ -169,6 +169,11 @@ For tensor payloads, measure compression before setting
 `TS_BLOCK_STORE_COMPRESSION_ENABLED=false` on dedicated nodes. These flags
 apply to the cache, WAL, and block store respectively.
 
+Set `TS_WAL_DEFER_STRING_PAYLOAD=1` on an async datanode to defer copying
+large insert-if-absent string values until the WAL needs a command record.
+Data-only records reuse the payload already staged by the engine. The
+setting is off by default and applies to values of at least 1 MiB.
+
 A direct gRPC cache write can send up to 16 MiB of chunk payload in one
 batch to the owning shard, with up to 64 KiB reserved for command framing.
 The SDK resolves the table and shard placement through TemporalStore metadata.
