@@ -317,6 +317,32 @@ class TableClient:
             for row in ordered
         ])
 
+    def read_string_chunks_into(self, commands, destinations, *, grouped=False):
+        """Read into caller-owned buffers when all keys have the same shard."""
+        deadline = monotonic() + self._timeout
+        topology = self._current_topology(deadline)
+        shard = self._shard_for_command(topology, commands[0])
+        if any(self._shard_for_command(topology, command) != shard for command in islice(commands, 1, None)):
+            return None
+        try:
+            return self._channel_for(shard, deadline).read_string_chunks_into(
+                shard.shard_id, commands, destinations, load_version=shard.load_version,
+                timeout_seconds=_remaining_batch_timeout(deadline), grouped=grouped,
+            )
+        except RaftPrimaryUnavailable:
+            self._invalidate_route(topology)
+            return None
+        except grpc.RpcError as error:
+            if error.code() != grpc.StatusCode.UNAVAILABLE:
+                raise
+            self._invalidate_route(topology)
+            return None
+        except MetadataError as error:
+            if error.code not in _READ_ROUTE_ERRORS:
+                raise
+            self._invalidate_route(topology)
+            return None
+
     def execute(self, command: pb.Command) -> pb.ExecuteResponse:
         is_read = command.WhichOneof("kind") in _PARALLEL_READ_KINDS
         deadline = monotonic() + self._timeout if is_read else None
