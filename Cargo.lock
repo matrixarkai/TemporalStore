@@ -2050,6 +2050,7 @@ dependencies = [
  "fastcdc",
  "futures-util",
  "hex",
+ "http-body",
  "libc",
  "libloading",
  "matrixcache",
