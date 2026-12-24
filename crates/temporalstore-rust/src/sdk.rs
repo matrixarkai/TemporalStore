@@ -5,6 +5,9 @@ pub mod v1 {
     tonic::include_proto!("temporalstore.v1");
 }
 
+pub(crate) use batch_response_codec::BatchResponseCodec;
+mod batch_response_codec;
+
 use std::sync::Arc;
 
 use tonic::{Request, Response, Status as TonicStatus};
@@ -16,6 +19,18 @@ use crate::{ClientError, TableOptions, TemporalStoreClient};
 
 pub trait TemporalStoreSdkExecutor: Send + Sync + 'static {
     fn execute_sdk(&self, request: types::ExecuteRequest) -> types::ExecuteResponse;
+
+    fn batch_read_strings_sdk(
+        &self,
+        request: types::BatchExecuteRequest,
+        load_version: Option<u64>,
+    ) -> (types::BatchExecuteResponse, Vec<(usize, bytes::Bytes)>) {
+        let result = match load_version {
+            Some(version) => self.batch_execute_checked_sdk(request, version),
+            None => self.batch_execute_sdk(request),
+        };
+        (result, Vec::new())
+    }
 
     fn execute_checked_sdk(
         &self,
@@ -477,6 +492,45 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
             None
         };
         Ok(Response::new(reply.unwrap_or_else(|| types_batch_response_to_sdk(response))))
+    }
+
+    async fn batch_read_strings(
+        &self,
+        request: Request<v1::BatchExecuteRequest>,
+    ) -> Result<Response<v1::RetainedStringBatchResponse>, TonicStatus> {
+        let request = request.into_inner();
+        let load_version = request.load_version;
+        let request = sdk_batch_request_to_types(request)?;
+        if !request.commands.iter().all(|command| matches!(command, types::Command::StringGet { .. })) {
+            return Err(TonicStatus::invalid_argument("expected string reads"));
+        }
+        let executor = Arc::clone(&self.executor);
+        let (response, retained) = tokio::task::spawn_blocking(move || {
+            executor.batch_read_strings_sdk(request, load_version)
+        }).await.map_err(|_| TonicStatus::internal("batch execution failed"))?;
+        let mut retained = retained.into_iter().peekable();
+        let responses = response.responses.into_iter().enumerate().map(|(index, row)| {
+            let value = if retained.peek().is_some_and(|(position, _)| *position == index) {
+                retained.next().map(|(_, value)| value)
+            } else if let types::CommandResponse::Bytes { value } = row.response {
+                value.map(bytes::Bytes::from)
+            } else {
+                return v1::RetainedStringResponse {
+                    status: Some(types_status_to_sdk(row.status)),
+                    ..Default::default()
+                };
+            };
+            v1::RetainedStringResponse {
+                status: Some(types_status_to_sdk(row.status)),
+                value_present: Some(value.is_some()),
+                result_kind: v1::CommandResultKind::Bytes as i32,
+                value: value.unwrap_or_default(),
+            }
+        }).collect();
+        Ok(Response::new(v1::RetainedStringBatchResponse {
+            status: Some(types_status_to_sdk(response.status)),
+            responses,
+        }))
     }
 
     async fn batch_hash_multi_get(
