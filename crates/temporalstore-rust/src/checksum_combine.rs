@@ -7,13 +7,9 @@ type Operator = [u32; 32];
 
 const fn apply(operator: &Operator, mut value: u32) -> u32 {
     let mut result = 0;
-    let mut bit = 0;
     while value != 0 {
-        if value & 1 != 0 {
-            result ^= operator[bit];
-        }
-        value >>= 1;
-        bit += 1;
+        result ^= operator[value.trailing_zeros() as usize];
+        value &= value - 1;
     }
     result
 }
