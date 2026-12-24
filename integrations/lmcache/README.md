@@ -169,16 +169,6 @@ For tensor payloads, measure compression before setting
 `TS_BLOCK_STORE_COMPRESSION_ENABLED=false` on dedicated nodes. These flags
 apply to the cache, WAL, and block store respectively.
 
-Set `TS_WAL_DEFER_STRING_PAYLOAD=1` on an async datanode to defer copying
-large insert-if-absent string values until the WAL needs a command record.
-Data-only records reuse the payload already staged by the engine. The
-setting is off by default and applies to values of at least 1 MiB.
-
-Linux datanodes with a local WAL write eligible large async data-only frames
-directly from staged payload buffers by default. Set `KV_WAL_BORROWED_WRITE=0`
-to disable this path. It uses the existing WAL format. With WAL compression
-enabled, compressible batches still use the compressed frame encoder.
-
 Set `TS_WAL_STREAM_LARGE_RECORDS=1` on the datanode to compress eligible
 async data-only WAL records of at least 8 MiB from their staged value buffers.
 This avoids assembling a second uncompressed record before compression. The

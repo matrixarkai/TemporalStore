@@ -36,7 +36,7 @@ fn block(object_id: u64, name: Option<&str>) -> StagedBlock {
     StagedBlock {
         object_id,
         element_name: name.map(Arc::from),
-        bytes: vec![1; 16].into(),
+        bytes: vec![1; 16],
     }
 }
 

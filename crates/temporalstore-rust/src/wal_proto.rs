@@ -1265,13 +1265,11 @@ fn compress_staged_record(
     );
     let mut header = Vec::new();
     parts.put_header(record, &mut header)?;
-    let mut encode = |context: &mut zstd::zstd_safe::CCtx<'static>, workers| {
+    STREAMING_COMPRESSOR.with(|cell| {
+        let mut context = cell.borrow_mut();
         let error = |code| zstd::zstd_safe::get_error_name(code).to_string();
         context.reset(ResetDirective::SessionOnly).map_err(error)?;
         context.set_parameter(CParameter::CompressionLevel(COMPRESSION_LEVEL)).map_err(error)?;
-        if workers != 0 {
-            context.set_parameter(CParameter::NbWorkers(workers)).map_err(error)?;
-        }
         context.set_pledged_src_size(Some(parts.len as u64)).map_err(error)?;
         let mut output = OutBuffer::around_pos(out, body_at);
         let mut push = |bytes: &[u8], end: ZSTD_EndDirective| -> Result<(), String> {
@@ -1298,30 +1296,7 @@ fn compress_staged_record(
         }
         push(&[], ZSTD_EndDirective::ZSTD_e_end)?;
         Ok(output.pos() - body_at < parts.len)
-    };
-
-    if stream_parallel_compression_enabled() {
-        use std::sync::atomic::Ordering::Relaxed;
-        use std::sync::{Mutex, OnceLock};
-        use zstd::zstd_safe::CCtx;
-
-        static SHARED_COMPRESSOR: OnceLock<Mutex<CCtx<'static>>> = OnceLock::new();
-        const STREAM_COMPRESSION_WORKERS: u32 = 4;
-        match ACTIVE_CACHE_UPLOADS.load(Relaxed) {
-            1 => {
-                let shared = SHARED_COMPRESSOR.get_or_init(|| Mutex::new(CCtx::create()));
-                // A competing write can always continue on its own thread.
-                if let Ok(mut context) = shared.try_lock() {
-                    let result = encode(&mut context, STREAM_COMPRESSION_WORKERS);
-                    crate::durability_metrics::record_scan("wal_stream_parallel_compression", 1);
-                    return result;
-                }
-            }
-            0 => {}
-            _ => crate::durability_metrics::record_scan("wal_stream_compression_upload_overlap", 1),
-        }
-    }
-    STREAMING_COMPRESSOR.with(|cell| encode(&mut cell.borrow_mut(), 0))
+    })
 }
 
 /// Encode a complete binary frame while retaining the caller's output allocation.
@@ -1358,7 +1333,7 @@ pub(crate) fn encode_binary_frame_with_streaming(
             } else {
                 0
             };
-            let body_at = indexed::encode(record, &parts, out, frame_headroom, stream_large_records)?;
+            let body_at = indexed::encode(record, &parts, out, frame_headroom)?;
             let start = if body_at == 0 {
                 crate::log_framing::frame_binary_body_in_place(COMPRESSED_RAW_PAYLOAD_MARKER, out);
                 0
@@ -1435,7 +1410,7 @@ impl BorrowedBinaryFrame<'_> {
                 .windows(2)
                 .zip(self.blocks)
                 .flat_map(|(offsets, block)| {
-                    [&self.metadata[offsets[0]..offsets[1]], block.bytes.as_ref()]
+                    [&self.metadata[offsets[0]..offsets[1]], block.bytes.as_slice()]
                 }),
         )
     }
@@ -1739,7 +1714,7 @@ fn staged_blocks_from_proto(blocks: Vec<v1::WalStagedBlock>, implied: Option<u64
         object_id: block.object_id.or(implied).unwrap_or_default(),
         // An absent name denotes the whole object, not an unnamed container element.
         element_name: block.element_name.map(std::sync::Arc::from),
-        bytes: block.block.into(),
+        bytes: block.block,
     }).collect()
 }
 
@@ -1956,7 +1931,7 @@ mod tests {
                         block,
                         implied_staged_object_id(record),
                     ),
-                    block: block.bytes.to_vec(),
+                    block: block.bytes.clone(),
                     routing_bucket: None,
                     element_name: block.element_name.as_deref().map(str::to_string),
                 })
@@ -2465,7 +2440,7 @@ mod tests {
         with_blocks.staged_blocks = vec![StagedBlock {
             object_id: 900,
             element_name: None,
-            bytes: vec![7; 4096].into(),
+            bytes: vec![7; 4096],
         }];
         let mut with_outcomes = record_with(Some(Command::StringSet {
             key: "o".to_string(),
@@ -2512,12 +2487,12 @@ mod tests {
             StagedBlock {
                 object_id: 10,
                 element_name: None,
-                bytes: vec![1; 4096].into(),
+                bytes: vec![1; 4096],
             },
             StagedBlock {
                 object_id: 11,
                 element_name: None,
-                bytes: Vec::new().into(),
+                bytes: Vec::new(),
             },
         ];
         let mut zeroed = record_with(Some(Command::StringSet {
@@ -2677,7 +2652,7 @@ mod tests {
         record.staged_blocks = vec![crate::wal::StagedBlock {
             object_id: 0x1234_5678_9ABC_DEF0,
             element_name: None,
-            bytes: bytes.into(),
+            bytes,
         }];
 
         let encoded = encode(&record).expect("encode");
@@ -2770,7 +2745,7 @@ mod tests {
         record.staged_blocks = vec![crate::wal::StagedBlock {
             object_id: derivable,
             element_name: None,
-            bytes: vec![3; 64].into(),
+            bytes: vec![3; 64],
         }];
 
         let encoded = encode(&record).expect("encode");
@@ -2817,7 +2792,7 @@ mod tests {
         record.staged_blocks = vec![crate::wal::StagedBlock {
             object_id: 0x1234_5678_9ABC_DEF0,
             element_name: None,
-            bytes: vec![3; 64].into(),
+            bytes: vec![3; 64],
         }];
 
         let encoded = encode(&record).expect("encode");
@@ -2852,12 +2827,12 @@ mod tests {
             crate::wal::StagedBlock {
                 object_id: 11,
                 element_name: None,
-                bytes: vec![1; 8].into(),
+                bytes: vec![1; 8],
             },
             crate::wal::StagedBlock {
                 object_id: 22,
                 element_name: None,
-                bytes: vec![2; 8].into(),
+                bytes: vec![2; 8],
             },
         ];
         let back = decode(&encode(&record).expect("encode")).expect("decode");
