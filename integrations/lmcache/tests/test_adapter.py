@@ -1289,6 +1289,10 @@ class AdapterTest(unittest.TestCase):
         ))
         client.read_string_chunks_into.assert_not_called()
 
+        from temporalstore_sdk.cache_load_wire import nonoverlapping_destinations
+
+        self.assertTrue(nonoverlapping_destinations((backing[:64], backing[64:])))
+
         other = Key("different")
         inputs = [(key, memoryview(bytearray(3))), (other, memoryview(bytearray(3))),
                   (key, memoryview(bytearray(2)))]

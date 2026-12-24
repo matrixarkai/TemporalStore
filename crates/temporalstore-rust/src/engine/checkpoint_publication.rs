@@ -186,7 +186,7 @@ impl CheckpointPublications {
     pub(super) fn publish_dump_frontier<T>(
         &self, completed: &CheckpointPublication,
         write: impl FnOnce() -> io::Result<(T, Option<CatalogIndexGc>)>,
-    ) -> io::Result<Option<T>> {
+    ) -> io::Result<Option<(T, CheckpointPublication)>> {
         if !completed.is_completed_for_captured_owner() { return Ok(None); }
         let Some(revision) = completed.revision.checked_add(1) else {
             return Err(io::Error::other("checkpoint revision exhausted"));
@@ -195,7 +195,8 @@ impl CheckpointPublications {
             shard_id: completed.shard_id, state: Arc::clone(&completed.state), revision,
             published_successfully: AtomicBool::new(false),
         };
-        self.publish_with_catalog_prefix(&next, write)
+        let result = self.publish_with_catalog_prefix(&next, write)?;
+        Ok(result.map(|value| (value, next)))
     }
 
     /// This caller publishes no base/manifest namespace change. Keep the

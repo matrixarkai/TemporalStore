@@ -82,6 +82,75 @@ fn a_commit_request_does_not_create_an_owner_or_schedule_a_durable_prefix() {
 }
 
 #[test]
+fn both_wal_commit_policies_preserve_a_real_served_root_takeover() {
+    use crate::served_storage::{create_dir_all, serve_root_from_object_store_batched,
+        stop_serving_root, ServedRootOwnershipLost};
+
+    struct StopRoots([std::path::PathBuf; 2]);
+    impl Drop for StopRoots {
+        fn drop(&mut self) {
+            for root in &self.0 {
+                stop_serving_root(root);
+            }
+        }
+    }
+
+    struct ClearSyncHook;
+    impl Drop for ClearSyncHook {
+        fn drop(&mut self) {
+            BEFORE_GROUP_COMMIT_SYNC.with(|slot| { slot.borrow_mut().take(); });
+        }
+    }
+
+    for buffered in [false, true] {
+        with_group_write_config_for_test(buffered, 512 << 10, || {
+            let dir = tempfile::tempdir().unwrap();
+            let old_root = dir.path().join("old");
+            let new_root = dir.path().join("new");
+            let backend = crate::served_storage::tests::matrixobject();
+            let _roots = StopRoots([old_root.clone(), new_root.clone()]);
+            serve_root_from_object_store_batched(&old_root, backend.clone(), "wal/").unwrap();
+            let store = LocalWriteAheadLogStore::new(old_root.clone());
+            store.disable_background_flush_for_test();
+            let durable = store.append_with_sync(1, command("already durable"), true).unwrap();
+            let pending = store.append_with_sync(1, command("must not certify"), false).unwrap();
+            assert!(pending.sequence > durable.sequence);
+            assert_eq!(store.durable_sequence_for_test(1), durable.sequence);
+            let target = new_root.clone();
+            let _reset = ClearSyncHook;
+            BEFORE_GROUP_COMMIT_SYNC.with(|slot| {
+                assert!(slot.borrow().is_none());
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    serve_root_from_object_store_batched(&target, backend, "wal/").unwrap();
+                    let cause = create_dir_all(old_root.join("obsolete-writer")).unwrap_err();
+                    assert!(matches!(
+                        cause.get_ref().and_then(|error| error.downcast_ref::<ServedRootOwnershipLost>()),
+                        Some(ServedRootOwnershipLost::DirectoryCas(_))
+                    ));
+                }));
+            });
+            let error = store.commit_barrier(1, pending.sequence).unwrap_err();
+            assert!(BEFORE_GROUP_COMMIT_SYNC.with(|slot| slot.borrow().is_none()));
+            let WriteAheadLogError::Io(error) = error else {
+                panic!("buffered={buffered}: the commit barrier did not preserve the I/O error");
+            };
+            assert!(matches!(
+                error.get_ref().and_then(|cause| cause.downcast_ref::<ServedRootOwnershipLost>()),
+                Some(ServedRootOwnershipLost::PreviouslyObserved)
+            ), "buffered={buffered}: {error}");
+            assert_eq!(store.durable_sequence_for_test(1), durable.sequence);
+            drop(store);
+            let reopened = LocalWriteAheadLogStore::new(new_root);
+            let (records, truncated) = reopened.scan_decoded(1, 0, u64::MAX, u64::MAX).unwrap();
+            assert!(!truncated);
+            let (_, first) = records.first().expect("the acknowledged prefix must reopen");
+            assert_eq!(first.sequence, durable.sequence);
+            assert_eq!(first.command, Some(command("already durable")));
+        });
+    }
+}
+
+#[test]
 fn a_commit_request_does_not_wait_for_a_busy_coordinator() {
     let root = tempfile::tempdir().unwrap();
     let store = LocalWriteAheadLogStore::new(root.path());

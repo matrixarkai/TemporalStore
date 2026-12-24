@@ -68,9 +68,22 @@ fn recover_and_print(root: PathBuf) {
 }
 
 fn corrupt_first_block_slab(root: PathBuf) {
-    let slab_path = root
-        .join("blocks")
-        .join("block_segment_00000000000000000000.seg");
+    // NAMED FROM THE DIRECTORY, NOT A HARDCODED SLAB ID: the lowest slab id present is "the
+    // first block slab" the harness means, whatever id slabs start counting from. A literal
+    // "...0000.seg" assumed slab 0 was always the first one, and silently stopped finding
+    // anything the day slab ids started at 1 instead.
+    let blocks_dir = root.join("blocks");
+    let slab_path = fs::read_dir(&blocks_dir)
+        .expect("blocks directory should exist before corruption")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("block_segment_") && name.ends_with(".seg"))
+        })
+        .min()
+        .expect("at least one block segment should exist before corruption");
     let mut file = fs::OpenOptions::new()
         .read(true)
         .write(true)

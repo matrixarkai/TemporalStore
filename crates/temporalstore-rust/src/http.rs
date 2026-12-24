@@ -20,6 +20,15 @@ mod pooled_deadline_tests;
 /// connection parks here between requests; if nothing arrives for this long the
 /// server reaps the connection (the client transparently reconnects).
 const SERVER_KEEPALIVE_IDLE_MS: u64 = 120_000;
+/// The longest request head (request line and headers) the server reads before giving up on a
+/// peer that has not finished it.
+pub const MAX_REQUEST_HEAD_BYTES: usize = 64 * 1024;
+/// The largest body the buffered path will take. A request names its own length in a header; the
+/// body used to be reserved at that length before one byte of it had arrived. Bodies that really
+/// are larger go through a streaming handler, which never holds the whole of one.
+pub const MAX_BUFFERED_REQUEST_BODY_BYTES: usize = 128 * 1024 * 1024;
+/// A body's storage grows with the bytes that have arrived, up to this much reserved ahead.
+const BODY_RESERVE_AHEAD_BYTES: usize = 1024 * 1024;
 /// Max idle client sockets pooled per destination address, per thread.
 const CLIENT_POOL_MAX_PER_ADDR: usize = 8;
 
@@ -213,17 +222,6 @@ impl<'a> StreamTransfer<'a> {
         self.stream.write_all(header.as_bytes())
     }
 
-    /// Send an already encoded protobuf reply with a gathered header/body write.
-    pub fn send_protobuf_response(&mut self, status: u16, body: &[u8]) -> Result<(), HttpError> {
-        write_buffered_response_to(
-            &mut *self.stream,
-            status,
-            body,
-            self.keep_alive && status == 200,
-            true,
-        )
-    }
-
     /// Write a slice of the response body straight to the socket.
     pub fn write_chunk(&mut self, buf: &[u8]) -> std::io::Result<()> {
         self.stream.write_all(buf)
@@ -280,7 +278,7 @@ impl<'a> StreamTransfer<'a> {
     /// the streaming handler declines; taking `self` by value releases the socket
     /// borrow so the caller can write the buffered response.
     fn into_buffered_body(self) -> Result<Vec<u8>, HttpError> {
-        let mut body = Vec::with_capacity(self.content_length);
+        let mut body = Vec::with_capacity(self.content_length.min(BODY_RESERVE_AHEAD_BYTES));
         body.extend_from_slice(&self.prebuffered[self.prebuffered_pos..]);
         let mut chunk = [0u8; 8192];
         while body.len() < self.content_length {
@@ -565,6 +563,18 @@ fn handle_stream(
             StreamAction::Declined => {
                 // Fall back to the buffered handler: assemble the full body, run
                 // the handler, write the coalesced header+body response.
+                if head.content_length > MAX_BUFFERED_REQUEST_BODY_BYTES {
+                    // Refuse on the header, before reading or reserving any of the body. The
+                    // unread body leaves the connection unusable, so it is closed after the reply.
+                    drop(transfer);
+                    let refusal = serde_json::to_vec(&crate::types::Status::error(
+                        "payload_too_large",
+                        "request body exceeds maximum size",
+                    ))
+                    .unwrap_or_default();
+                    write_buffered_response(&mut stream, 413, &refusal, false, false)?;
+                    return Ok(());
+                }
                 let body = transfer.into_buffered_body()?;
                 let protobuf_route = head.path.ends_with(crate::hash_lane_wire::ROUTE_SUFFIX);
                 let request = HttpRequest {
@@ -601,8 +611,8 @@ fn write_buffered_response(
 }
 
 /// `protobuf` is the route's claim, not a guess from the body: a protobuf message can begin with
-/// any byte, so the first byte settles nothing. The generic buffered dispatcher claims protobuf
-/// only on success; an explicit streaming route can also encode protobuf errors.
+/// any byte, so the first byte settles nothing. Only a successful reply carries the claim, since
+/// a refusal is a JSON `Status` whatever the route was.
 fn write_buffered_response_to<W: Write>(
     writer: &mut W,
     status: u16,
@@ -678,6 +688,11 @@ fn read_request_head(stream: &mut TcpStream) -> Result<Option<(Vec<u8>, Vec<u8>)
                     let body_prefix = buffer[header_end..].to_vec();
                     buffer.truncate(header_end);
                     return Ok(Some((buffer, body_prefix)));
+                }
+                if buffer.len() > MAX_REQUEST_HEAD_BYTES {
+                    return Err(HttpError::BadResponse(
+                        "request head exceeds maximum size".to_string(),
+                    ));
                 }
             }
             Err(err) if buffer.is_empty() && is_idle_timeout(&err) => {
@@ -1277,6 +1292,71 @@ fn parse_response_header(response: &[u8]) -> Result<(usize, usize), HttpError> {
 
 #[cfg(test)]
 mod tests {
+    // THE REQUEST INTAKE IS BOUNDED: a head that never ends and a body length that is only a claim.
+    fn serve_one(
+        handler: impl Fn(HttpRequest) -> (u16, Vec<u8>) + Send + 'static,
+    ) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = handle_stream(stream, &|_head, _transfer| StreamAction::Declined, &handler);
+        });
+        (addr, server)
+    }
+
+    #[test]
+    fn a_body_length_beyond_the_bound_is_refused_on_the_header_alone() {
+        let (addr, server) = serve_one(|_request| panic!("a refused request must not reach the handler"));
+        let mut client = TcpStream::connect(&addr).unwrap();
+        client
+            .write_all(b"POST /execute HTTP/1.1\r\nContent-Length: 4000000000\r\n\r\n")
+            .unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).unwrap();
+        let reply = String::from_utf8_lossy(&reply);
+        assert!(reply.starts_with("HTTP/1.1 413"), "{reply}");
+        assert!(reply.contains("payload_too_large"), "{reply}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_request_head_that_never_ends_is_dropped_at_the_head_bound() {
+        let (addr, server) = serve_one(|_request| panic!("an unfinished head must not reach the handler"));
+        let mut client = TcpStream::connect(&addr).unwrap();
+        let junk = vec![b'a'; 1024];
+        let mut sent = 0usize;
+        // Keep sending without a terminator; the server must hang up near the bound, not buffer on.
+        while sent < MAX_REQUEST_HEAD_BYTES * 4 {
+            if client.write_all(&junk).is_err() {
+                break;
+            }
+            sent += junk.len();
+        }
+        server.join().unwrap();
+        assert!(sent <= MAX_REQUEST_HEAD_BYTES * 2 + 64 * 1024, "server kept reading: {sent}");
+    }
+
+    #[test]
+    fn a_body_inside_the_bound_is_served_whole() {
+        let (addr, server) = serve_one(|request| (200, request.body.len().to_string().into_bytes()));
+        let mut client = TcpStream::connect(&addr).unwrap();
+        let body = vec![b'x'; 3 * 1024 * 1024 + 5];
+        client
+            .write_all(
+                format!("POST /execute HTTP/1.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())
+                    .as_bytes(),
+            )
+            .unwrap();
+        client.write_all(&body).unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).unwrap();
+        let reply = String::from_utf8_lossy(&reply);
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        assert!(reply.ends_with(&(3 * 1024 * 1024 + 5).to_string()), "{reply}");
+        server.join().unwrap();
+    }
+
     use super::*;
     use serde_json::Value;
     use std::net::TcpListener;
