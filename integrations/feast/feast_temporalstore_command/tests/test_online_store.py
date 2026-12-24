@@ -3286,6 +3286,22 @@ class OnlineStoreTest(unittest.TestCase):
             build([[b"\xff", stamp], *rows[1:]], actual)
         self.assertEqual(actual.SerializeToString(deterministic=True), wire)
 
+    def test_online_batch_reuses_interleaved_timestamps_without_sharing_values(self):
+        from feast.protos.feast.types.Value_pb2 import Value
+        from google.protobuf.timestamp_pb2 import Timestamp
+
+        timestamps = [Timestamp(seconds=second) for second in range(1, 71)]
+        sequence = [timestamps[0], *timestamps[1:], timestamps[0]]
+        rows = [
+            [Value(int64_val=index).SerializeToString(), timestamp.SerializeToString()]
+            for index, timestamp in enumerate(sequence)
+        ]
+        decoded = self.store._decode_online_batch(rows, ["feature", "timestamp"], ["feature"], binary=True)
+        self.assertEqual([stamp for stamp, _ in decoded], [timestamp.ToDatetime() for timestamp in sequence])
+        self.assertIs(decoded[0][0], decoded[-1][0])
+        self.assertEqual([row["feature"].int64_val for _, row in decoded], list(range(len(rows))))
+        self.assertIsNot(decoded[0][1]["feature"], decoded[-1][1]["feature"])
+
     def test_projected_response_matches_feast_ttl_statuses(self):
         from datetime import datetime, timedelta, timezone
         from types import SimpleNamespace
