@@ -196,6 +196,24 @@ caller's destination. If a data node lacks the streamed read RPC, the client
 retries through the ordinary load path. Treat a destination as loaded only
 when its load reports success.
 
+For direct plaintext gRPC cache reads, you can also build the optional Rust
+reader from the repository root:
+
+```sh
+cargo build --release --locked --manifest-path integrations/python-sdk/native-read/Cargo.toml
+```
+
+Set `TEMPORALSTORE_NATIVE_CACHE_READER` to the absolute path of the resulting
+`libwarm_bridge.so` (Linux), `libwarm_bridge.dylib` (macOS), or
+`warm_bridge.dll` (Windows) in
+`integrations/python-sdk/native-read/target/release`. Keep
+`TEMPORALSTORE_STREAM_CACHE_LOADS=1` enabled. The Rust reader uses the same
+protobuf stream and metadata routing, with a 4 MiB HTTP/2 receive window.
+The Rust reader also fans out repeated keys into non-overlapping destinations.
+The SDK uses its standard transport for credentialed channels and falls back
+when a native read fails with time remaining.
+The regular Python installation does not build or require the Rust library.
+
 Ordinary gRPC loads fetch repeated keys once within each bounded batch, then
 check and fill each destination in request order. Length lookups also send
 one query per distinct key.

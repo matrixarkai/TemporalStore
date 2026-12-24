@@ -2,6 +2,7 @@
 """Table-scoped data routing through the metaserver."""
 
 import asyncio
+import os
 from contextlib import closing, contextmanager, ExitStack
 from itertools import chain, count, islice
 from math import isfinite
@@ -17,6 +18,7 @@ from .cache_load_wire import LoadReply, nonoverlapping_destinations
 from .cache_wire import BatchCommand, CacheInsert, DeleteCommand, HashRead, HashWrite, WrappedHashField
 from .client import CommandClient, write_outcome_is_unknown
 from .metadata import MetadataClient, MetadataError, RaftPrimaryUnavailable, Shard, TableTopology
+from .native_cache_read import read_window
 
 
 _ELECTION_TOPOLOGY_TTL_SECONDS = 0.25
@@ -86,6 +88,7 @@ class TableClient:
         self._topology_ttl = topology_ttl_seconds
         self._timeout = timeout_seconds
         self._parallel_reads = parallel_reads
+        self._native_cache_reads = bool(os.environ.get("TEMPORALSTORE_NATIVE_CACHE_READER"))
         self._preserve_insert_outcomes = preserve_insert_outcomes
         self._lookup_failure_cooldown = lookup_failure_cooldown_seconds
         self._lookup_cooldowns: dict[tuple[int, int, str | None], float] = {}
@@ -186,7 +189,16 @@ class TableClient:
                     return self._read_string_chunk_shards(
                         topology, commands, destinations, index, shard, owner, deadline, grouped,
                     )
-            return self._channel_for(shard, deadline).read_string_chunks_into(
+            channel = self._channel_for(shard, deadline)
+            if self._native_cache_reads and channel._native_cache_read is not None:
+                buffers = chain.from_iterable(destinations) if grouped else destinations
+                if nonoverlapping_destinations(buffers):
+                    result = channel._native_cache_read.read(
+                        shard.shard_id, commands, destinations, shard.load_version, deadline, grouped=grouped,
+                    )
+                    if result is not None:
+                        return result
+            return channel.read_string_chunks_into(
                 shard.shard_id, commands, destinations, load_version=shard.load_version,
                 timeout_seconds=_remaining_batch_timeout(deadline), grouped=grouped,
             )
@@ -224,6 +236,10 @@ class TableClient:
             groups.setdefault(owner, []).append((command, destination, offset, end))
             offset = end
 
+        if self._native_cache_reads:
+            result = self._read_native_chunk_shards(groups, offset, deadline, grouped)
+            if result is not None:
+                return result
         hits = [False] * offset
         pending = iter(groups.items())
         width = _MAX_INFLIGHT_READ_SHARDS if self._parallel_reads else 1
@@ -251,6 +267,34 @@ class TableClient:
                         following = local + end - start
                         hits[start:end] = result[local:following]
                         local = following
+        return hits
+
+    def _read_native_chunk_shards(self, groups, count, deadline, grouped):
+        channels = {shard: self._channel_for(shard, deadline)._native_cache_read for shard in groups}
+        if None in channels.values() or len(set(channels.values())) != len(channels):
+            # A native reader serializes calls on its connection. Let gRPC
+            # multiplex streams when several logical shards share an endpoint.
+            return None
+
+        def read_shard(shard, rows):
+            return channels[shard].read(
+                shard.shard_id, [row[0] for row in rows], [row[1] for row in rows],
+                shard.load_version, deadline, grouped=grouped,
+            )
+
+        hits = [False] * count
+        pending = iter(groups.items())
+        width = _MAX_INFLIGHT_READ_SHARDS if self._parallel_reads else 1
+        while window := list(islice(pending, width)):
+            results = read_window(window, read_shard, parallel=self._parallel_reads)
+            for (_, rows), result in zip(window, results):
+                if result is None:
+                    return None
+                local = 0
+                for _, _, start, end in rows:
+                    following = local + end - start
+                    hits[start:end] = result[local:following]
+                    local = following
         return hits
 
     def execute(self, command: pb.Command) -> pb.ExecuteResponse:
