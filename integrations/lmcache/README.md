@@ -189,6 +189,22 @@ synchronization policy. They also make whole-segment reclamation coarser.
 Measure retained WAL bytes and restart time alongside store latency before
 rolling the setting out to a production fleet.
 
+#### Comparing warm-load latency
+
+Keep the WAL policy and cache tier fixed when comparing load latency. The
+loopback KV benchmark used asynchronous shard storage, WAL compression, 16 MiB
+WAL segments, a 512 MiB memory-only datanode block cache, and the TemporalStore
+native reader. The 4 × 4 MiB and 16 × 1 MiB cases each transfer 16 MiB of values.
+Those settings describe the benchmark. Segment size and cache capacity are
+independent tuning knobs.
+
+Measure lookup, warm load, and write latency separately, and record the number
+of RPCs per shard, encoded WAL bytes, and cache residency. LMCache host memory
+is a process-local reference. Mooncake TCP and TemporalStore exercise a network
+path, and their write latency also depends on the configured persistence policy.
+Warm-load measurements describe successful reads from a seeded cache. Measure
+restart and replay separately if recovery latency matters.
+
 ### Raft write sizing
 
 For Raft-backed tables, size the replication and apply budgets on every
