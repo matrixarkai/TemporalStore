@@ -2,15 +2,16 @@
 // Copyright 2026 MatrixArkAI
 
 use crate::proxy_client::ProxyClient;
-use crate::proxy_helpers::response_hash_entries_to_strings;
+use crate::proxy_helpers::HashEntriesPayload;
 use crate::Result;
 
 #[cfg(feature = "proxy")]
 impl ProxyClient {
     pub fn control_state_manager(&self, key: &str) -> Result<Vec<(String, String)>> {
         let body = self.proxy_service_body(key, []);
-        let response = self.proxy_service_execute("/ProxyService/ControlStateManager", body)?;
-        Ok(response_hash_entries_to_strings(response))
+        let payload: HashEntriesPayload =
+            self.proxy_service_execute_as("/ProxyService/ControlStateManager", body)?;
+        Ok(payload.into_pairs())
     }
 
     pub fn control_state_manager_with_options(
@@ -36,7 +37,8 @@ impl ProxyClient {
                 ("is_cpc", serde_json::json!(is_cpc)),
             ],
         );
-        let response = self.proxy_service_execute("/ProxyService/ControlStateManager", body)?;
-        Ok(response_hash_entries_to_strings(response))
+        let payload: HashEntriesPayload =
+            self.proxy_service_execute_as("/ProxyService/ControlStateManager", body)?;
+        Ok(payload.into_pairs())
     }
 }

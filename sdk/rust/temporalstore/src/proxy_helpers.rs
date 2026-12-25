@@ -12,6 +12,341 @@ pub(crate) fn json_error(err: serde_json::Error) -> Error {
     }
 }
 
+/// An entry's field name, read without building a `Value` to check its type.
+///
+/// Reading it as a `serde_json::Value` first cost a node and its `String` for every field --
+/// visible as the allocation count barely moving while the byte count fell twentyfold.
+#[cfg(feature = "proxy")]
+struct MaybeFieldName(Option<String>);
+
+#[cfg(feature = "proxy")]
+impl<'de> serde::Deserialize<'de> for MaybeFieldName {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = MaybeFieldName;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a field name")
+            }
+            fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E> {
+                Ok(MaybeFieldName(Some(value.to_string())))
+            }
+            fn visit_string<E>(self, value: String) -> std::result::Result<Self::Value, E> {
+                Ok(MaybeFieldName(Some(value)))
+            }
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(MaybeFieldName(None))
+            }
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(MaybeFieldName(None))
+            }
+            fn visit_bool<E>(self, _value: bool) -> std::result::Result<Self::Value, E> {
+                Ok(MaybeFieldName(None))
+            }
+            fn visit_u64<E>(self, _value: u64) -> std::result::Result<Self::Value, E> {
+                Ok(MaybeFieldName(None))
+            }
+            fn visit_i64<E>(self, _value: i64) -> std::result::Result<Self::Value, E> {
+                Ok(MaybeFieldName(None))
+            }
+            fn visit_f64<E>(self, _value: f64) -> std::result::Result<Self::Value, E> {
+                Ok(MaybeFieldName(None))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(MaybeFieldName(None))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(MaybeFieldName(None))
+            }
+        }
+        deserializer.deserialize_any(Visit)
+    }
+}
+
+/// One `[field, value]` entry, decoded as leniently as the previous walk was.
+///
+/// Yields `None` for the shapes that walk dropped -- an entry that is not an array, one with
+/// fewer than two elements, or one whose field is not a string -- rather than failing the whole
+/// answer. It also IGNORES any element past the second, so a server that adds a third does not
+/// break a client that only wants the first two. A strict two-element tuple would refuse both.
+#[cfg(feature = "proxy")]
+pub(crate) struct MaybeEntry(pub(crate) Option<(String, String)>);
+
+#[cfg(feature = "proxy")]
+impl<'de> serde::Deserialize<'de> for MaybeEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = MaybeEntry;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a [field, value] entry")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                // The field must be a string, as before; anything else drops the entry, but the
+                // rest of the array still has to be consumed so the stream stays aligned.
+                let field: Option<String> = match seq.next_element::<MaybeFieldName>()? {
+                    Some(MaybeFieldName(field)) => field,
+                    None => return Ok(MaybeEntry(None)),
+                };
+                let value: Option<ByteText> = seq.next_element()?;
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(MaybeEntry(match (field, value) {
+                    (Some(field), Some(ByteText(value))) => Some((field, value)),
+                    _ => None,
+                }))
+            }
+            fn visit_str<E>(self, _value: &str) -> std::result::Result<Self::Value, E> {
+                Ok(MaybeEntry(None))
+            }
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(MaybeEntry(None))
+            }
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(MaybeEntry(None))
+            }
+            fn visit_bool<E>(self, _value: bool) -> std::result::Result<Self::Value, E> {
+                Ok(MaybeEntry(None))
+            }
+            fn visit_u64<E>(self, _value: u64) -> std::result::Result<Self::Value, E> {
+                Ok(MaybeEntry(None))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(MaybeEntry(None))
+            }
+        }
+        deserializer.deserialize_any(Visit)
+    }
+}
+
+/// The `entries` list, tolerating an answer where it is not a list at all.
+///
+/// `#[serde(default)]` covers an ABSENT field only: a present `entries` of the wrong type still
+/// fails the parse, which would refuse answers the Value walk accepted -- it took the member and
+/// returned no pairs unless it was an array. `{"entries": {}}` is exactly that case, and it is
+/// what caught this.
+#[cfg(feature = "proxy")]
+#[derive(Default)]
+pub(crate) struct LenientEntries(pub(crate) Vec<MaybeEntry>);
+
+#[cfg(feature = "proxy")]
+impl<'de> serde::Deserialize<'de> for LenientEntries {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = LenientEntries;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a list of entries")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut entries = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(entry) = seq.next_element::<MaybeEntry>()? {
+                    entries.push(entry);
+                }
+                Ok(LenientEntries(entries))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(LenientEntries(Vec::new()))
+            }
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(LenientEntries(Vec::new()))
+            }
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(LenientEntries(Vec::new()))
+            }
+            fn visit_str<E>(self, _value: &str) -> std::result::Result<Self::Value, E> {
+                Ok(LenientEntries(Vec::new()))
+            }
+            fn visit_bool<E>(self, _value: bool) -> std::result::Result<Self::Value, E> {
+                Ok(LenientEntries(Vec::new()))
+            }
+            fn visit_u64<E>(self, _value: u64) -> std::result::Result<Self::Value, E> {
+                Ok(LenientEntries(Vec::new()))
+            }
+            fn visit_some<D: serde::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> std::result::Result<Self::Value, D::Error> {
+                serde::Deserialize::deserialize(deserializer)
+            }
+        }
+        deserializer.deserialize_any(Visit)
+    }
+}
+
+/// A hash-shaped answer, parsed without building a `Value` of it.
+#[cfg(feature = "proxy")]
+#[derive(serde::Deserialize, Default)]
+pub(crate) struct HashEntriesPayload {
+    #[serde(default)]
+    pub(crate) entries: LenientEntries,
+}
+
+#[cfg(feature = "proxy")]
+impl HashEntriesPayload {
+    /// The pairs that survived, in the order they arrived.
+    pub(crate) fn into_pairs(self) -> Vec<(String, String)> {
+        self.entries
+            .0
+            .into_iter()
+            .filter_map(|entry| entry.0)
+            .collect()
+    }
+}
+
+/// One byte of a byte array, decoded as leniently as the array decoder always was.
+///
+/// The previous decoder read each element with `as_u64().unwrap_or_default() as u8`, so a
+/// non-number became 0 and anything above 255 wrapped. `next_element::<u8>()` would refuse both
+/// and fail the whole answer, so this reproduces the old reading instead.
+#[cfg(feature = "proxy")]
+struct LenientByte(u8);
+
+#[cfg(feature = "proxy")]
+impl<'de> serde::Deserialize<'de> for LenientByte {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = LenientByte;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a byte value")
+            }
+            fn visit_u64<E>(self, value: u64) -> std::result::Result<Self::Value, E> {
+                Ok(LenientByte(value as u8))
+            }
+            fn visit_i64<E>(self, value: i64) -> std::result::Result<Self::Value, E> {
+                Ok(LenientByte(if value < 0 { 0 } else { value as u64 as u8 }))
+            }
+            fn visit_f64<E>(self, _value: f64) -> std::result::Result<Self::Value, E> {
+                Ok(LenientByte(0))
+            }
+            fn visit_bool<E>(self, _value: bool) -> std::result::Result<Self::Value, E> {
+                Ok(LenientByte(0))
+            }
+            fn visit_str<E>(self, _value: &str) -> std::result::Result<Self::Value, E> {
+                Ok(LenientByte(0))
+            }
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(LenientByte(0))
+            }
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(LenientByte(0))
+            }
+            fn visit_some<D: serde::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> std::result::Result<Self::Value, D::Error> {
+                serde::Deserialize::deserialize(deserializer)
+            }
+        }
+        deserializer.deserialize_any(Visit)
+    }
+}
+
+/// A byte array decoded straight into the string it stands for.
+///
+/// Reads the array as it streams past rather than building a `Vec<Value>` of its elements and
+/// then walking that. Anything that is not an array decodes to the empty string, which is what
+/// the array decoder answered for a non-array.
+#[cfg(feature = "proxy")]
+#[derive(Default)]
+pub(crate) struct ByteText(pub(crate) String);
+
+#[cfg(feature = "proxy")]
+impl<'de> serde::Deserialize<'de> for ByteText {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = ByteText;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an array of byte values")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                // serde_json does not know a JSON array's length, so `size_hint` is None here
+                // and a buffer starting empty reallocates its way up for every value. Starting
+                // at a typical value's size keeps the ordinary case to one allocation.
+                let mut bytes = Vec::with_capacity(seq.size_hint().unwrap_or(64));
+                while let Some(LenientByte(byte)) = seq.next_element()? {
+                    bytes.push(byte);
+                }
+                Ok(ByteText(match String::from_utf8(bytes) {
+                    Ok(text) => text,
+                    Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+                }))
+            }
+            fn visit_str<E>(self, _value: &str) -> std::result::Result<Self::Value, E> {
+                Ok(ByteText(String::new()))
+            }
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ByteText(String::new()))
+            }
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(ByteText(String::new()))
+            }
+            fn visit_bool<E>(self, _value: bool) -> std::result::Result<Self::Value, E> {
+                Ok(ByteText(String::new()))
+            }
+            fn visit_u64<E>(self, _value: u64) -> std::result::Result<Self::Value, E> {
+                Ok(ByteText(String::new()))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(ByteText(String::new()))
+            }
+        }
+        deserializer.deserialize_any(Visit)
+    }
+}
+
 /// Lifts one member out of an owned response, leaving `Null` in its place.
 ///
 /// `response.get(name).cloned()` copies the subtree out of a value that is dropped on the next
@@ -324,6 +659,70 @@ mod response_decode_equivalence {
         assert_eq!(now, previously("", "", "", &[]));
     }
 
+    /// The typed answer yields the pairs the Value walk yielded.
+    ///
+    /// Covers every shape the old walk tolerated -- a non-array entry, a short one, a non-string
+    /// field, a value that is not an array, invalid UTF-8, values outside a byte -- because a
+    /// strict tuple would have refused several of them and failed the whole answer. Includes an
+    /// entry with a THIRD element, which the old walk ignored and a strict tuple would reject:
+    /// that is the forward-compatibility the lenient decoder keeps.
+    #[test]
+    fn the_typed_answer_yields_the_same_pairs() {
+        let payloads = vec![
+            serde_json::json!({"entries": []}),
+            serde_json::json!({}),
+            serde_json::json!({"entries": [["a", [104, 105]]]}),
+            serde_json::json!({"entries": [["b", [50]], ["a", [49]], ["c", [51]]]}),
+            serde_json::json!({"entries": [["a"]]}),
+            serde_json::json!({"entries": ["not an array"]}),
+            serde_json::json!({"entries": [[7, [49]]]}),
+            serde_json::json!({"entries": [[null, [49]], ["ok", [50]]]}),
+            serde_json::json!({"entries": [["a", "not an array"]]}),
+            serde_json::json!({"entries": [["a", [0x80]]]}),
+            serde_json::json!({"entries": [["a", [300, 1000000]]]}),
+            serde_json::json!({"entries": [["a", ["x", null, true]]]}),
+            serde_json::json!({"entries": {}}),
+            serde_json::json!({"entries": null}),
+            // A third element the old walk ignored.
+            serde_json::json!({"entries": [["a", [104], "something new"]]}),
+        ];
+        for payload in payloads {
+            let through_value = response_hash_entries_to_strings(payload.clone());
+
+            let wire = serde_json::to_vec(&serde_json::json!({
+                "status": {"ok": true},
+                "response": payload
+            }))
+            .expect("renders");
+            let envelope: crate::proxy_transport::ServiceEnvelope<HashEntriesPayload> =
+                serde_json::from_slice(&wire).expect("the typed answer parses");
+            let typed = envelope.response.into_pairs();
+
+            assert_eq!(typed, through_value, "the pairs differ for {payload}");
+        }
+    }
+
+    /// A failed status is still an error carrying its message.
+    #[test]
+    fn a_failed_status_is_still_an_error() {
+        let wire = serde_json::to_vec(&serde_json::json!({
+            "status": {"ok": false, "message": "it went wrong"},
+            "response": {"entries": []}
+        }))
+        .expect("renders");
+        let envelope: crate::proxy_transport::ServiceEnvelope<HashEntriesPayload> =
+            serde_json::from_slice(&wire).expect("parses");
+        assert!(!envelope.status.ok);
+        assert_eq!(envelope.status.message, "it went wrong");
+
+        // An answer with no status at all defaults to not-ok, as the Value path treated it.
+        let wire =
+            serde_json::to_vec(&serde_json::json!({"response": {"entries": []}})).expect("renders");
+        let envelope: crate::proxy_transport::ServiceEnvelope<HashEntriesPayload> =
+            serde_json::from_slice(&wire).expect("parses");
+        assert!(!envelope.status.ok, "a missing status is not ok");
+    }
+
     /// A byte array decodes to the string it always decoded to.
     ///
     /// The decoder stopped cloning the array and now hands its buffer to the string, so the
@@ -448,6 +847,36 @@ mod response_decode_cost {
             println!(
                 "    {:<44} {a:>8} {b:>10}",
                 format!("feature points, {points}")
+            );
+        }
+
+        // The whole journey from wire bytes to pairs, both ways.
+        for fields in [1usize, 8, 64] {
+            let wire = serde_json::to_vec(&serde_json::json!({
+                "status": {"ok": true},
+                "response": hash_response(fields, 64)
+            }))
+            .expect("renders");
+
+            let (a, b) = measure(|| {
+                let mut parsed: serde_json::Value = serde_json::from_slice(&wire).expect("parses");
+                let response =
+                    take_member(&mut parsed, "response").unwrap_or_else(|| serde_json::json!({}));
+                response_hash_entries_to_strings(response)
+            });
+            println!(
+                "    {:<44} {a:>8} {b:>10}",
+                format!("wire -> pairs via Value, {fields} fields")
+            );
+
+            let (a, b) = measure(|| {
+                let envelope: crate::proxy_transport::ServiceEnvelope<HashEntriesPayload> =
+                    serde_json::from_slice(&wire).expect("parses");
+                envelope.response.into_pairs()
+            });
+            println!(
+                "    {:<44} {a:>8} {b:>10}",
+                format!("wire -> pairs typed, {fields} fields")
             );
         }
 

@@ -7,6 +7,29 @@ use crate::proxy_client::ProxyClient;
 use crate::proxy_helpers::json_error;
 use crate::{Error, Result};
 
+/// The shape every service answer arrives in.
+///
+/// `response` is parsed as whatever the caller named, so a typed call never builds a `Value`.
+/// Both fields default, because the Value path tolerated either being absent and this must not
+/// start refusing an answer the old path accepted.
+#[cfg(feature = "proxy")]
+#[derive(serde::Deserialize)]
+pub(crate) struct ServiceEnvelope<T> {
+    #[serde(default)]
+    pub(crate) status: ServiceEnvelopeStatus,
+    #[serde(default)]
+    pub(crate) response: T,
+}
+
+#[cfg(feature = "proxy")]
+#[derive(serde::Deserialize, Default)]
+pub(crate) struct ServiceEnvelopeStatus {
+    #[serde(default)]
+    pub(crate) ok: bool,
+    #[serde(default)]
+    pub(crate) message: String,
+}
+
 /// The body every service call sends: three fixed fields, plus whatever the call adds.
 ///
 /// Serialised straight out rather than assembled as a `serde_json::Value` first. Building the
@@ -75,6 +98,29 @@ impl ProxyClient {
             .unwrap_or_else(|| serde_json::json!({})))
     }
 
+    /// Runs a service call and parses its payload into `T` directly.
+    ///
+    /// Same status contract as `proxy_service_execute`: a body whose `status.ok` is not true is
+    /// an error carrying `status.message`, and the payload is what `response` held.
+    pub(crate) fn proxy_service_execute_as<T: serde::de::DeserializeOwned + Default>(
+        &self,
+        path: &str,
+        body: impl serde::Serialize,
+    ) -> Result<T> {
+        let envelope: ServiceEnvelope<T> = self.http_typed("POST", path, Some(&body))?;
+        if !envelope.status.ok {
+            return Err(Error {
+                code: 0,
+                message: if envelope.status.message.is_empty() {
+                    "proxy service request failed".to_string()
+                } else {
+                    envelope.status.message
+                },
+            });
+        }
+        Ok(envelope.response)
+    }
+
     pub(crate) fn proxy_service_request(
         &self,
         path: &str,
@@ -112,12 +158,38 @@ impl ProxyClient {
         self.http_json("POST", path, Some(&body))
     }
 
+    /// Parses the answer into a `Value`.
     fn http_json<B: serde::Serialize>(
         &self,
         method: &str,
         path: &str,
         body: Option<&B>,
     ) -> Result<serde_json::Value> {
+        let bytes = self.http_bytes(method, path, body)?;
+        serde_json::from_slice(&bytes).map_err(json_error)
+    }
+
+    /// Parses the answer into whatever the caller asked for, without building a `Value` first.
+    ///
+    /// Parsing into a `Value` costs an allocation per node: measured at 460 for a 12.5 kB hash
+    /// answer, against 65 for the decode that then read it. A caller that knows the shape pays
+    /// neither.
+    fn http_typed<B: serde::Serialize, T: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&B>,
+    ) -> Result<T> {
+        let bytes = self.http_bytes(method, path, body)?;
+        serde_json::from_slice(&bytes).map_err(json_error)
+    }
+
+    fn http_bytes<B: serde::Serialize>(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&B>,
+    ) -> Result<Vec<u8>> {
         // Both were worked out once at connect: the endpoint is not re-parsed and the
         // Authorization value is not rebuilt for every request.
         let prefix = self.uri_prefix.as_deref().map_err(|message| Error {
@@ -163,7 +235,7 @@ impl ProxyClient {
                 code: 0,
                 message: error.to_string(),
             })?;
-        serde_json::from_slice(&bytes).map_err(json_error)
+        Ok(bytes)
     }
 }
 
