@@ -15,8 +15,7 @@ impl ProxyClient {
                 ("value", serde_json::json!(value.as_bytes())),
             ],
         );
-        self.proxy_service_execute("/ProxyService/HSet", body)
-            .map(|_| ())
+        self.proxy_service_execute_ignoring_answer("/ProxyService/HSet", body)
     }
 
     pub fn hget(&self, key: &str, field: &str) -> Result<String> {
@@ -31,8 +30,7 @@ impl ProxyClient {
             .map(|(field, value)| serde_json::json!([field, value.as_bytes()]))
             .collect::<Vec<_>>();
         let body = self.proxy_service_body(key, [("entries", serde_json::json!(entries))]);
-        self.proxy_service_execute("/ProxyService/HMSet", body)
-            .map(|_| ())
+        self.proxy_service_execute_ignoring_answer("/ProxyService/HMSet", body)
     }
 
     pub fn hmget(&self, key: &str, fields: &[&str]) -> Result<Vec<Option<String>>> {
@@ -64,7 +62,6 @@ impl ProxyClient {
 
     pub fn hdel(&self, key: &str, field: &str) -> Result<()> {
         let body = self.proxy_service_body(key, [("field", serde_json::json!(field))]);
-        self.proxy_service_execute("/ProxyService/HDel", body)
-            .map(|_| ())
+        self.proxy_service_execute_ignoring_answer("/ProxyService/HDel", body)
     }
 }

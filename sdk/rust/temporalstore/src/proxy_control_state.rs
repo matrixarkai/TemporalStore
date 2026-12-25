@@ -34,8 +34,7 @@ impl ProxyClient {
                 ),
             ],
         );
-        self.proxy_service_execute("/ProxyService/ControlStateIncrement", body)
-            .map(|_| ())
+        self.proxy_service_execute_ignoring_answer("/ProxyService/ControlStateIncrement", body)
     }
 
     pub fn control_state_count(

@@ -12,8 +12,7 @@ impl ProxyClient {
             key,
             [("rows", serde_json::to_value(rows).map_err(json_error)?)],
         );
-        self.proxy_service_execute("/ProxyService/SequenceAdd", body)
-            .map(|_| ())
+        self.proxy_service_execute_ignoring_answer("/ProxyService/SequenceAdd", body)
     }
 
     pub fn query_sequence_feature_rows(
