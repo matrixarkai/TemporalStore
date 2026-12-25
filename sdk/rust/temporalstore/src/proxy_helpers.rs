@@ -365,6 +365,235 @@ pub(crate) struct PointsPayload {
 /// through `default`, an explicit null gives `None` through the `Option`, and a present value
 /// that is not an array gives the empty string, because the byte decoder answered that for a
 /// non-array and the callers' null filter let it through.
+/// A number read the way `Value::as_u64()` reads one: a non-negative integer that fits, and
+/// nothing otherwise. These sites went through `as_u64().unwrap_or_default()`, so a negative, a
+/// float, a string, null, a list or a map all answered 0. A plain `u64` field would instead FAIL
+/// the whole parse on a present-but-negative number, which is a different answer.
+#[cfg(feature = "proxy")]
+#[derive(Default)]
+pub(crate) struct LenientU64(pub(crate) Option<u64>);
+
+#[cfg(feature = "proxy")]
+impl<'de> serde::Deserialize<'de> for LenientU64 {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = LenientU64;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an unsigned number")
+            }
+            fn visit_u64<E>(self, value: u64) -> std::result::Result<Self::Value, E> {
+                Ok(LenientU64(Some(value)))
+            }
+            fn visit_i64<E>(self, _value: i64) -> std::result::Result<Self::Value, E> {
+                Ok(LenientU64(None))
+            }
+            fn visit_f64<E>(self, _value: f64) -> std::result::Result<Self::Value, E> {
+                Ok(LenientU64(None))
+            }
+            fn visit_bool<E>(self, _value: bool) -> std::result::Result<Self::Value, E> {
+                Ok(LenientU64(None))
+            }
+            fn visit_str<E>(self, _value: &str) -> std::result::Result<Self::Value, E> {
+                Ok(LenientU64(None))
+            }
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(LenientU64(None))
+            }
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(LenientU64(None))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(LenientU64(None))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(LenientU64(None))
+            }
+            fn visit_some<D: serde::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> std::result::Result<Self::Value, D::Error> {
+                serde::Deserialize::deserialize(deserializer)
+            }
+        }
+        deserializer.deserialize_any(Visit)
+    }
+}
+
+/// The same, read the way `Value::as_i64()` reads a number. Kept apart from [`LenientU64`] because
+/// the two answer differently on a negative, and `exists` depends on that: it tests `!= 0`, so a
+/// negative counted as present before and must keep counting.
+#[cfg(feature = "proxy")]
+#[derive(Default)]
+pub(crate) struct LenientI64(pub(crate) Option<i64>);
+
+#[cfg(feature = "proxy")]
+impl<'de> serde::Deserialize<'de> for LenientI64 {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = LenientI64;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a signed number")
+            }
+            fn visit_i64<E>(self, value: i64) -> std::result::Result<Self::Value, E> {
+                Ok(LenientI64(Some(value)))
+            }
+            fn visit_u64<E>(self, value: u64) -> std::result::Result<Self::Value, E> {
+                Ok(LenientI64(i64::try_from(value).ok()))
+            }
+            fn visit_f64<E>(self, _value: f64) -> std::result::Result<Self::Value, E> {
+                Ok(LenientI64(None))
+            }
+            fn visit_bool<E>(self, _value: bool) -> std::result::Result<Self::Value, E> {
+                Ok(LenientI64(None))
+            }
+            fn visit_str<E>(self, _value: &str) -> std::result::Result<Self::Value, E> {
+                Ok(LenientI64(None))
+            }
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(LenientI64(None))
+            }
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(LenientI64(None))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(LenientI64(None))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(LenientI64(None))
+            }
+            fn visit_some<D: serde::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> std::result::Result<Self::Value, D::Error> {
+                serde::Deserialize::deserialize(deserializer)
+            }
+        }
+        deserializer.deserialize_any(Visit)
+    }
+}
+
+#[cfg(feature = "proxy")]
+#[derive(serde::Deserialize, Default)]
+pub(crate) struct UnsignedValuePayload {
+    #[serde(default)]
+    pub(crate) value: LenientU64,
+}
+
+#[cfg(feature = "proxy")]
+#[derive(serde::Deserialize, Default)]
+pub(crate) struct SignedValuePayload {
+    #[serde(default)]
+    pub(crate) value: LenientI64,
+}
+
+/// A control-state count answers under `value`, and older answers under `count`.
+///
+/// The fallback is on PRESENCE, not on parseability: the call read `value` if the key was there at
+/// all and `count` only if it was not, so a present-but-unreadable `value` answered 0 rather than
+/// falling through. A derived `Option<i64>` per field cannot express that, because a present null
+/// and an absent key both arrive as `None`, so presence is tracked here instead.
+#[cfg(feature = "proxy")]
+#[derive(Default)]
+pub(crate) struct CountValuePayload {
+    pub(crate) value_present: bool,
+    pub(crate) value: Option<i64>,
+    pub(crate) count: Option<i64>,
+}
+
+#[cfg(feature = "proxy")]
+impl CountValuePayload {
+    /// `value` when its key was present, `count` otherwise, and 0 when neither reads as a number.
+    pub(crate) fn count_or_value(&self) -> i64 {
+        if self.value_present {
+            self.value.unwrap_or_default()
+        } else {
+            self.count.unwrap_or_default()
+        }
+    }
+}
+
+#[cfg(feature = "proxy")]
+impl<'de> serde::Deserialize<'de> for CountValuePayload {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = CountValuePayload;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a control-state count answer")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut answer = CountValuePayload::default();
+                while let Some(key) = map.next_key::<std::borrow::Cow<'_, str>>()? {
+                    match key.as_ref() {
+                        "value" => {
+                            answer.value_present = true;
+                            answer.value = map.next_value::<LenientI64>()?.0;
+                        }
+                        "count" => answer.count = map.next_value::<LenientI64>()?.0,
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(answer)
+            }
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(CountValuePayload::default())
+            }
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(CountValuePayload::default())
+            }
+            fn visit_some<D: serde::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> std::result::Result<Self::Value, D::Error> {
+                serde::Deserialize::deserialize(deserializer)
+            }
+        }
+        deserializer.deserialize_any(Visit)
+    }
+}
+
+#[cfg(feature = "proxy")]
+#[derive(serde::Deserialize, Default)]
+pub(crate) struct MembersPayload {
+    #[serde(default)]
+    pub(crate) members: LenientList<ByteText>,
+}
+
 #[cfg(feature = "proxy")]
 #[derive(serde::Deserialize, Default)]
 pub(crate) struct ValuePayload {
@@ -1158,6 +1387,79 @@ mod response_decode_cost {
     fn what_decoding_a_response_costs() {
         println!("    {:<44} {:>8} {:>10}", "step", "allocs", "bytes");
 
+        // The scalar answers: what the whole-tree walk cost against decoding straight into the
+        // number or the member list the call actually returns.
+        let scalar = br#"{"status":{"ok":true,"code":0,"message":""},"response":{"value":42}}"#;
+        let _warm: serde_json::Value = serde_json::from_slice(scalar).unwrap();
+        let _warm2: crate::proxy_transport::ServiceEnvelope<UnsignedValuePayload> =
+            serde_json::from_slice(scalar).unwrap();
+        let (a, b) = measure(|| {
+            let parsed: serde_json::Value = serde_json::from_slice(scalar).unwrap();
+            parsed
+                .get("response")
+                .and_then(|response| response.get("value"))
+                .and_then(|value| value.as_u64())
+                .unwrap_or_default()
+        });
+        println!(
+            "    {:<44} {a:>8} {b:>10}",
+            "a scalar answer, through the whole tree"
+        );
+        let (a, b) = measure(|| {
+            let parsed: crate::proxy_transport::ServiceEnvelope<UnsignedValuePayload> =
+                serde_json::from_slice(scalar).unwrap();
+            parsed.response.value.0.unwrap_or_default()
+        });
+        println!(
+            "    {:<44} {a:>8} {b:>10}",
+            "a scalar answer, decoded straight out"
+        );
+
+        let members = serde_json::json!({
+            "response": {"members": (0..64).map(|i| byte_array(8 + i % 8)).collect::<Vec<_>>()}
+        });
+        let wire = serde_json::to_vec(&members).unwrap();
+        let (a, b) = measure(|| {
+            let parsed: serde_json::Value = serde_json::from_slice(&wire).unwrap();
+            parsed
+                .get("response")
+                .and_then(|response| response.get("members"))
+                .and_then(|value| value.as_array())
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|member| {
+                    let bytes = member
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|item| item.as_u64().unwrap_or_default() as u8)
+                        .collect::<Vec<_>>();
+                    String::from_utf8_lossy(&bytes).into_owned()
+                })
+                .collect::<Vec<_>>()
+        });
+        println!(
+            "    {:<44} {a:>8} {b:>10}",
+            "64 members, through the whole tree"
+        );
+        let (a, b) = measure(|| {
+            let parsed: crate::proxy_transport::ServiceEnvelope<MembersPayload> =
+                serde_json::from_slice(&wire).unwrap();
+            parsed
+                .response
+                .members
+                .0
+                .into_iter()
+                .map(|member| member.0)
+                .collect::<Vec<_>>()
+        });
+        println!(
+            "    {:<44} {a:>8} {b:>10}",
+            "64 members, decoded straight out"
+        );
+
         // Every owned value a step consumes is built OUTSIDE the measured region. Building it
         // costs more than the step does, so measuring it too hides most of the difference.
         for len in [64usize, 1024] {
@@ -1336,6 +1638,161 @@ mod response_decode_cost {
                 "    {:<44} {a:>8} {b:>10}",
                 format!("lift member by TAKE, {fields} fields")
             );
+        }
+    }
+}
+
+/// The scalar answers decode to exactly what the `Value` walk answered, shape for shape.
+///
+/// Each case states the old expression and the new one and asserts they agree, because the two
+/// disagree easily: `as_u64` and `as_i64` differ on a negative, a plain `u64` field would refuse a
+/// present-but-negative number outright instead of answering 0, and the control-state fallback is
+/// on the KEY being present rather than on the number being readable.
+#[cfg(all(test, feature = "proxy"))]
+mod scalar_answer_equivalence {
+    use super::*;
+
+    fn unsigned(wire: &str) -> (u64, u64) {
+        let value: serde_json::Value = serde_json::from_str(wire).unwrap();
+        let old = value
+            .get("value")
+            .and_then(|value| value.as_u64())
+            .unwrap_or_default();
+        let typed: UnsignedValuePayload = serde_json::from_str(wire).unwrap();
+        (old, typed.value.0.unwrap_or_default())
+    }
+
+    fn signed(wire: &str) -> (i64, i64) {
+        let value: serde_json::Value = serde_json::from_str(wire).unwrap();
+        let old = value
+            .get("value")
+            .and_then(|value| value.as_i64())
+            .unwrap_or_default();
+        let typed: SignedValuePayload = serde_json::from_str(wire).unwrap();
+        (old, typed.value.0.unwrap_or_default())
+    }
+
+    #[test]
+    fn an_unsigned_answer_reads_what_as_u64_read() {
+        for wire in [
+            r#"{"value":42}"#,
+            r#"{"value":0}"#,
+            r#"{"value":18446744073709551615}"#,
+            // `as_u64` refuses each of these, so the call answered 0; a derived `u64` field would
+            // instead fail the parse on the negative and on the string.
+            r#"{"value":-1}"#,
+            r#"{"value":1.5}"#,
+            r#"{"value":"7"}"#,
+            r#"{"value":null}"#,
+            r#"{"value":[1,2]}"#,
+            r#"{"value":{"a":1}}"#,
+            r#"{}"#,
+            r#"{"other":1}"#,
+        ] {
+            let (old, new) = unsigned(wire);
+            assert_eq!(old, new, "{wire}");
+        }
+    }
+
+    #[test]
+    fn a_signed_answer_reads_what_as_i64_read_including_negatives() {
+        for wire in [
+            r#"{"value":42}"#,
+            r#"{"value":-1}"#,
+            r#"{"value":-9223372036854775808}"#,
+            // Past `i64`, `as_i64` answers None and the call answered 0.
+            r#"{"value":18446744073709551615}"#,
+            r#"{"value":1.5}"#,
+            r#"{"value":"7"}"#,
+            r#"{"value":null}"#,
+            r#"{}"#,
+        ] {
+            let (old, new) = signed(wire);
+            assert_eq!(old, new, "{wire}");
+        }
+    }
+
+    #[test]
+    fn a_negative_still_counts_as_existing() {
+        // `exists` tests `!= 0`, so -1 was true before and must stay true. Reading it through the
+        // unsigned payload would answer 0 and flip it to false, which is why the two types differ.
+        let (old, new) = signed(r#"{"value":-1}"#);
+        assert_eq!((old != 0, new != 0), (true, true));
+        assert_eq!(
+            unsigned(r#"{"value":-1}"#).1,
+            0,
+            "the unsigned reading differs on purpose"
+        );
+    }
+
+    #[test]
+    fn a_control_state_count_falls_back_on_presence_not_on_readability() {
+        let read = |wire: &str| -> (i64, i64) {
+            let value: serde_json::Value = serde_json::from_str(wire).unwrap();
+            let old = value
+                .get("value")
+                .or_else(|| value.get("count"))
+                .and_then(|value| value.as_i64())
+                .unwrap_or_default();
+            let typed: CountValuePayload = serde_json::from_str(wire).unwrap();
+            (old, typed.count_or_value())
+        };
+        for wire in [
+            r#"{"value":5}"#,
+            r#"{"count":7}"#,
+            r#"{"value":5,"count":7}"#,
+            // `value` is present but unreadable: the key was there, so `count` was NOT consulted
+            // and the answer was 0. This is the case a plain `value.or(count)` would get wrong.
+            r#"{"value":null,"count":7}"#,
+            r#"{"value":"x","count":7}"#,
+            r#"{"value":[],"count":7}"#,
+            r#"{}"#,
+        ] {
+            let (old, new) = read(wire);
+            assert_eq!(old, new, "{wire}");
+        }
+    }
+
+    #[test]
+    fn members_decode_to_the_strings_the_byte_walk_produced() {
+        let wire = r#"{"members":[[104,105],[],[226,130,172]]}"#;
+        let value: serde_json::Value = serde_json::from_str(wire).unwrap();
+        let old: Vec<String> = value
+            .get("members")
+            .and_then(|value| value.as_array())
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|member| {
+                let bytes = member
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|item| item.as_u64().unwrap_or_default() as u8)
+                    .collect::<Vec<_>>();
+                String::from_utf8_lossy(&bytes).into_owned()
+            })
+            .collect();
+        let typed: MembersPayload = serde_json::from_str(wire).unwrap();
+        let new: Vec<String> = typed.members.0.into_iter().map(|member| member.0).collect();
+        assert_eq!(old, new);
+        assert_eq!(
+            new,
+            vec!["hi".to_string(), String::new(), "\u{20ac}".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_members_answer_that_is_not_a_list_is_still_empty() {
+        for wire in [
+            r#"{"members":null}"#,
+            r#"{"members":{}}"#,
+            r#"{"members":7}"#,
+            r#"{}"#,
+        ] {
+            let typed: MembersPayload = serde_json::from_str(wire).unwrap();
+            assert!(typed.members.0.is_empty(), "{wire}");
         }
     }
 }

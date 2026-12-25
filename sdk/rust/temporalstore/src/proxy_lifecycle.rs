@@ -2,6 +2,7 @@
 // Copyright 2026 MatrixArkAI
 
 use crate::proxy_client::ProxyClient;
+use crate::proxy_helpers::{SignedValuePayload, UnsignedValuePayload};
 use crate::Result;
 
 #[cfg(feature = "proxy")]
@@ -18,20 +19,15 @@ impl ProxyClient {
 
     pub fn ttl(&self, key: &str) -> Result<u64> {
         let body = self.proxy_service_body(key, []);
-        let response = self.proxy_service_execute("/ProxyService/Ttl", body)?;
-        Ok(response
-            .get("value")
-            .and_then(|value| value.as_u64())
-            .unwrap_or_default())
+        let answer: UnsignedValuePayload =
+            self.proxy_service_execute_as("/ProxyService/Ttl", body)?;
+        Ok(answer.value.0.unwrap_or_default())
     }
 
     pub fn exists(&self, key: &str) -> Result<bool> {
         let body = self.proxy_service_body(key, []);
-        let response = self.proxy_service_execute("/ProxyService/Exists", body)?;
-        Ok(response
-            .get("value")
-            .and_then(|value| value.as_i64())
-            .unwrap_or_default()
-            != 0)
+        let answer: SignedValuePayload =
+            self.proxy_service_execute_as("/ProxyService/Exists", body)?;
+        Ok(answer.value.0.unwrap_or_default() != 0)
     }
 }
