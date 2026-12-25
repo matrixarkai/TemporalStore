@@ -701,6 +701,8 @@ mod scale_measurement_support;
 mod a_container_scale_measurement;
 #[path = "tests/a_control_state_scale_measurement.rs"]
 mod a_control_state_scale_measurement;
+#[path = "tests/a_feature_and_temporal_aggregate_scale_measurement.rs"]
+mod a_feature_and_temporal_aggregate_scale_measurement;
 #[path = "tests/a_hash_and_string_point_read_takes_the_shared_lock.rs"]
 mod a_hash_and_string_point_read_takes_the_shared_lock;
 #[path = "tests/a_feature_range_read_takes_the_shared_lock.rs"]
