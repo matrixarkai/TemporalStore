@@ -1118,13 +1118,30 @@ impl TemporalEngine {
             .get(&shard_id)
             .map(|info| (info.start_routing_bucket, info.end_routing_bucket))
             .unwrap_or((0, u32::MAX)));
+        let selected_buckets_vec: Vec<u32> = selected_buckets.iter().copied().collect();
         let summaries = super::storage_reporting::selected_bucket_storage_summaries_from_visit(
             &dump_index_state, start, end, &selected_buckets, |consume| {
-            visit_live_block_entries(&dump_index_state, |entry| {
+            let visit_entry = |entry: LiveBlockEntry| {
                 consume(&entry);
                 observe_entry(&entry);
                 wal_inventory.observe(entry);
-            });
+            };
+            if !selected_buckets.is_empty()
+                && dump_index_state.bucket_index.released_buckets.is_disjoint(&selected_buckets)
+            {
+                let buckets = selected_buckets.iter().filter_map(|routing_bucket| {
+                    dump_index_state
+                        .bucket_index
+                        .bucket_map
+                        .get(routing_bucket)
+                        .map(|bucket| (routing_bucket, bucket))
+                });
+                visit_selected_bucket_nodes_live_block_entries(
+                    &dump_index_state, buckets, &selected_buckets_vec, visit_entry,
+                );
+            } else {
+                visit_live_block_entries(&dump_index_state, visit_entry);
+            }
         });
         let mut bucket_summaries = summaries
             .into_iter()
