@@ -33,6 +33,25 @@ Today only the record and ranking services meet the rule.
 
 Engine services are built for a trusted network. Exposing any of them as a tenant block needs the platform to authenticate, map tenants and limit use in front of it.
 
+This rule is about blocks that tenants call. Data node, metaserver and proxy can still be drawn as **infrastructure blocks** that an operator deploys; see the refactoring section.
+
+## Use cases
+
+Each use case is a graph of blocks. "Runs today" means in Studio on one shard.
+
+| Use case | Blocks and wires | In the engine or repository | Runs today | Missing |
+|---|---|---|---|---|
+| Inventory and orders | inventory record → counters on `reserved`, `restocked` | Studio record operations | Yes, the canvas demo | |
+| Quota and rate limits | quota record; wire its events to an audit counter | Studio `limit` operation | Yes | |
+| Window reducer and ranking | event source → ranking block with a time window → top results | `runtime/src/window.rs`, `ranking` kind | The ranking block runs | An event wire that carries values into a window |
+| Context management | ingest → extract → retrieve → inject, over context state | Data node `/context/*` routes | No | A context block, tenant mapping, model provider settings |
+| Agent memory | agent hook → context block → retrieval | `integrations/agent-hooks`, coding-agent plugins | No | Depends on the context block |
+| KV cache for LLM serving | vLLM with LMCache → KV cache block → data node | `integrations/lmcache` | No | An external-service block and a data node Studio can deploy |
+| Feature serving | Feast → gateway → data node | `integrations/feast`, `crates/temporalstore-feast-gateway` | No | An external-service block and authentication on the gateway |
+| Stream processing | Kafka → window reducer → feature or ranking block | Chronon integration | No | A Kafka source block and its manifest |
+
+Order to add them: window reducer wiring, since its block already runs; then context management, which needs only the existing routes and tenant mapping; then KV cache and feature serving, which need deployable infrastructure blocks first.
+
 ## Block manifest
 
 Any service, ours or third-party, is described by one manifest. Redis and Kafka fit the same shape.
