@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Regressions from reviewing the Rust port: upgrades, quota, identifiers and health."""
+import contextlib
 import tempfile
 import unittest
 
@@ -32,6 +33,27 @@ class RegressionTests(unittest.TestCase):
         for hidden in ("a\u202eb", "a\u200bb", "a\u2028b", "a\xa0b"):
             status = self.post("counter/add", {"item": hidden, "request_id": "1", "n": 1})[0]
             self.assertEqual(status, 400, repr(hidden))
+
+    def test_an_event_survives_a_metadata_failure_during_delivery(self):
+        source = {"name": "source", "routes": [
+            {"path": "/add", "key": "item", "args": {}, "ops": [{"op": "increment", "amount": 1}],
+             "emit": "added"}]}
+        self.app.admin("deploy", {"definition": source})
+        self.app.admin("connect", {"source": "source", "event": "added", "target": "counter", "route": "/add",
+                                   "mapping": {"item": "$key", "n": 1}})
+        store = self.app.platform.metadata
+        # The target cannot record its key, as when the database is briefly unwritable.
+        store._run("CREATE TRIGGER broken BEFORE INSERT ON state_keys WHEN NEW.service='counter' "
+                   "BEGIN SELECT RAISE(ABORT, 'broken'); END")
+        self.assertEqual(self.post("source/add", {"item": "a", "request_id": "1"})[0], 200)
+        with self.assertLogs("tsstudio", "ERROR") if not RUST else contextlib.nullcontext():
+            self.app.platform.deliver_pending()
+        store._run("DROP TRIGGER broken")
+        store._run("UPDATE pending SET next_at=0")
+        self.app.platform.deliver_pending()
+        self.app.platform.deliver_pending()
+        record = self.app.platform.engine.call("get", service="counter", tenant="acme", key="a")
+        self.assertEqual(record["value"], 1)
 
     def test_suspended_tenants_do_not_degrade_health(self):
         self.app.platform.metadata._run("INSERT INTO pending(service, tenant, key, gen, blocked_since) "
