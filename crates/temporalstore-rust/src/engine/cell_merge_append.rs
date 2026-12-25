@@ -54,6 +54,21 @@ pub(super) struct CellMergePlan {
     pub(super) cells_created: u64,
     /// Cells folded into a member already stored, or repeated within the request.
     pub(super) cells_merged: u64,
+    /// Requests that ride as one more write of a stored sample's tail instead of rewriting it. A
+    /// request point listed here is NOT in `points`.
+    pub(super) tail_writes: Vec<TailWriteOp>,
+    /// Stamps this plan writes whole whose sample holds a tail: the write folds the tail into the new
+    /// sample, so the tail goes with it.
+    pub(super) tail_clears: Vec<u64>,
+}
+
+/// One request point that rides as a tail write, with the member set built to plan it (for the
+/// writer to install when the tail had none).
+#[derive(Debug, PartialEq)]
+pub(super) struct TailWriteOp {
+    pub(super) stamp: u64,
+    pub(super) write: super::sample_tail::PlannedWrite,
+    pub(super) memo: Option<std::collections::BTreeSet<cell_set::Member>>,
 }
 
 fn refuse(key: &str, message: impl std::fmt::Display) -> Status {
@@ -138,11 +153,15 @@ pub(super) fn plan_cell_merge(
     // execution takes up where the merge ended and only encodes. Any other plan, and any plan that
     // does not hold, drops what was left and merges from the stored samples as it always has.
     let carried = HANDOFF.with(|slot| slot.borrow_mut().take());
+    // A tail write changes no address, so the addresses a left-over plan is checked against cannot
+    // say a tail moved under it: while tails are on, no plan is carried.
+    let tails_on = super::sample_tail::tails_enabled();
+    let carried = carried.filter(|_| !tails_on);
     if let (PlanOutput::Values, Some(carried)) = (output, carried) {
         if carried.holds(shard_id, key, routing_bucket, points, series) {
             #[cfg(test)]
             HANDOFF_HITS.with(|hits| hits.set(hits.get() + 1));
-            return finish(key, carried.merged, carried.created, carried.folded, output);
+            return finish(key, carried.merged, carried.created, carried.folded, output, Vec::new(), Vec::new());
         }
     }
     // Every read of a stored sample in this plan shares one key for the block it sits in.
@@ -175,14 +194,74 @@ pub(super) fn plan_cell_merge(
     };
     let mut newest: Option<Rc<CellHeader>> = newest_stored.as_ref().map(|stored| Rc::clone(&stored.header));
 
+    // TAIL WRITES. A point at a stamp that already holds a stored sample, whose request declares
+    // exactly the header every sample is read under, may ride as one more write of that sample's
+    // tail instead of decoding, merging and rewriting the whole sample. Only a stamp the request
+    // names once is a candidate (several points at one stamp merge into each other first, and that
+    // stays the whole-sample path), and only while the key has a free tail slot. Everything a
+    // tail write is refused for is left to the whole-sample path below, which refuses it in its own
+    // words.
+    let (mut created, mut folded) = (0u64, 0u64);
+    let mut tail_ops: Vec<TailWriteOp> = Vec::new();
+    let mut tail_stamps: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    if let (true, Some(series), Some(stored)) = (tails_on, series, newest_stored.as_ref()) {
+        let (head, _) = cell_set::split_value_raw(&stored.value).expect("the newest sample was read as one above");
+        let one_header = points.iter().all(|p| cell_set::split_value_raw(&p.value).is_ok_and(|(h, _)| h == head));
+        if one_header {
+            let mut per_stamp: BTreeMap<u64, usize> = BTreeMap::new();
+            for point in points {
+                *per_stamp.entry(point.timestamp_ms).or_default() += 1;
+            }
+            let mut starting = 0usize;
+            for point in points {
+                let stamp = point.timestamp_ms;
+                if per_stamp[&stamp] != 1 {
+                    continue;
+                }
+                let held = tails.is_some_and(|t| t.tail(stamp).is_some());
+                if !held && tails.map_or(0, |t| t.len()) + starting >= super::sample_tail::MAX_TAIL_STAMPS {
+                    continue;
+                }
+                // The STORED bytes, not the fold: a tail write is planned against the base.
+                let Some(base) = stored_value(
+                    cache, block_store, shard_id, series, key, stamp, routing_bucket, &mut block_keys, None,
+                )?
+                else {
+                    continue;
+                };
+                if let Ok(super::sample_tail::TailPlan::Tail { write, memo }) =
+                    super::sample_tail::plan_tail_write(&base, tails.and_then(|t| t.tail(stamp)), &point.value)
+                {
+                    created += write.created as u64;
+                    folded += write.merged as u64;
+                    if !held {
+                        starting += 1;
+                    }
+                    tail_stamps.insert(stamp);
+                    tail_ops.push(TailWriteOp { stamp, write, memo });
+                }
+            }
+        }
+        if !tail_ops.is_empty() {
+            // The stored key must be the one the declared spec builds, as for any other write.
+            cell_set::decode_key(&stored.header.key, key)
+                .map_err(|err| refuse(key, format!("key does not match the declared key spec: {err}")))?;
+            cell_set::within(
+                "cells per merge command",
+                (created + folded) as usize,
+                cell_set::MAX_CELLS_PER_MERGE_COMMAND,
+            )
+            .map_err(|err| refuse(key, err))?;
+        }
+    }
+
     // What each timestamp of the request holds so far. Several points at one timestamp merge into
     // each other in request order; the value is encoded once, after the last.
     let mut merged: BTreeMap<u64, (Rc<CellHeader>, cell_set::FlatCells)> = BTreeMap::new();
-    let (mut created, mut folded) = (0u64, 0u64);
     // The header whose key spec was last checked against the key: one spec is checked once, not
     // once per point.
     let mut key_checked: Option<Rc<CellHeader>> = None;
-    for point in points {
+    for point in points.iter().filter(|point| !tail_stamps.contains(&point.timestamp_ms)) {
         let timestamp_ms = point.timestamp_ms;
         // The request's own value for this timestamp merges into what is stored there -- or into
         // what an earlier point of this request already merged there -- under one entry point
@@ -255,11 +334,23 @@ pub(super) fn plan_cell_merge(
         newest = Some(Rc::clone(&effective));
         merged.insert(timestamp_ms, (effective, cells));
     }
+    // A sample written whole folds its tail into itself, so its tail is cleared with it.
+    let tail_clears: Vec<u64> = tails
+        .map(|t| merged.keys().copied().filter(|stamp| t.tail(*stamp).is_some()).collect())
+        .unwrap_or_default();
     if output == PlanOutput::CountOnly {
-        leave_for_execution(shard_id, key, routing_bucket, points, series, merged, created, folded);
-        return Ok(CellMergePlan { points: Vec::new(), cells_created: created, cells_merged: folded });
+        if !tails_on {
+            leave_for_execution(shard_id, key, routing_bucket, points, series, merged, created, folded);
+        }
+        return Ok(CellMergePlan {
+            points: Vec::new(),
+            cells_created: created,
+            cells_merged: folded,
+            tail_writes: tail_ops,
+            tail_clears,
+        });
     }
-    finish(key, merged, created, folded, output)
+    finish(key, merged, created, folded, output, tail_ops, tail_clears)
 }
 
 /// What a plan returns once the merge is done: the counts, and for [`PlanOutput::Values`] the
@@ -270,6 +361,8 @@ fn finish(
     created: u64,
     folded: u64,
     output: PlanOutput,
+    tail_writes: Vec<TailWriteOp>,
+    tail_clears: Vec<u64>,
 ) -> Result<CellMergePlan, Status> {
     let mut planned = Vec::new();
     if output == PlanOutput::Values {
@@ -281,7 +374,7 @@ fn finish(
             planned.push(FeaturePoint { timestamp_ms, value });
         }
     }
-    Ok(CellMergePlan { points: planned, cells_created: created, cells_merged: folded })
+    Ok(CellMergePlan { points: planned, cells_created: created, cells_merged: folded, tail_writes, tail_clears })
 }
 
 // ------------------------------------------------------------------------------------------

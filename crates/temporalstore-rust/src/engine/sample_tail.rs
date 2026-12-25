@@ -39,6 +39,32 @@ use super::cell_set::{
 };
 use crate::types::{decode_varint, encode_bytes_field, encode_varint_field};
 
+/// WHETHER MERGE WRITES MAY RIDE AS TAIL WRITES AT ALL.
+///
+/// Off in every build but a test, which turns it on for its own thread. A tail written while a
+/// rollup, a removal, a trim or an expiry still replaces a sample without clearing its tail would
+/// fold into the replacement, so the write path stays dark until those clear it. Every node must
+/// agree on it, since a tail is part of what a replica stores.
+#[cfg(test)]
+thread_local! {
+    static TAILS_ON_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn tails_enabled() -> bool {
+    TAILS_ON_HERE.with(|on| on.get())
+}
+
+#[cfg(not(test))]
+pub(crate) fn tails_enabled() -> bool {
+    false
+}
+
+#[cfg(test)]
+pub(crate) fn set_tails_enabled(on: bool) {
+    TAILS_ON_HERE.with(|flag| flag.set(on));
+}
+
 /// Stamps of one key that may hold a tail at once.
 pub(crate) const MAX_TAIL_STAMPS: usize = 4;
 /// Writes one tail may hold.
@@ -198,19 +224,40 @@ impl SampleTails {
         self.stamps.keys().copied()
     }
 
-    /// Applies one logged write: appends it to the stamp's tail, starting one when there is none.
-    /// A write that does not fit is an error: the leader never logs one, so a replay that meets it
-    /// has diverged.
-    pub(crate) fn apply_item(&mut self, item: &TailItem) -> Result<(), String> {
-        let tail = self.tail_or_start(item.stamp, item.base_cells)?;
-        if !tail.has_room_for(item.cells) {
-            return Err("a logged tail write does not fit the tail it belongs to".to_string());
+    /// Applies one logged item and says whether it changed anything.
+    ///
+    /// A CLEAR item forgets the stamp's tail. A write item carries `at`, the number of writes the
+    /// tail held before it, and is appended only when the tail holds exactly that many: a tail that
+    /// holds more has already absorbed it (the image was flushed after the record, so replaying the
+    /// record again must change nothing), and one that holds fewer, or none where `at` is not zero,
+    /// belongs to a stretch of the log a later clear in the same replay wipes. Either way the item
+    /// is left alone; replay reaches the leader's state because the items after the last clear apply
+    /// to an empty tail and so land exactly. An item that does not fit the bounds is left alone for
+    /// the same reason.
+    pub(crate) fn apply_item(&mut self, item: &TailItem) -> Result<bool, String> {
+        if item.is_clear() {
+            return Ok(self.clear(item.stamp));
         }
+        let held = self.stamps.get(&item.stamp).map_or(0, |tail| tail.writes.len());
+        if held != item.at {
+            return Ok(false);
+        }
+        if !self.can_hold(item.stamp) {
+            return Ok(false);
+        }
+        let fits = match self.stamps.get(&item.stamp) {
+            Some(tail) => tail.has_room_for(item.cells),
+            None => item.cells <= tail_cell_room(item.base_cells),
+        };
+        if !fits {
+            return Ok(false);
+        }
+        let tail = self.tail_or_start(item.stamp, item.base_cells)?;
         tail.writes.push(TailWrite { cells: item.cells, packed: item.packed.clone() });
         tail.cells += item.cells;
         // The cache cannot say which members the write created without the header: drop it.
         tail.members = None;
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) fn encode(&self) -> Vec<u8> {
@@ -340,15 +387,32 @@ pub(crate) struct TailItem {
     pub(crate) base_cells: usize,
     pub(crate) cells: usize,
     pub(crate) packed: Vec<u8>,
+    /// Writes the stamp's tail held before this one: what lets a replay of a record the image
+    /// already holds change nothing.
+    pub(crate) at: usize,
 }
 
 impl TailItem {
+    /// The item that says the sample at `stamp` was rewritten whole (or replaced, or removed), so
+    /// its tail is forgotten. It carries no cells.
+    pub(crate) fn clear(stamp: u64) -> TailItem {
+        TailItem { stamp, base_cells: 0, cells: 0, packed: Vec::new(), at: 0 }
+    }
+
+    pub(crate) fn is_clear(&self) -> bool {
+        self.cells == 0 && self.packed.is_empty()
+    }
+
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.packed.len() + 16);
         encode_varint_field(&mut out, 1, self.stamp);
         encode_varint_field(&mut out, 2, self.base_cells as u64);
         encode_varint_field(&mut out, 3, self.cells as u64);
-        encode_bytes_field(&mut out, 4, &self.packed);
+        // Always written, even empty: a clear item carries no cells and must still read back.
+        crate::types::encode_varint(&mut out, (4 << 3) | 2);
+        crate::types::encode_varint(&mut out, self.packed.len() as u64);
+        out.extend_from_slice(&self.packed);
+        encode_varint_field(&mut out, 5, self.at as u64);
         out
     }
 
@@ -362,10 +426,12 @@ impl TailItem {
         let cells = usize::try_from(read_varint(bytes, &mut at)?).map_err(|_| "cell count overflows")?;
         expect_tag(bytes, &mut at, 4, 2, "tail item bytes")?;
         let packed = read_bytes(bytes, &mut at)?.to_vec();
+        expect_tag(bytes, &mut at, 5, 0, "tail item position")?;
+        let position = usize::try_from(read_varint(bytes, &mut at)?).map_err(|_| "position overflows")?;
         if at != bytes.len() {
             return Err("tail item has bytes after its last field".to_string());
         }
-        let item = TailItem { stamp, base_cells, cells, packed };
+        let item = TailItem { stamp, base_cells, cells, packed, at: position };
         if item.encode() != bytes {
             return Err("tail item is not in its canonical spelling".to_string());
         }
@@ -391,9 +457,9 @@ pub(crate) struct PlannedWrite {
 }
 
 impl PlannedWrite {
-    /// The log item that carries this write for `stamp`.
-    pub(crate) fn item(&self, stamp: u64) -> TailItem {
-        TailItem { stamp, base_cells: self.base_cells, cells: self.cells, packed: self.packed.clone() }
+    /// The log item that carries this write for `stamp`, as the write after the first `at`.
+    pub(crate) fn item(&self, stamp: u64, at: usize) -> TailItem {
+        TailItem { stamp, base_cells: self.base_cells, cells: self.cells, packed: self.packed.clone(), at }
     }
 }
 

@@ -559,6 +559,8 @@ mod a_logged_retry_token_is_installed_on_replay;
 mod a_sample_tails_are_forgotten_with_their_key;
 #[path = "tests/a_reader_of_a_cell_sample_sees_its_fold.rs"]
 mod a_reader_of_a_cell_sample_sees_its_fold;
+#[path = "tests/a_merge_write_into_a_stored_sample_rides_as_a_tail.rs"]
+mod a_merge_write_into_a_stored_sample_rides_as_a_tail;
 #[path = "tests/a_tokened_append_is_recovered_with_its_token.rs"]
 mod a_tokened_append_is_recovered_with_its_token;
 #[path = "tests/a_newest_rows_window_reads_stored_rows.rs"]

@@ -110,7 +110,8 @@ impl Tailed {
                     tail.install_memo(memo);
                 }
                 tail.push(&write);
-                self.replayed.apply_item(&write.item(STAMP))?;
+                let at = self.replayed.tail(STAMP).map_or(0, |tail| tail.write_count());
+                self.replayed.apply_item(&write.item(STAMP, at))?;
                 Ok((write.created, write.merged))
             }
             TailPlan::Whole => {
@@ -305,7 +306,7 @@ fn stored_tails_and_logged_items_are_canonical_and_refuse_every_other_spelling()
     assert!(SampleTails::decode(&trailing).is_err());
     assert!(SampleTails::decode(&[]).unwrap().is_empty());
 
-    let item = TailItem { stamp: 77, base_cells: 300, cells: 2, packed: vec![1, 2, 3] };
+    let item = TailItem { stamp: 77, base_cells: 300, cells: 2, packed: vec![1, 2, 3], at: 5 };
     let encoded = item.encode();
     assert_eq!(TailItem::decode(&encoded).unwrap(), item);
     for cut in 0..encoded.len() {
@@ -360,7 +361,7 @@ fn what_a_tail_write_stores_does_not_grow_with_the_sample_while_a_whole_write_do
         let TailPlan::Tail { write, .. } = plan_tail_write(&base_value, None, &req).unwrap() else {
             panic!("a one cell write rides as a tail")
         };
-        tail_item.push(write.item(STAMP).encode().len());
+        tail_item.push(write.item(STAMP, 0).encode().len());
         whole_value.push(merge_request(Some(&h), Some(&base_value), &req).unwrap().0.len());
         let _ = rng.next();
     }

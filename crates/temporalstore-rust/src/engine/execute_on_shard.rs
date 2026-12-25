@@ -4209,6 +4209,8 @@ pub(crate) fn execute_on_shard(
             // timestamp -- an ordinary upsert of it. See `cell_merge_append` for where a violation
             // is refused (validation) and why this plan cannot fail here for a validated command.
             let mut merge_receipt = None;
+            let mut tail_ops: Vec<crate::engine::cell_merge_append::TailWriteOp> = Vec::new();
+            let mut tail_clears: Vec<u64> = Vec::new();
             let points = if policy == FeatureWritePolicy::MergeReduce {
                 match crate::engine::cell_merge_append::plan_cell_merge(
                     cache,
@@ -4223,10 +4225,12 @@ pub(crate) fn execute_on_shard(
                 ) {
                     Ok(plan) => {
                         merge_receipt = Some((
-                            plan.points.len() as u64,
+                            (plan.points.len() + plan.tail_writes.len()) as u64,
                             plan.cells_created,
                             plan.cells_merged,
                         ));
+                        tail_ops = plan.tail_writes;
+                        tail_clears = plan.tail_clears;
                         plan.points
                     }
                     Err(_) => {
@@ -4266,6 +4270,8 @@ pub(crate) fn execute_on_shard(
             // Whether THIS command wrote a point. `mutated` can already be set by the expiry
             // above, so it cannot say.
             let mut appended = false;
+            // The stamps this command wrote a whole sample at.
+            let mut written: Vec<u64> = Vec::new();
             // Process points in REQUEST order, NOT pre-collapsed by timestamp. feature ADD
             // FIRST policy walks the point list in order and
             // skips any ts already present, so for an in-batch duplicate timestamp the FIRST
@@ -4307,6 +4313,7 @@ pub(crate) fn execute_on_shard(
                         }
                         series.set(timestamp_ms, address.clone());
                         published.push(address);
+                        written.push(timestamp_ms);
                         mutated = true;
                         appended = true;
                     }
@@ -4327,6 +4334,72 @@ pub(crate) fn execute_on_shard(
             file_series_blocks_after_write(
                 shard, shard_id, "feature", &key, published, vacated, mutated,
             );
+            // THE TAILS, after the series is done with, for the same reason as the token below.
+            //
+            // A request point that rode as a tail write is appended to its stamp's tail and logged as
+            // one `sample_tail` item: the stamp, the cells exactly as the request carried them and the
+            // number of writes the tail held before, so a replay of a record the image already holds
+            // changes nothing. A sample this command wrote whole folded its tail into itself, so its
+            // tail is forgotten, and the item that says so is a clear. A tail whose sample the series
+            // no longer holds (the append's own trim took it) goes the same way.
+            let mut tails_changed = false;
+            if shard.features().get(&key[..]).is_some_and(|series| series.len() > 0) {
+                for op in tail_ops {
+                    if shard.features().get(&key[..]).and_then(|series| series.get(op.stamp)).is_none() {
+                        continue;
+                    }
+                    let at = shard.sample_tails(&key).and_then(|tails| tails.tail(op.stamp)).map_or(0, |tail| tail.write_count());
+                    let tail = shard
+                        .sample_tails_for_write(&key)
+                        .tail_or_start(op.stamp, op.write.base_cells)
+                        .expect("the plan found a free slot for this stamp");
+                    if !tail.has_memo() {
+                        if let Some(memo) = op.memo {
+                            tail.install_memo(memo);
+                        }
+                    }
+                    tail.push(&op.write);
+                    stage_meta_outcome(
+                        shard_id,
+                        // A storage tag, not a name.
+                        "sample_tail",
+                        &key,
+                        start_routing_bucket,
+                        end_routing_bucket,
+                        Some(op.write.item(op.stamp, at).encode()),
+                        None,
+                        false,
+                    );
+                    tails_changed = true;
+                }
+                let mut gone: Vec<u64> = tail_clears.into_iter().filter(|stamp| written.contains(stamp)).collect();
+                if let (Some(tails), Some(series)) = (shard.sample_tails(&key), shard.features().get(&key[..])) {
+                    gone.extend(tails.stamps().filter(|stamp| series.get(*stamp).is_none()));
+                }
+                gone.sort_unstable();
+                gone.dedup();
+                for stamp in gone {
+                    if shard.sample_tails(&key).is_some_and(|tails| tails.tail(stamp).is_some()) {
+                        shard.sample_tails_for_write(&key).clear(stamp);
+                        shard.drop_empty_sample_tails(&key);
+                        stage_meta_outcome(
+                            shard_id,
+                            "sample_tail",
+                            &key,
+                            start_routing_bucket,
+                            end_routing_bucket,
+                            Some(crate::engine::sample_tail::TailItem::clear(stamp).encode()),
+                            None,
+                            false,
+                        );
+                        tails_changed = true;
+                    }
+                }
+            }
+            if tails_changed {
+                mutated = true;
+                appended = true;
+            }
             // THE TOKEN IS FILED AFTER THE SERIES IS DONE WITH, because the ring lives in the shard
             // and the series borrows the whole of it until here. It is filed only when this command
             // wrote, and only while the key still holds a series: an append that the trim emptied

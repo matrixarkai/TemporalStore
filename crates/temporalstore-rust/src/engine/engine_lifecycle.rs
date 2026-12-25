@@ -2343,6 +2343,26 @@ impl TemporalEngine {
                     }
                     shard.record_retry_token(&item.object_key, token, receipt).is_ok()
                 }
+                // One write of a sample's tail, or the clear that says a whole write, a replacement
+                // or a trim took the tail. State no block backs: it lives in the index image, which is
+                // older than the record when the record is only in the log, and it is applied in log
+                // order. A write carries the number of writes the tail held before it, so a record the
+                // image already holds changes nothing when it is replayed again. A key that holds no
+                // series remembers no tail. A value that is not one item in its one spelling is refused,
+                // and a refused item fails the load.
+                "sample_tail" => {
+                    let Some(Ok(tail_item)) = item.value.as_deref().map(super::sample_tail::TailItem::decode) else {
+                        return false;
+                    };
+                    let live = shard.features().get(&item.object_key[..]).is_some_and(|series| series.len() > 0);
+                    if !live {
+                        shard.forget_sample_tails(&item.object_key);
+                        return true;
+                    }
+                    let applied = shard.sample_tails_for_write(&item.object_key).apply_item(&tail_item);
+                    shard.drop_empty_sample_tails(&item.object_key);
+                    applied.is_ok()
+                }
                 "string" => {
                     let Some(address) = item.resolved_address() else {
                         return false;
