@@ -85,6 +85,23 @@ This returns the live `revision`, `services` and `links`. Send `{"base_revision"
 
 Removing a service and rolling a whole graph back are not built.
 
+## Canvas demo
+
+From the repository root, on a fresh data directory:
+
+```bash
+cargo run --release -p tsstudio-server -- serve --home /tmp/studio-demo
+```
+
+Open the printed link, choose **Service graph**, then:
+
+1. **Load example graph** drafts `inventory` with two wires to two counters.
+2. **Plan**, then **Apply**.
+3. **Send 5 test orders** sends real requests as a tenant called `demo`; the wires show what was delivered.
+4. Drag another block in, wire it, and plan again. Removing a wire asks you to allow a breaking change.
+
+Everything runs in one process on one shard.
+
 ## Tenant controls
 
 A tenant has a rate limit, a stored key quota and a status; suspending it refuses its keys and holds its events. A key can be limited to some services and can expire: `POST /admin/keys {"tenant": "acme", "services": ["tally"], "ttl_seconds": 3600}`. With its key a tenant can read `GET /v1/_catalog` and `GET /v1/_usage`. All tenants share one shard and one process, so this is logical isolation, not resource isolation.
