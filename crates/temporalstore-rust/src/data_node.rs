@@ -2467,6 +2467,14 @@ struct DataNodeRuntimeInner {
     /// Measurement-only for now: `submit_and_wait` is the only reader, and nothing on the
     /// production `execute`/`execute_checked`/`batch_execute` path calls it.
     job_signal: Condvar,
+    /// `runtime_queue_worker_pinning_enabled()`, read once at construction -- NOT re-checked on
+    /// every `submit()` call. The generic `submit` path is the single choke point for every
+    /// queued op (Load/Dump/Compact/Gc/StorageManager/Execute/CheckedExecute), including the hot
+    /// loops several stress/corpus integration tests drive through it; a `std::env::var` lookup
+    /// on every call there was cheap enough in isolation but measurably slowed those loops down,
+    /// tripping their own timing-sensitive assertions. `worker_loop` already reads the flag once
+    /// per worker thread the same way; this mirrors that for the push side.
+    pinned_submit: bool,
     canceled: Mutex<BTreeSet<u64>>,
     stats: Mutex<MutableRuntimeStats>,
     meta_heartbeat: Mutex<DataNodeMetaHeartbeatReport>,
@@ -2931,6 +2939,7 @@ impl DataNodeRuntime {
             queue_signal: Condvar::new(),
             jobs: Mutex::default(),
             job_signal: Condvar::new(),
+            pinned_submit: runtime_queue_worker_pinning_enabled(),
             canceled: Mutex::default(),
             stats: Mutex::default(),
             meta_heartbeat: Mutex::default(),
@@ -3091,6 +3100,7 @@ impl DataNodeRuntime {
             queue_signal: Condvar::new(),
             jobs: Mutex::default(),
             job_signal: Condvar::new(),
+            pinned_submit: runtime_queue_worker_pinning_enabled(),
             canceled: Mutex::default(),
             stats: Mutex::default(),
             meta_heartbeat: Mutex::default(),
@@ -4082,8 +4092,10 @@ impl DataNodeRuntime {
             // With pinning on, only one worker can take this exact shard's task: `notify_one`
             // could wake a different, idle worker that finds nothing for itself and goes back to
             // sleep, leaving this task unserved until an unrelated push happens to wake the right
-            // one. Unpinned, any worker can take it, so waking just one is enough.
-            if runtime_queue_worker_pinning_enabled() {
+            // one. Unpinned, any worker can take it, so waking just one is enough. Reads the
+            // per-instance cached flag, not the env var, on every call -- this is the generic
+            // choke point for every queued op, including the hot loops some stress tests drive.
+            if self.inner.pinned_submit {
                 self.inner.queue_signal.notify_all();
             } else {
                 self.inner.queue_signal.notify_one();
