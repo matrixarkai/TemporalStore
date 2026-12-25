@@ -561,6 +561,8 @@ mod a_sample_tails_are_forgotten_with_their_key;
 mod a_reader_of_a_cell_sample_sees_its_fold;
 #[path = "tests/a_merge_write_into_a_stored_sample_rides_as_a_tail.rs"]
 mod a_merge_write_into_a_stored_sample_rides_as_a_tail;
+#[path = "tests/a_tail_goes_with_the_sample_it_belongs_to.rs"]
+mod a_tail_goes_with_the_sample_it_belongs_to;
 #[path = "tests/a_tokened_append_is_recovered_with_its_token.rs"]
 mod a_tokened_append_is_recovered_with_its_token;
 #[path = "tests/a_newest_rows_window_reads_stored_rows.rs"]

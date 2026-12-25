@@ -57,9 +57,6 @@ pub(super) struct CellMergePlan {
     /// Requests that ride as one more write of a stored sample's tail instead of rewriting it. A
     /// request point listed here is NOT in `points`.
     pub(super) tail_writes: Vec<TailWriteOp>,
-    /// Stamps this plan writes whole whose sample holds a tail: the write folds the tail into the new
-    /// sample, so the tail goes with it.
-    pub(super) tail_clears: Vec<u64>,
 }
 
 /// One request point that rides as a tail write, with the member set built to plan it (for the
@@ -161,7 +158,7 @@ pub(super) fn plan_cell_merge(
         if carried.holds(shard_id, key, routing_bucket, points, series) {
             #[cfg(test)]
             HANDOFF_HITS.with(|hits| hits.set(hits.get() + 1));
-            return finish(key, carried.merged, carried.created, carried.folded, output, Vec::new(), Vec::new());
+            return finish(key, carried.merged, carried.created, carried.folded, output, Vec::new());
         }
     }
     // Every read of a stored sample in this plan shares one key for the block it sits in.
@@ -334,10 +331,6 @@ pub(super) fn plan_cell_merge(
         newest = Some(Rc::clone(&effective));
         merged.insert(timestamp_ms, (effective, cells));
     }
-    // A sample written whole folds its tail into itself, so its tail is cleared with it.
-    let tail_clears: Vec<u64> = tails
-        .map(|t| merged.keys().copied().filter(|stamp| t.tail(*stamp).is_some()).collect())
-        .unwrap_or_default();
     if output == PlanOutput::CountOnly {
         if !tails_on {
             leave_for_execution(shard_id, key, routing_bucket, points, series, merged, created, folded);
@@ -347,10 +340,9 @@ pub(super) fn plan_cell_merge(
             cells_created: created,
             cells_merged: folded,
             tail_writes: tail_ops,
-            tail_clears,
         });
     }
-    finish(key, merged, created, folded, output, tail_ops, tail_clears)
+    finish(key, merged, created, folded, output, tail_ops)
 }
 
 /// What a plan returns once the merge is done: the counts, and for [`PlanOutput::Values`] the
@@ -362,7 +354,6 @@ fn finish(
     folded: u64,
     output: PlanOutput,
     tail_writes: Vec<TailWriteOp>,
-    tail_clears: Vec<u64>,
 ) -> Result<CellMergePlan, Status> {
     let mut planned = Vec::new();
     if output == PlanOutput::Values {
@@ -374,7 +365,7 @@ fn finish(
             planned.push(FeaturePoint { timestamp_ms, value });
         }
     }
-    Ok(CellMergePlan { points: planned, cells_created: created, cells_merged: folded, tail_writes, tail_clears })
+    Ok(CellMergePlan { points: planned, cells_created: created, cells_merged: folded, tail_writes })
 }
 
 // ------------------------------------------------------------------------------------------
