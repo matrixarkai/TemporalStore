@@ -84,6 +84,8 @@ mod round_stage_cost;
 mod round_backlog_cost;
 #[path = "tests/round_walk_scope.rs"]
 mod round_walk_scope;
+#[path = "tests/delta_dump_absence_proof_feasibility_prototype.rs"]
+mod delta_dump_absence_proof_feasibility_prototype;
 #[path = "tests/bucket_filing_range.rs"]
 mod bucket_filing_range;
 #[path = "tests/inner_range.rs"]
