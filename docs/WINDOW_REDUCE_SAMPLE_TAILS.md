@@ -5,17 +5,26 @@ agree on one.
 
 ## Status
 
-**Designed, partly built, not wired in, and not scheduled.** The pure part exists and is tested:
-`engine/sample_tail.rs` holds the tail and its bounds, the fold, the write plan and the canonical byte
-forms of a tail and of a logged tail write, and `engine/sample_tail_tests.rs` checks the fold against
-a whole-sample write byte for byte. Nothing in the engine calls it. No write goes to a tail, no read
-folds one, and the side-table domain and the `sample_tail` log item described below do not exist. The
-figures in this note are the cost wiring it in would remove, not a cost it has removed.
+**Built and measured, behind a switch that is off in every build but a test.** `engine/sample_tail.rs`
+holds the tail and its bounds, the fold (and a remembered fold, shared by copies of a tail, so a quiet
+tail folds once), the write plan and the canonical byte forms; the side-table domain, the
+`sample_tail` log item and its replay, the single read door (`sample_value`), and the clearing of a
+tail by every path that replaces or removes its sample are in the engine. Tests check the fold
+against a whole-sample write byte for byte, a crash at each place a record can end, and a random order
+of commands against an engine that writes whole samples.
 
-Wiring it in changes what is stored, so it is a decision of its own, not a cleanup. It moves cost
-from the write to the read: a key that is written and then read at once pays the fold on that read,
-so a workload with a read after every write gains little or loses, and one with many writes between
-reads gains most. A before and after measurement has to include that case.
+Measured with the switch on (the table in `engine/tests/a_window_reduce_scale_measurement.rs`): at
+4,096 cells a write is about 3 times faster and logs about 100 times fewer bytes; a read after a
+write costs what it did once the fold is remembered, and a loop of one write and one read is faster.
+Under 16 concurrent readers reads are 3-8% slower and writes 12-26% faster.
+
+What is still open: the switch is a constant, and making it a setting is a correctness question, not
+a performance one, because a tail is part of what a replica stores, so every replica must agree on
+it.
+
+Turning it on changes what is stored, so it is a decision of its own, not a cleanup. It moves cost
+from the write to the read: a key that is written and then read at once pays the fold on that read.
+The measurement above includes that case (one read after each write), and it was faster, not slower.
 
 ## The cost this removes
 

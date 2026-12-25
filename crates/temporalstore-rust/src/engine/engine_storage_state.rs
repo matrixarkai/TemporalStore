@@ -11985,6 +11985,12 @@ pub(super) enum SideTable {
     /// The retry ring of each feature key that has used a retry token. A key that never has is
     /// not in the table, and the table is not in the image while it is empty.
     RetryRings,
+    /// The sample tails of each feature key that holds any: the merge writes a stored cell sample
+    /// has not absorbed yet, by sample stamp (`engine/sample_tail.rs`, and
+    /// `docs/WINDOW_REDUCE_SAMPLE_TAILS.md`). A key without one is not in the table, and the table
+    /// is not in the image while it is empty, so a shard that never held a tail stores the bytes it
+    /// always stored.
+    SampleTails,
 }
 
 /// WHICH TABLE SHAPE A DOMAIN HOLDS. Three of them, so this is an enum and not the bool it was --
@@ -12002,6 +12008,9 @@ pub(super) enum SideTableShape {
     /// One retry ring per object key, ORDERED for the same reason, stored as the ring's own byte
     /// string. An empty table is never written.
     Rings,
+    /// One [`SampleTails`](super::sample_tail::SampleTails) per object key, ORDERED, stored as its
+    /// own byte string. An empty table is never written.
+    Tails,
 }
 
 impl SideTable {
@@ -12014,6 +12023,7 @@ impl SideTable {
         SideTable::ContextCompressionWatermark,
         SideTable::Expiry,
         SideTable::RetryRings,
+        SideTable::SampleTails,
     ];
 
     /// THE STORED SPELLING, which is the old field or domain name in every case. A serialized map
@@ -12027,6 +12037,7 @@ impl SideTable {
             SideTable::ContextCompressionWatermark => "context_compression_watermark",
             SideTable::Expiry => "expires_at_ms",
             SideTable::RetryRings => "retry_rings",
+            SideTable::SampleTails => "sample_tails",
         }
     }
 
@@ -12040,6 +12051,7 @@ impl SideTable {
             "context_compression_watermark" => Some(SideTable::ContextCompressionWatermark),
             "expires_at_ms" => Some(SideTable::Expiry),
             "retry_rings" => Some(SideTable::RetryRings),
+            "sample_tails" => Some(SideTable::SampleTails),
             _ => None,
         }
     }
@@ -12056,6 +12068,7 @@ impl SideTable {
             | SideTable::ContextCompressionWatermark
             | SideTable::Expiry => SideTableShape::U64s,
             SideTable::RetryRings => SideTableShape::Rings,
+            SideTable::SampleTails => SideTableShape::Tails,
         }
     }
 }
@@ -12078,6 +12091,8 @@ pub(super) enum SideTableData {
     U64s(BTreeMap<ModelKey, u64>),
     /// One retry ring per object key, ordered for the same reason.
     Rings(BTreeMap<ModelKey, super::cell_retry_ring::RetryRing>),
+    /// The tails of each key's samples, ordered for the same reason.
+    Tails(BTreeMap<ModelKey, super::sample_tail::SampleTails>),
 }
 
 impl SideTableData {
@@ -12096,6 +12111,7 @@ impl SideTableData {
             Self::Counters(table) => Self::Counters(capture!(table)),
             Self::U64s(table) => Self::U64s(capture!(table)),
             Self::Rings(table) => Self::Rings(capture!(table)),
+            Self::Tails(table) => Self::Tails(capture!(table)),
         }
     }
 }
@@ -12161,6 +12177,7 @@ mod selected_side_table_capture_tests {
             samples_written: 5, cells_created: 2, cells_merged: 3,
         }).unwrap();
         check!(Rings, ring);
+        check!(Tails, super::super::sample_tail::SampleTails::new());
     }
 
     #[test]
@@ -12315,6 +12332,7 @@ pub(super) mod side_table_serde {
         let written = tables
             .values()
             .filter(|table| !matches!(table, SideTableData::Rings(rings) if rings.is_empty()))
+            .filter(|table| !matches!(table, SideTableData::Tails(tails) if tails.is_empty()))
             .count();
         let mut map = serializer.serialize_map(Some(written))?;
         // ORDERED BY THE DECLARATION, not by the hash, so the stored bytes do not depend on a
@@ -12326,6 +12344,11 @@ pub(super) mod side_table_serde {
                 Some(SideTableData::Counters(table)) => map.serialize_entry(domain, table)?,
                 Some(SideTableData::U64s(table)) => map.serialize_entry(domain, table)?,
                 Some(SideTableData::Rings(table)) => {
+                    if !table.is_empty() {
+                        map.serialize_entry(domain, table)?
+                    }
+                }
+                Some(SideTableData::Tails(table)) => {
                     if !table.is_empty() {
                         map.serialize_entry(domain, table)?
                     }
@@ -12371,6 +12394,11 @@ pub(super) mod side_table_serde {
                             let table: BTreeMap<ModelKey, super::super::cell_retry_ring::RetryRing> =
                                 access.next_value()?;
                             out.insert(domain, SideTableData::Rings(table));
+                        }
+                        Some((domain, SideTableShape::Tails)) => {
+                            let table: BTreeMap<ModelKey, super::super::sample_tail::SampleTails> =
+                                access.next_value()?;
+                            out.insert(domain, SideTableData::Tails(table));
                         }
                         // A spelling this binary does not declare. Skipped, not refused: see the
                         // module note above.
@@ -12948,6 +12976,66 @@ impl ShardState {
         let forgot = table.remove(key).is_some();
         if table.is_empty() {
             self.side_tables.remove(&SideTable::RetryRings);
+        }
+        forgot
+    }
+
+    /// The sample tails of `key`, if any stamp of it holds one.
+    #[allow(dead_code)]
+    pub(super) fn sample_tails(&self, key: &str) -> Option<&super::sample_tail::SampleTails> {
+        match self.side_tables.get(&SideTable::SampleTails) {
+            Some(SideTableData::Tails(table)) => table.get(key),
+            _ => None,
+        }
+    }
+
+    /// The tails of `key` for writing, starting them and the table on first use. The only door that
+    /// creates either. A caller that leaves them empty calls [`Self::drop_empty_sample_tails`].
+    #[allow(dead_code)]
+    pub(super) fn sample_tails_for_write(&mut self, key: &str) -> &mut super::sample_tail::SampleTails {
+        let table = match self
+            .side_tables
+            .entry(SideTable::SampleTails)
+            .or_insert_with(|| SideTableData::Tails(BTreeMap::new()))
+        {
+            SideTableData::Tails(table) => table,
+            _ => unreachable!(
+                "the sample_tails domain does not hold tails; a table's shape is resolved from its \
+                 spelling on decode, so this cannot come off the wire"
+            ),
+        };
+        if !table.contains_key(key) {
+            table.insert(std::sync::Arc::from(key), super::sample_tail::SampleTails::new());
+        }
+        table.get_mut(key).expect("the tails were just filed")
+    }
+
+    /// Removes `key`'s tails when none is left in them, and the table when it was the last. Never
+    /// creates anything.
+    #[allow(dead_code)]
+    pub(super) fn drop_empty_sample_tails(&mut self, key: &str) {
+        let Some(SideTableData::Tails(table)) = self.side_tables.get_mut(&SideTable::SampleTails)
+        else {
+            return;
+        };
+        if table.get(key).is_some_and(|tails| tails.is_empty()) {
+            table.remove(key);
+        }
+        if table.is_empty() {
+            self.side_tables.remove(&SideTable::SampleTails);
+        }
+    }
+
+    /// Forgets every tail of `key`, and the table when it was the last. Never creates anything, so a
+    /// shard that never held a tail is not touched by the deletes that call this.
+    pub(super) fn forget_sample_tails(&mut self, key: &str) -> bool {
+        let Some(SideTableData::Tails(table)) = self.side_tables.get_mut(&SideTable::SampleTails)
+        else {
+            return false;
+        };
+        let forgot = table.remove(key).is_some();
+        if table.is_empty() {
+            self.side_tables.remove(&SideTable::SampleTails);
         }
         forgot
     }

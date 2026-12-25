@@ -2281,6 +2281,7 @@ impl TemporalEngine {
                     let bound = self.feature_read_bound(request.shard_id);
                     FastPathRead::FeatureRange {
                         key: key.as_str(),
+                        tails: shard.sample_tails(key.as_str()).cloned(),
                         window: shard
                             .features()
                             .get(key.as_str())
@@ -2316,6 +2317,7 @@ impl TemporalEngine {
                     let bound = self.feature_read_bound(request.shard_id);
                     FastPathRead::FeatureRange {
                         key: key.as_str(),
+                        tails: shard.sample_tails(key.as_str()).cloned(),
                         window: shard
                             .features()
                             .get(key.as_str())
@@ -2350,6 +2352,7 @@ impl TemporalEngine {
                     let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
                     FastPathRead::FeatureRange {
                         key: key.as_str(),
+                        tails: shard.sample_tails(key.as_str()).cloned(),
                         window: shard
                             .features()
                             .get(key.as_str())
@@ -2397,7 +2400,7 @@ impl TemporalEngine {
                         held: shard
                             .features()
                             .get(key.as_str())
-                            .map(|series| window_reduce_rank_read::snapshot(series, spec, now_ms))
+                            .map(|series| window_reduce_rank_read::snapshot(series, shard.sample_tails(key.as_str()), spec, now_ms))
                             .unwrap_or_default(),
                         start_routing_bucket,
                         end_routing_bucket,
@@ -2428,7 +2431,7 @@ impl TemporalEngine {
                                 shard
                                     .features()
                                     .get(query.key.as_str())
-                                    .map(|series| window_reduce_rank_read::snapshot(series, &query.spec, now_ms))
+                                    .map(|series| window_reduce_rank_read::snapshot(series, shard.sample_tails(query.key.as_str()), &query.spec, now_ms))
                                     .unwrap_or_default()
                             })
                             .collect(),
@@ -2757,6 +2760,7 @@ impl TemporalEngine {
             FastPathRead::FeatureRange {
                 key,
                 window,
+                tails,
                 routing_bucket,
                 filters,
                 rows,
@@ -2800,7 +2804,7 @@ impl TemporalEngine {
                 // invalidated the key, and nothing in the entry says so. The window is read off
                 // the blocks each time, as the ordinary path does on a miss.
                 let identity = BlockIdentity::of(request.shard_id, "feature", key, None);
-                let mut reader = crate::engine::packed_blocks::FeatureRangeReader::new();
+                let mut reader = crate::engine::packed_blocks::FeatureRangeReader::over(tails.as_ref());
                 let capacity = if filters.is_none() { window.len() } else { 0 };
                 let mut points = Vec::with_capacity(capacity);
                 points.extend(window.iter().filter_map(|(instant, address)| {
@@ -4600,6 +4604,9 @@ enum FastPathRead<'a> {
     FeatureRange {
         key: &'a str,
         window: Vec<(u64, ElementEntry)>,
+        /// The key's sample tails, copied under the guard with the window, so the points are folded
+        /// against what the window was taken against.
+        tails: Option<crate::engine::sample_tail::SampleTails>,
         routing_bucket: u32,
         /// `Some` for the filtered read, which keeps the points whose row every filter holds for.
         filters: Option<&'a [crate::types::FeatureFilter]>,
@@ -8759,6 +8766,7 @@ fn delete_record_exact_with_identity_batch(
     // delete, an expiry, a sweep. A key written again afterwards is a new key, and a token it saw
     // before is not a replay. Never creates the table, so a shard without tokens is untouched.
     shard.forget_retry_ring(key);
+    shard.forget_sample_tails(key);
     if shard.features_mut().remove(key).is_some() {
         removed = true;
         control_rollup::feature_forget(shard, key);
