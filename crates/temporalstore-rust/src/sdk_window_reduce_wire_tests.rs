@@ -194,7 +194,12 @@ fn a_new_response_field_above_the_historical_numbers_is_accepted() {
 #[test]
 #[should_panic(expected = "a field number, wire type or label changed")]
 fn a_historical_response_number_that_moves_is_refused() {
-    let text = PROTO.replacen("  CommandResultKind result_kind = 23;", "  CommandResultKind result_kind = 223;", 1);
+    // Several messages declare `result_kind = 23`; the frozen table covers `CommandResponse`, so the
+    // plant must land inside that message and not in the first message that happens to spell it.
+    let needle = "  CommandResultKind result_kind = 23;";
+    let message_start = PROTO.find("message CommandResponse {").expect("the response message is declared");
+    let at = message_start + PROTO[message_start..].find(needle).expect("the response declares result_kind");
+    let text = format!("{}  CommandResultKind result_kind = 223;{}", &PROTO[..at], &PROTO[at + needle.len()..]);
     assert_ne!(text, PROTO, "the plant did not apply");
     assert_historical_schema_with_exact_typed_extension(&parse_proto(&text), &text);
 }
