@@ -33,6 +33,7 @@ from __future__ import annotations
 # quietly issuing an unbounded number of requests.
 MEM0_BATCH_LIMIT = 1000
 
+import hashlib
 import http.client
 import json
 import os
@@ -255,7 +256,14 @@ def _reshape_search_results(res: Json) -> Json:
             or ref.get("event_id_hash")
         )
         if stable_id in (None, ""):
-            stable_id = f"ref-{index}-{abs(hash(memory)) & 0xFFFFFFFF:08x}"
+            # A digest, not `hash()`. Python randomises string hashing per process, so the id
+            # this names "stable" changed on every run: the same text produced a different
+            # `ref-0-...` each time the client started. Anything a caller did with it across
+            # processes -- keeping it, de-duplicating on it, caching by it -- silently stopped
+            # matching. The shape is unchanged, and `ref-` still marks it synthetic for
+            # `_attach_real_ids`.
+            digest = hashlib.sha256(memory.encode("utf-8")).hexdigest()[:8]
+            stable_id = f"ref-{index}-{digest}"
         metadata = {
             key: value
             for key, value in ref.items()
