@@ -21,6 +21,24 @@ pub(crate) struct ServiceEnvelope<T> {
     pub(crate) response: T,
 }
 
+/// The same envelope for an answer that has no sensible empty value.
+///
+/// [`ServiceEnvelope`] defaults a missing payload, which is right for an answer that reads as
+/// empty -- no entries, no points, no members. It is wrong for a receipt: defaulting one would
+/// report a write that landed nothing as a successful write of nothing. `Option` here keeps what
+/// the `Value` path did, which failed to parse an absent or null answer into the receipt type.
+#[cfg(feature = "proxy")]
+#[derive(serde::Deserialize)]
+pub(crate) struct RequiredServiceEnvelope<T> {
+    #[serde(default)]
+    pub(crate) status: ServiceEnvelopeStatus,
+    // `Option::default` by path rather than `#[serde(default)]`, which makes the derive demand
+    // `T: Default` -- a bound an absent answer does not need, and one the receipt type does not
+    // have on purpose.
+    #[serde(default = "Option::default")]
+    pub(crate) response: Option<T>,
+}
+
 #[cfg(feature = "proxy")]
 #[derive(serde::Deserialize, Default)]
 pub(crate) struct ServiceEnvelopeStatus {
@@ -86,22 +104,11 @@ impl ProxyClient {
         }
     }
 
-    pub(crate) fn proxy_service_execute(
-        &self,
-        path: &str,
-        body: impl serde::Serialize,
-    ) -> Result<serde_json::Value> {
-        let mut response = self.proxy_service_request(path, body)?;
-        // Taken, not cloned: `response` is dropped on return, and this member is the whole
-        // payload. Every call on this client goes through here.
-        Ok(crate::proxy_helpers::take_member(&mut response, "response")
-            .unwrap_or_else(|| serde_json::json!({})))
-    }
-
     /// Runs a service call and parses its payload into `T` directly.
     ///
-    /// Same status contract as `proxy_service_execute`: a body whose `status.ok` is not true is
-    /// an error carrying `status.message`, and the payload is what `response` held.
+    /// A body whose `status.ok` is not true is an error carrying `status.message`, and the
+    /// payload is what `response` held. A missing payload defaults, which is what an answer that
+    /// reads as empty wants; see `proxy_service_execute_required` for one that must be there.
     pub(crate) fn proxy_service_execute_as<T: serde::de::DeserializeOwned + Default>(
         &self,
         path: &str,
@@ -119,6 +126,33 @@ impl ProxyClient {
             });
         }
         Ok(envelope.response)
+    }
+
+    /// Runs a service call whose answer must be there, parsing it into `T` directly.
+    ///
+    /// Same status contract as the others. Differs from `proxy_service_execute_as` only in
+    /// refusing an absent or null `response` instead of defaulting it, which is what a receipt
+    /// needs: see [`RequiredServiceEnvelope`].
+    pub(crate) fn proxy_service_execute_required<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        body: impl serde::Serialize,
+    ) -> Result<T> {
+        let envelope: RequiredServiceEnvelope<T> = self.http_typed("POST", path, Some(&body))?;
+        if !envelope.status.ok {
+            return Err(Error {
+                code: 0,
+                message: if envelope.status.message.is_empty() {
+                    "proxy service request failed".to_string()
+                } else {
+                    envelope.status.message
+                },
+            });
+        }
+        envelope.response.ok_or_else(|| Error {
+            code: 0,
+            message: "proxy service answer carried no response".to_string(),
+        })
     }
 
     /// Runs a service call whose answer nothing reads, checking only its status.
@@ -357,5 +391,44 @@ mod tests {
         assert_eq!(client.get_proxy_config().unwrap(), serde_json::json!({}));
         assert!(client.refresh_topology().is_err());
         server.join().unwrap();
+    }
+}
+
+/// A receipt must be present, not defaulted.
+#[cfg(all(test, feature = "proxy"))]
+mod required_answer {
+    use super::*;
+
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct Receipt {
+        landed: u64,
+    }
+
+    fn read(wire: &str) -> Option<Receipt> {
+        let envelope: RequiredServiceEnvelope<Receipt> = serde_json::from_str(wire).unwrap();
+        envelope.response
+    }
+
+    #[test]
+    fn a_present_answer_decodes_and_an_absent_one_does_not_default() {
+        assert_eq!(
+            read(r#"{"response":{"landed":3}}"#),
+            Some(Receipt { landed: 3 })
+        );
+        // The `Value` path failed to parse an absent or null answer into the receipt, so these
+        // must stay refusals. Defaulting here would report a write that landed nothing as a
+        // successful write of nothing.
+        assert_eq!(read(r#"{}"#), None);
+        assert_eq!(read(r#"{"response":null}"#), None);
+        assert_eq!(read(r#"{"status":{"ok":true}}"#), None);
+    }
+
+    #[test]
+    fn the_status_is_still_read_when_the_answer_is_absent() {
+        let envelope: RequiredServiceEnvelope<Receipt> =
+            serde_json::from_str(r#"{"status":{"ok":false,"message":"nope"}}"#).unwrap();
+        assert!(!envelope.status.ok);
+        assert_eq!(envelope.status.message, "nope");
+        assert!(envelope.response.is_none());
     }
 }

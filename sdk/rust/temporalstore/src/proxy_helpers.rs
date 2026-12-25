@@ -746,6 +746,7 @@ impl<'de> serde::Deserialize<'de> for ByteText {
     }
 }
 
+#[cfg(test)]
 /// Lifts one member out of an owned response, leaving `Null` in its place.
 ///
 /// `response.get(name).cloned()` copies the subtree out of a value that is dropped on the next
@@ -759,6 +760,7 @@ pub(crate) fn take_member(value: &mut serde_json::Value, name: &str) -> Option<s
     value.get_mut(name).map(serde_json::Value::take)
 }
 
+#[cfg(test)]
 /// Decodes a JSON array of byte values into the string it stands for.
 ///
 /// The value is owned, so the array is consumed rather than cloned out of it, and the bytes are
@@ -782,6 +784,7 @@ pub(crate) fn json_byte_array_to_string(value: serde_json::Value) -> String {
     }
 }
 
+#[cfg(test)]
 /// Decodes the `entries` of a hash response into `(field, value)` pairs.
 ///
 /// The response is owned, so `entries` is taken out of it rather than cloned, and each entry is
@@ -812,6 +815,7 @@ pub(crate) fn response_hash_entries_to_strings(
     pairs
 }
 
+#[cfg(test)]
 pub(crate) fn response_feature_points(
     mut response: serde_json::Value,
 ) -> Result<Vec<FeaturePoint>> {

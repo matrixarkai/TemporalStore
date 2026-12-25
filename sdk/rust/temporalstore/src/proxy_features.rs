@@ -66,8 +66,7 @@ impl ProxyClient {
                 ),
             ],
         );
-        let response = self.proxy_service_execute("/ProxyService/FeatureAdd", body)?;
-        serde_json::from_value(response).map_err(json_error)
+        self.proxy_service_execute_required("/ProxyService/FeatureAdd", body)
     }
 
     pub fn feature_add_with_policy(
