@@ -82,6 +82,75 @@ A block moves through three states, and the canvas shows which:
 
 The contract tests cover: tenant isolation, duplicate delivery, restart, health and metrics. Manifests and adapters are not built yet.
 
+## Refactoring modules so they can be deployed from the canvas
+
+**Goal:** drag a metaserver, proxy, data node, cache, consensus or object store onto the canvas, wire what depends on what, and have Studio produce what is needed to start and monitor them.
+
+### Where they are coupled today
+
+| Coupling | In the code | Effect |
+|---|---|---|
+| One crate, several servers | `crates/temporalstore-rust` builds the data node, metaserver and proxy | They release and version together |
+| Shared types live in the metaserver | `proxy.rs`, `client/`, `raft.rs` and `data_node.rs` use `crate::meta` types | The proxy cannot be built without the metaserver's code |
+| Cache used directly | `engine/` and `block_store/` use `matrixcache` types; there is no interface between them | The cache cannot be swapped |
+| Consensus | `matrixraft` is used from `raft/raft_matrixraft.rs` | Already a narrow seam |
+| Object storage | `matrixobject_direct.rs` wraps `matrixobjectstore-rs`; it is always compiled in | A narrow seam, but not optional |
+
+The servers already run as separate processes and talk over the network. The coupling is mostly at build time, so blocks can be deployed before the code is untangled.
+
+### A schema per module
+
+Each module says what it provides and what it requires. A wire on the canvas joins a `requires` to a `provides`, and a plan is refused while a requirement has nothing wired to it.
+
+| Block | Kind | Provides | Requires | Can Studio start it |
+|---|---|---|---|---|
+| Metaserver | process | `metadata` | | Yes |
+| Data node | process | `shard` | `metadata` | Yes |
+| Proxy | process | `request` | `metadata`, `shard` | Yes |
+| MatrixRaft | option on a data node | `replication` | three data nodes | As node settings |
+| MatrixCache | option on a data node or proxy | `cache` | | As memory settings |
+| CacheLib | option on a data node | `cache` | a build that includes it | Not yet |
+| MatrixObject | external service | `object` | | Not yet |
+| Ceph | external service | `object` | an S3-compatible gateway | Not yet |
+
+An **option** changes how a process is configured and is not a process of its own. A block Studio cannot start can still be drawn and planned, and is shown as not runnable.
+
+```json
+{
+  "block": "proxy",
+  "kind": "process",
+  "binary": "matrixark_rust_service_proxy",
+  "provides": ["request"],
+  "requires": ["metadata", "shard"],
+  "config": {"port": {"env": "TS_PROXY_BIND_ADDR", "default": 17000}},
+  "health": "/health",
+  "metrics": "/metrics"
+}
+```
+
+### Spin up and observe
+
+Applying a graph produces files, which a person runs:
+
+- a launch script for the process blocks, in dependency order, waiting for each health check;
+- a Prometheus scrape configuration for them and for Studio;
+- a Grafana dashboard with a row for each block and each wire.
+
+Studio does not start processes itself. That needs its own permissions, limits and cleanup, and comes later. The launch files are for one trusted machine: the engine services have no tenant isolation.
+
+### Order of the refactor
+
+Each step is a separate pull request that leaves behavior unchanged and is checked by the existing tests.
+
+1. **Manifests and generated files.** No engine change.
+2. **Shared types** move out of the metaserver module into their own crate.
+3. **One crate per server**, so the proxy no longer builds the metaserver.
+4. **A cache interface** between the engine and MatrixCache, then a second implementation to prove it.
+5. **Object storage behind a feature**, so a build without it is possible.
+6. **Each server reports its manifest**, so the canvas reads what is deployed instead of a fixed list.
+
+Steps 2 to 5 touch the engine that other work is changing, so keep each small and merge it quickly.
+
 ## Graph configuration
 
 One file describes a graph. It is what `plan` accepts today, so the canvas, the API and a file in a repository all mean the same thing.
