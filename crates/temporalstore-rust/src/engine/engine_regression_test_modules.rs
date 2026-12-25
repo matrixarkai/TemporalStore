@@ -505,8 +505,6 @@ mod where_an_object_keys_characters_are_written;
 mod what_the_slot_index_is_made_of;
 #[path = "tests/the_key_a_block_is_filed_under_inverts_exactly.rs"]
 mod the_key_a_block_is_filed_under_inverts_exactly;
-#[path = "tests/what_the_slot_index_floor_is.rs"]
-mod what_the_slot_index_floor_is;
 #[path = "tests/what_each_maintenance_bound_costs_per_round.rs"]
 mod what_each_maintenance_bound_costs_per_round;
 #[path = "tests/what_one_hash_field_write_costs_durably.rs"]

@@ -74,6 +74,7 @@ pub mod ceph_store;
 pub(crate) mod served_storage;
 pub use served_storage::{served_storage_counters, ServedStorageCounters};
 pub(crate) mod log_framing;
+pub(crate) mod serde_pb;
 pub mod matrixobject_direct;
 #[cfg(test)]
 pub(crate) mod matrixobject_test_plane;
