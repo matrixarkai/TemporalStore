@@ -108,7 +108,9 @@ mod proxy_transport;
 #[cfg(feature = "proxy")]
 pub use proxy_client::{ProxyClient, ProxyOptions};
 #[cfg(feature = "proxy")]
-pub use proxy_context::{ContextRetrieveRequest, ContextScope};
+pub use proxy_context::{
+    ContextIngestRequest, ContextMessage, ContextRetrieveRequest, ContextScope,
+};
 
 #[cfg(feature = "direct")]
 mod rust_c_abi_exports;

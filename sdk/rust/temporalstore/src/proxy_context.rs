@@ -61,6 +61,61 @@ impl ProxyClient {
     }
 }
 
+/// One turn of a conversation on its way in.
+#[cfg(feature = "proxy")]
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct ContextMessage {
+    pub role: String,
+    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timestamp_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+/// What the three write routes take. They share one request type on the proxy side, so they share
+/// one here: ingest stores, extract derives, and the combined route does both in a call.
+#[cfg(feature = "proxy")]
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct ContextIngestRequest {
+    pub scope: ContextScope,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<ContextMessage>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub records: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub query: String,
+    pub start_time_ms: u64,
+    pub end_time_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_events: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<serde_json::Value>,
+}
+
+#[cfg(feature = "proxy")]
+impl ProxyClient {
+    /// Stores a turn of context.
+    pub fn context_ingest(&self, request: &ContextIngestRequest) -> Result<serde_json::Value> {
+        self.post_raw("/context/ingest", request)
+    }
+
+    /// Derives entities and events from context already stored.
+    pub fn context_extract(&self, request: &ContextIngestRequest) -> Result<serde_json::Value> {
+        self.post_raw("/context/extract", request)
+    }
+
+    /// Stores and derives in one call, which is what the combined route is for.
+    pub fn context_ingest_extract(
+        &self,
+        request: &ContextIngestRequest,
+    ) -> Result<serde_json::Value> {
+        self.post_raw("/context/ingest_extract", request)
+    }
+}
+
 #[cfg(all(test, feature = "proxy"))]
 mod tests {
     use super::*;
@@ -92,6 +147,59 @@ mod tests {
                 "start_time_ms": 0,
                 "end_time_ms": 0,
                 "include_debug": false
+            })
+        );
+    }
+
+    #[test]
+    fn an_ingest_request_sends_only_what_was_set() {
+        let request = ContextIngestRequest {
+            scope: ContextScope {
+                account_id: "acct".to_string(),
+                tenant_id: "tenant".to_string(),
+                ..ContextScope::default()
+            },
+            messages: vec![ContextMessage {
+                role: "user".to_string(),
+                content: "hello".to_string(),
+                ..ContextMessage::default()
+            }],
+            ..ContextIngestRequest::default()
+        };
+        let wire = serde_json::to_value(&request).unwrap();
+        // The empty collections and the unset optionals stay off the wire, so an ingest of one
+        // message is one message and a scope, not a body full of nulls and empty lists.
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "scope": {
+                    "tenant_id": "tenant",
+                    "account_id": "acct",
+                    "user_id": "",
+                    "session_id": ""
+                },
+                "messages": [{"role": "user", "content": "hello"}],
+                "start_time_ms": 0,
+                "end_time_ms": 0
+            })
+        );
+    }
+
+    #[test]
+    fn a_message_carries_its_timestamp_and_title_when_given() {
+        let message = ContextMessage {
+            role: "assistant".to_string(),
+            content: "answer".to_string(),
+            timestamp_ms: Some(1_700_000_000_000),
+            title: Some("a note".to_string()),
+        };
+        assert_eq!(
+            serde_json::to_value(&message).unwrap(),
+            serde_json::json!({
+                "role": "assistant",
+                "content": "answer",
+                "timestamp_ms": 1_700_000_000_000u64,
+                "title": "a note"
             })
         );
     }
