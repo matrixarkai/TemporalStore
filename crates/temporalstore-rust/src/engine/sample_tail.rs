@@ -50,9 +50,19 @@ thread_local! {
     static TAILS_ON_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// The same switch for every thread, which a measurement of concurrent readers and writers needs and
+/// no ordinary test sets: those use the per-thread one above.
+#[cfg(test)]
+static TAILS_ON_EVERYWHERE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[cfg(test)]
 pub(crate) fn tails_enabled() -> bool {
-    TAILS_ON_HERE.with(|on| on.get())
+    TAILS_ON_HERE.with(|on| on.get()) || TAILS_ON_EVERYWHERE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn set_tails_enabled_everywhere(on: bool) {
+    TAILS_ON_EVERYWHERE.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[cfg(not(test))]
@@ -91,6 +101,115 @@ struct TailWrite {
     packed: Vec<u8>,
 }
 
+/// The most fold bytes all tails hold together. A cache past it holds nothing more: the read that
+/// finds no entry folds as it did before the cache existed.
+const FOLD_CACHE_BUDGET_BYTES: usize = 64 << 20;
+/// The largest fold one tail keeps.
+const FOLD_CACHE_ENTRY_MAX_BYTES: usize = 512 << 10;
+/// Bytes held by every fold cache right now.
+static FOLD_CACHE_HELD_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// Folds this thread has computed (a cache hit computes none), for a test to count.
+    static FOLDS_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn folds_computed_here() -> usize {
+    FOLDS_HERE.with(|n| n.get())
+}
+
+fn hash_of(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
+struct CachedFold {
+    /// The stored sample the fold was made from, by length and hash: a different base is a miss.
+    base_len: usize,
+    base_hash: u64,
+    folded: std::sync::Arc<Vec<u8>>,
+}
+
+/// THE FOLD OF A TAIL, REMEMBERED WHILE THE TAIL DOES NOT CHANGE.
+///
+/// A read of a tailed sample folds it (decode the base, merge the writes, encode); without this every
+/// read of a quiet key paid that again. The entry is dropped by every push, so it is never stale
+/// against the tail; it is checked against the base it was made from, so it is never stale against
+/// that either. It is a cache: never stored, never replicated, cloned empty, and its total size is
+/// bounded (`FOLD_CACHE_BUDGET_BYTES`), so a store of many tailed keys cannot grow it without limit.
+#[derive(Default)]
+struct FoldCache {
+    entry: std::sync::Mutex<Option<CachedFold>>,
+}
+
+impl FoldCache {
+    fn get(&self, base: &[u8]) -> Option<std::sync::Arc<Vec<u8>>> {
+        let hash = hash_of(base);
+        let held = self.entry.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        held.as_ref()
+            .filter(|c| c.base_len == base.len() && c.base_hash == hash)
+            .map(|c| std::sync::Arc::clone(&c.folded))
+    }
+
+    fn put(&self, base: &[u8], folded: &std::sync::Arc<Vec<u8>>) {
+        use std::sync::atomic::Ordering;
+        let size = folded.len();
+        if size > FOLD_CACHE_ENTRY_MAX_BYTES {
+            return;
+        }
+        let hash = hash_of(base);
+        let mut held = self.entry.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(old) = held.take() {
+            FOLD_CACHE_HELD_BYTES.fetch_sub(old.folded.len(), Ordering::Relaxed);
+        }
+        // Reserve the bytes or keep nothing.
+        let mut seen = FOLD_CACHE_HELD_BYTES.load(Ordering::Relaxed);
+        loop {
+            if seen + size > FOLD_CACHE_BUDGET_BYTES {
+                return;
+            }
+            match FOLD_CACHE_HELD_BYTES.compare_exchange(seen, seen + size, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(now) => seen = now,
+            }
+        }
+        *held = Some(CachedFold { base_len: base.len(), base_hash: hash, folded: std::sync::Arc::clone(folded) });
+    }
+
+    fn clear(&self) {
+        let mut held = self.entry.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(old) = held.take() {
+            FOLD_CACHE_HELD_BYTES.fetch_sub(old.folded.len(), std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn held_bytes(&self) -> usize {
+        self.entry.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref().map_or(0, |c| c.folded.len())
+    }
+}
+
+impl Drop for FoldCache {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+impl Clone for FoldCache {
+    fn clone(&self) -> Self {
+        FoldCache::default()
+    }
+}
+
+impl std::fmt::Debug for FoldCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FoldCache({} bytes)", self.held_bytes())
+    }
+}
+
 /// The writes of one stamp not yet folded into its stored sample.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Tail {
@@ -101,6 +220,8 @@ pub(crate) struct Tail {
     cells: usize,
     /// The members of the folded sample, when known. A cache.
     members: Option<BTreeSet<Member>>,
+    /// The folded bytes a read made, while no write has been added since. A cache.
+    folded: FoldCache,
 }
 
 impl PartialEq for Tail {
@@ -112,7 +233,7 @@ impl Eq for Tail {}
 
 impl Tail {
     pub(crate) fn new(base_cells: usize) -> Tail {
-        Tail { base_cells, writes: Vec::new(), cells: 0, members: None }
+        Tail { base_cells, writes: Vec::new(), cells: 0, members: None, folded: FoldCache::default() }
     }
 
     pub(crate) fn write_count(&self) -> usize {
@@ -125,6 +246,11 @@ impl Tail {
 
     pub(crate) fn base_cells(&self) -> usize {
         self.base_cells
+    }
+
+    /// Bytes of folded sample this tail keeps for repeated reads (0 when none).
+    pub(crate) fn fold_cache_bytes(&self) -> usize {
+        self.folded.held_bytes()
     }
 
     /// Whether the member set is held, so a write needs no decode of the stored sample.
@@ -146,6 +272,7 @@ impl Tail {
     pub(crate) fn push(&mut self, write: &PlannedWrite) {
         self.writes.push(TailWrite { cells: write.cells, packed: write.packed.clone() });
         self.cells += write.cells;
+        self.folded.clear();
         if let Some(members) = self.members.as_mut() {
             members.extend(write.new_members.iter().cloned());
         }
@@ -508,7 +635,16 @@ pub(crate) fn sample_value<R>(
 ) -> Option<R> {
     match tails.and_then(|tails| tails.tail(stamp)) {
         None => Some(with(stored)),
-        Some(tail) => fold_value(stored, tail).ok().map(|folded| with(&folded)),
+        Some(tail) => {
+            if let Some(hit) = tail.folded.get(stored) {
+                return Some(with(&hit));
+            }
+            let folded = std::sync::Arc::new(fold_value(stored, tail).ok()?);
+            #[cfg(test)]
+            FOLDS_HERE.with(|n| n.set(n.get() + 1));
+            tail.folded.put(stored, &folded);
+            Some(with(&folded))
+        }
     }
 }
 

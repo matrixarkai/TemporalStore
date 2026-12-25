@@ -387,3 +387,75 @@ fn a_decoded_base_and_its_fold_agree_on_the_header() {
     let (folded_header, _) = decode_value(&folded).unwrap();
     assert_eq!(folded_header, h);
 }
+
+
+/// A TAIL FOLDS ONCE WHILE IT DOES NOT CHANGE.
+///
+/// THE CONTROLS: the first read computes a fold and a read after a push computes another, so the
+/// counter moves where it should and a cache that never hits (or never drops) cannot pass; a base
+/// that is not the one the fold was made from is a miss; the bytes held are the fold's and are given
+/// back with the tail.
+#[test]
+fn a_tail_that_does_not_change_is_folded_once_however_often_it_is_read() {
+    let h = header();
+    let mut rng = Rng(31);
+    let base = stored(&mut rng, &h, 50, 10);
+    let mut tails = SampleTails::new();
+    for _ in 0..2 {
+        let req = request(&mut rng, &h, 50, 3);
+        let tail = tails.tail(STAMP);
+        let TailPlan::Tail { write, memo } = plan_tail_write(&base, tail, &req).unwrap() else { panic!("tail") };
+        let t = tails.tail_or_start(STAMP, write.base_cells).unwrap();
+        if let Some(memo) = memo {
+            t.install_memo(memo);
+        }
+        t.push(&write);
+    }
+    let read = |tails: &SampleTails, base: &[u8]| sample_value(Some(tails), STAMP, base, |v| v.to_vec()).unwrap();
+    let before = folds_computed_here();
+    let first = read(&tails, &base);
+    assert_eq!(1, folds_computed_here() - before, "the first read computed no fold");
+    assert!(tails.tail(STAMP).unwrap().fold_cache_bytes() > 0, "nothing was kept");
+    for _ in 0..5 {
+        assert_eq!(first, read(&tails, &base), "a cached read answered other bytes");
+    }
+    assert_eq!(1, folds_computed_here() - before, "reads of an unchanged tail folded again");
+    assert_eq!(first, fold_value(&base, tails.tail(STAMP).unwrap()).unwrap(), "the cached bytes are not the fold");
+
+    // A write drops the entry, and the next read folds the new tail.
+    let req = request(&mut rng, &h, 50, 3);
+    let TailPlan::Tail { write, .. } = plan_tail_write(&base, tails.tail(STAMP), &req).unwrap() else { panic!("tail") };
+    tails.tail_mut(STAMP).unwrap().push(&write);
+    assert_eq!(0, tails.tail(STAMP).unwrap().fold_cache_bytes(), "a push left the entry");
+    let second = read(&tails, &base);
+    assert_eq!(2, folds_computed_here() - before, "the read after a push did not fold");
+    assert_ne!(first, second, "the new write changed nothing, so the control proves nothing");
+    assert_eq!(second, fold_value(&base, tails.tail(STAMP).unwrap()).unwrap());
+
+    // The same tail over another base is a miss, not a stale hit.
+    let other = stored(&mut rng, &h, 50, 10);
+    assert_ne!(base, other);
+    let _ = read(&tails, &other);
+    assert_eq!(3, folds_computed_here() - before, "a different base was served from the cache");
+}
+
+#[test]
+fn the_fold_cache_is_counted_while_it_lives_and_is_cloned_empty() {
+    let h = header();
+    let mut rng = Rng(37);
+    let base = stored(&mut rng, &h, 50, 10);
+    let mut tails = SampleTails::new();
+    let req = request(&mut rng, &h, 50, 3);
+    let TailPlan::Tail { write, .. } = plan_tail_write(&base, None, &req).unwrap() else { panic!("tail") };
+    tails.tail_or_start(STAMP, write.base_cells).unwrap().push(&write);
+    let _ = sample_value(Some(&tails), STAMP, &base, |v| v.len()).unwrap();
+    let kept = tails.tail(STAMP).unwrap().fold_cache_bytes();
+    assert!(kept > 0);
+    let copy = tails.clone();
+    assert_eq!(0, copy.tail(STAMP).unwrap().fold_cache_bytes(), "a clone carried the cache");
+    assert_eq!(tails, copy, "the cache took part in equality");
+    // The bytes held are counted for the whole process, and other tests run beside this one, so the
+    // count cannot be asserted exactly; it can be asserted to include this entry while it lives.
+    assert!(FOLD_CACHE_HELD_BYTES.load(std::sync::atomic::Ordering::Relaxed) >= kept);
+    drop(tails);
+}

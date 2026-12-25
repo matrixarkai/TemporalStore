@@ -10,7 +10,7 @@
 //! comparison between two settings is interleaved: the settings alternate round by round.
 //!
 //! Every size comes from an environment variable so a tier is chosen without a rebuild:
-//!   WRX_PHASES   comma list of: pilot write rank batch fanin rollup conc  (default pilot)
+//!   WRX_PHASES   comma list of: pilot write rank batch fanin rollup conc tails  (default pilot)
 //!   WRX_KEYS     keys in the shard                                        (default 200)
 //!   WRX_SAMPLES  samples per key                                          (default 16)
 //!   WRX_CELLS    cells per sample, at most 4096                           (default 1024)
@@ -21,6 +21,8 @@
 //!   WRX_SECS     seconds per `conc` case                                  (default 10)
 //!   WRX_ROUNDS   interleaved rounds for `conc` and `batch`                (default 3)
 //!   WRX_DIR      where the data directory goes                            (default /tmp)
+//!   WRX_TAILS    on = cell tails on for the write and conc phases          (default off)
+//!   WRX_SIZES    sample sizes for `tails`, WRX_MIX reads per write         (default 64,1024,4096 / 1,10,100)
 //!
 //!   WRX_PHASES=pilot cargo test --release --lib window_reduce_scale_measurement -- --ignored --nocapture --test-threads=1
 //!
@@ -126,6 +128,7 @@ use crate::types::{
     CellMemberFilter, CellMemberId, FeatureWritePolicy, WindowReduceQuota, WindowReduceRankBatchItem,
     WindowReduceRankSpec, WindowReduceRollupSpec, WindowReduceScore, WindowReduceWindow,
 };
+use crate::engine::sample_tail::set_tails_enabled_everywhere;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -403,6 +406,22 @@ fn timed(n: usize, mut op: impl FnMut(usize)) -> (Vec<f64>, Probe) {
     (micros, probe)
 }
 
+/// WRX_TAILS=on turns cell tails on for every thread for the phase that asks; the answer names it.
+fn tails_from_env() -> &'static str {
+    let on = std::env::var("WRX_TAILS").map_or(false, |v| v.trim() == "on");
+    set_tails_enabled_everywhere(on);
+    if on {
+        "on"
+    } else {
+        "off"
+    }
+}
+
+/// Bytes the shard's log holds (records end), for the bytes one write costs durably.
+fn log_bytes(engine: &TemporalEngine) -> u64 {
+    engine.wal_store.info(1).map(|info| info.persistent_length_bytes).unwrap_or(0)
+}
+
 fn engine_in(dir: &std::path::Path) -> Arc<TemporalEngine> {
     Arc::new(base::open(dir, None))
 }
@@ -458,6 +477,7 @@ fn pilot(dir: &std::path::Path) {
 fn write(dir: &std::path::Path) {
     let keys = env_usize("WRX_KEYS", 200);
     let runs = env_usize("WRX_RUNS", 30);
+    let tails = tails_from_env();
     let engine = engine_in(dir);
     for k in 0..keys as u64 {
         seed(&engine, &base::stored_key(1000 + k), 4, 64, 4096);
@@ -467,7 +487,7 @@ fn write(dir: &std::path::Path) {
             let key = base::stored_key(1000 + (i % keys) as u64);
             assert!(merge(&engine, &key, 400, value(9 + (i % 7) as u64, cells, 4096)));
         });
-        report("merge_cells_over_keys", &format!("cells={cells} keys={keys}"), us, &probe);
+        report("merge_cells_over_keys", &format!("cells={cells} keys={keys} tails={tails}"), us, &probe);
     }
     for size in [64usize, 1024, 4096] {
         let key = base::stored_key(5);
@@ -478,7 +498,71 @@ fn write(dir: &std::path::Path) {
             assert!(merge(&fresh, &key, 100, one));
             let _ = i;
         });
-        report("merge_one_cell", &format!("sample_cells={size}"), us, &probe);
+        report("merge_one_cell", &format!("sample_cells={size} tails={tails}"), us, &probe);
+    }
+}
+
+/// CELL TAILS AGAINST WHOLE WRITES, interleaved: for each sample size, each round runs the engine with
+/// tails off and with tails on (the order alternates by round), each on a fresh data directory seeded
+/// the same. The write is one cell merged into a stored sample, as in `write`; a tail folds into a new
+/// sample after at most 256 writes (sooner for small samples), so the runs are long enough to carry
+/// that fold in their mean and p99.
+///
+///   tails_write            one-cell writes in a row; the log bytes one write adds
+///   tails_mix_write        the write of a write followed by `m` ranked reads of the key
+///   tails_mix_first_read   the first read after that write (the one that folds the tail)
+///   tails_mix_iteration    the write and its `m` reads together
+fn tails_phase(dir: &std::path::Path) {
+    let sizes = env_list("WRX_SIZES", &[64, 1024, 4096]);
+    let runs = env_usize("WRX_RUNS", 300);
+    let rounds = env_usize("WRX_ROUNDS", 3);
+    let mixes = env_list("WRX_MIX", &[1, 10, 100]);
+    for round in 0..rounds {
+        for &size in &sizes {
+            let order = if round % 2 == 0 { [false, true] } else { [true, false] };
+            for on in order {
+                set_tails_enabled_everywhere(on);
+                let tails = if on { "on" } else { "off" };
+                let engine = engine_in(&dir.join(format!("t_{round}_{size}_{tails}")));
+                let key = base::stored_key(5);
+                seed(&engine, &key, 4, size, 8192);
+                let one = encode_value(&header(), &make_cells(3, 1, 8192)).unwrap();
+
+                let before = log_bytes(&engine);
+                let (us, probe) = timed(runs, |_| assert!(merge(&engine, &key, 100, one.clone())));
+                let per_write = (log_bytes(&engine) - before) as f64 / (runs + 2) as f64;
+                report("tails_write", &format!("sample_cells={size} tails={tails} log_B_per_write={per_write:.0}"), us, &probe);
+
+                for &m in &mixes {
+                    let (mut writes, mut firsts, mut totals) = (Vec::new(), Vec::new(), Vec::new());
+                    let probe = Probe::start();
+                    for i in 0..runs + 2 {
+                        let started = Instant::now();
+                        assert!(merge(&engine, &key, 100, one.clone()));
+                        let written = started.elapsed();
+                        let mut first = Duration::ZERO;
+                        for j in 0..m {
+                            let at = Instant::now();
+                            assert!(read(&engine, &key, rank(lane("impressions"), 100)));
+                            if j == 0 {
+                                first = at.elapsed();
+                            }
+                        }
+                        let total = started.elapsed();
+                        if i >= 2 {
+                            writes.push(written.as_nanos() as f64 / 1_000.0);
+                            firsts.push(first.as_nanos() as f64 / 1_000.0);
+                            totals.push(total.as_nanos() as f64 / 1_000.0);
+                        }
+                    }
+                    let params = format!("sample_cells={size} tails={tails} reads_per_write={m}");
+                    report("tails_mix_write", &params, writes, &probe);
+                    report("tails_mix_first_read", &params, firsts, &probe);
+                    report("tails_mix_iteration", &params, totals, &probe);
+                }
+                set_tails_enabled_everywhere(false);
+            }
+        }
     }
 }
 
@@ -634,6 +718,7 @@ fn conc_phase(dir: &std::path::Path) {
     let writers = env_usize("WRX_WRITERS", 2);
     let secs = env_usize("WRX_SECS", 10) as u64;
     let rounds = env_usize("WRX_ROUNDS", 3);
+    let tails = tails_from_env();
     let engine = engine_in(dir);
     for k in 0..keys as u64 {
         seed(&engine, &base::stored_key(k + 1), samples, cells, universe);
@@ -693,8 +778,8 @@ fn conc_phase(dir: &std::path::Path) {
                 let writes: Vec<f64> = write_handles.into_iter().flat_map(|h| h.join().unwrap()).collect();
                 (reads, writes)
             });
-            report(&format!("conc_reads_r{round}"), &format!("readers={r} writers={writers} keys={keys}"), read_us, &probe);
-            report(&format!("conc_writes_r{round}"), &format!("readers={r} writers={writers} keys={keys}"), write_us, &probe);
+            report(&format!("conc_reads_r{round}"), &format!("readers={r} writers={writers} keys={keys} tails={tails}"), read_us, &probe);
+            report(&format!("conc_writes_r{round}"), &format!("readers={r} writers={writers} keys={keys} tails={tails}"), write_us, &probe);
         }
     }
 }
@@ -716,6 +801,7 @@ fn window_reduce_scale_measurement() {
             "fanin" => fanin_phase(dir.path()),
             "rollup" => rollup_phase(dir.path()),
             "conc" => conc_phase(dir.path()),
+            "tails" => tails_phase(dir.path()),
             other => panic!("unknown phase {other}"),
         }
     }
