@@ -3845,6 +3845,169 @@ enum MfSchedulerTaskResult {
   MF_SCHEDULER_TASK_RESULT_ABORTED = 3;
 }
 
+message MfMetaMutationRegisterShard {
+  MfRegisterShardRequest f0 = 1;
+}
+
+message MfMetaMutationPublishShardSnapshot {
+  MfPublishShardSnapshotRequest f0 = 1;
+}
+
+message MfMetaMutationRegisterServer {
+  MfRegisterServerRequest f0 = 1;
+}
+
+message MfMetaMutationUpdateServerRoute {
+  MfServerHeartbeatRequest f0 = 1;
+}
+
+message MfMetaMutationRegisterProxy {
+  MfRegisterProxyRequest f0 = 1;
+}
+
+message MfMetaMutationAddNamespace {
+  MfAddNamespaceRequest f0 = 1;
+}
+
+message MfMetaMutationAddTable {
+  MfAddTableRequest f0 = 1;
+}
+
+message MfMetaMutationAddTableWithPlacementUnits {
+  MfAddTableRequest table = 1;
+  MfTablePlacementUnits placement = 2;
+}
+
+message MfMetaMutationDeleteTable {
+  MfDeleteTableRequest f0 = 1;
+}
+
+message MfMetaMutationUpdateTable {
+  MfUpdateTableRequest f0 = 1;
+}
+
+message MfMetaMutationFreezeTable {
+  MfDeleteTableRequest f0 = 1;
+}
+
+message MfMetaMutationUnfreezeTable {
+  MfDeleteTableRequest f0 = 1;
+}
+
+message MfMetaMutationFinishLoad {
+  MfLoadFinishRequest f0 = 1;
+}
+
+message MfMetaMutationUpdateServer {
+  MfUpdateServerRequest f0 = 1;
+}
+
+message MfMetaMutationFreezeServer {
+  MfStateChangeRequest f0 = 1;
+}
+
+message MfMetaMutationUnfreezeServer {
+  MfStateChangeRequest f0 = 1;
+}
+
+message MfMetaMutationDropServer {
+  MfStateChangeRequest f0 = 1;
+}
+
+message MfMetaMutationFreezeProxy {
+  MfStateChangeRequest f0 = 1;
+}
+
+message MfMetaMutationUnfreezeProxy {
+  MfStateChangeRequest f0 = 1;
+}
+
+message MfMetaMutationDropProxy {
+  MfStateChangeRequest f0 = 1;
+}
+
+message MfMetaMutationSetShardState {
+  MfShardStateRequest f0 = 1;
+  MfMetaEntityState f1 = 2;
+}
+
+message MfMetaMutationDropShard {
+  MfShardStateRequest f0 = 1;
+}
+
+message MfMetaMutationPutProxyGroup {
+  MfPutProxyGroupRequest f0 = 1;
+}
+
+message MfMetaMutationDropProxyGroup {
+  MfDropProxyGroupRequest f0 = 1;
+}
+
+message MfMetaMutationSetProxyGroup {
+  MfProxyAttachment f0 = 1;
+}
+
+message MfMetaMutationPurgeMeta {
+  MfMetaRetentionPlan f0 = 1;
+}
+
+message MfMetaMutationSetNamespaceState {
+  MfAddNamespaceRequest f0 = 1;
+  MfMetaEntityState f1 = 2;
+}
+
+message MfMetaMutationSetReservedNames {
+  MfReservedNames f0 = 1;
+}
+
+message MfMetaMutationSetShardPreferredLocation {
+  MfShardPinRequest f0 = 1;
+}
+
+message MfMetaMutationSetMetaChangeMuted {
+  bool f0 = 1;
+}
+
+message MfMetaMutationInstallSnapshot {
+  MfMetaSnapshot f0 = 1;
+}
+
+message MfMetaMutation {
+  oneof kind {
+    MfMetaMutationRegisterShard register_shard = 1;
+    MfMetaMutationPublishShardSnapshot publish_shard_snapshot = 2;
+    MfMetaMutationRegisterServer register_server = 3;
+    MfMetaMutationUpdateServerRoute update_server_route = 4;
+    MfMetaMutationRegisterProxy register_proxy = 5;
+    MfMetaMutationAddNamespace add_namespace = 6;
+    MfMetaMutationAddTable add_table = 7;
+    MfMetaMutationAddTableWithPlacementUnits add_table_with_placement_units = 8;
+    MfMetaMutationDeleteTable delete_table = 9;
+    MfMetaMutationUpdateTable update_table = 10;
+    MfMetaMutationFreezeTable freeze_table = 11;
+    MfMetaMutationUnfreezeTable unfreeze_table = 12;
+    MfMetaMutationFinishLoad finish_load = 13;
+    MfMetaMutationUpdateServer update_server = 14;
+    MfMetaMutationFreezeServer freeze_server = 15;
+    MfMetaMutationUnfreezeServer unfreeze_server = 16;
+    MfMetaMutationDropServer drop_server = 17;
+    MfMetaMutationFreezeProxy freeze_proxy = 18;
+    MfMetaMutationUnfreezeProxy unfreeze_proxy = 19;
+    MfMetaMutationDropProxy drop_proxy = 20;
+    MfMetaMutationSetShardState set_shard_state = 21;
+    MfMetaMutationDropShard drop_shard = 22;
+    MfMetaMutationPutProxyGroup put_proxy_group = 23;
+    MfMetaMutationDropProxyGroup drop_proxy_group = 24;
+    MfMetaMutationSetProxyGroup set_proxy_group = 25;
+    MfMetaMutationPurgeMeta purge_meta = 26;
+    MfMetaMutationSetNamespaceState set_namespace_state = 27;
+    MfMetaMutationSetReservedNames set_reserved_names = 28;
+    MfMetaMutationSetShardPreferredLocation set_shard_preferred_location = 29;
+    MfMetaMutationSetMetaChangeMuted set_meta_change_muted = 30;
+    MfMetaMutationInstallSnapshot install_snapshot = 31;
+  }
+}
+
 message MfShardLocation {
   uint64 shard_id = 1;
   string server_addr = 2;
@@ -3856,30 +4019,30 @@ message MfShardLocation {
 
 message MfServerMetaInfo {
   string server_addr = 1;
-  uint64 node_id = 2;
-  string location = 3;
-  repeated MfNumaNode numa_nodes = 4;
-  MfMetaEntityState state = 5;
-  uint64 last_heartbeat_ms = 6;
-  uint64 frozen_since_ms = 7;
-  uint64 freeze_cooldown_until_ms = 8;
-  MfFreezeReason freeze_reason = 9;
-  uint64 boot_time_ms = 10;
-  uint64 reported_boot_time_ms = 11;
-  bool reboot_detected = 12;
-  bool reports_shard_states = 13;
-  uint64 registered_at_ms = 14;
-  uint64 load_key_count = 15;
-  uint64 load_memory_bytes = 16;
-  uint32 worst_shard_state_penalty = 17;
-  uint64 reported_record_count = 18;
-  uint64 reported_storage_bytes = 19;
-  string binary_version = 20;
-  repeated MfShardLoad shard_loads = 21;
-  repeated MfShardStatLoad shard_stat_loads = 22;
-  MfServerRuntimeLoad runtime_load = 23;
-  repeated MfServerShardServingState shard_states = 24;
-  optional string grpc_addr = 25;
+  optional string grpc_addr = 2;
+  uint64 node_id = 3;
+  string location = 4;
+  repeated MfNumaNode numa_nodes = 5;
+  MfMetaEntityState state = 6;
+  uint64 last_heartbeat_ms = 7;
+  uint64 frozen_since_ms = 8;
+  uint64 freeze_cooldown_until_ms = 9;
+  MfFreezeReason freeze_reason = 10;
+  uint64 boot_time_ms = 11;
+  uint64 reported_boot_time_ms = 12;
+  bool reboot_detected = 13;
+  bool reports_shard_states = 14;
+  uint64 registered_at_ms = 15;
+  uint64 load_key_count = 16;
+  uint64 load_memory_bytes = 17;
+  uint32 worst_shard_state_penalty = 18;
+  uint64 reported_record_count = 19;
+  uint64 reported_storage_bytes = 20;
+  string binary_version = 21;
+  repeated MfShardLoad shard_loads = 22;
+  repeated MfShardStatLoad shard_stat_loads = 23;
+  MfServerRuntimeLoad runtime_load = 24;
+  repeated MfServerShardServingState shard_states = 25;
 }
 
 message MfProxyMetaInfo {
@@ -3995,6 +4158,130 @@ message MfRaftMembership {
   uint64 shard_id = 1;
   repeated uint64 voters = 2;
   uint64 leader_id = 3;
+}
+
+message MfRegisterShardRequest {
+  uint64 shard_id = 1;
+  string server_addr = 2;
+  uint64 registered_at_ms = 3;
+}
+
+message MfPublishShardSnapshotRequest {
+  uint64 shard_id = 1;
+  MfShardSnapshotRef snapshot = 2;
+}
+
+message MfRegisterServerRequest {
+  string server_addr = 1;
+  optional string grpc_addr = 2;
+  uint64 node_id = 3;
+  string location = 4;
+  string binary_version = 5;
+  repeated MfNumaNode numa_nodes = 6;
+  uint64 registered_at_ms = 7;
+}
+
+message MfServerHeartbeatRequest {
+  string server_addr = 1;
+  uint64 boot_time_ms = 2;
+  string binary_version = 3;
+  repeated MfShardLoad shard_loads = 4;
+  repeated MfShardStatLoad shard_stat_loads = 5;
+  MfServerRuntimeLoad runtime_load = 6;
+  repeated MfServerShardServingState shard_states = 7;
+}
+
+message MfRegisterProxyRequest {
+  string proxy_addr = 1;
+  string namespace = 2;
+  string location = 3;
+  uint64 config_version = 4;
+  string binary_version = 5;
+  uint64 registered_at_ms = 6;
+}
+
+message MfAddNamespaceRequest {
+  string namespace = 1;
+}
+
+message MfAddTableRequest {
+  string namespace = 1;
+  string table_name = 2;
+  uint64 first_shard_id = 3;
+  uint64 shard_count = 4;
+  uint64 replica_count = 5;
+  uint32 partition_version = 6;
+  MfTableServingOptions serving_options = 7;
+}
+
+message MfDeleteTableRequest {
+  string namespace = 1;
+  string table_name = 2;
+}
+
+message MfUpdateTableRequest {
+  string namespace = 1;
+  string table_name = 2;
+  optional uint64 shard_count = 3;
+  optional uint64 replica_count = 4;
+  optional uint64 first_shard_id = 5;
+  optional uint32 partition_version = 6;
+  MfTableServingOptionsPatch serving_options = 7;
+}
+
+message MfLoadFinishRequest {
+  string server_addr = 1;
+  uint64 shard_id = 2;
+  uint64 load_version = 3;
+  MfStatus status = 4;
+  optional uint64 scheduler_task_id = 5;
+  optional uint64 scheduler_generation = 6;
+}
+
+message MfUpdateServerRequest {
+  string server_addr = 1;
+  string location = 2;
+}
+
+message MfStateChangeRequest {
+  MfFreezeReason reason = 1;
+  string endpoint = 2;
+  uint64 freeze_cooldown_ms = 3;
+}
+
+message MfShardStateRequest {
+  uint64 shard_id = 1;
+}
+
+message MfPutProxyGroupRequest {
+  string group = 1;
+  string namespace = 2;
+  string location = 3;
+  uint64 instance_num = 4;
+  uint32 drop_percent = 5;
+}
+
+message MfDropProxyGroupRequest {
+  string group = 1;
+}
+
+message MfProxyAttachment {
+  string proxy_addr = 1;
+  string group = 2;
+}
+
+message MfMetaRetentionPlan {
+  repeated string servers = 1;
+  repeated string proxies = 2;
+  repeated string tables = 3;
+  repeated uint64 shards = 4;
+  repeated string blocked_servers = 5;
+  uint64 capped = 6;
+}
+
+message MfShardPinRequest {
+  uint64 shard_id = 1;
+  string location = 2;
 }
 
 message MfShardSnapshotRef {
@@ -4118,6 +4405,21 @@ enum MfRaftMembershipChangeKind {
   MF_RAFT_MEMBERSHIP_CHANGE_KIND_ADD_VOTER = 1;
   MF_RAFT_MEMBERSHIP_CHANGE_KIND_REMOVE_VOTER = 2;
   MF_RAFT_MEMBERSHIP_CHANGE_KIND_REPLACE_VOTER = 3;
+}
+
+message MfTableServingOptionsPatch {
+  optional bool pin_primary = 1;
+  optional string replica_read_policy = 2;
+  optional string preferred_location = 3;
+  optional uint32 drop_percent = 4;
+  optional uint32 max_read_retries = 5;
+  optional uint32 max_write_retries = 6;
+  optional uint64 retry_backoff_ms = 7;
+  optional uint64 continuous_failed_time_ms = 8;
+  optional uint64 io_timeout_ms = 9;
+  optional uint64 connect_timeout_ms = 10;
+  optional bool cache_class = 11;
+  optional uint64 cache_budget_bytes = 12;
 }
 
 message MfShardStatInfo {
@@ -4275,6 +4577,12 @@ message MfMembershipUpdateRequest {
 }
 
 // END GENERATED metaserver-files
+
+// One record of the metaserver mutation log: a change, and when the metaserver accepted it.
+message MetaMutationLogRecord {
+  uint64 at_ms = 1;
+  MfMetaMutation mutation = 2;
+}
 
 // The metaserver's durable scheduler file: the scheduler's queue and the executions it has recorded.
 // The queue is the generated `MfTaskSchedulerSnapshot`; these three are the binary's own types.
