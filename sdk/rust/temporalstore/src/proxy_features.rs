@@ -2,7 +2,7 @@
 // Copyright 2026 MatrixArkAI
 
 use crate::proxy_client::ProxyClient;
-use crate::proxy_helpers::{json_error, response_feature_points};
+use crate::proxy_helpers::{json_error, PointsPayload};
 use crate::{FeatureFilter, FeaturePoint, FeatureWritePolicy, Result};
 
 #[cfg(feature = "proxy")]
@@ -119,8 +119,9 @@ impl ProxyClient {
                 ),
             ],
         );
-        let response = self.proxy_service_execute("/ProxyService/FeatureQuery", body)?;
-        response_feature_points(response)
+        let payload: PointsPayload =
+            self.proxy_service_execute_as("/ProxyService/FeatureQuery", body)?;
+        Ok(payload.points)
     }
 
     pub fn feature_replace(
