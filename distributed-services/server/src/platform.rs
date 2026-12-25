@@ -3,7 +3,7 @@
 use crate::definition::{check_text, integer, plan, validate};
 use crate::observe::Metrics;
 use crate::store::{LogRow, Mark, Store};
-use crate::util::{now, random_hex, sha256, sha256_hex, sorted_json, Fail};
+use crate::util::{now, python_json, random_hex, sha256, sha256_hex, Fail};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -17,7 +17,7 @@ use temporal_service_local::Runtime;
 const MAX_SAFE: i64 = 1 << 53;
 
 fn retryable(status: u16) -> bool {
-    status == 429 || status == 503
+    status == 429 || status == 500 || status == 503
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -183,13 +183,17 @@ impl Platform {
             if emits {
                 self.store.mark_pending(name, tenant, &planned.key)?;
             }
-            let reply = self.call("apply", json!({
+            let applied = self.call("apply", json!({
                 "service": name, "tenant": tenant, "key": planned.key, "route": path,
                 "request_id": planned.request_id, "fingerprint": planned.fingerprint,
                 "initial": definition["initial"], "ops": planned.ops, "event": route["emit"], "trace": trace,
                 "now_ms": (now() * 1000.0) as u64, "dedup_max": definition["dedup"]["max"],
                 "dedup_ttl_ms": definition["dedup"]["ttl_seconds"].as_u64().unwrap_or(0) * 1000,
-            }))?;
+            }));
+            if added && applied.as_ref().is_err_and(|f| f.status == 400) {
+                self.store.forget_key(name, tenant, &planned.key)?;
+            }
+            let reply = applied?;
             if emits && self.store.mark_pending(name, tenant, &planned.key)? {
                 let _ = self.wake.try_send(());
             }
@@ -242,11 +246,11 @@ impl Platform {
         }
         let request_id = check_text(body.get("request_id"), "request_id")?;
         seen.1 = Some(request_id.to_string());
-        let digest = sha256(&json!([name, tenant, key, request_id]).to_string());
+        let digest = sha256(&python_json(&json!([name, tenant, key, request_id]), true));
         let token = u64::from_be_bytes(digest[..8].try_into().unwrap_or_default()).max(1);
         let sent: Map<String, Value> =
             body.iter().filter(|(k, _)| *k != "request_id").map(|(k, v)| (k.clone(), v.clone())).collect();
-        let fingerprint = sha256_hex(&sorted_json(&Value::Object(sent)));
+        let fingerprint = sha256_hex(&python_json(&Value::Object(sent), true));
         if let Some((earlier, mut reply)) = self.store.ranking_receipt(name, tenant, &key, request_id)? {
             if earlier != fingerprint {
                 return Err(Fail::new(422, "request_id_reused", "request_id was already used with a different body"));
@@ -343,7 +347,7 @@ impl Platform {
             for event in events.iter().filter(|e| seq(e) > start) {
                 if link["event"] == event["name"] && event["at_ms"].as_i64().unwrap_or(0) >= created {
                     let source = json!([id, mark.tenant, mark.service, mark.key, seq(event), event["at_ms"]]);
-                    let request_id = format!("evt_{}", &sha256_hex(&source.to_string())[..32]);
+                    let request_id = format!("evt_{}", &sha256_hex(&python_json(&source, true))[..32]);
                     let mut body: Map<String, Value> = link["mapping"].as_object().cloned().unwrap_or_default();
                     for value in body.values_mut() {
                         if value == "$key" {
@@ -419,7 +423,7 @@ impl Platform {
         let name = clean["name"].as_str().unwrap_or_default().to_string();
         let base = self.store.service(&name)?.and_then(|c| c["version"].as_i64()).unwrap_or(0);
         let mut result = self.store.review(&clean)?;
-        let id = format!("plan_{}", &sha256_hex(&sorted_json(&json!([base, clean])))[..24]);
+        let id = format!("plan_{}", &sha256_hex(&python_json(&json!([base, clean]), true))[..24]);
         let mut plans = locked(&self.plans);
         plans.retain(|(known, _, _)| *known != id);
         plans.push_back((id.clone(), clean, base));

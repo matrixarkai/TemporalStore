@@ -55,19 +55,42 @@ pub fn random_hex(bytes: usize) -> String {
     hex(&buffer)
 }
 
-/// JSON with object keys sorted at every level, whatever map type serde_json was built with.
-pub fn sorted_json(value: &Value) -> String {
+/// JSON exactly as the Python server writes it before hashing: keys sorted, non-ASCII
+/// escaped, and with `spaced` the default `, ` and `: ` separators. Retries are matched by
+/// these hashes, so they must not change when a data directory moves between servers.
+pub fn python_json(value: &Value, spaced: bool) -> String {
+    let (comma, colon) = if spaced { (", ", ": ") } else { (",", ":") };
     match value {
         Value::Object(map) => {
             let mut keys: Vec<&String> = map.keys().collect();
             keys.sort();
-            let entries: Vec<String> =
-                keys.iter().map(|k| format!("{}:{}", json!(k), sorted_json(&map[k.as_str()]))).collect();
-            format!("{{{}}}", entries.join(","))
+            let entries: Vec<String> = keys
+                .iter()
+                .map(|k| format!("{}{colon}{}", quoted(k), python_json(&map[k.as_str()], spaced)))
+                .collect();
+            format!("{{{}}}", entries.join(comma))
         }
-        Value::Array(items) => format!("[{}]", items.iter().map(sorted_json).collect::<Vec<_>>().join(",")),
+        Value::Array(items) => {
+            let items: Vec<String> = items.iter().map(|i| python_json(i, spaced)).collect();
+            format!("[{}]", items.join(comma))
+        }
+        Value::String(text) => quoted(text),
         other => other.to_string(),
     }
+}
+
+fn quoted(text: &str) -> String {
+    let mut result = String::new();
+    for c in json!(text).to_string().chars() {
+        if c.is_ascii() && c != '\u{7f}' {
+            result.push(c);
+        } else {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                result.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    result
 }
 
 /// Compare secrets without an early exit on the first differing byte.

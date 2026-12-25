@@ -75,10 +75,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("usage: tsstudio-server serve [--home DIR] [--port N] [--template NAME]...");
         std::process::exit(2);
     }
-    let home = option(&args, "--home")
-        .or_else(|| std::env::var("TSSTUDIO_HOME").ok())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join(".tsstudio"));
+    let home = match option(&args, "--home").or_else(|| std::env::var("TSSTUDIO_HOME").ok()) {
+        Some(path) => PathBuf::from(path),
+        // The same place the Python server uses. Never the current directory.
+        None => {
+            let user = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+            PathBuf::from(user.ok_or("no home directory; pass --home")?).join(".tsstudio")
+        }
+    };
     let port: u16 = option(&args, "--port").map_or(Ok(8787), |p| p.parse())?;
     let platform = platform::Platform::open(&home)?;
     for (index, flag) in args.iter().enumerate() {

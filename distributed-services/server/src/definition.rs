@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Service definitions: the versioned contract between Studio, the gateway and the runtime.
-use crate::util::{sha256_hex, sorted_json, Fail};
+use crate::util::{python_json, sha256_hex, Fail};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 
@@ -67,11 +67,21 @@ fn named<'a>(value: &'a Value, matches: fn(&str) -> bool, what: &str) -> Result<
         .ok_or_else(|| Fail::invalid(format!("invalid {what}: {value}")))
 }
 
+/// Control, format, separator and private-use characters: they can hide or reorder what
+/// a person reads. Close to Python's `str.isprintable`, without a Unicode table.
+fn unprintable(c: char) -> bool {
+    c.is_control()
+        || (c.is_whitespace() && c != ' ')
+        || matches!(c, '\u{ad}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}' | '\u{180e}'
+            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}' | '\u{e000}'..='\u{f8ff}' | '\u{e0000}'..='\u{10ffff}')
+}
+
 /// Customer-supplied identifiers: non-empty, bounded, printable.
 pub fn check_text<'a>(value: Option<&'a Value>, what: &str) -> Result<&'a str, Fail> {
     value
         .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty() && s.chars().count() <= 128 && !s.chars().any(char::is_control))
+        .filter(|s| !s.trim().is_empty() && s.chars().count() <= 128 && !s.chars().any(unprintable))
         .ok_or_else(|| Fail::invalid(format!("{what} must be 1 to 128 printable characters")))
 }
 
@@ -212,6 +222,6 @@ pub fn plan(route: &Value, body: &Value) -> Result<Plan, Fail> {
     }
     let sent: Map<String, Value> =
         body.iter().filter(|(k, _)| *k != "request_id").map(|(k, v)| (k.clone(), v.clone())).collect();
-    let fingerprint = sha256_hex(&sorted_json(&json!([route["path"], sent])));
+    let fingerprint = sha256_hex(&python_json(&json!([route["path"], sent]), false));
     Ok(Plan { key, request_id, ops, fingerprint })
 }

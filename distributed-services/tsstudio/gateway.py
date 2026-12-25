@@ -247,11 +247,16 @@ class Platform:
             # delivery pass that ran in between cannot clear the mark.
             if route["emit"] is not None:
                 self.metadata.mark_pending(name, tenant, key)
-            reply = self.engine.call(
-                "apply", service=name, tenant=tenant, key=key, route=route_path, request_id=request_id,
-                fingerprint=fingerprint, initial=definition["initial"], ops=ops, event=route["emit"], trace=trace,
-                now_ms=int(time.time() * 1000), dedup_max=definition["dedup"]["max"],
-                dedup_ttl_ms=definition["dedup"]["ttl_seconds"] * 1000)
+            try:
+                reply = self.engine.call(
+                    "apply", service=name, tenant=tenant, key=key, route=route_path, request_id=request_id,
+                    fingerprint=fingerprint, initial=definition["initial"], ops=ops, event=route["emit"],
+                    trace=trace, now_ms=int(time.time() * 1000), dedup_max=definition["dedup"]["max"],
+                    dedup_ttl_ms=definition["dedup"]["ttl_seconds"] * 1000)
+            except EngineError as problem:
+                if added and problem.code == "invalid":
+                    self.metadata.forget_key(name, tenant, key)
+                raise
             if route["emit"] is not None and self.metadata.mark_pending(name, tenant, key):
                 self._wake.set()
             receipt = reply["receipt"]

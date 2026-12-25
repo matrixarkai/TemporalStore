@@ -193,7 +193,7 @@ function bars(title, series, parts, unit) {
   const top = Math.max(1, ...totals);
   const marks = series.map((bucket, i) => {
     let base = height;
-    const label = time(bucket.minute) + ' Â· ' + parts.map((p) => p.label + ' ' + (bucket[p.field] ?? 0) + unit).join(', ');
+    const label = time(bucket.minute) + ' · ' + parts.map((p) => p.label + ' ' + (bucket[p.field] ?? 0) + unit).join(', ');
     return svg('g', {}, svg('title', {}, label),
       svg('rect', { class: 'hit', x: i * slot, y: 0, width: slot, height }),
       parts.map((p) => {
@@ -220,7 +220,7 @@ const views = {
       overview.services.map((s) => el('option', { value: s.name, selected: s.name === form.scopeService }, s.name)));
     const open = (id) => act(async () => { form.trace = await api('trace?id=' + encodeURIComponent(id)); });
     const traceButton = (id) => (id ? el('button', { onclick: () => open(id) }, id.slice(0, 8)) : '');
-    const tiles = [['Health', (health.status === 'ok' ? 'âœ“ ' : 'âš  ') + health.status],
+    const tiles = [['Health', (health.status === 'ok' ? '✓ ' : '⚠ ') + health.status],
       ['Requests', series.reduce((n, b) => n + b.ok + b.failed, 0)],
       ['Failed', series.reduce((n, b) => n + b.failed, 0)],
       ['Records waiting', health.backlog.pending], ['Blocked', health.backlog.blocked],
@@ -232,14 +232,14 @@ const views = {
       el('div', { class: 'row' }, el('label', { class: 'inline', for: 'observe-service' }, 'Charts for'), chooser,
         el('button', { onclick: () => refresh() }, 'Reload')),
       bars('Requests per minute', series, [{ field: 'ok', label: 'succeeded', class: 'good' },
-        { field: 'failed', label: 'âœ• failed', class: 'critical' }], ''),
+        { field: 'failed', label: '✕ failed', class: 'critical' }], ''),
       bars('p99 latency per minute', series, [{ field: 'p99_ms', label: 'p99', class: 'good' }], ' ms'),
       el('details', {}, el('summary', {}, 'Show as a table'),
         tablePanel('By minute', ['Minute', 'Succeeded', 'Failed', 'p99'],
           series.filter((b) => b.ok + b.failed).map((b) => [time(b.minute), String(b.ok), String(b.failed), b.p99_ms + ' ms']), 'No requests.')),
       tablePanel('Links', ['From', 'To', 'Delivered', 'Blocked tries', 'Rejected', 'Last'],
-        links.map((l) => [l.source + ' Â· ' + l.event, l.target + ' Â· ' + l.route, String(l.delivered),
-          String(l.blocked_attempts), String(l.rejected), l.last_status === null ? 'â€”' : statusCell(l.last_status)]), 'No links.'),
+        links.map((l) => [l.source + ' · ' + l.event, l.target + ' · ' + l.route, String(l.delivered),
+          String(l.blocked_attempts), String(l.rejected), l.last_status === null ? '—' : statusCell(l.last_status)]), 'No links.'),
       tablePanel('Failures by route', ['Service', 'Route', 'Status', 'Count', 'Example trace'],
         failures.map((f) => [f.service, f.route, statusCell(f.status), String(f.count), traceButton(f.trace_id)]), 'No failures.'),
       tablePanel('Recent requests', ['Time', 'Service', 'Route', 'Tenant', 'Status', 'Trace'],

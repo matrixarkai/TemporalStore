@@ -460,7 +460,8 @@ class Metadata:
 
     def backlog(self):
         row = self._all("SELECT COUNT(*) AS pending, COALESCE(SUM(blocked_since>0),0) AS blocked, "
-                        "MIN(NULLIF(blocked_since,0)) AS oldest FROM pending")[0]
+                        "MIN(NULLIF(blocked_since,0)) AS oldest FROM pending p "
+                        "WHERE NOT EXISTS (SELECT 1 FROM tenants t WHERE t.id=p.tenant AND t.status!='active')")[0]
         oldest = row.pop("oldest")
         row["oldest_blocked_seconds"] = round(time.time() - oldest, 1) if oldest else 0
         return row

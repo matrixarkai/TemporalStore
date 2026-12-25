@@ -487,6 +487,7 @@ impl Store {
 
     /// `services` limits the key to those services; `ttl_seconds` makes it expire.
     pub fn create_key(&self, tenant: &Value, scopes: &Value, ttl: &Value) -> Result<Value, Fail> {
+        let given = scopes;
         let scopes = if scopes.is_null() {
             None
         } else {
@@ -508,7 +509,8 @@ impl Store {
         run(&db, "INSERT INTO api_keys(tenant, hash, prefix, created_at, scopes, expires_at) VALUES(?,?,?,?,?,?)",
             &[&tenant, &sha256_hex(&secret), &&secret[..8], &at, &scopes, &seconds.map(|s| at + s)])?;
         let id = db.last_insert_rowid();
-        audit(&db, "key.create", json!({"tenant": tenant, "key_id": id}))?;
+        audit(&db, "key.create", json!({"tenant": tenant, "key_id": id,
+                                         "services": given, "ttl_seconds": ttl}))?;
         Ok(json!({"id": id, "tenant": tenant, "secret": secret}))
     }
 
@@ -638,7 +640,8 @@ impl Store {
 
     pub fn backlog(&self) -> Result<Value, Fail> {
         let found = rows(&self.db(), "SELECT COUNT(*) AS pending, COALESCE(SUM(blocked_since>0),0) AS blocked, \
-                                      MIN(NULLIF(blocked_since,0)) AS oldest FROM pending", &[])?;
+                                      MIN(NULLIF(blocked_since,0)) AS oldest FROM pending p \
+                                      WHERE NOT EXISTS (SELECT 1 FROM tenants t WHERE t.id=p.tenant AND t.status!='active')", &[])?;
         let age = found[0]["oldest"].as_f64().map_or(0.0, |o| ((now() - o) * 10.0).round() / 10.0);
         Ok(json!({"pending": found[0]["pending"], "blocked": found[0]["blocked"], "oldest_blocked_seconds": age}))
     }
@@ -646,8 +649,8 @@ impl Store {
     pub fn link_health(&self) -> Result<Vec<Value>, Fail> {
         self.list("SELECT l.id, l.source, l.event, l.target, l.route, \
               COALESCE(SUM(d.status=200),0) AS delivered, \
-              COALESCE(SUM(d.status IN (429,503)),0) AS blocked_attempts, \
-              COALESCE(SUM(d.status!=200 AND d.status NOT IN (429,503)),0) AS rejected, \
+              COALESCE(SUM(d.status IN (429,500,503)),0) AS blocked_attempts, \
+              COALESCE(SUM(d.status!=200 AND d.status NOT IN (429,500,503)),0) AS rejected, \
               (SELECT status FROM deliveries WHERE link_id=l.id ORDER BY id DESC LIMIT 1) AS last_status \
               FROM links l LEFT JOIN deliveries d ON d.link_id=l.id GROUP BY l.id ORDER BY l.id", &[])
     }
