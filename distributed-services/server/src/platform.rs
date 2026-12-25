@@ -464,7 +464,7 @@ impl Platform {
         let backlog = self.store.backlog()?;
         let gauge = |field: &str| backlog[field].as_f64().unwrap_or(0.0);
         let count = |value: &AtomicU64| value.load(Ordering::Relaxed) as f64;
-        Ok(self.metrics.render(&[
+        let mut text = self.metrics.render(&[
             ("tsstudio_runtime_up", "gauge", "Whether the runtime is serving.", 1.0),
             ("tsstudio_runtime_calls_total", "counter", "Commands sent to the runtime.", count(&self.calls)),
             ("tsstudio_runtime_call_failures_total", "counter", "Commands the engine failed.", count(&self.failures)),
@@ -472,7 +472,19 @@ impl Platform {
             ("tsstudio_link_blocked_records", "gauge", "Records whose delivery is backing off.", gauge("blocked")),
             ("tsstudio_link_oldest_blocked_seconds", "gauge", "Age of the oldest blocked record.",
              gauge("oldest_blocked_seconds")),
-        ]))
+        ]);
+        // Read from the retained delivery log, so these can fall as old rows are dropped.
+        let wires = self.store.link_health()?;
+        for (name, field, help) in [
+            ("tsstudio_link_delivered", "delivered", "Deliveries accepted over a wire."),
+            ("tsstudio_link_rejected", "rejected", "Deliveries the target refused."),
+        ] {
+            text.push_str(&format!("# HELP {name} {help}\n# TYPE {name} gauge\n"));
+            for wire in &wires {
+                text.push_str(&format!("{name}{{link=\"{}\"}} {}\n", wire["id"], wire[field].as_i64().unwrap_or(0)));
+            }
+        }
+        Ok(text)
     }
 }
 
