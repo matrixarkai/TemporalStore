@@ -2764,6 +2764,54 @@ impl RuntimeQueues {
         None
     }
 
+    /// PROTOTYPE, NOT WIRED IN: `pop_ready`, but only a shard whose id maps to `worker_index`
+    /// (`shard_id % worker_count`) is eligible. A non-matching ready shard is left in place for
+    /// its own worker, not dropped or reordered relative to other shards for ITS worker --
+    /// found by scanning for the first match rather than `pop_front`, since skipping a
+    /// non-matching entry must not remove it from the queue. Exists to let a future pass measure
+    /// whether pinning RuntimeQueues' existing workers (instead of ShardLanePool's separate
+    /// structure) is viable, without touching `pop_ready` or anything that calls it today.
+    #[cfg(test)]
+    fn pop_ready_for_worker(&mut self, worker_index: usize, worker_count: usize) -> Option<QueuedTask> {
+        if let Some(task) = self.pop_from_ready_queue_for_worker(TaskPriority::Foreground, worker_index, worker_count) {
+            return Some(task);
+        }
+        self.pop_from_ready_queue_for_worker(TaskPriority::Background, worker_index, worker_count)
+    }
+
+    #[cfg(test)]
+    fn pop_from_ready_queue_for_worker(
+        &mut self, priority: TaskPriority, worker_index: usize, worker_count: usize,
+    ) -> Option<QueuedTask> {
+        let ready = match priority {
+            TaskPriority::Foreground => &mut self.ready_shards,
+            TaskPriority::Background => &mut self.ready_background_shards,
+        };
+        let position = ready.iter().position(|shard_id| {
+            (*shard_id as usize) % worker_count.max(1) == worker_index
+                && !self.running_shards.contains(shard_id)
+        })?;
+        let shard_id = *ready.get(position)?;
+        let Some(queue) = self.by_shard.get_mut(&shard_id) else {
+            ready.remove(position);
+            return None;
+        };
+        let task = match priority {
+            TaskPriority::Foreground => queue.foreground.pop_front(),
+            TaskPriority::Background => queue.background.pop_front(),
+        };
+        let Some(task) = task else {
+            return None;
+        };
+        ready.remove(position);
+        self.queued_total = self.queued_total.saturating_sub(1);
+        if priority == TaskPriority::Background {
+            self.background_queued_total = self.background_queued_total.saturating_sub(1);
+        }
+        self.running_shards.insert(shard_id);
+        Some(task)
+    }
+
     /// Hands the shard's slot to work run off the worker pool (a scheduled maintenance round).
     /// False when a worker task or another round already holds it. `finish_shard` gives it back.
     fn try_claim_shard(&mut self, shard_id: ShardId) -> bool {
