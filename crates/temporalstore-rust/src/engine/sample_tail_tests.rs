@@ -439,8 +439,50 @@ fn a_tail_that_does_not_change_is_folded_once_however_often_it_is_read() {
     assert_eq!(3, folds_computed_here() - before, "a different base was served from the cache");
 }
 
+/// A READ OF A COPY OF A TAIL FINDS THE FOLD THE TAIL ALREADY HAS.
+///
+/// A ranked read takes a copy of the key's tails under the shard guard and folds against that. The
+/// copy used to start with no cache, so every such read folded again however quiet the key was.
+/// THE CONTROLS: a copy made before any read folds once and the original then finds it; a write to the
+/// original gives the original its own cache, so the copy still answers the writes it holds (not the
+/// new one) and the original answers the new fold -- neither sees the other's bytes.
 #[test]
-fn the_fold_cache_is_counted_while_it_lives_and_is_cloned_empty() {
+fn a_copy_of_a_tail_reads_the_fold_its_original_made_and_neither_sees_the_others_writes() {
+    let h = header();
+    let mut rng = Rng(41);
+    let base = stored(&mut rng, &h, 50, 10);
+    let mut tails = SampleTails::new();
+    let req = request(&mut rng, &h, 50, 3);
+    let TailPlan::Tail { write, .. } = plan_tail_write(&base, None, &req).unwrap() else { panic!("tail") };
+    tails.tail_or_start(STAMP, write.base_cells).unwrap().push(&write);
+    let read = |tails: &SampleTails| sample_value(Some(tails), STAMP, &base, |v| v.to_vec()).unwrap();
+
+    let before = folds_computed_here();
+    let copy = tails.clone();
+    let from_copy = read(&copy);
+    assert_eq!(1, folds_computed_here() - before);
+    let from_original = read(&tails);
+    assert_eq!(1, folds_computed_here() - before, "the original did not find the copy's fold");
+    assert_eq!(from_copy, from_original);
+    for _ in 0..5 {
+        let again = tails.clone();
+        assert_eq!(from_copy, read(&again));
+    }
+    assert_eq!(1, folds_computed_here() - before, "reads of copies folded again");
+
+    // A write to the original: the copy keeps the old answer, the original has the new one.
+    let req = request(&mut rng, &h, 50, 3);
+    let TailPlan::Tail { write, .. } = plan_tail_write(&base, tails.tail(STAMP), &req).unwrap() else { panic!("tail") };
+    tails.tail_mut(STAMP).unwrap().push(&write);
+    assert_eq!(from_copy, read(&copy), "the copy saw a write made after it");
+    let new = read(&tails);
+    assert_ne!(from_copy, new, "the write changed nothing, so the control proves nothing");
+    assert_eq!(new, fold_value(&base, tails.tail(STAMP).unwrap()).unwrap());
+    assert_eq!(from_copy, fold_value(&base, copy.tail(STAMP).unwrap()).unwrap());
+}
+
+#[test]
+fn the_fold_cache_is_counted_while_it_lives_and_is_shared_by_copies() {
     let h = header();
     let mut rng = Rng(37);
     let base = stored(&mut rng, &h, 50, 10);
@@ -452,10 +494,13 @@ fn the_fold_cache_is_counted_while_it_lives_and_is_cloned_empty() {
     let kept = tails.tail(STAMP).unwrap().fold_cache_bytes();
     assert!(kept > 0);
     let copy = tails.clone();
-    assert_eq!(0, copy.tail(STAMP).unwrap().fold_cache_bytes(), "a clone carried the cache");
+    assert_eq!(kept, copy.tail(STAMP).unwrap().fold_cache_bytes(), "a clone did not carry the cache");
     assert_eq!(tails, copy, "the cache took part in equality");
     // The bytes held are counted for the whole process, and other tests run beside this one, so the
     // count cannot be asserted exactly; it can be asserted to include this entry while it lives.
     assert!(FOLD_CACHE_HELD_BYTES.load(std::sync::atomic::Ordering::Relaxed) >= kept);
+    // The copy and the original hold ONE entry between them, and it goes when the last of them does.
     drop(tails);
+    assert_eq!(kept, copy.tail(STAMP).unwrap().fold_cache_bytes(), "dropping the original dropped the shared entry");
+    drop(copy);
 }

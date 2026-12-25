@@ -139,8 +139,9 @@ struct CachedFold {
 /// A read of a tailed sample folds it (decode the base, merge the writes, encode); without this every
 /// read of a quiet key paid that again. The entry is dropped by every push, so it is never stale
 /// against the tail; it is checked against the base it was made from, so it is never stale against
-/// that either. It is a cache: never stored, never replicated, cloned empty, and its total size is
-/// bounded (`FOLD_CACHE_BUDGET_BYTES`), so a store of many tailed keys cannot grow it without limit.
+/// that either. It is a cache: never stored, never replicated, shared by the copies of a tail (a ranked
+/// read reads a copy, and would otherwise start cold every time) until one of them takes a write and
+/// gets its own, and its total size is bounded (`FOLD_CACHE_BUDGET_BYTES`), so a store of many tailed keys cannot grow it without limit.
 #[derive(Default)]
 struct FoldCache {
     entry: std::sync::Mutex<Option<CachedFold>>,
@@ -198,12 +199,6 @@ impl Drop for FoldCache {
     }
 }
 
-impl Clone for FoldCache {
-    fn clone(&self) -> Self {
-        FoldCache::default()
-    }
-}
-
 impl std::fmt::Debug for FoldCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "FoldCache({} bytes)", self.held_bytes())
@@ -221,7 +216,7 @@ pub(crate) struct Tail {
     /// The members of the folded sample, when known. A cache.
     members: Option<BTreeSet<Member>>,
     /// The folded bytes a read made, while no write has been added since. A cache.
-    folded: FoldCache,
+    folded: std::sync::Arc<FoldCache>,
 }
 
 impl PartialEq for Tail {
@@ -233,7 +228,7 @@ impl Eq for Tail {}
 
 impl Tail {
     pub(crate) fn new(base_cells: usize) -> Tail {
-        Tail { base_cells, writes: Vec::new(), cells: 0, members: None, folded: FoldCache::default() }
+        Tail { base_cells, writes: Vec::new(), cells: 0, members: None, folded: std::sync::Arc::default() }
     }
 
     pub(crate) fn write_count(&self) -> usize {
@@ -267,12 +262,19 @@ impl Tail {
         self.writes.len() < MAX_TAIL_WRITES && self.cells + cells <= tail_cell_room(self.base_cells)
     }
 
+    /// Adds one write and gives this tail a fold cache of its own. A copy of the tail (a ranked read
+    /// takes one) keeps sharing the cache it had, which still answers for the writes it holds; this
+    /// tail no longer shares it, since its writes are no longer the copy's.
+    fn append(&mut self, write: TailWrite) {
+        self.cells += write.cells;
+        self.writes.push(write);
+        self.folded = std::sync::Arc::new(FoldCache::default());
+    }
+
     /// Adds one write. `new_members` are the members the write created, to keep the memo (when
     /// held) equal to the folded sample.
     pub(crate) fn push(&mut self, write: &PlannedWrite) {
-        self.writes.push(TailWrite { cells: write.cells, packed: write.packed.clone() });
-        self.cells += write.cells;
-        self.folded.clear();
+        self.append(TailWrite { cells: write.cells, packed: write.packed.clone() });
         if let Some(members) = self.members.as_mut() {
             members.extend(write.new_members.iter().cloned());
         }
@@ -380,8 +382,7 @@ impl SampleTails {
             return Ok(false);
         }
         let tail = self.tail_or_start(item.stamp, item.base_cells)?;
-        tail.writes.push(TailWrite { cells: item.cells, packed: item.packed.clone() });
-        tail.cells += item.cells;
+        tail.append(TailWrite { cells: item.cells, packed: item.packed.clone() });
         // The cache cannot say which members the write created without the header: drop it.
         tail.members = None;
         Ok(true)
