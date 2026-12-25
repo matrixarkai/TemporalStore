@@ -1419,6 +1419,40 @@ mod response_decode_cost {
             "a scalar answer, decoded straight out"
         );
 
+        // And what that costs in TIME, which is the question allocation only half answers.
+        fn nanos_each(iterations: u32, mut body: impl FnMut()) -> f64 {
+            let start = std::time::Instant::now();
+            for _ in 0..iterations {
+                body();
+            }
+            start.elapsed().as_nanos() as f64 / f64::from(iterations)
+        }
+        const ROUNDS: u32 = 20_000;
+        let tree_ns = nanos_each(ROUNDS, || {
+            let parsed: serde_json::Value = serde_json::from_slice(scalar).unwrap();
+            std::hint::black_box(
+                parsed
+                    .get("response")
+                    .and_then(|response| response.get("value"))
+                    .and_then(|value| value.as_u64())
+                    .unwrap_or_default(),
+            );
+        });
+        let typed_ns = nanos_each(ROUNDS, || {
+            let parsed: crate::proxy_transport::ServiceEnvelope<UnsignedValuePayload> =
+                serde_json::from_slice(scalar).unwrap();
+            std::hint::black_box(parsed.response.value.0.unwrap_or_default());
+        });
+        println!(
+            "    {:<44} {tree_ns:>8.0} {typed_ns:>10.0}  ({:.2}x faster)",
+            "a scalar answer, ns each: tree vs typed",
+            if typed_ns > 0.0 {
+                tree_ns / typed_ns
+            } else {
+                0.0
+            }
+        );
+
         let members = serde_json::json!({
             "response": {"members": (0..64).map(|i| byte_array(8 + i % 8)).collect::<Vec<_>>()}
         });
