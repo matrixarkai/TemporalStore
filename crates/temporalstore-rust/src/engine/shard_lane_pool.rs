@@ -25,6 +25,7 @@
 
 use crate::types::ShardId;
 use std::cell::Cell;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::mpsc;
 
 thread_local! {
@@ -71,6 +72,14 @@ impl ShardLanePool {
                     .name(format!("ts-shard-lane-{lane}"))
                     .spawn(move || {
                         CURRENT_LANE.with(|current| current.set(Some(lane)));
+                        // Each job is caught, not the loop: a panic inside one job must not
+                        // kill this lane's thread (which would silently break every OTHER
+                        // shard sharing it), but a later job for the SAME shard still sees
+                        // the real StateLock poisoned underneath and keeps failing on its own
+                        // -- catch_unwind here changes nothing about that, it only stops the
+                        // panic from taking the thread down. The caller sees the identical
+                        // panic it would have seen calling the engine directly (submit
+                        // re-panics it on the calling thread via resume_unwind).
                         while let Ok(job) = rx.recv() {
                             job();
                         }
@@ -100,13 +109,19 @@ impl ShardLanePool {
         if CURRENT_LANE.with(|current| current.get()) == Some(lane) {
             return work();
         }
-        let (reply_tx, reply_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel::<std::thread::Result<R>>();
         self.senders[lane]
             .send(Box::new(move || {
-                let _ = reply_tx.send(work());
+                let _ = reply_tx.send(catch_unwind(AssertUnwindSafe(work)));
             }))
             .expect("shard lane worker thread died");
-        reply_rx.recv().expect("shard lane worker dropped the reply without sending")
+        match reply_rx.recv().expect("shard lane worker dropped the reply without sending") {
+            Ok(value) => value,
+            // Re-panic on the CALLING thread with the original payload: the caller sees the
+            // same panic it would have seen calling the engine directly, not a different
+            // error shape, and the lane's own worker thread is never the one that dies.
+            Err(payload) => resume_unwind(payload),
+        }
     }
 }
 
