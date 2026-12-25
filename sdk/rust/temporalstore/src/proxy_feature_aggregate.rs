@@ -2,6 +2,7 @@
 // Copyright 2026 MatrixArkAI
 
 use crate::proxy_client::ProxyClient;
+use crate::proxy_helpers::SignedValuePayload;
 use crate::Result;
 
 #[cfg(feature = "proxy")]
@@ -23,10 +24,8 @@ impl ProxyClient {
                 ("count", serde_json::json!(count)),
             ],
         );
-        let response = self.proxy_service_execute("/ProxyService/FeatureAggQuery", body)?;
-        Ok(response
-            .get("value")
-            .and_then(|value| value.as_i64())
-            .unwrap_or_default())
+        let answer: SignedValuePayload =
+            self.proxy_service_execute_as("/ProxyService/FeatureAggQuery", body)?;
+        Ok(answer.value.0.unwrap_or_default())
     }
 }

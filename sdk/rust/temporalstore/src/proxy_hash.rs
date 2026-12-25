@@ -2,7 +2,9 @@
 // Copyright 2026 MatrixArkAI
 
 use crate::proxy_client::ProxyClient;
-use crate::proxy_helpers::{HashEntriesPayload, MultiValuePayload, ValuePayload};
+use crate::proxy_helpers::{
+    HashEntriesPayload, MultiValuePayload, UnsignedValuePayload, ValuePayload,
+};
 use crate::Result;
 
 #[cfg(feature = "proxy")]
@@ -53,11 +55,9 @@ impl ProxyClient {
 
     pub fn hlen(&self, key: &str) -> Result<u64> {
         let body = self.proxy_service_body(key, []);
-        let mut response = self.proxy_service_execute("/ProxyService/HLen", body)?;
-        Ok(response
-            .get("value")
-            .and_then(|value| value.as_u64())
-            .unwrap_or_default())
+        let answer: UnsignedValuePayload =
+            self.proxy_service_execute_as("/ProxyService/HLen", body)?;
+        Ok(answer.value.0.unwrap_or_default())
     }
 
     pub fn hdel(&self, key: &str, field: &str) -> Result<()> {
