@@ -121,6 +121,16 @@ impl ProxyClient {
         Ok(envelope.response)
     }
 
+    /// Runs a service call whose answer nothing reads, checking only its status.
+    pub(crate) fn proxy_service_execute_ignoring_answer(
+        &self,
+        path: &str,
+        body: impl serde::Serialize,
+    ) -> Result<()> {
+        let _: crate::proxy_helpers::IgnoredPayload = self.proxy_service_execute_as(path, body)?;
+        Ok(())
+    }
+
     pub(crate) fn proxy_service_request(
         &self,
         path: &str,

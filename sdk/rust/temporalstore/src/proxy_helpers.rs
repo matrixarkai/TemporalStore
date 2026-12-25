@@ -322,6 +322,24 @@ impl MultiValuePayload {
     }
 }
 
+/// An answer whose payload nothing reads.
+///
+/// The write calls parsed their whole answer into a `Value` and dropped it on the next line
+/// with `.map(|_| ())`. The status still has to be read -- that is what says the write
+/// happened -- but the payload beside it can be stepped over instead of built.
+#[cfg(feature = "proxy")]
+#[derive(Default)]
+pub(crate) struct IgnoredPayload;
+
+#[cfg(feature = "proxy")]
+impl<'de> serde::Deserialize<'de> for IgnoredPayload {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        serde::de::IgnoredAny::deserialize(deserializer).map(|_| IgnoredPayload)
+    }
+}
+
 /// A list-shaped answer, parsed without building a `Value` of it.
 ///
 /// `default` covers an absent list, which the previous form handled by substituting an empty
@@ -975,6 +993,52 @@ mod response_decode_equivalence {
         }
     }
 
+    /// A write still reads its status, and nothing else.
+    ///
+    /// The payload is stepped over rather than built, so the thing that says the write happened
+    /// has to survive that: an ok status, a failed one with its message, and an answer with no
+    /// status at all, which the Value path also treated as not ok.
+    #[test]
+    fn a_write_still_reads_its_status() {
+        let cases: Vec<(serde_json::Value, bool, &str)> = vec![
+            (
+                serde_json::json!({"status": {"ok": true}, "response": {"anything": [1, 2, 3]}}),
+                true,
+                "",
+            ),
+            (
+                serde_json::json!({"status": {"ok": false, "message": "refused"},
+                                   "response": {}}),
+                false,
+                "refused",
+            ),
+            (serde_json::json!({"response": {}}), false, ""),
+            (serde_json::json!({}), false, ""),
+            // A payload the client never looks at, of every shape, must not upset the parse.
+            (
+                serde_json::json!({"status": {"ok": true},
+                                   "response": [1, "two", null, {"deep": {"deeper": [true]}}]}),
+                true,
+                "",
+            ),
+            (
+                serde_json::json!({"status": {"ok": true}, "response": null}),
+                true,
+                "",
+            ),
+        ];
+        for (payload, expect_ok, expect_message) in cases {
+            let wire = serde_json::to_vec(&payload).expect("renders");
+            let envelope: crate::proxy_transport::ServiceEnvelope<IgnoredPayload> =
+                serde_json::from_slice(&wire).expect("a write answer parses: {payload}");
+            assert_eq!(envelope.status.ok, expect_ok, "ok differs for {payload}");
+            assert_eq!(
+                envelope.status.message, expect_message,
+                "message differs for {payload}"
+            );
+        }
+    }
+
     /// A failed status is still an error carrying its message.
     #[test]
     fn a_failed_status_is_still_an_error() {
@@ -1151,6 +1215,26 @@ mod response_decode_cost {
                 "    {:<44} {a:>8} {b:>10}",
                 format!("wire -> pairs typed, {fields} fields")
             );
+        }
+
+        // A write's answer, which nothing reads beyond its status.
+        {
+            let wire = serde_json::to_vec(&serde_json::json!({
+                "status": {"ok": true, "code": "ok", "message": ""},
+                "response": {"applied": true, "version": 7, "key": "a-key"}
+            }))
+            .expect("renders");
+            let (a, b) = measure(|| {
+                let mut parsed: serde_json::Value = serde_json::from_slice(&wire).expect("parses");
+                take_member(&mut parsed, "response")
+            });
+            println!("    {:<44} {a:>8} {b:>10}", "a write answer, as a Value");
+            let (a, b) = measure(|| {
+                let envelope: crate::proxy_transport::ServiceEnvelope<IgnoredPayload> =
+                    serde_json::from_slice(&wire).expect("parses");
+                envelope.status.ok
+            });
+            println!("    {:<44} {a:>8} {b:>10}", "a write answer, status only");
         }
 
         // Assembling the body: the Value the client used to build, against what it sends now.

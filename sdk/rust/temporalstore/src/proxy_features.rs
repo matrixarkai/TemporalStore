@@ -84,8 +84,7 @@ impl ProxyClient {
                 ("policy", serde_json::to_value(policy).map_err(json_error)?),
             ],
         );
-        self.proxy_service_execute("/ProxyService/FeatureAdd", body)
-            .map(|_| ())
+        self.proxy_service_execute_ignoring_answer("/ProxyService/FeatureAdd", body)
     }
 
     pub fn feature_query(
@@ -139,13 +138,11 @@ impl ProxyClient {
                 ("points", serde_json::to_value(points).map_err(json_error)?),
             ],
         );
-        self.proxy_service_execute("/ProxyService/FeatureReplace", body)
-            .map(|_| ())
+        self.proxy_service_execute_ignoring_answer("/ProxyService/FeatureReplace", body)
     }
 
     pub fn feature_delete(&self, key: &str) -> Result<()> {
         let body = self.proxy_service_body(key, []);
-        self.proxy_service_execute("/ProxyService/FeatureDelete", body)
-            .map(|_| ())
+        self.proxy_service_execute_ignoring_answer("/ProxyService/FeatureDelete", body)
     }
 }

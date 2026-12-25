@@ -31,8 +31,7 @@ impl ProxyClient {
                 ),
             ],
         );
-        self.proxy_service_execute("/ProxyService/ControlStateFolSet", body)
-            .map(|_| ())
+        self.proxy_service_execute_ignoring_answer("/ProxyService/ControlStateFolSet", body)
     }
 
     pub fn control_state_fol_query(&self, key: &str) -> Result<Option<String>> {

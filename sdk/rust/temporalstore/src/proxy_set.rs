@@ -8,8 +8,7 @@ use crate::Result;
 impl ProxyClient {
     pub fn sadd(&self, key: &str, member: &str) -> Result<()> {
         let body = self.proxy_service_body(key, [("member", serde_json::json!(member.as_bytes()))]);
-        self.proxy_service_execute("/ProxyService/SAdd", body)
-            .map(|_| ())
+        self.proxy_service_execute_ignoring_answer("/ProxyService/SAdd", body)
     }
 
     pub fn smembers(&self, key: &str) -> Result<Vec<String>> {
@@ -37,7 +36,6 @@ impl ProxyClient {
 
     pub fn srem(&self, key: &str, member: &str) -> Result<()> {
         let body = self.proxy_service_body(key, [("member", serde_json::json!(member.as_bytes()))]);
-        self.proxy_service_execute("/ProxyService/SRem", body)
-            .map(|_| ())
+        self.proxy_service_execute_ignoring_answer("/ProxyService/SRem", body)
     }
 }

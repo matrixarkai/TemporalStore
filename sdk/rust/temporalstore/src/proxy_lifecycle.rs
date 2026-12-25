@@ -8,14 +8,12 @@ use crate::Result;
 impl ProxyClient {
     pub fn delete_object(&self, key: &str) -> Result<()> {
         let body = self.proxy_service_body(key, []);
-        self.proxy_service_execute("/ProxyService/Delete", body)
-            .map(|_| ())
+        self.proxy_service_execute_ignoring_answer("/ProxyService/Delete", body)
     }
 
     pub fn expire(&self, key: &str, ttl_ms: u64) -> Result<()> {
         let body = self.proxy_service_body(key, [("ttl_ms", serde_json::json!(ttl_ms))]);
-        self.proxy_service_execute("/ProxyService/Expire", body)
-            .map(|_| ())
+        self.proxy_service_execute_ignoring_answer("/ProxyService/Expire", body)
     }
 
     pub fn ttl(&self, key: &str) -> Result<u64> {

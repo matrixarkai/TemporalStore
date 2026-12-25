@@ -15,8 +15,7 @@ impl ProxyClient {
                 ("amount", serde_json::json!(amount)),
             ],
         );
-        self.proxy_service_execute("/ProxyService/ControlStateHset", body)
-            .map(|_| ())
+        self.proxy_service_execute_ignoring_answer("/ProxyService/ControlStateHset", body)
     }
 
     pub fn control_state_hset_with_options(
@@ -49,8 +48,7 @@ impl ProxyClient {
                 ),
             ],
         );
-        self.proxy_service_execute("/ProxyService/ControlStateHset", body)
-            .map(|_| ())
+        self.proxy_service_execute_ignoring_answer("/ProxyService/ControlStateHset", body)
     }
 
     // There was a `control_state_hquery` here, posting to `/ProxyService/ControlStateHquery`.
