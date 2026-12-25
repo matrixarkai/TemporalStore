@@ -56,12 +56,13 @@ impl ProxyClient {
     ) -> Result<crate::CellMergeReceipt> {
         let body = self.proxy_service_body(
             key,
-            &[
+            [
                 ("format", serde_json::json!("protobuf")),
                 ("points", serde_json::to_value(points).map_err(json_error)?),
                 (
                     "policy",
-                    serde_json::to_value(Some(FeatureWritePolicy::MergeReduce)).map_err(json_error)?,
+                    serde_json::to_value(Some(FeatureWritePolicy::MergeReduce))
+                        .map_err(json_error)?,
                 ),
             ],
         );
@@ -77,7 +78,7 @@ impl ProxyClient {
     ) -> Result<()> {
         let body = self.proxy_service_body(
             key,
-            &[
+            [
                 ("format", serde_json::json!("protobuf")),
                 ("points", serde_json::to_value(points).map_err(json_error)?),
                 ("policy", serde_json::to_value(policy).map_err(json_error)?),
@@ -107,7 +108,7 @@ impl ProxyClient {
     ) -> Result<Vec<FeaturePoint>> {
         let body = self.proxy_service_body(
             key,
-            &[
+            [
                 ("start_ms", serde_json::json!(start_ms)),
                 ("end_ms", serde_json::json!(end_ms)),
                 ("count", serde_json::json!(count)),
@@ -131,7 +132,7 @@ impl ProxyClient {
     ) -> Result<()> {
         let body = self.proxy_service_body(
             key,
-            &[
+            [
                 ("start_ms", serde_json::json!(start_ms)),
                 ("end_ms", serde_json::json!(end_ms)),
                 ("points", serde_json::to_value(points).map_err(json_error)?),
@@ -142,9 +143,8 @@ impl ProxyClient {
     }
 
     pub fn feature_delete(&self, key: &str) -> Result<()> {
-        let body = self.proxy_service_body(key, &[]);
+        let body = self.proxy_service_body(key, []);
         self.proxy_service_execute("/ProxyService/FeatureDelete", body)
             .map(|_| ())
     }
-
 }

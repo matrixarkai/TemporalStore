@@ -239,6 +239,91 @@ mod response_decode_equivalence {
         );
     }
 
+    /// The body carries the same pairs it always carried.
+    ///
+    /// Asserts the PARSED body, not its bytes, and that is the whole point: `json!` rendered
+    /// through a sorted map and this emits the three fixed fields first, so the byte order
+    /// differs on purpose. A request body is parsed by the server on arrival -- never stored,
+    /// read back, hashed or signed -- so only the pairs matter. The stored-record work in this
+    /// client needed byte equality for exactly the opposite reason.
+    #[test]
+    fn the_service_body_carries_the_same_pairs() {
+        use crate::{ProxyClient, ProxyOptions};
+
+        let client = ProxyClient::connect(ProxyOptions::new(
+            "http://127.0.0.1:1/gateway",
+            "a-namespace",
+            "a-table",
+        ));
+
+        // What the previous assembly produced, for the same inputs.
+        fn previously(
+            namespace: &str,
+            table: &str,
+            key: &str,
+            extra: &[(&str, serde_json::Value)],
+        ) -> serde_json::Value {
+            let mut body = serde_json::json!({
+                "namespace": namespace,
+                "table_name": table,
+                "key": key,
+            });
+            let object = body.as_object_mut().expect("object body");
+            for (name, value) in extra {
+                object.insert((*name).to_string(), value.clone());
+            }
+            body
+        }
+
+        // No extras.
+        let now = serde_json::to_value(client.proxy_service_body("k", [])).expect("serialises");
+        assert_eq!(now, previously("a-namespace", "a-table", "k", &[]));
+
+        // One extra.
+        let now = serde_json::to_value(
+            client.proxy_service_body("k", [("field", serde_json::json!("f"))]),
+        )
+        .expect("serialises");
+        assert_eq!(
+            now,
+            previously(
+                "a-namespace",
+                "a-table",
+                "k",
+                &[("field", serde_json::json!("f"))]
+            )
+        );
+
+        // Several, including a nested value and one that shadows a fixed field -- the old
+        // assembly let a later insert win, and a map still does.
+        let extras = [
+            ("ttl_s", serde_json::json!(3600u64)),
+            ("value", serde_json::json!([1u8, 2, 3])),
+            ("nested", serde_json::json!({"a": [1, {"b": null}]})),
+        ];
+        let now = serde_json::to_value(client.proxy_service_body("k", extras.clone()))
+            .expect("serialises");
+        assert_eq!(now, previously("a-namespace", "a-table", "k", &extras));
+
+        // An extra that SHADOWS a fixed field. The old assembly inserted into a map, so the
+        // extra replaced the fixed value; this emits both entries and the parser keeps the
+        // last. Either way the pairs a server reads are the same, which is what is asserted.
+        let shadowing = [("key", serde_json::json!("from-the-extra"))];
+        let now =
+            serde_json::to_value(client.proxy_service_body("from-the-argument", shadowing.clone()))
+                .expect("serialises");
+        assert_eq!(
+            now,
+            previously("a-namespace", "a-table", "from-the-argument", &shadowing),
+            "a shadowing extra must resolve the way it always did"
+        );
+
+        // An empty key and an empty namespace still render as present fields.
+        let blank = ProxyClient::connect(ProxyOptions::new("http://127.0.0.1:1", "", ""));
+        let now = serde_json::to_value(blank.proxy_service_body("", [])).expect("serialises");
+        assert_eq!(now, previously("", "", "", &[]));
+    }
+
     /// A byte array decodes to the string it always decoded to.
     ///
     /// The decoder stopped cloning the array and now hands its buffer to the string, so the
@@ -364,6 +449,42 @@ mod response_decode_cost {
                 "    {:<44} {a:>8} {b:>10}",
                 format!("feature points, {points}")
             );
+        }
+
+        // Assembling the body: the Value the client used to build, against what it sends now.
+        {
+            let extras = [
+                ("field", serde_json::json!("a-field-name")),
+                ("value", serde_json::json!([1u8, 2, 3, 4, 5, 6, 7, 8])),
+                ("ttl_s", serde_json::json!(3600u64)),
+            ];
+            let (a, b) = measure(|| {
+                let mut body = serde_json::json!({
+                    "namespace": "a-namespace",
+                    "table_name": "a-table",
+                    "key": "a-key",
+                });
+                let object = body.as_object_mut().expect("object body");
+                for (name, value) in &extras {
+                    object.insert((*name).to_string(), value.clone());
+                }
+                serde_json::to_string(&body).expect("renders")
+            });
+            println!(
+                "    {:<44} {a:>8} {b:>10}",
+                "body as a Value, then rendered"
+            );
+
+            let client = crate::ProxyClient::connect(crate::ProxyOptions::new(
+                "http://127.0.0.1:1/gateway",
+                "a-namespace",
+                "a-table",
+            ));
+            let (a, b) = measure(|| {
+                serde_json::to_string(&client.proxy_service_body("a-key", extras.clone()))
+                    .expect("renders")
+            });
+            println!("    {:<44} {a:>8} {b:>10}", "body serialised straight out");
         }
 
         // Preparing a request, before any payload is touched. The first two now happen ONCE at

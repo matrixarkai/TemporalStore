@@ -7,29 +7,66 @@ use crate::proxy_client::ProxyClient;
 use crate::proxy_helpers::json_error;
 use crate::{Error, Result};
 
+/// The body every service call sends: three fixed fields, plus whatever the call adds.
+///
+/// Serialised straight out rather than assembled as a `serde_json::Value` first. Building the
+/// Value cost a map, a `String` for each of the three keys and a `Value` for each of their
+/// contents, then a fresh `String` key and a CLONE of the value for every extra -- all of it
+/// thrown away as soon as it had been rendered.
+///
+/// The extras are held inline by value, so a call with any number of them allocates nothing for
+/// the body's own shape.
+///
+/// Key ORDER is not preserved: `json!` rendered through a sorted map, and this emits the fixed
+/// fields first. That is deliberate and safe here, and the difference from the stored-record
+/// work is the point -- a request body is parsed by the server on arrival, never stored, read
+/// back or signed, so only the pairs matter. `the_service_body_carries_the_same_pairs` asserts
+/// the PARSED body, not its bytes.
+#[cfg(feature = "proxy")]
+pub(crate) struct ServiceBody<'a, const N: usize> {
+    namespace: &'a str,
+    table_name: &'a str,
+    key: &'a str,
+    extra: [(&'a str, serde_json::Value); N],
+}
+
+#[cfg(feature = "proxy")]
+impl<const N: usize> serde::Serialize for ServiceBody<'_, N> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        let mut map = serializer.serialize_map(Some(3 + N))?;
+        map.serialize_entry("namespace", self.namespace)?;
+        map.serialize_entry("table_name", self.table_name)?;
+        map.serialize_entry("key", self.key)?;
+        for (name, value) in &self.extra {
+            map.serialize_entry(name, value)?;
+        }
+        map.end()
+    }
+}
+
 #[cfg(feature = "proxy")]
 impl ProxyClient {
-    pub(crate) fn proxy_service_body(
-        &self,
-        key: &str,
-        extra: &[(&str, serde_json::Value)],
-    ) -> serde_json::Value {
-        let mut body = serde_json::json!({
-            "namespace": self.options.namespace_name,
-            "table_name": self.options.table_name,
-            "key": key,
-        });
-        let object = body.as_object_mut().expect("object body");
-        for (name, value) in extra {
-            object.insert((*name).to_string(), value.clone());
+    pub(crate) fn proxy_service_body<'a, const N: usize>(
+        &'a self,
+        key: &'a str,
+        extra: [(&'a str, serde_json::Value); N],
+    ) -> ServiceBody<'a, N> {
+        ServiceBody {
+            namespace: &self.options.namespace_name,
+            table_name: &self.options.table_name,
+            key,
+            extra,
         }
-        body
     }
 
     pub(crate) fn proxy_service_execute(
         &self,
         path: &str,
-        body: serde_json::Value,
+        body: impl serde::Serialize,
     ) -> Result<serde_json::Value> {
         let mut response = self.proxy_service_request(path, body)?;
         // Taken, not cloned: `response` is dropped on return, and this member is the whole
@@ -41,7 +78,7 @@ impl ProxyClient {
     pub(crate) fn proxy_service_request(
         &self,
         path: &str,
-        body: serde_json::Value,
+        body: impl serde::Serialize,
     ) -> Result<serde_json::Value> {
         let response = self.post_raw(path, body)?;
         let status_ok = response
@@ -64,22 +101,22 @@ impl ProxyClient {
     }
 
     pub(crate) fn get_raw(&self, path: &str) -> Result<serde_json::Value> {
-        self.http_json("GET", path, None)
+        self.http_json::<()>("GET", path, None)
     }
 
     pub(crate) fn post_raw(
         &self,
         path: &str,
-        body: serde_json::Value,
+        body: impl serde::Serialize,
     ) -> Result<serde_json::Value> {
-        self.http_json("POST", path, Some(body))
+        self.http_json("POST", path, Some(&body))
     }
 
-    fn http_json(
+    fn http_json<B: serde::Serialize>(
         &self,
         method: &str,
         path: &str,
-        body: Option<serde_json::Value>,
+        body: Option<&B>,
     ) -> Result<serde_json::Value> {
         // Both were worked out once at connect: the endpoint is not re-parsed and the
         // Authorization value is not rebuilt for every request.
@@ -88,7 +125,7 @@ impl ProxyClient {
             message: message.to_string(),
         })?;
         let payload = match body {
-            Some(body) => serde_json::to_string(&body).map_err(json_error)?,
+            Some(body) => serde_json::to_string(body).map_err(json_error)?,
             None => String::new(),
         };
         let mut uri = String::with_capacity(prefix.len() + path.len());
