@@ -49,6 +49,7 @@ mod metadata_consensus_log;
 mod metadata_consensus_network;
 mod metadata_consensus_runtime;
 mod metadata_consensus_state;
+mod metadata_consensus_wire;
 mod local_wal;
 pub(crate) mod follower_pipeline;
 pub(crate) mod wal_proto;

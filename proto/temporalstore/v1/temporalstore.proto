@@ -4008,6 +4008,65 @@ message MfMetaMutation {
   }
 }
 
+message MfMetaCommandPutShardLocation {
+  MfShardLocation f0 = 1;
+}
+
+message MfMetaCommandRemoveShard {
+  uint64 f0 = 1;
+}
+
+message MfMetaCommandApplyMutation {
+  MfMetaMutation f0 = 1;
+}
+
+message MfMetaCommandPersistSchedulerState {
+  MfRaftPersistedSchedulerState f0 = 1;
+}
+
+message MfMetaCommandReserveInitialShardAssignment {
+  MfInitialShardAssignment f0 = 1;
+}
+
+message MfMetaCommandPublishInitialShardAssignment {
+  MfInitialShardAssignment assignment = 1;
+  uint64 leader_id = 2;
+}
+
+message MfMetaCommandPersistShardSchedulerState {
+  optional uint64 expected_generation = 1;
+  MfRaftPersistedSchedulerState state = 2;
+}
+
+message MfMetaCommandCommitRebalanceReplacement {
+  optional uint64 shard_id = 1;
+  uint64 generation = 2;
+  uint64 task_id = 3;
+  repeated uint64 voters = 4;
+  uint64 data_leader_id = 5;
+  uint64 now_ms = 6;
+}
+
+message MfMetaCommand {
+  oneof kind {
+    MfMetaCommandPutShardLocation put_shard_location = 1;
+    MfMetaCommandRemoveShard remove_shard = 2;
+    MfMetaCommandApplyMutation apply_mutation = 3;
+    MfMetaCommandPersistSchedulerState persist_scheduler_state = 4;
+    MfMetaCommandReserveInitialShardAssignment reserve_initial_shard_assignment = 5;
+    MfMetaCommandPublishInitialShardAssignment publish_initial_shard_assignment = 6;
+    MfMetaCommandPersistShardSchedulerState persist_shard_scheduler_state = 7;
+    MfMetaCommandCommitRebalanceReplacement commit_rebalance_replacement = 8;
+  }
+}
+
+message MfMetaState {
+  map<uint64, MfShardLocation> shards = 1;
+  MfRaftPersistedSchedulerState scheduler_state = 2;
+  map<uint64, MfRaftPersistedSchedulerState> shard_scheduler_states = 3;
+  map<uint64, MfInitialShardAssignment> initial_shard_assignments = 4;
+}
+
 message MfShardLocation {
   uint64 shard_id = 1;
   string server_addr = 2;
@@ -4284,6 +4343,22 @@ message MfShardPinRequest {
   string location = 2;
 }
 
+message MfRaftPersistedSchedulerState {
+  MfTaskSchedulerSnapshot scheduler = 1;
+  MfPartitionSetTopology topology = 2;
+  repeated MfNetworkSchedulerTaskExecution executions = 3;
+  uint64 raft_generation = 4;
+  MfShardMovePlan pending_move = 5;
+  MfLoadShardRequest pending_load_request = 6;
+  optional uint64 replacement_replica_id = 7;
+}
+
+message MfInitialShardAssignment {
+  uint64 shard_id = 1;
+  optional uint64 table_id = 2;
+  repeated MfProductionRaftNode nodes = 3;
+}
+
 message MfShardSnapshotRef {
   string uri = 1;
   string checksum = 2;
@@ -4422,6 +4497,57 @@ message MfTableServingOptionsPatch {
   optional uint64 cache_budget_bytes = 12;
 }
 
+message MfPartitionSetTopology {
+  string namespace = 1;
+  string table_name = 2;
+  uint64 table_id = 3;
+  uint64 partition_set_id = 4;
+  uint64 shard_id = 5;
+  uint64 topology_version = 6;
+  uint64 membership_version = 7;
+  uint64 unit_version = 8;
+  uint64 primary_replica_id = 9;
+  repeated uint64 active_replica_ids = 10;
+  repeated uint64 frozen_replica_ids = 11;
+  repeated MfPartitionSetMember members = 12;
+}
+
+message MfNetworkSchedulerTaskExecution {
+  uint64 task_id = 1;
+  uint64 target_node_id = 2;
+  string target_addr = 3;
+  MfSchedulerTaskResult result = 4;
+  uint64 retry_times = 5;
+  optional uint64 next_run_time_ms = 6;
+  MfStatus status = 7;
+  MfSchedulerLifecycleToken lifecycle_token = 8;
+}
+
+message MfShardMovePlan {
+  uint64 shard_id = 1;
+  uint64 source_replica_id = 2;
+  uint64 source_node_id = 3;
+  uint64 target_replica_id = 4;
+  uint64 target_node_id = 5;
+  uint64 load_version = 6;
+}
+
+message MfLoadShardRequest {
+  uint64 shard_id = 1;
+  uint64 load_version = 2;
+  optional uint64 local_node_id = 3;
+  string shard_uri = 4;
+  uint32 start_routing_bucket = 5;
+  uint32 end_routing_bucket = 6;
+  bool readonly = 7;
+  string table_name = 8;
+}
+
+message MfProductionRaftNode {
+  uint64 node_id = 1;
+  string addr = 2;
+}
+
 message MfShardStatInfo {
   uint64 shard_id = 1;
   bool loaded = 2;
@@ -4554,6 +4680,16 @@ message MfRebalanceStep {
   }
 }
 
+message MfPartitionSetMember {
+  uint64 replica_id = 1;
+  uint64 node_id = 2;
+  MfShardRole role = 3;
+  MfShardReplicaState state = 4;
+  uint64 load_version = 5;
+  uint64 membership_version = 6;
+  string server_addr = 7;
+}
+
 message MfObjectManagerStats {
   uint64 object_count = 1;
   uint64 block_ref_count = 2;
@@ -4566,6 +4702,21 @@ message MfMembershipUpdatePeerRequest {
   uint64 replica_id = 1;
   uint64 node_id = 2;
   MfMembershipUpdateRequest request = 3;
+}
+
+enum MfShardRole {
+  MF_SHARD_ROLE_ZERO_UNUSED = 0;
+  MF_SHARD_ROLE_PRIMARY = 1;
+  MF_SHARD_ROLE_SECONDARY = 2;
+}
+
+enum MfShardReplicaState {
+  MF_SHARD_REPLICA_STATE_ZERO_UNUSED = 0;
+  MF_SHARD_REPLICA_STATE_CREATING = 1;
+  MF_SHARD_REPLICA_STATE_LOADING = 2;
+  MF_SHARD_REPLICA_STATE_NORMAL = 3;
+  MF_SHARD_REPLICA_STATE_FREEZING = 4;
+  MF_SHARD_REPLICA_STATE_FROZEN = 5;
 }
 
 message MfMembershipUpdateRequest {
@@ -4582,6 +4733,66 @@ message MfMembershipUpdateRequest {
 message MetaMutationLogRecord {
   uint64 at_ms = 1;
   MfMetaMutation mutation = 2;
+}
+
+// The metadata consensus store's durable records. The key a value is stored under says which one it
+// is; no record carries a tag of its own.
+message ConsensusLogId {
+  uint64 term = 1;
+  uint64 node_id = 2;
+  uint64 index = 3;
+}
+
+message ConsensusVote {
+  uint64 term = 1;
+  uint64 node_id = 2;
+  bool committed = 3;
+}
+
+message ConsensusNodeSet {
+  repeated uint64 node_ids = 1;
+}
+
+message ConsensusNode {
+  uint64 node_id = 1;
+  string addr = 2;
+}
+
+// Every voter set of the (possibly joint) configuration, and every node, voters and learners alike.
+message ConsensusMembership {
+  repeated ConsensusNodeSet configs = 1;
+  repeated ConsensusNode nodes = 2;
+}
+
+message ConsensusStoredMembership {
+  ConsensusLogId log_id = 1;
+  ConsensusMembership membership = 2;
+}
+
+message ConsensusTimedCommand {
+  MfMetaCommand command = 1;
+  uint64 leader_time_ms = 2;
+}
+
+message ConsensusEntryBlank {}
+
+message ConsensusEntry {
+  ConsensusLogId log_id = 1;
+  oneof payload {
+    ConsensusEntryBlank blank = 2;
+    ConsensusTimedCommand normal = 3;
+    ConsensusMembership membership = 4;
+  }
+}
+
+message ConsensusSnapshotMeta {
+  ConsensusLogId last_log_id = 1;
+  ConsensusStoredMembership last_membership = 2;
+}
+
+message ConsensusSnapshotState {
+  MfMetaState routes = 1;
+  MfMetaSnapshot metadata = 2;
 }
 
 // The metaserver's durable scheduler file: the scheduler's queue and the executions it has recorded.
