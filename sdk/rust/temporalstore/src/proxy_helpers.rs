@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-use crate::{
-    ControlStatePrecision, ControlStateWindow, ControlStateWindowUnit, Error, FeaturePoint, Result,
-};
+use crate::{ControlStatePrecision, ControlStateWindow, ControlStateWindowUnit, Error, Result};
 
 pub(crate) fn json_error(err: serde_json::Error) -> Error {
     Error {
@@ -818,7 +816,7 @@ pub(crate) fn response_hash_entries_to_strings(
 #[cfg(test)]
 pub(crate) fn response_feature_points(
     mut response: serde_json::Value,
-) -> Result<Vec<FeaturePoint>> {
+) -> Result<Vec<crate::FeaturePoint>> {
     serde_json::from_value(
         take_member(&mut response, "points").unwrap_or_else(|| serde_json::json!([])),
     )

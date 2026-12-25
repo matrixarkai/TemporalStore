@@ -77,6 +77,8 @@ pub(crate) use direct_ffi::*;
 #[cfg(feature = "proxy")]
 mod proxy_client;
 #[cfg(feature = "proxy")]
+mod proxy_context;
+#[cfg(feature = "proxy")]
 mod proxy_control_state;
 #[cfg(feature = "proxy")]
 mod proxy_control_state_fol;
@@ -105,6 +107,8 @@ mod proxy_set;
 mod proxy_transport;
 #[cfg(feature = "proxy")]
 pub use proxy_client::{ProxyClient, ProxyOptions};
+#[cfg(feature = "proxy")]
+pub use proxy_context::{ContextRetrieveRequest, ContextScope};
 
 #[cfg(feature = "direct")]
 mod rust_c_abi_exports;
