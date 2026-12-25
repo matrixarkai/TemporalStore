@@ -1641,6 +1641,77 @@ message RaftRpcMetadata {
   string request_id = 3;
 }
 
+// The durable state file of a replicated shard: its hard state, its retained log, its snapshot
+// and the fence that ties them together. Written whole to a temporary file, then renamed.
+enum RaftRuntimeKind {
+  RAFT_RUNTIME_KIND_DATA_NODE = 0;
+  RAFT_RUNTIME_KIND_METASERVER = 1;
+}
+
+message RaftNodeIds {
+  repeated uint64 ids = 1;
+}
+
+// One retained log record. `checksum` is a digest of the record's index, term, leader, command
+// and membership, which are the fields a log record is identified by.
+message RaftDurableLogRecord {
+  uint64 log_id = 1;
+  uint64 term = 2;
+  uint64 leader_id = 3;
+  uint64 index = 4;
+  uint64 shard_id = 5;
+  // The command, as a `Command` message. Absent on a membership or blank record.
+  optional bytes command = 6;
+  // Present on a membership record, even when the list is empty.
+  optional RaftNodeIds membership = 7;
+  string checksum = 8;
+}
+
+// The retained log, as a snapshot carries it.
+message RaftDurableLog {
+  repeated RaftDurableLogRecord records = 1;
+}
+
+message RaftDurableSnapshot {
+  string snapshot_id = 1;
+  uint64 last_log_index = 2;
+  uint64 last_log_term = 3;
+  uint64 last_leader_id = 4;
+  uint64 applied_index = 5;
+  repeated uint64 membership = 6;
+  string payload_checksum = 7;
+  // A `RaftDurableLog`.
+  bytes payload_bytes = 8;
+}
+
+message RaftDurableFence {
+  uint64 shard_id = 1;
+  uint64 raft_term = 2;
+  uint64 committed_index = 3;
+  uint64 applied_index = 4;
+  optional string snapshot_id = 5;
+  uint64 storage_epoch = 6;
+  string checksum = 7;
+}
+
+message RaftDurableState {
+  uint32 version = 1;
+  RaftRuntimeKind kind = 2;
+  uint64 shard_id = 3;
+  uint64 local_node_id = 4;
+  uint64 current_term = 5;
+  uint64 leader_id = 6;
+  uint64 committed_index = 7;
+  uint64 applied_index = 8;
+  uint64 first_index = 9;
+  uint64 last_index = 10;
+  repeated uint64 voters = 11;
+  repeated uint64 learners = 12;
+  repeated RaftDurableLogRecord log = 13;
+  optional RaftDurableSnapshot snapshot = 14;
+  RaftDurableFence storage_apply_fence = 15;
+}
+
 // Just enough of an engine log record to decide whether it is wanted.
 //
 // Reading a record as this skips the command and the metadata entirely rather than decoding and
