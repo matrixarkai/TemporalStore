@@ -31,6 +31,8 @@ CREATE TABLE IF NOT EXISTS ranking_receipts(
   service TEXT, tenant TEXT, key TEXT, request_id TEXT, fingerprint TEXT NOT NULL, reply TEXT NOT NULL,
   at REAL NOT NULL, PRIMARY KEY(service, tenant, key, request_id));
 CREATE INDEX IF NOT EXISTS ranking_receipts_at ON ranking_receipts(at);
+CREATE TABLE IF NOT EXISTS graph_plans(
+  id TEXT PRIMARY KEY, base TEXT NOT NULL, document TEXT NOT NULL, created_at REAL NOT NULL, applied TEXT);
 CREATE TABLE IF NOT EXISTS deliveries(
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, link_id INTEGER NOT NULL,
   tenant TEXT NOT NULL, key TEXT NOT NULL, status INTEGER NOT NULL);

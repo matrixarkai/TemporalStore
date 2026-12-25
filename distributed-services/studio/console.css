@@ -59,6 +59,20 @@ td{font-variant-numeric:tabular-nums}
 .graph .block:hover rect,.graph .block:focus-visible rect{stroke:var(--green)}
 .graph .wire{fill:none;stroke:var(--green);stroke-width:2}
 .graph .port{fill:var(--green)}
+.builder{display:grid;grid-template-columns:190px minmax(0,1fr) 300px;gap:16px;align-items:start}
+.lego{display:block;width:100%;text-align:left;margin:5px 0;cursor:grab}
+.lego small{display:block;color:var(--muted);font-size:11px}
+.graph.canvas{margin:0;touch-action:none;user-select:none}
+.graph.canvas .block{cursor:move}
+.graph.canvas .block.chosen rect{stroke:var(--green);stroke-width:2}
+.graph.canvas .port{fill:#17191a;stroke:var(--green);stroke-width:2;cursor:crosshair}
+.graph.canvas .port.ok{fill:var(--green)}
+.graph.canvas .port.no{stroke:var(--line)}
+.graph.canvas .wire{stroke-dasharray:6 4}
+.graph.canvas .wire.chosen{stroke-width:4}
+.graph.canvas .wire.loose{opacity:.6;pointer-events:none}
+.graph.canvas .grab{fill:none;stroke:transparent;stroke-width:14;cursor:pointer}
+@media(max-width:1100px){.builder{grid-template-columns:minmax(0,1fr)}}
 .chart{display:block;width:100%;height:120px;margin:4px 0}
 .chart .hit{fill:transparent}
 .chart g:hover .hit{fill:#ffffff14}
