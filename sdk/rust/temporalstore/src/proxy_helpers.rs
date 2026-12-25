@@ -210,6 +210,27 @@ impl<'de> serde::Deserialize<'de> for LenientEntries {
     }
 }
 
+/// An answer carrying a single `value`, parsed without building a `Value` of it.
+///
+/// `Option` reproduces what the `Value` path answered for each shape: absent gives `None`
+/// through `default`, an explicit null gives `None` through the `Option`, and a present value
+/// that is not an array gives the empty string, because the byte decoder answered that for a
+/// non-array and the callers' null filter let it through.
+#[cfg(feature = "proxy")]
+#[derive(serde::Deserialize, Default)]
+pub(crate) struct ValuePayload {
+    #[serde(default)]
+    pub(crate) value: Option<ByteText>,
+}
+
+#[cfg(feature = "proxy")]
+impl ValuePayload {
+    /// The text, or `None` when the answer carried no value.
+    pub(crate) fn into_text(self) -> Option<String> {
+        self.value.map(|ByteText(text)| text)
+    }
+}
+
 /// A hash-shaped answer, parsed without building a `Value` of it.
 #[cfg(feature = "proxy")]
 #[derive(serde::Deserialize, Default)]
@@ -699,6 +720,58 @@ mod response_decode_equivalence {
             let typed = envelope.response.into_pairs();
 
             assert_eq!(typed, through_value, "the pairs differ for {payload}");
+        }
+    }
+
+    /// A single-value answer reads the way it read through the document.
+    ///
+    /// The three callers differ in how they treat an absent or null value -- `get` and the
+    /// control-state query answer `None`, `hget` answers the empty string -- so both readings
+    /// are compared, for every shape the old path could meet.
+    #[test]
+    fn a_single_value_answer_reads_the_same_way() {
+        let payloads = vec![
+            serde_json::json!({"value": [104, 105]}),
+            serde_json::json!({"value": []}),
+            serde_json::json!({"value": null}),
+            serde_json::json!({}),
+            serde_json::json!({"value": "not an array"}),
+            serde_json::json!({"value": {}}),
+            serde_json::json!({"value": 7}),
+            serde_json::json!({"value": [0x80]}),
+            serde_json::json!({"value": [300, 1000000]}),
+            serde_json::json!({"value": ["x", null, true]}),
+        ];
+        for payload in payloads {
+            // What `get` and the control-state query used to compute.
+            let mut owned = payload.clone();
+            let previous_optional = take_member(&mut owned, "value")
+                .filter(|value| !value.is_null())
+                .map(json_byte_array_to_string);
+            // What `hget` used to compute.
+            let mut owned = payload.clone();
+            let previous_text = json_byte_array_to_string(
+                take_member(&mut owned, "value").unwrap_or_else(|| serde_json::json!([])),
+            );
+
+            let wire = serde_json::to_vec(&serde_json::json!({
+                "status": {"ok": true},
+                "response": payload
+            }))
+            .expect("renders");
+            let envelope: crate::proxy_transport::ServiceEnvelope<ValuePayload> =
+                serde_json::from_slice(&wire).expect("the typed answer parses");
+            let typed = envelope.response.into_text();
+
+            assert_eq!(
+                typed, previous_optional,
+                "the optional reading differs for {payload}"
+            );
+            assert_eq!(
+                typed.clone().unwrap_or_default(),
+                previous_text,
+                "the text reading differs for {payload}"
+            );
         }
     }
 

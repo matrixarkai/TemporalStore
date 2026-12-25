@@ -2,7 +2,7 @@
 // Copyright 2026 MatrixArkAI
 
 use crate::proxy_client::ProxyClient;
-use crate::proxy_helpers::{json_byte_array_to_string, take_member};
+use crate::proxy_helpers::{json_byte_array_to_string, HashEntriesPayload, ValuePayload};
 use crate::Result;
 
 #[cfg(feature = "proxy")]
@@ -21,10 +21,8 @@ impl ProxyClient {
 
     pub fn hget(&self, key: &str, field: &str) -> Result<String> {
         let body = self.proxy_service_body(key, [("field", serde_json::json!(field))]);
-        let mut response = self.proxy_service_execute("/ProxyService/HGet", body)?;
-        Ok(json_byte_array_to_string(
-            take_member(&mut response, "value").unwrap_or_else(|| serde_json::json!([])),
-        ))
+        let payload: ValuePayload = self.proxy_service_execute_as("/ProxyService/HGet", body)?;
+        Ok(payload.into_text().unwrap_or_default())
     }
 
     pub fn hmset(&self, key: &str, entries: &[(&str, &str)]) -> Result<()> {
@@ -70,21 +68,9 @@ impl ProxyClient {
 
     pub fn hgetall(&self, key: &str) -> Result<Vec<(String, String)>> {
         let body = self.proxy_service_body(key, []);
-        let mut response = self.proxy_service_execute("/ProxyService/HGetAll", body)?;
-        let entries = response
-            .get("entries")
-            .and_then(|value| value.as_array())
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|entry| {
-                let entry = entry.as_array()?;
-                let field = entry.first()?.as_str()?.to_string();
-                let value = json_byte_array_to_string(entry.get(1)?.clone());
-                Some((field, value))
-            })
-            .collect();
-        Ok(entries)
+        let payload: HashEntriesPayload =
+            self.proxy_service_execute_as("/ProxyService/HGetAll", body)?;
+        Ok(payload.into_pairs())
     }
 
     pub fn scan_hash(&self, key: &str) -> Result<Vec<(String, String)>> {
