@@ -143,36 +143,44 @@ impl<'de> serde::Deserialize<'de> for MaybeEntry {
     }
 }
 
-/// The `entries` list, tolerating an answer where it is not a list at all.
+/// A list, tolerating an answer where it is not a list at all.
 ///
-/// `#[serde(default)]` covers an ABSENT field only: a present `entries` of the wrong type still
-/// fails the parse, which would refuse answers the Value walk accepted -- it took the member and
-/// returned no pairs unless it was an array. `{"entries": {}}` is exactly that case, and it is
-/// what caught this.
+/// `#[serde(default)]` covers an ABSENT field only: a present field of the wrong type still
+/// fails the parse, which would refuse answers the `Value` walks accepted -- each took the
+/// member and produced nothing unless it was an array. `{"entries": {}}` is exactly that case,
+/// and it is what caught this.
 #[cfg(feature = "proxy")]
-#[derive(Default)]
-pub(crate) struct LenientEntries(pub(crate) Vec<MaybeEntry>);
+pub(crate) struct LenientList<T>(pub(crate) Vec<T>);
+
+// Written out rather than derived: a derived `Default` would demand `T: Default`, which an
+// empty list does not need and `MaybeEntry` does not have.
+#[cfg(feature = "proxy")]
+impl<T> Default for LenientList<T> {
+    fn default() -> Self {
+        LenientList(Vec::new())
+    }
+}
 
 #[cfg(feature = "proxy")]
-impl<'de> serde::Deserialize<'de> for LenientEntries {
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for LenientList<T> {
     fn deserialize<D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> std::result::Result<Self, D::Error> {
-        struct Visit;
-        impl<'de> serde::de::Visitor<'de> for Visit {
-            type Value = LenientEntries;
+        struct Visit<T>(std::marker::PhantomData<T>);
+        impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for Visit<T> {
+            type Value = LenientList<T>;
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a list of entries")
+                f.write_str("a list")
             }
             fn visit_seq<A: serde::de::SeqAccess<'de>>(
                 self,
                 mut seq: A,
             ) -> std::result::Result<Self::Value, A::Error> {
-                let mut entries = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-                while let Some(entry) = seq.next_element::<MaybeEntry>()? {
-                    entries.push(entry);
+                let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(item) = seq.next_element::<T>()? {
+                    items.push(item);
                 }
-                Ok(LenientEntries(entries))
+                Ok(LenientList(items))
             }
             fn visit_map<A: serde::de::MapAccess<'de>>(
                 self,
@@ -182,22 +190,87 @@ impl<'de> serde::Deserialize<'de> for LenientEntries {
                     .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
                     .is_some()
                 {}
-                Ok(LenientEntries(Vec::new()))
+                Ok(LenientList(Vec::new()))
             }
             fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
-                Ok(LenientEntries(Vec::new()))
+                Ok(LenientList(Vec::new()))
             }
             fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
-                Ok(LenientEntries(Vec::new()))
+                Ok(LenientList(Vec::new()))
             }
             fn visit_str<E>(self, _value: &str) -> std::result::Result<Self::Value, E> {
-                Ok(LenientEntries(Vec::new()))
+                Ok(LenientList(Vec::new()))
             }
             fn visit_bool<E>(self, _value: bool) -> std::result::Result<Self::Value, E> {
-                Ok(LenientEntries(Vec::new()))
+                Ok(LenientList(Vec::new()))
             }
             fn visit_u64<E>(self, _value: u64) -> std::result::Result<Self::Value, E> {
-                Ok(LenientEntries(Vec::new()))
+                Ok(LenientList(Vec::new()))
+            }
+            fn visit_some<D: serde::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> std::result::Result<Self::Value, D::Error> {
+                serde::Deserialize::deserialize(deserializer)
+            }
+        }
+        deserializer.deserialize_any(Visit(std::marker::PhantomData))
+    }
+}
+
+/// A flag in an `exists` list, read as leniently as `as_bool()` read it: anything that is not a
+/// boolean answers "unknown" and lets the caller fall back to whether the value was null.
+#[cfg(feature = "proxy")]
+pub(crate) struct LenientFlag(pub(crate) Option<bool>);
+
+#[cfg(feature = "proxy")]
+impl<'de> serde::Deserialize<'de> for LenientFlag {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = LenientFlag;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a flag")
+            }
+            fn visit_bool<E>(self, value: bool) -> std::result::Result<Self::Value, E> {
+                Ok(LenientFlag(Some(value)))
+            }
+            fn visit_u64<E>(self, _value: u64) -> std::result::Result<Self::Value, E> {
+                Ok(LenientFlag(None))
+            }
+            fn visit_i64<E>(self, _value: i64) -> std::result::Result<Self::Value, E> {
+                Ok(LenientFlag(None))
+            }
+            fn visit_f64<E>(self, _value: f64) -> std::result::Result<Self::Value, E> {
+                Ok(LenientFlag(None))
+            }
+            fn visit_str<E>(self, _value: &str) -> std::result::Result<Self::Value, E> {
+                Ok(LenientFlag(None))
+            }
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(LenientFlag(None))
+            }
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(LenientFlag(None))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(LenientFlag(None))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(LenientFlag(None))
             }
             fn visit_some<D: serde::Deserializer<'de>>(
                 self,
@@ -208,6 +281,64 @@ impl<'de> serde::Deserialize<'de> for LenientEntries {
         }
         deserializer.deserialize_any(Visit)
     }
+}
+
+/// A multi-get answer: the values, and the separate list saying which were present.
+#[cfg(feature = "proxy")]
+#[derive(serde::Deserialize, Default)]
+pub(crate) struct MultiValuePayload {
+    #[serde(default)]
+    pub(crate) values: LenientList<Option<ByteText>>,
+    #[serde(default)]
+    pub(crate) exists: Option<LenientList<LenientFlag>>,
+}
+
+#[cfg(feature = "proxy")]
+impl MultiValuePayload {
+    /// One answer per value, `None` where the value was not present.
+    ///
+    /// Presence is what the `exists` list says when it has an entry for this position, and
+    /// otherwise whether the value itself was null -- exactly the fallback the previous walk
+    /// applied, including when `exists` is shorter than `values`.
+    pub(crate) fn into_texts(self) -> Vec<Option<String>> {
+        let exists = self.exists;
+        self.values
+            .0
+            .into_iter()
+            .enumerate()
+            .map(|(index, value)| {
+                let present = exists
+                    .as_ref()
+                    .and_then(|items| items.0.get(index))
+                    .and_then(|flag| flag.0)
+                    .unwrap_or(value.is_some());
+                if present {
+                    Some(value.map(|ByteText(text)| text).unwrap_or_default())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+}
+
+/// A list-shaped answer, parsed without building a `Value` of it.
+///
+/// `default` covers an absent list, which the previous form handled by substituting an empty
+/// array. A list present but not an array still fails the parse, which is what `from_value`
+/// did with it, so nothing that used to be refused is now accepted.
+#[cfg(feature = "proxy")]
+#[derive(serde::Deserialize, Default)]
+pub(crate) struct RowsPayload {
+    #[serde(default)]
+    pub(crate) rows: Vec<crate::SequenceFeatureRow>,
+}
+
+#[cfg(feature = "proxy")]
+#[derive(serde::Deserialize, Default)]
+pub(crate) struct PointsPayload {
+    #[serde(default)]
+    pub(crate) points: Vec<crate::FeaturePoint>,
 }
 
 /// An answer carrying a single `value`, parsed without building a `Value` of it.
@@ -236,7 +367,7 @@ impl ValuePayload {
 #[derive(serde::Deserialize, Default)]
 pub(crate) struct HashEntriesPayload {
     #[serde(default)]
-    pub(crate) entries: LenientEntries,
+    pub(crate) entries: LenientList<MaybeEntry>,
 }
 
 #[cfg(feature = "proxy")]
@@ -771,6 +902,75 @@ mod response_decode_equivalence {
                 typed.clone().unwrap_or_default(),
                 previous_text,
                 "the text reading differs for {payload}"
+            );
+        }
+    }
+
+    /// A multi-get answer reads the way it read through the document.
+    ///
+    /// The subtle part is presence: it comes from a separate `exists` list, falling back to
+    /// whether the value itself was null -- including when that list is SHORTER than the values,
+    /// or holds something that is not a boolean, both of which the old walk tolerated.
+    #[test]
+    fn a_multi_get_answer_reads_the_same_way() {
+        let payloads = vec![
+            serde_json::json!({"values": [[104], [105]]}),
+            serde_json::json!({"values": [[104], null]}),
+            // exists overrides the null-ness, in both directions.
+            serde_json::json!({"values": [[104], null], "exists": [true, true]}),
+            serde_json::json!({"values": [[104], [105]], "exists": [false, false]}),
+            // Shorter than the values: the rest falls back.
+            serde_json::json!({"values": [[104], null, [106]], "exists": [false]}),
+            // Not booleans: each falls back on its own.
+            serde_json::json!({"values": [[104], null], "exists": ["yes", 1]}),
+            serde_json::json!({"values": [], "exists": []}),
+            serde_json::json!({}),
+            serde_json::json!({"values": {}}),
+            serde_json::json!({"values": null}),
+            serde_json::json!({"values": [[104]], "exists": {}}),
+            serde_json::json!({"values": ["not an array"]}),
+            serde_json::json!({"values": [[0x80]]}),
+        ];
+        for payload in payloads {
+            // What hmget used to compute.
+            let raw_values = payload
+                .get("values")
+                .and_then(|value| value.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let exists = payload
+                .get("exists")
+                .and_then(|value| value.as_array())
+                .cloned();
+            let previous: Vec<Option<String>> = raw_values
+                .into_iter()
+                .enumerate()
+                .map(|(index, value)| {
+                    let present = exists
+                        .as_ref()
+                        .and_then(|items| items.get(index))
+                        .and_then(|value| value.as_bool())
+                        .unwrap_or(!value.is_null());
+                    if present {
+                        Some(json_byte_array_to_string(value))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
+            let wire = serde_json::to_vec(&serde_json::json!({
+                "status": {"ok": true},
+                "response": payload
+            }))
+            .expect("renders");
+            let envelope: crate::proxy_transport::ServiceEnvelope<MultiValuePayload> =
+                serde_json::from_slice(&wire).expect("the typed answer parses");
+
+            assert_eq!(
+                envelope.response.into_texts(),
+                previous,
+                "the multi-get reading differs for {payload}"
             );
         }
     }

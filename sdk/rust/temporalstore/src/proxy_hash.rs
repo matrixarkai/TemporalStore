@@ -2,7 +2,7 @@
 // Copyright 2026 MatrixArkAI
 
 use crate::proxy_client::ProxyClient;
-use crate::proxy_helpers::{json_byte_array_to_string, HashEntriesPayload, ValuePayload};
+use crate::proxy_helpers::{HashEntriesPayload, MultiValuePayload, ValuePayload};
 use crate::Result;
 
 #[cfg(feature = "proxy")]
@@ -37,33 +37,9 @@ impl ProxyClient {
 
     pub fn hmget(&self, key: &str, fields: &[&str]) -> Result<Vec<Option<String>>> {
         let body = self.proxy_service_body(key, [("fields", serde_json::json!(fields))]);
-        let mut response = self.proxy_service_execute("/ProxyService/HMGet", body)?;
-        let raw_values = response
-            .get("values")
-            .and_then(|value| value.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let exists = response
-            .get("exists")
-            .and_then(|value| value.as_array())
-            .cloned();
-        let values = raw_values
-            .into_iter()
-            .enumerate()
-            .map(|(index, value)| {
-                let present = exists
-                    .as_ref()
-                    .and_then(|items| items.get(index))
-                    .and_then(|value| value.as_bool())
-                    .unwrap_or(!value.is_null());
-                if present {
-                    Some(json_byte_array_to_string(value))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        Ok(values)
+        let payload: MultiValuePayload =
+            self.proxy_service_execute_as("/ProxyService/HMGet", body)?;
+        Ok(payload.into_texts())
     }
 
     pub fn hgetall(&self, key: &str) -> Result<Vec<(String, String)>> {
