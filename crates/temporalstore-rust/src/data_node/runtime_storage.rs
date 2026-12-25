@@ -360,7 +360,40 @@ impl DataNodeRuntime {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static ITEM_AMPLIFICATION_PPM_OVERRIDE_FOR_TEST: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Test-only: override `item_amplification_full_dump_ppm_override`'s result for this thread,
+/// bypassing the process-wide, once-cached env var read -- the same reason
+/// `set_index_log_segment_bytes_for_test` exists next to `index_log_segment_bytes`.
+#[cfg(test)]
+pub(crate) fn set_item_amplification_full_dump_ppm_for_test(threshold: Option<u64>) {
+    ITEM_AMPLIFICATION_PPM_OVERRIDE_FOR_TEST.with(|value| value.set(threshold));
+}
+
 impl DataNodeRuntime {
+    /// `TS_ITEM_AMPLIFICATION_FULL_DUMP_PPM`: the item-space-amplification ratio, in parts per
+    /// million, past which an ordinary round forces a full dump of every bucket instead of only
+    /// the dirty ones (see `full_dump_forced_by_item_amplification`). Unset or unparsable reads
+    /// as 0, which keeps this off exactly as every caller already shipped it -- this only gives
+    /// an operator a way to turn it on without a code change, not a new default.
+    pub(crate) fn item_amplification_full_dump_ppm_override() -> u64 {
+        #[cfg(test)]
+        if let Some(threshold) = ITEM_AMPLIFICATION_PPM_OVERRIDE_FOR_TEST.with(|value| value.get()) {
+            return threshold;
+        }
+        static PPM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        crate::env_flag::startup_value(&PPM, || {
+            std::env::var("TS_ITEM_AMPLIFICATION_FULL_DUMP_PPM")
+                .ok()
+                .and_then(|value| value.trim().parse().ok())
+        })
+        .unwrap_or(0)
+    }
+
     /// THE LOG STAGE'S DUMP, ONE IMPLEMENTATION for the round's `reclaim_wal` block and for
     /// [`WalDumpStage`]: the dump through the lifecycle apply (its plan, capture and write), the
     /// clear, and the stage's counters and phase rows. The caller has already decided the stage is
@@ -405,7 +438,7 @@ impl DataNodeRuntime {
         let takes_every_bucket = false;
         let dump_cap = if takes_every_bucket { 0 } else { options.max_dump_buckets_per_round };
         let request = StorageLifecycleRequest {
-            item_amplification_full_dump_ppm: 0,
+            item_amplification_full_dump_ppm: Self::item_amplification_full_dump_ppm_override(),
             shard_id,
             selected_dump_buckets: Vec::new(),
             max_dump_buckets_per_round: dump_cap,
@@ -1167,7 +1200,7 @@ fn record_pressure_phases(
     /// round's memoised plan (`RoundPlan`) must be the same plan.
     fn pressure_plan_request(shard_id: ShardId, options: &StorageManagerOptions) -> StorageLifecycleRequest {
         StorageLifecycleRequest {
-            item_amplification_full_dump_ppm: 0,
+            item_amplification_full_dump_ppm: Self::item_amplification_full_dump_ppm_override(),
             shard_id,
             selected_dump_buckets: Vec::new(),
             max_dump_buckets_per_round: options.max_dump_buckets_per_round,
