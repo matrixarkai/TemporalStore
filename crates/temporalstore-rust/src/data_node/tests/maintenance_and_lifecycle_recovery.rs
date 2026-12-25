@@ -3620,6 +3620,95 @@ fn a_pinned_worker_is_woken_by_a_push_that_is_not_its_own() {
     }
 }
 
+/// `submit_execute_and_wait` returns the actual command result, not just "finished" -- a write
+/// followed by a read through the same blocking entry point must see its own write, and an
+/// unloaded shard's error status must come back as the response, not as a hang or a generic
+/// "no Execute output" fallback.
+#[test]
+fn submit_execute_and_wait_returns_the_real_command_result() {
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    let runtime = DataNodeRuntime::new(
+        engine,
+        DataNodeRuntimeOptions { worker_threads: 2, max_queue_depth: 8, max_background_queue_depth: 2 },
+    );
+    let set = runtime.submit_execute_and_wait(
+        ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet { key: "k".to_string(), value: b"v1".to_vec() },
+        },
+        RequestController { timeout_ms: 1000 },
+    );
+    assert!(set.status.ok, "{set:?}");
+
+    let got = runtime.submit_execute_and_wait(
+        ExecuteRequest { shard_id: 1, command: Command::StringGet { key: "k".to_string() } },
+        RequestController { timeout_ms: 1000 },
+    );
+    assert!(got.status.ok, "{got:?}");
+    assert_eq!(got.response, CommandResponse::Bytes { value: Some(b"v1".to_vec()) });
+
+    let unloaded = runtime.submit_execute_and_wait(
+        ExecuteRequest { shard_id: 9, command: Command::StringGet { key: "k".to_string() } },
+        RequestController { timeout_ms: 1000 },
+    );
+    assert!(!unloaded.status.ok, "an unloaded shard must fail, not succeed: {unloaded:?}");
+}
+
+/// MEASUREMENT, not a regression gate (printed, not asserted on, same spirit as
+/// `what_each_maintenance_stage_costs`): the added cost of a queue round trip
+/// (`submit_execute_and_wait`, worker pinning on, 2 workers) against calling `engine.execute()`
+/// directly, for the same command repeated many times on the same shard. This is the open
+/// question the per-shard-affinity design doc flags before anyone routes the real `execute()`
+/// path through the queue: how much does one more hop cost. Run manually with
+/// `--ignored --nocapture`; not part of the default suite.
+#[test]
+#[ignore]
+fn queue_round_trip_latency_against_direct_execute() {
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    let _pinning = enable_runtime_queue_worker_pinning();
+    let runtime = DataNodeRuntime::new(
+        engine.clone(),
+        DataNodeRuntimeOptions {
+            worker_threads: 2,
+            max_queue_depth: 256,
+            max_background_queue_depth: 8,
+        },
+    );
+    const ITERATIONS: usize = 2000;
+
+    let direct_started = Instant::now();
+    for index in 0..ITERATIONS {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet { key: format!("k{index}"), value: vec![b'v'; 32] },
+        });
+        assert!(response.status.ok, "{response:?}");
+    }
+    let direct_elapsed = direct_started.elapsed();
+
+    let queued_started = Instant::now();
+    for index in 0..ITERATIONS {
+        let response = runtime.submit_execute_and_wait(
+            ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringSet { key: format!("k{index}"), value: vec![b'v'; 32] },
+            },
+            RequestController { timeout_ms: 5000 },
+        );
+        assert!(response.status.ok, "{response:?}");
+    }
+    let queued_elapsed = queued_started.elapsed();
+
+    eprintln!(
+        "  [queue-hop] {ITERATIONS} calls: direct {:>8.1} us/call, queued+pinned {:>8.1} us/call, delta {:>8.1} us/call",
+        direct_elapsed.as_secs_f64() * 1_000_000.0 / ITERATIONS as f64,
+        queued_elapsed.as_secs_f64() * 1_000_000.0 / ITERATIONS as f64,
+        (queued_elapsed.as_secs_f64() - direct_elapsed.as_secs_f64()) * 1_000_000.0 / ITERATIONS as f64,
+    );
+}
+
 fn wait_for_job(runtime: &DataNodeRuntime, job_id: u64) -> DataNodeTaskStatus {
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {

@@ -75,6 +75,7 @@ pub(super) fn worker_loop(inner: Arc<DataNodeRuntimeInner>, worker_index: usize,
                 .lock()
                 .expect("data node jobs lock poisoned");
             jobs.insert(task.job_id, finished);
+            inner.job_signal.notify_all();
             // A finished status carries its whole output, and a dump output carries the
             // serialized index: 2.4 MB for 20k records, 7.3 MB for 60k, growing with the
             // store. Nothing removed these, so every dump a node ever ran stayed resident.

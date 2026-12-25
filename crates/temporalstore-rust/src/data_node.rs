@@ -2463,6 +2463,10 @@ struct DataNodeRuntimeInner {
     queue: Mutex<RuntimeQueues>,
     queue_signal: Condvar,
     jobs: Mutex<HashMap<u64, DataNodeTaskStatus>>,
+    /// Notified whenever ANY job is marked finished (the `jobs` insert in `worker_loop`).
+    /// Measurement-only for now: `submit_and_wait` is the only reader, and nothing on the
+    /// production `execute`/`execute_checked`/`batch_execute` path calls it.
+    job_signal: Condvar,
     canceled: Mutex<BTreeSet<u64>>,
     stats: Mutex<MutableRuntimeStats>,
     meta_heartbeat: Mutex<DataNodeMetaHeartbeatReport>,
@@ -2926,6 +2930,7 @@ impl DataNodeRuntime {
             queue: Mutex::default(),
             queue_signal: Condvar::new(),
             jobs: Mutex::default(),
+            job_signal: Condvar::new(),
             canceled: Mutex::default(),
             stats: Mutex::default(),
             meta_heartbeat: Mutex::default(),
@@ -3085,6 +3090,7 @@ impl DataNodeRuntime {
             queue: Mutex::default(),
             queue_signal: Condvar::new(),
             jobs: Mutex::default(),
+            job_signal: Condvar::new(),
             canceled: Mutex::default(),
             stats: Mutex::default(),
             meta_heartbeat: Mutex::default(),
@@ -3799,6 +3805,36 @@ impl DataNodeRuntime {
             DataNodeTaskKind::Execute,
             controller,
         )
+    }
+
+    /// MEASUREMENT ONLY -- not called from `execute`/`execute_checked`/`batch_execute`, which
+    /// still call the engine directly as before. Submits through the SAME `RuntimeQueues` path
+    /// as `submit_execute` (so it benefits from worker pinning when
+    /// `TS_RUNTIME_QUEUE_WORKER_PINNING=1`), then blocks the calling thread until that exact job
+    /// finishes, polling nothing -- `job_signal` wakes this wait the moment `worker_loop` inserts
+    /// the finished status. Exists to measure the added latency of a queue round trip against a
+    /// direct `execute()` call, before anyone decides whether to route the real path through it.
+    pub fn submit_execute_and_wait(&self, request: ExecuteRequest, controller: RequestController) -> ExecuteResponse {
+        let submitted = self.submit_execute(request, controller);
+        if !submitted.status.ok {
+            return ExecuteResponse { status: submitted.status, response: CommandResponse::Empty };
+        }
+        let job_id = submitted.job_id;
+        let mut jobs = self.inner.jobs.lock().expect("data node jobs lock poisoned");
+        loop {
+            if let Some(status) = jobs.get(&job_id) {
+                if status.finished_at_ms.is_some() {
+                    return match status.output.clone() {
+                        Some(DataNodeTaskOutput::Execute(response)) => response,
+                        _ => ExecuteResponse {
+                            status: Status::error("internal_error", "submit_execute_and_wait job finished with no Execute output"),
+                            response: CommandResponse::Empty,
+                        },
+                    };
+                }
+            }
+            jobs = self.inner.job_signal.wait(jobs).expect("data node jobs lock poisoned");
+        }
     }
 
     pub fn submit_checked_execute(
