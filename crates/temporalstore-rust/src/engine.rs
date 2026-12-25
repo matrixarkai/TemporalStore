@@ -265,6 +265,7 @@ pub use shard_write_guard::{
 #[path = "engine/shard_guard.rs"]
 pub mod shard_guard;
 mod shard_state_registry;
+mod shard_lane_pool;
 #[path = "engine/engine_compaction.rs"]
 mod compaction;
 // The maintenance round in `data_node` asks this before compacting; see the function's doc.
@@ -1161,6 +1162,17 @@ impl TemporalEngine {
     /// Writes keep their response: a write's reads happen before it mutates, and turning its
     /// response into an error after the mutation is applied would misreport what was written. The
     /// failure is still counted for them.
+    // STAGE A: lane-routed through shard_lane_pool.rs for the ordinary (ambient-context-free)
+    // case: shard_id % N picks a worker thread, and a shard's own commands no longer contend
+    // with a different shard's. DELIBERATELY BYPASSED (runs inline on the calling thread,
+    // exactly as before this stage) whenever the caller has already set one of the ambient
+    // thread-locals that must be visible on ITS OWN thread for this call -- raft_applying,
+    // replaying_wal, a coalesced apply batch, or an ingest reconstruct window. Those are set by
+    // the caller BEFORE this call and read deep inside it; moving the call to a different
+    // (lane) thread would make them invisible there. Each is a narrower, lower-volume path than
+    // ordinary command execution, so this still routes the bulk of traffic through the lane
+    // while leaving raft apply / WAL replay / coalesced batches / ingest exactly as they were.
+    // Extending lane affinity to those paths too is tracked as Stage A-2, not done here.
     fn execute_with_storage_override(
         &self,
         request: ExecuteRequest,
@@ -1168,24 +1180,37 @@ impl TemporalEngine {
         carried_blocks: Vec<crate::wal::StagedBlock>,
         shared_wal_replay: bool,
     ) -> ExecuteResponse {
-        if matches!(request.command, Command::RaftVoterChange { .. }) {
-            return ExecuteResponse {
-                status: Status::error("invalid_argument", "voter changes are applied by Raft"),
-                response: CommandResponse::Empty,
-            };
+        let shard_id = request.shard_id;
+        let run = move |engine: &Self| -> ExecuteResponse {
+            if matches!(request.command, Command::RaftVoterChange { .. }) {
+                return ExecuteResponse {
+                    status: Status::error("invalid_argument", "voter changes are applied by Raft"),
+                    response: CommandResponse::Empty,
+                };
+            }
+            let read = !command_validation::is_write_command(&request.command);
+            block_read_failure::clear();
+            let response = engine.execute_command_unchecked(
+                request, async_storage_override, carried_blocks, shared_wal_replay,
+            );
+            match block_read_failure::take() {
+                Some(detail) if read && response.status.ok => ExecuteResponse {
+                    status: Status::error("block_read_failed", detail),
+                    response: CommandResponse::Empty,
+                },
+                _ => response,
+            }
+        };
+        if !shard_lane_pool::shard_lane_routing_enabled()
+            || raft_applying()
+            || replaying_wal()
+            || coalesced_apply_batch_active()
+            || coalescing_index_reconstruct()
+        {
+            return run(self);
         }
-        let read = !command_validation::is_write_command(&request.command);
-        block_read_failure::clear();
-        let response = self.execute_command_unchecked(
-            request, async_storage_override, carried_blocks, shared_wal_replay,
-        );
-        match block_read_failure::take() {
-            Some(detail) if read && response.status.ok => ExecuteResponse {
-                status: Status::error("block_read_failed", detail),
-                response: CommandResponse::Empty,
-            },
-            _ => response,
-        }
+        let engine = self.clone();
+        self.shards.lane_submit(shard_id, move || run(&engine))
     }
 
     fn execute_command_unchecked(

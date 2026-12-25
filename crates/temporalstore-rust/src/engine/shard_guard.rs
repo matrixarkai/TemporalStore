@@ -267,6 +267,8 @@ pub(super) struct ShardsLock {
     /// The block store's per-slab live table. Every state this registry holds has its live tally
     /// attached to it; a state that leaves takes its contribution with it when it drops.
     slab_live: std::sync::OnceLock<std::sync::Arc<crate::block_store::SlabLiveStats>>,
+    // STAGE A: the per-shard lane pool. See shard_lane_pool.rs.
+    lane_pool: super::shard_lane_pool::ShardLanePool,
 }
 
 /// WHAT A SHARD'S MAINTENANCE READS, PUBLISHED AS ATOMICS SO IT IS READ WITHOUT THE SHARD GUARD.
@@ -365,6 +367,7 @@ impl ShardsLock {
             owners: ShardStateRegistry::default(),
             gauges: Default::default(),
             slab_live: std::sync::OnceLock::new(),
+            lane_pool: Default::default(),
         };
         for (id, state) in map {
             lock.publish(id, &state);
@@ -524,6 +527,15 @@ impl ShardsLock {
             let _held = state.is_some().then(|| observation.enter());
             read(state)
         })
+    }
+
+    // STAGE A: see shard_lane_pool.rs. Runs work on shard_id's lane, blocking for the
+    // result; a call already running on that lane (a reentrant self.execute(..) for the
+    // same shard) runs inline instead of re-entering the queue.
+    pub(super) fn lane_submit<R: Send + 'static>(
+        &self, shard_id: ShardId, work: impl FnOnce() -> R + Send + 'static,
+    ) -> R {
+        self.lane_pool.submit(shard_id, work)
     }
 
     #[track_caller]
