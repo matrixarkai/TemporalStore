@@ -4795,6 +4795,131 @@ message ConsensusSnapshotState {
   MfMetaSnapshot metadata = 2;
 }
 
+// The metadata consensus peer RPC. Four calls cross between metadata nodes, each one POST whose body
+// is a request and whose reply is the matching reply. The path says which call it is. A reply
+// carries its failure in field 1, so a refusal of the request itself (ConsensusRejection) decodes
+// as a reply to any call.
+message ConsensusFailure {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    KIND_STOPPED = 1;
+    KIND_PANICKED = 2;
+    KIND_STORAGE = 3;
+    KIND_REJECTED = 4;
+  }
+  Kind kind = 1;
+  string message = 2;
+}
+
+message ConsensusRejection {
+  ConsensusFailure failure = 1;
+}
+
+message ConsensusAppendRequest {
+  uint64 target_id = 1;
+  ConsensusVote vote = 2;
+  ConsensusLogId prev_log_id = 3;
+  repeated ConsensusEntry entries = 4;
+  ConsensusLogId leader_commit = 5;
+}
+
+message ConsensusAppendResponse {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    KIND_SUCCESS = 1;
+    KIND_PARTIAL_SUCCESS = 2;
+    KIND_CONFLICT = 3;
+    KIND_HIGHER_VOTE = 4;
+  }
+  Kind kind = 1;
+  ConsensusLogId log_id = 2;
+  ConsensusVote vote = 3;
+}
+
+message ConsensusAppendReply {
+  oneof reply {
+    ConsensusFailure failure = 1;
+    ConsensusAppendResponse response = 2;
+  }
+}
+
+message ConsensusVoteRequest {
+  uint64 target_id = 1;
+  ConsensusVote vote = 2;
+  ConsensusLogId last_log_id = 3;
+}
+
+message ConsensusVoteResponse {
+  ConsensusVote vote = 1;
+  bool vote_granted = 2;
+  ConsensusLogId last_log_id = 3;
+}
+
+message ConsensusVoteReply {
+  oneof reply {
+    ConsensusFailure failure = 1;
+    ConsensusVoteResponse response = 2;
+  }
+}
+
+message ConsensusSnapshotRequest {
+  uint64 target_id = 1;
+  ConsensusVote vote = 2;
+  ConsensusLogId last_log_id = 3;
+  ConsensusStoredMembership last_membership = 4;
+  string snapshot_id = 5;
+  uint64 offset = 6;
+  bytes data = 7;
+  bool done = 8;
+}
+
+message ConsensusSnapshotResponse {
+  ConsensusVote vote = 1;
+}
+
+message ConsensusSnapshotMismatch {
+  string expect_id = 1;
+  uint64 expect_offset = 2;
+  string got_id = 3;
+  uint64 got_offset = 4;
+}
+
+message ConsensusSnapshotReply {
+  oneof reply {
+    ConsensusFailure failure = 1;
+    ConsensusSnapshotResponse response = 2;
+    ConsensusSnapshotMismatch mismatch = 3;
+  }
+}
+
+message ConsensusTransferRequest {
+  uint64 target_id = 1;
+  ConsensusVote from_leader = 2;
+  uint64 to_node_id = 3;
+  ConsensusLogId last_log_id = 4;
+}
+
+message ConsensusTransferResponse {
+  enum Outcome {
+    OUTCOME_UNSPECIFIED = 0;
+    OUTCOME_OK = 1;
+    OUTCOME_VOTE_CHANGED = 2;
+    OUTCOME_LOG_NOT_FLUSHED = 3;
+  }
+  Outcome outcome = 1;
+  ConsensusVote expected_vote = 2;
+  ConsensusVote actual_vote = 3;
+  ConsensusLogId expected_log_id = 4;
+  ConsensusLogId actual_log_id = 5;
+}
+
+message ConsensusTransferReply {
+  oneof reply {
+    ConsensusFailure failure = 1;
+    ConsensusTransferResponse response = 2;
+  }
+}
+
 // The metaserver's durable scheduler file: the scheduler's queue and the executions it has recorded.
 // The queue is the generated `MfTaskSchedulerSnapshot`; these three are the binary's own types.
 message MetaSchedulerNodeCall {
