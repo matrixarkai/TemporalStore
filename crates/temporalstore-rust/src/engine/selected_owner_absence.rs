@@ -158,11 +158,12 @@ pub(super) fn selected_buckets_without_logical_authority(
             SideTableData::Counters(_) => SideTableShape::Counters,
             SideTableData::U64s(_) => SideTableShape::U64s,
             SideTableData::Rings(_) => SideTableShape::Rings,
+            SideTableData::Tails(_) => SideTableShape::Tails,
         };
         let composite_uuid = match domain {
             SideTable::ContextNodes | SideTable::ControlStateCounters
             | SideTable::FeatureCounters | SideTable::Expiry | SideTable::RetryRings
-            | SideTable::ContextCompressionWatermark => false,
+            | SideTable::SampleTails | SideTable::ContextCompressionWatermark => false,
             SideTable::ControlStateUuid => true,
         };
         let nonempty = match data {
@@ -170,6 +171,7 @@ pub(super) fn selected_buckets_without_logical_authority(
             SideTableData::Counters(table) => !table.is_empty(),
             SideTableData::U64s(table) => !table.is_empty(),
             SideTableData::Rings(table) => !table.is_empty(),
+            SideTableData::Tails(table) => !table.is_empty(),
         };
         if shape != domain.shape() && nonempty { visit!(walk.unknown()); }
         macro_rules! side_key {
@@ -182,6 +184,7 @@ pub(super) fn selected_buckets_without_logical_authority(
             SideTableData::Counters(table) => { for key in table.keys() { side_key!(key); } }
             SideTableData::U64s(table) => { for key in table.keys() { side_key!(key); } }
             SideTableData::Rings(table) => { for key in table.keys() { side_key!(key); } }
+            SideTableData::Tails(table) => { for key in table.keys() { side_key!(key); } }
         }
     }
     for key in snapshot.context_event_timeline.keys() { visit!(walk.key(key)); }
