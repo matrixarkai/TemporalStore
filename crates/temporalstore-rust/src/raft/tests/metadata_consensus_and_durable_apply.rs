@@ -4874,3 +4874,120 @@ fn the_networked_metadata_store_reopens_from_its_snapshot_and_log_tail() {
         "the reservation made before the snapshot comes back from it"
     );
 }
+
+/// THREE METADATA NODES, OVER REAL SOCKETS, SPEAKING THE PEER RPC.
+///
+/// Elections use the vote call, replication uses the append call, and the hand-over uses the
+/// transfer call. Each node serves its peer routes on a real listener and talks to the others over
+/// HTTP, so a body that failed to decode on either side would stop the cluster from electing,
+/// replicating or handing over leadership. The handlers also count the calls they received per
+/// route, so the test cannot pass on a cluster that never used the routes.
+#[test]
+fn three_metadata_nodes_elect_replicate_and_hand_over_leadership_over_protobuf() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let listeners: Vec<_> = (0..3)
+        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let nodes: Vec<ProductionRaftNode> = listeners
+        .iter()
+        .enumerate()
+        .map(|(index, listener)| ProductionRaftNode {
+            node_id: 10 + index as u64,
+            addr: listener.local_addr().unwrap().to_string(),
+        })
+        .collect();
+    let token = "metadata-peer-token-0123456789".to_string();
+    let calls: Arc<Mutex<BTreeMap<String, usize>>> = Arc::default();
+    let mut runtimes = Vec::new();
+    for (index, listener) in listeners.into_iter().enumerate() {
+        let mut options = meta_runtime_options_for_snapshot_wiring(0, 18040);
+        options.nodes = nodes.clone();
+        options.local_node_id = 10 + index as u64;
+        options.heartbeat_interval_ms = 50;
+        options.election_tick_ms = 150;
+        let runtime =
+            ProductionMetaRaftRuntime::start_networked(options, dirs[index].path(), token.clone())
+                .unwrap();
+        let served = runtime.clone();
+        let counted = Arc::clone(&calls);
+        std::thread::spawn(move || {
+            let _ = crate::http::serve_listener(listener, move |request| {
+                *counted.lock().unwrap().entry(request.path.clone()).or_default() += 1;
+                served
+                    .receive_peer(&request)
+                    .unwrap_or_else(|| (404, Vec::new()))
+            });
+        });
+        runtimes.push(runtime);
+    }
+
+    let wait = |what: &str, ready: &dyn Fn() -> bool| {
+        for _ in 0..400 {
+            if ready() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("timed out waiting for: {what}; calls so far: {:?}", calls.lock().unwrap());
+    };
+    let leaders = || -> BTreeSet<u64> {
+        runtimes
+            .iter()
+            .filter_map(|runtime| runtime.leader_endpoint().map(|(id, _)| id))
+            .collect()
+    };
+    wait("one leader that every node agrees on", &|| {
+        leaders().len() == 1
+            && runtimes
+                .iter()
+                .all(|runtime| runtime.leader_endpoint().is_some())
+    });
+    let leader_id = *leaders().iter().next().unwrap();
+    let leader = &runtimes[(leader_id - 10) as usize];
+
+    assert!(leader
+        .cluster()
+        .add_table(AddTableRequest {
+            namespace: "feature".to_owned(),
+            table_name: "replicated".to_owned(),
+            first_shard_id: 300,
+            shard_count: 1,
+            replica_count: 1,
+            partition_version: 0,
+            serving_options: Default::default(),
+        })
+        .status
+        .ok);
+    wait("every node applies the table", &|| {
+        runtimes.iter().all(|runtime| {
+            runtime
+                .cluster()
+                .list_tables()
+                .tables
+                .iter()
+                .any(|table| table.table_name == "replicated")
+        })
+    });
+
+    let successor = if leader_id == 10 { 11 } else { 10 };
+    // The runtime routes this to the consensus library when it is networked; the cluster handle
+    // beside it only knows the local node.
+    leader.transfer_leader(successor).unwrap();
+    wait("leadership moves to the successor on every node", &|| {
+        runtimes
+            .iter()
+            .all(|runtime| runtime.leader_endpoint().map(|(id, _)| id) == Some(successor))
+    });
+
+    let calls = calls.lock().unwrap().clone();
+    for path in ["/internal/meta-raft/append", "/internal/meta-raft/vote"] {
+        assert!(
+            calls.get(path).copied().unwrap_or(0) > 0,
+            "the cluster never used {path}: {calls:?}"
+        );
+    }
+}

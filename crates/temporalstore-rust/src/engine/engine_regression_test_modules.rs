@@ -555,6 +555,18 @@ mod a_validated_merge_plan_is_taken_by_execution;
 mod a_retried_merge_append_answers_its_first_receipt;
 #[path = "tests/a_logged_retry_token_is_installed_on_replay.rs"]
 mod a_logged_retry_token_is_installed_on_replay;
+#[path = "tests/a_sample_tails_are_forgotten_with_their_key.rs"]
+mod a_sample_tails_are_forgotten_with_their_key;
+#[path = "tests/a_reader_of_a_cell_sample_sees_its_fold.rs"]
+mod a_reader_of_a_cell_sample_sees_its_fold;
+#[path = "tests/a_merge_write_into_a_stored_sample_rides_as_a_tail.rs"]
+mod a_merge_write_into_a_stored_sample_rides_as_a_tail;
+#[path = "tests/a_tail_goes_with_the_sample_it_belongs_to.rs"]
+mod a_tail_goes_with_the_sample_it_belongs_to;
+#[path = "tests/a_tail_survives_a_crash_at_every_record_it_could_end_at.rs"]
+mod a_tail_survives_a_crash_at_every_record_it_could_end_at;
+#[path = "tests/a_random_command_order_matches_an_engine_that_writes_whole.rs"]
+mod a_random_command_order_matches_an_engine_that_writes_whole;
 #[path = "tests/a_tokened_append_is_recovered_with_its_token.rs"]
 mod a_tokened_append_is_recovered_with_its_token;
 #[path = "tests/a_newest_rows_window_reads_stored_rows.rs"]
@@ -567,6 +579,10 @@ mod a_window_reduce_ranked_read_is_a_command;
 mod a_window_reduce_rollup_is_a_command;
 #[path = "tests/a_window_reduce_removal_is_a_command.rs"]
 mod a_window_reduce_removal_is_a_command;
+#[path = "tests/a_shard_reopens_from_its_log_after_a_rollup_a_removal_or_a_delete.rs"]
+mod a_shard_reopens_from_its_log_after_a_rollup_a_removal_or_a_delete;
+#[path = "tests/a_shard_reopens_after_random_commands_and_restarts.rs"]
+mod a_shard_reopens_after_random_commands_and_restarts;
 #[path = "tests/a_whole_container_read_shares_its_work.rs"]
 mod a_whole_container_read_shares_its_work;
 #[path = "tests/a_worked_example_of_window_reduce.rs"]

@@ -878,11 +878,15 @@ pub(super) fn read_feature_value_with<R>(
     identity: BlockIdentity<'_>,
     routing_bucket: Option<u32>,
     keys: &mut BlockKeys,
+    tails: Option<&super::sample_tail::SampleTails>,
     with: impl FnOnce(&[u8]) -> R,
 ) -> Option<R> {
     let cache_key = keys.key(shard_id, address, routing_bucket);
     let bytes = read_block_shared_keyed(cache, block_store, shard_id, address, identity, cache_key)?;
-    with_feature_point_value(&bytes, timestamp_ms, with)
+    with_feature_point_value(&bytes, timestamp_ms, |value| {
+        super::sample_tail::sample_value(tails, timestamp_ms, value, with)
+    })
+    .flatten()
 }
 
 /// Where a run of ascending reads has got to in one sound binary block.
@@ -995,6 +999,9 @@ enum HeldFeatureCursor {
 pub(super) struct FeatureRangeReader {
     keys: BlockKeys,
     held: Option<HeldFeatureBlock>,
+    /// The tails of the key being read, copied once when the reader is made for it; `None` for the
+    /// key that holds none, which is nearly every key.
+    tails: Option<super::sample_tail::SampleTails>,
 }
 
 impl FeatureRangeReader {
@@ -1002,6 +1009,16 @@ impl FeatureRangeReader {
         Self {
             keys: BlockKeys::new(),
             held: None,
+            tails: None,
+        }
+    }
+
+    /// A reader of the key whose tails are `tails`: every value it hands out is the fold.
+    pub(super) fn over(tails: Option<&super::sample_tail::SampleTails>) -> Self {
+        Self {
+            keys: BlockKeys::new(),
+            held: None,
+            tails: tails.cloned(),
         }
     }
 
@@ -1031,7 +1048,9 @@ impl FeatureRangeReader {
                 cursor: HeldFeatureCursor::Unchecked,
             });
         }
+        let tails = self.tails.as_ref();
         let held = self.held.as_mut()?;
+        let with = |value: &[u8]| super::sample_tail::sample_value(tails, timestamp_ms, value, with);
         // Log-backed points usually occupy distinct blocks. Read those once and
         // validate a cursor only when the next lookup reuses the held block.
         if held_here && matches!(held.cursor, HeldFeatureCursor::Unchecked) {
@@ -1042,9 +1061,9 @@ impl FeatureRangeReader {
         }
         match &mut held.cursor {
             HeldFeatureCursor::Ascending(cursor) => {
-                cursor.value_at(&held.bytes, timestamp_ms).map(with)
+                cursor.value_at(&held.bytes, timestamp_ms).map(with).flatten()
             }
-            _ => with_feature_point_value(&held.bytes, timestamp_ms, with),
+            _ => with_feature_point_value(&held.bytes, timestamp_ms, with).flatten(),
         }
     }
 }
