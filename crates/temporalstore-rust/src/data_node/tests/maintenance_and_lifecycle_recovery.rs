@@ -2716,6 +2716,42 @@ fn runtime_queues_are_shard_affine_and_parallel_across_shards() {
     assert!(queues.running_shards.is_empty());
 }
 
+/// A worker pinned to its own residue (shard_id % worker_count) only ever takes shards matching
+/// it, and never takes, drops, or reorders a shard meant for a different worker -- that shard is
+/// still exactly where it was for whichever worker DOES match it. The production counterpart of
+/// `feat/runtime-queues-worker-pinning-prototype`'s validated test, now exercising the real
+/// (non-test-gated) `pop_ready_for_worker`. Planted fault: scanning with `pop_front` (removing
+/// whatever it looks at) instead of a position-based scan would drop shard 2's task here and turn
+/// this red.
+#[test]
+fn pop_ready_for_worker_only_takes_its_own_shards_and_leaves_others_untouched() {
+    let mut queues = RuntimeQueues::default();
+    queues.push(queued_string_set(1, 1, "a")); // shard 1 -> worker 1 % 2 == 1
+    queues.push(queued_string_set(2, 2, "b")); // shard 2 -> worker 2 % 2 == 0
+    queues.push(queued_string_set(3, 1, "c")); // shard 1 again, queued behind job 1
+
+    let worker0_first = queues.pop_ready_for_worker(0, 2).expect("shard 2 belongs to worker 0");
+    assert_eq!(worker0_first.request.shard_id(), 2);
+    assert!(queues.pop_ready_for_worker(0, 2).is_none(), "worker 0 has nothing else ready");
+
+    let worker1_first = queues.pop_ready_for_worker(1, 2).expect("shard 1 belongs to worker 1");
+    assert_eq!(worker1_first.job_id, 1);
+    assert_eq!(worker1_first.request.shard_id(), 1);
+    assert!(
+        queues.pop_ready_for_worker(1, 2).is_none(),
+        "shard 1 is running: its second queued job must wait, not jump to another worker"
+    );
+
+    queues.finish_shard(1);
+    let worker1_second = queues
+        .pop_ready_for_worker(1, 2)
+        .expect("shard 1's second job runs once the first finishes");
+    assert_eq!(worker1_second.job_id, 3);
+    queues.finish_shard(1);
+    queues.finish_shard(2);
+    assert_eq!(queues.queued_total, 0);
+}
+
 #[test]
 fn runtime_scheduler_prioritizes_foreground_over_background() {
     let mut queues = RuntimeQueues::default();
@@ -3524,6 +3560,63 @@ fn queued_dump(job_id: u64, shard_id: ShardId) -> QueuedTask {
             shard_id,
             selected_routing_buckets: Vec::new(),
         }),
+    }
+}
+
+/// Serializes any test that flips `TS_RUNTIME_QUEUE_WORKER_PINNING`, a process-global env var:
+/// two such tests running in the same process (the crate's default parallel test threads) could
+/// otherwise observe each other's setting. One lock per guard instance, held for its whole scope.
+static PINNING_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct PinnedRoutingGuard<'a>(std::sync::MutexGuard<'a, ()>);
+
+fn enable_runtime_queue_worker_pinning() -> PinnedRoutingGuard<'static> {
+    let guard = PINNING_ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    unsafe { std::env::set_var("TS_RUNTIME_QUEUE_WORKER_PINNING", "1") };
+    PinnedRoutingGuard(guard)
+}
+
+impl Drop for PinnedRoutingGuard<'_> {
+    fn drop(&mut self) {
+        unsafe { std::env::remove_var("TS_RUNTIME_QUEUE_WORKER_PINNING") };
+    }
+}
+
+/// With pinning on, a push must wake EVERY worker, not just one: only one worker can take a
+/// given shard's task, and `notify_one` could wake a different, idle worker that finds nothing
+/// for itself and goes back to sleep -- leaving the task unserved, since nothing else ever
+/// notifies this queue again. 8 single-job submissions across 2 workers, each independent (no
+/// later push to accidentally re-wake a stuck one): with the bug (`notify_one` kept even when
+/// pinned), the chance all 8 happen to wake the right worker by luck is 1 in 256; this either
+/// passes solidly or hangs on the first stuck job's `wait_for_job` timeout, never flakes passing.
+/// Planted fault: reverting the `notify_all` branch in the generic `submit` path to always
+/// `notify_one` turns this red (it will time out, not merely slow down).
+#[test]
+fn a_pinned_worker_is_woken_by_a_push_that_is_not_its_own() {
+    let _pinning = enable_runtime_queue_worker_pinning();
+    let runtime = DataNodeRuntime::new(
+        TemporalEngine::default(),
+        DataNodeRuntimeOptions {
+            worker_threads: 2,
+            max_queue_depth: 32,
+            max_background_queue_depth: 8,
+        },
+    );
+    let mut job_ids = Vec::new();
+    for shard_id in 0u64..8 {
+        let submitted = runtime.submit_execute(
+            ExecuteRequest {
+                shard_id,
+                command: Command::StringGet { key: "k".to_string() },
+            },
+            RequestController { timeout_ms: 5000 },
+        );
+        assert!(submitted.status.ok, "{submitted:?}");
+        job_ids.push(submitted.job_id);
+    }
+    for job_id in job_ids {
+        let finished = wait_for_job(&runtime, job_id);
+        assert!(finished.finished_at_ms.is_some(), "{finished:?}");
     }
 }
 
