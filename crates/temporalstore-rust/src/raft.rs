@@ -2636,6 +2636,8 @@ impl InstantCompat {
 #[cfg(feature = "temporal-raft-engine")]
 pub mod temporal_raft_integration {
     use super::*;
+    use crate::sdk::v1;
+    use prost::Message as _;
     use std::collections::BTreeSet;
 
     #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2860,6 +2862,152 @@ pub mod temporal_raft_integration {
         }
     }
 
+    fn state_wire_error(error: impl std::fmt::Display) -> RaftError {
+        RaftError::Wal(error.to_string())
+    }
+
+    impl TemporalRaftDurableLogRecord {
+        fn to_proto(&self) -> Result<v1::RaftDurableLogRecord, RaftError> {
+            let command = match &self.command {
+                Some(command) => Some(
+                    crate::shared_store::command_protobuf_bytes(command)
+                        .map_err(state_wire_error)?,
+                ),
+                None => None,
+            };
+            Ok(v1::RaftDurableLogRecord {
+                log_id: self.log_id,
+                term: self.term,
+                leader_id: self.leader_id,
+                index: self.index,
+                shard_id: self.shard_id,
+                command,
+                membership: self
+                    .membership
+                    .as_ref()
+                    .map(|ids| v1::RaftNodeIds { ids: ids.clone() }),
+                checksum: self.checksum.clone(),
+            })
+        }
+
+        fn from_proto(message: v1::RaftDurableLogRecord) -> Result<Self, RaftError> {
+            let command = match message.command {
+                Some(bytes) => Some(
+                    crate::shared_store::command_from_protobuf_bytes(&bytes)
+                        .map_err(state_wire_error)?,
+                ),
+                None => None,
+            };
+            Ok(Self {
+                log_id: message.log_id,
+                term: message.term,
+                leader_id: message.leader_id,
+                index: message.index,
+                shard_id: message.shard_id,
+                command,
+                membership: message.membership.map(|ids| ids.ids),
+                checksum: message.checksum,
+            })
+        }
+    }
+
+    impl TemporalRaftDurableState {
+        fn to_proto(&self) -> Result<v1::RaftDurableState, RaftError> {
+            let log = self
+                .log
+                .iter()
+                .map(TemporalRaftDurableLogRecord::to_proto)
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(v1::RaftDurableState {
+                version: self.version,
+                kind: match self.kind {
+                    TemporalRaftRuntimeKind::DataNode => v1::RaftRuntimeKind::DataNode,
+                    TemporalRaftRuntimeKind::Metaserver => v1::RaftRuntimeKind::Metaserver,
+                } as i32,
+                shard_id: self.shard_id,
+                local_node_id: self.local_node_id,
+                current_term: self.current_term,
+                leader_id: self.leader_id,
+                committed_index: self.committed_index,
+                applied_index: self.applied_index,
+                first_index: self.first_index,
+                last_index: self.last_index,
+                voters: self.voters.clone(),
+                learners: self.learners.clone(),
+                log,
+                snapshot: self.snapshot.as_ref().map(|snapshot| v1::RaftDurableSnapshot {
+                    snapshot_id: snapshot.snapshot_id.clone(),
+                    last_log_index: snapshot.last_log_index,
+                    last_log_term: snapshot.last_log_term,
+                    last_leader_id: snapshot.last_leader_id,
+                    applied_index: snapshot.applied_index,
+                    membership: snapshot.membership.clone(),
+                    payload_checksum: snapshot.payload_checksum.clone(),
+                    payload_bytes: snapshot.payload_bytes.clone(),
+                }),
+                storage_apply_fence: Some(v1::RaftDurableFence {
+                    shard_id: self.storage_apply_fence.shard_id,
+                    raft_term: self.storage_apply_fence.raft_term,
+                    committed_index: self.storage_apply_fence.committed_index,
+                    applied_index: self.storage_apply_fence.applied_index,
+                    snapshot_id: self.storage_apply_fence.snapshot_id.clone(),
+                    storage_epoch: self.storage_apply_fence.storage_epoch,
+                    checksum: self.storage_apply_fence.checksum.clone(),
+                }),
+            })
+        }
+
+        fn from_proto(message: v1::RaftDurableState) -> Result<Self, RaftError> {
+            let kind = match v1::RaftRuntimeKind::try_from(message.kind)
+                .map_err(state_wire_error)?
+            {
+                v1::RaftRuntimeKind::DataNode => TemporalRaftRuntimeKind::DataNode,
+                v1::RaftRuntimeKind::Metaserver => TemporalRaftRuntimeKind::Metaserver,
+            };
+            let log = message
+                .log
+                .into_iter()
+                .map(TemporalRaftDurableLogRecord::from_proto)
+                .collect::<Result<Vec<_>, _>>()?;
+            let fence = message.storage_apply_fence.unwrap_or_default();
+            Ok(Self {
+                version: message.version,
+                kind,
+                shard_id: message.shard_id,
+                local_node_id: message.local_node_id,
+                current_term: message.current_term,
+                leader_id: message.leader_id,
+                committed_index: message.committed_index,
+                applied_index: message.applied_index,
+                first_index: message.first_index,
+                last_index: message.last_index,
+                voters: message.voters,
+                learners: message.learners,
+                log,
+                snapshot: message.snapshot.map(|snapshot| TemporalRaftDurableSnapshot {
+                    snapshot_id: snapshot.snapshot_id,
+                    last_log_index: snapshot.last_log_index,
+                    last_log_term: snapshot.last_log_term,
+                    last_leader_id: snapshot.last_leader_id,
+                    applied_index: snapshot.applied_index,
+                    membership: snapshot.membership,
+                    payload_checksum: snapshot.payload_checksum,
+                    payload_bytes: snapshot.payload_bytes,
+                }),
+                storage_apply_fence: RaftStorageApplyFence {
+                    shard_id: fence.shard_id,
+                    raft_term: fence.raft_term,
+                    committed_index: fence.committed_index,
+                    applied_index: fence.applied_index,
+                    snapshot_id: fence.snapshot_id,
+                    storage_epoch: fence.storage_epoch,
+                    checksum: fence.checksum,
+                },
+            })
+        }
+    }
+
+
     #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
     pub struct TemporalRaftBackendReport {
         pub kind: TemporalRaftRuntimeKind,
@@ -2903,7 +3051,7 @@ pub mod temporal_raft_integration {
         ) -> Self {
             let state_path = options.wal_dir.as_ref().map(|dir| {
                 dir.join(format!(
-                    "temporalraft-{}-{}.json",
+                    "temporalraft-{}-{}.pb",
                     options.shard_id, options.replica_id
                 ))
             });
@@ -3019,9 +3167,10 @@ pub mod temporal_raft_integration {
                 return Ok(None);
             }
             let bytes = fs::read(path).map_err(|err| RaftError::Wal(err.to_string()))?;
-            let state = serde_json::from_slice(&bytes).map_err(|err| {
+            let message = v1::RaftDurableState::decode(bytes.as_slice()).map_err(|err| {
                 RaftError::Wal(format!("temporal raft state decode failed: {err}"))
             })?;
+            let state = TemporalRaftDurableState::from_proto(message)?;
             validate_temporal_raft_storage_apply_fence(&state)?;
             Ok(Some(state))
         }
@@ -3033,9 +3182,8 @@ pub mod temporal_raft_integration {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent).map_err(|err| RaftError::Wal(err.to_string()))?;
             }
-            let tmp = path.with_extension("json.tmp");
-            let bytes = serde_json::to_vec_pretty(&self.state)
-                .map_err(|err| RaftError::Wal(err.to_string()))?;
+            let tmp = path.with_extension("pb.tmp");
+            let bytes = self.state.to_proto()?.encode_to_vec();
             {
                 let mut file = fs::OpenOptions::new()
                     .create(true)
@@ -3203,8 +3351,14 @@ pub mod temporal_raft_integration {
         }
 
         fn trigger_snapshot(&mut self) -> Result<u64, RaftError> {
-            let payload_bytes = serde_json::to_vec(&self.state.log)
+            let records = self
+                .state
+                .log
+                .iter()
+                .map(TemporalRaftDurableLogRecord::to_proto)
+                .collect::<Result<Vec<_>, _>>()
                 .map_err(|err| RaftError::SnapshotEncoding(err.to_string()))?;
+            let payload_bytes = v1::RaftDurableLog { records }.encode_to_vec();
             let payload_checksum = hex::encode(Sha256::digest(&payload_bytes));
             let snapshot = TemporalRaftDurableSnapshot {
                 snapshot_id: format!(
@@ -3467,9 +3621,21 @@ pub mod temporal_raft_integration {
         command: &Option<Command>,
         membership: Option<&[RaftNodeId]>,
     ) -> Result<String, RaftError> {
-        let payload = serde_json::to_vec(&(index, term, leader_id, command, membership))
-            .map_err(|err| RaftError::Wal(err.to_string()))?;
-        Ok(hex::encode(Sha256::digest(payload)))
+        let command = match command {
+            Some(command) => Some(
+                crate::shared_store::command_protobuf_bytes(command).map_err(state_wire_error)?,
+            ),
+            None => None,
+        };
+        let identity = v1::RaftDurableLogRecord {
+            term,
+            leader_id,
+            index,
+            command,
+            membership: membership.map(|ids| v1::RaftNodeIds { ids: ids.to_vec() }),
+            ..Default::default()
+        };
+        Ok(hex::encode(Sha256::digest(identity.encode_to_vec())))
     }
 }
 
