@@ -44,6 +44,18 @@ impl std::fmt::Debug for ShardLanePool {
     }
 }
 
+/// `TS_SHARD_LANE_ROUTING`: off by default. With this unset, `execute_with_storage_override`
+/// never routes through a lane at all -- behavior is byte-for-byte identical to before this
+/// module existed, including the group-commit fsync coalescing that lane routing currently
+/// defeats (see the design notes on the PR). Set to `1` to opt in and compare: this is meant
+/// to be switched on deliberately for a benchmark run, not left on by default while the
+/// fsync-coalescing question is still open.
+pub(crate) fn shard_lane_routing_enabled() -> bool {
+    std::env::var("TS_SHARD_LANE_ROUTING")
+        .ok()
+        .is_some_and(|value| value.trim() == "1")
+}
+
 /// `TS_SHARD_LANES`: how many worker threads serve all shards, default 4, independently
 /// configurable from the number of loaded shards -- the point of a fixed lane count rather
 /// than one thread per shard is exactly that it does not grow with how many shards a process

@@ -1201,7 +1201,8 @@ impl TemporalEngine {
                 _ => response,
             }
         };
-        if raft_applying()
+        if !shard_lane_pool::shard_lane_routing_enabled()
+            || raft_applying()
             || replaying_wal()
             || coalesced_apply_batch_active()
             || coalescing_index_reconstruct()
