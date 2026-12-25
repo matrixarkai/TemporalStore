@@ -559,8 +559,14 @@ class Memory:
                          f"/memories/{quote(str(memory_id), safe='')}", self._timeout)
 
     def update(self, memory_id: str, data: Optional[str] = None, **kw: Any) -> Json:
-        """Update content or metadata under the same memory id. Metadata-only updates retain
-        the existing context revision and embeddings without calling a model."""
+        """Update content or metadata under the same memory id (mem0 ``update``).
+
+        ``text`` is mem0's name for the field this API calls ``data``, so it is accepted here too
+        and wins when both are given -- a mem0 caller passes ``text`` and should not have to know
+        the other name. One of ``data``/``text`` or ``metadata`` is required.
+
+        Metadata-only updates retain the existing context revision and embeddings without calling
+        a model."""
         text = kw.get("text")
         if text is not None:
             data = text
