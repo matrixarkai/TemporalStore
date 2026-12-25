@@ -8,7 +8,7 @@ use crate::Result;
 #[cfg(feature = "proxy")]
 impl ProxyClient {
     pub fn control_state_manager(&self, key: &str) -> Result<Vec<(String, String)>> {
-        let body = self.proxy_service_body(key, &[]);
+        let body = self.proxy_service_body(key, []);
         let response = self.proxy_service_execute("/ProxyService/ControlStateManager", body)?;
         Ok(response_hash_entries_to_strings(response))
     }
@@ -28,7 +28,7 @@ impl ProxyClient {
             .collect::<Vec<_>>();
         let body = self.proxy_service_body(
             key,
-            &[
+            [
                 ("op_type", serde_json::json!(op_type)),
                 ("field_list", serde_json::json!(field_list)),
                 ("start_offset", serde_json::json!(start_offset)),

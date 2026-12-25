@@ -10,7 +10,7 @@ impl ProxyClient {
     pub fn control_state_hset(&self, key: &str, timestamp_ms: u64, amount: i64) -> Result<()> {
         let body = self.proxy_service_body(
             key,
-            &[
+            [
                 ("timestamp_ms", serde_json::json!(timestamp_ms)),
                 ("amount", serde_json::json!(amount)),
             ],
@@ -30,7 +30,7 @@ impl ProxyClient {
     ) -> Result<()> {
         let body = self.proxy_service_body(
             key,
-            &[
+            [
                 ("value", serde_json::json!(value)),
                 ("ttl", serde_json::json!(ttl_seconds)),
                 (

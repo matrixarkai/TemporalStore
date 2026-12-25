@@ -21,7 +21,7 @@ impl ProxyClient {
         let timestamp_ms = proxy_timestamp_ms(occur_time_seconds);
         let body = self.proxy_service_body(
             key,
-            &[
+            [
                 ("timestamp_ms", serde_json::json!(timestamp_ms)),
                 ("amount", serde_json::json!(amount)),
                 (
@@ -47,7 +47,7 @@ impl ProxyClient {
         let (start_ms, end_ms) = control_state_window_ms(window);
         let body = self.proxy_service_body(
             key,
-            &[
+            [
                 ("start_ms", serde_json::json!(start_ms)),
                 ("end_ms", serde_json::json!(end_ms)),
             ],
@@ -59,5 +59,4 @@ impl ProxyClient {
             .and_then(|value| value.as_i64())
             .unwrap_or_default())
     }
-
 }

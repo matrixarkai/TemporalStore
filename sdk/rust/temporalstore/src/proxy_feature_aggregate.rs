@@ -16,7 +16,7 @@ impl ProxyClient {
     ) -> Result<i64> {
         let body = self.proxy_service_body(
             key,
-            &[
+            [
                 ("start_ms", serde_json::json!(start_ms)),
                 ("end_ms", serde_json::json!(end_ms)),
                 ("aggregator", serde_json::json!(aggregator)),

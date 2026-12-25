@@ -10,7 +10,7 @@ impl ProxyClient {
     pub fn add_sequence_feature_rows(&self, key: &str, rows: &[SequenceFeatureRow]) -> Result<()> {
         let body = self.proxy_service_body(
             key,
-            &[("rows", serde_json::to_value(rows).map_err(json_error)?)],
+            [("rows", serde_json::to_value(rows).map_err(json_error)?)],
         );
         self.proxy_service_execute("/ProxyService/SequenceAdd", body)
             .map(|_| ())
@@ -36,7 +36,7 @@ impl ProxyClient {
             .collect();
         let body = self.proxy_service_body(
             key,
-            &[
+            [
                 ("start_ms", serde_json::json!(start_ts)),
                 ("end_ms", serde_json::json!(end_ts)),
                 ("count", serde_json::json!(count)),
