@@ -28,8 +28,9 @@
 //! [`MAX_TAIL_WRITES`] writes and at most `max(`[`MIN_TAIL_CELLS`]`, base cells / 8)` cells as the
 //! requests carried them. A write that would pass a bound is stored whole, which folds the tail.
 
-// Nothing calls into this module until the engine wires it in, which is not scheduled (see the
-// Status section of the design note); the allowance goes with that change.
+// The engine calls into this module only when the switch below is on, which no build but a test turns
+// on; the allowance stays until that switch is a real setting (see the Status section of the design
+// note).
 #![allow(dead_code)]
 
 use std::collections::BTreeSet;
@@ -41,10 +42,11 @@ use crate::types::{decode_varint, encode_bytes_field, encode_varint_field};
 
 /// WHETHER MERGE WRITES MAY RIDE AS TAIL WRITES AT ALL.
 ///
-/// Off in every build but a test, which turns it on for its own thread. A tail written while a
-/// rollup, a removal, a trim or an expiry still replaces a sample without clearing its tail would
-/// fold into the replacement, so the write path stays dark until those clear it. Every node must
-/// agree on it, since a tail is part of what a replica stores.
+/// Off in every build but a test, which turns it on for its own thread. Every path that replaces or
+/// removes a sample (a whole write, a rollup, a removal, a trim, an expiry, a key delete) now clears
+/// the sample's tail in the same log record, so the write path is correct with the switch on; it stays
+/// off until it is a real setting. Every node must agree on that setting, since a tail is part of what
+/// a replica stores.
 #[cfg(test)]
 thread_local! {
     static TAILS_ON_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

@@ -86,9 +86,41 @@
 //! That note gives the cost of one cell merged into a sample of 64 / 1024 / 4096 cells as 2.3 / 4.3 /
 //! 6.4 ms at the median. Measured here: 0.78 / 2.0 / 3.0 ms. The absolute figures are 2-3 times lower
 //! (a different box and build), but the cost still grows with the sample's size, 3.8 times from 64 to
-//! 4096 cells against the note's 2.8. That is what to expect: `engine/sample_tail.rs` is on main as a
-//! pure module with tests and says of itself that nothing calls into it until the engine wires it in. No
-//! write path uses tails yet, so this table is the cost without them, not with them.
+//! 4096 cells against the note's 2.8. Every table above is the cost without tails (the switch is off
+//! in the engine, and `WRX_TAILS` is off by default); the next section is the cost with them.
+//!
+//! # With sample tails (`WRX_PHASES=tails`, and `WRX_TAILS=on` for `write` and `conc`)
+//!
+//! One shard, in process, release build, three interleaved rounds, 300 timed operations a case, the
+//! box quiet (`other_cpu` at most 75%, nearly every case under 50%; a 16 GB peer job and then a peer's
+//! test servers spoiled two earlier runs and are not used here). Medians, milliseconds; "off" writes
+//! the whole sample, "on" appends a tail. The rounds agree to within a few percent.
+//!
+//! One cell merged into a stored sample              64 cells        1,024 cells     4,096 cells
+//!   write p50, off -> on                            0.77 -> 0.73    2.04 -> 0.95    2.9-3.3 -> 1.0
+//!   log bytes a write, off -> on                    783 -> 223      7,923 -> 267    30,344 -> 316
+//!
+//! A write, then m ranked reads of the key (the whole loop, p50)
+//!   m = 1,   off -> on                              0.98 -> 0.90    3.0 -> 1.96     5.1 -> 4.3
+//!   m = 10,  off -> on                              2.2 -> 2.1      10.6 -> 9.5     22.2 -> 21.7
+//!   m = 100, off -> on                              14.3 -> 14.4    82-85 -> 82-83  186-192 -> 191
+//!
+//! Concurrent, tier M, 2 writers and 200 keys, off -> on
+//!   16 readers   write p50 14.9 -> 10.3-11.1 ms, writes a second 92-94 -> 105-118,
+//!                read p50 8.2-8.4 -> 8.5-8.7 ms, reads a second 1,770-1,847 -> 1,620-1,752
+//!   1 reader     read p50 3.1 -> 3.2 ms, write p50 2.3 -> 2.2-2.5 ms (within the noise)
+//!
+//! What the numbers say. A write costs about the request's own size instead of the sample's, so the
+//! gain and the log saving grow with the sample (about 3 times and 100 times at 4,096 cells). Reads cost
+//! what they did, because a read of a tailed sample is served from a remembered fold while the tail
+//! does not change. Under 16 concurrent readers reads are 3-8% slower and writes 12-26% faster; the
+//! reader side of that was not chased (a hash of the stored sample and a copy of the tail's bytes on
+//! each read are the likely causes).
+//!
+//! The first timed run of this section read the fold afresh every time (a ranked read takes a copy of
+//! the key's tails and the copy started with no remembered fold), which made a loop of 100 reads 70-80%
+//! slower than off at 4,096 cells; copies of a tail now share the remembered fold, and this table is
+//! the run after that fix.
 //!
 //! # Observations to leave open
 //!
