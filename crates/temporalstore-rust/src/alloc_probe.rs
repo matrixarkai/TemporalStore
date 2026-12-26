@@ -1156,10 +1156,84 @@ mod counting_allocator_gate {
     #[test]
     fn every_counting_allocator_probe_is_gated_on_the_feature_that_installs_it() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+
+        // A whole file can be gated where it is DECLARED, and for a measurement harness that is
+        // the natural place: `#[cfg(feature = "alloc-probe")] #[path = "tests/x.rs"] mod x;`
+        // gates every function in `x.rs` at once, and nothing inside that file carries an
+        // attribute of its own. The in-file checks below cannot see it -- the gate is in a
+        // DIFFERENT file -- so collect those declarations up front.
+        //
+        // Without this the guard demands a second, redundant gate on every probe-reading function
+        // of an already-gated file, and the transitive closure of THAT runs through every helper
+        // the file has: nine attributes on one measurement file, to protect one `#[ignore]`d test
+        // that the module gate already covered. Worse, it reports those files as violations, so
+        // the output argues for work that is already done. Four such files exist in this crate and
+        // one of them was gated at its declaration before this guard was written.
+        let mut gated_declarations: Vec<String> = Vec::new();
+        {
+            let mut pending = vec![root.clone()];
+            while let Some(path) = pending.pop() {
+                let Ok(entries) = std::fs::read_dir(&path) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let entry_path = entry.path();
+                    if entry_path.is_dir() {
+                        pending.push(entry_path);
+                        continue;
+                    }
+                    if entry_path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                        continue;
+                    }
+                    let Ok(text) = std::fs::read_to_string(&entry_path) else {
+                        continue;
+                    };
+                    if !text.contains("#[path = \"") {
+                        continue;
+                    }
+                    let lines: Vec<&str> = text.lines().collect();
+                    for (index, line) in lines.iter().enumerate() {
+                        let trimmed = line.trim();
+                        if !trimmed.starts_with("#[path = \"") {
+                            continue;
+                        }
+                        // The gate and the path attribute sit in one contiguous attribute block,
+                        // in either order, so read the whole run rather than only the line above.
+                        let attribute_region = |line: &str| {
+                            let line = line.trim();
+                            !line.is_empty()
+                                && !line.starts_with("//")
+                                && !line.ends_with('{')
+                                && !line.ends_with('}')
+                                && !line.ends_with(';')
+                        };
+                        let mut top = index;
+                        while top > 0 && attribute_region(lines[top - 1]) {
+                            top -= 1;
+                        }
+                        let mut bottom = index;
+                        while bottom + 1 < lines.len() && attribute_region(lines[bottom + 1]) {
+                            bottom += 1;
+                        }
+                        if !lines[top..=bottom].iter().any(|line| line.trim() == GATE) {
+                            continue;
+                        }
+                        if let Some(declared) = trimmed
+                            .strip_prefix("#[path = \"")
+                            .and_then(|rest| rest.split('"').next())
+                        {
+                            gated_declarations.push(declared.to_string());
+                        }
+                    }
+                }
+            }
+        }
         let mut pending = vec![root];
         let mut files_read = 0_usize;
         let mut excised = 0_usize;
         let mut probe_tests = 0_usize;
+        let mut reads_examined = 0_usize;
+        let mut reads_gated_at_the_read = 0_usize;
         let mut violations: Vec<String> = Vec::new();
 
         while let Some(path) = pending.pop() {
@@ -1187,10 +1261,103 @@ mod counting_allocator_gate {
                     continue;
                 };
                 files_read += 1;
+                // Matched as a SUFFIX of this file's path, not by file name alone: two
+                // `tests/` directories can hold the same name, and keeping the directory in the
+                // comparison is what makes the match mean this file and not another.
+                let declared_gate = {
+                    let as_posix = entry_path.to_string_lossy().replace('\\', "/");
+                    gated_declarations
+                        .iter()
+                        .any(|declared| as_posix.ends_with(declared.as_str()))
+                };
                 let lines: Vec<&str> = text.lines().collect();
+                // A whole file can be gated by an INNER attribute at its top:
+                // `#![cfg(feature = "alloc-probe")]` applies to the item that CONTAINS it, which
+                // for a file-module is every line in the file. One file in this crate is gated
+                // that way, and the guard reported a helper inside it as ungated. Inner attributes
+                // must precede every item, so the leading run of blank, comment and `#![` lines is
+                // the whole of where one can be.
+                let file_gate = lines
+                    .iter()
+                    .take_while(|line| {
+                        let line = line.trim();
+                        line.is_empty() || line.starts_with("//") || line.starts_with("#![")
+                    })
+                    .any(|line| {
+                        let line = line.trim();
+                        line == "#![cfg(feature = \"alloc-probe\")]"
+                            || line == "#![cfg(all(test, feature = \"alloc-probe\"))]"
+                    });
                 let mut anchors_seen: Vec<usize> = Vec::new();
                 for (index, line) in lines.iter().enumerate() {
                     if !MARKERS.iter().any(|marker| line.contains(marker)) {
+                        continue;
+                    }
+                    reads_examined += 1;
+                    // THE READ ITSELF may carry the gate, on its own statement or on a block
+                    // that encloses it, and then the enclosing function needs none. Both forms are
+                    // in this crate and both were reported as violations:
+                    //
+                    //   #[cfg(feature = "alloc-probe")]        #[cfg(feature = "alloc-probe")]
+                    //   let probe = Probe::start();            {
+                    //                                              let probe = Probe::start();
+                    //                                              ..
+                    //                                          }
+                    //
+                    // Four `#[ignore]`d profiling tests use the first and one REAL correctness test
+                    // uses the second -- `a_single_carrier_binding_matches_the_full_address_inventory`
+                    // asserts binding behaviour over 25 probe-free lines and confines its one probe
+                    // read to a gated block. Gating that function, as this guard asked, would have
+                    // taken a live correctness test out of every ordinary build to no purpose.
+                    //
+                    // Skipped per READ rather than folded into the per-function verdict below: a
+                    // function may hold a gated read and an ungated one, and the deduplication by
+                    // owning function would otherwise let the first hide the second.
+                    let depth_of = |line: &str| line.len() - line.trim_start().len();
+                    let read_depth = depth_of(lines[index]);
+                    let statement_gate = {
+                        let mut above = index;
+                        while above > 0 && {
+                            let line = lines[above - 1].trim();
+                            !line.is_empty()
+                                && !line.starts_with("//")
+                                && !line.ends_with('{')
+                                && !line.ends_with('}')
+                                && !line.ends_with(';')
+                        } {
+                            above -= 1;
+                        }
+                        lines[above..index].iter().any(|line| line.trim() == GATE)
+                    };
+                    // An enclosing gated block: a gate indented LESS than the read, with the block
+                    // it opens still unclosed where the read sits. The close is recognised as a
+                    // line that is exactly `}` at the gate's own indentation -- no brace counting,
+                    // so a `{` inside a string literal cannot drift it.
+                    let block_gate = {
+                        let mut found = false;
+                        let mut cursor = index as isize - 1;
+                        while cursor >= 0 {
+                            let line = lines[cursor as usize];
+                            let trimmed = line.trim();
+                            let line_depth = depth_of(line);
+                            if trimmed.starts_with("fn ") && line_depth < read_depth {
+                                break;
+                            }
+                            if trimmed == GATE && line_depth < read_depth {
+                                let closed = lines[cursor as usize..index].iter().any(|candidate| {
+                                    candidate.trim() == "}" && depth_of(candidate) == line_depth
+                                });
+                                if !closed {
+                                    found = true;
+                                }
+                                break;
+                            }
+                            cursor -= 1;
+                        }
+                        found
+                    };
+                    if file_gate || statement_gate || block_gate {
+                        reads_gated_at_the_read += 1;
                         continue;
                     }
                     // Walk BACK to the function that CONTAINS this read. Deliberately not brace
@@ -1205,14 +1372,25 @@ mod counting_allocator_gate {
                     // precede it -- reporting an unrelated, innocent test and sending anyone who
                     // acted on the output to the wrong function. It also called a helper that
                     // carries the gate itself a read "outside any test". Both were observed.
+                    // Indentation decides which `fn` OWNS the read, because this crate defines
+                    // test doubles INSIDE the test that uses them: a nested `fn write_vectored`
+                    // sits deeper than the probe read in the test body, so "nearest `fn` above"
+                    // picks the double and not the test. Two `http.rs` doubles were reported that
+                    // way, and gating them would have compiled cleanly while silently replacing
+                    // the double's counting override with the trait's default -- breaking two
+                    // ungated tests that assert on its counter. A `fn` that owns this line is
+                    // indented LESS than the line; nothing here counts braces.
+                    let depth = |line: &str| line.len() - line.trim_start().len();
+                    let own_depth = depth(lines[index]);
                     let mut anchor = index as isize;
                     while anchor >= 0 {
-                        let candidate = lines[anchor as usize].trim_start();
-                        if candidate.starts_with("fn ")
-                            || candidate.starts_with("pub fn ")
-                            || candidate.starts_with("async fn ")
-                            || (candidate.starts_with("pub(") && candidate.contains(" fn "))
-                        {
+                        let candidate = lines[anchor as usize];
+                        let trimmed = candidate.trim_start();
+                        let is_fn = trimmed.starts_with("fn ")
+                            || trimmed.starts_with("pub fn ")
+                            || trimmed.starts_with("async fn ")
+                            || (trimmed.starts_with("pub(") && trimmed.contains(" fn "));
+                        if is_fn && depth(candidate) < own_depth {
                             break;
                         }
                         anchor -= 1;
@@ -1231,14 +1409,78 @@ mod counting_allocator_gate {
                     }
                     anchors_seen.push(anchor);
                     probe_tests += 1;
+                    // The attribute block above the function, found by what ENDS it rather than
+                    // by what each line starts with. An attribute may span lines -- this crate
+                    // writes `#[ignore = "..a long reason.. \\` with the reason continuing on the
+                    // next line -- and a continuation line does not start with `#[`. A walk that
+                    // advanced only on `#[` stopped at the continuation and never saw the gate
+                    // above it, so every test whose `#[ignore]` reason wraps was reported ungated.
+                    // Fifteen were, and fifteen second, identical `#[cfg]` attributes were added on
+                    // the strength of it; duplicate `cfg`s are legal and simply AND together, so
+                    // both configurations compiled green and nothing objected.
+                    //
+                    // What cannot be part of an attribute block: a blank line, a comment or doc
+                    // comment, and the end of the previous item (`{`, `}` or `;`). Everything
+                    // between those and the function is this function's attributes.
+                    let attribute_region = |line: &str| {
+                        let line = line.trim();
+                        !line.is_empty()
+                            && !line.starts_with("//")
+                            && !line.ends_with('{')
+                            && !line.ends_with('}')
+                            && !line.ends_with(';')
+                    };
                     let mut top = anchor;
-                    while top > 0 && lines[top - 1].trim().starts_with("#[") {
+                    while top > 0 && attribute_region(lines[top - 1]) {
                         top -= 1;
                     }
-                    let mut bottom = anchor;
-                    while bottom + 1 < lines.len() && lines[bottom + 1].trim().starts_with("#[") {
-                        bottom += 1;
-                    }
+                    let bottom = anchor;
+                    // A gate on an ENCLOSING function covers this one. This crate defines its
+                    // measurement helpers inside the test that uses them -- `fn run`, `fn measure`,
+                    // `fn arm`, `fn per_op` -- and `#[cfg]` on the outer `#[test] fn` removes the
+                    // whole body, nested definitions included. Reporting the inner helper asks for
+                    // a second gate that changes nothing, and fourteen of twenty-two reports were
+                    // exactly that.
+                    //
+                    // Bounded at depth 0 and at the nearest `mod` header: an unbounded outward walk
+                    // crossed a module boundary and attributed a helper to an unrelated function
+                    // 400 lines above it, which is the same mis-attribution this guard has now made
+                    // four different ways.
+                    let gated_by_enclosing_fn = {
+                        let mut covered = false;
+                        let mut inner = depth(lines[anchor]);
+                        let mut cursor = anchor as isize - 1;
+                        while cursor >= 0 && inner > 0 {
+                            let candidate = lines[cursor as usize];
+                            let trimmed = candidate.trim_start();
+                            let candidate_depth = depth(candidate);
+                            if (trimmed.starts_with("mod ") || trimmed.starts_with("pub mod "))
+                                && candidate_depth < inner
+                            {
+                                break;
+                            }
+                            let is_fn = trimmed.starts_with("fn ")
+                                || trimmed.starts_with("pub fn ")
+                                || trimmed.starts_with("async fn ")
+                                || (trimmed.starts_with("pub(") && trimmed.contains(" fn "));
+                            if is_fn && candidate_depth < inner {
+                                let mut above = cursor as usize;
+                                while above > 0 && attribute_region(lines[above - 1]) {
+                                    above -= 1;
+                                }
+                                if lines[above..cursor as usize]
+                                    .iter()
+                                    .any(|line| line.trim() == GATE)
+                                {
+                                    covered = true;
+                                    break;
+                                }
+                                inner = candidate_depth;
+                            }
+                            cursor -= 1;
+                        }
+                        covered
+                    };
                     // The gate counts whether it sits on the function or on a module that
                     // encloses it: `#[cfg(feature = "alloc-probe")] mod probe { .. }` gates every
                     // test inside it, and those tests carry no attribute of their own.
@@ -1254,7 +1496,7 @@ mod counting_allocator_gate {
                         header >= 0 && {
                             let header = header as usize;
                             let mut above = header;
-                            while above > 0 && lines[above - 1].trim().starts_with("#[") {
+                            while above > 0 && attribute_region(lines[above - 1]) {
                                 above -= 1;
                             }
                             lines[above..=header].iter().any(|line| {
@@ -1264,7 +1506,11 @@ mod counting_allocator_gate {
                             })
                         }
                     };
-                    if !gated_by_module && !lines[top..=bottom].iter().any(|line| line.trim() == GATE) {
+                    if !declared_gate
+                        && !gated_by_module
+                        && !gated_by_enclosing_fn
+                        && !lines[top..=bottom].iter().any(|line| line.trim() == GATE)
+                    {
                         violations.push(format!(
                             "{}:{}: reads the counting allocator and is not gated on \
                              `alloc-probe`, so it compiles into every build and measures a \
@@ -1288,10 +1534,22 @@ mod counting_allocator_gate {
             "expected to take exactly one file out of the scan (this one); took {excised}"
         );
         assert!(
-            probe_tests >= 60,
-            "found only {probe_tests} tests reading the counting allocator across {files_read} \
-             files; there were 82 when this was written, so the scan has broken rather than the \
-             tests having gone away"
+            reads_examined >= 200,
+            "found only {reads_examined} counting-allocator reads across {files_read} files; there \
+             were 277 when the marker list was completed, so the scan has broken rather than the \
+             reads having gone away. `probe_tests` is NOT the figure to floor here: it counts only \
+             the reads that reached the per-function check, so every new way of recognising an \
+             already-gated read lowers it without anything having gone missing."
+        );
+        // Printed so a PASS states its own denominator. Three times tonight a check here reported
+        // success over a fraction of its subject, and in each case the number that would have given
+        // it away was computed and then thrown away. `--nocapture` shows it.
+        println!(
+            "  {reads_examined} counting-allocator reads across {files_read} files: \
+             {reads_gated_at_the_read} gated on the read itself (statement, block or file), \
+             {probe_tests} resolved to an owning function, \
+             {} files gated at their declaration",
+            gated_declarations.len()
         );
         assert!(
             violations.is_empty(),
