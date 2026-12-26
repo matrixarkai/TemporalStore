@@ -16360,13 +16360,13 @@ mod tests {
                 )
                 .unwrap();
             written += 1;
-            let active = write_ahead_log_path(dir.path(), 1);
-            let (_, header_len) = read_wal_base(&active).unwrap();
-            let active_len = active.metadata().map(|meta| meta.len()).unwrap_or(0);
-            if active_len == header_len && written >= 100 {
-                break;
+            if written >= 100 {
+                let writer = store.shard_writer(1);
+                if roll_before_append(&mut writer.lock_inner_raw(), 1).unwrap() {
+                    break;
+                }
             }
-            assert!(written < 5_000, "never caught the log just after a roll");
+            assert!(written < 5_000, "the fixture never filled a WAL piece");
         }
         assert!(
             wal_segment_paths(dir.path(), 1).len() > 1,
@@ -19074,9 +19074,11 @@ mod selected_flush_tests {
         set_wal_segment_bytes_for_test(Some(0));
         let flush = store.flush(1).unwrap();
         assert!(flush.synced);
-        assert_eq!(flush.last_sequence, 5);
+        // The roll failed before the fifth command reached the WAL.
+        assert_eq!(flush.last_sequence, 4);
         assert_eq!(flush.persistent_bytes, std::fs::metadata(&flush.path).unwrap().len());
         check_warm_replacement_flush(&store, root.path());
+        assert_eq!(store.append_with_sync(1, command(5), false).unwrap().sequence, 5);
         assert_eq!(store.append_with_sync(1, command(6), false).unwrap().sequence, 6);
         store.flush(1).unwrap();
         drop(store);
