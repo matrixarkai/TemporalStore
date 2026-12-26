@@ -691,12 +691,16 @@ mod a_dump_manifest_lists_the_shard_once;
 mod a_string_length_and_range_do_not_copy_the_value;
 #[path = "tests/a_latency_and_throughput_harness.rs"]
 mod a_latency_and_throughput_harness;
+#[cfg(feature = "alloc-probe")]
 #[path = "tests/a_window_reduce_scale_measurement.rs"]
 mod a_window_reduce_scale_measurement;
+#[cfg(feature = "alloc-probe")]
 #[path = "tests/scale_measurement_support.rs"]
 mod scale_measurement_support;
+#[cfg(feature = "alloc-probe")]
 #[path = "tests/a_container_scale_measurement.rs"]
 mod a_container_scale_measurement;
+#[cfg(feature = "alloc-probe")]
 #[path = "tests/a_control_state_scale_measurement.rs"]
 mod a_control_state_scale_measurement;
 #[path = "tests/a_feature_and_temporal_aggregate_scale_measurement.rs"]
