@@ -304,8 +304,7 @@ fn highest_retain_point(value: &serde_json::Value) -> u64 {
 
 #[derive(Clone, Copy, Debug)]
 enum Route {
-    /// `DataNodeRuntime::run_storage_manager_once`, the loop a server starts with, with the
-    /// per-round cap on blocks moved out of the log lifted so the log drains inside the rounds.
+    /// The scheduled maintenance tick, with the per-round dump bucket cap lifted.
     PeriodicLoop,
     /// The same loop at its DEFAULT cap. A round moves only a few blocks out of the log, so most of
     /// what the shard wrote is still named by a retained dump when the round's own log trim runs;
@@ -340,31 +339,27 @@ fn drive_with(route: Route, variant: Variant) -> Result<(), String> {
                 max_background_queue_depth: 2,
             },
         );
-        let one_round = |engine: &TemporalEngine| -> (u64, String) {
+        let period = std::time::Duration::from_millis(30);
+        let mut state = crate::data_node::round_budget::ShardRoundState::new(
+            std::time::Instant::now(), period,
+        );
+        let mut one_round = |engine: &TemporalEngine| -> (u64, String) {
             let json = match route {
-                Route::PeriodicLoop | Route::PeriodicLoopDefaultCap => serde_json::to_value(
-                    // The shipped loop takes a dump only after 128 MiB of undumped log (the record
-                    // trigger is off), so a fixture this size would never reach a dump and reclaim
-                    // would have nothing to trim. The trigger is lowered so the rounds below
-                    // exercise dump and reclaim together. The per-round cap on blocks moved out of
-                    // the log is lifted too: at its default a round moves a handful while this
-                    // fixture writes dozens, so the log would never drain inside a test's rounds
-                    // and no trim would happen for a reopen to be wrong about. Nothing else is
-                    // changed from the default.
-                    &runtime.run_storage_manager_once(
-                        SHARD,
-                        StorageManagerOptions {
-                            min_undumped_wal_records: 1,
-                            min_undumped_wal_bytes: 1,
-                            max_dump_buckets_per_round: if matches!(route, Route::PeriodicLoop) {
-                                0
-                            } else {
-                                StorageManagerOptions::default().max_dump_buckets_per_round
-                            },
-                            ..StorageManagerOptions::default()
+                Route::PeriodicLoop | Route::PeriodicLoopDefaultCap => {
+                    let options = StorageManagerOptions {
+                        min_undumped_wal_records: 1,
+                        min_undumped_wal_bytes: 1,
+                        max_dump_buckets_per_round: if matches!(route, Route::PeriodicLoop) {
+                            0
+                        } else {
+                            StorageManagerOptions::default().max_dump_buckets_per_round
                         },
-                    ),
-                ),
+                        ..StorageManagerOptions::default()
+                    };
+                    let reports = runtime.run_storage_manager_tick(SHARD, &options, &mut state, period);
+                    let reports: Vec<_> = reports.into_iter().map(|(_, report)| report).collect();
+                    serde_json::to_value(&reports)
+                }
                 Route::OnDemandCycle => {
                     let request: StorageManagerCycleRequest = serde_json::from_str(
                         r#"{"shard_id":1,"block_gc_delayed_destroy_grace_ms":0}"#,
