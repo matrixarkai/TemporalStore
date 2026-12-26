@@ -8,6 +8,7 @@ mod observe;
 mod platform;
 mod review;
 mod store;
+mod topology;
 mod util;
 
 use axum::body::Body;

@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS ranking_receipts(
   at REAL NOT NULL, PRIMARY KEY(service, tenant, key, request_id));
 CREATE INDEX IF NOT EXISTS ranking_receipts_at ON ranking_receipts(at);
 CREATE TABLE IF NOT EXISTS infrastructure(name TEXT PRIMARY KEY, block TEXT NOT NULL, uses TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS hosts(name TEXT PRIMARY KEY, address TEXT NOT NULL, zone TEXT);
 CREATE TABLE IF NOT EXISTS graph_plans(
   id TEXT PRIMARY KEY, base TEXT NOT NULL, document TEXT NOT NULL, created_at REAL NOT NULL, applied TEXT);
 CREATE TABLE IF NOT EXISTS deliveries(
