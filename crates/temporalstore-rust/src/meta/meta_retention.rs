@@ -873,11 +873,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let log_path = dir.path().join("empty-round-mutations.jsonl");
         let meta = crate::meta::SingleNodeMeta::with_mutation_log(&log_path).unwrap();
-        let before = std::fs::read_to_string(&log_path).unwrap_or_default();
+        let before = std::fs::read(&log_path).unwrap_or_default();
         for _ in 0..5 {
             assert!(meta.purge_expired_meta(purge_everything()).status.ok);
         }
-        let after = std::fs::read_to_string(&log_path).unwrap_or_default();
+        let after = std::fs::read(&log_path).unwrap_or_default();
         assert_eq!(before, after, "an empty retention round wrote to the log");
     }
 
