@@ -10019,15 +10019,14 @@ fn append_value_inner(
     // above, without wrapping onto a live frame; recovery raises the counter past retained tickets.
     let address = ElementEntry::try_from_parts(HOT_BLOCK_SLAB_ID, hot_offset.expect("reserved hot offset"), bytes.len() as u64, None, object_id)?;
     crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::BlockBytes, || {
-        let bytes = bytes.to_vec();
-        cache.put_memory_only(
+        cache.put_memory_only_slice(
             CacheKey::page_with_slot(
                 shard_id,
                 address.block_slab_id(),
                 address.offset(),
                 address.length(),
                 routing_bucket),
-            bytes,
+            &bytes,
         );
     });
     // The cache has its copy, so an owned command can hand its payload to the WAL.
