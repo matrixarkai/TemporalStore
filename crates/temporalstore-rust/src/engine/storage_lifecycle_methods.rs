@@ -3493,7 +3493,13 @@ impl TemporalEngine {
         // current state makes the old one dead; the next round's floor passes it. Bounded per round
         // (`REDUMP_BUCKETS_PER_ROUND`), oldest record first, and it does nothing while a compaction
         // pass holds the slot. See `index_redump_round`.
-        if report.threshold_triggered && report.usage_ratio_triggered && !report.applied {
+        // A pending prefix still needs this publication to finish validating. A
+        // redump can replace that authority before the continuation runs.
+        if report.threshold_triggered
+            && report.usage_ratio_triggered
+            && !report.applied
+            && !self.periodic_index_prefix_pending(shard_id)
+        {
             let _ = self.redump_pinning_buckets_if_due(shard_id);
         }
         let timing = PeriodicIndexGcTiming {

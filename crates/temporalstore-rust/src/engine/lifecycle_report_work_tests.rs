@@ -470,7 +470,11 @@ fn a_reload_after_the_index_collection_reads_what_it_read_before() {
             })
             .collect()
     };
-    let (before, after_collection, log_after) = {
+    let first_index_record = |engine: &TemporalEngine| {
+        engine.index_log_store.scan(1, 0, u64::MAX, 64 * 1024)
+            .unwrap().into_iter().next().expect("retained Index record").1
+    };
+    let (before, after_collection, log_before, first_retained) = {
         let engine = open(dir.path());
         // Rounds of overwrites, each dumped, so the index log fills sealed pieces whose records
         // newer ones supersede, and the whole log ends below the floor.
@@ -490,6 +494,7 @@ fn a_reload_after_the_index_collection_reads_what_it_read_before() {
         }
         let before = read_all(&engine);
         let log_before = engine.index_log_store.log_len_bytes(1);
+        let first_before = first_index_record(&engine);
         let request = StorageLifecycleRequest { shard_id: 1, ..Default::default() };
         let mut log_after = log_before;
         for _ in 0..64 {
@@ -503,15 +508,14 @@ fn a_reload_after_the_index_collection_reads_what_it_read_before() {
         }
         // CONTROL: the collection really gave pieces back, or the comparison below proves nothing.
         assert!(log_after < log_before, "the collection removed nothing: {log_before} B before and after");
-        (before, read_all(&engine), log_after)
+        let first_retained = first_index_record(&engine);
+        assert_ne!(first_retained, first_before, "collection did not remove the old prefix");
+        (before, read_all(&engine), log_before, first_retained)
     };
     assert_eq!(after_collection, before, "the collection changed what the live store reads");
     let reopened = open(dir.path());
-    assert_eq!(
-        reopened.index_log_store.log_len_bytes(1),
-        log_after,
-        "the reload did not start from the collected log"
-    );
+    assert!(reopened.index_log_store.log_len_bytes(1) < log_before);
+    assert_eq!(first_index_record(&reopened), first_retained, "the reload restored the collected prefix");
     assert_eq!(read_all(&reopened), before, "a reload after the collection reads something else");
 }
 
