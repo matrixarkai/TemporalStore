@@ -657,6 +657,11 @@ fn member_set(cells: &FlatCells) -> BTreeSet<Member> {
     (0..cells.len()).map(|i| owned(cells.cell(i).member)).collect()
 }
 
+#[cfg(test)]
+pub(crate) fn plan_tail_write(base: &[u8], tail: Option<&Tail>, request: &[u8]) -> Result<TailPlan, String> {
+    plan_tail_write_known(base, tail, request, None)
+}
+
 /// Decides how `request` (a whole value: header, then packed cells) is written into the sample
 /// stored as `base`, whose tail is `tail`.
 ///
@@ -668,22 +673,48 @@ fn member_set(cells: &FlatCells) -> BTreeSet<Member> {
 ///
 /// The cost is the request's own size when the tail holds its member set, and one decode of the
 /// stored sample when it does not.
-pub(crate) fn plan_tail_write(base: &[u8], tail: Option<&Tail>, request: &[u8]) -> Result<TailPlan, String> {
+pub(crate) fn plan_tail_write_known(
+    base: &[u8],
+    tail: Option<&Tail>,
+    request: &[u8],
+    newest: Option<(&[u8], &CellHeader)>,
+) -> Result<TailPlan, String> {
     let (head, base_packed) = split_value_raw(base)?;
     let (request_head, request_packed) = split_value_raw(request)?;
     if request_head != head {
         return Ok(TailPlan::Whole);
     }
-    let header = CellHeader::decode(head)?;
-    let incoming = FlatCells::decode(&header, request_packed, 0)?;
+    // A rejected tail goes through the validating whole-sample path. Read only
+    // packed field boundaries here, before allocating either sample's cells.
+    let incoming_count = super::cell_set::count_cells(request_packed);
+    let has_room = match tail {
+        Some(tail) => tail.has_room_for(incoming_count),
+        None => incoming_count <= MIN_TAIL_CELLS
+            || incoming_count <= tail_cell_room(super::cell_set::count_cells(base_packed)),
+    };
+    if !has_room {
+        return Ok(TailPlan::Whole);
+    }
+    let decoded;
+    let header = match newest {
+        Some((raw, header)) if raw == head => header,
+        _ => {
+            decoded = CellHeader::decode(head)?;
+            &decoded
+        }
+    };
+    let incoming = FlatCells::decode(header, request_packed, 0)?;
     validate_cells_in_request(incoming.len())?;
+    if tail.is_some_and(|tail| !tail.has_room_for(incoming.len())) {
+        return Ok(TailPlan::Whole);
+    }
 
     let mut built: Option<BTreeSet<Member>> = None;
     let mut base_cells = tail.map(Tail::base_cells);
     let known: &BTreeSet<Member> = match tail.and_then(|t| t.members.as_ref()) {
         Some(set) => set,
         None => {
-            let cells = folded_cells(&header, base_packed, tail)?;
+            let cells = folded_cells(header, base_packed, tail)?;
             // A whole-sample merge refuses a stored sample that is not strictly ascending by member.
             // With a tail, folding its writes checks that (each one is merged); with none there is
             // nothing merged, so it is checked here, and the caller then leaves the write to the
@@ -692,7 +723,10 @@ pub(crate) fn plan_tail_write(base: &[u8], tail: Option<&Tail>, request: &[u8]) 
                 return Err("stored sample is not strictly ascending by member".to_string());
             }
             if base_cells.is_none() {
-                // No tail yet: the folded sample is the stored one.
+                // A new tail over this base must fit before building its member memo.
+                if incoming.len() > tail_cell_room(cells.len()) {
+                    return Ok(TailPlan::Whole);
+                }
                 base_cells = Some(cells.len());
             }
             built = Some(member_set(&cells));
@@ -700,14 +734,6 @@ pub(crate) fn plan_tail_write(base: &[u8], tail: Option<&Tail>, request: &[u8]) 
         }
     };
     let base_cells = base_cells.expect("a tail knows its base, and a missing one was just decoded");
-
-    let room_ok = match tail {
-        Some(t) => t.has_room_for(incoming.len()),
-        None => incoming.len() <= tail_cell_room(base_cells),
-    };
-    if !room_ok {
-        return Ok(TailPlan::Whole);
-    }
 
     let (mut created, mut merged) = (0usize, 0usize);
     let mut added: BTreeSet<Member> = BTreeSet::new();

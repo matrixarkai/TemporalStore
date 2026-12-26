@@ -426,13 +426,17 @@ fn respelled_request(h: &CellHeader, members: &[Cell]) -> Vec<u8> {
 
 /// Allocations of one merge write (64 cells, the same members each time) and the sample left
 /// stored, when the requests carry the canonical header bytes or a respelling of them.
+// Both spellings must take the whole-sample path. A smaller canonical write
+// can ride a tail, making the measurement compare different storage work.
+const HEADER_PROBE_CELLS: usize = 2 * crate::engine::sample_tail::MIN_TAIL_CELLS;
+
 fn merge_writes(respelled: bool) -> (f64, Vec<u8>) {
     const OPS: usize = 20;
     let h = header();
     let key = stored_key(1);
     let dir = tempfile::tempdir().unwrap();
     let engine = engine_on(dir.path());
-    let members = cells(64, 1);
+    let members = cells(HEADER_PROBE_CELLS, 1);
     let make = || if respelled { respelled_request(&h, &members) } else { encode_value(&h, &members).unwrap() };
     let write = |value: Vec<u8>| {
         let response = exec(
@@ -482,7 +486,7 @@ fn merge_writes(respelled: bool) -> (f64, Vec<u8>) {
 #[ignore = "measurement: run with --features alloc-probe --ignored"]
 fn a_merge_request_that_carries_the_stored_header_bytes_is_not_decoded_again() {
     let h = header();
-    let members = cells(64, 1);
+    let members = cells(HEADER_PROBE_CELLS, 1);
     assert_ne!(
         encode_value(&h, &members).unwrap(),
         respelled_request(&h, &members),

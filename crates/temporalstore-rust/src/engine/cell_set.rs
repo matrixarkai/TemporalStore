@@ -1110,7 +1110,7 @@ fn field_len(len: usize) -> usize {
 
 /// How many cells the packed sample holds, read off its top-level fields only. A damaged image
 /// stops the count early; the decode that follows reports the damage.
-fn count_cells(bytes: &[u8]) -> usize {
+pub(super) fn count_cells(bytes: &[u8]) -> usize {
     let (mut cursor, mut count) = (0, 0);
     while cursor < bytes.len() {
         // A cell as the encoder writes it: the tag byte, a one-byte length, the record.
