@@ -17805,7 +17805,28 @@ fn no_write_command_quietly_joins_the_json_fallback() {
             .map(|rest| rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect())
             .collect()
     };
-    let writes = named_in(&read("src/engine/command_validation.rs"), "is_write_command");
+    // `is_write_command` is an exhaustive `match` rather than a `matches!` list, so it NAMES every
+    // variant and only the `=> true` arms are writes. Reading every `Command::` in it would make
+    // every command look like a write -- which is exactly what happened when it was refactored.
+    let writes: std::collections::BTreeSet<String> = {
+        let text = read("src/engine/command_validation.rs");
+        let after = text
+            .split_once("fn is_write_command")
+            .expect("is_write_command must be in command_validation.rs")
+            .1;
+        let end = after.find("\n}").unwrap_or(after.len());
+        after[..end]
+            .lines()
+            .filter(|line| line.contains("=> true"))
+            .filter_map(|line| {
+                line.split_once("Command::").map(|(_, rest)| {
+                    rest.chars()
+                        .take_while(|c| c.is_alphanumeric() || *c == '_')
+                        .collect::<String>()
+                })
+            })
+            .collect()
+    };
     let mapped = named_in(&read("src/shared_store.rs"), "command_to_sdk_proto");
 
     // ---- DENOMINATORS FIRST. A parse that found nothing would make every claim below vacuous,
