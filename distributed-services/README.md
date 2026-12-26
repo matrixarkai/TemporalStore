@@ -136,6 +136,22 @@ Values may use `{port}`, `{grpc_port}`, `{index}`, `{dir}`, `{secret}`, and in `
 
 The Studio services still run on Studio's own single shard, not on this cluster. These engine services have no tenant isolation: run them on one trusted machine.
 
+A block can also say what it offers to the blocks around it. These fields are shown on the canvas.
+Studio checks their shape and does not enforce them.
+
+| Field | Says |
+|---|---|
+| `protocol` | `http`, `grpc`, `resp`, `kafka` or `tcp` |
+| `routes` | Calls it answers: `name`, `method`, `path`, optional `about` |
+| `events` | Events it emits: `name`, optional `about` |
+| `tenancy` | `none`, `namespace` or `tenant` |
+| `guarantees` | `durability`: `none`, `disk`, `replicated`. `ordering`: `none`, `per-key`, `per-partition` |
+
+[block.schema.json](block.schema.json) is the full schema, for editors and other tools. A `process`
+block's binary must be in `$TS_BIN` when `launch.sh` runs, so a container (`external`) is the usual
+way to add your own service. A container reaches nothing else on the host's loopback address.
+
+
 ## Tenant controls
 
 A tenant has a rate limit, a stored key quota and a status; suspending it refuses its keys and holds its events. A key can be limited to some services and can expire: `POST /admin/keys {"tenant": "acme", "services": ["tally"], "ttl_seconds": 3600}`. With its key a tenant can read `GET /v1/_catalog` and `GET /v1/_usage`. All tenants share one shard and one process, so this is logical isolation, not resource isolation.
