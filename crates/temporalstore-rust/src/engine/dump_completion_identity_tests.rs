@@ -84,7 +84,7 @@ fn positive_claims(state: &Pending) {
 fn request() -> StorageLifecycleRequest {
     StorageLifecycleRequest {
         item_amplification_full_dump_ppm: 0,
-        shard_id: 1, selected_dump_buckets: Vec::new(), max_dump_buckets_per_round: 1,
+        shard_id: 1, selected_dump_buckets: Vec::new(), max_dump_buckets_per_round: 1, max_dump_objects_per_round: 0,
         min_undumped_wal_records: 0, min_undumped_wal_bytes: 0,
         purge_delayed_destroy: false, purge_delayed_destroy_slab_ids: None,
         prune_bucket_dump_manifests: false, roll_forward_bucket_dump_installs: false,

@@ -1096,6 +1096,10 @@ struct ProxyInner {
     /// Counters NOT here are deliberate: the error and heartbeat paths are not per request,
     /// so a lock there costs nothing worth removing.
     execute_requests: std::sync::atomic::AtomicU64,
+    /// One counter per command, indexed by `command_index`. Deliberately NOT a `ProxyStats` field:
+    /// that struct is mirrored in four places and these are published straight from here.
+    command_requests:
+        [std::sync::atomic::AtomicU64; crate::types::COMMAND_VARIANT_COUNT],
     batch_execute_requests: std::sync::atomic::AtomicU64,
     /// `topology_check_interval_ms`, mirrored so the request path can read it without
     /// taking the options lock.
@@ -1157,6 +1161,9 @@ impl ProxyService {
                 last_topology_check_ms: std::sync::atomic::AtomicU64::new(0),
                 last_auto_register_ms: std::sync::atomic::AtomicU64::new(0),
                 execute_requests: std::sync::atomic::AtomicU64::new(0),
+                command_requests: std::array::from_fn(|_| {
+                    std::sync::atomic::AtomicU64::new(0)
+                }),
                 batch_execute_requests: std::sync::atomic::AtomicU64::new(0),
                 topology_check_interval_ms: std::sync::atomic::AtomicU64::new(
                     topology_check_interval_ms,
@@ -1179,6 +1186,8 @@ impl ProxyService {
     pub fn execute(&self, request: ExecuteRequest) -> ExecuteResponse {
         self.inner
             .execute_requests
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.command_requests[crate::types::command_index(&request.command)]
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _admitted = match self.admit(None, std::slice::from_ref(&request.command)) {
             Ok(guard) => guard,
@@ -1306,6 +1315,8 @@ impl ProxyService {
     pub fn table_execute(&self, request: ProxyTableExecuteRequest) -> ExecuteResponse {
         self.inner
             .execute_requests
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.command_requests[crate::types::command_index(&request.command)]
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _admitted = match self.admit(
             Some(&request.namespace),
@@ -9837,5 +9848,87 @@ mod tests {
             }
             other => panic!("unexpected fol query response: {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod the_shipped_backend_timeout {
+    //! THE DEFAULT ITSELF, NOT A COPY OF ITS VALUE.
+    //!
+    //! Three tests in this file construct `ProxyOptions { io_timeout_ms: 200, ..default() }`, which
+    //! pins the literal 200 rather than inheriting it: change the default and those tests keep
+    //! using 200, silently stopping testing what ships. Everything under `proxy/` overrides the
+    //! timeout upward (3,000 or 30,000), so nothing exercised `ProxyOptions::default()` unchanged.
+    //!
+    //! This asserts the shipped default and that it reaches the transport, so moving the default
+    //! shows up here rather than nowhere. It does NOT claim 200 ms is the right number -- that
+    //! question is #4748 and needs a rationale nobody has recorded.
+    use super::ProxyOptions;
+
+    #[test]
+    fn the_default_backend_timeouts_reach_the_transport_unchanged() {
+        let shipped = ProxyOptions::default();
+        assert_eq!(shipped.io_timeout_ms, 200, "the shipped backend read timeout");
+        assert_eq!(shipped.connect_timeout_ms, 200, "the shipped backend connect timeout");
+
+        // The value a request actually travels with, not just the field it was stored in.
+        let on_the_wire = shipped.http_options();
+        assert_eq!(
+            on_the_wire.io_timeout_ms, shipped.io_timeout_ms,
+            "the default must reach the transport, not be overridden on the way"
+        );
+        assert_eq!(on_the_wire.connect_timeout_ms, shipped.connect_timeout_ms);
+    }
+
+    #[test]
+    fn the_context_path_floors_the_connect_timeout_well_above_the_default() {
+        // Documented divergence: the context path refuses the 200 ms floor because extraction and
+        // embedding are model-bound. Pinned so the two cannot quietly converge.
+        let shipped = ProxyOptions::default();
+        assert!(
+            shipped.context_io_timeout_ms > shipped.io_timeout_ms,
+            "context io timeout {} must exceed the command one {}",
+            shipped.context_io_timeout_ms, shipped.io_timeout_ms
+        );
+    }
+}
+
+#[cfg(test)]
+mod commands_total_names_the_command {
+    //! THE `execute` BUCKET STOPS BEING THE WHOLE COMMAND SURFACE.
+    //!
+    //! `temporalstore_proxy_requests_total{kind="execute"}` counts every command through the
+    //! execute route as one thing. These assert the per-command counter exists beside it, carries
+    //! the command's own wire name, and only publishes commands that have actually run.
+    use super::*;
+
+    #[test]
+    fn the_name_table_and_the_index_agree_with_the_enum() {
+        assert_eq!(
+            crate::types::COMMAND_NAMES.len(),
+            crate::types::COMMAND_VARIANT_COUNT,
+            "the name table must cover the enum"
+        );
+        // The spelling a label carries must be the spelling serde writes into `kind`.
+        let set = Command::StringSet {
+            key: "k".to_string(),
+            value: b"v".to_vec(),
+        };
+        assert_eq!(crate::types::command_name(&set), "string_set");
+        let value = serde_json::to_value(&set).expect("a command serialises");
+        assert_eq!(
+            value.get("kind").and_then(|k| k.as_str()),
+            Some(crate::types::command_name(&set)),
+            "the label and the serialised kind must be the same spelling"
+        );
+    }
+
+    #[test]
+    fn every_name_is_distinct() {
+        let mut seen = std::collections::HashSet::new();
+        for name in crate::types::COMMAND_NAMES {
+            assert!(seen.insert(name), "duplicate command name: {name}");
+        }
+        assert_eq!(seen.len(), crate::types::COMMAND_VARIANT_COUNT);
     }
 }

@@ -3,7 +3,7 @@
 
 use crate::proxy_client::ProxyClient;
 use crate::proxy_helpers::{
-    control_state_precision_ms, control_state_window_ms, proxy_timestamp_ms,
+    control_state_precision_ms, control_state_window_ms, proxy_timestamp_ms, CountValuePayload,
 };
 use crate::{ControlStatePrecision, ControlStateWindow, Result};
 
@@ -21,7 +21,7 @@ impl ProxyClient {
         let timestamp_ms = proxy_timestamp_ms(occur_time_seconds);
         let body = self.proxy_service_body(
             key,
-            &[
+            [
                 ("timestamp_ms", serde_json::json!(timestamp_ms)),
                 ("amount", serde_json::json!(amount)),
                 (
@@ -34,8 +34,7 @@ impl ProxyClient {
                 ),
             ],
         );
-        self.proxy_service_execute("/ProxyService/ControlStateIncrement", body)
-            .map(|_| ())
+        self.proxy_service_execute_ignoring_answer("/ProxyService/ControlStateIncrement", body)
     }
 
     pub fn control_state_count(
@@ -47,17 +46,13 @@ impl ProxyClient {
         let (start_ms, end_ms) = control_state_window_ms(window);
         let body = self.proxy_service_body(
             key,
-            &[
+            [
                 ("start_ms", serde_json::json!(start_ms)),
                 ("end_ms", serde_json::json!(end_ms)),
             ],
         );
-        let response = self.proxy_service_execute("/ProxyService/ControlStateCount", body)?;
-        Ok(response
-            .get("value")
-            .or_else(|| response.get("count"))
-            .and_then(|value| value.as_i64())
-            .unwrap_or_default())
+        let answer: CountValuePayload =
+            self.proxy_service_execute_as("/ProxyService/ControlStateCount", body)?;
+        Ok(answer.count_or_value())
     }
-
 }
