@@ -857,7 +857,7 @@ class _DirectGrpcCommands:
         return (item for item in self._run(commands, acknowledge_only=True) if not item.status.ok)
 
     def batch_timestamp_counts(self, commands, *, interleaved=False):
-        write = getattr(self._client, "compact_timestamp_write", None)
+        write = getattr(type(self._client), "compact_timestamp_write", None)
         if write is None or interleaved:
             return None
         first = commands[0]
@@ -865,7 +865,7 @@ class _DirectGrpcCommands:
             shard_id=self._shard_id, fields=first.fields, timestamp_field=first.timestamp_field,
             ttl_ms=first.ttl_ms, rows=[command.row for command in commands],
         )
-        outcome = write(request)
+        outcome = write(self._client, request)
         if outcome is None:
             return None
         if not outcome.status.ok:
