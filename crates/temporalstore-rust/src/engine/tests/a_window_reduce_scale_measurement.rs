@@ -10,7 +10,7 @@
 //! comparison between two settings is interleaved: the settings alternate round by round.
 //!
 //! Every size comes from an environment variable so a tier is chosen without a rebuild:
-//!   WRX_PHASES   comma list of: pilot write rank batch fanin rollup conc  (default pilot)
+//!   WRX_PHASES   comma list of: pilot write rank batch fanin rollup conc tails  (default pilot)
 //!   WRX_KEYS     keys in the shard                                        (default 200)
 //!   WRX_SAMPLES  samples per key                                          (default 16)
 //!   WRX_CELLS    cells per sample, at most 4096                           (default 1024)
@@ -21,6 +21,8 @@
 //!   WRX_SECS     seconds per `conc` case                                  (default 10)
 //!   WRX_ROUNDS   interleaved rounds for `conc` and `batch`                (default 3)
 //!   WRX_DIR      where the data directory goes                            (default /tmp)
+//!   WRX_TAILS    on = cell tails on for the write and conc phases          (default off)
+//!   WRX_SIZES    sample sizes for `tails`, WRX_MIX reads per write         (default 64,1024,4096 / 1,10,100)
 //!
 //!   WRX_PHASES=pilot cargo test --release --lib window_reduce_scale_measurement -- --ignored --nocapture --test-threads=1
 //!
@@ -84,9 +86,41 @@
 //! That note gives the cost of one cell merged into a sample of 64 / 1024 / 4096 cells as 2.3 / 4.3 /
 //! 6.4 ms at the median. Measured here: 0.78 / 2.0 / 3.0 ms. The absolute figures are 2-3 times lower
 //! (a different box and build), but the cost still grows with the sample's size, 3.8 times from 64 to
-//! 4096 cells against the note's 2.8. That is what to expect: `engine/sample_tail.rs` is on main as a
-//! pure module with tests and says of itself that nothing calls into it until the engine wires it in. No
-//! write path uses tails yet, so this table is the cost without them, not with them.
+//! 4096 cells against the note's 2.8. Every table above is the cost without tails (the switch is off
+//! in the engine, and `WRX_TAILS` is off by default); the next section is the cost with them.
+//!
+//! # With sample tails (`WRX_PHASES=tails`, and `WRX_TAILS=on` for `write` and `conc`)
+//!
+//! One shard, in process, release build, three interleaved rounds, 300 timed operations a case, the
+//! box quiet (`other_cpu` at most 75%, nearly every case under 50%; a 16 GB peer job and then a peer's
+//! test servers spoiled two earlier runs and are not used here). Medians, milliseconds; "off" writes
+//! the whole sample, "on" appends a tail. The rounds agree to within a few percent.
+//!
+//! One cell merged into a stored sample              64 cells        1,024 cells     4,096 cells
+//!   write p50, off -> on                            0.77 -> 0.73    2.04 -> 0.95    2.9-3.3 -> 1.0
+//!   log bytes a write, off -> on                    783 -> 223      7,923 -> 267    30,344 -> 316
+//!
+//! A write, then m ranked reads of the key (the whole loop, p50)
+//!   m = 1,   off -> on                              0.98 -> 0.90    3.0 -> 1.96     5.1 -> 4.3
+//!   m = 10,  off -> on                              2.2 -> 2.1      10.6 -> 9.5     22.2 -> 21.7
+//!   m = 100, off -> on                              14.3 -> 14.4    82-85 -> 82-83  186-192 -> 191
+//!
+//! Concurrent, tier M, 2 writers and 200 keys, off -> on
+//!   16 readers   write p50 14.9 -> 10.3-11.1 ms, writes a second 92-94 -> 105-118,
+//!                read p50 8.2-8.4 -> 8.5-8.7 ms, reads a second 1,770-1,847 -> 1,620-1,752
+//!   1 reader     read p50 3.1 -> 3.2 ms, write p50 2.3 -> 2.2-2.5 ms (within the noise)
+//!
+//! What the numbers say. A write costs about the request's own size instead of the sample's, so the
+//! gain and the log saving grow with the sample (about 3 times and 100 times at 4,096 cells). Reads cost
+//! what they did, because a read of a tailed sample is served from a remembered fold while the tail
+//! does not change. Under 16 concurrent readers reads are 3-8% slower and writes 12-26% faster; the
+//! reader side of that was not chased (a hash of the stored sample and a copy of the tail's bytes on
+//! each read are the likely causes).
+//!
+//! The first timed run of this section read the fold afresh every time (a ranked read takes a copy of
+//! the key's tails and the copy started with no remembered fold), which made a loop of 100 reads 70-80%
+//! slower than off at 4,096 cells; copies of a tail now share the remembered fold, and this table is
+//! the run after that fix.
 //!
 //! # Observations to leave open
 //!
@@ -126,6 +160,7 @@ use crate::types::{
     CellMemberFilter, CellMemberId, FeatureWritePolicy, WindowReduceQuota, WindowReduceRankBatchItem,
     WindowReduceRankSpec, WindowReduceRollupSpec, WindowReduceScore, WindowReduceWindow,
 };
+use crate::engine::sample_tail::set_tails_enabled_everywhere;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -403,6 +438,22 @@ fn timed(n: usize, mut op: impl FnMut(usize)) -> (Vec<f64>, Probe) {
     (micros, probe)
 }
 
+/// WRX_TAILS=on turns cell tails on for every thread for the phase that asks; the answer names it.
+fn tails_from_env() -> &'static str {
+    let on = std::env::var("WRX_TAILS").map_or(false, |v| v.trim() == "on");
+    set_tails_enabled_everywhere(on);
+    if on {
+        "on"
+    } else {
+        "off"
+    }
+}
+
+/// Bytes the shard's log holds (records end), for the bytes one write costs durably.
+fn log_bytes(engine: &TemporalEngine) -> u64 {
+    engine.wal_store.info(1).map(|info| info.persistent_length_bytes).unwrap_or(0)
+}
+
 fn engine_in(dir: &std::path::Path) -> Arc<TemporalEngine> {
     Arc::new(base::open(dir, None))
 }
@@ -458,6 +509,7 @@ fn pilot(dir: &std::path::Path) {
 fn write(dir: &std::path::Path) {
     let keys = env_usize("WRX_KEYS", 200);
     let runs = env_usize("WRX_RUNS", 30);
+    let tails = tails_from_env();
     let engine = engine_in(dir);
     for k in 0..keys as u64 {
         seed(&engine, &base::stored_key(1000 + k), 4, 64, 4096);
@@ -467,7 +519,7 @@ fn write(dir: &std::path::Path) {
             let key = base::stored_key(1000 + (i % keys) as u64);
             assert!(merge(&engine, &key, 400, value(9 + (i % 7) as u64, cells, 4096)));
         });
-        report("merge_cells_over_keys", &format!("cells={cells} keys={keys}"), us, &probe);
+        report("merge_cells_over_keys", &format!("cells={cells} keys={keys} tails={tails}"), us, &probe);
     }
     for size in [64usize, 1024, 4096] {
         let key = base::stored_key(5);
@@ -478,7 +530,71 @@ fn write(dir: &std::path::Path) {
             assert!(merge(&fresh, &key, 100, one));
             let _ = i;
         });
-        report("merge_one_cell", &format!("sample_cells={size}"), us, &probe);
+        report("merge_one_cell", &format!("sample_cells={size} tails={tails}"), us, &probe);
+    }
+}
+
+/// CELL TAILS AGAINST WHOLE WRITES, interleaved: for each sample size, each round runs the engine with
+/// tails off and with tails on (the order alternates by round), each on a fresh data directory seeded
+/// the same. The write is one cell merged into a stored sample, as in `write`; a tail folds into a new
+/// sample after at most 256 writes (sooner for small samples), so the runs are long enough to carry
+/// that fold in their mean and p99.
+///
+///   tails_write            one-cell writes in a row; the log bytes one write adds
+///   tails_mix_write        the write of a write followed by `m` ranked reads of the key
+///   tails_mix_first_read   the first read after that write (the one that folds the tail)
+///   tails_mix_iteration    the write and its `m` reads together
+fn tails_phase(dir: &std::path::Path) {
+    let sizes = env_list("WRX_SIZES", &[64, 1024, 4096]);
+    let runs = env_usize("WRX_RUNS", 300);
+    let rounds = env_usize("WRX_ROUNDS", 3);
+    let mixes = env_list("WRX_MIX", &[1, 10, 100]);
+    for round in 0..rounds {
+        for &size in &sizes {
+            let order = if round % 2 == 0 { [false, true] } else { [true, false] };
+            for on in order {
+                set_tails_enabled_everywhere(on);
+                let tails = if on { "on" } else { "off" };
+                let engine = engine_in(&dir.join(format!("t_{round}_{size}_{tails}")));
+                let key = base::stored_key(5);
+                seed(&engine, &key, 4, size, 8192);
+                let one = encode_value(&header(), &make_cells(3, 1, 8192)).unwrap();
+
+                let before = log_bytes(&engine);
+                let (us, probe) = timed(runs, |_| assert!(merge(&engine, &key, 100, one.clone())));
+                let per_write = (log_bytes(&engine) - before) as f64 / (runs + 2) as f64;
+                report("tails_write", &format!("sample_cells={size} tails={tails} log_B_per_write={per_write:.0}"), us, &probe);
+
+                for &m in &mixes {
+                    let (mut writes, mut firsts, mut totals) = (Vec::new(), Vec::new(), Vec::new());
+                    let probe = Probe::start();
+                    for i in 0..runs + 2 {
+                        let started = Instant::now();
+                        assert!(merge(&engine, &key, 100, one.clone()));
+                        let written = started.elapsed();
+                        let mut first = Duration::ZERO;
+                        for j in 0..m {
+                            let at = Instant::now();
+                            assert!(read(&engine, &key, rank(lane("impressions"), 100)));
+                            if j == 0 {
+                                first = at.elapsed();
+                            }
+                        }
+                        let total = started.elapsed();
+                        if i >= 2 {
+                            writes.push(written.as_nanos() as f64 / 1_000.0);
+                            firsts.push(first.as_nanos() as f64 / 1_000.0);
+                            totals.push(total.as_nanos() as f64 / 1_000.0);
+                        }
+                    }
+                    let params = format!("sample_cells={size} tails={tails} reads_per_write={m}");
+                    report("tails_mix_write", &params, writes, &probe);
+                    report("tails_mix_first_read", &params, firsts, &probe);
+                    report("tails_mix_iteration", &params, totals, &probe);
+                }
+                set_tails_enabled_everywhere(false);
+            }
+        }
     }
 }
 
@@ -634,6 +750,7 @@ fn conc_phase(dir: &std::path::Path) {
     let writers = env_usize("WRX_WRITERS", 2);
     let secs = env_usize("WRX_SECS", 10) as u64;
     let rounds = env_usize("WRX_ROUNDS", 3);
+    let tails = tails_from_env();
     let engine = engine_in(dir);
     for k in 0..keys as u64 {
         seed(&engine, &base::stored_key(k + 1), samples, cells, universe);
@@ -693,8 +810,8 @@ fn conc_phase(dir: &std::path::Path) {
                 let writes: Vec<f64> = write_handles.into_iter().flat_map(|h| h.join().unwrap()).collect();
                 (reads, writes)
             });
-            report(&format!("conc_reads_r{round}"), &format!("readers={r} writers={writers} keys={keys}"), read_us, &probe);
-            report(&format!("conc_writes_r{round}"), &format!("readers={r} writers={writers} keys={keys}"), write_us, &probe);
+            report(&format!("conc_reads_r{round}"), &format!("readers={r} writers={writers} keys={keys} tails={tails}"), read_us, &probe);
+            report(&format!("conc_writes_r{round}"), &format!("readers={r} writers={writers} keys={keys} tails={tails}"), write_us, &probe);
         }
     }
 }
@@ -716,6 +833,7 @@ fn window_reduce_scale_measurement() {
             "fanin" => fanin_phase(dir.path()),
             "rollup" => rollup_phase(dir.path()),
             "conc" => conc_phase(dir.path()),
+            "tails" => tails_phase(dir.path()),
             other => panic!("unknown phase {other}"),
         }
     }

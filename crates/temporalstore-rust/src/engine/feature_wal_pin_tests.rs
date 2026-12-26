@@ -61,6 +61,7 @@ fn feature_window_pins_the_old_wal_locator_across_overwrite() {
     let plan = FastPathRead::FeatureRange {
         key: "series",
         window,
+        tails: None,
         routing_bucket: 0,
         filters: None,
         rows: false,
@@ -149,6 +150,7 @@ fn feature_windows_pin_only_wal_backed_addresses() {
         let plan = FastPathRead::FeatureRange {
             key: "series",
             window,
+            tails: None,
             routing_bucket: 0,
             filters: None,
             rows: false,
@@ -157,6 +159,7 @@ fn feature_windows_pin_only_wal_backed_addresses() {
     }
     let plan = FastPathRead::FeatureRange {
         key: "series",
+        tails: None,
         window: vec![
             (7, ElementEntry::from_parts(1, 0, 64, Some(0), None)),
             (

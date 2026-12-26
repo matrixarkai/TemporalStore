@@ -2282,6 +2282,7 @@ impl TemporalEngine {
                     let bound = self.feature_read_bound(request.shard_id);
                     FastPathRead::FeatureRange {
                         key: key.as_str(),
+                        tails: shard.sample_tails(key.as_str()).cloned(),
                         window: shard
                             .features()
                             .get(key.as_str())
@@ -2317,6 +2318,7 @@ impl TemporalEngine {
                     let bound = self.feature_read_bound(request.shard_id);
                     FastPathRead::FeatureRange {
                         key: key.as_str(),
+                        tails: shard.sample_tails(key.as_str()).cloned(),
                         window: shard
                             .features()
                             .get(key.as_str())
@@ -2351,6 +2353,7 @@ impl TemporalEngine {
                     let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
                     FastPathRead::FeatureRange {
                         key: key.as_str(),
+                        tails: shard.sample_tails(key.as_str()).cloned(),
                         window: shard
                             .features()
                             .get(key.as_str())
@@ -2398,7 +2401,7 @@ impl TemporalEngine {
                         held: shard
                             .features()
                             .get(key.as_str())
-                            .map(|series| window_reduce_rank_read::snapshot(series, spec, now_ms))
+                            .map(|series| window_reduce_rank_read::snapshot(series, shard.sample_tails(key.as_str()), spec, now_ms))
                             .unwrap_or_default(),
                         start_routing_bucket,
                         end_routing_bucket,
@@ -2429,7 +2432,7 @@ impl TemporalEngine {
                                 shard
                                     .features()
                                     .get(query.key.as_str())
-                                    .map(|series| window_reduce_rank_read::snapshot(series, &query.spec, now_ms))
+                                    .map(|series| window_reduce_rank_read::snapshot(series, shard.sample_tails(query.key.as_str()), &query.spec, now_ms))
                                     .unwrap_or_default()
                             })
                             .collect(),
@@ -2758,6 +2761,7 @@ impl TemporalEngine {
             FastPathRead::FeatureRange {
                 key,
                 window,
+                tails,
                 routing_bucket,
                 filters,
                 rows,
@@ -2801,7 +2805,7 @@ impl TemporalEngine {
                 // invalidated the key, and nothing in the entry says so. The window is read off
                 // the blocks each time, as the ordinary path does on a miss.
                 let identity = BlockIdentity::of(request.shard_id, "feature", key, None);
-                let mut reader = crate::engine::packed_blocks::FeatureRangeReader::new();
+                let mut reader = crate::engine::packed_blocks::FeatureRangeReader::over(tails.as_ref());
                 let capacity = if filters.is_none() { window.len() } else { 0 };
                 let mut points = Vec::with_capacity(capacity);
                 points.extend(window.iter().filter_map(|(instant, address)| {
@@ -3528,9 +3532,9 @@ impl TemporalEngine {
     fn dirty_buckets_that_moved(
         &self,
         shard_id: ShardId,
-        claims: &BTreeMap<u32, (u64, u64)>,
+        claims: &BTreeMap<u32, (u64, u64, u64)>,
         generations: &BTreeMap<u32, u64>,
-    ) -> (Vec<u32>, BTreeMap<u32, (u64, u64)>) {
+    ) -> (Vec<u32>, BTreeMap<u32, (u64, u64, u64)>) {
         self.shards.with_state(shard_id, |shard| {
             let Some(shard) = shard else { return (claims.keys().copied().collect(), BTreeMap::new()) };
             let mut late = storage_reporting::dirty_bucket_claims(shard);
@@ -3540,7 +3544,7 @@ impl TemporalEngine {
                 .filter(|(routing_bucket, claim)| {
                     let Some(node) = shard.bucket_index.bucket_map.get(*routing_bucket) else { return true };
                     !node.dirty()
-                        || (node.first_dirty_wal_sequence, node.first_dirty_index_log_sequence) != **claim
+                        || (node.first_dirty_wal_sequence, node.first_dirty_index_log_sequence) != (claim.0, claim.1)
                         || generations.get(*routing_bucket) != Some(&node.dirty_generation)
                 })
                 .map(|(routing_bucket, _)| *routing_bucket)
@@ -4601,6 +4605,9 @@ enum FastPathRead<'a> {
     FeatureRange {
         key: &'a str,
         window: Vec<(u64, ElementEntry)>,
+        /// The key's sample tails, copied under the guard with the window, so the points are folded
+        /// against what the window was taken against.
+        tails: Option<crate::engine::sample_tail::SampleTails>,
         routing_bucket: u32,
         /// `Some` for the filtered read, which keeps the points whose row every filter holds for.
         filters: Option<&'a [crate::types::FeatureFilter]>,
@@ -8873,6 +8880,7 @@ fn delete_record_exact_with_identity_batch(
     // delete, an expiry, a sweep. A key written again afterwards is a new key, and a token it saw
     // before is not a replay. Never creates the table, so a shard without tokens is untouched.
     shard.forget_retry_ring(key);
+    shard.forget_sample_tails(key);
     if shard.features_mut().remove(key).is_some() {
         removed = true;
         control_rollup::feature_forget(shard, key);
@@ -11705,7 +11713,7 @@ mod key_state_shape_tests {
 /// `TemporalEngine::dirty_bucket_plan_inputs`.
 #[derive(Default)]
 pub(crate) struct DirtyBucketPlanInputs {
-    pub(crate) claims: BTreeMap<u32, (u64, u64)>,
+    pub(crate) claims: BTreeMap<u32, (u64, u64, u64)>,
     pub(crate) summaries: Vec<BucketStorageSummary>,
     pub(crate) digests: BTreeMap<u32, BucketFingerprintDigest>,
     pub(crate) bucket_node_count: usize,
@@ -11715,7 +11723,7 @@ pub(crate) struct DirtyBucketPlanInputs {
     /// Claims of buckets that were clean at the first hold and dirty at the last. Not listed; the
     /// plan keeps its frontiers below each of them, so an append that landed while the listing
     /// was taken is never behind the floor.
-    pub(crate) late_claims: BTreeMap<u32, (u64, u64)>,
+    pub(crate) late_claims: BTreeMap<u32, (u64, u64, u64)>,
 }
 
 /// The most blocks one read of the shard lists for the reclaim plan. A read hold blocks every
