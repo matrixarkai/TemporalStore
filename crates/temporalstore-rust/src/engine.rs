@@ -342,7 +342,7 @@ use self::bucket_dump_io::*;
 use self::control_state_block::*;
 use self::sequence_row_value::*;
 use self::bucket_dump_codec::*;
-use self::bucket_store::{read_bucket_index_value, read_bucket_index_value_shared, bucket_index_element_name_block_addresses};
+use self::bucket_store::{read_bucket_index_value, bucket_index_element_name_block_addresses};
 use self::state::*;
 use crate::block_store::BlockAppendRecord;
 // FOR `set` ON A SLOT. A migrated series map's writer records a point through the write
@@ -3008,18 +3008,16 @@ impl TemporalEngine {
                     },
                     Some((start, end)) => {
                         let value = match address {
-                            Some(address) => {
-                                let bytes = read_block_shared(
-                                    &self.cache.for_shard(request.shard_id),
-                                    &self.block_store,
-                                    request.shard_id,
-                                    &address,
-                                    BlockIdentity::of(request.shard_id, "string", key, None),
-                                    Some(routing_bucket),
-                                )?;
-                                let (from, to) = crate::redis::normalize_range(start, end, bytes.len());
-                                Some(bytes[from..to].to_vec())
-                            }
+                            Some(address) => Some(read_string_range(
+                                &self.cache.for_shard(request.shard_id),
+                                &self.block_store,
+                                request.shard_id,
+                                &address,
+                                key,
+                                routing_bucket,
+                                start,
+                                end,
+                            )?),
                             None => None,
                         };
                         CommandResponse::Bytes { value }
@@ -10653,6 +10651,17 @@ fn finish_physical_block_read<T: From<Vec<u8>>>(
     identity: BlockIdentity<'_>,
     result: Result<T, BlockStoreError>,
 ) -> Option<T> {
+    finish_physical_block_read_with(block_store, shard_id, address, identity, result, T::from)
+}
+
+fn finish_physical_block_read_with<T>(
+    block_store: &BlockStore,
+    shard_id: ShardId,
+    address: &ElementEntry,
+    identity: BlockIdentity<'_>,
+    result: Result<T, BlockStoreError>,
+    project_wal: impl FnOnce(Vec<u8>) -> T,
+) -> Option<T> {
     let store_error = match result {
         Ok(bytes) => return Some(bytes),
         Err(error) => error,
@@ -10679,7 +10688,7 @@ fn finish_physical_block_read<T: From<Vec<u8>>>(
         identity.element_name(),
         address,
     ) {
-        return Some(bytes.into());
+        return Some(project_wal(bytes));
     }
     // NO COPY ANSWERED: the index names this block and neither the store nor the log can produce
     // it. That is not the absence of a value, and it must not reach a client as one -- whether the
@@ -11052,6 +11061,49 @@ fn read_string_length(
         cache_key,
     )
     .map(|bytes| bytes.len() as i64)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_string_range(
+    cache: &MultiLayerCache,
+    block_store: &BlockStore,
+    shard_id: ShardId,
+    address: &ElementEntry,
+    key: &str,
+    bucket: u32,
+    start: i64,
+    end: i64,
+) -> Option<Vec<u8>> {
+    let project = |bytes: &[u8]| {
+        let (from, to) = crate::redis::normalize_range(start, end, bytes.len());
+        bytes[from..to].to_vec()
+    };
+    let cache_key = read_block_key(shard_id, address, Some(bucket));
+    let cached = crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::CacheRead, || {
+        cache.get_bytes_with_tier(&cache_key)
+    });
+    if let Ok(Some((bytes, _))) = cached {
+        return Some(project(&bytes));
+    }
+
+    let identity = BlockIdentity::of(shard_id, "string", key, None);
+    if !refills_engine_cache(address) {
+        shard_write_guard::note_block_read();
+        return finish_physical_block_read_with(
+            block_store,
+            shard_id,
+            address,
+            identity,
+            block_store.read_block_string_range(shard_id, address, start, end),
+            |bytes| project(&bytes),
+        );
+    }
+    let bytes = read_block_frame_from_storage(block_store, shard_id, address, identity)?;
+    let range = project(&bytes);
+    if refills_engine_cache(address) {
+        let _ = cache.put(cache_key, bytes);
+    }
+    Some(range)
 }
 
 fn read_block_shared(
