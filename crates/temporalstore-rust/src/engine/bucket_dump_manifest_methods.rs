@@ -238,6 +238,43 @@ mod wal_inventory_tests {
     }
 
     #[test]
+    fn a_selected_fallback_dump_keeps_unselected_resident_wal_rows() {
+        struct ResetFull(bool);
+        impl Drop for ResetFull {
+            fn drop(&mut self) {
+                FORCE_FULL_COMPLETING_CAPTURE.with(|flag| flag.set(self.0));
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let engine = source(root.path());
+        let unselected = engine.routing_bucket_for_key(1, "resident-a");
+        let selected = engine.routing_bucket_for_key(1, "resident-b");
+        assert_ne!(selected, unselected, "the fixture needs distinct buckets");
+
+        let _reset = ResetFull(FORCE_FULL_COMPLETING_CAPTURE.with(|flag| flag.replace(true)));
+        let (dump, work) = measure_dump_wal_inventory(|| {
+            engine.create_bucket_dump_manifest_and_clear(1, [selected], true).unwrap()
+        });
+        assert_eq!(dump.bucket_ids, vec![selected]);
+        assert_eq!(work, (0, 1));
+        assert!(engine.wal_store.block_retention_floor(1).is_some());
+        drop(engine);
+
+        let reopened = TemporalEngine::with_local_dirs(
+            16 << 20, root.path().join("cache"), root.path().join("blocks"), root.path().join("indexes"),
+        );
+        reopened.load_shard(1);
+        for key in ["resident-a", "resident-b"] {
+            let read = reopened.execute(ExecuteRequest {
+                shard_id: 1, command: Command::StringGet { key: key.into() },
+            });
+            assert!(read.status.ok, "{:?}", read.status);
+            assert_eq!(read.response, CommandResponse::Bytes { value: Some(vec![7; 64]) });
+        }
+    }
+
+    #[test]
     fn an_invalidated_inventory_rebuilds_from_the_current_capture() {
         let root = tempfile::tempdir().unwrap();
         let engine = source(root.path());
