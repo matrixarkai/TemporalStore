@@ -307,6 +307,8 @@ class GraphSettingsTest(unittest.TestCase):
         self.assertIn("REDIS_ADDR=redis://studio-store:6379", lines["watch"])
         self.assertIn('REDIS_PASSWORD="${STORE_PASSWORD:?set STORE_PASSWORD}"', lines["watch"])
         self.assertIn("docker network create studio", script)
+        self.assertIn("docker network rm studio", script)
+        self.assertIn("{{.State.Running}}", script)  # an open port alone does not mean it started
 
     def test_a_secret_is_named_not_written(self):
         with self.assertRaises(Exception) as caught:

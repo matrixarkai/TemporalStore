@@ -379,6 +379,10 @@ fn script(nodes: &[Value], processes: &[Process], catalog: &[Value]) -> String {
          \x20 docker run -d --name \"studio-$name\" -p \"127.0.0.1:$port:$inside\" \"${NETWORK[@]}\" \"${vars[@]}\" \\\n\
          \x20   \"$image\" \"$@\" >/dev/null\n\
          \x20 wait_for \"$name\" \"$port\" \"$health\" docker inspect \"studio-$name\"\n\
+         \x20 # Docker accepts connections on a published port before the program inside does.\n\
+         \x20 sleep 2\n\
+         \x20 [ \"$(docker inspect -f '{{.State.Running}}' \"studio-$name\")\" = true ] ||\n\
+         \x20   { echo \"$name stopped; see docker logs studio-$name\" >&2; exit 1; }\n\
          }\n\
          \n\
          wait_for() {  # name port health command-that-fails-once-it-is-gone...\n\
@@ -423,7 +427,8 @@ fn script(nodes: &[Value], processes: &[Process], catalog: &[Value]) -> String {
     }
     out.push_str("\necho \"Stop with: kill \\$(cat $RUN/*.pid)\"\n");
     if !containers.is_empty() {
-        out.push_str(&format!("echo \"and: docker rm -f {}\"\n", containers.join(" ")));
+        let shared = if network { "; docker network rm studio" } else { "" };
+        out.push_str(&format!("echo \"and: docker rm -f {}{shared}\"\n", containers.join(" ")));
     }
     out
 }

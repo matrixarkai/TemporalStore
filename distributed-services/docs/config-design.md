@@ -83,4 +83,6 @@ Removing or changing a field takes a new number and a time when both are read.
 5. **Volumes** for containers that keep data, limited to directories Studio owns.
 
 A secret is written into `launch.sh` as a reference to a variable, which must be set when the
-script runs. Other settings are written as they are.
+script runs. Other settings are written as they are. A secret is kept out of the graph and the
+file, not out of the running system: once passed as a variable or an argument, anyone who can
+inspect the container or the process can read it.
