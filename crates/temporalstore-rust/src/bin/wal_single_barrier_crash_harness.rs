@@ -77,22 +77,41 @@ fn durable_lengths_path(root: &Path) -> PathBuf {
     root.join("durable_lengths.txt")
 }
 
+fn slab_paths(blocks: &Path) -> Vec<PathBuf> {
+    let mut slabs = Vec::new();
+    let mut directories = vec![blocks.to_path_buf()];
+    while let Some(dir) = directories.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if dir == blocks && error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => panic!("list slabs in {}: {error}", dir.display()),
+        };
+        for entry in entries {
+            let entry = entry.expect("read slab directory entry");
+            let file_type = entry.file_type().expect("read slab directory entry type");
+            if file_type.is_dir()
+                && dir == blocks
+                && entry.file_name().to_string_lossy().starts_with("shard-")
+            {
+                directories.push(entry.path());
+            } else if file_type.is_file()
+                && entry.path().extension().is_some_and(|ext| ext == "seg")
+            {
+                slabs.push(entry.path());
+            }
+        }
+    }
+    slabs.sort_unstable();
+    slabs
+}
+
 fn record_durable_slab_lengths(root: &Path) {
     let blocks = root.join("blocks");
     let mut lines = String::new();
-    if let Ok(entries) = fs::read_dir(&blocks) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("seg") {
-                if let Ok(meta) = fs::metadata(&path) {
-                    lines.push_str(&format!(
-                        "{}\t{}\n",
-                        path.file_name().unwrap().to_string_lossy(),
-                        meta.len()
-                    ));
-                }
-            }
-        }
+    for path in slab_paths(&blocks) {
+        let relative = path.strip_prefix(&blocks).expect("slab under block root");
+        let length = fs::metadata(&path).expect("read durable slab length").len();
+        lines.push_str(&format!("{}\t{length}\n", relative.display()));
     }
     fs::write(durable_lengths_path(root), lines).expect("record durable lengths");
 }
@@ -126,16 +145,7 @@ fn powerloss(root: PathBuf, scope: &str) {
             // reports when the directory it wiped was already empty -- the writes would simply
             // never have reached a block -- and the two are indistinguishable in the recovery
             // line. So count the slabs FIRST and refuse to call it a power cut otherwise.
-            let slabs = fs::read_dir(root.join("blocks"))
-                .map(|entries| {
-                    entries
-                        .flatten()
-                        .filter(|entry| {
-                            entry.path().extension().and_then(|e| e.to_str()) == Some("seg")
-                        })
-                        .count()
-                })
-                .unwrap_or(0);
+            let slabs = slab_paths(&root.join("blocks")).len();
             assert!(
                 slabs > 0,
                 "wipe-nondurable found NO block slabs to lose, so whatever recovery reports next is not a statement about surviving a power cut"
@@ -167,19 +177,17 @@ fn powerloss(root: PathBuf, scope: &str) {
                     durable.insert(name.to_string(), len.parse().unwrap_or(0));
                 }
             }
-            if let Ok(entries) = fs::read_dir(root.join("blocks")) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.extension().and_then(|e| e.to_str()) != Some("seg") {
-                        continue;
-                    }
-                    let name = path.file_name().unwrap().to_string_lossy().to_string();
-                    let keep = durable.get(&name).copied().unwrap_or(0);
-                    let cur = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                    if cur > keep {
-                        let f = fs::OpenOptions::new().write(true).open(&path).unwrap();
-                        f.set_len(keep).expect("truncate un-synced slab tail");
-                    }
+            let blocks = root.join("blocks");
+            for path in slab_paths(&blocks) {
+                let relative = path.strip_prefix(&blocks).expect("slab under block root");
+                let keep = durable
+                    .get(relative.to_str().expect("UTF-8 slab path"))
+                    .copied()
+                    .unwrap_or(0);
+                let cur = fs::metadata(&path).expect("read current slab length").len();
+                if cur > keep {
+                    let f = fs::OpenOptions::new().write(true).open(&path).unwrap();
+                    f.set_len(keep).expect("truncate un-synced slab tail");
                 }
             }
         }
@@ -195,18 +203,12 @@ fn powerloss(root: PathBuf, scope: &str) {
         // record). Reconcile-on-open must drop the torn record and replay must rebuild it.
         "torn-tail" => {
             let mut newest: Option<(PathBuf, std::time::SystemTime)> = None;
-            if let Ok(entries) = fs::read_dir(root.join("blocks")) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.extension().and_then(|e| e.to_str()) != Some("seg") {
-                        continue;
-                    }
-                    let m = fs::metadata(&path).and_then(|m| m.modified()).ok();
-                    if let Some(m) = m {
-                        if newest.as_ref().map(|(_, t)| m > *t).unwrap_or(true) {
-                            newest = Some((path, m));
-                        }
-                    }
+            for path in slab_paths(&root.join("blocks")) {
+                let modified = fs::metadata(&path)
+                    .and_then(|metadata| metadata.modified())
+                    .expect("read slab modification time");
+                if newest.as_ref().is_none_or(|(_, time)| modified > *time) {
+                    newest = Some((path, modified));
                 }
             }
             if let Some((path, _)) = newest {
