@@ -2653,6 +2653,9 @@ impl TemporalEngine {
             let wal_snapshot = plan.pin_log_locations(&self.block_store, request.shard_id);
             let slab_snapshot = match plan.pin_feature_slabs(&self.block_store) {
                 Ok(snapshot) => snapshot,
+                // The fast path cannot serve without a pinned slab. The guarded read can
+                // still resolve the same address through its WAL copy after a power cut.
+                Err(BlockStoreError::SlabReadUnavailable { .. }) => return Err(None),
                 Err(error) => return Err(Some(ExecuteResponse {
                     status: Status::error("slab_read_unavailable", error.to_string()),
                     response: CommandResponse::Empty,

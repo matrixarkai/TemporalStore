@@ -358,30 +358,34 @@ fn recover_feature(root: PathBuf) {
         stats.last_sequence,
         engine.storage_recovery_report(1)
     );
-    let got: Vec<u64> = match engine
-        .execute(ExecuteRequest {
-            shard_id: 1,
-            command: Command::FeatureQuery {
-                key: "f".to_string(),
-                start_ms: 0,
-                end_ms: u64::MAX,
-                count: Some(100),
-            },
-        })
-        .response
-    {
-        CommandResponse::FeaturePoints { points } => {
-            points.iter().map(|p| p.timestamp_ms).collect()
-        }
-        other => {
-            eprintln!("unexpected feature query response: {other:?}");
-            std::process::exit(3);
-        }
+    let response = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::FeatureQuery {
+            key: "f".to_string(),
+            start_ms: 0,
+            end_ms: u64::MAX,
+            count: Some(100),
+        },
+    });
+    if !response.status.ok {
+        eprintln!(
+            "feature query refused: code={} message={}",
+            response.status.code, response.status.message,
+        );
+        std::process::exit(3);
+    }
+    let CommandResponse::FeaturePoints { points } = response.response else {
+        eprintln!("unexpected feature query response: {:?}", response.response);
+        std::process::exit(3);
     };
-    let expected = vec![30u64, 40, 50];
-    let ok = got == expected;
+    let got: Vec<u64> = points.iter().map(|point| point.timestamp_ms).collect();
+    let expected = [30, 40, 50];
+    let expected_values = [3, 4, 5];
+    let values_ok = points.len() == expected_values.len()
+        && points.iter().zip(expected_values).all(|(point, value)| point.value == [value]);
+    let ok = got == expected && values_ok;
     println!(
-        "{{\"feature_timestamps\":{got:?},\"expected\":{expected:?},\"ok\":{ok}}}"
+        "{{\"feature_timestamps\":{got:?},\"expected\":{expected:?},\"values_ok\":{values_ok},\"ok\":{ok}}}"
     );
     if !ok {
         std::process::exit(2);
