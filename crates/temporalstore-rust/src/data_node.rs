@@ -2463,6 +2463,18 @@ struct DataNodeRuntimeInner {
     queue: Mutex<RuntimeQueues>,
     queue_signal: Condvar,
     jobs: Mutex<HashMap<u64, DataNodeTaskStatus>>,
+    /// Notified whenever ANY job is marked finished (the `jobs` insert in `worker_loop`).
+    /// Measurement-only for now: `submit_and_wait` is the only reader, and nothing on the
+    /// production `execute`/`execute_checked`/`batch_execute` path calls it.
+    job_signal: Condvar,
+    /// `runtime_queue_worker_pinning_enabled()`, read once at construction -- NOT re-checked on
+    /// every `submit()` call. The generic `submit` path is the single choke point for every
+    /// queued op (Load/Dump/Compact/Gc/StorageManager/Execute/CheckedExecute), including the hot
+    /// loops several stress/corpus integration tests drive through it; a `std::env::var` lookup
+    /// on every call there was cheap enough in isolation but measurably slowed those loops down,
+    /// tripping their own timing-sensitive assertions. `worker_loop` already reads the flag once
+    /// per worker thread the same way; this mirrors that for the push side.
+    pinned_submit: bool,
     canceled: Mutex<BTreeSet<u64>>,
     stats: Mutex<MutableRuntimeStats>,
     meta_heartbeat: Mutex<DataNodeMetaHeartbeatReport>,
@@ -2694,6 +2706,19 @@ impl TaskRequest {
     }
 }
 
+/// `TS_RUNTIME_QUEUE_WORKER_PINNING`: off by default. With this unset, `worker_loop` calls
+/// `pop_ready` exactly as before -- any worker may take any ready shard's task, and a push wakes
+/// one waiting worker (`notify_one`), since any of them can service it. Set to `1` to opt in: each
+/// worker then only ever takes shards mapping to its own index (`shard_id % worker_threads`), and
+/// a push must wake every worker (`notify_all`), since only one of them is the right one for a
+/// given shard and `notify_one` could wake a worker that has nothing for itself, leaving the task
+/// unserved until some other, unrelated push happens to wake the right worker.
+pub(crate) fn runtime_queue_worker_pinning_enabled() -> bool {
+    std::env::var("TS_RUNTIME_QUEUE_WORKER_PINNING")
+        .ok()
+        .is_some_and(|value| value.trim() == "1")
+}
+
 impl RuntimeQueues {
     fn push(&mut self, task: QueuedTask) {
         let shard_id = task.request.shard_id();
@@ -2762,6 +2787,50 @@ impl RuntimeQueues {
             return Some(task);
         }
         None
+    }
+
+    /// `pop_ready`, but only a shard whose id maps to `worker_index` (`shard_id % worker_count`)
+    /// is eligible -- the production counterpart of the validated prototype in
+    /// `feat/runtime-queues-worker-pinning-prototype`. A non-matching ready shard is left in
+    /// place for its own worker, found by scanning for the first match rather than `pop_front`,
+    /// since skipping a non-matching entry must not remove it from the queue.
+    fn pop_ready_for_worker(&mut self, worker_index: usize, worker_count: usize) -> Option<QueuedTask> {
+        if let Some(task) = self.pop_from_ready_queue_for_worker(TaskPriority::Foreground, worker_index, worker_count) {
+            return Some(task);
+        }
+        self.pop_from_ready_queue_for_worker(TaskPriority::Background, worker_index, worker_count)
+    }
+
+    fn pop_from_ready_queue_for_worker(
+        &mut self, priority: TaskPriority, worker_index: usize, worker_count: usize,
+    ) -> Option<QueuedTask> {
+        let ready = match priority {
+            TaskPriority::Foreground => &mut self.ready_shards,
+            TaskPriority::Background => &mut self.ready_background_shards,
+        };
+        let position = ready.iter().position(|shard_id| {
+            (*shard_id as usize) % worker_count.max(1) == worker_index
+                && !self.running_shards.contains(shard_id)
+        })?;
+        let shard_id = *ready.get(position)?;
+        let Some(queue) = self.by_shard.get_mut(&shard_id) else {
+            ready.remove(position);
+            return None;
+        };
+        let task = match priority {
+            TaskPriority::Foreground => queue.foreground.pop_front(),
+            TaskPriority::Background => queue.background.pop_front(),
+        };
+        let Some(task) = task else {
+            return None;
+        };
+        ready.remove(position);
+        self.queued_total = self.queued_total.saturating_sub(1);
+        if priority == TaskPriority::Background {
+            self.background_queued_total = self.background_queued_total.saturating_sub(1);
+        }
+        self.running_shards.insert(shard_id);
+        Some(task)
     }
 
     /// Hands the shard's slot to work run off the worker pool (a scheduled maintenance round).
@@ -2869,6 +2938,8 @@ impl DataNodeRuntime {
             queue: Mutex::default(),
             queue_signal: Condvar::new(),
             jobs: Mutex::default(),
+            job_signal: Condvar::new(),
+            pinned_submit: runtime_queue_worker_pinning_enabled(),
             canceled: Mutex::default(),
             stats: Mutex::default(),
             meta_heartbeat: Mutex::default(),
@@ -2889,9 +2960,10 @@ impl DataNodeRuntime {
             shard_leadership: std::sync::OnceLock::new(),
         });
         restore_lifecycle_snapshot_from_path_inner(&inner);
-        for _ in 0..inner.options.worker_threads {
+        let worker_threads = inner.options.worker_threads.max(1);
+        for worker_index in 0..worker_threads {
             let worker = Arc::clone(&inner);
-            thread::spawn(move || worker_loop(worker));
+            thread::spawn(move || worker_loop(worker, worker_index, worker_threads));
         }
         Self { inner }
     }
@@ -3027,6 +3099,8 @@ impl DataNodeRuntime {
             queue: Mutex::default(),
             queue_signal: Condvar::new(),
             jobs: Mutex::default(),
+            job_signal: Condvar::new(),
+            pinned_submit: runtime_queue_worker_pinning_enabled(),
             canceled: Mutex::default(),
             stats: Mutex::default(),
             meta_heartbeat: Mutex::default(),
@@ -3743,6 +3817,36 @@ impl DataNodeRuntime {
         )
     }
 
+    /// MEASUREMENT ONLY -- not called from `execute`/`execute_checked`/`batch_execute`, which
+    /// still call the engine directly as before. Submits through the SAME `RuntimeQueues` path
+    /// as `submit_execute` (so it benefits from worker pinning when
+    /// `TS_RUNTIME_QUEUE_WORKER_PINNING=1`), then blocks the calling thread until that exact job
+    /// finishes, polling nothing -- `job_signal` wakes this wait the moment `worker_loop` inserts
+    /// the finished status. Exists to measure the added latency of a queue round trip against a
+    /// direct `execute()` call, before anyone decides whether to route the real path through it.
+    pub fn submit_execute_and_wait(&self, request: ExecuteRequest, controller: RequestController) -> ExecuteResponse {
+        let submitted = self.submit_execute(request, controller);
+        if !submitted.status.ok {
+            return ExecuteResponse { status: submitted.status, response: CommandResponse::Empty };
+        }
+        let job_id = submitted.job_id;
+        let mut jobs = self.inner.jobs.lock().expect("data node jobs lock poisoned");
+        loop {
+            if let Some(status) = jobs.get(&job_id) {
+                if status.finished_at_ms.is_some() {
+                    return match status.output.clone() {
+                        Some(DataNodeTaskOutput::Execute(response)) => response,
+                        _ => ExecuteResponse {
+                            status: Status::error("internal_error", "submit_execute_and_wait job finished with no Execute output"),
+                            response: CommandResponse::Empty,
+                        },
+                    };
+                }
+            }
+            jobs = self.inner.job_signal.wait(jobs).expect("data node jobs lock poisoned");
+        }
+    }
+
     pub fn submit_checked_execute(
         &self,
         request: CheckedExecuteRequest,
@@ -3985,7 +4089,17 @@ impl DataNodeRuntime {
                 submitted_at_ms,
                 request,
             });
-            self.inner.queue_signal.notify_one();
+            // With pinning on, only one worker can take this exact shard's task: `notify_one`
+            // could wake a different, idle worker that finds nothing for itself and goes back to
+            // sleep, leaving this task unserved until an unrelated push happens to wake the right
+            // one. Unpinned, any worker can take it, so waking just one is enough. Reads the
+            // per-instance cached flag, not the env var, on every call -- this is the generic
+            // choke point for every queued op, including the hot loops some stress tests drive.
+            if self.inner.pinned_submit {
+                self.inner.queue_signal.notify_all();
+            } else {
+                self.inner.queue_signal.notify_one();
+            }
         }
 
         self.inner
