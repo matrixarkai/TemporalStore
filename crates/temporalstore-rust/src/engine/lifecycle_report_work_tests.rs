@@ -491,26 +491,43 @@ fn a_reload_after_the_index_collection_reads_what_it_read_before() {
         let before = read_all(&engine);
         let log_before = engine.index_log_store.log_len_bytes(1);
         let request = StorageLifecycleRequest { shard_id: 1, ..Default::default() };
-        let mut log_after = log_before;
+        // The collection is bounded: a round starts a prefix cut and each resume advances it until
+        // the pieces below the floor are unlinked, as the tick does. A round that leaves buckets
+        // pinning the log re-records them, so the log's byte length is not the measure of what was
+        // given back -- the records the collection reports removing are.
+        use crate::index_log::{ActiveValidationStep, CatalogPrefixStep};
+        let mut removed = 0usize;
         for _ in 0..64 {
             crate::engine::with_periodic_index_gc_bytes_threshold_for_test(0, || {
                 engine.apply_periodic_index_gc(request.clone(), None, 200)
             });
-            log_after = engine.index_log_store.log_len_bytes(1);
-            if log_after < log_before {
+            for _ in 0..1024 {
+                if !engine.periodic_index_prefix_pending(1) {
+                    break;
+                }
+                match engine.resume_periodic_index_prefix(1, 200, &[], &[]).unwrap() {
+                    Some(CatalogPrefixStep::Active(ActiveValidationStep::Complete { report, .. }))
+                    | Some(CatalogPrefixStep::Removed(report)) => removed += report.records_removed,
+                    _ => {}
+                }
+            }
+            if removed > 0 {
                 break;
             }
         }
-        // CONTROL: the collection really gave pieces back, or the comparison below proves nothing.
-        assert!(log_after < log_before, "the collection removed nothing: {log_before} B before and after");
+        // CONTROL: the collection really gave records back, or the comparison below proves nothing.
+        assert!(removed > 0, "the collection removed nothing from a log of {log_before} B");
+        let log_after = engine.index_log_store.log_len_bytes(1);
         (before, read_all(&engine), log_after)
     };
     assert_eq!(after_collection, before, "the collection changed what the live store reads");
     let reopened = open(dir.path());
-    assert_eq!(
-        reopened.index_log_store.log_len_bytes(1),
-        log_after,
-        "the reload did not start from the collected log"
+    // A reopen may append a small record of its own; what it must not do is bring back the pieces the
+    // collection unlinked, which are tens of kilobytes.
+    let reopened_len = reopened.index_log_store.log_len_bytes(1);
+    assert!(
+        reopened_len.abs_diff(log_after) <= 1024,
+        "the reload did not start from the collected log: {reopened_len} B after reopening, {log_after} B after the collection"
     );
     assert_eq!(read_all(&reopened), before, "a reload after the collection reads something else");
 }

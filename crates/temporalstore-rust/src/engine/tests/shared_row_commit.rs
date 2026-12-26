@@ -69,8 +69,8 @@ fn request(prefix: &str) -> BatchHashTimestampSetRequest {
 fn apply(engine: &TemporalEngine, prefix: &str, borrowed: bool) -> BatchConditionalWriteResponse {
     let request = request(prefix);
     if borrowed {
-        let body = rmp_serde::to_vec_named(&request).unwrap();
-        let request = rmp_serde::from_slice(&body).unwrap();
+        let body = crate::serde_pb::to_vec(&request).unwrap();
+        let request = crate::serde_pb::from_slice(&body).unwrap();
         engine.batch_execute_borrowed_hash_rows(request).0
     } else {
         engine.batch_execute_packed_hash_rows(request).0

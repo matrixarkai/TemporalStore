@@ -4498,7 +4498,7 @@ pub(crate) fn visibility_publish_index_flush_interval_from_env() -> u64 {
 /// the cost of the step is one replay for each existing store, spent deliberately.
 ///
 /// `SHARD_INDEX_FORMAT_VERSION` 26 and below is what every paragraph below describes.
-pub(super) const SHARD_INDEX_FORMAT_VERSION: u32 = 35;
+pub(super) const SHARD_INDEX_FORMAT_VERSION: u32 = 36;
 
 /// Whether `key`, or one of the control-state family keys the ordinary read would also drop with
 /// it, has a deadline that lapsed. The same three families `remove_if_expired_with` examines, asked
@@ -5057,33 +5057,32 @@ fn serialize_index(shard: &ShardState) -> Vec<u8> {
 /// Container magic of a served index. Bytes that do not start with it are not a served index.
 const INDEX_CONTAINER_MAGIC: &[u8] = b"TSIDX\x01";
 
-/// Payload codec ids inside the container. Id 1 was the struct's JSON, compressed; nothing writes it
-/// and nothing reads it, so it is not named here and the reader refuses it like any unknown id.
+/// Payload codec ids inside the container. Ids 1 and 2 were the struct's JSON and its MessagePack;
+/// nothing writes either and the reader refuses both like any unknown id.
 ///
-/// The struct's own serde model in a binary encoding, then compressed.
+/// The struct's own serde model written as a protobuf-wire document (`crate::serde_pb`), then
+/// compressed.
 ///
-/// Two decisions are baked in here, and measurement forced both.
-///
-/// NOT a hand-written protobuf schema. The served index IS a `ShardState` and has to round-trip
-/// one exactly. A schema mirroring its ~26 fields and their nested maps is a second definition of
-/// the same type, and the two drifting apart fails SILENTLY -- a field added here and forgotten
+/// NOT a hand-written message per type. The served index IS a `ShardState` and has to round-trip
+/// one exactly. A schema mirroring its fields and their nested maps is a second definition of the
+/// same type, and the two drifting apart fails SILENTLY -- a field added here and forgotten
 /// there simply disappears from the durable image, and the loss surfaces as missing data after a
 /// reload. Riding the existing derives means a new field participates because it exists, not
-/// because someone remembered to add it in two places.
+/// because someone remembered to add it in two places. The document is still protobuf on the
+/// wire; it is the data model that is generic, not the encoding.
 ///
-/// NOT a field-ORDER encoding either, which is what an earlier attempt at this used. These structs
-/// lean on `#[serde(skip_serializing_if)]` and `#[serde(default)]` -- `BlockAddress` alone skips
-/// six optional fields -- so the writer omits fields that a positional decoder still expects and
-/// the stream slides out of alignment. Tried directly here: the round-trip fails with "tag for
-/// enum is not valid, found 9". A self-describing encoding (field names, struct-as-map) keeps
-/// exactly the semantics JSON had, which is the only way those attributes stay honest.
-const INDEX_CODEC_ZSTD_MSGPACK: u8 = 2;
+/// And NOT a field-ORDER encoding. These structs lean on `#[serde(skip_serializing_if)]` and
+/// `#[serde(default)]` -- `BlockAddress` alone skips six optional fields -- so a writer that omits
+/// fields leaves a positional decoder out of alignment. A self-describing encoding (field names,
+/// struct-as-map) keeps exactly the semantics JSON had, which is the only way those attributes
+/// stay honest.
+const INDEX_CODEC_ZSTD_DOCUMENT: u8 = 5;
 
 // Reader-first: the stock encoder still emits codec 2 and the existing version.
 #[cfg(test)]
 const INDEX_CODEC_WAL_PLACEMENT_COLUMNS: u8 = 4;
 #[cfg(test)]
-const INDEX_WAL_PLACEMENT_COLUMNS_VERSION: u32 = 36;
+const INDEX_WAL_PLACEMENT_COLUMNS_VERSION: u32 = 37;
 
 /// Binary payloads carry the struct version they were written from, big-endian, right after the
 /// codec id. A name-free encoding read against a different struct does not fail, it MIS-READS --
@@ -5117,21 +5116,20 @@ pub(crate) fn bytes_look_like_served_index(bytes: &[u8]) -> bool {
     bytes.starts_with(INDEX_CONTAINER_MAGIC)
 }
 
-/// Encode a shard with the container's binary payload: the serde model as a binary map,
+/// Encode a shard with the container's payload: the serde model as a protobuf-wire document,
 /// compressed, behind the magic, the codec id and the struct version.
-fn encode_index_msgpack(shard: &ShardState) -> Option<Vec<u8>> {
+fn encode_index_document(shard: &ShardState) -> Option<Vec<u8>> {
     // struct-as-MAP, not struct-as-array: the array form is positional, and positional is what
     // mis-reads a struct that skipped an absent optional.
     let mut out = Vec::new();
     out.extend_from_slice(INDEX_CONTAINER_MAGIC);
-    out.push(INDEX_CODEC_ZSTD_MSGPACK);
+    out.push(INDEX_CODEC_ZSTD_DOCUMENT);
     out.extend_from_slice(&SHARD_INDEX_FORMAT_VERSION.to_be_bytes());
     // Bound the writer buffer instead of retaining the whole uncompressed index.
-    // Buffer the small Msgpack writes before they reach the compression stream.
+    // Buffer the small writes before they reach the compression stream.
     let encoder = zstd::stream::write::Encoder::new(out, INDEX_ZSTD_LEVEL).ok()?;
     let mut buffered = std::io::BufWriter::with_capacity(64 * 1024, encoder);
-    let mut serializer = rmp_serde::Serializer::new(&mut buffered).with_struct_map();
-    serde::Serialize::serialize(shard, &mut serializer).ok()?;
+    crate::serde_pb::to_writer(&mut buffered, shard).ok()?;
     buffered.into_inner().ok()?.finish().ok()
 }
 
@@ -5170,15 +5168,15 @@ fn encode_index_msgpack(shard: &ShardState) -> Option<Vec<u8>> {
 /// above are reachable now.
 ///
 /// Writing raw JSON was a switch until nothing selected it, and the setting that chose between the
-/// two payloads (`TS_INDEX_CODEC`) is gone: the payload is msgpack, and msgpack is the only payload
-/// `decode_index_bytes` reads. `encode_index_bytes_as_plain_json` keeps the raw-JSON shape reachable
+/// two payloads (`TS_INDEX_CODEC`) is gone: the payload is the protobuf-wire document, and it is the only
+/// payload `decode_index_bytes` reads. `encode_index_bytes_as_plain_json` keeps the raw-JSON shape reachable
 /// from tests, which is where the claim that the reader REFUSES it has to be proved.
 pub(super) fn encode_index_bytes(shard: &ShardState) -> Vec<u8> {
-    // MSGPACK ONLY, AND NO FALLBACK. There is no setting that selects another payload, and this
-    // does not fall through to JSON when the binary encode returns `None`: a `ShardState` that
-    // msgpack refuses and JSON accepts is not a shape any type in it can produce. No JSON write
+    // ONE DOCUMENT CODEC, AND NO FALLBACK. There is no setting that selects another payload, and this
+    // does not fall through to JSON when the document encode returns `None`: a `ShardState` that
+    // the document refuses and JSON accepts is not a shape any type in it can produce. No JSON write
     // is left in this file outside the test-only fixture producers.
-    encode_index_msgpack(shard).expect("shard index should serialize")
+    encode_index_document(shard).expect("shard index should serialize")
 }
 
 /// The served index container as a binary of ANOTHER struct version wrote it: this shard's msgpack
@@ -5219,17 +5217,14 @@ pub(super) fn encode_index_bytes_with_extra_field(
     }
     let mut extra = std::collections::BTreeMap::new();
     extra.insert(field.to_string(), value.clone());
-    let mut encoded = Vec::new();
-    let mut serializer = rmp_serde::Serializer::new(&mut encoded).with_struct_map();
-    serde::Serialize::serialize(&WithExtra { shard, extra }, &mut serializer)
-        .expect("the image serializes");
+    let encoded = crate::serde_pb::to_vec(&WithExtra { shard, extra }).expect("the image serializes");
     let payload = zstd::stream::encode_all(encoded.as_slice(), INDEX_ZSTD_LEVEL)
         .expect("the payload compresses");
     let mut out = Vec::with_capacity(
         payload.len() + INDEX_CONTAINER_MAGIC.len() + 1 + INDEX_BINARY_VERSION_BYTES,
     );
     out.extend_from_slice(INDEX_CONTAINER_MAGIC);
-    out.push(INDEX_CODEC_ZSTD_MSGPACK);
+    out.push(INDEX_CODEC_ZSTD_DOCUMENT);
     out.extend_from_slice(&version.to_be_bytes());
     out.extend_from_slice(&payload);
     out
@@ -5247,7 +5242,7 @@ pub(super) fn encode_index_bytes_as_plain_json(shard: &ShardState) -> Vec<u8> {
 
 /// The single place served-index bytes become a `ShardState`.
 ///
-/// Only the msgpack container is read. Raw JSON, and the compressed-JSON payload an older binary
+/// Only the document container is read. Raw JSON, and the compressed-JSON payload an older binary
 /// wrote, are refused like any unknown codec: nothing writes them, and a reader for a shape no
 /// writer produces is a door a stale image can walk through. Every decode site goes through here;
 /// the previous attempt at a binary index failed precisely because the decoders were scattered and
@@ -5287,7 +5282,7 @@ fn decode_index_bytes_inner(bytes: &[u8]) -> Result<ShardState, String> {
         .split_first()
         .ok_or_else(|| "served index container is truncated".to_string())?;
     match *codec {
-        INDEX_CODEC_ZSTD_MSGPACK => {
+        INDEX_CODEC_ZSTD_DOCUMENT => {
             if payload.len() < INDEX_BINARY_VERSION_BYTES {
                 return Err("served index binary payload is truncated".to_string());
             }
@@ -5297,9 +5292,7 @@ fn decode_index_bytes_inner(bytes: &[u8]) -> Result<ShardState, String> {
                     .try_into()
                     .map_err(|_| "served index version stamp is malformed".to_string())?,
             );
-            // Versions 32 and 34 use flat String maps. Version 33 uses the
-            // same ordered String rows as version 35, without source-range authority.
-            if !matches!(version, 32 | 33 | 34 | SHARD_INDEX_FORMAT_VERSION) {
+            if version != SHARD_INDEX_FORMAT_VERSION {
                 return Err(format!(
                     "served index was written from struct version {version}, this binary is {}",
                     SHARD_INDEX_FORMAT_VERSION
@@ -5313,7 +5306,7 @@ fn decode_index_bytes_inner(bytes: &[u8]) -> Result<ShardState, String> {
                 .map_err(|error| format!("served index payload did not decompress: {error}"))?;
             std::io::copy(&mut decoder, &mut decoded)
                 .map_err(|error| format!("served index payload did not decompress: {error}"))?;
-            let decoded_state = rmp_serde::from_slice::<ShardState>(&decoded);
+            let decoded_state = crate::serde_pb::from_slice::<ShardState>(&decoded);
             if decoded.capacity() <= MAX_RETAINED_INDEX_DECODE_BYTES {
                 decoded.clear();
                 if let Ok(mut buffer) = INDEX_DECODE_BUFFER.try_lock() {
@@ -5323,16 +5316,16 @@ fn decode_index_bytes_inner(bytes: &[u8]) -> Result<ShardState, String> {
                 }
             }
             let mut state = decoded_state.map_err(|error| error.to_string())?;
-            if matches!(version, 32 | 33) {
-                // Neither format can certify the source range for the full image.
-                state.source_owner_range = None;
-            }
             // Keep the covered WAL cut and physical image intact.
             state.index_format_version = SHARD_INDEX_FORMAT_VERSION;
             Ok(state)
         }
         #[cfg(test)]
         INDEX_CODEC_WAL_PLACEMENT_COLUMNS => decode_index_wal_placement_columns(payload),
+        1 | 2 => Err(format!(
+            "served index uses payload codec {}, a JSON or MessagePack image, which this binary does not read",
+            body[0]
+        )),
         other => Err(format!(
             "served index uses payload codec {other}, which this binary cannot read"
         )),
@@ -5346,7 +5339,7 @@ fn decode_index_wal_placement_columns(payload: &[u8]) -> Result<ShardState, Stri
     let decoded = zstd::stream::decode_all(body)
         .map_err(|error| format!("served index payload did not decompress: {error}"))?;
     let (columns, image) = wal_placement_columns::split_payload(&decoded).map_err(str::to_string)?;
-    let mut state = rmp_serde::from_slice::<ShardState>(image).map_err(|error| error.to_string())?;
+    let mut state = crate::serde_pb::from_slice::<ShardState>(image).map_err(|error| error.to_string())?;
     if !state.wal_resident_blocks.is_empty() {
         return Err("served index contains both legacy WAL placements and placement columns".to_string());
     }
@@ -5360,9 +5353,25 @@ fn decode_index_wal_placement_columns(payload: &[u8]) -> Result<ShardState, Stri
 mod owner_rows_checkpoint_tests {
     use super::*;
 
+    fn checkpoint() -> Vec<u8> {
+        use super::object_record::ObjectSlot;
+        use super::object_rows::ObjectRows;
+        use super::storage_bucket_internals::StoredModelKind;
+        let mut shard = ShardState::default();
+        shard.source_owner_range = Some((10, 20));
+        shard.applied_wal_sequence = Some(77);
+        let mut slot = ObjectSlot::default();
+        // The packed size class stores 91 bytes as 92.
+        slot.set_logical_size(91);
+        let key: state::ModelKey = std::sync::Arc::from("checkpoint-row");
+        shard.bucket_index.objects.insert(StoredModelKind::String,
+            ObjectRows::Flat(std::collections::BTreeMap::from([(key, slot)])));
+        encode_index_bytes(&shard)
+    }
+
     #[test]
     fn checkpoint_decode_proceeds_when_the_shared_buffer_is_busy() {
-        let bytes = legacy_map_checkpoint(34);
+        let bytes = checkpoint();
         let mut truncated = bytes.clone();
         let extra_frame = zstd::stream::encode_all(b"trailing data".as_slice(), 1).unwrap();
         truncated.extend_from_slice(&extra_frame[..extra_frame.len() - 1]);
@@ -5380,173 +5389,51 @@ mod owner_rows_checkpoint_tests {
         });
     }
 
-    fn legacy_map_checkpoint(version: u32) -> Vec<u8> {
-        use super::object_record::ObjectSlot;
-        use super::object_rows::ObjectRows;
-        use super::storage_bucket_internals::StoredModelKind;
-        let mut shard = ShardState::default();
-        shard.index_format_version = version;
-        shard.source_owner_range = Some((10, 20));
-        shard.applied_wal_sequence = Some(77);
-        let mut slot = ObjectSlot::default();
-        // The packed size class stores 91 bytes as 92.
-        slot.set_logical_size(91);
-        let key: state::ModelKey = std::sync::Arc::from("legacy-checkpoint-row");
-        shard.bucket_index.objects.insert(StoredModelKind::String,
-            ObjectRows::Flat(std::collections::BTreeMap::from([(key, slot)])));
-        // Encode the legacy map schema, not a restamped owner-row tuple.
-        let payload = rmp_serde::to_vec_named(&shard).unwrap();
-        let mut bytes = INDEX_CONTAINER_MAGIC.to_vec();
-        bytes.push(INDEX_CODEC_ZSTD_MSGPACK);
-        bytes.extend_from_slice(&version.to_be_bytes());
-        bytes.extend(zstd::stream::encode_all(payload.as_slice(), INDEX_ZSTD_LEVEL).unwrap());
-        bytes
-    }
-
     #[test]
-    fn legacy_map_checkpoint_preserves_its_cut_and_unresolved_filing() {
-        let bytes = legacy_map_checkpoint(32);
-        let decoded = decode_index_bytes_inner(&bytes).unwrap();
+    fn a_checkpoint_keeps_its_cut_its_rows_and_its_owner_range() {
+        let decoded = decode_index_bytes_inner(&checkpoint()).unwrap();
         assert_eq!(decoded.index_format_version, SHARD_INDEX_FORMAT_VERSION);
         assert_eq!(decoded.applied_wal_sequence, Some(77));
-        assert_eq!(decoded.string_row("legacy-checkpoint-row").unwrap().logical_size(), Some(92));
-        assert!(decoded.strings().selected_strings(0).is_none());
-        let current = encode_index_bytes(&decoded);
+        assert_eq!(decoded.source_owner_range, Some((10, 20)));
+        assert_eq!(decoded.string_row("checkpoint-row").unwrap().logical_size(), Some(92));
+        let again = encode_index_bytes(&decoded);
         let offset = INDEX_CONTAINER_MAGIC.len() + 1;
-        assert_eq!(&current[offset..offset + 4], &SHARD_INDEX_FORMAT_VERSION.to_be_bytes());
-        assert_eq!(decode_index_bytes_inner(&current).unwrap().applied_wal_sequence, Some(77));
+        assert_eq!(&again[offset..offset + 4], &SHARD_INDEX_FORMAT_VERSION.to_be_bytes());
+        assert_eq!(decode_index_bytes_inner(&again).unwrap().applied_wal_sequence, Some(77));
     }
 
     #[test]
-    fn legacy_string_upgrade_preserves_only_authenticated_owner_range() {
-        let converted_v32 = decode_index_bytes_inner(&legacy_map_checkpoint(32)).unwrap();
-        assert_eq!(converted_v32.source_owner_range, None);
-        let mut converted_v34 = decode_index_bytes_inner(&legacy_map_checkpoint(34)).unwrap();
-        assert_eq!(converted_v34.applied_wal_sequence, Some(77));
-        assert_eq!(converted_v34.source_owner_range, Some((10, 20)));
-        converted_v34.set_routing_range(10, 20);
-        assert_eq!(converted_v34.source_owner_range, Some((10, 20)));
-        converted_v34.set_routing_range(11, 20);
-        assert_eq!(converted_v34.source_owner_range, None);
-    }
-
-    // The named map written by the released v33 ShardState encoder. This fixture
-    // writes predecessor fields directly, using the shared v1 String row codec
-    // and the predecessor's compact WAL coordinates.
-    fn released_v33_checkpoint(
-        shard: &ShardState,
-        unexpected_source_range: Option<(u32, u32)>,
-    ) -> Vec<u8> {
-        #[derive(serde::Serialize)]
-        struct ServedIndexV33<'a> {
-            index_format_version: u32,
-            wal_resident_blocks: BTreeMap<u64, (u64, u64)>,
-            #[serde(serialize_with = "state::side_table_serde::serialize")]
-            side_tables: &'a HashMap<SideTable, SideTableData>,
-            #[serde(serialize_with = "seen_index_serde::serialize")]
-            seen: &'a HashMap<ModelKey, SeenSet>,
-            buckets: &'a HashMap<ModelKey, (f64, u64)>,
-            object_block_layouts: &'a object_record::BlockLayoutStore,
-            control_state_changes: &'a HashMap<ModelKey, BTreeMap<u64, hll::DistinctBucket>>,
-            control_state_selection: &'a HashMap<ModelKey, ControlStateSelectionValue>,
-            context_event_timeline: &'a HashMap<ModelKey, BTreeMap<u64, u64>>,
-            slot_index: &'a CoreIndex,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            applied_wal_sequence: Option<u64>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            file_restore_frontier: Option<(String, u64)>,
-            captured_relocation_sequence: u64,
-            // Populated only by the hostile-field control. The v33 writer omitted it.
-            #[serde(rename = "source_owner_range", skip_serializing_if = "Option::is_none")]
-            unexpected_source_range: Option<(u32, u32)>,
-        }
-
-        let predecessor = ServedIndexV33 {
-            index_format_version: 33,
-            wal_resident_blocks: shard
-                .wal_resident_blocks
-                .iter()
-                .map(|(&id, block)| (id, (block.log_id, block.sequence)))
-                .collect(),
-            side_tables: &shard.side_tables,
-            seen: &shard.seen,
-            buckets: &shard.buckets,
-            object_block_layouts: &shard.object_block_layouts,
-            control_state_changes: &shard.control_state_changes,
-            control_state_selection: &shard.control_state_selection,
-            context_event_timeline: &shard.context_event_timeline,
-            slot_index: &shard.bucket_index,
-            applied_wal_sequence: shard.applied_wal_sequence,
-            file_restore_frontier: shard.file_restore_frontier.clone(),
-            captured_relocation_sequence: shard.captured_relocation_sequence,
-            unexpected_source_range,
-        };
-        let payload = rmp_serde::to_vec_named(&predecessor).unwrap();
-        let mut bytes = INDEX_CONTAINER_MAGIC.to_vec();
-        bytes.push(INDEX_CODEC_ZSTD_MSGPACK);
-        bytes.extend_from_slice(&33_u32.to_be_bytes());
-        bytes.extend(zstd::stream::encode_all(payload.as_slice(), INDEX_ZSTD_LEVEL).unwrap());
-        bytes
-    }
-
-    #[test]
-    fn released_v33_checkpoint_preserves_filing_and_coordinates_without_source_authority() {
-        let mut shard = ShardState::default();
-        shard.set_routing_range(10, 20);
-        let key: ModelKey = Arc::from("filed-v33-string");
-        let address = ElementEntry::from_parts(3, 128, 64, Some(11), None);
-        let mut slot = object_record::ObjectSlot::default();
-        slot.set_address(&address);
-        slot.set_logical_size(91);
-        let address = slot.address();
-        shard.strings_mut().insert(Arc::clone(&key), slot);
-        assert!(shard.strings_mut().file_string(&key, 17));
-        shard.expires_at_ms_mut().insert(Arc::clone(&key), 9_000);
-        shard.wal_resident_blocks.insert(11, WalResidentBlock {
-            log_id: 2_481,
-            sequence: 76,
-        });
-        shard.applied_wal_sequence = Some(77);
-        shard.file_restore_frontier = Some(("wal-0003".to_owned(), 73));
-        shard.captured_relocation_sequence = 102;
-
-        // File the String at 17 regardless of hash routing. A later target stamp
-        // cannot turn this per-row filing into full-image source authority.
-        for source_field in [None, Some((10, 20))] {
-            let bytes = released_v33_checkpoint(&shard, source_field);
-            let mut decoded = decode_index_bytes_inner(&bytes).unwrap();
-            assert_eq!(decoded.index_format_version, SHARD_INDEX_FORMAT_VERSION);
-            assert_eq!(decoded.source_owner_range, None);
-            assert_eq!(decoded.applied_wal_sequence, Some(77));
-            assert_eq!(decoded.file_restore_frontier, shard.file_restore_frontier);
-            assert_eq!(decoded.captured_relocation_sequence, 102);
-            assert_eq!(decoded.wal_resident_blocks, shard.wal_resident_blocks);
-            assert_eq!(decoded.expires_at_ms().get(&key), Some(&9_000));
-            let mut selected = decoded.strings().selected_strings(17).unwrap();
-            let (filed_key, slot) = selected.next().expect("the filed String survived");
-            assert_eq!(filed_key, &key);
-            assert_eq!(slot.address(), address);
-            assert_eq!(slot.logical_size(), Some(92));
-            assert!(selected.next().is_none());
-            drop(selected);
-
-            decoded.set_routing_range(10, 20);
-            assert_eq!(decoded.source_owner_range, None);
-            let current = encode_index_bytes(&decoded);
-            let decoded = decode_index_bytes_inner(&current).unwrap();
-            assert_eq!(decoded.source_owner_range, None);
-            assert_eq!(decoded.applied_wal_sequence, Some(77));
-            assert_eq!(decoded.strings().selected_strings(17).unwrap().count(), 1);
-        }
-    }
-
-    #[test]
-    fn owner_checkpoint_reader_still_refuses_unsupported_versions() {
-        for version in [0_u32, 31, u32::MAX] {
-            let mut bytes = legacy_map_checkpoint(32);
-            let offset = INDEX_CONTAINER_MAGIC.len() + 1;
+    fn the_reader_refuses_every_other_struct_version() {
+        let offset = INDEX_CONTAINER_MAGIC.len() + 1;
+        for version in [0_u32, 32, 33, 34, 35, SHARD_INDEX_FORMAT_VERSION + 1, u32::MAX] {
+            let mut bytes = checkpoint();
             bytes[offset..offset + 4].copy_from_slice(&version.to_be_bytes());
-            assert!(decode_index_bytes_inner(&bytes).unwrap_err().contains("struct version"));
+            assert!(
+                decode_index_bytes_inner(&bytes).unwrap_err().contains("struct version"),
+                "version {version}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_reader_names_a_json_or_message_pack_image_and_refuses_it() {
+        let mut bytes = checkpoint();
+        let at = INDEX_CONTAINER_MAGIC.len();
+        for codec in [1_u8, 2] {
+            bytes[at] = codec;
+            let error = decode_index_bytes_inner(&bytes).unwrap_err();
+            assert!(error.contains("JSON or MessagePack"), "{error}");
+        }
+        bytes[at] = 99;
+        assert!(decode_index_bytes_inner(&bytes).unwrap_err().contains("cannot read"));
+    }
+
+    #[test]
+    fn every_truncation_of_a_checkpoint_is_refused() {
+        let bytes = checkpoint();
+        // DENOMINATOR FIRST: every strict prefix.
+        for end in 0..bytes.len() {
+            assert!(decode_index_bytes_inner(&bytes[..end]).is_err(), "prefix {end}");
         }
     }
 }

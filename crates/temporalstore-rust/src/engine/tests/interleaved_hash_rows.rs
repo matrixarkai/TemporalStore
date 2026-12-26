@@ -53,12 +53,12 @@ fn body(rows: usize, width: usize) -> Vec<u8> {
             })
             .collect(),
     };
-    rmp_serde::to_vec_named(&request).unwrap()
+    crate::serde_pb::to_vec(&request).unwrap()
 }
 
 fn apply(engine: &TemporalEngine, body: &[u8]) -> BatchConditionalWriteResponse {
     engine
-        .batch_execute_interleaved_hash_rows(rmp_serde::from_slice(body).unwrap(), || Ok(()))
+        .batch_execute_interleaved_hash_rows(crate::serde_pb::from_slice(body).unwrap(), || Ok(()))
         .0
 }
 
@@ -157,7 +157,7 @@ fn interleaved_lifecycle_rejection_still_commits_the_appended_prefix() {
     let mut slices = 0;
     let body = body(130, 48);
     let result = engine
-        .batch_execute_interleaved_hash_rows(rmp_serde::from_slice(&body).unwrap(), || {
+        .batch_execute_interleaved_hash_rows(crate::serde_pb::from_slice(&body).unwrap(), || {
             slices += 1;
             if slices == 2 {
                 Err(Status::error("lifecycle_write_blocked", "injected unload"))
@@ -257,7 +257,7 @@ fn original_atomic_route_keeps_one_record_for_a_large_batch() {
     let engine = open(dir.path(), false);
     let body = body(130, 48);
     let result = engine
-        .batch_execute_borrowed_hash_rows(rmp_serde::from_slice(&body).unwrap())
+        .batch_execute_borrowed_hash_rows(crate::serde_pb::from_slice(&body).unwrap())
         .0;
     assert!(result.status.ok && result.errors.is_empty());
     assert_eq!(result.applied, 130);

@@ -675,17 +675,10 @@ fn a_captured_series_is_written_in_the_bytes_the_value_was() {
                 "{name} / {extra_name}: the JSON text differs"
             );
             assert_eq!(
-                rmp_serde::to_vec(&old).unwrap(),
-                rmp_serde::to_vec(&new).unwrap(),
+                crate::serde_pb::to_vec(&old).unwrap(),
+                crate::serde_pb::to_vec(&new).unwrap(),
                 "{name} / {extra_name}: the msgpack differs"
             );
-            let mut named = Vec::new();
-            let mut ser = rmp_serde::Serializer::new(&mut named).with_struct_map();
-            serde::Serialize::serialize(&new, &mut ser).unwrap();
-            let mut named_old = Vec::new();
-            let mut ser = rmp_serde::Serializer::new(&mut named_old).with_struct_map();
-            serde::Serialize::serialize(&old, &mut ser).unwrap();
-            assert_eq!(named_old, named, "{name} / {extra_name}: the named msgpack differs");
             assert_eq!(new.to_value(), old, "{name} / {extra_name}");
             compared += 1;
         }
