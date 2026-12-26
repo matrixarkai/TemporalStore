@@ -381,6 +381,26 @@ pub(super) fn decode_block_record_view<'a>(
     record: &'a [u8],
     address: &ElementEntry,
 ) -> Result<DecodedBlockRecord<Cow<'a, [u8]>>, BlockStoreError> {
+    let header = validate_block_record_extent(record, address)?;
+    let stored = &record[header.header_len..];
+    let payload = match header.compression {
+        BlockRecordCompression::None => Cow::Borrowed(stored),
+        BlockRecordCompression::Zstd => {
+            Cow::Owned(decode_block_record_payload(stored, &header, address)?)
+        }
+    };
+    verify_block_record_checksum(&payload, &header.checksum, address)?;
+    Ok(DecodedBlockRecord {
+        payload,
+        logical_len: header.payload_len,
+        compression: header.compression,
+    })
+}
+
+fn validate_block_record_extent(
+    record: &[u8],
+    address: &ElementEntry,
+) -> Result<BlockRecordHeader, BlockStoreError> {
     // Every writer frames its records, so an address that reaches bytes without the record magic
     // has reached damage -- a zeroed or overwritten slab -- and the read must fail. Returning
     // those bytes as an unframed payload handed a zeroed slab's contents back as a clean value.
@@ -453,14 +473,64 @@ pub(super) fn decode_block_record_view<'a>(
             "payload length mismatch".to_string(),
         ));
     }
+    Ok(header)
+}
+
+pub(super) fn decode_string_range(
+    record: &[u8],
+    address: &ElementEntry,
+    start: i64,
+    end: i64,
+) -> Result<DecodedBlockRecord, BlockStoreError> {
+    let header = validate_block_record_extent(record, address)?;
     let stored = &record[header.header_len..];
+    let (from, to) = crate::redis::normalize_range(start, end, header.payload_len);
     let payload = match header.compression {
-        BlockRecordCompression::None => Cow::Borrowed(stored),
+        BlockRecordCompression::None => {
+            verify_block_record_checksum(stored, &header.checksum, address)?;
+            stored[from..to].to_vec()
+        }
+        BlockRecordCompression::Zstd if to - from >= header.payload_len / 2 => {
+            let mut payload = decode_block_record_payload(stored, &header, address)?;
+            verify_block_record_checksum(&payload, &header.checksum, address)?;
+            payload.copy_within(from..to, 0);
+            payload.truncate(to - from);
+            payload
+        }
         BlockRecordCompression::Zstd => {
-            Cow::Owned(decode_block_record_payload(stored, &header, address)?)
+            let frame = &stored[4..]; // The header parser validated the size prefix.
+            let decompress_error = |error| {
+                corrupt_block_envelope(address, format!("zstd decompression failed: {error}"))
+            };
+            let mut decoder = zstd::stream::read::Decoder::with_buffer(frame).map_err(decompress_error)?;
+            let mut chunk = [0u8; 8192];
+            let mut position = 0usize;
+            let mut crc = 0;
+            let mut range = Vec::new();
+            loop {
+                let read = decoder.read(&mut chunk).map_err(decompress_error)?;
+                if read == 0 {
+                    break;
+                }
+                let next = position.saturating_add(read);
+                if next > header.payload_len {
+                    return Err(corrupt_block_envelope(address, "decompressed length exceeds the record header"));
+                }
+                crc = crate::checksum::crc32c_update(crc, &chunk[..read]);
+                let overlap_start = from.max(position);
+                let overlap_end = to.min(next);
+                if overlap_start < overlap_end {
+                    range.extend_from_slice(&chunk[overlap_start - position..overlap_end - position]);
+                }
+                position = next;
+            }
+            if position != header.payload_len {
+                return Err(corrupt_block_envelope(address, "decompressed length differs from the record header"));
+            }
+            verify_block_record_crc(crc, &header.checksum, address)?;
+            range
         }
     };
-    verify_block_record_checksum(&payload, &header.checksum, address)?;
     Ok(DecodedBlockRecord {
         payload,
         logical_len: header.payload_len,
@@ -747,8 +817,15 @@ fn verify_block_record_checksum(
     expected_checksum: &[u8; BLOCK_RECORD_CHECKSUM_LEN],
     address: &ElementEntry,
 ) -> Result<(), BlockStoreError> {
+    verify_block_record_crc(crate::checksum::crc32c(payload), expected_checksum, address)
+}
+
+fn verify_block_record_crc(
+    actual: u32,
+    expected_checksum: &[u8; BLOCK_RECORD_CHECKSUM_LEN],
+    address: &ElementEntry,
+) -> Result<(), BlockStoreError> {
     let stored = u32::from_le_bytes(*expected_checksum);
-    let actual = crate::checksum::crc32c(payload);
     if stored == actual {
         return Ok(());
     }
@@ -1334,6 +1411,27 @@ mod block_record_format_tests {
         );
         let decoded = decode_block_record(&encoded.bytes, &address()).expect("decode");
         assert_eq!(decoded.payload, payload);
+    }
+
+    #[test]
+    fn compressed_string_range_checks_bytes_after_the_slice() {
+        let mut payload = vec![b'x'; 32 * 1024];
+        let first = encode_block_record(&payload, 9, None, None, BlockStoreOptions::default())
+            .expect("encode");
+        assert_eq!(first.compression, BlockRecordCompression::Zstd);
+        let range = decode_string_range(&first.bytes, &address(), -8200, -8185).expect("range");
+        assert_eq!(range.payload, vec![b'x'; 16]);
+
+        *payload.last_mut().unwrap() = b'y';
+        let mut changed = encode_block_record(&payload, 9, None, None, BlockStoreOptions::default())
+            .expect("encode changed payload");
+        assert_eq!(changed.compression, BlockRecordCompression::Zstd);
+        let checksum = BLOCK_RECORD_CHECKSUM_OFFSET
+            ..BLOCK_RECORD_CHECKSUM_OFFSET + BLOCK_RECORD_CHECKSUM_LEN;
+        changed.bytes[checksum.clone()].copy_from_slice(&first.bytes[checksum]);
+        let error = decode_string_range(&changed.bytes, &address(), 0, 15)
+            .expect_err("a checksum mismatch beyond the selected range must fail");
+        assert!(matches!(error, BlockStoreError::ChecksumMismatch { .. }));
     }
 
     /// THE RECORD HEADER CARRIES NEITHER IDENTITY IT IS HANDED, and that is what makes one of the
