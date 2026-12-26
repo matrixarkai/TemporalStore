@@ -1,0 +1,12 @@
+{
+  "name": "tally",
+  "kind": "record",
+  "routes": [
+    {
+      "path": "/add",
+      "key": "name",
+      "args": {},
+      "ops": [{"op": "increment", "amount": 1}]
+    }
+  ]
+}
