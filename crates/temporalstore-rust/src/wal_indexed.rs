@@ -351,6 +351,16 @@ fn encode_packed_values(
     // to 25 bytes per frame and 20 per block including their message envelopes.
     let directory_headroom = 64 + blocks * 48;
     let frames_at = crate::log_framing::MAX_BINARY_HEADER_BYTES + 1 + directory_headroom;
+    // A cold buffer otherwise grows once per few blocks and can move the
+    // packed prefix each time. The worst-case packed value is five bytes
+    // per pair of words. Keep the existing per-block capacity check for
+    // the encoded header and for outliers.
+    if parts.len >= 8 * 1024 * 1024 {
+        let capacity = frames_at + parts.len + parts.len / 4;
+        if out.capacity() < capacity {
+            out.reserve_exact(capacity - out.len());
+        }
+    }
     out.resize(frames_at, 0);
     let mut directory = Directory {
         version: 2,
