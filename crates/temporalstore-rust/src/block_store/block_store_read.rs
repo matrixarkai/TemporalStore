@@ -57,6 +57,34 @@ impl BlockStore {
         self.read_block_with_cache_key(cache, key, address, || self.read_record(address))
     }
 
+    pub(crate) fn read_block_string_range(
+        &self,
+        shard_id: crate::types::ShardId,
+        address: &ElementEntry,
+        start: i64,
+        end: i64,
+    ) -> Result<Vec<u8>, BlockStoreError> {
+        let decode = |record: &[u8]| {
+            let decoded = super::record::decode_string_range(record, address, start, end)?;
+            self.charge_decoded_record(&decoded);
+            Ok(decoded)
+        };
+        let Some(cache) = self.block_cache() else {
+            return decode(&self.read_record(address)?).map(|decoded| decoded.payload);
+        };
+        #[cfg(all(any(test, feature = "navy-recovery"), target_os = "linux"))]
+        if cache.has_durable_navy() {
+            return self.read_durable_cached_projection(cache, shard_id, address, decode)
+                .map(|decoded| decoded.payload);
+        }
+        let key = block_cache::BlockCache::key(
+            self.store_id(), shard_id, address.block_slab_id(), address.offset(), address.length(),
+        );
+        let record = cache.get(&key);
+        self.read_block_with_cached_projection(cache, key, record, || self.read_record(address), decode)
+            .map(|decoded| decoded.payload)
+    }
+
     fn read_block_with_cache_key(
         &self,
         cache: &block_cache::BlockCache,
@@ -77,14 +105,27 @@ impl BlockStore {
         record: Option<block_cache::CachedBlockRecord>,
         load: impl FnOnce() -> Result<Vec<u8>, BlockStoreError>,
     ) -> Result<DecodedBlockRecord, BlockStoreError> {
+        self.read_block_with_cached_projection(cache, key, record, load, |bytes| {
+            self.decode_and_charge_block_record(bytes, address)
+        })
+    }
+
+    fn read_block_with_cached_projection(
+        &self,
+        cache: &block_cache::BlockCache,
+        key: block_cache::BlockCacheKey,
+        record: Option<block_cache::CachedBlockRecord>,
+        load: impl FnOnce() -> Result<Vec<u8>, BlockStoreError>,
+        decode: impl Fn(&[u8]) -> Result<DecodedBlockRecord, BlockStoreError>,
+    ) -> Result<DecodedBlockRecord, BlockStoreError> {
         if let Some(record) = record {
-            match self.decode_and_charge_block_record(&record, address) {
+            match decode(&record) {
                 Ok(payload) => return Ok(payload),
                 Err(_) => cache.remove_corrupt(&key),
             }
         }
         let record = load()?;
-        let decoded = self.decode_and_charge_block_record(&record, address)?;
+        let decoded = decode(&record)?;
         cache.put(key, record);
         Ok(decoded)
     }
@@ -235,20 +276,39 @@ impl BlockStore {
         shard_id: crate::types::ShardId,
         address: &ElementEntry,
     ) -> Result<Vec<u8>, BlockStoreError> {
+        self.read_durable_cached_projection(cache, shard_id, address, |record| {
+            self.decode_and_charge_block_record(record, address)
+        })
+        .map(|decoded| decoded.payload)
+    }
+
+    #[cfg(any(test, all(feature = "navy-recovery", target_os = "linux")))]
+    fn read_durable_cached_projection(
+        &self,
+        cache: &block_cache::BlockCache,
+        shard_id: crate::types::ShardId,
+        address: &ElementEntry,
+        decode: impl Fn(&[u8]) -> Result<DecodedBlockRecord, BlockStoreError>,
+    ) -> Result<DecodedBlockRecord, BlockStoreError> {
         let Some((key, authority)) = self.capture_durable_cache_key(shard_id, address) else {
-            return self.read(address);
+            return decode(&self.read_record(address)?);
         };
         #[cfg(target_os = "linux")]
         let _admission = match cache.admit_durable_navy_read() {
             Ok(admission) => admission,
             Err(()) => {
                 drop(authority);
-                return self.read(address);
+                return decode(&self.read_record(address)?);
             }
         };
-        self.read_block_with_cache_key(cache, key, address, || {
-            authority.read_durable_range(self, address.offset(), address.length())
-        })
+        let record = cache.get(&key);
+        self.read_block_with_cached_projection(
+            cache,
+            key,
+            record,
+            || authority.read_durable_range(self, address.offset(), address.length()),
+            decode,
+        )
     }
 
     #[cfg(any(test, all(feature = "navy-recovery", target_os = "linux")))]

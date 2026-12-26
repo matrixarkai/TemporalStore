@@ -371,30 +371,19 @@ fn released_element_name_block_addresses(
 /// [`read_bucket_index_value`] for a caller that only inspects the bytes: the cache's shared bytes
 /// are handed back as they are, not copied into a `Vec`. Same address lookup, same identity, same
 /// miss fallbacks.
-pub(super) fn read_bucket_index_value_shared(
+pub(super) fn read_bucket_index_string_range(
     cache: &MultiLayerCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     shard: &ShardState,
-    model_id: &str,
-    object_key: &str,
-    element_name: Option<&str>,
-) -> Option<Arc<[u8]>> {
-    let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
-    bucket_index_block_address(shard, model_id, object_key, element_name).and_then(|address| {
-        super::read_block_shared(
-            cache,
-            block_store,
-            shard_id,
-            &address,
-            BlockIdentity::of(shard_id, model_id, object_key, element_name),
-            Some(crate::engine::hashing::block_routing_bucket(
-                object_key,
-                start_routing_bucket,
-                end_routing_bucket,
-            )),
-        )
-    })
+    key: &str,
+    start: i64,
+    end: i64,
+) -> Option<Vec<u8>> {
+    let address = bucket_index_block_address(shard, "string", key, None)?;
+    let (bucket_start, bucket_end) = shard.routing_range();
+    let bucket = super::block_routing_bucket(key, bucket_start, bucket_end);
+    super::read_string_range(cache, block_store, shard_id, &address, key, bucket, start, end)
 }
 
 pub(super) fn read_bucket_index_string_length(
