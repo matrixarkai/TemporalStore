@@ -37,7 +37,8 @@ pub(super) fn encode(
         return None;
     }
     let mut chunks = Vec::with_capacity(response.responses.len().saturating_mul(2) + 1);
-    let mut metadata = BytesMut::with_capacity(128);
+    let payload_bytes: usize = response.responses.iter().map(|row| row.value.len()).sum();
+    let mut metadata = BytesMut::with_capacity(5 + encoded_len - payload_bytes);
     // One uncompressed gRPC message can span multiple HTTP/2 DATA frames.
     metadata.put_u8(0);
     metadata.put_u32(u32::try_from(encoded_len).ok()?);
