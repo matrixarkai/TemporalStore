@@ -565,8 +565,7 @@ impl NavyStore {
         device.sync_all()?;
         let stamp = device_stamp(&device.metadata()?);
         let mut staging = tempfile::NamedTempFile::new_in(directory)?;
-        serde_json::to_writer(&mut staging, &(marker_version, namespace, stamp, keys))
-            .map_err(std::io::Error::other)?;
+        staging.write_all(&encode_clean_marker(marker_version, namespace, stamp, keys))?;
         staging.flush()?;
         staging.as_file().sync_all()?;
         staging.persist_noclobber(directory.join("navy.clean-keys")).map_err(|error| error.error)?;
@@ -584,6 +583,153 @@ fn device_stamp(metadata: &std::fs::Metadata) -> NavyDeviceStamp {
         metadata.dev(), metadata.ino(), metadata.len(),
         metadata.mtime(), metadata.mtime_nsec(), metadata.ctime(), metadata.ctime_nsec(),
     )
+}
+
+/// The device's identity, as the clean-shutdown record stores it.
+#[cfg(any(test, feature = "navy-recovery"))]
+#[derive(Clone, PartialEq, ::prost::Message)]
+struct NavyDeviceStampWire {
+    #[prost(uint64, tag = "1")]
+    dev: u64,
+    #[prost(uint64, tag = "2")]
+    ino: u64,
+    #[prost(uint64, tag = "3")]
+    len: u64,
+    #[prost(int64, tag = "4")]
+    mtime: i64,
+    #[prost(int64, tag = "5")]
+    mtime_nsec: i64,
+    #[prost(int64, tag = "6")]
+    ctime: i64,
+    #[prost(int64, tag = "7")]
+    ctime_nsec: i64,
+}
+
+/// The clean-shutdown record: which marker version wrote it, the namespace and device it belongs
+/// to, and the keys the device held. It has no other shape: no JSON form, and no byte in front of
+/// it to say which of two shapes follows. Field numbers are fixed by what is stored on disk and
+/// must not be renumbered or reused.
+#[cfg(any(test, feature = "navy-recovery"))]
+#[derive(Clone, PartialEq, ::prost::Message)]
+struct NavyCleanMarker {
+    #[prost(uint32, tag = "1")]
+    version: u32,
+    #[prost(string, tag = "2")]
+    namespace: String,
+    #[prost(message, optional, tag = "3")]
+    device: Option<NavyDeviceStampWire>,
+    #[prost(string, repeated, tag = "4")]
+    keys: Vec<String>,
+}
+
+#[cfg(any(test, feature = "navy-recovery"))]
+fn encode_clean_marker(
+    version: u32,
+    namespace: &str,
+    stamp: NavyDeviceStamp,
+    keys: &[String],
+) -> Vec<u8> {
+    use prost::Message as _;
+    let (dev, ino, len, mtime, mtime_nsec, ctime, ctime_nsec) = stamp;
+    let mut bytes = NavyCleanMarker {
+        version,
+        namespace: namespace.to_owned(),
+        device: Some(NavyDeviceStampWire { dev, ino, len, mtime, mtime_nsec, ctime, ctime_nsec }),
+        keys: Vec::new(),
+    }
+    .encode_to_vec();
+    // The keys are nearly all of a large record, so they are appended to the encoded buffer rather
+    // than cloned into the message first. Protobuf fields concatenate, and this is the same bytes
+    // the message would have encoded.
+    prost::encoding::string::encode_repeated(4, keys, &mut bytes);
+    bytes
+}
+
+/// `None` for anything that does not decode as a marker with a device stamp: a damaged or foreign
+/// file is a missing marker, never a partial one.
+#[cfg(any(test, feature = "navy-recovery"))]
+fn decode_clean_marker(bytes: &[u8]) -> Option<(u32, String, NavyDeviceStamp, Vec<String>)> {
+    use prost::Message as _;
+    let marker = NavyCleanMarker::decode(bytes).ok()?;
+    let device = marker.device?;
+    let stamp = (
+        device.dev,
+        device.ino,
+        device.len,
+        device.mtime,
+        device.mtime_nsec,
+        device.ctime,
+        device.ctime_nsec,
+    );
+    Some((marker.version, marker.namespace, stamp, marker.keys))
+}
+
+#[cfg(test)]
+mod clean_marker_tests {
+    use super::*;
+
+    fn stamp() -> NavyDeviceStamp {
+        (7, 11, 4096, -3, 999_999_999, 1_700_000_000, 5)
+    }
+
+    #[test]
+    fn a_marker_round_trips_with_every_field_and_every_key() {
+        let keys: Vec<String> = (0..1000).map(|n| format!("key-{n}-\u{e9}")).collect();
+        let bytes = encode_clean_marker(3, "tier-a", stamp(), &keys);
+        assert_eq!(
+            decode_clean_marker(&bytes),
+            Some((3, "tier-a".to_string(), stamp(), keys))
+        );
+    }
+
+    #[test]
+    fn a_marker_with_no_keys_is_still_a_marker() {
+        let bytes = encode_clean_marker(2, "ns", stamp(), &[]);
+        assert_eq!(decode_clean_marker(&bytes), Some((2, "ns".to_string(), stamp(), Vec::new())));
+    }
+
+    #[test]
+    fn the_appended_keys_are_the_bytes_the_message_would_have_encoded() {
+        use prost::Message as _;
+        let keys = vec!["a".to_string(), "bb".to_string()];
+        let whole = NavyCleanMarker {
+            version: 3,
+            namespace: "ns".into(),
+            device: Some(NavyDeviceStampWire {
+                dev: 7,
+                ino: 11,
+                len: 4096,
+                mtime: -3,
+                mtime_nsec: 999_999_999,
+                ctime: 1_700_000_000,
+                ctime_nsec: 5,
+            }),
+            keys: keys.clone(),
+        }
+        .encode_to_vec();
+        assert_eq!(encode_clean_marker(3, "ns", stamp(), &keys), whole);
+    }
+
+    #[test]
+    fn the_stored_bytes_are_not_json_and_a_json_marker_is_not_read() {
+        let bytes = encode_clean_marker(3, "ns", stamp(), &["k".to_string()]);
+        assert!(serde_json::from_slice::<serde_json::Value>(&bytes).is_err());
+        let json = br#"[3,"ns",[7,11,4096,-3,999999999,1700000000,5],["k"]]"#;
+        assert_eq!(decode_clean_marker(json), None);
+    }
+
+    #[test]
+    fn a_marker_without_a_device_stamp_is_not_a_marker() {
+        use prost::Message as _;
+        let bytes = NavyCleanMarker {
+            version: 3,
+            namespace: "ns".into(),
+            device: None,
+            keys: vec!["k".into()],
+        }
+        .encode_to_vec();
+        assert_eq!(decode_clean_marker(&bytes), None);
+    }
 }
 
 /// Hold this lease until the native cache has closed.
@@ -640,8 +786,7 @@ fn take_clean_key_manifest(
     if input.len() as u64 > MAX_MARKER_BYTES {
         return Ok(None);
     }
-    let Ok((version @ (2 | 3), stored_namespace, stamp, keys)) =
-        serde_json::from_slice::<(u32, String, NavyDeviceStamp, Vec<String>)>(&input)
+    let Some((version @ (2 | 3), stored_namespace, stamp, keys)) = decode_clean_marker(&input)
     else {
         return Ok(None);
     };

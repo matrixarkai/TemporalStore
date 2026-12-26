@@ -413,7 +413,7 @@ thread_local! {
 
 fn oldest_dirty_buckets(
     summaries: &[BucketStorageSummary],
-    claims: &BTreeMap<u32, (u64, u64)>,
+    claims: &BTreeMap<u32, (u64, u64, u64)>,
 ) -> Vec<u32> {
     rank_dirty_buckets(summaries.iter().map(|summary| {
         (summary.routing_bucket, summary.last_dump_sequence)
@@ -421,7 +421,7 @@ fn oldest_dirty_buckets(
 }
 
 fn oldest_dirty_bucket_claims(
-    claims: &BTreeMap<u32, (u64, u64)>,
+    claims: &BTreeMap<u32, (u64, u64, u64)>,
     manifest: Option<&BucketDumpManifest>,
 ) -> Vec<u32> {
     let covered = manifest.map(|manifest| {
@@ -429,7 +429,7 @@ fn oldest_dirty_bucket_claims(
     }).unwrap_or_default();
     let sequence = manifest.map_or(0, |manifest| manifest.index_log_sequence);
     let mut ranked = Vec::with_capacity(claims.len());
-    for (&bucket, &(wal, _)) in claims {
+    for (&bucket, &(wal, _, _)) in claims {
         #[cfg(test)]
         DUMP_RANK_LOOKUPS.with(|count| count.set(count.get() + 1));
         // (claim, bucket), the dirty set's own order with claim 0 moved last. The newest dump's
@@ -444,13 +444,13 @@ fn oldest_dirty_bucket_claims(
 
 fn rank_dirty_buckets(
     candidates: impl Iterator<Item = (u32, u64)>,
-    claims: &BTreeMap<u32, (u64, u64)>,
+    claims: &BTreeMap<u32, (u64, u64, u64)>,
 ) -> Vec<u32> {
     let mut ranked = Vec::with_capacity(candidates.size_hint().0.min(claims.len()));
     for (bucket, last_dump_sequence) in candidates {
         #[cfg(test)]
         DUMP_RANK_LOOKUPS.with(|count| count.set(count.get() + 1));
-        if let Some(&(wal, _)) = claims.get(&bucket) {
+        if let Some(&(wal, _, _)) = claims.get(&bucket) {
             // (claim, bucket), as `oldest_dirty_bucket_claims` ranks: see the note there.
             let _ = last_dump_sequence;
             let oldest = if wal == 0 { u64::MAX } else { wal };
@@ -993,7 +993,7 @@ impl TemporalEngine {
         let undumped_since_stamp = current_wal_sequence.saturating_sub(latest_dump_wal_sequence);
         let undumped_since_claim = dirty_claims
             .values()
-            .map(|(wal_claim, _)| *wal_claim)
+            .map(|(wal_claim, _, _)| *wal_claim)
             .filter(|wal_claim| *wal_claim > 0)
             .min()
             .map(|oldest| current_wal_sequence.saturating_sub(oldest).saturating_add(1))
@@ -1002,7 +1002,7 @@ impl TemporalEngine {
         let undumped_since_claim = if planted_exclusive_claim_count() { 0 } else { undumped_since_claim };
         let complete_placed_claims = !dirty_claims.is_empty()
             && dirty_claims.len() == dirty_bucket_count
-            && dirty_claims.values().all(|(wal, _)| *wal > 0);
+            && dirty_claims.values().all(|(wal, _, _)| *wal > 0);
         // A retained page is not undumped merely because its manifest was pruned.
         let undumped_wal_records = if dirty_bucket_count == 0 && !shard_has_dirty_objects {
             0
@@ -1061,12 +1061,33 @@ impl TemporalEngine {
         // AND THE PER-ROUND CAP DOES NOT APPLY TO IT. Truncating a full dump would leave the
         // ratio above the threshold, so the next round would force another one, and the cap
         // would be a permanent full-dump loop that never actually resets the figure.
-        if !full_dump_forced_by_item_amplification
-            && request.max_dump_buckets_per_round > 0
-            && selected_dump_buckets.len() > request.max_dump_buckets_per_round
-        {
-            // The ranking is oldest claim first, so the cut takes the oldest.
-            selected_dump_buckets.truncate(request.max_dump_buckets_per_round);
+        if !full_dump_forced_by_item_amplification {
+            if request.max_dump_buckets_per_round > 0
+                && selected_dump_buckets.len() > request.max_dump_buckets_per_round
+            {
+                // The ranking is oldest claim first, so the cut takes the oldest.
+                selected_dump_buckets.truncate(request.max_dump_buckets_per_round);
+            }
+            // A SECOND CAP, BY OBJECT COUNT: a bucket is still taken whole, so a round can pass
+            // this cap by one bucket's own objects -- the same shape compaction already takes
+            // with COMPACTION_ROUND_OBJECTS. Without it, a round over dense buckets holds
+            // proportionally more data than one over sparse buckets for the same bucket count,
+            // which is why the round's own cost does not stay flat as the corpus grows: the
+            // bucket cap alone bounds the wrong dimension.
+            if request.max_dump_objects_per_round > 0 && selected_dump_buckets.len() > 1 {
+                let mut objects_taken = 0u64;
+                let mut stop_at = selected_dump_buckets.len();
+                for (index, bucket) in selected_dump_buckets.iter().enumerate() {
+                    if index > 0 && objects_taken >= request.max_dump_objects_per_round {
+                        stop_at = index;
+                        break;
+                    }
+                    objects_taken = objects_taken.saturating_add(
+                        dirty_claims.get(bucket).map_or(0, |&(_, _, object_count)| object_count),
+                    );
+                }
+                selected_dump_buckets.truncate(stop_at);
+            }
         }
         // THE SLAB HALF OF THE PLAN, from the one helper the maintenance loop's pressure snapshot also
         // calls, so the two cannot disagree about a slab.
@@ -1226,7 +1247,7 @@ impl TemporalEngine {
         }
         let selected_unclaimed_dump_buckets = selected_dump_buckets
             .iter()
-            .filter(|bucket| dirty_claims.get(bucket).is_some_and(|&(wal, _)| wal == 0))
+            .filter(|bucket| dirty_claims.get(bucket).is_some_and(|&(wal, _, _)| wal == 0))
             .count();
         (StorageLifecyclePlan {
             full_dump_forced_by_item_amplification,
@@ -1625,7 +1646,7 @@ impl TemporalEngine {
             shard.map(|shard| {
                 let mut oldest = u64::MAX;
                 let mut unclaimed = 0u64;
-                for &(wal_claim, _) in crate::engine::storage_reporting::dirty_bucket_claims(shard).values() {
+                for &(wal_claim, _, _) in crate::engine::storage_reporting::dirty_bucket_claims(shard).values() {
                     if wal_claim <= 1 {
                         unclaimed += 1;
                     } else {
@@ -1660,7 +1681,7 @@ impl TemporalEngine {
         let claims = crate::engine::storage_reporting::dirty_bucket_claims(shard);
         let mut wal_sequence = u64::MAX;
         let mut index_log_sequence = u64::MAX;
-        for &(wal_claim, index_log_claim) in claims.values() {
+        for &(wal_claim, index_log_claim, _) in claims.values() {
             if wal_claim <= 1 || (index_log_claim == 0 && index_claim_zero_is_unknown()) {
                 return None;
             }
@@ -2222,7 +2243,7 @@ impl TemporalEngine {
     pub(super) fn undumped_wal_bytes_from_claims(
         &self,
         shard_id: ShardId,
-        claims: &BTreeMap<u32, (u64, u64)>,
+        claims: &BTreeMap<u32, (u64, u64, u64)>,
     ) -> u64 {
         let counter = self.wal_store.undumped_len_since_dump(shard_id);
         if claims.is_empty() {
@@ -2234,7 +2255,7 @@ impl TemporalEngine {
         // below what the counter alone said.
         let placed_oldest = claims
             .values()
-            .map(|(wal_claim, _)| *wal_claim)
+            .map(|(wal_claim, _, _)| *wal_claim)
             .filter(|wal_claim| *wal_claim > 0)
             .min();
         // FROM the oldest claim, that record included: a claim names the first undumped record,
@@ -2247,7 +2268,7 @@ impl TemporalEngine {
             self.wal_store.appended_len_from_sequence(shard_id, oldest)
         });
         match from_claims {
-            Some(bytes) if claims.values().all(|(wal_claim, _)| *wal_claim > 0) => bytes,
+            Some(bytes) if claims.values().all(|(wal_claim, _, _)| *wal_claim > 0) => bytes,
             Some(bytes) => bytes.max(counter),
             None => counter,
         }
@@ -2489,7 +2510,7 @@ impl TemporalEngine {
         // write sits and it holds the logs from there instead of from the beginning.
         // Dirty buckets the bounded listing could not pin down; see `dirty_bucket_plan_inputs`.
         let mut moved_while_listed = Vec::new();
-        let mut late_claims = BTreeMap::<u32, (u64, u64)>::new();
+        let mut late_claims = BTreeMap::<u32, (u64, u64, u64)>::new();
         let (bucket_summaries, current_bucket_fingerprints, dirty_claims, bucket_node_count) = match scope {
             ReclaimPlanScope::DirtyBuckets => {
                 let inputs = self.dirty_bucket_plan_inputs(shard_id);
@@ -2704,7 +2725,7 @@ impl TemporalEngine {
                 // direction EMPTY at every state a dump cycle passes through, including nine
                 // partial-dump rounds, which is the case a full dump cannot produce because
                 // `clear_dumped_bucket_dirty_state` walks `manifest.bucket_ids` and nothing else.
-                let Some(&(wal_claim, index_log_claim)) = dirty_claims.get(&summary.routing_bucket)
+                let Some(&(wal_claim, index_log_claim, _)) = dirty_claims.get(&summary.routing_bucket)
                 else {
                     covered_bucket_count = covered_bucket_count.saturating_add(1);
                     continue;
@@ -2742,7 +2763,7 @@ impl TemporalEngine {
 
         // A bucket that became dirty while the listing was taken holds its own writes: the floors
         // stay below its claim. A claim of 0 is no claim recorded, which a dump has not covered.
-        for (routing_bucket, &(wal_claim, index_log_claim)) in &late_claims {
+        for (routing_bucket, &(wal_claim, index_log_claim, _)) in &late_claims {
             if wal_claim > 0 && index_log_claim > 0 {
                 durable_wal_frontier = durable_wal_frontier.min(wal_claim.saturating_sub(1));
                 durable_index_log_frontier = durable_index_log_frontier.min(index_log_claim.saturating_sub(1));
@@ -3026,7 +3047,7 @@ impl TemporalEngine {
         // A bucket whose writes appended no index record: its WAL claim stands, and only its index
         // side needs the recorded frontier.
         let mut unclaimed_index_side = false;
-        for &(wal_claim, index_log_claim) in claims.values() {
+        for &(wal_claim, index_log_claim, _) in claims.values() {
             if wal_claim <= 1 || (index_log_claim == 0 && index_claim_zero_is_unknown()) {
                 unknown_claims = true;
                 continue;
@@ -5445,11 +5466,11 @@ mod capped_capture_tests {
             let (full, _) = crate::engine::storage_reporting::dirty_bucket_claims_with_summary_state(shard);
             let (capped, count, marked) = crate::engine::storage_reporting::capped_dirty_bucket_claims(shard, CAP);
             assert!(marked, "a consistent dirty set reported stale membership");
-            let oldest = |claims: &std::collections::BTreeMap<u32, (u64, u64)>| {
-                claims.values().map(|(wal, _)| *wal).filter(|wal| *wal > 0).min()
+            let oldest = |claims: &std::collections::BTreeMap<u32, (u64, u64, u64)>| {
+                claims.values().map(|(wal, _, _)| *wal).filter(|wal| *wal > 0).min()
             };
-            let any_unclaimed = |claims: &std::collections::BTreeMap<u32, (u64, u64)>| {
-                claims.values().any(|(wal, _)| *wal == 0)
+            let any_unclaimed = |claims: &std::collections::BTreeMap<u32, (u64, u64, u64)>| {
+                claims.values().any(|(wal, _, _)| *wal == 0)
             };
             assert_eq!(count, full.len(), "the dirty count");
             assert!(oldest(&full).is_some());

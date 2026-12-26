@@ -169,6 +169,26 @@ For tensor payloads, measure compression before setting
 `TS_BLOCK_STORE_COMPRESSION_ENABLED=false` on dedicated nodes. These flags
 apply to the cache, WAL, and block store respectively.
 
+For [experimental packed BF16 WAL records](../../README.md#llm-kv-cache-with-lmcache-and-vllm),
+enable WAL compression with `TS_WAL_COMPRESS_RECORDS=1` and use async storage
+on the target shard. Cache and block-store compression can be tuned separately.
+
+Set `TS_WAL_DEFER_STRING_PAYLOAD=1` on an async datanode to defer copying
+large insert-if-absent string values until the WAL needs a command record.
+Data-only records reuse the payload already staged by the engine. The
+setting is off by default and applies to values of at least 1 MiB.
+
+Set `TS_WAL_STREAM_LARGE_RECORDS=1` on the datanode to compress eligible
+async data-only WAL records of at least 8 MiB from their staged value buffers.
+This avoids assembling a second uncompressed record before compression. The
+setting is off by default and preserves the existing WAL format. Indexed
+records continue to use the indexed encoder.
+
+Set `TS_WAL_STREAM_PARALLEL_COMPRESSION=1` with `TS_WAL_STREAM_LARGE_RECORDS=1` to allow
+the shared four-worker compressor when exactly one cache upload is active. If the
+shared compressor is busy or uploads overlap, compression stays on the calling
+thread. Parallel compression is off by default.
+
 A direct gRPC cache write can send up to 16 MiB of chunk payload in one
 batch to the owning shard, with up to 64 KiB reserved for command framing.
 The SDK resolves the table and shard placement through TemporalStore metadata.
@@ -190,10 +210,48 @@ The data node checks fragment lengths and the complete batch before executing
 any insert.
 
 Set `TEMPORALSTORE_STREAM_CACHE_LOADS=1` for direct gRPC warm reads. The
-client uses the streamed read RPC for batches of at least 8 MiB whose keys
-share one shard, and copies each fragment into the caller's destination.
-Older data nodes and batches spanning multiple shards still use the existing
-load path. Treat a destination as loaded only when its load reports success.
+client groups batches of at least 8 MiB by shard, opens one read stream per
+shard with up to eight active streams, and copies each fragment into the
+caller's destination. If a data node lacks the streamed read RPC, the client
+retries through the ordinary load path. Treat a destination as loaded only
+when its load reports success.
+
+For direct plaintext gRPC cache reads, you can also build the optional Rust
+reader from the repository root:
+
+```sh
+cargo build --release --locked --manifest-path integrations/python-sdk/native-read/Cargo.toml
+```
+
+Set `TEMPORALSTORE_NATIVE_CACHE_READER` to the absolute path of the resulting
+`libwarm_bridge.so` (Linux), `libwarm_bridge.dylib` (macOS), or
+`warm_bridge.dll` (Windows) in
+`integrations/python-sdk/native-read/target/release`. Keep
+`TEMPORALSTORE_STREAM_CACHE_LOADS=1` enabled. The Rust reader uses the same
+protobuf stream and metadata routing, with a 4 MiB HTTP/2 receive window.
+For large streamed loads, set `TEMPORALSTORE_NATIVE_CACHE_READ_LARGE_WINDOW=1`
+before creating the client to advertise 16 MiB of HTTP/2 receive credit for
+the connection and each stream. The larger window can allow more data in
+flight on each connection.
+The Rust reader also fans out repeated keys into non-overlapping destinations.
+The SDK uses its standard transport for credentialed channels and falls back
+when a native read fails with time remaining.
+The regular Python installation does not build or require the Rust library.
+
+Ordinary gRPC loads fetch repeated keys once within each bounded batch, then
+check and fill each destination in request order. Length lookups also send
+one query per distinct key.
+Streamed loads can copy one response into multiple non-overlapping
+destinations. Overlapping buffers use the ordinary load path.
+
+### gRPC receive windows for large uploads
+
+On dedicated KV-cache datanodes, set `TS_GRPC_LARGE_RECEIVE_WINDOWS=1` at
+startup to advertise a 16 MiB stream receive window and a 32 MiB connection
+receive window. The setting is off by default. Larger windows let clients
+send more data before waiting for credits. They can increase network
+buffering per active connection, so measure latency and resident memory
+under representative upload concurrency.
 
 ### WAL segment sizing for tensor-heavy datanodes
 
@@ -210,6 +268,28 @@ Larger segments reduce rollover frequency while keeping the same WAL
 synchronization policy. They also make whole-segment reclamation coarser.
 Measure retained WAL bytes and restart time alongside store latency before
 rolling the setting out to a production fleet.
+
+#### Comparing warm-load latency
+
+Keep the WAL policy and cache tier fixed when comparing load latency. The
+loopback KV benchmark used asynchronous shard storage, WAL compression, 16 MiB
+WAL segments, a 512 MiB memory-only datanode block cache, and the TemporalStore
+native reader. The 4 × 4 MiB and 16 × 1 MiB cases each transfer 16 MiB of values.
+Those settings describe the benchmark. Segment size and cache capacity are
+independent tuning knobs.
+
+Measure lookup, warm load, and write latency separately, and record the number
+of RPCs per shard, encoded WAL bytes, and cache residency. LMCache host memory
+is a process-local reference. Mooncake TCP and TemporalStore exercise a network
+path, and their write latency also depends on the configured persistence policy.
+Warm-load measurements describe successful reads from a seeded cache. Measure
+restart and replay separately if recovery latency matters.
+
+When testing cross-shard gRPC reads, record the number of distinct datanode
+owners as well as the batch size. Seed keys on each owner and alternate ordinary
+and streamed loads over the same keys and destination sizes. Use
+`TEMPORALSTORE_STREAM_CACHE_LOADS=1` to exercise the streamed path, and verify
+exact readback across owners before comparing p50 and p95.
 
 ### Raft write sizing
 

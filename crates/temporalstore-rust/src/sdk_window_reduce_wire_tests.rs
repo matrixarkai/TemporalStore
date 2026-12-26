@@ -177,6 +177,35 @@ fn assert_historical_schema_with_exact_typed_extension(proto: &Parsed, text: &st
     }
 }
 
+/// Plants `replacement` in place of `declaration`, searching only inside `message`'s own body.
+///
+/// A bare `PROTO.replacen(declaration, .., 1)` lands on the first occurrence in the whole file,
+/// which stops being the message under test as soon as any other message declares a byte-identical
+/// line. `RetainedStringResponse` did exactly that to `  CommandResultKind result_kind = 23;`, and
+/// because the historical table does not name that message, the plant landed somewhere the
+/// comparison below deliberately ignores: the refusal stopped refusing anything, and its sibling
+/// kept passing without proving anything.
+///
+/// The count assertion is the part that matters later: an anchor that stops being unique inside its
+/// own message fails here loudly, instead of quietly planting somewhere else.
+fn plant_in_message(message: &str, declaration: &str, replacement: &str) -> String {
+    let header = format!("message {message} {{");
+    let (before, rest) = PROTO
+        .split_once(header.as_str())
+        .unwrap_or_else(|| panic!("{message} is missing from the proto"));
+    // A nested block (a `oneof`, a nested `message`) closes at an indent, so the first newline
+    // followed by an unindented brace is this message's own closing brace.
+    let (body, after) = rest
+        .split_once("\n}")
+        .unwrap_or_else(|| panic!("{message} has no closing brace of its own"));
+    assert_eq!(
+        body.matches(declaration).count(),
+        1,
+        "{message} must declare `{declaration}` exactly once for the plant to be unambiguous",
+    );
+    format!("{before}{header}{}\n}}{after}", body.replacen(declaration, replacement, 1))
+}
+
 #[test]
 fn a_new_command_alternative_above_the_historical_numbers_is_accepted() {
     let text = PROTO.replacen("    FeatureReduceQuery feature_reduce_query = 88;", "    FeatureReduceQuery feature_reduce_query = 88;\n    FeatureReduceQuery an_added_alternative = 4242;", 1);
@@ -186,7 +215,11 @@ fn a_new_command_alternative_above_the_historical_numbers_is_accepted() {
 
 #[test]
 fn a_new_response_field_above_the_historical_numbers_is_accepted() {
-    let text = PROTO.replacen("  CommandResultKind result_kind = 23;", "  CommandResultKind result_kind = 23;\n  int64 an_added_answer = 4244;", 1);
+    let text = plant_in_message(
+        "CommandResponse",
+        "  CommandResultKind result_kind = 23;",
+        "  CommandResultKind result_kind = 23;\n  int64 an_added_answer = 4244;",
+    );
     assert_ne!(text, PROTO, "the plant did not apply");
     assert_historical_schema_with_exact_typed_extension(&parse_proto(&text), &text);
 }
@@ -194,7 +227,11 @@ fn a_new_response_field_above_the_historical_numbers_is_accepted() {
 #[test]
 #[should_panic(expected = "a field number, wire type or label changed")]
 fn a_historical_response_number_that_moves_is_refused() {
-    let text = PROTO.replacen("  CommandResultKind result_kind = 23;", "  CommandResultKind result_kind = 223;", 1);
+    let text = plant_in_message(
+        "CommandResponse",
+        "  CommandResultKind result_kind = 23;",
+        "  CommandResultKind result_kind = 223;",
+    );
     assert_ne!(text, PROTO, "the plant did not apply");
     assert_historical_schema_with_exact_typed_extension(&parse_proto(&text), &text);
 }
@@ -278,7 +315,9 @@ fn the_historical_schema_oracle_refuses_every_unapproved_command_extension_or_ch
             assert_historical_schema_with_exact_typed_extension(&parse_proto(&changed), &changed);
         }).is_err(), "unapproved schema accepted: {replacement}");
     }
-    let changed = PROTO.replacen("WindowReduceRollup window_reduce_rollup = 69;", "WindowReduceRollup window_reduce_rollup = 89;", 1);
+    let rollup = "WindowReduceRollup window_reduce_rollup = 69;";
+    assert_eq!(PROTO.matches(rollup).count(), 1, "the rollup plant must be unambiguous");
+    let changed = PROTO.replacen(rollup, "WindowReduceRollup window_reduce_rollup = 89;", 1);
     assert_ne!(changed, PROTO);
     assert!(std::panic::catch_unwind(|| {
         assert_historical_schema_with_exact_typed_extension(&parse_proto(&changed), &changed);
