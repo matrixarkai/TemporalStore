@@ -600,6 +600,10 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
                     return Err(TonicStatus::invalid_argument("invalid cache fragment size"));
                 }
                 if value.is_empty() {
+                    if data.len() == length {
+                        value = data;
+                        break;
+                    }
                     value.reserve_exact(length);
                 }
                 value.extend_from_slice(&data);

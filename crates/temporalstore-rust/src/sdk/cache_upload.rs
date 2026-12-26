@@ -67,6 +67,9 @@ async fn receive_value(
             return Err(TonicStatus::invalid_argument("invalid cache upload fragment"));
         }
         if value.is_empty() {
+            if payload.data.len() == length {
+                return Ok(payload.data);
+            }
             value.reserve_exact(length);
         }
         value.extend_from_slice(&payload.data);
