@@ -1,0 +1,213 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TemporalStore Studio block manifest",
+  "description": "One service or module that can be placed on the graph. Studio applies these rules and a few more (server/src/manifest.rs) when it loads a file.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "block",
+    "title",
+    "kind",
+    "provides",
+    "runnable"
+  ],
+  "properties": {
+    "block": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$"
+    },
+    "title": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9 ._-]{1,40}$"
+    },
+    "kind": {
+      "enum": [
+        "process",
+        "option",
+        "external"
+      ]
+    },
+    "provides": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$",
+      "description": "The port type other blocks wire to."
+    },
+    "requires": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9-]{0,31}$"
+      },
+      "description": "Port types it cannot run without."
+    },
+    "accepts": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9-]{0,31}$"
+      },
+      "description": "Port types it can use."
+    },
+    "runnable": {
+      "type": "boolean",
+      "description": "False draws the block as planned only."
+    },
+    "note": {
+      "type": "string",
+      "maxLength": 200
+    },
+    "license": {
+      "type": "string"
+    },
+    "binary": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "description": "For a process."
+    },
+    "image": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9./_:-]*$",
+      "description": "For a container."
+    },
+    "port": {
+      "type": "integer",
+      "minimum": 1024,
+      "maximum": 55000
+    },
+    "container_port": {
+      "type": "integer",
+      "minimum": 1024,
+      "maximum": 65535
+    },
+    "health": {
+      "type": "string",
+      "description": "A path that answers 200, or tcp."
+    },
+    "metrics": {
+      "type": "string",
+      "pattern": "^/[A-Za-z0-9/_-]*$"
+    },
+    "env": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[A-Z][A-Z0-9_]*$"
+      },
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "gives": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[A-Z][A-Z0-9_]*$"
+      },
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "Variables set on every block that uses this one."
+    },
+    "min_members": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 32
+    },
+    "max_instances": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 32
+    },
+    "protocol": {
+      "enum": [
+        "http",
+        "grpc",
+        "resp",
+        "kafka",
+        "tcp"
+      ]
+    },
+    "routes": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "method",
+          "path"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,31}$"
+          },
+          "method": {
+            "enum": [
+              "GET",
+              "POST",
+              "PUT",
+              "DELETE"
+            ]
+          },
+          "path": {
+            "type": "string",
+            "pattern": "^/[A-Za-z0-9/_-]*$"
+          },
+          "about": {
+            "type": "string",
+            "maxLength": 120
+          }
+        }
+      }
+    },
+    "events": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,31}$"
+          },
+          "about": {
+            "type": "string",
+            "maxLength": 120
+          }
+        }
+      }
+    },
+    "tenancy": {
+      "enum": [
+        "none",
+        "namespace",
+        "tenant"
+      ],
+      "description": "How far callers are kept apart. none means they are not."
+    },
+    "guarantees": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "durability": {
+          "enum": [
+            "none",
+            "disk",
+            "replicated"
+          ]
+        },
+        "ordering": {
+          "enum": [
+            "none",
+            "per-key",
+            "per-partition"
+          ]
+        }
+      }
+    }
+  }
+}

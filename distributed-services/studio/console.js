@@ -192,9 +192,9 @@ const LATER = {
     .map((name) => [name, 'engine has it, no block yet']),
   'Flow': ['webhook in', 'webhook out', 'schedule', 'saga', 'approval'].map((name) => [name, 'designed']),
   'Compute': ['function (Wasm)', 'HTTP action', 'saved group'].map((name) => [name, 'designed']),
-  'AI and model serving': ['vLLM', 'SGLang', 'Ray Serve app', 'LMCache', 'vector database']
+  'AI and model serving': ['vLLM', 'SGLang', 'Ray Serve app', 'vector database']
     .map((name) => [name, 'open source: adapter and license check']),
-  'Data and events': ['Postgres change feed', 'ClickHouse', 'Feast']
+  'Data and events': ['Postgres change feed', 'ClickHouse']
     .map((name) => [name, 'open source: adapter and license check']),
   'Observability': ['OpenTelemetry Collector', 'Prometheus', 'Grafana', 'Loki']
     .map((name) => [name, 'open source: adapter and license check']),
@@ -506,6 +506,10 @@ function canvasView(live, templates, health, catalog) {
       detail = el('div', {}, el('strong', {}, `${chosenNode.name} · ${manifest.title}`),
         el('p', { class: 'muted' }, manifest.note),
         el('p', { class: 'muted' }, [manifest.image ?? manifest.binary, manifest.license].filter(Boolean).join(' · ')),
+        manifest.protocol && el('p', { class: 'muted' }, [`speaks ${manifest.protocol}`,
+          manifest.tenancy === 'none' ? 'no tenant isolation' : manifest.tenancy && `isolates by ${manifest.tenancy}`,
+          manifest.guarantees?.durability && `durability: ${manifest.guarantees.durability}`].filter(Boolean).join(' · ')),
+        manifest.routes && el('p', { class: 'muted' }, 'Routes: ' + manifest.routes.map((r) => r.path).join(', ')),
         el('ul', {}, chosenNode.uses.map((name) => el('li', {}, 'uses ' + name + ' ',
           el('button', { onclick: () => { edit(); chosenNode.uses = chosenNode.uses.filter((n) => n !== name); paint(); } },
             'Unwire')))),
