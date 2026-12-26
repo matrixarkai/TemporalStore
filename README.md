@@ -245,7 +245,8 @@ curl http://127.0.0.1:17103/get-online-features \
 
 Use `/openapi.json` on the gateway for the complete endpoint list and schemas
 of the installed Feast version. All enabled routes retain the upstream server's
-authentication, validation, and provider capabilities. For remote access,
+authentication, validation, and provider capabilities. The Feast chat UI uses
+the gateway s `/ws/chat` WebSocket endpoint. For remote access,
 deploy the gateway behind your HTTPS ingress and keep its upstream on the private
 network. The native datanode HTTP and gRPC listeners remain available on their own ports.
 
