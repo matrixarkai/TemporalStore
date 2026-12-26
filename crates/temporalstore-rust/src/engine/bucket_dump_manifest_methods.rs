@@ -1346,7 +1346,13 @@ impl TemporalEngine {
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: sha256 of the image");
         let index_sha256 = sha256_hex_bytes(&index_bytes);
+        dump_phases.enter("dump: wal floor of the image");
+        #[cfg(test)]
+        super::writer_stall_probe::set_phase("dump: wal floor of the image");
         let captured_wal_floor = captured_dump_wal_floor(&dump_index_state, wal_proof.as_ref().and_then(CapturedDumpWalProof::floor));
+        dump_phases.enter("dump: object lifecycle finish");
+        #[cfg(test)]
+        super::writer_stall_probe::set_phase("dump: object lifecycle finish");
         // The v4 report describes live objects. Keep the legacy v3 report
         // shape for physical images and existing readers.
         if wal_proof.is_none() {

@@ -54,15 +54,20 @@ class ValueBackend:
         yield from zip(range(len(chunks)), self.store_batch(chunks), strict=True)
 
     def lengths(self, keys: list[ObjectKey]) -> list[int]:
-        return [
+        unique = list(dict.fromkeys(keys)) if len(keys) > 1 else keys
+        lengths = [
             answer["value"]
             for answer in self._execute([
-                (key, {"kind": "string_len", "key": encode_storage_key(key)}) for key in keys
+                (key, {"kind": "string_len", "key": encode_storage_key(key)}) for key in unique
             ], lookup=True)
         ]
+        if len(unique) == len(keys):
+            return lengths
+        by_key = dict(zip(unique, lengths, strict=True))
+        return [by_key[key] for key in keys]
 
     @staticmethod
-    def _load_batches(items, *, direct_grpc=False, streamed=False):
+    def _load_batches(items, *, direct_grpc=False, streamed=False, coalesce=False):
         offset = 0
         while offset < len(items):
             end, size = offset, 0
@@ -77,18 +82,28 @@ class ValueBackend:
                 if second_length > _LOAD_BATCH_BYTES and first_length + second_length <= 18 * 1024 * 1024:
                     byte_limit = 18 * 1024 * 1024
                     count_limit = 2
-            while end < min(len(items), offset + count_limit):
+            unique_sizes = {} if coalesce else None
+            while end < min(len(items), offset + (128 if coalesce else count_limit)):
+                key = items[end][0]
                 length = items[end][1].nbytes
-                if end > offset and size + length > byte_limit:
+                previous = unique_sizes.get(key) if unique_sizes is not None else None
+                extra = length if previous is None else max(0, length - previous)
+                if end > offset and (
+                    ((previous is None or extra > 0) and size + extra > byte_limit)
+                    or (unique_sizes is not None and len(unique_sizes) == count_limit and previous is None)
+                ):
                     break
-                size += length
+                size += extra
+                if unique_sizes is not None:
+                    unique_sizes[key] = length if previous is None else max(length, previous)
                 end += 1
             batch = items[offset:end]
             for index, (key, destination) in enumerate(batch):
                 if destination.ndim != 1 or destination.format != "B":
                     batch[index] = (key, destination.cast("B"))
             entries = [
-                (key, {"kind": "string_get", "key": encode_storage_key(key)}) for key, _ in batch
+                (key, {"kind": "string_get", "key": encode_storage_key(key)})
+                for key in (unique_sizes if unique_sizes is not None else (key for key, _ in batch))
             ]
             yield batch, entries
             offset = end

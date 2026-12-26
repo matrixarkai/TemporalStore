@@ -2,44 +2,30 @@
 // Copyright 2026 MatrixArkAI
 
 use crate::proxy_client::ProxyClient;
+use crate::proxy_helpers::MembersPayload;
 use crate::Result;
 
 #[cfg(feature = "proxy")]
 impl ProxyClient {
     pub fn sadd(&self, key: &str, member: &str) -> Result<()> {
-        let body =
-            self.proxy_service_body(key, &[("member", serde_json::json!(member.as_bytes()))]);
-        self.proxy_service_execute("/ProxyService/SAdd", body)
-            .map(|_| ())
+        let body = self.proxy_service_body(key, [("member", serde_json::json!(member.as_bytes()))]);
+        self.proxy_service_execute_ignoring_answer("/ProxyService/SAdd", body)
     }
 
     pub fn smembers(&self, key: &str) -> Result<Vec<String>> {
-        let body = self.proxy_service_body(key, &[]);
-        let response = self.proxy_service_execute("/ProxyService/SMembers", body)?;
-        let members = response
-            .get("members")
-            .and_then(|value| value.as_array())
-            .cloned()
-            .unwrap_or_default()
+        let body = self.proxy_service_body(key, []);
+        let answer: MembersPayload =
+            self.proxy_service_execute_as("/ProxyService/SMembers", body)?;
+        Ok(answer
+            .members
+            .0
             .into_iter()
-            .map(|member| {
-                let bytes = member
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|item| item.as_u64().unwrap_or_default() as u8)
-                    .collect::<Vec<_>>();
-                String::from_utf8_lossy(&bytes).into_owned()
-            })
-            .collect();
-        Ok(members)
+            .map(|member| member.0)
+            .collect())
     }
 
     pub fn srem(&self, key: &str, member: &str) -> Result<()> {
-        let body =
-            self.proxy_service_body(key, &[("member", serde_json::json!(member.as_bytes()))]);
-        self.proxy_service_execute("/ProxyService/SRem", body)
-            .map(|_| ())
+        let body = self.proxy_service_body(key, [("member", serde_json::json!(member.as_bytes()))]);
+        self.proxy_service_execute_ignoring_answer("/ProxyService/SRem", body)
     }
 }

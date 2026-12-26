@@ -77,6 +77,8 @@ pub(crate) use direct_ffi::*;
 #[cfg(feature = "proxy")]
 mod proxy_client;
 #[cfg(feature = "proxy")]
+mod proxy_context;
+#[cfg(feature = "proxy")]
 mod proxy_control_state;
 #[cfg(feature = "proxy")]
 mod proxy_control_state_fol;
@@ -105,6 +107,10 @@ mod proxy_set;
 mod proxy_transport;
 #[cfg(feature = "proxy")]
 pub use proxy_client::{ProxyClient, ProxyOptions};
+#[cfg(feature = "proxy")]
+pub use proxy_context::{
+    ContextIngestRequest, ContextMessage, ContextRetrieveRequest, ContextScope,
+};
 
 #[cfg(feature = "direct")]
 mod rust_c_abi_exports;
@@ -115,3 +121,50 @@ mod rust_c_abi_matrixark_exports;
 
 #[cfg(test)]
 mod client_api_tests;
+
+/// Counts allocations while the crate's own tests run.
+///
+/// Only compiled for `cfg(test)`, so a shipped build keeps the system allocator. The counters
+/// are process-wide: a measurement that spawns a server thread counts that thread too, so the
+/// decode measurements below run with no thread but their own.
+#[cfg(test)]
+pub(crate) mod alloc_count {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub(crate) static ALLOCS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static BYTES: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) struct Counting;
+
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+            BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+            BYTES.fetch_add(new_size as u64, Ordering::Relaxed);
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    /// `(allocations, bytes)` made while `body` ran.
+    pub(crate) fn measure<T>(body: impl FnOnce() -> T) -> (u64, u64) {
+        let allocs = ALLOCS.load(Ordering::Relaxed);
+        let bytes = BYTES.load(Ordering::Relaxed);
+        let out = body();
+        let after_allocs = ALLOCS.load(Ordering::Relaxed);
+        let after_bytes = BYTES.load(Ordering::Relaxed);
+        std::hint::black_box(out);
+        (after_allocs - allocs, after_bytes - bytes)
+    }
+}
+
+#[cfg(test)]
+#[global_allocator]
+static COUNTING_ALLOCATOR: alloc_count::Counting = alloc_count::Counting;

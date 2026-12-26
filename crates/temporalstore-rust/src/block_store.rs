@@ -26,6 +26,7 @@ use slab_record::{SlabCatalog, SlabView, SlabWriterLease, AppendAccounting, Owne
 mod catalog_publication;
 mod slab_operations;
 mod durable_namespace;
+mod durable_namespace_wire;
 #[cfg(any(test, all(feature = "navy-recovery", target_os = "linux")))]
 mod durable_navy_key;
 pub(crate) mod slab_restore_bindings;

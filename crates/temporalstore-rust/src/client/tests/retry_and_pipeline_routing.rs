@@ -489,6 +489,36 @@ fn table_routes_keys_to_shards_and_pipeline_splits_batches() {
         }
     );
 
+    // A pipeline is not limited to the operations with a named method on it. `sync` hands the
+    // queue to `batch_execute`, which takes the whole command surface, so a set command -- which
+    // has no named pipeline method -- goes through `push` and comes back answered.
+    let mut any = table.pipeline();
+    assert!(any.is_empty());
+    any.push(Command::SetAdd {
+        key: key_one.clone(),
+        member: b"m1".to_vec(),
+    });
+    any.push(Command::SetAdd {
+        key: key_one.clone(),
+        member: b"m2".to_vec(),
+    });
+    any.push(Command::SetMembers {
+        key: key_one.clone(),
+    });
+    assert_eq!(any.len(), 3);
+    let mixed = any.sync().unwrap();
+    assert!(mixed.status.ok, "{mixed:?}");
+    assert_eq!(mixed.responses.len(), 3);
+    match &mixed.responses[2].response {
+        CommandResponse::Members { members } => {
+            let mut seen: Vec<Vec<u8>> = members.clone();
+            seen.sort();
+            assert_eq!(seen, vec![b"m1".to_vec(), b"m2".to_vec()]);
+        }
+        other => panic!("expected the set members back, got {other:?}"),
+    }
+    assert!(any.is_empty(), "sync drains the queue");
+
     let stats = client.stats();
     assert!(stats.route_cache_hits > 0);
     assert!(stats.route_refreshes >= 2);

@@ -257,6 +257,25 @@ impl TemporalStoreSdkExecutor for DataNodeExecutor {
             })
     }
 
+    fn commit_cache_upload_sdk(
+        &self,
+        request: BatchExecuteRequest,
+        load_version: Option<u64>,
+        omitted: Vec<usize>,
+    ) -> temporalstore_rust::sdk::CacheUploadCommit {
+        use temporalstore_rust::sdk::CacheUploadCommit;
+        if omitted.is_empty() {
+            return CacheUploadCommit::Complete(match load_version {
+                Some(version) => self.batch_execute_checked_sdk(request, version),
+                None => self.batch_execute_sdk(request),
+            });
+        }
+        match load_version {
+            Some(version) if self.raft.is_none() => self.runtime.commit_cache_upload(request, version, omitted),
+            _ => CacheUploadCommit::NeedValues { request, indexes: omitted },
+        }
+    }
+
     fn batch_read_strings_sdk(
         &self,
         request: BatchExecuteRequest,
@@ -379,7 +398,13 @@ pub(super) fn start(
                         .max_decoding_message_size(MAX_MESSAGE_BYTES)
                         .max_encoding_message_size(MAX_MESSAGE_BYTES);
                 tracing::info!(%address, "temporalstore gRPC listener ready");
-                Server::builder()
+                let mut server = Server::builder();
+                if std::env::var("TS_GRPC_LARGE_RECEIVE_WINDOWS").as_deref() == Ok("1") {
+                    server = server
+                        .initial_stream_window_size(16 * 1024 * 1024)
+                        .initial_connection_window_size(32 * 1024 * 1024);
+                }
+                server
                     .add_service(SegmentedStringReads::new(service, MAX_MESSAGE_BYTES))
                     .add_service(DataNodeServiceServer::new(ReadStream(adapter))
                         .max_decoding_message_size(MAX_MESSAGE_BYTES)

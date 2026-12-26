@@ -309,7 +309,7 @@ thread_local! {
 /// map (see [`BucketMap`]) and walked only when a sweep has discarded it.
 ///
 /// `(wal, index_log)`, 0 meaning no claim recorded, exactly as the node holds them.
-pub(super) fn dirty_bucket_claims(shard: &ShardState) -> BTreeMap<u32, (u64, u64)> {
+pub(super) fn dirty_bucket_claims(shard: &ShardState) -> BTreeMap<u32, (u64, u64, u64)> {
     dirty_bucket_claims_with_summary_state(shard).0
 }
 
@@ -330,17 +330,17 @@ pub(super) fn dirty_bucket_claims(shard: &ShardState) -> BTreeMap<u32, (u64, u64
 pub(super) fn capped_dirty_bucket_claims(
     shard: &ShardState,
     per_kind: usize,
-) -> (BTreeMap<u32, (u64, u64)>, usize, bool) {
+) -> (BTreeMap<u32, (u64, u64, u64)>, usize, bool) {
     #[cfg(test)]
     DIRTY_CLAIM_BUILDS_FOR_TEST.with(|count| count.set(count.get() + 1));
     let buckets = &shard.bucket_index.bucket_map;
     let ordered = buckets.dirty_buckets_by_claim();
     let mut claims = BTreeMap::new();
     let mut all_marked_dirty = true;
-    let mut capture = |claims: &mut BTreeMap<u32, (u64, u64)>, routing_bucket: u32| {
+    let mut capture = |claims: &mut BTreeMap<u32, (u64, u64, u64)>, routing_bucket: u32| {
         if let Some(node) = buckets.get(&routing_bucket) {
             all_marked_dirty &= node.dirty();
-            claims.insert(routing_bucket, (node.first_dirty_wal_sequence, node.first_dirty_index_log_sequence));
+            claims.insert(routing_bucket, (node.first_dirty_wal_sequence, node.first_dirty_index_log_sequence, node.object_index.object_count() as u64));
         }
     };
     #[cfg(test)]
@@ -361,7 +361,7 @@ pub(super) fn capped_dirty_bucket_claims(
 
 pub(super) fn dirty_bucket_claims_with_summary_state(
     shard: &ShardState,
-) -> (BTreeMap<u32, (u64, u64)>, bool) {
+) -> (BTreeMap<u32, (u64, u64, u64)>, bool) {
     #[cfg(test)]
     DIRTY_CLAIM_BUILDS_FOR_TEST.with(|count| count.set(count.get() + 1));
     let buckets = &shard.bucket_index.bucket_map;
@@ -370,7 +370,7 @@ pub(super) fn dirty_bucket_claims_with_summary_state(
     let mut all_marked_dirty = true;
     let mut capture = |routing_bucket, bucket: &BucketNode| {
         all_marked_dirty &= bucket.dirty();
-        (routing_bucket, (bucket.first_dirty_wal_sequence, bucket.first_dirty_index_log_sequence))
+        (routing_bucket, (bucket.first_dirty_wal_sequence, bucket.first_dirty_index_log_sequence, bucket.object_index.object_count() as u64))
     };
     // Membership names only filed nodes; equal counts cover the map without per-key seeks.
     let claims = if dirty.len() == buckets.len() {
