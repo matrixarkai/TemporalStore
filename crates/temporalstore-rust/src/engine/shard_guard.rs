@@ -267,8 +267,14 @@ pub(super) struct ShardsLock {
     /// The block store's per-slab live table. Every state this registry holds has its live tally
     /// attached to it; a state that leaves takes its contribution with it when it drops.
     slab_live: std::sync::OnceLock<std::sync::Arc<crate::block_store::SlabLiveStats>>,
-    // STAGE A: the per-shard lane pool. See shard_lane_pool.rs.
-    lane_pool: super::shard_lane_pool::ShardLanePool,
+    // STAGE A: the per-shard lane pool. See shard_lane_pool.rs. Built only on the first
+    // `lane_submit` call, and ONLY when routing is enabled -- `ShardLanePool::default()` spawns
+    // `TS_SHARD_LANES` (4) OS threads per instance, and `ShardsLock::new` is on the path of
+    // every engine test fixture, so an eager pool here meant every such fixture paid for 4
+    // threads it would never use with the switch off (the default). A cluster of unrelated,
+    // timing-sensitive test failures (deadline/dump-timing tests) on this branch's own CI run,
+    // with routing never turned on, traced back to exactly this.
+    lane_pool: std::sync::OnceLock<super::shard_lane_pool::ShardLanePool>,
 }
 
 /// WHAT A SHARD'S MAINTENANCE READS, PUBLISHED AS ATOMICS SO IT IS READ WITHOUT THE SHARD GUARD.
@@ -367,7 +373,7 @@ impl ShardsLock {
             owners: ShardStateRegistry::default(),
             gauges: Default::default(),
             slab_live: std::sync::OnceLock::new(),
-            lane_pool: Default::default(),
+            lane_pool: std::sync::OnceLock::new(),
         };
         for (id, state) in map {
             lock.publish(id, &state);
@@ -535,7 +541,12 @@ impl ShardsLock {
     pub(super) fn lane_submit<R: Send + 'static>(
         &self, shard_id: ShardId, work: impl FnOnce() -> R + Send + 'static,
     ) -> R {
-        self.lane_pool.submit(shard_id, work)
+        self.lane_pool.get_or_init(super::shard_lane_pool::ShardLanePool::default).submit(shard_id, work)
+    }
+
+    #[cfg(test)]
+    pub(super) fn lane_pool_was_built(&self) -> bool {
+        self.lane_pool.get().is_some()
     }
 
     #[track_caller]
@@ -670,5 +681,34 @@ impl Default for ShardsLock {
 impl std::fmt::Debug for ShardsLock {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.debug_struct("ShardsLock").field("ownership", &"per-shard").finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod lane_pool_construction_tests {
+    use super::*;
+
+    /// A fresh `ShardsLock` -- the shape of every engine test fixture -- must not spawn the lane
+    /// pool's worker threads until something actually calls `lane_submit`. `ShardLanePool::default()`
+    /// spawns `TS_SHARD_LANES` OS threads; with routing off (the default), `execute_with_storage_override`
+    /// never calls `lane_submit` at all, so a `ShardsLock` that never runs a command should never
+    /// build one either. Planted fault: constructing `lane_pool` eagerly (`Default::default()` on
+    /// the field, as Stage A originally did) turns this red, because `lane_pool_was_built` only
+    /// checks `OnceLock::get()`, which an eager field would always report built.
+    #[test]
+    fn a_fresh_shards_lock_never_builds_its_lane_pool_on_its_own() {
+        let lock = ShardsLock::default();
+        assert!(!lock.lane_pool_was_built(), "constructing the registry must not spawn lane threads");
+    }
+
+    /// Once something actually submits work through a lane, the pool from then on reports built
+    /// -- `lane_submit` itself is the only thing that may trigger construction.
+    #[test]
+    fn the_lane_pool_is_built_exactly_once_a_submit_actually_happens() {
+        let lock = ShardsLock::default();
+        assert!(!lock.lane_pool_was_built());
+        let result = lock.lane_submit(1, || 7);
+        assert_eq!(result, 7);
+        assert!(lock.lane_pool_was_built(), "a real submit must have built the pool");
     }
 }
