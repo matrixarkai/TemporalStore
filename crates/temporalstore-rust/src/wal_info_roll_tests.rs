@@ -30,6 +30,14 @@ fn sealed_records_define_the_tail_with_an_empty_or_missing_active_piece() {
             .unwrap();
         ids.push(id);
     }
+    // The last append fills its active piece. Seal it explicitly to exercise
+    // lookups with an empty active piece before removing that piece.
+    {
+        let writer = store.shard_writer(1);
+        let mut inner = writer.lock_inner_raw();
+        let end = inner.verified_len_by_shard[&1];
+        assert!(roll_wal_segment_if_due(&mut inner, 1, Some(end)).unwrap());
+    }
     assert_eq!(wal_segment_paths(dir.path(), 1).len(), 3);
     assert_eq!(store.info(1).unwrap().current_sequence, 2);
     drop(store);
