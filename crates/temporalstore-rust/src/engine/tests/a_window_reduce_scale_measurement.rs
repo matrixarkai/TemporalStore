@@ -10,7 +10,11 @@
 //! comparison between two settings is interleaved: the settings alternate round by round.
 //!
 //! Every size comes from an environment variable so a tier is chosen without a rebuild:
-//!   WRX_PHASES   comma list of: pilot write rank batch fanin rollup conc tails  (default pilot)
+//!   WRX_PHASES   comma list of: pilot write rank batch fanin rollup conc tails
+//!                rollcap tiers truncate remove                         (default pilot)
+//!   WRX_CAP_CELLS, WRX_CAP_RUNS   cells per sample and runs for `rollcap` and `tiers` and `remove`
+//!                                 (default 64,256,1024 and 6)
+//!   WRX_TRUNC_SAMPLES   series lengths for `truncate`                    (default 1000,4000)
 //!   WRX_KEYS     keys in the shard                                        (default 200)
 //!   WRX_SAMPLES  samples per key                                          (default 16)
 //!   WRX_CELLS    cells per sample, at most 4096                           (default 1024)
@@ -67,7 +71,51 @@
 //!   16 keys x 16 samples x 1000 cells                                56.2 (60.5)       57.4 (62.1)
 //!   3 keys x 16 samples x 4096 cells                                 33.7 (35.9)       33.1 (35.6)
 //!
-//! Rollup of 1024 samples of 64 cells into 32 buckets, one key a run  5.2 (8.3)         5.3 (8.5)
+//! ONE rollup call on a key of 1024 samples of 64 cells in 32 buckets  5.2 (8.3)         5.3 (8.5)
+//! (a call folds the oldest unsettled bucket, 32 samples here, and no more; the cost of settling the
+//! whole key is in the next section)
+//!
+//! # Keeping a key bounded (`WRX_PHASES=rollcap,tiers,truncate,remove`)
+//!
+//! A rollup call folds ONE bucket, so a key of 1024 samples in 32 buckets is settled by 32 calls and a
+//! last call that folds none. Times are the median of 6 runs, each on a key of its own, the settings
+//! interleaved; the machine was not idle (other processes used 1 to 3 cores), so read a ratio between
+//! two settings of one group and not an absolute figure. Milliseconds, one key of 1024 samples:
+//!
+//!   settling the key, 32 calls                  64 cells/sample   256 cells/sample   1024 cells/sample
+//!   buckets only                                  136.7 (4.3/call)  391.8 (12.2/call)  502.3 (15.7/call)
+//!   cap keeping a quarter, by lane                121.7             310.2             481.2
+//!   cap by ratio / by Wilson bound                117.8 / 119.2     311.7 / 295.6     495.1 / 544.3
+//!   cap with a quarter of it protected            125.4             293.6             500.3
+//!   cap per label group (7 groups)                135.8             344.9             587.9
+//!   cap that never fires (trigger over)           143.0             358.4             550.3
+//!
+//! A cap that fires costs nothing measurable over buckets alone (it leaves less to write; the cause
+//! was not isolated); the three scores
+//! cost the same; a cap by label group is the slowest that fires. A call's cost grows far slower than
+//! the cells a sample holds (16 times the cells, 3.7 times the call).
+//!
+//!   settling with tiers                         64 cells/sample   256 cells/sample   samples left
+//!   one tier of 32 buckets                        159.2 (32 calls)  374.6 (32 calls)  32
+//!   two tiers                                     159.4 (20 calls)  339.6 (20 calls)  20
+//!   three tiers                                   152.4 (19 calls)  316.0 (19 calls)  19
+//!   three tiers and a catch-all                   135.7 (19 calls)  302.0 (19 calls)  19
+//!   one tier, cutoff as an age                    200.8 (32 calls)  374.2 (32 calls)  34
+//!
+//! Tiers take fewer, wider calls for about the same total, and leave fewer samples.
+//!
+//!   truncating (keep the newest half)           1000 samples      4000 samples
+//!   one call                                       1.3 ms            4.6 ms        (2.3 to 2.6 us per sample dropped)
+//!
+//!   removing, 1024 samples                      64 cells/sample   256 cells/sample
+//!   the whole key (no sample read)                 0.9               1.1
+//!   half the window, every member                 37.6             114.4
+//!   64 named members, whole window                96.1             330.1
+//!   every member but 64, whole window             90.9             270.1
+//!
+//! A removal that names members reads every cell of its window, so it costs the window and not what
+//! it removes: 64 members out of 65,536 cells cost more than removing half the window. The
+//! whole-key removal is one record and reports 0 cells removed.
 //!
 //! Concurrent readers beside 2 writers (one write per 5 ms each), 10 s a case, 3 rounds, the reader
 //! counts alternating order. Reads a second (read p50 ms, read p99 ms):
@@ -157,8 +205,10 @@ use crate::engine::cell_set::{
     HEADER_VERSION,
 };
 use crate::types::{
-    CellMemberFilter, CellMemberId, FeatureWritePolicy, WindowReduceQuota, WindowReduceRankBatchItem,
-    WindowReduceRankSpec, WindowReduceRollupSpec, WindowReduceScore, WindowReduceWindow,
+    CellMemberFilter, CellMemberId, FeatureWritePolicy, WindowReduceCapSpec, WindowReduceQuota,
+    WindowReduceRankBatchItem, WindowReduceRankSpec, WindowReduceRemoveSpec, WindowReduceRollupAnchor,
+    WindowReduceRollupSpec, WindowReduceRollupTier, WindowReduceScore, WindowReduceTruncateSpec,
+    WindowReduceWindow,
 };
 use crate::engine::sample_tail::set_tails_enabled_everywhere;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -740,6 +790,294 @@ fn rollup_phase(dir: &std::path::Path) {
     report("rollup_1024_samples", &format!("cells/sample={cells} buckets=8"), us, &probe);
 }
 
+// ------------------------------------------------------------------------------------------
+// Keeping a key bounded: the cap, the tiers, the truncation and the removal
+// ------------------------------------------------------------------------------------------
+
+/// What one rollup call answered: (cells the cap dropped, samples after, buckets folded).
+fn rollup_once(engine: &TemporalEngine, key: String, spec: WindowReduceRollupSpec) -> (u64, u64, u64) {
+    use crate::types::CommandResponse;
+    let response = exec(engine, Command::WindowReduceRollup { key, spec });
+    assert!(response.status.ok, "{:?}", response.status);
+    match response.response {
+        CommandResponse::WindowReduceRollupReceipt { cells_dropped, samples_after, buckets_folded, .. } => {
+            (cells_dropped, samples_after, buckets_folded)
+        }
+        other => panic!("a rollup answered {other:?}"),
+    }
+}
+
+/// A call folds the OLDEST UNSETTLED bucket and no more, so a key is settled by calling until a call
+/// folds none. Answers (calls that folded a bucket, cells the cap dropped in all, samples after).
+fn settle(engine: &TemporalEngine, key: &str, spec: &WindowReduceRollupSpec) -> (u64, u64, u64) {
+    let (mut calls, mut dropped) = (0u64, 0u64);
+    loop {
+        let (d, after, folded) = rollup_once(engine, key.to_string(), spec.clone());
+        dropped += d;
+        if folded == 0 {
+            return (calls, dropped, after);
+        }
+        calls += 1;
+    }
+}
+
+fn median(micros: &[f64]) -> f64 {
+    let mut sorted = micros.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    percentile(&sorted, 0.5)
+}
+
+/// Times each setting once per round, the settings in turn, so a slow stretch of the machine falls on
+/// all of them. `op(setting, run)` works on a key of its own (a rolled key is not rolled again) and
+/// answers two detail numbers for the report. Two runs per setting come first, untimed. The probe
+/// spans every setting, so `ops/s` and `other_cpu` in the lines are the whole loop's.
+fn interleaved(n: usize, settings: usize, mut op: impl FnMut(usize, usize) -> (u64, u64)) -> (Vec<Vec<f64>>, Vec<(u64, u64)>, Probe) {
+    for s in 0..settings {
+        op(s, n);
+        op(s, n + 1);
+    }
+    let probe = Probe::start();
+    let mut micros = vec![Vec::new(); settings];
+    let mut detail = vec![(0u64, 0u64); settings];
+    for i in 0..n {
+        for s in 0..settings {
+            let started = Instant::now();
+            detail[s] = op(s, i);
+            micros[s].push(started.elapsed().as_nanos() as f64 / 1_000.0);
+        }
+    }
+    (micros, detail, probe)
+}
+
+/// The key of setting `s`, run `i`: every setting has its own `n + 2` keys.
+fn setting_key(s: usize, i: usize) -> String {
+    base::stored_key((s * 100 + i) as u64 + 1)
+}
+
+fn single_tier(span: u64, buckets: u64, cap: Option<WindowReduceCapSpec>) -> WindowReduceRollupSpec {
+    WindowReduceRollupSpec {
+        older_than_ms: span,
+        bucket_ms: span / buckets,
+        cap,
+        anchor: Default::default(),
+        coarser_tiers: Vec::new(),
+        truncate: None,
+    }
+}
+
+/// A rollup of 1024 samples into 32 buckets with and without a cap, the cap's controls and scores
+/// varied. The bucket union holds about three times a sample's cells, and the cap keeps a quarter of a
+/// sample's cells, so a cap that fires cuts most of each rolled sample.
+fn rollcap_phase(dir: &std::path::Path) {
+    let n = env_usize("WRX_CAP_RUNS", 6);
+    let buckets = env_usize("WRX_ROLLUP_BUCKETS", 32) as u64;
+    let samples = 1024usize;
+    for cells in env_list("WRX_CAP_CELLS", &[64, 256, 1024]) {
+        let universe = (cells * 3).min(4000) as u64;
+        let keep = (cells / 4).max(1);
+        let cap = |score: WindowReduceScore, group_by: Option<&str>, ppm: u32, over: usize| {
+            Some(WindowReduceCapSpec {
+                group_by: group_by.map(str::to_string),
+                score,
+                keep,
+                protect_newest_ppm: ppm,
+                trigger_over: over,
+            })
+        };
+        let settings: Vec<(&str, Option<WindowReduceCapSpec>)> = vec![
+            ("bucket_only", None),
+            ("cap_lane", cap(lane("impressions"), None, 0, 0)),
+            ("cap_ratio", cap(ratio(), None, 0, 0)),
+            ("cap_wilson", cap(wilson(), None, 0, 0)),
+            ("cap_lane_protect25", cap(lane("impressions"), None, 250_000, 0)),
+            ("cap_lane_by_label", cap(lane("impressions"), Some("slot"), 0, 0)),
+            ("cap_lane_not_fired", cap(lane("impressions"), None, 0, 4096)),
+        ];
+        let sub = dir.join(format!("cells{cells}"));
+        std::fs::create_dir_all(&sub).unwrap();
+        let engine = engine_in(&sub);
+        for s in 0..settings.len() {
+            for k in 0..n + 2 {
+                seed(&engine, &setting_key(s, k), samples, cells, universe);
+            }
+        }
+        let span = 100 * (samples as u64 + 1);
+        let (micros, dropped, probe) = interleaved(n, settings.len(), |s, i| {
+            let (calls, dropped, _) =
+                settle(&engine, &setting_key(s, i.min(n + 1)), &single_tier(span, buckets, settings[s].1.clone()));
+            (dropped, calls)
+        });
+        for (s, m) in micros.into_iter().enumerate() {
+            let per_call = median(&m) / dropped[s].1.max(1) as f64;
+            report(
+                &format!("settle_{}", settings[s].0),
+                &format!("cells/sample={cells} keep={keep} calls={} per_call={per_call:.0}us dropped={}", dropped[s].1, dropped[s].0),
+                m,
+                &probe,
+            );
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&sub);
+    }
+}
+
+/// A rollup of 1024 samples under one tier, two, three, three and a catch-all, and an age instead of a
+/// stamp. The detail is the samples the key holds afterwards.
+fn tiers_phase(dir: &std::path::Path) {
+    let n = env_usize("WRX_CAP_RUNS", 6);
+    let samples = 1024usize;
+    for cells in env_list("WRX_CAP_CELLS", &[64, 256]) {
+        let universe = (cells * 3).min(4000) as u64;
+        let span = 100 * (samples as u64 + 1);
+        let fine = span / 32;
+        let tier = |older: u64, width: u64| WindowReduceRollupTier { older_than_ms: older, bucket_ms: width };
+        let with = |tiers: Vec<WindowReduceRollupTier>| WindowReduceRollupSpec {
+            coarser_tiers: tiers,
+            ..single_tier(span, 32, None)
+        };
+        let settings: Vec<(&str, WindowReduceRollupSpec)> = vec![
+            ("one_tier", single_tier(span, 32, None)),
+            ("two_tiers", with(vec![tier(span / 2, fine * 4)])),
+            ("three_tiers", with(vec![tier(span / 2, fine * 4), tier(span / 4, fine * 16)])),
+            (
+                "three_and_catch_all",
+                with(vec![tier(span / 2, fine * 4), tier(span / 4, fine * 16), tier(span / 8, u64::MAX)]),
+            ),
+            (
+                "age_anchor",
+                WindowReduceRollupSpec { anchor: WindowReduceRollupAnchor::NewestMinusAge, older_than_ms: 100, ..single_tier(span, 32, None) },
+            ),
+        ];
+        let sub = dir.join(format!("cells{cells}"));
+        std::fs::create_dir_all(&sub).unwrap();
+        let engine = engine_in(&sub);
+        for s in 0..settings.len() {
+            for k in 0..n + 2 {
+                seed(&engine, &setting_key(s, k), samples, cells, universe);
+            }
+        }
+        let (micros, after, probe) =
+            interleaved(n, settings.len(), |s, i| {
+                let (calls, _, samples_after) = settle(&engine, &setting_key(s, i.min(n + 1)), &settings[s].1);
+                (samples_after, calls)
+            });
+        for (s, m) in micros.into_iter().enumerate() {
+            let per_call = median(&m) / after[s].1.max(1) as f64;
+            report(
+                &format!("settle_tiers_{}", settings[s].0),
+                &format!("cells/sample={cells} calls={} per_call={per_call:.0}us samples_after={}", after[s].1, after[s].0),
+                m,
+                &probe,
+            );
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&sub);
+    }
+}
+
+/// Like `seed`, but answers false at the first refusal instead of failing, so a series length the
+/// engine does not accept is reported and skipped.
+fn try_seed(engine: &TemporalEngine, key: &str, samples: usize, cells: usize, universe: u64) -> bool {
+    let mut at = 0usize;
+    while at < samples {
+        let end = (at + 16).min(samples);
+        let points: Vec<FeaturePoint> = (at..end)
+            .map(|s| FeaturePoint { timestamp_ms: 100 * (s as u64 + 1), value: value(s as u64, cells, universe) })
+            .collect();
+        if !exec(engine, Command::FeatureAppend { key: key.to_string(), points }).status.ok {
+            return false;
+        }
+        at = end;
+    }
+    true
+}
+
+/// Dropping the oldest half of a series by a truncation, at several series lengths. Nothing lies
+/// below the rollup's cutoff, so the request is the truncation alone.
+fn truncate_phase(dir: &std::path::Path) {
+    let n = env_usize("WRX_CAP_RUNS", 6);
+    let cells = 64usize;
+    let universe = 192u64;
+    for samples in env_list("WRX_TRUNC_SAMPLES", &[1000, 4000]) {
+        let sub = dir.join(format!("samples{samples}"));
+        std::fs::create_dir_all(&sub).unwrap();
+        let engine = engine_in(&sub);
+        let mut seeded = true;
+        for k in 0..n + 2 {
+            seeded &= try_seed(&engine, &setting_key(0, k), samples, cells, universe);
+        }
+        if !seeded {
+            eprintln!("SCALE truncate samples={samples} the series was refused while seeding; not measured");
+            continue;
+        }
+        let keep_last = samples / 2;
+        let (micros, after, probe) = interleaved(n, 1, |_, i| {
+            let spec = WindowReduceRollupSpec {
+                older_than_ms: 0,
+                bucket_ms: 1,
+                truncate: Some(WindowReduceTruncateSpec { keep_last, trigger: None }),
+                ..single_tier(0, 1, None)
+            };
+            let (_, samples_after, _) = rollup_once(&engine, setting_key(0, i.min(n + 1)), spec);
+            (samples_after, 0)
+        });
+        for m in micros {
+            report("truncate_oldest_half", &format!("samples={samples} cells/sample={cells} samples_after={}", after[0].0), m, &probe);
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&sub);
+    }
+}
+
+/// Removing cells from a key of 1024 samples: the whole key, half the window, a set of included
+/// members, a set of excluded members. The detail is the cells removed.
+fn remove_phase(dir: &std::path::Path) {
+    use crate::types::CommandResponse;
+    let n = env_usize("WRX_CAP_RUNS", 6);
+    let samples = 1024usize;
+    for cells in env_list("WRX_CAP_CELLS", &[64, 256]) {
+        let universe = (cells * 3).min(4000) as u64;
+        let span = 100 * (samples as u64 + 1);
+        let members = |first: u64| -> Vec<CellMemberId> { (0..64u64).map(|m| CellMemberId::U64((first + m * 3) % universe)).collect() };
+        let settings: Vec<(&str, WindowReduceRemoveSpec)> = vec![
+            ("remove_key", WindowReduceRemoveSpec::default()),
+            ("remove_half_window", WindowReduceRemoveSpec { start_ms: Some(0), end_ms: Some(span / 2), ..Default::default() }),
+            (
+                "remove_64_included",
+                WindowReduceRemoveSpec { members: CellMemberFilter { include: Some(members(1)), exclude: Vec::new() }, ..Default::default() },
+            ),
+            (
+                "remove_all_but_64",
+                WindowReduceRemoveSpec { members: CellMemberFilter { include: None, exclude: members(1) }, ..Default::default() },
+            ),
+        ];
+        let sub = dir.join(format!("cells{cells}"));
+        std::fs::create_dir_all(&sub).unwrap();
+        let engine = engine_in(&sub);
+        for s in 0..settings.len() {
+            for k in 0..n + 2 {
+                seed(&engine, &setting_key(s, k), samples, cells, universe);
+            }
+        }
+        let (micros, removed, probe) = interleaved(n, settings.len(), |s, i| {
+            let response = exec(
+                &engine,
+                Command::WindowReduceRemove { key: setting_key(s, i.min(n + 1)), spec: settings[s].1.clone() },
+            );
+            assert!(response.status.ok, "{:?}", response.status);
+            match response.response {
+                CommandResponse::WindowReduceRemoveReceipt { cells_removed, .. } => (cells_removed, 0),
+                other => panic!("a removal answered {other:?}"),
+            }
+        });
+        for (s, m) in micros.into_iter().enumerate() {
+            report(settings[s].0, &format!("cells/sample={cells} cells_removed={}", removed[s].0), m, &probe);
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&sub);
+    }
+}
+
 /// Many concurrent readers beside steady writers. The reader counts alternate order round by round.
 fn conc_phase(dir: &std::path::Path) {
     let keys = env_usize("WRX_KEYS", 200);
@@ -834,6 +1172,10 @@ fn window_reduce_scale_measurement() {
             "rollup" => rollup_phase(dir.path()),
             "conc" => conc_phase(dir.path()),
             "tails" => tails_phase(dir.path()),
+            "rollcap" => rollcap_phase(dir.path()),
+            "tiers" => tiers_phase(dir.path()),
+            "truncate" => truncate_phase(dir.path()),
+            "remove" => remove_phase(dir.path()),
             other => panic!("unknown phase {other}"),
         }
     }
