@@ -8,6 +8,7 @@
 use super::{audit, definitions, links, rows, run, services, Store};
 use crate::definition::validate;
 use crate::infrastructure;
+use crate::topology;
 use crate::review::{check_link, compare, has_cycle, Definitions, BREAKING, REFUSED};
 use crate::util::{now, python_json, sha256_hex, Fail};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
@@ -32,7 +33,7 @@ fn label(link: &Value) -> String {
 }
 
 fn stored_nodes(db: &Connection) -> Result<Vec<Value>, Fail> {
-    let found = rows(db, "SELECT name, block, uses, count, settings FROM infrastructure ORDER BY name", &[])?;
+    let found = rows(db, "SELECT name, block, uses, count, settings, hosts FROM infrastructure ORDER BY name", &[])?;
     Ok(found
         .into_iter()
         .map(|row| {
@@ -45,7 +46,24 @@ fn stored_nodes(db: &Connection) -> Result<Vec<Value>, Fail> {
             if let Some(settings) = row["settings"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()) {
                 node["settings"] = settings;
             }
+            if let Some(hosts) = row["hosts"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()) {
+                node["hosts"] = hosts;
+            }
             node
+        })
+        .collect())
+}
+
+fn stored_hosts(db: &Connection) -> Result<Vec<Value>, Fail> {
+    let found = rows(db, "SELECT name, address, zone FROM hosts ORDER BY name", &[])?;
+    Ok(found
+        .into_iter()
+        .map(|row| {
+            let mut host = json!({"name": row["name"], "address": row["address"]});
+            if row["zone"].is_string() {
+                host["zone"] = row["zone"].clone();
+            }
+            host
         })
         .collect())
 }
@@ -58,6 +76,10 @@ fn revision(db: &Connection) -> Result<String, Fail> {
     let nodes = stored_nodes(db)?;
     if !nodes.is_empty() {
         state.push(json!(nodes));
+    }
+    let hosts = stored_hosts(db)?;
+    if !hosts.is_empty() {
+        state.push(json!({ "hosts": hosts }));
     }
     let state = Value::Array(state);
     Ok(format!("rev_{}", &sha256_hex(&python_json(&state, true))[..24]))
@@ -117,7 +139,25 @@ fn normalize(db: &Connection, document: &Value) -> Result<Value, Fail> {
     if !document["infrastructure"].is_null() {
         clean["infrastructure"] = json!(infrastructure::normalize(&document["infrastructure"])?);
     }
+    if !document["hosts"].is_null() {
+        clean["hosts"] = json!(topology::normalize(&document["hosts"])?);
+    }
+    let (nodes, hosts) = after_applying(db, &clean)?;
+    topology::check_nodes(&nodes, &hosts)?;
     Ok(clean)
+}
+
+/// The nodes and hosts that would be live once a normalized document is applied.
+fn after_applying(db: &Connection, document: &Value) -> Result<(Vec<Value>, Vec<Value>), Fail> {
+    let nodes = match document["infrastructure"].as_array() {
+        Some(listed) => listed.clone(),
+        None => stored_nodes(db)?,
+    };
+    let hosts = match document["hosts"].as_array() {
+        Some(listed) => listed.clone(),
+        None => stored_hosts(db)?,
+    };
+    Ok((nodes, hosts))
 }
 
 /// What applying a normalized document would change.
@@ -154,6 +194,8 @@ fn differences(db: &Connection, document: &Value) -> Result<Value, Fail> {
     if let Some(nodes) = document["infrastructure"].as_array() {
         changes.extend(infrastructure::differences(&stored_nodes(db)?, nodes, BREAKING));
     }
+    let (nodes, hosts) = after_applying(db, document)?;
+    changes.extend(infrastructure::moves(&stored_nodes(db)?, &stored_hosts(db)?, &nodes, &hosts, BREAKING));
     let has = |level: &str| changes.iter().any(|c| c["level"] == level);
     let verdict = [REFUSED, BREAKING, "behavior_change"].into_iter().find(|l| has(l)).unwrap_or("compatible");
     Ok(json!({"verdict": verdict, "changes": changes}))
@@ -200,6 +242,17 @@ fn write(db: &Connection, document: &Value) -> Result<(), Fail> {
             Some(_) => {}
         }
     }
+    if let Some(hosts) = document["hosts"].as_array() {
+        if hosts != &stored_hosts(db)? {
+            run(db, "DELETE FROM hosts", &[])?;
+            for host in hosts {
+                let [name, address] = ["name", "address"].map(|field| text(&host[field]));
+                let zone = host["zone"].as_str();
+                run(db, "INSERT INTO hosts(name, address, zone) VALUES(?,?,?)", &[&name, &address, &zone])?;
+            }
+            audit(db, "hosts.apply", json!({"hosts": hosts.len()}))?;
+        }
+    }
     if let Some(nodes) = document["infrastructure"].as_array() {
         if nodes != &stored_nodes(db)? {
             run(db, "DELETE FROM infrastructure", &[])?;
@@ -208,8 +261,9 @@ fn write(db: &Connection, document: &Value) -> Result<(), Fail> {
                 let uses = node["uses"].to_string();
                 let count = node["count"].as_i64().unwrap_or(1);
                 let settings = node.get("settings").map(Value::to_string);
-                run(db, "INSERT INTO infrastructure(name, block, uses, count, settings) VALUES(?,?,?,?,?)",
-                    &[&name, &block, &uses, &count, &settings])?;
+                let hosts = node.get("hosts").map(Value::to_string);
+                run(db, "INSERT INTO infrastructure(name, block, uses, count, settings, hosts) VALUES(?,?,?,?,?,?)",
+                    &[&name, &block, &uses, &count, &settings, &hosts])?;
             }
             audit(db, "infrastructure.apply", json!({"blocks": nodes.len()}))?;
         }
@@ -227,8 +281,13 @@ impl Store {
             .map(|l| json!({"id": l["id"], "source": l["source"], "event": l["event"], "target": l["target"],
                             "route": l["route"], "mapping": l["mapping"]}))
             .collect();
-        Ok(json!({"revision": revision(&db)?, "services": all, "links": wires,
-                  "infrastructure": stored_nodes(&db)?}))
+        let mut document = json!({"revision": revision(&db)?, "services": all, "links": wires,
+                                  "infrastructure": stored_nodes(&db)?});
+        let hosts = stored_hosts(&db)?;
+        if !hosts.is_empty() {
+            document["hosts"] = json!(hosts);
+        }
+        Ok(document)
     }
 
     /// Say what a document would change, and store it so exactly that can be applied.
@@ -245,6 +304,11 @@ impl Store {
             &[&id, &base, &clean.to_string(), &now()])?;
         run(&db, "DELETE FROM graph_plans WHERE rowid <= (SELECT MAX(rowid) FROM graph_plans) - ?",
             &[&KEPT_PLANS])?;
+        let (nodes, hosts) = after_applying(&db, &clean)?;
+        if !hosts.is_empty() {
+            result["placement"] = infrastructure::placement(&nodes, &hosts);
+            result["findings"] = json!(infrastructure::findings(&nodes, &hosts));
+        }
         result["plan_id"] = json!(id);
         result["base_revision"] = json!(base);
         Ok(result)

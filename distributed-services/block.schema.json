@@ -169,6 +169,10 @@
       "minimum": 1,
       "maximum": 32
     },
+    "quorum": {
+      "type": "boolean",
+      "description": "The members need a majority to write, so Studio spreads them across zones and reports a zone or host whose loss would stop them. On an option the members are the blocks that use it; otherwise the copies of the block."
+    },
     "max_instances": {
       "type": "integer",
       "minimum": 1,

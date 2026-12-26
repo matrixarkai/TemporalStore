@@ -2,12 +2,13 @@
 //! Infrastructure blocks: the engine modules a graph is deployed on. Studio does not start
 //! them; it checks how they are wired and writes the files that do.
 use crate::manifest::{catalog, setting_text, PLACEHOLDERS};
+use crate::topology::{self, Copy};
 use crate::util::Fail;
 use serde_json::{json, Value};
 
 const MAX_NODES: usize = 32;
 const MAX_COUNT: u64 = 16;
-const NODE_FIELDS: &[&str] = &["name", "block", "uses", "count", "settings"];
+const NODE_FIELDS: &[&str] = &["name", "block", "uses", "count", "settings", "hosts"];
 
 fn text(value: &Value) -> &str {
     value.as_str().unwrap_or_default()
@@ -60,6 +61,19 @@ fn clean_node(node: &Value, own: &Value, mut uses: Vec<&str>) -> Result<Value, F
         }
         if !given.is_empty() {
             clean["settings"] = node["settings"].clone();
+        }
+    }
+    if !node["hosts"].is_null() {
+        let mut named: Vec<&str> = node["hosts"].as_array()
+            .and_then(|all| all.iter().map(Value::as_str).collect())
+            .ok_or_else(|| fail("hosts is a list of host names".into()))?;
+        if own["kind"] == "option" && !named.is_empty() {
+            return Err(fail("an option runs where the blocks using it run".into()));
+        }
+        named.sort_unstable();
+        named.dedup();
+        if !named.is_empty() {
+            clean["hosts"] = json!(named);
         }
     }
     Ok(clean)
@@ -167,7 +181,7 @@ pub fn differences(before: &[Value], after: &[Value], breaking: &str) -> Vec<Val
             }
             Some(old) => {
                 for (key, what) in [("uses", "wiring changes"), ("count", "number of copies changes"),
-                                    ("settings", "settings change")] {
+                                    ("settings", "settings change"), ("hosts", "allowed hosts change")] {
                     if old[key] != new[key] {
                         changes.push(json!({"level": "behavior_change", "text": format!("{name}: {what}")}));
                     }
@@ -214,10 +228,21 @@ struct Process<'a> {
     name: String,
     port: u64,
     index: usize,
+    /// Empty when the graph has no hosts: everything then shares this machine's loopback.
+    host: String,
+    address: String,
+    zone: String,
 }
 
-/// Blocks that run on their own, in the order they must start, with a port for each.
-fn processes<'a>(nodes: &'a [Value], catalog: &'a [Value], studio_port: u16) -> Vec<Process<'a>> {
+/// The replication group a node's copies belong to: what they have to be spread across.
+fn group<'a>(node: &'a Value, nodes: &'a [Value], catalog: &[Value]) -> &'a str {
+    let quorum = list(&node["uses"]).find(|used| nodes.iter()
+        .any(|n| n["name"] == *used && manifest(catalog, n).is_some_and(|m| m["quorum"] == true)));
+    quorum.unwrap_or_else(|| text(&node["name"]))
+}
+
+/// Blocks that run on their own, in the order they must start, with a port and a host for each.
+fn processes<'a>(nodes: &'a [Value], hosts: &[Value], catalog: &'a [Value], studio_port: u16) -> Vec<Process<'a>> {
     // Studio, Prometheus and Grafana are already on these.
     let mut taken = vec![u64::from(studio_port), 9090, 3000];
     let mut found: Vec<Process> = Vec::new();
@@ -233,15 +258,90 @@ fn processes<'a>(nodes: &'a [Value], catalog: &'a [Value], studio_port: u16) -> 
                 port += 1;
             }
             taken.push(port);
-            found.push(Process { node, manifest, name: instance_name(node, copy), port, index: index + 1 });
+            found.push(Process { node, manifest, name: instance_name(node, copy), port, index: index + 1,
+                                 host: String::new(), address: "127.0.0.1".into(), zone: String::new() });
+        }
+    }
+    if !hosts.is_empty() {
+        let copies: Vec<Copy> = found.iter()
+            .map(|p| Copy { group: group(p.node, nodes, catalog), allowed: &p.node["hosts"] })
+            .collect();
+        for (process, at) in found.iter_mut().zip(topology::place(&copies, hosts)) {
+            process.host = text(&hosts[at]["name"]).into();
+            process.address = text(&hosts[at]["address"]).into();
+            process.zone = text(&hosts[at]["zone"]).into();
         }
     }
     found
 }
 
+/// Where each copy runs.
+pub fn placement(nodes: &[Value], hosts: &[Value]) -> Value {
+    let placed: Vec<Value> = processes(nodes, hosts, catalog(), 0)
+        .iter()
+        .map(|p| json!({"name": p.name, "node": p.node["name"], "host": p.host, "zone": p.zone, "port": p.port}))
+        .collect();
+    json!(placed)
+}
+
+/// What one failure would stop, and what will not work as placed.
+pub fn findings(nodes: &[Value], hosts: &[Value]) -> Vec<String> {
+    let catalog = catalog();
+    let processes = processes(nodes, hosts, catalog, 0);
+    let mut found = Vec::new();
+    if hosts.is_empty() {
+        return found;
+    }
+    for node in nodes {
+        if manifest(catalog, node).is_none_or(|m| m["quorum"] != true) {
+            continue;
+        }
+        let name = text(&node["name"]);
+        let members: Vec<usize> = processes.iter()
+            .filter(|p| p.node["name"] == node["name"] || list(&p.node["uses"]).any(|u| u == name))
+            .filter_map(|p| hosts.iter().position(|h| h["name"] == p.host.as_str()))
+            .collect();
+        found.extend(topology::majority_risks(name, &members, hosts));
+    }
+    // A manifest that writes out the loopback address cannot be reached from another host.
+    for process in processes.iter().filter(|p| p.address != "127.0.0.1") {
+        let fixed = ["env", "gives", "args"].iter().any(|key| process.manifest[*key].to_string().contains("127.0.0.1"));
+        if fixed {
+            let block = text(&process.manifest["block"]);
+            let text = format!("{}: the {block} manifest writes 127.0.0.1; use {{host}} to run it on {}",
+                               process.name, process.host);
+            found.push(text);
+        }
+    }
+    found
+}
+
+/// Copies that would start somewhere else. Their files stay on the host they leave.
+pub fn moves(before: &[Value], old_hosts: &[Value], after: &[Value], new_hosts: &[Value], breaking: &str) -> Vec<Value> {
+    let mut changes = Vec::new();
+    if old_hosts != new_hosts {
+        let text = if new_hosts.is_empty() { "hosts are removed; everything runs on this machine" } else { "hosts change" };
+        changes.push(json!({"level": "behavior_change", "text": text}));
+    }
+    if old_hosts.is_empty() && new_hosts.is_empty() {
+        return changes;
+    }
+    let catalog = catalog();
+    let now = processes(after, new_hosts, catalog, 0);
+    for old in processes(before, old_hosts, catalog, 0) {
+        let Some(new) = now.iter().find(|new| new.name == old.name) else { continue };
+        if new.address != old.address {
+            let place = |p: &Process| if p.host.is_empty() { "this machine".to_string() } else { p.host.clone() };
+            let text = format!("{} moves from {} to {}; its files do not move with it", old.name, place(&old), place(new));
+            changes.push(json!({"level": breaking, "text": text}));
+        }
+    }
+    changes
+}
+
 /// One variable as a shell word. The manifest check leaves only {dir} and {secret} needing quotes.
 fn assignment(name: &str, template: &str, process: &Process, member: usize, peers: &str) -> String {
-    let value = fill(template, process, member, peers, "127.0.0.1", process.port);
+    let value = fill(template, process, member, peers, &process.address, process.port);
     if value.contains('$') { format!("{name}=\"{value}\"") } else { format!("{name}={value}") }
 }
 
@@ -282,21 +382,21 @@ fn environment(process: &Process, nodes: &[Value], processes: &[Process], catalo
             .collect();
         let member = members.iter().position(|p| p.name == process.name).map_or(1, |i| i + 1);
         let peers: Vec<String> = members.iter().enumerate()
-            .map(|(i, p)| format!("{}=127.0.0.1:{}", i + 1, p.port))
+            .map(|(i, p)| format!("{}={}:{}", i + 1, p.address, p.port))
             .collect();
         // A provider with a port of its own gives its address; an option has none.
-        // With several copies, the first one is the address given.
-        let source = processes.iter().find(|p| p.node["name"] == used).unwrap_or(process);
+        // With several copies, one on the same host is preferred, then the first.
+        let source = source(process, used, processes).unwrap_or(process);
         for (name, value) in provider["gives"].as_object().into_iter().flatten() {
             env.push(assignment(name, text(value), source_or_self(source, process, text(value)),
                                 member, &peers.join(",")));
         }
         // What this block asked to be told about a capability, filled with the provider's address.
         if provider["kind"] != "option" {
-            let (host, port) = if linked(process.manifest, provider) {
+            let (host, port) = if linked(process.manifest, provider) && source.host == process.host {
                 (format!("studio-{}", source.name), provider["container_port"].as_u64().unwrap_or(source.port))
             } else {
-                ("127.0.0.1".to_string(), source.port)
+                (source.address.clone(), source.port)
             };
             for capability in list(&provider["provides"]) {
                 for (name, value) in process.manifest["binds"][capability].as_object().into_iter().flatten() {
@@ -321,6 +421,12 @@ fn environment(process: &Process, nodes: &[Value], processes: &[Process], catalo
     last
 }
 
+/// The copy of a used node that a process talks to.
+fn source<'a, 'b>(process: &Process, used: &str, processes: &'b [Process<'a>]) -> Option<&'b Process<'a>> {
+    let mut copies = processes.iter().filter(|p| p.node["name"] == used);
+    copies.clone().find(|p| p.host == process.host).or_else(|| copies.next())
+}
+
 /// The variables for the settings this node changes. Values were checked when the graph was taken.
 fn changed(node: &Value, manifest: &Value) -> Vec<String> {
     manifest["settings"].as_array().into_iter().flatten()
@@ -335,7 +441,7 @@ fn changed(node: &Value, manifest: &Value) -> Vec<String> {
 /// The block's arguments, then those of the settings this node changes.
 fn arguments(process: &Process) -> Vec<String> {
     let mut args: Vec<String> = list(&process.manifest["args"])
-        .map(|arg| word(fill(arg, process, 1, "", "127.0.0.1", process.port)))
+        .map(|arg| word(fill(arg, process, 1, "", &process.address, process.port)))
         .collect();
     for setting in process.manifest["settings"].as_array().into_iter().flatten().filter(|s| s["arg"].is_string()) {
         let value = process.node["settings"].get(text(&setting["name"]));
@@ -352,16 +458,17 @@ fn source_or_self<'a>(source: &'a Process<'a>, own: &'a Process<'a>, template: &
     if template.contains("{dir}") { own } else { source }
 }
 
-fn script(nodes: &[Value], processes: &[Process], catalog: &[Value]) -> String {
+/// The launch script for one host, or for this machine when the graph has no hosts.
+fn script(nodes: &[Value], processes: &[Process], catalog: &[Value], host: &str, address: &str) -> String {
+    let mine = || processes.iter().filter(|p| p.host == host);
     let mut out = String::from(
         "#!/usr/bin/env bash\n\
-         # Written by TemporalStore Studio from the applied graph. For one trusted machine:\n\
-         # these services have no tenant isolation. Set TS_BIN to the built engine binaries.\n\
+         # Written by TemporalStore Studio from the applied graph. For trusted machines on a private\n\
+         # network: these services have no tenant isolation. Set TS_BIN to the built engine binaries.\n\
          set -euo pipefail\n\
          TS_BIN=\"${TS_BIN:-target/release}\"\n\
          RUN=\"${RUN:-./studio-run}\"\n\
          mkdir -p \"$RUN\"\n\
-         RAFT_TOKEN=\"$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n')\"\n\
          \n\
          start() {  # name port health binary VAR=value... [-- argument...]\n\
          \x20 local name=$1 port=$2 health=$3 binary=$4; shift 4\n\
@@ -376,7 +483,7 @@ fn script(nodes: &[Value], processes: &[Process], catalog: &[Value]) -> String {
          \x20 local name=$1 port=$2 inside=$3 health=$4 image=$5; shift 5\n\
          \x20 local vars=(); while [ $# -gt 0 ] && [ \"$1\" != -- ]; do vars+=(-e \"$1\"); shift; done\n\
          \x20 [ $# -gt 0 ] && shift\n\
-         \x20 docker run -d --name \"studio-$name\" -p \"127.0.0.1:$port:$inside\" \"${NETWORK[@]}\" \"${vars[@]}\" \\\n\
+         \x20 docker run -d --name \"studio-$name\" -p \"$HOST:$port:$inside\" \"${NETWORK[@]}\" \"${vars[@]}\" \\\n\
          \x20   \"$image\" \"$@\" >/dev/null\n\
          \x20 wait_for \"$name\" \"$port\" \"$health\" docker inspect \"studio-$name\"\n\
          \x20 # Docker accepts connections on a published port before the program inside does.\n\
@@ -388,8 +495,8 @@ fn script(nodes: &[Value], processes: &[Process], catalog: &[Value]) -> String {
          wait_for() {  # name port health command-that-fails-once-it-is-gone...\n\
          \x20 local name=$1 port=$2 health=$3; shift 3\n\
          \x20 for _ in $(seq 60); do\n\
-         \x20   if [ \"$health\" = tcp ]; then (exec 3<>\"/dev/tcp/127.0.0.1/$port\") 2>/dev/null && ok=1 || ok=\n\
-         \x20   else curl -fsS \"http://127.0.0.1:$port$health\" >/dev/null 2>&1 && ok=1 || ok=; fi\n\
+         \x20   if [ \"$health\" = tcp ]; then (exec 3<>\"/dev/tcp/$HOST/$port\") 2>/dev/null && ok=1 || ok=\n\
+         \x20   else curl -fsS \"http://$HOST:$port$health\" >/dev/null 2>&1 && ok=1 || ok=; fi\n\
          \x20   [ -n \"$ok\" ] && { echo \"$name up on $port\"; return; }\n\
          \x20   \"$@\" >/dev/null 2>&1 || break\n\
          \x20   sleep 1\n\
@@ -397,9 +504,26 @@ fn script(nodes: &[Value], processes: &[Process], catalog: &[Value]) -> String {
          \x20 echo \"$name did not become healthy; see $RUN or docker logs\" >&2; exit 1\n\
          }\n\n",
     );
-    // Containers that talk to each other share a network.
-    let network = processes.iter().any(|p| list(&p.node["uses"]).any(|used| {
-        processes.iter().any(|other| other.node["name"] == used && linked(p.manifest, other.manifest))
+    out.push_str(&format!("HOST={address}\n"));
+    // Replication members prove themselves to each other with a token they all share.
+    let secret = |p: &Process| list(&p.node["uses"]).any(|used| nodes.iter()
+        .any(|n| n["name"] == used && manifest(catalog, n).is_some_and(|m| m["gives"].to_string().contains("{secret}"))));
+    if host.is_empty() {
+        out.push_str("RAFT_TOKEN=\"$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n')\"\n");
+    } else if mine().any(secret) {
+        out.push_str("RAFT_TOKEN=\"${RAFT_TOKEN:?set the same RAFT_TOKEN on every host}\"\n");
+    }
+    // A block on another host has to be started there first.
+    if !host.is_empty() {
+        out.push_str("\nneed() {  # name address port: wait for a block started on another host\n\
+                      \x20 echo \"waiting for $1 on $2:$3\"\n\
+                      \x20 for _ in $(seq 600); do (exec 3<>\"/dev/tcp/$2/$3\") 2>/dev/null && return; sleep 1; done\n\
+                      \x20 echo \"$1 is not reachable; run its launch script\" >&2; exit 1\n\
+                      }\n\n");
+    }
+    // Containers that talk to each other on one host share a network.
+    let network = mine().any(|p| list(&p.node["uses"]).any(|used| {
+        mine().any(|other| other.node["name"] == used && linked(p.manifest, other.manifest))
     }));
     out.push_str(if network {
         "NETWORK=(--network studio)\ndocker network create studio >/dev/null 2>&1 || true\n\n"
@@ -407,8 +531,16 @@ fn script(nodes: &[Value], processes: &[Process], catalog: &[Value]) -> String {
         "NETWORK=()\n\n"
     });
     let mut containers = Vec::new();
-    for process in processes {
+    let mut waited: Vec<&str> = Vec::new();
+    for process in mine() {
         let manifest = process.manifest;
+        for used in list(&process.node["uses"]) {
+            let Some(other) = source(process, used, processes).filter(|other| other.host != host) else { continue };
+            if !waited.contains(&other.name.as_str()) {
+                out.push_str(&format!("need {} {} {}\n", other.name, other.address, other.port));
+                waited.push(&other.name);
+            }
+        }
         let mut env = environment(process, nodes, processes, catalog).join(" ");
         let args = arguments(process);
         if !args.is_empty() {
@@ -441,9 +573,13 @@ fn scrape_config(processes: &[Process], studio_port: u16) -> String {
     );
     for process in processes.iter().filter(|p| p.manifest["metrics"].is_string()) {
         out.push_str(&format!(
-            "  - job_name: {}\n    metrics_path: {}\n    static_configs:\n      - targets: ['127.0.0.1:{}']\n",
-            process.name, text(&process.manifest["metrics"]), process.port
+            "  - job_name: {}\n    metrics_path: {}\n    static_configs:\n      - targets: ['{}:{}']\n",
+            process.name, text(&process.manifest["metrics"]), process.address, process.port
         ));
+        if !process.host.is_empty() {
+            let zone = if process.zone.is_empty() { String::new() } else { format!(", zone: {}", process.zone) };
+            out.push_str(&format!("        labels: {{host: {}{zone}}}\n", process.host));
+        }
     }
     out
 }
@@ -496,7 +632,8 @@ pub fn files(document: &Value, studio_port: u16) -> Value {
     let catalog = catalog();
     let empty = Vec::new();
     let nodes = document["infrastructure"].as_array().unwrap_or(&empty);
-    let processes = processes(nodes, catalog, studio_port);
+    let hosts = document["hosts"].as_array().unwrap_or(&empty);
+    let processes = processes(nodes, hosts, catalog, studio_port);
     let skipped: Vec<Value> = nodes
         .iter()
         .filter_map(|node| {
@@ -511,8 +648,8 @@ pub fn files(document: &Value, studio_port: u16) -> Value {
     let services = document["services"].as_array().unwrap_or(&empty);
     let links = document["links"].as_array().unwrap_or(&empty);
     let board = serde_json::to_string_pretty(&dashboard(services, links, &processes)).unwrap_or_default();
-    json!({"skipped": skipped, "files": {
-        "launch.sh": script(nodes, &processes, catalog),
+    let mut answer = json!({"skipped": skipped, "placement": placement(nodes, hosts),
+                            "findings": findings(nodes, hosts), "files": {
         "prometheus.yml": scrape_config(&processes, studio_port),
         "grafana/dashboards/studio-graph.json": board,
         "grafana/provisioning/datasources/studio-datasource.yml":
@@ -528,7 +665,18 @@ pub fn files(document: &Value, studio_port: u16) -> Value {
              grafana:\n    image: grafana/grafana:11.2.0\n    network_mode: host\n    environment:\n      \
              GF_SERVER_HTTP_ADDR: 127.0.0.1\n    volumes:\n      - ./grafana/provisioning:/etc/grafana/provisioning:ro\n      \
              - ./grafana/dashboards:/var/lib/grafana/dashboards:ro\n",
-    }})
+    }});
+    // One script for this machine, or one for each host that has something to run.
+    if hosts.is_empty() {
+        answer["files"]["launch.sh"] = json!(script(nodes, &processes, catalog, "", "127.0.0.1"));
+    }
+    for host in hosts {
+        let [name, address] = ["name", "address"].map(|field| text(&host[field]));
+        if processes.iter().any(|p| p.host == name) {
+            answer["files"][format!("launch-{name}.sh")] = json!(script(nodes, &processes, catalog, name, address));
+        }
+    }
+    answer
 }
 
 #[cfg(test)]

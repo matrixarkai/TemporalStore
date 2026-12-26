@@ -20,9 +20,10 @@ const RANKING_RECEIPT_SECONDS: f64 = 86_400.0;
 const SCHEMA: &str = include_str!("schema.sql");
 
 /// Columns added after the first schema; older databases get them on open.
-const ADDED: [(&str, &str, &str); 13] = [
+const ADDED: [(&str, &str, &str); 14] = [
     ("infrastructure", "count", "INTEGER NOT NULL DEFAULT 1"),
     ("infrastructure", "settings", "TEXT"),
+    ("infrastructure", "hosts", "TEXT"),
     ("tenants", "status", "TEXT NOT NULL DEFAULT 'active'"),
     ("tenants", "max_keys", "INTEGER NOT NULL DEFAULT 10000"),
     ("api_keys", "scopes", "TEXT"),
