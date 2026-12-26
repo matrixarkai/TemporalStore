@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "distributed-services/runtime",
     "crates/temporalstore-snapshot",
     "crates/temporalstore-rust",
     "crates/temporalstore-feast-gateway",

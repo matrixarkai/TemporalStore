@@ -1,0 +1,318 @@
+<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>TemporalStore Studio</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#101112;color:#efefef;font:14px/1.5 "Segoe UI",sans-serif;--line:#303234;--green:#55dfa6}button,input,select,textarea{font:inherit;color:inherit;background:#202224;border:1px solid #393c3f;border-radius:7px;padding:8px 13px;max-width:100%}button,select{cursor:pointer}button:hover{background:#303335;border-color:#666}button:focus-visible,input:focus,textarea:focus,select:focus{outline:2px solid var(--green)}button:disabled{opacity:.45;cursor:default}.primary{background:var(--green);color:#092b20;border-color:#45bc89;font-weight:600}.primary:hover{background:#85eabf}header,.row,nav,.brand{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header{padding:14px 2%;border-bottom:1px solid var(--line);background:#151617}.brand{font-size:17px;letter-spacing:-.6px;font-weight:600}.mark{width:27px;height:31px;background:var(--green);clip-path:polygon(0 19%,50% 0,100% 19%,100% 39%,50% 20%,0 39%,0 48%,50% 29%,100% 48%,100% 68%,50% 49%,0 68%,0 77%,50% 58%,100% 77%,50% 100%,0 77%)}.push{margin-left:auto}.muted,small,label,p{color:#a1a6ad}small,.tag{font-size:12px}.tag{background:#18352b;color:var(--green);padding:4px 9px;border-radius:6px}main{max-width:1430px;margin:auto;padding:24px 3%}h1,h2,h3,p{margin:0}h1{font-size:26px;letter-spacing:-.9px;font-weight:600}h2{font-size:17px;font-weight:600}h3{font-size:14px}nav{margin:19px 0 20px;border-bottom:1px solid var(--line);gap:22px}nav button{background:none;border:0;border-bottom:2px solid transparent;border-radius:0;padding:11px 0;color:#aaa}nav .active{border-color:var(--green);color:white}.panel{background:#171819;border:1px solid var(--line);border-radius:10px;min-width:0;overflow:hidden}.bar,.pad{padding:16px 20px}.bar{border-bottom:1px solid var(--line)}.grid{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:16px}.toggle{display:flex;gap:3px;padding:3px;border:1px solid var(--line);border-radius:8px;background:#101112}.toggle button{background:none;border:0;color:#aaa;padding:5px 11px;font-size:13px}.toggle .active{background:#323437;color:white}.canvas{background:radial-gradient(#2a2e30 1px,transparent 1px) center/18px 18px,#111314;min-height:394px;display:grid;align-content:center;padding:38px 6%;grid-template-columns:1fr 12% 1fr;row-gap:56px}.node{position:relative;text-align:left;padding:17px;background:#1d2022;border:1px solid #414346;box-shadow:0 4px 12px #0004;min-width:0;overflow-wrap:anywhere}.node.selected{border-color:var(--green);box-shadow:0 0 0 3px #55dfa61c}.node b{display:block;font-weight:600;margin:10px 0 2px;font-size:15px}.icon{padding:5px 8px;border-radius:6px;font:600 14px monospace;color:var(--c);background:color-mix(in srgb,var(--c) 13%,transparent)}.node small{font-family:monospace}.node:after{position:absolute;color:#79bca0;font-size:18px;line-height:18px}.right:after,.left:after{content:'›';width:28%;background:linear-gradient(#598574,#598574) center/100% 1px no-repeat;left:100%;top:50%;text-align:right}.left:after{left:auto;right:100%;transform:rotate(180deg)}.down:after{content:'⌄';top:100%;height:57px;left:50%;background:linear-gradient(#598574,#598574) center/1px 100% no-repeat;display:flex;align-items:end}.eyebrow{font-size:11px;font-weight:600;letter-spacing:1.2px;color:#9ca1a6;text-transform:uppercase}label{display:block;margin:14px 0 5px;font-size:13px}input,select{width:100%;background:#101213}input[type=range]{padding:0;accent-color:var(--green)}.stack>*+*{margin-top:14px}.line{border-top:1px solid var(--line);padding-top:15px;margin-top:18px}.green{color:var(--green)}.error{color:#ffb485}pre,textarea,code{font:13px/1.8 Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}pre,textarea{display:block;padding:20px;margin:0;background:#101213;color:#a2ebcc}textarea{width:100%;height:394px;border:0;resize:vertical;border-radius:0}pre{max-height:470px;overflow:auto}.stat{font-size:28px;letter-spacing:-1px}.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:14px;margin:20px 0}.tile{padding:17px;background:#111314;border-radius:8px}.track{height:9px;border-radius:10px;background:#393b3f;overflow:hidden}.track div{background:var(--green);height:100%}dialog{width:500px;max-width:94%;color:inherit;background:#191b1d;border:1px solid #434649;border-radius:12px;padding:24px}dialog::backdrop{background:#0009}#notice{margin-top:14px}#notice:empty{display:none}footer{margin-top:17px;color:#959a9f;font-size:12px} @media(max-width:900px){.grid{grid-template-columns:1fr}nav{gap:12px}.canvas{padding:28px 4%}.node{padding:12px}.bar,.pad{padding:14px}.brand{width:100%}header{padding:14px}.push{margin-left:0}.node b{font-size:13px}nav button{font-size:13px}.row{gap:8px}}
+</style>
+<style>
+body{background:#111213;color:#e7e9e9;font-size:14px}
+header{padding:13px 22px;background:#151617}
+.shell{display:grid;grid-template-columns:214px minmax(0,1fr);min-height:calc(100vh - 66px)}
+aside{border-right:1px solid var(--line);padding:20px 12px;background:#151617}
+aside nav{display:block;margin:0;border:none}
+aside button,aside a{display:flex;align-items:center;gap:12px;width:100%;text-decoration:none;text-align:left;background:none;border:none;color:#bbbdc1;padding:9px 12px;margin:2px 0;border-radius:6px}
+aside a:hover,aside .active{background:#282c2c;color:#fafafa}
+aside .active i{color:var(--green)}
+aside i{font:17px monospace;width:17px;text-align:center}
+aside .eyebrow{margin:23px 12px 7px}
+main{width:100%;min-width:0;padding:28px 3.5%}
+#view{margin-top:24px}
+.hero{display:flex;gap:18px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+.metrics{display:grid;grid-template-columns:repeat(4,1fr);border:1px solid var(--line);background:#17191a;border-radius:10px;margin:18px 0;overflow:hidden}
+.metric{padding:17px 20px;border-right:1px solid var(--line)}
+.metric:last-child{border:none}
+.metric strong{display:block;font-size:26px;letter-spacing:-1px;font-weight:500;font-variant-numeric:tabular-nums}
+.metric svg{width:100%;height:32px;margin-top:9px}
+.pair{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:16px;margin-bottom:18px}
+.api{grid-template-columns:minmax(0,1fr) minmax(0,1.3fr)}
+.spread{justify-content:space-between}
+.hero p{margin-top:5px}
+.scroll{overflow:auto}
+table{border-collapse:collapse;width:100%;text-align:left;font-size:13px}
+td,th{padding:12px 16px;border-bottom:1px solid var(--line);white-space:nowrap}
+th{font-weight:500;color:#b2b7bc;background:#1f2122}
+td{font-variant-numeric:tabular-nums}
+td button{padding:4px 9px}
+tbody tr:hover{background:#202425}
+.empty{text-align:center;padding:30px 12px}
+.quiet{padding:6px 10px;font-size:13px;background:#171819}
+#notice{color:#f5bf84}
+#notice:empty{display:none}
+#query{flex:1;min-width:110px}
+#scope{max-width:145px}
+.dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--green);margin-right:6px}
+.route{font:14px Consolas,monospace;word-break:break-all}
+.codebox{min-height:140px;border:1px solid #2c3230;border-radius:6px;font-size:13px}
+.panel h2{letter-spacing:-.25px}
+.listitem{border-top:1px solid var(--line);padding:15px 0}
+.listitem:last-child{padding-bottom:2px}
+.link{color:var(--green);border:none;background:none;padding:4px}
+.ghost{color:#a4aaad}
+#view .row>*{min-width:0;overflow-wrap:anywhere}
+#view .grid{grid-template-columns:minmax(0,1fr) minmax(265px,30%)}
+#view .node{text-align:left}
+#view .node.right:after,#view .node.left:after{width:28%}
+#view pre{font-size:13px}
+#view textarea{min-height:420px}
+dialog{max-height:90vh;overflow:auto}
+dialog::backdrop{backdrop-filter:blur(3px)}
+#menu{display:none}
+@media(max-width:1070px){.metrics{grid-template-columns:1fr 1fr}.pair,#view .grid{grid-template-columns:1fr}.shell{grid-template-columns:185px minmax(0,1fr)}}
+@media(max-width:760px){.shell{display:block}aside{display:none;border-bottom:1px solid var(--line)}aside.open{display:block}#menu{display:block}header{padding:11px}.brand{width:auto}.crumb{display:none}main{padding:18px 12px}.metric{padding:12px}.metric strong{font-size:22px}h1{font-size:22px}.hero{gap:12px}.hero .push{margin:0}.metric svg{height:20px}}
+</style>
+<header><button id=menu onclick="document.querySelector('aside').classList.toggle('open')">☰ Menu</button><div class=brand><div class=mark></div>TemporalStore <span class=muted>Studio</span></div><span class="crumb muted">/ &nbsp; Northwind &nbsp; /</span><b class=crumb>Commerce</b><small class="push tag" id=engine></small><button class=quiet onclick="connect()">Connect</button><button class=quiet onclick="palette()">Search &nbsp; Ctrl K</button></header>
+<div class=shell><aside><nav aria-label="Project"></nav></aside>
+<main><div class=hero><div><h1 id=title></h1><p id=subtitle></p></div><div class=row><button onclick="if(!$('editor')||applyDSL())download('service.json',JSON.stringify(s,null,2))">Export draft ↓</button><button id=primary class=primary></button></div></div>
+<div id=notice role=status></div><section id=view></section>
+<footer id=footer></footer></main></div>
+<dialog id=modal></dialog>
+<script>
+const $=id=>document.getElementById(id),view=$('view'),modal=$('modal')
+let s={name:'inventory',path:'/reserve',key:'sku',op:'reserve',amount:1,emit:false,tenants:[{id:'acme',pool:'Shared',limit:4000,rps:2500},{id:'orbit',pool:'Shared',limit:1500,rps:900}],min:2,max:10,target:800,ns:'commerce',cluster:'staging-west'}
+try{let old=JSON.parse(localStorage.tsStudioV1);if(old?.tenants?.length)s=old}catch{}
+let page=4,selected=2,python=false,t=0,revision=0
+const ops={reserve:'Reserve stock',increment:'Increment counter',put:'Write value'},tabs=['Service builder','Tenants','Autoscaling','Kubernetes']
+function save(){try{localStorage.tsStudioV1=JSON.stringify(s)}catch{}}
+function msg(x){$('notice').textContent=x}
+function download(name,body){let a=document.createElement('a');a.href=URL.createObjectURL(new Blob([body]));a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)}
+function field(k,label,v=s[k],num=false){return '<label for="'+k+'">'+label+'</label><input id="'+k+'" '+(num?'type=number min=1':'')+' value="'+v+'">'}
+function select(k,label,options,v){return '<label for="'+k+'">'+label+'</label><select id="'+k+'">'+Object.entries(options).map(([x,y])=>'<option value="'+x+'" '+(x==v?'selected':'')+'>'+y+'</option>').join('')+'</select>'}
+function panel(title,body){return '<div class=panel><div class=bar><h2>'+title+'</h2></div><div class="pad stack">'+body+'</div></div>'}
+const action='<button class=primary onclick="apply()">Apply changes</button>'
+function dsl(){return `from temporalstore import Service
+
+app = Service("${s.name}")
+
+@app.post("${s.path}")
+def handle(ctx, ${s.key}, request_id):
+    ctx.authorize_tenant()
+    with ctx.atomic(key=${s.key}, dedup=request_id) as tx:
+        tx.${s.op}(${s.amount})
+${s.emit?'        tx.emit("updated")\n':''}        return tx.receipt()`}
+function builder(){
+let names=['Service route','Tenant gate',ops[s.op],s.emit?'Queue + response':'Return receipt'],desc=['POST '+s.path,'Identity + quota','tenant / '+s.key,s.emit?'outbox · updated':'200 · JSON']
+let nodes=names.map((n,i)=>'<button class="node '+['right','down','left',''][i]+(selected===i?' selected':'')+'" style="grid-area:'+['1/1','1/3','2/3','2/1'][i]+';--c:'+['#70b8ff','#c6a0ff','#55dfa6','#f1bd74'][i]+'" onclick="selected='+i+';render()"><span class=icon>'+['↗','◎','KV','{ }'][i]+'</span><small style="float:right">0'+(i+1)+'</small><b>'+n+'</b><small>'+desc[i]+'</small></button>').join('')
+return '<div class=panel><div class="bar row"><div class=toggle><button class="'+(!python?'active':'')+'" onclick="if(!python||applyDSL()){python=false;render()}">⤨ Visual graph</button><button class="'+(python?'active':'')+'" onclick="if(!python){python=true;render()}">Python DSL</button></div><small class="push green">● &nbsp;Single shard</small></div>'+(python?'<textarea spellcheck=false aria-label="Python DSL" id=editor>'+dsl()+'</textarea>':'<div class=canvas>'+nodes+'</div>')+'</div>'+ (python?panel('DSL editor','<p>Edit the service name, route, key, operation and number in this template. Use the same key in both places.</p><code>tx.reserve(1)<br>tx.increment(1)<br>tx.put(42)</code><p>Optional before return</p><code>tx.emit("updated")</code><button class=primary onclick="if(applyDSL()){render();msg(\'Graph updated\')}">Apply Python</button> <button onclick="render()">Revert</button><small>Restricted syntax · No Python execution</small>'):panel(names[selected],'<div class=eyebrow>Node 0'+(selected+1)+' / 04</div>'+[
+field('name','Service name')+field('path','POST route')+action,
+'<p>Check the configured tenant allowlist before each operation. Reject unknown tenants before routing.</p><button onclick="go(1)">Manage '+s.tenants.length+' tenants →</button>',
+select('op','Operation',ops,s.op)+field('key','Partition key')+field('amount','Quantity or value',s.amount,true)+action+'<p class=line>Atomic mutation scoped to one tenant and key. Request ID guards retries.</p>',
+select('emit','Success action',{off:'Return JSON',on:'Queue updated event + JSON'},s.emit?'on':'off')+action+'<p>An updated event is recorded on success. Delivery is simulated.</p>'][selected]))
+}
+function valid(x){return /^[a-z][a-z0-9-]{0,29}$/.test(x)&&!x.endsWith('-')}
+function positive(x){return Number.isInteger(x)&&x>0&&x<=1000000}
+function update(o){let n={...s,...o};if(!valid(n.name)||!/^\/[a-z][a-z0-9-]{0,29}$/.test(n.path)||!(/^[a-z][a-z0-9_]{0,29}$/.test(n.key))||['ctx','request_id','tx','class','def','return','with','if','else','for','in','as','from','import','pass','and','or','not','try','except','finally','while','break','continue','raise','yield','lambda','async','await','assert','del','global','is','nonlocal'].includes(n.key)||!positive(n.amount)){msg('Use lowercase names, a /route, a valid key and a positive integer up to 1,000,000.');return false}s=n;save();return true}
+function applyDSL(){
+let m=$('editor').value.trim().match(/^from temporalstore import Service\s+app = Service\("([a-z0-9-]+)"\)\s+@app\.post\("(\/[a-z0-9-]+)"\)\ndef handle\(ctx, (\w+), request_id\):\n    ctx\.authorize_tenant\(\)\n    with ctx\.atomic\(key=\3, dedup=request_id\) as tx:\n        tx\.(reserve|increment|put)\((\d+)\)\n(        tx\.emit\("updated"\)\n)?        return tx\.receipt\(\)$/)
+if(!m){msg('Template mismatch. Check indentation, key names and supported operations.');return false}
+return update({name:m[1],path:m[2],key:m[3],op:m[4],amount:+m[5],emit:!!m[6]})}
+function tenants(){
+let a=s.tenants[t]||{id:'',pool:'Shared',limit:1000,rps:500}
+return panel('Tenant policies',s.tenants.map((x,i)=>'<div class="row line"><button class="'+(t===i?'primary':'')+'" onclick="t='+i+';render()">'+x.id+'</button><span>'+x.pool+'</span><small class=push>'+x.rps+' offered / '+x.limit+' allowed per second</small></div>').join('')+'<button onclick="t=s.tenants.length;render()">＋ Add tenant</button><p class=line>Shared tenants use a common worker pool. Dedicated tenants get their own worker pool. All keys include the tenant ID. Storage remains shared.</p>')+panel(a.id||'New tenant',(a.id?'<p>Tenant ID · '+a.id+'</p>':field('tid','Tenant ID',''))+select('pool','Worker isolation',{Shared:'Shared',Dedicated:'Dedicated'},a.pool)+field('limit','Requests per second',a.limit,true)+field('rps','Simulated traffic / second',a.rps,true)+action+(a.id&&s.tenants.length>1?' <button onclick="removeTenant()">Remove</button>':''))
+}
+function removeTenant(){
+  const id=s.tenants[t].id
+  if(!confirm('Remove '+id+' and its session history from every service?'))return
+  logs=logs.filter(a=>a.tenant!==id)
+  logs.forEach((a,i)=>a.index=i)
+  last=null
+  s.tenants.splice(t,1);t=0;save();render()
+}
+function apply(){
+let o={}
+for(let k of ['name','path','key','op','amount','emit','min','max','target','ns','cluster'])if($(k))o[k]=k==='emit'?$(k).value==='on':$(k).type==='number'?+$(k).value:$(k).value
+if(page===1){let a={id:$('tid')?.value??s.tenants[t].id,pool:$('pool').value,limit:+$('limit').value,rps:+$('rps').value}
+if(!valid(a.id)||s.tenants.some((x,i)=>i!==t&&x.id===a.id)||!positive(a.limit)||!(positive(a.rps)||a.rps===0)||!$('rps').value)return msg('Use a unique lowercase ID, positive quota and nonnegative integer traffic up to 1,000,000.')
+s.tenants[t]=a}
+if(page===2&&(![o.min,o.max,o.target].every(positive)||o.max<o.min||o.max>500))return msg('Use positive integers with min ≤ max ≤ 500 and target ≤ 1,000,000.')
+if(page===3&&(!valid(o.ns)||!valid(o.cluster)))return msg('Use lowercase DNS labels up to 30 characters.')
+if(update(o)){render();msg('Changes applied to local draft.');return true}
+}
+function capacity(){
+let pools=new Map(),blocked=0
+for(let a of s.tenants){let k=a.pool==='Shared'?'Shared':'Dedicated / '+a.id;let q=Math.min(a.rps,a.limit);blocked+=a.rps-q;pools.set(k,(pools.get(k)||0)+q)}
+let rows=Array.from(pools,([name,q])=>({name,q,n:Math.min(s.max,Math.max(s.min,Math.ceil(q/s.target)))}))
+return {rows,blocked,total:rows.reduce((sum,x)=>sum+x.n,0)}
+}
+function forecast(){
+let {rows,blocked,total}=capacity()
+return '<div class=tiles><div class=tile>Target workers<div class="stat green">'+total+'</div></div><div class=tile>Quota rejects / s<div class=stat>'+blocked+'</div></div></div>'+rows.map(x=>'<div class="line stack"><div class=row><b>'+x.name+'</b><span class=push>'+x.n+' workers</span></div><div class=track><div style="width:'+100*x.n/s.max+'%"></div></div><p>'+x.q+' admitted / s · '+x.n*s.target+' target capacity / s</p>'+(x.q>x.n*s.target?'<div class=error>At maximum · '+(x.q-x.n*s.target)+' requests/s above target</div>':'')+'</div>').join('')
+}
+function scale(){return panel('Worker forecast',forecast()+'<button onclick="go(1)">Change tenant traffic →</button><p class=line>Each pool scales independently on admitted traffic. Storage scaling requires a separate replica health check and shard evacuation before scale-in.</p>')+panel('Per-pool policy',field('min','Minimum workers',s.min,true)+field('max','Maximum workers',s.max,true)+field('target','Target requests / worker / s',s.target,true)+action)}
+function manifest(){
+return `apiVersion: temporalstore.io/v1alpha1
+kind: TemporalService
+metadata:
+  name: "${s.name}"
+  namespace: "${s.ns}"
+spec:
+  clusterRef: "${s.cluster}"
+  runtime: rust
+  route: "POST ${s.path}"
+  tenantIdentity: verified
+  partitionKey: ["tenant", "${s.key}"]
+  deduplicateBy: request_id
+  mutation:
+    op: ${s.op}
+    value: ${s.amount}
+  outbox: ${s.emit?'[updated]':'[]'}
+  tenants:
+${s.tenants.map(a=>`    - id: "${a.id}"
+      pool: ${a.pool.toLowerCase()}
+      requestsPerSecond: ${a.limit}`).join('\n')}
+  workersPerPool:
+    min: ${s.min}
+    max: ${s.max}
+    targetRps: ${s.target}
+`}
+function kube(){return '<div class=panel><div class="bar row"><h2>TemporalService</h2><small>Proposed CRD</small><button class=push onclick="if(apply())download(s.name+\'.yaml\',manifest())">↓ YAML</button></div><pre id=yml></pre></div>'+panel('Deployment target',field('cluster','Cluster reference')+field('ns','Namespace')+action+forecast()+'<button class=primary onclick="deploy()">Simulate deployment →</button><p>Requires a future TemporalStore Operator. No cluster connection.</p>')}
+function deploy(){if(!apply())return
+modal.innerHTML='<div class=stack><h2>Deployment rehearsal · '+s.name+'</h2><p>'+s.cluster+' / '+s.ns+'</p><div class=green>✓ Local configuration validated</div><div>1. Register tenant policies<br>2. Provision '+capacity().total+' workers across '+capacity().rows.length+' pools<br>3. Check shard quorum and readiness<br>4. Publish POST '+s.path+'</div><p>Simulation '+(++revision)+' · No resources created or cluster health verified.</p><button onclick="modal.close()">Done</button></div>';modal.showModal()}
+const live=false
+const esc=x=>String(x).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
+const pages=['Service builder','Tenants','Autoscaling','Kubernetes','Project overview','KV explorer','API playground','Request logs','API reference']
+const icons=['⤨','◎','↗','◇','⌂','▤','▷','≡','{}']
+let logs=[],scope='',filter='',reqId='req-1',item='sku-42',who='',busy=false,last=null
+const active=()=>s.tenants.map(a=>a.id)
+const allowed=a=>active().includes(a.tenant)
+const serviceLog=()=>logs.filter(a=>a.name===s.name&&allowed(a))
+const keys=()=>{
+  const state=new Map()
+  for(const a of serviceLog())if(!a.duplicate)state.set(JSON.stringify([a.tenant,a.key]),a)
+  return [...state.values()]
+}
+const post=()=>'<span class=tag>POST</span> <span class=route>'+s.path+'</span>'
+const jump=(i,label)=>'<button class=quiet onclick="go('+i+')">'+label+' →</button>'
+const blank=message=>'<div class=empty><p>'+message+'</p><br>'+jump(6,'Open playground')+'</div>'
+function render(){
+  msg('')
+  const link=i=>'<button class="'+(page===i?'active':'')+'" onclick="go('+i+')"><i aria-hidden=true>'+icons[i]+'</i>'+pages[i]+'</button>'
+  const section=(name,ids)=>'<div class=eyebrow>'+name+'</div>'+ids.map(link).join('')
+  document.querySelector('nav').innerHTML=link(4)+section('Develop',[5,0,6,8])+'<a href="cells.html"><i>▥</i>Cell reducer ↗</a>'+section('Operate',[7,1,2,3])
+  $('engine').textContent=live?'Local · Rust replay':'Offline · Preview'
+  $('title').textContent=page===4?'Commerce':pages[page]
+  $('subtitle').textContent=[
+    'Edit the graph or its Python template. Apply node changes before switching views.',
+    'Configure demo access, isolation and traffic for each tenant.',
+    'Forecast worker counts from admitted traffic.',
+    'Preview a proposed TemporalService resource.',
+    'Project overview · '+s.name+' · POST '+s.path,
+    'Latest values from this session’s receipts · '+s.name,
+    'Send requests, retry IDs and inspect the response.',
+    'Inspect this tab’s requests for '+s.name+'.',
+    'Generated from your current service draft.'
+  ][page]
+  const target=page===6?7:page===0?6:page===4?6:0
+  $('primary').textContent=target===6?'▷  Test request':target===7?'View logs →':'Edit service →'
+  $('primary').onclick=()=>go(target)
+  $('footer').textContent=(live?'Each request replays this service’s history on a fresh local Rust shard.':'Offline preview · Request state lives in this tab.')+' Capacity and deployment are simulated.'
+  if(!active().includes(who))who=active()[0]
+  if(!active().includes(scope))scope=''
+  if(page<4)view.innerHTML='<div class=grid>'+[builder,tenants,scale,kube][page]()+'</div>'
+  else view.innerHTML=[overview,explorer,playground,explorer,reference][page-4]()
+  if($('yml'))$('yml').textContent=manifest()
+  if($('list'))drawRecords()
+  if(page===6)showReply()
+}
+function go(i){
+  if(busy)return
+  if($('editor')&&$('editor').value!==dsl()&&!applyDSL())return
+  page=i;filter='';scope=''
+  document.querySelector('aside').classList.remove('open')
+  render();window.scrollTo(0,0)
+}
+function overview(){
+  const history=serviceLog(),counter=f=>history.filter(f).length
+  const stats=[['Requests',history.length,'This session'],['Unique keys',keys().length,'Across tenants'],['Replays',counter(a=>a.duplicate),'Duplicate IDs'],['Conflicts',counter(a=>a.status===409),'Insufficient stock']]
+  return '<div class=metrics>'+stats.map(([label,n,caption])=>'<div class=metric><small>'+label+'</small><strong>'+n+'</strong><small>'+caption+'</small></div>').join('')+'</div>'+
+  '<div class=pair>'+panel('Service · '+s.name,'<div class=row>'+post()+'<small class=push>Single shard</small></div><div class="row listitem"><b>'+ops[s.op]+' × '+s.amount+'</b><span class=muted>by tenant + '+s.key+'</span></div><div class=row>'+jump(0,'Edit graph')+jump(8,'API docs')+'</div>')+
+  panel('Quickstart','<div class="row spread">'+jump(6,'1. Send a request')+'<small>'+(history.length?'Done':'Start here')+'</small></div><div class="row spread">'+jump(5,'2. Inspect a key')+jump(7,'3. Trace retries')+'</div><button class=primary onclick="demo()">Run sample traffic</button>')+'</div>'+
+  '<div class=panel><div class="bar row spread"><h2>Latest requests</h2>'+jump(7,'All logs')+'</div>'+table(history.slice(-5).reverse(),true)+'</div>'+
+  '<div class=tiles>'+panel('Access','<p>'+active().length+' configured tenants</p>'+jump(1,'Tenant policies'))+panel('Capacity','<p>'+capacity().total+' workers forecast</p>'+jump(2,'Simulate load'))+panel('Analytics','<p>Rank items over time</p><a class=green href="cells.html">Cell Window Reducer ↗</a>')+'</div>'
+}
+function table(data,trace){
+  if(!data.length)return blank('No matching '+(trace?'requests':'keys')+'.')
+  return '<div class=scroll><table><thead><tr>'+(trace?'<th>Time</th><th>Status</th>':'')+'<th>Tenant</th><th>Key</th><th>Value</th>'+(trace?'<th>Request ID</th><th>Elapsed</th>':'<th>Last request</th>')+'<th></th></tr></thead><tbody>'+data.map(a=>'<tr>'+(trace?'<td>'+a.time+'</td><td class="'+(a.status===200?'green':'error')+'">'+a.status+(a.duplicate?' · replay':'')+'</td>':'')+'<td>'+esc(a.tenant)+'</td><td>'+esc(a.key)+'</td><td>'+a.value+'</td><td>'+esc(a.id)+'</td>'+(trace?'<td>'+a.ms+' ms</td>':'')+'<td><button onclick="inspect('+a.index+')">Inspect</button></td></tr>').join('')+'</tbody></table></div>'
+}
+function explorer(){
+  return '<div class=panel><div class="bar row"><input id=query aria-label="Filter" placeholder="Filter key, tenant, status or request ID" oninput="filter=this.value;drawRecords()"><select aria-label="Tenant" id=scope onchange="scope=this.value;drawRecords()"><option value="">All tenants</option>'+active().map(x=>'<option>'+x+'</option>').join('')+'</select><button onclick="exportRows()">Export JSON ↓</button></div><div id=list></div></div>'
+}
+function matches(){
+  return (page===7?serviceLog():keys()).filter(a=>(!scope||a.tenant===scope)&&[a.key,a.id,a.tenant,a.path,a.status].some(v=>String(v).toLowerCase().includes(filter.toLowerCase()))).reverse()
+}
+function drawRecords(){$('list').innerHTML=table(matches(),page===7)}
+function exportRows(){download(page===7?'logs.json':'keys.json',JSON.stringify(matches(),null,2))}
+function show(body){modal.innerHTML='<div class=stack>'+body+'<button onclick="modal.close()">Close</button></div>';modal.showModal()}
+function inspect(i){
+  const a=logs[i]
+  show('<h2>Request receipt</h2><pre>'+esc(JSON.stringify(a,null,2))+'</pre><p>Elapsed time includes browser and local replay overhead.</p><button onclick="useRequest('+i+',true)">Reuse request ID</button> <button onclick="useRequest('+i+',false)">New request for key</button>')
+}
+function useRequest(i,retry){
+  const a=logs[i];who=a.tenant;item=a.key;reqId=retry?a.id:nextId();last=a;modal.close();go(6)
+}
+function nextId(){let n=logs.length+1;while(logs.some(a=>a.id==='req-'+n))n++;return 'req-'+n}
+function playground(){
+  return '<div class="pair api">'+panel('Request','<div class=row>'+post()+'</div>'+select('who','Tenant',Object.fromEntries(active().map(a=>[a,a])),who)+field('item',s.key,esc(item))+field('rid','Request ID',esc(reqId))+'<div class=row><button class=primary id=send onclick="send()">Run request</button><button onclick="reqId=nextId();$(\'rid\').value=reqId">New ID</button></div><p>Retry the same ID on the same route, tenant and key to replay the receipt. Each new key starts at '+initial() +'.</p>')+
+  panel('Response','<div id=result role=status></div><div class=row>'+jump(5,'Inspect keys')+jump(7,'Request logs')+'</div>')+'</div>'+panel('Operation','<code>'+ops[s.op]+' · '+s.amount+' · '+(s.emit?'Emit updated':'No event')+'</code><p>Changing operations within the same service keeps existing values. A new request ID applies the latest draft.</p>')
+}
+function initial(){return serviceLog()[0]?.initial??(s.op==='reserve'?10:0)}
+function showReply(){
+  const a=last&&last.name===s.name&&allowed(last)?last:null
+  $('result').innerHTML=a?'<div class="row spread"><b class="'+(a.status===200?'green':'error')+'">'+a.status+(a.duplicate?' · Replayed':a.status===409?' · Insufficient stock':' · OK')+'</b><small>'+a.ms+' ms · '+(live?'Rust':'Preview')+'</small></div><pre class=codebox>'+esc(JSON.stringify({tenant:a.tenant,key:a.key,request_id:a.id,value:a.value,event:a.event,duplicate:a.duplicate},null,2))+'</pre>':'<pre class=codebox>Send a request to see its receipt.</pre>'
+}
+function plan(a){const {path,tenant,key,id,op,amount,emit}=a;return {path,tenant,key,id,op,amount,emit}}
+async function execute(tenant,key,id){
+  if(!active().includes(tenant)||![key,id].every(x=>x.trim()&&x.length<=128))throw Error('Enter a key and request ID of 1–128 characters.')
+  const history=serviceLog(),start=performance.now()
+  if(history.length>=100)throw Error('Session limit reached. Export logs and reload to start a fresh session.')
+  const a={index:logs.length,name:s.name,path:s.path,tenant,key,id,op:s.op,amount:s.amount,emit:s.emit,initial:initial()}
+  const same=history.filter(r=>r.tenant===tenant&&r.key===key)
+  const prior=same.find(r=>r.path===a.path&&r.id===id)
+  const prev=same.filter(r=>!r.duplicate).at(-1)?.value??a.initial
+  let result
+  if(live){
+    const res=await fetch('/replay',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:s.name,tenants:active(),calls:[...history,a].map(plan)})})
+    if(!res.ok)throw Error('Local replay failed. Check studio_server.py and the Rust build.')
+    result=await res.json()
+  }else if(prior){
+    result={status:prior.status,value:prior.value,event:prior.event}
+  }else{
+    const conflict=a.op==='reserve'&&prev<a.amount
+    result={status:conflict?409:200,value:conflict?prev:a.op==='reserve'?prev-a.amount:a.op==='increment'?prev+a.amount:a.amount,event:!conflict&&a.emit?'updated':null}
+  }
+  last={...a,...result,duplicate:!!prior,ms:+(performance.now()-start).toFixed(2),time:new Date().toLocaleTimeString()}
+  logs.push(last)
+}
+async function perform(task){
+  if(busy)return
+  busy=true;msg(live?'Replaying in Rust…':'Running…')
+  view.inert=true
+  try{await task();render()}catch(e){msg(e.message)}finally{busy=false;view.inert=false}
+}
+function send(){
+  who=$('who').value;item=$('item').value;reqId=$('rid').value
+  return perform(()=>execute(who,item,reqId))
+}
+function demo(){
+  const [a,b=a]=active(),n=logs.length+1
+  return perform(async()=>{
+    for(const [tenant,key,id] of [[a,'sku-42',n],[a,'sku-42',n],[a,'sku-42',n+1],[b,'sku-17',n+2]]){
+      await execute(tenant,key,'demo-'+id)
+    }
+  })
+}
+function sample(){
+  return dsl()+'\n\nfrom temporalstore import Runtime\n\nwith Runtime(app, '+JSON.stringify(active())+', initial='+initial()+') as rt:\n    print(rt.call("'+s.path+'", "'+who+'", "sku-42", "req-1"))\n'
+}
+function reference(){
+  return '<div class=pair>'+panel('Service contract','<div class=row>'+post()+'</div><p>Logical route for the local runtime. Use Runtime.call from Python.</p><div class=scroll><table><tr><th>Argument</th><th>Type</th></tr><tr><td>tenant</td><td>Configured ID</td></tr><tr><td>'+s.key+'</td><td>String key</td></tr><tr><td>request_id</td><td>String retry ID</td></tr></table></div><h3>Receipt</h3><p>200 · Applied or replayed</p><p>409 · Insufficient stock</p><p>Unknown tenants raise PermissionError before dispatch.</p>'+jump(6,'Try request'))+
+    panel('Python quickstart','<p>Run in distributed-services after building the binary. This starts a fresh shard.</p><pre class=codebox>'+esc(sample())+'</pre><button class=primary onclick="download(\'example.py\',sample())">Download example.py ↓</button>')+'</div>'
+}
+function connect(){
+  show('<h2>Connect to the local runtime</h2><p>Use Linux or WSL with Python 3.10+ and the TemporalStore build prerequisites. Run from the repository root.</p><pre>cd distributed-services\ncargo build --locked -p temporal-service-local\npython3 studio_server.py</pre><a class=green href="http://127.0.0.1:8787/" target="_blank" rel=noopener>Open local Studio ↗</a><p>Local replay sends structured operations to Rust. Neither mode stores keys after a reload. Draft settings are saved separately per browser origin.</p>')
+}
+function palette(){
+  show('<h2>Jump to a tool</h2><input autofocus aria-label="Search tools" placeholder="Search tools…" oninput="for(const b of modal.querySelectorAll(\'[data-tool]\'))b.hidden=!b.textContent.toLowerCase().includes(this.value.toLowerCase())"><div class=stack>'+pages.map((name,i)=>'<div><button data-tool onclick="modal.close();go('+i+')">'+name+'</button></div>').join('')+'</div>')
+}
+window.addEventListener('keydown',e=>{
+  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){e.preventDefault();if(!modal.open)palette()}
+})
+render()
+</script></html>
