@@ -1034,6 +1034,7 @@ impl TemporalEngine {
             }
         }
         let mut retained_export_slabs = None;
+        let mut selected_owners = None;
         let (mut dump_index_state, mut captured_bytes, publication, captured_growth) = if store_relocation_export {
             let (snapshot, publication, retained) = self.capture_relocation_export_source(&owner)
                 .map_err(|err| Status::error("relocation_export_unavailable", err.to_string()))?;
@@ -1050,9 +1051,12 @@ impl TemporalEngine {
             let growth = self.wal_store.capture_dump_fence(shard_id, snapshot.applied_wal_sequence.unwrap_or(0));
             (snapshot, Some(bytes), publication, growth)
         } else {
-            let (snapshot, publication, growth) = self.capture_bucket_dump_checkpoint_for_owner_with_wal_growth(&owner)
+            let scope = (completion.is_some() && !selected_buckets.is_empty()).then_some(&selected_buckets);
+            let (snapshot, publication, growth, owners) =
+                self.capture_bucket_dump_checkpoint_for_owner_with_wal_growth(&owner, scope)
                 .ok_or_else(|| Status::error("checkpoint_unavailable",
                     "shard is unloaded or its WAL application is incomplete"))?;
+            selected_owners = owners;
             (snapshot, None, publication, growth)
         };
         #[cfg(test)]
@@ -1159,7 +1163,7 @@ impl TemporalEngine {
                     wal_inventory.observe(entry);
                 };
                 if let Some(scope) = completion_scope {
-                    visit_live_block_entries_for_selected_buckets(&dump_index_state, scope, observe);
+                    visit_live_block_entries_for_selected_buckets(&dump_index_state, scope, selected_owners.as_ref(), observe);
                 } else {
                     visit_live_block_entries(&dump_index_state, observe);
                 }
@@ -3862,6 +3866,41 @@ mod selected_retirement_tests {
             assert!(read.status.ok);
             assert_eq!(read.response, CommandResponse::Bytes { value: Some(vec![value; 64]) });
         }
+    }
+
+    #[test]
+    fn captured_owner_lists_keep_the_summary_walk_in_selected_buckets() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = engine(dir.path());
+        for bucket in [7, 19, 31, 37, 43, 53] {
+            put(&source, &key_at(bucket), bucket as u8);
+        }
+        let scope = BTreeSet::from([7, 19]);
+        let owner = source.shards.handle(1).unwrap();
+        let (snapshot, _, _, owners) = source
+            .capture_bucket_dump_checkpoint_for_owner_with_wal_growth(&owner, Some(&scope))
+            .unwrap();
+        let owners = owners.expect("fixture must have a ready owner directory");
+        let read = |directory: Option<&super::super::bucket_owners::BucketOwners>| {
+            super::super::state::measure_block_identity_visits_for_test(|| {
+                let mut rows = Vec::new();
+                visit_live_block_entries_for_selected_buckets(&snapshot, &scope, directory, |entry| {
+                    rows.push((entry.object_key, entry.filed_routing_bucket, live_block_key(&entry.address)));
+                });
+                rows
+            })
+        };
+        let (scoped, scoped_visits) = read(Some(&owners));
+        let (unscoped, unscoped_visits) = read(None);
+        assert_eq!(scoped, unscoped);
+        assert_eq!(scoped.len(), 2);
+        assert_eq!(scoped_visits, 2);
+        assert!(unscoped_visits > scoped_visits, "control must visit unrelated owners");
+        let mut incomplete = owners.copy_selected(&scope);
+        incomplete.forget_key(7, &key_at(7));
+        let (fallback, fallback_visits) = read(Some(&incomplete));
+        assert_eq!(fallback, unscoped, "a missing owner must keep its row through the fallback");
+        assert!(fallback_visits > scoped_visits, "a missing owner must trigger the full lookup");
     }
 
     #[test]

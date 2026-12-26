@@ -396,8 +396,19 @@ impl TemporalEngine {
     pub(super) fn capture_bucket_dump_checkpoint_for_owner_with_wal_growth(
         &self,
         owner: &shard_guard::ShardHandle,
-    ) -> Option<(ShardState, checkpoint_publication::CheckpointPublication, Option<crate::wal::WalDumpFence>)> {
-        self.capture_shard_checkpoint_from_owner(owner, ShardState::capture_for_bucket_dump_checkpoint, true)
+        selected: Option<&std::collections::BTreeSet<u32>>,
+    ) -> Option<(ShardState, checkpoint_publication::CheckpointPublication, Option<crate::wal::WalDumpFence>, Option<super::bucket_owners::BucketOwners>)> {
+        let mut selected_owners = None;
+        let (snapshot, publication, growth) = self.capture_shard_checkpoint_from_owner(owner, |shard| {
+            // Restoring released buckets can change their names and locations.
+            // Only reuse owner lists from an image that needs no such rebuild.
+            if shard.bucket_index.released_buckets.is_empty() {
+                selected_owners = selected.and_then(|buckets| shard.bucket_index.bucket_owners.get()
+                    .map(|owners| owners.copy_selected(buckets)));
+            }
+            shard.capture_for_bucket_dump_checkpoint()
+        }, true)?;
+        Some((snapshot, publication, growth, selected_owners))
     }
 
     fn capture_shard_checkpoint_with(
@@ -413,7 +424,7 @@ impl TemporalEngine {
     fn capture_shard_checkpoint_from_owner(
         &self,
         owner: &shard_guard::ShardHandle,
-        copy: fn(&ShardState) -> state::checkpoint_capture::ShardCheckpointCapture,
+        copy: impl FnOnce(&ShardState) -> state::checkpoint_capture::ShardCheckpointCapture,
         capture_growth: bool,
     ) -> Option<(ShardState, checkpoint_publication::CheckpointPublication, Option<crate::wal::WalDumpFence>)> {
         let shard_id = owner.shard_id();
