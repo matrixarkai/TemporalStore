@@ -248,5 +248,51 @@ class GraphDeployTests(Base):
         self.assertIn("operator", str(applied))
 
 
+class GraphSettingsTest(unittest.TestCase):
+    """A node writes only what it changes; copies stand in for repeated entries."""
+
+    def setUp(self):
+        self.home = tempfile.TemporaryDirectory()
+        self.addCleanup(self.home.cleanup)
+        self.app = Running(self.home.name)
+        self.addCleanup(self.app.close)
+        if not os.environ.get("TSSTUDIO_SERVER"):
+            self.skipTest("infrastructure blocks are in the Rust server")
+
+    def plan(self, infrastructure):
+        live = self.app.admin("graph-document")
+        return self.app.admin("graph-plan", {"base_revision": live["revision"], "links": [],
+                                             "infrastructure": infrastructure})
+
+    def test_copies_and_settings_reach_the_launch_file(self):
+        graph = [node("meta", "metaserver"), node("raft", "matrixraft"), node("cache", "matrixcache"),
+                 dict(node("data", "datanode", "meta", "raft", "cache"), count=3),
+                 dict(node("edge", "proxy", "meta", "data"), settings={"max-retries": 2})]
+        graph[1]["settings"] = {"heartbeat-ms": 250}
+        graph[2]["settings"] = {"memory-bytes": 2097152}
+        self.app.admin("graph-apply", {"plan_id": self.plan(graph)["plan_id"]})
+        script = self.app.admin("graph-files")["files"]["launch.sh"]
+        lines = [line for line in script.splitlines() if line.startswith("start data-")]
+        self.assertEqual([line.split()[1] for line in lines], ["data-1", "data-2", "data-3"])
+        for line in lines:
+            self.assertIn("TS_RAFT_HEARTBEAT_INTERVAL_MS=250", line)
+            self.assertEqual(line.count("TS_CACHE_MEMORY_BYTES="), 1)
+            self.assertIn("TS_CACHE_MEMORY_BYTES=2097152", line)
+        self.assertIn("TS_PROXY_MAX_RETRIES=2", script)
+        self.assertNotIn("TS_PROXY_IO_TIMEOUT_MS", script)  # an unchanged setting is not written
+
+    def test_values_that_do_not_fit_are_refused(self):
+        meta = node("meta", "metaserver")
+        for bad, word in ((dict(meta, settings={"nope": 1}), "no setting"),
+                          (dict(meta, settings={"stale-after-ms": 1}), "from 1000"),
+                          (dict(meta, settings={"auto-rebalance": "yes"}), "true or false"),
+                          (dict(meta, count=2), "at most 1"),
+                          (dict(meta, count=0), "count is"),
+                          (dict(meta, replicas=2), "unknown field")):
+            with self.assertRaises(Exception) as caught:
+                self.plan([bad])
+            self.assertIn(word, str(caught.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

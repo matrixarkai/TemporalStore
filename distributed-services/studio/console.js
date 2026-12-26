@@ -262,7 +262,7 @@ async function sendOrders(count) {
   board.pulse = Date.now();
 }
 
-function canvasView(live, templates, health, catalog) {
+function canvasView(live, templates, health, catalog, useCases) {
   const fresh = () => ({ revision: live.revision, services: structuredClone(live.services),
     links: live.links.map(({ source, event, target, route, mapping }) => ({ source, event, target, route, mapping })),
     nodes: structuredClone(live.infrastructure ?? []),
@@ -316,7 +316,12 @@ function canvasView(live, templates, health, catalog) {
     return null;
   }
 
-  const graph = svg('svg', { class: 'graph canvas', role: 'group', 'aria-label': 'Service graph canvas' });
+  const graph = svg('svg', { class: 'graph canvas', role: 'group', tabindex: '-1', 'aria-label': 'Service graph canvas' });
+  const scroller = el('div', { class: 'scroll' }, graph);
+  const snap = (value) => Math.round(value / 10) * 10;
+  let zoom = 1;
+  // Offered once there is something to arrange.
+  const tidyButton = el('button', { hidden: true, onclick: () => tidy() }, 'Tidy');
   const side = el('div', {});
   let drag = null;
   const edit = () => { board.dirty = true; board.plan = null; board.allow = false; };
@@ -345,14 +350,141 @@ function canvasView(live, templates, health, catalog) {
     paint();
   }
 
-  function addNode(manifest, at) {
+  const boxes = () => [...board.services.map((d) => [...place(d.name), size(d)]),
+    ...board.nodes.map((n) => [...place(nodeKey(n.name)), nodeSize(n)])];
+  // The nearest free spot to the wanted one, looking down first and then to the right.
+  function freeSpot([x, y], height) {
+    const taken = boxes();
+    const clear = (px, py) => taken.every(([bx, by, bh]) =>
+      px + BLOCK.width + 24 <= bx || bx + BLOCK.width + 24 <= px || py + height + 16 <= by || by + bh + 16 <= py);
+    for (let column = 0; column < 20; column++) {
+      for (let row = 0; row < 40; row++) {
+        const spot = [x + column * (BLOCK.width + 60), y + row * 30];
+        if (row * 30 <= 420 && clear(...spot)) return spot;
+      }
+    }
+    return [x, y];
+  }
+  const corner = () => [snap(scroller.scrollLeft / zoom + 20), snap(scroller.scrollTop / zoom + 20)];
+
+  // Wire what can only be wired one way: a requirement with exactly one provider on the canvas.
+  function autoWire() {
+    const done = [];
+    for (const user of board.nodes) {
+      for (const what of manifestOf(user).requires) {
+        if (user.uses.some((name) => manifestOf(nodeByName(name)).provides === what)) continue;
+        const providers = board.nodes.filter((other) => other !== user && manifestOf(other).provides === what);
+        if (providers.length !== 1) continue;
+        user.uses.push(providers[0].name);
+        user.uses.sort();
+        done.push(`${user.name} uses ${providers[0].name}`);
+      }
+    }
+    return done;
+  }
+
+  function addNode(manifest, at, onto) {
     let name = manifest.block;
     for (let n = 2; nodeByName(name); n++) name = manifest.block + '-' + n;
     edit();
-    board.nodes.push({ name, block: manifest.block, uses: [] });
-    const i = board.nodes.length - 1;
-    board.places[nodeKey(name)] = at ?? [20 + (i % 3) * 300, 440 + Math.floor(i / 3) * 150];
+    const node = { name, block: manifest.block, uses: [] };
+    const spot = freeSpot(at ?? corner(), nodeSize(node));
+    board.nodes.push(node);
+    board.places[nodeKey(name)] = spot;
     board.selected = { node: name };
+    const done = [];
+    // Dropped onto a block: wire the two, whichever way round they fit.
+    const target = onto && nodeByName(onto);
+    for (const [provider, user] of target ? [[node, target], [target, node]] : []) {
+      if (!usable(provider, user)) continue;
+      user.uses.push(provider.name);
+      user.uses.sort();
+      done.push(`${user.name} uses ${provider.name}`);
+      break;
+    }
+    done.push(...autoWire());
+    notice(done.length ? 'Wired: ' + done.join(', ') + '.' : '');
+    keepLayout(board.places);
+    paint();
+  }
+
+  // Places a use case's blocks together. A block already there under the same name is shared,
+  // as is one that may only appear once.
+  function addUseCase(useCase, at) {
+    for (const wanted of useCase.templates ?? []) add(templates.find((t) => t.name === wanted), at);
+    if (!useCase.nodes) return;
+    edit();
+    const renamed = {};
+    const added = [];
+    for (const wanted of useCase.nodes) {
+      let node = board.nodes.find((n) => n.block === wanted.block
+        && (n.name === wanted.name || manifestOf(n).max_instances === 1));
+      if (!node) {
+        let name = wanted.name;
+        for (let n = 2; nodeByName(name); n++) name = wanted.name + '-' + n;
+        node = { ...structuredClone(wanted), name, uses: [] };
+        added.push(node);
+        board.nodes.push(node);
+        board.places[nodeKey(name)] = [-1000, -1000];
+      }
+      renamed[wanted.name] = node.name;
+    }
+    for (const wanted of useCase.nodes) {
+      const node = nodeByName(renamed[wanted.name]);
+      node.uses = [...new Set([...node.uses, ...(wanted.uses ?? []).map((name) => renamed[name])])].sort();
+    }
+    // Columns follow the wires, starting at the first free spot.
+    const depth = (node) => Math.max(0, ...node.uses.map(nodeByName).filter(Boolean).map((used) => depth(used) + 1));
+    const [left, top] = at ?? corner();
+    for (const node of added) {
+      board.places[nodeKey(node.name)] = freeSpot([left + depth(node) * (BLOCK.width + 40), top], nodeSize(node));
+    }
+    board.selected = null;
+    notice(`${useCase.title}: ${added.length} blocks added. ${useCase.about}`);
+    keepLayout(board.places);
+    paint();
+  }
+
+  function remove() {
+    const chosen = board.selected;
+    if (chosen?.node) {
+      edit();
+      board.nodes = board.nodes.filter((n) => n.name !== chosen.node);
+      for (const other of board.nodes) other.uses = other.uses.filter((n) => n !== chosen.node);
+    } else if (chosen?.uses) {
+      edit();
+      const user = nodeByName(chosen.uses[0]);
+      user.uses = user.uses.filter((n) => n !== chosen.uses[1]);
+    } else if (chosen?.link !== undefined) {
+      edit();
+      board.links.splice(chosen.link, 1);
+    } else if (chosen?.block && !deployed.has(chosen.block)) {
+      edit();
+      board.services = board.services.filter((s) => s.name !== chosen.block);
+      board.links = board.links.filter((l) => l.source !== chosen.block && l.target !== chosen.block);
+    } else return;
+    board.selected = null;
+    paint();
+  }
+
+  // Columns follow the wires: what is used stands left of what uses it.
+  function tidy() {
+    const depth = new Map();
+    const at = (node) => {
+      if (!depth.has(node.name)) {
+        depth.set(node.name, 0);
+        depth.set(node.name, Math.max(0, ...node.uses.map(nodeByName).filter(Boolean).map((used) => at(used) + 1)));
+      }
+      return depth.get(node.name);
+    };
+    const bottoms = [];
+    const top = board.services.length ? Math.max(...board.services.map((d) => place(d.name)[1] + size(d))) + 40 : 20;
+    for (const node of board.nodes) {
+      const column = at(node);
+      board.places[nodeKey(node.name)] = [20 + column * (BLOCK.width + 40), bottoms[column] ?? top];
+      bottoms[column] = (bottoms[column] ?? top) + nodeSize(node) + 24;
+    }
+    keepLayout(board.places);
     paint();
   }
 
@@ -362,9 +494,12 @@ function canvasView(live, templates, health, catalog) {
     for (let n = 2; taken[name]; n++) name = template.name + '-' + n;
     edit();
     board.services.push({ ...structuredClone(template), name });
-    const i = board.services.length - 1;
-    board.places[name] = at ?? [20 + (i % 2) * 320, 20 + Math.floor(i / 2) * 170];
+    const added = board.services.pop();
+    const spot = freeSpot(at ?? corner(), size(added));
+    board.services.push(added);
+    board.places[name] = spot;
     board.selected = { block: name };
+    keepLayout(board.places);
     paint();
   }
 
@@ -420,42 +555,59 @@ function canvasView(live, templates, health, catalog) {
       }
       return group;
     });
-    const dependencies = board.nodes.flatMap((user) => user.uses.map(nodeByName).filter(Boolean).map((provider) =>
-      svg('path', { class: 'uses' + (board.selected?.node === user.name ? ' chosen' : ''),
-        d: curve(givePort(provider), needPort(user, manifestOf(provider).provides)) })));
+    const dependencies = board.nodes.flatMap((user) => user.uses.map(nodeByName).filter(Boolean).flatMap((provider) => {
+      const d = curve(givePort(provider), needPort(user, manifestOf(provider).provides));
+      const chosen = board.selected?.node === user.name
+        || (board.selected?.uses?.[0] === user.name && board.selected.uses[1] === provider.name);
+      return [svg('path', { class: 'uses' + (chosen ? ' chosen' : ''), d }),
+        svg('path', { class: 'grab', d, 'data-uses': user.name + ' ' + provider.name })];
+    }));
     const machines = board.nodes.map((node) => {
       const manifest = manifestOf(node);
       const [x, y] = place(nodeKey(node.name));
+      const fitting = drag?.gives ? usable(nodeByName(drag.gives), node)
+        : drag?.need ? usable(node, nodeByName(drag.owner)) : false;
       const group = svg('g', {
-        class: 'block infra' + (manifest.runnable ? '' : ' planned') + (board.selected?.node === node.name ? ' chosen' : ''),
+        class: 'block infra' + (manifest.runnable ? '' : ' planned') + (board.selected?.node === node.name ? ' chosen' : '')
+          + (fitting ? ' fits' : ''),
         'data-node': node.name, tabindex: '0', role: 'group',
         'aria-label': `${node.name}, ${manifest.title}. Arrow keys move it, Enter selects it.`,
       },
       svg('rect', { x, y, width: BLOCK.width, height: nodeSize(node), rx: 9 }),
-      svg('text', { class: 'name', x: x + 12, y: y + 20 }, node.name),
+      svg('text', { class: 'name', x: x + 12, y: y + 20 }, node.name + (node.count > 1 ? ` × ${node.count}` : '')),
       svg('text', { class: 'kind', x: x + 12, y: y + 36 }, manifest.title + (manifest.runnable ? '' : ' · planned only')));
       for (const what of needsOf(manifest)) {
         const [px, py] = needPort(node, what);
         const fits = drag?.gives && nodeByName(drag.gives) && manifestOf(nodeByName(drag.gives)).provides === what
           ? (usable(nodeByName(drag.gives), node) ? ' ok' : ' no') : '';
-        group.append(svg('text', { x: px + 12, y: py + 4 }, (manifest.requires.includes(what) ? 'needs ' : 'can use ') + what),
-          svg('circle', { class: 'port' + fits, cx: px, cy: py, r: 6, 'data-need': what, 'data-owner': node.name }));
+        const unmet = manifest.requires.includes(what)
+          && !node.uses.some((name) => manifestOf(nodeByName(name))?.provides === what);
+        group.append(svg('text', { class: unmet ? 'unmet' : '', x: px + 12, y: py + 4 },
+          (manifest.requires.includes(what) ? 'needs ' : 'can use ') + what),
+          svg('circle', { class: 'port' + fits + (unmet ? ' unmet' : ''), cx: px, cy: py, r: 6 }),
+          svg('circle', { class: 'hit', cx: px, cy: py, r: 13, 'data-need': what, 'data-owner': node.name }));
       }
       const [px, py] = givePort(node);
       group.append(svg('text', { class: 'event', x: px - 12, y: py + 4, 'text-anchor': 'end' }, manifest.provides),
-        svg('circle', { class: 'port', cx: px, cy: py, r: 6, 'data-gives': node.name }));
+        svg('circle', { class: 'port', cx: px, cy: py, r: 6 }),
+        svg('circle', { class: 'hit', cx: px, cy: py, r: 13, 'data-gives': node.name }));
       return group;
     });
     const width = Math.max(520, ...board.services.map((d) => place(d.name)[0] + BLOCK.width + 40),
       ...board.nodes.map((n) => place(nodeKey(n.name))[0] + BLOCK.width + 40));
     const height = Math.max(380, ...board.services.map((d) => place(d.name)[1] + size(d) + 40),
       ...board.nodes.map((n) => place(nodeKey(n.name))[1] + nodeSize(n) + 40));
-    graph.setAttribute('width', width);
-    graph.setAttribute('height', height);
+    // The scale holds still while something is being dragged.
+    if (!drag) zoom = Math.max(0.55, Math.min(1, (scroller.clientWidth ? scroller.clientWidth - 1 : width) / width));
+    graph.setAttribute('viewBox', `0 0 ${width} ${height}`);
+    graph.setAttribute('width', width * zoom);
+    graph.setAttribute('height', height * zoom);
+    tidyButton.hidden = board.nodes.length < 2;
     graph.replaceChildren(...wires, ...dependencies,
       ...(drag?.wire ? [svg('path', { class: 'wire loose', d: curve(outPort(blocks[drag.source], drag.event), drag.at) })] : []),
+      ...drawn, ...machines,
       ...(drag?.gives ? [svg('path', { class: 'wire loose', d: curve(givePort(nodeByName(drag.gives)), drag.at) })] : []),
-      ...drawn, ...machines);
+      ...(drag?.need ? [svg('path', { class: 'wire loose', d: curve(drag.at, needPort(nodeByName(drag.owner), drag.need)) })] : []));
     if (!drag) paintSide();
   }
 
@@ -463,7 +615,7 @@ function canvasView(live, templates, health, catalog) {
     const blocks = byName();
     const chosenBlock = blocks[board.selected?.block];
     const chosenLink = board.links[board.selected?.link];
-    let detail = el('p', { class: 'muted' }, 'Drag from the dot beside an event to the dot beside a route. Select a block or wire to see it.');
+    let detail = el('p', { class: 'muted' }, 'Drag a block from the list onto the canvas. To wire, drag from a dot and let go on another block. Delete removes what is selected.');
     if (chosenBlock) {
       const added = !deployed.has(chosenBlock.name);
       detail = el('div', {}, el('strong', {}, chosenBlock.name),
@@ -510,6 +662,26 @@ function canvasView(live, templates, health, catalog) {
           manifest.tenancy === 'none' ? 'no tenant isolation' : manifest.tenancy && `isolates by ${manifest.tenancy}`,
           manifest.guarantees?.durability && `durability: ${manifest.guarantees.durability}`].filter(Boolean).join(' · ')),
         manifest.routes && el('p', { class: 'muted' }, 'Routes: ' + manifest.routes.map((r) => r.path).join(', ')),
+        manifest.kind !== 'option' && el('label', {}, 'Copies ', el('input', { type: 'number', min: 1, max: 16,
+          value: chosenNode.count ?? 1, onchange: (e) => {
+            edit();
+            const copies = Number(e.target.value);
+            if (copies > 1) chosenNode.count = copies; else delete chosenNode.count;
+            paint();
+          } })),
+        (manifest.settings ?? []).map((setting) => el('label', { title: setting.about ?? '' }, setting.name + ' ',
+          el('input', { value: chosenNode.settings?.[setting.name] ?? '', placeholder: String(setting.default),
+            onchange: (e) => {
+              edit();
+              const typed = e.target.value.trim();
+              const settings = { ...chosenNode.settings };
+              if (!typed) delete settings[setting.name];
+              else settings[setting.name] = setting.type === 'string' ? typed
+                : setting.type === 'boolean' && (typed === 'true' || typed === 'false') ? typed === 'true'
+                : /^\d+$/.test(typed) ? Number(typed) : typed;
+              if (Object.keys(settings).length) chosenNode.settings = settings; else delete chosenNode.settings;
+              paint();
+            } }))),
         el('ul', {}, chosenNode.uses.map((name) => el('li', {}, 'uses ' + name + ' ',
           el('button', { onclick: () => { edit(); chosenNode.uses = chosenNode.uses.filter((n) => n !== name); paint(); } },
             'Unwire')))),
@@ -553,6 +725,11 @@ function canvasView(live, templates, health, catalog) {
           }, 'Graph applied.') }, 'Apply'),
         el('button', { disabled: !board.dirty, onclick: () => { board = null; notice(''); refresh(); } }, 'Discard draft')));
 
+    if (board.selected?.uses) {
+      detail = el('div', {}, el('strong', {}, `${board.selected.uses[0]} uses ${board.selected.uses[1]}`),
+        el('div', { class: 'row' }, el('button', { onclick: remove }, 'Remove wire')));
+    }
+
     side.replaceChildren(
       panel(board.dirty ? 'Review (draft not applied)' : 'Review', review),
       panel('Selected', detail),
@@ -560,12 +737,15 @@ function canvasView(live, templates, health, catalog) {
         el('label', { for: 'wire-to' }, 'Call'), target, el('p', {}, join))));
   }
 
-  const point = (event) => { const box = graph.getBoundingClientRect(); return [event.clientX - box.left, event.clientY - box.top]; };
+  const point = (event) => { const box = graph.getBoundingClientRect(); return [(event.clientX - box.left) / zoom, (event.clientY - box.top) / zoom]; };
   graph.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0) return;
     const hit = event.target;
     if (hit.dataset.out) drag = { wire: true, source: hit.dataset.owner, event: hit.dataset.out, at: point(event) };
     else if (hit.dataset.link !== undefined) board.selected = { link: Number(hit.dataset.link) };
+    else if (hit.dataset.uses) board.selected = { uses: hit.dataset.uses.split(' ') };
     else if (hit.dataset.gives) drag = { gives: hit.dataset.gives, at: point(event) };
+    else if (hit.dataset.need) drag = { need: hit.dataset.need, owner: hit.dataset.owner, at: point(event) };
     else {
       const group = hit.closest('[data-block], [data-node]');
       const node = group?.dataset.node;
@@ -578,28 +758,48 @@ function canvasView(live, templates, health, catalog) {
       }
     }
     event.preventDefault();
+    graph.focus({ preventScroll: true });
     if (drag) graph.setPointerCapture(event.pointerId);
     paint();
   });
   graph.addEventListener('pointermove', (event) => {
     if (!drag) return;
+    // Near an edge, scroll the canvas so a drag is not limited to what is showing.
+    const view = scroller.getBoundingClientRect();
+    if (event.clientX > view.right - 30) scroller.scrollLeft += 14;
+    if (event.clientX < view.left + 30) scroller.scrollLeft -= 14;
+    if (event.clientY > innerHeight - 30) scrollBy(0, 14);
+    if (event.clientY < 30) scrollBy(0, -14);
     const [x, y] = point(event);
-    if (drag.wire || drag.gives) drag.at = [x, y];
-    else board.places[drag.name] = [Math.max(0, Math.round(x - drag.dx)), Math.max(0, Math.round(y - drag.dy))];
+    if (drag.wire || drag.gives || drag.need) drag.at = [x, y];
+    else board.places[drag.name] = [Math.max(0, snap(x - drag.dx)), Math.max(0, snap(y - drag.dy))];
     paint();
   });
-  graph.addEventListener('pointerup', (event) => {
+  const finish = (event) => {
     if (!drag) return;
     const was = drag;
     drag = null;
-    // Capture sends the event to the canvas, so look up what is under the pointer.
-    const under = document.elementFromPoint(event.clientX, event.clientY);
-    if (was.wire && under?.dataset.in) connect(was.source, was.event, under.dataset.owner, under.dataset.in);
-    else if (was.gives && under?.dataset.need) use(nodeByName(was.gives), nodeByName(under.dataset.owner));
-    else if (!was.wire && !was.gives) keepLayout(board.places);
+    if (event) {
+      // Capture sends the event to the canvas, so look up what is under the pointer.
+      const under = document.elementFromPoint(event.clientX, event.clientY);
+      const node = under?.closest?.('[data-node]')?.dataset.node;
+      const block = under?.closest?.('[data-block]')?.dataset.block;
+      if (was.wire) {
+        // A block with one route takes the wire wherever on it the wire is let go.
+        const routes = block ? inputs(byName()[block]) : [];
+        const route = under?.dataset.in ?? (routes.length === 1 ? routes[0] : null);
+        if (block && route) connect(was.source, was.event, block, route);
+      } else if (was.gives && node && node !== was.gives) use(nodeByName(was.gives), nodeByName(node));
+      else if (was.need && node && node !== was.owner) use(nodeByName(node), nodeByName(was.owner));
+      else if (was.name) keepLayout(board.places);
+    }
     paint();
-  });
+  };
+  graph.addEventListener('pointerup', finish);
+  graph.addEventListener('pointercancel', () => finish());
   graph.addEventListener('keydown', (event) => {
+    if (event.key === 'Delete' || event.key === 'Backspace') { event.preventDefault(); return remove(); }
+    if (event.key === 'Escape') { finish(); board.selected = null; return paint(); }
     const group = event.target.closest('[data-block], [data-node]');
     if (!group) return;
     const node = group.dataset.node;
@@ -616,36 +816,69 @@ function canvasView(live, templates, health, catalog) {
     graph.querySelector(node ? `[data-node="${node}"]` : `[data-block="${name}"]`).focus();
   });
 
-  const lego = (template) => {
-    const button = el('button', { class: 'lego', draggable: 'true', onclick: () => add(template) }, template.name,
-      el('small', {}, template.kind + ' block'));
-    button.addEventListener('dragstart', (event) => event.dataTransfer.setData('text/plain', template.name));
+  // Click adds a block to the first free spot; dragging puts it where it is let go.
+  function draggable(button, label, drop) {
+    let start = null;
+    let ghost = null;
+    let moved = false;
+    const over = (event) => {
+      const view = scroller.getBoundingClientRect();
+      return event.clientX >= view.left && event.clientX <= view.right
+        && event.clientY >= view.top && event.clientY <= view.bottom;
+    };
+    const end = () => {
+      ghost?.remove();
+      ghost = start = null;
+      scroller.classList.remove('dropping');
+    };
+    button.addEventListener('pointerdown', (event) => {
+      if (event.button !== 0) return;
+      start = [event.clientX, event.clientY];
+      moved = false;
+      button.setPointerCapture(event.pointerId);
+    });
+    button.addEventListener('pointermove', (event) => {
+      if (!start) return;
+      if (!ghost && Math.hypot(event.clientX - start[0], event.clientY - start[1]) < 6) return;
+      if (!ghost) {
+        ghost = el('div', { class: 'ghost' }, label);
+        document.body.append(ghost);
+        moved = true;
+      }
+      ghost.style.left = event.clientX + 12 + 'px';
+      ghost.style.top = event.clientY + 8 + 'px';
+      scroller.classList.toggle('dropping', over(event));
+    });
+    button.addEventListener('pointerup', (event) => {
+      if (ghost && over(event)) {
+        const [x, y] = point(event);
+        const onto = document.elementFromPoint(event.clientX, event.clientY)?.closest?.('[data-node]')?.dataset.node;
+        drop([Math.max(0, snap(x - BLOCK.width / 2)), Math.max(0, snap(y - 20))], onto);
+      }
+      end();
+    });
+    button.addEventListener('pointercancel', end);
+    button.addEventListener('keydown', (event) => { if (event.key === 'Escape') { end(); moved = true; } });
+    button.addEventListener('click', () => { if (!moved) drop(); moved = false; });
     return button;
-  };
-  const machine = (manifest) => {
-    const button = el('button', { class: 'lego', draggable: 'true', onclick: () => addNode(manifest) }, manifest.title,
-      el('small', {}, manifest.runnable ? manifest.kind : 'planned only'));
-    button.addEventListener('dragstart', (event) => event.dataTransfer.setData('text/plain', nodeKey(manifest.block)));
-    return button;
-  };
-  const pool = el('div', {}, templates.map(lego),
+  }
+  const lego = (template) => draggable(el('button', { class: 'lego' }, template.name,
+    el('small', {}, template.kind + ' block')), template.name, (at) => add(template, at));
+  const machine = (manifest) => draggable(el('button', { class: 'lego' }, manifest.title,
+    el('small', {}, manifest.runnable ? manifest.kind : 'planned only')), manifest.title,
+    (at, onto) => addNode(manifest, at, onto));
+  const starter = (useCase) => draggable(el('button', { class: 'lego', title: useCase.about }, useCase.title,
+    el('small', {}, 'use case')), useCase.title, (at) => addUseCase(useCase, at));
+  const pool = el('div', {},
+    useCases.length > 0 && el('details', { open: true }, el('summary', {}, `Use cases (${useCases.length})`),
+      useCases.map(starter)),
+    templates.map(lego),
     el('button', { class: 'lego', onclick: () => go('builder') }, 'Custom block…'),
     el('details', { open: true }, el('summary', {}, `Infrastructure blocks (${catalog.length})`), catalog.map(machine)),
     Object.entries(LATER).map(([kind, list]) => el('details', {}, el('summary', {}, `${kind} (${list.length})`),
       list.map(([name, why]) => el('button', { class: 'lego', disabled: true }, name, el('small', {}, why))))));
-  const scroller = el('div', { class: 'scroll' }, graph);
-  scroller.addEventListener('dragover', (event) => event.preventDefault());
-  scroller.addEventListener('drop', (event) => {
-    event.preventDefault();
-    const dropped = event.dataTransfer.getData('text/plain');
-    const template = templates.find((t) => t.name === dropped);
-    const manifest = catalog.find((m) => nodeKey(m.block) === dropped);
-    const [x, y] = point(event);
-    const at = [Math.max(0, Math.round(x - BLOCK.width / 2)), Math.max(0, Math.round(y - 20))];
-    if (template) add(template, at);
-    else if (manifest) addNode(manifest, at);
-  });
   paint();
+  new ResizeObserver(() => { if (!drag) paint(); }).observe(scroller);
   return el('div', { class: 'builder' },
     panel('Blocks', pool),
     el('div', {}, el('div', { class: 'panel' }, el('div', { class: 'bar' }, el('h2', {}, 'Canvas'),
@@ -654,6 +887,7 @@ function canvasView(live, templates, health, catalog) {
           'Load example graph'),
         !live.infrastructure?.length && !board.nodes.length
           && el('button', { onclick: () => { loadCluster(); refresh(); } }, 'Load example cluster'),
+        tidyButton,
         !board.dirty && el('button', { onclick: () => act(showFiles) }, 'Launch and dashboard files'),
         deployed.has('inventory') && el('button', { onclick: () => act(() => sendOrders(5), 'Sent 5 test orders.') },
           'Send 5 test orders'),
@@ -745,8 +979,8 @@ const views = {
     }
     const { templates } = await api('templates');
     const { links } = await api('observe');
-    const { blocks } = await api('blocks');
-    return canvasView(live, templates, links, blocks);
+    const { blocks, use_cases: useCases } = await api('blocks');
+    return canvasView(live, templates, links, blocks, useCases ?? []);
   },
 
   async formGraph() {
