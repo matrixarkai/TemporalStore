@@ -122,6 +122,7 @@ class CommandClient:
         self._checked_hash_projection = getattr(self._service, "BatchHashMultiGetChecked", None)
         self._shared_hash_write = getattr(self._service, "BatchHashMultiSet", None)
         self._shared_timestamp_write = getattr(self._service, "BatchHashTimestampSet", None)
+        self._compact_timestamp_write = getattr(self._service, "BatchHashTimestampSetCompact", None)
         self._compact_delete = getattr(self._service, "BatchDelete", None)
         self._acknowledged_write = getattr(self._service, "BatchExecuteForWrite", None)
 
@@ -404,6 +405,22 @@ class CommandClient:
             load_version=load_version, rows=[command.row for command in commands], **options,
         )
         return (method, call, "expanded hash write metadata is too large"), request
+
+    def compact_timestamp_write(self, request: pb.HashBatchTimestampRequest):
+        """Return compact counts, or None after a rejection that preceded all writes."""
+        call = self._compact_timestamp_write
+        if call is None:
+            return None
+        try:
+            return call(request, timeout=self._timeout)
+        except grpc.RpcError as error:
+            if error.code() == grpc.StatusCode.UNIMPLEMENTED:
+                self._compact_timestamp_write = None
+                return None
+            if (error.code() == grpc.StatusCode.RESOURCE_EXHAUSTED
+                    and error.details() == "expanded hash write metadata is too large"):
+                return None
+            raise
 
     def batch_execute(
         self, shard_id: int, commands: Iterable[BatchCommand], *,
