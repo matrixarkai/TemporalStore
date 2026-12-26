@@ -698,9 +698,8 @@ fn the_recovery_report_shares_one_bucket_inventory_with_layout() {
         report.owner_mismatch_block_refs.len()
     );
 
-    // All four consumers share the bucket-index inventory. This fixture has
-    // released buckets, so collecting it charges resident entries and the
-    // model-map pass used to fill in the released entries.
+    // Resident entries and the released model entries together form one
+    // inventory. Model entries still present in the index need no copy.
     assert!(
         !sites.keys().any(|site| site.contains("storage_reporting.rs")),
         "layout reporting rebuilt the bucket inventory: {sites:?}"
@@ -737,8 +736,8 @@ fn the_recovery_report_shares_one_bucket_inventory_with_layout() {
 
     assert_eq!(
         entries,
-        indexed_blocks + report.total_block_refs as u64,
-        "the report must build exactly one bucket inventory: {sites:?}"
+        report.total_block_refs as u64,
+        "the report must materialize each resident or released entry once: {sites:?}"
     );
 }
 
