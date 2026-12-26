@@ -45,6 +45,8 @@ fn fixture(
         context_shard_count: 1,
         route_cache_ttl_ms: 600_000,
         topology_check_interval_ms: u64::MAX,
+        // These fixtures exercise mutation accounting, not transport deadlines.
+        io_timeout_ms: 2_000,
         ..Default::default()
     });
     let scope = MemoryScope {
