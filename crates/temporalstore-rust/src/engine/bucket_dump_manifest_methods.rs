@@ -1344,10 +1344,14 @@ impl TemporalEngine {
         }
         let block_slab_ids = block_slab_ids.into_iter().collect::<Vec<_>>();
 
-        let entries = wal_inventory.finish(&dump_index_state);
-        let mut wal_proof = if !entries.is_empty()
-            || block_slab_ids.iter().copied().any(crate::wal_record::is_wal_resident)
-        {
+        let has_resident_slabs = block_slab_ids.iter().copied().any(crate::wal_record::is_wal_resident);
+        // The selected fallback can hide unselected WAL placements from the report.
+        let entries = if has_resident_slabs || completion_scope.is_some() {
+            wal_inventory.finish(&dump_index_state)
+        } else {
+            Vec::new()
+        };
+        let mut wal_proof = if has_resident_slabs || !entries.is_empty() {
             // A COMPLETING DUMP PROVES THE LOG FRAMES OF THE BUCKETS IT DUMPS. It publishes no manifest,
             // so there is no commitment for an installer to compare; what it owes the log is the floor,
             // which stays the lowest placement of the whole image, and a proof that what it rewrites is
