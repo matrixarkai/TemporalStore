@@ -348,9 +348,14 @@ fn legacy32_header_cannot_mint_authority_from_an_added_payload_field() {
     let image = engine.capture_shard_checkpoint(1).unwrap().0;
     let mut bytes = serialize_index(&image);
     let offset = INDEX_CONTAINER_MAGIC.len() + 1;
-    // Deliberately forged extra-field negative control, NOT the original-v32 migration proof.
+    // The control carries real source authority under the current header.
+    assert_eq!(decode_index_bytes(&bytes).unwrap().source_owner_range, Some((0, u32::MAX)));
     bytes[offset..offset + 4].copy_from_slice(&32_u32.to_be_bytes());
-    let decoded = decode_index_bytes(&bytes).unwrap();
-    assert_eq!(decoded.source_owner_range, None);
-    assert_eq!(decoded.index_format_version, SHARD_INDEX_FORMAT_VERSION);
+    match decode_index_bytes(&bytes) {
+        Err(error) => assert_eq!(
+            error,
+            format!("served index was written from struct version 32, this binary is {SHARD_INDEX_FORMAT_VERSION}"),
+        ),
+        Ok(_) => panic!("a forged version 32 header must not authorize a checkpoint"),
+    }
 }
