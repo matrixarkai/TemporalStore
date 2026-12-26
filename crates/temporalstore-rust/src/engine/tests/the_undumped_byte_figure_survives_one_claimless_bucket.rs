@@ -42,8 +42,8 @@ fn one_bucket_without_a_claim_does_not_put_the_figure_back_on_the_zeroed_counter
     // NON-VACUITY: the counter holds only the second half, and the claim's figure holds both.
     assert!(counter > 0);
     let mut claims = std::collections::BTreeMap::new();
-    claims.insert(7u32, (1u64, 1u64));
-    claims.insert(9u32, (0u64, 0u64));
+    claims.insert(7u32, (1u64, 1u64, 0u64));
+    claims.insert(9u32, (0u64, 0u64, 0u64));
     let figure = engine.undumped_wal_bytes_from_claims(1, &claims);
     assert!(
         figure >= counter + counter / 2,

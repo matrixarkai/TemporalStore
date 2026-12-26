@@ -72,9 +72,44 @@ fn every_domain() -> HashMap<SideTable, SideTableData> {
                 table.insert(key, ring);
                 tables.insert(*domain, SideTableData::Rings(table));
             }
+            SideTableShape::Tails => {
+                let mut tails = crate::engine::sample_tail::SampleTails::new();
+                tails
+                    .tail_or_start(100, 1)
+                    .expect("a key holds a tail at one stamp")
+                    .push(&one_tail_write());
+                let mut table = BTreeMap::new();
+                table.insert(key, tails);
+                tables.insert(*domain, SideTableData::Tails(table));
+            }
         }
     }
     tables
+}
+
+/// One real tail write: a request of one cell, planned against the sample that holds it.
+fn one_tail_write() -> crate::engine::sample_tail::PlannedWrite {
+    use crate::engine::cell_set::{
+        encode_value, merge_request, Cell, CellHeader, DimSpec, DimType, EntityType, KeySpec, LaneReducer, LaneSpec,
+        Member, HEADER_VERSION,
+    };
+    let header = CellHeader {
+        version: HEADER_VERSION,
+        key: KeySpec {
+            namespace: "ns".to_string(),
+            entity: EntityType::U64,
+            dimensions: vec![DimSpec { name: "channel".to_string(), ty: DimType::U16, required: true }],
+        },
+        labels: vec!["slot".to_string()],
+        lanes: vec![LaneSpec { name: "hits".to_string(), reducer: LaneReducer::Sum }],
+    };
+    let cell = |member: u64| Cell { member: Member::U64(member), labels: vec![0], lanes: vec![1] };
+    let stored = merge_request(None, None, &encode_value(&header, &[cell(1)]).unwrap()).unwrap().0;
+    let request = encode_value(&header, &[cell(2)]).unwrap();
+    match crate::engine::sample_tail::plan_tail_write(&stored, None, &request).unwrap() {
+        crate::engine::sample_tail::TailPlan::Tail { write, .. } => write,
+        other => panic!("a request under the stored header rides as a tail write, got {other:?}"),
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -132,6 +167,18 @@ fn every_side_table_domain_round_trips_as_its_own_shape() {
                     domain.as_str()
                 );
             }
+            (SideTableShape::Tails, Some(SideTableData::Tails(table))) => {
+                let tails = table
+                    .get(&*format!("k-{}", domain.as_str()))
+                    .unwrap_or_else(|| panic!("{} lost its key", domain.as_str()));
+                let tail = tails.tail(100).unwrap_or_else(|| panic!("{} lost its stamp", domain.as_str()));
+                assert_eq!(
+                    (tail.write_count(), tail.cells()),
+                    (1, 1),
+                    "{} round-tripped its table but not its tail",
+                    domain.as_str()
+                );
+            }
             (SideTableShape::Rings, Some(SideTableData::Rings(table))) => {
                 let ring = table
                     .get(&*format!("k-{}", domain.as_str()))
@@ -159,6 +206,7 @@ fn every_side_table_domain_round_trips_as_its_own_shape() {
                     Some(SideTableData::Counters(_)) => "a counter table",
                     Some(SideTableData::U64s(_)) => "a u64 ledger",
                     Some(SideTableData::Rings(_)) => "a table of rings",
+                    Some(SideTableData::Tails(_)) => "a table of tails",
                     None => "absent",
                 }
             ),
@@ -167,7 +215,7 @@ fn every_side_table_domain_round_trips_as_its_own_shape() {
 }
 
 #[test]
-fn the_seven_spellings_are_distinct_and_the_six_old_ones_are_unchanged() {
+fn the_spellings_are_distinct_and_the_old_ones_are_unchanged() {
     // DISTINCT, because the wire key is the only thing separating two domains. A collision would
     // not fail -- it would merge them, and the second written would win.
     let mut seen = std::collections::HashSet::new();
@@ -192,6 +240,8 @@ fn the_seven_spellings_are_distinct_and_the_six_old_ones_are_unchanged() {
         (SideTable::Expiry, "expires_at_ms"),
         // The seventh is new with the retry token, and no older image carries it.
         (SideTable::RetryRings, "retry_rings"),
+        // The eighth is new with sample tails, and no older image carries it.
+        (SideTable::SampleTails, "sample_tails"),
     ];
     assert_eq!(
         expected.len(),
@@ -244,7 +294,7 @@ fn the_stored_image_carries_the_spellings_without_a_variant_tag() {
             "the stored image does not carry the spelling {spelling:?}"
         );
     }
-    for tag in ["Addresses", "Counters", "U64s", "Rings", "addresses", "counters", "u64s"] {
+    for tag in ["Addresses", "Counters", "U64s", "Rings", "Tails", "addresses", "counters", "u64s"] {
         assert!(
             !json.contains(tag),
             "the stored image carries the variant tag {tag:?}. The shape is supposed to be \
