@@ -320,6 +320,11 @@ function canvasView(live, templates, health, catalog, useCases) {
   const scroller = el('div', { class: 'scroll' }, graph);
   const snap = (value) => Math.round(value / 10) * 10;
   let zoom = 1;
+  const coarse = matchMedia('(pointer: coarse)').matches;
+  // Where a wire can be started or let go: around the dot, or along its whole row for a finger.
+  const target = (px, py, side, data) => coarse
+    ? svg('rect', { class: 'hit', x: side > 0 ? px - 16 : px - 116, y: py - 11, width: 132, height: 22, ...data })
+    : svg('circle', { class: 'hit', cx: px, cy: py, r: 13, ...data });
   // Offered once there is something to arrange.
   const tidyButton = el('button', { hidden: true, onclick: () => tidy() }, 'Tidy');
   const side = el('div', {});
@@ -546,12 +551,14 @@ function canvasView(live, templates, health, catalog, useCases) {
         const [px, py] = inPort(d, path);
         const fits = drag?.wire ? (problem({ source: drag.source, event: drag.event, target: d.name, route: path }) ? ' no' : ' ok') : '';
         group.append(svg('text', { x: px + 12, y: py + 4 }, 'POST ' + path),
-          svg('circle', { class: 'port' + fits, cx: px, cy: py, r: 6, 'data-in': path, 'data-owner': d.name }));
+          svg('circle', { class: 'port' + fits, cx: px, cy: py, r: 6 }),
+          target(px, py, 1, { 'data-in': path, 'data-owner': d.name }));
       }
       for (const event of events(d)) {
         const [px, py] = outPort(d, event);
         group.append(svg('text', { class: 'event', x: px - 12, y: py + 4, 'text-anchor': 'end' }, event),
-          svg('circle', { class: 'port', cx: px, cy: py, r: 6, 'data-out': event, 'data-owner': d.name }));
+          svg('circle', { class: 'port', cx: px, cy: py, r: 6 }),
+          target(px, py, -1, { 'data-out': event, 'data-owner': d.name }));
       }
       return group;
     });
@@ -585,12 +592,12 @@ function canvasView(live, templates, health, catalog, useCases) {
         group.append(svg('text', { class: unmet ? 'unmet' : '', x: px + 12, y: py + 4 },
           (manifest.requires.includes(what) ? 'needs ' : 'can use ') + what),
           svg('circle', { class: 'port' + fits + (unmet ? ' unmet' : ''), cx: px, cy: py, r: 6 }),
-          svg('circle', { class: 'hit', cx: px, cy: py, r: 13, 'data-need': what, 'data-owner': node.name }));
+          target(px, py, 1, { 'data-need': what, 'data-owner': node.name }));
       }
       const [px, py] = givePort(node);
       group.append(svg('text', { class: 'event', x: px - 12, y: py + 4, 'text-anchor': 'end' }, manifest.provides),
         svg('circle', { class: 'port', cx: px, cy: py, r: 6 }),
-        svg('circle', { class: 'hit', cx: px, cy: py, r: 13, 'data-gives': node.name }));
+        target(px, py, -1, { 'data-gives': node.name }));
       return group;
     });
     const width = Math.max(520, ...board.services.map((d) => place(d.name)[0] + BLOCK.width + 40),
@@ -755,7 +762,7 @@ function canvasView(live, templates, health, catalog, useCases) {
         const [x, y] = point(event);
         const [bx, by] = place(key);
         drag = { name: key, dx: x - bx, dy: y - by };
-      }
+      } else drag = { pan: [event.clientX, event.clientY] };
     }
     event.preventDefault();
     graph.focus({ preventScroll: true });
@@ -764,6 +771,12 @@ function canvasView(live, templates, health, catalog, useCases) {
   });
   graph.addEventListener('pointermove', (event) => {
     if (!drag) return;
+    if (drag.pan) {
+      scroller.scrollLeft -= event.clientX - drag.pan[0];
+      scrollBy(0, drag.pan[1] - event.clientY);
+      drag.pan = [event.clientX, event.clientY];
+      return;
+    }
     // Near an edge, scroll the canvas so a drag is not limited to what is showing.
     const view = scroller.getBoundingClientRect();
     if (event.clientX > view.right - 30) scroller.scrollLeft += 14;
@@ -860,6 +873,7 @@ function canvasView(live, templates, health, catalog, useCases) {
     button.addEventListener('pointercancel', end);
     button.addEventListener('keydown', (event) => { if (event.key === 'Escape') { end(); moved = true; } });
     button.addEventListener('click', () => { if (!moved) drop(); moved = false; });
+    button.prepend(el('span', { class: 'grip', 'aria-hidden': 'true' }));
     return button;
   }
   const lego = (template) => draggable(el('button', { class: 'lego' }, template.name,

@@ -106,3 +106,7 @@ a{color:var(--green)}
 .graph.canvas .block.fits rect{stroke:var(--green);stroke-width:2;stroke-dasharray:6 3}
 .graph.canvas .port.unmet{stroke:var(--warn)}
 .graph.canvas text.unmet{fill:var(--warn)}
+.lego{position:relative;padding-right:30px}
+.grip{position:absolute;top:0;right:0;bottom:0;width:28px;display:none;place-items:center;touch-action:none;color:var(--muted)}
+.grip::before{content:"\2807\2807";letter-spacing:-3px}
+@media(pointer:coarse){.grip{display:grid}}
