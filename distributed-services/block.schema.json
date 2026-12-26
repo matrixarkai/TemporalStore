@@ -12,6 +12,29 @@
     "runnable"
   ],
   "properties": {
+    "schema": {
+      "const": 1,
+      "description": "Version of this format."
+    },
+    "settings": {
+      "type": "array",
+      "maxItems": 32,
+      "description": "What a node on the graph may change. Every one has a default.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "env", "type", "default"],
+        "properties": {
+          "name": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
+          "env": {"type": "string", "pattern": "^[A-Z][A-Z0-9_]*$"},
+          "type": {"enum": ["integer", "boolean", "string"]},
+          "default": {"type": ["integer", "boolean", "string"]},
+          "min": {"type": "integer", "minimum": 0},
+          "max": {"type": "integer", "minimum": 0},
+          "about": {"type": "string", "maxLength": 120}
+        }
+      }
+    },
     "block": {
       "type": "string",
       "pattern": "^[a-z][a-z0-9-]{0,31}$"
