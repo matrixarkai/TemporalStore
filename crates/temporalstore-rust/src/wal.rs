@@ -211,6 +211,12 @@ pub(crate) fn encode_wal_line(
 
 #[path = "wal/packed_frames.rs"]
 mod packed_frames;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[path = "wal/early_writeback.rs"]
+mod early_writeback;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[path = "wal/tail_prefetch.rs"]
+mod tail_prefetch;
 mod point_readers;
 #[path = "wal/point_reads.rs"]
 mod point_reads;
@@ -8666,20 +8672,30 @@ fn append_record_locked_observed_on(
     };
     // Binary frames can reuse their output even when compression determines the final length.
     // Line frames still require escaped payload bytes and retain their existing encoder.
+    let mut frame_start = 0;
+    let mut packed_values = false;
     if borrowed.is_none() {
         if binary {
-            if let Err(err) = crate::wal_proto::encode_binary_frame_into(record, &mut bytes) {
-                recycle_encode_scratch(inner, bytes);
-                return Err(WriteAheadLogError::Corruption(format!(
-                    "engine wal record encode failed: {err}"
-                )));
-            }
+            static STREAM_LARGE_RECORDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let stream_large_records = !sync && observation.is_none() && *STREAM_LARGE_RECORDS
+                .get_or_init(|| crate::env_flag::env_bool("TS_WAL_STREAM_LARGE_RECORDS", false));
+            let frame = match crate::wal_proto::encode_binary_frame_with_streaming(
+                record, &mut bytes, stream_large_records,
+            ) {
+                Ok(frame) => frame,
+                Err(err) => {
+                    recycle_encode_scratch(inner, bytes);
+                    return Err(WriteAheadLogError::Corruption(format!("engine wal record encode failed: {err}")));
+                }
+            };
+            frame_start = frame.start;
+            packed_values = frame.packed_values;
         } else {
             let payload = encode_wal_payload(record)?;
             crate::log_framing::encode_record_into(&payload, &mut bytes);
         }
     }
-    let logical_len = borrowed.as_ref().map_or(bytes.len(), |frame| frame.len());
+    let logical_len = borrowed.as_ref().map_or(bytes.len() - frame_start, |frame| frame.len());
     // Binary frames can span footer slots. Only a short remainder that cannot hold the
     // packed header is padded; delimited and already occupied layouts retain their old path.
     let mut close_block_and_advance: Option<(u64, Vec<u8>)> = None;
@@ -8702,7 +8718,7 @@ fn append_record_locked_observed_on(
             let slot_is_free = relative <= data_end;
             if relative + logical_len as u64 > data_end && slot_is_free {
                 let packable = (borrowed.is_some()
-                    || bytes.first() == Some(&crate::log_framing::FRAME_MAGIC_V3))
+                    || bytes.get(frame_start) == Some(&crate::log_framing::FRAME_MAGIC_V3))
                     && u32::try_from(logical_len).is_ok();
                 if packable && data_end - relative > packed_frames::HEADER_BYTES as u64 {
                     pack_header_len = Some(header_len);
@@ -8760,7 +8776,7 @@ fn append_record_locked_observed_on(
     let vectored = pack_header_len
         .map(|header_len| packed_frames::WriteLayout::new(offset, header_len, logical_len))
         .filter(|layout| {
-            !sync && observation.is_none() && layout.supports_vectored()
+            !sync && observation.is_none() && layout.supports_vectored(packed_values)
                 && file.local_file_mut().is_some()
         });
     let size = if let Some(layout) = vectored {
@@ -8774,20 +8790,30 @@ fn append_record_locked_observed_on(
             }
         }
         if let Some(header_len) = pack_header_len {
+            if frame_start > 0 {
+                bytes.copy_within(frame_start.., 0);
+                bytes.truncate(logical_len);
+                frame_start = 0;
+            }
             packed_frames::pack_in_place(&mut bytes, offset, header_len, record.sequence);
         }
-        bytes.len() as u64
+        (bytes.len() - frame_start) as u64
     };
     let write_frame = |file: &mut StorageFile| match vectored {
         Some(layout) => {
             let local = file.local_file_mut().expect("vectored writes use a local WAL");
             if let Some(frame) = borrowed.as_ref() {
-                layout.write_parts(local, frame.parts(), record.sequence)
+                layout.write_parts(local, frame.parts(), record.sequence)?;
+                crate::durability_metrics::record_scan("wal_borrowed_frame_write", 1);
             } else {
-                layout.write_vectored(local, &bytes, record.sequence)
+                layout.write_vectored(local, &bytes[frame_start..], record.sequence)?;
+                if frame_start > 0 {
+                    crate::durability_metrics::record_scan("wal_stream_headroom_write", 1);
+                }
             }
+            Ok(())
         }
-        None => file.write_all(&bytes),
+        None => file.write_all(&bytes[frame_start..]),
     };
     let mut original_proof = None;
     if prealloc {
@@ -8833,6 +8859,10 @@ fn append_record_locked_observed_on(
         }
         file.seek(SeekFrom::Start(offset))?;
         write_frame(file)?;
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        if !sync && observation.is_none() && size >= 4 * 1024 * 1024 && file.local_file_mut().is_some() {
+            tail_prefetch::schedule(&path, needed, physical);
+        }
     } else {
         if let Some((at, slot)) = close_block_and_advance.as_ref() {
             // The remaining data bytes must exist even on append-only storage.
@@ -8845,6 +8875,12 @@ fn append_record_locked_observed_on(
             file.seek(SeekFrom::Start(offset + size))?;
         } else {
             write_frame(file)?;
+        }
+    }
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    if !sync && observation.is_none() && size >= 8 * 1024 * 1024 {
+        if let Some(local) = file.local_file_mut() {
+            early_writeback::schedule(local, offset, offset + size);
         }
     }
     if inner
