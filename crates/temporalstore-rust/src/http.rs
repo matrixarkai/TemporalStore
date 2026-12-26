@@ -475,6 +475,24 @@ pub fn post_encoded_json_streaming_with_options_and_headers<Res: DeserializeOwne
     request_streaming_json_with_options(addr, "POST", path, body, &headers, options)
 }
 
+/// POST a protobuf message and return the raw reply body. Extra header lines each end in `\r\n`.
+pub fn post_protobuf_with_headers(
+    addr: &str,
+    path: &str,
+    body: &[u8],
+    extra_headers: &str,
+    options: HttpRequestOptions,
+) -> Result<Vec<u8>, HttpError> {
+    let headers = format!("Content-Type: application/x-protobuf\r\n{extra_headers}");
+    request_raw_with_options(addr, "POST", path, body, &headers, options)
+}
+
+/// The routes whose bodies are protobuf, in both directions, whatever their first byte reads as.
+/// The label comes from the route, never from a guess at the body.
+pub fn is_protobuf_peer_route(path: &str) -> bool {
+    path.starts_with("/internal/meta-raft/")
+}
+
 /// Send a raw request body (e.g. a large binary attachment) and return the raw
 /// response body. Used by the blob/attachment path where bodies are not JSON.
 pub fn request_bytes_with_options(
@@ -576,6 +594,7 @@ fn handle_stream(
                     return Ok(());
                 }
                 let body = transfer.into_buffered_body()?;
+                let peer_route = is_protobuf_peer_route(&head.path);
                 let protobuf_route = head.path.ends_with(crate::hash_lane_wire::ROUTE_SUFFIX);
                 let request = HttpRequest {
                     method: head.method,
@@ -588,7 +607,7 @@ fn handle_stream(
                     status,
                     &body,
                     head.keep_alive,
-                    protobuf_route && status == 200,
+                    (protobuf_route && status == 200) || peer_route,
                 )?;
                 if !head.keep_alive {
                     return Ok(());
