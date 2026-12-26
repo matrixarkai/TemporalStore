@@ -291,12 +291,15 @@ function canvasView(live, templates, health, catalog, useCases) {
   board.nodes.forEach((node, i) => {
     board.places[nodeKey(node.name)] ??= [20 + (i % 3) * 300, 440 + Math.floor(i / 3) * 150];
   });
+  const provides = (node, what) => Boolean(node) && manifestOf(node).provides.includes(what);
+  // Which of the things the user wants the provider is wired for.
+  const joining = (provider, user) => needsOf(manifestOf(user)).find((what) => provides(provider, what));
   const needPort = (node, what) => { const [x, y] = place(nodeKey(node.name));
     return [x, y + BLOCK.head + BLOCK.row * needsOf(manifestOf(node)).indexOf(what) + 11]; };
   const givePort = (node) => { const [x, y] = place(nodeKey(node.name));
     return [x + BLOCK.width, y + BLOCK.head + BLOCK.row * needsOf(manifestOf(node)).length + 11]; };
   const usable = (provider, user) => provider !== user && !user.uses.includes(provider.name)
-    && needsOf(manifestOf(user)).includes(manifestOf(provider).provides);
+    && Boolean(joining(provider, user));
   const inPort = (d, path) => { const [x, y] = place(d.name); return [x, y + BLOCK.head + BLOCK.row * inputs(d).indexOf(path) + 11]; };
   const outPort = (d, event) => { const [x, y] = place(d.name);
     return [x + BLOCK.width, y + BLOCK.head + BLOCK.row * (inputs(d).length + events(d).indexOf(event)) + 11]; };
@@ -377,8 +380,8 @@ function canvasView(live, templates, health, catalog, useCases) {
     const done = [];
     for (const user of board.nodes) {
       for (const what of manifestOf(user).requires) {
-        if (user.uses.some((name) => manifestOf(nodeByName(name)).provides === what)) continue;
-        const providers = board.nodes.filter((other) => other !== user && manifestOf(other).provides === what);
+        if (user.uses.some((name) => provides(nodeByName(name), what))) continue;
+        const providers = board.nodes.filter((other) => other !== user && provides(other, what));
         if (providers.length !== 1) continue;
         user.uses.push(providers[0].name);
         user.uses.sort();
@@ -563,7 +566,7 @@ function canvasView(live, templates, health, catalog, useCases) {
       return group;
     });
     const dependencies = board.nodes.flatMap((user) => user.uses.map(nodeByName).filter(Boolean).flatMap((provider) => {
-      const d = curve(givePort(provider), needPort(user, manifestOf(provider).provides));
+      const d = curve(givePort(provider), needPort(user, joining(provider, user)));
       const chosen = board.selected?.node === user.name
         || (board.selected?.uses?.[0] === user.name && board.selected.uses[1] === provider.name);
       return [svg('path', { class: 'uses' + (chosen ? ' chosen' : ''), d }),
@@ -585,17 +588,17 @@ function canvasView(live, templates, health, catalog, useCases) {
       svg('text', { class: 'kind', x: x + 12, y: y + 36 }, manifest.title + (manifest.runnable ? '' : ' · planned only')));
       for (const what of needsOf(manifest)) {
         const [px, py] = needPort(node, what);
-        const fits = drag?.gives && nodeByName(drag.gives) && manifestOf(nodeByName(drag.gives)).provides === what
+        const fits = drag?.gives && provides(nodeByName(drag.gives), what)
           ? (usable(nodeByName(drag.gives), node) ? ' ok' : ' no') : '';
         const unmet = manifest.requires.includes(what)
-          && !node.uses.some((name) => manifestOf(nodeByName(name))?.provides === what);
+          && !node.uses.some((name) => provides(nodeByName(name), what));
         group.append(svg('text', { class: unmet ? 'unmet' : '', x: px + 12, y: py + 4 },
           (manifest.requires.includes(what) ? 'needs ' : 'can use ') + what),
           svg('circle', { class: 'port' + fits + (unmet ? ' unmet' : ''), cx: px, cy: py, r: 6 }),
           target(px, py, 1, { 'data-need': what, 'data-owner': node.name }));
       }
       const [px, py] = givePort(node);
-      group.append(svg('text', { class: 'event', x: px - 12, y: py + 4, 'text-anchor': 'end' }, manifest.provides),
+      group.append(svg('text', { class: 'event', x: px - 12, y: py + 4, 'text-anchor': 'end' }, manifest.provides.join(', ')),
         svg('circle', { class: 'port', cx: px, cy: py, r: 6 }),
         target(px, py, -1, { 'data-gives': node.name }));
       return group;
@@ -616,6 +619,30 @@ function canvasView(live, templates, health, catalog, useCases) {
       ...(drag?.gives ? [svg('path', { class: 'wire loose', d: curve(givePort(nodeByName(drag.gives)), drag.at) })] : []),
       ...(drag?.need ? [svg('path', { class: 'wire loose', d: curve(drag.at, needPort(nodeByName(drag.owner), drag.need)) })] : []));
     if (!drag) paintSide();
+  }
+
+  // One control per setting: a list where there are choices, a text box otherwise.
+  function control(node, setting) {
+    const given = node.settings?.[setting.name];
+    const change = (typed) => {
+      edit();
+      const settings = { ...node.settings };
+      if (!typed) delete settings[setting.name];
+      else settings[setting.name] = setting.type === 'boolean' ? typed === 'true'
+        : setting.type !== 'string' && /^\d+$/.test(typed) ? Number(typed) : typed;
+      if (Object.keys(settings).length) node.settings = settings; else delete node.settings;
+      paint();
+    };
+    const choices = setting.type === 'boolean' ? ['true', 'false'] : setting.values;
+    const hint = setting.secret ? 'name of a variable, e.g. SERVICE_PASSWORD' : String(setting.default ?? 'required');
+    const input = choices
+      ? el('select', { onchange: (e) => change(e.target.value) },
+        el('option', { value: '' }, `default (${setting.default ?? 'required'})`),
+        choices.map((c) => el('option', { value: c }, c)))
+      : el('input', { placeholder: hint, onchange: (e) => change(e.target.value.trim()) });
+    input.value = given === undefined ? '' : String(given);
+    return el('label', { title: setting.deprecated ?? setting.about ?? '' },
+      setting.name + (setting.required ? ' (required)' : '') + (setting.deprecated ? ' (deprecated)' : '') + ' ', input);
   }
 
   function paintSide() {
@@ -676,19 +703,9 @@ function canvasView(live, templates, health, catalog, useCases) {
             if (copies > 1) chosenNode.count = copies; else delete chosenNode.count;
             paint();
           } })),
-        (manifest.settings ?? []).map((setting) => el('label', { title: setting.about ?? '' }, setting.name + ' ',
-          el('input', { value: chosenNode.settings?.[setting.name] ?? '', placeholder: String(setting.default),
-            onchange: (e) => {
-              edit();
-              const typed = e.target.value.trim();
-              const settings = { ...chosenNode.settings };
-              if (!typed) delete settings[setting.name];
-              else settings[setting.name] = setting.type === 'string' ? typed
-                : setting.type === 'boolean' && (typed === 'true' || typed === 'false') ? typed === 'true'
-                : /^\d+$/.test(typed) ? Number(typed) : typed;
-              if (Object.keys(settings).length) chosenNode.settings = settings; else delete chosenNode.settings;
-              paint();
-            } }))),
+        (manifest.settings ?? []).filter((s) => !s.advanced).map((s) => control(chosenNode, s)),
+        (manifest.settings ?? []).some((s) => s.advanced) && el('details', {}, el('summary', {}, 'Advanced'),
+          manifest.settings.filter((s) => s.advanced).map((s) => control(chosenNode, s))),
         el('ul', {}, chosenNode.uses.map((name) => el('li', {}, 'uses ' + name + ' ',
           el('button', { onclick: () => { edit(); chosenNode.uses = chosenNode.uses.filter((n) => n !== name); paint(); } },
             'Unwire')))),
