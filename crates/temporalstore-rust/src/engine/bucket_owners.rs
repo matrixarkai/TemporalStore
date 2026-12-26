@@ -69,6 +69,14 @@ pub(super) struct BucketOwners {
 }
 
 impl BucketOwners {
+    pub(super) fn copy_selected(&self, buckets: &std::collections::BTreeSet<u32>) -> Self {
+        let by_bucket = buckets.iter().filter_map(|bucket| {
+            let list = self.owners_of(*bucket)?;
+            Some((*bucket, BucketList { kinds: list.kinds.clone(), keys: list.keys.clone() }))
+        }).collect();
+        Self { by_bucket }
+    }
+
     /// Record that `key` of `kind` holds a ref in `routing_bucket`. The caller adds an object once
     /// per bucket, when its FIRST ref there is filed.
     pub(super) fn add(&mut self, routing_bucket: u32, kind: StoredModelKind, key: &Arc<str>) {

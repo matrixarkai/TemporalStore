@@ -1621,6 +1621,7 @@ pub(super) fn visit_live_block_entries(shard: &ShardState, mut visit: impl FnMut
 pub(super) fn visit_live_block_entries_for_selected_buckets(
     shard: &ShardState,
     selected_buckets: &std::collections::BTreeSet<u32>,
+    selected_owners: Option<&super::bucket_owners::BucketOwners>,
     mut visit: impl FnMut(LiveBlockEntry),
 ) {
     if selected_buckets.is_empty() {
@@ -1631,7 +1632,9 @@ pub(super) fn visit_live_block_entries_for_selected_buckets(
     let buckets_iter = selected_vec.iter().filter_map(|bucket| {
         shard.bucket_index.bucket_map.get(bucket).map(|node| (bucket, node))
     });
-    visit_selected_bucket_nodes_live_block_entries(shard, buckets_iter, &selected_vec, &mut visit);
+    visit_bucket_nodes_live_block_entries_inner(
+        shard, buckets_iter, Some(&selected_vec), selected_owners, &mut visit,
+    );
     for &bucket in &selected_vec {
         if !shard.bucket_index.released_buckets.contains(&bucket) {
             continue;
@@ -3047,7 +3050,7 @@ pub(super) fn visit_bucket_nodes_live_block_entries<'a>(
     buckets: impl Iterator<Item = (&'a u32, &'a BucketNode)>,
     visit: impl FnMut(LiveBlockEntry),
 ) {
-    visit_bucket_nodes_live_block_entries_inner(shard, buckets, None, visit);
+    visit_bucket_nodes_live_block_entries_inner(shard, buckets, None, None, visit);
 }
 
 pub(super) fn visit_owned_bucket_live_block_entries(
@@ -3057,7 +3060,7 @@ pub(super) fn visit_owned_bucket_live_block_entries(
     visit: impl FnMut(LiveBlockEntry),
 ) {
     visit_bucket_nodes_live_block_entries_inner(
-        shard, std::iter::once((routing_bucket, bucket)), Some(&[*routing_bucket]), visit,
+        shard, std::iter::once((routing_bucket, bucket)), Some(&[*routing_bucket]), None, visit,
     );
 }
 
@@ -3067,7 +3070,7 @@ pub(super) fn visit_selected_bucket_nodes_live_block_entries<'a>(
     selected: &[u32],
     visit: impl FnMut(LiveBlockEntry),
 ) {
-    visit_bucket_nodes_live_block_entries_inner(shard, buckets, Some(selected), visit);
+    visit_bucket_nodes_live_block_entries_inner(shard, buckets, Some(selected), None, visit);
 }
 
 #[track_caller]
@@ -3075,6 +3078,7 @@ fn visit_bucket_nodes_live_block_entries_inner<'a>(
     shard: &ShardState,
     buckets: impl Iterator<Item = (&'a u32, &'a BucketNode)>,
     scoped_bucket: Option<&[u32]>,
+    captured_owners: Option<&super::bucket_owners::BucketOwners>,
     mut visit: impl FnMut(LiveBlockEntry),
 ) {
     #[cfg(test)]
@@ -3092,7 +3096,7 @@ fn visit_bucket_nodes_live_block_entries_inner<'a>(
             &shard.bucket_index.sets,
             &shard.bucket_index.zsets,
             &shard.bucket_index.lists,
-            shard.bucket_index.bucket_owners.get(), buckets,
+            captured_owners.or_else(|| shard.bucket_index.bucket_owners.get()), buckets,
         ),
         None => shard.bucket_index.block_identities(),
     };
