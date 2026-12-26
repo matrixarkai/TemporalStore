@@ -250,6 +250,12 @@ the gateway s `/ws/chat` WebSocket endpoint. For remote access,
 deploy the gateway behind your HTTPS ingress and keep its upstream on the private
 network. The native datanode HTTP and gRPC listeners remain available on their own ports.
 
+Feast HTTP and native Feast gRPC clients can use the same gateway address.
+By default, the gateway forwards HTTP to `127.0.0.1:6566` and gRPC to
+`127.0.0.1:6567`. Start the upstreams with `feast serve --type http --port 6566`
+and `feast serve --type grpc --port 6567`. Set `TS_FEAST_UPSTREAM` and
+`TS_FEAST_GRPC_UPSTREAM` to use different upstream addresses.
+
 A local comparison using TemporalStore for online features and Qdrant for vector
 search exercised all 12 operations in the fixture's Feast OpenAPI schema.
 Across successful cases, median request and response body sizes and median peak
