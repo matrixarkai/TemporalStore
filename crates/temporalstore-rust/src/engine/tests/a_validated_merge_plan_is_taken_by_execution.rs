@@ -100,6 +100,8 @@ fn hits() -> u64 {
 fn execution_takes_the_plan_validation_left() {
     let dir = tempfile::tempdir().unwrap();
     let engine = engine_on(dir.path());
+    // This test is about the whole-sample path, which a write takes only while tails are off.
+    crate::engine::sample_tail::set_tails_enabled(false);
     let key = key_for(1);
     HANDOFF_OFF.with(|off| off.set(false));
 
@@ -124,6 +126,8 @@ fn execution_takes_the_plan_validation_left() {
 fn a_refused_request_leaves_no_plan_for_the_next_write() {
     let dir = tempfile::tempdir().unwrap();
     let engine = engine_on(dir.path());
+    // This test is about the whole-sample path, which a write takes only while tails are off.
+    crate::engine::sample_tail::set_tails_enabled(false);
     let (a, b) = (key_for(1), key_for(2));
     HANDOFF_OFF.with(|off| off.set(false));
     assert!(merge(&engine, &a, vec![point(100, 0..16, 1)]).status.ok);
@@ -171,6 +175,8 @@ fn run(seed: u64, plan_left: bool) -> (Vec<String>, Vec<Vec<(u64, Vec<u8>)>>) {
     HANDOFF_OFF.with(|off| off.set(!plan_left));
     let dir = tempfile::tempdir().unwrap();
     let engine = engine_on(dir.path());
+    // This test is about the whole-sample path, which a write takes only while tails are off.
+    crate::engine::sample_tail::set_tails_enabled(false);
     let mut rng = Rng(seed | 1);
     let mut answers = Vec::new();
     for _ in 0..120 {
