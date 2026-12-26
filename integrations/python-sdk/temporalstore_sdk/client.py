@@ -9,6 +9,8 @@ from typing import Iterable, Optional
 import grpc
 from temporalstore.v1 import temporalstore_pb2 as pb
 
+from .native_cache_read import NativeCacheRead
+from .cache_upload import NegotiatedCacheUpload
 from .cache_load_wire import LoadBatch, copy_string_chunks, decode_load_batch
 from .cache_wire import BatchCommand, CacheInsert, DeleteCommand, HashRead, HashWrite, WrappedHashField, encode_cache_batch, encode_cache_chunks, encode_wrapped_hash_write
 from temporalstore.v1.temporalstore_pb2_grpc import TemporalStoreServiceStub
@@ -92,6 +94,7 @@ class CommandClient:
         timeout_seconds: float = 10.0,
         credentials: Optional[grpc.ChannelCredentials] = None,
     ):
+        self._native_cache_read = NativeCacheRead.create(target, credentials)
         self._channel = command_channel(target, credentials)
         self._service = TemporalStoreServiceStub(self._channel)
         self._timeout = timeout_seconds
@@ -100,8 +103,11 @@ class CommandClient:
         self._string_chunk_read_supported = hasattr(pb, "StringReadChunk")
         self._stream_cache_inserts = None
         stream_mode = os.getenv("TEMPORALSTORE_STREAM_CACHE_INSERTS")
-        self._chunk_cache_inserts = stream_mode == "chunks"
-        if stream_mode in ("1", "chunks"):
+        self._chunk_cache_inserts = stream_mode in ("chunks", "negotiated")
+        self._negotiated_cache = None
+        if stream_mode == "negotiated" and hasattr(self._service, "NegotiateCacheUpload"):
+            self._negotiated_cache = NegotiatedCacheUpload(self._channel)
+        if stream_mode in ("1", "chunks", "negotiated"):
             service = pb.DESCRIPTOR.services_by_name["TemporalStoreService"]
             method = "BatchInsertCacheChunks" if self._chunk_cache_inserts else "BatchInsertCacheStream"
             self._stream_cache_inserts = self._channel.stream_unary(
@@ -225,7 +231,16 @@ class CommandClient:
         call = self._shared_aggregate_call(request)
         return call.future(request, timeout=timeout_seconds) if call is not None else None
 
-    def read_string_chunks_into(self, shard_id, commands, destinations, *, load_version, timeout_seconds):
+    def read_string_chunks_into(self, shard_id, commands, destinations, *, load_version, timeout_seconds, grouped=False):
+        replies = self._start_string_chunks(shard_id, commands, load_version, timeout_seconds)
+        if replies is None:
+            return None
+        try:
+            return self._copy_string_chunks(replies, destinations, grouped=grouped)
+        finally:
+            replies.cancel()
+
+    def _start_string_chunks(self, shard_id, commands, load_version, timeout_seconds):
         if not self._string_chunk_read_supported:
             return None
         call = self._string_chunk_read
@@ -239,16 +254,16 @@ class CommandClient:
         request = pb.BatchExecuteRequest(shard_id=shard_id, commands=commands)
         if load_version is not None:
             request.load_version = load_version
-        replies = call(request, timeout=timeout_seconds)
+        return call(request, timeout=timeout_seconds)
+
+    def _copy_string_chunks(self, replies, destinations, *, grouped):
         try:
-            return copy_string_chunks(replies, destinations)
+            return copy_string_chunks(replies, destinations, grouped=grouped)
         except grpc.RpcError as error:
             if error.code() != grpc.StatusCode.UNIMPLEMENTED:
                 raise
             self._string_chunk_read_supported = False
             return None
-        finally:
-            replies.cancel()
 
     def _retained_string_batch_call(self, request):
         if not self._retained_string_load_supported or not all(
@@ -426,6 +441,26 @@ class CommandClient:
                           or error.details() != size_error):
                         raise
                 timeout = max(0.0, deadline - monotonic())
+        negotiated = self._negotiated_cache
+        plan = None
+        if negotiated is not None and not borrowed_load and not acknowledge_only:
+            if not isinstance(commands, list):
+                commands = list(commands)
+            plan = negotiated.plan(shard_id, load_version, commands)
+            if plan is not None and plan[2]:
+                keys, inline, _ = plan
+                deadline = monotonic() + timeout
+                try:
+                    result = negotiated.upload(shard_id, load_version, commands, inline, timeout)
+                except grpc.RpcError as error:
+                    if error.code() != grpc.StatusCode.UNIMPLEMENTED:
+                        raise
+                    self._negotiated_cache = None
+                    plan = None
+                    timeout = max(0.0, deadline - monotonic())
+                else:
+                    negotiated.remember(keys, result)
+                    return result
         call, request = self._batch_call(shard_id, commands, load_version, borrowed_load=borrowed_load)
         retained_read = self._retained_string_batch_call(request) if borrowed_load else None
         if retained_read is not None:
@@ -448,7 +483,10 @@ class CommandClient:
                     raise
                 self._acknowledged_write = None
             timeout = max(0.0, deadline - monotonic())
-        return call(request, timeout=timeout)
+        result = call(request, timeout=timeout)
+        if plan is not None:
+            negotiated.remember(plan[0], result)
+        return result
 
     def _large_projection_call(self, request):
         request_type = type(request)
@@ -542,6 +580,8 @@ class CommandClient:
         )
 
     def close(self) -> None:
+        if self._native_cache_read is not None:
+            self._native_cache_read.close()
         self._channel.close()
 
     def __enter__(self):

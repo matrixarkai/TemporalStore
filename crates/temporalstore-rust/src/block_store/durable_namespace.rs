@@ -11,8 +11,7 @@ const FORMAT: &[u8] = b"TS-SLAB-IDENTITY-2\n";
 #[path = "durable_namespace_tests.rs"]
 mod tests;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Binding {
     Root {
         token: String,
@@ -54,8 +53,7 @@ impl Binding {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct History {
     pub id: u64,
     pub token: String,
@@ -63,8 +61,7 @@ pub(super) struct History {
     pub arrived_ms: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Action {
     Install,
     BindLazy,
@@ -74,8 +71,7 @@ pub(super) enum Action {
     Purge { entry: History },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Intent {
     pub id: u64,
     pub nonce: String,
@@ -131,20 +127,18 @@ impl Catalog {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Slot {
-    id: u64,
-    binding: Binding,
+#[derive(Debug)]
+pub(super) struct Slot {
+    pub(super) id: u64,
+    pub(super) binding: Binding,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DiskCatalog {
-    highwater: Option<u64>,
-    current: Vec<Slot>,
-    history: Vec<History>,
-    pending: Vec<Intent>,
+#[derive(Debug)]
+pub(super) struct DiskCatalog {
+    pub(super) highwater: Option<u64>,
+    pub(super) current: Vec<Slot>,
+    pub(super) history: Vec<History>,
+    pub(super) pending: Vec<Intent>,
 }
 
 fn valid_token(token: &str) -> Result<(), String> {
@@ -243,7 +237,9 @@ impl Catalog {
         old != (row.state, row.updated_unix_ms)
     }
 
-    pub(super) fn encode(&self) -> Result<Vec<u8>, BlockStoreError> {
+    pub(super) fn to_wire(
+        &self,
+    ) -> Result<super::durable_namespace_wire::WireCatalog, BlockStoreError> {
         self.validate().map_err(invalid)?;
         let disk = DiskCatalog {
             highwater: self.highwater,
@@ -258,11 +254,13 @@ impl Catalog {
             history: self.history.values().cloned().collect(),
             pending: self.pending.values().cloned().collect(),
         };
-        serde_json::to_vec(&disk).map_err(|error| invalid(error.to_string()))
+        Ok(super::durable_namespace_wire::catalog_to_wire(&disk))
     }
 
-    pub(super) fn decode(bytes: &[u8]) -> Result<Self, String> {
-        let disk: DiskCatalog = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+    pub(super) fn from_wire(
+        wire: super::durable_namespace_wire::WireCatalog,
+    ) -> Result<Self, String> {
+        let disk = super::durable_namespace_wire::catalog_from_wire(wire)?;
         let mut catalog = Self::default();
         catalog.highwater = disk.highwater;
         for slot in disk.current {

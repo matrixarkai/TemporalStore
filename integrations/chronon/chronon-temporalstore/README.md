@@ -65,6 +65,10 @@ Notes on behavior you may not expect:
   become available, not all at once. The limit is per call; concurrent callers have independent
   limits. Response order and request identity remain unchanged. List inputs are traversed once
   when assembling responses rather than repeatedly indexed. Writes retain their existing order.
+* Each dataset's `multiPut` creates its next write chunk only after the preceding chunk finishes,
+  rather than prebuilding every chunk and future chain. Count and payload-byte boundaries,
+  sequential writes within a dataset, and input-order outcomes are unchanged. Different datasets
+  remain independent; this does not impose a global write-concurrency limit.
 
 * **Ties keep the first write** (batch/metadata only). The server skips a write whose timestamp is
   not strictly newer than the stored one, so two writes at the same millisecond leave the first.

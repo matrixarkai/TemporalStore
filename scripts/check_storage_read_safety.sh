@@ -240,7 +240,7 @@ for t in \
   engine::tests::a_block_reading_read_takes_the_shared_lock::the_fast_reads_answer_what_the_ordinary_arms_answered \
   engine::tests::a_block_reading_read_takes_the_shared_lock::a_list_range_keeps_its_snapshot_when_its_elements_are_overwritten_after_the_plan \
   engine::tests::the_side_table_codec_resolves_shape_from_spelling::every_side_table_domain_round_trips_as_its_own_shape \
-  engine::tests::the_side_table_codec_resolves_shape_from_spelling::the_seven_spellings_are_distinct_and_the_six_old_ones_are_unchanged \
+  engine::tests::the_side_table_codec_resolves_shape_from_spelling::the_spellings_are_distinct_and_the_old_ones_are_unchanged \
   engine::tests::the_side_table_codec_resolves_shape_from_spelling::the_stored_image_carries_the_spellings_without_a_variant_tag \
   engine::tests::what_each_maintenance_bound_costs_per_round::a_cycle_request_that_names_no_bound_still_arrives_bounded \
   engine::tests::part4::every_maintenance_round_is_bounded_by_default \
@@ -277,7 +277,7 @@ for t in \
   redis::response_helpers::merge_reduce_policy_tests::the_text_door_spells_the_merge_reduce_policy_two_ways_and_refuses_a_guess \
   types::tests::a_blob_record_written_in_the_old_shape_still_decodes_to_the_same_bytes \
   meta::tests::a_framed_record_is_consumed_by_its_length_not_by_a_newline \
-  meta::tests::the_log_reads_lines_and_framed_records_from_one_file \
+  meta::tests::the_log_reads_appended_and_hand_framed_records_in_order \
   meta::tests::every_shape_of_torn_tail_is_dropped_and_cut_back_to_a_record_boundary \
   meta::tests::a_record_that_does_not_parse_with_records_after_it_is_still_an_error \
   meta::tests::a_complete_record_with_a_bad_checksum_is_refused_and_not_truncated \

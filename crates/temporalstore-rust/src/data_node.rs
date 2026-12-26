@@ -1206,6 +1206,13 @@ pub struct GcResponse {
 pub struct StorageManagerOptions {
     #[serde(default = "default_storage_manager_max_dump_buckets_per_round")]
     pub max_dump_buckets_per_round: usize,
+    /// How many dirty objects a dump round takes before it stops selecting more buckets, once
+    /// its bucket count has not already stopped it. A bucket is still taken whole -- this only
+    /// bounds how many MORE buckets are added after the first -- so a round over dense buckets
+    /// stops on its objects before its bucket cap runs out, the same property
+    /// gives compaction (COMPACTION_ROUND_OBJECTS). 0 means unbounded.
+    #[serde(default = "default_storage_manager_max_dump_objects_per_round")]
+    pub max_dump_objects_per_round: u64,
     /// How much log must be undumped before a dump is worth taking.
     ///
     /// A bucket is dumped, dirtied again by the next write, and dumped again -- so writing one key
@@ -1572,6 +1579,7 @@ impl Default for StorageManagerOptions {
     fn default() -> Self {
         Self {
             max_dump_buckets_per_round: default_storage_manager_max_dump_buckets_per_round(),
+            max_dump_objects_per_round: default_storage_manager_max_dump_objects_per_round(),
             min_undumped_wal_records: default_storage_manager_min_undumped_wal_records(),
             min_undumped_wal_bytes: default_storage_manager_min_undumped_wal_bytes(),
             stale_block_slab_pressure: 1,
@@ -1711,6 +1719,10 @@ impl Default for StorageManagerOptions {
 /// floor at 0.
 fn default_storage_manager_max_dump_buckets_per_round() -> usize {
     crate::engine::reports::DEFAULT_MAX_DUMP_BUCKETS_PER_ROUND
+}
+
+fn default_storage_manager_max_dump_objects_per_round() -> u64 {
+    crate::engine::reports::DEFAULT_MAX_DUMP_OBJECTS_PER_ROUND
 }
 
 fn default_storage_manager_stage_enabled() -> bool {
@@ -3244,6 +3256,30 @@ impl DataNodeRuntime {
             started.elapsed(),
         );
         response
+    }
+
+    #[doc(hidden)]
+    pub fn commit_cache_upload(
+        &self,
+        request: BatchExecuteRequest,
+        load_version: u64,
+        omitted: Vec<usize>,
+    ) -> crate::sdk::CacheUploadCommit {
+        use crate::sdk::CacheUploadCommit;
+        let started = std::time::Instant::now();
+        let result = self.with_load_version(request.shard_id, load_version, || {
+            if let Err(status) = self.validate_foreground_write_allowed(request.shard_id, &request.commands) {
+                return CacheUploadCommit::Complete(BatchExecuteResponse { status, responses: Vec::new() });
+            }
+            if self.inner.shared_wal_sink.get().is_some() {
+                return CacheUploadCommit::NeedValues { request, indexes: omitted };
+            }
+            self.inner.engine.batch_insert_cache_if_present(request, omitted)
+        });
+        slow_requests::observe_request(slow_requests::RequestKind::BatchExecute, started.elapsed());
+        result.unwrap_or_else(|status| {
+            CacheUploadCommit::Complete(BatchExecuteResponse { status, responses: Vec::new() })
+        })
     }
 
     #[doc(hidden)]
