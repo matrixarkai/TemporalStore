@@ -19,14 +19,14 @@ fn borrowed_hash_fields_keep_the_existing_map_wire_shape() {
     for count in [0, 1, 64, 8192] {
         let fields = fixture(count);
         let expected: HashMap<String, ElementEntry> = fields.clone().into();
-        let bytes = rmp_serde::to_vec_named(&fields).unwrap();
-        let decoded: HashMap<String, ElementEntry> = rmp_serde::from_slice(&bytes).unwrap();
+        let bytes = crate::serde_pb::to_vec(&fields).unwrap();
+        let decoded: HashMap<String, ElementEntry> = crate::serde_pb::from_slice(&bytes).unwrap();
         assert_eq!(decoded.len(), count);
         assert!(
             decoded == expected,
             "borrowed encoding must keep every field and address"
         );
-        let decoded: HashFieldMap = rmp_serde::from_slice(&bytes).unwrap();
+        let decoded: HashFieldMap = crate::serde_pb::from_slice(&bytes).unwrap();
         assert!(decoded == fields);
         assert!(serde_json::to_value(&fields).unwrap() == serde_json::to_value(&expected).unwrap());
     }
@@ -46,7 +46,7 @@ fn borrowed_hash_field_names_preserve_empty_unicode_and_control_bytes() {
         .collect();
     let fields = HashFieldMap::from(expected.clone());
     let decoded: HashMap<String, ElementEntry> =
-        rmp_serde::from_slice(&rmp_serde::to_vec_named(&fields).unwrap()).unwrap();
+        crate::serde_pb::from_slice(&crate::serde_pb::to_vec(&fields).unwrap()).unwrap();
     assert!(decoded == expected);
 }
 
@@ -58,14 +58,14 @@ fn borrowed_hash_serialization_avoids_a_name_copy_per_field() {
         let probe = crate::alloc_probe::Probe::start();
         let old_bytes = {
             let owned: HashMap<String, ElementEntry> = fields.clone().into();
-            rmp_serde::to_vec_named(&owned).unwrap()
+            crate::serde_pb::to_vec(&owned).unwrap()
         };
         let old = probe.stop();
         let probe = crate::alloc_probe::Probe::start();
-        let new_bytes = rmp_serde::to_vec_named(&fields).unwrap();
+        let new_bytes = crate::serde_pb::to_vec(&fields).unwrap();
         let new = probe.stop();
-        let before: HashMap<String, ElementEntry> = rmp_serde::from_slice(&old_bytes).unwrap();
-        let after: HashMap<String, ElementEntry> = rmp_serde::from_slice(&new_bytes).unwrap();
+        let before: HashMap<String, ElementEntry> = crate::serde_pb::from_slice(&old_bytes).unwrap();
+        let after: HashMap<String, ElementEntry> = crate::serde_pb::from_slice(&new_bytes).unwrap();
         assert!(before == after);
         assert!(old.allocs >= new.allocs + count as u64);
         assert!(old.alloc_bytes > new.alloc_bytes);

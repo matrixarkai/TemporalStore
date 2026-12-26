@@ -374,10 +374,10 @@ mod retained_row_tests {
                     .map(|(_, key)| Arc::clone(key)).collect();
                 let original = &fragment.rows.bucket_index.objects[&StoredModelKind::String];
                 let expected = original.capture_for_keys(kept.iter().map(|key| key.as_ref()));
-                let expected_bytes = rmp_serde::to_vec_named(&expected).unwrap();
+                let expected_bytes = crate::serde_pb::to_vec(&expected).unwrap();
                 fragment.restrict_to_recorded_strings(&[record(&kept)]).unwrap();
                 let actual = &fragment.rows.bucket_index.objects[&StoredModelKind::String];
-                assert_eq!(rmp_serde::to_vec_named(actual).unwrap(), expected_bytes);
+                assert_eq!(crate::serde_pb::to_vec(actual).unwrap(), expected_bytes);
                 assert_eq!(actual.len(), kept.len());
                 assert_eq!(fragment.entries.len(), kept.len());
                 assert_eq!(fragment.rows.bucket_index.objects.len(), 1);
@@ -390,7 +390,7 @@ mod retained_row_tests {
                     for bucket in 0..64 {
                         let selected = |table: &ObjectRows| table.selected_strings(bucket)
                             .map(|rows| rows.map(|(key, slot)| (Arc::clone(key),
-                                rmp_serde::to_vec_named(slot).unwrap())).collect::<Vec<_>>());
+                                crate::serde_pb::to_vec(slot).unwrap())).collect::<Vec<_>>());
                         assert_eq!(selected(actual), selected(&expected));
                     }
                 }
@@ -414,9 +414,9 @@ mod retained_row_tests {
     #[test]
     fn empty_record_projection_refuses_without_changing_owned_rows() {
         let (mut fragment, _) = fragment(true);
-        let before = rmp_serde::to_vec_named(&fragment.rows.bucket_index.objects).unwrap();
+        let before = crate::serde_pb::to_vec(&fragment.rows.bucket_index.objects).unwrap();
         assert_eq!(fragment.restrict_to_recorded_strings(&[]),
             Err(SelectedWalRowsUnavailable::RecordedStringProjection));
-        assert_eq!(rmp_serde::to_vec_named(&fragment.rows.bucket_index.objects).unwrap(), before);
+        assert_eq!(crate::serde_pb::to_vec(&fragment.rows.bucket_index.objects).unwrap(), before);
     }
 }

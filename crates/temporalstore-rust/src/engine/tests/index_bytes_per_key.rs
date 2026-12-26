@@ -12661,7 +12661,7 @@ const _: () = assert!(
 #[cfg(feature = "alloc-probe")]
 #[ignore = "compresses two key corpora twice over; run by name"]
 fn what_the_lookups_sorted_key_order_is_worth_to_the_published_denominator() {
-    /// The level `wrap_index_json` and `encode_index_msgpack` both pass to zstd.
+    /// The level `wrap_index_json` and `encode_index_document` both pass to zstd.
     const LEVEL: i32 = 3;
     const ONE_X: usize = 1_792;
     const FOUR_X: usize = 7_168;
@@ -12684,11 +12684,11 @@ fn what_the_lookups_sorted_key_order_is_worth_to_the_published_denominator() {
         let entries: Vec<(String, u64)> =
             (0..keys).map(|i| (format!("amp-{i:06}"), i as u64)).collect();
 
-        let sorted_body = rmp_serde::to_vec(&entries).expect("msgpack encodes the sorted body");
+        let sorted_body = crate::serde_pb::to_vec(&entries).expect("msgpack encodes the sorted body");
         let shuffled: Vec<(String, u64)> =
             shuffled_order(keys).into_iter().map(|i| entries[i].clone()).collect();
         let shuffled_body =
-            rmp_serde::to_vec(&shuffled).expect("msgpack encodes the shuffled body");
+            crate::serde_pb::to_vec(&shuffled).expect("msgpack encodes the shuffled body");
 
         // THE FRAMING IS IDENTICAL, ASSERTED. Both arms hold the same entries in the same shape,
         // so the uncompressed bytes must be the same length -- if they are not, the two arms differ

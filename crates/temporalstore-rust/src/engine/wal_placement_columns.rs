@@ -70,7 +70,7 @@ pub(super) fn decode(mut bytes: &[u8]) -> Option<BTreeMap<u64, WalResidentBlock>
 mod tests {
     use super::*;
     use crate::engine::{decode_index_bytes, encode_index_bytes, ShardState, INDEX_BINARY_VERSION_BYTES,
-        INDEX_CODEC_WAL_PLACEMENT_COLUMNS, INDEX_CODEC_ZSTD_MSGPACK, INDEX_CONTAINER_MAGIC,
+        INDEX_CODEC_WAL_PLACEMENT_COLUMNS, INDEX_CODEC_ZSTD_DOCUMENT, INDEX_CONTAINER_MAGIC,
         INDEX_WAL_PLACEMENT_COLUMNS_VERSION, SHARD_INDEX_FORMAT_VERSION};
 
     const ROWS: [u8; 21] = [2, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 7, 1, 20, 3];
@@ -78,7 +78,7 @@ mod tests {
     fn as_fixture(state: &ShardState, columns: &[u8]) -> Vec<u8> {
         let normal = encode_index_bytes(state);
         let at = INDEX_CONTAINER_MAGIC.len();
-        assert_eq!(normal[at], INDEX_CODEC_ZSTD_MSGPACK);
+        assert_eq!(normal[at], INDEX_CODEC_ZSTD_DOCUMENT);
         assert_eq!(&normal[at + 1..at + 1 + INDEX_BINARY_VERSION_BYTES],
             &SHARD_INDEX_FORMAT_VERSION.to_be_bytes());
         let image = zstd::stream::decode_all(&normal[at + 1 + INDEX_BINARY_VERSION_BYTES..]).unwrap();
@@ -191,11 +191,11 @@ mod tests {
         assert_eq!(decoded.applied_wal_sequence, state.applied_wal_sequence);
         assert_eq!(decoded.source_owner_range, state.source_owner_range);
         let ordinary = encode_index_bytes(&decoded);
-        assert_eq!(ordinary[INDEX_CONTAINER_MAGIC.len()], INDEX_CODEC_ZSTD_MSGPACK);
+        assert_eq!(ordinary[INDEX_CONTAINER_MAGIC.len()], INDEX_CODEC_ZSTD_DOCUMENT);
         assert_eq!(decode_index_bytes(&ordinary).unwrap().wal_resident_blocks, decoded.wal_resident_blocks);
 
         let mut wrong_codec = fixture.clone();
-        wrong_codec[INDEX_CONTAINER_MAGIC.len()] = INDEX_CODEC_ZSTD_MSGPACK;
+        wrong_codec[INDEX_CONTAINER_MAGIC.len()] = INDEX_CODEC_ZSTD_DOCUMENT;
         assert!(decode_index_bytes(&wrong_codec).is_err());
         let mut wrong_version = fixture;
         let at = INDEX_CONTAINER_MAGIC.len() + 1;
