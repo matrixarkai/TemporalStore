@@ -94,8 +94,8 @@ fn http_batch_decoder_keeps_statuses_and_other_variants() {
     let json = serde_json::to_vec(&expected).unwrap();
     let actual: BatchExecuteResponse = serde_json::from_slice::<BatchJson>(&json).unwrap().into();
     assert_eq!(actual, expected);
-    let packed = rmp_serde::to_vec_named(&expected).unwrap();
-    let actual: BatchExecuteResponse = rmp_serde::from_slice::<BatchJson>(&packed).unwrap().into();
+    let packed = crate::serde_pb::to_vec(&expected).unwrap();
+    let actual: BatchExecuteResponse = crate::serde_pb::from_slice::<BatchJson>(&packed).unwrap().into();
     assert_eq!(actual, expected);
 }
 

@@ -505,8 +505,6 @@ mod where_an_object_keys_characters_are_written;
 mod what_the_slot_index_is_made_of;
 #[path = "tests/the_key_a_block_is_filed_under_inverts_exactly.rs"]
 mod the_key_a_block_is_filed_under_inverts_exactly;
-#[path = "tests/what_the_slot_index_floor_is.rs"]
-mod what_the_slot_index_floor_is;
 #[path = "tests/what_each_maintenance_bound_costs_per_round.rs"]
 mod what_each_maintenance_bound_costs_per_round;
 #[path = "tests/what_one_hash_field_write_costs_durably.rs"]
@@ -701,6 +699,8 @@ mod scale_measurement_support;
 mod a_container_scale_measurement;
 #[path = "tests/a_control_state_scale_measurement.rs"]
 mod a_control_state_scale_measurement;
+#[path = "tests/a_feature_and_temporal_aggregate_scale_measurement.rs"]
+mod a_feature_and_temporal_aggregate_scale_measurement;
 #[path = "tests/a_hash_and_string_point_read_takes_the_shared_lock.rs"]
 mod a_hash_and_string_point_read_takes_the_shared_lock;
 #[path = "tests/a_feature_range_read_takes_the_shared_lock.rs"]

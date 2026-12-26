@@ -6538,7 +6538,6 @@ jobs:
             engine::tests::round_scale::a_round_walks_the_live_block_set_a_constant_number_of_times \
             engine::tests::round_scale::an_idle_round_still_walks_the_live_block_set \
             engine::tests::model_map_container_cost::no_nested_model_map_is_a_hashed_table_and_hashes_carries_the_named_container \
-            engine::tests::the_key_a_block_is_filed_under_inverts_exactly::what_the_entry_restating_its_key_costs_the_shipped_container \
             engine::tests::a_write_names_only_the_blocks_of_the_objects_it_touched::a_restricted_inversion_names_what_the_whole_shard_one_names_for_its_keys \
             engine::tests::a_plan_learns_a_log_tail_from_its_appenders::the_cached_tail_equals_the_scanned_tail_through_a_history \
             engine::tests::a_plan_learns_a_log_tail_from_its_appenders::a_maintenance_plan_reads_neither_log_tail_back \
@@ -7170,7 +7169,7 @@ jobs:
             engine::bucket_dump_manifest_methods::qualified_empty_owner_tests::current_format_roundtrips_source_authority_and_refuses_unsupported_version31 \
             engine::bucket_dump_manifest_methods::qualified_empty_owner_tests::legacy32_header_cannot_mint_authority_from_an_added_payload_field \
             engine::bucket_dump_manifest_methods::qualified_reload_source_tests::range_reload_invalidates_before_actual_new_range_writes_and_stays_unknown_on_reopen \
-            engine::bucket_dump_manifest_methods::qualified_reload_source_tests::unchanged_range_and_rejected_reload_do_not_wait_for_owner_or_revoke_authority \
+            engine::bucket_dump_manifest_methods::qualified_reload_source_tests::unchanged_range_preserves_authority_and_stale_reload_does_not_wait_for_owner \
             engine::bucket_dump_manifest_methods::qualified_reload_source_tests::range_reload_while_publication_is_parked_keeps_the_prepared_empty_owner_pending
           do
             cargo test --locked --release -p temporalstore-rust --lib "$t" \

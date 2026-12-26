@@ -83,9 +83,9 @@ fn what_the_durable_byte_encodings_cost() {
         }
     }
 
-    let as_array = rmp_serde::to_vec(&AsArray(&bytes)).expect("array packs");
-    let as_bin = rmp_serde::to_vec(&AsBin(&bytes)).expect("bin packs");
-    let as_base64 = rmp_serde::to_vec(&AsBase64(&bytes)).expect("base64 packs");
+    let as_array = crate::serde_pb::to_vec(&AsArray(&bytes)).expect("array packs");
+    let as_bin = crate::serde_pb::to_vec(&AsBin(&bytes)).expect("bin packs");
+    let as_base64 = crate::serde_pb::to_vec(&AsBase64(&bytes)).expect("base64 packs");
 
     println!();
     println!("  A {DIGEST}-BYTE DIGEST THROUGH ONE MSGPACK SERIALIZER, THREE SHAPES");
