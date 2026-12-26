@@ -111,6 +111,29 @@ cargo build -p temporalstore-rust --bin matrixark_rust_metaserver --bin matrixar
 TS_BIN=target/debug bash launch.sh
 ```
 
+Redis and Kafka can be drawn too; `launch.sh` starts them as Docker containers on loopback and waits for the port to open. No TemporalStore block reads from them yet.
+
+### Add a block
+
+Every block is a manifest: the built-in ones are in `server/src/blocks.json`. To add one, put a `.json` file in a directory and start the server with `TSSTUDIO_BLOCKS` set to it.
+
+```json
+{"block": "valkey", "title": "Valkey", "kind": "external", "provides": "redis",
+ "image": "valkey/valkey:8-alpine", "port": 6379, "container_port": 6379,
+ "health": "tcp", "license": "BSD-3-Clause", "runnable": true}
+```
+
+| Field | Meaning |
+|---|---|
+| `kind` | `external` is a container, `process` a binary under `TS_BIN`, `option` only settings |
+| `provides`, `requires`, `accepts` | Port types; a wire joins a block to one that provides what it requires or accepts |
+| `env` | Variables of the block itself |
+| `gives` | Variables added to each block that uses this one |
+| `health`, `metrics` | A path, or `tcp` for health; without `metrics` there is no scrape job |
+| `min_members`, `max_instances` | Limits on the graph |
+
+Values may use `{port}`, `{grpc_port}`, `{index}`, `{dir}`, `{secret}`, and in `gives` also `{member}` and `{peers}`. The server refuses to start on an unknown field or on text a shell would interpret. A manifest decides what `launch.sh` runs, so add only ones you trust.
+
 The Studio services still run on Studio's own single shard, not on this cluster. These engine services have no tenant isolation: run them on one trusted machine.
 
 ## Tenant controls
