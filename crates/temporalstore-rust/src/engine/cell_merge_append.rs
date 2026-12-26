@@ -219,16 +219,23 @@ pub(super) fn plan_cell_merge(
                 if !held && tails.map_or(0, |t| t.len()) + starting >= super::sample_tail::MAX_TAIL_STAMPS {
                     continue;
                 }
-                // The STORED bytes, not the fold: a tail write is planned against the base.
-                let Some(base) = stored_value(
-                    cache, block_store, shard_id, series, key, stamp, routing_bucket, &mut block_keys, None,
-                )?
-                else {
-                    continue;
+                // For the newest sample without a tail, the bytes already read
+                // for its header are also the exact base bytes for admission.
+                let loaded;
+                let base = if stamp == stored.timestamp_ms && !held {
+                    stored.value.as_slice()
+                } else {
+                    loaded = stored_value(
+                        cache, block_store, shard_id, series, key, stamp, routing_bucket, &mut block_keys, None,
+                    )?;
+                    let Some(base) = loaded.as_deref() else {
+                        continue;
+                    };
+                    base
                 };
                 if let Ok(super::sample_tail::TailPlan::Tail { write, memo }) =
                     super::sample_tail::plan_tail_write_known(
-                        &base, tails.and_then(|t| t.tail(stamp)), &point.value,
+                        base, tails.and_then(|t| t.tail(stamp)), &point.value,
                         Some((head, &stored.header)),
                     )
                 {

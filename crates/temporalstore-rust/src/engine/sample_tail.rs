@@ -684,6 +684,17 @@ pub(crate) fn plan_tail_write_known(
     if request_head != head {
         return Ok(TailPlan::Whole);
     }
+    // A rejected tail goes through the validating whole-sample path. Read only
+    // packed field boundaries here, before allocating either sample's cells.
+    let incoming_count = super::cell_set::count_cells(request_packed);
+    let has_room = match tail {
+        Some(tail) => tail.has_room_for(incoming_count),
+        None => incoming_count <= MIN_TAIL_CELLS
+            || incoming_count <= tail_cell_room(super::cell_set::count_cells(base_packed)),
+    };
+    if !has_room {
+        return Ok(TailPlan::Whole);
+    }
     let decoded;
     let header = match newest {
         Some((raw, header)) if raw == head => header,
