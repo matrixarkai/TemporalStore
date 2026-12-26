@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The HTTP surface: tenant API, management API, the console's admin API and static files.
+use crate::infrastructure;
 use crate::definition::is_name;
 use crate::observe::trace_from;
 use crate::platform::{Origin, Platform};
@@ -260,6 +261,8 @@ impl Api {
             "platform-graph" => platform_graph(&store.services()?, &store.links(None)?),
             "deliveries" => json!({"rows": store.deliveries()?}),
             "graph-document" => store.graph_document()?,
+            "blocks" => json!({"blocks": infrastructure::catalog()}),
+            "graph-files" => infrastructure::files(&store.graph_document()?, self.port),
             "usage" => json!({"rows": store.usage(None)?}),
             "templates" => {
                 let all: Vec<Value> = TEMPLATES.iter().filter_map(|t| serde_json::from_str(t).ok()).collect();
@@ -393,6 +396,7 @@ impl Api {
         };
         Ok(match (method, template) {
             ("GET", "deployment") => store.graph_document()?,
+            ("GET", "deployment/files") => infrastructure::files(&store.graph_document()?, self.port),
             ("POST", "deployment/plan") => store.plan_graph(body)?,
             ("POST", "deployment/apply") => {
                 let allow = body["allow_breaking"] == true;
@@ -464,10 +468,11 @@ impl Api {
 }
 
 /// (method, path with `{}` for an identifier, least role, summary, success status)
-const MANAGEMENT: [(&str, &str, &str, &str, u16); 29] = [
+const MANAGEMENT: [(&str, &str, &str, &str, u16); 30] = [
     ("GET", "deployment", "viewer", "Live services and links, with their revision", 200),
     ("POST", "deployment/plan", "viewer", "Review a whole graph: {base_revision, services?, links}", 200),
     ("POST", "deployment/apply", "operator", "Apply a graph plan: {plan_id, allow_breaking?}", 200),
+    ("GET", "deployment/files", "viewer", "Files that start and observe the applied graph", 200),
     ("GET", "services", "viewer", "List services", 200),
     ("GET", "services/{}", "viewer", "Get the active definition", 200),
     ("PUT", "services/{}", "operator", "Deploy a definition: {definition, allow_breaking?}", 200),
