@@ -1134,7 +1134,13 @@ mod counting_allocator_gate {
     use std::path::Path;
 
     const GATE: &str = "#[cfg(feature = \"alloc-probe\")]";
-    const MARKERS: [&str; 7] = [
+    // Every spelling of a probe read. The first seven are path-qualified; the last two are how
+    // the same read looks in a file that imported the type (`use crate::alloc_probe::Probe;`),
+    // which is the common form -- `Probe::start` appears about 440 times in `src/` and only
+    // about 270 of those are qualified. A list of the qualified spellings alone left roughly
+    // 190 reads unexamined while the guard's own floor of 60 passed comfortably, which is the
+    // shape of a check that reports success over a fraction of its subject.
+    const MARKERS: [&str; 9] = [
         "alloc_probe::Probe::start",
         "alloc_probe::ALLOC_CALLS",
         "alloc_probe::ALLOC_BYTES",
@@ -1142,6 +1148,8 @@ mod counting_allocator_gate {
         "alloc_probe::FREE_CALLS",
         "alloc_probe::FREE_BYTES",
         "alloc_probe::AllocCounts",
+        "ThreadAllocationProbe::start",
+        "Probe::start()",
     ];
 
     /// Every test that reads the counting allocator carries the feature gate that installs it.
@@ -1185,17 +1193,33 @@ mod counting_allocator_gate {
                     if !MARKERS.iter().any(|marker| line.contains(marker)) {
                         continue;
                     }
-                    // Walk BACK to the enclosing `#[test]`. Deliberately not brace counting: a
-                    // `{` inside a string literal drifts a depth counter, and this crate writes
-                    // plenty of them. A first pass at this guard did count braces, saw 23 of the
-                    // 82 probe tests, and named two functions that do not touch the probe at all.
+                    // Walk BACK to the function that CONTAINS this read. Deliberately not brace
+                    // counting: a `{` inside a string literal drifts a depth counter, and this
+                    // crate writes plenty of them. A first pass at this guard did count braces,
+                    // saw 23 of the 82 probe tests, and named two functions that do not touch the
+                    // probe at all.
+                    //
+                    // This used to walk to the nearest `#[test]` instead, which is a DIFFERENT
+                    // line. A read inside a measurement helper has no `#[test]` of its own, so
+                    // that walk ran past the helper and stopped at whichever test happened to
+                    // precede it -- reporting an unrelated, innocent test and sending anyone who
+                    // acted on the output to the wrong function. It also called a helper that
+                    // carries the gate itself a read "outside any test". Both were observed.
                     let mut anchor = index as isize;
-                    while anchor >= 0 && lines[anchor as usize].trim() != "#[test]" {
+                    while anchor >= 0 {
+                        let candidate = lines[anchor as usize].trim_start();
+                        if candidate.starts_with("fn ")
+                            || candidate.starts_with("pub fn ")
+                            || candidate.starts_with("async fn ")
+                            || (candidate.starts_with("pub(") && candidate.contains(" fn "))
+                        {
+                            break;
+                        }
                         anchor -= 1;
                     }
                     if anchor < 0 {
                         violations.push(format!(
-                            "{}:{}: the counting allocator is read outside any test",
+                            "{}:{}: the counting allocator is read outside any function",
                             entry_path.display(),
                             index + 1
                         ));
@@ -1215,7 +1239,32 @@ mod counting_allocator_gate {
                     while bottom + 1 < lines.len() && lines[bottom + 1].trim().starts_with("#[") {
                         bottom += 1;
                     }
-                    if !lines[top..=bottom].iter().any(|line| line.trim() == GATE) {
+                    // The gate counts whether it sits on the function or on a module that
+                    // encloses it: `#[cfg(feature = "alloc-probe")] mod probe { .. }` gates every
+                    // test inside it, and those tests carry no attribute of their own.
+                    let gated_by_module = {
+                        let mut header = anchor as isize - 1;
+                        while header >= 0 {
+                            let line = lines[header as usize].trim_start();
+                            if line.starts_with("mod ") || line.starts_with("pub mod ") {
+                                break;
+                            }
+                            header -= 1;
+                        }
+                        header >= 0 && {
+                            let header = header as usize;
+                            let mut above = header;
+                            while above > 0 && lines[above - 1].trim().starts_with("#[") {
+                                above -= 1;
+                            }
+                            lines[above..=header].iter().any(|line| {
+                                let line = line.trim();
+                                line == GATE
+                                    || line == "#[cfg(all(test, feature = \"alloc-probe\"))]"
+                            })
+                        }
+                    };
+                    if !gated_by_module && !lines[top..=bottom].iter().any(|line| line.trim() == GATE) {
                         violations.push(format!(
                             "{}:{}: reads the counting allocator and is not gated on \
                              `alloc-probe`, so it compiles into every build and measures a \
