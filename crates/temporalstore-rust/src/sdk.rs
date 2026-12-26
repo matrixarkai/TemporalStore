@@ -1702,6 +1702,24 @@ pub fn sdk_command_to_types(command: v1::Command) -> Result<types::Command, Toni
                 keep_ttl: command.keep_ttl,
             }
         }
+        v1::command::Kind::StringSetConditionalBatch(command) => {
+            types::Command::StringSetConditionalBatch {
+                items: command
+                    .items
+                    .into_iter()
+                    .map(|item| -> Result<_, TonicStatus> {
+                        Ok(types::StringSetConditionalBatchItem {
+                            key: item.key,
+                            value: item.value,
+                            ttl_ms: item.ttl_ms,
+                            condition: string_set_condition_from_proto(item.condition)?,
+                            return_old: item.return_old,
+                            keep_ttl: item.keep_ttl,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, TonicStatus>>()?,
+            }
+        }
         v1::command::Kind::StringIncrBy(command) => types::Command::StringIncrBy {
             key: command.key,
             increment: command.increment,

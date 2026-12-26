@@ -120,6 +120,23 @@ fn query(reducer: v1::feature_reduce_query::Reducer, scale: u64) -> v1::Command 
     })) }
 }
 
+fn string_set_conditional(key: &str, value: &[u8]) -> v1::Command {
+    v1::Command {
+        kind: Some(v1::command::Kind::StringSetConditional(v1::StringSetConditional {
+            key: key.to_owned(),
+            value: value.to_vec(),
+            condition: v1::StringSetCondition::Always as i32,
+            ..Default::default()
+        })),
+    }
+}
+
+fn string_get(key: &str) -> v1::Command {
+    v1::Command {
+        kind: Some(v1::command::Kind::StringGet(v1::StringGet { key: key.to_owned() })),
+    }
+}
+
 fn invalid(response: &v1::CommandResponse, field: &str) {
     let status = response.status.as_ref().unwrap();
     assert!(!status.ok, "validation error must not become success plus Empty: {response:?}");
@@ -237,5 +254,93 @@ async fn raft_executor_rpc_retains_generation_and_primary_read_rejections() {
             assert_eq!(row.result_kind, v1::CommandResultKind::Empty as i32);
         }
         assert_eq!(follower.cluster.read_safety_runtime_state().read_index_requests, before);
+    }
+}
+
+#[tokio::test]
+async fn raft_executor_batch_of_string_set_conditional_writes_costs_one_raft_commit() {
+    let mut rpc = Rpc::new(1, DataRaftReadMode::Linearizable, true).await;
+    let commit_before = rpc.cluster.status().commit_index;
+    let commands = (0..24)
+        .map(|index| string_set_conditional(&format!("batch-key-{index}"), b"batch-value"))
+        .collect();
+    let response = rpc.client.batch_execute_checked(v1::BatchExecuteRequest {
+        shard_id: 1, load_version: Some(17), commands, ..Default::default()
+    }).await.unwrap().into_inner();
+    assert!(response.status.unwrap().ok, "{:?}", response.responses);
+    assert_eq!(response.responses.len(), 24);
+    for row in &response.responses {
+        assert!(row.status.as_ref().unwrap().ok, "{row:?}");
+        assert_eq!(row.result_kind, v1::CommandResultKind::Integer as i32);
+        assert_eq!(row.integer, Some(1));
+    }
+    // ONE raft log entry for 24 writes, not 24 -- this is the whole point of packing them into
+    // one Command::StringSetConditionalBatch instead of proposing each separately.
+    assert_eq!(rpc.cluster.status().commit_index, commit_before + 1);
+    for index in 0..24 {
+        let read = rpc.client.execute_checked(v1::ExecuteRequest {
+            shard_id: 1, load_version: Some(17),
+            command: Some(string_get(&format!("batch-key-{index}"))), ..Default::default()
+        }).await.unwrap().into_inner();
+        assert!(read.status.unwrap().ok);
+        let row = read.response.unwrap();
+        assert_eq!(row.result_kind, v1::CommandResultKind::Bytes as i32);
+        assert_eq!(row.value, b"batch-value");
+    }
+}
+
+#[tokio::test]
+async fn raft_executor_batch_of_string_set_conditional_writes_keeps_a_repeated_keys_last_value() {
+    let mut rpc = Rpc::new(1, DataRaftReadMode::Linearizable, true).await;
+    let commands = vec![
+        string_set_conditional("shared-key", b"first"),
+        string_set_conditional("other-key", b"unrelated"),
+        string_set_conditional("shared-key", b"second"),
+    ];
+    let response = rpc.client.batch_execute_checked(v1::BatchExecuteRequest {
+        shard_id: 1, load_version: Some(17), commands, ..Default::default()
+    }).await.unwrap().into_inner();
+    assert!(response.status.unwrap().ok, "{:?}", response.responses);
+    assert_eq!(response.responses.len(), 3);
+    for row in &response.responses {
+        assert!(row.status.as_ref().unwrap().ok, "{row:?}");
+        assert_eq!(row.integer, Some(1));
+    }
+    let read = rpc.client.execute_checked(v1::ExecuteRequest {
+        shard_id: 1, load_version: Some(17),
+        command: Some(string_get("shared-key")), ..Default::default()
+    }).await.unwrap().into_inner();
+    assert_eq!(read.response.unwrap().value, b"second");
+    let read = rpc.client.execute_checked(v1::ExecuteRequest {
+        shard_id: 1, load_version: Some(17),
+        command: Some(string_get("other-key")), ..Default::default()
+    }).await.unwrap().into_inner();
+    assert_eq!(read.response.unwrap().value, b"unrelated");
+}
+
+#[tokio::test]
+async fn raft_executor_batch_of_string_set_conditional_writes_falls_back_for_a_mixed_batch() {
+    // One non-StringSetConditional command in the batch must take the unchanged sequential
+    // path, not be silently dropped or miscounted.
+    let mut rpc = Rpc::new(1, DataRaftReadMode::Linearizable, true).await;
+    let commands = vec![
+        string_set_conditional("mixed-key-a", b"a"),
+        mean(1000),
+        string_set_conditional("mixed-key-b", b"b"),
+    ];
+    let response = rpc.client.batch_execute_checked(v1::BatchExecuteRequest {
+        shard_id: 1, load_version: Some(17), commands, ..Default::default()
+    }).await.unwrap().into_inner();
+    assert!(response.status.unwrap().ok, "{:?}", response.responses);
+    assert_eq!(response.responses.len(), 3);
+    assert_eq!(response.responses[0].integer, Some(1));
+    assert_eq!(response.responses[1].result_kind, v1::CommandResultKind::Aggregate as i32);
+    assert_eq!(response.responses[2].integer, Some(1));
+    for key in ["mixed-key-a", "mixed-key-b"] {
+        let read = rpc.client.execute_checked(v1::ExecuteRequest {
+            shard_id: 1, load_version: Some(17),
+            command: Some(string_get(key)), ..Default::default()
+        }).await.unwrap().into_inner();
+        assert!(read.status.unwrap().ok);
     }
 }

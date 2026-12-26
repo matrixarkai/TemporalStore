@@ -769,7 +769,16 @@ message Command {
     ControlStateExtremumWrite control_state_extremum_write = 151;
     ControlStateChangeCountWrite control_state_change_count_write = 152;
     TemporalAggregateQuery temporal_aggregate_query = 153;
+    StringSetConditionalBatch string_set_conditional_batch = 154;
   }
+}
+
+// Several independent StringSetConditional writes applied as one atomic unit under the shard's
+// lock: one Raft log entry, one WAL record, one durability barrier for the whole batch instead of
+// one per item. Items apply in order, exactly as a loop of individual StringSetConditional
+// commands would, so a repeated key still resolves to its last item's write.
+message StringSetConditionalBatch {
+  repeated StringSetConditional items = 1;
 }
 
 enum CommandResultKind {

@@ -147,6 +147,12 @@ pub(crate) fn command_object_keys(command: &Command) -> CommandObjectKeys {
         Command::LeaderEstablish | Command::RaftVoterChange { .. } => CommandObjectKeys::many(Vec::new()),
         Command::CommonDelete { key } => CommandObjectKeys::many(associated_record_keys(key)),
         Command::CommonPersist { key } => CommandObjectKeys::many(associated_record_keys(key)),
+        // Every item's key, not just the first -- each is an independent object this batch
+        // writes, and every one of them needs the same dirty-marking/cache-invalidation a
+        // standalone `StringSetConditional` on that key would get.
+        Command::StringSetConditionalBatch { items } => {
+            CommandObjectKeys::many(items.iter().map(|item| item.key.clone()).collect())
+        }
         Command::CommonExpire { key, .. }
         | Command::StringSet { key, .. }
         | Command::StringSetEx { key, .. }
@@ -522,6 +528,7 @@ pub(crate) fn is_write_command(command: &Command) -> bool {
             | Command::StringSet { .. }
             | Command::StringSetEx { .. }
             | Command::StringSetConditional { .. }
+            | Command::StringSetConditionalBatch { .. }
             | Command::StringIncrBy { .. }
             | Command::StringAppend { .. }
             | Command::StringDelete { .. }
