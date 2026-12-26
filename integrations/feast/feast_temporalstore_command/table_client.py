@@ -856,6 +856,28 @@ class _DirectGrpcCommands:
     def batch_write_failures(self, commands):
         return (item for item in self._run(commands, acknowledge_only=True) if not item.status.ok)
 
+    def batch_timestamp_counts(self, commands, *, interleaved=False):
+        write = getattr(type(self._client), "compact_timestamp_write", None)
+        if write is None or interleaved:
+            return None
+        first = commands[0]
+        request = pb.HashBatchTimestampRequest(
+            shard_id=self._shard_id, fields=first.fields, timestamp_field=first.timestamp_field,
+            ttl_ms=first.ttl_ms, rows=[command.row for command in commands],
+        )
+        outcome = write(self._client, request)
+        if outcome is None:
+            return None
+        if not outcome.status.ok:
+            raise TemporalStoreCommandError(outcome.status.code or "unknown", outcome.status.message)
+        if outcome.applied + outcome.skipped + len(outcome.errors) != len(commands):
+            raise TemporalStoreCommandError("batch_length_mismatch", "invalid conditional write outcome")
+        if outcome.errors:
+            first_error = outcome.errors[0]
+            raise TemporalStoreCommandError(first_error.status.code or "unknown",
+                                            f"write {first_error.index}: {first_error.status.message}")
+        return outcome.applied, outcome.skipped
+
     def close(self):
         self._client.close()
 

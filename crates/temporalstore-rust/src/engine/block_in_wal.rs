@@ -127,6 +127,21 @@ thread_local! {
     /// Index outcomes produced by the write currently executing on this thread.
     static OUTCOMES: RefCell<Vec<crate::wal::WalOutcomeItem>> =
         const { RefCell::new(Vec::new()) };
+    static OUTCOME_CAPACITY_HINT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) struct OutcomeCapacityHint(usize);
+
+impl OutcomeCapacityHint {
+    pub(super) fn set(rows: usize) -> Self {
+        Self(OUTCOME_CAPACITY_HINT.with(|hint| hint.replace(rows.min(256))))
+    }
+}
+
+impl Drop for OutcomeCapacityHint {
+    fn drop(&mut self) {
+        OUTCOME_CAPACITY_HINT.with(|hint| hint.set(self.0));
+    }
 }
 
 /// Put aside what this write DID: which object, and where its block now lives.
@@ -189,7 +204,14 @@ fn stage_outcome_inner(item: crate::wal::WalOutcomeItem) {
     if !crate::wal::wal_outcome_items_enabled() {
         return;
     }
-    OUTCOMES.with(|outcomes| outcomes.borrow_mut().push(item));
+    OUTCOMES.with(|outcomes| {
+        let mut outcomes = outcomes.borrow_mut();
+        if outcomes.capacity() == 0 {
+            let capacity = OUTCOME_CAPACITY_HINT.with(std::cell::Cell::get);
+            outcomes.reserve_exact(capacity);
+        }
+        outcomes.push(item);
+    });
 }
 
 /// How many outcomes this write has staged so far, without consuming them.
