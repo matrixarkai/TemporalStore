@@ -9839,3 +9839,45 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod the_shipped_backend_timeout {
+    //! THE DEFAULT ITSELF, NOT A COPY OF ITS VALUE.
+    //!
+    //! Three tests in this file construct `ProxyOptions { io_timeout_ms: 200, ..default() }`, which
+    //! pins the literal 200 rather than inheriting it: change the default and those tests keep
+    //! using 200, silently stopping testing what ships. Everything under `proxy/` overrides the
+    //! timeout upward (3,000 or 30,000), so nothing exercised `ProxyOptions::default()` unchanged.
+    //!
+    //! This asserts the shipped default and that it reaches the transport, so moving the default
+    //! shows up here rather than nowhere. It does NOT claim 200 ms is the right number -- that
+    //! question is #4748 and needs a rationale nobody has recorded.
+    use super::ProxyOptions;
+
+    #[test]
+    fn the_default_backend_timeouts_reach_the_transport_unchanged() {
+        let shipped = ProxyOptions::default();
+        assert_eq!(shipped.io_timeout_ms, 200, "the shipped backend read timeout");
+        assert_eq!(shipped.connect_timeout_ms, 200, "the shipped backend connect timeout");
+
+        // The value a request actually travels with, not just the field it was stored in.
+        let on_the_wire = shipped.http_options();
+        assert_eq!(
+            on_the_wire.io_timeout_ms, shipped.io_timeout_ms,
+            "the default must reach the transport, not be overridden on the way"
+        );
+        assert_eq!(on_the_wire.connect_timeout_ms, shipped.connect_timeout_ms);
+    }
+
+    #[test]
+    fn the_context_path_floors_the_connect_timeout_well_above_the_default() {
+        // Documented divergence: the context path refuses the 200 ms floor because extraction and
+        // embedding are model-bound. Pinned so the two cannot quietly converge.
+        let shipped = ProxyOptions::default();
+        assert!(
+            shipped.context_io_timeout_ms > shipped.io_timeout_ms,
+            "context io timeout {} must exceed the command one {}",
+            shipped.context_io_timeout_ms, shipped.io_timeout_ms
+        );
+    }
+}
