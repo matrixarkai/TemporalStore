@@ -6,15 +6,8 @@ use std::io::{self, Write};
 use std::path::Path;
 use temporalstore_rust::raft::RaftReplicaRole;
 
+use temporalstore_rust::bootstrap_files::{self, LocalAssignment};
 use temporalstore_rust::raft::InitialShardAssignment as Assignment;
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-struct LocalAssignment {
-    #[serde(flatten)]
-    assignment: Assignment,
-    #[serde(default)]
-    learner: bool,
-}
 
 #[derive(Debug)]
 pub(super) struct RaftBootstrap {
@@ -51,8 +44,8 @@ impl RaftBootstrap {
     }
 
     fn assignments(&self) -> io::Result<BTreeMap<ShardId, LocalAssignment>> {
-        match std::fs::read(self.directory.join("assignments.json")) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
+        match std::fs::read(self.directory.join("assignments.pb")) {
+            Ok(bytes) => bootstrap_files::decode_assignments(&bytes),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
             Err(error) => Err(error),
         }
@@ -61,10 +54,10 @@ impl RaftBootstrap {
     fn persist(&self, assignments: &BTreeMap<ShardId, LocalAssignment>) -> io::Result<()> {
         std::fs::create_dir_all(&self.directory)?;
         let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
-        serde_json::to_writer(&mut file, assignments).map_err(io::Error::other)?;
+        file.write_all(&bootstrap_files::encode_assignments(assignments))?;
         file.flush()?;
         file.as_file().sync_all()?;
-        file.persist(self.directory.join("assignments.json"))
+        file.persist(self.directory.join("assignments.pb"))
             .map_err(|error| error.error)?;
         #[cfg(unix)]
         {
@@ -132,7 +125,7 @@ impl RaftBootstrap {
     fn serving_path(&self, shard_id: ShardId) -> PathBuf {
         self.directory
             .join(shard_id.to_string())
-            .join("serving.json")
+            .join("serving.pb")
     }
 
     fn is_serving_voter(&self, groups: &ServerRaftGroups, shard_id: ShardId) -> bool {
@@ -229,9 +222,7 @@ impl RaftBootstrap {
 
     fn read_serving_request(&self, path: &Path) -> io::Result<Option<LoadShardRequest>> {
         match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(io::Error::other),
+            Ok(bytes) => bootstrap_files::decode_serving_request(&bytes).map(Some),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
         }
@@ -240,7 +231,7 @@ impl RaftBootstrap {
     fn write_serving_request(&self, path: &Path, request: &LoadShardRequest) -> io::Result<()> {
         let parent = path.parent().expect("online shard WAL directory");
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
-        serde_json::to_writer(&mut file, request).map_err(io::Error::other)?;
+        file.write_all(&bootstrap_files::encode_serving_request(request))?;
         file.flush()?;
         file.as_file().sync_all()?;
         file.persist(path).map_err(|error| error.error)?;
@@ -261,8 +252,7 @@ impl RaftBootstrap {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
-            let request: LoadShardRequest =
-                serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+            let request: LoadShardRequest = bootstrap_files::decode_serving_request(&bytes)?;
             if request.shard_id != shard_id || request.local_node_id != Some(self.local_node_id) {
                 return Err(io::Error::other(
                     "online shard serving record does not match its assignment",
