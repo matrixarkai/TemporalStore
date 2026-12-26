@@ -790,20 +790,22 @@ mod probe {
             }
         }
         eprint!("{table}");
-        for label in ["batched", "one-point"] {
+        for (label, block_points) in [("batched", 50), ("one-point", 1)] {
             let (short, long) = (narrow[&(label, 100)], narrow[&(label, 1_000)]);
             assert!(
                 long - short < 12.0,
                 "{label}: an append at the cap allocates {short:.1} at 100 points and {long:.1} at 1,000; \
                  the cost still grows with the series\n{table}"
             );
-            // THE CONTROL: the restating path, through the same harness, must show the growth this
-            // guard exists to catch, or a flat line proves nothing.
+            // The restating control walks distinct blocks. A tenfold change in point count
+            // only adds 18 initial blocks to the batched fixture, so fixed per-write costs
+            // can dominate a ratio. Require measurable growth per added block instead.
             let (old_short, old_long) = (restating[&(label, 100)], restating[&(label, 1_000)]);
+            let added_blocks = (1_000 - 100) / block_points;
             assert!(
-                old_long > old_short * 3.0,
+                old_long - old_short >= added_blocks as f64 * 0.5,
                 "{label}: the restating control read {old_short:.1} at 100 points and {old_long:.1} at \
-                 1,000, so this instrument cannot see the growth\n{table}"
+                 1,000; expected at least one extra allocation per two added blocks ({added_blocks} added)\n{table}"
             );
         }
         let (short, long) = (narrow[&("batched", 1_000)], narrow[&("batched", 10_000)]);

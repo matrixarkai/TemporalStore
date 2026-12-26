@@ -238,6 +238,43 @@ mod wal_inventory_tests {
     }
 
     #[test]
+    fn a_selected_fallback_dump_keeps_unselected_resident_wal_rows() {
+        struct ResetFull(bool);
+        impl Drop for ResetFull {
+            fn drop(&mut self) {
+                FORCE_FULL_COMPLETING_CAPTURE.with(|flag| flag.set(self.0));
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let engine = source(root.path());
+        let unselected = engine.routing_bucket_for_key(1, "resident-a");
+        let selected = engine.routing_bucket_for_key(1, "resident-b");
+        assert_ne!(selected, unselected, "the fixture needs distinct buckets");
+
+        let _reset = ResetFull(FORCE_FULL_COMPLETING_CAPTURE.with(|flag| flag.replace(true)));
+        let (dump, work) = measure_dump_wal_inventory(|| {
+            engine.create_bucket_dump_manifest_and_clear(1, [selected], true).unwrap()
+        });
+        assert_eq!(dump.bucket_ids, vec![selected]);
+        assert_eq!(work, (0, 1));
+        assert!(engine.wal_store.block_retention_floor(1).is_some());
+        drop(engine);
+
+        let reopened = TemporalEngine::with_local_dirs(
+            16 << 20, root.path().join("cache"), root.path().join("blocks"), root.path().join("indexes"),
+        );
+        reopened.load_shard(1);
+        for key in ["resident-a", "resident-b"] {
+            let read = reopened.execute(ExecuteRequest {
+                shard_id: 1, command: Command::StringGet { key: key.into() },
+            });
+            assert!(read.status.ok, "{:?}", read.status);
+            assert_eq!(read.response, CommandResponse::Bytes { value: Some(vec![7; 64]) });
+        }
+    }
+
+    #[test]
     fn an_invalidated_inventory_rebuilds_from_the_current_capture() {
         let root = tempfile::tempdir().unwrap();
         let engine = source(root.path());
@@ -1156,10 +1193,15 @@ impl TemporalEngine {
                 let observe = |entry: LiveBlockEntry| {
                     consume(&entry);
                     observe_entry(&entry);
-                    wal_inventory.observe(entry);
+                    if completion_scope.is_none() {
+                        wal_inventory.observe(entry);
+                    }
                 };
                 if let Some(scope) = completion_scope {
                     visit_live_block_entries_for_selected_buckets(&dump_index_state, scope, observe);
+                    // The selected walk feeds the report, but this fallback captured a whole
+                    // image. The proof still needs its whole resident inventory and WAL floor.
+                    wal_inventory.invalidate();
                 } else {
                     visit_live_block_entries(&dump_index_state, observe);
                 }
@@ -1197,8 +1239,8 @@ impl TemporalEngine {
             )
         };
         if !retirements.is_empty() {
+            // Retirement removes placement metadata, not the live block rows inventoried above.
             captured_bytes = None;
-            wal_inventory.invalidate();
         }
         // THE PER-BUCKET DUMP RECORDS, taken from the same captured state as the image: for each
         // dumped bucket, the blocks and per-key state of the keys it held dirty, and the WAL
@@ -1302,10 +1344,14 @@ impl TemporalEngine {
         }
         let block_slab_ids = block_slab_ids.into_iter().collect::<Vec<_>>();
 
-        let mut wal_proof = if block_slab_ids.iter().copied().any(crate::wal_record::is_wal_resident) {
-            // A reused bulk image was decoded before capture. A new image
-            // was encoded from this completed owned state.
-            let entries = wal_inventory.finish(&dump_index_state);
+        let has_resident_slabs = block_slab_ids.iter().copied().any(crate::wal_record::is_wal_resident);
+        // The selected fallback can hide unselected WAL placements from the report.
+        let entries = if has_resident_slabs || completion_scope.is_some() {
+            wal_inventory.finish(&dump_index_state)
+        } else {
+            Vec::new()
+        };
+        let mut wal_proof = if has_resident_slabs || !entries.is_empty() {
             // A COMPLETING DUMP PROVES THE LOG FRAMES OF THE BUCKETS IT DUMPS. It publishes no manifest,
             // so there is no commitment for an installer to compare; what it owes the log is the floor,
             // which stays the lowest placement of the whole image, and a proof that what it rewrites is
