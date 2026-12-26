@@ -585,25 +585,11 @@ fn the_rounds_block_reads_are_flat_in_corpus_size_and_all_under_a_guard() {
     );
 }
 
-/// THE RECOVERY REPORT DERIVES THREE ANSWERS FROM ONE WALK OF THE LIVE-BLOCK SET.
-///
-/// `storage_recovery_report_without_boundary_sampled` needs the same live-block set three times:
-/// for the addresses its readability probe walks, for the bucket-ownership validation, and for
-/// the object-lifecycle report. It used to walk for each, three whole-store passes of the
-/// thirteen one round makes. It holds ONE shard-table read guard across all three, so they cannot
-/// disagree and the second and third could only rebuild the first.
-///
-/// TWO CLAIMS, asserted in this order.
-///
-/// SAFETY FIRST, because it is the one that is not checked anywhere else. The three consumers
-/// must still describe the same block set, with a denominator: a report over an empty shard would
-/// satisfy any agreement. A mutant that feeds one consumer a different set fails here.
-///
-/// COST SECOND. The call materialises the live-block set ONCE. Asserted as a count rather than a
-/// time, and as a count of SITES as well as entries -- `1.00x` is also what a call that walked
-/// once and then answered two of the three questions wrongly would report.
+/// The readability probe, ownership validation, lifecycle report, and layout report
+/// share the bucket inventory while the same shard read guard is held. Plant released
+/// buckets so the allocation check includes the model-map supplement.
 #[test]
-fn the_recovery_report_derives_three_answers_from_one_walk_and_takes_a_second_for_layout() {
+fn the_recovery_report_shares_one_bucket_inventory_with_layout() {
     const RECORDS: usize = 2_000;
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -712,67 +698,13 @@ fn the_recovery_report_derives_three_answers_from_one_walk_and_takes_a_second_fo
         report.owner_mismatch_block_refs.len()
     );
 
-    // ---- COST: two walks, from two sites ----------------------------------
-    //
-    // IT SAID ONE, AND IT WAS NEVER ONE. The hoist above really did fold three passes into one,
-    // and this guard really did watch it -- but it watched through a counter that was charged in
-    // `collect_live_block_entries` and nowhere else. `storage_feature_block_layout_report` calls
-    // `collect_bucket_index_live_block_entries` directly, so its whole-store pass was charged to
-    // nothing and this assertion read 1 while the report took 2.
-    //
-    // Now that both walks are charged, the number is written down. It is two, it is asserted
-    // EXACTLY, and both sites are named below, so a third still fails here -- which is what this
-    // guard was for.
-    //
-    // NOT FOLDED INTO ONE HERE, and the reason is not effort. The two walks do not always read
-    // the same set: `collect_live_block_entries` takes the model-map arm when `bucket_map` is
-    // empty, while the layout report always takes the bucket-index one. Handing the first walk's
-    // entries to the second would be a silent answer change on an empty index, so removing the
-    // second pass is its own change with its own measurement.
-    println!(
-        "  storage_recovery_report_without_boundary over {RECORDS} records: {entries} live-block \
-         entries from {} site(s) = {}x the store",
-        sites.len(),
-        entries / RECORDS as u64
-    );
-    for (site, walked) in &sites {
-        println!("    {walked:>8}  {site}");
-    }
-    assert_eq!(
-        sites.len(),
-        2,
-        "the recovery report walked the live-block set from {} call sites, not 2: {sites:?}. The \
-         two are the hoisted probe/ownership/lifecycle walk and the feature-block layout \
-         report's own walk; a third means a pass has come back",
-        sites.len()
-    );
-    let mut walked_sites = sites.keys().map(String::as_str).collect::<Vec<_>>();
-    walked_sites.sort_unstable();
+    // All four consumers share the bucket-index inventory. This fixture has
+    // released buckets, so collecting it charges resident entries and the
+    // model-map pass used to fill in the released entries.
     assert!(
-        walked_sites
-            .iter()
-            .any(|site| site.contains("recovery_sweep_compact.rs")),
-        "the hoisted walk must still be one of the two sites: {walked_sites:?}"
+        !sites.keys().any(|site| site.contains("storage_reporting.rs")),
+        "layout reporting rebuilt the bucket inventory: {sites:?}"
     );
-    assert!(
-        walked_sites
-            .iter()
-            .any(|site| site.contains("storage_reporting.rs")),
-        "the feature-block layout report's walk must be the other: {walked_sites:?}"
-    );
-    // ---- WHAT ONE WALK OF THESE TWO COSTS --------------------------------
-    //
-    // More than the block set it hands back, and the difference is not small. A round leaves
-    // buckets RELEASED -- the fixture dumps and releases candidates explicitly -- and a
-    // released bucket's index holds no blocks. So
-    // `collect_bucket_index_live_block_entries` walks the index, then walks the WHOLE model-map
-    // block set a second time to supplement the released buckets' blocks back in. It materialises
-    // `indexed + every live block` to return `indexed + released`.
-    //
-    // Charging the RETURN value, as this counter used to, therefore could not see the second
-    // walk at all: it read 2,000 for a call that built 3,984 entries. Both terms are derived
-    // from the shard below rather than written down, so a fixture that stops releasing anything
-    // fails the denominator instead of quietly measuring the easy case.
     let (indexed_blocks, released_buckets) = {
         engine.shards.with_state(1, |state| {
             let shard = state.expect("shard 1 is loaded");
@@ -803,30 +735,10 @@ fn the_recovery_report_derives_three_answers_from_one_walk_and_takes_a_second_fo
         report.total_block_refs
     );
 
-    let charges = sites.values().copied().collect::<Vec<_>>();
-    println!(
-        "    one walk charged {} to return {} ({indexed_blocks} indexed + a whole {}-block \
-         re-walk), {released_buckets} bucket(s) released",
-        charges[0], report.total_block_refs, report.total_block_refs
-    );
-    assert_eq!(
-        charges[0], charges[1],
-        "the two sites walk the same shard under the same guard, so they must materialise the \
-         same number of entries: {sites:?}"
-    );
-    assert_eq!(
-        charges[0],
-        indexed_blocks + report.total_block_refs as u64,
-        "one walk materialised {} entries; with {released_buckets} bucket(s) released it should \
-         build the {indexed_blocks} indexed blocks and then the whole {}-block set again",
-        charges[0],
-        report.total_block_refs
-    );
     assert_eq!(
         entries,
-        2 * charges[0],
-        "the report charged {entries} across its two sites, which must be exactly twice what one \
-         of them costs"
+        indexed_blocks + report.total_block_refs as u64,
+        "the report must build exactly one bucket inventory: {sites:?}"
     );
 }
 
