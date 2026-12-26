@@ -514,81 +514,147 @@ pub(super) fn command_writes_no_block(command: &Command) -> bool {
 }
 
 pub(crate) fn is_write_command(command: &Command) -> bool {
-    matches!(
-        command,
-        Command::CommonDelete { .. }
-            | Command::CommonExpire { .. }
-            | Command::CommonPersist { .. }
-            | Command::StringSet { .. }
-            | Command::StringSetEx { .. }
-            | Command::StringSetConditional { .. }
-            | Command::StringIncrBy { .. }
-            | Command::StringAppend { .. }
-            | Command::StringDelete { .. }
-            | Command::HashSet { .. }
-            | Command::HashMultiSet { .. }
-            | Command::HashMultiSetWithTtl { .. }
-            | Command::HashMultiSetIfTimestampOlder { .. }
-            | Command::HashIncrBy { .. }
-            | Command::HashDelete { .. }
-            | Command::SetAdd { .. }
-            | Command::SetRemove { .. }
-            | Command::SetAddMany { .. }
-            | Command::SetRemoveMany { .. }
-            | Command::ListPush { .. }
-            | Command::ListPop { .. }
-            | Command::ListPushMany { .. }
-            | Command::ListPopMany { .. }
-            | Command::ListSet { .. }
-            | Command::ListRemove { .. }
-            | Command::ListTrim { .. }
-            | Command::ZSetAdd { .. }
-            | Command::ZSetAddMany { .. }
-            | Command::ZSetRemoveMany { .. }
-            | Command::ZSetRemove { .. }
-            | Command::ZSetIncrBy { .. }
-            | Command::ZSetCountAdjust { .. }
-            | Command::ZSetPop { .. }
-            | Command::BucketTake { .. }
-            | Command::SeenCheck { .. }
-            | Command::FeatureAppend { .. }
-            | Command::FeatureAppendWithTtl { .. }
-            | Command::FeatureAppendWithPolicy { .. }
-            | Command::FeatureReplace { .. }
-            | Command::WindowReduceRollup { .. }
-            | Command::WindowReduceRemove { .. }
-            | Command::FeatureDelete { .. }
-            | Command::SequenceAdd { .. }
-            | Command::ControlStateIncrement { .. }
-            | Command::ControlStateIncrementWithOptions { .. }
-            | Command::ControlStateChangeAdd { .. }
-            | Command::TemporalAggregateIncr { .. }
-            | Command::ControlStateExtremumWrite { .. }
-            | Command::ControlStateChangeCountWrite { .. }
-            | Command::ControlStateSet { .. }
-            | Command::ControlStateSetAndGet { .. }
-            | Command::ControlStateSetAndGetWithOptions { .. }
-            | Command::ControlStateManagerWrite { .. }
-            | Command::ControlStateSelectionSet { .. }
-            | Command::ContextResourceBlobBegin { .. }
-            | Command::ContextResourceBlobAppend { .. }
-            | Command::ContextResourceBlobCommit { .. }
-            | Command::ContextResourceBlobPut { .. }
-            | Command::ContextResourceBlobSweep { .. }
-            | Command::ContextUpsertNode { .. }
-            | Command::ContextWriteEvent { .. }
-            | Command::ContextWriteExtractedEvent { .. }
-            | Command::ContextWriteIndexRef { .. }
-            | Command::ContextWritePackAudit { .. }
-            | Command::ContextMarkSummaryDirty { .. }
-            | Command::ContextMarkEmbeddingDirty { .. }
-            | Command::ContextUpsertEntity { .. }
-            | Command::ContextUpsertChildRef { .. }
-            | Command::ContextSetNodeEmbedding { .. }
-            | Command::ContextUpsertSummary { .. }
-            | Command::ContextWriteCompressionEvent { .. }
-            | Command::ContextCompressEvents { .. }
-    )
+    match command {
+        // WRITES -- these mutate shard state.
+        Command::TemporalAggregateIncr { .. } => true,
+        Command::CommonDelete { .. } => true,
+        Command::CommonExpire { .. } => true,
+        Command::CommonPersist { .. } => true,
+        Command::StringSet { .. } => true,
+        Command::StringSetEx { .. } => true,
+        Command::StringSetConditional { .. } => true,
+        Command::StringIncrBy { .. } => true,
+        Command::StringAppend { .. } => true,
+        Command::StringDelete { .. } => true,
+        Command::HashSet { .. } => true,
+        Command::HashMultiSet { .. } => true,
+        Command::HashMultiSetWithTtl { .. } => true,
+        Command::HashMultiSetIfTimestampOlder { .. } => true,
+        Command::HashIncrBy { .. } => true,
+        Command::HashDelete { .. } => true,
+        Command::SetAdd { .. } => true,
+        Command::SetAddMany { .. } => true,
+        Command::ZSetAdd { .. } => true,
+        Command::ZSetAddMany { .. } => true,
+        Command::ZSetRemove { .. } => true,
+        Command::ZSetRemoveMany { .. } => true,
+        Command::SeenCheck { .. } => true,
+        Command::BucketTake { .. } => true,
+        Command::ZSetIncrBy { .. } => true,
+        Command::ZSetCountAdjust { .. } => true,
+        Command::ZSetPop { .. } => true,
+        Command::ListPush { .. } => true,
+        Command::ListPop { .. } => true,
+        Command::ListPushMany { .. } => true,
+        Command::ListPopMany { .. } => true,
+        Command::ListSet { .. } => true,
+        Command::ListRemove { .. } => true,
+        Command::ListTrim { .. } => true,
+        Command::SetRemove { .. } => true,
+        Command::SetRemoveMany { .. } => true,
+        Command::FeatureAppend { .. } => true,
+        Command::FeatureAppendWithTtl { .. } => true,
+        Command::FeatureAppendWithPolicy { .. } => true,
+        Command::FeatureReplace { .. } => true,
+        Command::FeatureDelete { .. } => true,
+        Command::SequenceAdd { .. } => true,
+        Command::WindowReduceRollup { .. } => true,
+        Command::WindowReduceRemove { .. } => true,
+        Command::ControlStateIncrement { .. } => true,
+        Command::ControlStateIncrementWithOptions { .. } => true,
+        Command::ControlStateChangeCountWrite { .. } => true,
+        Command::ControlStateExtremumWrite { .. } => true,
+        Command::ControlStateChangeAdd { .. } => true,
+        Command::ControlStateSet { .. } => true,
+        Command::ControlStateSetAndGet { .. } => true,
+        Command::ControlStateSetAndGetWithOptions { .. } => true,
+        Command::ControlStateSelectionSet { .. } => true,
+        Command::ControlStateManagerWrite { .. } => true,
+        Command::ContextResourceBlobBegin { .. } => true,
+        Command::ContextResourceBlobAppend { .. } => true,
+        Command::ContextResourceBlobCommit { .. } => true,
+        Command::ContextResourceBlobPut { .. } => true,
+        Command::ContextResourceBlobSweep { .. } => true,
+        Command::ContextSetNodeEmbedding { .. } => true,
+        Command::ContextUpsertNode { .. } => true,
+        Command::ContextWriteEvent { .. } => true,
+        Command::ContextWriteExtractedEvent { .. } => true,
+        Command::ContextWriteIndexRef { .. } => true,
+        Command::ContextWritePackAudit { .. } => true,
+        Command::ContextMarkSummaryDirty { .. } => true,
+        Command::ContextMarkEmbeddingDirty { .. } => true,
+        Command::ContextUpsertEntity { .. } => true,
+        Command::ContextUpsertChildRef { .. } => true,
+        Command::ContextUpsertSummary { .. } => true,
+        Command::ContextWriteCompressionEvent { .. } => true,
+        Command::ContextCompressEvents { .. } => true,
+
+        // READS -- these do not.
+        Command::TemporalAggregateQuery { .. } => false,
+        Command::LeaderEstablish { .. } => false,
+        Command::RaftVoterChange { .. } => false,
+        Command::CommonTtl { .. } => false,
+        Command::CommonExists { .. } => false,
+        Command::StringGet { .. } => false,
+        Command::StringLen { .. } => false,
+        Command::StringGetRange { .. } => false,
+        Command::HashFieldExists { .. } => false,
+        Command::HashGet { .. } => false,
+        Command::HashMultiGet { .. } => false,
+        Command::HashGetAll { .. } => false,
+        Command::HashLen { .. } => false,
+        Command::ZSetScore { .. } => false,
+        Command::ZSetCard { .. } => false,
+        Command::ZSetRange { .. } => false,
+        Command::ZSetRangeByScore { .. } => false,
+        Command::ZSetScan { .. } => false,
+        Command::SeenCard { .. } => false,
+        Command::BucketPeek { .. } => false,
+        Command::ZSetRank { .. } => false,
+        Command::ListRange { .. } => false,
+        Command::ListLen { .. } => false,
+        Command::SetMembers { .. } => false,
+        Command::SetCard { .. } => false,
+        Command::SetIsMember { .. } => false,
+        Command::SetScan { .. } => false,
+        Command::FeatureQuery { .. } => false,
+        Command::FeatureQueryFiltered { .. } => false,
+        Command::FeatureAggQuery { .. } => false,
+        Command::FeatureProtoAggQuery { .. } => false,
+        Command::FeatureReduceQuery { .. } => false,
+        Command::SequenceQuery { .. } => false,
+        Command::SequenceBatchQuery { .. } => false,
+        Command::WindowReduceRank { .. } => false,
+        Command::WindowReduceFanInRank { .. } => false,
+        Command::WindowReduceRankBatch { .. } => false,
+        Command::ControlStateCount { .. } => false,
+        Command::ControlStateQuery { .. } => false,
+        Command::ControlStateDetail { .. } => false,
+        Command::ControlStateFamilyQuery { .. } => false,
+        Command::ControlStateSelectionQuery { .. } => false,
+        Command::ControlStateManager { .. } => false,
+        Command::ControlStateDebug { .. } => false,
+        Command::ContextQueryNodeEmbeddings { .. } => false,
+        Command::ContextQueryNodeVectorProjections { .. } => false,
+        Command::ContextResourceBlobFetch { .. } => false,
+        Command::ContextGetNode { .. } => false,
+        Command::ContextGetNodes { .. } => false,
+        Command::ContextQueryEvents { .. } => false,
+        Command::ContextQueryEventsByIds { .. } => false,
+        Command::ContextQueryIndex { .. } => false,
+        Command::ContextQueryIndexIntersection { .. } => false,
+        Command::ContextQueryPackAudit { .. } => false,
+        Command::ContextQuerySummaryDirty { .. } => false,
+        Command::ContextQueryEmbeddingDirty { .. } => false,
+        Command::ContextGetEntity { .. } => false,
+        Command::ContextQueryEntities { .. } => false,
+        Command::ContextQueryChildren { .. } => false,
+        Command::ContextTraverseTree { .. } => false,
+        Command::ContextQuerySummaries { .. } => false,
+        Command::ContextQuerySummaryVectors { .. } => false,
+        Command::ContextQueryCompressionEvents { .. } => false,
+        Command::ContextQueryNodeContext { .. } => false,
+    }
 }
 
 pub(super) fn admission_limits(
@@ -1005,6 +1071,7 @@ pub(super) fn validate_command_preconditions(
                     block_store,
                     shard_id,
                     shard.features().get(&key[..]).filter(|_| !expired),
+                    shard.sample_tails(key),
                     key,
                     crate::engine::hashing::block_routing_bucket(
                         key,
@@ -1033,6 +1100,7 @@ pub(super) fn validate_command_preconditions(
                 block_store,
                 shard_id,
                 shard.features().get(&key[..]).filter(|_| !expired),
+                shard.sample_tails(key),
                 key,
                 crate::engine::hashing::block_routing_bucket(key, start_routing_bucket, end_routing_bucket),
                 spec,
@@ -1054,6 +1122,7 @@ pub(super) fn validate_command_preconditions(
                 block_store,
                 shard_id,
                 shard.features().get(&key[..]).filter(|_| !expired),
+                shard.sample_tails(key),
                 key,
                 crate::engine::hashing::block_routing_bucket(key, start_routing_bucket, end_routing_bucket),
                 spec,

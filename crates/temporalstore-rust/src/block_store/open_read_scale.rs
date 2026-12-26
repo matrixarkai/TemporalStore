@@ -498,6 +498,7 @@ const MODULES: &[(&str, &str)] = &[
     ("catalog_publication.rs", include_str!("catalog_publication.rs")),
     ("catalog_rows.rs", include_str!("catalog_rows.rs")),
     ("durable_namespace.rs", include_str!("durable_namespace.rs")),
+    ("durable_namespace_wire.rs", include_str!("durable_namespace_wire.rs")),
     ("quarantine_scan.rs", include_str!("quarantine_scan.rs")),
     ("read_retention.rs", include_str!("read_retention.rs")),
     ("slab_live_stats.rs", include_str!("slab_live_stats.rs")),

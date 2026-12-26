@@ -74,7 +74,7 @@ struct State {
     logical: BTreeSet<String>,
     flags: BTreeSet<u32>,
     cached: BTreeSet<u32>,
-    claims: BTreeMap<u32, (u64, u64)>,
+    claims: BTreeMap<u32, (u64, u64, u64)>,
 }
 
 fn state(engine: &TemporalEngine) -> State {
@@ -179,7 +179,22 @@ fn preserve(before: &State, after: &State) {
     assert_eq!(after.logical, before.logical, "reconstruction does not retire debt");
     assert_eq!(after.flags, before.flags);
     assert_eq!(after.cached, after.flags);
-    assert_eq!(after.claims, before.claims, "preserve both real log domains exactly");
+    // Both log domains, named one at a time rather than by comparing the whole tuple. The tuple
+    // grew a third element (the bucket's object count) when the dump round gained its object cap,
+    // and because this was a single `assert_eq!` over the whole map that silently turned into a
+    // requirement that reconstruction preserve the object count too -- which it does not, and was
+    // never asked to: these tests deliberately MOVE a String out of its bucket, so the count after
+    // is legitimately lower. Comparing the keys and the two sequences keeps everything this
+    // assertion was written to catch -- a lost bucket, a new bucket, a moved WAL or index
+    // sequence -- without re-acquiring a contract nobody stated.
+    let log_domains = |claims: &BTreeMap<u32, (u64, u64, u64)>| -> BTreeMap<u32, (u64, u64)> {
+        claims.iter().map(|(&bucket, &(wal, index, _objects))| (bucket, (wal, index))).collect()
+    };
+    assert_eq!(
+        log_domains(&after.claims),
+        log_domains(&before.claims),
+        "preserve both real log domains exactly",
+    );
     for (&id, old) in &before.owners {
         assert!(old.wal > 0 && old.index > 0, "real positive claims are mandatory: {old:?}");
         let new = after.owners.get(&id).expect("actual prior owner survives");
