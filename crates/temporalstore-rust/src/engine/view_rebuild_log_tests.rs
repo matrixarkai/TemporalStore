@@ -197,7 +197,7 @@ fn view_rebuild_log_locator_size_attribution() {
     let json = serde_json::to_vec(state).unwrap().len();
     let packed = crate::engine::encode_index_bytes(state).len();
     if let Some(path) = std::env::var_os("TS_LOCATOR_WIRE_FIXTURE") {
-        std::fs::write(path, rmp_serde::to_vec_named(state).unwrap()).unwrap();
+        std::fs::write(path, crate::serde_pb::to_vec(state).unwrap()).unwrap();
     }
     let mut diagnostic = state.clone();
     // Only a diagnostic copy: serving and published images must keep their recovery locators.

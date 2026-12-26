@@ -1239,8 +1239,8 @@ impl TemporalEngine {
             )
         };
         if !retirements.is_empty() {
+            // Retirement removes placement metadata, not the live block rows inventoried above.
             captured_bytes = None;
-            wal_inventory.invalidate();
         }
         // THE PER-BUCKET DUMP RECORDS, taken from the same captured state as the image: for each
         // dumped bucket, the blocks and per-key state of the keys it held dirty, and the WAL

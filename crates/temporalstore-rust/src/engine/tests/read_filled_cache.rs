@@ -72,9 +72,9 @@ fn apply(
     borrowed: bool,
 ) -> BatchConditionalWriteResponse {
     if borrowed {
-        let body = rmp_serde::to_vec_named(&request).unwrap();
+        let body = crate::serde_pb::to_vec(&request).unwrap();
         engine
-            .batch_execute_borrowed_hash_rows(rmp_serde::from_slice(&body).unwrap())
+            .batch_execute_borrowed_hash_rows(crate::serde_pb::from_slice(&body).unwrap())
             .0
     } else {
         engine.batch_execute_packed_hash_rows(request).0

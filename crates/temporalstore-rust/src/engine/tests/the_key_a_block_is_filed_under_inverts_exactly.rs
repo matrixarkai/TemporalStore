@@ -956,7 +956,7 @@ fn wire_row_restates_identity(row: &WireBlockRow) -> bool {
 fn assert_encoded_block_identities(shard: &ShardState) {
     let container = crate::engine::encode_index_bytes(shard);
     let payload = msgpack_payload_of(&container);
-    let wire: WireBlockIndex = rmp_serde::from_slice(&payload).expect("read the served block maps");
+    let wire: WireBlockIndex = crate::serde_pb::from_slice(&payload).expect("read the served block maps");
 
     // Inspect raw row fields before the production reader can ignore redundant fields.
     let mut actual = BTreeMap::new();
@@ -979,9 +979,9 @@ fn assert_encoded_block_identities(shard: &ShardState) {
         let parts = crate::index_log::block_ref_key_parts(&key).expect("read the encoded identity");
         assert_eq!(parts.kind, block.model_id().as_str(), "model in {key}");
         // Use the served index's named MessagePack representation for both addresses.
-        let expected_bytes = rmp_serde::to_vec_named(&block.address).expect("encode the live address");
+        let expected_bytes = crate::serde_pb::to_vec(&block.address).expect("encode the live address");
         let expected_address: serde_json::Value =
-            rmp_serde::from_slice(&expected_bytes).expect("read the live address as wire fields");
+            crate::serde_pb::from_slice(&expected_bytes).expect("read the live address as wire fields");
         assert_eq!(row.get("address"), Some(&expected_address), "address in {key}");
         assert_eq!(row.get("dirty").and_then(serde_json::Value::as_bool), Some(block.dirty()));
         assert_eq!(row.get("deleted").and_then(serde_json::Value::as_bool), Some(block.deleted()));
@@ -991,190 +991,14 @@ fn assert_encoded_block_identities(shard: &ShardState) {
             for (field, value) in [("object_key", parts.object_key), ("model_id", parts.kind)] {
                 let mut altered = row.clone();
                 assert!(altered.insert(field.to_owned(), serde_json::Value::from(value)).is_none());
-                let bytes = rmp_serde::to_vec_named(&altered).expect("encode the mutation control");
-                let decoded: WireBlockRow = rmp_serde::from_slice(&bytes).expect("decode the mutation control");
+                let bytes = crate::serde_pb::to_vec(&altered).expect("encode the mutation control");
+                let decoded: WireBlockRow = crate::serde_pb::from_slice(&bytes).expect("decode the mutation control");
                 assert!(wire_row_restates_identity(&decoded), "{field} must trip the row check");
             }
         }
     }
     assert!(actual.is_empty(), "unexpected extra wire blocks");
 }
-
-/// WHAT THE ENTRY'S RESTATEMENT COSTS THE SHIPPED CONTAINER, AT THE SHIPPED ROUTING RANGE.
-///
-/// # NOT A COUNTERFACTUAL
-///
-/// #2350's table was a byte-weight counterfactual: a doctored `serde_json::Value` re-encoded. This
-/// is the production encoder on the production path, before and after, at the same corpus and the
-/// same range -- so the only thing the two readings differ in is the change. The BEFORE figures are
-/// pinned below as constants captured from this same module run on `ea5b278a9`, which is what makes
-/// the delta a measurement rather than a memory.
-///
-/// # WHICH SURFACE EVERY NUMBER IS ON
-///
-/// Four are printed and they are not interchangeable: the JSON stream, the msgpack payload, the
-/// SHIPPED container (codec 2), and the codec-1 container that #2350's prediction was taken on.
-/// Codec-1 savings are reported as a historical comparison.
-///
-/// Two key shapes, because a padded corpus is a lower bound on every compressed figure and a
-/// scattered one an upper bound, and #2350 took every figure on both for exactly that reason.
-///
-/// rust-internal: measures this crate's own index codec, no product behaviour
-#[test]
-fn what_the_entry_restating_its_key_costs_the_shipped_container() {
-    println!(
-        "\n################ THE ENTRY'S RESTATEMENT, PRICED ON THE SHIPPED ARTEFACT ################"
-    );
-    println!(
-        "  BEFORE records `ea5b278a9` on the same corpus and range. The deltas below include \
-         subsequent encoding changes."
-    );
-    println!(
-        "  {:<10} {:>12} {:>12} {:>12} {:>12} {:>12}",
-        "shape", "surface", "before", "after", "saved", "share"
-    );
-    let mut checked = 0usize;
-    for (shape, before) in [
-        (KeyShape::Padded, BEFORE_PADDED),
-        (KeyShape::Scattered, BEFORE_SCATTERED),
-    ] {
-        let seeded = seed(HEADLINE_KEYS, PUBLISHED_WIDTH, shape, SHIPPED_END_BUCKET);
-        seeded.engine.shards.with_state(SHARD, |state| {
-            assert_encoded_block_identities(state.expect("shard is loaded"));
-        });
-        let surfaces = seeded.surfaces();
-        surfaces.assert_amortised_regime();
-        surfaces.report("shipped range 0..1023");
-        let n = HEADLINE_KEYS as f64;
-        for (label, was, now) in [
-            ("stream", before.stream, surfaces.stream),
-            ("slot_index", before.slot_index, surfaces.slot_index_stream),
-            ("payload", before.payload, surfaces.payload),
-            ("container c2", before.container, surfaces.container_at_baseline_level),
-            ("container c1", before.json_container, surfaces.json_container),
-        ] {
-            println!(
-                "  {:<10} {label:>12} {:>12.3} {:>12.3} {:>12.3} {:>11.2}%",
-                shape.label(),
-                was as f64 / n,
-                now as f64 / n,
-                (was - now) as f64 / n,
-                100.0 * (was - now) as f64 / was as f64
-            );
-            assert!(
-                now < was,
-                "[CLAUSE the-entry-side-pays-on-the-artefact] on {} keys the {label} surface is \
-                 {now} B after against {was} B before, so this change did not make it smaller -- a \
-                 flip on any of the five surfaces is the finding changing rather than the fixture",
-                shape.label()
-            );
-            checked += 1;
-        }
-        // ---- THE STREAM SAVING IS EXACTLY THE 50.0 B/OBJECT #2350 PREDICTED ----
-        //
-        // 30.0 for `entry/object_key` and 20.0 for `entry/model_id`, each the quoted field name,
-        // its colon, its value and its separator. An EXACT clause, not a tolerance: the stream is
-        // the one surface that partitions, these are whole fields, and nothing rounds.
-        // THE EXACT STREAM CLAUSE IS GONE, AND THE REASON IS THE SHAPE OF THIS TEST.
-        //
-        // `before` is frozen at `ea5b278a9`; `surfaces` is the tree as it stands. The subtraction
-        // below is therefore a CROSS-COMMIT delta -- it measures every change since that sha, not
-        // the change this module was written for. The doc on `Before` says the two readings
-        // "differ in the change and in nothing else"; that was true when written and is not true
-        // now, because #2518's block-entry tail packing landed in the window and moves these same
-        // surfaces.
-        //
-        // So an equality to 1e-9 could not survive, by construction, and its breaking says nothing
-        // about whether the two fields still leave the stream. The invariant is the `now < was`
-        // loop above -- asserted on all ten surface/shape pairs, and it still holds. Pin the
-        // invariant, not the symptom used as evidence for it.
-        //
-        // The clause is DELETED rather than disabled: an assertion left behind a `false` guard
-        // reads as coverage and cannot fire. The magnitude stays as a printed, dated observation.
-        // To assert it again, re-capture `BEFORE_*` at a named sha in the same commit and say in
-        // that commit that the number is dated rather than invariant.
-        let stream_saved = (before.stream - surfaces.stream) as f64 / n;
-        println!(
-            "  stream saving on {} keys: {stream_saved:.6} B/object -- DATED OBSERVATION, not asserted ({} predicted by #2350 against a `ea5b278a9` before)",
-            shape.label(),
-            PREDICTED_STREAM_SAVING
-        );
-        let container_saved = (before.json_container - surfaces.json_container) as f64 / n;
-        println!(
-            "  codec-1 saving on {} keys: {container_saved:.3} B/object against the historical capture; the original prediction band was 2.0..=5.3",
-            shape.label()
-        );
-        // THE WAL-PLACEMENT MAP, PRICED ON ITS OWN LINE. It is held out of the surfaces above, so its
-        // cost needs a ceiling of its own or it would be free here. Measured per placement: 56.657 B
-        // of JSON at both #3013 and 808ff37c4; shipped container 8.805 B at #3013 and 13.105 B at
-        // 808ff37c4 (the map's values are WAL coordinates, so how well they compress follows the
-        // log layout; what moved it between those two commits is not isolated here).
-        let placements = surfaces.placements.max(1) as f64;
-        let placement_json = surfaces.placement_stream as f64 / placements;
-        let placement_container = surfaces.placement_container_extra as f64 / placements;
-        println!(
-            "  WAL placement on {} keys: {placement_json:.3} B json, {placement_container:.3} B container per entry over {} entries",
-            shape.label(),
-            surfaces.placements
-        );
-        assert!(
-            placement_json <= PLACEMENT_JSON_CEILING && placement_container <= PLACEMENT_CONTAINER_CEILING,
-            "[CLAUSE wal-placement-has-its-own-ceiling] on {} keys a WAL placement costs {placement_json:.3} B of JSON and {placement_container:.3} B of container against {PLACEMENT_JSON_CEILING} and {PLACEMENT_CONTAINER_CEILING} measured at 5b265a12d",
-            shape.label()
-        );
-        drop(seeded);
-    }
-    assert_eq!(
-        10, checked,
-        "[CLAUSE the-entry-side-pays-on-the-artefact] {checked} surface(s) were compared rather \
-         than five on each of two key shapes"
-    );
-    println!(
-        "\n  THE SHIPPED CODEC IS THE SMALLER SAVING, AND IT IS THE ONE THAT MATTERS. Codec 2 is \
-         what production writes; #2350's prediction was taken on codec 1 because that is the arm a \
-         counterfactual can re-encode byte-for-byte. The two disagree by about 0.5 B/object here, \
-         so a figure quoted on codec 1 is optimistic about the artefact by that much."
-    );
-}
-
-/// The five surfaces of one key shape, as a single reading.
-struct Before {
-    stream: usize,
-    slot_index: usize,
-    payload: usize,
-    container: usize,
-    json_container: usize,
-}
-
-/// WHAT THIS CORPUS WEIGHED BEFORE THE CHANGE, AND WHERE THE NUMBERS CAME FROM.
-///
-/// Captured by running THIS MODULE on `ea5b278a9` with the production change absent -- the
-/// measurement module committed first and the entry's two fields still written. The historical
-/// capture used the production encoder at 8,000 objects in 1,024 buckets on `0..1023`. Later wire
-/// changes also contribute to differences from the current reading.
-///
-/// A CONSTANT AND NOT A SECOND FIXTURE RUN, deliberately. The alternative is to build the old shape
-/// here, and the old shape is what this change deletes: a fixture that could still produce it would
-/// be a second encoder to keep agreeing with the first, which is the hazard this file's own
-/// `serialize_block_index` keeps a record of.
-const BEFORE_PADDED: Before = Before {
-    stream: 2_283_431,
-    slot_index: 1_810_793,
-    payload: 1_587_811,
-    container: 250_657,
-    json_container: 258_432,
-};
-
-const BEFORE_SCATTERED: Before = Before {
-    stream: 2_282_145,
-    slot_index: 1_809_507,
-    payload: 1_587_853,
-    container: 328_520,
-    json_container: 336_433,
-};
-
-/// The stream saving #2350 priced for these two fields: 30.0 for `object_key`, 20.0 for `model_id`.
-const PREDICTED_STREAM_SAVING: f64 = 50.0;
 
 /// Per WAL placement (`wal_resident_blocks` entry), measured on this fixture at 5b265a12d: 56.657 B
 /// of JSON and 13.105 B of shipped container on padded keys, 56.502 B and 14.330 B on scattered

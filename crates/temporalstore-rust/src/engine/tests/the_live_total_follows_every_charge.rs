@@ -242,7 +242,7 @@ fn an_unknown_pressure_tally_keeps_the_resident_fallback_and_never_changes_index
         let expected = state.bucket_index.bucket_map.iter().map(|(_, bucket)| bucket.block_index.len() as u64).sum::<u64>();
         assert!(expected > 0);
         let mut image = state.clone();
-        let ready_bytes = crate::engine::encode_index_msgpack(&image).unwrap();
+        let ready_bytes = crate::engine::encode_index_document(&image).unwrap();
         image.bucket_index.block_slab_live.clear();
         assert!(!image.bucket_index.block_slab_live.is_ready());
         assert_eq!(image.bucket_index.block_slab_live.total_block_refs(), 0);
@@ -250,7 +250,7 @@ fn an_unknown_pressure_tally_keeps_the_resident_fallback_and_never_changes_index
         assert_eq!(image.index_live_item_count(), expected, "unknown zero is not known empty");
         assert_eq!(crate::engine::state::take_index_live_item_bucket_visits_for_test(), image.bucket_index.bucket_map.len() as u64);
         assert!(image.bucket_index.bucket_map.len() > 0);
-        let unknown_bytes = crate::engine::encode_index_msgpack(&image).unwrap();
+        let unknown_bytes = crate::engine::encode_index_document(&image).unwrap();
         assert_eq!(ready_bytes, unknown_bytes, "derived pressure totals must not change the checkpoint wire");
         let decoded = crate::engine::decode_index_bytes(&unknown_bytes).unwrap();
         assert!(!decoded.bucket_index.block_slab_live.is_ready());
