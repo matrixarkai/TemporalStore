@@ -180,6 +180,18 @@ pub(super) fn read_open_slab_range<'a>(
     Ok(CountedSlabRead::of(bytes, tally))
 }
 
+pub(super) fn read_open_slab_range_buffered<'a>(
+    file: &crate::served_storage::StorageFile,
+    offset: u64,
+    length: u64,
+    tally: &'a mut BlockStoreReadTally,
+    buffer: &mut Vec<u8>,
+) -> io::Result<CountedSlabRead<'a>> {
+    buffer.resize(length as usize, 0);
+    file.read_exact_at(buffer, offset)?;
+    Ok(CountedSlabRead::of(std::mem::take(buffer), tally))
+}
+
 /// Bytes read off a block-store file, and the charge for having read them.
 ///
 /// The bytes are PRIVATE and [`CountedSlabRead::charge`] is the only way to them, so a read path
