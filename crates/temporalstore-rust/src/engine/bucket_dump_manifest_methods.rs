@@ -1156,10 +1156,15 @@ impl TemporalEngine {
                 let observe = |entry: LiveBlockEntry| {
                     consume(&entry);
                     observe_entry(&entry);
-                    wal_inventory.observe(entry);
+                    if completion_scope.is_none() {
+                        wal_inventory.observe(entry);
+                    }
                 };
                 if let Some(scope) = completion_scope {
                     visit_live_block_entries_for_selected_buckets(&dump_index_state, scope, observe);
+                    // The selected walk feeds the report, but this fallback captured a whole
+                    // image. The proof still needs its whole resident inventory and WAL floor.
+                    wal_inventory.invalidate();
                 } else {
                     visit_live_block_entries(&dump_index_state, observe);
                 }
@@ -1302,10 +1307,10 @@ impl TemporalEngine {
         }
         let block_slab_ids = block_slab_ids.into_iter().collect::<Vec<_>>();
 
-        let mut wal_proof = if block_slab_ids.iter().copied().any(crate::wal_record::is_wal_resident) {
-            // A reused bulk image was decoded before capture. A new image
-            // was encoded from this completed owned state.
-            let entries = wal_inventory.finish(&dump_index_state);
+        let entries = wal_inventory.finish(&dump_index_state);
+        let mut wal_proof = if !entries.is_empty()
+            || block_slab_ids.iter().copied().any(crate::wal_record::is_wal_resident)
+        {
             // A COMPLETING DUMP PROVES THE LOG FRAMES OF THE BUCKETS IT DUMPS. It publishes no manifest,
             // so there is no commitment for an installer to compare; what it owes the log is the floor,
             // which stays the lowest placement of the whole image, and a proof that what it rewrites is
