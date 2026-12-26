@@ -6652,18 +6652,25 @@ jobs:
       # on-demand cycle over a durable engine, restart it, and read every key back. They are in
       # the lib suite, which reports without gating, so they are named here.
       - name: A restart after maintenance rounds serves every acknowledged write
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         run: |
           set -o pipefail
-          for t in             data_node::tests::a_reopen_after_rounds_with_deadlines_serves_every_key_and_list_element::a_reopen_after_loop_rounds_with_deadlines_serves_every_key_and_list_element             data_node::tests::a_reopen_after_rounds_with_deadlines_serves_every_key_and_list_element::a_reopen_after_default_cap_loop_rounds_with_deadlines_serves_every_key_and_list_element             data_node::tests::a_reopen_after_rounds_with_deadlines_serves_every_key_and_list_element::a_reopen_after_cycle_rounds_with_deadlines_serves_every_key_and_list_element ; do
+          failed=0
+          for t in \
+            data_node::tests::a_reopen_after_rounds_with_deadlines_serves_every_key_and_list_element::a_reopen_after_loop_rounds_with_deadlines_serves_every_key_and_list_element \
+            data_node::tests::a_reopen_after_rounds_with_deadlines_serves_every_key_and_list_element::a_reopen_after_default_cap_loop_rounds_with_deadlines_serves_every_key_and_list_element \
+            data_node::tests::a_reopen_after_rounds_with_deadlines_serves_every_key_and_list_element::a_reopen_after_cycle_rounds_with_deadlines_serves_every_key_and_list_element; do
             echo "--- $t ---"
-            cargo test --release -p temporalstore-rust --lib "$t"               -- --exact --test-threads=1 2>&1 | tee /tmp/reopen-gate.log
-            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/reopen-gate.log | head -1)
-            if [ "$ran" != "1" ]; then
-              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}' -- renamed, moved, or dropped from the filter"
-              exit 1
+            if ! cargo test --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 2>&1 | tee /tmp/reopen-gate.log; then
+              failed=1
+            elif ! grep -q '^running 1 test$' /tmp/reopen-gate.log || \
+              ! grep -q 'test result: ok\. 1 passed; 0 failed' /tmp/reopen-gate.log; then
+              echo "::error::$t did not run and pass exactly one test"
+              failed=1
             fi
-            grep -q 'test result: ok\. 1 passed; 0 failed' /tmp/reopen-gate.log               || { echo "::error::$t did not pass"; exit 1; }
           done
+          exit "$failed"
 
       # The published write and space ratios are only falsifiable at a consumer if the identities
       # tying each ratio to its published terms actually run. Pin them separately with
