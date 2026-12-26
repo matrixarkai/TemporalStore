@@ -34,7 +34,7 @@ fn body(start: usize, generation: i64) -> Vec<u8> {
         values.push(BatchHashMultiSetValue(timestamp.clone()));
         BatchHashTimestampSetRow(format!("row-{row:08}"), generation, 0, values)
     }).collect();
-    rmp_serde::to_vec_named(&BatchHashTimestampSetRequest {
+    crate::serde_pb::to_vec(&BatchHashTimestampSetRequest {
         shard_id: 1, fields, timestamp_field: "_ts:stats".into(), ttl_ms: None, rows,
     }).unwrap()
 }
@@ -58,7 +58,7 @@ fn measure_feature_batch_phases_under_cache_pressure() {
         for (phase, generation) in [("initial", 1), ("overwrite", 2), ("stale", 1)] {
             for batch in 0..4 {
                 let encoded = body(batch * 512, generation);
-                let request: BorrowedHashTimestampRequest<'_> = rmp_serde::from_slice(&encoded).unwrap();
+                let request: BorrowedHashTimestampRequest<'_> = crate::serde_pb::from_slice(&encoded).unwrap();
                 let wal_before = engine.write_ahead_log_store().stats_without_rescan(1);
                 let cache_before = engine.cache.stats();
                 let span = ClassSpan::open();

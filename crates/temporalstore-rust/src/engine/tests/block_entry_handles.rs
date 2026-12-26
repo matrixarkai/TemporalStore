@@ -1712,8 +1712,8 @@ fn the_model_spelling_did_not_move_on_the_wire_and_the_entry_lost_three_steps_in
     // its fields rather than hard-coding one: `to_vec` writes the entry POSITIONALLY, so a field
     // count or an order that moved would move these bytes and not just the named form's.
     let at = crate::engine::state::BlockEntryAt { block: &block };
-    let named = rmp_serde::to_vec_named(&at).expect("named encode");
-    let positional = rmp_serde::to_vec(&at).expect("positional encode");
+    let named = crate::serde_pb::to_vec(&at).expect("named encode");
+    let positional = crate::serde_pb::to_vec(&at).expect("positional encode");
     let json = serde_json::to_value(&at).expect("json encode");
 
     println!(
@@ -1759,12 +1759,12 @@ fn the_model_spelling_did_not_move_on_the_wire_and_the_entry_lost_three_steps_in
     // land here and nowhere else, while the object key and the kind are supplied from the one
     // place that still has them.
     let (named_key, from_named) =
-        rmp_serde::from_slice::<crate::engine::state::StoredBlockEntry>(&named)
+        crate::serde_pb::from_slice::<crate::engine::state::StoredBlockEntry>(&named)
             .expect("named decode")
             .into_parts_from_key(&stored_key)
             .expect("the key the production renderer wrote must invert");
     let (positional_key, from_positional) =
-        rmp_serde::from_slice::<crate::engine::state::StoredBlockEntry>(&positional)
+        crate::serde_pb::from_slice::<crate::engine::state::StoredBlockEntry>(&positional)
             .expect("positional decode")
             .into_parts_from_key(&stored_key)
             .expect("the key the production renderer wrote must invert");

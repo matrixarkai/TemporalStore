@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 fn compressed_pages(image: &[u8], average: usize) -> (Vec<u8>, Vec<([u8; 32], Vec<u8>)>) {
     let prefix_len = INDEX_CONTAINER_MAGIC.len() + 1 + INDEX_BINARY_VERSION_BYTES;
     assert!(image.starts_with(INDEX_CONTAINER_MAGIC));
-    assert_eq!(image[INDEX_CONTAINER_MAGIC.len()], INDEX_CODEC_ZSTD_MSGPACK);
+    assert_eq!(image[INDEX_CONTAINER_MAGIC.len()], INDEX_CODEC_ZSTD_DOCUMENT);
     let raw = zstd::stream::decode_all(&image[prefix_len..]).unwrap();
     let pages = fastcdc::v2020::FastCDC::new(&raw, average / 4, average, average * 4)
         .map(|chunk| {
