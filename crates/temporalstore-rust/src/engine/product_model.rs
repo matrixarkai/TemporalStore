@@ -118,6 +118,12 @@ pub(super) fn read_sequence_row_in_place(
     }
 }
 
+pub(super) fn sequence_filter_is_unconditional(filter: &FeatureFilter) -> bool {
+    filter.op == FeatureFilterOp::GreaterOrEqual
+        && filter.value == 0
+        && matches!(filter.field.as_str(), "gid" | "action_type" | "duration" | "author_id")
+}
+
 pub(super) fn sequence_filter_matches(row: &SequenceFeatureRow, filter: &FeatureFilter) -> bool {
     let lhs = match filter.field.as_str() {
         "gid" => row.gid,

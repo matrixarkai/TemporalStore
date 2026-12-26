@@ -2805,7 +2805,10 @@ impl TemporalEngine {
                 // the blocks each time, as the ordinary path does on a miss.
                 let identity = BlockIdentity::of(request.shard_id, "feature", key, None);
                 let mut reader = crate::engine::packed_blocks::FeatureRangeReader::over(tails.as_ref());
-                let capacity = if filters.is_none() { window.len() } else { 0 };
+                let filters_accept_every_valid_row = filters.is_none_or(|filters| {
+                    filters.iter().all(product_model::sequence_filter_is_unconditional)
+                });
+                let capacity = if filters_accept_every_valid_row { window.len() } else { 0 };
                 let mut points = Vec::with_capacity(capacity);
                 points.extend(window.iter().filter_map(|(instant, address)| {
                     let instant = *instant;
