@@ -50,11 +50,20 @@ impl SelectedWalRows {
         &mut self,
         records: &[crate::index_log::BucketDump],
     ) -> Result<(), SelectedWalRowsUnavailable> {
+        // Every key this call was asked to retain, BEFORE the tier/model filter below --
+        // not just the ones that happen to qualify. Comparing the filtered set against this
+        // one, rather than against itself, is what lets a non-qualifying item (for example a
+        // key `push_object_dirty_onto_its_existing_blocks` left dirty on a cold-tier block)
+        // refuse the whole capture instead of being silently absent from both sides.
+        let intended: BTreeSet<Arc<str>> = records.iter().flat_map(|record| record.items.iter())
+            .map(|item| Arc::clone(&item.object_key)).collect();
         let keys: BTreeSet<Arc<str>> = records.iter().flat_map(|record| record.items.iter())
             .filter(|item| item.model_id == "string" && item.entry.as_ref()
                 .is_some_and(|entry| entry.block_slab_id() == super::super::HOT_BLOCK_SLAB_ID))
             .map(|item| Arc::clone(&item.object_key)).collect();
-        if keys.is_empty() { return Err(SelectedWalRowsUnavailable::RecordedStringProjection); }
+        if keys.is_empty() || keys != intended {
+            return Err(SelectedWalRowsUnavailable::RecordedStringProjection);
+        }
         self.entries.retain(|entry| keys.contains(&entry.object_key));
         let captured: BTreeSet<_> = self.entries.iter().map(|entry| Arc::clone(&entry.object_key)).collect();
         if captured != keys { return Err(SelectedWalRowsUnavailable::RecordedStringProjection); }
@@ -418,5 +427,72 @@ mod retained_row_tests {
         assert_eq!(fragment.restrict_to_recorded_strings(&[]),
             Err(SelectedWalRowsUnavailable::RecordedStringProjection));
         assert_eq!(rmp_serde::to_vec_named(&fragment.rows.bucket_index.objects).unwrap(), before);
+    }
+
+    /// A non-hot address for the same shape `address()` builds, standing in for a key a
+    /// completing dump already retired to physical storage -- the state
+    /// `push_object_dirty_onto_its_existing_blocks` can mark dirty again without moving it off
+    /// that slab. Any id other than `HOT_BLOCK_SLAB_ID` demonstrates the point; this test never
+    /// reads real slab storage.
+    fn cold_address(index: usize) -> ElementEntry {
+        // A real, ordinary physical slab id -- distinct from HOT_BLOCK_SLAB_ID
+        // (u32::MAX), and well inside the valid range an address word accepts.
+        const NOT_HOT_BLOCK_SLAB_ID: u64 = 1;
+        ElementEntry::from_parts(NOT_HOT_BLOCK_SLAB_ID,
+            128 * (index as u64 + 1), 64, Some(index as u64 + 1), Some(19))
+    }
+
+    /// A fragment of 6 hot, filed string keys, the same shape `fragment(true)` builds, except one
+    /// key (`retained-row-0`) sits on a cold-tier address in both the live entry list and its
+    /// record item -- the live-index/record pairing `push_object_dirty_onto_its_existing_blocks`
+    /// produces for a key dirtied without being rewritten.
+    fn fragment_with_one_cold_key() -> (SelectedWalRows, Vec<Arc<str>>) {
+        let (mut fragment, keys) = fragment(true);
+        let cold_key = Arc::clone(&keys[0]);
+        if let Some(entry) = fragment.entries.iter_mut().find(|entry| entry.object_key == cold_key) {
+            entry.address = cold_address(0);
+        }
+        if let Some(table) = fragment.rows.bucket_index.objects.get_mut(&StoredModelKind::String) {
+            if let Some(slot) = table.get_mut(&cold_key) {
+                slot.set_address(&cold_address(0));
+            }
+        }
+        (fragment, keys)
+    }
+
+    fn record_with_one_cold_key(keys: &[Arc<str>]) -> BucketDump {
+        let mut record = record(keys);
+        record.items[0].entry = Some(cold_address(0));
+        record
+    }
+
+    /// REPRODUCES, AND REFUSES, THE DIRTY-AND-COLD SILENT-DROP THIS FUNCTION USED TO MISS.
+    ///
+    /// Before the fix, `keys` was built by filtering `records` down to hot+string items before
+    /// ANY comparison ran, so a cold key was simply absent from both `keys` and the later
+    /// `captured` set -- `captured != keys` could never see it, and the capture silently
+    /// succeeded on five rows instead of refusing on six. This asserts the refusal, and that the
+    /// owned rows are untouched by the refused attempt -- the same contract
+    /// `empty_record_projection_refuses_without_changing_owned_rows` already holds for an empty
+    /// projection.
+    #[test]
+    fn a_dirty_and_cold_key_refuses_the_capture_instead_of_being_silently_dropped() {
+        let (mut fragment, keys) = fragment_with_one_cold_key();
+        let before = rmp_serde::to_vec_named(&fragment.rows.bucket_index.objects).unwrap();
+        let before_entries = fragment.entries.len();
+        assert_eq!(fragment.restrict_to_recorded_strings(&[record_with_one_cold_key(&keys)]),
+            Err(SelectedWalRowsUnavailable::RecordedStringProjection));
+        assert_eq!(rmp_serde::to_vec_named(&fragment.rows.bucket_index.objects).unwrap(), before,
+            "a refused capture must not have mutated the owned rows on the way to refusing");
+        assert_eq!(fragment.entries.len(), before_entries,
+            "a refused capture must not have dropped the cold entry before refusing");
+    }
+
+    /// The same mixed set, but every key is hot: confirms the fix did not turn a legitimately
+    /// all-hot capture into a refusal.
+    #[test]
+    fn an_all_hot_capture_still_succeeds_after_the_fix() {
+        let (mut fragment, keys) = fragment(true);
+        assert!(fragment.restrict_to_recorded_strings(&[record(&keys)]).is_ok());
     }
 }
