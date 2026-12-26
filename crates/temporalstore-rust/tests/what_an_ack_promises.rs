@@ -195,7 +195,7 @@ fn log_ids(wal: &temporalstore_rust::LocalWriteAheadLogStore) -> HashSet<u64> {
 }
 
 #[test]
-fn async_conditional_strings_recover_from_one_copy_in_the_wal() {
+fn async_conditional_strings_recover_from_the_wal() {
     use temporalstore_rust::{types::StringSetCondition, CommandResponse};
 
     let dir = tempfile::tempdir().unwrap();
@@ -244,8 +244,13 @@ fn async_conditional_strings_recover_from_one_copy_in_the_wal() {
     assert!(response.status.ok, "{response:?}");
     engine.write_ahead_log_store().flush(1).unwrap();
     let carried = carried_since(&log_store(root), &before);
-    assert_eq!(carried.records, 1);
-    assert_eq!(carried.records_with_an_operation, 0);
+    if temporalstore_rust::wal::wal_data_only_enabled() {
+        assert_eq!(carried.records, 1);
+        assert_eq!(carried.records_with_an_operation, 0);
+    } else {
+        assert_eq!(carried.records, keys.len());
+        assert_eq!(carried.records_with_an_operation, keys.len());
+    }
     assert_eq!(carried.blocks_in_the_record, keys.len());
     assert_eq!(carried.results_with_no_way_back, 0);
     drop(engine);
