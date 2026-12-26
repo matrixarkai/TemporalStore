@@ -212,11 +212,39 @@ function keepLayout(places) {
 
 const sameEnds = (a, b) => ['source', 'event', 'target', 'route'].every((end) => a[end] === b[end]);
 
-function canvasView(live, templates) {
+// A ready-made graph for showing the canvas: each order and each restock is counted per item.
+function loadExample(templates) {
+  const template = (name) => structuredClone(templates.find((t) => t.name === name));
+  const wanted = [template('inventory'), { ...template('tally'), name: 'orders' }, { ...template('tally'), name: 'restocks' }];
+  for (const d of wanted) if (!board.services.some((s) => s.name === d.name)) board.services.push(d);
+  for (const [event, target] of [['reserved', 'orders'], ['restocked', 'restocks']]) {
+    const link = { source: 'inventory', event, target, route: '/add', mapping: { name: '$key' } };
+    if (!board.links.some((l) => sameEnds(l, link))) board.links.push(link);
+  }
+  Object.assign(board.places, { inventory: [20, 90], orders: [340, 30], restocks: [340, 190] });
+  Object.assign(board, { dirty: true, plan: null, selected: null });
+}
+
+// Real requests through the local server, as a tenant called demo, so there is something to watch.
+async function sendOrders(count) {
+  if (!overview.tenants.some((t) => t.id === 'demo')) await api('tenants', { id: 'demo', rps: 1000 });
+  for (let n = 0; n < count; n++) {
+    for (const route of ['/restock', '/reserve']) {
+      const sent = await api('invoke', { tenant: 'demo', service: 'inventory', route,
+        body: { sku: 'sku-' + (n % 3 + 1), quantity: 1, request_id: crypto.randomUUID() } });
+      if (sent.status >= 400) throw new Error(sent.body.error?.message ?? 'HTTP ' + sent.status);
+    }
+  }
+  // Delivery over the wires is asynchronous; give it a moment before reading the counts.
+  await new Promise((done) => setTimeout(done, 700));
+  board.pulse = Date.now();
+}
+
+function canvasView(live, templates, health) {
   const fresh = () => ({ revision: live.revision, services: structuredClone(live.services),
     links: live.links.map(({ source, event, target, route, mapping }) => ({ source, event, target, route, mapping })),
     places: storedLayout(), selected: null, plan: null, allow: false, dirty: false });
-  if (!board || !board.dirty) board = { ...fresh(), selected: board?.selected ?? null };
+  if (!board || !board.dirty) board = { ...fresh(), selected: board?.selected ?? null, pulse: board?.pulse };
   const stale = board.revision !== live.revision;
   const deployed = new Set(live.services.map((s) => s.name));
   const byName = () => Object.fromEntries(board.services.map((s) => [s.name, s]));
@@ -289,8 +317,26 @@ function canvasView(live, templates) {
       if (!source || !target) return [];
       const d = curve(outPort(source, link.event), inPort(target, link.route));
       const chosen = board.selected?.link === index;
-      return [svg('path', { class: 'wire' + (chosen ? ' chosen' : ''), d }),
+      const seen = health.find((h) => sameEnds(h, link));
+      const drawnWire = [svg('path', { class: 'wire' + (chosen ? ' chosen' : ''), d }),
         svg('path', { class: 'grab', d, 'data-link': index })];
+      if (!seen) return drawnWire;
+      const [x1, y1] = outPort(source, link.event);
+      const [x2, y2] = inPort(target, link.route);
+      drawnWire.push(svg('text', { class: 'count', x: (x1 + x2) / 2, y: (y1 + y2) / 2 - 7, 'text-anchor': 'middle' },
+        seen.delivered + ' delivered' + (seen.rejected ? `, ${seen.rejected} rejected` : '')));
+      if (Date.now() - (board.pulse ?? 0) < 4000 && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        for (const delay of [0, 0.4, 0.8]) {
+          const dot = svg('circle', { class: 'pulse', r: 5, opacity: 0 });
+          const move = svg('animateMotion', { dur: '1.2s', repeatCount: '2', begin: 'indefinite', path: d });
+          dot.append(move);
+          // Start relative to now: the canvas has its own clock that began when it was built.
+          setTimeout(() => { dot.setAttribute('opacity', 1); move.beginElement(); }, delay * 1000);
+          setTimeout(() => dot.remove(), delay * 1000 + 2400);
+          drawnWire.push(dot);
+        }
+      }
+      return drawnWire;
     });
     const drawn = board.services.map((d) => {
       const [x, y] = place(d.name);
@@ -300,7 +346,8 @@ function canvasView(live, templates) {
       },
       svg('rect', { x, y, width: BLOCK.width, height: size(d), rx: 9 }),
       svg('text', { class: 'name', x: x + 12, y: y + 20 }, d.name),
-      svg('text', { class: 'kind', x: x + 12, y: y + 36 }, d.kind + ' block' + (deployed.has(d.name) ? '' : ' · new')));
+      svg('text', { class: 'kind', x: x + 12, y: y + 36 }, d.kind + ' block' + (deployed.has(d.name)
+        ? ` · ${overview.services.find((s) => s.name === d.name)?.stats.requests ?? 0} requests` : ' · new')));
       for (const path of inputs(d)) {
         const [px, py] = inPort(d, path);
         const fits = drag?.wire ? (problem({ source: drag.source, event: drag.event, target: d.name, route: path }) ? ' no' : ' ok') : '';
@@ -473,7 +520,12 @@ function canvasView(live, templates) {
   return el('div', { class: 'builder' },
     panel('Blocks', pool),
     el('div', {}, el('div', { class: 'panel' }, el('div', { class: 'bar' }, el('h2', {}, 'Canvas'),
-      el('button', { onclick: () => refresh() }, 'Reload')), scroller)),
+      el('div', { class: 'row' },
+        !live.links.length && !board.dirty && el('button', { class: 'primary', onclick: () => { loadExample(templates); refresh(); } },
+          'Load example graph'),
+        deployed.has('inventory') && el('button', { onclick: () => act(() => sendOrders(5), 'Sent 5 test orders.') },
+          'Send 5 test orders'),
+        el('button', { onclick: () => refresh() }, 'Reload'))), scroller)),
     side);
 }
 
@@ -554,7 +606,8 @@ const views = {
       return views.formGraph();
     }
     const { templates } = await api('templates');
-    return canvasView(live, templates);
+    const { links } = await api('observe');
+    return canvasView(live, templates, links);
   },
 
   async formGraph() {
