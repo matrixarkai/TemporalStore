@@ -1342,6 +1342,13 @@ impl TemporalEngine {
                 );
                 owner_mismatch_block_refs = ownership.mismatches;
                 missing_owner_block_refs = ownership.missing_owner_block_refs;
+                // The live entries come from the same bucket-index walk when the map
+                // is populated. With an empty map they come directly from the model maps,
+                // so the layout report still needs its own bucket-index fallback.
+                let indexed_entries = (!shard.bucket_index.bucket_map.is_empty())
+                    .then_some(live_entries.as_slice());
+                feature_block_layout =
+                    storage_feature_block_layout_report(&self.block_store, shard, indexed_entries);
                 // `storage_object_lifecycle_report` is this call with an empty bucket selection and a
                 // routing function it never reaches -- see `storage_object_lifecycle_report_for_buckets`.
                 object_lifecycle = object_lifecycle_report_from_entries(
@@ -1353,7 +1360,6 @@ impl TemporalEngine {
                 );
                 object_lifecycle.owner_mismatch_block_refs = owner_mismatch_block_refs.len() as u64;
                 object_lifecycle.missing_owner_block_refs = missing_owner_block_refs as u64;
-                feature_block_layout = storage_feature_block_layout_report(&self.block_store, shard);
             }
             let block_slab_live_reports = block_slab_live_reports
                 .into_values()
