@@ -98,6 +98,8 @@ fn install_tail(engine: &TemporalEngine, key: &str) {
 fn a_write_that_uses_no_tail_leaves_the_domain_absent() {
     let dir = tempfile::tempdir().unwrap();
     let engine = engine_in(dir.path());
+    // No write uses a tail only while tails are off.
+    crate::engine::sample_tail::set_tails_enabled(false);
     merge(&engine, &stored_key(1), 1);
     merge(&engine, &stored_key(1), 2);
     assert!(!holds_tails(&engine, &stored_key(1)));
