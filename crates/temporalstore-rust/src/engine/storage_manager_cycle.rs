@@ -498,22 +498,43 @@ impl TemporalEngine {
             ..StorageManagerStageReport::default()
         });
 
-        // Materialize before the dump captures its index. Moving blocks afterwards changes the
-        // live bucket generation and leaves the durable manifest unable to authorize reclaim.
-        // THE CYCLE MOVES NO STRING OUT OF THE LOG before its dump: a log-resident string stays in
-        // the log until the slab collection stage's log-piece victim relocates it. PLANT:
-        // `CYCLE_MOVES_STRINGS_FOR_PLANT` moves every one first, as the cycle once did.
-        #[cfg(test)]
-        let wal_resident_blocks_materialised = if CYCLE_MOVES_STRINGS_FOR_PLANT.with(std::cell::Cell::get)
-            && request.enable_wal_reclaim
+        // Relocate at most one bounded slice of the sealed WAL piece whose live
+        // value pins the completed dump's frontier. Capture the new addresses in
+        // the dump below; the existing durable frontier still governs deletion.
+        let wal_resident_blocks_materialised = if request.enable_wal_reclaim
+            && request.enable_block_reclaim
+            && request.enable_block_compaction
             && !request.dry_run
         {
-            self.materialize_oldest_resident_blocks(request.shard_id, 0)
+            let shard = request.shard_id;
+            let (durable, oldest) = self.log_front_inputs(shard);
+            let claims = self.recorded_dump_frontier(shard);
+            oldest
+                .filter(|oldest| *oldest > durable.unwrap_or(0))
+                .zip(claims)
+                .and_then(|(oldest, claims)| {
+                    self.write_ahead_log_store()
+                        .sealed_wal_piece_containing(shard, oldest)
+                        .filter(|piece| piece.last_sequence <= claims)
+                })
+                .map_or(0, |piece| {
+                    self.relocate_wal_piece_values_bounded(
+                        shard, piece.first_sequence, piece.last_sequence, 500, 1024 * 1024,
+                    ).0
+                })
         } else {
             0
         };
-        #[cfg(not(test))]
-        let wal_resident_blocks_materialised = 0usize;
+        #[cfg(test)]
+        let wal_resident_blocks_materialised =
+            if CYCLE_MOVES_STRINGS_FOR_PLANT.with(std::cell::Cell::get)
+                && request.enable_wal_reclaim
+                && !request.dry_run
+            {
+                wal_resident_blocks_materialised + self.materialize_oldest_resident_blocks(request.shard_id, 0)
+            } else {
+                wal_resident_blocks_materialised
+            };
         #[cfg(test)]
         observe_owner_stage(self, request.shard_id, "after_materialize_before_lifecycle");
         let mut lifecycle_report = if request.dry_run {
