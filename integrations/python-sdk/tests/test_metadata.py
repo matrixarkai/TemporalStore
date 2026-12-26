@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 import json
+import os
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from temporalstore_sdk import MetadataClient, MetadataError, Shard, TableTopology
 from temporalstore_sdk.metadata import _crc64
@@ -24,6 +26,25 @@ class TablePlacementTest(unittest.TestCase):
             for key, *shard_ids in fixture["keys"]:
                 with self.subTest(key=key, count=count):
                     self.assertEqual(topology.shard_for_key(key).shard_id, shard_ids[index])
+
+    def test_routing_falls_back_with_an_unavailable_optional_bridge(self):
+        shards = tuple(Shard(shard_id, None, (), 0) for shard_id in range(73, 80))
+        for path in ("", "relative.so", str(Path(__file__).with_suffix(".missing-native"))):
+            with self.subTest(path=path), patch.dict(os.environ, {"TEMPORALSTORE_NATIVE_CACHE_READER": path}):
+                topology = TableTopology("kv", "model", 1, 73, len(shards), shards)
+                for key in ("", "a\x00b", "\u00e9", "\U0001f600"):
+                    self.assertEqual(topology.shard_for_key(key), shards[(_crc64(key) >> 34) % len(shards)])
+
+    @unittest.skipUnless(os.environ.get("TEMPORALSTORE_NATIVE_CACHE_READER"), "native cache library is optional")
+    def test_native_routing_preserves_edge_keys(self):
+        from temporalstore_sdk.native_cache_read import native_routing_path, routing_bucket
+
+        path = native_routing_path()
+        if path is None:
+            self.skipTest("native bridge has no routing symbol")
+        for key in ("", "a\x00b", "\u00e9", "\U0001f600", "x" * 4096):
+            with self.subTest(key=key):
+                self.assertEqual(routing_bucket(path, key), _crc64(key) >> 34)
 
     def test_incomplete_topology_rejects_unknown_shard(self):
         topology = TableTopology("kvcache", "model", 1, 73, 2, ())
