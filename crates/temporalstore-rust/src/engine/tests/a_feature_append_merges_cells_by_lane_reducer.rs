@@ -635,10 +635,11 @@ mod probe {
             (short_allocs - long_allocs).abs() < 1.0,
             "the allocation count moved with the key length ({short_allocs} -> {long_allocs}): a per-write or per-cell copy of the key"
         );
-        // And per CELL: the slope between 50 and 150 cells is the same at both key lengths.
+        // A request above the tail cap takes the whole-sample path. Compare
+        // key lengths at the same cell count on that path too.
         let (short_more, _) = per_write(8, 150);
         let (long_more, _) = per_write(200, 150);
-        assert!(((short_more - short_allocs) - (long_more - long_allocs)).abs() < 1.0);
+        assert!((short_more - long_more).abs() < 1.0);
     }
 
     /// A merge-reduce write spends a fixed number of allocations whatever the cell count: the
@@ -656,10 +657,13 @@ mod probe {
         assert!(many_bytes > few_bytes * 4.0, "the probe cannot see the cell count: {few_bytes} -> {many_bytes}");
         assert!(few > 20.0, "the probe is blind: {few}");
         assert!(
-            (many - few).abs() < 10.0,
-            "the allocations of a write moved with the cell count ({few} at 50, {many} at 1000): a per-cell allocation is back"
+            many - few < 10.0,
+            "the allocations of a write increased with the cell count ({few} at 50, {many} at 1000): a per-cell allocation is back"
         );
-        assert!(many < 160.0, "a write at 1000 cells spends {many} allocations; measured 131");
+        // Neither path may exceed the existing allocation budget. Switching
+        // from a tail write to a whole-sample write may decrease the count.
+        assert!(few < 160.0, "a write at 50 cells spends {few} allocations");
+        assert!(many < 160.0, "a write at 1000 cells spends {many} allocations");
     }
 
     /// Prints the allocations one write spends at several cell counts, for the before/after table.
