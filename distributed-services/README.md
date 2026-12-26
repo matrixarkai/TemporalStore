@@ -106,7 +106,7 @@ Everything runs in one process on one shard.
 
 The canvas also takes engine modules: metaserver, data node, proxy, MatrixRaft and MatrixCache. CacheLib, MatrixObject and Ceph can be drawn but are not started. **Load example cluster** wires three replicated data nodes behind a proxy.
 
-Drag a block from the list onto the canvas, or click it to add it in the first free spot. On a touch screen, drag from the grip at the right of the block in the list; swiping elsewhere scrolls, and swiping empty canvas moves the view. Drop a block onto another to wire the two. A requirement with only one provider on the canvas is wired for you. A wire can be drawn from either end and let go anywhere on the other block. **Delete** removes the selected block or wire, and **Tidy** lines the blocks up.
+Drag a block from the list onto the canvas, or click it to add it in the first free spot. On a touch screen, drag from the grip at the right of the block in the list, or press and hold the block first; swiping elsewhere scrolls, and swiping empty canvas moves the view. Drop a block onto another to wire the two. A requirement with only one provider on the canvas is wired for you. A wire can be drawn from either end and let go anywhere on the other block. **Delete** removes the selected block or wire, and **Tidy** lines the blocks up.
 
 **Use cases** place a whole set at once: a KV cache for Redis clients, a replicated store, context management, window reducer ranking and a rate limit. The replicated store has a known gap: a write sent to a node that is not the leader is refused.
 

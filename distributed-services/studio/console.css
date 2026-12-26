@@ -110,3 +110,5 @@ a{color:var(--green)}
 .grip{position:absolute;top:0;right:0;bottom:0;width:28px;display:none;place-items:center;touch-action:none;color:var(--muted)}
 .grip::before{content:"\2807\2807";letter-spacing:-3px}
 @media(pointer:coarse){.grip{display:grid}}
+.lego{-webkit-touch-callout:none}
+.lego.held{border-color:var(--green)}

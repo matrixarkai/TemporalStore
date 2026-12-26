@@ -834,12 +834,18 @@ function canvasView(live, templates, health, catalog, useCases) {
     let start = null;
     let ghost = null;
     let moved = false;
+    // A finger that rests on a block picks it up; one that moves first is scrolling the list.
+    let holding = null;
+    let held = false;
     const over = (event) => {
       const view = scroller.getBoundingClientRect();
       return event.clientX >= view.left && event.clientX <= view.right
         && event.clientY >= view.top && event.clientY <= view.bottom;
     };
     const end = () => {
+      clearTimeout(holding);
+      held = false;
+      button.classList.remove('held');
       ghost?.remove();
       ghost = start = null;
       scroller.classList.remove('dropping');
@@ -849,7 +855,14 @@ function canvasView(live, templates, health, catalog, useCases) {
       start = [event.clientX, event.clientY];
       moved = false;
       button.setPointerCapture(event.pointerId);
+      clearTimeout(holding);
+      if (event.pointerType === 'touch') {
+        holding = setTimeout(() => { held = true; button.classList.add('held'); }, 300);
+      }
     });
+    // Only a listener that is not passive can keep a held finger's movement from scrolling.
+    button.addEventListener('touchmove', (event) => { if (held) event.preventDefault(); }, { passive: false });
+    button.addEventListener('contextmenu', (event) => event.preventDefault());
     button.addEventListener('pointermove', (event) => {
       if (!start) return;
       if (!ghost && Math.hypot(event.clientX - start[0], event.clientY - start[1]) < 6) return;
