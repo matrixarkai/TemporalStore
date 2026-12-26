@@ -261,7 +261,7 @@ impl Api {
             "platform-graph" => platform_graph(&store.services()?, &store.links(None)?),
             "deliveries" => json!({"rows": store.deliveries()?}),
             "graph-document" => store.graph_document()?,
-            "blocks" => json!({"blocks": infrastructure::catalog()}),
+            "blocks" => json!({"blocks": crate::manifest::catalog()}),
             "graph-files" => infrastructure::files(&store.graph_document()?, self.port),
             "usage" => json!({"rows": store.usage(None)?}),
             "templates" => {

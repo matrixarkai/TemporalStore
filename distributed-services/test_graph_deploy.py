@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Whole-graph plan and apply. Only the Rust server has it: set TSSTUDIO_SERVER."""
 import json
+import os
 import re
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 from test_platform import RUST, Running
 from test_tenancy import LEDGER, TOTALS, Base
@@ -66,6 +70,35 @@ class GraphDeployTests(Base):
         self.assertIn("wire ledger.counted to totals/add", titles)
         self.assertIn("edge up", titles)
         self.assertIn("job_name: data-2", files["prometheus.yml"])
+
+    def test_open_source_blocks_start_as_containers(self):
+        self.apply(self.plan_nodes([node("cache", "redis"), node("log", "kafka")]))
+        files = self.app.admin("graph-files")["files"]
+        self.assertIn("container cache 6379 6379 tcp redis:7.2-alpine", files["launch.sh"])
+        self.assertIn("container log 9092 9092 tcp apache/kafka:3.8.0", files["launch.sh"])
+        self.assertIn("docker rm -f studio-cache studio-log", files["launch.sh"])
+        self.assertNotIn("job_name: cache", files["prometheus.yml"])  # it has no metrics endpoint
+        second = [node("log", "kafka"), node("log-2", "kafka")]
+        self.assertIn("at most 1", self.refused(self.plan_nodes, second)[1])
+
+    def test_an_operator_can_add_a_block_with_a_file(self):
+        manifest = {"block": "valkey", "title": "Valkey", "kind": "external", "provides": "redis",
+                    "image": "valkey/valkey:8-alpine", "port": 6379, "container_port": 6379,
+                    "health": "tcp", "env": {"VALKEY_EXTRA_FLAGS": "--appendonly"}, "runnable": True}
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, "valkey.json").write_text(json.dumps(manifest))
+            with mock.patch.dict(os.environ, TSSTUDIO_BLOCKS=directory):
+                self.app.close()
+                self.app = Running(self.home.name)
+                self.addCleanup(self.app.close)
+            blocks = self.app.admin("blocks")["blocks"]
+            self.assertIn("valkey", [b["block"] for b in blocks])
+            # The canvas reads both lists of every block, written in its manifest or not.
+            self.assertTrue(all(isinstance(b[key], list) for b in blocks for key in ("requires", "accepts")))
+            # Both want 6379, so the second takes the next port.
+            self.apply(self.plan_nodes([node("a", "redis"), node("b", "valkey")]))
+            script = self.app.admin("graph-files")["files"]["launch.sh"]
+        self.assertIn("container b 6380 6379 tcp valkey/valkey:8-alpine VALKEY_EXTRA_FLAGS=--appendonly", script)
 
     def test_wire_counts_are_exported_as_metrics(self):
         self.apply(self.plan([WIRE]))

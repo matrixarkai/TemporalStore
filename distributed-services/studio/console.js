@@ -194,7 +194,7 @@ const LATER = {
   'Compute': ['function (Wasm)', 'HTTP action', 'saved group'].map((name) => [name, 'designed']),
   'AI and model serving': ['vLLM', 'SGLang', 'Ray Serve app', 'LMCache', 'vector database']
     .map((name) => [name, 'open source: adapter and license check']),
-  'Data and events': ['Postgres change feed', 'Kafka', 'ClickHouse', 'Ceph', 'CacheLib', 'Feast']
+  'Data and events': ['Postgres change feed', 'ClickHouse', 'Feast']
     .map((name) => [name, 'open source: adapter and license check']),
   'Observability': ['OpenTelemetry Collector', 'Prometheus', 'Grafana', 'Loki']
     .map((name) => [name, 'open source: adapter and license check']),
@@ -505,6 +505,7 @@ function canvasView(live, templates, health, catalog) {
       const pick = el('select', { 'aria-label': 'Block to use' }, options.map((n, i) => el('option', { value: i }, n.name)));
       detail = el('div', {}, el('strong', {}, `${chosenNode.name} · ${manifest.title}`),
         el('p', { class: 'muted' }, manifest.note),
+        el('p', { class: 'muted' }, [manifest.image ?? manifest.binary, manifest.license].filter(Boolean).join(' · ')),
         el('ul', {}, chosenNode.uses.map((name) => el('li', {}, 'uses ' + name + ' ',
           el('button', { onclick: () => { edit(); chosenNode.uses = chosenNode.uses.filter((n) => n !== name); paint(); } },
             'Unwire')))),
@@ -625,7 +626,7 @@ function canvasView(live, templates, health, catalog) {
   };
   const pool = el('div', {}, templates.map(lego),
     el('button', { class: 'lego', onclick: () => go('builder') }, 'Custom block…'),
-    el('details', { open: true }, el('summary', {}, `TemporalStore modules (${catalog.length})`), catalog.map(machine)),
+    el('details', { open: true }, el('summary', {}, `Infrastructure blocks (${catalog.length})`), catalog.map(machine)),
     Object.entries(LATER).map(([kind, list]) => el('details', {}, el('summary', {}, `${kind} (${list.length})`),
       list.map(([name, why]) => el('button', { class: 'lego', disabled: true }, name, el('small', {}, why))))));
   const scroller = el('div', { class: 'scroll' }, graph);
