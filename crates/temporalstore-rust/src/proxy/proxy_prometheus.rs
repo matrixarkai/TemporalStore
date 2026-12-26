@@ -38,6 +38,27 @@ impl ProxyService {
             );
         }
 
+        // Per command, so the `execute` bucket above stops being the whole command surface. A
+        // SEPARATE metric rather than another label on `requests_total`: adding a label would
+        // change the identity of series dashboards already read. Only commands that have run are
+        // emitted, so the series count tracks what a deployment actually uses.
+        out.push_str(
+            "# HELP temporalstore_proxy_commands_total Proxy command counters by command name, for the execute and table_execute paths only; the protobuf relay forwards undecoded bytes and is not counted here.\n",
+        );
+        out.push_str("# TYPE temporalstore_proxy_commands_total counter\n");
+        for (index, name) in crate::types::COMMAND_NAMES.iter().enumerate() {
+            let value = self.inner.command_requests[index]
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if value != 0 {
+                push_proxy_metric(
+                    &mut out,
+                    "temporalstore_proxy_commands_total",
+                    &[("command", name)],
+                    value,
+                );
+            }
+        }
+
         out.push_str(
             "# HELP temporalstore_proxy_route_cache_entries Current proxy route cache entries.\n",
         );

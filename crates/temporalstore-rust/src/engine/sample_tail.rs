@@ -42,14 +42,15 @@ use crate::types::{decode_varint, encode_bytes_field, encode_varint_field};
 
 /// WHETHER MERGE WRITES MAY RIDE AS TAIL WRITES AT ALL.
 ///
-/// Off in every build but a test, which turns it on for its own thread. Every path that replaces or
-/// removes a sample (a whole write, a rollup, a removal, a trim, an expiry, a key delete) now clears
-/// the sample's tail in the same log record, so the write path is correct with the switch on; it stays
-/// off until it is a real setting. Every node must agree on that setting, since a tail is part of what
-/// a replica stores.
+/// On in every build. A test turns it off for its own thread when it is about the whole-sample path.
+/// Every path that replaces or removes a sample (a whole write, a rollup, a removal, a trim, an expiry,
+/// a key delete) clears the sample's tail in the same log record. A replica runs every command it is
+/// given, so each applies this setting itself; the answers a command gets and the values a read
+/// returns are the same either way, but what a replica stores is not, so nodes of one cluster should
+/// run the same setting.
 #[cfg(test)]
 thread_local! {
-    static TAILS_ON_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TAILS_ON_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 /// The same switch for every thread, which a measurement of concurrent readers and writers needs and
@@ -69,7 +70,7 @@ pub(crate) fn set_tails_enabled_everywhere(on: bool) {
 
 #[cfg(not(test))]
 pub(crate) fn tails_enabled() -> bool {
-    false
+    true
 }
 
 #[cfg(test)]
@@ -683,6 +684,13 @@ pub(crate) fn plan_tail_write(base: &[u8], tail: Option<&Tail>, request: &[u8]) 
         Some(set) => set,
         None => {
             let cells = folded_cells(&header, base_packed, tail)?;
+            // A whole-sample merge refuses a stored sample that is not strictly ascending by member.
+            // With a tail, folding its writes checks that (each one is merged); with none there is
+            // nothing merged, so it is checked here, and the caller then leaves the write to the
+            // whole-sample path, which refuses it in its own words.
+            if !cells.is_strictly_ascending() {
+                return Err("stored sample is not strictly ascending by member".to_string());
+            }
             if base_cells.is_none() {
                 // No tail yet: the folded sample is the stored one.
                 base_cells = Some(cells.len());
