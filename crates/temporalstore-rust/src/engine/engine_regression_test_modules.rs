@@ -583,6 +583,10 @@ mod a_window_reduce_removal_is_a_command;
 mod a_shard_reopens_from_its_log_after_a_rollup_a_removal_or_a_delete;
 #[path = "tests/a_shard_reopens_after_random_commands_and_restarts.rs"]
 mod a_shard_reopens_after_random_commands_and_restarts;
+#[path = "tests/a_tail_goes_where_its_shard_goes.rs"]
+mod a_tail_goes_where_its_shard_goes;
+#[path = "tests/a_tail_write_is_accepted_and_refused_as_a_whole_write_is.rs"]
+mod a_tail_write_is_accepted_and_refused_as_a_whole_write_is;
 #[path = "tests/a_whole_container_read_shares_its_work.rs"]
 mod a_whole_container_read_shares_its_work;
 #[path = "tests/a_worked_example_of_window_reduce.rs"]
