@@ -385,7 +385,7 @@ pub use types::{
     ContextTraversedNode, ContextWire, EventReplicationMode, EventReplicationSelectionReport,
     ExecuteRequest, ExecuteResponse, FeaturePoint, InternalContextIndex,
     ReplicatedBatchExecuteRequest, ReplicatedBatchExecuteResponse, ReplicatedCommand,
-    ReplicatedExecuteRequest, ShardId, Status,
+    ReplicatedExecuteRequest, ShardId, Status, StringSetConditionalBatchItem,
 };
 pub use wal::{
     LocalWalStore, WalError, WalGcReport, WalRecord, WalStats,

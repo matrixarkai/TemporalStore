@@ -117,6 +117,22 @@ pub enum StringSetCondition {
     IfNotExists,
 }
 
+/// One item of a [`Command::StringSetConditionalBatch`] -- the same fields a standalone
+/// `StringSetConditional` carries, so unpacking a batch item back into an individual command for
+/// the single-item code paths (admission sizing, the modelled proto arm's fallback) is lossless.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StringSetConditionalBatchItem {
+    pub key: String,
+    #[serde(with = "crate::bytes_serde")]
+    pub value: Vec<u8>,
+    #[serde(default)]
+    pub ttl_ms: Option<u64>,
+    pub condition: StringSetCondition,
+    pub return_old: bool,
+    #[serde(default)]
+    pub keep_ttl: bool,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum FeatureWritePolicy {
@@ -1920,6 +1936,14 @@ pub enum Command {
         #[serde(default)]
         keep_ttl: bool,
     },
+    /// Several independent `StringSetConditional` writes applied as ONE atomic unit under the
+    /// shard's lock: one Raft log entry, one WAL record, one durability barrier for the whole
+    /// batch instead of one per item. Items apply in order, exactly as a loop of individual
+    /// `StringSetConditional` commands would -- a repeated key still resolves to its LAST item's
+    /// write, and each item answers independently, in the order it was given.
+    StringSetConditionalBatch {
+        items: Vec<StringSetConditionalBatchItem>,
+    },
     /// Add `increment` to the base-10 integer the string holds, as ONE step under the shard's
     /// lock, and answer the new value. A missing key counts as zero. A stored value that is not
     /// an integer, or a sum that does not fit an `i64`, is refused and nothing is written. The
@@ -3552,6 +3576,12 @@ pub enum CommandResponse {
     },
 
     Empty,
+    /// Per-item results of a [`Command::StringSetConditionalBatch`], in the batch's own order --
+    /// one [`ExecuteResponse`] per item, exactly the shape `BatchExecuteResponse::responses`
+    /// already uses for a batch of standalone commands.
+    StringSetConditionalBatchResult {
+        responses: Vec<ExecuteResponse>,
+    },
     Bytes {
         /// Encoded as a msgpack BYTE STRING, not an array of integers.
         ///

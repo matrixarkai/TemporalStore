@@ -7143,6 +7143,21 @@ pub(crate) fn command_to_sdk_proto(command: &Command) -> Option<v1::Command> {
             // this field existed were recorded with.
             keep_ttl: *keep_ttl,
         }),
+        Command::StringSetConditionalBatch { items } => {
+            v1::command::Kind::StringSetConditionalBatch(v1::StringSetConditionalBatch {
+                items: items
+                    .iter()
+                    .map(|item| v1::StringSetConditional {
+                        key: item.key.clone(),
+                        value: item.value.clone(),
+                        ttl_ms: item.ttl_ms,
+                        condition: sdk::string_set_condition_to_proto(item.condition) as i32,
+                        return_old: item.return_old,
+                        keep_ttl: item.keep_ttl,
+                    })
+                    .collect(),
+            })
+        }
         Command::StringIncrBy { key, increment } => {
             v1::command::Kind::StringIncrBy(v1::StringIncrBy {
                 key: key.clone(),
