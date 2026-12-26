@@ -35,11 +35,11 @@ fn shared_field_rows_keep_the_map_wire_shape_and_mutation_behavior() {
     let address = ElementEntry::from_parts(7, 11, 48, None, None);
     let replacement = ElementEntry::from_parts(8, 12, 49, None, None);
     let mut map = HashFieldMap::from_shared_fields(&shared, &mut pool, &address);
-    let encoded = rmp_serde::to_vec_named(&map).unwrap();
-    let plain: HashMap<String, ElementEntry> = rmp_serde::from_slice(&encoded).unwrap();
+    let encoded = crate::serde_pb::to_vec(&map).unwrap();
+    let plain: HashMap<String, ElementEntry> = crate::serde_pb::from_slice(&encoded).unwrap();
     assert_eq!(plain.len(), 3);
     assert!(plain.values().all(|held| held == &address));
-    let mut decoded: HashFieldMap = rmp_serde::from_slice(&encoded).unwrap();
+    let mut decoded: HashFieldMap = crate::serde_pb::from_slice(&encoded).unwrap();
     assert_eq!(decoded, map);
     for candidate in [&mut map, &mut decoded] {
         assert_eq!(candidate.insert(FieldName::from("a"), replacement.clone()), Some(address.clone()));

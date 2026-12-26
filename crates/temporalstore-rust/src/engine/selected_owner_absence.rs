@@ -150,6 +150,7 @@ pub(super) fn selected_buckets_without_logical_authority(
     for key in snapshot.seen.keys() { visit!(walk.key(key)); }
     for key in snapshot.buckets.keys() { visit!(walk.key(key)); }
     for key in snapshot.control_state_changes.keys() { visit!(walk.key(key)); }
+    for key in snapshot.control_state_distinct_dont_upgrade.keys() { visit!(walk.key(key)); }
     for key in snapshot.control_state_selection.keys() { visit!(walk.key(key)); }
 
     for (domain, data) in &snapshot.side_tables {
@@ -478,6 +479,29 @@ mod tests {
     }
 
     #[test]
+    fn distinct_retention_pin_is_owner_authority_without_a_member() {
+        let (_dir, engine) = engine();
+        let mut pin_only = capture(&engine);
+        let key = key_at("control_state:cpc:pin", 7);
+        run(&engine, Command::ControlStateChangeAdd {
+            key: key.clone(), timestamp_ms: 1, value: b"distinct".to_vec(),
+            precision_ms: None, ttl_ms: None, uuid: None, values: Vec::new(),
+            dont_upgrade: Some(true),
+        });
+        // Isolate the real policy change from the member recorded by the same command.
+        pin_only.control_state_distinct_dont_upgrade =
+            capture(&engine).control_state_distinct_dont_upgrade;
+        assert_eq!(
+            pin_only.control_state_distinct_dont_upgrade.get(key.as_str()),
+            Some(&true),
+        );
+        assert_eq!(
+            selected_buckets_without_logical_authority(&pin_only, &BTreeSet::from([7, 13])),
+            BTreeSet::from([13]),
+        );
+    }
+
+    #[test]
     fn capture_schema_changes_require_an_explicit_authority_review() {
         fn fields<'a>(source: &'a str, name: &str) -> BTreeSet<&'a str> {
             let marker = format!("struct {name} {{");
@@ -491,6 +515,7 @@ mod tests {
         let shard = "index_format_version wal_resident_blocks buckets_pending_flag_refresh
             live_user_bytes live_objects_with_logical_size durable_items dumped_log_frontier expiry_by_bucket
             expiry_scan_positions side_tables seen buckets object_block_layouts control_state_changes
+            control_state_distinct_dont_upgrade
             control_state_selection rollups control_coalesce_persist control_state_max_size
             control_distinct_sketch set_listing_from_map feature_max_age_ms context_event_timeline
             context_dirty_index bucket_index applied_wal_sequence file_restore_frontier
