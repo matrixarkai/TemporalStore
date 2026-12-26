@@ -227,7 +227,10 @@ pub(super) fn plan_cell_merge(
                     continue;
                 };
                 if let Ok(super::sample_tail::TailPlan::Tail { write, memo }) =
-                    super::sample_tail::plan_tail_write(&base, tails.and_then(|t| t.tail(stamp)), &point.value)
+                    super::sample_tail::plan_tail_write_known(
+                        &base, tails.and_then(|t| t.tail(stamp)), &point.value,
+                        Some((head, &stored.header)),
+                    )
                 {
                     created += write.created as u64;
                     folded += write.merged as u64;
