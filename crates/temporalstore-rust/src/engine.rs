@@ -3064,6 +3064,7 @@ impl TemporalEngine {
                 // share their record key: building each from scratch spent three allocations a
                 // field, two of them spelling the same slab name again.
                 let mut block_keys = BlockKeys::new();
+                let mut local_slab = None;
                 let mut entries = Vec::with_capacity(fields.len());
                 for (field, address) in &fields {
                     let cache_key = block_keys.key(request.shard_id, address, Some(routing_bucket));
@@ -3074,6 +3075,7 @@ impl TemporalEngine {
                         address,
                         BlockIdentity::of(request.shard_id, "hash", key, Some(&field[..])),
                         cache_key,
+                        &mut local_slab,
                     )?;
                     entries.push((field.to_string(), value));
                 }
@@ -10701,10 +10703,7 @@ fn read_block_bytes(
         identity,
         routing_bucket,
     )?;
-    let Some(element_name) = identity.element_name() else {
-        return Some(bytes);
-    };
-    select_container_value(&bytes, element_name)
+    select_owned_block_value(bytes, identity)
 }
 
 /// One element's value, for a caller that reads many elements and built their block keys itself
@@ -10723,6 +10722,7 @@ fn read_block_value_keyed(
     address: &ElementEntry,
     identity: BlockIdentity<'_>,
     cache_key: CacheKey,
+    local_slab: &mut Option<crate::block_store::SlabReadAuthority>,
 ) -> Option<Vec<u8>> {
     let cached = crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::CacheRead, || {
         cache.get_shared(&cache_key)
@@ -10733,7 +10733,7 @@ fn read_block_value_keyed(
         };
         return select_container_value(&frame, element_name);
     }
-    read_block_bytes_after_cache_miss(cache, block_store, shard_id, address, identity, cache_key)
+    read_block_bytes_after_cache_miss(cache, block_store, shard_id, address, identity, cache_key, local_slab)
 }
 
 fn read_block_bytes_after_cache_miss(
@@ -10743,7 +10743,23 @@ fn read_block_bytes_after_cache_miss(
     address: &ElementEntry,
     identity: BlockIdentity<'_>,
     cache_key: CacheKey,
+    local_slab: &mut Option<crate::block_store::SlabReadAuthority>,
 ) -> Option<Vec<u8>> {
+    if !refills_engine_cache(address) {
+        if let Some(element_name) = identity.element_name() {
+            let project = |frame: &[u8]| select_container_value(frame, element_name);
+            shard_write_guard::note_block_read();
+            let result = block_store.read_block_projected(shard_id, address, project, local_slab);
+            if result.is_err() {
+                *local_slab = None;
+            }
+            return finish_physical_block_read_with(
+                block_store, shard_id, address, identity, result,
+                |bytes| select_owned_block_value(bytes, identity),
+            ).flatten();
+        }
+    }
+    *local_slab = None;
     let bytes = read_block_frame_bytes_after_cache_miss(
         cache,
         block_store,
@@ -10752,10 +10768,7 @@ fn read_block_bytes_after_cache_miss(
         identity,
         cache_key,
     )?;
-    let Some(element_name) = identity.element_name() else {
-        return Some(bytes);
-    };
-    select_container_value(&bytes, element_name)
+    select_owned_block_value(bytes, identity)
 }
 
 /// Builds the physical block key for a run of reads, sharing the record key between blocks of one
@@ -10861,7 +10874,7 @@ fn read_block_key(
 /// Keeping this separate from the storage funnel lets a multi-field projection retain one packed
 /// frame and select several values without repeating the cache lookup or block read.
 fn select_container_value(bytes: &[u8], element_name: &str) -> Option<Vec<u8>> {
-    match container_blocks::select_container_element(&bytes, element_name) {
+    match container_blocks::select_container_element(bytes, element_name) {
         container_blocks::ContainerElementRead::NotFramed => Some(bytes.to_vec()),
         container_blocks::ContainerElementRead::Found(value) => Some(value),
         // A BLOCK THAT STATES THE REMOVAL HAS NO VALUE TO HAND BACK, and this funnel's contract is a
@@ -11098,6 +11111,15 @@ fn read_blocks_shared<T>(
             decode(select_block_value_slice(&frame, read.identity)?)
         })
         .collect()
+}
+
+fn select_owned_block_value(bytes: Vec<u8>, identity: BlockIdentity<'_>) -> Option<Vec<u8>> {
+    let selected = select_block_value_slice(&bytes, identity)?;
+    if std::ptr::eq(selected, bytes.as_slice()) {
+        Some(bytes)
+    } else {
+        Some(selected.to_vec())
+    }
 }
 
 fn select_shared_block_value(
