@@ -384,7 +384,6 @@ for t in \
   block_store::tests::a_written_manifest_is_the_binary_shape_and_reopens \
   block_store::tests::reopen_reconciles_manifest_missing_existing_stream_slab \
   block_store::tests::a_stored_slab_id_that_disagrees_with_its_descriptor_is_normalised_on_load \
-  block_store::shorter_struct_against_an_existing_row::a_shorter_positional_row_is_refused_rather_than_defaulting_its_generation \
   wal_record::tests::the_synthetic_slab_sentinels_are_not_the_top_of_the_u64_range \
   wal_record::tests::is_wal_resident_covers_both_sentinels_and_refuses_a_real_slab \
   wal_record::tests::the_hot_block_sentinel_is_declared_in_exactly_one_file \

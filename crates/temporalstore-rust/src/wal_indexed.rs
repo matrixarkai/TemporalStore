@@ -16,6 +16,8 @@ const PACKED_INDEX_MAGIC: &[u8; 4] = b"TSI2";
 const GROUP_BYTES: usize = 4096;
 const MAX_DIRECTORY_BYTES: usize = 512 * 1024;
 const CACHE_BYTES: usize = 4 * 1024 * 1024;
+// A full 16 MiB KV upload also carries protobuf command and block metadata.
+const MAX_PACKED_DECODED_BYTES: usize = MAX_REUSED_INFLATE_BYTES + 64 * 1024;
 
 #[derive(Clone, PartialEq, Message)]
 struct Frame {
@@ -316,7 +318,15 @@ pub(super) fn encode_packed(
     parts: &RecordParts<'_>,
     out: &mut Vec<u8>,
 ) -> Result<Option<usize>, String> {
-    if parts.len > MAX_REUSED_INFLATE_BYTES || record.staged_blocks.len() < 2 {
+    static FULL_BATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let limit = if crate::env_flag::startup_value(&FULL_BATCH, || {
+        crate::env_flag::env_bool("TS_WAL_PACKED_BF16_FULL_BATCH", false)
+    }) {
+        MAX_PACKED_DECODED_BYTES
+    } else {
+        MAX_REUSED_INFLATE_BYTES
+    };
+    if parts.len > limit || record.staged_blocks.len() < 2 {
         return Ok(None);
     }
     let Some(bases) = record.staged_blocks.iter().map(|block| {
@@ -341,6 +351,16 @@ fn encode_packed_values(
     // to 25 bytes per frame and 20 per block including their message envelopes.
     let directory_headroom = 64 + blocks * 48;
     let frames_at = crate::log_framing::MAX_BINARY_HEADER_BYTES + 1 + directory_headroom;
+    // A cold buffer otherwise grows once per few blocks and can move the
+    // packed prefix each time. The worst-case packed value is five bytes
+    // per pair of words. Keep the existing per-block capacity check for
+    // the encoded header and for outliers.
+    if parts.len >= 8 * 1024 * 1024 {
+        let capacity = frames_at + parts.len + parts.len / 4;
+        if out.capacity() < capacity {
+            out.reserve_exact(capacity - out.len());
+        }
+    }
     out.resize(frames_at, 0);
     let mut directory = Directory {
         version: 2,
@@ -431,7 +451,7 @@ pub(super) fn decode_packed_record(bytes: &[u8]) -> Option<Result<Vec<u8>, Strin
     Some((|| {
         let directory = parse(bytes).ok_or("invalid packed WAL directory")?;
         let total: u64 = directory.frames.iter().map(|frame| u64::from(frame.decoded)).sum();
-        if total > MAX_REUSED_INFLATE_BYTES as u64 {
+        if total > MAX_PACKED_DECODED_BYTES as u64 {
             return Err("packed WAL decoded size is out of bounds".into());
         }
         let size = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
@@ -702,8 +722,13 @@ pub(crate) fn read<R: Read + Seek>(
                     frame.encoded as usize,
                 );
             }
+            let decoded_limit = if directory.version == 2 {
+                MAX_PACKED_DECODED_BYTES
+            } else {
+                MAX_REUSED_INFLATE_BYTES
+            };
             if end != payload_len
-                || inflated > MAX_REUSED_INFLATE_BYTES as u64
+                || inflated > decoded_limit as u64
                 || combined != checksum
             {
                 return Err(invalid("indexed WAL checksum or length mismatch"));

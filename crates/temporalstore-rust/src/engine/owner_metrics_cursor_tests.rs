@@ -198,7 +198,7 @@ fn borrowed_barrier_names_keep_the_owned_string_wire_and_decode_independently() 
         ("barrier_beta".to_owned(), 0)].into_iter().collect();
     assert!(report.durability_barriers.keys().all(|key| matches!(key, Cow::Borrowed(_))));
     assert_eq!(serde_json::to_vec(&report.durability_barriers).unwrap(), serde_json::to_vec(&owned).unwrap());
-    assert_eq!(rmp_serde::to_vec_named(&report.durability_barriers).unwrap(), rmp_serde::to_vec_named(&owned).unwrap());
+    assert_eq!(crate::serde_pb::to_vec(&report.durability_barriers).unwrap(), crate::serde_pb::to_vec(&owned).unwrap());
     let wire = serde_json::to_string(&report).unwrap();
     let decoded: crate::data_node::StorageMetricsReapReport = serde_json::from_str(&wire).unwrap();
     drop(wire);

@@ -1818,7 +1818,7 @@ mod checkpoint_identity_tests {
         let old = BucketMapAt { buckets: &index.bucket_map, keys: &full };
         let new = BucketMapAt { buckets: &index.bucket_map, keys: &encoding };
         assert_eq!(serde_json::to_vec(&new).unwrap(), serde_json::to_vec(&old).unwrap());
-        assert_eq!(rmp_serde::to_vec_named(&new).unwrap(), rmp_serde::to_vec_named(&old).unwrap());
+        assert_eq!(crate::serde_pb::to_vec(&new).unwrap(), crate::serde_pb::to_vec(&old).unwrap());
     }
 
     #[test]
@@ -1861,9 +1861,9 @@ mod checkpoint_identity_tests {
                     node.tombstone_elements = TombstoneElements::default();
                 }
             }
-            assert!(rmp_serde::to_vec_named(&index).is_err());
+            assert!(crate::serde_pb::to_vec(&index).is_err());
             let keys = index.block_identities();
-            assert!(rmp_serde::to_vec_named(&BucketMapAt {
+            assert!(crate::serde_pb::to_vec(&BucketMapAt {
                 buckets: &index.bucket_map, keys: &keys,
             }).is_err());
         }

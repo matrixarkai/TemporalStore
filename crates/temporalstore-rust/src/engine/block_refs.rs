@@ -344,9 +344,9 @@ mod tests {
             let refs = BlockRefs::from(expected.clone());
             let json = serde_json::to_vec(&expected).unwrap();
             assert_eq!(serde_json::to_vec(&refs).unwrap(), json);
-            let binary = rmp_serde::to_vec_named(&expected).unwrap();
-            assert_eq!(rmp_serde::to_vec_named(&refs).unwrap(), binary);
-            let loaded: BlockRefs = rmp_serde::from_slice(&binary).unwrap();
+            let binary = crate::serde_pb::to_vec(&expected).unwrap();
+            assert_eq!(crate::serde_pb::to_vec(&refs).unwrap(), binary);
+            let loaded: BlockRefs = crate::serde_pb::from_slice(&binary).unwrap();
             assert_eq!(loaded, refs);
             assert_eq!(Vec::from(loaded.clone()), expected);
             assert_eq!(serde_json::from_slice::<BlockRefs>(&json).unwrap(), loaded);
@@ -356,10 +356,10 @@ mod tests {
     #[test]
     fn legacy_noncanonical_sequences_are_not_silently_sorted_or_deduplicated() {
         let values: Vec<_> = (0..1024).rev().map(|key| row(key % 512)).collect();
-        let encoded = rmp_serde::to_vec_named(&values).unwrap();
-        let refs: BlockRefs = rmp_serde::from_slice(&encoded).unwrap();
+        let encoded = crate::serde_pb::to_vec(&values).unwrap();
+        let refs: BlockRefs = crate::serde_pb::from_slice(&encoded).unwrap();
         assert!(matches!(refs, BlockRefs::Many(_)));
-        assert_eq!(rmp_serde::to_vec_named(&refs).unwrap(), encoded);
+        assert_eq!(crate::serde_pb::to_vec(&refs).unwrap(), encoded);
         assert_eq!(Vec::from(refs), values);
     }
 
