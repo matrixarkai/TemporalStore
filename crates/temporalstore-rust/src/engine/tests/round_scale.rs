@@ -140,8 +140,8 @@ use crate::engine::reports::StorageManagerCycleRequest;
 /// exactly one pass: measured 22,000 entries over 2,000
 /// records = 11x. The two older tables above state 12 for the tree before that change.
 // A detailed apply shares its lifecycle listing; recovery coverage uses maintained dirty nodes.
-// Each removes one pass. The two-size census below checks their combined work.
-const WALKS_PER_ROUND: u64 = 9;
+// The current two-size census measures four full walks at both sizes.
+const WALKS_PER_ROUND: u64 = 4;
 
 /// The same, once the dirty set has drained.
 ///
@@ -159,9 +159,9 @@ const WALKS_PER_ROUND: u64 = 9;
 /// the same as the steady round, so the manifest no longer makes an idle shard dearer.
 /// 12 -> 11 FOR THE SAME REASON AS `WALKS_PER_ROUND`, and it was measured: the idle round also loses one pass.
 // The idle census checks the same pair of removed passes after the dirty set drains.
-// With an empty dirty set, the census records 16,000 entries for 2,000 records.
+// With an empty dirty set, the census records 4,000 entries for 2,000 records.
 // Compare raw entries below so a partial extra walk is not hidden by division.
-const WALKS_PER_IDLE_ROUND: u64 = 8;
+const WALKS_PER_IDLE_ROUND: u64 = 2;
 
 fn round_engine(dir: &std::path::Path) -> TemporalEngine {
     let engine = TemporalEngine::with_local_dirs(
