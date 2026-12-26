@@ -499,42 +499,80 @@ pub(super) fn decode_string_range(
         }
         BlockRecordCompression::Zstd => {
             let frame = &stored[4..]; // The header parser validated the size prefix.
-            let decompress_error = |error| {
-                corrupt_block_envelope(address, format!("zstd decompression failed: {error}"))
-            };
-            let mut decoder = zstd::stream::read::Decoder::with_buffer(frame).map_err(decompress_error)?;
-            let mut chunk = [0u8; 8192];
-            let mut position = 0usize;
-            let mut crc = 0;
-            let mut range = Vec::new();
-            loop {
-                let read = decoder.read(&mut chunk).map_err(decompress_error)?;
-                if read == 0 {
-                    break;
-                }
-                let next = position.saturating_add(read);
-                if next > header.payload_len {
-                    return Err(corrupt_block_envelope(address, "decompressed length exceeds the record header"));
-                }
-                crc = crate::checksum::crc32c_update(crc, &chunk[..read]);
-                let overlap_start = from.max(position);
-                let overlap_end = to.min(next);
-                if overlap_start < overlap_end {
-                    range.extend_from_slice(&chunk[overlap_start - position..overlap_end - position]);
-                }
-                position = next;
+            match header.payload_len {
+                0..=8192 => bulk_string_range::<8192>(frame, &header, address, from..to)?,
+                8193..=65536 => bulk_string_range::<65536>(frame, &header, address, from..to)?,
+                _ => stream_string_range(frame, &header, address, from..to)?,
             }
-            if position != header.payload_len {
-                return Err(corrupt_block_envelope(address, "decompressed length differs from the record header"));
-            }
-            verify_block_record_crc(crc, &header.checksum, address)?;
-            range
         }
     };
     Ok(DecodedBlockRecord {
         payload,
         logical_len: header.payload_len,
         compression: header.compression,
+    })
+}
+
+// Keep the stack scratch out of the common cache-hit and uncompressed frames.
+#[inline(never)]
+fn bulk_string_range<const N: usize>(
+    frame: &[u8],
+    header: &BlockRecordHeader,
+    address: &ElementEntry,
+    range: std::ops::Range<usize>,
+) -> Result<Vec<u8>, BlockStoreError> {
+    let mut scratch = [0; N];
+    let written = ZSTD_DECOMPRESSOR.with(|decompressor| {
+        decompressor.borrow_mut().decompress_to_buffer(frame, &mut scratch[..header.payload_len])
+    }).map_err(|err| corrupt_block_envelope(address, format!("zstd decompression failed: {err}")))?;
+    if written != header.payload_len {
+        return Err(corrupt_block_envelope(address, "decompressed length differs from the record header"));
+    }
+    verify_block_record_checksum(&scratch[..written], &header.checksum, address)?;
+    Ok(scratch[range].to_vec())
+}
+
+#[inline(never)]
+fn stream_string_range(
+    frame: &[u8],
+    header: &BlockRecordHeader,
+    address: &ElementEntry,
+    range: std::ops::Range<usize>,
+) -> Result<Vec<u8>, BlockStoreError> {
+    ZSTD_RANGE_DECODER.with(|context| {
+        let mut context = context.borrow_mut();
+        context.reset(zstd::zstd_safe::ResetDirective::SessionOnly).map_err(|err| {
+            corrupt_block_envelope(address, zstd::zstd_safe::get_error_name(err))
+        })?;
+        let mut decoder = zstd::stream::read::Decoder::with_context(frame, &mut context);
+        let mut chunk = [0u8; 65536];
+        let mut position = 0usize;
+        let mut crc = 0;
+        let mut payload = Vec::new();
+        loop {
+            let read = decoder.read(&mut chunk).map_err(|err| {
+                corrupt_block_envelope(address, format!("zstd decompression failed: {err}"))
+            })?;
+            if read == 0 {
+                break;
+            }
+            let next = position.saturating_add(read);
+            if next > header.payload_len {
+                return Err(corrupt_block_envelope(address, "decompressed length exceeds the record header"));
+            }
+            crc = crate::checksum::crc32c_update(crc, &chunk[..read]);
+            let overlap_start = range.start.max(position);
+            let overlap_end = range.end.min(next);
+            if overlap_start < overlap_end {
+                payload.extend_from_slice(&chunk[overlap_start - position..overlap_end - position]);
+            }
+            position = next;
+        }
+        if position != header.payload_len {
+            return Err(corrupt_block_envelope(address, "decompressed length differs from the record header"));
+        }
+        verify_block_record_crc(crc, &header.checksum, address)?;
+        Ok(payload)
     })
 }
 
@@ -727,6 +765,9 @@ thread_local! {
         std::cell::RefCell::new(
             zstd::bulk::Decompressor::new().expect("zstd decompressor construction"),
         );
+
+    static ZSTD_RANGE_DECODER: std::cell::RefCell<zstd::zstd_safe::DCtx<'static>> =
+        std::cell::RefCell::new(zstd::zstd_safe::DCtx::create());
 
     /// The write-side mirror. Level is set per call, so the level chosen here is only a starting
     /// point and never the one a record is actually compressed at.
@@ -1415,23 +1456,26 @@ mod block_record_format_tests {
 
     #[test]
     fn compressed_string_range_checks_bytes_after_the_slice() {
-        let mut payload = vec![b'x'; 32 * 1024];
-        let first = encode_block_record(&payload, 9, None, None, BlockStoreOptions::default())
-            .expect("encode");
-        assert_eq!(first.compression, BlockRecordCompression::Zstd);
-        let range = decode_string_range(&first.bytes, &address(), -8200, -8185).expect("range");
-        assert_eq!(range.payload, vec![b'x'; 16]);
+        for len in [4 * 1024, 32 * 1024, 128 * 1024] {
+            let mut payload = vec![b'x'; len];
+            let first = encode_block_record(&payload, 9, None, None, BlockStoreOptions::default())
+                .expect("encode");
+            assert_eq!(first.compression, BlockRecordCompression::Zstd);
+            let start = -(len as i64 / 2) - 8;
+            let range = decode_string_range(&first.bytes, &address(), start, start + 15).expect("range");
+            assert_eq!(range.payload, vec![b'x'; 16]);
 
-        *payload.last_mut().unwrap() = b'y';
-        let mut changed = encode_block_record(&payload, 9, None, None, BlockStoreOptions::default())
-            .expect("encode changed payload");
-        assert_eq!(changed.compression, BlockRecordCompression::Zstd);
-        let checksum = BLOCK_RECORD_CHECKSUM_OFFSET
-            ..BLOCK_RECORD_CHECKSUM_OFFSET + BLOCK_RECORD_CHECKSUM_LEN;
-        changed.bytes[checksum.clone()].copy_from_slice(&first.bytes[checksum]);
-        let error = decode_string_range(&changed.bytes, &address(), 0, 15)
-            .expect_err("a checksum mismatch beyond the selected range must fail");
-        assert!(matches!(error, BlockStoreError::ChecksumMismatch { .. }));
+            *payload.last_mut().unwrap() = b'y';
+            let mut changed = encode_block_record(&payload, 9, None, None, BlockStoreOptions::default())
+                .expect("encode changed payload");
+            assert_eq!(changed.compression, BlockRecordCompression::Zstd);
+            let checksum = BLOCK_RECORD_CHECKSUM_OFFSET
+                ..BLOCK_RECORD_CHECKSUM_OFFSET + BLOCK_RECORD_CHECKSUM_LEN;
+            changed.bytes[checksum.clone()].copy_from_slice(&first.bytes[checksum]);
+            let error = decode_string_range(&changed.bytes, &address(), 0, 15)
+                .expect_err("a checksum mismatch beyond the selected range must fail");
+            assert!(matches!(error, BlockStoreError::ChecksumMismatch { .. }));
+        }
     }
 
     /// THE RECORD HEADER CARRIES NEITHER IDENTITY IT IS HANDED, and that is what makes one of the
