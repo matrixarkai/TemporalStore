@@ -186,14 +186,12 @@ class TemporalStoreL2Adapter(L2AdapterInterface):
             self._data = TemporalStoreClient(
                 host=data.hostname, port=data.port or 80,
                 shard_id=config.shard_id, timeout_seconds=config.timeout_seconds,
-                require_binary_batch=config.storage_backend == "kv",
             )
             self._lookup_data = self._data
             if lookup_timeout != config.timeout_seconds:
                 self._lookup_data = TemporalStoreClient(
                     host=data.hostname, port=data.port or 80,
                     shard_id=config.shard_id, timeout_seconds=lookup_timeout,
-                    require_binary_batch=config.storage_backend == "kv",
                 )
             if config.storage_backend == "kv":
                 self._values = ValueBackend(self._data, self._lookup_data, config.ttl_seconds)
