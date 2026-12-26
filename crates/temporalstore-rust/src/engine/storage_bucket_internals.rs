@@ -3018,22 +3018,28 @@ fn visit_bucket_index_live_block_entries(shard: &ShardState, mut visit: impl FnM
     // wrong bucket.
     if !shard.bucket_index.released_buckets.is_empty() {
         let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
-        for mut entry in collect_model_live_block_entries(shard) {
-            let routing_bucket = block_routing_bucket(
-                &entry.object_key,
-                start_routing_bucket,
-                end_routing_bucket,
-            );
-            if shard.bucket_index.released_buckets.contains(&routing_bucket) {
-                // The filing is known exactly here too, and a supplemented entry must not read as
-                // "not filed": the five readers downstream would then fall back to a hash over the
-                // WHOLE keyspace and name a bucket a narrow shard does not hold.
-                entry.filed_routing_bucket = routing_bucket;
-                entry.filing_is_known = true;
+        let routing_bucket_for = |key: &str| {
+            block_routing_bucket(key, start_routing_bucket, end_routing_bucket)
+        };
+        visit_model_live_blocks(
+            shard,
+            ModelWalkTally::WholeShardEntries,
+            |key, _| shard.bucket_index.released_buckets.contains(&routing_bucket_for(key)),
+            |kind, key, element_name, address| {
+                // Filter before building owned entries. The shard range also determines
+                // the filing, including for a narrow shard and retained inline pages.
+                let routing_bucket = routing_bucket_for(key.as_str());
+                let mut entry = live_block_entry_filed(
+                    key.to_handle(),
+                    kind.as_str(),
+                    element_name.map(str::to_string),
+                    address.clone(),
+                    routing_bucket,
+                );
                 restore_retained_inline_page_state(shard, &mut entry);
                 visit(entry);
-            }
-        }
+            },
+        );
     }
 }
 
