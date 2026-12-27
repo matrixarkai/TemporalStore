@@ -5332,13 +5332,18 @@ pub(super) fn wal_floor_of_index_image(snapshot: &ShardState) -> Option<u64> {
         .bucket_map
         .values()
         .any(|bucket| {
+            if bucket.has_no_wal_addresses() {
+                return false;
+            }
+            let mut saw_wal_address = false;
             let mut portable_rows = None;
-            bucket.block_index.values().any(|block| {
+            let needs_wal = bucket.block_index.values().any(|block| {
                 visited += 1;
                 let slab = block.address.block_slab_id();
                 if !crate::wal_record::is_wal_resident(slab) {
                     return false;
                 }
+                saw_wal_address = true;
                 if !block.deleted() || slab != super::HOT_BLOCK_SLAB_ID {
                     return true;
                 }
@@ -5359,7 +5364,11 @@ pub(super) fn wal_floor_of_index_image(snapshot: &ShardState) -> Option<u64> {
                         snapshot, row, block.model_id().as_str(), &block.address,
                     )
                 })
-            })
+            });
+            if !saw_wal_address {
+                bucket.remember_no_wal_addresses();
+            }
+            needs_wal
         });
     storage_bucket_internals::note_bucket_block_visits(visited);
     let needs_wal = indexed_wal || {
@@ -5409,6 +5418,43 @@ mod capped_capture_tests {
         });
         assert!(response.status.ok, "load shard 1: {:?}", response.status);
         engine
+    }
+
+    #[test]
+    fn wal_floor_observes_an_indexed_wal_block_after_a_cached_absence() {
+        let _on = crate::engine::value_once_in_test(true);
+        let root = tempfile::tempdir().unwrap();
+        let engine = open(root.path());
+        assert!(
+            engine.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringSet {
+                    key: "only-in-the-log".into(),
+                    value: b"value".to_vec(),
+                },
+            }).status.ok
+        );
+
+        // Use only the bucket index so model refs cannot mask a stale bucket cache.
+        let mut live = super::ShardState::default();
+        live.bucket_index.bucket_map = engine.shards.with_state(1, |owner| {
+            owner.unwrap().bucket_index.bucket_map.clone()
+        });
+        let bucket = live.bucket_index.bucket_map.iter().find_map(|(id, node)| {
+            node.block_index.values()
+                .any(|block| crate::wal_record::is_wal_resident(block.address.block_slab_id()))
+                .then_some(*id)
+        }).expect("the fixture must have an indexed WAL address");
+        let mut node = live.bucket_index.bucket_map.get_mut(&bucket).unwrap();
+        let blocks = std::mem::take(&mut node.block_index);
+        drop(node);
+        assert_eq!(super::wal_floor_of_index_image(&live), None);
+        assert!(live.bucket_index.bucket_map.get(&bucket).unwrap().has_no_wal_addresses());
+        let captured = live.clone();
+
+        live.bucket_index.bucket_map.get_mut(&bucket).unwrap().block_index = blocks;
+        assert_eq!(super::wal_floor_of_index_image(&live), Some(0));
+        assert_eq!(super::wal_floor_of_index_image(&captured), None);
     }
 
     fn write(engine: &TemporalEngine, prefix: &str, count: usize) {
