@@ -753,12 +753,14 @@ pub(super) fn retirement_tally_in_test() -> RetirementTally {
     TALLY_IN_TEST.with(|cell| cell.get())
 }
 
+type RetirementOwnerIds = std::collections::HashSet<u64, ahash::RandomState>;
+
 /// Restrict work by the captured owner inventory, never by a newly computed key route.
 fn selected_retirement_objects(
     snapshot: &ShardState,
     selected: &BTreeSet<u32>,
-) -> std::collections::HashSet<u64> {
-    let mut objects = std::collections::HashSet::new();
+) -> RetirementOwnerIds {
+    let mut objects = RetirementOwnerIds::default();
     for bucket in selected {
         if let Some(node) = snapshot.bucket_index.bucket_map.get(bucket) {
             objects.extend(node.object_index.iter().copied());
@@ -796,7 +798,7 @@ impl TemporalEngine {
         snapshot: &mut ShardState,
         mut retained_objects: std::collections::HashSet<u64>,
         described_wal_blocks: usize,
-        selected_objects: Option<&std::collections::HashSet<u64>>,
+        selected_objects: Option<&RetirementOwnerIds>,
     ) -> Vec<block_in_wal::RegistrationRetirement> {
         // Every retirement must match a placement in this captured image.
         if snapshot.wal_resident_blocks.is_empty()
