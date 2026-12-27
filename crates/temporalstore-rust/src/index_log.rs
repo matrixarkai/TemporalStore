@@ -4602,7 +4602,7 @@ impl LocalIndexLogStore {
     ///   `start` leaves none.
     ///
     /// Only the piece being WRITTEN has no numbers in its name, so only that one is opened. It is
-    /// at most the rolling threshold (64 KiB shipped), whatever the log has grown to, which is
+    /// bounded by the rollover threshold regardless of the total log size, which is
     /// what makes this cost the number of PIECES rather than the number of records.
     ///
     /// THE ONE SHAPE THIS DOES NOT BOUND, said plainly rather than left to be discovered: a log
@@ -6441,21 +6441,10 @@ fn last_sequence_at(root: &Path, shard_id: ShardId) -> Result<u64, IndexLogError
 /// what it retains. In pieces the removal is an unlink: a stat and a `remove_file`, whatever the
 /// piece holds, and nothing is read or copied.
 ///
-/// Shared roots default to 32 KiB to reduce MatrixObject metadata write amplification. The local default is 64 KiB. Index
-/// GC fires at `DEFAULT_INDEX_GC_INDEX_LOG_BYTES_THRESHOLD`, 768 KiB, and only when at least 40%
-/// of the records are removable -- so the log a round actually meets is about 768 KiB with a
-/// removable prefix of about 300 KiB. A round can only unlink pieces that lie WHOLLY inside that
-/// prefix, so the piece size is the granularity of reclaim:
-///
-/// | piece | pieces in 768 KiB | unlinked from a 40% prefix |
-/// |---|---|---|
-/// | 256 KiB (the write-ahead log's) | 3 | 1 -- a third of the log |
-/// | 64 KiB | 12 | 4 -- 87% of what is removable |
-/// | 8 KiB | 96 | 38 -- 99%, and 96 names per shard |
-///
-/// 64 KiB is where the granularity stops being the limit and the file count has not yet started
-/// to be one. The write-ahead log's 256 KiB is larger because it is pinned to its preallocation
-/// chunk, which this log does not have.
+/// Shared roots use 32 KiB segments. Local roots use 256 KiB to reduce
+/// segment publication and directory syncs during dumps. Reclaim unlinks
+/// wholly covered segments, so larger segments can retain more of a partial
+/// prefix and raise the amount of active data a sweep decodes.
 fn index_log_segment_bytes(root: &Path) -> u64 {
     if let Some(threshold) = INDEX_SEGMENT_BYTES_OVERRIDE.with(|value| value.get()) {
         return threshold;
@@ -6476,7 +6465,7 @@ fn index_log_segment_bytes(root: &Path) -> u64 {
 }
 
 /// Rolling threshold when nothing sets one. See [`index_log_segment_bytes`].
-pub const DEFAULT_INDEX_LOG_SEGMENT_BYTES: u64 = 64 * 1024;
+pub const DEFAULT_INDEX_LOG_SEGMENT_BYTES: u64 = 256 * 1024;
 
 /// The per-round entry budget the post-dump sweep applies: NONE, deliberately.
 ///
@@ -9397,13 +9386,13 @@ mod tests {
     /// legacy one the sweep exists to reclaim.
     #[test]
     fn how_many_sealed_pieces_name_anchor_zero() {
-        // Enough records that both shapes roll several times at the 64 KiB default -- a shape
+        // Enough records that both shapes roll several times at 64 KiB. A shape
         // that seals no piece measures nothing, which the floor below enforces rather than
         // prints.
         const RECORDS: usize = 6_000;
         let mut reported = 0usize;
         for (label, anchored) in [("anchored deltas", true), ("whole-index records", false)] {
-            let _rolling = roll_at(DEFAULT_INDEX_LOG_SEGMENT_BYTES);
+            let _rolling = roll_at(64 * 1024);
             let dir = tempfile::tempdir().unwrap();
             let store = LocalIndexLogStore::new(dir.path());
             for value in 0..RECORDS {
@@ -9462,13 +9451,13 @@ mod tests {
 
     /// What it costs to DECIDE a piece by reading it, at the size pieces actually reach.
     ///
-    /// Three routes to the same decision, measured on 64 KiB pieces -- the rolling default:
+    /// Three routes to the same decision, measured on 64 KiB pieces:
     /// the name alone (a `stat`), a framing walk that counts records without parsing any of
     /// them, and a full decode of every payload. The framing walk is what an exact dropped-record
     /// count would cost; the full decode is what deciding reflectedness by reading would cost.
     #[test]
     fn what_it_costs_to_decide_a_piece_by_reading_it() {
-        let _rolling = roll_at(DEFAULT_INDEX_LOG_SEGMENT_BYTES);
+        let _rolling = roll_at(64 * 1024);
         let dir = tempfile::tempdir().unwrap();
         let store = LocalIndexLogStore::new(dir.path());
         const RECORDS: usize = 20_000;
@@ -10646,7 +10635,7 @@ mod tests {
         );
         for (label, threshold) in [
             ("one file", 0u64),
-            ("64 KiB pieces", DEFAULT_INDEX_LOG_SEGMENT_BYTES),
+            ("default pieces", DEFAULT_INDEX_LOG_SEGMENT_BYTES),
         ] {
             for retained_percent in [10usize, 40, 60, 90, 99] {
                 let _rolling = roll_at(threshold);
