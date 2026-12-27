@@ -5124,7 +5124,7 @@ pub(super) fn visit_model_live_blocks(
     accept: impl Fn(&str, &ElementEntry) -> bool,
     emit: impl FnMut(ModelKind, KeyRef<'_>, Option<&str>, &ElementEntry),
 ) {
-    visit_model_live_blocks_inner::<true>(shard, tally, None, accept, emit);
+    visit_model_live_blocks_inner::<true, true>(shard, tally, None, accept, emit);
 }
 
 /// [`visit_model_live_blocks`] over the named objects only: each arm looks its kind's objects up by
@@ -5138,7 +5138,7 @@ pub(super) fn visit_model_live_blocks_of(
     accept: impl Fn(&str, &ElementEntry) -> bool,
     emit: impl FnMut(ModelKind, KeyRef<'_>, Option<&str>, &ElementEntry),
 ) {
-    visit_model_live_blocks_inner::<true>(shard, tally, Some(objects), accept, emit);
+    visit_model_live_blocks_inner::<true, true>(shard, tally, Some(objects), accept, emit);
 }
 
 /// Either a whole map's rows or the named objects' rows, as one iterator type.
@@ -5202,7 +5202,7 @@ pub(super) fn visit_model_retention_blocks(
     excluded_slab: u64,
     mut emit: impl FnMut(ModelKind, KeyRef<'_>, &ElementEntry),
 ) {
-    visit_model_live_blocks_inner::<false>(
+    visit_model_live_blocks_inner::<false, true>(
         shard,
         ModelWalkTally::WholeShardEntries,
         None,
@@ -5211,8 +5211,23 @@ pub(super) fn visit_model_retention_blocks(
     );
 }
 
+pub(super) fn model_rows_have_wal_address(shard: &ShardState) -> bool {
+    if shard.strings().has_wal_address() {
+        return true;
+    }
+    let mut found = false;
+    visit_model_live_blocks_inner::<false, false>(
+        shard,
+        ModelWalkTally::WholeShardEntries,
+        None,
+        |_, address| crate::wal_record::is_wal_resident(address.block_slab_id()),
+        |_, _, _, _| found = true,
+    );
+    found
+}
+
 #[track_caller]
-fn visit_model_live_blocks_inner<const DEDUP_BLOCKS: bool>(
+fn visit_model_live_blocks_inner<const DEDUP_BLOCKS: bool, const INCLUDE_STRINGS: bool>(
     shard: &ShardState,
     tally: ModelWalkTally,
     only: Option<&[crate::engine::state::ReleasedObject]>,
@@ -5348,7 +5363,7 @@ fn visit_model_live_blocks_inner<const DEDUP_BLOCKS: bool>(
         }
     }
 
-    fn arms<const DEDUP_BLOCKS: bool>(
+    fn arms<const DEDUP_BLOCKS: bool, const INCLUDE_STRINGS: bool>(
         shard: &ShardState,
         only: Option<&[crate::engine::state::ReleasedObject]>,
         accept: impl Fn(&str, &ElementEntry) -> bool,
@@ -5357,11 +5372,13 @@ fn visit_model_live_blocks_inner<const DEDUP_BLOCKS: bool>(
         // EVERY ARM READS ITS ROWS THROUGH `scoped_rows`: the whole map, or, for a walk scoped to
         // named objects, those objects' rows looked up by key. The arm bodies are the same either
         // way, so a scoped walk cannot come to disagree with the whole walk about what a row emits.
-        let strings = shard.strings();
-        for (key, slot) in scoped_rows(only, ModelKind::String, strings.iter(), |key| strings.get_key_value(key)) {
-            let address = slot.address();
-            if accept(key, &address) {
-                emit(ModelKind::String, KeyRef::Shared(key), None, &address);
+        if INCLUDE_STRINGS {
+            let strings = shard.strings();
+            for (key, slot) in scoped_rows(only, ModelKind::String, strings.iter(), |key| strings.get_key_value(key)) {
+                let address = slot.address();
+                if accept(key, &address) {
+                    emit(ModelKind::String, KeyRef::Shared(key), None, &address);
+                }
             }
         }
         // WHICH KINDS FILE A BLOCK-NAMED ENTRY, ASKED ONCE FOR THE WHOLE WALK.
@@ -5622,7 +5639,7 @@ fn visit_model_live_blocks_inner<const DEDUP_BLOCKS: bool>(
         accept(object_key, address)
     };
     let mut emitted = 0usize;
-    arms::<DEDUP_BLOCKS>(
+    arms::<DEDUP_BLOCKS, INCLUDE_STRINGS>(
         shard,
         only,
         counting_accept,

@@ -111,7 +111,7 @@ impl Iterator for ObjectRowsIntoIter {
                 let (_, owner) = owners.next()?;
                 *current = Some(match owner {
                     FiledStringOwner::One(key, slot) => OwnerRowsIntoIter::One(Some((key, slot)).into_iter()),
-                    FiledStringOwner::Many(rows) => OwnerRowsIntoIter::Many(std::sync::Arc::unwrap_or_clone(rows).into_iter()),
+                    FiledStringOwner::Many(rows) => OwnerRowsIntoIter::Many(std::sync::Arc::unwrap_or_clone(rows).into_rows().into_iter()),
                 });
             },
         }
@@ -159,6 +159,13 @@ impl Extend<(ModelKey, ObjectSlot)> for ObjectRows {
 }
 
 impl ObjectRows {
+    pub(super) fn has_wal_address(&self) -> bool {
+        match self {
+            Self::Flat(rows) => rows.values().any(super::filed_string_rows::slot_has_wal_address),
+            Self::String { rows, .. } => rows.has_wal_address(),
+        }
+    }
+
     /// Capture named rows without changing their filing or verification state.
     pub(super) fn capture_for_keys<'a>(&self, keys: impl IntoIterator<Item = &'a str>) -> Self {
         match self {
