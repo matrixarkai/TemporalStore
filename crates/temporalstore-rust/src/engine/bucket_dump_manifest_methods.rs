@@ -753,6 +753,37 @@ pub(super) fn retirement_tally_in_test() -> RetirementTally {
     TALLY_IN_TEST.with(|cell| cell.get())
 }
 
+/// Check every possible indexed WAL address against the count from the named rows.
+fn retirement_wal_coverage_matches(snapshot: &ShardState, mut remaining: usize) -> bool {
+    let buckets = &snapshot.bucket_index.bucket_map;
+    if buckets.is_empty() {
+        return false;
+    }
+    let mut visited = 0;
+    let no_excess = buckets.values().all(|bucket| {
+        if bucket.has_no_wal_addresses() {
+            return true;
+        }
+        let mut saw_wal = false;
+        for block in bucket.block_index.values() {
+            visited += 1;
+            if crate::wal_record::is_wal_resident(block.address.block_slab_id()) {
+                saw_wal = true;
+                if remaining == 0 {
+                    return false;
+                }
+                remaining -= 1;
+            }
+        }
+        if !saw_wal {
+            bucket.remember_no_wal_addresses();
+        }
+        true
+    });
+    storage_bucket_internals::note_bucket_block_visits(visited);
+    no_excess && remaining == 0
+}
+
 type RetirementOwnerIds = std::collections::HashSet<u64, ahash::RandomState>;
 
 /// Restrict work by the captured owner inventory, never by a newly computed key route.
@@ -873,17 +904,7 @@ impl TemporalEngine {
         }
         if !retirements.is_empty() {
             // A legacy or unnameable index is not proof that a frame is unused.
-            let mut visited = 0;
-            let indexed_wal_blocks = snapshot.bucket_index.bucket_map.values()
-                .flat_map(|bucket| bucket.block_index.values())
-                .filter(|block| {
-                    visited += 1;
-                    crate::wal_record::is_wal_resident(block.address.block_slab_id())
-                }).count();
-            storage_bucket_internals::note_bucket_block_visits(visited);
-            if snapshot.bucket_index.bucket_map.is_empty()
-                || indexed_wal_blocks != described_wal_blocks
-            {
+            if !retirement_wal_coverage_matches(snapshot, described_wal_blocks) {
                 retirements.clear();
             } else {
                 for retirement in &retirements {
@@ -4363,6 +4384,31 @@ mod selected_retirement_tests {
             assert!(response.status.ok);
             assert_eq!(response.response, CommandResponse::Bytes { value: Some(vec![index as u8; 64]) });
         }
+    }
+
+    #[test]
+    fn retirement_coverage_reuses_clean_nodes_and_detects_restored_wal_addresses() {
+        let _placement = super::super::value_once_in_test(true);
+        let root = tempfile::tempdir().unwrap();
+        let source = engine(root.path());
+        put(&source, &key_at(7), 42);
+        let mut snapshot = source.shards.with_state(1, |state| state.unwrap().clone_for_bucket_dump());
+        let bucket = snapshot.bucket_index.bucket_map.get(&7).expect("sample bucket");
+        let wal_count = bucket.block_index.values()
+            .filter(|block| crate::wal_record::is_wal_resident(block.address.block_slab_id()))
+            .count();
+        assert!(wal_count > 0);
+        assert!(retirement_wal_coverage_matches(&snapshot, wal_count));
+        assert!(!retirement_wal_coverage_matches(&snapshot, wal_count - 1));
+        assert!(!retirement_wal_coverage_matches(&snapshot, wal_count + 1));
+
+        let blocks = std::mem::take(&mut snapshot.bucket_index.bucket_map.get_mut(&7).unwrap().block_index);
+        assert!(retirement_wal_coverage_matches(&snapshot, 0));
+        assert!(snapshot.bucket_index.bucket_map.get(&7).unwrap().has_no_wal_addresses());
+        let cached = snapshot.clone_for_bucket_dump();
+        snapshot.bucket_index.bucket_map.get_mut(&7).unwrap().block_index = blocks;
+        assert!(!retirement_wal_coverage_matches(&snapshot, 0));
+        assert!(retirement_wal_coverage_matches(&cached, 0));
     }
 
     #[test]
