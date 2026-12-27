@@ -154,7 +154,7 @@ impl DumpBlockBarrier {
             .name("dump-block-sync".into())
             .spawn(move || {
                 let _slot = slot;
-                blocks.sync_durable_shard(shard_id)
+                blocks.sync_durable_shard_for_dump(shard_id)
             })
             .ok()
             .map(|worker| Self(Some(worker)))

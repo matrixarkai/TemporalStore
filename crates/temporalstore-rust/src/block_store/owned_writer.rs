@@ -467,16 +467,20 @@ fn sync_writer_directory(root: &Path) -> std::io::Result<()> {
 
 const CURSOR_LEN: usize = OWNED_SLAB_HEADER_LEN + 8 + 4;
 
-fn publish_cursor(root: &Path, owner: u64, id: u64, offset: u64) -> std::io::Result<()> {
+fn cursor_bytes(owner: u64, id: u64, offset: u64) -> [u8; CURSOR_LEN] {
     let mut bytes = [0; CURSOR_LEN];
     bytes[..OWNED_SLAB_HEADER_LEN].copy_from_slice(&encode_slab_owner(id, owner));
     bytes[OWNED_SLAB_HEADER_LEN..CURSOR_LEN - 4].copy_from_slice(&offset.to_le_bytes());
     let checksum = crate::checksum::crc32c(&bytes[..CURSOR_LEN - 4]);
     bytes[CURSOR_LEN - 4..].copy_from_slice(&checksum.to_le_bytes());
+    bytes
+}
+
+fn publish_cursor(root: &Path, owner: u64, id: u64, offset: u64) -> std::io::Result<()> {
     let cursor = cursor_path(root, owner);
     let temp = cursor.with_extension("tmp");
     let mut file = crate::served_storage::create(&temp)?;
-    file.write_all(&bytes)?;
+    file.write_all(&cursor_bytes(owner, id, offset))?;
     file.sync_all()?;
     crate::served_storage::rename(temp, cursor)
 }
@@ -813,7 +817,13 @@ impl OwnedWriter {
             slab.file.set_len(slab.offset)?;
             slab.needs_truncate = false;
         }
-        Ok(Some(StagedSync { file: slab.file.try_clone()?, id: slab.id, offset: slab.offset }))
+        Ok(Some(StagedSync {
+            file: slab.file.try_clone()?,
+            owner: slab.owner,
+            id: slab.id,
+            offset: slab.offset,
+            cursor: None,
+        }))
     }
 
     /// THE BARRIER'S SECOND HALF, UNDER THE LOCK AGAIN, after `staged.file` was synced outside it.
@@ -838,7 +848,11 @@ impl OwnedWriter {
             if !crate::served_storage::try_exists(slab_path_of(root, Some(slab.owner), slab.id))? {
                 return Err(Error::new(ErrorKind::NotFound, "active owned slab is missing").into());
             }
-            publish_cursor(root, slab.owner, slab.id, staged.offset)?;
+            if let Some(cursor) = staged.cursor {
+                cursor.publish(cursor_path(root, slab.owner))?;
+            } else {
+                publish_cursor(root, slab.owner, slab.id, staged.offset)?;
+            }
             sync_writer_directory(root)?;
             slab.published = staged.offset;
         }
@@ -858,8 +872,76 @@ impl OwnedWriter {
 /// offset written when the handle was taken.
 pub(super) struct StagedSync {
     pub(super) file: StorageFile,
+    owner: u64,
     id: u64,
     offset: u64,
+    cursor: Option<PreparedCursor>,
+}
+
+struct PreparedCursor {
+    path: Option<PathBuf>,
+}
+
+impl PreparedCursor {
+    fn publish(mut self, destination: PathBuf) -> std::io::Result<()> {
+        if let Some(path) = &self.path {
+            crate::served_storage::rename(path, destination)?;
+            self.path = None;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PreparedCursor {
+    fn drop(&mut self) {
+        if let Some(path) = &self.path {
+            let _ = crate::served_storage::remove(path);
+        }
+    }
+}
+
+impl StagedSync {
+    pub(super) fn sync_with_cursor(&mut self, root: &Path) -> Result<(), BlockStoreError> {
+        // The temporary file is invisible to cursor recovery. The writer lock
+        // still protects the monotonic rename in finish_sync.
+        let owner = self.owner;
+        let id = self.id;
+        let offset = self.offset;
+        self.cursor = std::thread::scope(|scope| -> std::io::Result<_> {
+            let worker = std::thread::Builder::new().name("dump-cursor-sync".into())
+                .spawn_scoped(scope, move || prepare_cursor(root, owner, id, offset));
+            let data = self.file.sync_data();
+            let cursor = match worker {
+                Ok(worker) => worker.join()
+                    .map_err(|_| Error::other("cursor sync worker stopped unexpectedly"))?,
+                Err(_) => Ok(None),
+            };
+            data?;
+            cursor
+        })?;
+        Ok(())
+    }
+}
+
+fn prepare_cursor(root: &Path, owner: u64, id: u64, offset: u64) -> std::io::Result<Option<PreparedCursor>> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    let name = format!("slab_writer_{owner:020}.{}.{sequence}.tmp", std::process::id());
+    let path = root.join(name);
+    let mut file = match crate::served_storage::create_new(&path) {
+        Ok(file) => file,
+        // A crashed process may have left this filename behind. The normal
+        // cursor publication can still proceed without this optional stage.
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let prepared = PreparedCursor { path: Some(path) };
+    let result = file.write_all(&cursor_bytes(owner, id, offset)).and_then(|()| file.sync_all());
+    drop(file);
+    result?;
+    Ok(Some(prepared))
 }
 
 /// What the open reads of the owned slabs: only their NAMES. Every reservation id, published or
@@ -2838,6 +2920,68 @@ mod tests {
             "PLANT: the writer was free although the fsync ran under its lock");
     }
 
+    #[test]
+    fn overlapping_cursor_keeps_the_published_cut_until_finish() {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        let first = append_deferred(&store, 7, b"first barrier");
+        store.sync_durable_shard(7).unwrap();
+        let cursor = cursor_path(root.path(), 7);
+        let published = crate::served_storage::read(&cursor).unwrap();
+        let second = append_deferred(&store, 7, b"next barrier");
+        let entry = store.owned_directory.existing(7).unwrap().unwrap();
+        let mut staged = entry.lock().unwrap().stage_sync(root.path()).unwrap().unwrap();
+        staged.sync_with_cursor(root.path()).unwrap();
+        assert!(staged.cursor.is_some());
+        assert_eq!(crate::served_storage::read(&cursor).unwrap(), published);
+        entry.lock().unwrap().finish_sync(root.path(), Some(staged)).unwrap();
+        assert_ne!(crate::served_storage::read(&cursor).unwrap(), published);
+        drop(entry);
+        let reopened = store.reopen_adopting_for_test();
+        assert_eq!(reopened.read(&first).unwrap(), b"first barrier");
+        assert_eq!(reopened.read(&second).unwrap(), b"next barrier");
+    }
+
+    #[test]
+    fn overlapping_cursor_drop_keeps_the_old_cut_and_removes_temporary_file() {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        append_deferred(&store, 7, b"first barrier");
+        store.sync_durable_shard(7).unwrap();
+        let cursor = cursor_path(root.path(), 7);
+        let published = crate::served_storage::read(&cursor).unwrap();
+        append_deferred(&store, 7, b"unpublished barrier");
+        let entry = store.owned_directory.existing(7).unwrap().unwrap();
+        let mut staged = entry.lock().unwrap().stage_sync(root.path()).unwrap().unwrap();
+        staged.sync_with_cursor(root.path()).unwrap();
+        let temporary = staged.cursor.as_ref().unwrap().path.clone().unwrap();
+        assert!(crate::served_storage::try_exists(&temporary).unwrap());
+        assert_eq!(scan_owned_names(root.path()).unwrap().cursors, BTreeSet::from([7]));
+        drop(staged);
+        assert!(!crate::served_storage::try_exists(&temporary).unwrap());
+        assert_eq!(crate::served_storage::read(&cursor).unwrap(), published);
+    }
+
+    #[test]
+    fn overlapping_cursor_cannot_replace_a_newer_cut() {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        let first = append_deferred(&store, 7, b"older cut");
+        let entry = store.owned_directory.existing(7).unwrap().unwrap();
+        let mut staged = entry.lock().unwrap().stage_sync(root.path()).unwrap().unwrap();
+        staged.sync_with_cursor(root.path()).unwrap();
+        assert!(staged.cursor.is_some());
+        let second = append_deferred(&store, 7, b"newer cut");
+        store.sync_durable_shard(7).unwrap();
+        let cursor = cursor_path(root.path(), 7);
+        let newest = crate::served_storage::read(&cursor).unwrap();
+        entry.lock().unwrap().finish_sync(root.path(), Some(staged)).unwrap();
+        assert_eq!(crate::served_storage::read(&cursor).unwrap(), newest);
+        drop(entry);
+        let reopened = store.reopen_adopting_for_test();
+        assert_eq!(reopened.read(&first).unwrap(), b"older cut");
+        assert_eq!(reopened.read(&second).unwrap(), b"newer cut");
+    }
     #[test]
     fn full_sync_snapshots_release_directory_before_waiting_for_a_writer() {
         use std::sync::mpsc;

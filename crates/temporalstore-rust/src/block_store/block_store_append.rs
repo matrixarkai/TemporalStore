@@ -90,7 +90,7 @@ impl BlockStore {
         crate::snapshot_probe::note_store_wide_barrier();
         self.check_legacy_writer_callback()?;
         let owned_writers = self.owned_directory.snapshot()?;
-        self.sync_durable_writers(owned_writers, true)
+        self.sync_durable_writers(owned_writers, true, false)
     }
 
     /// THE BARRIER ONE SHARD'S DUMP NEEDS: that shard's writer and the shared legacy writer, and no
@@ -108,7 +108,13 @@ impl BlockStore {
         }
         self.check_legacy_writer_callback()?;
         let writer = self.owned_directory.existing(shard_id)?;
-        self.sync_durable_writers(writer, true)
+        self.sync_durable_writers(writer, true, false)
+    }
+
+    pub(crate) fn sync_durable_shard_for_dump(&self, shard_id: u64) -> Result<(), BlockStoreError> {
+        self.check_legacy_writer_callback()?;
+        let writer = self.owned_directory.existing(shard_id)?;
+        self.sync_durable_writers(writer, true, true)
     }
 
     /// Commit locally relocated destinations without waiting for unrelated writers.
@@ -145,13 +151,14 @@ impl BlockStore {
         } else {
             None
         };
-        self.sync_durable_writers(writer, false)
+        self.sync_durable_writers(writer, false, false)
     }
 
     fn sync_durable_writers(
         &self,
         writers: impl IntoIterator<Item = Arc<owned_writer::OwnedWriterEntry>>,
         include_legacy: bool,
+        overlap_cursor: bool,
     ) -> Result<(), BlockStoreError> {
         // THE DATA FSYNC RUNS OUTSIDE THE WRITER LOCK. The lock is taken to stage the barrier (the
         // directory sync and truncation it owes, a second handle, the offset written) and again to
@@ -166,11 +173,15 @@ impl BlockStore {
                 self.confirm_owned_cursor_if_pending(&mut locked)?;
                 continue;
             }
-            let staged = self.owned_directory.lock_writer(&writer).stage_sync(&self.read_view.root)?;
-            if let Some(staged) = staged.as_ref() {
+            let mut staged = self.owned_directory.lock_writer(&writer).stage_sync(&self.read_view.root)?;
+            if let Some(staged) = staged.as_mut() {
                 #[cfg(test)]
                 run_during_barrier_fsync();
-                staged.file.sync_data()?;
+                if overlap_cursor {
+                    staged.sync_with_cursor(&self.read_view.root)?;
+                } else {
+                    staged.file.sync_data()?;
+                }
             }
             let mut locked = self.owned_directory.lock_writer(&writer);
             locked.finish_sync(&self.read_view.root, staged)?;
