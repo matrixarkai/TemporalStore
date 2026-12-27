@@ -1134,7 +1134,9 @@ impl TemporalEngine {
         // The detached capture fixes the required block cut. Its remaining preparation
         // only reads the capture and can overlap the writer's durability barrier.
         let block_barrier = if completion.is_some() && !bulk_capture && !store_relocation_export {
-            DumpBlockBarrier::start(self, shard_id, dump_index_state.live_objects_with_logical_size)
+            // The logical-size coverage counter resets on reopen. Count the
+            // loaded rows so the same corpus gets the same worker admission.
+            DumpBlockBarrier::start(self, shard_id, dump_index_state.strings().len() as u64)
         } else {
             None
         };
@@ -3956,6 +3958,36 @@ mod selected_retirement_tests {
             assert!(!source.dump_block_sync_in_flight.load(Ordering::Acquire));
             DumpBlockBarrier::start(&source, 1, 20_000).unwrap().wait().unwrap();
         });
+    }
+
+    #[test]
+    fn a_reopened_corpus_can_overlap_its_block_sync() {
+        let root = tempfile::tempdir().unwrap();
+        let source = engine(root.path());
+        let keys = [key_at(7), key_at(11), key_at(19), key_at(23)];
+        for key in &keys {
+            put(&source, key, 11);
+        }
+        source.flush_shard_index(1);
+        drop(source);
+
+        let reopened = engine(root.path());
+        put(&reopened, &keys[0], 12);
+        reopened.shards.with_state(1, |state| {
+            let state = state.unwrap();
+            assert_eq!(state.strings().len(), keys.len());
+            assert!(state.live_objects_with_logical_size < keys.len() as u64);
+        });
+        let dump = FORCE_FULL_COMPLETING_CAPTURE.with(|setting| {
+            let previous = setting.replace(true);
+            let result = TemporalEngine::with_overlapping_block_sync_for_test(keys.len() as u64, || {
+                reopened.create_bucket_dump_manifest_and_clear(1, [7], true)
+            });
+            setting.set(previous);
+            result
+        }).unwrap();
+        assert_eq!(dump.bucket_ids, vec![7]);
+        assert!(take_last_dump_phases().iter().any(|(phase, _)| phase == "join_overlapping_block_sync"));
     }
 
     #[test]
