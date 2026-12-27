@@ -9,6 +9,7 @@
 
 use std::collections::{btree_map, BTreeMap};
 use std::ops::Bound::{Excluded, Unbounded};
+use std::sync::Arc;
 
 use super::object_record::{ObjectRecord, ObjectSlot};
 use super::state::ModelKey;
@@ -24,7 +25,8 @@ pub(super) struct FiledStringRows {
 #[derive(Clone, Debug)]
 pub(super) enum FiledStringOwner {
     One(ModelKey, ObjectSlot),
-    Many(BTreeMap<ModelKey, ObjectSlot>),
+    // Checkpoints share each owner's tree. A writer copies only a shared owner it changes.
+    Many(Arc<BTreeMap<ModelKey, ObjectSlot>>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,14 +128,14 @@ impl FiledStringOwner {
     fn iter_mut(&mut self) -> OwnerRowsIterMut<'_> {
         match self {
             Self::One(key, slot) => OwnerRowsIterMut::One(Some((&*key, slot)).into_iter()),
-            Self::Many(rows) => OwnerRowsIterMut::Many(rows.iter_mut()),
+            Self::Many(rows) => OwnerRowsIterMut::Many(Arc::make_mut(rows).iter_mut()),
         }
     }
 
     pub(super) fn into_rows(self) -> impl Iterator<Item = (ModelKey, ObjectSlot)> {
         let (one, many) = match self {
             Self::One(key, slot) => (Some((key, slot)), None),
-            Self::Many(rows) => (None, Some(rows.into_iter())),
+            Self::Many(rows) => (None, Some(Arc::unwrap_or_clone(rows).into_iter())),
         };
         one.into_iter().chain(many.into_iter().flatten())
     }
@@ -214,7 +216,12 @@ impl FiledStringRows {
         let filed = self.filed_owner(key, routed);
         match self.owners.get_mut(&filed)? {
             FiledStringOwner::One(stored, slot) => (stored.as_ref() == key).then_some(slot),
-            FiledStringOwner::Many(rows) => rows.get_mut(key),
+            FiledStringOwner::Many(rows) => {
+                if Arc::strong_count(rows) > 1 && !rows.contains_key(key) {
+                    return None;
+                }
+                Arc::make_mut(rows).get_mut(key)
+            }
         }
     }
 
@@ -260,6 +267,10 @@ impl FiledStringRows {
             }
             FiledStringOwner::One(..) => return None,
             FiledStringOwner::Many(rows) => {
+                if Arc::strong_count(rows) > 1 && !rows.contains_key(key) {
+                    return None;
+                }
+                let rows = Arc::make_mut(rows);
                 let slot = rows.remove(key)?;
                 if rows.len() == 1 {
                     let (key, remaining) = rows.pop_first().expect("one remaining row");
@@ -286,6 +297,7 @@ impl FiledStringRows {
                 false
             }
             FiledStringOwner::Many(rows) => {
+                let rows = Arc::make_mut(rows);
                 rows.retain(|key, slot| {
                     if keep(key, slot) { return true; }
                     exceptions.remove(key.as_ref());
@@ -378,16 +390,16 @@ impl FiledStringRows {
             btree_map::Entry::Occupied(mut owner) => match owner.get_mut() {
                 FiledStringOwner::Many(rows) => {
                     assert!(!rows.contains_key(key.as_ref()), "inconsistent routed identity");
-                    rows.insert(key, slot);
+                    Arc::make_mut(rows).insert(key, slot);
                 }
                 FiledStringOwner::One(stored, _) => {
                     assert!(stored.as_ref() != key.as_ref(), "inconsistent routed identity");
-                    // An empty BTreeMap allocates no nodes; move the singleton out.
-                    let first = std::mem::replace(owner.get_mut(), FiledStringOwner::Many(BTreeMap::new()));
-                    let FiledStringOwner::One(first_key, first_slot) = first else { unreachable!() };
-                    owner.insert(FiledStringOwner::Many(BTreeMap::from([
+                    let FiledStringOwner::One(first_key, first_slot) = owner.remove() else {
+                        unreachable!()
+                    };
+                    self.owners.insert(filed, FiledStringOwner::Many(Arc::new(BTreeMap::from([
                         (first_key, first_slot), (key, slot),
-                    ])));
+                    ]))));
                 }
             },
         }
