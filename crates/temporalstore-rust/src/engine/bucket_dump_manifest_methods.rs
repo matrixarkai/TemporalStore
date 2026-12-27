@@ -192,37 +192,57 @@ impl TemporalEngine {
     }
 }
 
+enum DumpBlockSync {
+    Serial,
+    CursorOnly,
+    Worker(DumpBlockBarrier),
+}
+
+struct DumpBlockSyncPermit(Arc<std::sync::atomic::AtomicBool>);
+
+impl DumpBlockSyncPermit {
+    fn try_acquire(engine: &TemporalEngine) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        // The callback guard belongs to the calling thread. Keep reentry
+        // on the serial path so the existing callback error is surfaced.
+        if engine.block_store.check_legacy_writer_callback().is_err()
+            || engine.dump_block_sync_in_flight.swap(true, Ordering::AcqRel)
+        {
+            return None;
+        }
+        Some(Self(Arc::clone(&engine.dump_block_sync_in_flight)))
+    }
+}
+
+impl Drop for DumpBlockSyncPermit {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl DumpBlockSync {
+    fn for_capture(engine: &TemporalEngine, shard_id: ShardId, live_objects: u64) -> Self {
+        #[cfg(not(test))]
+        let min_objects = Some(8_192);
+        #[cfg(test)]
+        let min_objects = OVERLAP_BLOCK_SYNC_FOR_TEST.get();
+        match min_objects {
+            // Small captures can overlap the two syncs without starting a
+            // second worker to overlap the rest of capture preparation.
+            Some(minimum) if live_objects < minimum => Self::CursorOnly,
+            Some(_) => DumpBlockBarrier::start(engine, shard_id).map_or(Self::Serial, Self::Worker),
+            None => Self::Serial,
+        }
+    }
+}
+
 struct DumpBlockBarrier(
     Option<std::thread::JoinHandle<Result<(), BlockStoreError>>>,
 );
 
 impl DumpBlockBarrier {
-    fn start(engine: &TemporalEngine, shard_id: ShardId, live_objects: u64) -> Option<Self> {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        // Small captures have too little preparation to reliably pay for a worker.
-        #[cfg(not(test))]
-        let min_objects = Some(8_192);
-        #[cfg(test)]
-        let min_objects = OVERLAP_BLOCK_SYNC_FOR_TEST.with(std::cell::Cell::get);
-
-        // The lazy provider guard belongs to the calling thread. Keep that call
-        // on the serial path so it returns the existing reentry error.
-        if min_objects.is_none_or(|min| live_objects < min)
-            || engine.block_store.check_legacy_writer_callback().is_err()
-            || engine.dump_block_sync_in_flight.swap(true, Ordering::AcqRel)
-        {
-            return None;
-        }
-
-        struct ReleaseSlot(Arc<AtomicBool>);
-        impl Drop for ReleaseSlot {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
-            }
-        }
-
-        let slot = ReleaseSlot(Arc::clone(&engine.dump_block_sync_in_flight));
+    fn start(engine: &TemporalEngine, shard_id: ShardId) -> Option<Self> {
+        let slot = DumpBlockSyncPermit::try_acquire(engine)?;
         let blocks = engine.block_store.clone();
         std::thread::Builder::new()
             .name("dump-block-sync".into())
@@ -1235,12 +1255,12 @@ impl TemporalEngine {
         super::dump_growth_tests::after_capture()?;
         // The detached capture fixes the required block cut. Its remaining preparation
         // only reads the capture and can overlap the writer's durability barrier.
-        let block_barrier = if completion.is_some() && !bulk_capture && !store_relocation_export {
+        let block_sync = if completion.is_some() && !bulk_capture && !store_relocation_export {
             // The logical-size coverage counter resets on reopen. Count the
             // loaded rows so the same corpus gets the same worker admission.
-            DumpBlockBarrier::start(self, shard_id, dump_index_state.strings().len() as u64)
+            DumpBlockSync::for_capture(self, shard_id, dump_index_state.strings().len() as u64)
         } else {
-            None
+            DumpBlockSync::Serial
         };
         let relocation_range = if store_relocation_export {
             let range = relocation_source_range(&dump_index_state)?;
@@ -1428,7 +1448,7 @@ impl TemporalEngine {
         // Preparation can advance the capture beyond the early request. Queue that exact
         // final cut before waiting on pages; the durable join below remains mandatory.
         self.join_captured_dump_recipients(
-            shard_id, image_wal_anchor, request_wal_commit, request_before_pages, block_barrier, &mut dump_phases,
+            shard_id, image_wal_anchor, request_wal_commit, request_before_pages, block_sync, &mut dump_phases,
         )?;
         // THE BARRIER ABOVE ENDS THE "wal flush" PHASE. What follows -- the manifest id, the slab set
         // of the whole image and, when any entry lives in the log, the proof that re-reads and hashes
@@ -1699,28 +1719,35 @@ impl TemporalEngine {
         image_wal_anchor: Option<u64>,
         request_wal_commit: bool,
         request_before_pages: bool,
-        block_barrier: Option<DumpBlockBarrier>,
+        block_sync: DumpBlockSync,
         dump_phases: &mut DumpPhases,
     ) -> Result<(), Status> {
         if request_wal_commit && request_before_pages {
             self.wal_store.request_commit_barrier(shard_id, image_wal_anchor.unwrap_or(0));
         }
-        dump_phases.enter(if block_barrier.is_some() {
-            "dump: join overlapping block sync"
+        let cursor_permit = if matches!(block_sync, DumpBlockSync::CursorOnly) {
+            DumpBlockSyncPermit::try_acquire(self)
         } else {
-            "dump: block store sync_durable"
+            None
+        };
+        dump_phases.enter(match &block_sync {
+            DumpBlockSync::Worker(_) => "dump: join overlapping block sync",
+            _ if cursor_permit.is_some() => "dump: cursor only overlapping sync",
+            _ => "dump: block store sync_durable",
         });
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: block store sync_durable");
         // THIS SHARD'S WRITER ONLY: the image names blocks this shard's writer appended.
-        let pages = match block_barrier {
-            Some(barrier) => barrier.wait(),
-            None => self.block_store.sync_durable_shard(shard_id),
+        let pages = match block_sync {
+            DumpBlockSync::Worker(barrier) => barrier.wait(),
+            _ if cursor_permit.is_some() => self.block_store.sync_durable_shard_for_dump(shard_id),
+            _ => self.block_store.sync_durable_shard(shard_id),
         }.map_err(|err| {
             let ownership_lost = matches!(&err, crate::block_store::BlockStoreError::Io(error)
                 if Self::served_root_ownership_lost(error));
             Self::dump_recipient_failure("block durability", ownership_lost, err)
         });
+        drop(cursor_permit);
         dump_phases.enter("dump: wal flush");
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: wal flush");
@@ -4125,7 +4152,7 @@ mod selected_retirement_tests {
         let clone = source.clone();
         source.dump_block_sync_in_flight.store(true, Ordering::Release);
         TemporalEngine::with_overlapping_block_sync_for_test(0, || {
-            assert!(DumpBlockBarrier::start(&clone, 1, 20_000).is_none());
+            assert!(DumpBlockBarrier::start(&clone, 1).is_none());
         });
         assert!(source.dump_block_sync_in_flight.load(Ordering::Acquire));
     }
@@ -4139,7 +4166,7 @@ mod selected_retirement_tests {
             fn fetch_slab(&self, _: u64) -> Result<Option<Vec<u8>>, BlockStoreError> {
                 let source = self.0.lock().unwrap().take().unwrap();
                 TemporalEngine::with_overlapping_block_sync_for_test(0, || {
-                    assert!(DumpBlockBarrier::start(&source, 1, 20_000).is_none());
+                    assert!(DumpBlockBarrier::start(&source, 1).is_none());
                     let error = source.block_store.sync_durable_shard(1).unwrap_err();
                     assert!(error.to_string().contains("legacy cursor access from a lazy provider callback"));
                 });
@@ -4162,9 +4189,9 @@ mod selected_retirement_tests {
         let root = tempfile::tempdir().unwrap();
         let source = engine(root.path());
         TemporalEngine::with_overlapping_block_sync_for_test(0, || {
-            drop(DumpBlockBarrier::start(&source, 1, 20_000).unwrap());
+            drop(DumpBlockBarrier::start(&source, 1).unwrap());
             assert!(!source.dump_block_sync_in_flight.load(Ordering::Acquire));
-            DumpBlockBarrier::start(&source, 1, 20_000).unwrap().wait().unwrap();
+            DumpBlockBarrier::start(&source, 1).unwrap().wait().unwrap();
         });
     }
 
@@ -4199,32 +4226,40 @@ mod selected_retirement_tests {
     }
 
     #[test]
-    fn a_completing_dump_joins_its_overlapped_block_sync() {
-        let root = tempfile::tempdir().unwrap();
-        let source = engine(root.path());
-        let key = key_at(7);
-        put(&source, &key, 11);
-        let dump = FORCE_FULL_COMPLETING_CAPTURE.with(|setting| {
-            let previous = setting.replace(true);
-            let result = TemporalEngine::with_overlapping_block_sync_for_test(0, || {
-                source.create_bucket_dump_manifest_and_clear(1, [7], true)
-            });
-            setting.set(previous);
-            result
-        }).unwrap();
-        assert_eq!(dump.bucket_ids, vec![7]);
-        assert!(take_last_dump_phases().iter().any(|(phase, _)| phase == "join_overlapping_block_sync"));
-        assert!(source.index_log_store.latest_noted_bucket_record(1, 7).is_some());
+    fn a_completing_dump_joins_its_block_sync_before_publication() {
+        for (min_objects, busy, expected_phase) in [
+            (0, false, "join_overlapping_block_sync"),
+            (8_192, false, "cursor_only_overlapping_sync"),
+            (8_192, true, "block_store_sync_durable"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let source = engine(root.path());
+            let existing = busy.then(|| DumpBlockSyncPermit::try_acquire(&source).unwrap());
+            let key = key_at(7);
+            put(&source, &key, 11);
+            let dump = FORCE_FULL_COMPLETING_CAPTURE.with(|setting| {
+                let previous = setting.replace(true);
+                let result = TemporalEngine::with_overlapping_block_sync_for_test(min_objects, || {
+                    source.create_bucket_dump_manifest_and_clear(1, [7], true)
+                });
+                setting.set(previous);
+                result
+            }).unwrap();
+            assert_eq!(dump.bucket_ids, vec![7]);
+            assert!(take_last_dump_phases().iter().any(|(phase, _)| phase == expected_phase));
+            assert!(source.index_log_store.latest_noted_bucket_record(1, 7).is_some());
 
-        drop(source);
-        let reopened = engine(root.path());
-        reopened.cache().invalidate_shard(1).unwrap();
-        let read = reopened.execute(ExecuteRequest {
-            shard_id: 1,
-            command: Command::StringGet { key },
-        });
-        assert!(read.status.ok);
-        assert_eq!(read.response, CommandResponse::Bytes { value: Some(vec![11; 64]) });
+            drop(existing);
+            drop(source);
+            let reopened = engine(root.path());
+            reopened.cache().invalidate_shard(1).unwrap();
+            let read = reopened.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringGet { key },
+            });
+            assert!(read.status.ok);
+            assert_eq!(read.response, CommandResponse::Bytes { value: Some(vec![11; 64]) });
+        }
     }
 
     #[test]
