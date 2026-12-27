@@ -225,6 +225,14 @@ pub(super) fn activate_index_bound_dump_stamp(
     let path = routing_range_stamp_path(index_dir, shard_id);
     let bytes = crate::served_storage::read(&path)?;
     decode_local_routing_range_stamp(&bytes)?;
+    // Older readers classify a shard without a base or a dump-directory entry
+    // as new and can replace a stamp they cannot decode. Make the shard visible
+    // to that check before the stamp starts refusing older readers.
+    let dump_dir = super::bucket_dump_io::bucket_dump_manifest_dir(index_dir, shard_id);
+    let marker = dump_dir.join(".index-bound-dump");
+    super::atomic_write_bytes(&marker, INDEX_BOUND_DUMP_STAMP)?;
+    crate::served_storage::sync_dir(super::bucket_dump_io::bucket_dump_root(index_dir))?;
+    crate::served_storage::sync_dir(index_dir)?;
     if bytes.starts_with(INDEX_BOUND_DUMP_STAMP) {
         // A previous activation may have renamed the stamp before its parent sync failed.
         return super::atomic_write_bytes(&path, &bytes);
@@ -449,6 +457,8 @@ fn index_bound_dump_activation_keeps_recovery_enabled_after_write_opt_out() {
     assert!(!index_bound_dump_stamp_is_active(&index, shard).unwrap());
     assert!(engine.activate_index_bound_dump_writes(shard, true).unwrap());
     assert!(engine.requires_bound_dump_recovery(shard));
+    let dump_dir = super::bucket_dump_io::bucket_dump_manifest_dir(&index, shard);
+    assert_eq!(std::fs::read(dump_dir.join(".index-bound-dump")).unwrap(), INDEX_BOUND_DUMP_STAMP);
     drop(engine);
 
     write_routing_range_stamp(&index, shard, stamp).unwrap();
