@@ -111,7 +111,7 @@ impl Iterator for ObjectRowsIntoIter {
                 let (_, owner) = owners.next()?;
                 *current = Some(match owner {
                     FiledStringOwner::One(key, slot) => OwnerRowsIntoIter::One(Some((key, slot)).into_iter()),
-                    FiledStringOwner::Many(rows) => OwnerRowsIntoIter::Many(rows.into_iter()),
+                    FiledStringOwner::Many(rows) => OwnerRowsIntoIter::Many(std::sync::Arc::unwrap_or_clone(rows).into_iter()),
                 });
             },
         }

@@ -213,3 +213,29 @@ fn retain_mutates_without_copying_and_cleans_locators_and_owners() {
     assert!(rows.owners.is_empty());
     assert!(rows.exceptions.is_empty());
 }
+
+#[test]
+fn a_snapshot_shares_string_owner_rows_until_that_owner_changes() {
+    let mut rows = FiledStringRows::default();
+    for (name, owner) in [("a", 7), ("b", 7), ("c", 19), ("d", 19)] {
+        rows.insert(key(name), owner, owner, slot());
+    }
+    let snapshot = rows.clone();
+    let shared = |left: &FiledStringRows, right: &FiledStringRows, owner| {
+        let FiledStringOwner::Many(left) = &left.owners[&owner] else { return false; };
+        let FiledStringOwner::Many(right) = &right.owners[&owner] else { return false; };
+        Arc::ptr_eq(left, right)
+    };
+    assert!(shared(&rows, &snapshot, 7));
+    assert!(shared(&rows, &snapshot, 19));
+
+    assert!(rows.remove("absent", 7).is_none());
+    assert!(shared(&rows, &snapshot, 7));
+    assert!(rows.remove("a", 7).is_some());
+    assert!(rows.get("a", 7).is_none());
+    assert!(snapshot.get("a", 7).is_some());
+    assert_eq!(snapshot.capture(7).count(), 2);
+    assert!(shared(&rows, &snapshot, 19));
+    assert_eq!(rows.len(), 3);
+    assert_eq!(snapshot.len(), 4);
+}
