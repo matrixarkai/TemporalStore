@@ -2970,7 +2970,7 @@ impl BucketMap {
 
     pub(super) fn get_mut(&mut self, routing_bucket: &u32) -> Option<BucketMut<'_>> {
         // The first write to a node a capture still holds copies that node, once.
-        let node = Arc::make_mut(self.nodes.get_mut(routing_bucket)?);
+        let node = mutable_bucket_node(self.nodes.get_mut(routing_bucket)?);
         let was_block_heap = self.resident_block_heap.get()
             .map(|_| node.block_index.resident_heap_bytes()).unwrap_or_default();
         Some(BucketMut {
@@ -3009,7 +3009,8 @@ impl BucketMap {
         BucketEntry { map: self, routing_bucket }
     }
 
-    pub(super) fn insert(&mut self, routing_bucket: u32, node: BucketNode) -> Option<BucketNode> {
+    pub(super) fn insert(&mut self, routing_bucket: u32, mut node: BucketNode) -> Option<BucketNode> {
+        node.forget_wal_address_scan();
         let now_dirty = node.dirty();
         let now_claim = node.first_dirty_wal_sequence;
         let block_heap = node.block_index.resident_heap_bytes();
@@ -3069,7 +3070,7 @@ impl BucketMap {
         self.dirty = std::sync::OnceLock::new();
         self.dirty_by_claim = DirtyOrderCache::default();
         self.resident_block_heap = std::sync::OnceLock::new();
-        self.nodes.values_mut().map(Arc::make_mut)
+        self.nodes.values_mut().map(mutable_bucket_node)
     }
 
     /// As [`BucketMap::values_mut`], with the keys.
@@ -3079,7 +3080,7 @@ impl BucketMap {
         self.dirty = std::sync::OnceLock::new();
         self.dirty_by_claim = DirtyOrderCache::default();
         self.resident_block_heap = std::sync::OnceLock::new();
-        self.nodes.iter_mut().map(|(key, node)| (&*key, Arc::make_mut(node)))
+        self.nodes.iter_mut().map(|(key, node)| (&*key, mutable_bucket_node(node)))
     }
 
     /// The maintained order (filled if absent) and the order a walk of the flags derives now.
@@ -3093,7 +3094,7 @@ impl BucketMap {
         self.dirty_by_claim = DirtyOrderCache::default();
         self.resident_block_heap = std::sync::OnceLock::new();
         let mut keep = keep;
-        self.nodes.retain(|key, node| keep(key, Arc::make_mut(node)));
+        self.nodes.retain(|key, node| keep(key, mutable_bucket_node(node)));
     }
 }
 
@@ -3123,13 +3124,53 @@ impl<'a> IntoIterator for &'a BucketMap {
     }
 }
 
-/// The dirty buckets of `nodes` by claim: what the maintained order must always equal.
+#[cfg(test)]
+#[test]
+fn wal_address_absence_is_invalidated_on_mutation() {
+    let mut live = BucketMap::default();
+    live.insert(
+        7,
+        BucketNode {
+            routing_bucket: 7,
+            ..BucketNode::default()
+        },
+    );
+    live.get(&7).unwrap().remember_no_wal_addresses();
+    let captured = live.clone();
+
+    assert!(!live.get_mut(&7).unwrap().has_no_wal_addresses());
+    assert!(captured.get(&7).unwrap().has_no_wal_addresses());
+
+    live.insert(7, captured.get(&7).unwrap().clone());
+    assert!(!live.get(&7).unwrap().has_no_wal_addresses());
+
+    live.get(&7).unwrap().remember_no_wal_addresses();
+    assert!(!live.values_mut().next().unwrap().has_no_wal_addresses());
+
+    live.get(&7).unwrap().remember_no_wal_addresses();
+    assert!(!live.iter_mut().next().unwrap().1.has_no_wal_addresses());
+
+    live.get(&7).unwrap().remember_no_wal_addresses();
+    live.retain(|_, node| {
+        assert!(!node.has_no_wal_addresses());
+        true
+    });
+    assert!(captured.get(&7).unwrap().has_no_wal_addresses());
+}
+
+fn mutable_bucket_node(node: &mut Arc<BucketNode>) -> &mut BucketNode {
+    let node = Arc::make_mut(node);
+    node.forget_wal_address_scan();
+    node
+}
+
 /// A node taken out of the map: moved out when this is the only holder, copied when a capture still
 /// holds it.
 fn unshare_node(node: Arc<BucketNode>) -> BucketNode {
     Arc::try_unwrap(node).unwrap_or_else(|shared| (*shared).clone())
 }
 
+/// The dirty buckets of `nodes` by claim: what the maintained order must always equal.
 pub(super) fn derive_dirty_by_claim(nodes: &BTreeMap<u32, Arc<BucketNode>>) -> BTreeSet<(u64, u32)> {
     nodes
         .iter()
@@ -7606,8 +7647,25 @@ impl std::fmt::Debug for BucketFlags {
 const _: () = assert!(std::mem::size_of::<BucketFlags>() == 1);
 
 /// Index -> BucketMap -> BucketNode -> BlockIndex/ObjectIndex.
+#[derive(Default)]
+pub(super) struct WalAddressAbsence(std::sync::atomic::AtomicBool);
+
+impl std::fmt::Debug for WalAddressAbsence {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("<derived from the block index>")
+    }
+}
+
+impl Clone for WalAddressAbsence {
+    fn clone(&self) -> Self {
+        Self(std::sync::atomic::AtomicBool::new(self.0.load(std::sync::atomic::Ordering::Relaxed)))
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub(super) struct BucketNode {
+    // Runtime proof scoped to this immutable node. Never encoded with the bucket.
+    pub(super) wal_address_absence: WalAddressAbsence,
     pub(super) routing_bucket: u32,
     pub(super) layout: BucketLayoutState,
     /// The three flags of a per-bucket residency lifecycle. They are SET now, by
@@ -7950,6 +8008,17 @@ pub(super) fn tombstone_block_key(address: &ElementEntry) -> (u64, u64, u64) {
 const _: () = assert!(std::mem::size_of::<BucketNode>() == 96);
 
 impl BucketNode {
+    pub(super) fn has_no_wal_addresses(&self) -> bool {
+        self.wal_address_absence.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(super) fn remember_no_wal_addresses(&self) {
+        self.wal_address_absence.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn forget_wal_address_scan(&mut self) {
+        *self.wal_address_absence.0.get_mut() = false;
+    }
     /// Install a block in this bucket, charge it to the live tally, and return its handle.
     ///
     /// THE HANDLE IS COMPUTED HERE, one level above the map, and that is the point of this method
@@ -8513,6 +8582,7 @@ impl<'de> Deserialize<'de> for BucketNodeWithBlockKeys {
 
                 Ok(BucketNodeWithBlockKeys {
                     node: BucketNode {
+                        wal_address_absence: WalAddressAbsence::default(),
                         routing_bucket: routing_bucket
                             .ok_or_else(|| M::Error::missing_field("routing_slot"))?,
                         layout: layout.unwrap_or_default(),
