@@ -349,5 +349,5 @@ fn wal_floor_does_not_build_an_owned_block_inventory() {
     let function = source.split("fn wal_floor_of_index_image(").nth(1).unwrap()
         .split("\n}\n").next().unwrap();
     assert!(!function.contains("collect_model_live_block_entries("));
-    assert!(function.contains("visit_model_live_blocks("));
+    assert!(function.contains("model_rows_have_wal_address("));
 }

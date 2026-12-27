@@ -26,7 +26,65 @@ pub(super) struct FiledStringRows {
 pub(super) enum FiledStringOwner {
     One(ModelKey, ObjectSlot),
     // Checkpoints share each owner's tree. A writer copies only a shared owner it changes.
-    Many(Arc<BTreeMap<ModelKey, ObjectSlot>>),
+    Many(Arc<SharedStringOwnerRows>),
+}
+
+pub(super) struct SharedStringOwnerRows {
+    rows: BTreeMap<ModelKey, ObjectSlot>,
+    no_wal_addresses: std::sync::atomic::AtomicBool,
+}
+
+impl SharedStringOwnerRows {
+    fn new(rows: BTreeMap<ModelKey, ObjectSlot>) -> Self {
+        Self { rows, no_wal_addresses: std::sync::atomic::AtomicBool::new(false) }
+    }
+
+    pub(super) fn into_rows(self) -> BTreeMap<ModelKey, ObjectSlot> {
+        self.rows
+    }
+
+    fn has_wal_address(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.no_wal_addresses.load(Relaxed) {
+            return false;
+        }
+        let has_wal = self.rows.values().any(slot_has_wal_address);
+        if !has_wal {
+            self.no_wal_addresses.store(true, Relaxed);
+        }
+        has_wal
+    }
+}
+
+impl std::fmt::Debug for SharedStringOwnerRows {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.rows, formatter)
+    }
+}
+
+impl Clone for SharedStringOwnerRows {
+    fn clone(&self) -> Self {
+        Self::new(self.rows.clone())
+    }
+}
+
+impl std::ops::Deref for SharedStringOwnerRows {
+    type Target = BTreeMap<ModelKey, ObjectSlot>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
+impl std::ops::DerefMut for SharedStringOwnerRows {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        *self.no_wal_addresses.get_mut() = false;
+        &mut self.rows
+    }
+}
+
+pub(super) fn slot_has_wal_address(slot: &ObjectSlot) -> bool {
+    crate::wal_record::is_wal_resident(slot.address().block_slab_id())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,13 +193,20 @@ impl FiledStringOwner {
     pub(super) fn into_rows(self) -> impl Iterator<Item = (ModelKey, ObjectSlot)> {
         let (one, many) = match self {
             Self::One(key, slot) => (Some((key, slot)), None),
-            Self::Many(rows) => (None, Some(Arc::unwrap_or_clone(rows).into_iter())),
+            Self::Many(rows) => (None, Some(Arc::unwrap_or_clone(rows).into_rows().into_iter())),
         };
         one.into_iter().chain(many.into_iter().flatten())
     }
 }
 
 impl FiledStringRows {
+    pub(super) fn has_wal_address(&self) -> bool {
+        self.owners.values().any(|owner| match owner {
+            FiledStringOwner::One(_, slot) => slot_has_wal_address(slot),
+            FiledStringOwner::Many(rows) => rows.has_wal_address(),
+        })
+    }
+
     /// Every row whose key `route`s into `buckets`, with the owner it is filed under.
     ///
     /// Costs the selected owners plus the misfiled rows, not the table: a row whose filed owner
@@ -397,9 +462,9 @@ impl FiledStringRows {
                     let FiledStringOwner::One(first_key, first_slot) = owner.remove() else {
                         unreachable!()
                     };
-                    self.owners.insert(filed, FiledStringOwner::Many(Arc::new(BTreeMap::from([
+                    self.owners.insert(filed, FiledStringOwner::Many(Arc::new(SharedStringOwnerRows::new(BTreeMap::from([
                         (first_key, first_slot), (key, slot),
-                    ]))));
+                    ])))));
                 }
             },
         }
