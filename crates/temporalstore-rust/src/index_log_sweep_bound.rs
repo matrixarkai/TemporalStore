@@ -195,13 +195,14 @@ fn measure_post_dump(dir: &std::path::Path, records: usize) -> SweepCost {
 /// budget does not touch it either.
 #[test]
 fn what_the_unbounded_post_dump_sweep_costs_at_two_corpus_sizes() {
-    let _rolling = roll_at(DEFAULT_INDEX_LOG_SEGMENT_BYTES);
+    // Hold the fixture's piece counts fixed when the runtime default changes.
+    let _rolling = roll_at(64 * 1024);
     let small_dir = tempfile::tempdir().unwrap();
     let large_dir = tempfile::tempdir().unwrap();
     let small = measure_post_dump(small_dir.path(), SMALL);
     let large = measure_post_dump(large_dir.path(), LARGE);
 
-    println!("post-dump sweep (no entry budget), rolling at {DEFAULT_INDEX_LOG_SEGMENT_BYTES} B:");
+    println!("post-dump sweep (no entry budget), rolling at 64 KiB:");
     show("small", &small);
     show("large", &large);
 
