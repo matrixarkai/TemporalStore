@@ -92,6 +92,20 @@ impl TemporalEngine {
                     return Err(Unavailable::EmptyOwnerRetirement);
                 }
             }
+            // Reject an incompatible retained capture before building its rows, while
+            // preserving the released and empty-owner checks above.
+            if retained_strings_only
+                && (block_in_wal::try_has_physical_registrations(&self.block_store, shard_id) != Some(false)
+                    || selected.iter().any(|bucket| {
+                        state.bucket_index.bucket_map.get(bucket).is_none_or(|node| {
+                            node.block_index.values().any(|block| {
+                                block.address.block_slab_id() != super::super::HOT_BLOCK_SLAB_ID
+                            })
+                        })
+                    }))
+            {
+                return Err(Unavailable::RequiresFullCapture);
+            }
             if let Some(dp) = dump_phases.as_deref_mut() {
                 dp.enter("dump: capture build bucket dump records");
             }
@@ -269,6 +283,23 @@ mod tests {
         // Production load leaves this unknown until its real reclaim refresh validates roots.
         engine.refresh_wal_retention_floor(1).expect("real persisted/live-root initialization");
         (engine, keys)
+    }
+
+    #[test]
+    fn retained_dump_rejects_an_unrepresented_bucket_before_copying_rows() {
+        let root = tempfile::tempdir().unwrap();
+        let (engine, _) = source_with_wal_background(root.path(), false);
+        let owner = engine.shards.handle(1).unwrap();
+        let mut phases = super::bucket_dump_manifest_methods::DumpPhases::start();
+
+        let result = engine.capture_retained_string_dump_records_for_owner(
+            &owner, &BTreeSet::from([7, 63]), &mut phases,
+        );
+
+        assert!(matches!(result, Err(SelectedRecordCaptureUnavailable::RequiresFullCapture)));
+        drop(phases);
+        let phases = super::bucket_dump_manifest_methods::take_last_dump_phases();
+        assert!(!phases.iter().any(|(phase, _)| phase == "capture_selected_wal_rows"));
     }
 
     fn encoded(record: &crate::index_log::BucketDump) -> Vec<u8> {
