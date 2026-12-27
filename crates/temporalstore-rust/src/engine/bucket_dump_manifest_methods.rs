@@ -75,6 +75,80 @@ impl CapturedDumpWalProof {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static USE_SAME_SEGMENT_DUMP_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static SAME_SEGMENT_DUMP_HITS_FOR_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+fn preview_same_piece_dump_frontier(
+    shard: &ShardState,
+    manifest: &BucketDumpManifest,
+    bucket_dumps: &[crate::index_log::BucketDump],
+    image_wal_anchor: Option<u64>,
+    captured_wal_floor: Option<u64>,
+) -> Option<(u64, u64)> {
+    if bucket_dumps.is_empty() || shard.bucket_index.bucket_map.is_empty() {
+        return None;
+    }
+    // Both completing capture paths emit bucket records in routing order.
+    // Decline an unexpected order before using it for membership checks.
+    if !bucket_dumps.windows(2).all(|pair| pair[0].routing_bucket < pair[1].routing_bucket) {
+        return None;
+    }
+    let mut summaries = manifest.bucket_summaries.iter().peekable();
+    let mut covered = Vec::with_capacity(bucket_dumps.len());
+    for dump in bucket_dumps {
+        let bucket = dump.routing_bucket;
+        while summaries.peek().is_some_and(|summary| summary.routing_bucket < bucket) {
+            let _ = summaries.next();
+        }
+        let Some(summary) = summaries.peek().filter(|summary| summary.routing_bucket == bucket) else {
+            continue;
+        };
+        let Some(node) = shard.bucket_index.bucket_map.get(&bucket) else { continue; };
+        // Only dirty nodes can release claims. Their generation is the same
+        // direct calculation used by dirty_generations_of during completion.
+        if node.dirty() && node.dirty_generation
+            .saturating_add(shard.dirty_objects.bucket_count(bucket)) == summary.dirty_generation
+        {
+            covered.push(bucket);
+        }
+    }
+
+    if covered.is_empty() {
+        return None;
+    }
+
+    let mut wal = image_wal_anchor?;
+    if let Some(floor) = captured_wal_floor {
+        wal = wal.min(floor.saturating_sub(1));
+    }
+    let mut index = manifest.index_log_sequence;
+    let buckets = &shard.bucket_index.bucket_map;
+    let dirty = buckets.dirty_buckets();
+    let mut cap_at_claim = |id: u32, node: &super::state::BucketNode| {
+        if covered.binary_search(&id).is_err() {
+            let claim_wal = node.first_dirty_wal_sequence;
+            if claim_wal <= 1 {
+                return None;
+            }
+            wal = wal.min(claim_wal - 1);
+            let claim_index = node.first_dirty_index_log_sequence;
+            if claim_index > 0 {
+                index = index.min(claim_index - 1);
+            }
+        }
+        Some(())
+    };
+    // Fold the same recorded claims without building an intermediate map.
+    if dirty.len() == buckets.len() {
+        buckets.iter().try_for_each(|(&id, node)| cap_at_claim(id, node))?;
+    } else {
+        dirty.iter().filter_map(|&id| buckets.get(&id).map(|node| (id, node)))
+            .try_for_each(|(id, node)| cap_at_claim(id, node))?;
+    }
+    Some((wal, index))
+}
 struct CompletingDumpCapture<'a> {
     shard_id: ShardId,
     owner: &'a shard_guard::ShardHandle,
@@ -1680,9 +1754,131 @@ impl TemporalEngine {
         pages.and(wal)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_same_segment_dump_for_sample(enabled: bool) {
+        USE_SAME_SEGMENT_DUMP_FOR_TEST.set(Some(enabled));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn same_segment_dump_hits_for_sample() -> usize {
+        SAME_SEGMENT_DUMP_HITS_FOR_TEST.get()
+    }
+
+    fn credit_durable_dump_growth(&self, growth: &Option<crate::wal::WalDumpFence>) {
+        let Some(growth) = growth else { return; };
+        #[cfg(test)]
+        BEFORE_DUMP_GROWTH_CREDIT.with(|cell| {
+            let hook = cell.borrow_mut().take();
+            if let Some(hook) = hook { hook(); }
+        });
+        self.wal_store.mark_dumped_through(growth);
+    }
+
+    fn retire_published_dump_registrations(
+        &self,
+        shard_id: ShardId,
+        completed: &checkpoint_publication::CheckpointPublication,
+        wal_anchor: u64,
+        retirements: Vec<block_in_wal::RegistrationRetirement>,
+        dump_phases: &mut DumpPhases,
+    ) {
+        if retirements.is_empty() {
+            return;
+        }
+        dump_phases.enter("dump: retirement under the shard write lock");
+        #[cfg(test)]
+        super::writer_stall_probe::set_phase("dump: retirement under the shard write lock");
+        self.finish_checkpoint_wal_retirements(shard_id, completed, wal_anchor, retirements);
+        dump_phases.enter("after the dump (rest of the round)");
+        #[cfg(test)]
+        super::writer_stall_probe::set_phase("after the dump (rest of the round)");
+    }
+
+    fn try_finish_same_segment_dump_records(
+        &self, capture: &CompletingDumpCapture<'_>,
+    ) -> Result<Option<checkpoint_publication::CheckpointPublication>, Status> {
+        #[cfg(test)]
+        if !USE_SAME_SEGMENT_DUMP_FOR_TEST.get().unwrap_or(true)
+            || SKIP_DUMPED_FRONTIER_RECORD.get()
+            || DUMP_RECORDS_ONLY_WITH_A_FRONTIER_FOR_PLANT.get()
+            || DUMP_APPENDS_AFTER_THE_CLEAR_FOR_PLANT.get()
+            || DUMP_RECORD_APPEND_FAILS_FOR_TEST.get()
+            || DROP_THE_CAPTURED_LOG_FLOOR.get()
+            || super::storage_lifecycle_methods::INDEX_CLAIM_ZERO_IS_UNKNOWN_FOR_PLANT.get()
+        {
+            return Ok(None);
+        }
+        if capture.bulk_capture || capture.bucket_dumps.is_empty()
+            || !capture.empty_owners.ids.is_empty() || !self.index_log_store.supports_same_piece_dump()
+        {
+            return Ok(None);
+        }
+        // The captured records cover the selected buckets through the capture's
+        // replay cut. Keep earlier claims from every other dirty bucket. A write
+        // applied after the capture has a later WAL position and a new generation:
+        // neither the capped frontier nor the subsequent clear can discard it.
+        let preview = self.shards.with_handle_state(capture.owner, |state| {
+            state.and_then(|shard| preview_same_piece_dump_frontier(
+                shard, capture.manifest, &capture.bucket_dumps,
+                capture.image_wal_anchor, capture.captured_wal_floor,
+            ))
+        });
+        let Some((wal, index)) = preview else { return Ok(None); };
+
+        let published = self.checkpoint_publications.publish_dump_frontier_if_prepared(
+            capture.publication,
+            |begin| {
+                let appended = self.index_log_store.try_append_same_piece_dump_with_frontier(
+                    capture.shard_id, &capture.bucket_dumps, wal, index, begin,
+                ).map_err(std::io::Error::other)?;
+                if appended.is_some() {
+                    self.credit_durable_dump_growth(capture.captured_growth);
+                }
+                Ok(appended)
+            },
+        ).map_err(|error| Status::error("slot_dump_failed", format!(
+            "same-segment frontier could not be recorded in the index log: {error}"
+        )))?;
+        let Some((_, completed)) = published else { return Ok(None); };
+        tracing::debug!(
+            shard_id = capture.shard_id,
+            recorded_wal_sequence = wal,
+            recorded_index_sequence = index,
+            "dump: bucket records and frontier committed together"
+        );
+        #[cfg(test)]
+        SAME_SEGMENT_DUMP_HITS_FOR_TEST.set(SAME_SEGMENT_DUMP_HITS_FOR_TEST.get() + 1);
+
+        #[cfg(test)]
+        BEFORE_DUMP_DIRTY_COMPLETION.with(|cell| {
+            let hook = cell.borrow_mut().take();
+            if let Some(hook) = hook { hook(); }
+        });
+        self.shards.with_handle_state_mut(capture.owner, |state| {
+            let Some(shard) = state else { return; };
+            if !completed.is_completed_for_captured_owner() { return; }
+            self.clear_dumped_bucket_dirty_state_for_owner_except(
+                shard, capture.manifest, &capture.empty_owners.ids,
+            );
+            if capture.mark_items_dumped && capture.image_wal_anchor.is_some_and(|anchor| {
+                self.wal_store.stats_without_rescan(capture.shard_id).last_sequence == anchor
+            }) {
+                shard.mark_items_dumped();
+            }
+        });
+        Ok(Some(completed))
+    }
+
     fn finish_completing_dump_records(
         &self, capture: CompletingDumpCapture<'_>, dump_phases: &mut DumpPhases,
     ) -> Result<(), Status> {
+        if let Some(completed) = self.try_finish_same_segment_dump_records(&capture)? {
+            self.retire_published_dump_registrations(
+                capture.shard_id, &completed, capture.image_wal_anchor.unwrap_or(0),
+                capture.retirements, dump_phases,
+            );
+            return Ok(());
+        }
         let CompletingDumpCapture { shard_id, owner, publication, captured_growth, manifest,
             captured_wal_floor, image_wal_anchor, empty_owners, bucket_dumps,
             retirements, bulk_capture, mark_items_dumped } = capture;
@@ -1822,14 +2018,7 @@ impl TemporalEngine {
                 // Both bucket records and the frontier are durable. This callback already
                 // fences the captured owner, and runs outside the shard state guard.
                 if !bulk_capture && bucket_records_durable {
-                    if let Some(growth) = &captured_growth {
-                        #[cfg(test)]
-                        BEFORE_DUMP_GROWTH_CREDIT.with(|cell| {
-                            let hook = cell.borrow_mut().take();
-                            if let Some(hook) = hook { hook(); }
-                        });
-                        self.wal_store.mark_dumped_through(growth);
-                    }
+                    self.credit_durable_dump_growth(captured_growth);
                 }
                 Ok((sequence, root))
             }).map_err(|err| Status::error("slot_dump_failed", format!(
@@ -1838,16 +2027,10 @@ impl TemporalEngine {
             if let Some((sequence, completed)) = published {
                 // Capture alone does not install a recovery image. Only this publication's
                 // durable bucket records and frontier can release their source registrations.
-                if sequence > 0 && bucket_records_durable && !retirements.is_empty() {
-                    dump_phases.enter("dump: retirement under the shard write lock");
-                    #[cfg(test)]
-                    super::writer_stall_probe::set_phase("dump: retirement under the shard write lock");
-                    self.finish_checkpoint_wal_retirements(
-                        shard_id, &completed, image_wal_anchor.unwrap_or(0), retirements,
+                if sequence > 0 && bucket_records_durable {
+                    self.retire_published_dump_registrations(
+                        shard_id, &completed, image_wal_anchor.unwrap_or(0), retirements, dump_phases,
                     );
-                    dump_phases.enter("after the dump (rest of the round)");
-                    #[cfg(test)]
-                    super::writer_stall_probe::set_phase("after the dump (rest of the round)");
                 }
             } else {
                 // Preserve the old conservative record path after an unrelated publication;

@@ -537,18 +537,32 @@ pub struct ProtoBucketDump {
 pub fn encode_bucket_dump<K: crate::engine::key_state_wire::KeyStateBlob>(
     record: &crate::index_log::BucketDumpRecord<K>,
 ) -> Result<Vec<u8>, String> {
-    let mut key_states = Vec::with_capacity(record.key_states.len());
-    for state in &record.key_states {
+    encode_bucket_dump_fields(
+        record.shard_id, record.sequence, record.routing_bucket, record.dumped_wal_sequence,
+        &record.items, &record.key_states,
+    )
+}
+
+pub(crate) fn encode_bucket_dump_fields<K: crate::engine::key_state_wire::KeyStateBlob>(
+    shard_id: crate::types::ShardId,
+    sequence: u64,
+    routing_bucket: u32,
+    dumped_wal_sequence: u64,
+    items: &[crate::index_log::IndexItem],
+    states: &[K],
+) -> Result<Vec<u8>, String> {
+    let mut key_states = Vec::with_capacity(states.len());
+    for state in states {
         key_states.push(state.to_blob()?);
     }
     Ok(ProtoBucketDump {
         version: INDEX_LOG_WIRE_VERSION,
-        items: record.items.iter().map(ProtoIndexItem::from_item).collect(),
-        sequence: record.sequence,
-        shard_id: record.shard_id as u64,
+        items: items.iter().map(ProtoIndexItem::from_item).collect(),
+        sequence,
+        shard_id: shard_id as u64,
         key_states,
-        routing_bucket: u64::from(record.routing_bucket),
-        dumped_wal_sequence: record.dumped_wal_sequence,
+        routing_bucket: u64::from(routing_bucket),
+        dumped_wal_sequence,
     }
     .encode_to_vec())
 }
