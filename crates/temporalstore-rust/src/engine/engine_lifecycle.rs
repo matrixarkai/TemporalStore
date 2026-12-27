@@ -695,6 +695,9 @@ impl TemporalEngine {
             shards: Arc::default(),
             checkpoint_publications: Arc::default(),
             dump_block_sync_in_flight: Arc::default(),
+            index_bound_dump_shards: Arc::default(),
+            #[cfg(test)]
+            force_bound_dump_writes: Arc::default(),
             retention_registry: Arc::default(),
             cache,
             block_store,
@@ -1242,7 +1245,9 @@ impl TemporalEngine {
                 start_routing_bucket,
                 end_routing_bucket,
                 write_stamp,
+                index_bound,
             } => {
+                self.remember_index_bound_dump_stamp(request.shard_id, index_bound);
                 // NO OVERRIDE ARM. A load either runs on the range it asked for or was refused
                 // above, so there is no range the caller has to be told it did not choose. The
                 // warning this replaces said a pre-stamp store "can only have been built on the
@@ -1280,9 +1285,10 @@ impl TemporalEngine {
         restore_phase_probe::begin();
         // Payload-backed views can only read their pages after this catalog is adopted.
         // Prepare it from the same validated fold, before reconstructing the detached state.
-        let prepare_catalog = |catalog: Option<&crate::index_log::MetaItem>| {
+        let prepare_catalog = |catalog: Option<&crate::index_log::MetaItem>,
+                               offsets: &std::collections::BTreeMap<u64, u64>| {
             let slabs = catalog.map(|meta| meta.slabs.as_slice()).unwrap_or(&[]);
-            self.block_store.adopt_shard_slabs(request.shard_id, slabs).map(|_| ()).map_err(|error| {
+            self.block_store.adopt_shard_slabs_with_index_cuts(request.shard_id, slabs, offsets).map(|_| ()).map_err(|error| {
                 Status::error("slab_catalog_refused", format!(
                     "shard {} cannot adopt the slabs its meta lists: {error}", request.shard_id,
                 ))
@@ -4492,9 +4498,10 @@ impl TemporalEngine {
     pub(crate) fn test_publish_recovering_shard(&self, shard_id: ShardId) -> u64 {
         let slot = self.pass_slot(shard_id);
         let _lifecycle = slot.lock().expect("compaction pass lock poisoned");
-        let prepare_catalog = |catalog: Option<&crate::index_log::MetaItem>| {
+        let prepare_catalog = |catalog: Option<&crate::index_log::MetaItem>,
+                               offsets: &std::collections::BTreeMap<u64, u64>| {
             let slabs = catalog.map(|meta| meta.slabs.as_slice()).unwrap_or(&[]);
-            self.block_store.adopt_shard_slabs(shard_id, slabs).map(|_| ()).map_err(|error| {
+            self.block_store.adopt_shard_slabs_with_index_cuts(shard_id, slabs, offsets).map(|_| ()).map_err(|error| {
                 Status::error("slab_catalog_refused", format!(
                     "shard {shard_id} cannot adopt the slabs its meta lists: {error}",
                 ))

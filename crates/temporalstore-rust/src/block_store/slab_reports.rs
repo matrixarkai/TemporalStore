@@ -312,6 +312,19 @@ impl BlockStore {
         shard_id: u64,
         catalog: &[crate::index_log::SlabCatalogEntry],
     ) -> Result<bool, BlockStoreError> {
+        self.adopt_shard_slabs_with_index_cuts(shard_id, catalog, &BTreeMap::new())
+    }
+
+    pub(crate) fn supports_index_bound_dumps(&self) -> bool {
+        self.read_view.slab_log.is_none() && !crate::served_storage::is_served(&self.read_view.root)
+    }
+
+    pub(crate) fn adopt_shard_slabs_with_index_cuts(
+        &self,
+        shard_id: u64,
+        catalog: &[crate::index_log::SlabCatalogEntry],
+        index_durable_offsets: &BTreeMap<u64, u64>,
+    ) -> Result<bool, BlockStoreError> {
         let rows = catalog
             .iter()
             .filter(|entry| entry.owner_shard_id.is_none() || entry.owner_shard_id == Some(shard_id))
@@ -349,7 +362,7 @@ impl BlockStore {
             .collect::<BTreeSet<_>>();
         drop(inner);
         let adopted = self.install_catalog_rows(&rows).and_then(|installed| {
-            self.recover_shard_writer(shard_id, &reserved).map(|recovered| installed || recovered)
+            self.recover_shard_writer(shard_id, &reserved, index_durable_offsets).map(|recovered| installed || recovered)
         });
         if adopted.is_err() {
             self.withdraw_adopted_rows(shard_id, &added);

@@ -20,7 +20,13 @@ fn open(dir: &std::path::Path) -> TemporalEngine {
         dir.join("blocks"),
         dir.join("indexes"),
     );
-    let response = engine.load_shard_with(crate::control::LoadShardRequest {
+    let response = engine.load_shard_with(load_request());
+    assert!(response.status.ok, "load shard 1: {:?}", response.status);
+    engine
+}
+
+fn load_request() -> crate::control::LoadShardRequest {
+    crate::control::LoadShardRequest {
         shard_id: 1,
         table_name: "recorded-frontier".to_string(),
         shard_uri: "local://recorded-frontier/1".to_string(),
@@ -29,9 +35,7 @@ fn open(dir: &std::path::Path) -> TemporalEngine {
         readonly: false,
         load_version: 1,
         local_node_id: Some(1),
-    });
-    assert!(response.status.ok, "load shard 1: {:?}", response.status);
-    engine
+    }
 }
 
 fn set(engine: &TemporalEngine, key: &str, value: &[u8]) {
@@ -1132,4 +1136,93 @@ fn under_synchronous_acknowledgement_a_dump_syncs_nothing_in_the_log() {
         "the plant synced nothing, so this test cannot see the dump's log sync");
     assert_eq!(log_syncs_during_a_dump(false), 0,
         "a dump synced the log although every write it captured was already durable");
+}
+
+#[test]
+fn an_index_bound_physical_dump_recovers_after_reopen() {
+    let _placement = crate::engine::value_once_in_test(false);
+    for unreadable_base in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let engine = open(root.path());
+        for row in 0..16 {
+            set(&engine, &format!("bound-index-dump-{row}"), &[0x56; 64]);
+        }
+        engine.enable_bound_dumps_for_test(1);
+        let (minimum, expected_phase) = if unreadable_base {
+            (0, "join_slab_data_sync_for_index_cut")
+        } else {
+            (u64::MAX, "slab_data_sync_for_index_cut")
+        };
+        TemporalEngine::with_overlapping_block_sync_for_test(minimum, || dump_everything(&engine, true));
+        let phases = crate::engine::bucket_dump_manifest_methods::take_last_dump_phases();
+        assert!(phases.iter().any(|(phase, _)| phase == expected_phase), "{phases:?}");
+        let mut recorded = Vec::new();
+        engine.index_log_store.for_each_bucket_dump_record(1, |record| {
+            recorded.push(record.durable_slab_cut);
+        }).unwrap();
+        assert!(recorded.iter().any(Option::is_some), "fixture must exercise the index-bound write");
+        let base = engine.index_path(1);
+        assert!(!base.exists(), "a completing dump must leave the base absent");
+        drop(engine);
+        if unreadable_base {
+            std::fs::write(base, b"invalid index fixture").unwrap();
+        }
+
+        let reopened = open(root.path());
+        for row in 0..16 {
+            assert_eq!(
+                get(&reopened, &format!("bound-index-dump-{row}")),
+                Some(vec![0x56; 64]),
+                "unreadable_base={unreadable_base}",
+            );
+        }
+        if !unreadable_base {
+            drop(reopened);
+            let index_dir = root.path().join("indexes");
+            let stamp_path = crate::engine::routing_range_stamp::routing_range_stamp_path(&index_dir, 1);
+            let legacy = crate::shared_store::encode_routing_range_stamp(
+                &crate::engine::routing_range_stamp::RoutingRangeStamp {
+                    start_routing_bucket: 0,
+                    end_routing_bucket: 1023,
+                },
+            ).unwrap();
+            std::fs::write(stamp_path, legacy).unwrap();
+            let engine = TemporalEngine::with_local_dirs(
+                16 << 20, root.path().join("cache"), root.path().join("blocks"), index_dir,
+            );
+            let response = engine.load_shard_with(load_request());
+            assert_eq!(response.status.code, "index_dump_format", "{response:?}");
+        }
+    }
+}
+
+
+#[test]
+fn an_index_bound_dump_checkpoints_the_cursor_when_the_combined_write_declines() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TemporalEngine::set_same_segment_dump_for_sample(true);
+        }
+    }
+    let _reset = Reset;
+    let _placement = crate::engine::value_once_in_test(false);
+    let root = tempfile::tempdir().unwrap();
+    let engine = open(root.path());
+    engine.enable_bound_dumps_for_test(1);
+    set(&engine, "bound-fallback", b"checkpoint the cursor");
+    let (_, staged_offset) = engine.block_store.owned_slab_position_for_test(1).unwrap();
+    assert!(engine.block_store.durable_owned_cursor_for_test(1) < staged_offset);
+    TemporalEngine::set_same_segment_dump_for_sample(false);
+    dump_everything(&engine, true);
+
+    assert_eq!(engine.block_store.durable_owned_cursor_for_test(1), staged_offset);
+    let mut records = 0;
+    engine.index_log_store.for_each_bucket_dump_record(1, |record| {
+        assert!(record.durable_slab_cut.is_none());
+        records += 1;
+    }).unwrap();
+    assert!(records > 0);
+    drop(engine);
+    assert_eq!(get(&open(root.path()), "bound-fallback"), Some(b"checkpoint the cursor".to_vec()));
 }

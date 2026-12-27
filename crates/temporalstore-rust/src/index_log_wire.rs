@@ -531,6 +531,29 @@ pub struct ProtoBucketDump {
     pub routing_bucket: u64,
     #[prost(uint64, tag = "41")]
     pub dumped_wal_sequence: u64,
+    #[prost(message, optional, tag = "42")]
+    pub durable_slab_cut: Option<ProtoDurableSlabCut>,
+}
+
+const BOUND_BUCKET_DUMP_VERSION: u32 = 2;
+
+#[derive(Clone, Copy, PartialEq, Message)]
+pub struct ProtoDurableSlabCut {
+    #[prost(uint64, tag = "1")]
+    pub slab_id: u64,
+    #[prost(uint64, tag = "2")]
+    pub offset: u64,
+}
+
+fn decode_durable_slab_cut(
+    version: u32, cut: Option<ProtoDurableSlabCut>,
+) -> Result<Option<crate::index_log::DurableSlabCut>, String> {
+    match (version, cut) {
+        (INDEX_LOG_WIRE_VERSION, None) => Ok(None),
+        (BOUND_BUCKET_DUMP_VERSION, Some(cut)) if cut.slab_id != 0 && cut.offset != 0 =>
+            Ok(Some(crate::index_log::DurableSlabCut { slab_id: cut.slab_id, offset: cut.offset })),
+        _ => Err(format!("invalid slab cut for index-log wire version {version}")),
+    }
 }
 
 /// The bucket dump as protobuf bytes.
@@ -539,7 +562,7 @@ pub fn encode_bucket_dump<K: crate::engine::key_state_wire::KeyStateBlob>(
 ) -> Result<Vec<u8>, String> {
     encode_bucket_dump_fields(
         record.shard_id, record.sequence, record.routing_bucket, record.dumped_wal_sequence,
-        &record.items, &record.key_states,
+        &record.items, &record.key_states, record.durable_slab_cut,
     )
 }
 
@@ -550,19 +573,23 @@ pub(crate) fn encode_bucket_dump_fields<K: crate::engine::key_state_wire::KeySta
     dumped_wal_sequence: u64,
     items: &[crate::index_log::IndexItem],
     states: &[K],
+    durable_slab_cut: Option<crate::index_log::DurableSlabCut>,
 ) -> Result<Vec<u8>, String> {
     let mut key_states = Vec::with_capacity(states.len());
     for state in states {
         key_states.push(state.to_blob()?);
     }
     Ok(ProtoBucketDump {
-        version: INDEX_LOG_WIRE_VERSION,
+        version: if durable_slab_cut.is_some() { BOUND_BUCKET_DUMP_VERSION } else { INDEX_LOG_WIRE_VERSION },
         items: items.iter().map(ProtoIndexItem::from_item).collect(),
         sequence,
         shard_id: shard_id as u64,
         key_states,
         routing_bucket: u64::from(routing_bucket),
         dumped_wal_sequence,
+        durable_slab_cut: durable_slab_cut.map(|cut| ProtoDurableSlabCut {
+            slab_id: cut.slab_id, offset: cut.offset,
+        }),
     }
     .encode_to_vec())
 }
@@ -570,12 +597,7 @@ pub(crate) fn encode_bucket_dump_fields<K: crate::engine::key_state_wire::KeySta
 /// The bucket dump from protobuf bytes.
 pub fn decode_bucket_dump(bytes: &[u8]) -> Result<crate::index_log::BucketDumpRecord, String> {
     let wire = ProtoBucketDump::decode(bytes).map_err(|error| error.to_string())?;
-    if wire.version != INDEX_LOG_WIRE_VERSION {
-        return Err(format!(
-            "an index-log bucket dump carries wire version {}, this build reads {INDEX_LOG_WIRE_VERSION}",
-            wire.version
-        ));
-    }
+    let durable_slab_cut = decode_durable_slab_cut(wire.version, wire.durable_slab_cut)?;
     let routing_bucket = u32::try_from(wire.routing_bucket)
         .map_err(|_| "a bucket dump names a routing bucket wider than 32 bits".to_string())?;
     let mut items = Vec::with_capacity(wire.items.len());
@@ -587,6 +609,7 @@ pub fn decode_bucket_dump(bytes: &[u8]) -> Result<crate::index_log::BucketDumpRe
         key_states.push(crate::engine::key_state_wire::decode_blob(state)?);
     }
     Ok(crate::index_log::BucketDumpRecord {
+        durable_slab_cut,
         shard_id: wire.shard_id as ShardId,
         sequence: wire.sequence,
         routing_bucket,
@@ -595,6 +618,44 @@ pub fn decode_bucket_dump(bytes: &[u8]) -> Result<crate::index_log::BucketDumpRe
         items,
         key_states,
     })
+}
+
+#[cfg(test)]
+#[test]
+fn bucket_dump_wire_requires_the_cut_exactly_when_versioned() {
+    use crate::index_log::{BucketDumpRecord, DurableSlabCut};
+
+    let mut record = BucketDumpRecord::<serde_json::Value> {
+        durable_slab_cut: None,
+        shard_id: 1,
+        sequence: 2,
+        routing_bucket: 3,
+        dumped_wal_sequence: 4,
+        applied_wal_sequence: None,
+        items: Vec::new(),
+        key_states: Vec::new(),
+    };
+    let legacy = encode_bucket_dump(&record).unwrap();
+    assert_eq!(decode_head(&legacy).unwrap().version, INDEX_LOG_WIRE_VERSION);
+    assert_eq!(decode_bucket_dump(&legacy).unwrap().durable_slab_cut, None);
+
+    let cut = DurableSlabCut { slab_id: 5, offset: 4096 };
+    record.durable_slab_cut = Some(cut);
+    let bound = encode_bucket_dump(&record).unwrap();
+    assert_eq!(decode_head(&bound).unwrap().version, BOUND_BUCKET_DUMP_VERSION);
+    assert_eq!(decode_bucket_dump(&bound).unwrap().durable_slab_cut, Some(cut));
+
+    let mut wire = ProtoBucketDump::decode(bound.as_slice()).unwrap();
+    wire.durable_slab_cut = None;
+    let missing = wire.encode_to_vec();
+    assert!(decode_bucket_dump(&missing).is_err());
+    assert!(decode_head(&missing).is_err());
+
+    wire.version = INDEX_LOG_WIRE_VERSION;
+    wire.durable_slab_cut = Some(ProtoDurableSlabCut { slab_id: 5, offset: 4096 });
+    let ambiguous = wire.encode_to_vec();
+    assert!(decode_bucket_dump(&ambiguous).is_err());
+    assert!(decode_head(&ambiguous).is_err());
 }
 
 /// The compaction anchor: which index a log position describes, by digest and length.
@@ -629,6 +690,8 @@ pub struct ProtoIndexHead {
     pub wal_sequence: Option<u64>,
     #[prost(uint64, tag = "20")]
     pub shard_id: u64,
+    #[prost(message, optional, tag = "42")]
+    pub durable_slab_cut: Option<ProtoDurableSlabCut>,
 }
 
 /// The shard, sequence and WAL position of either record shape, REFUSING a body that does not carry
@@ -636,12 +699,7 @@ pub struct ProtoIndexHead {
 /// otherwise read as shard 0, sequence 0.
 pub fn decode_head(bytes: &[u8]) -> Result<ProtoIndexHead, String> {
     let head = ProtoIndexHead::decode(bytes).map_err(|error| error.to_string())?;
-    if head.version != INDEX_LOG_WIRE_VERSION {
-        return Err(format!(
-            "an index-log record carries wire version {}, this build reads {INDEX_LOG_WIRE_VERSION}",
-            head.version
-        ));
-    }
+    decode_durable_slab_cut(head.version, head.durable_slab_cut)?;
     Ok(head)
 }
 

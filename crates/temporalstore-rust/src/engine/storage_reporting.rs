@@ -804,8 +804,11 @@ fn summaries_from_visit_and_facts(
     facts: &BucketNodeFacts,
     selected: Option<&BTreeSet<u32>>,
 ) -> Vec<BucketStorageSummary> {
-    let mut buckets = BTreeMap::<u32, BucketStorageSummary>::new();
-    let mut block_slabs_by_bucket = BTreeMap::<u32, BTreeSet<u64>>::new();
+    let mut buckets = BTreeMap::<u32, (BucketStorageSummary, BTreeSet<u64>)>::new();
+    let empty_bucket = |routing_bucket| (
+        BucketStorageSummary { routing_bucket, ..BucketStorageSummary::default() },
+        BTreeSet::new(),
+    );
     visit(&mut |entry| {
         // The shard's OWN routing range, which is what every other consumer of this fallback
         // uses -- `rebuild_bucket_first_index`, `refresh_pending_bucket_runtime_flags` and the
@@ -848,20 +851,14 @@ fn summaries_from_visit_and_facts(
                 work.set((entries + 1, nodes, dirty));
             });
         }
-        let summary = buckets.entry(routing_bucket).or_insert(BucketStorageSummary {
-            routing_bucket,
-            ..BucketStorageSummary::default()
-        });
+        let (summary, block_slabs) = buckets.entry(routing_bucket)
+            .or_insert_with(|| empty_bucket(routing_bucket));
         summary.block_ref_count = summary.block_ref_count.saturating_add(1);
         summary.physical_bytes = summary.physical_bytes.saturating_add(entry.address.length());
         summary.logical_bytes = summary.logical_bytes.saturating_add(entry.address.length());
         // Record which block slab backs each bucket so bucket-dump manifests carry the
         // live slab set (used by manifest validation and the dump/copy path).
-        // Without this the map stayed empty and every summary reported no slabs.
-        block_slabs_by_bucket
-            .entry(routing_bucket)
-            .or_default()
-            .insert(entry.address.block_slab_id());
+        block_slabs.insert(entry.address.block_slab_id());
         if let Some(stored_slab_id) = entry.address.slab_id() {
             summary.last_compacted_slab = Some(
                 summary
@@ -883,10 +880,8 @@ fn summaries_from_visit_and_facts(
         if !dirty && !has_live_summary {
             continue;
         }
-        let summary = buckets.entry(routing_bucket).or_insert(BucketStorageSummary {
-            routing_bucket,
-            ..BucketStorageSummary::default()
-        });
+        let (summary, _) = buckets.entry(routing_bucket)
+            .or_insert_with(|| empty_bucket(routing_bucket));
         // object_index.object_count() is the bucket's total object count, not its dirty count;
         // assigning it to dirty_object_count double-counted (the dirty_objects loop
         // below is the authoritative per-key dirty tally).
@@ -905,22 +900,17 @@ fn summaries_from_visit_and_facts(
     // scrape, so the per-key hash was paid four times a round over a set that grows with ingest.
     for &(routing_bucket, dirty_object_count) in &facts.dirty_object_counts {
         DIRTY_SUMMARY_VISITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let summary = buckets.entry(routing_bucket).or_insert(BucketStorageSummary {
-            routing_bucket,
-            ..BucketStorageSummary::default()
-        });
+        let (summary, _) = buckets.entry(routing_bucket)
+            .or_insert_with(|| empty_bucket(routing_bucket));
         summary.dirty_object_count = summary
             .dirty_object_count
             .saturating_add(dirty_object_count);
         summary.dirty_generation = summary.dirty_generation.saturating_add(dirty_object_count);
     }
-    for (routing_bucket, summary) in &mut buckets {
-        summary.block_slab_ids = block_slabs_by_bucket
-            .get(routing_bucket)
-            .map(|ids| ids.iter().copied().collect())
-            .unwrap_or_default();
-    }
-    buckets.into_values().collect()
+    buckets.into_values().map(|(mut summary, block_slabs)| {
+        summary.block_slab_ids = block_slabs.into_iter().collect();
+        summary
+    }).collect()
 }
 
 const NATIVE_PACKED_BLOCK_INDEX_SIZE: usize = 17;

@@ -226,7 +226,7 @@ impl RetainedStringDumpCapture {
             shard_id, owner: &owner, publication: &publication, captured_growth: &growth,
             manifest: &manifest, captured_wal_floor, image_wal_anchor: Some(anchor),
             empty_owners: &empty_owners, bucket_dumps: records, retirements: Vec::new(),
-            bulk_capture: false, mark_items_dumped,
+            bulk_capture: false, mark_items_dumped, durable_slab_cut: None,
         }, dump_phases)?;
         // The proof and its original retention remain alive through the durable tail above.
         drop(proof);
@@ -304,6 +304,7 @@ mod tests {
 
     fn encoded(record: &crate::index_log::BucketDump) -> Vec<u8> {
         crate::index_log::BucketDumpRecord {
+            durable_slab_cut: None,
             shard_id: 1, sequence: 1, routing_bucket: record.routing_bucket,
             dumped_wal_sequence: record.dumped_wal_sequence, applied_wal_sequence: None,
             items: record.items.clone(), key_states: record.key_states.clone(),

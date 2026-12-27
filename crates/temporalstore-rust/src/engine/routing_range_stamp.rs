@@ -188,17 +188,96 @@ pub(crate) fn read_routing_range_stamp(
     index_dir: &std::path::Path,
     shard_id: ShardId,
 ) -> Option<RoutingRangeStamp> {
-    read_routing_range_stamp_at(&routing_range_stamp_path(index_dir, shard_id)).ok()
+    read_routing_range_stamp_at(&routing_range_stamp_path(index_dir, shard_id)).ok().map(|(stamp, _)| stamp)
 }
 
-fn read_routing_range_stamp_at(path: &std::path::Path) -> std::io::Result<RoutingRangeStamp> {
+fn read_routing_range_stamp_at(path: &std::path::Path) -> std::io::Result<(RoutingRangeStamp, bool)> {
     let bytes = crate::served_storage::read(path)?;
     // BOTH SHAPES, same as the published object, and the JSON arm is PERMANENT. The writer below
     // is binary, so JSON is now only what an older build left behind -- which is exactly why this
     // arm cannot go: a reader that understood only the new shape would answer None for every
     // existing store, and None on this path means "unstamped", which is REFUSED by name.
-    crate::shared_store::decode_routing_range_stamp(&bytes)
+    Ok((decode_local_routing_range_stamp(&bytes)?, bytes.starts_with(INDEX_BOUND_DUMP_STAMP)))
+}
+
+const INDEX_BOUND_DUMP_STAMP: &[u8] = b"TS-INDEX-BOUND-DUMP-1\n";
+
+fn decode_local_routing_range_stamp(bytes: &[u8]) -> std::io::Result<RoutingRangeStamp> {
+    let payload = bytes.strip_prefix(INDEX_BOUND_DUMP_STAMP).unwrap_or(bytes);
+    crate::shared_store::decode_routing_range_stamp(payload)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))
+}
+
+pub(super) fn index_bound_dump_stamp_is_active(
+    index_dir: &std::path::Path, shard_id: ShardId,
+) -> std::io::Result<bool> {
+    let path = routing_range_stamp_path(index_dir, shard_id);
+    match crate::served_storage::read(&path) {
+        Ok(bytes) => Ok(bytes.starts_with(INDEX_BOUND_DUMP_STAMP)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) fn activate_index_bound_dump_stamp(
+    index_dir: &std::path::Path, shard_id: ShardId,
+) -> std::io::Result<()> {
+    let path = routing_range_stamp_path(index_dir, shard_id);
+    let bytes = crate::served_storage::read(&path)?;
+    decode_local_routing_range_stamp(&bytes)?;
+    if bytes.starts_with(INDEX_BOUND_DUMP_STAMP) {
+        // A previous activation may have renamed the stamp before its parent sync failed.
+        return super::atomic_write_bytes(&path, &bytes);
+    }
+    let mut encoded = Vec::with_capacity(INDEX_BOUND_DUMP_STAMP.len() + bytes.len());
+    encoded.extend_from_slice(INDEX_BOUND_DUMP_STAMP);
+    encoded.extend_from_slice(&bytes);
+    super::atomic_write_bytes(&path, &encoded)
+}
+
+impl TemporalEngine {
+    pub(super) fn remember_index_bound_dump_stamp(&self, shard_id: ShardId, index_bound: bool) {
+        let mut shards = self.index_bound_dump_shards.write().expect("dump format lock poisoned");
+        if index_bound {
+            shards.insert(shard_id);
+        } else {
+            shards.remove(&shard_id);
+        }
+    }
+
+    pub(super) fn requires_bound_dump_recovery(&self, shard_id: ShardId) -> bool {
+        self.index_bound_dump_shards.read().expect("dump format lock poisoned").contains(&shard_id)
+    }
+
+    pub(super) fn enable_index_bound_dump_writes(&self, shard_id: ShardId) -> std::io::Result<bool> {
+        #[cfg(test)]
+        let forced = self.force_bound_dump_writes.load(std::sync::atomic::Ordering::Acquire);
+        #[cfg(not(test))]
+        let forced = false;
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let requested = forced || crate::env_flag::startup_value(&ENABLED, || {
+            crate::env_flag::env_bool("TEMPORALSTORE_INDEX_BOUND_DUMP", false)
+        });
+        self.activate_index_bound_dump_writes(shard_id, requested)
+    }
+
+    fn activate_index_bound_dump_writes(&self, shard_id: ShardId, requested: bool) -> std::io::Result<bool> {
+        if !requested || !self.block_store.supports_index_bound_dumps() {
+            return Ok(false);
+        }
+        if self.requires_bound_dump_recovery(shard_id) {
+            return Ok(true);
+        }
+        activate_index_bound_dump_stamp(&self.index_dir, shard_id)?;
+        self.index_bound_dump_shards.write().expect("dump format lock poisoned").insert(shard_id);
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enable_bound_dumps_for_test(&self, shard_id: ShardId) {
+        assert!(self.activate_index_bound_dump_writes(shard_id, true).unwrap());
+        self.force_bound_dump_writes.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 pub(crate) fn write_routing_range_stamp(
@@ -218,7 +297,12 @@ pub(crate) fn write_routing_range_stamp(
     let bytes = crate::shared_store::encode_routing_range_stamp(&stamp)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))?;
     let path = routing_range_stamp_path(index_dir, shard_id);
-    if crate::served_storage::is_served(&path) {
+    if index_bound_dump_stamp_is_active(index_dir, shard_id)? {
+        let mut encoded = Vec::with_capacity(INDEX_BOUND_DUMP_STAMP.len() + bytes.len());
+        encoded.extend_from_slice(INDEX_BOUND_DUMP_STAMP);
+        encoded.extend_from_slice(&bytes);
+        super::atomic_write_bytes(&path, &encoded)
+    } else if crate::served_storage::is_served(&path) {
         super::atomic_write_bytes(&path, &bytes)
     } else {
         fs::create_dir_all(index_dir)?;
@@ -255,6 +339,7 @@ pub(super) enum RoutingRangeDecision {
         start_routing_bucket: u32,
         end_routing_bucket: u32,
         write_stamp: bool,
+        index_bound: bool,
     },
     /// Refuse the load. The message names the file that decides and what to do about it.
     ///
@@ -288,7 +373,7 @@ pub(super) fn decide_routing_range(
         Err(_) => None,
     };
     match stamp {
-        Some(stamp)
+        Some((stamp, index_bound))
             if stamp.start_routing_bucket == requested_start_routing_bucket
                 && stamp.end_routing_bucket == requested_end_routing_bucket =>
         {
@@ -296,9 +381,10 @@ pub(super) fn decide_routing_range(
                 start_routing_bucket: requested_start_routing_bucket,
                 end_routing_bucket: requested_end_routing_bucket,
                 write_stamp: false,
+                index_bound,
             }
         }
-        Some(stamp) => RoutingRangeDecision::Refuse {
+        Some((stamp, _)) => RoutingRangeDecision::Refuse {
             code: ROUTING_RANGE_MISMATCH,
             message: format!(
                 "shard {shard_id} was built on routing buckets {}..{} and is being loaded on \
@@ -342,6 +428,32 @@ pub(super) fn decide_routing_range(
             start_routing_bucket: requested_start_routing_bucket,
             end_routing_bucket: requested_end_routing_bucket,
             write_stamp: true,
+            index_bound: false,
         },
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn index_bound_dump_activation_keeps_recovery_enabled_after_write_opt_out() {
+    let root = tempfile::tempdir().unwrap();
+    let index = root.path().join("indexes");
+    let shard = 1;
+    let stamp = RoutingRangeStamp { start_routing_bucket: 0, end_routing_bucket: 1023 };
+    write_routing_range_stamp(&index, shard, stamp).unwrap();
+    let engine = TemporalEngine::with_local_dirs(
+        16 << 20, root.path().join("cache"), root.path().join("blocks"), &index,
+    );
+    assert!(!engine.activate_index_bound_dump_writes(shard, false).unwrap());
+    assert!(!index_bound_dump_stamp_is_active(&index, shard).unwrap());
+    assert!(engine.activate_index_bound_dump_writes(shard, true).unwrap());
+    assert!(engine.requires_bound_dump_recovery(shard));
+    drop(engine);
+
+    write_routing_range_stamp(&index, shard, stamp).unwrap();
+    assert_eq!(read_routing_range_stamp(&index, shard), Some(stamp));
+    assert_eq!(decide_routing_range(&index, shard, 0, 1023), RoutingRangeDecision::Load {
+        start_routing_bucket: 0, end_routing_bucket: 1023, write_stamp: false, index_bound: true,
+    });
 }
