@@ -554,6 +554,8 @@ mod qualified_reload_source_tests;
 thread_local! {
     pub(super) static BEFORE_DUMP_DIRTY_COMPLETION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static OBSERVE_NORMALIZED_DUMP_CAPTURE: std::cell::RefCell<Option<Box<dyn FnOnce(&ShardState)>>> =
+        const { std::cell::RefCell::new(None) };
     static BEFORE_DUMP_CHECKPOINT_CAPTURE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
     static BEFORE_DUMP_GROWTH_CREDIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -1291,6 +1293,10 @@ impl TemporalEngine {
         } else {
             Default::default()
         };
+        #[cfg(test)]
+        if let Some(observe) = OBSERVE_NORMALIZED_DUMP_CAPTURE.with(|slot| slot.borrow_mut().take()) {
+            observe(&dump_index_state);
+        }
         if !empty_owners.ids.is_empty() {
             captured_bytes = None;
         }
