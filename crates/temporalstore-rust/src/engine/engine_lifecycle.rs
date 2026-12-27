@@ -694,6 +694,7 @@ impl TemporalEngine {
         let engine = Self {
             shards: Arc::default(),
             checkpoint_publications: Arc::default(),
+            dump_block_sync_in_flight: Arc::default(),
             retention_registry: Arc::default(),
             cache,
             block_store,

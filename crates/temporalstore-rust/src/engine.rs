@@ -394,6 +394,8 @@ pub struct TemporalEngine {
     // Serialize ingestion read-modify-write transactions across clones of this engine.
     pub(crate) ingestion_writer: Arc<std::sync::Mutex<()>>,
     checkpoint_publications: Arc<checkpoint_publication::CheckpointPublications>,
+    // Bound overlapping dump sync to one worker across all clones of this engine.
+    dump_block_sync_in_flight: Arc<std::sync::atomic::AtomicBool>,
     retention_registry: Arc<retention_registry::RetentionRegistry>,
     // Set only when the engine minted its own index_dir (no caller-supplied one): the
     // engine owns that scratch directory, and the last clone's drop removes it.

@@ -170,7 +170,7 @@ impl RetainedStringDumpCapture {
         // Release the detached capture before payload verification.
         drop(wal_rows);
         engine.join_captured_dump_recipients(
-            shard_id, Some(anchor), request_wal_commit, true, dump_phases,
+            shard_id, Some(anchor), request_wal_commit, true, None, dump_phases,
         )?;
         dump_phases.enter("dump: wal dependency proof");
         #[cfg(test)]
