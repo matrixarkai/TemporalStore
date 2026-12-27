@@ -99,10 +99,20 @@ pub(super) struct ObjectLifecycleAccumulator {
     live_block_refs: u64,
 }
 
+fn lifecycle_owner_term(kind: &str, key: &str) -> u64 {
+    use super::hashing::{stable_object_hash_begin, stable_object_hash_update};
+
+    let mut hash = stable_object_hash_begin();
+    stable_object_hash_update(&mut hash, kind.as_bytes());
+    stable_object_hash_update(&mut hash, b":");
+    stable_object_hash_update(&mut hash, key.as_bytes());
+    hash
+}
+
 impl ObjectLifecycleAccumulator {
     pub(super) fn observe(&mut self, shard_id: ShardId, entry: &LiveBlockEntry) {
         let object_id = expected_live_block_object_id(shard_id, entry);
-        let term = stable_object_hash(&format!("{}:{}", entry.kind.as_str(), entry.object_key));
+        let term = lifecycle_owner_term(entry.kind.as_str(), &entry.object_key);
         self.observe_identity(object_id, term);
     }
 
@@ -164,6 +174,13 @@ impl ObjectLifecycleAccumulator {
 #[cfg(test)]
 mod lifecycle_accumulator_tests {
     use super::*;
+
+    #[test]
+    fn streamed_owner_term_matches_the_formatted_term() {
+        for (kind, key) in [("string", ""), ("hash", "a:b"), ("string", "é🦀"), ("set", "a\0b")] {
+            assert_eq!(lifecycle_owner_term(kind, key), stable_object_hash(&format!("{kind}:{key}")));
+        }
+    }
 
     #[test]
     fn compact_owner_terms_preserve_repeated_owners_collisions_and_order() {

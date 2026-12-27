@@ -1201,7 +1201,6 @@ impl TemporalEngine {
         let mut described_wal_blocks = 0usize;
         let mut lifecycle = ObjectLifecycleAccumulator::default();
         let mut legacy_deleted = ObjectLifecycleAccumulator::default();
-        let mut coverage_digests = crate::engine::storage_reporting::BucketDigestBuilder::default();
         let mut wal_inventory = DumpWalInventory::new();
         // A transient completion proves only its selected buckets. An installable
         // manifest inventories every slab and WAL frame in its whole-shard image.
@@ -1224,7 +1223,6 @@ impl TemporalEngine {
                 } else {
                     lifecycle.observe(shard_id, entry);
                 }
-                coverage_digests.observe(shard_id, entry);
             }
         };
         let (start, end) = relocation_range.unwrap_or_else(|| self
@@ -1525,10 +1523,9 @@ impl TemporalEngine {
                 namespace.publish_new_manifest(shard_id, &manifest.manifest_id, &encode_bucket_dump_manifest(&manifest))?;
                 self.block_store.ready_local_stored_export_namespace(&self.index_dir)?
                     .ok_or_else(|| std::io::Error::other("stored export namespace lost admission"))?;
-                return Ok(None);
+                return Ok(());
             }
             // Ordinary Dump only publishes bucket records and an Index frontier.
-            let metadata: Option<std::fs::Metadata> = None;
             #[cfg(test)]
             if !empty_owners.ids.is_empty()
                 && FAIL_EMPTY_OWNER_AFTER_METADATA.with(|fail| fail.replace(false))
@@ -1540,20 +1537,15 @@ impl TemporalEngine {
                     self.wal_store.mark_dumped_through(growth);
                 }
             }
-            Ok(metadata)
+            Ok(())
         };
         let published = if completion.is_some() {
             self.checkpoint_publications.publish_dump_capture(&publication, publish_capture)
         } else {
             self.checkpoint_publications.publish(&publication, publish_capture)
         }.map_err(|err| Status::error("slot_dump_failed", err.to_string()))?;
-        let Some(metadata) = published else {
+        if published.is_none() {
             return Err(Status::error("checkpoint_superseded", "a newer checkpoint was published during capture"));
-        };
-        if !store_relocation_export {
-            bucket_dump_io::remember_published_capture(
-                &self.index_dir, &manifest, metadata.as_ref(), coverage_digests.finish(), captured_wal_floor,
-            );
         }
         drop(retained_export_slabs);
         let retirements = if completion.is_some() {

@@ -742,6 +742,7 @@ thread_local! {
 
 /// Retain small owner facts, not another copy of the manifest's whole-shard image.
 /// The listing must still read and checksum-verify the exact published document.
+#[cfg(test)]
 pub(super) fn remember_published_capture(
     index_dir: &Path,
     manifest: &BucketDumpManifest,
