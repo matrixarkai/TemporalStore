@@ -159,6 +159,16 @@ impl Extend<(ModelKey, ObjectSlot)> for ObjectRows {
 }
 
 impl ObjectRows {
+    pub(super) fn visit_wal_string_slots(
+        &self,
+        mut emit: impl FnMut(&ModelKey, &crate::block_store::ElementEntry),
+    ) -> u64 {
+        match self {
+            Self::Flat(rows) => super::filed_string_rows::visit_wal_string_slots(rows, &mut emit).0,
+            Self::String { rows, .. } => rows.visit_wal_slots(emit),
+        }
+    }
+
     pub(super) fn has_wal_address(&self) -> bool {
         match self {
             Self::Flat(rows) => rows.values().any(super::filed_string_rows::slot_has_wal_address),

@@ -684,17 +684,11 @@ impl TemporalEngine {
             // Released bucket markers are memory-only. Their serialized model maps
             // still own frames even when the decoded bucket has no block entries.
             //
-            // Only the objects that still have a block inside the log matter here, so the walk
-            // asks for exactly those. It used to materialise every live block of the dump's model
-            // maps into owned entries -- the whole store, once more per dirty round -- and then
-            // throw all but the log-resident ones away. The filter runs before the walk's own
-            // per-block dedup, and blocks the dedup merges share a slab, offset and length and so
-            // share residency, so the set of objects found is the same.
-            storage_bucket_internals::visit_model_live_blocks(
+            // Only WAL addresses can protect a proposed registration. Reuse the
+            // absence proof on unchanged string trees during the fallback walk.
+            storage_bucket_internals::visit_wal_model_live_blocks(
                 snapshot,
-                storage_bucket_internals::ModelWalkTally::WholeShardEntries,
-                |_, address| crate::wal_record::is_wal_resident(address.block_slab_id()),
-                |kind, object_key, _element_name, _address| {
+                |kind, object_key, _address| {
                     retained_objects.insert(stable_block_object_id(
                         shard_id,
                         kind.as_str(),

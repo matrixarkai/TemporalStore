@@ -239,3 +239,20 @@ fn a_snapshot_shares_string_owner_rows_until_that_owner_changes() {
     assert_eq!(rows.len(), 3);
     assert_eq!(snapshot.len(), 4);
 }
+
+#[test]
+fn a_wal_retirement_walk_reuses_a_shared_absence_until_write() {
+    let mut live = FiledStringRows::default();
+    live.insert(key("a"), 7, 7, slot());
+    live.insert(key("b"), 7, 7, slot());
+    let mut emitted = 0;
+    let mut emit = |_: &ModelKey, _: &crate::block_store::ElementEntry| emitted += 1;
+    assert_eq!(live.visit_wal_slots(&mut emit), 2);
+    let captured = live.clone();
+    assert_eq!(captured.visit_wal_slots(&mut emit), 0);
+
+    *live.get_mut("a", 7).unwrap() = slot();
+    assert_eq!(live.visit_wal_slots(&mut emit), 2);
+    assert_eq!(captured.visit_wal_slots(&mut emit), 0);
+    assert_eq!(emitted, 0);
+}
