@@ -187,6 +187,19 @@ impl CheckpointPublications {
         &self, completed: &CheckpointPublication,
         write: impl FnOnce() -> io::Result<(T, Option<CatalogIndexGc>)>,
     ) -> io::Result<Option<(T, CheckpointPublication)>> {
+        self.publish_dump_frontier_if_prepared(completed, |begin| {
+            begin()?;
+            write().map(Some)
+        })
+    }
+
+    /// A preflight may decline while the original publication is still current.
+    /// Once it begins changing the durable frontier, errors invalidate its predecessors.
+    pub(super) fn publish_dump_frontier_if_prepared<T>(
+        &self,
+        completed: &CheckpointPublication,
+        write: impl FnOnce(&mut dyn FnMut() -> io::Result<()>) -> io::Result<Option<(T, Option<CatalogIndexGc>)>>,
+    ) -> io::Result<Option<(T, CheckpointPublication)>> {
         if !completed.is_completed_for_captured_owner() { return Ok(None); }
         let Some(revision) = completed.revision.checked_add(1) else {
             return Err(io::Error::other("checkpoint revision exhausted"));
@@ -195,7 +208,7 @@ impl CheckpointPublications {
             shard_id: completed.shard_id, state: Arc::clone(&completed.state), revision,
             published_successfully: AtomicBool::new(false),
         };
-        let result = self.publish_with_catalog_prefix(&next, write)?;
+        let result = self.publish_with_catalog_prefix_if_prepared(&next, write)?;
         Ok(result.map(|value| (value, next)))
     }
 
@@ -234,6 +247,17 @@ impl CheckpointPublications {
         captured: &CheckpointPublication,
         write: impl FnOnce() -> io::Result<(T, Option<CatalogIndexGc>)>,
     ) -> io::Result<Option<T>> {
+        self.publish_with_catalog_prefix_if_prepared(captured, |begin| {
+            begin()?;
+            write().map(Some)
+        })
+    }
+
+    fn publish_with_catalog_prefix_if_prepared<T>(
+        &self,
+        captured: &CheckpointPublication,
+        write: impl FnOnce(&mut dyn FnMut() -> io::Result<()>) -> io::Result<Option<(T, Option<CatalogIndexGc>)>>,
+    ) -> io::Result<Option<T>> {
         let current = self
             .states
             .lock()
@@ -255,22 +279,29 @@ impl CheckpointPublications {
         if !active.open || captured.state.is_closing() || captured.state.revision.load(Ordering::Acquire) != captured.revision {
             return Ok(None);
         }
-        // An I/O error may follow a successful rename. Invalidate older captures before
-        // attempting publication, including when its final durability step fails.
-        captured.state.advance()?;
-        previous_prefix.value = active.catalog_prefix.take();
-        let previous_cut = active.periodic_prefix_cut;
-        active.periodic_prefix_cut = None;
-        let result = write().map(|(value, prefix)| {
-            if let Some(mut prefix) = prefix {
-                prefix.continue_manifest_scan_from(previous_prefix.value.as_deref());
-                previous_prefix.cancel = !previous_prefix.value.as_ref()
-                    .is_some_and(|previous| prefix.shares_active_validation(previous));
-                if !previous_prefix.cancel { active.periodic_prefix_cut = previous_cut; }
-                active.catalog_prefix = Some(Arc::new(prefix));
-            }
-            captured.published_successfully.store(true, Ordering::Release);
-            Some(value)
+        let mut started = false;
+        let mut previous_cut = None;
+        let result = write(&mut || {
+            assert!(!started, "checkpoint publication began twice");
+            // An error may follow a successful rename or append. Invalidate before I/O.
+            captured.state.advance()?;
+            started = true;
+            previous_prefix.value = active.catalog_prefix.take();
+            previous_cut = active.periodic_prefix_cut.take();
+            Ok(())
+        }).map(|publication| {
+            assert_eq!(started, publication.is_some(), "checkpoint publication result disagrees with its start");
+            publication.map(|(value, prefix)| {
+                if let Some(mut prefix) = prefix {
+                    prefix.continue_manifest_scan_from(previous_prefix.value.as_deref());
+                    previous_prefix.cancel = !previous_prefix.value.as_ref()
+                        .is_some_and(|previous| prefix.shares_active_validation(previous));
+                    if !previous_prefix.cancel { active.periodic_prefix_cut = previous_cut; }
+                    active.catalog_prefix = Some(Arc::new(prefix));
+                }
+                captured.published_successfully.store(true, Ordering::Release);
+                value
+            })
         });
         drop(active);
         drop(previous_prefix);
@@ -487,6 +518,90 @@ thread_local! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn declining_dump_frontier_keeps_the_previous_authority_current() {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::index_log::LocalIndexLogStore::new(root.path().join("index"));
+        let path = root.path().join("retained-root");
+        std::fs::write(&path, b"retained file lifetime control").unwrap();
+        let authority = CatalogIndexGc::published_manifest(&store, 1, path, 1, 1).unwrap();
+        let publications = CheckpointPublications::default();
+        let completed = publications.capture(1);
+        assert!(publications.publish(&completed, || Ok(())).unwrap().is_some());
+        let pending = publications.remember_catalog_prefix(&completed, authority).unwrap();
+
+        assert!(publications.publish_dump_frontier_if_prepared::<()>(&completed, |_| Ok(None))
+            .unwrap().is_none());
+        assert!(publications.is_current_after_publish(&completed));
+        assert!(completed.state.active.lock().unwrap().catalog_prefix.as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &pending.authority)));
+
+        let (sequence, next) = publications.publish_dump_frontier(&completed, || Ok((19, None)))
+            .unwrap().expect("regular publication may retry the declined batch");
+        assert_eq!(sequence, 19);
+        assert!(!publications.is_current_after_publish(&completed));
+        assert!(publications.is_current_after_publish(&next));
+        assert!(next.is_completed_for_captured_owner());
+    }
+
+    #[test]
+    fn same_segment_dump_frontier_keeps_publication_available_on_no_fit() {
+        use crate::index_log::{set_index_log_segment_bytes_for_test, BucketDump, LocalIndexLogStore};
+
+        struct RestoreThreshold;
+        impl Drop for RestoreThreshold {
+            fn drop(&mut self) {
+                set_index_log_segment_bytes_for_test(None);
+            }
+        }
+        let _restore = RestoreThreshold;
+        let root = tempfile::tempdir().unwrap();
+        let store = LocalIndexLogStore::new(root.path());
+        let publications = CheckpointPublications::default();
+        let completed = publications.capture(5);
+        assert!(publications.publish(&completed, || Ok(())).unwrap().is_some());
+        let dumps = [BucketDump {
+            routing_bucket: 7,
+            dumped_wal_sequence: 20,
+            items: Vec::new(),
+            key_states: Vec::new(),
+        }];
+        let append = |begin: &mut dyn FnMut() -> io::Result<()>| {
+            store.try_append_same_piece_dump_with_frontier(5, &dumps, 20, 2, begin)
+                .map_err(io::Error::other)
+        };
+        set_index_log_segment_bytes_for_test(Some(1));
+        assert!(publications.publish_dump_frontier_if_prepared(&completed, append).unwrap().is_none());
+        assert!(publications.is_current_after_publish(&completed));
+        assert_eq!(store.dumped_wal_sequence(5).unwrap(), None);
+
+        set_index_log_segment_bytes_for_test(Some(64 * 1024));
+        let (sequence, next) = publications.publish_dump_frontier_if_prepared(&completed, append)
+            .unwrap().expect("the same publication can retry a declined append");
+        assert_eq!(sequence, 2);
+        assert!(publications.is_current_after_publish(&next));
+        assert_eq!(store.latest_noted_bucket_record(5, 7), Some(1));
+        drop(store);
+        let reopened = LocalIndexLogStore::new(root.path());
+        assert_eq!(reopened.dumped_wal_sequence(5).unwrap(), Some((20, 2)));
+    }
+
+    #[test]
+    fn a_failure_after_beginning_dump_frontier_revokes_the_previous_authority() {
+        let publications = CheckpointPublications::default();
+        let completed = publications.capture(1);
+        assert!(publications.publish(&completed, || Ok(())).unwrap().is_some());
+        let failed = publications.publish_dump_frontier_if_prepared::<()>(&completed, |begin| {
+            begin()?;
+            Err(io::Error::other("injected append failure"))
+        });
+        assert_eq!(failed.unwrap_err().to_string(), "injected append failure");
+        assert!(!publications.is_current_after_publish(&completed));
+        assert!(publications.publish_dump_frontier(&completed, || -> io::Result<((), _)> {
+            panic!("a stale token must not append the frontier")
+        }).unwrap().is_none());
+    }
 
     #[test]
     fn forgotten_prefix_is_destroyed_after_map_and_owner_publication_unlock() {

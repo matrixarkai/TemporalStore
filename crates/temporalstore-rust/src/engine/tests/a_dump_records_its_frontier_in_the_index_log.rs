@@ -649,6 +649,169 @@ fn a_write_between_a_dumps_capture_and_its_clear_survives_a_trim_and_a_reload() 
 }
 
 
+#[test]
+fn same_segment_engine_frontier_survives_late_writes_and_reopen() {
+    use crate::engine::bucket_dump_manifest_methods::BEFORE_DUMP_DIRTY_COMPLETION;
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    set(&engine, "same-segment-padding", b"padding");
+    dump_everything(&engine, true);
+    assert!(durable(&engine).is_some());
+    let key = "same-segment-covered";
+    let bucket = engine.routing_bucket_for_key(1, key);
+    let peer = (0..1024)
+        .map(|i| format!("same-segment-peer-{i}"))
+        .find(|key| engine.routing_bucket_for_key(1, key) != bucket)
+        .unwrap();
+    let peer_bucket = engine.routing_bucket_for_key(1, &peer);
+    set(&engine, key, b"captured");
+    let writer = engine.clone();
+    let later_peer = peer.clone();
+    BEFORE_DUMP_DIRTY_COMPLETION.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(move || {
+            let bucket_record = writer.index_log_store.latest_noted_bucket_record(1, bucket)
+                .expect("the bucket record must be durable before dirty completion");
+            assert_eq!(writer.index_log_store.last_sequence_unflushed(1), bucket_record + 1,
+                "the frontier must follow the bucket record before dirty completion");
+            set(&writer, key, b"late");
+            set(&writer, &later_peer, b"peer");
+        }));
+    });
+    let before = TemporalEngine::same_segment_dump_hits_for_sample();
+    let manifest = engine.create_bucket_dump_manifest_and_clear(1, vec![bucket], true).unwrap();
+    assert_eq!(TemporalEngine::same_segment_dump_hits_for_sample(), before + 1);
+    let (wal, index) = durable(&engine).expect("combined frontier");
+    assert!(wal <= manifest.wal_sequence);
+    assert!(index <= manifest.index_log_sequence);
+    engine.wal_store.flush(1).unwrap();
+    let dirty = engine.shards.with_state(1, |state| {
+        let shard = state.unwrap();
+        (shard.dirty_objects.has_bucket(bucket),
+            shard.dirty_objects.has_bucket(peer_bucket))
+    });
+    assert_eq!(dirty, (true, true));
+
+    let plan = engine.storage_wal_reclaim_plan_for_round(1, Vec::new(), Vec::new());
+    let _ = engine.apply_storage_wal_reclaim(plan);
+    drop(engine);
+    let reopened = open(dir.path());
+    assert_eq!(read_back(&reopened, key), Some(b"late".to_vec()));
+    assert_eq!(read_back(&reopened, &peer), Some(b"peer".to_vec()));
+}
+
+#[test]
+fn same_segment_engine_frontier_preserves_an_unselected_dirty_buckets_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    set(&engine, "single-sync-peer-padding", b"padding");
+    dump_everything(&engine, true);
+
+    let target = "single-sync-peer-target";
+    let bucket = engine.routing_bucket_for_key(1, target);
+    let peer = (0..1024)
+        .map(|i| format!("single-sync-unselected-{i}"))
+        .find(|key| engine.routing_bucket_for_key(1, key) != bucket)
+        .unwrap();
+    let peer_bucket = engine.routing_bucket_for_key(1, &peer);
+    set(&engine, &peer, b"peer");
+    set(&engine, target, b"target");
+    let claim = engine.shards.with_state(1, |state| {
+        let node = state.unwrap().bucket_index.bucket_map.get(&peer_bucket).unwrap();
+        (node.first_dirty_wal_sequence, node.first_dirty_index_log_sequence)
+    });
+    assert!(claim.0 > 1, "peer must have a known claim");
+    let previous_peer_record = engine.index_log_store.latest_noted_bucket_record(1, peer_bucket);
+
+    let before = TemporalEngine::same_segment_dump_hits_for_sample();
+    let manifest = engine.create_bucket_dump_manifest_and_clear(1, [bucket], true).unwrap();
+    assert_eq!(TemporalEngine::same_segment_dump_hits_for_sample(), before + 1);
+    let (wal, index) = durable(&engine).expect("a scoped dump must record its frontier");
+    assert!(wal < claim.0 && wal <= manifest.wal_sequence);
+    assert!(claim.1 == 0 || index < claim.1);
+    assert_eq!(engine.index_log_store.latest_noted_bucket_record(1, peer_bucket), previous_peer_record);
+    assert!(engine.shards.with_state(1, |state| {
+        state.unwrap().dirty_objects.has_bucket(peer_bucket)
+    }));
+
+    engine.wal_store.flush(1).unwrap();
+    let plan = engine.storage_wal_reclaim_plan_for_round(1, Vec::new(), Vec::new());
+    let _ = engine.apply_storage_wal_reclaim(plan);
+    drop(engine);
+    let reopened = open(dir.path());
+    assert_eq!(read_back(&reopened, &peer), Some(b"peer".to_vec()));
+    assert_eq!(read_back(&reopened, target), Some(b"target".to_vec()));
+}
+
+#[test]
+fn an_unknown_peer_claim_leaves_the_combined_frontier_unpublished() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    set(&engine, "unknown-peer-padding", b"padding");
+    dump_everything(&engine, true);
+    let previous_frontier = durable(&engine).expect("earlier dump established a frontier");
+
+    let key = "unknown-peer-target";
+    let bucket = engine.routing_bucket_for_key(1, key);
+    let peer = (0..1024)
+        .map(|i| format!("unknown-peer-{i}"))
+        .find(|key| engine.routing_bucket_for_key(1, key) != bucket)
+        .unwrap();
+    let peer_bucket = engine.routing_bucket_for_key(1, &peer);
+    set(&engine, &peer, b"peer");
+    set(&engine, key, b"target");
+    engine.shards.with_state_mut(1, |state| {
+        let shard = state.unwrap();
+        let mut node = shard.bucket_index.bucket_map.get_mut(&peer_bucket).unwrap();
+        assert!(node.dirty());
+        node.first_dirty_wal_sequence = 0;
+    });
+
+    let before = TemporalEngine::same_segment_dump_hits_for_sample();
+    let before_record = engine.index_log_store.latest_noted_bucket_record(1, bucket);
+    engine.create_bucket_dump_manifest_and_clear(1, [bucket], true).unwrap();
+    assert_eq!(TemporalEngine::same_segment_dump_hits_for_sample(), before);
+    assert_eq!(durable(&engine), Some(previous_frontier));
+    assert!(engine.index_log_store.latest_noted_bucket_record(1, bucket) > before_record);
+    assert!(engine.shards.with_state(1, |state| state.unwrap().dirty_objects.has_bucket(peer_bucket)));
+}
+
+#[test]
+fn same_segment_engine_dump_uses_regular_path_when_batch_will_not_fit() {
+    use crate::index_log::set_index_log_segment_bytes_for_test;
+
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            set_index_log_segment_bytes_for_test(None);
+            TemporalEngine::set_same_segment_dump_for_sample(false);
+        }
+    }
+    let _reset = Reset;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    set(&engine, "same-segment-refusal-padding", b"padding");
+    dump_everything(&engine, true);
+    let key = "same-segment-refused-batch";
+    let bucket = engine.routing_bucket_for_key(1, key);
+    set(&engine, key, b"complete");
+    set_index_log_segment_bytes_for_test(Some(1));
+    let before = TemporalEngine::same_segment_dump_hits_for_sample();
+    TemporalEngine::set_same_segment_dump_for_sample(true);
+    let manifest = engine.create_bucket_dump_manifest_and_clear(1, [bucket], true).unwrap();
+    assert_eq!(TemporalEngine::same_segment_dump_hits_for_sample(), before);
+    let (wal, index) = durable(&engine).expect("regular append publishes the frontier");
+    assert!(wal <= manifest.wal_sequence);
+    assert!(index <= manifest.index_log_sequence);
+    assert!(engine.index_log_store.latest_noted_bucket_record(1, bucket).is_some());
+    assert!(engine.shards.with_state(1, |state| {
+        !state.unwrap().dirty_objects.has_bucket(bucket)
+    }));
+    engine.wal_store.flush(1).unwrap();
+    drop(engine);
+    assert_eq!(read_back(&open(dir.path()), key), Some(b"complete".to_vec()));
+}
+
 fn open_log_carried(dir: &std::path::Path) -> TemporalEngine {
     let engine = open(dir);
     let config = crate::control::Config { version: 2, async_storage: true, ..Default::default() };
