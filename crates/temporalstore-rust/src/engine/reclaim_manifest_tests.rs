@@ -351,3 +351,34 @@ fn wal_floor_does_not_build_an_owned_block_inventory() {
     assert!(!function.contains("collect_model_live_block_entries("));
     assert!(function.contains("model_rows_have_wal_address("));
 }
+
+#[test]
+fn cached_wal_retirement_walk_matches_the_canonical_model_walk() {
+    let _on = crate::engine::value_once_in_test(true);
+    let root = tempfile::tempdir().unwrap();
+    let engine = open(root.path());
+    for command in [
+        Command::StringSet { key: "string".into(), value: b"value".to_vec() },
+        Command::HashSet { key: "hash".into(), field: "field".into(), value: b"value".to_vec() },
+    ] {
+        assert!(engine.execute(ExecuteRequest { shard_id: 1, command }).status.ok);
+    }
+
+    engine.shards.with_state(1, |owner| {
+        let snapshot = owner.unwrap();
+        let mut expected = std::collections::BTreeSet::new();
+        storage_bucket_internals::visit_model_live_blocks(
+            snapshot, storage_bucket_internals::ModelWalkTally::WholeShardEntries,
+            |_, address| crate::wal_record::is_wal_resident(address.block_slab_id()),
+            |kind, key, _, address| {
+                expected.insert((kind.as_str(), key.as_str().to_owned(), live_block_key(address)));
+            },
+        );
+        assert!(!expected.is_empty(), "the fixture must contain model WAL addresses");
+        let mut observed = std::collections::BTreeSet::new();
+        storage_bucket_internals::visit_wal_model_live_blocks(snapshot, |kind, key, address| {
+            observed.insert((kind.as_str(), key.as_str().to_owned(), live_block_key(address)));
+        });
+        assert_eq!(observed, expected);
+    });
+}

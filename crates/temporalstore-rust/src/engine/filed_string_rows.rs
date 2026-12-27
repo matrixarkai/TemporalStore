@@ -83,6 +83,23 @@ impl std::ops::DerefMut for SharedStringOwnerRows {
     }
 }
 
+pub(super) fn visit_wal_string_slots<'a>(
+    rows: impl IntoIterator<Item = (&'a ModelKey, &'a ObjectSlot)>,
+    emit: &mut impl FnMut(&ModelKey, &crate::block_store::ElementEntry),
+) -> (u64, bool) {
+    let mut visited = 0;
+    let mut found = false;
+    for (key, slot) in rows {
+        visited += 1;
+        let address = slot.address();
+        if crate::wal_record::is_wal_resident(address.block_slab_id()) {
+            found = true;
+            emit(key, &address);
+        }
+    }
+    (visited, found)
+}
+
 pub(super) fn slot_has_wal_address(slot: &ObjectSlot) -> bool {
     crate::wal_record::is_wal_resident(slot.address().block_slab_id())
 }
@@ -200,6 +217,33 @@ impl FiledStringOwner {
 }
 
 impl FiledStringRows {
+    pub(super) fn visit_wal_slots(
+        &self,
+        mut emit: impl FnMut(&ModelKey, &crate::block_store::ElementEntry),
+    ) -> u64 {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let mut visited = 0;
+        for owner in self.owners.values() {
+            match owner {
+                FiledStringOwner::One(key, slot) => {
+                    visited += visit_wal_string_slots([(key, slot)], &mut emit).0;
+                }
+                FiledStringOwner::Many(tree) => {
+                    if tree.no_wal_addresses.load(Relaxed) {
+                        continue;
+                    }
+                    let (count, found) = visit_wal_string_slots(&tree.rows, &mut emit);
+                    visited += count;
+                    if !found {
+                        tree.no_wal_addresses.store(true, Relaxed);
+                    }
+                }
+            }
+        }
+        visited
+    }
+
     pub(super) fn has_wal_address(&self) -> bool {
         self.owners.values().any(|owner| match owner {
             FiledStringOwner::One(_, slot) => slot_has_wal_address(slot),

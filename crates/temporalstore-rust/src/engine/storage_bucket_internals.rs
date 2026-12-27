@@ -5211,6 +5211,23 @@ pub(super) fn visit_model_retention_blocks(
     );
 }
 
+pub(super) fn visit_wal_model_live_blocks(
+    shard: &ShardState,
+    mut emit: impl FnMut(ModelKind, KeyRef<'_>, &ElementEntry),
+) {
+    let visited = shard.strings().visit_wal_string_slots(|key, address| {
+        emit(ModelKind::String, KeyRef::Shared(key), address);
+    });
+    MODEL_MAP_ADDRESSES_VISITED.fetch_add(visited, std::sync::atomic::Ordering::Relaxed);
+    visit_model_live_blocks_inner::<true, false>(
+        shard,
+        ModelWalkTally::WholeShardEntries,
+        None,
+        |_, address| crate::wal_record::is_wal_resident(address.block_slab_id()),
+        |kind, key, _, address| emit(kind, key, address),
+    );
+}
+
 pub(super) fn model_rows_have_wal_address(shard: &ShardState) -> bool {
     if shard.strings().has_wal_address() {
         return true;
