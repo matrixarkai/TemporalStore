@@ -4418,13 +4418,17 @@ mod selected_retirement_tests {
 
         let filtered_owner = 511;
         let fingerprint_collision = filtered_owner ^ 1 ^ (1 << 32);
-        let selected = snapshot.bucket_index.bucket_map.get_mut(&7).unwrap();
-        for id in 0..512 {
-            selected.object_index.insert(id);
+        {
+            let mut selected = snapshot.bucket_index.bucket_map.get_mut(&7).unwrap();
+            for id in 0..512 {
+                selected.object_index.insert(id);
+            }
         }
-        let outside = snapshot.bucket_index.bucket_map.get_mut(&19).unwrap();
-        outside.object_index.insert(fingerprint_collision);
-        outside.deleted_object_index.insert(510);
+        {
+            let mut outside = snapshot.bucket_index.bucket_map.get_mut(&19).unwrap();
+            outside.object_index.insert(fingerprint_collision);
+            outside.deleted_object_index.insert(510);
+        }
         let owners = selected_retirement_objects(&snapshot, &BTreeSet::from([7]));
         assert!(owners.contains(&filtered_owner), "a fingerprint collision is not a matching owner");
         assert!(!owners.contains(&510), "a reused deleted owner must be excluded");
