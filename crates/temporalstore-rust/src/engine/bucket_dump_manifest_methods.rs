@@ -798,7 +798,10 @@ impl TemporalEngine {
         described_wal_blocks: usize,
         selected_objects: Option<&std::collections::HashSet<u64>>,
     ) -> Vec<block_in_wal::RegistrationRetirement> {
-        if selected_objects.is_some_and(|objects| objects.is_empty()) {
+        // Every retirement must match a placement in this captured image.
+        if snapshot.wal_resident_blocks.is_empty()
+            || selected_objects.is_some_and(|objects| objects.is_empty())
+        {
             return Vec::new();
         }
         // Logical proposals require an object absent from retained_objects. If every
@@ -1257,7 +1260,8 @@ impl TemporalEngine {
         dump_phases.enter("dump: select retirement owners");
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: select retirement owners");
-        let retirement_objects = (completion.is_some() && !bulk_capture && !selected_buckets.is_empty())
+        let retirement_objects = (completion.is_some() && !bulk_capture
+            && !selected_buckets.is_empty() && !dump_index_state.wal_resident_blocks.is_empty())
             .then(|| selected_retirement_objects(&dump_index_state, &selected_buckets));
         let (empty_owners, mut retired_keys) = if completion.is_some() && !bulk_capture {
             qualified_empty_owners::normalize_selected(&mut dump_index_state, &selected_buckets)
@@ -4357,6 +4361,25 @@ mod selected_retirement_tests {
             assert!(response.status.ok);
             assert_eq!(response.response, CommandResponse::Bytes { value: Some(vec![index as u8; 64]) });
         }
+    }
+
+    #[test]
+    fn an_image_without_wal_placements_does_not_walk_live_registrations() {
+        let _placement = super::super::value_once_in_test(true);
+        let root = tempfile::tempdir().unwrap();
+        let source = engine(root.path());
+        put(&source, &key_at(7), 42);
+        let mut snapshot = source.shards.with_state(1, |state| state.unwrap().clone_for_bucket_dump());
+        assert!(!snapshot.wal_resident_blocks.is_empty());
+        assert!(block_in_wal::has_registrations(&source.block_store, 1));
+
+        // The capture has no matching placements, even though the live registry has entries.
+        snapshot.wal_resident_blocks.clear();
+        let before = block_in_wal::registration_query_visits_for_test();
+        assert!(source.prepare_checkpoint_wal_retirements_scoped(
+            1, &mut snapshot, Default::default(), 0, None,
+        ).is_empty());
+        assert_eq!(before, block_in_wal::registration_query_visits_for_test());
     }
 
     #[test]
