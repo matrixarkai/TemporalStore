@@ -1508,8 +1508,16 @@ impl TemporalEngine {
                 block_slab_ids.insert(entry.address.block_slab_id());
             });
         }
+        // Scope limits frame verification, but the inventory and its retention
+        // floor still describe the complete captured image.
+        let scoped_image_has_wal = completion_scope.is_some()
+            && !dump_index_state.bucket_index.bucket_map.is_empty()
+            && !retirement_wal_coverage_matches(&dump_index_state, 0);
+        if scoped_image_has_wal {
+            block_slab_ids.insert(crate::engine::HOT_BLOCK_SLAB_ID);
+            wal_inventory.invalidate();
+        }
         let block_slab_ids = block_slab_ids.into_iter().collect::<Vec<_>>();
-
         let mut wal_proof = if block_slab_ids.iter().copied().any(crate::wal_record::is_wal_resident) {
             // A reused bulk image was decoded before capture. A new image
             // was encoded from this completed owned state.
