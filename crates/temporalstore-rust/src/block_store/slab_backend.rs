@@ -129,6 +129,25 @@ pub(crate) struct BlockStoreReadTally {
 }
 
 impl BlockStoreReadTally {
+    pub(super) fn read_exact_at(
+        &mut self,
+        file: &crate::served_storage::StorageFile,
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> io::Result<()> {
+        file.read_exact_at(buffer, offset)?;
+        self.bytes += buffer.len() as u64;
+        self.reads += 1;
+        Ok(())
+    }
+
+    pub(super) fn charge_record(&self, counters: &ReadCounters) {
+        if self.reads != 0 {
+            counters.reads.fetch_add(1, Ordering::Relaxed);
+            counters.bytes_read.fetch_add(self.bytes, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn start() -> Self {
         Self { bytes: 0, reads: 0 }
     }

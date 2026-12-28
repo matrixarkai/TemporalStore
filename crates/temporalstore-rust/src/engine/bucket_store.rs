@@ -397,6 +397,20 @@ pub(super) fn read_bucket_index_value_shared(
     })
 }
 
+pub(super) fn read_bucket_index_string_range(
+    cache: &MultiLayerCache,
+    block_store: &BlockStore,
+    shard_id: ShardId,
+    shard: &ShardState,
+    key: &str,
+    range: (i64, i64),
+) -> Option<Vec<u8>> {
+    let (start, end) = shard.routing_range();
+    let address = bucket_index_block_address(shard, "string", key, None)?;
+    let bucket = super::block_routing_bucket(key, start, end);
+    super::read_string_range(cache, block_store, shard_id, &address, key, bucket, range)
+}
+
 pub(super) fn read_bucket_index_string_length(
     cache: &MultiLayerCache,
     block_store: &BlockStore,
