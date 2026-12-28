@@ -502,11 +502,11 @@ mod retained_row_tests {
     #[test]
     fn a_dirty_and_cold_key_refuses_the_capture_instead_of_being_silently_dropped() {
         let (mut fragment, keys) = fragment_with_one_cold_key();
-        let before = rmp_serde::to_vec_named(&fragment.rows.bucket_index.objects).unwrap();
+        let before = crate::serde_pb::to_vec(&fragment.rows.bucket_index.objects).unwrap();
         let before_entries = fragment.entries.len();
         assert_eq!(fragment.restrict_to_recorded_strings(&[record_with_one_cold_key(&keys)]),
             Err(SelectedWalRowsUnavailable::RecordedStringProjection));
-        assert_eq!(rmp_serde::to_vec_named(&fragment.rows.bucket_index.objects).unwrap(), before,
+        assert_eq!(crate::serde_pb::to_vec(&fragment.rows.bucket_index.objects).unwrap(), before,
             "a refused capture must not have mutated the owned rows on the way to refusing");
         assert_eq!(fragment.entries.len(), before_entries,
             "a refused capture must not have dropped the cold entry before refusing");
