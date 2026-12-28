@@ -649,6 +649,9 @@ mod probe {
     #[test]
     #[ignore = "measurement: run with --features alloc-probe --ignored"]
     fn a_merge_write_does_not_allocate_per_cell() {
+        // This guard measures whole-sample merging at both sizes. Tail admission
+        // depends on cell count, so it can send these sizes down different paths.
+        crate::engine::sample_tail::set_tails_enabled(false);
         let (few, few_bytes) = per_write(8, 50);
         let (many, many_bytes) = per_write(8, 1000);
         eprintln!("MERGE_PER_CELL 50 cells: {few} allocs {few_bytes} B; 1000 cells: {many} allocs {many_bytes} B");

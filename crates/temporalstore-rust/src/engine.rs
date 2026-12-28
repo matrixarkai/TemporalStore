@@ -396,6 +396,9 @@ pub struct TemporalEngine {
     checkpoint_publications: Arc<checkpoint_publication::CheckpointPublications>,
     // Bound overlapping dump sync to one worker across all clones of this engine.
     dump_block_sync_in_flight: Arc<std::sync::atomic::AtomicBool>,
+    index_bound_dump_shards: Arc<RwLock<std::collections::BTreeSet<ShardId>>>,
+    #[cfg(test)]
+    force_bound_dump_writes: Arc<std::sync::atomic::AtomicBool>,
     retention_registry: Arc<retention_registry::RetentionRegistry>,
     // Set only when the engine minted its own index_dir (no caller-supplied one): the
     // engine owns that scratch directory, and the last clone's drop removes it.
@@ -3011,16 +3014,15 @@ impl TemporalEngine {
                     Some((start, end)) => {
                         let value = match address {
                             Some(address) => {
-                                let bytes = read_block_shared(
+                                Some(read_string_range(
                                     &self.cache.for_shard(request.shard_id),
                                     &self.block_store,
                                     request.shard_id,
                                     &address,
-                                    BlockIdentity::of(request.shard_id, "string", key, None),
-                                    Some(routing_bucket),
-                                )?;
-                                let (from, to) = crate::redis::normalize_range(start, end, bytes.len());
-                                Some(bytes[from..to].to_vec())
+                                    key,
+                                    routing_bucket,
+                                    (start, end),
+                                )?)
                             }
                             None => None,
                         };
@@ -3066,16 +3068,23 @@ impl TemporalEngine {
                 // field, two of them spelling the same slab name again.
                 let mut block_keys = BlockKeys::new();
                 let mut entries = Vec::with_capacity(fields.len());
+                let cache = self.cache.for_shard(request.shard_id);
+                let mut selector = String::new();
                 for (field, address) in &fields {
-                    let cache_key = block_keys.key(request.shard_id, address, Some(routing_bucket));
-                    let value = read_block_value_keyed(
-                        &self.cache.for_shard(request.shard_id),
-                        &self.block_store,
-                        request.shard_id,
-                        address,
-                        BlockIdentity::of(request.shard_id, "hash", key, Some(&field[..])),
-                        cache_key,
-                    )?;
+                    let cache_key = block_keys.key_with_selector(
+                        request.shard_id, address, Some(routing_bucket), std::mem::take(&mut selector),
+                    );
+                    let identity = BlockIdentity::of(request.shard_id, "hash", key, Some(&field[..]));
+                    let value = match read_cached_block_value(&cache, &cache_key, identity) {
+                        Some(value) => {
+                            // A hit only borrows the key, so the next field can reuse its buffer.
+                            selector = cache_key.selector.into_owned();
+                            value
+                        }
+                        None => read_block_bytes_after_cache_miss(
+                            &cache, &self.block_store, request.shard_id, address, identity, cache_key,
+                        ),
+                    }?;
                     entries.push((field.to_string(), value));
                 }
                 entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -10542,6 +10551,17 @@ fn finish_physical_block_read<T: From<Vec<u8>>>(
     identity: BlockIdentity<'_>,
     result: Result<T, BlockStoreError>,
 ) -> Option<T> {
+    finish_physical_block_read_mapped(block_store, shard_id, address, identity, result, T::from)
+}
+
+fn finish_physical_block_read_mapped<T>(
+    block_store: &BlockStore,
+    shard_id: ShardId,
+    address: &ElementEntry,
+    identity: BlockIdentity<'_>,
+    result: Result<T, BlockStoreError>,
+    map_wal: impl FnOnce(Vec<u8>) -> T,
+) -> Option<T> {
     let store_error = match result {
         Ok(bytes) => return Some(bytes),
         Err(error) => error,
@@ -10568,7 +10588,7 @@ fn finish_physical_block_read<T: From<Vec<u8>>>(
         identity.element_name(),
         address,
     ) {
-        return Some(bytes.into());
+        return Some(map_wal(bytes));
     }
     // NO COPY ANSWERED: the index names this block and neither the store nor the log can produce
     // it. That is not the absence of a value, and it must not reach a client as one -- whether the
@@ -10715,16 +10735,26 @@ fn read_block_value_keyed(
     identity: BlockIdentity<'_>,
     cache_key: CacheKey,
 ) -> Option<Vec<u8>> {
-    let cached = crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::CacheRead, || {
-        cache.get_shared(&cache_key)
-    });
-    if let Ok(Some(frame)) = cached {
-        let Some(element_name) = identity.element_name() else {
-            return Some(frame.to_vec());
-        };
-        return select_container_value(&frame, element_name);
+    match read_cached_block_value(cache, &cache_key, identity) {
+        Some(value) => value,
+        None => read_block_bytes_after_cache_miss(cache, block_store, shard_id, address, identity, cache_key),
     }
-    read_block_bytes_after_cache_miss(cache, block_store, shard_id, address, identity, cache_key)
+}
+
+/// The outer option indicates a cache hit. A cached frame can lack the named element.
+fn read_cached_block_value(
+    cache: &MultiLayerCache,
+    cache_key: &CacheKey,
+    identity: BlockIdentity<'_>,
+) -> Option<Option<Vec<u8>>> {
+    let cached = crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::CacheRead, || {
+        cache.get_shared(cache_key)
+    });
+    let frame = cached.ok().flatten()?;
+    Some(match identity.element_name() {
+        Some(element_name) => select_container_value(&frame, element_name),
+        None => Some(frame.to_vec()),
+    })
 }
 
 fn read_block_bytes_after_cache_miss(
@@ -10777,6 +10807,16 @@ impl BlockKeys {
         address: &ElementEntry,
         routing_bucket: Option<u32>,
     ) -> CacheKey {
+        self.key_with_selector(shard_id, address, routing_bucket, String::new())
+    }
+
+    fn key_with_selector(
+        &mut self,
+        shard_id: ShardId,
+        address: &ElementEntry,
+        routing_bucket: Option<u32>,
+        mut selector: String,
+    ) -> CacheKey {
         let slab = address.block_slab_id();
         let record_key = match &self.slab {
             Some((held, record_key)) if *held == (shard_id, slab) => std::sync::Arc::clone(record_key),
@@ -10787,14 +10827,14 @@ impl BlockKeys {
                 record_key
             }
         };
-        // Sized exactly: a miss stores this key, and a string grown by appends can sit on up to
-        // twice the bytes it holds for as long as the entry does.
+        // Reserve the digits up front. A miss may retain the key, so avoid geometric growth.
         let width = |n: u64| n.checked_ilog10().map_or(1, |digits| digits as usize + 1);
         let capacity = width(address.offset())
             + 1
             + width(address.length())
             + routing_bucket.map_or(0, |bucket| "slot-".len() + width(u64::from(bucket)) + 1);
-        let mut selector = String::with_capacity(capacity);
+        selector.clear();
+        selector.reserve_exact(capacity);
         // THE DIGITS ARE WRITTEN DIRECTLY, NOT THROUGH THE FORMATTER. Three integers per key, on
         // every block a read touches, went through `core::fmt` -- over a quarter of the
         // instructions of a whole-series feature read. The spelling is the formatter's, byte for
@@ -10941,6 +10981,50 @@ fn read_string_length(
         cache_key,
     )
     .map(|bytes| bytes.len() as i64)
+}
+
+fn read_string_range(
+    cache: &MultiLayerCache,
+    block_store: &BlockStore,
+    shard_id: ShardId,
+    address: &ElementEntry,
+    key: &str,
+    routing_bucket: u32,
+    (start, end): (i64, i64),
+) -> Option<Vec<u8>> {
+    let cache_key = read_block_key(shard_id, address, Some(routing_bucket));
+    let slice = |bytes: &[u8]| {
+        let (from, to) = crate::redis::normalize_range(start, end, bytes.len());
+        bytes[from..to].to_vec()
+    };
+    let cached = crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::CacheRead, || {
+        cache.get_shared(&cache_key)
+    });
+    if let Ok(Some(bytes)) = cached {
+        return Some(slice(&bytes));
+    }
+    let identity = BlockIdentity::of(shard_id, "string", key, None);
+    if refills_engine_cache(address) {
+        let frame = read_block_frame_shared_after_cache_miss(cache, block_store, shard_id, address, identity, cache_key)?;
+        return Some(slice(&frame));
+    }
+    match block_store.try_read_local_block_range(address, |length| {
+        crate::redis::normalize_range(start, end, length)
+    }) {
+        Ok(Some(range)) => {
+            shard_write_guard::note_block_read();
+            return Some(range);
+        }
+        Err(error) => {
+            shard_write_guard::note_block_read();
+            return finish_physical_block_read_mapped(
+                block_store, shard_id, address, identity, Err(error), |bytes| slice(&bytes),
+            );
+        }
+        Ok(None) => {}
+    }
+    let frame = read_block_frame_from_storage(block_store, shard_id, address, identity)?;
+    Some(slice(&frame))
 }
 
 fn read_block_shared(

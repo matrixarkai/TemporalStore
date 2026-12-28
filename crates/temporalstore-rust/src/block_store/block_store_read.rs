@@ -57,6 +57,33 @@ impl BlockStore {
         self.read_block_with_cache_key(cache, key, address, || self.read_record(address))
     }
 
+    pub(crate) fn try_read_local_block_range(
+        &self,
+        address: &ElementEntry,
+        bounds: impl FnOnce(usize) -> (usize, usize),
+    ) -> Result<Option<Vec<u8>>, BlockStoreError> {
+        if self.block_cache().is_some() || self.read_view.slab_log.is_some() {
+            return Ok(None);
+        }
+        let slab = address.block_slab_id();
+        self.ensure_slab_present(slab)?;
+        let _incarnation = self.slab_read_guard(slab)?;
+        let path = slab_path_of(&self.read_view.root, self.read_view.owners.owner_of(slab), slab);
+        let file = crate::served_storage::open_read(path)?;
+        let mut tally = BlockStoreReadTally::start();
+        let result = record::read_record_range(address, bounds, |relative, buffer| {
+            let offset = address.offset().checked_add(relative).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "block offset overflow")
+            })?;
+            tally.read_exact_at(&file, offset, buffer)
+        });
+        tally.charge_record(&self.read_view.counters);
+        result.map(|decoded| {
+            self.charge_decoded_record(&decoded);
+            Some(decoded.payload)
+        })
+    }
+
     fn read_block_with_cache_key(
         &self,
         cache: &block_cache::BlockCache,
