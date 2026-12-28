@@ -790,24 +790,26 @@ mod probe {
             }
         }
         eprint!("{table}");
+        const MAX_ALLOCATION_GROWTH: f64 = 12.0;
         for label in ["batched", "one-point"] {
             let (short, long) = (narrow[&(label, 100)], narrow[&(label, 1_000)]);
             assert!(
-                long - short < 12.0,
+                long - short < MAX_ALLOCATION_GROWTH,
                 "{label}: an append at the cap allocates {short:.1} at 100 points and {long:.1} at 1,000; \
                  the cost still grows with the series\n{table}"
             );
-            // THE CONTROL: the restating path, through the same harness, must show the growth this
-            // guard exists to catch, or a flat line proves nothing.
+            // The restating path must cross the same growth limit the narrow path must stay under.
+            // Its fixed per-append allocations do not affect that difference.
             let (old_short, old_long) = (restating[&(label, 100)], restating[&(label, 1_000)]);
             assert!(
-                old_long > old_short * 3.0,
+                old_long - old_short >= MAX_ALLOCATION_GROWTH,
                 "{label}: the restating control read {old_short:.1} at 100 points and {old_long:.1} at \
                  1,000, so this instrument cannot see the growth\n{table}"
             );
         }
         let (short, long) = (narrow[&("batched", 1_000)], narrow[&("batched", 10_000)]);
-        assert!(long - short < 12.0, "batched, 1,000 -> 10,000 points: {short:.1} -> {long:.1}\n{table}");
+        assert!(long - short < MAX_ALLOCATION_GROWTH,
+            "batched, 1,000 -> 10,000 points: {short:.1} -> {long:.1}\n{table}");
     }
 }
 
