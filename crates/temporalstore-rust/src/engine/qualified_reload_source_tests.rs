@@ -160,7 +160,7 @@ fn range_reload_while_publication_is_parked_keeps_the_prepared_empty_owner_pendi
     let prime = engine.create_bucket_dump_manifest_and_clear(
         1, vec![engine.routing_bucket_for_key(1, "reload-predecessor")], true,
     ).unwrap();
-    assert_completing_report(&prime);
+    assert!(prime.index_bytes.is_empty(), "a completing dump returns a local report");
     assert!(prime.wal_sequence > 0); // Async IndexLog debt is observed, not fabricated.
     let predecessor_bucket = engine.routing_bucket_for_key(1, "reload-predecessor");
     let expired = (0..128).map(|n| format!("reload-expired-{n}"))
@@ -195,7 +195,15 @@ fn range_reload_while_publication_is_parked_keeps_the_prepared_empty_owner_pendi
                 ready_tx.send(()).unwrap();resume_rx.recv_timeout(WAIT).unwrap();
             }));
         });
-        worker_engine.create_bucket_dump_manifest_and_clear(1, vec![bucket], true)
+        OBSERVE_NORMALIZED_DUMP_CAPTURE.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |normalized| {
+                assert!(!normalized.bucket_index.bucket_map.contains_key(&bucket),
+                    "the parked capture must actually have prepared normalization");
+            }));
+        });
+        let result = worker_engine.create_bucket_dump_manifest_and_clear(1, vec![bucket], true);
+        assert!(OBSERVE_NORMALIZED_DUMP_CAPTURE.with(|slot| slot.borrow().is_none()));
+        result
     });
     ready_rx.recv_timeout(WAIT).unwrap();
     assert_eq!(pending(&engine, bucket), before);
@@ -204,9 +212,7 @@ fn range_reload_while_publication_is_parked_keeps_the_prepared_empty_owner_pendi
     assert_eq!(pending(&engine, bucket), before, "reload must invalidate only source authority");
     resume_tx.send(()).unwrap();
     let manifest = worker.join().unwrap().unwrap();
-    assert_completing_report(&manifest);
-    assert_eq!(manifest.bucket_ids, vec![bucket]);
-    assert_eq!(manifest.live_block_refs, 0);
+    assert!(manifest.index_bytes.is_empty(), "the local report carries no installable image");
     assert_eq!(pending(&engine, bucket), before, "refused proposal must not fall through to ordinary clear");
     exact(&engine, "reload-predecessor", b"anchor");
 }

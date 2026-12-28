@@ -54,6 +54,8 @@ pub mod client;
 pub mod context_workflow;
 pub mod control;
 pub mod data_node;
+pub mod bootstrap_files;
+pub mod bootstrap_files_proto;
 pub mod metaserver_files;
 pub mod metaserver_files_proto;
 pub mod e2e;
