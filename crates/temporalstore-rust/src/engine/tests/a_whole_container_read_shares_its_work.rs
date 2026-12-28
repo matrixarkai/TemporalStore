@@ -209,6 +209,10 @@ mod probe {
     fn per_read(model: &str, elements: usize) -> f64 {
         let dir = tempfile::tempdir().expect("tempdir");
         let engine = engine_on(dir.path());
+        assert!(engine.set_config(crate::control::SetConfigRequest {
+            shard_id: 1,
+            config: crate::control::Config { version: 2, async_storage: true, ..Default::default() },
+        }).ok);
         for index in 0..elements {
             if model == "list" {
                 push(&engine, "k", format!("m{index:05}").into_bytes(), false);
@@ -238,6 +242,11 @@ mod probe {
             other => panic!("not a whole read: {other:?}"),
         };
         assert_eq!(elements, answered);
+        let before = engine.cache().stats();
+        drop(run(&engine, read()));
+        let after = engine.cache().stats();
+        assert!(after.memory_hits > before.memory_hits);
+        assert_eq!(after.misses, before.misses);
         let commands: Vec<Command> = (0..OPS).map(|_| read()).collect();
         let probe = Probe::start();
         for command in commands {
