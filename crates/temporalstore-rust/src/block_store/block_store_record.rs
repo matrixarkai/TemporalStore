@@ -381,26 +381,6 @@ pub(super) fn decode_block_record_view<'a>(
     record: &'a [u8],
     address: &ElementEntry,
 ) -> Result<DecodedBlockRecord<Cow<'a, [u8]>>, BlockStoreError> {
-    let header = validate_block_record_extent(record, address)?;
-    let stored = &record[header.header_len..];
-    let payload = match header.compression {
-        BlockRecordCompression::None => Cow::Borrowed(stored),
-        BlockRecordCompression::Zstd => {
-            Cow::Owned(decode_block_record_payload(stored, &header, address)?)
-        }
-    };
-    verify_block_record_checksum(&payload, &header.checksum, address)?;
-    Ok(DecodedBlockRecord {
-        payload,
-        logical_len: header.payload_len,
-        compression: header.compression,
-    })
-}
-
-fn validate_block_record_extent(
-    record: &[u8],
-    address: &ElementEntry,
-) -> Result<BlockRecordHeader, BlockStoreError> {
     // Every writer frames its records, so an address that reaches bytes without the record magic
     // has reached damage -- a zeroed or overwritten slab -- and the read must fail. Returning
     // those bytes as an unframed payload handed a zeroed slab's contents back as a clean value.
@@ -473,39 +453,14 @@ fn validate_block_record_extent(
             "payload length mismatch".to_string(),
         ));
     }
-    Ok(header)
-}
-
-pub(super) fn decode_string_range(
-    record: &[u8],
-    address: &ElementEntry,
-    start: i64,
-    end: i64,
-) -> Result<DecodedBlockRecord, BlockStoreError> {
-    let header = validate_block_record_extent(record, address)?;
     let stored = &record[header.header_len..];
-    let (from, to) = crate::redis::normalize_range(start, end, header.payload_len);
     let payload = match header.compression {
-        BlockRecordCompression::None => {
-            verify_block_record_checksum(stored, &header.checksum, address)?;
-            stored[from..to].to_vec()
-        }
-        BlockRecordCompression::Zstd if to - from >= header.payload_len / 2 => {
-            let mut payload = decode_block_record_payload(stored, &header, address)?;
-            verify_block_record_checksum(&payload, &header.checksum, address)?;
-            payload.copy_within(from..to, 0);
-            payload.truncate(to - from);
-            payload
-        }
+        BlockRecordCompression::None => Cow::Borrowed(stored),
         BlockRecordCompression::Zstd => {
-            let frame = &stored[4..]; // The header parser validated the size prefix.
-            match header.payload_len {
-                0..=8192 => bulk_string_range::<8192>(frame, &header, address, from..to)?,
-                8193..=65536 => bulk_string_range::<65536>(frame, &header, address, from..to)?,
-                _ => stream_string_range(frame, &header, address, from..to)?,
-            }
+            Cow::Owned(decode_block_record_payload(stored, &header, address)?)
         }
     };
+    verify_block_record_checksum(&payload, &header.checksum, address)?;
     Ok(DecodedBlockRecord {
         payload,
         logical_len: header.payload_len,
@@ -793,9 +748,6 @@ thread_local! {
             zstd::bulk::Decompressor::new().expect("zstd decompressor construction"),
         );
 
-    static ZSTD_RANGE_DECODER: std::cell::RefCell<zstd::zstd_safe::DCtx<'static>> =
-        std::cell::RefCell::new(zstd::zstd_safe::DCtx::create());
-
     /// The write-side mirror. Level is set per call, so the level chosen here is only a starting
     /// point and never the one a record is actually compressed at.
     static ZSTD_COMPRESSOR: std::cell::RefCell<zstd::bulk::Compressor<'static>> =
@@ -885,15 +837,8 @@ fn verify_block_record_checksum(
     expected_checksum: &[u8; BLOCK_RECORD_CHECKSUM_LEN],
     address: &ElementEntry,
 ) -> Result<(), BlockStoreError> {
-    verify_block_record_crc(crate::checksum::crc32c(payload), expected_checksum, address)
-}
-
-fn verify_block_record_crc(
-    actual: u32,
-    expected_checksum: &[u8; BLOCK_RECORD_CHECKSUM_LEN],
-    address: &ElementEntry,
-) -> Result<(), BlockStoreError> {
     let stored = u32::from_le_bytes(*expected_checksum);
+    let actual = crate::checksum::crc32c(payload);
     if stored == actual {
         return Ok(());
     }
@@ -1479,30 +1424,6 @@ mod block_record_format_tests {
         );
         let decoded = decode_block_record(&encoded.bytes, &address()).expect("decode");
         assert_eq!(decoded.payload, payload);
-    }
-
-    #[test]
-    fn compressed_string_range_checks_bytes_after_the_slice() {
-        for len in [4 * 1024, 32 * 1024, 128 * 1024] {
-            let mut payload = vec![b'x'; len];
-            let first = encode_block_record(&payload, 9, None, None, BlockStoreOptions::default())
-                .expect("encode");
-            assert_eq!(first.compression, BlockRecordCompression::Zstd);
-            let start = -(len as i64 / 2) - 8;
-            let range = decode_string_range(&first.bytes, &address(), start, start + 15).expect("range");
-            assert_eq!(range.payload, vec![b'x'; 16]);
-
-            *payload.last_mut().unwrap() = b'y';
-            let mut changed = encode_block_record(&payload, 9, None, None, BlockStoreOptions::default())
-                .expect("encode changed payload");
-            assert_eq!(changed.compression, BlockRecordCompression::Zstd);
-            let checksum = BLOCK_RECORD_CHECKSUM_OFFSET
-                ..BLOCK_RECORD_CHECKSUM_OFFSET + BLOCK_RECORD_CHECKSUM_LEN;
-            changed.bytes[checksum.clone()].copy_from_slice(&first.bytes[checksum]);
-            let error = decode_string_range(&changed.bytes, &address(), 0, 15)
-                .expect_err("a checksum mismatch beyond the selected range must fail");
-            assert!(matches!(error, BlockStoreError::ChecksumMismatch { .. }));
-        }
     }
 
     /// THE RECORD HEADER CARRIES NEITHER IDENTITY IT IS HANDED, and that is what makes one of the

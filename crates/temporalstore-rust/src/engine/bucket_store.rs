@@ -368,24 +368,6 @@ fn released_element_name_block_addresses(
         .unwrap_or_default()
 }
 
-/// [`read_bucket_index_value`] for a caller that only inspects the bytes: the cache's shared bytes
-/// are handed back as they are, not copied into a `Vec`. Same address lookup, same identity, same
-/// miss fallbacks.
-pub(super) fn read_bucket_index_string_range(
-    cache: &MultiLayerCache,
-    block_store: &BlockStore,
-    shard_id: ShardId,
-    shard: &ShardState,
-    key: &str,
-    start: i64,
-    end: i64,
-) -> Option<Vec<u8>> {
-    let address = bucket_index_block_address(shard, "string", key, None)?;
-    let (bucket_start, bucket_end) = shard.routing_range();
-    let bucket = super::block_routing_bucket(key, bucket_start, bucket_end);
-    super::read_string_range(cache, block_store, shard_id, &address, key, bucket, start, end)
-}
-
 pub(super) fn read_bucket_index_string_range(
     cache: &MultiLayerCache,
     block_store: &BlockStore,
