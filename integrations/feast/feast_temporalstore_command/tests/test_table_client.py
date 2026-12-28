@@ -85,6 +85,32 @@ class TableFeastClientTest(unittest.TestCase):
         self.assertTrue(write.kwargs["acknowledge_only"])
         self.assertFalse(conditional.kwargs["acknowledge_only"])
 
+    def test_direct_grpc_conditional_writes_use_compact_counts(self):
+        from feast_temporalstore_command.table_client import DirectGrpcFeastClient
+
+        pb = temporalstore_sdk.commands
+        requests = []
+
+        class CompactClient:
+            def compact_timestamp_write(self, request):
+                requests.append(request)
+                return pb.BatchConditionalOutcome(status=pb.Status(ok=True), applied=1, skipped=1)
+
+            def close(self):
+                pass
+
+        with patch("feast_temporalstore_command.table_client.CommandClient", return_value=CompactClient()):
+            client = DirectGrpcFeastClient("localhost", 17202, 7, 4)
+            self.addCleanup(client.close)
+            self.assertEqual(client.batch_hash_timestamp_set(
+                ["value"], "_ts", [("a", 2, 3, [b"x"]), ("b", 5, 7, [b"y"])], ttl_ms=9,
+            ), (1, 1))
+        request, = requests
+        self.assertEqual((request.shard_id, request.timestamp_field, request.ttl_ms), (7, "_ts", 9))
+        self.assertEqual(list(request.fields), ["value"])
+        self.assertEqual([(row.key, row.timestamp_seconds, row.timestamp_nanos, list(row.values))
+                          for row in request.rows], [("a", 2, 3, [b"x"]), ("b", 5, 7, [b"y"])])
+
     def test_direct_http_uses_the_binary_batch_endpoint_for_reads_and_vectors(self):
         from feast_temporalstore_command.table_client import DirectHttpFeastClient
 
