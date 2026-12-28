@@ -124,10 +124,32 @@ impl SelectedWalRows {
             .block_index.values().next().map(|block| block as *const _ as usize)
     }
 
-    pub(super) fn only_retained_strings(&self) -> bool {
-        if self.entries.is_empty() || self.entries.iter().any(|entry| entry.deleted
-            || entry.kind.as_str() != "string"
-            || entry.address.block_slab_id() != super::super::HOT_BLOCK_SLAB_ID)
+    pub(super) fn selected_slab_ids(&self) -> Vec<u64> {
+        self.entries.iter().map(|entry| entry.address.block_slab_id())
+            .collect::<BTreeSet<_>>().into_iter().collect()
+    }
+
+    pub(super) fn supports_retained_string_dump(&self, source: &ShardState) -> bool {
+        if !self.entries.iter().any(|entry| entry.address.block_slab_id() == super::super::HOT_BLOCK_SLAB_ID)
+            || self.entries.iter().any(|entry| {
+                if entry.deleted || entry.kind.as_str() != "string" {
+                    return true;
+                }
+                let slab = entry.address.block_slab_id();
+                if slab == super::super::HOT_BLOCK_SLAB_ID {
+                    return false;
+                }
+                if entry.dirty || crate::wal_record::is_wal_resident(slab) {
+                    return true;
+                }
+                // A clean physical string with a captured placement may still
+                // need retirement. Keep that case on the full path.
+                let id = expected_live_block_object_id(self.shard, entry);
+                source.wal_resident_blocks.contains_key(&block_in_wal::wal_resident_key(id, None))
+                    || source.wal_resident_blocks.contains_key(&block_in_wal::wal_resident_address_key(
+                        id, live_block_key(&entry.address),
+                    ))
+            })
         {
             return false;
         }
@@ -146,7 +168,9 @@ impl SelectedWalRows {
             && node.object_index.iter().all(|object| retained.contains(object))
             && node.block_index.values().all(|block| !block.deleted()
                 && block.model_id().as_str() == "string"
-                && block.address.block_slab_id() == super::super::HOT_BLOCK_SLAB_ID))
+                && (block.address.block_slab_id() == super::super::HOT_BLOCK_SLAB_ID
+                    || (!block.dirty()
+                        && !crate::wal_record::is_wal_resident(block.address.block_slab_id())))))
     }
 
     /// The caller holds the captured serving owner. No frame or file is read here.

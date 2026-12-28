@@ -19,6 +19,7 @@ pub(super) struct CapturedBucketDumpRecords {
 pub(super) struct RetainedStringDumpCapture(
     CapturedBucketDumpRecords,
     (Vec<BucketStorageSummary>, StorageObjectLifecycleReport),
+    Vec<u64>,
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,11 +58,12 @@ impl TemporalEngine {
         dump_phases.enter("dump: capture report and string restriction (no shard guard held)");
         let metadata = capture.summary_metadata.take().expect("capture supplies summary metadata once");
         let report = capture.wal_rows.completing_report_parts(metadata, &capture.selected);
+        let slab_ids = capture.wal_rows.selected_slab_ids();
         // Drop excluded owned rows after the serving view has been released. The original
         // whole-source lease stays owned by capture across the narrower frame verification.
         capture.wal_rows.restrict_to_recorded_strings(&capture.records)
             .map_err(SelectedRecordCaptureUnavailable::ModelRows)?;
-        Ok(RetainedStringDumpCapture(capture, report))
+        Ok(RetainedStringDumpCapture(capture, report, slab_ids))
     }
 
     fn capture_selected_dump_records_inner(
@@ -92,6 +94,8 @@ impl TemporalEngine {
                     return Err(Unavailable::EmptyOwnerRetirement);
                 }
             }
+            // Clean physical rows can contribute to the report. A dirty physical
+            // row must use the full capture and the normal data-barrier path.
             // Reject an incompatible retained capture before building its rows, while
             // preserving the released and empty-owner checks above.
             if retained_strings_only
@@ -99,7 +103,9 @@ impl TemporalEngine {
                     || selected.iter().any(|bucket| {
                         state.bucket_index.bucket_map.get(bucket).is_none_or(|node| {
                             node.block_index.values().any(|block| {
-                                block.address.block_slab_id() != super::super::HOT_BLOCK_SLAB_ID
+                                let slab = block.address.block_slab_id();
+                                slab != super::super::HOT_BLOCK_SLAB_ID
+                                    && (block.dirty() || crate::wal_record::is_wal_resident(slab))
                             })
                         })
                     }))
@@ -127,7 +133,11 @@ impl TemporalEngine {
                 shard_id, state, selected, anchor, nodes,
             ).map_err(Unavailable::ModelRows)?;
             if retained_strings_only && (wal_rows.node_count() != selected.len() || records.len() != selected.len()
-                || !wal_rows.only_retained_strings()
+                || !wal_rows.supports_retained_string_dump(state)
+                || records.iter().flat_map(|record| &record.items).any(|item| {
+                    item.entry.as_ref().is_some_and(|entry|
+                        entry.block_slab_id() != super::super::HOT_BLOCK_SLAB_ID)
+                })
                 || block_in_wal::try_has_physical_registrations(&self.block_store, shard_id) != Some(false))
             {
                 return Err(Unavailable::RequiresFullCapture);
@@ -159,7 +169,7 @@ impl RetainedStringDumpCapture {
         request_wal_commit: bool,
         dump_phases: &mut DumpPhases,
     ) -> Result<BucketDumpManifest, Status> {
-        let Self(capture, (bucket_summaries, object_lifecycle)) = self;
+        let Self(capture, (bucket_summaries, object_lifecycle), block_slab_ids) = self;
         let CapturedBucketDumpRecords { owner, publication, growth, retention, wal_rows, summary_metadata: _,
             anchor, selected: _, records } = capture;
         let shard_id = owner.shard_id();
@@ -194,7 +204,7 @@ impl RetainedStringDumpCapture {
             base_manifest_id: None, load_version_handoff: None, created_unix_ms,
             bucket_ids: bucket_summaries.iter().map(|summary| summary.routing_bucket).collect(),
             // A completing result installs no whole image. These are its selected rows.
-            block_slab_ids: vec![super::super::HOT_BLOCK_SLAB_ID],
+            block_slab_ids,
             wal_sequence: anchor, index_log_sequence,
             live_block_refs: bucket_summaries.iter().map(|summary| summary.block_ref_count).sum(),
             logical_bytes: bucket_summaries.iter().map(|summary| summary.logical_bytes).sum(),
@@ -300,6 +310,68 @@ mod tests {
         drop(phases);
         let phases = super::bucket_dump_manifest_methods::take_last_dump_phases();
         assert!(!phases.iter().any(|(phase, _)| phase == "capture_selected_wal_rows"));
+    }
+
+    #[test]
+    fn mixed_clean_capture_keeps_existing_physical_rows_and_reopens_both_values() {
+        let root = tempfile::tempdir().unwrap();
+        let open = || {
+            let engine = TemporalEngine::with_local_dirs(
+                16 << 20, root.path().join("cache"), root.path().join("blocks"),
+                root.path().join("indexes"),
+            );
+            let result = engine.load_shard_with(crate::control::LoadShardRequest {
+                shard_id: 1, table_name: "mixed-capture".into(), shard_uri: "local://mixed-capture/1".into(),
+                start_routing_bucket: 0, end_routing_bucket: 63, readonly: false,
+                load_version: 1, local_node_id: Some(1),
+            });
+            assert!(result.status.ok, "load failed: {:?}", result.status);
+            engine
+        };
+        let engine = open();
+        let physical = key_at(7, "physical");
+        let resident = key_at(7, "resident");
+        let put = |engine: &TemporalEngine, key: &str, fill: u8| {
+            let result = engine.execute_durable(ExecuteRequest {
+                shard_id: 1, command: Command::StringSet { key: key.into(), value: vec![fill; 64] },
+            });
+            assert!(result.status.ok, "write failed: {:?}", result.status);
+        };
+        {
+            let _placement = super::super::super::value_once_in_test(false);
+            put(&engine, &physical, 11);
+            engine.create_bucket_dump_manifest_and_clear(1, [7], true).unwrap();
+        }
+        {
+            let _placement = super::super::super::value_once_in_test(true);
+            put(&engine, &resident, 23);
+            engine.refresh_wal_retention_floor(1).unwrap();
+            let hits = super::super::SELECTED_COMPLETING_CAPTURE_ATTEMPTS.get();
+            let result = engine.create_bucket_dump_manifest_and_clear(1, [7], true).unwrap();
+            assert_eq!(super::super::SELECTED_COMPLETING_CAPTURE_ATTEMPTS.get(), hits + 1);
+            assert_eq!(result.bucket_summaries[0].object_count, 2);
+            assert!(result.block_slab_ids.iter().any(|&slab| !crate::wal_record::is_wal_resident(slab)));
+            assert!(result.block_slab_ids.contains(&super::super::super::HOT_BLOCK_SLAB_ID));
+        }
+        {
+            let _placement = super::super::super::value_once_in_test(false);
+            put(&engine, &physical, 35);
+        }
+        {
+            let _placement = super::super::super::value_once_in_test(true);
+            put(&engine, &resident, 47);
+        }
+        let hits = super::super::SELECTED_COMPLETING_CAPTURE_ATTEMPTS.get();
+        engine.create_bucket_dump_manifest_and_clear(1, [7], true).unwrap();
+        assert_eq!(super::super::SELECTED_COMPLETING_CAPTURE_ATTEMPTS.get(), hits,
+            "a dirty physical block must stay on the full capture path");
+        drop(engine);
+        let engine = open();
+        for (key, fill) in [(physical, 35), (resident, 47)] {
+            let result = engine.execute(ExecuteRequest { shard_id: 1, command: Command::StringGet { key } });
+            assert!(result.status.ok);
+            assert_eq!(result.response, CommandResponse::Bytes { value: Some(vec![fill; 64]) });
+        }
     }
 
     fn encoded(record: &crate::index_log::BucketDump) -> Vec<u8> {
