@@ -376,6 +376,8 @@ fn measure(shape: Shape) -> Carried {
         assert!(applied.ok, "set_config(async_storage) failed: {applied:?}");
     }
 
+    // The independent disk scanner cannot see the engine's buffered WAL records.
+    engine.write_ahead_log_store().flush(1).unwrap();
     let before = log_ids(root);
 
     let commands = if shape.upsert {
@@ -407,6 +409,7 @@ fn measure(shape: Shape) -> Carried {
             );
         }
     }
+    engine.write_ahead_log_store().flush(1).unwrap();
     carried_since(root, &before)
 }
 
