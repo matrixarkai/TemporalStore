@@ -414,9 +414,16 @@ class TableFeastClient(TemporalStoreClient):
             key = pb.HashMultiGet(key=key).key
         return len(key) if key.isascii() else len(key.encode("utf-8"))
 
-    def projection_spans_batches(self, keys, fields):
+    def async_projection_spans_batches(self, keys, fields):
+        return self.projection_spans_batches(keys, fields, self.max_async_read_batch_commands)
+
+    def projection_spans_batches(self, keys, fields, max_commands=None):
         count = len(keys)
-        if count > self.max_batch_commands:
+        if max_commands is None:
+            max_commands = self.max_batch_commands
+        else:
+            max_commands = min(max_commands, self.max_batch_commands)
+        if count > max_commands:
             return True
         if count < 2:
             return False
