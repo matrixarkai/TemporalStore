@@ -94,7 +94,6 @@ impl BlockStore {
         let record = cache.get(&key);
         self.read_block_with_cached_projection(cache, key, record, || self.read_record(address), decode)
     }
-    }
 
     pub(crate) fn try_read_local_block_range(
         &self,
