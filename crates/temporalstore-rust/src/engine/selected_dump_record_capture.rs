@@ -191,7 +191,7 @@ impl RetainedStringDumpCapture {
                 "resident selected capture has no verified original WAL dependency"));
         }
         let captured_wal_floor = proof.floor();
-        let parent = latest_bucket_dump_manifest_at(&engine.index_dir, shard_id);
+        let parent = latest_bucket_dump_manifest_shared_at(&engine.index_dir, shard_id);
         let created_unix_ms = publication.allocate_dump_time_ms(
             now_ms(), parent.as_ref().map_or(0, |manifest| manifest.created_unix_ms),
         ).map_err(|error| Status::error("slot_dump_failed", error.to_string()))?;
@@ -200,7 +200,7 @@ impl RetainedStringDumpCapture {
             manifest_id: format!("{shard_id}-{index_log_sequence}-{created_unix_ms}"),
             manifest_kind: "slot_dump".to_owned(), dump_generation_id: String::new(),
             source_manifest_ids: Vec::new(), source_manifest_coverage: Vec::new(),
-            parent_manifest_id: parent.map(|manifest| manifest.manifest_id),
+            parent_manifest_id: parent.map(|manifest| manifest.manifest_id.clone()),
             base_manifest_id: None, load_version_handoff: None, created_unix_ms,
             bucket_ids: bucket_summaries.iter().map(|summary| summary.routing_bucket).collect(),
             // A completing result installs no whole image. These are its selected rows.
@@ -763,6 +763,28 @@ mod tests {
         drop(engine);
         let reopened = reopen_dirty_strings(root.path());
         assert_dirty_string_values(&reopened, &keys);
+    }
+
+    #[test]
+    fn selected_string_completion_reads_parent_metadata_without_copying_its_image() {
+        let _placement = super::super::super::value_once_in_test(true);
+        let root = tempfile::tempdir().unwrap();
+        let (engine, _) = dirty_string_source(root.path());
+        let parent = engine.create_bucket_dump_manifest(1, Vec::<u32>::new()).unwrap();
+        assert!(!parent.index_bytes.is_empty());
+        engine.persist_bucket_dump_manifest(&parent).unwrap();
+        let cached = latest_bucket_dump_manifest_shared_at(&engine.index_dir, 1).unwrap();
+        assert_eq!(cached.manifest_id, parent.manifest_id);
+
+        let before = super::super::super::bucket_dump_io::bucket_dump_manifest_io_counts();
+        let attempts = SELECTED_COMPLETING_CAPTURE_ATTEMPTS.with(std::cell::Cell::get);
+        let dump = engine.create_bucket_dump_manifest_and_clear(1, [7], true).unwrap();
+        let after = super::super::super::bucket_dump_io::bucket_dump_manifest_io_counts();
+
+        assert_eq!(SELECTED_COMPLETING_CAPTURE_ATTEMPTS.with(std::cell::Cell::get), attempts + 1);
+        assert_eq!(dump.parent_manifest_id.as_deref(), Some(parent.manifest_id.as_str()));
+        assert!(dump.created_unix_ms > parent.created_unix_ms);
+        assert_eq!(after.owned_copy_bytes, before.owned_copy_bytes);
     }
 
     #[test]
