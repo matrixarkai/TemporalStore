@@ -1418,6 +1418,8 @@ impl TemporalEngine {
                     visit_live_block_entries(&dump_index_state, observe);
                 }
         });
+        // The remaining dump phases no longer consult captured owner lists.
+        drop(selected_owners);
         let mut bucket_summaries = summaries
             .into_iter()
             .filter(|summary| {
@@ -4408,6 +4410,40 @@ mod selected_retirement_tests {
         let (fallback, fallback_visits) = read(Some(&incomplete));
         assert_eq!(fallback, unscoped, "a missing owner must keep its row through the fallback");
         assert!(fallback_visits > scoped_visits, "a missing owner must trigger the full lookup");
+    }
+
+    #[test]
+    fn a_live_writer_can_add_an_owner_while_a_dump_snapshot_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = engine(dir.path());
+        let first = key_at(7);
+        let added = (0..10_000).map(|i| format!("later-owner-{i}"))
+            .find(|key| super::super::hashing::block_routing_bucket(key, 0, 63) == 7)
+            .unwrap();
+        put(&source, &first, 11);
+        let owner = source.shards.handle(1).unwrap();
+        let scope = BTreeSet::from([7]);
+        let (before, _, _, captured) = source
+            .capture_bucket_dump_checkpoint_for_owner_with_wal_growth(&owner, Some(&scope))
+            .unwrap();
+        let captured = captured.expect("fixture must have a ready owner directory");
+        let writer = source.clone();
+        std::thread::spawn(move || put(&writer, &added, 12)).join().unwrap();
+
+        let read = |snapshot: &ShardState, owners| {
+            let mut keys = BTreeSet::new();
+            visit_live_block_entries_for_selected_buckets(snapshot, &scope, owners, |entry| {
+                keys.insert(entry.object_key.to_string());
+            });
+            keys
+        };
+        let (after, _, _, current) = source
+            .capture_bucket_dump_checkpoint_for_owner_with_wal_growth(&owner, Some(&scope))
+            .unwrap();
+        assert_eq!(read(&before, Some(&captured)), BTreeSet::from([first.clone()]));
+        let current_keys = read(&after, current.as_ref());
+        assert_eq!(current_keys.len(), 2);
+        assert!(current_keys.contains(&first));
     }
 
     #[test]
