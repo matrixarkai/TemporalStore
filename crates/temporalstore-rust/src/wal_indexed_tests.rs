@@ -382,10 +382,16 @@ fn assert_packed_bf16_roundtrip(block_bytes: usize, above_legacy_limit: bool) {
     assert_eq!(parts.len > MAX_REUSED_INFLATE_BYTES, above_legacy_limit);
     assert!(parts.len <= MAX_PACKED_DECODED_BYTES);
     let mut encoded = Vec::new();
-    let start = encode_packed_values(&record, &parts, &mut encoded, vec![116; 2])
+    let reserve = parts.len + parts.len / 4;
+    let start = encode_packed_values(&record, &parts, &mut encoded, vec![116; 2], reserve)
         .unwrap()
         .unwrap();
     assert!(start > 0);
+    let mut undersized = Vec::new();
+    let fallback_start = encode_packed_values(&record, &parts, &mut undersized, vec![116; 2], 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(&undersized[fallback_start..], &encoded[start..]);
     let frame = &encoded[start..];
     let (end, payload) = crate::log_framing::next_frame(frame).unwrap().unwrap();
     assert_eq!(end, frame.len());
