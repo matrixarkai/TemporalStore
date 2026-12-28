@@ -801,11 +801,10 @@ mod probe {
             // The restating path must cross the same growth limit the narrow path must stay under.
             // Its fixed per-append allocations do not affect that difference.
             let (old_short, old_long) = (restating[&(label, 100)], restating[&(label, 1_000)]);
-            let added_blocks = (1_000 - 100) / block_points;
             assert!(
                 old_long - old_short >= MAX_ALLOCATION_GROWTH,
                 "{label}: the restating control read {old_short:.1} at 100 points and {old_long:.1} at \
-                 1,000; expected at least one extra allocation per two added blocks ({added_blocks} added)\n{table}"
+                 1,000, so this instrument cannot see the growth\n{table}"
             );
         }
         let (short, long) = (narrow[&("batched", 1_000)], narrow[&("batched", 10_000)]);
