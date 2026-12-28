@@ -94,33 +94,33 @@ impl BlockStore {
         let record = cache.get(&key);
         self.read_block_with_cached_projection(cache, key, record, || self.read_record(address), decode)
     }
+    }
 
-    pub(crate) fn read_block_string_range(
+    pub(crate) fn try_read_local_block_range(
         &self,
-        shard_id: crate::types::ShardId,
         address: &ElementEntry,
-        start: i64,
-        end: i64,
-    ) -> Result<Vec<u8>, BlockStoreError> {
-        let decode = |record: &[u8]| {
-            let decoded = super::record::decode_string_range(record, address, start, end)?;
-            self.charge_decoded_record(&decoded);
-            Ok(decoded)
-        };
-        let Some(cache) = self.block_cache() else {
-            return decode(&self.read_record(address)?).map(|decoded| decoded.payload);
-        };
-        #[cfg(all(any(test, feature = "navy-recovery"), target_os = "linux"))]
-        if cache.has_durable_navy() {
-            return self.read_durable_cached_projection(cache, shard_id, address, decode)
-                .map(|decoded| decoded.payload);
+        bounds: impl FnOnce(usize) -> (usize, usize),
+    ) -> Result<Option<Vec<u8>>, BlockStoreError> {
+        if self.block_cache().is_some() || self.read_view.slab_log.is_some() {
+            return Ok(None);
         }
-        let key = block_cache::BlockCache::key(
-            self.store_id(), shard_id, address.block_slab_id(), address.offset(), address.length(),
-        );
-        let record = cache.get(&key);
-        self.read_block_with_cached_projection(cache, key, record, || self.read_record(address), decode)
-            .map(|decoded| decoded.payload)
+        let slab = address.block_slab_id();
+        self.ensure_slab_present(slab)?;
+        let _incarnation = self.slab_read_guard(slab)?;
+        let path = slab_path_of(&self.read_view.root, self.read_view.owners.owner_of(slab), slab);
+        let file = crate::served_storage::open_read(path)?;
+        let mut tally = BlockStoreReadTally::start();
+        let result = record::read_record_range(address, bounds, |relative, buffer| {
+            let offset = address.offset().checked_add(relative).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "block offset overflow")
+            })?;
+            tally.read_exact_at(&file, offset, buffer)
+        });
+        tally.charge_record(&self.read_view.counters);
+        result.map(|decoded| {
+            self.charge_decoded_record(&decoded);
+            Some(decoded.payload)
+        })
     }
 
     fn read_block_with_cache_key(

@@ -2185,7 +2185,7 @@ pub(crate) fn execute_on_shard(
             }
             CommandResponse::Bytes {
                 value: bucket_store::read_bucket_index_string_range(
-                    cache, block_store, shard_id, shard, &key, start, end,
+                    cache, block_store, shard_id, shard, &key, (start, end),
                 ),
             }
         }
