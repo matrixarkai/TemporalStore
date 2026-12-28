@@ -1532,17 +1532,21 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             del rows
 
     @staticmethod
-    def _projection_spans_batches(client, keys, fields):
+    def _projection_spans_batches(client, keys, fields, *, async_read=False):
+        if async_read:
+            plan = getattr(type(client), "async_projection_spans_batches", None)
+            if plan is not None:
+                return plan(client, keys, fields)
         plan = getattr(type(client), "projection_spans_batches", None)
         return plan(client, keys, fields) if plan is not None else len(keys) > client.max_batch_commands
 
-    def _can_stream_provider_projection(self, client, keys, fields):
+    def _can_stream_provider_projection(self, client, keys, fields, *, async_read=False):
         return (
             self._populate_grouped_response is TemporalStoreCommandOnlineStore._populate_grouped_response
             and getattr(client, "_projection_rows_type", None) is _BinaryProjectionRows
             and getattr(client.batch_hash_multi_get, "__func__", None)
             is TemporalStoreClient.batch_hash_multi_get
-            and self._projection_spans_batches(client, keys, fields)
+            and self._projection_spans_batches(client, keys, fields, async_read=async_read)
         )
 
     @staticmethod
@@ -1634,7 +1638,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         ):
             if (
                 getattr(client, "supports_async_projection_stream", False)
-                and self._can_stream_provider_projection(client, keys, fields)
+                and self._can_stream_provider_projection(client, keys, fields, async_read=True)
                 and getattr(self._populate_grouped_response_async, "__func__", None)
                 is TemporalStoreCommandOnlineStore._populate_grouped_response_async
             ):
@@ -1897,7 +1901,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         decode_batches = getattr(type(client), "decode_hash_multi_get_async", None)
         if decode_batches is not None and (
             (getattr(type(client), "streams_large_async_projections", False) and len(keys) * len(fields) > 256)
-            or self._projection_spans_batches(client, keys, fields)
+            or self._projection_spans_batches(client, keys, fields, async_read=True)
         ):
             decoded = await client.decode_hash_multi_get_async(
                 keys, fields, lambda rows: self._decode_online_batch(rows, fields, names, binary=True),

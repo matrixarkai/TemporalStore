@@ -1363,6 +1363,8 @@ class OnlineStoreTest(unittest.TestCase):
             return [request.key for request in group]
 
         try:
+            self.assertFalse(self.store._projection_spans_batches(client, keys[:4], ["value"]))
+            self.assertTrue(self.store._projection_spans_batches(client, keys[:4], ["value"], async_read=True))
             self.assertEqual([len(group) for group in client._projection_groups(keys, ["value"])], [4, 1])
             with mock.patch.object(client, "_read_projection_async", side_effect=read) as read_group:
                 self.assertEqual(asyncio.run(client.batch_hash_multi_get_async(keys, ["value"])), keys)
