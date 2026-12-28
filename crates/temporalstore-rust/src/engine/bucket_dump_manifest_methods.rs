@@ -1418,6 +1418,8 @@ impl TemporalEngine {
                     visit_live_block_entries(&dump_index_state, observe);
                 }
         });
+        // The remaining dump phases no longer consult captured owner lists.
+        drop(selected_owners);
         let mut bucket_summaries = summaries
             .into_iter()
             .filter(|summary| {
