@@ -94,7 +94,8 @@ pub(super) fn storage_object_lifecycle_report_for_buckets_from_model_maps(
 
 #[derive(Default)]
 pub(super) struct ObjectLifecycleAccumulator {
-    owners: BTreeMap<u64, u64>,
+    // Owner lookups do not use ordering. Conflict IDs are emitted in sorted order.
+    owners: ahash::AHashMap<u64, u64>,
     reused: BTreeSet<u64>,
     live_block_refs: u64,
 }
