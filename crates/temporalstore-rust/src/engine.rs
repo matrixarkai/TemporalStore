@@ -3068,16 +3068,23 @@ impl TemporalEngine {
                 // field, two of them spelling the same slab name again.
                 let mut block_keys = BlockKeys::new();
                 let mut entries = Vec::with_capacity(fields.len());
+                let cache = self.cache.for_shard(request.shard_id);
+                let mut selector = String::new();
                 for (field, address) in &fields {
-                    let cache_key = block_keys.key(request.shard_id, address, Some(routing_bucket));
-                    let value = read_block_value_keyed(
-                        &self.cache.for_shard(request.shard_id),
-                        &self.block_store,
-                        request.shard_id,
-                        address,
-                        BlockIdentity::of(request.shard_id, "hash", key, Some(&field[..])),
-                        cache_key,
-                    )?;
+                    let cache_key = block_keys.key_with_selector(
+                        request.shard_id, address, Some(routing_bucket), std::mem::take(&mut selector),
+                    );
+                    let identity = BlockIdentity::of(request.shard_id, "hash", key, Some(&field[..]));
+                    let value = match read_cached_block_value(&cache, &cache_key, identity) {
+                        Some(value) => {
+                            // A hit only borrows the key, so the next field can reuse its buffer.
+                            selector = cache_key.selector.into_owned();
+                            value
+                        }
+                        None => read_block_bytes_after_cache_miss(
+                            &cache, &self.block_store, request.shard_id, address, identity, cache_key,
+                        ),
+                    }?;
                     entries.push((field.to_string(), value));
                 }
                 entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -10728,16 +10735,26 @@ fn read_block_value_keyed(
     identity: BlockIdentity<'_>,
     cache_key: CacheKey,
 ) -> Option<Vec<u8>> {
-    let cached = crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::CacheRead, || {
-        cache.get_shared(&cache_key)
-    });
-    if let Ok(Some(frame)) = cached {
-        let Some(element_name) = identity.element_name() else {
-            return Some(frame.to_vec());
-        };
-        return select_container_value(&frame, element_name);
+    match read_cached_block_value(cache, &cache_key, identity) {
+        Some(value) => value,
+        None => read_block_bytes_after_cache_miss(cache, block_store, shard_id, address, identity, cache_key),
     }
-    read_block_bytes_after_cache_miss(cache, block_store, shard_id, address, identity, cache_key)
+}
+
+/// The outer option indicates a cache hit. A cached frame can lack the named element.
+fn read_cached_block_value(
+    cache: &MultiLayerCache,
+    cache_key: &CacheKey,
+    identity: BlockIdentity<'_>,
+) -> Option<Option<Vec<u8>>> {
+    let cached = crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::CacheRead, || {
+        cache.get_shared(cache_key)
+    });
+    let frame = cached.ok().flatten()?;
+    Some(match identity.element_name() {
+        Some(element_name) => select_container_value(&frame, element_name),
+        None => Some(frame.to_vec()),
+    })
 }
 
 fn read_block_bytes_after_cache_miss(
@@ -10790,6 +10807,16 @@ impl BlockKeys {
         address: &ElementEntry,
         routing_bucket: Option<u32>,
     ) -> CacheKey {
+        self.key_with_selector(shard_id, address, routing_bucket, String::new())
+    }
+
+    fn key_with_selector(
+        &mut self,
+        shard_id: ShardId,
+        address: &ElementEntry,
+        routing_bucket: Option<u32>,
+        mut selector: String,
+    ) -> CacheKey {
         let slab = address.block_slab_id();
         let record_key = match &self.slab {
             Some((held, record_key)) if *held == (shard_id, slab) => std::sync::Arc::clone(record_key),
@@ -10800,14 +10827,14 @@ impl BlockKeys {
                 record_key
             }
         };
-        // Sized exactly: a miss stores this key, and a string grown by appends can sit on up to
-        // twice the bytes it holds for as long as the entry does.
+        // Reserve the digits up front. A miss may retain the key, so avoid geometric growth.
         let width = |n: u64| n.checked_ilog10().map_or(1, |digits| digits as usize + 1);
         let capacity = width(address.offset())
             + 1
             + width(address.length())
             + routing_bucket.map_or(0, |bucket| "slot-".len() + width(u64::from(bucket)) + 1);
-        let mut selector = String::with_capacity(capacity);
+        selector.clear();
+        selector.reserve_exact(capacity);
         // THE DIGITS ARE WRITTEN DIRECTLY, NOT THROUGH THE FORMATTER. Three integers per key, on
         // every block a read touches, went through `core::fmt` -- over a quarter of the
         // instructions of a whole-series feature read. The spelling is the formatter's, byte for
