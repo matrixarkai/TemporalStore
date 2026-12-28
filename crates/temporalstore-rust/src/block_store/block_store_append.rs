@@ -124,11 +124,15 @@ impl BlockStore {
                 self.confirm_owned_cursor_if_pending(&mut locked)?;
                 staged
             };
-            if let Some(staged) = staged {
-                staged.file.sync_data()?;
-                let mut locked = self.owned_directory.lock_writer(&writer);
-                cut = locked.finish_index_cut(root, staged)?;
-                self.confirm_owned_cursor_if_pending(&mut locked)?;
+            match staged {
+                owned_writer::StagedIndexCut::Clean => {}
+                owned_writer::StagedIndexCut::Durable(durable_cut) => cut = Some(durable_cut),
+                owned_writer::StagedIndexCut::Sync(staged) => {
+                    staged.file.sync_data()?;
+                    let mut locked = self.owned_directory.lock_writer(&writer);
+                    cut = locked.finish_index_cut(root, staged)?;
+                    self.confirm_owned_cursor_if_pending(&mut locked)?;
+                }
             }
         }
         self.sync_durable_writers(None, true, false)?;
