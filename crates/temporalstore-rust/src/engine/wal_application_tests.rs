@@ -121,6 +121,9 @@ fn wal_application_discontinuous_images_refuse_publication_until_reload() {
         assert!(store.export_index_bytes(1).is_err());
         store.flush_shard_index(1);
         assert_eq!(std::fs::read(store.index_path(1)).unwrap(), durable);
+        // The rejected checkpoint does not make asynchronous writes durable.
+        // Keep this check about replay of a durable WAL rather than writer timing.
+        assert!(store.wal_store.flush(1).unwrap().synced);
         drop(store);
         let restored = open_engine(dir.path(), asynchronous);
         for (key, value) in [("first", b"one".as_slice()), ("pending", b"two"), ("last", b"three")] {
