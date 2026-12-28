@@ -3011,16 +3011,15 @@ impl TemporalEngine {
                     Some((start, end)) => {
                         let value = match address {
                             Some(address) => {
-                                let bytes = read_block_shared(
+                                Some(read_string_range(
                                     &self.cache.for_shard(request.shard_id),
                                     &self.block_store,
                                     request.shard_id,
                                     &address,
-                                    BlockIdentity::of(request.shard_id, "string", key, None),
-                                    Some(routing_bucket),
-                                )?;
-                                let (from, to) = crate::redis::normalize_range(start, end, bytes.len());
-                                Some(bytes[from..to].to_vec())
+                                    key,
+                                    routing_bucket,
+                                    (start, end),
+                                )?)
                             }
                             None => None,
                         };
@@ -10542,6 +10541,17 @@ fn finish_physical_block_read<T: From<Vec<u8>>>(
     identity: BlockIdentity<'_>,
     result: Result<T, BlockStoreError>,
 ) -> Option<T> {
+    finish_physical_block_read_mapped(block_store, shard_id, address, identity, result, T::from)
+}
+
+fn finish_physical_block_read_mapped<T>(
+    block_store: &BlockStore,
+    shard_id: ShardId,
+    address: &ElementEntry,
+    identity: BlockIdentity<'_>,
+    result: Result<T, BlockStoreError>,
+    map_wal: impl FnOnce(Vec<u8>) -> T,
+) -> Option<T> {
     let store_error = match result {
         Ok(bytes) => return Some(bytes),
         Err(error) => error,
@@ -10568,7 +10578,7 @@ fn finish_physical_block_read<T: From<Vec<u8>>>(
         identity.element_name(),
         address,
     ) {
-        return Some(bytes.into());
+        return Some(map_wal(bytes));
     }
     // NO COPY ANSWERED: the index names this block and neither the store nor the log can produce
     // it. That is not the absence of a value, and it must not reach a client as one -- whether the
@@ -10941,6 +10951,50 @@ fn read_string_length(
         cache_key,
     )
     .map(|bytes| bytes.len() as i64)
+}
+
+fn read_string_range(
+    cache: &MultiLayerCache,
+    block_store: &BlockStore,
+    shard_id: ShardId,
+    address: &ElementEntry,
+    key: &str,
+    routing_bucket: u32,
+    (start, end): (i64, i64),
+) -> Option<Vec<u8>> {
+    let cache_key = read_block_key(shard_id, address, Some(routing_bucket));
+    let slice = |bytes: &[u8]| {
+        let (from, to) = crate::redis::normalize_range(start, end, bytes.len());
+        bytes[from..to].to_vec()
+    };
+    let cached = crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::CacheRead, || {
+        cache.get_shared(&cache_key)
+    });
+    if let Ok(Some(bytes)) = cached {
+        return Some(slice(&bytes));
+    }
+    let identity = BlockIdentity::of(shard_id, "string", key, None);
+    if refills_engine_cache(address) {
+        let frame = read_block_frame_shared_after_cache_miss(cache, block_store, shard_id, address, identity, cache_key)?;
+        return Some(slice(&frame));
+    }
+    match block_store.try_read_local_block_range(address, |length| {
+        crate::redis::normalize_range(start, end, length)
+    }) {
+        Ok(Some(range)) => {
+            shard_write_guard::note_block_read();
+            return Some(range);
+        }
+        Err(error) => {
+            shard_write_guard::note_block_read();
+            return finish_physical_block_read_mapped(
+                block_store, shard_id, address, identity, Err(error), |bytes| slice(&bytes),
+            );
+        }
+        Ok(None) => {}
+    }
+    let frame = read_block_frame_from_storage(block_store, shard_id, address, identity)?;
+    Some(slice(&frame))
 }
 
 fn read_block_shared(
