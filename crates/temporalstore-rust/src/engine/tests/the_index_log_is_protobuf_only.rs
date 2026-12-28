@@ -170,6 +170,7 @@ fn keyed_snapshots_relocations_and_bucket_dumps_round_trip() {
     assert_eq!(back, relocation, "a relocation record did not round-trip");
 
     let dump = BucketDumpRecord::<serde_json::Value> {
+        durable_slab_cut: None,
         shard_id: 7,
         sequence: 11,
         routing_bucket: 63,

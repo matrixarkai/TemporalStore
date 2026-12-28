@@ -314,7 +314,7 @@ impl BlockStore {
         Ok(())
     }
 
-    pub(super) fn check_legacy_writer_callback(&self) -> Result<(), BlockStoreError> {
+    pub(crate) fn check_legacy_writer_callback(&self) -> Result<(), BlockStoreError> {
         let active = LAZY_CALLBACKS.with(|callbacks| {
             callbacks.borrow().iter().rev().find(|(store, _)| *store == self.store_id())
                 .map(|(_, id)| *id)
