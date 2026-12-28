@@ -296,6 +296,7 @@ impl OwnedWriterDirectory {
 #[cfg(test)]
 thread_local! {
     static FAIL_CURSOR_DIRECTORY_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_INDEX_CUT_DIRECTORY_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static AFTER_OWNED_RECORD_ENCODE: std::cell::RefCell<Option<(
         std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>,
     )>> = const { std::cell::RefCell::new(None) };
@@ -813,8 +814,17 @@ impl OwnedWriter {
         let Some(slab) = self.current.as_mut() else { return Ok(()); };
         if slab.index_published > slab.published {
             publish_cursor(root, slab.owner, slab.id, slab.index_published)?;
+            #[cfg(test)]
+            if FAIL_INDEX_CUT_DIRECTORY_SYNC.with(|fail| fail.replace(false)) {
+                return Err(Error::other("injected index-cut directory sync failure").into());
+            }
             sync_writer_directory(root)?;
             slab.published = slab.index_published;
+            if slab.offset == slab.published && !slab.needs_truncate {
+                // The data barrier already covered the whole slab. Publishing its
+                // cursor must not leave the same bytes pending a second data sync.
+                slab.dirty = false;
+            }
         }
         Ok(())
     }
@@ -3007,6 +3017,47 @@ mod tests {
     fn a_barrier_planted_to_fsync_under_the_lock_holds_the_writer() {
         assert!(!writer_free_during_the_barrier_fsync(true),
             "PLANT: the writer was free although the fsync ran under its lock");
+    }
+
+    #[test]
+    fn index_bound_cursor_checkpoint_cleans_only_the_covered_slab() {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        append_deferred(&store, 7, b"captured block");
+        let first = store.sync_shard_for_index_cut(7).unwrap().unwrap();
+        let entry = store.owned_directory.existing(7).unwrap().unwrap();
+        FAIL_INDEX_CUT_DIRECTORY_SYNC.with(|fail| fail.set(true));
+        assert!(store.checkpoint_index_slab_cut(7).is_err());
+        {
+            let writer = entry.lock().unwrap();
+            let slab = writer.current.as_ref().unwrap();
+            assert!(slab.published < first.offset);
+            assert!(slab.dirty, "the cursor update was not durable");
+        }
+        store.checkpoint_index_slab_cut(7).unwrap();
+        {
+            let mut writer = entry.lock().unwrap();
+            let slab = writer.current.as_ref().unwrap();
+            assert_eq!(slab.published, first.offset);
+            assert_eq!(slab.offset, first.offset);
+            assert!(!slab.dirty);
+            assert!(matches!(writer.stage_index_cut(root.path()).unwrap(), StagedIndexCut::Clean));
+        }
+        assert!(store.sync_shard_for_index_cut(7).unwrap().is_none());
+
+        append_deferred(&store, 7, b"next covered block");
+        let next = store.sync_shard_for_index_cut(7).unwrap().unwrap();
+        append_deferred(&store, 7, b"append beyond the captured cut");
+        store.checkpoint_index_slab_cut(7).unwrap();
+        {
+            let writer = entry.lock().unwrap();
+            let slab = writer.current.as_ref().unwrap();
+            assert_eq!(slab.published, next.offset);
+            assert!(slab.offset > slab.published);
+            assert!(slab.dirty);
+        }
+        let remaining = store.sync_shard_for_index_cut(7).unwrap().unwrap();
+        assert!(remaining.offset > next.offset);
     }
 
     #[test]
