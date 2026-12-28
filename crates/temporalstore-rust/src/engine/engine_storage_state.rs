@@ -7426,6 +7426,16 @@ impl DirtyObjectIndex {
         }
     }
 
+    pub(super) fn extend_bucket_keys(&self, routing_bucket: u32, keys: &mut BTreeSet<Arc<str>>) {
+        match self.by_bucket.get(&routing_bucket) {
+            None | Some(DirtyKeySet::Empty) => {}
+            Some(DirtyKeySet::One(key)) => {
+                keys.insert(Arc::clone(key));
+            }
+            Some(DirtyKeySet::Many(bucket_keys)) => keys.extend(bucket_keys.iter().cloned()),
+        }
+    }
+
     /// The routing buckets holding at least one dirty object.
     pub(super) fn bucket_ids(&self) -> impl Iterator<Item = u32> + '_ {
         self.by_bucket.keys().copied()

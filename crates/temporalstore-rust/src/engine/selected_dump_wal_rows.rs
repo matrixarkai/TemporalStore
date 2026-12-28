@@ -201,7 +201,7 @@ impl SelectedWalRows {
             }
         }
         for bucket in selected {
-            keys.extend(source.dirty_objects.keys_in_bucket(*bucket).into_iter().map(Arc::from));
+            source.dirty_objects.extend_bucket_keys(*bucket, &mut keys);
         }
         let mut rows = ShardState::default();
         rows.routing_range_start = source.routing_range_start;
