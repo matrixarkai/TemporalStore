@@ -138,8 +138,10 @@ def _prepare_write(document):
 class TableFeastClient(TemporalStoreClient):
     """Use TemporalStore table placement for Feast reads and writes."""
 
-    def __init__(self, meta_url, namespace, table_name, *limits, proxy_target=None):
-        super().__init__(*limits)
+    def __init__(
+        self, meta_url, namespace, table_name, *limits, proxy_target=None, max_async_read_batch_commands=None,
+    ):
+        super().__init__(*limits, max_async_read_batch_commands=max_async_read_batch_commands)
         self._metadata = MetadataClient(
             meta_url, credential_provider=lambda: os.environ.get("TS_META_ADMIN_TOKEN"),
             require_grpc=True,
@@ -382,12 +384,16 @@ class TableFeastClient(TemporalStoreClient):
             command.hash_multi_get.key = key
             yield command
 
-    def _projection_groups(self, keys, fields):
+    def _projection_groups(self, keys, fields, max_commands=None):
+        if max_commands is None:
+            max_commands = self.max_batch_commands
+        else:
+            max_commands = min(max_commands, self.max_batch_commands)
         if not keys:
             return iter(())
         hash_read = getattr(temporalstore_sdk, "HashRead", None)
-        if hash_read is None or self.max_batch_commands == 1:
-            return self._groups(self._projection(keys, fields), self.max_batch_commands)
+        if hash_read is None or max_commands == 1:
+            return self._groups(self._projection(keys, fields), max_commands)
         template = pb.HashMultiGet(fields=fields)
         shared_fields = tuple(template.fields)
         # Bound the expanded request as well, for fallback to older peers.
@@ -400,7 +406,7 @@ class TableFeastClient(TemporalStoreClient):
             hash_read(key if type(key) is str else pb.HashMultiGet(key=key).key, shared_fields)
             for key in keys
         )
-        return self._groups(commands, self.max_batch_commands, size_of)
+        return self._groups(commands, max_commands, size_of)
 
     @staticmethod
     def _projection_key_size(key):
@@ -505,7 +511,7 @@ class TableFeastClient(TemporalStoreClient):
         )
 
     async def iter_projection_batches_async(self, keys, fields):
-        groups = self._projection_groups(keys, fields)
+        groups = self._projection_groups(keys, fields, self.max_async_read_batch_commands)
         if self.max_async_read_batches == 1:
             for group in groups:
                 yield await self._read_projection_async(group)
@@ -543,7 +549,7 @@ class TableFeastClient(TemporalStoreClient):
         return await self._read_projection_batches_async(keys, fields, read, list)
 
     async def _read_projection_batches_async(self, keys, fields, read, result_type):
-        groups = self._projection_groups(keys, fields)
+        groups = self._projection_groups(keys, fields, self.max_async_read_batch_commands)
         initial = list(islice(groups, self.max_async_read_batches))
         if not initial:
             return []
@@ -885,8 +891,11 @@ class _DirectGrpcCommands:
 class DirectGrpcFeastClient(TableFeastClient):
     """Use the typed protobuf command service without a metadata server."""
 
-    def __init__(self, host, port, shard_id, timeout_seconds, *limits):
-        TemporalStoreClient.__init__(self, host, port, shard_id, timeout_seconds, *limits)
+    def __init__(self, host, port, shard_id, timeout_seconds, *limits, max_async_read_batch_commands=None):
+        TemporalStoreClient.__init__(
+            self, host, port, shard_id, timeout_seconds, *limits,
+            max_async_read_batch_commands=max_async_read_batch_commands,
+        )
         authority = f"[{host}]" if ":" in host and not host.startswith("[") else host
         self._table = _DirectGrpcCommands(f"{authority}:{port}", shard_id, timeout_seconds)
         self._interleaved_conditional_write_supported = False
@@ -1088,8 +1097,11 @@ class DirectHttpFeastClient(TableFeastClient):
 
     streams_large_async_projections = True
 
-    def __init__(self, host, port, shard_id, timeout_seconds, *limits):
-        TemporalStoreClient.__init__(self, host, port, shard_id, timeout_seconds, *limits)
+    def __init__(self, host, port, shard_id, timeout_seconds, *limits, max_async_read_batch_commands=None):
+        TemporalStoreClient.__init__(
+            self, host, port, shard_id, timeout_seconds, *limits,
+            max_async_read_batch_commands=max_async_read_batch_commands,
+        )
         self._table = _DirectHttpCommands(host, port, shard_id, timeout_seconds, *limits)
 
     def batch_hash_timestamp_set_interleaved(

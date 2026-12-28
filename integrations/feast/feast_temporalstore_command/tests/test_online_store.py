@@ -18,6 +18,7 @@ not notice.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import http.client
 import json
@@ -1348,6 +1349,26 @@ class OnlineStoreTest(unittest.TestCase):
         self.assertEqual(client.max_async_read_batches, 2)
         closed.assert_called_once_with()
         client.close()
+
+    def test_async_batch_command_limit_keeps_sync_grouping_and_rebuilds_the_client(self):
+        self.config.online_store.max_batch_commands = 4
+        original = self._install()
+        self.config.online_store.max_async_read_batch_commands = 2
+        with mock.patch.object(original, "close") as closed:
+            client = self.store._get_client(self.config)
+        closed.assert_called_once_with()
+        keys = ["a", "b", "c", "d", "e"]
+
+        async def read(group):
+            return [request.key for request in group]
+
+        try:
+            self.assertEqual([len(group) for group in client._projection_groups(keys, ["value"])], [4, 1])
+            with mock.patch.object(client, "_read_projection_async", side_effect=read) as read_group:
+                self.assertEqual(asyncio.run(client.batch_hash_multi_get_async(keys, ["value"])), keys)
+            self.assertEqual([len(call.args[0]) for call in read_group.call_args_list], [2, 2, 1])
+        finally:
+            client.close()
 
     def _timestamp_client(self):
         from google.protobuf.timestamp_pb2 import Timestamp

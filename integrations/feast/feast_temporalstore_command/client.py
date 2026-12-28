@@ -168,6 +168,7 @@ class TemporalStoreClient:
         max_async_read_batches: int = 1,
         *,
         history_base64_json: bool = False,
+        max_async_read_batch_commands: Optional[int] = None,
     ) -> None:
         write_batch_commands = (
             max_batch_commands
@@ -191,7 +192,11 @@ class TemporalStoreClient:
         self.max_batch_commands = max_batch_commands
         self.max_write_batch_commands = write_batch_commands
         self.max_batch_request_bytes = max_batch_request_bytes
+        if (max_async_read_batch_commands is not None
+                and (type(max_async_read_batch_commands) is not int or max_async_read_batch_commands < 1)):
+            raise ValueError("async read batch command limit must be a positive integer")
         self.max_async_read_batches = max_async_read_batches
+        self.max_async_read_batch_commands = max_async_read_batch_commands
         self._history_base64_json = history_base64_json
         self._local = threading.local()
         # EVERY connection this client ever opened, not just this thread's.
