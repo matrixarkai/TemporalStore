@@ -383,7 +383,7 @@ fn measure(shape: Shape) -> Carried {
 
     // The independent disk scanner cannot see the engine's buffered WAL records.
     engine.write_ahead_log_store().flush(1).unwrap();
-    let before = log_ids(root);
+    let before = log_ids(&log_store(root));
 
     let commands = if shape.upsert {
         // A key range the setup did not touch, so these are fresh writes rather than overwrites.
