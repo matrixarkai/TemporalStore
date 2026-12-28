@@ -11,6 +11,7 @@ pub(crate) struct SlabReadAuthority {
     slab: u64,
     guard: slab_operations::ReadGuard,
     _file: crate::served_storage::StorageFile,
+    scratch: Vec<u8>,
 }
 
 /// A namespace generation reserved under the shard owner; it is not yet a physical pin.
@@ -19,8 +20,34 @@ pub(crate) struct PendingExportSlabRead {
     guard: slab_operations::ReadGuard,
 }
 
-#[cfg(any(test, target_os = "linux"))]
 impl SlabReadAuthority {
+    pub(super) fn is_for_slab(&self, slab: u64) -> bool {
+        self.slab == slab
+    }
+
+    pub(super) fn open_for_local_read(
+        store: &BlockStore,
+        slab: u64,
+    ) -> Result<Self, BlockStoreError> {
+        store.ensure_slab_present(slab)?;
+        store.capture_known_slab_read_with_metadata(slab)
+            .map(|(authority, _, _)| authority)
+    }
+
+    pub(super) fn read_reused_range(
+        &mut self,
+        store: &BlockStore,
+        offset: u64,
+        length: u64,
+    ) -> Result<&[u8], BlockStoreError> {
+        let mut tally = BlockStoreReadTally::start();
+        let read = slab_backend::read_open_slab_range_buffered(
+            &self._file, offset, length, &mut tally, &mut self.scratch,
+        )?;
+        self.scratch = read.charge(&store.read_view.counters);
+        Ok(&self.scratch)
+    }
+
     pub(super) fn read_durable_range(
         &self,
         store: &BlockStore,
@@ -111,7 +138,7 @@ impl BlockStore {
             } else { error.into() }
         })?;
         let (token, metadata) = guard.verify_open_root(self, &file)?;
-        Ok((SlabReadAuthority { slab, guard, _file: file }, token, metadata))
+        Ok((SlabReadAuthority { slab, guard, _file: file, scratch: Vec::new() }, token, metadata))
     }
 }
 

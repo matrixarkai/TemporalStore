@@ -2,6 +2,7 @@
 // Copyright 2026 MatrixArkAI
 
 use super::*;
+use super::qualified_empty_owner_tests::assert_completing_report;
 use std::sync::mpsc::channel;
 use std::time::Duration;
 
@@ -86,30 +87,33 @@ fn range_reload_invalidates_before_actual_new_range_writes_and_stays_unknown_on_
 }
 
 #[test]
-fn unchanged_range_and_rejected_reload_do_not_wait_for_owner_or_revoke_authority() {
+fn unchanged_range_preserves_authority_and_stale_reload_does_not_wait_for_owner() {
     let root = tempfile::tempdir().unwrap();
     let engine = fresh(root.path());
     run(&engine, Command::StringSet { key: "reload-kept".into(), value: b"kept".to_vec() });
     let owner = engine.shards.handle(1).unwrap();
-    for (req, expected_ok) in [(request(A, 6), true), (request(B, 5), false)] {
-        let worker_engine = engine.clone();
-        let (sender, receiver) = channel();
-        let (received, worker) = owner.with_write(|state| {
-            let state = state.unwrap();
-            assert_eq!(state.source_owner_range, Some(A));
-            let worker = std::thread::spawn(move || {
-                let result = worker_engine.reload_shard_with(req);
-                sender.send(result).unwrap();
-            });
-            (receiver.recv_timeout(WAIT), worker)
+
+    // A successful metadata update takes the owner write lock to fence refresh publication.
+    assert!(engine.reload_shard_with(request(A, 6)).status.ok);
+    assert_eq!(source(&engine), Some(A));
+
+    let worker_engine = engine.clone();
+    let (sender, receiver) = channel();
+    let (received, worker) = owner.with_write(|state| {
+        assert_eq!(state.unwrap().source_owner_range, Some(A));
+        let worker = std::thread::spawn(move || {
+            sender.send(worker_engine.reload_shard_with(request(B, 5))).unwrap();
         });
-        worker.join().unwrap();
-        let result = received.expect("unchanged or already-rejected reload waited for an owner");
-        assert_eq!(result.status.ok, expected_ok);
-        if !expected_ok { assert_eq!(result.status.code, "stale_load_version"); }
-        assert!(owner.same_incarnation(&engine.shards.handle(1).unwrap()));
-        assert_eq!(source(&engine), Some(A));
-        assert_eq!(engine.shard_routing_range(1), A);
+        (receiver.recv_timeout(WAIT), worker)
+    });
+    worker.join().unwrap();
+    let result = received.expect("rejecting an already-stale version waited for the owner");
+    assert!(!result.status.ok);
+    assert_eq!(result.status.code, "stale_load_version");
+    assert!(owner.same_incarnation(&engine.shards.handle(1).unwrap()));
+    assert_eq!(source(&engine), Some(A));
+    assert_eq!(engine.shard_routing_range(1), A);
+    {
         let infos = engine.infos.read().unwrap();
         let info = infos.get(&1).unwrap();
         assert_eq!(info.load_version, 6);

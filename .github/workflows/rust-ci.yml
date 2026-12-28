@@ -7169,7 +7169,7 @@ jobs:
             engine::bucket_dump_manifest_methods::qualified_empty_owner_tests::current_format_roundtrips_source_authority_and_refuses_unsupported_version31 \
             engine::bucket_dump_manifest_methods::qualified_empty_owner_tests::legacy32_header_cannot_mint_authority_from_an_added_payload_field \
             engine::bucket_dump_manifest_methods::qualified_reload_source_tests::range_reload_invalidates_before_actual_new_range_writes_and_stays_unknown_on_reopen \
-            engine::bucket_dump_manifest_methods::qualified_reload_source_tests::unchanged_range_and_rejected_reload_do_not_wait_for_owner_or_revoke_authority \
+            engine::bucket_dump_manifest_methods::qualified_reload_source_tests::unchanged_range_preserves_authority_and_stale_reload_does_not_wait_for_owner \
             engine::bucket_dump_manifest_methods::qualified_reload_source_tests::range_reload_while_publication_is_parked_keeps_the_prepared_empty_owner_pending
           do
             cargo test --locked --release -p temporalstore-rust --lib "$t" \

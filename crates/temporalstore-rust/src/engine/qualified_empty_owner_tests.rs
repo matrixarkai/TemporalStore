@@ -27,6 +27,12 @@ fn open(root: &Path) -> TemporalEngine {
     engine
 }
 
+pub(super) fn assert_completing_report(manifest: &BucketDumpManifest) {
+    assert!(manifest.index_bytes.is_empty(), "ordinary Dump must not encode a full image");
+    assert!(!manifest.dump_generation_id.is_empty());
+    assert_eq!(bucket_dump_manifest_checksum(manifest).unwrap(), manifest.checksum);
+}
+
 fn actual_index_receipt(engine: &TemporalEngine, _key: &str, before: u64, wal: u64) -> u64 {
     let sequence = engine.index_log_store.stats(1).last_sequence;
     assert!(sequence > before);
@@ -357,7 +363,8 @@ fn legacy32_header_cannot_mint_authority_from_an_added_payload_field() {
     let image = engine.capture_shard_checkpoint(1).unwrap().0;
     let mut bytes = serialize_index(&image);
     let offset = INDEX_CONTAINER_MAGIC.len() + 1;
-    // Deliberately forged extra-field negative control, NOT the original-v32 migration proof.
+    // The control carries real source authority under the current header.
+    assert_eq!(decode_index_bytes(&bytes).unwrap().source_owner_range, Some((0, u32::MAX)));
     bytes[offset..offset + 4].copy_from_slice(&32_u32.to_be_bytes());
     let error = decode_index_bytes(&bytes).expect_err("a forged legacy header must refuse the current wire payload");
     assert!(error.to_string().contains("struct version 32"), "{error}");
