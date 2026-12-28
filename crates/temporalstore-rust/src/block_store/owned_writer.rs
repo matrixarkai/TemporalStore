@@ -768,9 +768,22 @@ impl OwnedWriter {
 
     pub(super) fn stage_index_cut(
         &mut self, root: &Path,
-    ) -> Result<Option<StagedSync>, BlockStoreError> {
+    ) -> Result<StagedIndexCut, BlockStoreError> {
         self.checkpoint_pending_namespace(root)?;
-        self.stage_sync(root)
+        if let Some(slab) = self.current.as_ref().filter(|slab| {
+            !self.needs_directory_sync
+                && !slab.needs_truncate
+                && slab.offset == slab.index_published
+                && slab.offset > slab.published
+        }) {
+            // A prior successful data sync already covered this exact slab and
+            // offset. Return its cut again so this publication can embed it.
+            return Ok(StagedIndexCut::Durable(crate::index_log::DurableSlabCut {
+                slab_id: slab.id,
+                offset: slab.offset,
+            }));
+        }
+        Ok(self.stage_sync(root)?.map_or(StagedIndexCut::Clean, StagedIndexCut::Sync))
     }
 
     fn checkpoint_pending_namespace(&mut self, root: &Path) -> Result<(), BlockStoreError> {
@@ -911,6 +924,12 @@ impl OwnedWriter {
         self.pending_retirement.take();
         Ok(())
     }
+}
+
+pub(super) enum StagedIndexCut {
+    Clean,
+    Durable(crate::index_log::DurableSlabCut),
+    Sync(StagedSync),
 }
 
 /// What a barrier syncs outside the writer lock: a second handle to the writer's slab and the
@@ -2988,6 +3007,38 @@ mod tests {
     fn a_barrier_planted_to_fsync_under_the_lock_holds_the_writer() {
         assert!(!writer_free_during_the_barrier_fsync(true),
             "PLANT: the writer was free although the fsync ran under its lock");
+    }
+
+    #[test]
+    fn index_bound_cut_reuses_synced_offset_until_the_next_append() {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        append_deferred(&store, 7, b"first block");
+        let first = store.sync_shard_for_index_cut(7).unwrap().unwrap();
+        let entry = store.owned_directory.existing(7).unwrap().unwrap();
+        {
+            let mut writer = entry.lock().unwrap();
+            let StagedIndexCut::Durable(cached) = writer.stage_index_cut(root.path()).unwrap()
+            else {
+                panic!("unchanged slab should reuse the durable cut");
+            };
+            assert_eq!(cached.slab_id, first.slab_id);
+            assert_eq!(cached.offset, first.offset);
+        }
+        let repeated = store.sync_shard_for_index_cut(7).unwrap().unwrap();
+        assert_eq!(repeated.offset, first.offset);
+
+        append_deferred(&store, 7, b"second block");
+        {
+            let mut writer = entry.lock().unwrap();
+            assert!(matches!(
+                writer.stage_index_cut(root.path()).unwrap(),
+                StagedIndexCut::Sync(_)
+            ));
+        }
+        let second = store.sync_shard_for_index_cut(7).unwrap().unwrap();
+        assert_eq!(second.slab_id, first.slab_id);
+        assert!(second.offset > first.offset);
     }
 
     #[test]
