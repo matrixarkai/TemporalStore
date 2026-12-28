@@ -59,6 +59,20 @@ the existing routing metadata. The helper sends one negotiated write RPC per
 shard and supplies missing values on that stream. Values are passed as
 `bytes::Bytes`, so slicing a value into upload fragments shares its buffer.
 
+The Rust gRPC upload path has two independent experimental settings, both off
+by default:
+
+- Set `TS_KV_CACHE_UPLOAD_WHOLE_ROW=1` on the Rust client and each datanode it
+  writes to. The client sends 1 MiB rows as whole Protobuf frames, and the
+  datanode can reuse a decoded buffer after receiving the next row. Other row
+  sizes use 512 KiB fragments.
+- Set `TS_KV_CACHE_UPLOAD_PIPELINE=1` on the datanode to overlap fragment receive
+  and copying for rows of at least 4 MiB. At most two copy workers run per
+  process. When both are busy, the datanode assembles the row inline.
+
+Both settings keep repairs on the original RPC and use the existing placement
+metadata, write path, and WAL settings.
+
 Set `TS_WAL_PREFETCH_TAIL=1` with local WAL preallocation on 64-bit Linux to warm
 reserved pages in the background after async appends of physical frames of at
 least 4 MiB. The flag defaults to off and does not change WAL durability.
