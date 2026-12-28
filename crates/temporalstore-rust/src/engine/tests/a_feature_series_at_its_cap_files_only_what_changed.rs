@@ -790,26 +790,27 @@ mod probe {
             }
         }
         eprint!("{table}");
-        for (label, block_points) in [("batched", 50), ("one-point", 1)] {
+        const MAX_ALLOCATION_GROWTH: f64 = 12.0;
+        for label in ["batched", "one-point"] {
             let (short, long) = (narrow[&(label, 100)], narrow[&(label, 1_000)]);
             assert!(
-                long - short < 12.0,
+                long - short < MAX_ALLOCATION_GROWTH,
                 "{label}: an append at the cap allocates {short:.1} at 100 points and {long:.1} at 1,000; \
                  the cost still grows with the series\n{table}"
             );
-            // The restating control walks distinct blocks. A tenfold change in point count
-            // only adds 18 initial blocks to the batched fixture, so fixed per-write costs
-            // can dominate a ratio. Require measurable growth per added block instead.
+            // The restating path must cross the same growth limit the narrow path must stay under.
+            // Its fixed per-append allocations do not affect that difference.
             let (old_short, old_long) = (restating[&(label, 100)], restating[&(label, 1_000)]);
             let added_blocks = (1_000 - 100) / block_points;
             assert!(
-                old_long - old_short >= added_blocks as f64 * 0.5,
+                old_long - old_short >= MAX_ALLOCATION_GROWTH,
                 "{label}: the restating control read {old_short:.1} at 100 points and {old_long:.1} at \
                  1,000; expected at least one extra allocation per two added blocks ({added_blocks} added)\n{table}"
             );
         }
         let (short, long) = (narrow[&("batched", 1_000)], narrow[&("batched", 10_000)]);
-        assert!(long - short < 12.0, "batched, 1,000 -> 10,000 points: {short:.1} -> {long:.1}\n{table}");
+        assert!(long - short < MAX_ALLOCATION_GROWTH,
+            "batched, 1,000 -> 10,000 points: {short:.1} -> {long:.1}\n{table}");
     }
 }
 

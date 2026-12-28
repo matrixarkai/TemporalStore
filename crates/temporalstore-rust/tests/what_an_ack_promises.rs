@@ -381,10 +381,9 @@ fn measure(shape: Shape) -> Carried {
         assert!(applied.ok, "set_config(async_storage) failed: {applied:?}");
     }
 
-    // The writer's scan includes accepted frames that are still buffered after an async ack.
-    // The WAL-only restart test above independently checks what is recoverable from disk.
-    let wal = engine.write_ahead_log_store();
-    let before = log_ids(&wal);
+    // The independent disk scanner cannot see the engine's buffered WAL records.
+    engine.write_ahead_log_store().flush(1).unwrap();
+    let before = log_ids(root);
 
     let commands = if shape.upsert {
         // A key range the setup did not touch, so these are fresh writes rather than overwrites.
@@ -415,7 +414,8 @@ fn measure(shape: Shape) -> Carried {
             );
         }
     }
-    carried_since(&wal, &before)
+    engine.write_ahead_log_store().flush(1).unwrap();
+    carried_since(&log_store(root), &before)
 }
 
 /// Walk every cell and PRINT the table.

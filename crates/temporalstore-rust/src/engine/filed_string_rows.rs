@@ -9,6 +9,7 @@
 
 use std::collections::{btree_map, BTreeMap};
 use std::ops::Bound::{Excluded, Unbounded};
+use std::sync::Arc;
 
 use super::object_record::{ObjectRecord, ObjectSlot};
 use super::state::ModelKey;
@@ -24,7 +25,83 @@ pub(super) struct FiledStringRows {
 #[derive(Clone, Debug)]
 pub(super) enum FiledStringOwner {
     One(ModelKey, ObjectSlot),
-    Many(BTreeMap<ModelKey, ObjectSlot>),
+    // Checkpoints share each owner's tree. A writer copies only a shared owner it changes.
+    Many(Arc<SharedStringOwnerRows>),
+}
+
+pub(super) struct SharedStringOwnerRows {
+    rows: BTreeMap<ModelKey, ObjectSlot>,
+    no_wal_addresses: std::sync::atomic::AtomicBool,
+}
+
+impl SharedStringOwnerRows {
+    fn new(rows: BTreeMap<ModelKey, ObjectSlot>) -> Self {
+        Self { rows, no_wal_addresses: std::sync::atomic::AtomicBool::new(false) }
+    }
+
+    pub(super) fn into_rows(self) -> BTreeMap<ModelKey, ObjectSlot> {
+        self.rows
+    }
+
+    fn has_wal_address(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.no_wal_addresses.load(Relaxed) {
+            return false;
+        }
+        let has_wal = self.rows.values().any(slot_has_wal_address);
+        if !has_wal {
+            self.no_wal_addresses.store(true, Relaxed);
+        }
+        has_wal
+    }
+}
+
+impl std::fmt::Debug for SharedStringOwnerRows {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.rows, formatter)
+    }
+}
+
+impl Clone for SharedStringOwnerRows {
+    fn clone(&self) -> Self {
+        Self::new(self.rows.clone())
+    }
+}
+
+impl std::ops::Deref for SharedStringOwnerRows {
+    type Target = BTreeMap<ModelKey, ObjectSlot>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
+impl std::ops::DerefMut for SharedStringOwnerRows {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        *self.no_wal_addresses.get_mut() = false;
+        &mut self.rows
+    }
+}
+
+pub(super) fn visit_wal_string_slots<'a>(
+    rows: impl IntoIterator<Item = (&'a ModelKey, &'a ObjectSlot)>,
+    emit: &mut impl FnMut(&ModelKey, &crate::block_store::ElementEntry),
+) -> (u64, bool) {
+    let mut visited = 0;
+    let mut found = false;
+    for (key, slot) in rows {
+        visited += 1;
+        let address = slot.address();
+        if crate::wal_record::is_wal_resident(address.block_slab_id()) {
+            found = true;
+            emit(key, &address);
+        }
+    }
+    (visited, found)
+}
+
+pub(super) fn slot_has_wal_address(slot: &ObjectSlot) -> bool {
+    crate::wal_record::is_wal_resident(slot.address().block_slab_id())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,20 +203,54 @@ impl FiledStringOwner {
     fn iter_mut(&mut self) -> OwnerRowsIterMut<'_> {
         match self {
             Self::One(key, slot) => OwnerRowsIterMut::One(Some((&*key, slot)).into_iter()),
-            Self::Many(rows) => OwnerRowsIterMut::Many(rows.iter_mut()),
+            Self::Many(rows) => OwnerRowsIterMut::Many(Arc::make_mut(rows).iter_mut()),
         }
     }
 
     pub(super) fn into_rows(self) -> impl Iterator<Item = (ModelKey, ObjectSlot)> {
         let (one, many) = match self {
             Self::One(key, slot) => (Some((key, slot)), None),
-            Self::Many(rows) => (None, Some(rows.into_iter())),
+            Self::Many(rows) => (None, Some(Arc::unwrap_or_clone(rows).into_rows().into_iter())),
         };
         one.into_iter().chain(many.into_iter().flatten())
     }
 }
 
 impl FiledStringRows {
+    pub(super) fn visit_wal_slots(
+        &self,
+        mut emit: impl FnMut(&ModelKey, &crate::block_store::ElementEntry),
+    ) -> u64 {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let mut visited = 0;
+        for owner in self.owners.values() {
+            match owner {
+                FiledStringOwner::One(key, slot) => {
+                    visited += visit_wal_string_slots([(key, slot)], &mut emit).0;
+                }
+                FiledStringOwner::Many(tree) => {
+                    if tree.no_wal_addresses.load(Relaxed) {
+                        continue;
+                    }
+                    let (count, found) = visit_wal_string_slots(&tree.rows, &mut emit);
+                    visited += count;
+                    if !found {
+                        tree.no_wal_addresses.store(true, Relaxed);
+                    }
+                }
+            }
+        }
+        visited
+    }
+
+    pub(super) fn has_wal_address(&self) -> bool {
+        self.owners.values().any(|owner| match owner {
+            FiledStringOwner::One(_, slot) => slot_has_wal_address(slot),
+            FiledStringOwner::Many(rows) => rows.has_wal_address(),
+        })
+    }
+
     /// Every row whose key `route`s into `buckets`, with the owner it is filed under.
     ///
     /// Costs the selected owners plus the misfiled rows, not the table: a row whose filed owner
@@ -214,7 +325,12 @@ impl FiledStringRows {
         let filed = self.filed_owner(key, routed);
         match self.owners.get_mut(&filed)? {
             FiledStringOwner::One(stored, slot) => (stored.as_ref() == key).then_some(slot),
-            FiledStringOwner::Many(rows) => rows.get_mut(key),
+            FiledStringOwner::Many(rows) => {
+                if Arc::strong_count(rows) > 1 && !rows.contains_key(key) {
+                    return None;
+                }
+                Arc::make_mut(rows).get_mut(key)
+            }
         }
     }
 
@@ -260,6 +376,10 @@ impl FiledStringRows {
             }
             FiledStringOwner::One(..) => return None,
             FiledStringOwner::Many(rows) => {
+                if Arc::strong_count(rows) > 1 && !rows.contains_key(key) {
+                    return None;
+                }
+                let rows = Arc::make_mut(rows);
                 let slot = rows.remove(key)?;
                 if rows.len() == 1 {
                     let (key, remaining) = rows.pop_first().expect("one remaining row");
@@ -286,6 +406,7 @@ impl FiledStringRows {
                 false
             }
             FiledStringOwner::Many(rows) => {
+                let rows = Arc::make_mut(rows);
                 rows.retain(|key, slot| {
                     if keep(key, slot) { return true; }
                     exceptions.remove(key.as_ref());
@@ -378,16 +499,16 @@ impl FiledStringRows {
             btree_map::Entry::Occupied(mut owner) => match owner.get_mut() {
                 FiledStringOwner::Many(rows) => {
                     assert!(!rows.contains_key(key.as_ref()), "inconsistent routed identity");
-                    rows.insert(key, slot);
+                    Arc::make_mut(rows).insert(key, slot);
                 }
                 FiledStringOwner::One(stored, _) => {
                     assert!(stored.as_ref() != key.as_ref(), "inconsistent routed identity");
-                    // An empty BTreeMap allocates no nodes; move the singleton out.
-                    let first = std::mem::replace(owner.get_mut(), FiledStringOwner::Many(BTreeMap::new()));
-                    let FiledStringOwner::One(first_key, first_slot) = first else { unreachable!() };
-                    owner.insert(FiledStringOwner::Many(BTreeMap::from([
+                    let FiledStringOwner::One(first_key, first_slot) = owner.remove() else {
+                        unreachable!()
+                    };
+                    self.owners.insert(filed, FiledStringOwner::Many(Arc::new(SharedStringOwnerRows::new(BTreeMap::from([
                         (first_key, first_slot), (key, slot),
-                    ])));
+                    ])))));
                 }
             },
         }

@@ -92,6 +92,20 @@ impl TemporalEngine {
                     return Err(Unavailable::EmptyOwnerRetirement);
                 }
             }
+            // Reject an incompatible retained capture before building its rows, while
+            // preserving the released and empty-owner checks above.
+            if retained_strings_only
+                && (block_in_wal::try_has_physical_registrations(&self.block_store, shard_id) != Some(false)
+                    || selected.iter().any(|bucket| {
+                        state.bucket_index.bucket_map.get(bucket).is_none_or(|node| {
+                            node.block_index.values().any(|block| {
+                                block.address.block_slab_id() != super::super::HOT_BLOCK_SLAB_ID
+                            })
+                        })
+                    }))
+            {
+                return Err(Unavailable::RequiresFullCapture);
+            }
             if let Some(dp) = dump_phases.as_deref_mut() {
                 dp.enter("dump: capture build bucket dump records");
             }
@@ -156,7 +170,7 @@ impl RetainedStringDumpCapture {
         // Release the detached capture before payload verification.
         drop(wal_rows);
         engine.join_captured_dump_recipients(
-            shard_id, Some(anchor), request_wal_commit, true, dump_phases,
+            shard_id, Some(anchor), request_wal_commit, true, DumpBlockSync::Serial, dump_phases,
         )?;
         dump_phases.enter("dump: wal dependency proof");
         #[cfg(test)]
@@ -212,7 +226,7 @@ impl RetainedStringDumpCapture {
             shard_id, owner: &owner, publication: &publication, captured_growth: &growth,
             manifest: &manifest, captured_wal_floor, image_wal_anchor: Some(anchor),
             empty_owners: &empty_owners, bucket_dumps: records, retirements: Vec::new(),
-            bulk_capture: false, mark_items_dumped,
+            bulk_capture: false, mark_items_dumped, durable_slab_cut: None,
         }, dump_phases)?;
         // The proof and its original retention remain alive through the durable tail above.
         drop(proof);
@@ -271,8 +285,26 @@ mod tests {
         (engine, keys)
     }
 
+    #[test]
+    fn retained_dump_rejects_an_unrepresented_bucket_before_copying_rows() {
+        let root = tempfile::tempdir().unwrap();
+        let (engine, _) = source_with_wal_background(root.path(), false);
+        let owner = engine.shards.handle(1).unwrap();
+        let mut phases = super::bucket_dump_manifest_methods::DumpPhases::start();
+
+        let result = engine.capture_retained_string_dump_records_for_owner(
+            &owner, &BTreeSet::from([7, 63]), &mut phases,
+        );
+
+        assert!(matches!(result, Err(SelectedRecordCaptureUnavailable::RequiresFullCapture)));
+        drop(phases);
+        let phases = super::bucket_dump_manifest_methods::take_last_dump_phases();
+        assert!(!phases.iter().any(|(phase, _)| phase == "capture_selected_wal_rows"));
+    }
+
     fn encoded(record: &crate::index_log::BucketDump) -> Vec<u8> {
         crate::index_log::BucketDumpRecord {
+            durable_slab_cut: None,
             shard_id: 1, sequence: 1, routing_bucket: record.routing_bucket,
             dumped_wal_sequence: record.dumped_wal_sequence, applied_wal_sequence: None,
             items: record.items.clone(), key_states: record.key_states.clone(),
