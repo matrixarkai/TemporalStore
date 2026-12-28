@@ -4433,22 +4433,25 @@ impl TemporalEngine {
             // Metadata reload cannot certify a recovery that has not completed.
             recovering: existing.recovering,
         };
-        // No refresh mutex is taken here. The owner write fences old refresh
-        // publication while metadata and its cache incarnation change together.
-        let displaced = self.shards.with_handle_state_mut(&owner, |state| {
-            state.map(|shard| {
-                if range_changed {
-                    // Metadata reload does not re-file the prior image's physical owners.
+        let replace_metadata = || {
+            let mut infos = self.infos.write().expect("info lock poisoned");
+            let scrape_cache = self.detach_scrape_bucket_summaries(&owner);
+            let previous = infos.insert(request.shard_id, replacement);
+            (previous, scrape_cache)
+        };
+        let displaced = if range_changed {
+            // Fence the old physical ownership before publishing a different range.
+            self.shards.with_handle_state_mut(&owner, |state| {
+                state.map(|shard| {
                     shard.source_owner_range = None;
-                }
-                let previous = self
-                    .infos
-                    .write()
-                    .expect("info lock poisoned")
-                    .insert(request.shard_id, replacement);
-                (previous, self.detach_scrape_bucket_summaries(&owner))
+                    replace_metadata()
+                })
             })
-        });
+        } else {
+            // The lifecycle slot pins the owner, and the unchanged range leaves its
+            // physical filing and authority intact. Invalidate any parked scrape.
+            Some(replace_metadata())
+        };
         if displaced.is_none() {
             return LoadShardResponse {
                 status: Status::error("shard_not_found", "shard owner was retired"),
