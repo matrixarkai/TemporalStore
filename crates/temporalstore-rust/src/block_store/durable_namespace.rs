@@ -1238,7 +1238,12 @@ pub(super) fn open(
     root_changed |= a;
     trash_changed |= b;
     sync_names_all(root, root_changed, trash_changed)?;
-    if legacy || !plans.is_empty() {
+    // The marker and empty anchors suffice until the first mutation. Never
+    // skip a repair, a rollback, or a catalog with an allocation high-water mark.
+    let empty_open = raw.is_none() && plans.is_empty() && slabs.is_empty()
+        && catalog == Catalog::default() && !awaiting_export_census;
+    let publish = !empty_open && (legacy || !plans.is_empty());
+    if publish {
         slab_manifest::persist_slab_manifest_with_identity(root, &slabs, &catalog, stats)?;
     }
     if !enabled {
@@ -1249,7 +1254,7 @@ pub(super) fn open(
     if !awaiting_export_census {
         cleanup_objects(root, &catalog, orphan_objects(root)?)?;
     }
-    Ok((slabs, catalog, legacy || !plans.is_empty()))
+    Ok((slabs, catalog, publish))
 }
 
 pub(super) struct Batch {
