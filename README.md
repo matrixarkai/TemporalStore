@@ -92,6 +92,10 @@ can still be packed after adding its WAL metadata. It requires packed BF16
 encoding to be enabled. Upgrade every reader of the same WAL before enabling
 the setting and keep those versions deployed while the larger records are retained.
 
+`TS_WAL_PACKED_BF16_SAMPLED_RESERVE=1` uses the codec's existing samples to
+size the initial compression buffer for packed records of at least 8 MiB.
+It is off by default and preserves the WAL format.
+
 1. Install the SDK and adapter from this checkout with
    `python -m pip install ./integrations/python-sdk ./integrations/feast ./integrations/lmcache`.
 2. Create a namespace and a replicated table for the model layout. Configure
