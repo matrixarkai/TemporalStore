@@ -311,11 +311,11 @@ impl BlockStore {
         let blocks = &self.read_view.root;
         let namespace = if issue_local_binding && !stored_export_namespace::needs_census(blocks) {
             // A managed reopen requires a catalog. Commit it before the binding.
-            if slab_index::current(blocks).map_err(|e| std::io::Error::other(e.to_string()))?.is_none() {
+            if !self.physical_index.ready() {
                 let mut inner = catalog.lock().expect("block store lock poisoned");
                 let BlockStoreInner { slabs, namespace, stats, .. } = &mut *inner;
-                slab_manifest::persist_slab_manifest_with_identity(
-                    blocks, &slabs.snapshot(), namespace, stats,
+                self.physical_index.publish(
+                    &slabs.snapshot(), namespace, stats,
                 ).map_err(|error| std::io::Error::other(error.to_string()))?;
             }
             LocalStoredExportNamespace::issue(blocks, index)?

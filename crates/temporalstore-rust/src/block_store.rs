@@ -2053,6 +2053,7 @@ impl SlabMetaSink {
 pub struct BlockStore {
     /// Shared by every clone, so the latest engine built on this store is the one recorded to.
     slab_meta_sink: SlabMetaSink,
+    physical_index: Arc<slab_index::PhysicalIndex>,
     inner: Arc<BlockStoreCatalog>,
     owned_directory: Arc<owned_writer::OwnedWriterDirectory>,
     write_accounting: Arc<AppendAccounting>,
@@ -2561,6 +2562,26 @@ impl BlockStore {
 
     pub fn with_options(root: impl Into<PathBuf>, options: BlockStoreOptions) -> Self {
         let root = root.into();
+        let log = crate::index_log::LocalIndexLogStore::new(root.join("indexlogs"));
+        Self::open_with_log(root, options, slab_index::PhysicalIndex::new(log, true))
+    }
+
+    /// Engine stores open the same Index writer before physical recovery.
+    pub fn with_index_dir(root: impl Into<PathBuf>, options: BlockStoreOptions, index_dir: &std::path::Path) -> Self {
+        let log = crate::index_log::LocalIndexLogStore::new(index_dir.join("indexlogs"));
+        Self::open_with_log(root.into(), options, slab_index::PhysicalIndex::new(log, false))
+    }
+
+    pub(crate) fn index_log_for_engine(&self, path: Option<PathBuf>) -> crate::index_log::LocalIndexLogStore {
+        match path {
+            Some(path) if !self.physical_index.log.has_root(&path) => {
+                crate::index_log::LocalIndexLogStore::new(path)
+            }
+            _ => self.physical_index.attach_engine(),
+        }
+    }
+
+    fn open_with_log(root: PathBuf, options: BlockStoreOptions, physical_index: slab_index::PhysicalIndex) -> Self {
         let root_created = std::fs::create_dir_all(&root).is_ok();
         let stored_export_admission = if stored_export_namespace::needs_census(&root) {
             read_retention::StoredExportAdmission::AwaitingCensus
@@ -2579,7 +2600,7 @@ impl BlockStore {
         // error that refuses every later write after the path is fixed.
         let root_is_dir = root.is_dir();
         let (mut slabs, namespace, mut manifest_rebuilt, namespace_error) = match root_is_dir
-            .then(|| durable_namespace::open(&root, &mut open_tally, &mut stats, awaiting_export_census))
+            .then(|| durable_namespace::open(&root, &physical_index, &mut open_tally, &mut stats, awaiting_export_census))
         {
             None => (BTreeMap::new(), durable_namespace::Catalog::default(), false, None),
             Some(Ok((slabs, namespace, rebuilt))) => (slabs, namespace, rebuilt, None),
@@ -2764,7 +2785,7 @@ impl BlockStore {
             }
         };
         if manifest_rebuilt && owned_recovery_error.is_none() {
-            if let Err(error) = slab_manifest::persist_slab_manifest_with_identity(&root, &slabs.snapshot(), &namespace, &mut stats) {
+            if let Err(error) = physical_index.publish(&slabs.snapshot(), &namespace, &mut stats) {
                 owned_recovery_error = Some(error.to_string());
             }
         }
@@ -2809,6 +2830,7 @@ impl BlockStore {
         write_accounting.attach_directory(&owned_directory);
         Self {
             slab_meta_sink: SlabMetaSink::default(),
+            physical_index: Arc::new(physical_index),
             identity: identity.0,
             read_view,
             owned_directory: owned_directory.clone(),
@@ -6182,7 +6204,7 @@ const RETIRED_NAMES: &[&str] = &[
             store.append(format!("record-{index}").as_bytes()).unwrap();
         }
         store.sync_durable().unwrap();
-        let manifest = durable_namespace::marker(dir.path());
+        let manifest = slab_index::active_path(dir.path());
         assert!(manifest.exists(), "expected the manifest to exist after a durable sync");
         let before = std::fs::metadata(&manifest).unwrap().modified().unwrap();
 
@@ -6218,10 +6240,10 @@ const RETIRED_NAMES: &[&str] = &[
         // byte-identical across a burst of appends, then changing exactly once at sync_durable.
         let dir = tempfile::tempdir().unwrap();
         let store = BlockStore::new(dir.path());
-        let manifest = durable_namespace::marker(dir.path());
         // Land one append so the manifest exists at a known state, then snapshot it.
         store.append(b"seed").unwrap();
         store.sync_durable().unwrap();
+        let manifest = slab_index::active_path(dir.path());
         let after_seed = std::fs::read(&manifest).unwrap();
         // A burst of appends: NONE of them may rewrite the manifest (deferred off the write path).
         for i in 0..200u32 {
@@ -6527,7 +6549,7 @@ const RETIRED_NAMES: &[&str] = &[
         let identity = slab_index::snapshot(root).1;
         let bytes = slab_manifest_wire::encode_slab_manifest_with_identity(&manifest.slabs, &identity).unwrap();
         fs::write(path, bytes).unwrap();
-        fs::write(durable_namespace::marker(root), durable_namespace::FORMAT).unwrap();
+        slab_index::legacy(root);
     }
 
     fn legacy_slab_fixture(source: &std::path::Path) -> tempfile::TempDir {
@@ -8789,13 +8811,7 @@ const RETIRED_NAMES: &[&str] = &[
              {large_quarantined} cost {large_fsyncs}; a count that tracks the slab count is the \
              per-slab fsync back again"
         );
-        // Both fixtures reach the index rotation boundary (two records
-        // per install). The inactive segment must be durable before the
-        // first head referencing it can be published.
-        assert_eq!(
-            small_fsyncs, 5,
-            "root, trash, intent head, completion head and index rotation"
-        );
+        assert_eq!(small_fsyncs, 2, "one sync each for root and trash");
         assert!(
             small_fsyncs >= 2,
             "and it must still sync BOTH directories -- a round that syncs nothing would satisfy \
@@ -8831,7 +8847,7 @@ const RETIRED_NAMES: &[&str] = &[
             }
             store.sync_durable().unwrap();
             quarantine_fixture(&store, dir.path(), 16);
-            let manifest = durable_namespace::marker(dir.path());
+            let manifest = slab_index::active_path(dir.path());
             assert!(manifest.exists(), "the fixture needs a manifest to leave alone");
             let mtime_before = std::fs::metadata(&manifest).unwrap().modified().unwrap();
             let fsyncs_before = super::paths::directory_fsyncs();
@@ -8878,9 +8894,8 @@ const RETIRED_NAMES: &[&str] = &[
             "the control round must really have destroyed the fifteen purgeable slabs: {busy:?}"
         );
         assert!(
-            busy_fsyncs >= 3,
-            "a round that unlinked sixteen slabs must still sync both directories and the \
-             manifest rename, but issued {busy_fsyncs}"
+            busy_fsyncs >= 2,
+            "a round that unlinked sixteen slabs must still sync both directories, but issued {busy_fsyncs}"
         );
 
         // THE OTHER HALF OF THE CONDITION, ON ITS OWN. A round can do work without destroying
@@ -8902,9 +8917,9 @@ const RETIRED_NAMES: &[&str] = &[
             "and destroyed none, which is the whole point of this arm: {restore:?}"
         );
         assert!(
-            restore_fsyncs >= 3,
+            restore_fsyncs >= 2,
             "a round that renamed eight slabs back into the store must still sync both \
-             directories and the manifest rename, but issued {restore_fsyncs}"
+             directories, but issued {restore_fsyncs}"
         );
     }
 
@@ -8959,7 +8974,7 @@ const RETIRED_NAMES: &[&str] = &[
         assert_eq!(no_restores, 0);
         assert_eq!(many_restores, 48);
         assert_eq!(
-            (no_restore_fsyncs, many_restore_fsyncs), (4, 5),
+            (no_restore_fsyncs, many_restore_fsyncs), (2, 3),
             "restoring any positive number adds one root-directory barrier, never one per slab"
         );
         assert!(

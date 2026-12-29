@@ -737,12 +737,10 @@ fn a_slab_roll_walks_every_slab_already_in_the_store_root() {
         "the four-slab build must have walked the store root at all"
     );
 
-    // Each roll walks the slab files, the identity directory and head,
-    // and one index segment. After the first 32 publications (two per
-    // roll), the second segment also remains in the directory.
+    // Slab files plus the anchor directory and standalone Index root.
     let walked = |slabs: u64| {
         let rolls = slabs - 1;
-        rolls * (rolls + 1) / 2 + rolls * 3 + rolls.saturating_sub(16)
+        rolls * (rolls + 1) / 2 + rolls * 2
     };
     assert_eq!(
         large_entries - small_entries, walked(40) - walked(4),
@@ -880,17 +878,8 @@ fn the_public_slab_id_listing_is_counted_like_the_private_one() {
     assert_eq!(5, listed, "DENOMINATOR: the listing really found five slabs");
     assert!(listed > 1, "and more than one, or the walk is trivial");
     assert_eq!(1, walks, "one listing is one walk, not {walks}");
-    // THE WALK IS OVER THE DIRECTORY, NOT OVER THE SLABS. Five slab files and the slab manifest
-    // are six entries; only five of them parse as a slab id. That difference is why the counter
-    // is on ENTRIES rather than on the returned length -- the cost is what `read_dir` hands back,
-    // and anything else the store root accumulates is charged to every walk of it.
-    // The slab identity record adds a directory and a file to the same root.
-    assert_eq!(
-        listed + 1 + 2,
-        entries,
-        "the listing returned {listed} slabs and the walk stat'd {entries} entries; the extra \
-         ones are the slab manifest and the two slab identity entries, which share the directory"
-    );
+    // The anchor directory and standalone indexlogs directory also cost a stat.
+    assert_eq!(listed + 2, entries);
     assert!(
         fs::metadata(slab_index::active_path(dir.path())).is_ok(),
         "and that extra entry really is the manifest, which really is in the store root"

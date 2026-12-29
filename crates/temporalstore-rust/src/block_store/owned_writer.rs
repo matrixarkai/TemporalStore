@@ -3462,7 +3462,7 @@ mod tests {
                 let meta = store.shard_slab_catalog(7);
                 drop(store);
                 if !keep_manifest {
-                    fs::write(durable_namespace::marker(root), durable_namespace::FORMAT).unwrap();
+                    slab_index::legacy(root);
                 }
                 let path = slab_path_of(root, Some(7), id);
                 let mut header = fs::read(&path).unwrap();
@@ -3834,7 +3834,7 @@ mod tests {
         assert!(reservation_path(root, old).exists());
         let meta = store.shard_slab_catalog(7);
         drop(store);
-        fs::write(durable_namespace::marker(root), durable_namespace::FORMAT).unwrap();
+        slab_index::legacy(root);
 
         // The quarantined slab's row is shard 7's: the open does not rebuild it, and shard 7's
         // load brings it back with its owner from the shard's meta.

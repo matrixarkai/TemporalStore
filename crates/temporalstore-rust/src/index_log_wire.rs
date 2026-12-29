@@ -177,6 +177,9 @@ pub struct ProtoMetaItem {
     /// `MetaItem::dumped_index_sequence`.
     #[prost(uint64, tag = "17")]
     pub dumped_index_sequence: u64,
+    /// Store-wide incarnation and rollback state, present on one shard only.
+    #[prost(bytes = "vec", tag = "18")]
+    pub physical_namespace: Vec<u8>,
 }
 
 /// One delta record.
@@ -395,6 +398,7 @@ impl ProtoMetaItem {
             slab_version: meta.slab_version,
             dumped_wal_sequence: meta.dumped_wal_sequence,
             dumped_index_sequence: meta.dumped_index_sequence,
+            physical_namespace: meta.physical_namespace.clone(),
             ..ProtoMetaItem::default()
         };
         for entry in &meta.slabs {
@@ -425,6 +429,7 @@ impl ProtoMetaItem {
             slab_version: self.slab_version,
             dumped_wal_sequence: self.dumped_wal_sequence,
             dumped_index_sequence: self.dumped_index_sequence,
+            physical_namespace: self.physical_namespace,
         })
     }
 }

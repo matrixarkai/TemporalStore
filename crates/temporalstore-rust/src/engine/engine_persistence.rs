@@ -1331,6 +1331,7 @@ impl TemporalEngine {
                 slabs,
                 dumped_wal_sequence: 0,
                 dumped_index_sequence: 0,
+                physical_namespace: Vec::new(),
             };
             let result = if let Some(cut) = reclaim_cut {
                 self.index_log_store.append_catalog_for_gc(

@@ -37,7 +37,7 @@ mod rebuild_record_tests {
             std::fs::write(delayed_destroy_path(root.path(), overlap.block_slab_id()),
                 b"older quarantined physical bytes").unwrap();
             let reports = delayed_destroy_slab_reports_at(root.path()).unwrap();
-            std::fs::write(durable_namespace::marker(root.path()), durable_namespace::FORMAT).unwrap();
+            slab_index::legacy(root.path());
             if corrupt {
                 std::fs::write(slab_manifest_path(root.path()), b"invalid manifest frame").unwrap();
                 assert!(load_slab_manifest_at(root.path(), &mut tally).is_err());
@@ -84,20 +84,11 @@ pub(crate) fn manifest_file_writes() -> u64 {
     MANIFEST_FILE_WRITES.load(Ordering::Relaxed)
 }
 
-/// A writer that counts the syscalls it actually issues.
-pub(super) struct CountedFileWrites<W: Write>(pub(super) W);
-
-impl<W: Write> Write for CountedFileWrites<W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        MANIFEST_FILE_WRITES.fetch_add(1, Ordering::Relaxed);
-        self.0.write(buf)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.0.flush()
-    }
+pub(super) fn note_index_write() {
+    MANIFEST_FILE_WRITES.fetch_add(1, Ordering::Relaxed);
 }
 
+#[cfg(test)]
 pub(super) fn load_slab_manifest_at(
     root: &Path,
     tally: &mut BlockStoreReadTally,
@@ -588,14 +579,6 @@ pub(super) fn apply_slab_inspection(slab: &mut BlockStoreSlabDescriptor, file: &
     slab.first_error_offset = file.report.first_error_offset;
     slab.first_error = file.report.first_error.clone();
     slab.verified_source_mtime_unix_ms = file.updated_unix_ms;
-}
-
-/// Publish unowned descriptor edits and namespace intents in the same index record.
-pub(super) fn persist_slab_manifest_with_identity(
-    root: &Path, slabs: &BTreeMap<u64, BlockStoreSlabDescriptor>,
-    namespace: &durable_namespace::Catalog, stats: &mut BlockStoreStats,
-) -> Result<(), BlockStoreError> {
-    slab_index::commit(root, slabs, namespace, stats)
 }
 
 /// Slab descriptors walked by `summarize_slabs`, counted for the life of the process.

@@ -702,11 +702,11 @@ impl TemporalEngine {
     /// which reads as "no on-disk state", the harmless order. The reverse leaves an index with no
     /// stamp, which is refused.
     ///
-    /// REFUSES A SHARD THAT STILL HOLDS AN INDEX LOG, and changes nothing when it does. A load folds
+    /// REFUSES A SHARD THAT STILL HOLDS REPLAY STATE, and changes nothing when it does. A load folds
     /// every bucket record in the log that is stamped above the base's anchor and starts its replay
     /// at the log's recorded frontier, so a base installed over a log that belongs to an earlier life
     /// of the shard is overlaid with that life's records and replays from the wrong place. The
-    /// install is for a shard with no index log; the check runs before the stamp or the base is
+    /// install permits only physical staging records; the check runs before the stamp or the base is
     /// written.
     pub fn install_index_bytes(
         &self,
@@ -738,23 +738,21 @@ impl TemporalEngine {
         })
     }
 
-    /// Asked the way a load asks whether a shard is a fresh source: the index log's last sequence is
-    /// zero. Every install entry point asks it before it writes or appends anything.
+    /// Staging physical files may have used this same log before base installation.
     pub(crate) fn refuse_an_install_over_an_index_log(&self, shard_id: ShardId) -> Result<(), std::io::Error> {
         #[cfg(test)]
         if INSTALL_SKIPS_THE_INDEX_LOG_CHECK_FOR_PLANT.with(std::cell::Cell::get) {
             return Ok(());
         }
         let last_record = self.index_log_store.stats(shard_id).last_sequence;
-        if last_record != 0 {
+        if last_record != 0 && !self.index_log_store.only_physical_staging(shard_id, last_record)
+            .map_err(std::io::Error::other)? {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
                 format!(
                     "shard {shard_id} still holds an index log (its last record is number {last_record}) in {logs}; \
                      a load folds every record of a leftover log over an installed base, so a log left by an \
-                     earlier life of the shard would overwrite what is installed. Stop the node, remove the \
-                     files named shard-{shard_id}.indexlog.* and shard-{shard_id}.indexmark from {logs}, \
-                     and install again",
+                     earlier life of the shard would overwrite what is installed. Use a fresh destination with matching block and index roots",
                     logs = self.index_dir.join("indexlogs").display(),
                 ),
             ));
