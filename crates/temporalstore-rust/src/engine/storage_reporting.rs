@@ -597,7 +597,6 @@ impl BucketSummaryMetadata {
 /// they are the FILED blocks; a live block with no filing is not reached. The reclaim plan asks
 /// this only about dirty buckets, and the differential test of the plan names any difference from
 /// the whole-shard walk.
-#[cfg(test)]
 pub(super) fn capture_live_listing_for(
     shard: &ShardState,
     buckets: &BTreeSet<u32>,
