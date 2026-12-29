@@ -5894,11 +5894,7 @@ fn collect_index_items_for_filed_bucket(
     // holds, which for a removal from a thousand-member collection is a thousand entries in two
     // hash maps, thrown away unread. Measured at ~307 KB and 86% of the instructions of one
     // ZSetRemove at 1,000 members.
-    if matches!(only, Some((_, Some(_)))) {
-        return Vec::new();
-    }
-    let keys: BTreeSet<&str> = command_keys.iter().map(AsRef::as_ref).collect();
-    if keys.is_empty() {
+    if command_keys.is_empty() || matches!(only, Some((_, Some(_)))) {
         return Vec::new();
     }
     // NO SHARD, NO ITEMS. Each item states an object id derived from (shard, kind, key). A state
@@ -5907,11 +5903,21 @@ fn collect_index_items_for_filed_bucket(
     let Some(shard_id) = shard.shard_id() else {
         return Vec::new();
     };
-    let buckets: BTreeSet<u32> = match filed_bucket {
-        Some(bucket) => BTreeSet::from([bucket]),
-        None => keys.iter()
+    // A selected dump commonly captures one dirty key per bucket. Keep single entries
+    // inline and retain ordered, deduplicated traversal when there are multiple entries.
+    let (single_key, keys): (_, BTreeSet<&str>) = match command_keys {
+        [key] => (Some(key.as_ref()), BTreeSet::new()),
+        _ => (None, command_keys.iter().map(AsRef::as_ref).collect()),
+    };
+    let selected_bucket = filed_bucket.or_else(|| {
+        single_key.map(|key| block_routing_bucket(key, start_routing_bucket, end_routing_bucket))
+    });
+    let other_buckets: BTreeSet<u32> = if selected_bucket.is_some() {
+        BTreeSet::new()
+    } else {
+        keys.iter()
             .map(|key| block_routing_bucket(key, start_routing_bucket, end_routing_bucket))
-            .collect(),
+            .collect()
     };
     // THE IDENTITY COMES FROM BESIDE THE BLOCK, AND THE INVERSION IS HOISTED OUT OF THE WALK.
     //
@@ -5931,10 +5937,10 @@ fn collect_index_items_for_filed_bucket(
         &shard.bucket_index.sets,
         &shard.bucket_index.zsets,
         &shard.bucket_index.lists,
-        keys.iter().copied(),
+        single_key.into_iter().chain(keys.iter().copied()),
     );
     let mut items = Vec::new();
-    for routing_bucket in buckets {
+    for routing_bucket in selected_bucket.into_iter().chain(other_buckets) {
         let Some(bucket) = shard.bucket_index.bucket_map.get(&routing_bucket) else {
             continue;
         };
@@ -5953,7 +5959,8 @@ fn collect_index_items_for_filed_bucket(
                 );
                 continue;
             };
-            if !keys.contains(beside.object_key.as_ref()) {
+            let key = beside.object_key.as_ref();
+            if single_key != Some(key) && !keys.contains(key) {
                 continue;
             }
             if let Some((kind, element_name)) = only {
