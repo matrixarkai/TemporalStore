@@ -485,12 +485,14 @@ pub struct DurableSlabCut {
 
 /// What a dump hands [`LocalIndexLogStore::append_bucket_dumps`] for one bucket.
 #[derive(Debug, Clone)]
-pub struct BucketDump {
+pub struct BucketDump<K = KeyState> {
     pub routing_bucket: u32,
     pub dumped_wal_sequence: u64,
     pub items: Vec<IndexItem>,
-    pub key_states: Vec<KeyState>,
+    pub key_states: Vec<K>,
 }
+
+pub(crate) type CapturedBucketDump = BucketDump<DumpKeyState>;
 
 /// What an anchor says: the index it identifies, by digest and length.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -554,14 +556,14 @@ impl<K: crate::engine::key_state_wire::KeyStateBlob> IndexEncode for BucketDumpR
     }
 }
 
-struct BorrowedBucketDump<'a> {
+struct BorrowedBucketDump<'a, K> {
     durable_slab_cut: Option<DurableSlabCut>,
     shard_id: ShardId,
     sequence: u64,
-    dump: &'a BucketDump,
+    dump: &'a BucketDump<K>,
 }
 
-impl IndexEncode for BorrowedBucketDump<'_> {
+impl<K: crate::engine::key_state_wire::KeyStateBlob> IndexEncode for BorrowedBucketDump<'_, K> {
     const SHAPE: u8 = INDEX_LOG_SHAPE_BUCKET_DUMP;
 
     fn encode_body(&self) -> Result<Vec<u8>, String> {
@@ -1326,6 +1328,26 @@ pub enum KeyState {
         /// The series, ordered by the decimal spelling of the instant.
         features: Vec<(u64, crate::block_store::ElementEntry)>,
     },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum DumpKeyState {
+    KeyOnly(String),
+    Full(KeyState),
+}
+
+impl serde::Serialize for DumpKeyState {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        match self {
+            Self::Full(state) => state.serialize(serializer),
+            Self::KeyOnly(key) => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("key", key)?;
+                map.end()
+            }
+        }
+    }
 }
 
 impl From<serde_json::Value> for KeyState {
@@ -3469,6 +3491,12 @@ impl LocalIndexLogStore {
         shard_id: ShardId,
         dumps: Vec<BucketDump>,
     ) -> Result<Vec<u64>, IndexLogError> {
+        self.append_captured_bucket_dumps(shard_id, dumps)
+    }
+
+    pub(crate) fn append_captured_bucket_dumps<K: crate::engine::key_state_wire::KeyStateBlob>(
+        &self, shard_id: ShardId, dumps: Vec<BucketDump<K>>,
+    ) -> Result<Vec<u64>, IndexLogError> {
         if dumps.is_empty() || bulk_ingest_mode() || !indexlog_enabled() {
             return Ok(Vec::new());
         }
@@ -3494,6 +3522,12 @@ impl LocalIndexLogStore {
         dump: BucketDump,
         expected_latest: Option<u64>,
     ) -> Result<Option<u64>, IndexLogError> {
+        self.append_captured_bucket_dump_if_latest(shard_id, dump, expected_latest)
+    }
+
+    pub(crate) fn append_captured_bucket_dump_if_latest<K: crate::engine::key_state_wire::KeyStateBlob>(
+        &self, shard_id: ShardId, dump: BucketDump<K>, expected_latest: Option<u64>,
+    ) -> Result<Option<u64>, IndexLogError> {
         if bulk_ingest_mode() || !indexlog_enabled() {
             return Ok(None);
         }
@@ -3513,10 +3547,23 @@ impl LocalIndexLogStore {
         indexlog_enabled() && !bulk_ingest_mode() && !crate::served_storage::is_served(&self.root.path)
     }
 
+    #[cfg(test)]
     pub(crate) fn try_append_same_piece_dump_with_frontier(
         &self,
         shard_id: ShardId,
         dumps: &[BucketDump],
+        wal: u64,
+        index: u64,
+        durable_slab_cut: Option<DurableSlabCut>,
+        begin: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<Option<(u64, Option<CatalogIndexGc>)>, IndexLogError> {
+        self.try_append_captured_dump_with_frontier(shard_id, dumps, wal, index, durable_slab_cut, begin)
+    }
+
+    pub(crate) fn try_append_captured_dump_with_frontier<K: crate::engine::key_state_wire::KeyStateBlob>(
+        &self,
+        shard_id: ShardId,
+        dumps: &[BucketDump<K>],
         wal: u64,
         index: u64,
         durable_slab_cut: Option<DurableSlabCut>,
@@ -3677,12 +3724,12 @@ impl LocalIndexLogStore {
         drop(retired);
         Ok(Some((end, authority)))
     }
-    fn append_bucket_dumps_flushed(
+    fn append_bucket_dumps_flushed<K: crate::engine::key_state_wire::KeyStateBlob>(
         &self,
         shard_id: ShardId,
         stream: &Mutex<IndexLogInner>,
         mut inner: std::sync::MutexGuard<'_, IndexLogInner>,
-        dumps: Vec<BucketDump>,
+        dumps: Vec<BucketDump<K>>,
     ) -> Result<Vec<u64>, IndexLogError> {
         inner.ensure_root()?;
         let last_sequence = match inner.last_sequence_by_shard.get(&shard_id).copied() {

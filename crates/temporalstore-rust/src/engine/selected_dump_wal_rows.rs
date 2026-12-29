@@ -46,9 +46,9 @@ fn named_rows<V: Clone>(
 
 impl SelectedWalRows {
     /// Restrict only this private proof input, never the serving index or a full image.
-    pub(super) fn restrict_to_recorded_strings(
+    pub(super) fn restrict_to_recorded_strings<K>(
         &mut self,
-        records: &[crate::index_log::BucketDump],
+        records: &[crate::index_log::BucketDump<K>],
     ) -> Result<(), SelectedWalRowsUnavailable> {
         // Every key this call was asked to retain, BEFORE the tier/model filter below --
         // not just the ones that happen to qualify. Comparing the filtered set against this
@@ -455,7 +455,7 @@ mod retained_row_tests {
     fn empty_record_projection_refuses_without_changing_owned_rows() {
         let (mut fragment, _) = fragment(true);
         let before = crate::serde_pb::to_vec(&fragment.rows.bucket_index.objects).unwrap();
-        assert_eq!(fragment.restrict_to_recorded_strings(&[]),
+        assert_eq!(fragment.restrict_to_recorded_strings::<crate::index_log::KeyState>(&[]),
             Err(SelectedWalRowsUnavailable::RecordedStringProjection));
         assert_eq!(crate::serde_pb::to_vec(&fragment.rows.bucket_index.objects).unwrap(), before);
     }

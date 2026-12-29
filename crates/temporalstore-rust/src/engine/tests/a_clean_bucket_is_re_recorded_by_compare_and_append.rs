@@ -1496,7 +1496,7 @@ fn a_row_with_no_block_entry_is_named_by_the_re_record_walk_and_carried_by_its_r
     let carried_rows: usize = dump
         .key_states
         .iter()
-        .map(|state| state.to_value())
+        .map(|state| serde_json::to_value(state).expect("a dump key state serializes"))
         .filter(|blob| blob.get("key").and_then(|name| name.as_str()) == Some(hash_key))
         .filter_map(|blob| blob.get("hash_fields").and_then(|rows| rows.as_array()).map(Vec::len))
         .sum();
