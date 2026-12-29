@@ -62,6 +62,16 @@ fn open(root: &Path, indexes: &str) -> TemporalEngine {
         root.join("cache"), root.join("blocks"), root.join(indexes))
 }
 
+fn reopen_wal_only(root: &Path) -> TemporalEngine {
+    // A new block namespace has no physical bindings to recover from the
+    // original Index. The accepted WAL is the only shared storage.
+    let mut engine = open(&root.join("wal-only"), "indexes");
+    engine.wal_store = LocalWriteAheadLogStore::new(root.join("indexes/wals"));
+    let response = engine.load_shard_with(load_request());
+    assert!(response.status.ok, "WAL-only reopen failed: {:?}", response.status);
+    engine
+}
+
 fn peer_key(engine: &TemporalEngine) -> String {
     let bucket = engine.routing_bucket_for_key(1, KEY);
     (0..1024).map(|n| format!("fallback-peer-{n}"))
@@ -180,9 +190,7 @@ fn async_insert_replays_with_data_only_and_command_wal() {
         assert_eq!(commands, 2 * usize::from(force_commands));
         drop(engine);
 
-        let mut reopened = open(dir.path(), "wal-only-indexes");
-        reopened.wal_store = LocalWriteAheadLogStore::new(dir.path().join("indexes/wals"));
-        assert!(reopened.load_shard_with(load_request()).status.ok);
+        let reopened = reopen_wal_only(dir.path());
         assert_eq!(read(&reopened, KEY), Some(stored.clone()));
         assert_eq!(read(&reopened, second_key), Some(second_value));
     }
@@ -216,11 +224,13 @@ fn qualification_case(root: &Path, case: &str, phase: &str) {
     assert!(!bulk_ingest_mode());
     let declined = case == "declined-async";
     let readonly = case == "readonly-async";
-    let mut engine = open(root, if phase == "reopen" { "wal-only-indexes" } else { "indexes" });
-    if phase == "reopen" {
-        engine.wal_store = LocalWriteAheadLogStore::new(root.join("indexes/wals"));
-    }
-    assert!(engine.load_shard_with(load_request()).status.ok);
+    let mut engine = if phase == "reopen" {
+        reopen_wal_only(root)
+    } else {
+        let mut engine = open(root, "indexes");
+        assert!(engine.load_shard_with(load_request()).status.ok);
+        engine
+    };
     let peer = other_bucket_key(&engine);
     if phase == "reopen" {
         assert_eq!(if declined { hash_value(&engine) } else { read(&engine, KEY) }, Some(vec![7; 128]));
@@ -334,9 +344,7 @@ fn fallback_batch_claim_child() {
     if phase == "reopen" {
         assert!(!bulk_ingest_mode());
         // No base or delta image is copied into this directory: only real WAL records can recover it.
-        let mut engine = open(&root, "wal-only-indexes");
-        engine.wal_store = LocalWriteAheadLogStore::new(root.join("indexes/wals"));
-        assert!(engine.load_shard_with(load_request()).status.ok);
+        let engine = reopen_wal_only(&root);
         let peer = peer_key(&engine);
         assert_eq!(read(&engine, KEY), (!failed).then(|| vec![31; 128]));
         assert_eq!(read(&engine, &peer), (!failed).then(|| vec![47; 128]));
