@@ -2,7 +2,7 @@
 // Copyright 2026 MatrixArkAI
 
 use super::{
-    decode_index_payload, delta_record_is_reflected_by, index_log_path, is_relocation_record, open_index_log_read,
+    decode_index_payload, delta_record_is_reflected_by, index_log_path, is_relocation_record,
     payload_says_it_is_not_a_delta, sealed_index_log_span, sync_index_gc_parent,
     CapturedPieceIdentity, IndexDeltaRecord, IndexLogError, IndexLogGcReport, IndexLogInner,
     IndexItemKind, IndexLogReadTally, IndexRecordHead, IndexSegmentSpan, IndexStreams, LocalIndexLogStore,
@@ -558,6 +558,7 @@ impl LocalIndexLogStore {
             #[cfg(test)]
             let _hold = PrefixWriterProbe::acquired(waiting_since);
             inner.check_append_fence()?;
+            inner.shared_root.owner.check(&inner.root)?;
             inner.verify_catalog_inventory()?;
             if !authority.origin_is_retained(&inner) {
                 return Ok(PreparedCatalogPrefix::Blocked);
@@ -578,7 +579,10 @@ impl LocalIndexLogStore {
             if span.end > cut.retain_index_from {
                 return Ok(PreparedCatalogPrefix::Pinned);
             }
-            let file = open_index_log_read(&first.path, &mut tally)?;
+            let file = super::CountedIndexLogFile {
+                file: inner.shared_root.owner.open_index_source(&first.path)?,
+                tally: &mut tally,
+            };
             let identity = CapturedPieceIdentity::of(&file.metadata()?)?;
             if identity.len != first.bytes {
                 // A stale inventory can never authorize removal.
@@ -726,6 +730,7 @@ impl LocalIndexLogStore {
         #[cfg(test)]
         let _hold = PrefixWriterProbe::acquired(waiting_since);
         inner.check_append_fence()?;
+        inner.shared_root.owner.check(&inner.root)?;
         let cursor = round.scanned;
         let eligible = authority.store.ptr_eq(&Arc::downgrade(&self.streams))
             && inner.sealed_catalog_inventory_verified
@@ -736,6 +741,7 @@ impl LocalIndexLogStore {
             && cursor.span.end <= cursor.cut.retain_index_from
             && cursor.cut.retain_index_from <= authority.retain_from
             && inner.catalog_prefix_cursor == round.saved
+            && round.source.belongs_to_current_root(&cursor.path)
             && round.source.metadata().ok()
                 .and_then(|metadata| CapturedPieceIdentity::of(&metadata).ok())
                 .is_some_and(|identity| cursor.identity == identity)
@@ -768,7 +774,8 @@ impl LocalIndexLogStore {
         inner.catalog_prefix_cursor = None;
         inner.recovery_epoch = Arc::new(());
         let removed =
-            storage::remove(&cursor.path).and_then(|()| sync_index_gc_parent(&cursor.path));
+            round.source.remove_index_piece(&cursor.path)
+                .and_then(|()| sync_index_gc_parent(&cursor.path));
         match removed {
             Ok(true) => {
                 inner
@@ -825,27 +832,27 @@ impl IndexLogInner {
         super::probe::DIR_LISTINGS.fetch_add(1, super::AtomicOrdering::Relaxed);
         let mut sealed = Vec::new();
         let mut bytes = 0_u64;
-        for entry in storage::list(&self.root)? {
+        for entry in storage::index_candidates(&self.root, shard_id)? {
             #[cfg(test)]
             note_work(|work| work.cold_directory_entries += 1);
             let entry = entry?;
-            let path = entry.path();
+            let path = entry.into_path();
             let Some(span) = sealed_index_log_span(&path, shard_id) else {
                 continue;
             };
-            let metadata = storage::symlink_metadata(&path)?;
-            if !metadata.is_file() || span.start >= span.end {
+            let len = self.shared_root.owner.sealed_index_len(&path)?;
+            let Some(len) = len.filter(|_| span.start < span.end) else {
                 return Err(IndexLogError::Corruption(
                     "invalid sealed Index file".into(),
                 ));
-            }
+            };
             #[cfg(test)]
             note_work(|work| work.cold_inventory_pieces += 1);
-            bytes = bytes.saturating_add(metadata.len());
+            bytes = bytes.saturating_add(len);
             sealed.push(SealedPieceFact {
                 path,
                 span: Some(span),
-                bytes: metadata.len(),
+                bytes: len,
             });
         }
         sealed.sort_unstable_by_key(|piece| piece.span.expect("parsed sealed span").start);
@@ -857,6 +864,8 @@ impl IndexLogInner {
                 "overlapping sealed Index files".into(),
             ));
         }
+        // A takeover during the listing can also leave an empty inventory.
+        self.shared_root.owner.check(&self.root)?;
         self.sealed_ledger_by_shard.insert(shard_id, sealed.into());
         self.verified_sealed_bytes = bytes;
         self.sealed_catalog_inventory_verified = true;

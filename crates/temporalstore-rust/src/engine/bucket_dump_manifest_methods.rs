@@ -181,6 +181,26 @@ thread_local! {
 
 #[cfg(test)]
 impl TemporalEngine {
+    pub(crate) fn selected_dump_attempts_for_test() -> u64 {
+        SELECTED_COMPLETING_CAPTURE_ATTEMPTS.with(std::cell::Cell::get) as u64
+    }
+
+    pub(crate) fn dump_live_pages_for_test(
+        &self, shard_id: ShardId, bucket: u32,
+    ) -> (bool, Vec<(u64, u64, u64)>) {
+        self.shards.with_state(shard_id, |state| {
+            let node = state.unwrap().bucket_index.bucket_map.get(&bucket).expect("captured owner");
+            let pages = node.block_index.values().filter(|block| !block.deleted())
+                .map(|block| (block.address.block_slab_id(), block.address.offset(), block.address.length()))
+                .collect();
+            (node.dirty(), pages)
+        })
+    }
+
+    pub(crate) fn take_dump_phase_names_for_test() -> Vec<String> {
+        take_last_dump_phases().into_iter().map(|(name, _)| name).collect()
+    }
+
     pub(crate) fn with_overlapping_block_sync_for_test<T>(min_objects: u64, work: impl FnOnce() -> T) -> T {
         struct Restore(Option<u64>);
         impl Drop for Restore {
@@ -1890,6 +1910,8 @@ impl TemporalEngine {
         });
         // An error from either recipient refuses publication, but does not skip the join.
         Self::finish_dump_recipient_join(pages, wal)?;
+        #[cfg(test)]
+        crate::wal::dump_commit_request_tests::after_dump_join_for_test();
         Ok(durable_slab_cut)
     }
 

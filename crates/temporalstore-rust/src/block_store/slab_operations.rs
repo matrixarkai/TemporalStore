@@ -379,6 +379,13 @@ impl BlockStore {
         let owner = self.slab_operations.owners.lock().expect("slab operation directory poisoned").get(&id).cloned()
             .ok_or(BlockStoreError::SlabReadUnavailable { block_slab_id: id, reason: "physical incarnation is not published" })?;
         let mut state = owner.state.lock().expect("slab operation state poisoned");
+        if state.active == 0 && state.generation == state.confirmed_generation
+            && state.current_trash.is_none() && matches!(state.binding, durable_namespace::Binding::Lazy { .. })
+        {
+            return Err(BlockStoreError::SlabReadUnavailable {
+                block_slab_id: id, reason: super::read_retention::LAZY_SLAB,
+            });
+        }
         if state.active != 0 || state.generation != state.confirmed_generation
             || !matches!(state.binding, durable_namespace::Binding::Root { .. }) {
             return Err(BlockStoreError::SlabReadUnavailable { block_slab_id: id, reason: "physical incarnation is busy or uncertain" });

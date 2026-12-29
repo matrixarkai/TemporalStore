@@ -383,6 +383,17 @@ use matrixcache::{
 // scope here. Anonymous, because only the methods are wanted.
 use crate::engine::timestamped_series::TimestampedSeries as _;
 
+/// Identity of one load. Retirement removes the state from this handle.
+#[derive(Clone)]
+pub(crate) struct MaintenanceOwner(shard_guard::ShardHandle);
+
+impl MaintenanceOwner {
+    pub(crate) fn is_current(&self, engine: &TemporalEngine) -> bool {
+        engine.shards.handle(self.0.shard_id())
+            .is_some_and(|current| self.0.same_incarnation(&current))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TemporalEngine {
     shards: Arc<shard_guard::ShardsLock>,
@@ -390,6 +401,7 @@ pub struct TemporalEngine {
     block_store: BlockStore,
     wal_store: LocalWriteAheadLogStore,
     index_log_store: LocalIndexLogStore,
+    maintenance_origins: crate::served_storage::MaintenanceOrigins,
     index_dir: PathBuf,
     // Serialize ingestion read-modify-write transactions across clones of this engine.
     pub(crate) ingestion_writer: Arc<std::sync::Mutex<()>>,
@@ -460,7 +472,7 @@ pub struct TemporalEngine {
     /// from the volatile live set and would destroy them, and a restart would then load an index
     /// that dangles. These ids are held live until a round publishes. Not durable: a restart
     /// reloads the on-disk index, which names them.
-    unpublished_compaction_slabs: Arc<RwLock<HashMap<ShardId, BTreeSet<u64>>>>,
+    unpublished_compaction_slabs: Arc<RwLock<HashMap<ShardId, Arc<BTreeSet<u64>>>>>,
     /// Where the bounded readability probe should START reading on this shard's next round.
     ///
     /// The probe reads at most `RECOVERY_READABLE_PROBE_PER_ROUND` live blocks per round so its
@@ -629,6 +641,14 @@ struct RequestShardInfo {
 }
 
 impl TemporalEngine {
+    pub(crate) fn maintenance_roots(&self) -> crate::served_storage::MaintenanceRoots {
+        crate::served_storage::MaintenanceRoots::capture([
+            self.wal_store.maintenance_root(),
+            self.index_log_store.maintenance_root(),
+            self.block_store.maintenance_root(),
+        ]).verify(&self.maintenance_origins)
+    }
+
     fn request_shard_info(&self, shard_id: ShardId, copy_table_name: bool) -> RequestShardInfo {
         let infos = self.infos.read().expect("info lock poisoned");
         let Some(info) = infos.get(&shard_id) else {
@@ -3292,6 +3312,25 @@ impl TemporalEngine {
             .unwrap_or(false)
     }
 
+    /// Snapshot a writable placement without retaining a registry or info lock
+    /// during remote collection. Reload can reuse a version and a writer.
+    pub fn networked_collection_owner(
+        &self, shard: ShardId,
+    ) -> Option<(u64, u64, impl Fn() -> bool + '_)> {
+        let owner = self.shards.handle(shard)?;
+        let placement = move || self.infos.with(shard, |info| {
+            let info = info?;
+            (info.loaded && !info.readonly && !info.recovering && info.load_version != 0)
+                .then_some((info.load_version, info.local_node_id.unwrap_or(0)))
+        });
+        let (version, node) = placement()?;
+        let current = move || {
+            placement() == Some((version, node))
+                && self.shards.handle(shard).is_some_and(|live| live.same_incarnation(&owner))
+        };
+        current().then_some((version, node, current))
+    }
+
     pub fn get_info(&self, shard_id: ShardId) -> GetInfoResponse {
         let info = self
             .infos
@@ -3412,6 +3451,10 @@ impl TemporalEngine {
                 )
             })
             .collect()
+    }
+
+    pub(crate) fn maintenance_owner(&self, shard: ShardId) -> Option<MaintenanceOwner> {
+        self.shards.handle(shard).map(MaintenanceOwner)
     }
 
     pub fn loaded_shard_ids(&self) -> Vec<ShardId> {
@@ -8553,11 +8596,12 @@ pub(in crate::engine) fn set_expiry(shard: &mut ShardState, key: String, expires
         .bucket_index
         .any_shared_object_key(&key);
     let shared: std::sync::Arc<str> = existing.unwrap_or_else(|| std::sync::Arc::from(key));
+    let previous = shard.insert_deadline(std::sync::Arc::clone(&shared), expires_at);
+    if previous == Some(expires_at) {
+        return;
+    }
     let bucket = expiry_bucket_of(shard, &shared);
-    if let Some(previous) = shard
-        .expires_at_ms_mut()
-        .insert(std::sync::Arc::clone(&shared), expires_at)
-    {
+    if let Some(previous) = previous {
         shard.expiry_by_bucket.remove(bucket, previous, std::sync::Arc::clone(&shared));
     }
     shard.expiry_by_bucket.insert(bucket, expires_at, shared);
@@ -8566,11 +8610,11 @@ pub(in crate::engine) fn set_expiry(shard: &mut ShardState, key: String, expires
 /// Drop any deadline for `key`. Returns whether there was one.
 pub(in crate::engine) fn clear_expiry(shard: &mut ShardState, key: &str) -> bool {
     ensure_expiry_order(shard);
-    let bucket = expiry_bucket_of(shard, key);
     // `remove_entry` HANDS BACK THE HANDLE BOTH MAPS HOLD, so the tuple that probes the mirror
     // is a move of that handle rather than a fresh allocation of the same text.
-    match shard.expires_at_ms_mut().remove_entry(key) {
+    match shard.remove_deadline(key) {
         Some((shared, previous)) => {
+            let bucket = expiry_bucket_of(shard, &shared);
             shard.expiry_by_bucket.remove(bucket, previous, shared);
             true
         }
@@ -8610,14 +8654,14 @@ pub(in crate::engine) fn ensure_expiry_order(shard: &mut ShardState) {
             ((crate::engine::hashing::block_routing_bucket(key, start, end), *expires_at, key.clone()), ())
         })
         .collect();
-    shard.expiry_by_bucket = crate::engine::state::ExpiryByBucket { range, entries };
+    shard.expiry_by_bucket = crate::engine::state::ExpiryByBucket::rebuilt(range, entries);
 }
 
 /// The keys whose deadline has passed, up to `limit` (0 = no limit) that `keep` accepts.
 ///
 /// THE EXPLICIT SWEEP'S SELECTION, and only that: the periodic expirer reads per bucket
 /// (`in_memory_expiry_scan`, `cold_expiry_scan`). The deadline view is grouped by bucket, so the
-/// due keys are not a prefix of it; this walks every timed key once. `scan_budget` is accepted
+/// due keys can occur in later buckets. Stop as soon as the selection is full. `scan_budget` is accepted
 /// for the callers' signature and does not bound the walk, because a bound in bucket order would
 /// stop short of due keys sitting in later buckets.
 pub(in crate::engine) fn due_window<F>(
@@ -8626,20 +8670,17 @@ pub(in crate::engine) fn due_window<F>(
     limit: usize,
     _scan_budget: usize,
     keep: F,
-) -> Vec<(String, u64)>
+) -> Vec<(std::sync::Arc<str>, u64)>
 where
     F: Fn(&str) -> bool,
 {
     let mut selected = Vec::new();
-    for (_bucket, expires_at, key) in shard.expiry_by_bucket.iter() {
-        if expires_at > now {
-            continue;
-        }
-        if limit > 0 && selected.len() >= limit {
-            break;
-        }
+    for (expires_at, key) in shard.expiry_by_bucket.due_across_buckets(now) {
         if keep(key) {
-            selected.push((key.to_string(), expires_at));
+            selected.push((std::sync::Arc::clone(key), expires_at));
+            if limit > 0 && selected.len() == limit {
+                break;
+            }
         }
     }
     selected
@@ -11847,6 +11888,49 @@ fn a_durable_direct_write_does_not_wait_for_another_shards_state_owner() {
     assert!(matches!(engine.execute(ExecuteRequest {
         shard_id: 2, command: Command::StringGet { key: "independent-owner".into() },
     }).response, CommandResponse::Bytes { value: Some(bytes) } if bytes == [2, 4, 8]));
+}
+
+#[cfg(test)]
+#[test]
+fn networked_collection_rechecks_owner_after_same_version_reload() {
+    let engine = TemporalEngine::default();
+    let load = || engine.load_shard_with(LoadShardRequest {
+        shard_id: 7, load_version: 3, local_node_id: Some(9), shard_uri: String::new(),
+        start_routing_bucket: 0, end_routing_bucket: u32::MAX,
+        readonly: false, table_name: String::new(),
+    });
+    assert!(engine.networked_collection_owner(7).is_none());
+    assert!(load().status.ok);
+    let (version, node, current) = engine.networked_collection_owner(7).unwrap();
+    assert_eq!((version, node), (3, 9));
+    assert!(current());
+    {
+        let mut infos = engine.infos.write().unwrap();
+        infos.get_mut(&7).unwrap().recovering = true;
+        // Readers see only the last published snapshot until the writer drops.
+        assert!(current());
+    }
+    assert!(!current());
+    engine.infos.update(|infos| {
+        let info = infos.get_mut(&7).unwrap();
+        info.recovering = false;
+        info.readonly = true;
+    });
+    assert!(!current());
+    engine.infos.update(|infos| {
+        let info = infos.get_mut(&7).unwrap();
+        info.readonly = false;
+        info.local_node_id = Some(10);
+    });
+    assert!(!current());
+    engine.infos.update(|infos| infos.get_mut(&7).unwrap().local_node_id = Some(9));
+    assert!(current());
+    engine.unload_shard(7);
+    assert!(!current());
+    assert!(load().status.ok);
+    let (_, _, next) = engine.networked_collection_owner(7).unwrap();
+    assert!(next());
+    assert!(!current());
 }
 
 #[cfg(test)]

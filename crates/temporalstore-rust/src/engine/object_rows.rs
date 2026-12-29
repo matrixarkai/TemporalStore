@@ -159,6 +159,29 @@ impl Extend<(ModelKey, ObjectSlot)> for ObjectRows {
 }
 
 impl ObjectRows {
+    pub(super) fn piece_end(&self) -> Option<(u32, ModelKey)> {
+        match self {
+            Self::String { rows, .. } => rows.piece_end(),
+            Self::Flat(rows) => rows.last_key_value().map(|(key, _)| (0, key.clone())),
+        }
+    }
+
+    pub(super) fn piece_window(
+        &self,
+        after: Option<&(u32, ModelKey)>,
+        limit: usize,
+    ) -> Vec<(u32, ModelKey, crate::block_store::ElementEntry)> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        match self {
+            Self::String { rows, .. } => rows.piece_window(after, limit),
+            Self::Flat(rows) => {
+                let lower = after.map_or(Unbounded, |(_, key)| Excluded(key));
+                rows.range::<ModelKey, _>((lower, Unbounded)).take(limit)
+                    .map(|(key, slot)| (0, key.clone(), slot.address())).collect()
+            }
+        }
+    }
+
     pub(super) fn visit_wal_string_slots(
         &self,
         mut emit: impl FnMut(&ModelKey, &crate::block_store::ElementEntry),

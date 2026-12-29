@@ -2508,6 +2508,8 @@ message SharedStoreShardLease {
 }
 
 message SharedStoreReplayCursorObject {
+  // Scoped retirement records use field 4 for the retired-v1 marker.
+  reserved 4;
   uint64 shard_id = 1;
   uint64 last_wal_index = 2;
   uint64 last_replay_time_ms = 3;

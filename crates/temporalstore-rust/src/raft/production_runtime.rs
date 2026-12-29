@@ -496,6 +496,9 @@ impl ProductionRaftRuntime {
             }
             (leader.engine.clone(), fence)
         };
+        if let Some(bytes) = engine.cache_payload_within_budget(budget.shard_id, budget.bytes) {
+            return Some((bytes, 0));
+        }
         let (before, victims) = engine.plan_cache_reclamation(budget.shard_id, limit)?;
         let mut remaining = before;
         let mut deleted = 0;

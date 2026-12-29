@@ -5,6 +5,17 @@ use super::*;
 #[cfg(target_os = "linux")]
 use std::path::Path;
 
+pub(super) const LAZY_SLAB: &str = "confirmed remote-only slab";
+const ABSENT_SLAB_FILE: &str = "physical file is absent";
+
+impl BlockStoreError {
+    pub(crate) fn is_absent_slab_file(&self, id: u64) -> bool {
+        matches!(self, Self::SlabReadUnavailable {
+            block_slab_id, reason: ABSENT_SLAB_FILE | LAZY_SLAB,
+        } if *block_slab_id == id)
+    }
+}
+
 /// A single-use capture of an open physical file under its shared namespace guard.
 /// It cannot survive replacement or be recreated from a detached numeric ID.
 pub(crate) struct SlabReadAuthority {
@@ -77,7 +88,7 @@ impl BlockStore {
         if !known {
             let metadata = crate::served_storage::metadata(self.slab_file(slab)).map_err(|error| {
                 if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) {
-                    BlockStoreError::SlabReadUnavailable { block_slab_id: slab, reason: "physical file is absent" }
+                    BlockStoreError::SlabReadUnavailable { block_slab_id: slab, reason: ABSENT_SLAB_FILE }
                 } else { error.into() }
             })?;
             if !metadata.is_file() {
@@ -134,7 +145,7 @@ impl BlockStore {
         }
         let file = crate::served_storage::open_read(path).map_err(|error| {
             if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) {
-                BlockStoreError::SlabReadUnavailable { block_slab_id: slab, reason: "physical file is absent" }
+                BlockStoreError::SlabReadUnavailable { block_slab_id: slab, reason: ABSENT_SLAB_FILE }
             } else { error.into() }
         })?;
         let (token, metadata) = guard.verify_open_root(self, &file)?;
@@ -572,6 +583,41 @@ mod tests {
         attach.join().unwrap();
         fetching.join().unwrap();
         assert_eq!(observed.unwrap().unwrap(), b"new source");
+    }
+
+    #[test]
+    fn lazy_source_batch_rejects_late_overlap_without_exposing_the_prefix() {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        let ids = store.reserve_checkpoint_slab_ids(3).unwrap();
+        let (a, b, c) = (*ids.start(), *ids.start() + 1, *ids.end());
+        let range = |id, name: &str, contents: &'static [u8]| CheckpointSourceRange {
+            first: id, last: id, generation: name.to_owned(),
+            source: Arc::new(RawSlabSource { id, contents }),
+        };
+        let slabs = [a, b].map(|id| LazyCheckpointSlab {
+            block_slab_id: id, physical_bytes: 1, logical_bytes: 1,
+            owner_shard_id: Some(1), ..Default::default()
+        });
+        let live = || store.read_view.sources.read().unwrap().ranges.keys().copied().collect::<Vec<_>>();
+        store.install_checkpoint_sources(&[], vec![range(c, "prior", b"c")]).unwrap();
+        for last in [range(c, "other", b"x"), range(b, "duplicate", b"x")] {
+            let error = store.install_checkpoint_sources(&slabs, vec![
+                range(a, "first", b"a"), range(b, "second", b"b"), last,
+            ]).unwrap_err();
+            assert!(error.to_string().contains("allocations overlap"));
+            assert_eq!(live(), [c]);
+            assert!(!store.catalog().lazy_import_owners.contains_key(&a));
+            assert!(!store.catalog().lazy_import_owners.contains_key(&b));
+        }
+        store.install_checkpoint_sources(&slabs, vec![
+            range(b, "second", b"b"), range(a, "first", b"a"),
+        ]).unwrap();
+        assert_eq!(live(), [a, b, c]);
+        store.install_checkpoint_sources(&[], vec![range(a, "first", b"x")]).unwrap();
+        assert_eq!(store.read_slab(a).unwrap(), b"a");
+        assert_eq!(store.read_slab(b).unwrap(), b"b");
+        assert_eq!(store.read_slab(c).unwrap(), b"c");
     }
 
     #[test]
