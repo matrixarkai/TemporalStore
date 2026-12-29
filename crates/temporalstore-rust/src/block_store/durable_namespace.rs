@@ -164,7 +164,33 @@ fn invalid(reason: impl Into<String>) -> BlockStoreError {
     std::io::Error::new(std::io::ErrorKind::InvalidData, reason.into()).into()
 }
 
+#[cfg(test)]
+thread_local! {
+    static SLAB_TOKEN_SEQUENCE: std::cell::Cell<Option<u128>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_slab_token_sequence<T>(phase: u64, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<u128>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SLAB_TOKEN_SEQUENCE.set(self.0);
+        }
+    }
+
+    // Reserve a separate range for each mirrored fixture operation.
+    let _restore = Restore(SLAB_TOKEN_SEQUENCE.replace(Some(u128::from(phase) << 64)));
+    run()
+}
+
 pub(super) fn token() -> String {
+    #[cfg(test)]
+    if let Some(value) = SLAB_TOKEN_SEQUENCE.get() {
+        assert_ne!(value as u64, u64::MAX, "fixture exhausted its slab token range");
+        SLAB_TOKEN_SEQUENCE.set(Some(value + 1));
+        return format!("{value:032x}");
+    }
     uuid::Uuid::new_v4().simple().to_string()
 }
 pub(super) fn marker(root: &Path) -> PathBuf {
