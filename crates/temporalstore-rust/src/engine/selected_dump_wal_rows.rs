@@ -242,12 +242,19 @@ impl SelectedWalRows {
             return Err(SelectedWalRowsUnavailable::CrossBucketReference);
         }
 
-        let mut placements = BTreeSet::new();
+        let mut placements = BTreeMap::new();
+        let mut retain_placement = |key| {
+            if let std::collections::btree_map::Entry::Vacant(entry) = placements.entry(key) {
+                if let Some(placement) = source.wal_resident_blocks.get(&key) {
+                    entry.insert(placement.clone());
+                }
+            }
+        };
         {
             let mut remember = |kind: &str, key: &str, field: Option<&str>, address: &ElementEntry| {
                 let object = stable_block_object_id(shard, kind, key);
-                placements.insert(block_in_wal::wal_resident_key(object, field));
-                placements.insert(block_in_wal::wal_resident_address_key(object, live_block_key(address)));
+                retain_placement(block_in_wal::wal_resident_key(object, field));
+                retain_placement(block_in_wal::wal_resident_address_key(object, live_block_key(address)));
             };
             super::super::storage_bucket_internals::visit_model_live_blocks(
                 &rows, ModelWalkTally::WholeShardEntries,
@@ -285,13 +292,11 @@ impl SelectedWalRows {
         for (_, node) in &rows.bucket_index.bucket_map {
             for row in node.tombstone_elements.iter().filter(|row| crate::wal_record::is_wal_resident(row.block.0)) {
                 let object = stable_block_object_id(shard, row.model_id.as_str(), &row.object_key);
-                placements.insert(block_in_wal::wal_resident_key(object, Some(&row.element_name)));
-                placements.insert(block_in_wal::wal_resident_address_key(object, row.block));
+                retain_placement(block_in_wal::wal_resident_key(object, Some(&row.element_name)));
+                retain_placement(block_in_wal::wal_resident_address_key(object, row.block));
             }
         }
-        rows.wal_resident_blocks = placements.into_iter().filter_map(|key| {
-            source.wal_resident_blocks.get(&key).map(|placement| (key, placement.clone()))
-        }).collect();
+        rows.wal_resident_blocks = placements;
         Ok((Self { shard, anchor, rows, entries }, metadata))
     }
 
