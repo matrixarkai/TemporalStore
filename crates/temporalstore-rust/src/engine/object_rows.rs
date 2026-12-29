@@ -303,6 +303,20 @@ impl ObjectRows {
         Some(rows.capture(filed))
     }
 
+    pub(super) fn get_key_value_with_filed_hint(
+        &self, key: &str, filed: u32,
+    ) -> Option<(&ModelKey, &ObjectSlot)> {
+        if let Self::String { rows, unverified, .. } = self {
+            if unverified.is_empty() {
+                if let Some(row) = rows.get_key_value_in_owner(key, filed) {
+                    return Some(row);
+                }
+            }
+        }
+        self.get_key_value(key)
+    }
+
+
     pub(super) fn get_key_value(&self, key: &str) -> Option<(&ModelKey, &ObjectSlot)> {
         match self {
             Self::Flat(rows) => rows.get_key_value(key),

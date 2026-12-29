@@ -2150,7 +2150,7 @@ impl<'a> BlockKeysByPosition<'a> {
                 // THE SLOT HOME FIRST, then the lookup, as in the whole-shard walk.
                 if let Some((object_key, slot)) = objects
                     .get(&kind)
-                    .and_then(|table| table.get_key_value(&**key))
+                    .and_then(|table| table.get_key_value_with_filed_hint(key, routing_bucket))
                 {
                     if let Some(refs) = slot.refs() {
                         file(kind.as_str(), object_key, refs);
