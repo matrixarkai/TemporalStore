@@ -669,7 +669,11 @@ pub(super) fn read(reader: &mut impl BufRead) -> io::Result<Option<ReadRecord>> 
 }
 
 pub(super) fn unpack(reader: &mut impl BufRead) -> io::Result<Option<ReadRecord>> {
-    read_inner(reader, false)
+    unpack_reusing(reader, Vec::new())
+}
+
+pub(super) fn unpack_reusing(reader: &mut impl BufRead, buffer: Vec<u8>) -> io::Result<Option<ReadRecord>> {
+    read_inner_reusing(reader, false, buffer, None)
 }
 
 fn output_length(length: u64, first: usize, keep_transport: bool) -> u64 {

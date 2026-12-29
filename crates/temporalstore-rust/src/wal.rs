@@ -362,6 +362,13 @@ fn decode_wal_payload<T>(
     } else {
         line
     };
+    decode_logical_wal_payload(line, decode)
+}
+
+fn decode_logical_wal_payload<T>(
+    line: &[u8],
+    decode: impl FnOnce(&[u8]) -> Result<T, String>,
+) -> Result<T, WriteAheadLogError> {
     let payload = crate::log_framing::decode_line(line)?;
     // Which protobuf shape a payload is in is a property of the payload, never of configuration: a
     // log written across a flag change still reads end to end. A payload that names none of them is
@@ -6000,9 +6007,10 @@ impl LocalWriteAheadLogStore {
             inner.root.clone()
         };
         let pieces = wal_segments(&root, shard_id);
+        let mut scratch = Vec::new();
         let firsts = pieces
             .iter()
-            .map(|piece| first_wal_sequence_in(&piece.path).ok().flatten())
+            .map(|piece| first_wal_sequence_in_reusing(&piece.path, &mut scratch).ok().flatten())
             .collect::<Vec<_>>();
         let mut sealed = Vec::new();
         for (index, piece) in pieces.iter().enumerate() {
@@ -6039,10 +6047,11 @@ impl LocalWriteAheadLogStore {
             let inner = writer.lock_inner_raw();
             inner.root.clone()
         };
+        let mut scratch = Vec::new();
         let mut pieces = wal_segments(&root, shard_id)
             .into_iter()
             .map(|piece| {
-                let first = first_wal_sequence_in(&piece.path).ok().flatten();
+                let first = first_wal_sequence_in_reusing(&piece.path, &mut scratch).ok().flatten();
                 (piece, first)
             })
             .peekable();
@@ -9490,6 +9499,13 @@ fn skip_block_footer_if_due<R: std::io::BufRead + std::io::Seek>(
 /// None on anything unusual -- no header, no first record, a head that will not decode -- because
 /// every caller treats None as "cannot tell, go and look properly". It must never guess.
 fn first_wal_sequence_in(path: &Path) -> Result<Option<u64>, WriteAheadLogError> {
+    first_wal_sequence_in_reusing(path, &mut Vec::new())
+}
+
+fn first_wal_sequence_in_reusing(
+    path: &Path,
+    scratch: &mut Vec<u8>,
+) -> Result<Option<u64>, WriteAheadLogError> {
     if !crate::served_storage::exists(path) {
         return Ok(None);
     }
@@ -9506,13 +9522,24 @@ fn first_wal_sequence_in(path: &Path) -> Result<Option<u64>, WriteAheadLogError>
     if record_end >= len {
         return Ok(None);
     }
-    let Some(packed_frames::ReadRecord { bytes: raw, .. }) = read_raw_record(&mut reader)? else {
+    // Only the logical record is needed here. Validate continuation slots while
+    // reading instead of retaining a physical frame and unpacking it a second time.
+    let spare = std::mem::take(scratch);
+    let Some(packed_frames::ReadRecord { bytes: mut raw, .. }) =
+        packed_frames::unpack_reusing(&mut reader, spare)?
+    else {
         return Ok(None);
     };
-    if raw.is_empty() || raw.iter().all(|byte| byte.is_ascii_whitespace()) {
-        return Ok(None);
+    let sequence = if raw.is_empty() || raw.iter().all(|byte| byte.is_ascii_whitespace()) {
+        None
+    } else {
+        decode_logical_wal_payload(&raw, crate::wal_proto::decode_sequence).ok()
+    };
+    if raw.capacity() <= packed_frames::MAX_REUSABLE_RECORD_BYTES {
+        raw.clear();
+        *scratch = raw;
     }
-    Ok(decode_wal_sequence(&raw).ok())
+    Ok(sequence)
 }
 
 fn last_wal_sequence_forward(path: &Path) -> Result<(u64, u64), WriteAheadLogError> {
