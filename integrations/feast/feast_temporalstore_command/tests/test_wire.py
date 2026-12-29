@@ -58,6 +58,25 @@ def encode_timestamp_rows(rows):
 
 
 class RequestEncodingTest(unittest.TestCase):
+    def test_canonical_projection_span_rejects_overlong_and_truncated_lengths(self):
+        for length in (0, 127, 128, 16383, 16384):
+            value = bytes(length)
+            for overlong in (False, True):
+                prefix = bytearray(_wire._varint(length))
+                if overlong:
+                    prefix[-1] |= 128
+                    prefix.append(0)
+                body = b"\x1a" + prefix + value
+                with self.subTest(length=length, overlong=overlong):
+                    if overlong:
+                        with self.assertRaises(_wire.WireError):
+                            _wire._canonical_message_span(_wire._Reader(body), 26)
+                    else:
+                        offset, end = _wire._canonical_message_span(_wire._Reader(body), 26)
+                        self.assertEqual(body[offset:end], value)
+                    with self.assertRaises(_wire.WireError):
+                        _wire._canonical_message_span(_wire._Reader(body[:-1]), 26)
+
     @unittest.skipUnless(TEMPORALSTORE_SDK_AVAILABLE, "temporalstore_sdk is not installed")
     def test_canonical_projection_decoder_preserves_values_and_falls_back(self):
         # protoc --encode=temporalstore.v1.HashBatchGetResponse, split around the
