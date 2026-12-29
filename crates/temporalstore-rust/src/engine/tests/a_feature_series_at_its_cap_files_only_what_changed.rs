@@ -340,6 +340,8 @@ fn the_old_and_the_new_filing_store_the_same() {
 }
 
 fn assert_filing_stores_match() {
+    use crate::block_store::with_slab_token_sequence;
+
     const BOUND: usize = 40;
     const CLOCK: u64 = 1_700_000_000_000;
     let _clock = crate::test_clock::pin_now_ms(CLOCK);
@@ -366,8 +368,10 @@ fn assert_filing_stores_match() {
     }
     let dir_old = tempfile::tempdir().unwrap();
     let dir_new = tempfile::tempdir().unwrap();
-    let old = open(dir_old.path(), BOUND);
-    let new = open(dir_new.path(), BOUND);
+    // The slab index persists identity tokens inside checksummed records. Generate
+    // the same identities in each store so the persisted logs can be compared directly.
+    let old = with_slab_token_sequence(0, || open(dir_old.path(), BOUND));
+    let new = with_slab_token_sequence(0, || open(dir_new.path(), BOUND));
     let mut rng = Rng(11);
     let mut model = BTreeMap::new();
     let mut newest = 1_000 + 90 * 10;
@@ -376,9 +380,10 @@ fn assert_filing_stores_match() {
         let before = model.len();
         let command = step(&mut rng, n, &mut newest, &mut model, BOUND);
         use_the_old_paths(true);
-        run(&old, command.clone());
+        let phase = n as u64 + 1;
+        with_slab_token_sequence(phase, || run(&old, command.clone()));
         use_the_old_paths(false);
-        run(&new, command);
+        with_slab_token_sequence(phase, || run(&new, command));
         trimmed_writes += usize::from(before >= BOUND);
         assert_eq!(series(&old), series(&new), "write {n}: the answers differ");
         assert_eq!(series(&new), model, "write {n}");
@@ -457,8 +462,8 @@ fn assert_filing_stores_match() {
         .sum();
     assert!(index_log_bytes > 50_000, "the index log held only {index_log_bytes} bytes");
     // The same input clock remains pinned through the full-image flush as well.
-    old.flush_shard_index(1);
-    new.flush_shard_index(1);
+    with_slab_token_sequence(201, || old.flush_shard_index(1));
+    with_slab_token_sequence(201, || new.flush_shard_index(1));
     let (old_files, new_files) = (tree_files(dir_old.path()), tree_files(dir_new.path()));
     assert_eq!(old_files.keys().collect::<Vec<_>>(), new_files.keys().collect::<Vec<_>>());
     let differing: Vec<&String> = old_files
