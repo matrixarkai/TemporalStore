@@ -807,6 +807,47 @@ pub(super) fn take_selected_summary_work() -> (usize, usize, usize) {
     SELECTED_SUMMARY_WORK.with(|work| work.replace((0, 0, 0)))
 }
 
+#[derive(Default)]
+enum SummarySlabs {
+    #[default]
+    Empty,
+    One(u64),
+    Many(BTreeSet<u64>),
+}
+
+impl SummarySlabs {
+    fn insert(&mut self, slab: u64) {
+        match self {
+            Self::Empty => *self = Self::One(slab),
+            Self::One(first) if *first == slab => {}
+            Self::One(first) => *self = Self::Many(BTreeSet::from([*first, slab])),
+            Self::Many(slabs) => {
+                slabs.insert(slab);
+            }
+        }
+    }
+
+    fn into_vec(self) -> Vec<u64> {
+        match self {
+            Self::Empty => Vec::new(),
+            Self::One(slab) => vec![slab],
+            Self::Many(slabs) => slabs.into_iter().collect(),
+        }
+    }
+}
+
+#[test]
+fn summary_inline_slab_preserves_empty_repeated_and_sorted_sets() {
+    for values in [&[][..], &[4, 4, 4], &[4, 9, 2, 9, 0, 4]] {
+        let mut inline = SummarySlabs::Empty;
+        for &value in values {
+            inline.insert(value);
+        }
+        let expected = values.iter().copied().collect::<BTreeSet<_>>();
+        assert_eq!(inline.into_vec(), expected.into_iter().collect::<Vec<_>>());
+    }
+}
+
 fn summaries_from_visit_and_facts(
     start_routing_bucket: u32,
     end_routing_bucket: u32,
@@ -814,10 +855,10 @@ fn summaries_from_visit_and_facts(
     facts: &BucketNodeFacts,
     selected: Option<&BTreeSet<u32>>,
 ) -> Vec<BucketStorageSummary> {
-    let mut buckets = BTreeMap::<u32, (BucketStorageSummary, BTreeSet<u64>)>::new();
+    let mut buckets = BTreeMap::<u32, (BucketStorageSummary, SummarySlabs)>::new();
     let empty_bucket = |routing_bucket| (
         BucketStorageSummary { routing_bucket, ..BucketStorageSummary::default() },
-        BTreeSet::new(),
+        SummarySlabs::default(),
     );
     visit(&mut |entry| {
         // The shard's OWN routing range, which is what every other consumer of this fallback
@@ -918,7 +959,7 @@ fn summaries_from_visit_and_facts(
         summary.dirty_generation = summary.dirty_generation.saturating_add(dirty_object_count);
     }
     buckets.into_values().map(|(mut summary, block_slabs)| {
-        summary.block_slab_ids = block_slabs.into_iter().collect();
+        summary.block_slab_ids = block_slabs.into_vec();
         summary
     }).collect()
 }
