@@ -75,7 +75,7 @@ const FORWARDED_HEADERS: [HeaderName; 5] = [
 ];
 
 fn remove_connection_headers(headers: &mut HeaderMap) {
-    fn nominated_headers(value: &HeaderValue) -> impl Iterator<Item = HeaderName> + '_ {
+    fn nominated_names(value: &HeaderValue) -> impl Iterator<Item = &str> + '_ {
         value
             .to_str()
             .ok()
@@ -86,7 +86,7 @@ fn remove_connection_headers(headers: &mut HeaderMap) {
                 if name.eq_ignore_ascii_case("keep-alive") || name.eq_ignore_ascii_case("upgrade") {
                     return None;
                 }
-                HeaderName::from_bytes(name.as_bytes()).ok()
+                Some(name)
             })
     }
 
@@ -94,14 +94,15 @@ fn remove_connection_headers(headers: &mut HeaderMap) {
     if let Some(first) = connection.next() {
         if connection.next().is_none() {
             let first = first.clone();
-            for name in nominated_headers(&first) {
+            for name in nominated_names(&first) {
                 headers.remove(name);
             }
         } else {
             let nominated: Vec<_> = headers
                 .get_all(CONNECTION)
                 .iter()
-                .flat_map(nominated_headers)
+                .flat_map(nominated_names)
+                .filter_map(|name| HeaderName::from_bytes(name.as_bytes()).ok())
                 .collect();
             for name in nominated {
                 headers.remove(name);
