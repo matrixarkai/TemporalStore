@@ -189,31 +189,41 @@ fn a_parked_active_reader_allows_peer_writes_and_refuses_a_second_resume() {
         assert!(peer.status.ok, "{peer:?}");
         let wal = engine.write_ahead_log_store();
         wal.commit_barrier(2, wal.stats(2).last_sequence).unwrap();
-        // Peer slab publication records changed catalogs for every owner, including
-        // shard 1's earlier payload appends. This is one real Meta, not a client write.
+        // Peer publication records the physical namespace before publishing the
+        // changed catalog for shard 1's earlier payload appends.
         let after_peer = std::fs::read(&path).unwrap();
         assert!(after_peer.starts_with(&captured_bytes), "the captured prefix must remain byte-exact");
         let mut suffix = &after_peer[captured_bytes.len()..];
-        let (_, payload) = crate::log_framing::read_frame(&mut suffix).unwrap()
-            .expect("peer publication must record the changed shard-1 catalog");
-        assert_eq!(crate::index_log::index_payload_shape(&payload), Some(crate::index_log::INDEX_LOG_SHAPE_DELTA));
-        let record: crate::index_log::IndexDeltaRecord = crate::index_log::decode_index_payload(&payload).unwrap();
-        assert_eq!(record.shard_id, 1);
-        assert_eq!(record.sequence, captured_last + 1);
-        assert!(record.items.is_empty() && record.key_states.is_empty()
-            && record.relocated_from.is_empty() && record.relocated_elements.is_empty());
-        assert_eq!(record.applied_wal_sequence, None);
-        let meta = record.meta.expect("the late frame must be the actual catalog publication");
-        assert_eq!(meta.version, captured_meta.version + 1);
+        let mut next_meta = |sequence| {
+            let (_, payload) = crate::log_framing::read_frame(&mut suffix).unwrap()
+                .expect("peer publication must record both metadata frames");
+            assert_eq!(crate::index_log::index_payload_shape(&payload), Some(crate::index_log::INDEX_LOG_SHAPE_DELTA));
+            let record: crate::index_log::IndexDeltaRecord = crate::index_log::decode_index_payload(&payload).unwrap();
+            assert_eq!(record.shard_id, 1);
+            assert_eq!(record.sequence, sequence);
+            assert!(record.items.is_empty() && record.key_states.is_empty()
+                && record.relocated_from.is_empty() && record.relocated_elements.is_empty());
+            assert_eq!(record.applied_wal_sequence, None);
+            let meta = record.meta.expect("each late frame must be a metadata publication");
+            assert_eq!(meta.start_wal_sequence, captured_meta.start_wal_sequence);
+            assert_eq!(meta.dumped_wal_sequence, captured_meta.dumped_wal_sequence);
+            assert_eq!(meta.dumped_index_sequence, captured_meta.dumped_index_sequence);
+            meta
+        };
+        let physical = next_meta(captured_last + 1);
+        assert_eq!(physical.version, captured_meta.version + 1);
+        assert_eq!(physical.slab_version, captured_meta.slab_version);
+        assert_eq!(owned(&physical), owned(&captured_meta));
+        assert!(!physical.physical_namespace.is_empty());
+        let meta = next_meta(captured_last + 2);
+        assert_eq!(meta.version, captured_meta.version + 2);
         assert_eq!(meta.slab_version, captured_meta.slab_version + 1);
-        assert_eq!(meta.start_wal_sequence, captured_meta.start_wal_sequence);
-        assert_eq!(meta.dumped_wal_sequence, captured_meta.dumped_wal_sequence);
-        assert_eq!(meta.dumped_index_sequence, captured_meta.dumped_index_sequence);
+        assert_eq!(meta.physical_namespace, physical.physical_namespace);
         assert_eq!(owned(&meta), current_owned);
         assert!(meta.slabs.iter().all(|slab| slab.owner_shard_id != Some(2)));
         assert!(crate::log_framing::read_frame(&mut suffix).unwrap().is_none());
         assert!(suffix.is_empty(), "no partial or extra physical suffix is permitted");
-        finite_frames = captured_frames + 1;
+        finite_frames = captured_frames + 2;
         assert_eq!(frames(&path), finite_frames);
         let slot = engine.pass_slot(1);
         let install = slot.lock().unwrap();
