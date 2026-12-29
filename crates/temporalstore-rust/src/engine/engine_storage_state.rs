@@ -2898,6 +2898,15 @@ impl<'a, I: DoubleEndedIterator<Item = &'a Arc<BucketNode>>> DoubleEndedIterator
 impl<'a, I: ExactSizeIterator<Item = &'a Arc<BucketNode>>> ExactSizeIterator for NodeValues<I> {}
 
 impl BucketMap {
+    pub(super) fn shared_node(&self, bucket: &u32) -> Option<&Arc<BucketNode>> {
+        self.nodes.get(bucket)
+    }
+
+    /// A detached capture starts with empty derived caches and shared bucket nodes.
+    pub(super) fn captured_nodes(nodes: impl IntoIterator<Item = (u32, Arc<BucketNode>)>) -> Self {
+        Self { nodes: nodes.into_iter().collect(), ..Self::default() }
+    }
+
     pub(super) fn get(&self, routing_bucket: &u32) -> Option<&BucketNode> {
         self.nodes.get(routing_bucket).map(|node| &**node)
     }

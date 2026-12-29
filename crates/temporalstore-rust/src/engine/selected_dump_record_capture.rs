@@ -118,8 +118,8 @@ impl TemporalEngine {
             let mut nodes = Vec::with_capacity(selected.len());
             let mut records = Vec::with_capacity(selected.len());
             for &bucket in selected {
-                if let Some(node) = state.bucket_index.bucket_map.get(&bucket) {
-                    nodes.push((bucket, node.clone()));
+                if let Some(node) = state.bucket_index.bucket_map.shared_node(&bucket) {
+                    nodes.push((bucket, Arc::clone(node)));
                 }
                 state.dirty_objects.with_bucket_keys(bucket, |keys| {
                     if !keys.is_empty() {
@@ -611,6 +611,57 @@ mod tests {
     }
 
     #[test]
+    fn selected_wal_rows_share_node_until_serving_write() {
+        let _placement = super::super::super::value_once_in_test(true);
+        let root = tempfile::tempdir().unwrap();
+        let (engine, keys) = dirty_string_source(root.path());
+        let owner = engine.shards.handle(1).unwrap();
+        let selected = BTreeSet::from([7]);
+        let (rows, pointer, retention) = owner.with_read(|state| {
+            let state = state.unwrap();
+            let node = state.bucket_index.bucket_map.shared_node(&7).unwrap();
+            assert!(node.block_index.len() > 1, "exercise a heap-backed bucket node");
+            let pointer = node.block_index.values().next().unwrap() as *const _ as usize;
+            let anchor = state.checkpoint_wal_sequence().unwrap();
+            let (retention, _) = engine.wal_store.try_capture_dump_inputs(1, anchor).unwrap();
+            let (rows, _) = super::super::selected_dump_wal_rows::SelectedWalRows::capture(
+                1, state, &selected, anchor, vec![(7, Arc::clone(node))],
+            ).unwrap();
+            (rows, pointer, Arc::new(retention))
+        });
+        assert_eq!(rows.node_count(), 1);
+        assert_eq!(rows.captured_node_ids_for_test().collect::<Vec<_>>(), vec![7]);
+        assert_eq!(rows.owned_node_block_pointer_for_test(7), Some(pointer),
+            "capture shares the serving bucket's block buffer");
+        assert!(engine.execute_durable(ExecuteRequest { shard_id: 1,
+            command: Command::StringSet { key: keys[64].clone(), value: vec![222; 64] },
+        }).status.ok);
+        assert_eq!(rows.owned_node_block_pointer_for_test(7), Some(pointer));
+        owner.with_read(|state| {
+            let live = state.unwrap().bucket_index.bucket_map.get(&7).unwrap();
+            let live_pointer = live.block_index.values().next().unwrap() as *const _ as usize;
+            assert_ne!(pointer, live_pointer, "a write must detach the serving bucket");
+        });
+        let proof = rows.prepare(&engine, Arc::clone(&retention)).unwrap().verify().unwrap();
+        assert_eq!(proof.commitments().len(), keys.len(),
+            "the independently owned pre-write view must still verify its original frames");
+        drop(proof);
+        drop(retention);
+        drop(rows);
+        drop(owner);
+        drop(engine);
+        let reopened = reopen_dirty_strings(root.path());
+        reopened.cache().invalidate_shard(1).unwrap();
+        for (index, key) in keys.into_iter().enumerate() {
+            let response = reopened.execute(ExecuteRequest { shard_id: 1,
+                command: Command::StringGet { key } });
+            assert!(response.status.ok, "{:?}", response.status);
+            let expected = if index == 64 { 222 } else { index as u8 };
+            assert_eq!(response.response, CommandResponse::Bytes { value: Some(vec![expected; 64]) });
+        }
+    }
+
+    #[test]
     fn selected_wal_rows_take_owned_node_storage_without_copying_it_again() {
         let _placement = super::super::super::value_once_in_test(true);
         let root = tempfile::tempdir().unwrap();
@@ -628,7 +679,7 @@ mod tests {
             let anchor = state.checkpoint_wal_sequence().unwrap();
             let (retention, _) = engine.wal_store.try_capture_dump_inputs(1, anchor).unwrap();
             let (rows, _) = super::super::selected_dump_wal_rows::SelectedWalRows::capture(
-                1, state, &selected, anchor, vec![(7, node)],
+                1, state, &selected, anchor, vec![(7, Arc::new(node))],
             ).unwrap();
             (rows, pointer, Arc::new(retention))
         });

@@ -76,12 +76,19 @@ impl SelectedWalRows {
             [block_in_wal::wal_resident_key(object, None),
                 block_in_wal::wal_resident_address_key(object, live_block_key(&entry.address))]
         }).collect();
-        // These cloned block maps have no serving observer. Retention accounting below
-        // belongs solely to the default, detached proof fragment.
+        // Keep shared nodes when every block is retained. A changed node detaches
+        // through BucketMap before the proof fragment prunes it.
         let index = &mut self.rows.bucket_index;
         let (buckets, live) = (&mut index.bucket_map, &mut index.block_slab_live);
         let bucket_ids: Vec<_> = buckets.keys().copied().collect();
         for bucket in bucket_ids {
+            if buckets.get(&bucket).is_some_and(|node| {
+                node.block_index.values().all(|block| {
+                    addresses.contains(&(bucket, live_block_key(&block.address)))
+                })
+            }) {
+                continue;
+            }
             let Some(mut node) = buckets.get_mut(&bucket) else { continue; };
             node.block_index.retain(live, super::super::state::StaleCause::Removed,
                 |_, block| addresses.contains(&(bucket, live_block_key(&block.address))));
@@ -188,10 +195,10 @@ impl SelectedWalRows {
         source: &ShardState,
         selected: &BTreeSet<u32>,
         anchor: u64,
-        nodes: Vec<(u32, BucketNode)>,
+        nodes: Vec<(u32, Arc<BucketNode>)>,
     ) -> Result<(Self, super::super::storage_reporting::BucketSummaryMetadata), SelectedWalRowsUnavailable> {
         let listing = super::super::storage_reporting::capture_live_listing_from_nodes(
-            source, selected, nodes.iter().map(|(bucket, node)| (bucket, node)),
+            source, selected, nodes.iter().map(|(bucket, node)| (bucket, node.as_ref())),
         );
         let (entries, metadata) = listing.into_parts();
         let mut keys: BTreeSet<Arc<str>> = entries.iter().map(|entry| entry.object_key.clone()).collect();
@@ -212,7 +219,7 @@ impl SelectedWalRows {
         rows.index_format_version = source.index_format_version;
         rows.applied_wal_sequence = Some(anchor);
         rows.source_owner_range = source.source_owner_range;
-        for (bucket, node) in nodes { rows.bucket_index.bucket_map.insert(bucket, node); }
+        rows.bucket_index.bucket_map = super::super::state::BucketMap::captured_nodes(nodes);
         rows.bucket_index.objects = source.bucket_index.objects.iter().filter_map(|(kind, table)| {
             let captured = table.capture_for_keys(keys.iter().map(|key| key.as_ref()));
             (!captured.is_empty()).then_some((*kind, captured))
