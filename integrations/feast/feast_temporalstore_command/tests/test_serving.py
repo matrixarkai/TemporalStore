@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from unittest.mock import patch
 
 try:
@@ -64,3 +65,14 @@ class ServingTimestampTest(unittest.TestCase):
                     feature_server.convert_response_to_dict(response)
                 format_timestamp.side_effect = None
                 self.assertEqual(feature_server.convert_response_to_dict(response), expected)
+
+    def test_timestamp_precision_and_calendar_boundaries_match_feast(self):
+        response = GetOnlineFeaturesResponse()
+        vector = response.results.add()
+        for year in (1, 999, 1000, 1969, 1970, 2000, 9999):
+            seconds = int(datetime(year, 1, 1, tzinfo=timezone.utc).timestamp())
+            for nanos in (0, 123_000_000, 123_456_000, 123_456_789):
+                vector.event_timestamps.add(seconds=seconds, nanos=nanos)
+        expected = JSONResponse(feature_server.convert_response_to_dict(response)).body
+        with cached_feast_timestamps():
+            self.assertEqual(JSONResponse(feature_server.convert_response_to_dict(response)).body, expected)

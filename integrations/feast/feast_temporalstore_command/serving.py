@@ -4,11 +4,27 @@
 import sys
 from contextlib import contextmanager
 from contextvars import ContextVar
+from datetime import datetime, timezone
 from importlib import import_module
 from importlib.metadata import distribution
 
 
 _TIMESTAMP_CACHE_LIMIT = 128
+
+
+def _format_feast_067_timestamp(seconds, nanos):
+    if seconds == 0 and nanos == 0:
+        return "1970-01-01T00:00:00Z"
+    date = datetime.fromtimestamp(seconds, tz=timezone.utc)
+    # Preserve the platform's strftime padding for years below 1000.
+    base = date.isoformat()[:-6] if date.year >= 1000 else date.strftime("%Y-%m-%dT%H:%M:%S")
+    if nanos == 0:
+        return base + "Z"
+    if nanos % 1_000_000 == 0:
+        return base + ".%03dZ" % (nanos // 1_000_000)
+    if nanos % 1_000 == 0:
+        return base + ".%06dZ" % (nanos // 1_000)
+    return base + ".%09dZ" % nanos
 
 
 @contextmanager
@@ -34,6 +50,10 @@ def cached_feast_timestamps():
         return
 
     active_cache = ContextVar("feast_timestamp_cache", default=None)
+    use_isoformat = (
+        getattr(format_timestamp, "__module__", None) == feature_server_utils.__name__
+        and distribution("feast").version == "0.67.0"
+    )
 
     def cached_timestamp(timestamp):
         cache = active_cache.get()
@@ -42,7 +62,9 @@ def cached_feast_timestamps():
         key = (timestamp.seconds, timestamp.nanos)
         formatted = cache.get(key)
         if formatted is None:
-            formatted = format_timestamp(timestamp)
+            formatted = (
+                _format_feast_067_timestamp(*key) if use_isoformat else format_timestamp(timestamp)
+            )
             if len(cache) < _TIMESTAMP_CACHE_LIMIT:
                 cache[key] = formatted
         return formatted
