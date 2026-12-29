@@ -945,13 +945,13 @@ class _DirectHttpCommands(TemporalStoreClient):
                 shard_id=self.shard_id, fields=fields, timestamp_field=fields[0], ttl_ms=ttl_ms,
             )
             body = _wire.encode_timestamp_rows_request(
-                head.shard_id, head.fields, head.timestamp_field, rows, ttl_ms=ttl_ms,
+                head.shard_id, head.fields, head.timestamp_field, rows, ttl_ms=ttl_ms, chunked=True,
             )
             return self._send_timestamp_body(body, count, interleaved=interleaved)
         if self._shared_field_write_supported is False:
             return None
         head = pb.HashBatchSetRequest(shard_id=self.shard_id, fields=fields, ttl_ms=ttl_ms)
-        body = _wire.encode_set_rows_request(head.shard_id, head.fields, rows, ttl_ms=ttl_ms)
+        body = _wire.encode_set_rows_request(head.shard_id, head.fields, rows, ttl_ms=ttl_ms, chunked=True)
         return self._write_outcome(
             "/batch_hash_multi_set_protobuf", body, pb.BatchWriteOutcome,
             "_shared_field_write_supported", count,

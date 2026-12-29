@@ -315,7 +315,7 @@ class TemporalStoreClient:
             return self._async_read_transport
 
     def _request_encoded(
-        self, path: str, body: Union[bytes, bytearray], content_type: str = "application/json"
+        self, path: str, body: Union[bytes, bytearray, _wire.ChunkedProtobufBody], content_type: str = "application/json"
     ) -> bytes:
         headers = {"Content-Type": content_type, "Content-Length": str(len(body))}
         # A timeout can happen after the server applied a write but before its

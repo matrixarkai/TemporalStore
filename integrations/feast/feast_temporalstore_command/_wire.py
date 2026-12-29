@@ -38,6 +38,34 @@ __all__ = [
 ]
 
 _MASK64 = (1 << 64) - 1
+_HTTP_BODY_CHUNK_BYTES = 256 * 1024
+
+
+class ChunkedProtobufBody:
+    """A replayable, fixed-length HTTP body backed by existing value bytes."""
+
+    def __init__(self, parts: Iterable[bytes]):
+        self._parts = tuple(part for part in parts if part)
+        self._length = sum(map(len, self._parts))
+
+    def __len__(self) -> int:
+        return self._length
+
+    def __iter__(self):
+        pending = []
+        size = 0
+        for part in self._parts:
+            if pending and size + len(part) > _HTTP_BODY_CHUNK_BYTES:
+                yield b"".join(pending)
+                pending = []
+                size = 0
+            if len(part) >= _HTTP_BODY_CHUNK_BYTES:
+                yield part
+            else:
+                pending.append(part)
+                size += len(part)
+        if pending:
+            yield b"".join(pending)
 
 
 class WireError(ValueError):
@@ -143,12 +171,19 @@ def encode_set_request(
     encoded_rows: Iterable[bytes],
     ttl_ms: Optional[int] = None,
 ) -> bytes:
+    return b"".join(_set_request_parts(shard_id, fields, encoded_rows, ttl_ms))
+
+
+def _set_request_parts(shard_id, fields, encoded_rows, ttl_ms):
     prefix = (_optional_varint(1, shard_id), _fields(2, fields))
     suffix = (_varint_field(4, ttl_ms),) if ttl_ms is not None else ()
-    return b"".join(chain(prefix, encoded_rows, suffix))
+    return chain(prefix, encoded_rows, suffix)
 
 
-def encode_set_rows_request(shard_id, fields, rows, ttl_ms=None):
+def encode_set_rows_request(shard_id, fields, rows, ttl_ms=None, *, chunked=False):
+    if chunked:
+        parts = chain.from_iterable(_set_row_parts(*row) for row in rows)
+        return ChunkedProtobufBody(_set_request_parts(shard_id, fields, parts, ttl_ms))
     return encode_set_request(
         shard_id, fields, chain.from_iterable(_batch_row_parts(_set_row_parts(*row)) for row in rows), ttl_ms,
     )
@@ -179,16 +214,23 @@ def encode_timestamp_request(
     encoded_rows: Iterable[bytes],
     ttl_ms: Optional[int] = None,
 ) -> bytes:
+    return b"".join(_timestamp_request_parts(shard_id, fields, timestamp_field, encoded_rows, ttl_ms))
+
+
+def _timestamp_request_parts(shard_id, fields, timestamp_field, encoded_rows, ttl_ms):
     prefix = (
         _optional_varint(1, shard_id),
         _fields(2, fields),
         _optional_text(3, timestamp_field),
         _varint_field(4, ttl_ms) if ttl_ms is not None else b"",
     )
-    return b"".join(chain(prefix, encoded_rows))
+    return chain(prefix, encoded_rows)
 
 
-def encode_timestamp_rows_request(shard_id, fields, timestamp_field, rows, ttl_ms=None):
+def encode_timestamp_rows_request(shard_id, fields, timestamp_field, rows, ttl_ms=None, *, chunked=False):
+    if chunked:
+        parts = chain.from_iterable(_timestamp_row_parts(*row) for row in rows)
+        return ChunkedProtobufBody(_timestamp_request_parts(shard_id, fields, timestamp_field, parts, ttl_ms))
     return encode_timestamp_request(
         shard_id, fields, timestamp_field,
         chain.from_iterable(_batch_row_parts(_timestamp_row_parts(*row)) for row in rows), ttl_ms,
