@@ -642,7 +642,7 @@ impl TemporalEngine {
         let cache = open_cache(&scratch.path().join("cache"))?;
         let mut engine = Self::with_cache_block_store_and_index_dir(
             cache,
-            BlockStore::with_options(scratch.path().join("blocks"), block_store_options),
+            BlockStore::with_index_dir(scratch.path().join("blocks"), block_store_options, &scratch.path().join("indexes")),
             scratch.path().join("indexes"),
         );
         engine.index_scratch = Some(scratch);
@@ -652,7 +652,7 @@ impl TemporalEngine {
     pub fn with_cache_and_block_store(cache: MultiLayerCache, block_store: BlockStore) -> Self {
         let scratch = crate::scratch::owned_scratch_dir("indexes");
         let mut engine =
-            Self::with_cache_block_store_and_index_dir(cache, block_store, scratch.path());
+            Self::with_engine_cache_block_store_and_index_dir(EngineCache::shared(cache), block_store, scratch.path(), true);
         engine.index_scratch = Some(scratch);
         engine
     }
@@ -663,7 +663,7 @@ impl TemporalEngine {
         block_store: BlockStore,
         index_dir: impl Into<PathBuf>,
     ) -> Self {
-        Self::with_engine_cache_block_store_and_index_dir(EngineCache::shared(cache), block_store, index_dir)
+        Self::with_engine_cache_block_store_and_index_dir(EngineCache::shared(cache), block_store, index_dir, false)
     }
 
     /// ONE CACHE PER LOADED SHARD, each built by `factory` when its shard loads and dropped when it
@@ -674,17 +674,18 @@ impl TemporalEngine {
         block_store: BlockStore,
         index_dir: impl Into<PathBuf>,
     ) -> Result<Self, String> {
-        Ok(Self::with_engine_cache_block_store_and_index_dir(EngineCache::per_shard(factory)?, block_store, index_dir))
+        Ok(Self::with_engine_cache_block_store_and_index_dir(EngineCache::per_shard(factory)?, block_store, index_dir, false))
     }
 
     fn with_engine_cache_block_store_and_index_dir(
         cache: EngineCache,
         block_store: BlockStore,
         index_dir: impl Into<PathBuf>,
+        scratch_index: bool,
     ) -> Self {
         let index_dir = index_dir.into();
         let wal_store = LocalWriteAheadLogStore::new(index_dir.join("wals"));
-        let index_log_store = LocalIndexLogStore::new(index_dir.join("indexlogs"));
+        let index_log_store = block_store.index_log_for_engine((!scratch_index).then(|| index_dir.join("indexlogs")));
         {
             let log = index_log_store.clone();
             block_store.set_slab_meta_sink(move |shard_id, slabs| {
@@ -1141,9 +1142,10 @@ impl TemporalEngine {
                 matrixcache::CacheBlockOptions::default(),
             )
         };
+        let index_dir = index_dir.into();
         Self::with_cache_block_store_and_index_dir(
             cache,
-            BlockStore::with_options(block_store_dir, block_store_options),
+            BlockStore::with_index_dir(block_store_dir, block_store_options, &index_dir),
             index_dir,
         )
     }

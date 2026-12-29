@@ -9,7 +9,6 @@ use std::sync::MutexGuard;
 pub(super) struct ManifestPublisher {
     // Physical manifest durability alone cannot satisfy a waiting publisher.
     completed_generation: u64,
-    index: Option<slab_index::State>,
     /// Each shard's owned slab list as last recorded in its index-log meta. Changed only under the
     /// publisher lock, so records reach the meta in the order their snapshots were taken.
     recorded: std::collections::BTreeMap<u64, Vec<crate::index_log::SlabCatalogEntry>>,
@@ -93,14 +92,13 @@ impl<'a> CatalogGuard<'a> {
         // Capture only after acquiring the publisher. A delayed request cannot
         // publish a snapshot prepared before a newer publisher completed.
         let generation = self.manifest_requested;
-        let root = self.root.clone();
         let snapshot = self.slabs.snapshot();
         let namespace = self.namespace.clone();
         drop(self.guard.take());
         #[cfg(test)]
         publication_hook("captured");
         let mut stats = BlockStoreStats::default();
-        let result = slab_index::publish(&root, &snapshot, &namespace, &mut stats, &mut publisher.index);
+        let result = self.store.physical_index.publish(&snapshot, &namespace, &mut stats);
         // Every change to a shard's owned slabs reaches that shard's index-log meta, with no
         // block store lock held.
         let recorded = if result.is_ok() {

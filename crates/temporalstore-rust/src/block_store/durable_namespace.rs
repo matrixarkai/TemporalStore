@@ -803,16 +803,6 @@ fn rollback(
     Ok((root_changed, trash_changed))
 }
 
-fn enable_marker(root: &Path) -> Result<(), BlockStoreError> {
-    let path = marker(root);
-    let temp = root.join(format!(".block_segment_identity_format.{}.tmp", token()));
-    let mut file = crate::served_storage::create_new(&temp)?;
-    file.write_all(FORMAT)?;
-    file.sync_all()?;
-    crate::served_storage::rename(temp, path)?;
-    sync_dir(root)
-}
-
 fn migrate_anchor(root: &Path, id: u64, path: &Path) -> Result<String, BlockStoreError> {
     if !crate::served_storage::symlink_metadata(path)?.is_file() {
         return Err(invalid("legacy slab is not a regular file"));
@@ -1158,6 +1148,7 @@ fn orphan_objects(root: &Path) -> Result<Vec<(u64, String)>, BlockStoreError> {
 
 pub(super) fn open(
     root: &Path,
+    index: &slab_index::PhysicalIndex,
     tally: &mut BlockStoreReadTally,
     stats: &mut BlockStoreStats,
     awaiting_export_census: bool,
@@ -1168,6 +1159,7 @@ pub(super) fn open(
         "durable slab identity requires stable file identity support",
     )
     .into());
+    let recovered = index.recover()?;
     let head = match read_block_store_file(&marker(root), tally) {
         Ok(bytes) => Some(bytes.into_bytes_charged_to_the_process_only()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -1177,13 +1169,20 @@ pub(super) fn open(
     let indexed = head.as_deref().filter(|bytes| *bytes != FORMAT);
     let old_path = slab_manifest_path(root);
     let has_legacy = crate::served_storage::try_exists(&old_path)?;
-    let (mut slabs, mut catalog, legacy) = if let Some(bytes) = indexed {
-        let state = slab_index::load(root, bytes, tally)?;
+    let (mut slabs, mut catalog, legacy) = if let Some(state) = recovered {
         (state.rows, state.catalog, false)
+    } else if let Some(bytes) = indexed {
+        let state = slab_index::load(root, bytes, tally)?;
+        (state.rows, state.catalog, true)
     } else {
         if !enabled {
             if awaiting_export_census {
-                return Err(invalid("managed export store has no durable slab identity marker"));
+                return Err(invalid("managed export store has no durable slab identity metadata"));
+            }
+            // Existing anchors without either recovery authority must never be
+            // swept by an accidental standalone open of an engine store.
+            if crate::served_storage::try_exists(objects(root))? && !orphan_objects(root)?.is_empty() && !has_legacy {
+                return Err(invalid("physical anchors have no matching Index metadata"));
             }
             migrate_legacy_owned_slab_paths(root)?;
         }
@@ -1204,7 +1203,7 @@ pub(super) fn open(
                     .map(|row| (row.block_slab_id, row))
                     .collect(),
                 catalog,
-                false,
+                true,
             ),
             Ok(Some((manifest, None))) if !enabled => {
                 let slabs = manifest
@@ -1263,23 +1262,20 @@ pub(super) fn open(
     root_changed |= a;
     trash_changed |= b;
     sync_names_all(root, root_changed, trash_changed)?;
-    // The marker and empty anchors suffice until the first mutation. Never
-    // skip a repair, a rollback, or a catalog with an allocation high-water mark.
-    let empty_open = !has_legacy && indexed.is_none() && plans.is_empty() && slabs.is_empty()
+    let empty = !has_legacy && plans.is_empty() && slabs.is_empty()
         && catalog == Catalog::default() && !awaiting_export_census;
-    let publish = !empty_open && (legacy || indexed.is_none() || !plans.is_empty());
+    let publish = !empty && (legacy || !plans.is_empty());
     if publish {
-        slab_manifest::persist_slab_manifest_with_identity(root, &slabs, &catalog, stats)?;
+        index.publish(&slabs, &catalog, stats)?;
     }
-    if !enabled && !publish {
-        enable_marker(root)?;
-    }
-    // The new head is authoritative before retiring the old file. A crash
-    // between these barriers leaves both, so retry cleanup on the next open.
-    if has_legacy {
-        sync_dir(root)?;
-        crate::served_storage::remove(&old_path)?;
-        sync_dir(root)?;
+    // A committed Index record supersedes either legacy format. Only retire
+    // legacy files after the durable append or a successful restart from it.
+    if index.ready() || empty {
+        slab_index::retire_legacy(root)?;
+        if has_legacy {
+            crate::served_storage::remove(&old_path)?;
+            sync_dir(root)?;
+        }
     }
     // The slab catalog does not describe stored Index exports. Do not sweep unclassified
     // anchors on a raw managed open, before the separate export census can examine them.

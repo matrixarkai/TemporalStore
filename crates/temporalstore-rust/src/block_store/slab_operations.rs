@@ -712,7 +712,7 @@ mod tests {
         let address = store.append_block_of_object_for_shard(owner, b"owned bytes", None, None, 0).unwrap();
         store.sync_durable().unwrap();
         let cursor = root.path().join(format!("slab_writer_{owner:020}"));
-        let manifest = durable_namespace::marker(root.path());
+        let manifest = slab_index::active_path(root.path());
         let cursor_before = std::fs::read(&cursor).unwrap();
         let manifest_before = std::fs::read(&manifest).unwrap();
         let entry = store.owned_directory.existing(owner).unwrap().expect("seeded owner writer");
@@ -1089,7 +1089,7 @@ mod tests {
         std::fs::write(&preexisting, b"uncatalogued root bytes").unwrap();
         std::fs::write(slab_path(root.path(), id + 1), []).unwrap();
         let store = BlockStore::new(root.path());
-        assert!(durable_namespace::marker(root.path()).exists());
+        assert!(!durable_namespace::marker(root.path()).exists());
         assert!(matches!(
             store.catalog().namespace.current.get(&id),
             Some(durable_namespace::Binding::Root { .. })

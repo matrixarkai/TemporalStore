@@ -1,18 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-//! The store-wide part of the Index. Owned descriptors already go to shard
-//! index logs. Standalone stores also need binding changes and undo records
-//! before any shard is loaded. Commit a prefix of one of two bounded logs
-//! through the existing identity marker. Old readers reject its new version.
-use super::durable_namespace::{self as ns, Catalog, DiskCatalog, Slot};
-use super::durable_namespace_wire::{catalog_from_wire, catalog_to_wire, WireCatalog};
+//! Physical ownership has to be recovered before opening a slab or admitting GC.
+//! A single shard's normal Index meta owns the store-wide namespace, including
+//! atomic operations spanning several owners. Shard descriptors stay local to
+//! their shard. The old two-segment journal is read only during migration.
+use super::durable_namespace::{self as ns, Catalog};
+use super::durable_namespace_wire::{catalog_from_wire, WireCatalog};
 use super::slab_manifest_wire::{descriptor_from_wire, descriptor_to_wire, WireSlabDescriptor};
 use super::*;
-use crate::record_framing::{decode_framed_at, encode_framed};
-use crate::served_storage as storage;
-use std::io::{self, Write};
+use crate::index_log::LocalIndexLogStore;
+use crate::record_framing::decode_framed_at;
+#[cfg(test)]
+use crate::record_framing::encode_framed;
+use prost::Message;
+use std::io;
 use std::path::Path;
+use std::sync::OnceLock;
 
 const FORMAT: &[u8] = b"TS-SLAB-INDEX-3\n";
 type Rows = BTreeMap<u64, BlockStoreSlabDescriptor>;
@@ -33,21 +37,10 @@ struct Edit {
     drop_intents: Vec<u64>,
 }
 
-fn removed<K: Ord + Clone, V>(old: &BTreeMap<K, V>, new: &BTreeMap<K, V>) -> Vec<K> {
-    old.keys()
-        .filter(|k| !new.contains_key(*k))
-        .cloned()
-        .collect()
-}
-
 #[derive(Debug, Default)]
 pub(super) struct State {
     pub rows: Rows,
     pub catalog: Catalog,
-    slot: u8,
-    length: usize,
-    records: usize,
-    head: Vec<u8>,
 }
 
 fn invalid(reason: impl ToString) -> io::Error {
@@ -59,46 +52,6 @@ fn path(root: &Path, slot: u8) -> PathBuf {
 }
 
 impl State {
-    fn edit(&self, rows: &Rows, next: &Catalog) -> Edit {
-        let old = &self.catalog;
-        let changes = DiskCatalog {
-            highwater: next.highwater,
-            current: next
-                .current
-                .iter()
-                .filter(|(id, v)| old.current.get(id) != Some(*v))
-                .map(|(&id, v)| Slot {
-                    id,
-                    binding: v.clone(),
-                })
-                .collect(),
-            pending: next
-                .pending
-                .values()
-                .filter(|v| old.pending.get(&v.id) != Some(*v))
-                .cloned()
-                .collect(),
-            history: next
-                .history
-                .values()
-                .filter(|v| old.history.get(&v.name) != Some(*v))
-                .cloned()
-                .collect(),
-        };
-        Edit {
-            changes: catalog_to_wire(&changes),
-            rows: rows
-                .iter()
-                .filter(|(id, v)| self.rows.get(id) != Some(*v))
-                .map(|(_, v)| descriptor_to_wire(v))
-                .collect(),
-            drop_rows: removed(&self.rows, rows),
-            drop_bindings: removed(&old.current, &next.current),
-            drop_history: removed(&old.history, &next.history),
-            drop_intents: removed(&old.pending, &next.pending),
-        }
-    }
-
     fn apply(&mut self, edit: Edit) -> io::Result<()> {
         let changes = catalog_from_wire(edit.changes).map_err(invalid)?;
         let c = &mut self.catalog;
@@ -128,7 +81,7 @@ impl State {
             let row = descriptor_from_wire(wire).map_err(invalid)?;
             self.rows.insert(row.block_slab_id, row);
         }
-        self.records += 1;
+
         Ok(())
     }
 }
@@ -153,12 +106,7 @@ pub(super) fn load(
     let log = bytes
         .get(..length)
         .ok_or_else(|| invalid("missing committed slab index bytes"))?;
-    let mut state = State {
-        slot,
-        length,
-        head: marker.to_vec(),
-        ..Default::default()
-    };
+    let mut state = State::default();
     let mut offset = 0;
     while offset < length {
         let (edit, end) = decode_framed_at::<Edit>(log, offset).map_err(invalid)?;
@@ -169,122 +117,165 @@ pub(super) fn load(
     Ok(state)
 }
 
-pub(super) fn current(root: &Path) -> Result<Option<State>, BlockStoreError> {
-    match read_block_store_file(&ns::marker(root), &mut BlockStoreReadTally::start())
-        .map(|r| r.into_bytes_charged_to_the_process_only())
-    {
-        Ok(bytes) if bytes == ns::FORMAT => Ok(None),
-        Ok(bytes) => load(root, &bytes, &mut BlockStoreReadTally::start()).map(Some),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
+#[derive(Debug)]
+pub(super) struct PhysicalIndex {
+    pub log: LocalIndexLogStore,
+    home: OnceLock<u64>,
+    standalone: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct PhysicalMeta {
+    #[prost(message, required, tag = "1")]
+    namespace: WireCatalog,
+    #[prost(message, repeated, tag = "2")]
+    unowned: Vec<WireSlabDescriptor>,
+}
+
+impl PhysicalIndex {
+    pub fn new(log: LocalIndexLogStore, standalone: bool) -> Self {
+        Self {
+            log,
+            home: OnceLock::new(),
+            standalone: std::sync::atomic::AtomicBool::new(standalone),
+        }
+    }
+
+    pub fn attach_engine(&self) -> LocalIndexLogStore {
+        self.standalone
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.log.clone()
+    }
+
+    pub fn ready(&self) -> bool {
+        self.home.get().is_some()
+    }
+
+    pub fn recover(&self) -> Result<Option<State>, BlockStoreError> {
+        let mut recovered = None;
+        for shard in self.log.logged_shards().map_err(invalid)? {
+            let Some(bytes) = self.log.physical_namespace(shard).map_err(invalid)? else {
+                continue;
+            };
+            let meta = PhysicalMeta::decode(bytes.as_slice()).map_err(invalid)?;
+            let catalog = Catalog::from_wire(meta.namespace).map_err(invalid)?;
+            let mut rows = Rows::new();
+            for raw in meta.unowned {
+                let row = descriptor_from_wire(raw).map_err(invalid)?;
+                if row.owner_shard_id.is_some() || rows.insert(row.block_slab_id, row).is_some() {
+                    return Err(invalid("invalid unowned slab in Index meta").into());
+                }
+            }
+            self.home
+                .set(shard)
+                .map_err(|_| invalid("multiple Index logs claim physical ownership"))?;
+            recovered = Some(State { rows, catalog });
+        }
+        Ok(recovered)
+    }
+
+    pub fn publish(
+        &self,
+        slabs: &Rows,
+        catalog: &Catalog,
+        stats: &mut BlockStoreStats,
+    ) -> Result<(), BlockStoreError> {
+        let shard = match self.home.get().copied() {
+            Some(id) => id,
+            None => {
+                let id = catalog
+                    .pending
+                    .values()
+                    .find_map(|p| p.owner())
+                    .or_else(|| slabs.values().find_map(|s| s.owner_shard_id))
+                    .or(self.log.logged_shards().map_err(invalid)?.first().copied())
+                    .unwrap_or(0);
+                id
+            }
+        };
+        let bytes = PhysicalMeta {
+            namespace: catalog.to_wire()?,
+            unowned: slabs
+                .values()
+                .filter(|r| r.owner_shard_id.is_none())
+                .map(descriptor_to_wire)
+                .collect(),
+        }
+        .encode_to_vec();
+        #[cfg(test)]
+        ns::note_publication();
+        #[cfg(test)]
+        catalog_publication::publication_error("temp_sync")?;
+        let sequence = self
+            .log
+            .set_physical_namespace(shard, bytes)
+            .map_err(invalid)?;
+        self.home.get_or_init(|| shard);
+        slab_manifest::note_index_write();
+        #[cfg(test)]
+        ns::note_metadata_sync();
+        #[cfg(test)]
+        catalog_publication::publication_error("directory_sync")?;
+        stats.slab_manifest_writes = stats.slab_manifest_writes.saturating_add(1);
+        // Only a standalone block store owns its entire log. Normal engine
+        // reclamation requires the shard's checkpoint and WAL proofs.
+        if self.standalone.load(std::sync::atomic::Ordering::Acquire)
+            && sequence % 128 == 0
+            && self.log.piece_count(shard) > 1
+        {
+            self.log
+                .gc_before_sequence(shard, sequence)
+                .map_err(invalid)?;
+        }
+        Ok(())
     }
 }
 
-pub(super) fn commit(
-    root: &Path,
-    slabs: &Rows,
-    catalog: &Catalog,
-    stats: &mut BlockStoreStats,
-) -> Result<(), BlockStoreError> {
-    publish(root, slabs, catalog, stats, &mut None)
-}
-
-// Taking the previous fold before I/O forces a fresh replay after errors.
-pub(super) fn publish(
-    root: &Path,
-    slabs: &Rows,
-    catalog: &Catalog,
-    stats: &mut BlockStoreStats,
-    cache: &mut Option<State>,
-) -> Result<(), BlockStoreError> {
-    catalog.validate().map_err(invalid)?;
-    storage::create_dir_all(root)?;
-    let rows = slabs
-        .iter()
-        .filter(|(_, r)| r.owner_shard_id.is_none())
-        .map(|(&k, v)| (k, v.clone()))
-        .collect::<Rows>();
-    let old = match cache.take() {
-        Some(previous) => {
-            if read_block_store_file(&ns::marker(root), &mut BlockStoreReadTally::start())?
-                .into_bytes_charged_to_the_process_only()
-                != previous.head
-            {
-                return Err(invalid("slab index changed outside its publisher").into());
-            }
-            previous
+pub(super) fn retire_legacy(root: &Path) -> Result<(), BlockStoreError> {
+    // The Index barrier precedes every unlink. Retry after a crash with either
+    // the old head or either superseded segment still present.
+    let mut changed = false;
+    for old in [ns::marker(root), path(root, 0), path(root, 1)] {
+        if !crate::served_storage::try_exists(&old)? {
+            continue;
         }
-        None => current(root)?.unwrap_or_default(),
-    };
-    // Roll into the inactive slot before changing the head. The live prefix
-    // survives any interruption, including a failed sync of the new segment.
-    let roll = old.records >= 32 || (old.records > 1 && old.length > 8 * 1024 * 1024);
-    let base = if roll {
-        State {
-            slot: old.slot ^ 1,
-            ..Default::default()
+        match crate::served_storage::remove(&old) {
+            Ok(()) => changed = true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
         }
-    } else {
-        old
-    };
-    let record = encode_framed(&base.edit(&rows, catalog));
-    let file_path = path(root, base.slot);
-    #[cfg(test)]
-    ns::note_publication();
-    let mut file = if base.length == 0 {
-        storage::create(&file_path)?
-    } else {
-        let f = storage::open_append_existing(&file_path)?;
-        let actual = f.metadata()?.len();
-        if actual < base.length as u64 {
-            return Err(invalid("lost committed slab index prefix").into());
-        }
-        if actual > base.length as u64 {
-            f.set_len(base.length as u64)?;
-        }
-        f
-    };
-    slab_manifest::CountedFileWrites(&mut file).write_all(&record)?;
-    #[cfg(test)]
-    ns::note_metadata_sync();
-    file.sync_all()?;
-    drop(file);
-    if base.length == 0 {
+    }
+    if changed {
         ns::sync_dir(root)?;
     }
-    let mut head = FORMAT.to_vec();
-    head.push(base.slot);
-    head.extend_from_slice(&((base.length + record.len()) as u64).to_le_bytes());
-    head.extend_from_slice(&crate::checksum::crc32c(&head[FORMAT.len()..]).to_le_bytes());
-    let tmp = root.join(format!(".slab-index-{}.tmp", ns::token()));
-    let mut out = storage::create_new(&tmp)?;
-    out.write_all(&head)?;
-    #[cfg(test)]
-    catalog_publication::publication_error("temp_sync")?;
-    #[cfg(test)]
-    ns::note_metadata_sync();
-    out.sync_all()?;
-    drop(out);
-    storage::rename(tmp, ns::marker(root))?;
-    #[cfg(test)]
-    catalog_publication::publication_error("directory_sync")?;
-    ns::sync_dir(root)?;
-    *cache = Some(State {
-        rows,
-        catalog: catalog.clone(),
-        slot: base.slot,
-        records: base.records + 1,
-        length: base.length + record.len(),
-        head,
-    });
-    stats.slab_manifest_writes = stats.slab_manifest_writes.saturating_add(1);
     Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn current(root: &Path) -> Result<Option<State>, BlockStoreError> {
+    PhysicalIndex::new(LocalIndexLogStore::new(root.join("indexlogs")), true).recover()
+}
+
+#[cfg(test)]
+pub(super) fn legacy(root: &Path) {
+    let dir = root.join("indexlogs");
+    if dir.is_dir() {
+        std::fs::rename(dir, root.join("fixture-saved-index")).unwrap();
+    }
+    std::fs::write(ns::marker(root), ns::FORMAT).unwrap();
+}
+
+#[cfg(test)]
+pub(super) fn active_path(root: &Path) -> PathBuf {
+    let log = LocalIndexLogStore::new(root.join("indexlogs"));
+    log.active_path_for_test(log.logged_shards().unwrap().first().copied().unwrap_or(0))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+    use std::io::Write;
 
     #[test]
     fn migrate_v2_then_reopen_without_manifest() {
@@ -299,11 +290,14 @@ mod tests {
             &state.catalog,
         )
         .unwrap();
-        fs::write(ns::marker(root), ns::FORMAT).unwrap();
+        legacy(root);
         fs::write(slab_manifest_path(root), &old).unwrap();
         let store = BlockStore::new(root);
         assert_eq!(store.read_slab(7).unwrap(), b"preserved");
         assert!(!slab_manifest_path(root).exists());
+        drop(store);
+        let store = BlockStore::new(root);
+        assert_eq!(store.read_slab(7).unwrap(), b"preserved");
         store.install_slab(7, b"replacement").unwrap();
         drop(store);
         // Simulate a crash after head publication but before legacy cleanup.
@@ -326,7 +320,7 @@ mod tests {
                 &state.catalog,
             )
             .unwrap();
-            fs::write(ns::marker(root), ns::FORMAT).unwrap();
+            legacy(root);
             fs::write(slab_manifest_path(root), &old).unwrap();
             catalog_publication::PUBLICATION_ERROR.with(|slot| slot.set(Some(phase)));
             let failed = BlockStore::new(root);
@@ -341,24 +335,92 @@ mod tests {
     }
 
     #[test]
-    fn torn_tail_rollover_and_committed_damage() {
+    fn old_journal_upgrades_only_its_committed_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let store = BlockStore::new(root);
+        store.install_slab(17, b"legacy").unwrap();
+        drop(store);
+        let old = current(root).unwrap().unwrap();
+        legacy(root);
+        let edit = Edit {
+            changes: old.catalog.to_wire().unwrap(),
+            rows: old.rows.values().map(descriptor_to_wire).collect(),
+            ..Default::default()
+        };
+        let mut data = encode_framed(&edit);
+        let mut head = FORMAT.to_vec();
+        head.push(1);
+        head.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        head.extend_from_slice(&crate::checksum::crc32c(&head[FORMAT.len()..]).to_le_bytes());
+        data.extend_from_slice(b"incomplete");
+        fs::write(path(root, 1), data).unwrap();
+        fs::write(path(root, 0), b"inactive").unwrap();
+        fs::write(ns::marker(root), head).unwrap();
+        let store = BlockStore::new(root);
+        assert_eq!(store.read_slab(17).unwrap(), b"legacy");
+        assert!(!ns::marker(root).exists());
+        assert!(!path(root, 0).exists() && !path(root, 1).exists());
+        drop(store);
+        assert_eq!(BlockStore::new(root).read_slab(17).unwrap(), b"legacy");
+    }
+
+    #[test]
+    fn an_engine_roll_uses_the_owning_shards_existing_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocks = dir.path().join("blocks");
+        let indexes = dir.path().join("indexes");
+        let open = || {
+            crate::engine::TemporalEngine::with_local_dirs(
+                1 << 20,
+                dir.path().join("cache"),
+                &blocks,
+                &indexes,
+            )
+        };
+        let engine = open();
+        engine.load_shard(37);
+        let store = engine.block_store();
+        let address = store
+            .append_block_of_object_for_shard(37, b"one", None, None, 0)
+            .unwrap();
+        store.roll_slab_for_shard(37).unwrap();
+        store.sync_durable().unwrap();
+        let log = engine.index_log_store();
+        log.refresh_meta(37).unwrap();
+        log.set_dumped_wal_sequence(37, 0, 0).unwrap();
+        assert_eq!(
+            log.logged_shards().unwrap().into_iter().collect::<Vec<_>>(),
+            vec![37]
+        );
+        log.gc_before_sequence(37, u64::MAX).unwrap();
+        assert!(log.physical_namespace(37).unwrap().is_some());
+        assert!(!blocks.join("indexlogs").exists());
+        assert!(!ns::marker(&blocks).exists());
+        assert!(!path(&blocks, 0).exists() && !path(&blocks, 1).exists());
+        drop(store);
+        drop(engine);
+        let reopened = open();
+        reopened.load_shard(37);
+        assert_eq!(reopened.block_store().read(&address).unwrap(), b"one");
+    }
+
+    #[test]
+    fn torn_index_tail_and_committed_damage() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let store = BlockStore::new(root);
         store.install_slab(3, b"safe").unwrap();
-        let first = current(root).unwrap().unwrap().slot;
-        for _ in 0..32 {
-            store.catalog().persist_slab_manifest_counted().unwrap();
-        }
         drop(store);
-        let state = current(root).unwrap().unwrap();
-        assert_ne!(state.slot, first);
-        let log = path(root, state.slot);
+        let log = active_path(root);
+        let prefix = fs::read(&log).unwrap();
+        assert!(!ns::marker(root).exists());
+        assert!(!path(root, 0).exists() && !path(root, 1).exists());
         fs::OpenOptions::new()
             .append(true)
             .open(&log)
             .unwrap()
-            .write_all(b"torn")
+            .write_all(&prefix[..5])
             .unwrap();
         let reopened = BlockStore::new(root);
         assert_eq!(reopened.read_slab(3).unwrap(), b"safe");
@@ -367,15 +429,12 @@ mod tests {
         assert_eq!(BlockStore::new(root).read_slab(4).unwrap(), b"more");
         assert!(!slab_manifest_path(root).exists());
         let mut bytes = fs::read(&log).unwrap();
-        bytes[2] ^= 1;
-        fs::write(log, bytes).unwrap();
+        let payload = bytes.len() - 6;
+        bytes[payload] ^= 1;
+        fs::write(&log, &bytes).unwrap();
         assert!(BlockStore::new(root).read_slab(3).is_err());
+        assert_eq!(fs::read(log).unwrap(), bytes);
     }
-}
-
-#[cfg(test)]
-pub(super) fn active_path(root: &Path) -> PathBuf {
-    path(root, current(root).unwrap().unwrap().slot)
 }
 
 #[cfg(test)]

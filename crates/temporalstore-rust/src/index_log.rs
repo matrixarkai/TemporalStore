@@ -1297,6 +1297,8 @@ pub struct MetaItem {
     /// dumped state; ours also takes a record per write, and a still-dirty bucket's records must
     /// outlive the collection. 0 = no dump recorded.
     pub dumped_index_sequence: u64,
+    /// Physical slab bindings and pending namespace transitions for the shared store.
+    pub physical_namespace: Vec<u8>,
 }
 
 impl MetaItem {
@@ -2018,6 +2020,8 @@ struct IndexStreams {
 
 #[derive(Debug)]
 struct IndexStreamHandle {
+    // Never reclaim the last durable physical namespace before its replacement.
+    physical_sequence: std::sync::atomic::AtomicU64,
     writer: Arc<Mutex<IndexLogInner>>,
     validation_in_flight: AtomicBool,
     counters: Arc<IndexStreamCounters>,
@@ -3106,6 +3110,7 @@ impl LocalIndexLogStore {
                 flight: Arc::new(std::sync::Condvar::new()),
             }));
             Arc::new(IndexStreamHandle {
+                physical_sequence: std::sync::atomic::AtomicU64::new(u64::MAX),
                 writer,
                 validation_in_flight: AtomicBool::new(false),
                 counters,
@@ -3208,6 +3213,56 @@ impl LocalIndexLogStore {
         slot.lock()
             .expect("bucket dump list poisoned")
             .retain(|(bucket, noted_sequence, _)| *bucket != routing_bucket || *noted_sequence > sequence);
+    }
+
+    pub(crate) fn has_root(&self, path: &Path) -> bool {
+        self.root.path == path
+    }
+
+    pub(crate) fn logged_shards(&self) -> Result<std::collections::BTreeSet<ShardId>, IndexLogError> {
+        Ok(storage::logged_shards(&self.root.path)?)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_path_for_test(&self, shard: ShardId) -> PathBuf {
+        index_log_path(&self.root.path, shard)
+    }
+
+    /// Called before admitting writers. No separate physical journal or cursor.
+    pub(crate) fn physical_namespace(&self, shard: ShardId) -> Result<Option<Vec<u8>>, IndexLogError> {
+        let slot = self.meta_slot(shard);
+        let cached = slot.lock().expect("index meta lock poisoned");
+        // A metadata snapshot requires a complete prefix. Run the normal
+        // cold writer repair first, under its append lock. This trims only
+        // incomplete active tails and propagates committed frame damage.
+        let stream = self.stream(shard);
+        {
+            let mut inner = lock_stream_flushed(&stream);
+            inner.check_append_fence()?;
+            if !inner.last_sequence_by_shard.contains_key(&shard) {
+                let sequence = last_sequence_at(&inner.root, shard)?;
+                inner.last_sequence_by_shard.insert(shard, sequence);
+            }
+        }
+        let mut latest = None;
+        self.walk_delta_records(shard, 0, 0, IndexReadMode::MetadataSnapshot, |record| {
+            if let Some(meta) = record.meta {
+                if !meta.physical_namespace.is_empty() {
+                    latest = Some((record.sequence, meta.physical_namespace));
+                }
+            }
+        }, None)?;
+        drop(cached);
+        Ok(latest.map(|(seq, bytes)| {
+            self.handle(shard).physical_sequence.store(seq, AtomicOrdering::Release);
+            bytes
+        }))
+    }
+
+    pub(crate) fn set_physical_namespace(&self, shard: ShardId, bytes: Vec<u8>) -> Result<u64, IndexLogError> {
+        let (_, seq) = self.on_meta_update(shard, |meta| meta.physical_namespace = bytes)?;
+        if seq == 0 { return Err(IndexLogError::Encoding("physical metadata was not persisted".into())); }
+        Ok(seq)
     }
 
     /// The last meta record in the shard's log, whatever it carries.
@@ -3920,9 +3975,16 @@ impl LocalIndexLogStore {
             // Explicit metadata appends share the same order as all other Meta
             // producers. A recovery projection must not overwrite a newer one.
             let upsert = upsert.into();
-            let proposed = meta.clone();
+            let mut meta = meta;
             let slot = meta.as_ref().map(|_| self.meta_slot(shard_id));
             let mut cached = slot.as_ref().map(|slot| slot.lock().expect("index meta lock poisoned"));
+            if let (Some(next), Some(guard)) = (&mut meta, &cached) {
+                next.physical_namespace = match guard.as_ref() {
+                    Some(previous) => previous.physical_namespace.clone(),
+                    None => self.latest_meta_in_log(shard_id, guard)?.unwrap_or_default().physical_namespace,
+                };
+            }
+            let proposed = meta.clone();
             let result = self.append_delta_inner(
                 shard_id,
                 items,
@@ -3962,6 +4024,7 @@ impl LocalIndexLogStore {
         let mut meta = meta;
         meta.dumped_wal_sequence = current.dumped_wal_sequence;
         meta.dumped_index_sequence = current.dumped_index_sequence;
+        meta.physical_namespace = current.physical_namespace;
         let anchor = meta.start_wal_sequence;
         let appended = meta.clone();
         let mut authority = None;
@@ -4062,7 +4125,9 @@ impl LocalIndexLogStore {
         expiry_wal: Option<&crate::wal::LocalWriteAheadLogStore>,
         catalog_gc: Option<(GcCaptureCut, &mut Option<CatalogIndexGc>)>,
     ) -> Result<u64, IndexLogError> {
-        if bulk_ingest_mode() || !indexlog_enabled() {
+        let physical = meta.as_ref().is_some_and(|m| !m.physical_namespace.is_empty());
+        // Even a bulk load must commit undo information before changing file names.
+        if !physical && (bulk_ingest_mode() || !indexlog_enabled()) {
             return Ok(0);
         }
         // NOT `lock_flushed`: this is the writer, and what is already queued stays queued.
@@ -4238,6 +4303,9 @@ impl LocalIndexLogStore {
                 file.sync_data()?;
                 active.sync_directory()
             })?;
+            if physical {
+                self.handle(shard_id).physical_sequence.store(next_sequence, AtomicOrdering::Release);
+            }
             if let Some((_, output)) = catalog_gc {
                 *output = catalog_origin;
             }
@@ -5224,6 +5292,8 @@ impl LocalIndexLogStore {
         // rewritten. Whole covered sealed pieces are handled separately below.
         max_entries_per_round: usize,
     ) -> Result<IndexLogGcReport, IndexLogError> {
+        let retain_from_sequence = retain_from_sequence.min(
+            self.handle(shard_id).physical_sequence.load(AtomicOrdering::Acquire));
         #[cfg(test)]
         probe::SWEEP_ENTRIES_BUDGETED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // The append lock covers queue draining and active-file capture, then ledger/mark
@@ -8535,6 +8605,7 @@ mod tests {
             }],
             dumped_wal_sequence: 0,
             dumped_index_sequence: 0,
+            physical_namespace: Vec::new(),
         };
         // A meta that carries no slabs. An anchor looks like this whenever the fold is off.
         let slabless = MetaItem {
@@ -8545,6 +8616,7 @@ mod tests {
             slabs: Vec::new(),
             dumped_wal_sequence: 0,
             dumped_index_sequence: 0,
+            physical_namespace: Vec::new(),
         };
 
         store
@@ -10372,6 +10444,7 @@ mod tests {
             ],
             dumped_wal_sequence: 0,
             dumped_index_sequence: 0,
+            physical_namespace: Vec::new(),
         };
         store
             .append_delta(4, Vec::new(), Vec::new(), Some(5), Some(meta.clone()), false, true)
@@ -10407,6 +10480,7 @@ mod tests {
             }],
             dumped_wal_sequence: 0,
             dumped_index_sequence: 0,
+            physical_namespace: Vec::new(),
         };
         let newer = MetaItem {
             version: 2,
@@ -10426,6 +10500,7 @@ mod tests {
             }],
             dumped_wal_sequence: 0,
             dumped_index_sequence: 0,
+            physical_namespace: Vec::new(),
         };
         store
             .append_delta(6, Vec::new(), Vec::new(), Some(1), Some(older), false, true)
@@ -10451,6 +10526,7 @@ mod tests {
             }],
             dumped_wal_sequence: 0,
             dumped_index_sequence: 0,
+            physical_namespace: Vec::new(),
         }
     }
 
