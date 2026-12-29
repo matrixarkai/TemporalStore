@@ -5874,14 +5874,14 @@ fn collect_command_index_items_for(
 fn collect_bucket_dump_index_items(
     shard: &ShardState,
     routing_bucket: u32,
-    keys: &[String],
+    keys: &[impl AsRef<str>],
 ) -> Vec<crate::index_log::IndexItem> {
     collect_index_items_for_filed_bucket(shard, keys, 0, 0, None, Some(routing_bucket))
 }
 
 fn collect_index_items_for_filed_bucket(
     shard: &ShardState,
-    command_keys: &[String],
+    command_keys: &[impl AsRef<str>],
     start_routing_bucket: u32,
     end_routing_bucket: u32,
     only: Option<(&str, Option<&str>)>,
@@ -5897,7 +5897,7 @@ fn collect_index_items_for_filed_bucket(
     if matches!(only, Some((_, Some(_)))) {
         return Vec::new();
     }
-    let keys: BTreeSet<&str> = command_keys.iter().map(String::as_str).collect();
+    let keys: BTreeSet<&str> = command_keys.iter().map(AsRef::as_ref).collect();
     if keys.is_empty() {
         return Vec::new();
     }
@@ -6306,27 +6306,28 @@ pub(super) const CARRIED_CONTAINER_FIELDS: [&str; 4] =
 
 /// Every element of each of `keys` that is a container: what a dump record carries so the load's
 /// fold restores the element rows of the keys it dumped.
-fn every_container_element_of(shard: &ShardState, keys: &[String]) -> Vec<TouchedContainerElement> {
+fn every_container_element_of(shard: &ShardState, keys: &[impl AsRef<str>]) -> Vec<TouchedContainerElement> {
     let mut elements = Vec::new();
     for key in keys {
+        let key = key.as_ref();
         if let Some(fields) = shard.bucket_index.hashes.get(key) {
             for (field, _) in fields {
-                elements.push(TouchedContainerElement::Hash { key: key.clone(), field: field.to_string() });
+                elements.push(TouchedContainerElement::Hash { key: key.to_owned(), field: field.to_string() });
             }
         }
         if let Some(members) = shard.bucket_index.sets.get(key) {
             for member in members.keys() {
-                elements.push(TouchedContainerElement::Set { key: key.clone(), member: member.clone() });
+                elements.push(TouchedContainerElement::Set { key: key.to_owned(), member: member.clone() });
             }
         }
         if let Some(members) = shard.bucket_index.zsets.get(key) {
             for member in members.keys() {
-                elements.push(TouchedContainerElement::ZSet { key: key.clone(), member: member.clone() });
+                elements.push(TouchedContainerElement::ZSet { key: key.to_owned(), member: member.clone() });
             }
         }
         if let Some(entries) = shard.bucket_index.lists.get(key) {
             for sequence in entries.keys() {
-                elements.push(TouchedContainerElement::List { key: key.clone(), sequence: *sequence });
+                elements.push(TouchedContainerElement::List { key: key.to_owned(), sequence: *sequence });
             }
         }
     }
@@ -6402,15 +6403,16 @@ thread_local! {
     pub(crate) static CAPTURE_SERIES_AS_VALUES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn capture_key_states(shard: &ShardState, keys: &[String]) -> Vec<crate::index_log::KeyState> {
+fn capture_key_states(shard: &ShardState, keys: &[impl AsRef<str>]) -> Vec<crate::index_log::KeyState> {
     keys.iter()
         .map(|key| {
+            let key = key.as_ref();
             let mut blob = serde_json::Map::new();
-            blob.insert("key".to_string(), serde_json::Value::String(key.clone()));
+            blob.insert("key".to_string(), serde_json::Value::String(key.to_owned()));
             // THE SERIES IS NOT TURNED INTO A `Value`. That built a map, five keys and a node per
             // point on every write that trimmed one; the points are carried as they are and
             // written straight to the encoder, in the same bytes (`KeyState`).
-            let features: Option<Vec<(u64, ElementEntry)>> = shard.features().get(&key[..]).map(|series| {
+            let features: Option<Vec<(u64, ElementEntry)>> = shard.features().get(key).map(|series| {
                 let mut points: Vec<(u64, ElementEntry)> =
                     series.points().map(|(at, address)| (at, address.clone())).collect();
                 points.sort_unstable_by(|left, right| {
@@ -6428,14 +6430,14 @@ fn capture_key_states(shard: &ShardState, keys: &[String]) -> Vec<crate::index_l
             // THE BLOB KEEPS THE STORED SHAPE. The map holds the owned array; the capture field has
         // always been the B-tree object, and changing it here would change the blob format for
         // a representation change that is supposed to be invisible outside the map.
-            put("expires_at_ms", shard.expires_at_ms().get(key.as_str()).and_then(|v| serde_json::to_value(v).ok()));
-            put("control_state_changes", shard.control_state_changes.get(&key[..]).and_then(|v| serde_json::to_value(v).ok()));
-            put("control_state_selection", shard.control_state_selection.get(&key[..]).and_then(|v| serde_json::to_value(v).ok()));
+            put("expires_at_ms", shard.expires_at_ms().get(key).and_then(|v| serde_json::to_value(v).ok()));
+            put("control_state_changes", shard.control_state_changes.get(key).and_then(|v| serde_json::to_value(v).ok()));
+            put("control_state_selection", shard.control_state_selection.get(key).and_then(|v| serde_json::to_value(v).ok()));
             put(
             "context_nodes",
             shard
                 .context_nodes()
-                .get(key.as_str())
+                .get(key)
                 .and_then(|v| serde_json::to_value(v).ok()),
         );
             // CAPTURED AS THE B-TREE IT HAS ALWAYS BEEN CAPTURED AS. The representation behind the
@@ -6446,7 +6448,7 @@ fn capture_key_states(shard: &ShardState, keys: &[String]) -> Vec<crate::index_l
                 "context_events",
                 shard
                     .context_events()
-                    .get(&**key)
+                    .get(key)
                     .and_then(|series| serde_json::to_value(series.to_btree()).ok()),
             );
             // CAPTURED AS THE B-TREE IT HAS ALWAYS BEEN CAPTURED AS, for the reason stated over
@@ -6457,7 +6459,7 @@ fn capture_key_states(shard: &ShardState, keys: &[String]) -> Vec<crate::index_l
                 "context_indexes",
                 shard
                     .context_indexes()
-                    .get(&key[..])
+                    .get(key)
                     .and_then(|series| serde_json::to_value(series.to_btree()).ok()),
             );
             // The B-tree shape, as the `context_events` note above requires: a blob this
@@ -6466,7 +6468,7 @@ fn capture_key_states(shard: &ShardState, keys: &[String]) -> Vec<crate::index_l
                 "context_audits",
                 shard
                     .context_audits()
-                    .get(&key[..])
+                    .get(key)
                     .and_then(|series| serde_json::to_value(series.to_btree()).ok()),
             );
             // The B-tree shape, as the `context_events` note above requires: a blob this
@@ -6475,7 +6477,7 @@ fn capture_key_states(shard: &ShardState, keys: &[String]) -> Vec<crate::index_l
                 "context_children",
                 shard
                     .context_children()
-                    .get(&key[..])
+                    .get(key)
                     .and_then(|series| serde_json::to_value(series.to_btree()).ok()),
             );
             // The B-tree shape, as the `context_events` note above requires: a blob this
@@ -6484,7 +6486,7 @@ fn capture_key_states(shard: &ShardState, keys: &[String]) -> Vec<crate::index_l
                 "context_summaries",
                 shard
                     .context_summaries()
-                    .get(&key[..])
+                    .get(key)
                     .and_then(|series| serde_json::to_value(series.to_btree()).ok()),
             );
             // The B-tree shape, as the `context_events` note above requires: a blob this
@@ -6493,10 +6495,10 @@ fn capture_key_states(shard: &ShardState, keys: &[String]) -> Vec<crate::index_l
                 "context_compressions",
                 shard
                     .context_compressions()
-                    .get(&key[..])
+                    .get(key)
                     .and_then(|series| serde_json::to_value(series.to_btree()).ok()),
             );
-            put("context_entities", shard.context_entities().get(&key[..]).and_then(|v| serde_json::to_value(v).ok()));
+            put("context_entities", shard.context_entities().get(key).and_then(|v| serde_json::to_value(v).ok()));
             match features {
                 #[cfg(test)]
                 Some(features) if CAPTURE_SERIES_AS_VALUES.with(std::cell::Cell::get) => {

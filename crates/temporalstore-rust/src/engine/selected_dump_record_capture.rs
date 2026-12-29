@@ -121,10 +121,11 @@ impl TemporalEngine {
                 if let Some(node) = state.bucket_index.bucket_map.get(&bucket) {
                     nodes.push((bucket, node.clone()));
                 }
-                let keys = state.dirty_objects.keys_in_bucket(bucket);
-                if !keys.is_empty() {
-                    records.push(build_bucket_dump(state, bucket, anchor, &keys, start, end));
-                }
+                state.dirty_objects.with_bucket_keys(bucket, |keys| {
+                    if !keys.is_empty() {
+                        records.push(build_bucket_dump(state, bucket, anchor, keys, start, end));
+                    }
+                });
             }
             if let Some(dp) = dump_phases.as_deref_mut() {
                 dp.enter("dump: capture selected wal rows");
@@ -487,6 +488,30 @@ mod tests {
         assert_eq!(capture.records.len(), 1);
         assert_eq!(capture.wal_rows.captured_node_ids_for_test().collect::<Vec<_>>(), vec![7]);
         assert!(!capture.publication.is_completed_for_captured_owner());
+    }
+
+    #[cfg(feature = "alloc-probe")]
+    #[test]
+    fn selected_record_capture_does_not_allocate_a_key_list_for_single_key_buckets() {
+        let mut state = ShardState::default();
+        let keys: Vec<_> = (0..32).map(|bucket| format!("dirty-{bucket}")).collect();
+        for (bucket, key) in keys.iter().enumerate() {
+            state.dirty_objects.insert(key, bucket as u32);
+        }
+
+        let probe = crate::alloc_probe::ThreadAllocationProbe::start();
+        for (bucket, key) in keys.iter().enumerate() {
+            state.dirty_objects.with_bucket_keys(bucket as u32, |borrowed| {
+                assert_eq!(borrowed, &[key.as_str()]);
+            });
+        }
+        assert_eq!(probe.stop(), 0);
+
+        state.dirty_objects.with_bucket_keys(32, |borrowed| assert!(borrowed.is_empty()));
+        state.dirty_objects.insert("another-key", 0);
+        state.dirty_objects.with_bucket_keys(0, |borrowed| {
+            assert_eq!(borrowed, &["another-key", "dirty-0"]);
+        });
     }
 
     #[cfg(feature = "alloc-probe")]

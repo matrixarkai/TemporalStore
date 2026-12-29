@@ -7426,6 +7426,17 @@ impl DirtyObjectIndex {
         }
     }
 
+    pub(super) fn with_bucket_keys<T>(&self, routing_bucket: u32, visit: impl FnOnce(&[&str]) -> T) -> T {
+        match self.by_bucket.get(&routing_bucket) {
+            None | Some(DirtyKeySet::Empty) => visit(&[]),
+            Some(DirtyKeySet::One(key)) => visit(&[key.as_ref()]),
+            Some(DirtyKeySet::Many(keys)) => {
+                let borrowed: Vec<_> = keys.iter().map(AsRef::as_ref).collect();
+                visit(&borrowed)
+            }
+        }
+    }
+
     pub(super) fn extend_bucket_keys(&self, routing_bucket: u32, keys: &mut BTreeSet<Arc<str>>) {
         match self.by_bucket.get(&routing_bucket) {
             None | Some(DirtyKeySet::Empty) => {}
