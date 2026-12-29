@@ -752,6 +752,7 @@ jobs:
             wal::packed_frames::reservation_tests::logical_reader_keeps_the_logical_reservation \
             wal::packed_frames::reservation_tests::initial_reservation_keeps_the_existing_untrusted_length_bound \
             wal::packed_frames::reservation_tests::reserved_transport_still_refuses_corrupt_and_incomplete_frames \
+            wal::packed_frames::reservation_tests::geometric_growth_can_include_the_final_slot_without_another_reserve \
             wal::packed_frames::reservation_tests::growth_stops_at_the_complete_large_frame_size \
             wal::packed_frames::reservation_tests::growth_requires_observed_chunks_and_refuses_invalid_layouts
           do
