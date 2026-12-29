@@ -70,6 +70,13 @@ class RequestEncodingTest(unittest.TestCase):
         self.assertIsNone(_wire.decode_canonical_get_rows(raw + b"\x20\x01", 1))
         row_error = bytes.fromhex("1a0d120b1209726f775f6572726f72")
         self.assertIsNone(_wire.decode_canonical_get_rows(raw + row_error, 1))
+        pb = temporalstore_sdk.commands
+        boundary_values = [b"x" * length for length in (0, 1, 127, 128, 255, 16383, 16384)]
+        response = pb.HashBatchGetResponse(status=pb.Status(ok=True, code="ok"))
+        cells = response.rows.add().cells
+        for boundary in boundary_values:
+            cells.add(value=boundary)
+        self.assertEqual(_wire.decode_canonical_get_rows(response.SerializeToString(), 1), [boundary_values])
 
     def test_a_read_request_is_the_schemas_encoding(self):
         body = _wire.encode_get_request(7, ["a", "bb"], ["f1", "f2"])
