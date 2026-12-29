@@ -22,6 +22,7 @@ element is always written, and an ``optional`` field is written whenever it is s
 
 from __future__ import annotations
 
+from io import BytesIO
 from itertools import chain
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -235,6 +236,14 @@ def encode_timestamp_rows_request(shard_id, fields, timestamp_field, rows, ttl_m
         shard_id, fields, timestamp_field,
         chain.from_iterable(_batch_row_parts(_timestamp_row_parts(*row)) for row in rows), ttl_ms,
     )
+
+
+def encode_buffered_timestamp_rows_request(shard_id, fields, timestamp_field, rows, ttl_ms=None):
+    """Build the contiguous body required by a unary gRPC write."""
+    parts = chain.from_iterable(_timestamp_row_parts(*row) for row in rows)
+    output = BytesIO()
+    output.writelines(_timestamp_request_parts(shard_id, fields, timestamp_field, parts, ttl_ms))
+    return output.getvalue()
 
 
 def _batch_row_parts(parts: List[bytes]) -> Sequence[bytes]:

@@ -123,6 +123,7 @@ class CommandClient:
         self._shared_hash_write = getattr(self._service, "BatchHashMultiSet", None)
         self._shared_timestamp_write = getattr(self._service, "BatchHashTimestampSet", None)
         self._compact_timestamp_write = getattr(self._service, "BatchHashTimestampSetCompact", None)
+        self._compact_timestamp_write_raw = None
         self._compact_delete = getattr(self._service, "BatchDelete", None)
         self._acknowledged_write = getattr(self._service, "BatchExecuteForWrite", None)
 
@@ -408,7 +409,23 @@ class CommandClient:
 
     def compact_timestamp_write(self, request: pb.HashBatchTimestampRequest):
         """Return compact counts, or None after a rejection that preceded all writes."""
-        call = self._compact_timestamp_write
+        return self._call_compact_timestamp_write(self._compact_timestamp_write, request)
+
+    def compact_timestamp_write_wire(self, body: bytes):
+        """Send a serialized HashBatchTimestampRequest on the command channel."""
+        if self._compact_timestamp_write is None:
+            return None
+        call = self._compact_timestamp_write_raw
+        if call is None:
+            service = pb.DESCRIPTOR.services_by_name["TemporalStoreService"]
+            call = self._channel.unary_unary(
+                f"/{service.full_name}/BatchHashTimestampSetCompact",
+                response_deserializer=pb.BatchConditionalOutcome.FromString,
+            )
+            self._compact_timestamp_write_raw = call
+        return self._call_compact_timestamp_write(call, body)
+
+    def _call_compact_timestamp_write(self, call, request):
         if call is None:
             return None
         try:

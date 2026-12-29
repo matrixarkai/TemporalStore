@@ -26,6 +26,19 @@ _WIDE_WRITE_PAYLOAD_BYTES = 1024 * 1024
 _WIDE_WRITE_MEAN_CELL_BYTES = 512
 
 
+def _wide_projection_payload(rows, columns):
+    if sum(map(len, rows[0][-1])) < columns * _WIDE_WRITE_MEAN_CELL_BYTES:
+        return False
+    return sum(len(value) for row in rows for value in row[-1]) >= max(
+        _WIDE_WRITE_PAYLOAD_BYTES, len(rows) * columns * _WIDE_WRITE_MEAN_CELL_BYTES,
+    )
+
+
+def _validate_projection_rows(rows, columns):
+    if any(len(row[-1]) != columns for row in rows):
+        raise ValueError("feature fields and values must have matching lengths")
+
+
 def _append_entries(entries, fields, values):
     if len(fields) != len(values):
         raise ValueError("feature fields and values must have matching lengths")
@@ -642,6 +655,9 @@ class TableFeastClient(TemporalStoreClient):
             not (conditional and interleaved)
             or getattr(write, "__func__", None) is DirectHttpFeastClient.batch_hash_timestamp_set_interleaved
         )
+        wide_grpc_writer = None
+        if conditional and not interleaved and isinstance(self._table, _DirectGrpcCommands):
+            wide_grpc_writer = self._table.wide_timestamp_writer
 
         def encode_rows():
             previous_stamp = None
@@ -673,6 +689,14 @@ class TableFeastClient(TemporalStoreClient):
                 if counts is not None:
                     skipped += counts[1]
                     continue
+            if wide_grpc_writer is not None and _wide_projection_payload(group, len(fields)):
+                counts = wide_grpc_writer(fields, group, ttl_ms)
+                if counts is None:
+                    counts = self._write_timestamp_rows(
+                        fields, fields[0], group, ttl_ms, interleaved=False, compact=False,
+                    )
+                skipped += counts[1]
+                continue
             if conditional:
                 _, batch_skipped = write(fields, fields[0], group, ttl_ms=ttl_ms)
                 skipped += batch_skipped
@@ -709,7 +733,7 @@ class TableFeastClient(TemporalStoreClient):
     ):
         return self._write_timestamp_rows(fields, timestamp_field, rows, ttl_ms, interleaved=False)
 
-    def _write_timestamp_rows(self, fields, timestamp_field, rows, ttl_ms, *, interleaved):
+    def _write_timestamp_rows(self, fields, timestamp_field, rows, ttl_ms, *, interleaved, compact=True):
         hash_write = getattr(temporalstore_sdk, "HashWrite", None)
         compact_counts = getattr(type(self._table), "batch_timestamp_counts", None)
         if (hash_write is not None and (len(fields) >= 4 or compact_counts is not None)
@@ -736,7 +760,7 @@ class TableFeastClient(TemporalStoreClient):
                 commands, self.max_write_batch_commands,
                 lambda command: command.row.ByteSize() + legacy_overhead,
             ):
-                if compact_counts is not None:
+                if compact and compact_counts is not None:
                     counts = compact_counts(self._table, group, interleaved=interleaved)
                     if counts is not None:
                         applied += counts[0]
@@ -892,12 +916,31 @@ class _DirectGrpcCommands:
             shard_id=self._shard_id, fields=first.fields, timestamp_field=first.timestamp_field,
             ttl_ms=first.ttl_ms, rows=[command.row for command in commands],
         )
-        outcome = write(self._client, request)
+        return self._timestamp_outcome(write(self._client, request), len(commands))
+
+    @property
+    def wide_timestamp_writer(self):
+        if getattr(type(self._client), "compact_timestamp_write_wire", None) is not None:
+            return self.write_wide_timestamp_rows
+        return None
+
+    def write_wide_timestamp_rows(self, fields, rows, ttl_ms):
+        _validate_projection_rows(rows, len(fields))
+        head = pb.HashBatchTimestampRequest(
+            shard_id=self._shard_id, fields=fields, timestamp_field=fields[0], ttl_ms=ttl_ms,
+        )
+        body = _wire.encode_buffered_timestamp_rows_request(
+            head.shard_id, head.fields, head.timestamp_field, rows, ttl_ms=ttl_ms,
+        )
+        return self._timestamp_outcome(self._client.compact_timestamp_write_wire(body), len(rows))
+
+    @staticmethod
+    def _timestamp_outcome(outcome, count):
         if outcome is None:
             return None
         if not outcome.status.ok:
             raise TemporalStoreCommandError(outcome.status.code or "unknown", outcome.status.message)
-        if outcome.applied + outcome.skipped + len(outcome.errors) != len(commands):
+        if outcome.applied + outcome.skipped + len(outcome.errors) != count:
             raise TemporalStoreCommandError("batch_length_mismatch", "invalid conditional write outcome")
         if outcome.errors:
             first_error = outcome.errors[0]
@@ -929,14 +972,9 @@ class _DirectHttpCommands(TemporalStoreClient):
     def write_wide_projection(self, fields, rows, ttl_ms, *, conditional, interleaved):
         count = len(rows)
         columns = len(fields)
-        if (not self._hash_batch_fits(count, columns)
-                or sum(map(len, rows[0][-1])) < columns * _WIDE_WRITE_MEAN_CELL_BYTES):
+        if not self._hash_batch_fits(count, columns) or not _wide_projection_payload(rows, columns):
             return None
-        payload_bytes = sum(len(value) for row in rows for value in row[-1])
-        if payload_bytes < max(_WIDE_WRITE_PAYLOAD_BYTES, count * columns * _WIDE_WRITE_MEAN_CELL_BYTES):
-            return None
-        if any(len(row[-1]) != columns for row in rows):
-            raise ValueError("feature fields and values must have matching lengths")
+        _validate_projection_rows(rows, columns)
         if conditional:
             if (self._conditional_shared_field_write_supported is False
                     and (not interleaved or self._interleaved_conditional_write_supported is False)):

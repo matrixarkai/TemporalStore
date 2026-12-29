@@ -111,6 +111,58 @@ class TableFeastClientTest(unittest.TestCase):
         self.assertEqual([(row.key, row.timestamp_seconds, row.timestamp_nanos, list(row.values))
                           for row in request.rows], [("a", 2, 3, [b"x"]), ("b", 5, 7, [b"y"])])
 
+    def test_direct_grpc_wide_conditional_write_uses_one_compact_call_before_fallback(self):
+        from google.protobuf.timestamp_pb2 import Timestamp
+        from google.protobuf.wrappers_pb2 import BytesValue
+        from feast_temporalstore_command.table_client import DirectGrpcFeastClient
+
+        pb = temporalstore_sdk.commands
+        stamp = Timestamp(seconds=-4, nanos=20)
+        value = BytesValue(value=b"x" * (1024 * 1024))
+        fields = ["_ts", "value"]
+        expected = pb.HashBatchTimestampRequest(
+            shard_id=7, fields=fields, timestamp_field="_ts", ttl_ms=0,
+            rows=[pb.HashBatchTimestampRow(key="driver", timestamp_seconds=-4, timestamp_nanos=20,
+                                           values=[stamp.SerializeToString(), value.SerializeToString()])],
+        )
+        for compact_supported in (True, False):
+            class CompactClient:
+                def compact_timestamp_write_wire(self, body):
+                    self.calls.append("wire")
+                    self.test.assertEqual(body, expected.SerializeToString())
+                    if compact_supported:
+                        return pb.BatchConditionalOutcome(status=pb.Status(ok=True), skipped=1)
+                    return None
+
+                def compact_timestamp_write(self, request):
+                    self.test.fail("typed compact RPC repeated a known refusal")
+
+                def batch_execute(self, shard_id, commands, *, acknowledge_only):
+                    self.calls.append("fallback")
+                    self.test.assertEqual(shard_id, 7)
+                    self.test.assertFalse(acknowledge_only)
+                    self.test.assertEqual(len(commands), 1)
+                    self.test.assertEqual(commands[0].row, expected.rows[0])
+                    return pb.BatchExecuteResponse(status=pb.Status(ok=True), responses=[
+                        pb.CommandResponse(status=pb.Status(ok=True), integer=1),
+                    ])
+
+                def close(self):
+                    pass
+
+            rpc = CompactClient()
+            rpc.calls = []
+            rpc.test = self
+            with self.subTest(compact_supported=compact_supported), patch(
+                "feast_temporalstore_command.table_client.CommandClient", return_value=rpc,
+            ):
+                client = DirectGrpcFeastClient("localhost", 17202, 7, 4)
+                self.addCleanup(client.close)
+                self.assertEqual(client.write_latest_projection(
+                    fields, {"driver": stamp}, {"driver": {"value": value}}, conditional=True, ttl_ms=0,
+                ), int(compact_supported))
+            self.assertEqual(rpc.calls, ["wire"] if compact_supported else ["wire", "fallback"])
+
     def test_direct_http_uses_the_binary_batch_endpoint_for_reads_and_vectors(self):
         from feast_temporalstore_command.table_client import DirectHttpFeastClient
 
