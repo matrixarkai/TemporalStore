@@ -87,7 +87,9 @@ fn after_a_wiped_disk(store: Arc<dyn ObjectStore>) -> Vec<String> {
     assert!(engine.dump_index_catalog(1), "the dump did not publish");
     if !plants::armed(&plants::PLANT_SLAB_ROOT_LOCAL) {
         let manifest = first.blocks.join("slab_manifest.pb");
-        assert!(crate::served_storage::exists(&manifest));
+        assert!(!crate::served_storage::exists(&manifest));
+        assert!((0..=1).any(|slot| crate::served_storage::exists(
+            first.blocks.join(format!("slab-index-{slot}.log")))));
         assert!(!manifest.exists(), "slab manifest was written to node-local disk");
     }
     set(&engine, "logged", 2);

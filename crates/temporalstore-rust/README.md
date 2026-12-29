@@ -121,3 +121,24 @@ cargo run -p temporalstore-rust --bin raft_secondary_replication_harness -- --ro
 Keep benchmark and production-readiness documents strict: deterministic
 engineering evidence, live-reader evidence, and paper-comparable evidence are
 different labels and should not be collapsed into one claim.
+
+### Slab recovery and upgrades
+
+Each shard records its owned slab descriptors in its index log. The block
+store also needs physical identities, quarantine history, allocation limits,
+and undo information before any shard opens. It journals those edits and the
+unowned descriptors in `slab-index-0.log` and `slab-index-1.log`. The two
+segments alternate at compaction. Keep both segments, the identity marker,
+and the anchor directory together when copying a stopped store.
+
+The writer syncs the edit before atomically advancing the existing identity
+marker to the new committed length. Recovery checks each committed frame,
+ignores bytes beyond that length, and rolls back pending namespace changes.
+Missing or damaged committed records stop recovery. Deleting an index segment
+can destroy information that the slab payloads cannot reconstruct.
+
+**Upgrade is one-way.** Back up the stopped store before upgrading. On first
+open the engine imports the legacy `slab_manifest.pb`, commits the new index,
+and then removes the old file. After interruption the committed index takes
+precedence over a leftover legacy file. Older binaries reject the new marker.
+To downgrade, restore the pre-upgrade backup into a separate directory.

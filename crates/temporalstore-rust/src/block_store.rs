@@ -15,6 +15,7 @@ use crate::storage_config::effective_block_slab_target_bytes;
 #[path = "block_store/block_store_paths.rs"]
 mod paths;
 mod slab_manifest;
+mod slab_index;
 mod slab_manifest_wire;
 mod slab_reports;
 mod owned_writer;
@@ -6179,7 +6180,7 @@ const RETIRED_NAMES: &[&str] = &[
             store.append(format!("record-{index}").as_bytes()).unwrap();
         }
         store.sync_durable().unwrap();
-        let manifest = slab_manifest_path(dir.path());
+        let manifest = durable_namespace::marker(dir.path());
         assert!(manifest.exists(), "expected the manifest to exist after a durable sync");
         let before = std::fs::metadata(&manifest).unwrap().modified().unwrap();
 
@@ -6215,7 +6216,7 @@ const RETIRED_NAMES: &[&str] = &[
         // byte-identical across a burst of appends, then changing exactly once at sync_durable.
         let dir = tempfile::tempdir().unwrap();
         let store = BlockStore::new(dir.path());
-        let manifest = slab_manifest_path(dir.path());
+        let manifest = durable_namespace::marker(dir.path());
         // Land one append so the manifest exists at a known state, then snapshot it.
         store.append(b"seed").unwrap();
         store.sync_durable().unwrap();
@@ -6515,22 +6516,16 @@ const RETIRED_NAMES: &[&str] = &[
     /// which the compiler could not see. It works on the TYPE now, so a renamed field is a compile
     /// error here instead of a test that quietly stops matching.
     fn read_manifest_for_test(path: &std::path::Path) -> BlockStoreSlabManifest {
-        let raw = fs::read(path).expect("the manifest must be on disk");
-        super::slab_manifest_wire::decode_slab_manifest(&raw).expect("the manifest must decode")
+        slab_index::snapshot(path.parent().unwrap()).0
     }
 
-    /// Put a manifest back on disk in the shape the store itself writes.
+    // Feed modified rows through the legacy upgrade path.
     fn write_manifest_for_test(path: &std::path::Path, manifest: &BlockStoreSlabManifest) {
-        let (_, identity) = super::slab_manifest_wire::decode_slab_manifest_with_identity(&fs::read(path).unwrap()).unwrap();
-        let bytes = match identity {
-            Some(identity) => super::slab_manifest_wire::encode_slab_manifest_with_identity(&manifest.slabs, &identity).unwrap(),
-            None => super::slab_manifest_wire::encode_slab_manifest(manifest.version, &manifest.slabs),
-        };
-        fs::write(
-            path,
-            bytes,
-        )
-        .unwrap();
+        let root = path.parent().unwrap();
+        let identity = slab_index::snapshot(root).1;
+        let bytes = slab_manifest_wire::encode_slab_manifest_with_identity(&manifest.slabs, &identity).unwrap();
+        fs::write(path, bytes).unwrap();
+        fs::write(durable_namespace::marker(root), durable_namespace::FORMAT).unwrap();
     }
 
     fn legacy_slab_fixture(source: &std::path::Path) -> tempfile::TempDir {
@@ -6992,16 +6987,8 @@ const RETIRED_NAMES: &[&str] = &[
         }
     }
 
-    /// THE FILE THE STORE WRITES IS THE BINARY SHAPE, AND THE STORE CAN READ WHAT IT WROTE.
-    ///
-    /// The manifest used to be JSON, and this guard asserted which key spellings reached disk,
-    /// because serde writes one name per field and a renamed Rust field changed the bytes with
-    /// nothing at the type level to notice. A protobuf file has no names to drift: what reaches
-    /// disk is a field number, and `the_stored_field_numbers_do_not_move` pins those against a
-    /// byte fixture. What is left for this test to say is that the writer really does write the
-    /// binary shape and that a store reopens from it.
     #[test]
-    fn a_written_manifest_is_the_binary_shape_and_reopens() {
+    fn the_slab_index_replays_without_a_manifest() {
         let dir = tempfile::tempdir().unwrap();
         let store = BlockStore::new(dir.path());
         store.append(b"first").unwrap();
@@ -7010,19 +6997,8 @@ const RETIRED_NAMES: &[&str] = &[
         store.sync_durable().unwrap();
         drop(store);
 
-        let raw = fs::read(slab_manifest_path(dir.path())).expect("the manifest must be on disk");
-
-        // It is not a JSON document: the JSON writer is gone, and a file that parsed as JSON would
-        // mean a second writer had come back. The decode below is the positive half.
-        assert!(
-            serde_json::from_slice::<serde_json::Value>(&raw).is_err(),
-            "the manifest must not be a JSON document: {:?}",
-            &raw[..raw.len().min(16)]
-        );
-
-        // DENOMINATOR: it holds descriptors, so the round trip below is about something.
-        let manifest = super::slab_manifest_wire::decode_slab_manifest(&raw)
-            .expect("what the store wrote must decode");
+        assert!(!slab_manifest_path(dir.path()).exists());
+        let manifest = slab_index::snapshot(dir.path()).0;
         assert!(
             manifest.slabs.len() >= 2,
             "this guard needs descriptors to look at, and found {}: {manifest:?}",
@@ -7074,7 +7050,8 @@ const RETIRED_NAMES: &[&str] = &[
         assert_eq!(slabs[1].last_block_id, second.block_id());
         assert!(slabs[1].created_unix_ms.is_some());
         assert!(slabs[1].updated_unix_ms.is_some());
-        assert!(slab_manifest_path(dir.path()).exists());
+        assert!(!slab_manifest_path(dir.path()).exists());
+        assert!(slab_index::current(dir.path()).unwrap().is_some());
         let initial_summary = store.slab_summary();
         assert_eq!(initial_summary.sealed_slabs, 1);
         assert_eq!(initial_summary.active_slabs, 1);
@@ -7260,7 +7237,8 @@ const RETIRED_NAMES: &[&str] = &[
         assert_eq!(slabs[1].last_block_id, second.block_id());
         assert!(slabs[1].created_unix_ms.is_some());
         assert!(slabs[1].updated_unix_ms.is_some());
-        assert!(slab_manifest_path(dir.path()).exists());
+        assert!(!slab_manifest_path(dir.path()).exists());
+        assert!(slab_index::current(dir.path()).unwrap().is_some());
 
         let report = rebuilt.stream_backed_slab_runtime_report().unwrap();
         assert!(report.runtime_ready, "{report:?}");
@@ -7327,7 +7305,8 @@ const RETIRED_NAMES: &[&str] = &[
             .as_deref()
             .unwrap_or_default()
             .contains("mixed raw bytes"));
-        assert!(slab_manifest_path(dir.path()).exists());
+        assert!(!slab_manifest_path(dir.path()).exists());
+        assert!(slab_index::current(dir.path()).unwrap().is_some());
 
         let report = rebuilt.stream_backed_slab_runtime_report().unwrap();
         assert!(!report.runtime_ready, "{report:?}");
@@ -8808,11 +8787,12 @@ const RETIRED_NAMES: &[&str] = &[
              {large_quarantined} cost {large_fsyncs}; a count that tracks the slab count is the \
              per-slab fsync back again"
         );
-        // Two for the round's renames, one for the manifest that records them.
+        // Both fixtures reach the index rotation boundary (two records
+        // per install). The inactive segment must be durable before the
+        // first head referencing it can be published.
         assert_eq!(
-            small_fsyncs, 4,
-            "a quarantine round syncs the store root and the trash directory once each, and the \
-             manifest write syncs the root once more"
+            small_fsyncs, 5,
+            "root, trash, intent head, completion head and index rotation"
         );
         assert!(
             small_fsyncs >= 2,
@@ -8849,7 +8829,7 @@ const RETIRED_NAMES: &[&str] = &[
             }
             store.sync_durable().unwrap();
             quarantine_fixture(&store, dir.path(), 16);
-            let manifest = slab_manifest_path(dir.path());
+            let manifest = durable_namespace::marker(dir.path());
             assert!(manifest.exists(), "the fixture needs a manifest to leave alone");
             let mtime_before = std::fs::metadata(&manifest).unwrap().modified().unwrap();
             let fsyncs_before = super::paths::directory_fsyncs();
@@ -10240,7 +10220,7 @@ const RETIRED_NAMES: &[&str] = &[
             "and every slab must really carry a descriptor in the manifest"
         );
 
-        let manifest_path = slab_manifest_path(dir.path());
+        let manifest_path = slab_index::active_path(dir.path());
         let manifest_bytes_before = fs::metadata(&manifest_path).unwrap().len();
         assert!(
             manifest_bytes_before > 0,
@@ -10367,10 +10347,10 @@ const RETIRED_NAMES: &[&str] = &[
 
         // And the other half of the shape, asserted rather than left implied: the manifest the
         // roll rewrote IS larger on the larger store, so the two rolls were not doing equal work.
-        let small_manifest = fs::metadata(slab_manifest_path(small_dir.path()))
+        let small_manifest = fs::metadata(slab_index::active_path(small_dir.path()))
             .unwrap()
             .len();
-        let large_manifest = fs::metadata(slab_manifest_path(large_dir.path()))
+        let large_manifest = fs::metadata(slab_index::active_path(large_dir.path()))
             .unwrap()
             .len();
         assert!(
@@ -10557,7 +10537,7 @@ const RETIRED_NAMES: &[&str] = &[
         // both be 1 because the manifest is trivially small, and the guard would pin nothing. Four
         // hundred descriptors at roughly fifty bytes each is about 20,000 bytes; the floor sits well
         // under that so it fails on an empty file and not on a field being added or removed.
-        let large_manifest_bytes = fs::metadata(slab_manifest_path(large_dir.path()))
+        let large_manifest_bytes = fs::metadata(slab_index::active_path(large_dir.path()))
             .unwrap()
             .len();
         assert!(

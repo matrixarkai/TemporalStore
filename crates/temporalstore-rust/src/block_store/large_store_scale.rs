@@ -351,7 +351,7 @@ fn build_appended_store(root: &std::path::Path, slabs: u64) -> (BlockStore, Stor
         directory_fsyncs: super::paths::directory_fsyncs() - fsyncs_before,
         payload_bytes: records * PAYLOAD.len() as u64,
         stored_bytes: stats.bytes_written,
-        manifest_bytes_on_disk: fs::metadata(slab_manifest_path(root))
+        manifest_bytes_on_disk: fs::metadata(slab_index::active_path(root))
             .expect("the manifest is on disk")
             .len(),
         resident_index_bytes,
@@ -737,30 +737,16 @@ fn a_slab_roll_walks_every_slab_already_in_the_store_root() {
         "the four-slab build must have walked the store root at all"
     );
 
-    // THE SHAPE, derived rather than quoted. A store of S slabs rolls S-1 times, and the k'th
-    // roll faces k slab files PLUS the slab manifest -- the walk is over every entry in the store
-    // root, not over the ones whose names parse as a slab. So the entries a build walks are
-    //
-    //     sum over k in 1..=R of (k + 1)  =  R(R+1)/2 + R,   R = S - 1 rolls
-    //
-    // which is 9 at four slabs and 819 at forty. The manifest term is what made a first pass at
-    // this test read 6 and 780 and fail: the +1 is a real entry the roll really stats, and
-    // leaving it out would have understated the walk by one per roll at every size.
+    // Each roll walks the slab files, the identity directory and head,
+    // and one index segment. After the first 32 publications (two per
+    // roll), the second segment also remains in the directory.
     let walked = |slabs: u64| {
         let rolls = slabs - 1;
-        rolls * (rolls + 1) / 2 + rolls
+        rolls * (rolls + 1) / 2 + rolls * 3 + rolls.saturating_sub(16)
     };
-    // The store root also holds two entries of the slab identity record (a directory and a file),
-    // and a build walks the root a few more times than it rolls, so the absolute count carries a
-    // constant this test does not own. The SHAPE is what it asserts: the difference between the
-    // two sizes is the difference of the derived walks plus the side entries the extra rolls
-    // faced, so the constant cancels.
-    const ROOT_SIDE_ENTRIES: u64 = 2;
     assert_eq!(
-        large_entries - small_entries,
-        walked(40) - walked(4) + (39 - 3) * ROOT_SIDE_ENTRIES,
-        "the thirty-six extra rolls must face exactly the extra slab files, manifests and side \
-         entries: {small_entries} entries at four slabs against {large_entries} at forty"
+        large_entries - small_entries, walked(40) - walked(4),
+        "unexpected root scan cost: {small_entries} at four slabs vs {large_entries} at forty"
     );
     assert!(
         large_entries > small_entries * 30,
@@ -906,7 +892,7 @@ fn the_public_slab_id_listing_is_counted_like_the_private_one() {
          ones are the slab manifest and the two slab identity entries, which share the directory"
     );
     assert!(
-        fs::metadata(slab_manifest_path(dir.path())).is_ok(),
+        fs::metadata(slab_index::active_path(dir.path())).is_ok(),
         "and that extra entry really is the manifest, which really is in the store root"
     );
 }
