@@ -2610,10 +2610,10 @@ impl IndexLogInner {
     }
 
     fn roll_active_piece(
-        &mut self, path: &Path, length: u64, span: Option<IndexSegmentSpan>,
+        &mut self, path: &Path, length: u64, span: Option<IndexSegmentSpan>, roll_before_batch: bool,
     ) -> Result<Option<IndexSegmentSpan>, IndexLogError> {
         self.check_append_fence()?;
-        let result = roll_index_log_segment_at(&self.root, self.shard_id, path, length, span);
+        let result = roll_index_log_segment_at(&self.root, self.shard_id, path, length, span, roll_before_batch);
         if let Ok(Some(sealed)) = &result {
             self.note_validation_seal(path, length, *sealed);
         }
@@ -3402,7 +3402,7 @@ impl LocalIndexLogStore {
         let (mut active, active_len) = active_index_log(&inner.root, shard_id);
         let cached_span = active_span_at(&inner, shard_id, &active, active_len);
         let sealed =
-            inner.roll_active_piece(&active, active_len, cached_span)?;
+            inner.roll_active_piece(&active, active_len, cached_span, false)?;
         let rolled = sealed.is_some();
         if let Some(span) = sealed {
             inner.note_sealed_piece(shard_id, span, active_len);
@@ -3551,11 +3551,10 @@ impl LocalIndexLogStore {
         let (active, active_len) = active_index_log(&inner.root, shard_id);
         let active_epoch = Arc::clone(&inner.active_piece_epoch);
         let threshold = index_log_segment_bytes(&inner.root);
-        // A full active piece can be sealed by the regular batch preparation.
-        // Only take this path when that piece already has a known complete span.
-        let seals_first = threshold != 0 && active_len >= threshold
+        // A batch may move to a fresh piece when the active piece has a known complete span.
+        let can_seal = threshold != 0 && active_len != 0
             && active_span_at(&inner, shard_id, &active, active_len).is_some();
-        let base_len = if seals_first { 0 } else { active_len };
+        let minimum_base_len = if can_seal { 0 } else { active_len };
         drop(inner);
         #[cfg(test)]
         if let Some((arrived, resume)) = BEFORE_PENDING_INDEX_ENCODE.with(|slot| slot.borrow_mut().take()) {
@@ -3578,7 +3577,7 @@ impl LocalIndexLogStore {
         let bucket_limit = if threshold == 0 {
             batch_bucket_limit
         } else {
-            threshold.saturating_sub(base_len).saturating_sub(1)
+            threshold.saturating_sub(minimum_base_len).saturating_sub(1)
                 .min(batch_bucket_limit as u64) as usize
         };
         if bucket_limit == 0 {
@@ -3606,6 +3605,8 @@ impl LocalIndexLogStore {
             });
             bytes.extend_from_slice(&framed);
         }
+        let seals_first = can_seal && active_len.saturating_add(bytes.len() as u64) >= threshold;
+        let base_len = if seals_first { 0 } else { active_len };
         frames.push(FrameMeta {
             sequence: end,
             len: frontier_frame.len() as u64,
@@ -3636,7 +3637,7 @@ impl LocalIndexLogStore {
         }
         inner.check_append_fence()?;
         begin()?;
-        let target = prepare_batch_locked(&mut inner, shard_id)?;
+        let target = prepare_batch_locked_with_roll(&mut inner, shard_id, seals_first)?;
         debug_assert_eq!(target.base_len, base_len);
         let end_offset = target.base_len.saturating_add(bytes.len() as u64);
 
@@ -4073,7 +4074,7 @@ impl LocalIndexLogStore {
         let (mut active, active_len) = active_index_log(&inner.root, shard_id);
         let cached_span = active_span_at(&inner, shard_id, &active, active_len);
         let sealed =
-            inner.roll_active_piece(&active, active_len, cached_span)?;
+            inner.roll_active_piece(&active, active_len, cached_span, false)?;
         let rolled = sealed.is_some();
         if let Some(span) = sealed {
             inner.note_sealed_piece(shard_id, span, active_len);
@@ -6320,6 +6321,12 @@ struct BatchWriteFailure {
 /// First part of a batch write, under the stream lock: resolve the active piece and roll it once
 /// for the whole batch, as it was once per record.
 fn prepare_batch_locked(inner: &mut IndexLogInner, shard_id: ShardId) -> Result<BatchTarget, IndexLogError> {
+    prepare_batch_locked_with_roll(inner, shard_id, false)
+}
+
+fn prepare_batch_locked_with_roll(
+    inner: &mut IndexLogInner, shard_id: ShardId, roll_before_batch: bool,
+) -> Result<BatchTarget, IndexLogError> {
     #[cfg(test)]
     if FAIL_NEXT_FRAME_WRITE.with(|cell| cell.replace(false)) {
         return Err(IndexLogError::Io(std::io::Error::other(
@@ -6330,7 +6337,7 @@ fn prepare_batch_locked(inner: &mut IndexLogInner, shard_id: ShardId) -> Result<
     inner.ensure_root()?;
     let (mut active, active_len) = active_index_log(&inner.root, shard_id);
     let cached_span = active_span_at(inner, shard_id, &active, active_len);
-    let sealed = inner.roll_active_piece(&active, active_len, cached_span)?;
+    let sealed = inner.roll_active_piece(&active, active_len, cached_span, roll_before_batch)?;
     let rolled = sealed.is_some();
     if let Some(span) = sealed {
         // The seal is a piece the gate's ledger must hold, here as at the two single-record writers.
@@ -7113,7 +7120,7 @@ fn index_log_segment_span_of(path: &Path) -> Result<Option<IndexSegmentSpan>, In
 /// piece rather than growing the one just sealed.
 fn roll_index_log_segment_if_due(root: &Path, shard_id: ShardId) -> Result<bool, IndexLogError> {
     let (path, length) = active_index_log(root, shard_id);
-    roll_index_log_segment_at(root, shard_id, &path, length, None).map(|sealed| sealed.is_some())
+    roll_index_log_segment_at(root, shard_id, &path, length, None, false).map(|sealed| sealed.is_some())
 }
 
 /// The roll, given a piece the caller has ALREADY resolved and measured.
@@ -7129,12 +7136,13 @@ fn roll_index_log_segment_at(
     path: &Path,
     length: u64,
     cached_span: Option<IndexSegmentSpan>,
+    roll_before_batch: bool,
 ) -> Result<Option<IndexSegmentSpan>, IndexLogError> {
     let threshold = index_log_segment_bytes(root);
     if threshold == 0 {
         return Ok(None);
     }
-    if length < threshold {
+    if length < threshold && !roll_before_batch {
         return Ok(None);
     }
     let span = match cached_span {
@@ -7430,7 +7438,7 @@ mod tests {
         }
         let (_, active_len) = active_index_log(dir.path(), 5);
         assert!(active_len >= 1024, "the new segment must fit the combined batch");
-        let _rolling = roll_at(active_len);
+        let _rolling = roll_at(active_len + 1);
         let dumps = [BucketDump {
             routing_bucket: 7,
             dumped_wal_sequence: 65,
@@ -7523,7 +7531,7 @@ mod tests {
     }
 
     #[test]
-    fn same_segment_preflight_that_fills_mid_batch_leaves_the_log_untouched() {
+    fn same_segment_preflight_that_cannot_fit_on_a_fresh_piece_leaves_the_log_untouched() {
         let _no_roll = roll_at(0);
         let dir = tempfile::tempdir().unwrap();
         let store = LocalIndexLogStore::new(dir.path());
@@ -7538,7 +7546,7 @@ mod tests {
             &BorrowedBucketDump { shard_id: 5, sequence: 2, dump: &dumps[0], durable_slab_cut: None },
         ).unwrap());
         let before = active_index_log(dir.path(), 5);
-        let _roll = roll_at(before.1 + first_frame.len() as u64 + 1);
+        let _roll = roll_at(first_frame.len() as u64 + 1);
         let declined = store.try_append_same_piece_dump_with_frontier(5, &dumps, 20, 1, None, || {
             panic!("an incomplete batch cannot begin publication");
         }).unwrap();
@@ -7599,7 +7607,7 @@ mod tests {
         }
         let (_, active_len) = active_index_log(dir.path(), 5);
         assert!(active_len >= 1024, "the new piece must fit the combined batch");
-        let _roll_at_current_size = roll_at(active_len);
+        let _roll_before_batch = roll_at(active_len + 1);
         let dumps = [BucketDump {
             routing_bucket: 7,
             dumped_wal_sequence: 65,
@@ -7608,7 +7616,7 @@ mod tests {
         }];
         let (sequence, authority) = store.try_append_same_piece_dump_with_frontier(
             5, &dumps, 65, 64, None, || Ok(()),
-        ).unwrap().expect("known full piece can roll before appending");
+        ).unwrap().expect("known active piece can roll before it is full");
         assert_eq!(sequence, 66);
         assert!(authority.is_some());
         let pieces = index_log_segment_paths(dir.path(), 5);
