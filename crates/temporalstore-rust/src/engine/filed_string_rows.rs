@@ -315,7 +315,15 @@ impl FiledStringRows {
     }
 
     pub(super) fn get_key_value(&self, key: &str, routed: u32) -> Option<(&ModelKey, &ObjectSlot)> {
-        match self.owners.get(&self.filed_owner(key, routed))? {
+        self.get_key_value_in_owner(key, self.filed_owner(key, routed))
+    }
+
+    pub(super) fn get_key_value_in_owner(
+        &self,
+        key: &str,
+        filed: u32,
+    ) -> Option<(&ModelKey, &ObjectSlot)> {
+        match self.owners.get(&filed)? {
             FiledStringOwner::One(stored, slot) => (stored.as_ref() == key).then_some((stored, slot)),
             FiledStringOwner::Many(rows) => rows.get_key_value(key),
         }

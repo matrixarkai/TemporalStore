@@ -201,8 +201,9 @@ impl ObjectRows {
                 for key in keys {
                     let routed = block_routing_bucket(key, bounds.0, bounds.1);
                     if captured.get_key_value(key, routed).is_some() { continue; }
-                    if let Some((canonical, slot)) = rows.get_key_value(key, routed) {
-                        captured.insert(canonical.clone(), routed, rows.filed_owner(key, routed), slot.clone());
+                    let filed = rows.filed_owner(key, routed);
+                    if let Some((canonical, slot)) = rows.get_key_value_in_owner(key, filed) {
+                        captured.insert(canonical.clone(), routed, filed, slot.clone());
                         if unverified.contains(key) { pending.insert(canonical.clone()); }
                     }
                 }
