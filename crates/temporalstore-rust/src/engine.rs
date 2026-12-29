@@ -6418,11 +6418,19 @@ thread_local! {
 }
 
 fn capture_key_states(shard: &ShardState, keys: &[impl AsRef<str>]) -> Vec<crate::index_log::KeyState> {
+    capture_key_states_with(shard, keys, |_| None, std::convert::identity)
+}
+
+fn capture_key_states_with<K>(
+    shard: &ShardState,
+    keys: &[impl AsRef<str>],
+    key_only: impl Fn(&str) -> Option<K>,
+    full: impl Fn(crate::index_log::KeyState) -> K,
+) -> Vec<K> {
     keys.iter()
         .map(|key| {
             let key = key.as_ref();
             let mut blob = serde_json::Map::new();
-            blob.insert("key".to_string(), serde_json::Value::String(key.to_owned()));
             // THE SERIES IS NOT TURNED INTO A `Value`. That built a map, five keys and a node per
             // point on every write that trimmed one; the points are carried as they are and
             // written straight to the encoder, in the same bytes (`KeyState`).
@@ -6513,7 +6521,13 @@ fn capture_key_states(shard: &ShardState, keys: &[impl AsRef<str>]) -> Vec<crate
                     .and_then(|series| serde_json::to_value(series.to_btree()).ok()),
             );
             put("context_entities", shard.context_entities().get(key).and_then(|v| serde_json::to_value(v).ok()));
-            match features {
+            if blob.is_empty() && features.is_none() {
+                if let Some(state) = key_only(key) {
+                    return state;
+                }
+            }
+            blob.insert("key".to_string(), serde_json::Value::String(key.to_owned()));
+            full(match features {
                 #[cfg(test)]
                 Some(features) if CAPTURE_SERIES_AS_VALUES.with(std::cell::Cell::get) => {
                     // The path every capture took before: the series as a `Value`.
@@ -6523,7 +6537,7 @@ fn capture_key_states(shard: &ShardState, keys: &[impl AsRef<str>]) -> Vec<crate
                 }
                 Some(features) => crate::index_log::KeyState::Captured { rest: blob, features },
                 None => crate::index_log::KeyState::Json(serde_json::Value::Object(blob)),
-            }
+            })
         })
         .collect()
 }

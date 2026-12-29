@@ -13,7 +13,7 @@ pub(super) struct CapturedBucketDumpRecords {
     summary_metadata: Option<super::super::storage_reporting::BucketSummaryMetadata>,
     anchor: u64,
     selected: BTreeSet<u32>,
-    records: Vec<crate::index_log::BucketDump>,
+    records: Vec<crate::index_log::CapturedBucketDump>,
 }
 
 pub(super) struct RetainedStringDumpCapture(
@@ -375,7 +375,7 @@ mod tests {
         }
     }
 
-    fn encoded(record: &crate::index_log::BucketDump) -> Vec<u8> {
+    fn encoded(record: &crate::index_log::CapturedBucketDump) -> Vec<u8> {
         crate::index_log::BucketDumpRecord {
             durable_slab_cut: None,
             shard_id: 1, sequence: 1, routing_bucket: record.routing_bucket,

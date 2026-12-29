@@ -83,7 +83,7 @@ thread_local! {
 fn preview_same_piece_dump_frontier(
     shard: &ShardState,
     manifest: &BucketDumpManifest,
-    bucket_dumps: &[crate::index_log::BucketDump],
+    bucket_dumps: &[crate::index_log::CapturedBucketDump],
     image_wal_anchor: Option<u64>,
     captured_wal_floor: Option<u64>,
 ) -> Option<(u64, u64)> {
@@ -159,7 +159,7 @@ struct CompletingDumpCapture<'a> {
     captured_wal_floor: Option<u64>,
     image_wal_anchor: Option<u64>,
     empty_owners: &'a qualified_empty_owners::Prepared,
-    bucket_dumps: Vec<crate::index_log::BucketDump>,
+    bucket_dumps: Vec<crate::index_log::CapturedBucketDump>,
     retirements: Vec<block_in_wal::RegistrationRetirement>,
     bulk_capture: bool,
     mark_items_dumped: bool,
@@ -690,7 +690,7 @@ pub(super) fn build_bucket_dump(
     keys: &[impl AsRef<str>],
     _start: u32,
     _end: u32,
-) -> crate::index_log::BucketDump {
+) -> crate::index_log::CapturedBucketDump {
     crate::index_log::BucketDump {
         routing_bucket,
         dumped_wal_sequence,
@@ -703,7 +703,10 @@ pub(super) fn build_bucket_dump(
             // do not rebuild them. A base image carried these rows, and a dump
             // writes no base, so without them a reload after the log is trimmed
             // finds the container empty.
-            let mut key_states = super::capture_key_states(state, keys);
+            let mut key_states = super::capture_key_states_with(
+                state, keys, |key| Some(crate::index_log::DumpKeyState::KeyOnly(key.to_owned())),
+                crate::index_log::DumpKeyState::Full,
+            );
             #[cfg(test)]
             let carry = !DROP_CARRIED_CONTAINER_ELEMENTS.with(std::cell::Cell::get);
             #[cfg(not(test))]
@@ -713,7 +716,7 @@ pub(super) fn build_bucket_dump(
                 key_states.extend(
                     super::capture_container_element_states(state, &elements)
                         .into_iter()
-                        .map(crate::index_log::KeyState::from),
+                        .map(|value| crate::index_log::DumpKeyState::Full(value.into())),
                 );
             }
             key_states
@@ -1499,7 +1502,7 @@ impl TemporalEngine {
         // dumped bucket, the blocks and per-key state of the keys it held dirty, and the WAL
         // sequence the capture reflects. Written to the index log after the image is durable and
         // before the meta record (below). A completing, non-bulk dump only, like the move.
-        let bucket_dumps: Vec<crate::index_log::BucketDump> = if completion.is_some() && !bulk_capture {
+        let bucket_dumps: Vec<crate::index_log::CapturedBucketDump> = if completion.is_some() && !bulk_capture {
             let dumped_wal_sequence = image_wal_anchor.unwrap_or(0);
             bucket_summaries
                 .iter()
@@ -1990,7 +1993,7 @@ impl TemporalEngine {
         let published = self.checkpoint_publications.publish_dump_frontier_if_prepared(
             capture.publication,
             |begin| {
-                let appended = self.index_log_store.try_append_same_piece_dump_with_frontier(
+                let appended = self.index_log_store.try_append_captured_dump_with_frontier(
                     capture.shard_id, &capture.bucket_dumps, wal, index, capture.durable_slab_cut, begin,
                 ).map_err(std::io::Error::other)?;
                 if appended.is_some() {
@@ -2079,7 +2082,7 @@ impl TemporalEngine {
                     return Err(Status::error("slot_dump_failed", "bucket dump records could not be written: injected"));
                 }
                 let records_appended = bucket_dumps.len();
-                let sequences = self.index_log_store.append_bucket_dumps(shard_id, bucket_dumps).map_err(|err| {
+                let sequences = self.index_log_store.append_captured_bucket_dumps(shard_id, bucket_dumps).map_err(|err| {
                     Status::error("slot_dump_failed", format!("bucket dump records could not be written: {err}"))
                 })?;
                 bucket_records_durable = sequences.len() == records_appended
@@ -2167,7 +2170,7 @@ impl TemporalEngine {
                 if append_fails {
                     return Err(Status::error("slot_dump_failed", "bucket dump records could not be written: injected"));
                 }
-                self.index_log_store.append_bucket_dumps(shard_id, bucket_dumps).map_err(|err| {
+                self.index_log_store.append_captured_bucket_dumps(shard_id, bucket_dumps).map_err(|err| {
                     Status::error("slot_dump_failed", format!("bucket dump records could not be written: {err}"))
                 })?;
             }
@@ -2218,7 +2221,7 @@ impl TemporalEngine {
                     if append_fails {
                         return Err(Status::error("slot_dump_failed", "bucket dump records could not be written: injected"));
                     }
-                    self.index_log_store.append_bucket_dumps(shard_id, bucket_dumps).map_err(|err| {
+                    self.index_log_store.append_captured_bucket_dumps(shard_id, bucket_dumps).map_err(|err| {
                         Status::error("slot_dump_failed", format!("bucket dump records could not be written: {err}"))
                     })?;
                 }
@@ -4685,7 +4688,7 @@ mod selected_retirement_tests {
 mod filed_record_tests {
     use super::*;
 
-    fn encoded(dump: &crate::index_log::BucketDump) -> Vec<u8> {
+    fn encoded(dump: &crate::index_log::CapturedBucketDump) -> Vec<u8> {
         use crate::index_log::IndexEncode as _;
         crate::index_log::BucketDumpRecord {
             durable_slab_cut: None,
