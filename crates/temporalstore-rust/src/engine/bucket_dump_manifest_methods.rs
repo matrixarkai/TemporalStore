@@ -687,7 +687,7 @@ pub(super) fn build_bucket_dump(
     state: &ShardState,
     routing_bucket: u32,
     dumped_wal_sequence: u64,
-    keys: &[String],
+    keys: &[impl AsRef<str>],
     _start: u32,
     _end: u32,
 ) -> crate::index_log::BucketDump {
