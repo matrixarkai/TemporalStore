@@ -92,7 +92,7 @@ fn bytes_on_disk(root: &std::path::Path) -> (u64, u64, u64) {
             .len();
         slab_files += 1;
     }
-    let manifest = std::fs::metadata(slab_manifest_path(root))
+    let manifest = std::fs::metadata(slab_index::active_path(root))
         .map(|meta| meta.len())
         .unwrap_or(0);
     let marker = std::fs::metadata(durable_namespace::marker(root)).map_or(0, |meta| meta.len());
@@ -491,6 +491,7 @@ const MODULES: &[(&str, &str)] = &[
     ("slab_backend.rs", include_str!("slab_backend.rs")),
     ("slab_record.rs", include_str!("slab_record.rs")),
     ("slab_ids.rs", include_str!("slab_ids.rs")),
+    ("slab_index.rs", include_str!("slab_index.rs")),
     ("slab_manifest.rs", include_str!("slab_manifest.rs")),
     ("slab_manifest_wire.rs", include_str!("slab_manifest_wire.rs")),
     ("slab_reports.rs", include_str!("slab_reports.rs")),

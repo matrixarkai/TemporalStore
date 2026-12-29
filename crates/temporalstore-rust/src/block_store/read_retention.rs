@@ -311,7 +311,7 @@ impl BlockStore {
         let blocks = &self.read_view.root;
         let namespace = if issue_local_binding && !stored_export_namespace::needs_census(blocks) {
             // A managed reopen requires a catalog. Commit it before the binding.
-            if !crate::served_storage::try_exists(slab_manifest_path(blocks))? {
+            if slab_index::current(blocks).map_err(|e| std::io::Error::other(e.to_string()))?.is_none() {
                 let mut inner = catalog.lock().expect("block store lock poisoned");
                 let BlockStoreInner { slabs, namespace, stats, .. } = &mut *inner;
                 slab_manifest::persist_slab_manifest_with_identity(

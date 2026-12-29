@@ -595,7 +595,7 @@ impl BlockStore {
                 .saturating_add(summary.delayed_destroy_slabs)
                 .saturating_add(summary.purged_slabs)
                 > 0;
-        let slab_manifest_ready = crate::served_storage::exists(slab_manifest_path(&root))
+        let slab_manifest_ready = crate::served_storage::exists(durable_namespace::marker(&root))
             && !slabs.is_empty()
             && slabs
                 .values()

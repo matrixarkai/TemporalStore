@@ -5,7 +5,7 @@ use super::*;
 use crate::served_storage::{StorageFile, StorageMetadata};
 use std::path::Path;
 
-const FORMAT: &[u8] = b"TS-SLAB-IDENTITY-2\n";
+pub(super) const FORMAT: &[u8] = b"TS-SLAB-IDENTITY-2\n";
 
 #[cfg(test)]
 #[path = "durable_namespace_tests.rs"]
@@ -282,7 +282,7 @@ impl Catalog {
         Ok(catalog)
     }
 
-    fn validate(&self) -> Result<(), String> {
+    pub(super) fn validate(&self) -> Result<(), String> {
         if self
             .highwater
             .is_some_and(|id| id > MAX_ADDRESSABLE_BLOCK_SLAB_ID)
@@ -777,21 +777,7 @@ fn rollback(
     Ok((root_changed, trash_changed))
 }
 
-fn marker_enabled(root: &Path, tally: &mut BlockStoreReadTally) -> Result<bool, BlockStoreError> {
-    match read_block_store_file(&marker(root), tally)
-        .map(|read| read.into_bytes_charged_to_the_process_only())
-    {
-        Ok(bytes) if bytes == FORMAT => Ok(true),
-        Ok(_) => Err(invalid("invalid slab identity format marker")),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
-    }
-}
-
 fn enable_marker(root: &Path) -> Result<(), BlockStoreError> {
-    if marker_enabled(root, &mut BlockStoreReadTally::start())? {
-        return Ok(());
-    }
     let path = marker(root);
     let temp = root.join(format!(".block_segment_identity_format.{}.tmp", token()));
     let mut file = crate::served_storage::create_new(&temp)?;
@@ -1156,60 +1142,73 @@ pub(super) fn open(
         "durable slab identity requires stable file identity support",
     )
     .into());
-    let enabled = marker_enabled(root, tally)?;
-    if !enabled {
-        if awaiting_export_census {
-            return Err(invalid("managed export store has no durable slab identity marker"));
-        }
-        migrate_legacy_owned_slab_paths(root)?;
-    }
-    let raw = match read_block_store_file(&slab_manifest_path(root), tally) {
+    let head = match read_block_store_file(&marker(root), tally) {
         Ok(bytes) => Some(bytes.into_bytes_charged_to_the_process_only()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
     };
-    let decoded = raw
-        .as_deref()
-        .map(super::slab_manifest_wire::decode_slab_manifest_with_identity)
-        .transpose();
-    let (mut slabs, mut catalog, legacy) = match decoded {
-        Ok(Some((manifest, Some(catalog)))) => (
-            manifest
-                .slabs
-                .into_iter()
-                .map(|row| (row.block_slab_id, row))
-                .collect(),
-            catalog,
-            false,
-        ),
-        Ok(Some((manifest, None))) if !enabled => {
-            let slabs = manifest
-                .slabs
-                .into_iter()
-                .map(|row| (row.block_slab_id, row))
-                .collect::<BTreeMap<_, _>>();
-            let catalog = migrate(root, &slabs, None, true)?;
-            (slabs, catalog, true)
+    let enabled = head.is_some();
+    let indexed = head.as_deref().filter(|bytes| *bytes != FORMAT);
+    let old_path = slab_manifest_path(root);
+    let has_legacy = crate::served_storage::try_exists(&old_path)?;
+    let (mut slabs, mut catalog, legacy) = if let Some(bytes) = indexed {
+        let state = slab_index::load(root, bytes, tally)?;
+        (state.rows, state.catalog, false)
+    } else {
+        if !enabled {
+            if awaiting_export_census {
+                return Err(invalid("managed export store has no durable slab identity marker"));
+            }
+            migrate_legacy_owned_slab_paths(root)?;
         }
-        Ok(None) | Err(_) if !enabled => {
-            let slabs = slab_manifest::rebuild_slab_manifest_at(root, tally)?.snapshot();
-            let catalog = migrate(root, &slabs, None, false)?;
-            (slabs, catalog, true)
-        }
-        // The manifest of an identity-enabled store is gone or unreadable. Losing that one file
-        // must not lose the store: every incarnation it bound is still provable from its anchor.
-        // A manifest that decodes but carries no identity catalog is still refused below.
-        Ok(None) | Err(_) if awaiting_export_census => {
-            return Err(invalid("managed export store has no readable authoritative slab catalog"));
-        }
-        Ok(None) | Err(_) => {
-            let (slabs, catalog) = rebuild_from_anchors(root, tally)?;
-            (slabs, catalog, true)
-        }
-        _ => {
-            return Err(invalid(
-                "authoritative incarnation manifest is missing, corrupt, or downgraded",
-            ))
+        let raw = match read_block_store_file(&slab_manifest_path(root), tally) {
+            Ok(bytes) => Some(bytes.into_bytes_charged_to_the_process_only()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        let decoded = raw
+            .as_deref()
+            .map(super::slab_manifest_wire::decode_slab_manifest_with_identity)
+            .transpose();
+        match decoded {
+            Ok(Some((manifest, Some(catalog)))) => (
+                manifest
+                    .slabs
+                    .into_iter()
+                    .map(|row| (row.block_slab_id, row))
+                    .collect(),
+                catalog,
+                false,
+            ),
+            Ok(Some((manifest, None))) if !enabled => {
+                let slabs = manifest
+                    .slabs
+                    .into_iter()
+                    .map(|row| (row.block_slab_id, row))
+                    .collect::<BTreeMap<_, _>>();
+                let catalog = migrate(root, &slabs, None, true)?;
+                (slabs, catalog, true)
+            }
+            Ok(None) | Err(_) if !enabled => {
+                let slabs = slab_manifest::rebuild_slab_manifest_at(root, tally)?.snapshot();
+                let catalog = migrate(root, &slabs, None, false)?;
+                (slabs, catalog, true)
+            }
+            // The manifest of an identity-enabled store is gone or unreadable. Losing that one file
+            // must not lose the store: every incarnation it bound is still provable from its anchor.
+            // A manifest that decodes but carries no identity catalog is still refused below.
+            Ok(None) | Err(_) if awaiting_export_census => {
+                return Err(invalid("managed export store has no readable authoritative slab catalog"));
+            }
+            Ok(None) | Err(_) => {
+                let (slabs, catalog) = rebuild_from_anchors(root, tally)?;
+                (slabs, catalog, true)
+            }
+            _ => {
+                return Err(invalid(
+                    "authoritative incarnation manifest is missing, corrupt, or downgraded",
+                ))
+            }
         }
     };
     let plans = catalog.pending.values().cloned().collect::<Vec<_>>();
@@ -1240,14 +1239,21 @@ pub(super) fn open(
     sync_names_all(root, root_changed, trash_changed)?;
     // The marker and empty anchors suffice until the first mutation. Never
     // skip a repair, a rollback, or a catalog with an allocation high-water mark.
-    let empty_open = raw.is_none() && plans.is_empty() && slabs.is_empty()
+    let empty_open = !has_legacy && indexed.is_none() && plans.is_empty() && slabs.is_empty()
         && catalog == Catalog::default() && !awaiting_export_census;
-    let publish = !empty_open && (legacy || !plans.is_empty());
+    let publish = !empty_open && (legacy || indexed.is_none() || !plans.is_empty());
     if publish {
         slab_manifest::persist_slab_manifest_with_identity(root, &slabs, &catalog, stats)?;
     }
-    if !enabled {
+    if !enabled && !publish {
         enable_marker(root)?;
+    }
+    // The new head is authoritative before retiring the old file. A crash
+    // between these barriers leaves both, so retry cleanup on the next open.
+    if has_legacy {
+        sync_dir(root)?;
+        crate::served_storage::remove(&old_path)?;
+        sync_dir(root)?;
     }
     // The slab catalog does not describe stored Index exports. Do not sweep unclassified
     // anchors on a raw managed open, before the separate export census can examine them.
