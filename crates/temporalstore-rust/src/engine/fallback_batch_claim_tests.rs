@@ -233,7 +233,28 @@ fn qualification_case(root: &Path, case: &str, phase: &str) {
     };
     let peer = other_bucket_key(&engine);
     if phase == "reopen" {
-        assert_eq!(if declined { hash_value(&engine) } else { read(&engine, KEY) }, Some(vec![7; 128]));
+        let seed_value = if declined { hash_value(&engine) } else { read(&engine, KEY) };
+        let expected_seed = Some(vec![7; 128]);
+        if !declined && seed_value != expected_seed {
+            let addresses = engine.shards.with_state(1, |state| {
+                let shard = state.expect("reopened shard");
+                (shard.string_address(KEY), shard.string_address(&peer))
+            });
+            let (records, _) = engine.wal_store.scan_decoded(1, 0, u64::MAX, u64::MAX).unwrap();
+            let seed_outcomes: Vec<_> = records.iter().flat_map(|(_, record)| {
+                record.outcomes.iter().filter(|item| item.object_key == KEY).map(move |item| {
+                    let carried = record.staged_blocks.iter()
+                        .find(|block| block.object_id == item.object_id)
+                        .map(|block| (block.bytes.len(), block.bytes.first().copied()));
+                    (record.sequence, item.resolved_address(), carried)
+                })
+            }).collect();
+            panic!(
+                "seed replay mismatch: expected first byte 7, got {:?}; recovered seed and peer addresses: {addresses:?}; seed WAL (sequence, address, carried length and first byte): {seed_outcomes:?}",
+                seed_value.as_ref().and_then(|value| value.first()),
+            );
+        }
+        assert_eq!(seed_value, expected_seed);
         assert_eq!(read(&engine, &peer), (!readonly).then(|| vec![47; 128]));
         return;
     }
