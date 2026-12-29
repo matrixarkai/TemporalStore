@@ -2,7 +2,7 @@
 import asyncio
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 try:
     import temporalstore_sdk
@@ -162,6 +162,43 @@ class TableFeastClientTest(unittest.TestCase):
                     fields, {"driver": stamp}, {"driver": {"value": value}}, conditional=True, ttl_ms=0,
                 ), int(compact_supported))
             self.assertEqual(rpc.calls, ["wire"] if compact_supported else ["wire", "fallback"])
+
+    def test_direct_grpc_wide_unconditional_write_preserves_acknowledgement_and_fallback(self):
+        from google.protobuf.timestamp_pb2 import Timestamp
+        from google.protobuf.wrappers_pb2 import BytesValue
+        from feast_temporalstore_command.table_client import DirectGrpcFeastClient
+
+        pb = temporalstore_sdk.commands
+        stamp = Timestamp(seconds=4)
+        value = BytesValue(value=b"x" * (1024 * 1024))
+        fields = ["_ts", "value"]
+        row = pb.HashBatchSetRow(key="driver", values=[stamp.SerializeToString(), value.SerializeToString()])
+        expected = pb.SharedHashBatchSetRequest(
+            shard_id=7, fields=fields, rows=[row], ttl_ms=0, acknowledge_only=True,
+        )
+        acknowledged = pb.BatchExecuteResponse(status=pb.Status(ok=True), acknowledged_count=1)
+
+        class CompactClient:
+            shared_hash_write_wire = Mock(side_effect=[acknowledged, None])
+            batch_execute = Mock(return_value=acknowledged)
+            close = Mock()
+
+        rpc = CompactClient()
+        with patch("feast_temporalstore_command.table_client.CommandClient", return_value=rpc):
+            client = DirectGrpcFeastClient("localhost", 17202, 7, 4)
+            self.addCleanup(client.close)
+            for _ in range(2):
+                self.assertEqual(client.write_latest_projection(
+                    fields, {"driver": stamp}, {"driver": {"value": value}}, conditional=False, ttl_ms=0,
+                ), 0)
+        self.assertEqual([call.args for call in rpc.shared_hash_write_wire.call_args_list],
+                         [(expected.SerializeToString(),)] * 2)
+        rpc.batch_execute.assert_called_once()
+        shard, commands = rpc.batch_execute.call_args.args
+        self.assertEqual(shard, 7)
+        self.assertTrue(rpc.batch_execute.call_args.kwargs["acknowledge_only"])
+        self.assertEqual(commands[0].WhichOneof("kind"), "hash_multi_set_with_ttl")
+        self.assertEqual([item.value for item in commands[0].hash_multi_set_with_ttl.entries], list(row.values))
 
     def test_direct_http_uses_the_binary_batch_endpoint_for_reads_and_vectors(self):
         from feast_temporalstore_command.table_client import DirectHttpFeastClient

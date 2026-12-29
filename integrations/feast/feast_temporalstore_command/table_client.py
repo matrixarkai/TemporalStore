@@ -656,8 +656,11 @@ class TableFeastClient(TemporalStoreClient):
             or getattr(write, "__func__", None) is DirectHttpFeastClient.batch_hash_timestamp_set_interleaved
         )
         wide_grpc_writer = None
-        if conditional and not interleaved and isinstance(self._table, _DirectGrpcCommands):
-            wide_grpc_writer = self._table.wide_timestamp_writer
+        if isinstance(self._table, _DirectGrpcCommands):
+            if conditional and not interleaved:
+                wide_grpc_writer = self._table.wide_timestamp_writer
+            elif not conditional:
+                wide_grpc_writer = self._table.wide_set_writer
 
         def encode_rows():
             previous_stamp = None
@@ -692,10 +695,15 @@ class TableFeastClient(TemporalStoreClient):
             if wide_grpc_writer is not None and _wide_projection_payload(group, len(fields)):
                 counts = wide_grpc_writer(fields, group, ttl_ms)
                 if counts is None:
-                    counts = self._write_timestamp_rows(
-                        fields, fields[0], group, ttl_ms, interleaved=False, compact=False,
-                    )
-                skipped += counts[1]
+                    if conditional:
+                        _, batch_skipped = self._write_timestamp_rows(
+                            fields, fields[0], group, ttl_ms, interleaved=False, compact=False,
+                        )
+                        skipped += batch_skipped
+                    else:
+                        self._write_hash_rows(fields, group, ttl_ms, shared=False)
+                else:
+                    skipped += counts[1]
                 continue
             if conditional:
                 _, batch_skipped = write(fields, fields[0], group, ttl_ms=ttl_ms)
@@ -705,8 +713,11 @@ class TableFeastClient(TemporalStoreClient):
         return skipped
 
     def batch_hash_multi_set(self, fields, rows, request_upper_bound=None, ttl_ms=None):
+        self._write_hash_rows(fields, rows, ttl_ms)
+
+    def _write_hash_rows(self, fields, rows, ttl_ms, *, shared=True):
         hash_write = getattr(temporalstore_sdk, "HashWrite", None)
-        if (hash_write is not None and hasattr(pb, "SharedHashBatchSetRequest")
+        if (shared and hash_write is not None and hasattr(pb, "SharedHashBatchSetRequest")
                 and (len(fields) >= 4 or isinstance(self._table, _DirectHttpCommands))):
             template = pb.SharedHashBatchSetRequest(fields=fields, ttl_ms=ttl_ms)
             shared_fields = tuple(template.fields)
@@ -923,6 +934,26 @@ class _DirectGrpcCommands:
         if getattr(type(self._client), "compact_timestamp_write_wire", None) is not None:
             return self.write_wide_timestamp_rows
         return None
+
+    @property
+    def wide_set_writer(self):
+        request = getattr(pb, "SharedHashBatchSetRequest", None)
+        if (request is not None and "acknowledge_only" in request.DESCRIPTOR.fields_by_name
+                and getattr(type(self._client), "shared_hash_write_wire", None) is not None):
+            return self.write_wide_set_rows
+        return None
+
+    def write_wide_set_rows(self, fields, rows, ttl_ms):
+        _validate_projection_rows(rows, len(fields))
+        head = pb.SharedHashBatchSetRequest(shard_id=self._shard_id, fields=fields, ttl_ms=ttl_ms)
+        body = _wire.encode_buffered_shared_set_rows_request(head.shard_id, head.fields, rows, ttl_ms=ttl_ms)
+        outcome = self._client.shared_hash_write_wire(body)
+        if outcome is None:
+            return None
+        for response in _validated_batch_responses(outcome, len(rows), acknowledge_only=True):
+            if not response.status.ok:
+                raise TemporalStoreCommandError(response.status.code, response.status.message)
+        return len(rows), 0
 
     def write_wide_timestamp_rows(self, fields, rows, ttl_ms):
         _validate_projection_rows(rows, len(fields))
