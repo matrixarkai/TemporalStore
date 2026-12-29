@@ -473,6 +473,15 @@ def decode_canonical_get_rows(raw: bytes, count: int) -> Optional[List[List[Opti
                 if start == end:
                     cells.append(None)
                     continue
+                size = end - start
+                if 2 <= size <= 129 and raw[start] == 10 and raw[start + 1] == size - 2:
+                    cells.append(raw[start + 2:end])
+                    continue
+                if 131 <= size <= 16386 and raw[start] == 10:
+                    length = size - 3
+                    if raw[start + 1] == (128 | (length & 127)) and raw[start + 2] == length >> 7:
+                        cells.append(raw[start + 3:end])
+                        continue
                 cell = _Reader(raw, start, end)
                 start, end = _canonical_message_span(cell, 10)
                 if not cell.done():
