@@ -229,7 +229,7 @@ fn a_parked_active_reader_allows_peer_writes_and_refuses_a_second_resume() {
             assert!(!physical.physical_namespace.is_empty());
         }
         assert!(suffix.is_empty(), "no partial physical suffix is permitted");
-        finite_frames = captured_frames + appended;
+        finite_frames = captured_frames + usize::try_from(appended).unwrap();
         assert_eq!(frames(&path), finite_frames);
         let slot = engine.pass_slot(1);
         let install = slot.lock().unwrap();
