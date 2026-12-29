@@ -444,6 +444,7 @@ def _decode_cells(buf: bytes, start: int, stop: int) -> List[Optional[bytes]]:
 
 # HashBatchGetResponse with exactly one successful Status(ok=True, code="ok").
 _OK_GET_PREFIX = b"\x0a\x06\x08\x01\x12\x02ok"
+_FULL_BITMAP_BYTE = b"\xff"
 
 
 def _canonical_message_span(reader: _Reader, tag: int) -> Tuple[int, int]:
@@ -526,6 +527,12 @@ def _canonical_projection_values(raw: bytes, start: int, end: int) -> Optional[L
             return None
     if present is None or len(present) != (len(spans) + 7) // 8:
         return None
+    if len(spans) >= 32:
+        full_bytes, remaining = divmod(len(spans), 8)
+        tail_mask = (1 << remaining) - 1
+        if (present.count(_FULL_BITMAP_BYTE, 0, full_bytes) == full_bytes
+                and (not remaining or present[-1] & tail_mask == tail_mask)):
+            return [raw[start:end] for start, end in spans]
     return [
         raw[start:end] if present[i // 8] & (1 << (i % 8)) else None
         for i, (start, end) in enumerate(spans)

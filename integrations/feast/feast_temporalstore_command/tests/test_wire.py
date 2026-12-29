@@ -172,6 +172,18 @@ class ResponseDecodingTest(unittest.TestCase):
         acknowledged = bytes.fromhex("2001")
         self.assertIsNone(_wire.decode_canonical_grpc_rows(wire + acknowledged, 1))
 
+    @unittest.skipUnless(TEMPORALSTORE_SDK_AVAILABLE, "temporalstore_sdk is not installed")
+    def test_canonical_grpc_dense_bitmap_handles_empty_and_tail_bits(self):
+        pb = temporalstore_sdk.commands
+        status = pb.Status(ok=True, code="ok")
+        values = [b"feature"] * 31 + [b"", b"last"]
+        response = pb.BatchExecuteResponse(status=status)
+        row = response.responses.add(status=status, result_kind=5, values=values)
+        for tail in (b"\x01", b"\xff", b"\x00"):
+            row.values_present = b"\xff" * 4 + tail
+            expected = values if tail != b"\x00" else values[:-1] + [None]
+            self.assertEqual(_wire.decode_canonical_grpc_rows(response.SerializeToString(), 1), [expected])
+
     def test_a_read_response_keeps_missing_and_empty_cells_apart(self):
         decoded = _wire.decode_get_response(bytes.fromhex(GET_RESPONSE))
         self.assertEqual(decoded["status"], {"ok": True, "code": "ok", "message": ""})
