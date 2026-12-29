@@ -522,6 +522,8 @@ fn a_completing_dump_encodes_no_image_and_an_export_still_does() {
         "the dump reported no capture phase: {phases:?}",
     );
     assert!(durable(&engine).is_some(), "the completing dump recorded no frontier");
+    let dumps = crate::engine::bucket_dump_io::bucket_dump_manifest_dir(&engine.index_dir, 1);
+    assert!(!dumps.exists() || std::fs::read_dir(dumps).unwrap().next().is_none());
     drop(engine);
     let reopened = open(dir.path());
     for item in 0..16 {

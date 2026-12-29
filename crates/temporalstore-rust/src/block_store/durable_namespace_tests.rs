@@ -849,3 +849,33 @@ fn count_memo_cannot_reuse_a_same_length_same_mtime_replacement() {
         1
     );
 }
+
+#[test]
+fn empty_open_defers_catalog_until_first_write() {
+    let root = tempfile::tempdir().unwrap();
+    let path = slab_manifest_path(root.path());
+    drop(BlockStore::new(root.path()));
+    assert!(durable_namespace::marker(root.path()).exists());
+    assert!(!path.exists());
+    // Interruption before the first catalog rename.
+    fs::write(path.with_extension("tmp.42"), b"torn").unwrap();
+    let store = BlockStore::new(root.path());
+    assert!(!path.exists());
+    let address = store.append(b"first record").unwrap();
+    assert!(path.exists());
+    drop(store);
+    assert_eq!(BlockStore::new(root.path()).read(&address).unwrap(), b"first record");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn empty_managed_store_commits_catalog_before_binding() {
+    let blocks = tempfile::tempdir().unwrap();
+    let index = tempfile::tempdir().unwrap();
+    let mut store = BlockStore::new(blocks.path());
+    store.begin_stored_export_census(index.path(), true).unwrap();
+    assert!(slab_manifest_path(blocks.path()).is_file());
+    drop(store);
+    let mut reopened = BlockStore::new(blocks.path());
+    reopened.begin_stored_export_census(index.path(), false).unwrap();
+}
