@@ -190,6 +190,15 @@ def encode_set_rows_request(shard_id, fields, rows, ttl_ms=None, *, chunked=Fals
     )
 
 
+def encode_buffered_shared_set_rows_request(shard_id, fields, rows, ttl_ms=None):
+    """Encode a SharedHashBatchSetRequest with acknowledge_only enabled."""
+    parts = chain.from_iterable(_set_row_parts(*row) for row in rows)
+    output = BytesIO()
+    output.writelines(_set_request_parts(shard_id, fields, parts, ttl_ms))
+    output.write(_varint_field(6, 1))
+    return output.getvalue()
+
+
 def encode_timestamp_row(
     key: str, seconds: int, nanos: int, values: Sequence[bytes]
 ) -> bytes:
