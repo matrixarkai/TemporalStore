@@ -22,6 +22,8 @@ from .client import TemporalStoreClient, TemporalStoreCommandError, _BinaryProje
 
 _BATCH_COMMAND_OVERHEAD = 8
 _EXPANDED_PROJECTION_OVERHEAD = 11
+_WIDE_WRITE_PAYLOAD_BYTES = 1024 * 1024
+_WIDE_WRITE_MEAN_CELL_BYTES = 512
 
 
 def _append_entries(entries, fields, values):
@@ -636,6 +638,10 @@ class TableFeastClient(TemporalStoreClient):
             return None
         if conditional and interleaved:
             write = self.batch_hash_timestamp_set_interleaved
+        use_wide_http = isinstance(self._table, _DirectHttpCommands) and (
+            not (conditional and interleaved)
+            or getattr(write, "__func__", None) is DirectHttpFeastClient.batch_hash_timestamp_set_interleaved
+        )
 
         def encode_rows():
             previous_stamp = None
@@ -659,6 +665,14 @@ class TableFeastClient(TemporalStoreClient):
 
         skipped = 0
         for group in self._groups(encode_rows(), self.max_write_batch_commands, size_of):
+            if use_wide_http:
+                counts = self._table.write_wide_projection(
+                    fields, group, ttl_ms, conditional=conditional, interleaved=interleaved,
+                )
+                self._interleaved_conditional_write_supported = self._table._interleaved_conditional_write_supported
+                if counts is not None:
+                    skipped += counts[1]
+                    continue
             if conditional:
                 _, batch_skipped = write(fields, fields[0], group, ttl_ms=ttl_ms)
                 skipped += batch_skipped
@@ -912,6 +926,37 @@ class DirectGrpcFeastClient(TableFeastClient):
 
 
 class _DirectHttpCommands(TemporalStoreClient):
+    def write_wide_projection(self, fields, rows, ttl_ms, *, conditional, interleaved):
+        count = len(rows)
+        columns = len(fields)
+        if (not self._hash_batch_fits(count, columns)
+                or sum(map(len, rows[0][-1])) < columns * _WIDE_WRITE_MEAN_CELL_BYTES):
+            return None
+        payload_bytes = sum(len(value) for row in rows for value in row[-1])
+        if payload_bytes < max(_WIDE_WRITE_PAYLOAD_BYTES, count * columns * _WIDE_WRITE_MEAN_CELL_BYTES):
+            return None
+        if any(len(row[-1]) != columns for row in rows):
+            raise ValueError("feature fields and values must have matching lengths")
+        if conditional:
+            if (self._conditional_shared_field_write_supported is False
+                    and (not interleaved or self._interleaved_conditional_write_supported is False)):
+                return None
+            head = pb.HashBatchTimestampRequest(
+                shard_id=self.shard_id, fields=fields, timestamp_field=fields[0], ttl_ms=ttl_ms,
+            )
+            body = _wire.encode_timestamp_rows_request(
+                head.shard_id, head.fields, head.timestamp_field, rows, ttl_ms=ttl_ms,
+            )
+            return self._send_timestamp_body(body, count, interleaved=interleaved)
+        if self._shared_field_write_supported is False:
+            return None
+        head = pb.HashBatchSetRequest(shard_id=self.shard_id, fields=fields, ttl_ms=ttl_ms)
+        body = _wire.encode_set_rows_request(head.shard_id, head.fields, rows, ttl_ms=ttl_ms)
+        return self._write_outcome(
+            "/batch_hash_multi_set_protobuf", body, pb.BatchWriteOutcome,
+            "_shared_field_write_supported", count,
+        )
+
     def _batch_body(self, commands):
         commands = [
             command if isinstance(command, (pb.Command, WrappedHashField)) else command.legacy_command()
@@ -1014,6 +1059,9 @@ class _DirectHttpCommands(TemporalStoreClient):
             shard_id=self.shard_id, fields=first.fields, timestamp_field=first.timestamp_field,
             ttl_ms=first.ttl_ms, rows=[command.row for command in commands],
         ).SerializeToString()
+        return self._send_timestamp_body(body, count, interleaved=interleaved)
+
+    def _send_timestamp_body(self, body, count, *, interleaved):
         if interleaved and self._interleaved_conditional_write_supported is not False:
             outcome = self._write_outcome(
                 "/batch_hash_timestamp_set_interleaved_protobuf", body, pb.BatchConditionalOutcome,
