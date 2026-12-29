@@ -200,6 +200,7 @@ class TableFeastClientTest(unittest.TestCase):
         from google.protobuf.timestamp_pb2 import Timestamp
         from google.protobuf.wrappers_pb2 import BytesValue
         from feast_temporalstore_command import _wire
+        from feast_temporalstore_command.client import TemporalStoreCommandError
         from feast_temporalstore_command.table_client import DirectHttpFeastClient
 
         pb = temporalstore_sdk.commands
@@ -212,7 +213,7 @@ class TableFeastClientTest(unittest.TestCase):
         encoded = [timestamp.SerializeToString(), value.SerializeToString()]
         for conditional in (False, True):
             if conditional:
-                path = "/batch_hash_timestamp_set_interleaved_protobuf"
+                paths = ["/batch_hash_timestamp_set_interleaved_protobuf", "/batch_hash_timestamp_set_protobuf"]
                 encoder = "encode_timestamp_rows_request"
                 response = pb.BatchConditionalOutcome(status=pb.Status(ok=True), applied=1)
                 expected = pb.HashBatchTimestampRequest(
@@ -221,23 +222,32 @@ class TableFeastClientTest(unittest.TestCase):
                                                   timestamp_nanos=20, values=encoded)],
                 )
             else:
-                path = "/batch_hash_multi_set_protobuf"
+                paths = ["/batch_hash_multi_set_protobuf"]
                 encoder = "encode_set_rows_request"
                 response = pb.BatchWriteOutcome(status=pb.Status(ok=True), applied=1)
                 expected = pb.HashBatchSetRequest(
                     shard_id=7, fields=fields, ttl_ms=0,
                     rows=[pb.HashBatchSetRow(key="driver", values=encoded)],
                 )
+            posted = []
+
+            def reply(path, body, content_type):
+                posted.append((path, len(body), b"".join(body), content_type))
+                if path == "/batch_hash_timestamp_set_interleaved_protobuf":
+                    raise TemporalStoreCommandError("http_404", "older node")
+                return response.SerializeToString()
+
             with self.subTest(conditional=conditional), patch.object(
                 _wire, encoder, wraps=getattr(_wire, encoder),
             ) as encode, patch.object(
-                client._table, "_request_encoded", return_value=response.SerializeToString(),
-            ) as post:
+                client._table, "_request_encoded", side_effect=reply,
+            ):
                 self.assertEqual(client.write_latest_projection(
                     fields, {"driver": timestamp}, rows, conditional=conditional, ttl_ms=0, interleaved=True,
                 ), 0)
                 encode.assert_called_once()
-                post.assert_called_once_with(path, expected.SerializeToString(), "application/x-protobuf")
+                wire = expected.SerializeToString()
+                self.assertEqual(posted, [(path, len(wire), wire, "application/x-protobuf") for path in paths])
 
     def test_client_selects_transport_and_respects_explicit_ports(self):
         from feast_temporalstore_command.online_store import (
