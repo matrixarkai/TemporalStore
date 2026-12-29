@@ -601,28 +601,37 @@ pub(super) fn capture_live_listing_for(
     shard: &ShardState,
     buckets: &BTreeSet<u32>,
 ) -> LiveListing {
+    let nodes = buckets.iter().filter_map(|bucket| {
+        shard.bucket_index.bucket_map.get(bucket).map(|node| (bucket, node))
+    });
+    capture_live_listing_from_nodes(shard, buckets, nodes)
+}
+
+/// List the selected nodes already captured under the current shard read guard.
+pub(super) fn capture_live_listing_from_nodes<'a>(
+    shard: &ShardState,
+    buckets: &BTreeSet<u32>,
+    nodes: impl Iterator<Item = (&'a u32, &'a super::state::BucketNode)> + Clone,
+) -> LiveListing {
     let mut entries = Vec::new();
     let selected: Vec<_> = buckets.iter().copied().collect();
     super::storage_bucket_internals::visit_selected_bucket_nodes_live_block_entries(
         shard,
-        buckets.iter().filter_map(|bucket| shard.bucket_index.bucket_map.get(bucket).map(|node| (bucket, node))),
+        nodes.clone(),
         &selected,
         |entry| entries.push(entry),
     );
     LiveListing {
         entries,
         facts: BucketNodeFacts {
-            nodes: buckets
-                .iter()
-                .filter_map(|routing_bucket| {
-                    shard.bucket_index.bucket_map.get(routing_bucket).map(|bucket| {
-                        (
-                            *routing_bucket,
-                            bucket.dirty(),
-                            bucket.object_index.object_count() as u64,
-                            bucket.dirty_generation,
-                        )
-                    })
+            nodes: nodes
+                .map(|(routing_bucket, bucket)| {
+                    (
+                        *routing_bucket,
+                        bucket.dirty(),
+                        bucket.object_index.object_count() as u64,
+                        bucket.dirty_generation,
+                    )
                 })
                 .collect(),
             dirty_object_counts: buckets

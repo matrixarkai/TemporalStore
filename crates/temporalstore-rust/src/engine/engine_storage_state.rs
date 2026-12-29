@@ -1990,7 +1990,7 @@ impl<'a> BlockKeysByPosition<'a> {
         sets: &'a super::recorded_map::RecordedMap<S>,
         zsets: &'a super::recorded_map::RecordedMap<Z>,
         lists: &'a super::recorded_map::RecordedMap<L>,
-        keys: impl IntoIterator<Item = &'k str>,
+        keys: impl Iterator<Item = &'k str> + Clone,
     ) -> Self
     where
         H: super::recorded_map::RecordedKind,
@@ -1998,10 +1998,8 @@ impl<'a> BlockKeysByPosition<'a> {
         Z: super::recorded_map::RecordedKind,
         L: super::recorded_map::RecordedKind,
     {
-        // Walked twice -- once by the keyed whole-index inversion, once for the rows -- so the keys
-        // are held; there are as many as the command touched and no more.
-        let keys: Vec<&'k str> = keys.into_iter().collect();
-        let mut inversion = Self::from_parts_for_keys(objects, lookup, keys.iter().copied());
+        // Each caller borrows the keys. Replay the iterator for the second pass.
+        let mut inversion = Self::from_parts_for_keys(objects, lookup, keys.clone());
         for key in keys {
             if let Some((object_key, refs)) = hashes.refs_with_key(key) {
                 inversion.file_identity(H::KIND, object_key, refs);

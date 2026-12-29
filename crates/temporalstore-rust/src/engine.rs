@@ -6314,6 +6314,13 @@ pub(super) const CARRIED_CONTAINER_FIELDS: [&str; 4] =
 /// Every element of each of `keys` that is a container: what a dump record carries so the load's
 /// fold restores the element rows of the keys it dumped.
 fn every_container_element_of(shard: &ShardState, keys: &[impl AsRef<str>]) -> Vec<TouchedContainerElement> {
+    if shard.bucket_index.hashes.is_empty()
+        && shard.bucket_index.sets.is_empty()
+        && shard.bucket_index.zsets.is_empty()
+        && shard.bucket_index.lists.is_empty()
+    {
+        return Vec::new();
+    }
     let mut elements = Vec::new();
     for key in keys {
         let key = key.as_ref();
@@ -8913,7 +8920,7 @@ fn mark_bucket_index_object_deleted_with_identity_batch(
             &shard.bucket_index.sets,
             &shard.bucket_index.zsets,
             &shard.bucket_index.lists,
-                [key],
+                std::iter::once(key),
             )
         });
     // THE OBJECT'S OWN REFS NAME ITS OWN BLOCKS. With the lookup retained, the handles of this key's
