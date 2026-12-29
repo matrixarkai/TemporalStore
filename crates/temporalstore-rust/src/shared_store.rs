@@ -2383,6 +2383,10 @@ where
                 what: format!("checkpoint manifest {} records none", manifest.checkpoint_id),
             }
         })?;
+        // Check before any local writes. Staging itself appends physical
+        // metadata and owned descriptors to the destination Index.
+        engine.refuse_an_install_over_an_index_log(manifest.shard_id)?;
+        let mut staged = std::collections::BTreeSet::new();
         let transfer_owners = manifest.block_slabs.iter()
             .map(|slab| slab_owner_from_transfer_key(slab.block_slab_id, &slab.key))
             .collect::<Result<Vec<_>, _>>()?;
@@ -2426,13 +2430,22 @@ where
                 block_store.stage_transferred_slab(
                     u64::from(destination), bytes, owner, &mut retained, true,
                 )?;
+                staged.insert(u64::from(destination));
                 continue;
             }
+            staged.insert(slab.block_slab_id);
             block_store.stage_transferred_slab(
                 slab.block_slab_id, &bytes, owner, &mut retained, false,
             )?;
         }
-        engine.install_index_bytes(manifest.shard_id, index, routing_range)?;
+        let log = engine.index_log_store();
+        let last = log.stats(manifest.shard_id).last_sequence;
+        if last != 0 && log.only_staged_slabs(manifest.shard_id, last, &staged)
+            .map_err(std::io::Error::other)? {
+            engine.write_installed_index_bytes(manifest.shard_id, index, routing_range)?;
+        } else {
+            engine.install_index_bytes(manifest.shard_id, index, routing_range)?;
+        }
         Ok(())
     }
 

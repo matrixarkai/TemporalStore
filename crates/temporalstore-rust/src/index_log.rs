@@ -3228,6 +3228,45 @@ impl LocalIndexLogStore {
         index_log_path(&self.root.path, shard)
     }
 
+    /// Snapshot staging can commit physical bindings before installing the
+    /// base. Require an uninterrupted history consisting solely of those
+    /// records. A prior shard catalog, replay frontier or model edit fences
+    /// the install, even when followed by a physical record.
+    pub(crate) fn only_physical_staging(&self, shard: ShardId, last: u64) -> Result<bool, IndexLogError> {
+        self.only_staged_slabs(shard, last, &std::collections::BTreeSet::new())
+    }
+
+    /// A checkpoint importer that checked the destination before staging can
+    /// also name the exact owned slab IDs it has just transferred.
+    pub(crate) fn only_staged_slabs(
+        &self, shard: ShardId, last: u64, staged: &std::collections::BTreeSet<u64>,
+    ) -> Result<bool, IndexLogError> {
+        let mut seen = 0u64;
+        let mut clean = true;
+        self.for_each_delta_record(shard, 0, |record| {
+            seen += 1;
+            clean &= record.sequence == seen
+                && record.shard_id == shard
+                && record.applied_wal_sequence.is_none()
+                && record.items.is_empty()
+                && record.key_states.is_empty()
+                && record.relocated_from.is_empty()
+                && record.relocated_elements.is_empty()
+                && record.upsert.legacy_upsert() == Some(false)
+                && record.meta.is_some_and(|meta| {
+                    let physical = !meta.physical_namespace.is_empty()
+                        && meta.slabs.is_empty() && meta.slab_version == 0;
+                    let transferred = !meta.slabs.is_empty() && meta.slabs.iter().all(|row|
+                        row.owner_shard_id == Some(shard) && staged.contains(&row.block_slab_id));
+                    (physical || transferred)
+                        && meta.start_wal_sequence == 0
+                        && meta.dumped_wal_sequence == 0
+                        && meta.dumped_index_sequence == 0
+                });
+        })?;
+        Ok(clean && seen == last && seen != 0)
+    }
+
     /// Called before admitting writers. No separate physical journal or cursor.
     pub(crate) fn physical_namespace(&self, shard: ShardId) -> Result<Option<Vec<u8>>, IndexLogError> {
         let slot = self.meta_slot(shard);
