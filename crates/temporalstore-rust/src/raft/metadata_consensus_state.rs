@@ -14,10 +14,10 @@ use openraft::type_config::alias::{SnapshotMetaOf, SnapshotOf, StoredMembershipO
 use openraft::{EntryPayload, RaftSnapshotBuilder};
 use openraft_legacy::network_v1::SnapshotReceiverFactory;
 use rocksdb::WriteBatch;
-use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use super::metadata_consensus_log::{LogId, MetaConsensusLog, MetaConsensusTypes};
+use super::metadata_consensus_wire as wire;
 use super::{InitialShardAssignment, MetaSnapshot, MetaState, ShardId, SingleNodeMeta, Status};
 
 const META: &[u8] = b"snapshot-meta";
@@ -27,10 +27,20 @@ type Meta = SnapshotMetaOf<MetaConsensusTypes>;
 type Membership = StoredMembershipOf<MetaConsensusTypes>;
 type MetadataSnapshot = SnapshotOf<MetaConsensusTypes, Cursor<Vec<u8>>>;
 
-#[derive(Serialize, Deserialize)]
 struct SnapshotState {
     routes: MetaState,
     metadata: MetaSnapshot,
+}
+
+impl SnapshotState {
+    fn encode(&self) -> Vec<u8> {
+        wire::encode_snapshot_state(&self.routes, &self.metadata)
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, StoreError> {
+        let (routes, metadata) = wire::decode_snapshot_state(bytes)?;
+        Ok(Self { routes, metadata })
+    }
 }
 
 #[derive(Default)]
@@ -56,7 +66,7 @@ impl MetaConsensusState {
                 &view,
                 &mut state,
                 &snapshot.meta,
-                decode(snapshot.snapshot.get_ref())?,
+                SnapshotState::decode(snapshot.snapshot.get_ref())?,
             )?;
         }
         Ok(Self {
@@ -89,18 +99,10 @@ impl MetaConsensusState {
 
     async fn save_snapshot(&self, meta: &Meta, bytes: &[u8]) -> Result<(), StoreError> {
         let mut batch = WriteBatch::default();
-        batch.put(META, encode(meta)?);
+        batch.put(META, wire::encode_snapshot_meta(meta));
         batch.put(DATA, bytes);
         self.log.write(batch).await
     }
-}
-
-fn encode(value: &impl Serialize) -> Result<Vec<u8>, StoreError> {
-    serde_json::to_vec(value).map_err(io::Error::other)
-}
-
-fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, StoreError> {
-    serde_json::from_slice(bytes).map_err(io::Error::other)
 }
 
 fn read_snapshot(log: &MetaConsensusLog) -> Result<Option<MetadataSnapshot>, StoreError> {
@@ -109,7 +111,7 @@ fn read_snapshot(log: &MetaConsensusLog) -> Result<Option<MetadataSnapshot>, Sto
     match (read(META)?, read(DATA)?) {
         (None, None) => Ok(None),
         (Some(meta), Some(bytes)) => Ok(Some(Snapshot {
-            meta: decode(&meta)?,
+            meta: wire::decode_snapshot_meta(&meta)?,
             snapshot: Cursor::new(bytes),
         })),
         _ => Err(snapshot_error("metadata snapshot record is incomplete")),
@@ -145,10 +147,11 @@ impl RaftSnapshotBuilder<MetaConsensusTypes> for MetaConsensusState {
             last_log_id: state.last_applied,
             last_membership: state.membership.clone(),
         };
-        let bytes = encode(&SnapshotState {
+        let bytes = SnapshotState {
             routes: state.routes.clone(),
             metadata: self.view.export_snapshot(),
-        })?;
+        }
+        .encode();
         self.save_snapshot(&meta, &bytes).await?;
         Ok(Snapshot {
             meta,
@@ -203,7 +206,7 @@ impl RaftStateMachine<MetaConsensusTypes> for MetaConsensusState {
     ) -> Result<(), StoreError> {
         let mut state = self.state.lock().await;
         let bytes = snapshot.into_inner();
-        let payload: SnapshotState = decode(&bytes)?;
+        let payload = SnapshotState::decode(&bytes)?;
         let status = SingleNodeMeta::default()
             .apply_install_snapshot(payload.metadata.clone())
             .status;

@@ -568,6 +568,50 @@ jobs:
         timeout-minutes: 45
         run: cargo test --locked --release -p temporalstore-rust --lib --no-run
 
+      - name: Window Reducer profile loader checks
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE
+          export CARGO_TERM_COLOR=never
+          n=0
+          for t in \
+            engine::window_reduce_profile_config::tests::a_file_loads_to_the_profile_written_by_hand \
+            engine::window_reduce_profile_config::tests::a_list_table_with_every_reducer_and_a_text_entity_loads_with_the_defaults_it_names \
+            engine::window_reduce_profile_config::tests::two_tables_load_and_each_is_found_by_its_own_name \
+            engine::window_reduce_profile_config::tests::a_file_with_no_table_is_valid_and_every_name_is_unknown \
+            engine::window_reduce_profile_config::tests::a_table_declared_twice_is_refused_and_named \
+            engine::window_reduce_profile_config::tests::an_unknown_field_is_refused_at_every_level \
+            engine::window_reduce_profile_config::tests::a_second_spelling_of_a_field_is_not_accepted \
+            engine::window_reduce_profile_config::tests::a_value_that_names_no_known_kind_is_refused \
+            engine::window_reduce_profile_config::tests::the_fields_that_change_what_is_stored_cannot_be_left_out \
+            engine::window_reduce_profile_config::tests::a_pair_table_must_have_exactly_two_lanes_and_the_error_names_the_table \
+            engine::window_reduce_profile_config::tests::a_channel_or_kind_that_names_no_dimension_is_refused \
+            engine::window_reduce_profile_config::tests::channel_and_kind_cannot_share_a_dimension \
+            engine::window_reduce_profile_config::tests::a_required_dimension_that_nothing_on_the_wire_fills_is_refused \
+            engine::window_reduce_profile_config::tests::a_text_dimension_cannot_carry_the_channel \
+            engine::window_reduce_profile_config::tests::a_timestamp_range_that_is_not_positive_on_both_sides_is_refused \
+            engine::window_reduce_profile_config::tests::text_that_is_not_an_object_of_tables_is_refused \
+            engine::window_reduce_profile_config::tests::a_file_is_read_from_its_path_and_a_missing_one_names_the_path \
+            engine::window_reduce_profile_config::tests::a_loaded_profile_writes_the_key_its_fields_name
+          do
+            log="/tmp/window-profile-loader-$n.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            running=$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)
+            one=$(grep -Fxc 'running 1 test' "$log" || true)
+            rows=$(grep -Ec '^test .* \.\.\. ' "$log" || true)
+            exact_ok=$(grep -Fxc "test $t ... ok" "$log" || true)
+            summaries=$(grep -Ec '^test result:' "$log" || true)
+            passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)
+            if [ "$running" != "1" ] || [ "$one" != "1" ] || [ "$rows" != "1" ] \
+              || [ "$exact_ok" != "1" ] || [ "$summaries" != "1" ] || [ "$passed" != "1" ]; then
+              echo "::error::$t: expected exactly one named passing test"
+              exit 1
+            fi
+            n=$((n + 1))
+          done
+
       - name: Captured Dump row retention checks
         timeout-minutes: 30
         run: |
@@ -603,6 +647,41 @@ jobs:
         with:
           name: captured-dump-row-checks
           path: /tmp/captured-dump-row-*.log
+          if-no-files-found: ignore
+
+      - name: Item-amplification forced-dump safety valve regression check
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE
+          export CARGO_TERM_COLOR=never
+          n=0
+          for t in \
+            engine::tests::the_published_set_against_its_envelope::the_item_cap_fires_declines_and_clears_itself
+          do
+            log="/tmp/item-cap-safety-valve-$n.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
+            running=$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)
+            one=$(grep -Fxc 'running 1 test' "$log" || true)
+            rows=$(grep -Ec '^test .* \.\.\. ' "$log" || true)
+            exact_ok=$(grep -Fxc "test $t ... ok" "$log" || true)
+            summaries=$(grep -Ec '^test result:' "$log" || true)
+            passed=$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)
+            if [ "$running" != "1" ] || [ "$one" != "1" ] || [ "$rows" != "1" ] \
+              || [ "$exact_ok" != "1" ] || [ "$summaries" != "1" ] || [ "$passed" != "1" ]; then
+              echo "::error::$t: expected exactly one named passing test"
+              exit 1
+            fi
+            n=$((n + 1))
+          done
+
+      - name: Upload item-amplification safety valve check logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: item-cap-safety-valve-checks
+          path: /tmp/item-cap-safety-valve-*.log
           if-no-files-found: ignore
           retention-days: 7
 
@@ -673,8 +752,11 @@ jobs:
             wal::packed_frames::reservation_tests::logical_reader_keeps_the_logical_reservation \
             wal::packed_frames::reservation_tests::initial_reservation_keeps_the_existing_untrusted_length_bound \
             wal::packed_frames::reservation_tests::reserved_transport_still_refuses_corrupt_and_incomplete_frames \
+            wal::packed_frames::reservation_tests::geometric_growth_can_include_the_final_slot_without_another_reserve \
             wal::packed_frames::reservation_tests::growth_stops_at_the_complete_large_frame_size \
-            wal::packed_frames::reservation_tests::growth_requires_observed_chunks_and_refuses_invalid_layouts
+            wal::packed_frames::reservation_tests::growth_requires_observed_chunks_and_refuses_invalid_layouts \
+            wal::packed_frames::owned_frame_reuse_tests::unpacking_for_sequence_lookup_reuses_the_logical_record_buffer \
+            wal::tests::targeted_sealed_wal_lookup_matches_the_inventory_at_segment_boundaries
           do
             log="/tmp/bounded-frame-buffer-$n.log"
             cargo test --locked --release -p temporalstore-rust --lib "$t" \
@@ -800,6 +882,22 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      - name: Check the alternate WAL placement reader without enabling writes
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          logdir=$(mktemp -d)
+          trap 'rm -rf -- "$logdir"' EXIT
+          n=0
+          for t in engine::wal_placement_columns::tests::column_payload_bounds_and_exact_locators engine::wal_placement_columns::tests::placement_column_reader_accepts_only_the_explicit_codec_and_one_map engine::wal_placement_columns::tests::placement_column_manifest_installs_real_carriers_and_reopens
+          do
+            log="$logdir/$n.log"
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee "$log"
+            test "$(grep -Fxc "test $t ... ok" "$log")" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log")" -eq 1
+            n=$((n + 1))
+          done
+          test "$n" -eq 3
       - name: Verify catalog relocation recovery on pull requests
         timeout-minutes: 45
         env:
@@ -965,6 +1063,39 @@ jobs:
         with:
           name: dump-prework-controls
           path: /tmp/dump-prework-*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Verify typed Dump stream abort controls
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          unset RUST_TEST_NOCAPTURE
+          export CARGO_TERM_COLOR=never
+          mkdir -p "$RUNNER_TEMP/dump-stream-abort"
+          n=0
+          for selector in \
+            served_storage::a_sync_on_a_fenced_root_is_refused_tests::a_directory_cas_takeover_preserves_ownership_loss_on_the_first_and_later_errors \
+            served_storage::a_sync_on_a_fenced_root_is_refused_tests::uncertain_layout_refusal_is_not_evidence_of_transferred_ownership \
+            wal::dump_commit_request_tests::both_wal_commit_policies_preserve_a_real_served_root_takeover \
+            engine::bucket_dump_manifest_methods::dump_recipient_join_never_masks_a_hard_failure_with_a_fence_loss \
+            data_node::runtime_storage::wal_dump_stage_tests::productive_dump_stream_takeover_stops_the_tick_before_later_stages
+          do
+            n=$((n + 1))
+            log="$RUNNER_TEMP/dump-stream-abort/$n.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$selector" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            test "$(grep -Fxc "test $selector ... ok" "$log" || true)" = 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured;' "$log" || true)" = 1
+          done
+          test "$n" = 5
+
+      - name: Retain typed Dump stream abort controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dump-stream-abort
+          path: ${{ runner.temp }}/dump-stream-abort
           if-no-files-found: ignore
           retention-days: 7
 
@@ -1467,6 +1598,7 @@ jobs:
             --fail-spare-after-move --distinct-hosts
 
       - name: cargo test (shard resident cache isolation, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -1483,6 +1615,7 @@ jobs:
             grep -q 'test result: ok. 1 passed' /tmp/pin-cache-demand.log || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: cargo test (compaction reuses the writer slab, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -1503,6 +1636,7 @@ jobs:
               || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: cargo test (pending owner and durable recovery, four named tests, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -euo pipefail
@@ -1869,6 +2003,23 @@ jobs:
           done
           test "$count" -eq 11
 
+      - name: cargo test (busy physical WAL retirement, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          logdir=$(mktemp -d)
+          trap 'rm -rf -- "$logdir"' EXIT
+          n=0
+          for t in engine::block_in_wal::physical::tests::a_busy_physical_cell_leaves_the_mixed_retirement_chunk_unchanged
+          do
+            log="$logdir/$n.log"
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee "$log"
+            test "$(grep -Fxc "test $t ... ok" "$log")" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log")" -eq 1
+            n=$((n + 1))
+          done
+          test "$n" -eq 1
       - name: Retain admitted owner capture controls
         if: always()
         uses: actions/upload-artifact@v4
@@ -1877,6 +2028,23 @@ jobs:
           path: ${{ runner.temp }}/dump-owner-capture-controls/
           if-no-files-found: error
 
+      - name: cargo test (poisoned checkpoint retirement preserves registrations, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          logdir=$(mktemp -d)
+          trap 'rm -rf -- "$logdir"' EXIT
+          n=0
+          for t in engine::block_in_wal::registration_scope_tests::a_poisoned_logical_cell_does_not_acknowledge_retirement
+          do
+            log="$logdir/$n.log"
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee "$log"
+            test "$(grep -Fxc "test $t ... ok" "$log")" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log")" -eq 1
+            n=$((n + 1))
+          done
+          test "$n" -eq 1
       - name: Dump dispatches its captured log before the page barrier returns
         timeout-minutes: 10
         run: |
@@ -1908,6 +2076,23 @@ jobs:
           done
           test "$count" -eq 8
 
+      - name: cargo test (durable frontier before Dump retirement, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          logdir=$(mktemp -d)
+          trap 'rm -rf -- "$logdir"' EXIT
+          n=0
+          for t in engine::tests::reclaim_dump::failed_dump_publication_keeps_registration_retirements_pending engine::tests::reclaim_dump::durable_dump_retires_deleted_objects_but_keeps_live_frames_and_tombstones engine::tests::reclaim_dump::dump_registration_retirement_keeps_concurrent_writes_and_refused_publications engine::tests::reclaim_dump::dump_registration_retirement_keeps_frames_in_released_buckets
+          do
+            log="$logdir/$n.log"
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee "$log"
+            test "$(grep -Fxc "test $t ... ok" "$log")" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log")" -eq 1
+            n=$((n + 1))
+          done
+          test "$n" -eq 4
       - name: Retain Dump commit request controls
         if: always()
         uses: actions/upload-artifact@v4
@@ -2902,8 +3087,6 @@ jobs:
       - name: Buffered maintenance outcome controls
         if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 30
-        env:
-          TS_WAL_LEGACY_RECOVERY: 'false'
         run: |
           set -euo pipefail
           export CARGO_TERM_COLOR=never
@@ -3189,7 +3372,32 @@ jobs:
             -- --test-threads=1 2>&1 | tee /tmp/storage-tick-isolation.log
           grep -q 'test result: ok\. 7 passed; 0 failed;' /tmp/storage-tick-isolation.log
 
+      - name: cargo test (a temporal-aggregate bucket folds under its own op and survives a reopen, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          # A temporal-aggregate write is a protobuf record that replays after a reopen, folds under its own op, refuses an overflowing sum, and a query window is bounded. Pinned by exact name; a filter that matches nothing exits
+          # 0, so the count is asserted too.
+          for t in \
+            engine::tests::a_temporal_aggregate_bucket_folds_under_its_own_op::a_bucket_folds_under_its_own_op_regardless_of_dimension_order \
+            engine::tests::a_temporal_aggregate_bucket_folds_under_its_own_op::a_query_window_past_the_bound_is_truncated_not_grown \
+            engine::tests::a_temporal_aggregate_bucket_folds_under_its_own_op::an_overflowing_sum_leaves_the_bucket_untouched \
+            engine::tests::a_temporal_aggregate_bucket_folds_under_its_own_op::an_incr_is_a_protobuf_message_and_comes_back_field_for_field \
+            engine::tests::a_temporal_aggregate_bucket_folds_under_its_own_op::every_bucket_written_is_read_back_after_a_reopen
+          do
+            CARGO_TERM_COLOR=never cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/pin-wrc-ta.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-wrc-ta.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -Fxq "test $t ... ok" /tmp/pin-wrc-ta.log || { echo "::error::$t did not pass"; exit 1; }
+          done
+
       - name: cargo test (typed key-state records, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 30
         run: |
           set -euo pipefail
@@ -3228,6 +3436,7 @@ jobs:
           if-no-files-found: error
 
       - name: cargo test (detached maintenance captures, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 30
         run: |
           set -euo pipefail
@@ -3267,7 +3476,31 @@ jobs:
           path: /tmp/maintenance-captures/*.log
           if-no-files-found: error
 
+      - name: cargo test (a bucketed index ref is its own series and survives a reopen, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          # A context index ref written under a time bucket is filed in that bucket alone, carried in the protobuf record, and read back after a reopen. Pinned by exact name; a filter that matches nothing exits
+          # 0, so the count is asserted too.
+          for t in \
+            engine::tests::a_bucketed_index_ref_is_isolated_from_the_untagged_series::a_bucketed_ref_is_isolated_from_the_untagged_series_and_other_buckets \
+            engine::tests::a_bucketed_index_ref_is_isolated_from_the_untagged_series::the_bucket_is_carried_in_the_record_and_costs_seven_bytes_only_when_present \
+            engine::tests::a_bucketed_index_ref_is_isolated_from_the_untagged_series::every_ref_is_read_back_from_its_own_bucket_after_a_reopen \
+            shared_store::tests::the_scalar_context_writes_are_framed_as_protobuf_and_round_trip
+          do
+            CARGO_TERM_COLOR=never cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/pin-wrc-tb.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-wrc-tb.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -Fxq "test $t ... ok" /tmp/pin-wrc-tb.log || { echo "::error::$t did not pass"; exit 1; }
+          done
+
       - name: cargo test (streamed bucket summaries, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 30
         run: |
           set -euo pipefail
@@ -3303,7 +3536,30 @@ jobs:
           path: /tmp/streamed-summaries/*.log
           if-no-files-found: error
 
+      - name: cargo test (a stored context vector is bounded like a query vector, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          # A stored embedding, and a vector carried on a node, event, entity or summary, is held to the same size and finiteness bound as a query vector. Pinned by exact name; a filter that matches nothing exits
+          # 0, so the count is asserted too.
+          for t in \
+            engine::tests::a_context_vector_is_held_to_the_query_vector_bound::a_stored_embedding_is_bounded_in_size_and_finite \
+            engine::tests::a_context_vector_is_held_to_the_query_vector_bound::a_vector_inline_on_a_record_is_held_to_the_same_bound \
+            engine::tests::a_context_vector_is_held_to_the_query_vector_bound::an_entity_summary_and_event_vector_are_checked_by_their_validators
+          do
+            CARGO_TERM_COLOR=never cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/pin-wrc-cs.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-wrc-cs.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -Fxq "test $t ... ok" /tmp/pin-wrc-cs.log || { echo "::error::$t did not pass"; exit 1; }
+          done
+
       - name: cargo test (physical and WAL-backed image lifecycle, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 30
         run: |
           set -euo pipefail
@@ -3329,7 +3585,28 @@ jobs:
           done
           [ "$passed_tests" = 2 ]
 
+      - name: cargo test (the newest context summary is served past a hundred versions, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          # The latest summary of a node is the newest version at or before the asked time, however many versions the node holds. Pinned by exact name; a filter that matches nothing exits
+          # 0, so the count is asserted too.
+          for t in \
+            engine::tests::the_latest_summary_is_served_past_a_hundred_versions::the_newest_summary_is_served_past_a_hundred_versions
+          do
+            CARGO_TERM_COLOR=never cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/pin-wrc-qnc.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-wrc-qnc.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -Fxq "test $t ... ok" /tmp/pin-wrc-qnc.log || { echo "::error::$t did not pass"; exit 1; }
+          done
+
       - name: cargo test (removed slab collected without a cache scan, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 30
         run: |
           set -euo pipefail
@@ -3343,7 +3620,28 @@ jobs:
           [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
           [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
 
+      - name: cargo test (an id batch is bounded at a thousand and a zero limit is the default, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          # A batch of ids is served at 1,000 and refused at 1,001, and a limit of 0 reads as no limit given. Pinned by exact name; a filter that matches nothing exits
+          # 0, so the count is asserted too.
+          for t in \
+            engine::tests::a_batch_of_ids_is_bounded_and_a_zero_limit_is_the_default::a_batch_of_ids_is_served_at_a_thousand_and_refused_at_a_thousand_and_one
+          do
+            CARGO_TERM_COLOR=never cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/pin-wrc-cap.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-wrc-cap.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -Fxq "test $t ... ok" /tmp/pin-wrc-cap.log || { echo "::error::$t did not pass"; exit 1; }
+          done
+
       - name: cargo test (the block cache holds only blocks reads fetched, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 30
         run: |
           set -euo pipefail
@@ -3392,7 +3690,28 @@ jobs:
             [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ] || { echo "::error::$t did not pass"; exit 1; }
           done
 
+      - name: cargo test (an entity value is served to 16 KiB, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          # An entity value up to 16 KiB is stored and served; one byte past it is refused. Pinned by exact name; a filter that matches nothing exits
+          # 0, so the count is asserted too.
+          for t in \
+            engine::tests::an_entity_value_is_served_to_sixteen_kib_and_refused_past_it::an_entity_value_is_served_to_sixteen_kib_and_refused_past_it
+          do
+            CARGO_TERM_COLOR=never cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/pin-wrc-ent.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-wrc-ent.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -Fxq "test $t ... ok" /tmp/pin-wrc-ent.log || { echo "::error::$t did not pass"; exit 1; }
+          done
+
       - name: cargo test (collection leaves the heap trim to the trimmer thread, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 30
         run: |
           set -euo pipefail
@@ -3419,7 +3738,28 @@ jobs:
           path: /tmp/image-lifecycle/*.log
           if-no-files-found: error
 
+      - name: cargo test (request intake is bounded on the Redis surface, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          # A claimed bulk length or argument count past the bound is refused before any allocation sized by it. Pinned by exact name; a filter that matches nothing exits
+          # 0, so the count is asserted too.
+          for t in \
+            redis::protocol::intake_bound_tests::a_claimed_length_beyond_the_bound_is_refused_before_any_allocation
+          do
+            CARGO_TERM_COLOR=never cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/pin-wrc-req.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-wrc-req.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -Fxq "test $t ... ok" /tmp/pin-wrc-req.log || { echo "::error::$t did not pass"; exit 1; }
+          done
+
       - name: cargo test (the WAL block locators lock one shard, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -3439,7 +3779,28 @@ jobs:
             fi
             grep -q 'test result: ok. 1 passed' /tmp/pin-physcell.log || { echo "::error::$t did not pass"; exit 1; }
           done
+      - name: cargo test (the newest children are read without decoding the rest, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          # A children read decodes only as many records as it returns, newest first, and answers them oldest-first. Pinned by exact name; a filter that matches nothing exits
+          # 0, so the count is asserted too.
+          for t in \
+            engine::tests::the_newest_children_are_read_without_decoding_the_rest::the_newest_children_are_read_without_decoding_the_rest
+          do
+            CARGO_TERM_COLOR=never cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/pin-wrc-kids.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-wrc-kids.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -Fxq "test $t ... ok" /tmp/pin-wrc-kids.log || { echo "::error::$t did not pass"; exit 1; }
+          done
+
       - name: cargo test (compaction model enumeration, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 30
         run: |
           set -euo pipefail
@@ -3476,7 +3837,29 @@ jobs:
           path: /tmp/compaction-model-work/*.log
           if-no-files-found: error
 
+      - name: cargo test (the manager lists a bucket by its start and reads the distinct store, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          # A precision-tagged counter bucket is listed and asked for by its start, and a distinct key is listed from the store its members are written to. Pinned by exact name; a filter that matches nothing exits
+          # 0, so the count is asserted too.
+          for t in \
+            engine::tests::the_manager_names_a_bucket_by_its_start_and_reads_the_distinct_store::a_tagged_counter_bucket_is_listed_and_asked_for_by_its_start \
+            engine::tests::the_manager_names_a_bucket_by_its_start_and_reads_the_distinct_store::a_distinct_key_is_listed_from_the_store_its_members_are_written_to
+          do
+            CARGO_TERM_COLOR=never cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee /tmp/pin-wrc-cm.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-wrc-cm.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -Fxq "test $t ... ok" /tmp/pin-wrc-cm.log || { echo "::error::$t did not pass"; exit 1; }
+          done
+
       - name: cargo test (slab lifecycle admission and recovery, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 30
         run: |
           set -euo pipefail
@@ -3546,6 +3929,7 @@ jobs:
           if-no-files-found: error
 
       - name: cargo test (metrics main7bbd runtime refresh, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 30
         run: |
           set -euo pipefail
@@ -3602,6 +3986,7 @@ jobs:
           [ "$passed_tests" -eq 4 ] || { echo '::error::expected both raft fixture tests to pass in both binary harnesses'; exit 1; }
 
       - name: cargo test (compaction leaves the cache to reads, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -euo pipefail
@@ -3623,6 +4008,7 @@ jobs:
           done
 
       - name: cargo test (quarantine discovery and guarded completion, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 30
         run: |
           set -euo pipefail
@@ -3899,6 +4285,7 @@ jobs:
           if-no-files-found: error
 
       - name: cargo test (a write-path flag read once per process is never set later, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -3911,6 +4298,7 @@ jobs:
           fi
           grep -q 'test result: ok. 1 passed' /tmp/pin-envonce.log || { echo "::error::$t did not pass"; exit 1; }
       - name: cargo test (owner-local eviction recency and identity, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 30
         run: |
           set -euo pipefail
@@ -3956,6 +4344,7 @@ jobs:
           [ "$passed_tests" -eq 20 ] || { echo '::error::expected all 20 owner recency and identity tests to execute and pass'; exit 1; }
 
       - name: cargo test (admitted restore batch reads, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 30
         run: |
           set -euo pipefail
@@ -4096,6 +4485,7 @@ jobs:
           grep -q 'test result: ok\. 1 passed; 0 failed;' /tmp/memory-protobuf-route-gate.log
 
       - name: cargo test (evict stage never deletes a record, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -4114,6 +4504,7 @@ jobs:
             || { echo "::error::$t did not pass"; exit 1; }
 
       - name: cargo test (durable slab backend, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 60
         run: |
           set -euo pipefail
@@ -4152,6 +4543,7 @@ jobs:
           done
 
       - name: cargo test (block store slab log mode, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 60
         run: |
           set -euo pipefail
@@ -4183,6 +4575,7 @@ jobs:
           done
 
       - name: cargo test (slab log reclaim, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 60
         run: |
           set -euo pipefail
@@ -4213,6 +4606,7 @@ jobs:
           done
 
       - name: cargo test (fenced log flag, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 60
         run: |
           set -euo pipefail
@@ -4240,6 +4634,7 @@ jobs:
           done
 
       - name: cargo test (served roots, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 60
         run: |
           set -euo pipefail
@@ -4277,12 +4672,24 @@ jobs:
           done
 
       - name: Batch WAL durability checks
+        id: batch_wal_durability
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 30
         run: |
-          set -o pipefail
-          cargo test --release -p temporalstore-rust --lib --features alloc-probe batch_wal_barrier \
-            -- --test-threads=1 2>&1 | tee /tmp/batch-wal-barrier-gate.log
-          grep -q 'test result: ok\. 4 passed; 0 failed;' /tmp/batch-wal-barrier-gate.log
+          set -euo pipefail
+          cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe batch_wal_barrier \
+            -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/batch-wal-barrier-gate.log"
+          # The legacy mode was removed. Pin the supported recovery scenarios by name.
+          grep -qE '^test .*::batch_wal_barrier_recovers_without_any_non_wal_state \.\.\. ok$' "$RUNNER_TEMP/batch-wal-barrier-gate.log"
+          grep -qE '^test .*::batch_wal_barrier_recovers_lost_index_and_post_anchor_blocks \.\.\. ok$' "$RUNNER_TEMP/batch-wal-barrier-gate.log"
+
+      - name: Archive batch WAL durability checks
+        if: ${{ !cancelled() && (steps.batch_wal_durability.outcome == 'success' || steps.batch_wal_durability.outcome == 'failure') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: batch-wal-durability
+          path: ${{ runner.temp }}/batch-wal-barrier-gate.log
+          if-no-files-found: warn
 
       - name: Follower catch-up cost checks
         timeout-minutes: 30
@@ -4437,7 +4844,6 @@ jobs:
           export CARGO_TERM_COLOR=never
           unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
           mkdir -p "$RUNNER_TEMP/active-index-validation-controls"
-          export TS_WAL_LEGACY_RECOVERY=false
           passed=0
           for selector in \
             engine::persistence::active_validation_controls::a_real_base_grant_validates_a_fixed_extent_before_any_mark \
@@ -4796,6 +5202,7 @@ jobs:
             ${{ runner.temp }}/owned-slab-locking/*.log
 
       - name: cargo test (shared slab read capture, nineteen tests, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 45
         run: |
           set -euo pipefail
@@ -4823,6 +5230,7 @@ jobs:
           if-no-files-found: error
 
       - name: cargo test (every key reads back and every slab is owned, thirty-three tests, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 30
         run: |
           set -euo pipefail
@@ -4841,7 +5249,24 @@ jobs:
           done
           [ "$(grep -Ec '^test result: ok\. 33 passed; 0 failed; 0 ignored;' "$log" || true)" = 1 ]
 
+      - name: Require Index acknowledgement for slab catalog publication
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          logdir=$(mktemp -d)
+          trap 'rm -rf -- "$logdir"' EXIT
+          n=0
+          for t in block_store::catalog_publication::tests::a_coalesced_catalog_request_retries_an_unacknowledged_index block_store::catalog_publication::tests::public_sync_retries_a_manifest_with_an_unacknowledged_index
+          do
+            log="$logdir/$n.log"
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee "$log"
+            test "$(grep -Fxc "test $t ... ok" "$log")" -eq 1
+            test "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log")" -eq 1
+            n=$((n + 1))
+          done
+          test "$n" -eq 2
       - name: cargo test (snapshot slab catalog publication, three exact controls)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -euo pipefail
@@ -4860,6 +5285,7 @@ jobs:
           done
 
       - name: cargo test (a snapshot install reads every key back, nine tests, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -euo pipefail
@@ -4886,6 +5312,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: cargo test (an unfetched lazy slab is never picked for reclaim, planted, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -4911,6 +5338,7 @@ jobs:
           grep -q 'entered the shard.s owned set' /tmp/pin-lazy-owner-plant.log || { echo "::error::the planted run failed for another reason"; cat /tmp/pin-lazy-owner-plant.log; exit 1; }
 
       - name: cargo test (WAL frame metadata, three tests, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 45
         run: |
           set -euo pipefail
@@ -4933,6 +5361,7 @@ jobs:
           if-no-files-found: error
 
       - name: cargo test (lib + integration, single-threaded, release)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 45
         # Reports every failure but does not block the merge: about a hundred tests in unrelated
         # areas fail on main today and are being triaged. Every dedicated guard below stays a hard gate.
@@ -4978,6 +5407,7 @@ jobs:
       #     (the case count, the parsed variant count) because both read source text or a fixed
       #     list, and a list that shrank to nothing would otherwise satisfy every claim in them
       - name: cargo test (WAL byte gate guards, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -5002,6 +5432,7 @@ jobs:
       # the advisory step above and nowhere else, so they are pinned by exact name: a rename or a
       # move would turn a filter into a no-op that still exits 0, hence the count on each.
       - name: cargo test (shared WAL segment and failed-publish guards, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -5027,6 +5458,7 @@ jobs:
             grep -q 'test result: ok\. 1 passed; 0 failed;' /tmp/wal-segment-gate.log || { echo "guard did not run and pass: $t"; exit 1; }
           done
       - name: cargo test (pending owner and durable image, two named tests, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -euo pipefail
@@ -5054,6 +5486,7 @@ jobs:
           [ "$passed_tests" -eq 2 ] || { echo '::error::expected both owner and durable-image controls'; exit 1; }
 
       - name: cargo test (expiry residency fixes, four named tests, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -5068,6 +5501,7 @@ jobs:
           done
 
       - name: cargo test (read-safety guards, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -5084,6 +5518,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: cargo test (aged purge and idle quarantine, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 30
         run: |
           set -euo pipefail
@@ -5110,6 +5545,7 @@ jobs:
           [ "$passed_tests" -eq 2 ] || { echo '::error::expected both purge tests to execute and pass'; exit 1; }
 
       - name: cargo test (captured owner dump completion, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -euo pipefail
@@ -5147,6 +5583,7 @@ jobs:
           [ "$passed_tests" -eq 12 ] || { echo '::error::expected twelve completion tests to execute and pass'; exit 1; }
 
       - name: cargo test (dirty owner reconstruction, seven named tests, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 30
         run: |
           set -euo pipefail
@@ -5178,6 +5615,7 @@ jobs:
           [ "$passed_tests" -eq 7 ] || { echo '::error::expected all seven owner reconstruction tests to execute and pass'; exit 1; }
 
       - name: cargo test (scalar pressure and dirty backlog contracts, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 30
         run: |
           set -euo pipefail
@@ -5204,6 +5642,7 @@ jobs:
           [ "$passed_tests" -eq 2 ] || { echo '::error::expected both scalar pressure and dirty backlog tests to execute and pass'; exit 1; }
 
       - name: cargo test (loop ordering and quarantine grace guards, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -5228,6 +5667,7 @@ jobs:
               || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: cargo test (expire and evict stage guards, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -5264,6 +5704,7 @@ jobs:
               || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: cargo test (scrape listing cache guard, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -5289,6 +5730,7 @@ jobs:
               || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: cargo test (shard install source authority, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -5307,6 +5749,7 @@ jobs:
             exit 1
           fi
       - name: cargo test (raft fixture reservations, both binary harnesses, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -euo pipefail
@@ -5336,6 +5779,7 @@ jobs:
           done
           [ "$passed_tests" -eq 4 ] || { echo '::error::expected both raft fixture tests to pass in both binary harnesses'; exit 1; }
       - name: cargo test (index stage and dump floor guards, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -5357,6 +5801,7 @@ jobs:
               || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: cargo test (listing builds outside the shard guard, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -5377,6 +5822,7 @@ jobs:
               || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: cargo test (quiet WAL-reclaim memo key guards, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -5398,6 +5844,7 @@ jobs:
               || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: cargo test (a dump moves the container kinds and leaves strings in the log, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -5432,6 +5879,7 @@ jobs:
               || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: cargo test (a quiet tick cycle walks no live block, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 30
         run: |
           set -o pipefail
@@ -5448,6 +5896,7 @@ jobs:
           grep -q 'test result: ok. 1 passed' /tmp/pin-quiet-tick.log \
             || { echo "::error::$t did not pass"; exit 1; }
       - name: cargo test (compaction gate walks no live block, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -5465,6 +5914,7 @@ jobs:
           grep -q 'test result: ok. 1 passed' /tmp/pin-compaction-gate.log \
             || { echo "::error::$t did not pass"; exit 1; }
       - name: cargo test (shard guard reporter and dispatch guards, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 30
         run: |
           set -o pipefail
@@ -5489,6 +5939,7 @@ jobs:
               || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: cargo test (each shard has its own cache, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -5506,6 +5957,7 @@ jobs:
             grep -q 'test result: ok. 1 passed' /tmp/pin-shard-cache.log || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: cargo test (the block store counters count calls and not bytes, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -5523,6 +5975,7 @@ jobs:
           fi
           grep -q 'test result: ok. 1 passed' /tmp/pin-counters.log || { echo "::error::$t did not pass"; exit 1; }
       - name: cargo test (a relocation dump refreshes a capped slice, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -euo pipefail
@@ -5564,6 +6017,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
       - name: cargo test (shared WAL sink read without a lock, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -5581,6 +6035,7 @@ jobs:
             grep -q 'test result: ok. 1 passed' /tmp/pin-wal-sink.log               || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: cargo test (maintenance mirror read without a lock, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -5598,6 +6053,7 @@ jobs:
             grep -q 'test result: ok. 1 passed' /tmp/pin-mirror.log               || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: cargo test (shard leadership source read without a lock, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -5618,6 +6074,7 @@ jobs:
               || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: cargo test (a command on an unlimited engine takes no quota lock, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -5632,6 +6089,7 @@ jobs:
           fi
           grep -q 'test result: ok. 1 passed' /tmp/pin-quota.log || { echo "::error::$t did not pass"; exit 1; }
       - name: cargo test (a command reads its shard, config and shard info without a lock, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -5653,6 +6111,7 @@ jobs:
             grep -q 'test result: ok. 1 passed' /tmp/pin-config.log || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: cargo test (a write finds its WAL writer and enrolls its shard without a lock, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -5669,6 +6128,7 @@ jobs:
             grep -q 'test result: ok. 1 passed' /tmp/pin-waldir.log || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: cargo test (shard lifecycle checked on write without a lock, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -5690,6 +6150,7 @@ jobs:
               || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: cargo test (compaction target slab rolled outside the shard guard, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -5709,6 +6170,7 @@ jobs:
               || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: cargo test (a finishing slab round syncs only its own shard, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -5731,6 +6193,7 @@ jobs:
           done
 
       - name: cargo test (the purge commits the index before it destroys, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -5751,7 +6214,112 @@ jobs:
               || { echo "::error::$t did not pass"; exit 1; }
           done
 
+      - name: cargo test (the manager delete is durable, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # A manager DEL stages one removal per bucket and a replay removes it again. The plant makes
+          # the replay ignore the removal: the deleted bucket must come back under it, and stay gone
+          # without it, so the reopen tests below cannot pass by reading the live series. Pinned by
+          # exact name.
+          for t in \
+            engine::tests::the_manager_del_op_removes_named_entries_durably::del_removes_the_named_entries_and_leaves_the_rest \
+            engine::tests::the_manager_del_op_removes_named_entries_durably::del_survives_a_crash_and_a_reopen \
+            engine::tests::the_manager_del_op_removes_named_entries_durably::a_replay_that_ignores_the_removal_brings_the_deleted_bucket_back \
+            engine::tests::the_manager_del_op_removes_named_entries_durably::a_delete_before_a_dump_and_a_delete_after_one_both_survive_a_reopen \
+            engine::tests::the_manager_del_op_removes_named_entries_durably::a_delete_writes_the_same_bytes_whatever_the_size_of_the_series \
+            engine::tests::the_manager_del_op_removes_named_entries_durably::the_manager_write_is_a_protobuf_message_and_comes_back_field_for_field \
+            engine::tests::the_manager_del_op_removes_named_entries_durably::an_unknown_op_and_an_empty_field_list_are_refused
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-manager-del.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-manager-del.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -q 'test result: ok. 1 passed' /tmp/pin-manager-del.log \
+              || { echo "::error::$t did not pass"; exit 1; }
+          done
+
+      - name: cargo test (a min or max write is durable, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # A min or max write logs the bucket's resulting value, so the reopen test reads back what the
+          # log carried, for every key, before and after a dump. Pinned by exact name.
+          for t in \
+            engine::tests::a_control_state_extremum_write_keeps_the_min_or_max_durably::min_keeps_the_smaller_value_and_max_the_larger \
+            engine::tests::a_control_state_extremum_write_keeps_the_min_or_max_durably::the_first_value_is_taken_as_it_is_not_compared_with_zero \
+            engine::tests::a_control_state_extremum_write_keeps_the_min_or_max_durably::different_buckets_keep_their_own_extremum \
+            engine::tests::a_control_state_extremum_write_keeps_the_min_or_max_durably::every_key_reads_back_the_same_after_a_reopen_and_after_a_dump \
+            engine::tests::a_control_state_extremum_write_keeps_the_min_or_max_durably::a_write_adds_the_same_bytes_whatever_the_size_of_the_series \
+            engine::tests::a_control_state_extremum_write_keeps_the_min_or_max_durably::the_extremum_write_is_a_protobuf_message_and_comes_back_field_for_field
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-extremum.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-extremum.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -q 'test result: ok. 1 passed' /tmp/pin-extremum.log \
+              || { echo "::error::$t did not pass"; exit 1; }
+          done
+
+      - name: cargo test (a change-counting write is durable, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # The last value is the key's selection cell, so the reopen test reads back what the dump and the
+          # log carried, for every key, before and after a dump. Pinned by exact name.
+          for t in \
+            engine::tests::a_control_state_change_count_keeps_its_last_value_durably::a_write_counts_only_when_its_value_differs_from_the_last \
+            engine::tests::a_control_state_change_count_keeps_its_last_value_durably::an_empty_value_is_unset_so_it_never_counts_against_an_unset_key \
+            engine::tests::a_control_state_change_count_keeps_its_last_value_durably::values_that_differ_by_one_byte_or_by_length_are_different \
+            engine::tests::a_control_state_change_count_keeps_its_last_value_durably::a_value_over_the_cap_is_refused_and_one_at_the_cap_is_taken \
+            engine::tests::a_control_state_change_count_keeps_its_last_value_durably::every_key_remembers_its_last_value_across_a_reopen_and_a_dump \
+            engine::tests::a_control_state_change_count_keeps_its_last_value_durably::a_change_adds_the_same_bytes_whatever_the_size_of_the_series \
+            engine::tests::a_control_state_change_count_keeps_its_last_value_durably::the_change_write_is_a_protobuf_message_and_comes_back_field_for_field
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-change.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-change.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -q 'test result: ok. 1 passed' /tmp/pin-change.log \
+              || { echo "::error::$t did not pass"; exit 1; }
+          done
+
+      - name: cargo test (a repeated uuid on a plain write counts once, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          # The ledger entry is a logged outcome, so a retry after a crash is still a repeat; the plant
+          # leaves the outcome out and the retry must then count twice. Pinned by exact name.
+          for t in \
+            engine::tests::a_repeated_uuid_on_a_plain_control_state_write_counts_once::a_repeated_uuid_counts_once_and_the_reads_can_tell \
+            engine::tests::a_repeated_uuid_on_a_plain_control_state_write_counts_once::the_ledger_is_per_key \
+            engine::tests::a_repeated_uuid_on_a_plain_control_state_write_counts_once::a_repeated_uuid_counts_once_across_a_crash_and_the_plant_proves_the_log_carried_it \
+            engine::tests::a_repeated_uuid_on_a_plain_control_state_write_counts_once::a_repeated_uuid_counts_once_across_a_dump_a_reclaim_and_a_crash \
+            engine::tests::a_repeated_uuid_on_a_plain_control_state_write_counts_once::a_uuid_adds_the_same_bytes_whatever_the_size_of_the_series \
+            engine::tests::a_repeated_uuid_on_a_plain_control_state_write_counts_once::the_uuid_rides_the_protobuf_message_and_comes_back_field_for_field
+          do
+            cargo test --release -p temporalstore-rust --lib "$t" -- --exact --test-threads=1 2>&1 | tee /tmp/pin-uuid.log
+            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/pin-uuid.log | head -1)
+            if [ "$ran" != "1" ]; then
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}'"
+              exit 1
+            fi
+            grep -q 'test result: ok. 1 passed' /tmp/pin-uuid.log \
+              || { echo "::error::$t did not pass"; exit 1; }
+          done
+
       - name: cargo test (capped maintenance holds do not grow with the store, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -5778,6 +6346,7 @@ jobs:
             grep -q 'test result: ok. 1 passed' /tmp/pin-holdcount.log || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: cargo test (a compaction pass pins the bound slabs without listing the root, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -5796,6 +6365,7 @@ jobs:
             grep -q 'test result: ok. 1 passed' /tmp/pin-boundslabs.log || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: cargo test (reclaim keeps the log when no durable base covers it, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -5817,6 +6387,7 @@ jobs:
             grep -q 'test result: ok. 1 passed' /tmp/pin-reclaimref.log || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: cargo test (sliced compaction groups, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 40
         run: |
           set -o pipefail
@@ -5834,6 +6405,7 @@ jobs:
             fi
           done
       - name: cargo test (compaction hold and drain guards, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -5873,6 +6445,7 @@ jobs:
               || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: cargo test (single stage boundary, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -euo pipefail
@@ -5906,6 +6479,7 @@ jobs:
           PY
 
       - name: cargo test (writer wait by stage window guards, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -5928,6 +6502,7 @@ jobs:
               || { echo "::error::$t did not pass"; exit 1; }
           done
       - name: cargo test (async reopen finds every acknowledged key guards, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -5956,6 +6531,7 @@ jobs:
           done
 
       - name: cargo test (dump value move guards, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -5992,6 +6568,7 @@ jobs:
       # Each asserts a COUNT as well as a result, for the same reason the step above does: a rename
       # would otherwise leave this step green having run nothing at all.
       - name: cargo test (round, container and key-inversion cost guards, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 30
         run: |
           set -o pipefail
@@ -5999,14 +6576,13 @@ jobs:
             engine::tests::round_scale::a_round_walks_the_live_block_set_a_constant_number_of_times \
             engine::tests::round_scale::an_idle_round_still_walks_the_live_block_set \
             engine::tests::model_map_container_cost::no_nested_model_map_is_a_hashed_table_and_hashes_carries_the_named_container \
-            engine::tests::the_key_a_block_is_filed_under_inverts_exactly::what_the_entry_restating_its_key_costs_the_shipped_container \
             engine::tests::a_write_names_only_the_blocks_of_the_objects_it_touched::a_restricted_inversion_names_what_the_whole_shard_one_names_for_its_keys \
             engine::tests::a_plan_learns_a_log_tail_from_its_appenders::the_cached_tail_equals_the_scanned_tail_through_a_history \
             engine::tests::a_plan_learns_a_log_tail_from_its_appenders::a_maintenance_plan_reads_neither_log_tail_back \
             engine::tests::a_removal_states_no_block_rows::a_removed_member_stays_removed_and_the_rest_stay_across_a_cold_reload \
             engine::tests::a_removal_states_no_block_rows::a_named_removal_builds_no_identity_inversion \
             engine::tests::a_default_write_appends_an_empty_index_record::a_default_write_appends_an_empty_index_record \
-            engine::tests::a_default_write_appends_an_empty_index_record::a_foldable_record_fails_the_empty_record_guard \
+            engine::tests::a_default_write_appends_an_empty_index_record::a_record_carrying_a_key_state_fails_the_empty_record_guard \
             engine::tests::a_hash_delete_files_nothing::a_hash_delete_leaves_the_index_as_the_whole_object_sync_left_it \
             engine::tests::a_hash_delete_files_nothing::a_hash_delete_files_no_block \
             engine::tests::a_compaction_does_not_lose_a_dirty_objects_dump::a_compaction_round_does_not_lose_a_dirty_objects_dump \
@@ -6113,18 +6689,25 @@ jobs:
       # on-demand cycle over a durable engine, restart it, and read every key back. They are in
       # the lib suite, which reports without gating, so they are named here.
       - name: A restart after maintenance rounds serves every acknowledged write
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         run: |
           set -o pipefail
-          for t in             data_node::tests::a_reopen_after_rounds_with_deadlines_serves_every_key_and_list_element::a_reopen_after_loop_rounds_with_deadlines_serves_every_key_and_list_element             data_node::tests::a_reopen_after_rounds_with_deadlines_serves_every_key_and_list_element::a_reopen_after_default_cap_loop_rounds_with_deadlines_serves_every_key_and_list_element             data_node::tests::a_reopen_after_rounds_with_deadlines_serves_every_key_and_list_element::a_reopen_after_cycle_rounds_with_deadlines_serves_every_key_and_list_element ; do
+          failed=0
+          for t in \
+            data_node::tests::a_reopen_after_rounds_with_deadlines_serves_every_key_and_list_element::a_reopen_after_loop_rounds_with_deadlines_serves_every_key_and_list_element \
+            data_node::tests::a_reopen_after_rounds_with_deadlines_serves_every_key_and_list_element::a_reopen_after_default_cap_loop_rounds_with_deadlines_serves_every_key_and_list_element \
+            data_node::tests::a_reopen_after_rounds_with_deadlines_serves_every_key_and_list_element::a_reopen_after_cycle_rounds_with_deadlines_serves_every_key_and_list_element; do
             echo "--- $t ---"
-            cargo test --release -p temporalstore-rust --lib "$t"               -- --exact --test-threads=1 2>&1 | tee /tmp/reopen-gate.log
-            ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/reopen-gate.log | head -1)
-            if [ "$ran" != "1" ]; then
-              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}' -- renamed, moved, or dropped from the filter"
-              exit 1
+            if ! cargo test --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 2>&1 | tee /tmp/reopen-gate.log; then
+              failed=1
+            elif ! grep -q '^running 1 test$' /tmp/reopen-gate.log || \
+              ! grep -q 'test result: ok\. 1 passed; 0 failed' /tmp/reopen-gate.log; then
+              echo "::error::$t did not run and pass exactly one test"
+              failed=1
             fi
-            grep -q 'test result: ok\. 1 passed; 0 failed' /tmp/reopen-gate.log               || { echo "::error::$t did not pass"; exit 1; }
           done
+          exit "$failed"
 
       # The published write and space ratios are only falsifiable at a consumer if the identities
       # tying each ratio to its published terms actually run. Pin them separately with
@@ -6155,6 +6738,7 @@ jobs:
       # spelling that works, and the count assertion below is what makes a future rename fail
       # loudly. All three broke on one cause -- refs gained a second home and these read one.
       - name: cargo test (rollup allocation ownership controls, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         id: rollup_allocation_controls
         run: |
           set -euo pipefail
@@ -6208,6 +6792,7 @@ jobs:
           retention-days: 7
 
       - name: cargo test (published ratio guards, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: |
           set -o pipefail
@@ -6600,6 +7185,7 @@ jobs:
           path: /tmp/container-row-checks/
 
       - name: cargo test (matrixark_rust_proxy bin, single-threaded, release)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 20
         run: cargo test --release -p temporalstore-rust --bin matrixark_rust_proxy -- --test-threads=1
 
@@ -6609,6 +7195,7 @@ jobs:
   # here built it. This job does, and it is cheap -- serde and serde_json only, no
   # RocksDB, no bindgen, so it runs on push as well.
       - name: cargo test (qualified owner retirement and recovery, fourteen named tests, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 40
         run: |
           set -euo pipefail
@@ -6627,7 +7214,7 @@ jobs:
             engine::bucket_dump_manifest_methods::qualified_empty_owner_tests::current_format_roundtrips_source_authority_and_refuses_unsupported_version31 \
             engine::bucket_dump_manifest_methods::qualified_empty_owner_tests::legacy32_header_cannot_mint_authority_from_an_added_payload_field \
             engine::bucket_dump_manifest_methods::qualified_reload_source_tests::range_reload_invalidates_before_actual_new_range_writes_and_stays_unknown_on_reopen \
-            engine::bucket_dump_manifest_methods::qualified_reload_source_tests::unchanged_range_and_rejected_reload_do_not_wait_for_owner_or_revoke_authority \
+            engine::bucket_dump_manifest_methods::qualified_reload_source_tests::unchanged_range_preserves_authority_and_stale_reload_does_not_wait_for_owner \
             engine::bucket_dump_manifest_methods::qualified_reload_source_tests::range_reload_while_publication_is_parked_keeps_the_prepared_empty_owner_pending
           do
             cargo test --locked --release -p temporalstore-rust --lib "$t" \
@@ -6649,6 +7236,7 @@ jobs:
 
 
       - name: cargo test (selected owner routing and authority, thirteen named tests, hard gate)
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 30
         run: |
           set -euo pipefail

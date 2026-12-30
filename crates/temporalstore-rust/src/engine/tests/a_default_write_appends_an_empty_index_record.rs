@@ -8,7 +8,7 @@
 //! still appended -- it advances the index-log sequence and its bucket's claim -- so every bound on
 //! either log is unchanged.
 //!
-//! PLANT: `FULL_INDEX_RECORD_FOR_TEST` restores the full record, and the guard must fail.
+//! PLANT: a record carrying a key state is appended after the writes, and the guard must fail.
 #![allow(clippy::all)]
 use super::*;
 
@@ -35,14 +35,6 @@ fn engine_on(dir: &std::path::Path) -> TemporalEngine {
 
 /// The blocks and key states the records these writes appended carry, and how many records.
 fn what_the_writes_recorded(plant: bool) -> (usize, usize, usize) {
-    crate::engine::FULL_INDEX_RECORD_FOR_TEST.with(|cell| cell.set(plant));
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            crate::engine::FULL_INDEX_RECORD_FOR_TEST.with(|cell| cell.set(false));
-        }
-    }
-    let _reset = Reset;
     let dir = tempfile::tempdir().unwrap();
     let engine = engine_on(dir.path());
     let before = engine.index_log_store.read_delta_records(1, 0).unwrap().len();
@@ -54,6 +46,21 @@ fn what_the_writes_recorded(plant: bool) -> (usize, usize, usize) {
     ] {
         let response = engine.execute(ExecuteRequest { shard_id: 1, command });
         assert!(response.status.ok, "{:?}", response.status);
+    }
+    if plant {
+        // What the removed per-write record carried: a key state naming a key.
+        engine
+            .index_log_store
+            .append_delta(
+                1,
+                Vec::new(),
+                vec![crate::index_log::KeyState::Json(serde_json::json!({ "key": "planted" }))],
+                None,
+                None,
+                false,
+                false,
+            )
+            .unwrap();
     }
     let records = engine.index_log_store.read_delta_records(1, 0).unwrap();
     let written = &records[before.min(records.len())..];
@@ -70,10 +77,10 @@ fn a_default_write_appends_an_empty_index_record() {
     assert_eq!((items, key_states), (0, 0), "a default-mode write's record carries no blocks and no key states");
 }
 
-/// PLANT for the guard above: the full foldable record is written again, and it carries blocks.
+/// PLANT for the guard above: a record that carries a key state is appended, and the counter sees it.
 #[test]
-fn a_foldable_record_fails_the_empty_record_guard() {
-    let (records, items, _key_states) = what_the_writes_recorded(true);
-    assert!(records >= 4, "the plant must still see the records, got {records}");
-    assert!(items > 0, "the plant must restore the blocks a write records, so the guard would fail");
+fn a_record_carrying_a_key_state_fails_the_empty_record_guard() {
+    let (records, _items, key_states) = what_the_writes_recorded(true);
+    assert!(records >= 5, "the plant must still see the records, got {records}");
+    assert!(key_states > 0, "the plant must be counted, so the guard would fail");
 }

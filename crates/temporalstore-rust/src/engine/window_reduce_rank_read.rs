@@ -56,8 +56,9 @@ fn newest_header(
     key: &str,
     routing_bucket: Option<u32>,
     block_keys: &mut BlockKeys,
+    tails: Option<&super::sample_tail::SampleTails>,
 ) -> Result<Option<CellHeader>, String> {
-    newest_header_of(cache, block_store, shard_id, series.range(..).next_back(), key, routing_bucket, block_keys)
+    newest_header_of(cache, block_store, shard_id, series.range(..).next_back(), key, routing_bucket, block_keys, tails)
 }
 
 /// [`newest_header`] over the newest sample already found, so a caller that holds a copy of the
@@ -70,6 +71,7 @@ fn newest_header_of(
     key: &str,
     routing_bucket: Option<u32>,
     block_keys: &mut BlockKeys,
+    tails: Option<&super::sample_tail::SampleTails>,
 ) -> Result<Option<CellHeader>, String> {
     let Some((newest_ms, newest_address)) = newest else {
         return Ok(None);
@@ -83,6 +85,7 @@ fn newest_header_of(
         BlockIdentity::of(shard_id, "feature", key, None),
         routing_bucket,
         block_keys,
+        tails,
         |bytes| split_value(bytes).map(|(header, _)| header),
     ) {
         Some(Ok(header)) => Ok(Some(header)),
@@ -106,6 +109,7 @@ fn decode_named(
     key: &str,
     routing_bucket: Option<u32>,
     block_keys: &mut BlockKeys,
+    tails: Option<&super::sample_tail::SampleTails>,
     named: Vec<(u64, &ElementEntry)>,
     header: &CellHeader,
 ) -> Result<Decoded, String> {
@@ -120,6 +124,7 @@ fn decode_named(
             BlockIdentity::of(shard_id, "feature", key, None),
             routing_bucket,
             block_keys,
+            tails,
             |bytes| -> Result<FlatCells, String> {
                 let (own, packed) = split_value(bytes)?;
                 if own != *header {
@@ -151,6 +156,7 @@ fn decode_newest_rows(
     key: &str,
     routing_bucket: Option<u32>,
     block_keys: &mut BlockKeys,
+    tails: Option<&super::sample_tail::SampleTails>,
     named: Vec<(u64, &ElementEntry)>,
     header: &CellHeader,
     rows: usize,
@@ -168,6 +174,7 @@ fn decode_newest_rows(
             BlockIdentity::of(shard_id, "feature", key, None),
             routing_bucket,
             block_keys,
+            tails,
             |bytes| -> Result<FlatCells, String> {
                 let (own, packed) = split_value(bytes)?;
                 if own != *header {
@@ -204,15 +211,16 @@ fn decode_window(
     key: &str,
     routing_bucket: Option<u32>,
     block_keys: &mut BlockKeys,
+    tails: Option<&super::sample_tail::SampleTails>,
     named: Vec<(u64, &ElementEntry)>,
     header: &CellHeader,
     window: &WindowReduceWindow,
 ) -> Result<(Decoded, Vec<usize>), String> {
     match window {
         WindowReduceWindow::NewestRows { n } => {
-            decode_newest_rows(cache, block_store, shard_id, key, routing_bucket, block_keys, named, header, *n)
+            decode_newest_rows(cache, block_store, shard_id, key, routing_bucket, block_keys, tails, named, header, *n)
         }
-        _ => decode_named(cache, block_store, shard_id, key, routing_bucket, block_keys, named, header)
+        _ => decode_named(cache, block_store, shard_id, key, routing_bucket, block_keys, tails, named, header)
             .map(|samples| (samples, Vec::new())),
     }
 }
@@ -236,6 +244,9 @@ fn views<'a>(samples: &'a Decoded, skips: &[usize]) -> Vec<CutView<'a>> {
 pub(super) struct RankSnapshot {
     newest: Option<(u64, ElementEntry)>,
     named: Vec<(u64, ElementEntry)>,
+    /// The key's sample tails, copied under the same guard as the entries: a read that runs after the
+    /// guard drops folds against the tails it saw, not against ones a later write made.
+    tails: Option<super::sample_tail::SampleTails>,
 }
 
 impl RankSnapshot {
@@ -246,8 +257,14 @@ impl RankSnapshot {
 }
 
 /// Takes what [`serve_snapshot`] needs from `series`.
-pub(super) fn snapshot(series: &ObjectSlot, spec: &WindowReduceRankSpec, now_ms: u64) -> RankSnapshot {
+pub(super) fn snapshot(
+    series: &ObjectSlot,
+    tails: Option<&super::sample_tail::SampleTails>,
+    spec: &WindowReduceRankSpec,
+    now_ms: u64,
+) -> RankSnapshot {
     RankSnapshot {
+        tails: tails.cloned(),
         newest: series.range(..).next_back().map(|(at, entry)| (at, entry.clone())),
         named: named_samples(series, spec, now_ms)
             .into_iter()
@@ -280,7 +297,7 @@ pub(super) fn serve(
         start_routing_bucket,
         end_routing_bucket,
         now_ms,
-        snapshot(series, spec, now_ms),
+        snapshot(series, shard.sample_tails(key), spec, now_ms),
     )
 }
 
@@ -303,7 +320,7 @@ pub(super) fn serve_snapshot(
 
     // The header the names are resolved against: the key's newest sample's.
     let newest = held.newest.as_ref().map(|(at, entry)| (*at, entry));
-    let header = match newest_header_of(cache, block_store, shard_id, newest, key, routing_bucket, &mut block_keys) {
+    let header = match newest_header_of(cache, block_store, shard_id, newest, key, routing_bucket, &mut block_keys, held.tails.as_ref()) {
         Ok(Some(header)) => header,
         Ok(None) => return RankedCells::default(),
         Err(why) => return refused(why),
@@ -321,6 +338,7 @@ pub(super) fn serve_snapshot(
         key,
         routing_bucket,
         &mut block_keys,
+        held.tails.as_ref(),
         named,
         &header,
         &spec.window,
@@ -354,7 +372,7 @@ pub(super) fn snapshot_many(shard: &ShardState, keys: &[String], spec: &WindowRe
             shard
                 .features()
                 .get(key.as_str())
-                .map(|series| snapshot(series, spec, now_ms))
+                .map(|series| snapshot(series, shard.sample_tails(key.as_str()), spec, now_ms))
                 .unwrap_or_default()
         })
         .collect()
@@ -421,7 +439,7 @@ pub(super) fn serve_many_snapshots(
             continue;
         }
         let routing_bucket = Some(block_routing_bucket(key, start_routing_bucket, end_routing_bucket));
-        match newest_header_of(cache, block_store, shard_id, newest, key, routing_bucket, &mut block_keys) {
+        match newest_header_of(cache, block_store, shard_id, newest, key, routing_bucket, &mut block_keys, snapshot.tails.as_ref()) {
             Ok(Some(own)) => {
                 header = match header.take() {
                     None => Some(own),
@@ -471,6 +489,7 @@ pub(super) fn serve_many_snapshots(
             key,
             *routing_bucket,
             &mut block_keys,
+            snapshot.tails.as_ref(),
             named,
             &header,
             &spec.window,

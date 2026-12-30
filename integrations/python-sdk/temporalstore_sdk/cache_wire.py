@@ -151,6 +151,23 @@ def encode_cache_batch(
     return b"".join(parts)
 
 
+def encode_cache_chunks(shard_id, commands, load_version):
+    chunk_bytes = 512 * 1024
+    route = pb.CacheUploadFrame.Route(shard_id=shard_id)
+    if load_version is not None:
+        route.load_version = load_version
+    yield pb.CacheUploadFrame(route=route).SerializeToString()
+    for command in commands:
+        value = command.value.cast("B")
+        insert = pb.CacheUploadFrame.Insert(key=command.key, value_bytes=value.nbytes)
+        if command.ttl_ms is not None:
+            insert.ttl_ms = command.ttl_ms
+        yield pb.CacheUploadFrame(insert=insert).SerializeToString()
+        for start in range(0, value.nbytes, chunk_bytes):
+            part = value[start:start + chunk_bytes]
+            yield b"".join((_length_field(3, part.nbytes), part))
+
+
 def _wrapped_hash_command_parts(command: WrappedHashField) -> tuple[bytes, ...]:
     if command.ttl_ms is None:
         kind = "hash_multi_set"

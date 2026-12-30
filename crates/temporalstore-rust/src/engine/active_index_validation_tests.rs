@@ -189,31 +189,47 @@ fn a_parked_active_reader_allows_peer_writes_and_refuses_a_second_resume() {
         assert!(peer.status.ok, "{peer:?}");
         let wal = engine.write_ahead_log_store();
         wal.commit_barrier(2, wal.stats(2).last_sequence).unwrap();
-        // Peer slab publication records changed catalogs for every owner, including
-        // shard 1's earlier payload appends. This is one real Meta, not a client write.
+        // Peer publication records the physical namespace before publishing the
+        // changed catalog for shard 1's earlier payload appends.
         let after_peer = std::fs::read(&path).unwrap();
         assert!(after_peer.starts_with(&captured_bytes), "the captured prefix must remain byte-exact");
         let mut suffix = &after_peer[captured_bytes.len()..];
-        let (_, payload) = crate::log_framing::read_frame(&mut suffix).unwrap()
-            .expect("peer publication must record the changed shard-1 catalog");
-        assert_eq!(crate::index_log::index_payload_shape(&payload), Some(crate::index_log::INDEX_LOG_SHAPE_DELTA));
-        let record: crate::index_log::IndexDeltaRecord = crate::index_log::decode_index_payload(&payload).unwrap();
-        assert_eq!(record.shard_id, 1);
-        assert_eq!(record.sequence, captured_last + 1);
-        assert!(record.items.is_empty() && record.key_states.is_empty()
-            && record.relocated_from.is_empty() && record.relocated_elements.is_empty());
-        assert_eq!(record.applied_wal_sequence, None);
-        let meta = record.meta.expect("the late frame must be the actual catalog publication");
-        assert_eq!(meta.version, captured_meta.version + 1);
+        let mut next_meta = |sequence| {
+            let (_, payload) = crate::log_framing::read_frame(&mut suffix).unwrap()?;
+            assert_eq!(crate::index_log::index_payload_shape(&payload), Some(crate::index_log::INDEX_LOG_SHAPE_DELTA));
+            let record: crate::index_log::IndexDeltaRecord = crate::index_log::decode_index_payload(&payload).unwrap();
+            assert_eq!(record.shard_id, 1);
+            assert_eq!(record.sequence, sequence);
+            assert!(record.items.is_empty() && record.key_states.is_empty()
+                && record.relocated_from.is_empty() && record.relocated_elements.is_empty());
+            assert_eq!(record.applied_wal_sequence, None);
+            let meta = record.meta.expect("each late frame must be a metadata publication");
+            assert_eq!(meta.start_wal_sequence, captured_meta.start_wal_sequence);
+            assert_eq!(meta.dumped_wal_sequence, captured_meta.dumped_wal_sequence);
+            assert_eq!(meta.dumped_index_sequence, captured_meta.dumped_index_sequence);
+            Some(meta)
+        };
+        let physical = next_meta(captured_last + 1).expect("physical namespace publication");
+        assert_eq!(physical.version, captured_meta.version + 1);
+        assert_eq!(physical.slab_version, captured_meta.slab_version);
+        assert_eq!(owned(&physical), owned(&captured_meta));
+        assert!(!physical.physical_namespace.is_empty());
+        let meta = next_meta(captured_last + 2).expect("owned slab catalog publication");
+        assert_eq!(meta.version, captured_meta.version + 2);
         assert_eq!(meta.slab_version, captured_meta.slab_version + 1);
-        assert_eq!(meta.start_wal_sequence, captured_meta.start_wal_sequence);
-        assert_eq!(meta.dumped_wal_sequence, captured_meta.dumped_wal_sequence);
-        assert_eq!(meta.dumped_index_sequence, captured_meta.dumped_index_sequence);
+        assert_eq!(meta.physical_namespace, physical.physical_namespace);
         assert_eq!(owned(&meta), current_owned);
         assert!(meta.slabs.iter().all(|slab| slab.owner_shard_id != Some(2)));
-        assert!(crate::log_framing::read_frame(&mut suffix).unwrap().is_none());
-        assert!(suffix.is_empty(), "no partial or extra physical suffix is permitted");
-        finite_frames = captured_frames + 1;
+        let mut appended = 2;
+        while let Some(physical) = next_meta(captured_last + appended + 1) {
+            appended += 1;
+            assert_eq!(physical.version, captured_meta.version + appended);
+            assert_eq!(physical.slab_version, meta.slab_version);
+            assert_eq!(physical.slabs, meta.slabs);
+            assert!(!physical.physical_namespace.is_empty());
+        }
+        assert!(suffix.is_empty(), "no partial physical suffix is permitted");
+        finite_frames = captured_frames + usize::try_from(appended).unwrap();
         assert_eq!(frames(&path), finite_frames);
         let slot = engine.pass_slot(1);
         let install = slot.lock().unwrap();
@@ -315,6 +331,36 @@ fn closing_an_owner_drops_the_scan_off_publication_and_writer_guards() {
     assert_eq!(log.active_validation_files_for_test(), 0);
     assert!(matches!(resume(&engine, 1), CatalogPrefixStep::Active(Step::Pending { .. })));
     finish(&engine, 8, 1);
+}
+
+#[test]
+fn a_failed_index_scan_counts_the_bad_frame_without_charging_unused_capacity() {
+    let _roll = NoRoll::new();
+    let root = tempfile::tempdir().unwrap();
+    let engine = seed(root.path());
+    let log = engine.index_log_store();
+    let path = log.active_validation_path_for_test(1);
+    let plan = engine.storage_wal_reclaim_plan(1, [], []);
+    assert!(plan.safe_to_reclaim);
+    let count = frames(&path);
+    assert!((2..=200).contains(&count));
+    let saved = std::fs::read(&path).unwrap();
+    let mut damaged = saved.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    std::fs::write(&path, damaged).unwrap();
+    let mark = log.active_validation_mark_for_test(1);
+    assert!(matches!(engine.start_periodic_index_prefix(&plan, 1).unwrap().unwrap(), CatalogPrefixStep::Active(Step::Pending { physical_frames: 1 })));
+    let mut scanned = usize::MAX;
+    assert!(engine.resume_periodic_index_prefix_metered(1, 200, &[], &[], &mut scanned).is_err());
+    assert_eq!(scanned, count - 1);
+    assert_eq!(log.active_validation_mark_for_test(1), mark);
+    assert_eq!(log.active_validation_files_for_test(), 0);
+    assert!(engine.resume_periodic_index_prefix_metered(1, 0, &[], &[], &mut scanned).unwrap().is_none());
+    assert_eq!(scanned, 0);
+    std::fs::write(path, saved).unwrap();
+    drop(log);
+    drop(engine);
+    reopen(root.path());
 }
 
 #[test]
@@ -1267,7 +1313,6 @@ fn a_fixed_session_rewrites_later_pieces_without_crossing_an_earlier_retained_cl
 #[test]
 fn actual_cold_owner_recovery_reuses_its_index_metadata_in_the_next_preparation() {
     let _roll = NoRoll::new();
-    assert!(wal_single_barrier(), "this control binds the shipped default load route");
     let root = tempfile::tempdir().unwrap();
     let engine = seed(root.path());
     engine.flush_shard_index(1);
@@ -1532,4 +1577,75 @@ fn pressure_and_survivors_share_the_actual_descriptor_cap_and_unload_releases_ca
     assert_eq!(log.active_validation_files_for_test(), 30);
     drop(root17); drop(engine);
     assert_eq!(log.active_validation_files_for_test(), 0);
+}
+
+#[test]
+fn matrixobject_index_barrier_failure_keeps_the_source_until_a_bounded_retry() {
+    use crate::served_roots::{serve_shared_roots, stop_shared_roots, SharedRoots};
+    use crate::served_storage::{is_served, list, read};
+    struct Mounted(SharedRoots);
+    impl Drop for Mounted {
+        fn drop(&mut self) { stop_shared_roots(&self.0); }
+    }
+    let store = crate::served_storage::tests::matrixobject();
+    let mount = |root: &std::path::Path| {
+        let roots = SharedRoots::under(&root.join("indexes"), &root.join("blocks"));
+        serve_shared_roots(&roots, store.clone(), "index-barrier/").unwrap();
+        Mounted(roots)
+    };
+    let _roll = NoRoll::new();
+    {
+        let root = tempfile::tempdir().unwrap();
+        let _mounted = mount(root.path());
+        let engine = seed(root.path());
+        let log = engine.index_log_store();
+        let source = log.active_validation_path_for_test(1);
+        assert!(is_served(&source) && !source.exists());
+        let original = read(&source).unwrap();
+        assert!(!original.is_empty());
+        let before = log.active_validation_mark_for_test(1);
+        log.fail_survivor_barrier_for_test();
+        assert!(matches!(start(&engine, 200), CatalogPrefixStep::Active(Step::Pending { .. })));
+        let runtime = crate::data_node::DataNodeRuntime::new_without_workers_with_options(
+            engine.clone(),
+            crate::data_node::DataNodeRuntimeOptions {
+                worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2,
+            },
+        );
+        let failed = runtime.run_storage_manager_once(1, crate::data_node::StorageManagerOptions {
+            enable_prepare: false,
+            enable_wal_reclaim: false,
+            enable_expire: false,
+            enable_evict: false,
+            index_resident_limit_bytes: 0,
+            enable_block_gc: false,
+            enable_index_gc: true,
+            index_gc_max_entries_per_round: 200,
+            enable_block_compaction: false,
+            enable_metrics_reap: false,
+            ..Default::default()
+        });
+        assert!(!failed.status.ok);
+        assert_eq!(failed.status.code, "index_gc_failed");
+        assert!(failed.status.message.contains("injected survivor barrier failure"));
+        assert_eq!(read(log.validation_source_path_for_test(1)).unwrap(), original);
+        assert_eq!(log.active_validation_mark_for_test(1), before);
+        assert_eq!(log.active_validation_files_for_test(), 0);
+        assert_eq!(log.active_rewrite_bytes_for_test(), 0);
+        assert!(list(source.parent().unwrap()).unwrap().all(|entry| {
+            !entry.unwrap().file_name().to_string_lossy().contains("survivors-")
+        }));
+        engine.flush_shard_index(1);
+        assert!(matches!(start(&engine, 1),
+            CatalogPrefixStep::Active(Step::Pending { physical_frames: 1 })));
+        let (frames, report) = finish(&engine, 2, 1);
+        assert!(frames > 2 && !report.rewrite_skipped);
+        assert!(report.records_removed > 0 && report.bytes_copied > 0);
+        assert!(log.active_validation_mark_for_test(1) > before);
+        assert_eq!(log.active_validation_files_for_test(), 0);
+        assert_eq!(log.active_rewrite_bytes_for_test(), 0);
+    }
+    let next = tempfile::tempdir().unwrap();
+    let _mounted = mount(next.path());
+    reopen(next.path());
 }

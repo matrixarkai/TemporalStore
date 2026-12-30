@@ -9,7 +9,7 @@ const CHILD: &str =
     "engine::stream_batch_methods::batch_wal_barrier_tests::batch_wal_barrier_child";
 const ROUNDS: usize = 16;
 
-fn invoke(root: &Path, phase: &str, anchor: bool, legacy: bool) -> std::process::Output {
+fn invoke(root: &Path, phase: &str, anchor: bool) -> std::process::Output {
     Process::new(std::env::current_exe().unwrap())
         .args(["--exact", CHILD, "--nocapture", "--test-threads=1"])
         .env("TS_TEST_BATCH_BARRIER_PHASE", phase)
@@ -18,7 +18,6 @@ fn invoke(root: &Path, phase: &str, anchor: bool, legacy: bool) -> std::process:
             "TS_TEST_BATCH_BARRIER_ANCHOR",
             if anchor { "1" } else { "0" },
         )
-        .env("TS_WAL_LEGACY_RECOVERY", if legacy { "1" } else { "0" })
         .output()
         .unwrap()
 }
@@ -55,8 +54,8 @@ fn score(engine: &TemporalEngine, command: Command) -> CommandResponse {
     response.response
 }
 
-fn check_recovery(root: &Path, anchor: bool, legacy: bool) {
-    let output = invoke(root, "write", anchor, legacy);
+fn check_recovery(root: &Path, anchor: bool) {
+    let output = invoke(root, "write", anchor);
     assert_eq!(
         output.status.code(),
         Some(86),
@@ -64,54 +63,53 @@ fn check_recovery(root: &Path, anchor: bool, legacy: bool) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    if !legacy {
-        let indexlogs = root.join("indexes/indexlogs");
-        assert!(
-            indexlogs.exists(),
-            "the test must discard real index-log state"
-        );
-        std::fs::remove_dir_all(indexlogs).unwrap();
-        if anchor {
-            let lengths: Vec<(String, u64)> =
-                serde_json::from_slice(&std::fs::read(root.join("durable-lengths.json")).unwrap())
+    let indexlogs = root.join("indexes/indexlogs");
+    assert!(
+        indexlogs.exists(),
+        "the test must discard real index-log state"
+    );
+    std::fs::remove_dir_all(indexlogs).unwrap();
+    if anchor {
+        let lengths: Vec<(String, u64)> =
+            serde_json::from_slice(&std::fs::read(root.join("durable-lengths.json")).unwrap())
+                .unwrap();
+        assert!(!lengths.is_empty());
+        let mut truncated = 0;
+        for (name, path) in slab_files(&root.join("blocks")) {
+            let keep = lengths
+                .iter()
+                .find(|row| row.0 == name)
+                .map_or(0, |row| row.1);
+            if path.metadata().unwrap().len() > keep {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_len(keep)
                     .unwrap();
-            assert!(!lengths.is_empty());
-            let mut truncated = 0;
-            for (name, path) in slab_files(&root.join("blocks")) {
-                let keep = lengths
-                    .iter()
-                    .find(|row| row.0 == name)
-                    .map_or(0, |row| row.1);
-                if path.metadata().unwrap().len() > keep {
-                    std::fs::OpenOptions::new()
-                        .write(true)
-                        .open(&path)
-                        .unwrap()
-                        .set_len(keep)
-                        .unwrap();
-                    truncated += 1;
-                }
-            }
-            assert!(
-                truncated > 0,
-                "the test must discard a real post-anchor block tail"
-            );
-        } else {
-            assert!(root.join("blocks").exists());
-            std::fs::remove_dir_all(root.join("blocks")).unwrap();
-            for entry in std::fs::read_dir(root.join("indexes")).unwrap() {
-                let entry = entry.unwrap();
-                if entry.file_name().to_string_lossy().ends_with(".index.json") {
-                    std::fs::remove_file(entry.path()).unwrap();
-                }
+                truncated += 1;
             }
         }
-        assert!(root.join("indexes/wals").exists());
+        assert!(
+            truncated > 0,
+            "the test must discard a real post-anchor block tail"
+        );
+    } else {
+        assert!(root.join("blocks").exists());
+        std::fs::remove_dir_all(root.join("blocks")).unwrap();
+        for entry in std::fs::read_dir(root.join("indexes")).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_name().to_string_lossy().ends_with(".index.json") {
+                std::fs::remove_file(entry.path()).unwrap();
+            }
+        }
     }
+    assert!(root.join("indexes/wals").exists());
+
     if root.join("cache").exists() {
         std::fs::remove_dir_all(root.join("cache")).unwrap();
     }
-    let output = invoke(root, "read", anchor, legacy);
+    let output = invoke(root, "read", anchor);
     assert!(
         output.status.success(),
         "recovery failed: {} {}",
@@ -124,19 +122,13 @@ fn check_recovery(root: &Path, anchor: bool, legacy: bool) {
 #[test]
 fn batch_wal_barrier_recovers_without_any_non_wal_state() {
     let root = tempfile::tempdir().unwrap();
-    check_recovery(root.path(), false, false);
+    check_recovery(root.path(), false);
 }
 
 #[test]
 fn batch_wal_barrier_recovers_lost_index_and_post_anchor_blocks() {
     let root = tempfile::tempdir().unwrap();
-    check_recovery(root.path(), true, false);
-}
-
-#[test]
-fn batch_wal_barrier_preserves_legacy_durability() {
-    let root = tempfile::tempdir().unwrap();
-    check_recovery(root.path(), false, true);
+    check_recovery(root.path(), true);
 }
 
 #[test]
@@ -213,14 +205,11 @@ fn batch_wal_barrier_child() {
             let after = crate::durability_metrics::snapshot();
             let index_barriers = after.get("engine_index_log_append").copied().unwrap_or(0)
                 - before.get("engine_index_log_append").copied().unwrap_or(0);
-            if super::super::wal_legacy_recovery() {
-                assert!(index_barriers >= 2);
-            } else {
-                assert_eq!(
-                    index_barriers, 0,
-                    "default batches must use the WAL barrier"
-                );
-            }
+            assert_eq!(
+                index_barriers, 0,
+                "default batches must use the WAL barrier"
+            );
+        
             let wal_barriers = |counts: &std::collections::BTreeMap<&'static str, u64>| {
                 [
                     "engine_wal_append",
@@ -254,9 +243,8 @@ fn batch_wal_barrier_child() {
         std::process::exit(86);
     }
     assert_eq!(phase, "read");
-    if !super::super::wal_legacy_recovery() {
-        assert!(engine.storage_recovery_report(1).wal_records > 0);
-    }
+    assert!(engine.storage_recovery_report(1).wal_records > 0);
+
     for round in 0..ROUNDS {
         assert_eq!(
             score(
