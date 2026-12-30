@@ -106,7 +106,7 @@ def audit(root, segment):
     shards = config.get("shards", 2)
     assert shards > 0
     workers = config.get("workers", 20)
-    assert len(rows) == 4096 and n % 4 == 0 and shards * workers * n <= 4 * len(rows)
+    assert rows and len(rows) % 4096 == 0 and n % 4 == 0 and shards * workers * n <= 4 * len(rows)
     offset = config["offset"] + n * segment
     frames = 0
     for shard in range(1, shards + 1):
