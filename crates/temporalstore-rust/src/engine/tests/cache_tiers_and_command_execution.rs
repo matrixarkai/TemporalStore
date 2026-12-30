@@ -3449,15 +3449,16 @@ fn manifest_fold_threshold_dump_fires_only_past_the_gap_and_folds_the_catalog() 
         TemporalEngine::with_local_dirs(1 << 20, dir.path().join("cache"), &block_dir, &index_dir);
     engine.load_shard(1);
     write_string(&engine, "k0", b"v0");
+    // Slab creation already records its catalog in the shared index log.
+    let before = engine.index_log_store().latest_slab_catalog(1).unwrap().expect("initial slab");
+    let initial_sequence = engine.index_log_store().stats(1).last_sequence;
     // A gap far larger than the current index-log must NOT dump.
     assert!(
         !engine.maybe_dump_index_catalog_with_gap_for_test(1, u64::MAX, 0),
         "no dump below the threshold"
     );
-    assert!(
-        engine.index_log_store().latest_slab_catalog(1).unwrap().is_none(),
-        "no folded catalog before any dump"
-    );
+    assert_eq!(engine.index_log_store().latest_slab_catalog(1).unwrap(), Some(before));
+    assert_eq!(engine.index_log_store().stats(1).last_sequence, initial_sequence);
     // A gap of 1 byte crosses immediately: exactly one dump fires and folds the catalog.
     for i in 0..8 {
         write_string(&engine, &format!("k{i}"), b"value");

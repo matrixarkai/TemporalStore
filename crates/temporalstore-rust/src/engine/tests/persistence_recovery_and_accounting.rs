@@ -12904,7 +12904,7 @@ fn reclaim_clamps_to_the_slowest_cursor_instead_of_refusing_at_it() {
         }
         manifests.push(
             engine
-                .create_bucket_dump_manifest(1, Vec::new())
+                .create_bucket_dump_manifest_and_clear(1, [], true)
                 .expect("a dump manifest per round"),
         );
     }
@@ -18096,7 +18096,7 @@ fn a_reclaim_that_drops_whole_segments_reports_them() {
         });
     }
     engine
-        .create_bucket_dump_manifest(1, Vec::new())
+        .create_bucket_dump_manifest_and_clear(1, [], true)
         .expect("a dump to anchor the frontier on");
 
     let plan = engine.storage_wal_reclaim_plan(1, Vec::new(), Vec::new());
@@ -18162,7 +18162,7 @@ fn a_compaction_round_stops_at_the_block_ref_budget() {
     }
 
     let bounded = engine
-        .compact_shard_blocks(1)
+        .compact_shard_blocks_with_budgets(1, u64::MAX, COMPACTION_ROUND_BLOCK_REFS)
         .expect("compaction runs");
     assert!(
         bounded.rewritten_block_refs <= COMPACTION_ROUND_BLOCK_REFS,
@@ -21577,4 +21577,32 @@ fn the_shipped_dump_gate_decides_on_bytes_and_the_record_trigger_is_still_config
         !configured.plan.selected_dump_buckets.is_empty(),
         "released, but no bucket was selected, so nothing would be written"
     );
+}
+
+#[test]
+fn recovery_probes_each_wal_hash_field_without_using_cached_values() {
+    let _resident = crate::engine::value_once_in_test(true);
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    for field in ["left", "right"] {
+        let response = engine.execute_durable(ExecuteRequest {
+            shard_id: 1,
+            command: Command::HashSet {
+                key: "row".into(),
+                field: field.into(),
+                value: field.as_bytes().to_vec(),
+            },
+        });
+        assert!(response.status.ok, "{:?}", response.status);
+    }
+    let before = engine.storage_recovery_report(1);
+    assert!(before.all_live_blocks_readable, "{:?}", before.unreadable_block_refs);
+
+    // Keep the cached values and remove only one field's WAL locator.
+    let object = crate::engine::stable_block_object_id(1, "hash", "row");
+    crate::engine::block_in_wal::deregister(&engine.block_store(), 1, object, Some("right"));
+    let after = engine.storage_recovery_report(1);
+    assert!(!after.all_live_blocks_readable);
+    assert_eq!(after.unreadable_block_refs.len(), 1);
+    assert!(crate::wal_record::is_wal_resident(after.unreadable_block_refs[0].block_slab_id));
 }

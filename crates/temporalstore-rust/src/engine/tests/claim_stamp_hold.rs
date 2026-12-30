@@ -108,16 +108,12 @@ fn claim_hold_keys(prefix: &str, count: usize) -> Vec<String> {
 
 /// Dump every dirty bucket, clearing the claims the way a durable round clears them.
 fn dump_everything(engine: &TemporalEngine) {
-    engine.run_storage_manager_cycle(StorageManagerCycleRequest {
-        shard_id: CLAIM_HOLD_SHARD,
-        min_undumped_wal_records: 0,
-        min_undumped_wal_bytes: 0,
-        max_dump_buckets_per_round: 0,
-        ..StorageManagerCycleRequest::default()
-    });
+    engine.create_bucket_dump_manifest_and_clear(CLAIM_HOLD_SHARD, [], true)
+        .expect("publish the first batch before writing the undumped suffix");
+    assert!(engine.list_bucket_dump_manifests(CLAIM_HOLD_SHARD).is_empty());
 }
 
-/// WAL records the newest dump manifest does NOT cover.
+/// WAL records the published frontier does NOT cover.
 fn undumped_records(engine: &TemporalEngine, dumped_through: u64) -> usize {
     let (records, _truncated) = engine
         .wal_store()
@@ -130,12 +126,7 @@ fn undumped_records(engine: &TemporalEngine, dumped_through: u64) -> usize {
 }
 
 fn newest_dump_wal_sequence(engine: &TemporalEngine) -> u64 {
-    engine
-        .list_bucket_dump_manifests(CLAIM_HOLD_SHARD)
-        .iter()
-        .map(|manifest| manifest.wal_sequence)
-        .max()
-        .unwrap_or_default()
+    engine.storage_recovery_boundary_report(CLAIM_HOLD_SHARD).latest_dump_wal_sequence
 }
 
 /// How many of `keys` this engine can still return a value for.
@@ -278,7 +269,7 @@ fn a_moved_claim_lets_reclaim_free_records_no_dump_covers() {
     let dumped_through = newest_dump_wal_sequence(&engine);
     assert!(
         dumped_through > 0,
-        "no dump manifest covers anything, so 'records no dump covers' has no floor to be measured \
+        "the index has no dump frontier, so 'records no dump covers' has no floor to be measured \
          against and the count below is meaningless"
     );
     let undumped_before = undumped_records(&engine, dumped_through);
@@ -326,10 +317,10 @@ fn a_moved_claim_lets_reclaim_free_records_no_dump_covers() {
          newest_keys={newest_readable}/{KEYS}"
     );
 
-    // HALF ONE: records freed that no dump manifest covers, over the undumped records present.
+    // HALF ONE: records freed that no published dump covers, over the undumped records present.
     assert_eq!(
         0, undumped_freed,
-        "reclaim freed {undumped_freed} of {undumped_before} WAL records that no dump manifest \
+        "reclaim freed {undumped_freed} of {undumped_before} WAL records that no published dump \
          covers (dump reaches {dumped_through}); the retain floor stood at {retain_from} \
          (frontier {frontier}, safe_to_reclaim {safe}) because a later batch moved the buckets' \
          claims forward off records they still hold the log for"
