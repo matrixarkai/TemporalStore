@@ -58,7 +58,19 @@ def main():
                         help="hand off from a single-group peer to a multi-group peer")
     parser.add_argument("--window-proxy", type=Path,
                         help="verify ranked windows across a data leader kill using two service proxies")
+    parser.add_argument("--aggregate-oracle", type=Path,
+                        help="run a live snapshot with a varied 4096-row C++ reducer fixture")
+    parser.add_argument("--aggregate-sha256", help="expected SHA-256 of the reducer fixture")
+    parser.add_argument("--aggregate-cases", type=int, help="prefix of 256 to 4096 cases (default 4096)")
     args = parser.parse_args()
+    sweep = None
+    if args.aggregate_oracle is not None:
+        if not args.window_proxy or not args.aggregate_sha256:
+            parser.error("--aggregate-oracle requires --window-proxy and --aggregate-sha256")
+        if args.aggregate_cases is not None and not 256 <= args.aggregate_cases <= 4096:
+            parser.error("--aggregate-cases must be between 256 and 4096")
+    elif args.aggregate_sha256 is not None or args.aggregate_cases is not None:
+        parser.error("aggregate options require --aggregate-oracle")
     if args.window_proxy:
         if not args.metaserver or args.secondary_move_only:
             parser.error("--window-proxy requires the metaserver rebalance scenario")
@@ -106,6 +118,9 @@ def main():
                       TS_META_ADMIN_TOKEN=admin_token, TS_RAFT_AUTH_TOKEN=admin_token)
         if args.window_proxy:
             config.update(TS_META_ADDR=control, TS_STANDALONE="0", TS_SERVER_ADVERTISE_ADDR=addresses[node])
+        if args.aggregate_oracle is not None:
+            config.update(TS_RAFT_ENABLE_LOCAL_ADMIN="1", TS_RAFT_MAX_APPLIED_LOG_BYTES="16384",
+                          TS_RAFT_SNAPSHOT_CHECK_INTERVAL_MS="0")
         config.pop("TS_SERVER_GRPC_BIND_ADDR", None)
         config["TS_RAFT_ADDITIONAL_SHARD_IDS"] = str(extra_shard) if args.extra_raft_shard else ""
         if args.extra_raft_shard:
@@ -568,6 +583,12 @@ def main():
                     leader, term = wait_for(
                         "leader before kill", lambda: observe(new_voters, voters_only=True)
                     )
+                    if args.aggregate_oracle is not None:
+                        from aggregate_maintenance import Sweep
+                        sweep = Sweep(request, proxies, shard_id, args.aggregate_oracle,
+                                      args.aggregate_sha256, args.aggregate_cases or 4096)
+                        sweep.online(leader, addresses[leader])
+                        sweep.verify("before-kill")
                     stream = None
                     if os.getenv("TEST_WINDOW_CONTINUITY") == "1":
                         from window_continuity import Continuity
@@ -621,6 +642,8 @@ def main():
                     for i in range(12, 23 if stream else 24):
                         operation(i, False)
                         expected[i] = operation(i, True)
+                    if sweep is not None:
+                        sweep.verify("after-kill")
                     start(leader)
                     wait_for("rejoin", lambda: observe(new_voters, voters_only=True))
                     for i, want in expected.items():
@@ -639,6 +662,8 @@ def main():
                         print("verified stream after restart", json.dumps(dict(
                             key=23, first_token=100000, last_token=99999 + copies,
                             copies=copies, rows=expected[23]["ranked"]["rows"])), flush=True)
+                    if sweep is not None:
+                        sweep.verify("rejoined-voter", (leader, addresses[leader]))
                     print("PASS 24 cross-proxy rankings, leader kill and restart")
 
             print(f"Metaserver moved shard {shard_id}, published route {route}, and unloaded peer 3.")
