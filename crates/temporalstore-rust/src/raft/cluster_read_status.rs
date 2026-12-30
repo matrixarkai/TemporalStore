@@ -239,7 +239,7 @@ impl RaftCluster {
                     .lease_read_rejected
                     .saturating_add(1);
             }
-            inner.persist_configured_wal()?;
+            inner.persist_read_telemetry()?;
             return Err(RaftError::LeaderUnavailable);
         }
         let status = inner.status();
@@ -254,9 +254,10 @@ impl RaftCluster {
                     .lease_read_rejected
                     .saturating_add(1);
             }
-            inner.persist_configured_wal()?;
+            inner.persist_read_telemetry()?;
             return Err(RaftError::NodeNotFound(node_id));
         };
+        let required_index = inner.required_read_index(node_id, status.commit_index);
         let decision = matrixraft_read_safety_runtime_decision(MatrixRaftReadSafetyRuntimeInput {
             operation: if lease_read {
                 MatrixRaftReadSafetyOperation::LeaseRead
@@ -270,7 +271,7 @@ impl RaftCluster {
             leader_lease_valid: status.leader_lease_valid,
             has_majority: status.has_majority,
             node_commit_index: node.commit_index,
-            leader_commit_index: status.commit_index,
+            leader_commit_index: required_index,
             max_stale_index_lag: 0,
         });
         // The external read-safety decision only flags a stale leader lease for the
@@ -302,7 +303,7 @@ impl RaftCluster {
                     .lease_read_rejected
                     .saturating_add(1);
             }
-            inner.persist_configured_wal()?;
+            inner.persist_read_telemetry()?;
             if stale_leader_lease {
                 return Err(RaftError::LeaderUnavailable);
             }
@@ -311,7 +312,7 @@ impl RaftCluster {
                 "replica_lagging" => Err(RaftError::ReplicaLagging {
                     replica_id: node_id,
                     replica_commit_index,
-                    leader_commit_index: status.commit_index,
+                    leader_commit_index: required_index,
                 }),
                 _ => Err(RaftError::NodeNotFound(node_id)),
             };
@@ -331,12 +332,12 @@ impl RaftCluster {
                 .lease_read_accepted
                 .saturating_add(1);
         }
-        inner.persist_configured_wal()?;
+        inner.persist_read_telemetry()?;
         Ok(ReadIndexResponse {
             leader_id: inner.leader_id,
             node_id,
             term: status.current_term,
-            read_index: status.commit_index,
+            read_index: required_index,
         })
     }
 
@@ -783,11 +784,13 @@ impl RaftCluster {
 }
 
 fn readable_replica(inner: &RaftClusterInner, node_id: RaftNodeId) -> Result<&RaftNode, RaftError> {
-    let leader_commit_index = inner
-        .nodes
-        .get(&inner.leader_id)
-        .ok_or(RaftError::LeaderUnavailable)?
-        .commit_index;
+    let leader = inner.nodes.get(&inner.leader_id).ok_or(RaftError::LeaderUnavailable)?;
+    // Direct point and batch paths can bypass read_index. An isolated
+    // restored replica must not use its own persisted frontier as proof.
+    if inner.local_node_id.is_some() && leader.role != RaftRole::Leader {
+        return Err(RaftError::LeaderUnavailable);
+    }
+    let leader_commit_index = inner.required_read_index(node_id, leader.commit_index);
     let node = inner
         .nodes
         .get(&node_id)
@@ -817,4 +820,27 @@ fn readable_replica(inner: &RaftClusterInner, node_id: RaftNodeId) -> Result<&Ra
         });
     }
     Ok(node)
+}
+
+impl RaftClusterInner {
+    fn required_read_index(&self, node_id: RaftNodeId, verified: u64) -> u64 {
+        // A deployed follower's shadow leader row only tracks the matched
+        // prefix. Never serve that prefix while a larger commit is known.
+        if self.local_node_id == Some(node_id) && self.leader_id != node_id {
+            if let Some(node) = self.nodes.get(&node_id) {
+                return verified.max(node.pipeline_state.leader_reported_commit_index);
+            }
+        }
+        verified
+    }
+
+    fn persist_read_telemetry(&mut self) -> Result<(), RaftError> {
+        // ReadIndex changes only read_safety_state, which the durable
+        // fingerprint excludes. Avoid cloning and encoding a potentially
+        // large installed snapshot merely to rediscover that fact.
+        if self.wal_coalesce && self.local_node_id.is_some() {
+            return Ok(());
+        }
+        self.persist_configured_wal()
+    }
 }

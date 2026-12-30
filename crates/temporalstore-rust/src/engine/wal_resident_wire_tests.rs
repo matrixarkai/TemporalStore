@@ -25,9 +25,9 @@ fn writes_ordered_pairs_readable_by_the_existing_struct_decoder() {
             serde_json::from_slice::<LegacyCoordinates>(&json).unwrap(),
             expected
         );
-        let packed = rmp_serde::to_vec_named(&value).unwrap();
+        let packed = crate::serde_pb::to_vec(&value).unwrap();
         assert_eq!(
-            rmp_serde::from_slice::<LegacyCoordinates>(&packed).unwrap(),
+            crate::serde_pb::from_slice::<LegacyCoordinates>(&packed).unwrap(),
             expected
         );
     }
@@ -48,7 +48,7 @@ fn reads_both_named_legacy_and_compact_coordinates() {
         expected
     );
     assert_eq!(
-        rmp_serde::from_slice::<WalResidentBlock>(&rmp_serde::to_vec_named(&legacy).unwrap())
+        crate::serde_pb::from_slice::<WalResidentBlock>(&crate::serde_pb::to_vec(&legacy).unwrap())
             .unwrap(),
         expected
     );
@@ -76,10 +76,10 @@ fn refuses_missing_extra_or_invalid_coordinates() {
         );
     }
     assert!(
-        rmp_serde::from_slice::<WalResidentBlock>(&rmp_serde::to_vec(&[1_u64]).unwrap()).is_err()
+        crate::serde_pb::from_slice::<WalResidentBlock>(&crate::serde_pb::to_vec(&[1_u64]).unwrap()).is_err()
     );
     assert!(
-        rmp_serde::from_slice::<WalResidentBlock>(&rmp_serde::to_vec(&[1_u64, 2, 3]).unwrap())
+        crate::serde_pb::from_slice::<WalResidentBlock>(&crate::serde_pb::to_vec(&[1_u64, 2, 3]).unwrap())
             .is_err()
     );
 }
@@ -113,20 +113,22 @@ fn registry_saves_repeated_names_without_losing_any_coordinates() {
         .collect();
     let old_json = serde_json::to_vec(&legacy).unwrap();
     let json = serde_json::to_vec(&current).unwrap();
-    let old_packed = rmp_serde::to_vec_named(&legacy).unwrap();
-    let packed = rmp_serde::to_vec_named(&current).unwrap();
+    let old_packed = crate::serde_pb::to_vec(&legacy).unwrap();
+    let packed = crate::serde_pb::to_vec(&current).unwrap();
     assert_eq!(old_json.len() - json.len(), 20 * COUNT);
-    assert_eq!(old_packed.len() - packed.len(), 16 * COUNT);
+    // Per placement the named form spends the two map tags and the two key strings (6 + 8
+    // characters, each with a tag and a length) that the ordered pair does not write.
+    assert_eq!(old_packed.len() - packed.len(), 18 * COUNT);
     assert_eq!(
         serde_json::from_slice::<BTreeMap<u64, LegacyCoordinates>>(&json).unwrap(),
         legacy
     );
     assert_eq!(
-        rmp_serde::from_slice::<BTreeMap<u64, LegacyCoordinates>>(&packed).unwrap(),
+        crate::serde_pb::from_slice::<BTreeMap<u64, LegacyCoordinates>>(&packed).unwrap(),
         legacy
     );
     assert_eq!(
-        rmp_serde::from_slice::<BTreeMap<u64, WalResidentBlock>>(&packed).unwrap(),
+        crate::serde_pb::from_slice::<BTreeMap<u64, WalResidentBlock>>(&packed).unwrap(),
         current
     );
     println!(
@@ -168,7 +170,7 @@ fn full_index_codec_keeps_registry_coordinates() {
         + 1
         + crate::engine::INDEX_BINARY_VERSION_BYTES;
     let payload = zstd::stream::decode_all(&bytes[frame_start..]).unwrap();
-    let legacy: LegacyCheckpoint = rmp_serde::from_slice(&payload).unwrap();
+    let legacy: LegacyCheckpoint = crate::serde_pb::from_slice(&payload).unwrap();
     for (key, coordinates) in &state.wal_resident_blocks {
         assert_eq!(
             legacy.wal_resident_blocks[key],

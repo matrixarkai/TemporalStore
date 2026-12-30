@@ -83,6 +83,16 @@ impl MetaRaftCluster {
         }
     }
 
+    pub fn get_with_route(&self, shard_id: ShardId) -> crate::meta::ShardRouteResponse {
+        self.read_meta().map_or_else(
+            |status| crate::meta::ShardRouteResponse {
+                registration: GetShardResponse { status, location: None },
+                raft_route: None,
+            },
+            |meta| meta.get_with_route(shard_id),
+        )
+    }
+
     pub fn get(&self, shard_id: ShardId) -> GetShardResponse {
         self.read_meta().map_or_else(
             |status| GetShardResponse {

@@ -29,9 +29,10 @@ use super::{
 const MAX_MESSAGE_BYTES: usize = 40 * 1024 * 1024;
 const TRANSPORT_WORKERS: usize = 2;
 
-struct DataNodeExecutor {
-    runtime: DataNodeRuntime,
-    raft: Option<Arc<ServerRaftGroups>>,
+#[derive(Clone)]
+pub(super) struct DataNodeExecutor {
+    pub(super) runtime: DataNodeRuntime,
+    pub(super) raft: Option<Arc<ServerRaftGroups>>,
 }
 
 type Replies<T> = Pin<Box<dyn Stream<Item = Result<T, RpcStatus>> + Send>>;
@@ -142,9 +143,10 @@ pub(super) fn execute_raft_sdk_command(
             },
         };
     }
+    let increment = matches!(&request.command, super::Command::TemporalAggregateIncr { .. });
     match raft.runtime.propose_with_admission(request.command) {
         Ok(response) => ExecuteResponse {
-            status: Status::ok(),
+            status: super::raft_write_status(increment, &response),
             response,
         },
         Err(error) => {

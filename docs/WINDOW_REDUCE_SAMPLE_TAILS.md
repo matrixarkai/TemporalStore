@@ -5,7 +5,9 @@ agree on one.
 
 ## Status
 
-**Built and measured, behind a switch that is off in every build but a test.** `engine/sample_tail.rs`
+**Built, measured and on by default.** While tails are on, a merge write does not carry the plan its
+validation left to execution (that is checked against addresses, which a tail write does not change),
+so it plans twice. `engine/sample_tail.rs`
 holds the tail and its bounds, the fold (and a remembered fold, shared by copies of a tail, so a quiet
 tail folds once), the write plan and the canonical byte forms; the side-table domain, the
 `sample_tail` log item and its replay, the single read door (`sample_value`), and the clearing of a

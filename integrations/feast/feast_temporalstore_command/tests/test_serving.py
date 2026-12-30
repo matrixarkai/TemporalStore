@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from importlib.metadata import version
 from unittest.mock import patch
 
 try:
@@ -10,6 +12,7 @@ try:
 except ImportError:
     feature_server = None
 
+from feast_temporalstore_command import serving
 from feast_temporalstore_command.serving import cached_feast_timestamps
 
 
@@ -64,3 +67,30 @@ class ServingTimestampTest(unittest.TestCase):
                     feature_server.convert_response_to_dict(response)
                 format_timestamp.side_effect = None
                 self.assertEqual(feature_server.convert_response_to_dict(response), expected)
+
+    def test_timestamp_precision_and_calendar_boundaries_match_feast(self):
+        response = GetOnlineFeaturesResponse()
+        vector = response.results.add()
+        for year in (1, 999, 1000, 1969, 1970, 2000, 9999):
+            seconds = int(datetime(year, 1, 1, tzinfo=timezone.utc).timestamp())
+            for nanos in (0, 123_000_000, 123_456_000, 123_456_789):
+                vector.event_timestamps.add(seconds=seconds, nanos=nanos)
+        expected = JSONResponse(feature_server.convert_response_to_dict(response)).body
+        with cached_feast_timestamps():
+            self.assertEqual(JSONResponse(feature_server.convert_response_to_dict(response)).body, expected)
+
+    def test_wide_cache_reuses_shared_column_timestamps(self):
+        if version("feast") != "0.67.0":
+            self.skipTest("requires the Feast 0.67.0 formatter")
+        response = GetOnlineFeaturesResponse()
+        for _ in range(2):
+            vector = response.results.add()
+            for row in range(600):
+                vector.event_timestamps.add(seconds=1_700_000_000 + row)
+        expected = JSONResponse(feature_server.convert_response_to_dict(response)).body
+        with patch.object(serving, "_format_feast_067_timestamp",
+                          wraps=serving._format_feast_067_timestamp) as formatter:
+            with cached_feast_timestamps():
+                actual = JSONResponse(feature_server.convert_response_to_dict(response)).body
+        self.assertEqual(actual, expected)
+        self.assertEqual(formatter.call_count, 512 + 2 * (600 - 512))

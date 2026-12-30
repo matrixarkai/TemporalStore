@@ -362,6 +362,13 @@ fn decode_wal_payload<T>(
     } else {
         line
     };
+    decode_logical_wal_payload(line, decode)
+}
+
+fn decode_logical_wal_payload<T>(
+    line: &[u8],
+    decode: impl FnOnce(&[u8]) -> Result<T, String>,
+) -> Result<T, WriteAheadLogError> {
     let payload = crate::log_framing::decode_line(line)?;
     // Which protobuf shape a payload is in is a property of the payload, never of configuration: a
     // log written across a flag change still reads end to end. A payload that names none of them is
@@ -1752,6 +1759,11 @@ impl ReadyEnrollment {
 
 #[derive(Debug)]
 struct ShardWriter {
+    pending_piece_cleanup: Mutex<Option<crate::served_storage::PieceCleanup>>,
+    maintenance_listing: Mutex<Option<MaintenanceListing>>,
+    covered_tail: Mutex<Option<(crate::served_storage::ServedFileVersion, u64)>>,
+    maintenance_heads: Mutex<Vec<Option<(crate::served_storage::ServedFileVersion, u64)>>>,
+    maintenance_owner: crate::served_storage::MaintenanceOwner,
     inner: crate::engine::shard_guard::DiagnosticMutex<WriteAheadLogInner>,
     ready: ReadyEnrollment,
     coordinator: Arc<GroupCommitCoordinator>,
@@ -1770,6 +1782,11 @@ impl ShardWriter {
         let ready = ReadyEnrollment { shard_id, enrolled: Arc::default(), queue: ready_queue };
         Self {
             ready: ready.clone(),
+            pending_piece_cleanup: Mutex::new(None),
+            maintenance_listing: Mutex::new(None),
+            covered_tail: Mutex::new(None),
+            maintenance_heads: Mutex::new(Vec::new()),
+            maintenance_owner: crate::served_storage::MaintenanceOwner::capture(root),
             served_at_open: crate::served_storage::is_served(root),
             inner: crate::engine::shard_guard::DiagnosticMutex::new(WriteAheadLogInner {
                 shard_id,
@@ -2205,6 +2222,10 @@ fn torn_batch_owner_is_current_thread() -> bool {
 
 
 impl LocalWriteAheadLogStore {
+    pub(crate) fn maintenance_root(&self) -> &std::path::Path {
+        &self.inner.root
+    }
+
     fn shard_writer(&self, shard_id: ShardId) -> Arc<ShardWriter> {
         if let Some(writer) = self.inner.writers.load().get(&shard_id).cloned() {
             return writer;
@@ -4492,6 +4513,12 @@ impl LocalWriteAheadLogStore {
         inner.block_retention_floor_unknown.insert(shard_id);
     }
 
+    pub(crate) fn needs_retention_floor_refresh(&self, shard_id: ShardId) -> bool {
+        self.existing_shard_writer(shard_id).is_some_and(|writer| {
+            block_retention_floor_is_unknown(&writer.lock_inner_raw(), shard_id)
+        })
+    }
+
     /// The shard's block-retention floor, if one is registered.
     pub fn block_retention_floor(&self, shard_id: ShardId) -> Option<u64> {
         let writer = self.existing_shard_writer(shard_id)?;
@@ -5214,14 +5241,36 @@ impl LocalWriteAheadLogStore {
         retain_from_sequence: u64,
         durable_index: &DurableIndexAnchor,
     ) -> Result<WriteAheadLogGcReport, WriteAheadLogError> {
+        self.gc_whole_sealed_pieces_limited(shard_id, retain_from_sequence, durable_index, usize::MAX)
+    }
+
+    pub(crate) fn gc_whole_sealed_pieces_limited(
+        &self,
+        shard_id: ShardId,
+        retain_from_sequence: u64,
+        durable_index: &DurableIndexAnchor,
+        allowance: usize,
+    ) -> Result<WriteAheadLogGcReport, WriteAheadLogError> {
         let ceiling = if durable_index.shard_id() == shard_id {
             durable_index.through_sequence().saturating_add(1)
         } else {
             0
         };
         let clamped = retain_from_sequence > ceiling;
+        // Planning takes the append lock and flushes pending records. A
+        // zero allowance must leave even an unopened writer untouched.
+        if allowance == 0 {
+            return Ok(WriteAheadLogGcReport {
+                shard_id,
+                retain_from_sequence,
+                effective_retain_from_sequence: retain_from_sequence.min(ceiling),
+                clamped_by_durable_index: clamped,
+                skipped_raced: self.piece_cleanup_pending(shard_id),
+                ..WriteAheadLogGcReport::default()
+            });
+        }
         let mut report =
-            self.gc_before_sequence_in(shard_id, retain_from_sequence.min(ceiling), true)?;
+            self.gc_before_sequence_in(shard_id, retain_from_sequence.min(ceiling), Some(allowance))?;
         report.retain_from_sequence = retain_from_sequence;
         report.clamped_by_durable_index = clamped;
         Ok(report)
@@ -5232,26 +5281,58 @@ impl LocalWriteAheadLogStore {
     /// stops at the first piece it keeps, so the oldest decides whether it drops anything).
     ///
     /// Covered when the next piece's first record is at or below the floor, else when the piece's
-    /// own last record is below it, or it holds no record. Takes no lock: one directory listing,
-    /// the next piece's first record, and only when that cannot settle it the piece's tail, whose
-    /// answer is kept per sealed piece because a sealed piece is never written again. An unreadable
-    /// piece answers `true`, so the pass runs and reports the error itself.
+    /// own last record is below it, or it holds no record. A served writer can reuse the
+    /// oldest piece's observed tail while its file and extents are unchanged. No memo lock
+    /// spans a storage read. An unreadable piece answers `true`, so the pass runs and reports the error itself.
     pub fn oldest_sealed_piece_is_covered(&self, shard_id: ShardId, retain_from_sequence: u64) -> bool {
         let root = self.inner.root.as_path();
         let active = write_ahead_log_path(root, shard_id);
-        let paths = wal_segment_paths(root, shard_id);
-        let Some(index) = paths.iter().position(|path| *path != active && crate::served_storage::exists(path)) else {
+        let writer = self.shard_writer(shard_id);
+        let paths = match crate::served_storage::served_names(root) {
+            Some(names) => writer.piece_window(root, shard_id, &names, 1),
+            None => Arc::new(wal_segments(root, shard_id)),
+        };
+        let Some(index) = paths.iter().position(|piece| piece.path != active && crate::served_storage::exists(&piece.path)) else {
             return false;
         };
-        let path = &paths[index];
+        let path = &paths[index].path;
+        // This memo only schedules work. The unlink pass proves coverage
+        // again and rechecks the retention floor under the reader lock.
+        let served = writer.served_at_open || crate::served_storage::is_served(root);
+        let version = served.then(|| crate::served_storage::ServedFileVersion::capture(path)).flatten();
+        if let Some(current) = &version {
+            let cached = writer.covered_tail.lock().expect("WAL coverage lock poisoned");
+            if let Some((known, last)) = cached.as_ref() {
+                if known.same_contents(current) {
+                    return *last < retain_from_sequence;
+                }
+            }
+        }
         let covered_by_next = paths.get(index + 1).is_some_and(|next| {
-            first_wal_sequence_in(next)
+            first_wal_sequence_in(&next.path)
                 .ok()
                 .flatten()
                 .is_some_and(|first_next| first_next <= retain_from_sequence)
         });
         if covered_by_next {
             return true;
+        }
+        // A pathname can survive a remount into a different stream.
+        if served {
+            #[cfg(test)]
+            COVERAGE_TAIL_READS.with(|count| count.set(count.get() + 1));
+            let Ok((last, _)) = last_wal_sequence_in(path) else { return true };
+            if last == 0 {
+                return true;
+            }
+            if let Some(before) = version {
+                if crate::served_storage::ServedFileVersion::capture(path)
+                    .is_some_and(|after| before.unchanged_during_read(&after))
+                {
+                    *writer.covered_tail.lock().expect("WAL coverage lock poisoned") = Some((before, last));
+                }
+            }
+            return last < retain_from_sequence;
         }
         let cached = SEALED_PIECE_LAST_SEQUENCE
             .lock()
@@ -5267,7 +5348,7 @@ impl LocalWriteAheadLogStore {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     // Forget pieces this shard no longer has, so the cache stays the size of the log.
                     cache.retain(|cached_path, _| {
-                        cached_path.parent() != path.parent() || paths.contains(cached_path)
+                        cached_path.parent() != path.parent() || paths.iter().any(|piece| &piece.path == cached_path)
                     });
                     cache.insert(path.clone(), last);
                     last
@@ -5313,16 +5394,16 @@ impl LocalWriteAheadLogStore {
         shard_id: ShardId,
         retain_from_sequence: u64,
     ) -> Result<WriteAheadLogGcReport, WriteAheadLogError> {
-        self.gc_before_sequence_in(shard_id, retain_from_sequence, false)
+        self.gc_before_sequence_in(shard_id, retain_from_sequence, None)
     }
 
-    /// The pass itself. `whole_sealed_pieces_only` stops it after the covered sealed pieces are
+    /// The pass itself. A periodic limit stops it after the covered sealed pieces are
     /// unlinked; see [`Self::gc_whole_sealed_pieces_before_sequence`].
     fn gc_before_sequence_in(
         &self,
         shard_id: ShardId,
         retain_from_sequence: u64,
-        whole_sealed_pieces_only: bool,
+        periodic_limit: Option<usize>,
     ) -> Result<WriteAheadLogGcReport, WriteAheadLogError> {
         let writer = self.shard_writer(shard_id);
         // THE MUTEX IS HELD FOR A DECISION AND A SWAP, NOT FOR THE WORK.
@@ -5355,6 +5436,15 @@ impl LocalWriteAheadLogStore {
                 ..WriteAheadLogGcReport::default()
             });
         };
+        if !writer.ready_for_cut(periodic_limit)? {
+            return Ok(WriteAheadLogGcReport {
+                shard_id,
+                retain_from_sequence,
+                effective_retain_from_sequence: retain_from_sequence,
+                skipped_raced: true,
+                ..WriteAheadLogGcReport::default()
+            });
+        }
         let mut tally = WalReadTally::start();
         let (plan, source) = {
             let mut inner = writer.lock_append_inner_raw();
@@ -5384,9 +5474,9 @@ impl LocalWriteAheadLogStore {
         // the copy path below could never undo. Only sealed pieces are touched, and a sealed piece
         // is never written again; the roll adds pieces at the HIGH end, so a listing taken without
         // the mutex cannot disagree with the unlinks about the prefix.
-        let (dropped_segments, dropped_bytes) =
-            drop_covered_wal_segments(&plan.root, shard_id, plan.effective_retain)?;
-        if whole_sealed_pieces_only {
+        let (dropped_segments, dropped_bytes, prefix_raced) =
+            drop_covered_wal_segments(&writer, &plan.root, shard_id, plan.effective_retain, periodic_limit)?;
+        if periodic_limit.is_some() || prefix_raced {
             // The covered pieces are gone from the directory; a reader that cached the listing
             // must not be sent to one of them. The active piece is left exactly as it is.
             drop(source);
@@ -5399,6 +5489,7 @@ impl LocalWriteAheadLogStore {
                 bytes_before: plan.bytes_before,
                 bytes_after: plan.bytes_before,
                 base_offset: plan.base_offset,
+                skipped_raced: prefix_raced,
                 dropped_segments,
                 dropped_segment_bytes: dropped_bytes,
                 full_scans_under_mutex,
@@ -5696,17 +5787,21 @@ impl LocalWriteAheadLogStore {
     pub fn appended_len_from_sequence(&self, shard_id: ShardId, first: u64) -> Option<u64> {
         let writer = self.shard_writer(shard_id);
         let inner = writer.lock_inner_raw();
+        Some(Self::bytes_from_claim(&inner, shard_id, first))
+    }
+
+    fn bytes_from_claim(inner: &WriteAheadLogInner, shard_id: ShardId, first: u64) -> u64 {
         let total = inner.appended_bytes_by_shard.get(&shard_id).copied().unwrap_or(0);
         let seeded = inner.undumped_bytes_by_shard.get(&shard_id).copied().unwrap_or(0);
         let Some(marks) = inner.byte_marks_by_shard.get(&shard_id).filter(|marks| !marks.is_empty()) else {
-            return Some(total.max(seeded));
+            return total.max(seeded);
         };
         let at = marks.partition_point(|(mark_sequence, _)| *mark_sequence < first);
         let Some(below) = at.checked_sub(1) else {
-            return Some(total.max(seeded));
+            return total.max(seeded);
         };
         let (_, through) = marks[below];
-        Some(total.saturating_sub(through))
+        total.saturating_sub(through)
     }
 
     /// Seed the undumped-bytes counter from what is already on disk above `sequence`.
@@ -5882,13 +5977,30 @@ impl LocalWriteAheadLogStore {
     /// piece's length there, under the lock every append needs, cost a stat per sealed piece per
     /// tick.
     pub fn stats_without_rescan(&self, shard_id: ShardId) -> WriteAheadLogStats {
+        self.stats_with_claim(shard_id, None).0
+    }
+
+    /// Sample the byte marks and the sequence from the same writer state.
+    /// The caller supplies the oldest dirty claim from the engine gauges.
+    pub(crate) fn stats_with_claim(
+        &self, shard_id: ShardId, claim: Option<u64>,
+    ) -> (WriteAheadLogStats, u64) {
         // The directory's time is read BEFORE the lock, so the one stat a tick pays is not paid
         // while appends wait. A change landing between this read and the lock is caught one call
         // later: it moved the time, so the next call no longer matches whatever this one keeps.
         let modified = log_directory_modified(&self.inner.root);
         let writer = self.shard_writer(shard_id);
         // Reading counters must not write an admitted async tail.
+        #[cfg(test)]
+        shard_writer_phase("sealed_gauge", shard_id);
         let mut inner = writer.lock_inner_raw();
+        // A roll publishes the sealed total before releasing this writer.
+        // Pair it with durable active bytes without enumerating the pieces.
+        let served_sum = if modified.is_none() {
+            crate::served_storage::served_names(&inner.root).map(|snapshot| snapshot.sealed_bytes(shard_id))
+        } else {
+            None
+        };
         // CACHE FIRST, AND THE COUNTER ONLY MOVES WHEN A SCAN ACTUALLY HAPPENS. `stats`
         // increments `stats_full_scans` unconditionally; doing that here would report scans this
         // path no longer performs to the four probes that read the counter.
@@ -5903,7 +6015,7 @@ impl LocalWriteAheadLogStore {
                 scanned
             }
         };
-        let sealed_bytes = sealed_wal_bytes_cached(&mut inner, shard_id, modified);
+        let sealed_bytes = served_sum.unwrap_or_else(|| sealed_wal_bytes_cached(&mut inner, shard_id, modified));
         let durable_active = inner
             .durable_active_bytes_by_shard
             .get(&shard_id)
@@ -5914,12 +6026,17 @@ impl LocalWriteAheadLogStore {
             .get(&shard_id)
             .copied()
             .unwrap_or(0);
-        WriteAheadLogStats {
+        let bytes = claim.map_or(0, |first| Self::bytes_from_claim(&inner, shard_id, first));
+        let stats = WriteAheadLogStats {
             last_sequence,
             persistent_bytes: sealed_bytes.saturating_add(durable_active),
             last_flushed_sequence: durable_sequence,
             ..inner.point_read_counts.stats(inner.stats)
-        }
+        };
+        drop(inner);
+        #[cfg(test)]
+        shard_writer_phase("sealed_snapshot", shard_id);
+        (stats, bytes)
     }
 
     /// TEST-ONLY DOORS onto the two disk reads `stats` performs, so a probe can price them apart.
@@ -5994,22 +6111,63 @@ impl LocalWriteAheadLogStore {
     /// held only to read the root path: every file read happens outside it, so a reclaim that
     /// unlinks a piece meanwhile only leaves that piece out of the answer.
     pub fn sealed_wal_pieces(&self, shard_id: ShardId) -> Vec<SealedWalPiece> {
-        let root = {
-            let writer = self.shard_writer(shard_id);
-            let inner = writer.lock_inner_raw();
-            inner.root.clone()
+        self.sealed_wal_pieces_starting_through(shard_id, u64::MAX)
+    }
+
+    pub(crate) fn sealed_wal_pieces_starting_through(
+        &self,
+        shard_id: ShardId,
+        last_start: u64,
+    ) -> Vec<SealedWalPiece> {
+        if last_start == 0 {
+            return Vec::new();
+        }
+        let writer = self.shard_writer(shard_id);
+        let root = writer.lock_inner_raw().root.clone();
+        let snapshot = (last_start != u64::MAX).then(|| crate::served_storage::served_names(&root)).flatten();
+        // One successor gives the end of the last candidate. Do not open
+        // every later object just to discard it at the maintenance cut.
+        let mut scratch = Vec::new();
+        let mut firsts = Vec::new();
+        let mut probe = |index: usize, piece: &WalSegment| {
+            #[cfg(test)]
+            PIECE_HEADER_PROBES.with(|count| count.set(count.get() + 1));
+            let first = if last_start != u64::MAX && writer.served_at_open
+                && piece.starts_at.is_some() && index <= SHARED_WAL_BATCH
+            {
+                writer.maintenance_head(index, &piece.path)
+            } else {
+                first_wal_sequence_in_reusing(&piece.path, &mut scratch).ok().flatten()
+            };
+            firsts.push(first);
+            first.is_some_and(|sequence| sequence > last_start)
         };
-        let pieces = wal_segments(&root, shard_id);
-        let firsts = pieces
-            .iter()
-            .map(|piece| first_wal_sequence_in(&piece.path).ok().flatten())
-            .collect::<Vec<_>>();
+        let mut prefix = Vec::new();
+        let inventory;
+        let pieces: &[WalSegment] = if let Some(names) = snapshot.as_ref() {
+            for piece in ShardWriter::ordered_pieces(&root, shard_id, names) {
+                let stop = probe(prefix.len(), &piece);
+                prefix.push(piece);
+                if stop { break; }
+            }
+            &prefix
+        } else {
+            inventory = writer.maintenance_pieces(&root, shard_id);
+            for (index, piece) in inventory.iter().enumerate() {
+                if probe(index, piece) { break; }
+            }
+            inventory.as_slice()
+        };
+        drop(snapshot);
         let mut sealed = Vec::new();
-        for (index, piece) in pieces.iter().enumerate() {
+        for (index, piece) in pieces.iter().take(firsts.len()).enumerate() {
             // The piece being written has no start in its name, and is not sealed.
             let Some(base) = piece.starts_at else { continue };
             // Empty, or unlinked since the listing: holds no record to account for.
             let Some(first_sequence) = firsts[index] else { continue };
+            if first_sequence > last_start {
+                break;
+            }
             let next_first = firsts.get(index + 1).copied().flatten();
             #[cfg(test)]
             let next_first = next_first.filter(|_| std::env::var_os("TS_PLANT_SEALED_PIECE_ENDS_AT_ITS_FIRST").is_none());
@@ -6026,6 +6184,46 @@ impl LocalWriteAheadLogStore {
             sealed.push(SealedWalPiece { base, first_sequence, last_sequence, bytes: metadata.len() });
         }
         sealed
+    }
+
+    /// Find the sealed piece that contains a sequence without reading later pieces.
+    pub(crate) fn sealed_wal_piece_containing(
+        &self,
+        shard_id: ShardId,
+        sequence: u64,
+    ) -> Option<SealedWalPiece> {
+        let root = {
+            let writer = self.shard_writer(shard_id);
+            let inner = writer.lock_inner_raw();
+            inner.root.clone()
+        };
+        let mut scratch = Vec::new();
+        let mut pieces = wal_segments(&root, shard_id)
+            .into_iter()
+            .map(|piece| {
+                let first = first_wal_sequence_in_reusing(&piece.path, &mut scratch).ok().flatten();
+                (piece, first)
+            })
+            .peekable();
+        while let Some((piece, first)) = pieces.next() {
+            let Some(base) = piece.starts_at else { break };
+            let Some(first_sequence) = first else { continue };
+            if first_sequence > sequence {
+                break;
+            }
+            let last_sequence = match pieces.peek().and_then(|(_, first)| *first) {
+                Some(next) if next > first_sequence => next - 1,
+                _ => match last_wal_sequence_in(&piece.path) {
+                    Ok((last, _)) if last >= first_sequence => last,
+                    _ => continue,
+                },
+            };
+            if sequence <= last_sequence {
+                let bytes = crate::served_storage::metadata(&piece.path).ok()?.len();
+                return Some(SealedWalPiece { base, first_sequence, last_sequence, bytes });
+            }
+        }
+        None
     }
 
     /// Every sealed piece of a shard's log, oldest first, with how many live values are still
@@ -6065,59 +6263,151 @@ impl LocalWriteAheadLogStore {
         shard_id: ShardId,
         frontier: u64,
     ) -> Result<(usize, u64), WriteAheadLogError> {
-        let Some(writer) = self.existing_shard_writer(shard_id) else { return Ok((0, 0)); };
-        let Some(_collection) = GcRunning::begin(writer.coordinator.clone()) else { return Ok((0, 0)); };
+        self.drop_dead_prefix_after(shard_id, frontier, 0)
+    }
+
+    pub(crate) fn drop_dead_prefix_after(
+        &self,
+        shard_id: ShardId,
+        frontier: u64,
+        already_dropped: usize,
+    ) -> Result<(usize, u64), WriteAheadLogError> {
+        self.drop_dead_prefix_in(shard_id, frontier, already_dropped, None)
+            .map(|(count, bytes, _)| (count, bytes))
+    }
+
+    // The last field marks a retry even if an earlier batch made progress.
+    pub(crate) fn drop_dead_prefix_in(
+        &self,
+        shard_id: ShardId,
+        frontier: u64,
+        already_dropped: usize,
+        periodic_limit: Option<usize>,
+    ) -> Result<(usize, u64, bool), WriteAheadLogError> {
+        let Some(writer) = self.existing_shard_writer(shard_id) else { return Ok((0, 0, false)); };
+        let shared_tick = periodic_limit.is_some() && writer.served_at_open;
+        // The covered pass may have stopped short at a retained record.
+        // Even a short publication used the tick's one directory swap.
+        if periodic_limit == Some(0) || (shared_tick && already_dropped != 0) {
+            return Ok((0, 0, false));
+        }
+        let limit = wal_cut_limit(periodic_limit, writer.served_at_open);
+        if frontier <= 1 || (limit != 0 && already_dropped >= limit) {
+            return Ok((0, 0, false));
+        }
+        let Some(_collection) = GcRunning::begin(writer.coordinator.clone()) else { return Ok((0, 0, true)); };
+        if !writer.ready_for_cut(periodic_limit)? {
+            return Ok((0, 0, true));
+        }
         let root = self.inner.root.clone();
-        let paths = wal_segments(&root, shard_id)
-            .into_iter()
-            .filter_map(|piece| piece.starts_at.map(|base| (base, piece.path)))
-            .collect::<BTreeMap<u64, PathBuf>>();
         // WHILE THE FLOOR IS UNKNOWN THE REGISTRATIONS MAY NOT BE EITHER: drop nothing.
         if let Some(writer) = self.existing_shard_writer(shard_id) {
             if block_retention_floor_is_unknown(&writer.lock_inner_raw(), shard_id) {
-                return Ok((0, 0));
+                return Ok((0, 0, true));
             }
         }
-        let limit = wal_reclaim_max_segments_per_pass();
+        let snapshot = crate::served_storage::served_piece_snapshot(&root);
+        let paths = match &snapshot {
+            Some(names) => writer.piece_window(&root, shard_id, &names.inventory, limit.saturating_sub(already_dropped)),
+            None => Arc::new(wal_segments(&root, shard_id)),
+        };
+        let remaining = if limit == 0 { usize::MAX } else { limit - already_dropped };
+        let mut prefix = Vec::new();
+        let mut head = None;
+        for pair in paths.windows(2).take(remaining) {
+            let Some(base) = pair[0].starts_at else { break };
+            if pair[1].starts_at == Some(base) {
+                return Err(WriteAheadLogError::Corruption("ambiguous sealed WAL base".into()));
+            }
+            let first_sequence = match head {
+                Some(first) => first,
+                None => {
+                    #[cfg(test)]
+                    PIECE_HEADER_PROBES.with(|count| count.set(count.get() + 1));
+                    let Some(first) = first_wal_sequence_in(&pair[0].path)? else { break };
+                    first
+                }
+            };
+            if first_sequence >= frontier {
+                break;
+            }
+            // Do not hold an active writer's gate through a remote unlink.
+            // At the live edge read the sealed tail itself.
+            head = if snapshot.is_some() && pair[1].starts_at.is_none() {
+                None
+            } else {
+                #[cfg(test)]
+                PIECE_HEADER_PROBES.with(|count| count.set(count.get() + 1));
+                first_wal_sequence_in(&pair[1].path)?
+            };
+            let last_sequence = match head {
+                Some(next) if next > first_sequence => next - 1,
+                Some(_) => return Err(WriteAheadLogError::Corruption("unordered WAL pieces".into())),
+                None => last_wal_sequence_in(&pair[0].path)?.0,
+            };
+            if last_sequence < first_sequence || last_sequence >= frontier {
+                break;
+            }
+            let bytes = crate::served_storage::metadata(&pair[0].path)?.len();
+            prefix.push((SealedWalPiece { base, first_sequence, last_sequence, bytes }, head.is_some()));
+            if head.is_none() { break; }
+        }
+        #[cfg(test)]
+        let ignore_live = std::env::var_os("TS_PLANT_DEAD_PIECE_DROP_IGNORES_LIVE").is_some()
+            || DEAD_PIECE_DROP_IGNORES_LIVE.with(std::cell::Cell::get);
+        #[cfg(test)]
+        let short = std::env::var_os("TS_PLANT_PIECE_LIVE_DROPS_LAST_RECORD").is_some();
         let mut dropped = 0usize;
         let mut freed = 0u64;
-        for (piece, live) in self.sealed_wal_piece_live_values(shard_id) {
-            if limit > 0 && dropped >= limit {
-                break;
-            }
+        let mut raced = false;
+        while dropped < prefix.len() {
             #[cfg(test)]
-            let live = if std::env::var_os("TS_PLANT_DEAD_PIECE_DROP_IGNORES_LIVE").is_some()
-                || DEAD_PIECE_DROP_IGNORES_LIVE.with(std::cell::Cell::get)
-            {
-                0
-            } else {
-                live
-            };
-            if live > 0 || piece.last_sequence >= frontier {
-                break;
+            if let Some(owner) = REGISTER_AT_UNLINK.with(std::cell::Cell::take) {
+                self.replace_block_location(owner, shard_id, prefix[dropped].0.last_sequence, 1, 1, None);
             }
-            // The piece's own name from the listing; a piece gone since the listing stops the walk,
-            // so nothing after it can go out of order.
-            let Some(path) = paths.get(&piece.base) else { break };
-            // A captured source may outlive its last registered value. Recheck
-            // its actual same-stream lease at the unlink, not a prior plan's cut.
-            // Only this namespace change holds retention; scans and parent sync do not.
+            let batch = if snapshot.is_some() { SHARED_WAL_BATCH } else { 1 };
+            let mut names = Vec::with_capacity(batch);
+            let mut bytes = 0u64;
             let retention = writer.coordinator.read_retention.lock().expect("read retention lock poisoned");
-            if retention.floor().is_some_and(|floor| piece.last_sequence >= floor) { break; }
-            match crate::served_storage::remove(path) {
-                Ok(()) => {}
+            let floor = retention.floor();
+            for ((piece, _), segment) in prefix[dropped..].iter().zip(&paths[dropped..]).take(batch) {
+                if floor.is_some_and(|floor| piece.last_sequence >= floor) { break; }
+                let last = piece.last_sequence;
+                #[cfg(test)]
+                let last = if short { last.saturating_sub(1) } else { last };
+                let live = retention.registrations.has_live_in(shard_id, piece.first_sequence, last);
+                #[cfg(test)]
+                let live = live && !ignore_live;
+                if live { break; }
+                names.push(segment.path.as_path());
+                bytes = bytes.saturating_add(piece.bytes);
+            }
+            if names.is_empty() { break; }
+            let end = dropped + names.len();
+            let successor = prefix[end - 1].1.then(|| paths[end].path.as_path());
+            let cleanup = match writer.maintenance_owner.remove_piece(snapshot.as_ref(), &names, successor) {
+                Ok(cleanup) => cleanup,
+                Err(error) if crate::served_storage::PieceBusy::caused(&error) => {
+                    raced = true;
+                    break;
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
                 Err(error) => return Err(error.into()),
-            }
+            };
             drop(retention);
-            dropped += 1;
-            freed = freed.saturating_add(piece.bytes);
+            dropped += names.len();
+            freed = freed.saturating_add(bytes);
+            if !writer.retire_extents(shard_id, cleanup) {
+                break;
+            }
+            if names.len() < batch { break; }
         }
         if dropped > 0 {
+            writer.lock_inner_raw().point_readers.clear_shard(shard_id);
             sync_parent_dir(&write_ahead_log_path(&root, shard_id))?;
             crate::durability_metrics::record_scan("wal_sealed_pieces_with_no_live_value_dropped", dropped as u64);
         }
-        Ok((dropped, freed))
+        Ok((dropped, freed, raced))
     }
 
     /// [`Self::sealed_wal_piece_live_values`] with each piece's live BYTES as well: the summed
@@ -6269,6 +6559,11 @@ impl Default for LocalWriteAheadLogStore {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static COVERAGE_TAIL_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// The last record sequence of each sealed piece `oldest_sealed_piece_is_covered` has walked. A
 /// sealed piece is never written again, so its tail is read once; a piece that is unlinked drops
 /// out the next time its shard's pieces are listed.
@@ -6284,58 +6579,103 @@ static SEALED_PIECE_LAST_SEQUENCE: std::sync::LazyLock<Mutex<HashMap<PathBuf, u6
 ///
 /// Returns how many pieces went and how many bytes they held.
 fn drop_covered_wal_segments(
+    writer: &ShardWriter,
     root: &Path,
     shard_id: ShardId,
     retain_from_sequence: u64,
-) -> Result<(usize, u64), WriteAheadLogError> {
+    periodic_limit: Option<usize>,
+) -> Result<(usize, u64, bool), WriteAheadLogError> {
     let active = write_ahead_log_path(root, shard_id);
     let mut dropped = 0usize;
     let mut freed = 0u64;
+    let mut raced = false;
     // Stop after this many, so the lock every append needs is not held for the whole backlog.
     // Whatever is left is dropped by the next pass: pieces go from the front in order, so stopping
     // early leaves the rest exactly where the next pass would have looked anyway.
-    let limit = wal_reclaim_max_segments_per_pass();
-    let paths = wal_segment_paths(root, shard_id);
-    for (index, path) in paths.iter().enumerate() {
-        let path = path.clone();
-        if limit > 0 && dropped >= limit {
-            break;
-        }
-        if path == active || !crate::served_storage::exists(&path) {
-            continue;
-        }
-        // Prove it from the NEXT piece's first record when that is possible. Records ascend
-        // strictly, so `last(N) < first(N+1)`, and `first(N+1) <= retain_from` therefore puts all
-        // of piece N below the floor. That is one record read instead of decoding the whole file:
-        // the walk below costs 20-27 ms on a real ~500 KB piece, which is what makes this pass
-        // expensive enough to need a cap, and the cap is what stops a backlog draining.
-        //
-        // Only ever used to say YES. Anything unclear -- no next piece, an unreadable head, a
-        // bound that does not clear the floor -- falls through to the authoritative walk, because
-        // unlinking a piece that still holds a needed record cannot be undone.
-        let covered_by_next = match paths.get(index + 1) {
-            Some(next) => first_wal_sequence_in(next)
-                .ok()
-                .flatten()
-                .is_some_and(|first_next| first_next <= retain_from_sequence),
-            None => false,
-        };
-        if !covered_by_next {
-            let (last, _) = last_wal_sequence_in(&path)?;
-            if last == 0 {
-                // Holds no record at all; nothing to keep and nothing to lose.
-            } else if last >= retain_from_sequence {
+    if periodic_limit == Some(0) { return Ok((0, 0, false)); }
+    let limit = wal_cut_limit(periodic_limit, writer.served_at_open);
+    let snapshot = crate::served_storage::served_piece_snapshot(root);
+    let paths = match &snapshot {
+        Some(names) => writer.piece_window(root, shard_id, &names.inventory, limit),
+        None => Arc::new(wal_segments(root, shard_id)),
+    };
+    let batch = if snapshot.is_some() { SHARED_WAL_BATCH } else { 1 };
+    let mut candidates = paths.iter().enumerate();
+    loop {
+        let remaining = if limit == 0 { batch } else { batch.min(limit.saturating_sub(dropped)) };
+        if remaining == 0 { break; }
+        let mut pieces = Vec::with_capacity(remaining);
+        let mut ended = false;
+        for (index, segment) in candidates.by_ref().take(remaining) {
+            let path = segment.path.as_path();
+            if path == active.as_path() || !crate::served_storage::exists(path) {
+                ended = true;
                 break;
             }
+            // Prove it from the NEXT piece's first record when that is possible. Records ascend
+            // strictly, so `last(N) < first(N+1)`, and `first(N+1) <= retain_from` therefore puts all
+            // of piece N below the floor. That is one record read instead of decoding the whole file:
+            // the walk below costs 20-27 ms on a real ~500 KB piece, which is what makes this pass
+            // expensive enough to need a cap, and the cap is what stops a backlog draining.
+            //
+            // Only ever used to say YES. Anything unclear -- no next piece, an unreadable head, a
+            // bound that does not clear the floor -- falls through to the authoritative walk, because
+            // unlinking a piece that still holds a needed record cannot be undone.
+            let next = paths.get(index + 1)
+                .filter(|next| snapshot.is_none() || next.starts_at.is_some());
+            let upper = next.and_then(|next| first_wal_sequence_in(&next.path).ok().flatten())
+                .filter(|next| *next > 0 && *next <= retain_from_sequence)
+                .map(|next| next - 1);
+            let last = match upper {
+                Some(bound) => bound,
+                None => last_wal_sequence_in(path)?.0,
+            };
+            if last != 0 && last >= retain_from_sequence {
+                ended = true;
+                break;
+            }
+            let bytes = crate::served_storage::metadata(path)?.len();
+            pieces.push((path, last, bytes, upper.and(next).map(|piece| piece.path.as_path())));
         }
-        freed = freed.saturating_add(crate::served_storage::metadata(&path).map(|meta| meta.len()).unwrap_or(0));
-        crate::served_storage::remove(&path)?;
-        dropped += 1;
+        if pieces.is_empty() { break; }
+        let mut names = Vec::with_capacity(pieces.len());
+        let mut bytes = 0u64;
+        let retention = writer.coordinator.read_retention.lock().expect("read retention lock poisoned");
+        let floor = retention.floor().into_iter()
+            .chain(retention.registrations.floor_for_shard(shard_id)).min();
+        #[cfg(test)]
+        let floor = if IGNORE_HELD_SOURCE_FLOORS_FOR_TEST.with(std::cell::Cell::get) { None } else { floor };
+        let mut successor = None;
+        for (path, last, size, proof) in pieces {
+            if last != 0 && floor.is_some_and(|floor| last >= floor) {
+                raced = true;
+                break;
+            }
+            names.push(path);
+            successor = proof;
+            bytes = bytes.saturating_add(size);
+        }
+        if names.is_empty() { break; }
+        let cleanup = match writer.maintenance_owner.remove_piece(snapshot.as_ref(), &names, successor) {
+            Ok(cleanup) => cleanup,
+            Err(error) if crate::served_storage::PieceBusy::caused(&error) => {
+                raced = true;
+                break;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        drop(retention);
+        freed = freed.saturating_add(bytes);
+        dropped += names.len();
+        if !writer.retire_extents(shard_id, cleanup) {
+            break;
+        }
+        if ended || raced { break; }
     }
     if dropped > 0 {
         sync_parent_dir(&active)?;
     }
-    Ok((dropped, freed))
+    Ok((dropped, freed, raced))
 }
 
 /// What the reclaim pass decides under the append mutex, and then carries out without it.
@@ -6417,6 +6757,90 @@ fn plan_gc_locked<'t>(
         },
         source,
     )))
+}
+
+const SHARED_WAL_BATCH: usize = 16;
+
+// None is explicit GC. A periodic shared cut consumes at most one
+// directory update and at most the caller's remaining segment allowance.
+fn wal_cut_limit(periodic_limit: Option<usize>, served: bool) -> usize {
+    let configured = wal_reclaim_max_segments_per_pass();
+    let Some(limit) = periodic_limit else { return configured };
+    if !served && limit == usize::MAX { return configured; }
+    let batch = if served { limit.min(SHARED_WAL_BATCH) } else { limit };
+    if configured == 0 { batch } else { configured.min(batch) }
+}
+
+pub(crate) fn wal_segment_budget_reached(dropped: usize) -> bool {
+    let limit = wal_reclaim_max_segments_per_pass();
+    limit != 0 && dropped >= limit
+}
+
+impl ShardWriter {
+    // Only the holder of GcRunning may submit or retry a batch. Never hold
+    // the reader lock or the pending slot across a remote deletion.
+    fn finish_unlinked(
+        &self,
+        mut batch: crate::served_storage::PieceCleanup,
+        admit: impl FnMut() -> bool,
+    ) -> std::io::Result<bool> {
+        let result = batch.finish(admit);
+        if !matches!(result, Ok(true)) {
+            let mut pending = self.pending_piece_cleanup.lock().expect("WAL cleanup slot poisoned");
+            debug_assert!(pending.is_none());
+            *pending = Some(batch);
+        }
+        result
+    }
+
+    fn retire_extents(&self, shard_id: ShardId, batch: crate::served_storage::PieceCleanup) -> bool {
+        self.finish_unlinked(batch, || true).unwrap_or_else(|error| {
+            tracing::warn!(shard_id, %error, "retired WAL extents await cleanup");
+            false
+        })
+    }
+
+    // Check under GcRunning. A concurrent pass can leave work after the
+    // scheduler checked the pending slot. Only its budgeted retry step may
+    // drain that work during periodic collection.
+    fn ready_for_cut(&self, periodic_limit: Option<usize>) -> std::io::Result<bool> {
+        if periodic_limit.is_some() {
+            return Ok(self.pending_piece_cleanup.lock().expect("WAL cleanup slot poisoned").is_none());
+        }
+        if !self.retry_unlinked(|| true)? {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        Ok(true)
+    }
+
+    fn retry_unlinked(&self, admit: impl FnMut() -> bool) -> std::io::Result<bool> {
+        let batch = self.pending_piece_cleanup.lock().expect("WAL cleanup slot poisoned").take();
+        match batch {
+            Some(batch) => self.finish_unlinked(batch, admit),
+            None => Ok(true),
+        }
+    }
+}
+
+impl LocalWriteAheadLogStore {
+    pub(crate) fn periodic_cut_needs_followup(&self, shard: ShardId, dropped: usize) -> bool {
+        dropped != 0 && (wal_segment_budget_reached(dropped)
+            || self.existing_shard_writer(shard).is_some_and(|writer| writer.served_at_open))
+    }
+
+    pub(crate) fn piece_cleanup_pending(&self, shard: ShardId) -> bool {
+        self.existing_shard_writer(shard).is_some_and(|writer| {
+            writer.pending_piece_cleanup.lock().expect("WAL cleanup slot poisoned").is_some()
+        })
+    }
+
+    pub(crate) fn retry_piece_cleanup(
+        &self, shard: ShardId, admit: impl FnMut() -> bool,
+    ) -> std::io::Result<bool> {
+        let Some(writer) = self.existing_shard_writer(shard) else { return Ok(true) };
+        let _running = GcRunning::begin(writer.coordinator.clone()).ok_or(std::io::ErrorKind::WouldBlock)?;
+        writer.retry_unlinked(admit)
+    }
 }
 
 /// Clears a shard's "a reclaim pass is running" mark on every way out, including an error and a
@@ -6646,6 +7070,7 @@ thread_local! {
     /// value. The thread-local form of `TS_PLANT_DEAD_PIECE_DROP_IGNORES_LIVE`, so a test can plant it
     /// without reaching the reclaim tests running beside it.
     pub(crate) static DEAD_PIECE_DROP_IGNORES_LIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static REGISTER_AT_UNLINK: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 /// Set the rolling threshold for THIS THREAD. The environment variable is the supported way to set
@@ -7125,6 +7550,20 @@ fn sealed_wal_start_log_id(path: &Path, shard_id: ShardId) -> Option<u64> {
     sealed_wal_start_log_id_with(path, &SealedNameParts::for_shard(shard_id))
 }
 
+pub(crate) fn sealed_wal_key(name: &str) -> Option<(ShardId, (String, u64, String))> {
+    let leaf = name.rsplit('/').next()?;
+    let (shard, piece) = leaf.strip_prefix("shard-")?.split_once(".wal.")?;
+    let (sequence, suffix) = piece.rsplit_once('.')?;
+    if suffix != WAL_PIECE_SUFFIX && suffix != LEGACY_WAL_PIECE_SUFFIX {
+        return None;
+    }
+    if shard.starts_with('+') || (shard.len() > 1 && shard.starts_with('0')) {
+        return None;
+    }
+    let directory = &name[..name.len() - leaf.len()];
+    Some((shard.parse().ok()?, (directory.to_owned(), sequence.parse().ok()?, leaf.to_owned())))
+}
+
 /// The three fixed strings `sealed_wal_start_log_id` matches a name against, built ONCE.
 ///
 /// They depend only on the shard id, and a listing asks the same shard about every file in the
@@ -7279,9 +7718,93 @@ fn wal_segment_paths(root: &Path, shard_id: ShardId) -> Vec<PathBuf> {
 /// `starts_at` is the log id the segment's contents begin at, taken from its NAME. A sealed segment is
 /// named for that number (`sealed_wal_path`), so the listing already knows it; the segment being
 /// written has no number in its name and answers `None`.
+#[derive(Debug)]
 struct WalSegment {
     path: PathBuf,
     starts_at: Option<u64>,
+}
+
+#[derive(Debug)]
+struct MaintenanceListing {
+    names: crate::served_storage::WalNames,
+    segments: Arc<Vec<WalSegment>>,
+}
+
+impl ShardWriter {
+    // Keep one periodic batch and its successor. The slot only selects
+    // where to look. A trim can change the file at every position.
+    fn maintenance_head(&self, index: usize, path: &Path) -> Option<u64> {
+        use crate::served_storage::ServedFileVersion;
+        let before = ServedFileVersion::capture(path);
+        if let Some(version) = before.as_ref() {
+            let heads = self.maintenance_heads.lock().expect("WAL header lock poisoned");
+            if let Some(Some((known, first))) = heads.get(index) {
+                if known.same_contents(version) {
+                    return Some(*first);
+                }
+            }
+        }
+        #[cfg(test)]
+        MAINTENANCE_HEAD_READS.with(|n| n.set(n.get() + 1));
+        let first = first_wal_sequence_in(path).ok().flatten()?;
+        if let Some(version) = before {
+            if first != 0 && ServedFileVersion::capture(path)
+                .is_some_and(|after| version.unchanged_during_read(&after))
+            {
+                let mut heads = self.maintenance_heads.lock().expect("WAL header lock poisoned");
+                if heads.len() <= index {
+                    heads.resize_with(index + 1, || None);
+                }
+                heads[index] = Some((version, first));
+            }
+        }
+        Some(first)
+    }
+
+    // One writer owns one shard and root. The listing holds paths only.
+    fn maintenance_pieces(&self, root: &Path, shard_id: ShardId) -> Arc<Vec<WalSegment>> {
+        let Some(snapshot) = crate::served_storage::served_names(root) else {
+            return Arc::new(wal_segments(root, shard_id));
+        };
+        self.listed_pieces(root, shard_id, &snapshot)
+    }
+
+    fn ordered_pieces<'a>(
+        root: &'a Path, shard_id: ShardId, snapshot: &'a crate::served_storage::ServedNames,
+    ) -> impl Iterator<Item = WalSegment> + 'a {
+        snapshot.ordered_seals(root, shard_id).map(|(start, path)| {
+            #[cfg(test)]
+            WAL_SEGMENT_LISTING_ENTRIES.with(|seen| seen.set(seen.get() + 1));
+            WalSegment { path, starts_at: Some(start) }
+        }).chain(std::iter::once_with(move || WalSegment {
+            path: write_ahead_log_path(root, shard_id), starts_at: None,
+        }))
+    }
+
+    fn piece_window(
+        &self, root: &Path, shard_id: ShardId, snapshot: &crate::served_storage::ServedNames, limit: usize,
+    ) -> Arc<Vec<WalSegment>> {
+        if limit == 0 {
+            return self.listed_pieces(root, shard_id, snapshot);
+        }
+        Arc::new(Self::ordered_pieces(root, shard_id, snapshot).take(limit.saturating_add(1)).collect())
+    }
+
+    fn listed_pieces(&self, root: &Path, shard_id: ShardId, snapshot: &crate::served_storage::ServedNames) -> Arc<Vec<WalSegment>> {
+        let names = snapshot.wal_token(shard_id);
+        {
+            let cache = self.maintenance_listing.lock().expect("WAL inventory lock poisoned");
+            if let Some(hit) = cache.as_ref().filter(|hit| hit.names.ptr_eq(&names)) {
+                return Arc::clone(&hit.segments);
+            }
+        }
+        let prefix = format!("shard-{shard_id}.wal.");
+        let segments = Arc::new(wal_segments_from_entries(root, shard_id, snapshot.children(root, &prefix)));
+        let entry = MaintenanceListing { names, segments: Arc::clone(&segments) };
+        let previous = self.maintenance_listing.lock().expect("WAL inventory lock poisoned").replace(entry);
+        drop(previous);
+        segments
+    }
 }
 
 /// Every file that makes up a shard's log, oldest first, with the one being written last -- and
@@ -7997,6 +8520,8 @@ thread_local! {
 /// lists a directory, and a process-global counter reads their work as this one's.
 #[cfg(test)]
 thread_local! {
+    static MAINTENANCE_HEAD_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(crate) static PIECE_HEADER_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     pub(crate) static WAL_SEGMENT_LISTINGS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Directory ENTRIES those listings walked, summed across all of them.
     ///
@@ -9451,6 +9976,13 @@ fn skip_block_footer_if_due<R: std::io::BufRead + std::io::Seek>(
 /// None on anything unusual -- no header, no first record, a head that will not decode -- because
 /// every caller treats None as "cannot tell, go and look properly". It must never guess.
 fn first_wal_sequence_in(path: &Path) -> Result<Option<u64>, WriteAheadLogError> {
+    first_wal_sequence_in_reusing(path, &mut Vec::new())
+}
+
+fn first_wal_sequence_in_reusing(
+    path: &Path,
+    scratch: &mut Vec<u8>,
+) -> Result<Option<u64>, WriteAheadLogError> {
     if !crate::served_storage::exists(path) {
         return Ok(None);
     }
@@ -9467,13 +9999,24 @@ fn first_wal_sequence_in(path: &Path) -> Result<Option<u64>, WriteAheadLogError>
     if record_end >= len {
         return Ok(None);
     }
-    let Some(packed_frames::ReadRecord { bytes: raw, .. }) = read_raw_record(&mut reader)? else {
+    // Only the logical record is needed here. Validate continuation slots while
+    // reading instead of retaining a physical frame and unpacking it a second time.
+    let spare = std::mem::take(scratch);
+    let Some(packed_frames::ReadRecord { bytes: mut raw, .. }) =
+        packed_frames::unpack_reusing(&mut reader, spare)?
+    else {
         return Ok(None);
     };
-    if raw.is_empty() || raw.iter().all(|byte| byte.is_ascii_whitespace()) {
-        return Ok(None);
+    let sequence = if raw.is_empty() || raw.iter().all(|byte| byte.is_ascii_whitespace()) {
+        None
+    } else {
+        decode_logical_wal_payload(&raw, crate::wal_proto::decode_sequence).ok()
+    };
+    if raw.capacity() <= packed_frames::MAX_REUSABLE_RECORD_BYTES {
+        raw.clear();
+        *scratch = raw;
     }
-    Ok(decode_wal_sequence(&raw).ok())
+    Ok(sequence)
 }
 
 fn last_wal_sequence_forward(path: &Path) -> Result<(u64, u64), WriteAheadLogError> {
@@ -9993,6 +10536,152 @@ fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn served_wal_gauge_reuses_sealed_lengths_until_names_change() {
+        use crate::served_storage::{create, rename, remove, serve_root_from_object_store_batched, stop_serving_root};
+        use std::io::Write as _;
+        struct Reset<'a>(&'a std::path::Path);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) { stop_serving_root(self.0); }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let _reset = Reset(root);
+        let backend = crate::served_storage::tests::matrixobject();
+        serve_root_from_object_store_batched(root, backend.clone(), "gauge/").unwrap();
+        let wal = super::LocalWriteAheadLogStore::new(root);
+        assert_eq!(wal.stats_without_rescan(7).persistent_bytes, 0);
+        let seal = |id: u64, suffix: &str, size: usize| {
+            let tmp = root.join("incoming");
+            let mut file = create(&tmp).unwrap();
+            file.write_all(&vec![3; size]).unwrap();
+            file.sync_all().unwrap();
+            drop(file);
+            let path = root.join(format!("shard-7.wal.{id:020}.{suffix}"));
+            rename(tmp, &path).unwrap();
+            path
+        };
+        let first = seal(1, "jsonl", 11);
+        seal(5, "bin", 17);
+        let check = |total| {
+            super::WAL_SEGMENT_LISTING_ENTRIES.with(|n| n.set(0));
+            super::WAL_SEGMENT_LISTINGS.with(|n| n.set(0));
+            for _ in 0..4 {
+                assert_eq!(wal.stats_without_rescan(7).persistent_bytes, total);
+            }
+            super::WAL_SEGMENT_LISTING_ENTRIES.with(|n| assert_eq!(n.get(), 0));
+            super::WAL_SEGMENT_LISTINGS.with(|n| assert_eq!(n.get(), 0,
+                "a byte gauge must not materialize a sorted piece listing"));
+        };
+        check(28);
+        let listing = || wal.shard_writer(7).maintenance_pieces(root, 7);
+        let initial = listing();
+        assert_eq!(initial.len(), 3);
+        assert!(initial.last().unwrap().starts_at.is_none());
+        for name in ["shard-70.wal.00000000000000000001.bin",
+                     "shard-7.wal.00000000000000000002.bin.tmp",
+                     "shard-7.wal.not-a-sequence.jsonl"] {
+            let mut file = create(root.join(name)).unwrap();
+            file.write_all(&[9; 113]).unwrap();
+            file.sync_all().unwrap();
+        }
+        check(28);
+        assert!(std::sync::Arc::ptr_eq(&initial, &listing()));
+        let old = crate::served_storage::served_names(root).unwrap();
+        seal(5, "bin", 19);
+        assert_eq!(old.sealed_bytes(7), 28);
+        let fresh = crate::served_storage::served_names(root).unwrap();
+        assert_eq!(fresh.sealed_bytes(7), 30);
+        assert_eq!(fresh.sealed_bytes(70), 113);
+        check(30);
+        assert!(!std::sync::Arc::ptr_eq(&initial, &listing()));
+        remove(first).unwrap();
+        check(19);
+        serve_root_from_object_store_batched(root, backend, "gauge/").unwrap();
+        check(19);
+        remove(root.join("shard-7.wal.00000000000000000005.bin")).unwrap();
+        check(0);
+        assert_eq!(listing().len(), 1);
+        assert!(listing()[0].starts_at.is_none());
+        seal(5, "bin", 23);
+        check(23);
+        assert_eq!(listing().len(), 2);
+        let sealed = root.join("shard-7.wal.00000000000000000005.bin");
+        let alias = root.join("shard-7.wal.9.jsonl");
+        let peer = root.join("shard-8.wal.5.bin");
+        crate::served_storage::hard_link(&sealed, &alias).unwrap();
+        crate::served_storage::hard_link(&alias, &peer).unwrap();
+        check(46);
+        let before = crate::served_storage::served_names(root).unwrap();
+        let mut file = crate::served_storage::open_append(&peer).unwrap();
+        file.write_all(&[2; 11]).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        check(68);
+        assert_eq!(before.sealed_bytes(7), 46);
+        assert_eq!(before.sealed_bytes(8), 23);
+        assert_eq!(crate::served_storage::served_names(root).unwrap().sealed_bytes(8), 34);
+        crate::served_storage::open_write(&alias).unwrap().set_len(4).unwrap();
+        check(8);
+        remove(alias).unwrap();
+        check(4);
+        remove(sealed).unwrap();
+        check(0);
+        assert_eq!(crate::served_storage::served_names(root).unwrap().sealed_bytes(8), 4);
+    }
+
+    #[test]
+    fn served_piece_listing_skips_peer_names_and_keeps_both_suffixes() {
+        use crate::served_storage::{
+            create, create_dir_all, serve_root_from_object_store_batched,
+            served_names, stop_serving_root,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        struct Reset<'a>(&'a std::path::Path);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) { stop_serving_root(self.0); }
+        }
+        let _reset = Reset(root);
+        serve_root_from_object_store_batched(
+            root, crate::served_storage::tests::matrixobject(), "wal-list/",
+        ).unwrap();
+        let logs = root.join("logs");
+        create_dir_all(&logs).unwrap();
+        for id in 10..42 {
+            drop(create(logs.join(format!("shard-{id}.wal.00000000000000000001.bin"))).unwrap());
+        }
+        for name in ["shard-1.wal.00000000000000000001.bin", "shard-1.wal.00000000000000000007.jsonl"] {
+            drop(create(logs.join(name)).unwrap());
+        }
+        let snapshot = served_names(&logs).unwrap();
+        let entries: Vec<_> = snapshot.children(&logs, "shard-1.wal.").collect();
+        assert_eq!(entries.len(), 2);
+        let pieces = super::wal_segments_from_entries(&logs, 1, entries.into_iter());
+        assert_eq!(pieces.iter().map(|p| p.starts_at).collect::<Vec<_>>(),
+            vec![Some(1), Some(7), None]);
+        assert_eq!(snapshot.children(&logs, "shard-2.wal.").count(), 0);
+        drop(create(root.join("shard-1.wal.0.bin")).unwrap());
+        for name in ["shard-1.wal.10.bin", "shard-1.wal.2.bin", "shard-1.wal.+2.jsonl",
+                     "shard-01.wal.0.bin", "shard-1.wal.3.bin.tmp"] {
+            drop(create(logs.join(name)).unwrap());
+        }
+        let fresh = served_names(&logs).unwrap();
+        let writer = super::LocalWriteAheadLogStore::new(&logs).shard_writer(1);
+        let all = super::wal_segments_from_entries(&logs, 1, fresh.children(&logs, "shard-1.wal."));
+        assert_eq!(all.iter().map(|p| p.starts_at).collect::<Vec<_>>(),
+            vec![Some(1), Some(2), Some(2), Some(7), Some(10), None]);
+        for limit in [1, 2, 4, 5, 16, usize::MAX] {
+            super::WAL_SEGMENT_LISTING_ENTRIES.with(|seen| seen.set(0));
+            let window = writer.piece_window(&logs, 1, &fresh, limit);
+            let count = limit.saturating_add(1).min(all.len());
+            assert_eq!(window.len(), count);
+            assert!(window.iter().zip(&all).all(|(x, y)| x.path == y.path && x.starts_at == y.starts_at));
+            super::WAL_SEGMENT_LISTING_ENTRIES.with(|seen| assert_eq!(seen.get(), count.min(5) as u64));
+        }
+        assert_eq!(writer.piece_window(&logs, 1, &snapshot, 16).len(), 3);
+    }
+
     /// Both names a sealed piece can carry are read, and nothing else is.
     ///
     /// Pieces were named `.jsonl` before the rename and are named `.bin` now, and a store caught
@@ -16321,13 +17010,13 @@ mod tests {
                 )
                 .unwrap();
             written += 1;
-            let active = write_ahead_log_path(dir.path(), 1);
-            let (_, header_len) = read_wal_base(&active).unwrap();
-            let active_len = active.metadata().map(|meta| meta.len()).unwrap_or(0);
-            if active_len == header_len && written >= 100 {
-                break;
+            if written >= 100 {
+                let writer = store.shard_writer(1);
+                if roll_before_append(&mut writer.lock_inner_raw(), 1).unwrap() {
+                    break;
+                }
             }
-            assert!(written < 5_000, "never caught the log just after a roll");
+            assert!(written < 5_000, "the fixture never filled a WAL piece");
         }
         assert!(
             wal_segment_paths(dir.path(), 1).len() > 1,
@@ -16525,6 +17214,47 @@ mod tests {
                 .unwrap();
             assert_eq!(6, report.sequence);
         });
+    }
+
+    #[test]
+    fn targeted_sealed_wal_lookup_matches_the_inventory_at_segment_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalWriteAheadLogStore::new(dir.path());
+        set_wal_segment_bytes_for_test(Some(4 * 1024));
+        for index in 0..300 {
+            store.append(1, Command::StringSet {
+                key: format!("piece-key-{index}"),
+                value: vec![b'v'; 128],
+            }).unwrap();
+        }
+        set_wal_segment_bytes_for_test(None);
+        store.flush(1).unwrap();
+
+        let (_, before_inventory) = wal_piece_read_counts_on_this_thread();
+        let inventory = store.sealed_wal_pieces(1);
+        let (_, after_inventory) = wal_piece_read_counts_on_this_thread();
+        assert!(inventory.len() >= 2, "the fixture must seal multiple pieces");
+
+        let first = inventory[0].first_sequence;
+        assert!(store.sealed_wal_piece_containing(1, first).is_some());
+        let (_, after_lookup) = wal_piece_read_counts_on_this_thread();
+        let inventory_reads = after_inventory - before_inventory;
+        let lookup_reads = after_lookup - after_inventory;
+        assert!(lookup_reads > 0 && lookup_reads < inventory_reads,
+            "expected fewer reads for the oldest piece: lookup={lookup_reads}, inventory={inventory_reads}");
+        eprintln!("oldest sealed WAL piece: {lookup_reads} reads; full inventory: {inventory_reads} reads");
+        for piece in &inventory {
+            for sequence in [piece.first_sequence, piece.last_sequence] {
+                let found = store.sealed_wal_piece_containing(1, sequence).expect("sealed sequence");
+                assert_eq!(
+                    (found.base, found.first_sequence, found.last_sequence, found.bytes),
+                    (piece.base, piece.first_sequence, piece.last_sequence, piece.bytes),
+                );
+            }
+        }
+        let first_active = inventory.last().unwrap().last_sequence + 1;
+        assert!(store.sealed_wal_piece_containing(1, first_active).is_none());
+        assert!(store.sealed_wal_piece_containing(1, 0).is_none());
     }
 
     #[test]
@@ -18994,9 +19724,11 @@ mod selected_flush_tests {
         set_wal_segment_bytes_for_test(Some(0));
         let flush = store.flush(1).unwrap();
         assert!(flush.synced);
-        assert_eq!(flush.last_sequence, 5);
+        // The roll failed before the fifth command reached the WAL.
+        assert_eq!(flush.last_sequence, 4);
         assert_eq!(flush.persistent_bytes, std::fs::metadata(&flush.path).unwrap().len());
         check_warm_replacement_flush(&store, root.path());
+        assert_eq!(store.append_with_sync(1, command(5), false).unwrap().sequence, 5);
         assert_eq!(store.append_with_sync(1, command(6), false).unwrap().sequence, 6);
         store.flush(1).unwrap();
         drop(store);

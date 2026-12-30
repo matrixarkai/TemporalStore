@@ -470,7 +470,7 @@
       "kind": "existing"
     },
     {
-      "selector": "block_store::tests::a_written_manifest_is_the_binary_shape_and_reopens",
+      "selector": "block_store::tests::the_slab_index_replays_without_a_manifest",
       "group": "affected_existing",
       "kind": "existing"
     },

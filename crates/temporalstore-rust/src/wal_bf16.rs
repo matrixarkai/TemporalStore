@@ -10,7 +10,7 @@ const SAMPLE_BYTES: usize = 512;
 
 /// Pick a codebook from evenly distributed samples and compare it with Zstd on
 /// those same bytes. An incorrect prediction affects size only, never decoding.
-pub(super) fn sample_base(input: &[u8]) -> Option<u8> {
+pub(super) fn sample_base(input: &[u8]) -> Option<(u8, usize)> {
     if input.len() < 256 * 1024 || input.len() % 32 != 0 {
         return None;
     }
@@ -41,7 +41,10 @@ pub(super) fn sample_base(input: &[u8]) -> Option<u8> {
     // Only the size matters. Limit the output to sizes the regular codec would keep.
     let mut regular = [0; 4 * SAMPLE_BYTES - 1];
     let regular_size = super::compress_payload_to_buffer(&sampled, &mut regular[..])?;
-    (packed * 100 <= regular_size * 98).then_some(base as u8)
+    (packed * 100 <= regular_size * 98).then(|| {
+        let estimated = (input.len() as u64 * packed as u64).div_ceil(sampled.len() as u64);
+        (base as u8, estimated as usize)
+    })
 }
 
 pub(super) fn encode(input: &[u8], base: u8, out: &mut Vec<u8>) {

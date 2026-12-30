@@ -53,12 +53,12 @@ fn body(rows: usize, width: usize) -> Vec<u8> {
             })
             .collect(),
     };
-    rmp_serde::to_vec_named(&request).unwrap()
+    crate::serde_pb::to_vec(&request).unwrap()
 }
 
 fn apply(engine: &TemporalEngine, body: &[u8]) -> BatchConditionalWriteResponse {
     engine
-        .batch_execute_interleaved_hash_rows(rmp_serde::from_slice(body).unwrap(), || Ok(()))
+        .batch_execute_interleaved_hash_rows(crate::serde_pb::from_slice(body).unwrap(), || Ok(()))
         .0
 }
 
@@ -140,6 +140,30 @@ fn interleaved_stale_rows_do_not_add_records_or_barriers() {
 }
 
 #[test]
+fn interleaved_wide_rows_reopen_from_wal_without_eager_block_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path(), false);
+    let width = 64 * 1024;
+    let request = body(6, width);
+    let before = engine.block_store.stats().bytes_written;
+    let response = apply(&engine, &request);
+    assert!(response.status.ok && response.errors.is_empty());
+    assert_eq!((response.applied, response.skipped), (6, 0));
+    assert_eq!(engine.block_store.stats().bytes_written, before);
+    let wal = engine.wal_store.stats_without_rescan(1);
+    assert_eq!(wal.syncs, 1);
+    assert_eq!(wal.last_flushed_sequence, wal.last_sequence);
+    read(&engine, 6, width);
+    drop(engine);
+
+    let reopened = open(dir.path(), false);
+    read(&reopened, 6, width);
+    let stale = apply(&reopened, &request);
+    assert!(stale.status.ok && stale.errors.is_empty());
+    assert_eq!((stale.applied, stale.skipped), (0, 6));
+}
+
+#[test]
 fn interleaved_byte_budget_splits_large_rows_without_splitting_a_row() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path(), false);
@@ -157,7 +181,7 @@ fn interleaved_lifecycle_rejection_still_commits_the_appended_prefix() {
     let mut slices = 0;
     let body = body(130, 48);
     let result = engine
-        .batch_execute_interleaved_hash_rows(rmp_serde::from_slice(&body).unwrap(), || {
+        .batch_execute_interleaved_hash_rows(crate::serde_pb::from_slice(&body).unwrap(), || {
             slices += 1;
             if slices == 2 {
                 Err(Status::error("lifecycle_write_blocked", "injected unload"))
@@ -257,7 +281,7 @@ fn original_atomic_route_keeps_one_record_for_a_large_batch() {
     let engine = open(dir.path(), false);
     let body = body(130, 48);
     let result = engine
-        .batch_execute_borrowed_hash_rows(rmp_serde::from_slice(&body).unwrap())
+        .batch_execute_borrowed_hash_rows(crate::serde_pb::from_slice(&body).unwrap())
         .0;
     assert!(result.status.ok && result.errors.is_empty());
     assert_eq!(result.applied, 130);

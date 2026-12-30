@@ -6,12 +6,18 @@
 use super::*;
 use std::sync::Arc;
 
-pub(super) fn worker_loop(inner: Arc<DataNodeRuntimeInner>) {
+pub(super) fn worker_loop(inner: Arc<DataNodeRuntimeInner>, worker_index: usize, worker_threads: usize) {
+    let pinned = runtime_queue_worker_pinning_enabled();
     loop {
         let task = {
             let mut queue = inner.queue.lock().expect("runtime queue lock poisoned");
             loop {
-                if let Some(task) = queue.pop_ready() {
+                let popped = if pinned {
+                    queue.pop_ready_for_worker(worker_index, worker_threads)
+                } else {
+                    queue.pop_ready()
+                };
+                if let Some(task) = popped {
                     break task;
                 }
                 queue = inner
@@ -69,6 +75,7 @@ pub(super) fn worker_loop(inner: Arc<DataNodeRuntimeInner>) {
                 .lock()
                 .expect("data node jobs lock poisoned");
             jobs.insert(task.job_id, finished);
+            inner.job_signal.notify_all();
             // A finished status carries its whole output, and a dump output carries the
             // serialized index: 2.4 MB for 20k records, 7.3 MB for 60k, growing with the
             // store. Nothing removed these, so every dump a node ever ran stayed resident.
