@@ -11216,8 +11216,12 @@ fn read_string_range(
         }
         Ok(None) => {}
     }
-    let frame = read_block_frame_from_storage(block_store, shard_id, address, identity)?;
-    Some(slice(&frame))
+    shard_write_guard::note_block_read();
+    finish_physical_block_read_mapped(
+        block_store, shard_id, address, identity,
+        block_store.read_block_projected(shard_id, address, slice, &mut None),
+        |bytes| slice(&bytes),
+    )
 }
 
 fn read_block_shared(
@@ -11252,6 +11256,53 @@ fn read_block_shared_keyed(
         cache, block_store, shard_id, address, identity, cache_key,
     )?;
     select_shared_block_value(frame, identity)
+}
+
+enum BlockReadBytes {
+    Shared(Arc<[u8]>),
+    Owned(bytes::Bytes),
+}
+
+impl BlockReadBytes {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Shared(bytes) => bytes,
+            Self::Owned(bytes) => bytes,
+        }
+    }
+}
+
+fn read_block_for_slice(
+    cache: &MultiLayerCache,
+    block_store: &BlockStore,
+    shard_id: ShardId,
+    address: &ElementEntry,
+    identity: BlockIdentity<'_>,
+    cache_key: CacheKey,
+) -> Option<BlockReadBytes> {
+    let cached = crate::alloc_probe::in_class(
+        crate::alloc_probe::AllocClass::CacheRead,
+        || cache.get_shared(&cache_key),
+    );
+    if let Ok(Some(frame)) = cached {
+        return select_shared_block_value(frame, identity).map(BlockReadBytes::Shared);
+    }
+    if refills_engine_cache(address) {
+        let frame = read_block_frame_shared_after_cache_miss(
+            cache, block_store, shard_id, address, identity, cache_key,
+        )?;
+        return select_shared_block_value(frame, identity).map(BlockReadBytes::Shared);
+    }
+    shard_write_guard::note_block_read();
+    let frame = finish_physical_block_read(
+        block_store,
+        shard_id,
+        address,
+        identity,
+        block_store.read_block_slice_bytes(shard_id, address),
+    )?;
+    let value = select_block_value_slice(&frame, identity)?;
+    Some(BlockReadBytes::Owned(frame.slice_ref(value)))
 }
 
 struct SharedBlockRead<'a> {
