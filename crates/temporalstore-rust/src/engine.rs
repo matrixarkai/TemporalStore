@@ -3460,16 +3460,7 @@ impl TemporalEngine {
     pub fn clear_string_model_view_for_test(&self, shard_id: ShardId, key: &str) -> bool {
         self.shards.with_state_mut(shard_id, |state| {
             let Some(shard) = state else { return false };
-            let Some(slot) = shard.remove_string_row(key) else { return false };
-            // Eviction releases the model view but keeps the physical lookup alive.
-            if let Some(refs) = slot.refs() {
-                let model = std::sync::Arc::from(storage_bucket_internals::StoredModelKind::String.as_str());
-                let object = std::sync::Arc::from(key);
-                for block_ref in refs.iter() {
-                    shard.bucket_index.object_block_lookup.file(&model, &object, block_ref.clone());
-                }
-            }
-            true
+            shard.evict_string_model_view_for_test(key)
         })
     }
 

@@ -2075,15 +2075,23 @@ impl<'a> BlockKeysByPosition<'a> {
     {
         let mut keys = Self::from_parts(objects, lookup);
         for (object_key, refs) in hashes.rows_holding_refs() {
+            #[cfg(test)]
+            BLOCK_IDENTITY_VISITS.with(|count| count.set(count.get() + 1));
             keys.file_identity(H::KIND, object_key, refs);
         }
         for (object_key, refs) in sets.rows_holding_refs() {
+            #[cfg(test)]
+            BLOCK_IDENTITY_VISITS.with(|count| count.set(count.get() + 1));
             keys.file_identity(S::KIND, object_key, refs);
         }
         for (object_key, refs) in zsets.rows_holding_refs() {
+            #[cfg(test)]
+            BLOCK_IDENTITY_VISITS.with(|count| count.set(count.get() + 1));
             keys.file_identity(Z::KIND, object_key, refs);
         }
         for (object_key, refs) in lists.rows_holding_refs() {
+            #[cfg(test)]
+            BLOCK_IDENTITY_VISITS.with(|count| count.set(count.get() + 1));
             keys.file_identity(L::KIND, object_key, refs);
         }
         keys
@@ -2213,15 +2221,23 @@ impl<'a> BlockKeysByPosition<'a> {
     {
         let mut keys = Self::from_parts_by_position(objects, lookup);
         for (object_key, refs) in hashes.rows_holding_refs() {
+            #[cfg(test)]
+            BLOCK_IDENTITY_VISITS.with(|count| count.set(count.get() + 1));
             keys.file_identity_by_position(H::KIND, object_key, refs);
         }
         for (object_key, refs) in sets.rows_holding_refs() {
+            #[cfg(test)]
+            BLOCK_IDENTITY_VISITS.with(|count| count.set(count.get() + 1));
             keys.file_identity_by_position(S::KIND, object_key, refs);
         }
         for (object_key, refs) in zsets.rows_holding_refs() {
+            #[cfg(test)]
+            BLOCK_IDENTITY_VISITS.with(|count| count.set(count.get() + 1));
             keys.file_identity_by_position(Z::KIND, object_key, refs);
         }
         for (object_key, refs) in lists.rows_holding_refs() {
+            #[cfg(test)]
+            BLOCK_IDENTITY_VISITS.with(|count| count.set(count.get() + 1));
             keys.file_identity_by_position(L::KIND, object_key, refs);
         }
         keys
@@ -13180,6 +13196,21 @@ impl ShardState {
             }
         }
         removed
+    }
+
+    // Eviction transfers existing refs back to the lookup. The physical blocks
+    // and their bucket owners remain unchanged until the row adopts them again.
+    pub(super) fn evict_string_model_view_for_test(&mut self, key: &str) -> bool {
+        let Some(slot) = self.remove_string_row(key) else { return false };
+        if let Some(refs) = slot.refs() {
+            let index = &mut self.bucket_index;
+            let model = intern_kind(&mut index.kind_pool, "string");
+            let object = Arc::from(key);
+            for block_ref in refs.iter() {
+                index.object_block_lookup.file(&model, &object, block_ref.clone());
+            }
+        }
+        true
     }
 
     /// THE ADDRESS ONLY, WHICH SINCE THE FOLD MEANS THE ROW'S BLOCK REFS ARE DISCARDED.

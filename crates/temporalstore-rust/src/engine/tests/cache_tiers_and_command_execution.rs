@@ -16,6 +16,8 @@ fn memory_miss_reads_local_block_file_using_index_address() {
     );
     let cache = engine.cache();
     let block_store = engine.block_store();
+    let physical = crate::block_store::block_cache::BlockCache::for_test(&dir.path().join("physical"));
+    assert!(block_store.attach_block_cache(physical.clone()));
     engine.load_shard(1);
     engine.execute(ExecuteRequest {
         shard_id: 1,
@@ -53,7 +55,7 @@ fn memory_miss_reads_local_block_file_using_index_address() {
         }
     );
     assert_eq!(block_store.stats().reads, 1);
-    assert_eq!(cache.stats().memory_hits, 1);
+    assert_eq!(physical.stats().hits, 1);
 
     cache.clear_memory_for_test();
     let third = engine.execute(ExecuteRequest {
@@ -69,7 +71,7 @@ fn memory_miss_reads_local_block_file_using_index_address() {
         }
     );
     assert_eq!(block_store.stats().reads, 1);
-    assert_eq!(cache.stats().disk_hits, 1);
+    assert_eq!(physical.stats().hits, 2);
 }
 
 #[test]
@@ -88,7 +90,7 @@ fn three_layer_cache_reads_memory_then_block_cache_then_local_file() {
     engine.execute(ExecuteRequest {
         shard_id: 1,
         command: Command::StringSet {
-            key: "k".to_string(),
+            key: "physical".to_string(),
             value: b"v".to_vec(),
         },
     });
@@ -96,7 +98,7 @@ fn three_layer_cache_reads_memory_then_block_cache_then_local_file() {
     let first = engine.execute(ExecuteRequest {
         shard_id: 1,
         command: Command::StringGet {
-            key: "k".to_string(),
+            key: "physical".to_string(),
         },
     });
     assert_eq!(
@@ -106,15 +108,24 @@ fn three_layer_cache_reads_memory_then_block_cache_then_local_file() {
         }
     );
     assert_eq!(block_store.stats().reads, 1);
-    // ONE PUT PER POINT READ, where this was two. A string get used to cache the payload twice --
-    // the command response under `CacheKey::string` and the block frame under
-    // `CacheKey::page_with_slot` -- and the response copy was memory-only with a single reader,
-    // while the frame is the tiered, persistent copy this very test goes on to exercise. The
-    // response copy is no longer written.
-    //
-    // KEPT EXACT RATHER THAN WIDENED TO A RANGE. The count is the subject here, and a `>=` would
-    // stop noticing either a layer returning or one going away.
-    assert_eq!(cache.stats().puts, 1);
+    // Slab reads bypass the engine cache. Exercise the tiered cache with a
+    // separate WAL-resident value, and retain the physical read above.
+    set_async_config(&engine, 1);
+    assert!(engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::StringSet { key: "k".into(), value: b"v".to_vec() },
+    }).status.ok);
+    engine.write_ahead_log_store().flush(1).unwrap();
+    cache.invalidate_shard(1).unwrap();
+    let wal_before = engine.write_ahead_log_store().stats(1).reads;
+    let puts_before = cache.stats().puts;
+    let cold = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::StringGet { key: "k".into() },
+    });
+    assert!(engine.write_ahead_log_store().stats(1).reads > wal_before);
+    assert_eq!(cold.response, CommandResponse::Bytes { value: Some(b"v".to_vec()) });
+    assert_eq!(cache.stats().puts - puts_before, 1);
     assert!(cache.stats().memory_bytes > 0);
     assert!(cache.stats().disk_bytes > 0);
 
@@ -162,17 +173,8 @@ fn three_layer_cache_reads_memory_then_block_cache_then_local_file() {
             value: Some(b"v".to_vec())
         }
     );
-    assert_eq!(block_store.stats().reads, 2);
-    // EXACTLY TWO PUTS ACROSS THE THREE TIERS, where this asserted `>= 4`. The payload is cached
-    // once per fill now, not twice, and the four reads above account for both puts: the cold read
-    // fills the frame, the second read is a memory hit, the read after `clear_memory_for_test` is a
-    // disk hit that does NOT promote, and the read after `invalidate_shard` fills it again from the
-    // local file.
-    //
-    // PINNED EXACTLY RATHER THAN LOWERED. Measured at 2 on three consecutive runs. A threshold
-    // walked down every time the number moves stops being a guard; an exact count with its
-    // derivation written out fails in both directions.
-    assert_eq!(cache.stats().puts, 2);
+    assert_eq!(block_store.stats().reads, 1);
+    assert_eq!(cache.stats().puts - puts_before, 2);
     assert!(cache.stats().memory_bytes > 0);
     assert!(cache.stats().disk_bytes > 0);
 
@@ -729,6 +731,7 @@ fn block_reads_fill_compressed_block_cache() {
         },
     });
 
+    cache.invalidate_shard(1).unwrap();
     let first = engine.execute(ExecuteRequest {
         shard_id: 1,
         command: Command::StringGet {
@@ -892,7 +895,7 @@ fn async_storage_string_write_stays_on_hot_memory_path() {
 }
 
 #[test]
-fn async_hot_block_survives_memory_eviction_via_spill() {
+fn async_hot_block_survives_memory_eviction_via_wal() {
     // Regression for the log-backed hot-block read-as-missing bug (gap P1): under async_storage a
     // write lives ONLY in the memory tier at a synthetic hot-block address. If the memory-only
     // entry is evicted before the next dump, a read used to miss the cache, hit a non-existent
@@ -937,8 +940,7 @@ fn async_hot_block_survives_memory_eviction_via_spill() {
     );
     assert_eq!(engine.block_store().stats().writes, 0);
 
-    // Flood the memory tier with far more async hot blocks than it can hold, forcing the target's
-    // block to be evicted (and spilled to a real slab by the eviction handler).
+    // Exercise pressure without forcing an early copy of the WAL value into a slab.
     for i in 0..400 {
         engine.execute(ExecuteRequest {
             shard_id: 1,
@@ -949,20 +951,10 @@ fn async_hot_block_survives_memory_eviction_via_spill() {
         });
     }
 
-    // At least one hot block must have spilled to a durable slab (proves the handler fired).
-    assert!(
-        engine.block_store().stats().writes > 0,
-        "evicted hot blocks must spill to a durable slab"
-    );
-
-    // Drop EVERY cache tier for the shard so the only surviving copy of the target is the durable
-    // spilled slab (plus the WAL). This defeats the cache's own cross-tier retention and forces
-    // the read to resolve through the hot-block spill redirect -- the path this fix adds.
-    let _ = engine.cache().invalidate_shard(1);
-
-    let reads_before = engine.block_store().stats().reads;
-    // The acked write must still read back as its value -- resolved via the spill redirect + a
-    // durable slab read, NOT as value:None.
+    engine.write_ahead_log_store().flush(1).unwrap();
+    assert_eq!(engine.block_store().stats().writes, 0);
+    engine.cache().invalidate_shard(1).unwrap();
+    let reads_before = engine.write_ahead_log_store().stats(1).reads;
     let read = engine.execute(ExecuteRequest {
         shard_id: 1,
         command: Command::StringGet {
@@ -976,11 +968,8 @@ fn async_hot_block_survives_memory_eviction_via_spill() {
         },
         "an acked async write must not read as missing after its hot block is evicted"
     );
-    // The value came from the durable spilled slab, confirming the redirect fallback was used.
-    assert!(
-        engine.block_store().stats().reads > reads_before,
-        "the evicted target must be served from the durable spilled slab"
-    );
+    assert!(engine.write_ahead_log_store().stats(1).reads > reads_before);
+    assert_eq!(engine.block_store().stats().writes, 0);
 }
 
 fn set_async_config(engine: &TemporalEngine, shard_id: ShardId) {
