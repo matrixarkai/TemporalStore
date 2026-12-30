@@ -8,14 +8,15 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{
-    header::{HeaderName, CONNECTION, CONTENT_TYPE},
+    header::{HeaderName, HeaderValue, CONNECTION, CONTENT_TYPE, UPGRADE},
     uri::{Authority, PathAndQuery},
     HeaderMap, Method, StatusCode, Uri,
 };
 use axum::response::{IntoResponse, Response};
 use axum::Router;
+use hyper::upgrade;
 use hyper_util::client::legacy::{connect::HttpConnector, Client};
-use hyper_util::rt::{TokioExecutor, TokioTimer};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::net::TcpListener;
 
 #[derive(Clone)]
@@ -83,6 +84,24 @@ fn remove_connection_headers(headers: &mut HeaderMap) {
     }
 }
 
+fn has_websocket_upgrade(headers: &HeaderMap) -> bool {
+    headers
+        .get(UPGRADE)
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"))
+        && headers.get_all(CONNECTION).iter().any(|value| {
+            value.to_str().is_ok_and(|tokens| {
+                tokens
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+            })
+        })
+}
+
+fn set_websocket_upgrade(headers: &mut HeaderMap) {
+    headers.insert(CONNECTION, HeaderValue::from_static("upgrade"));
+    headers.insert(UPGRADE, HeaderValue::from_static("websocket"));
+}
+
 fn gateway_error(status: StatusCode, detail: &'static str) -> Response {
     (status, [(CONTENT_TYPE, "application/json")], detail).into_response()
 }
@@ -115,13 +134,43 @@ async fn forward(State(gateway): State<Gateway>, mut request: Request) -> Respon
             r#"{"detail":"Invalid HTTP target"}"#,
         );
     };
+    let websocket = request.method() == Method::GET
+        && upstream.path() == "/ws/chat"
+        && has_websocket_upgrade(request.headers());
+    let downstream = websocket.then(|| upgrade::on(&mut request));
     *request.uri_mut() = upstream;
     remove_connection_headers(request.headers_mut());
+    if websocket {
+        set_websocket_upgrade(request.headers_mut());
+    }
     for name in &FORWARDED_HEADERS {
         request.headers_mut().remove(name);
     }
     match gateway.client.request(request).await {
-        Ok(response) => {
+        Ok(mut response) => {
+            if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+                let Some(downstream) =
+                    downstream.filter(|_| has_websocket_upgrade(response.headers()))
+                else {
+                    return gateway_error(
+                        StatusCode::BAD_GATEWAY,
+                        r#"{"detail":"Invalid Feast upgrade"}"#,
+                    );
+                };
+                let upstream = upgrade::on(&mut response);
+                remove_connection_headers(response.headers_mut());
+                set_websocket_upgrade(response.headers_mut());
+                tokio::spawn(async move {
+                    if let Ok((downstream, upstream)) = tokio::try_join!(downstream, upstream) {
+                        let _ = tokio::io::copy_bidirectional(
+                            &mut TokioIo::new(downstream),
+                            &mut TokioIo::new(upstream),
+                        )
+                        .await;
+                    }
+                });
+                return response.map(Body::new);
+            }
             let mut response = response.map(Body::new);
             remove_connection_headers(response.headers_mut());
             response
@@ -249,5 +298,58 @@ mod tests {
         );
         gateway_task.abort();
         upstream_task.abort();
+    }
+
+    #[tokio::test]
+    async fn forwards_the_chat_upgrade_and_streams_both_directions() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        async fn read_headers(stream: &mut TcpStream) -> String {
+            let mut bytes = Vec::new();
+            while !bytes.ends_with(b"\r\n\r\n") {
+                bytes.push(stream.read_u8().await.unwrap());
+            }
+            String::from_utf8(bytes).unwrap()
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = listener.local_addr().unwrap().to_string().parse().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let headers = read_headers(&mut stream).await.to_ascii_lowercase();
+            assert!(headers.starts_with("get /ws/chat http/1.1\r\n"));
+            assert!(headers.contains("\r\nconnection: upgrade\r\n"));
+            assert!(headers.contains("\r\nupgrade: websocket\r\n"));
+            assert!(!headers.contains("\r\nx-connection-local:"));
+            stream.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+            ).await.unwrap();
+            let mut ping = [0; 4];
+            stream.read_exact(&mut ping).await.unwrap();
+            assert_eq!(&ping, b"ping");
+            stream.write_all(b"pong").await.unwrap();
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let gateway_task = tokio::spawn(async move {
+            axum::serve(listener, Gateway::new(upstream).router()).await.unwrap();
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut client = TcpStream::connect(address).await.unwrap();
+            client.write_all(
+                b"GET /ws/chat HTTP/1.1\r\nHost: localhost\r\nConnection: x-connection-local, Upgrade\r\nUpgrade: websocket\r\nX-Connection-Local: remove\r\n\r\n"
+            ).await.unwrap();
+            let headers = read_headers(&mut client).await.to_ascii_lowercase();
+            assert!(headers.starts_with("http/1.1 101 "));
+            assert!(headers.contains("\r\nupgrade: websocket\r\n"));
+            client.write_all(b"ping").await.unwrap();
+            let mut pong = [0; 4];
+            client.read_exact(&mut pong).await.unwrap();
+            assert_eq!(&pong, b"pong");
+            upstream_task.await.unwrap();
+        }).await.unwrap();
+        gateway_task.abort();
     }
 }
