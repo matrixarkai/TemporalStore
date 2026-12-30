@@ -1677,3 +1677,44 @@ fn metaserver_driven_failover_refuses_without_a_live_majority() {
     assert_eq!(cluster.leader_id(), 1);
 }
 
+#[test]
+fn next_append_keeps_confirmed_match_while_commit_lags() {
+    let leader = RaftCluster::new_single_shard(1, [1, 2, 3]);
+    leader.set_alive(3, false).unwrap();
+    leader
+        .propose(Command::StringSet {
+            key: "matched".to_owned(),
+            value: vec![7],
+        })
+        .unwrap();
+    leader.set_alive(3, true).unwrap();
+    leader.set_local_node_id(1);
+    let follower = RaftCluster::new_single_shard(1, [1, 2, 3]);
+    follower.set_local_node_id(3);
+    let mut append = leader.build_append_entries_request(3).unwrap();
+    assert_eq!(append.entries.len(), 1);
+    // Replicate the entry before advertising the commit to this follower.
+    append.leader_commit = 0;
+    let reply = follower.receive_append_entries(append).unwrap();
+    assert!(reply.success);
+    assert_eq!(reply.match_index, 1);
+    leader.record_append_entries_response(3, &reply).unwrap();
+    let matched = || {
+        leader
+            .matrixraft_runtime_admin_report()
+            .peer_pipeline_states
+            .into_iter()
+            .find(|p| p.peer_id == 3)
+            .unwrap()
+            .match_index
+    };
+    assert_eq!(matched(), 1);
+    assert_eq!(leader.commit_index(3).unwrap(), 0);
+    let heartbeat = leader.build_append_entries_request(3).unwrap();
+    assert!(heartbeat.entries.is_empty());
+    assert_eq!(heartbeat.prev_log_index, 1);
+    assert_eq!(matched(), 1);
+    leader.record_append_entries_send_failure(3).unwrap();
+    assert_eq!(matched(), 1);
+    assert_eq!(leader.commit_index(3).unwrap(), 0);
+}
