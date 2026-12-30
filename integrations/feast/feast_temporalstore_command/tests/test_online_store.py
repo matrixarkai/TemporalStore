@@ -3354,9 +3354,22 @@ class OnlineStoreTest(unittest.TestCase):
         table = SimpleNamespace(name="stats", current_version_number=1, projection=SimpleNamespace(
             name="stats", name_alias=None, name_to_use=lambda: "stats"))
         good = Value(int64_val=7).SerializeToString()
+        valid = [Timestamp(seconds=-62_135_596_800, nanos=999),
+                 Timestamp(seconds=253_402_300_799, nanos=999_999_999)]
+        rows = [[good, stamp.SerializeToString() + b"\x18\x01"] for stamp in valid]
+        for stream_columns in (False, True):
+            response = GetOnlineFeaturesResponse()
+            populate_projected_response(rows, [0, 1], ["f"], [[0], [1]], response, False, table, 2,
+                                        stream_columns=stream_columns)
+            self.assertEqual(list(response.results[0].event_timestamps),
+                             [Timestamp(seconds=stamp.seconds, nanos=stamp.nanos // 1000 * 1000)
+                              for stamp in valid])
         for existing in (False, True):
             for rows, error in (([[good, b""], [b"\xff", b""]], DecodeError),
                                 ([[good, b"\xff"]], DecodeError),
+                                ([[good, Timestamp(seconds=-62_135_596_801).SerializeToString()]], ValueError),
+                                ([[good, Timestamp(seconds=253_402_300_800).SerializeToString()]], ValueError),
+                                ([[good, Timestamp(nanos=-1).SerializeToString()]], ValueError),
                                 ([[good, Timestamp(nanos=1000000001).SerializeToString()]], ValueError)):
                 response = GetOnlineFeaturesResponse()
                 if existing:

@@ -20,6 +20,9 @@ _VALUE_FIELD = GetOnlineFeaturesResponse.FeatureVector.DESCRIPTOR.fields_by_name
 _VALUE_TAG = (_VALUE_FIELD << 3) | 2
 _SMALL_VALUE_HEADERS = tuple(bytes((_VALUE_TAG, size)) for size in range(128))
 _COLUMN_WIRE_BYTES = 4096
+# Protobuf Timestamp covers UTC years 0001 through 9999.
+_TIMESTAMP_MIN_SECONDS = -62_135_596_800
+_TIMESTAMP_MAX_SECONDS = 253_402_300_799
 
 
 class _StreamedValues:
@@ -208,10 +211,15 @@ def _projected_response_builder(
             if stamp:
                 if stamp != previous_stamp:
                     timestamp = Timestamp.FromString(stamp)
-                    # Keep datetime validation and microsecond normalization.
-                    timestamp.ToDatetime()
+                    seconds, nanos = timestamp.seconds, timestamp.nanos
+                    if not (_TIMESTAMP_MIN_SECONDS <= seconds <= _TIMESTAMP_MAX_SECONDS
+                            and 0 <= nanos < 1_000_000_000):
+                        # Preserve protobuf's validation error on malformed data.
+                        timestamp.ToDatetime()
                     timestamp.DiscardUnknownFields()
-                    timestamp.nanos -= timestamp.nanos % 1000
+                    remainder = nanos % 1000
+                    if remainder:
+                        timestamp.nanos = nanos - remainder
                     previous_stamp, previous_timestamp = stamp, timestamp
                     previous_status = (
                         FieldStatus.OUTSIDE_MAX_AGE if cutoff is not None and timestamp.seconds < cutoff
