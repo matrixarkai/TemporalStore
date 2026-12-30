@@ -1179,13 +1179,14 @@ fn durable_execute_overrides_async_storage_for_raft_local_file_path() {
 
 #[test]
 fn durable_index_survives_restart_and_points_to_block_file() {
+    let _placement = crate::engine::value_once_in_test(false);
     let dir = tempfile::tempdir().unwrap();
     let cache_dir = dir.path().join("cache-a");
     let block_dir = dir.path().join("blocks");
     let index_dir = dir.path().join("indexes");
     let engine = TemporalEngine::with_local_dirs(1024, &cache_dir, &block_dir, &index_dir);
     engine.load_shard(1);
-    engine.execute(ExecuteRequest {
+    let write = engine.execute(ExecuteRequest {
         shard_id: 1,
         command: Command::StringSet {
             key: "k".to_string(),
@@ -1193,9 +1194,13 @@ fn durable_index_survives_restart_and_points_to_block_file() {
         },
     });
 
+    assert!(write.status.ok, "{write:?}");
+    drop(engine);
     let restarted =
         TemporalEngine::with_local_dirs(1024, dir.path().join("cache-b"), &block_dir, &index_dir);
+    restarted.warm_cache_in_background_on_load();
     restarted.load_shard(1);
+    let before = restarted.block_store().stats().reads;
     let response = restarted.execute(ExecuteRequest {
         shard_id: 1,
         command: Command::StringGet {
@@ -1208,7 +1213,7 @@ fn durable_index_survives_restart_and_points_to_block_file() {
             value: Some(b"persisted".to_vec())
         }
     );
-    assert_eq!(restarted.block_store().stats().reads, 1);
+    assert_eq!(restarted.block_store().stats().reads, before + 1);
 }
 
 #[test]
