@@ -52,8 +52,13 @@ fn durable_restore_reads_the_base_and_catalog_in_one_pass() {
     let _placement = crate::engine::value_once_in_test(false);
     let dir = tempfile::tempdir().unwrap();
     let engine = seed(dir.path());
-    let expected = append_catalog(&engine);
+    let published = append_catalog(&engine);
+    drop(engine);
     let reader = open(dir.path(), "cold-reader-cache");
+    // Opening a cold store can publish a newer catalog incarnation.
+    let expected = reader.index_log_store.latest_slab_catalog(1).unwrap().unwrap();
+    assert!(expected.version >= published.version);
+    assert_eq!(Some(expected.physical_namespace.clone()), reader.index_log_store.physical_namespace(1).unwrap());
     // Opening binds the physical namespace in the same stream. Count after open.
     let count = frames(&reader);
     crate::index_log::probe::reset();
@@ -64,7 +69,7 @@ fn durable_restore_reads_the_base_and_catalog_in_one_pass() {
 }
 
 #[test]
-fn durable_restore_selects_the_newer_manifest_before_its_only_pass() {
+fn durable_restore_leaves_a_newer_export_for_explicit_install() {
     let _placement = crate::engine::value_once_in_test(false);
     let dir = tempfile::tempdir().unwrap();
     let engine = seed(dir.path());
@@ -76,8 +81,18 @@ fn durable_restore_selects_the_newer_manifest_before_its_only_pass() {
     crate::index_log::probe::reset();
     let (state, anchor, _, _proof) = engine.load_durable_index_with_catalog(1, false).unwrap();
     assert_eq!(crate::index_log::probe::fold_frames_read(), count);
-    assert_eq!(anchor, manifest.wal_sequence);
-    assert!(state.unwrap().string_address("newer").is_some());
+    assert!(anchor < manifest.wal_sequence);
+    assert!(state.unwrap().string_address("newer").is_none());
+    drop(engine);
+    let reader = open(dir.path(), "replay-cache");
+    reader.load_shard(1);
+    let result = reader.execute(ExecuteRequest {
+        shard_id: 1, command: Command::StringGet { key: "newer".into() },
+    });
+    assert!(result.status.ok, "{:?}", result.status);
+    assert_eq!(result.response, crate::types::CommandResponse::Bytes {
+        value: Some(b"in the manifest".to_vec()),
+    });
 }
 
 #[test]
@@ -142,11 +157,11 @@ fn default_recovery_copies_no_manifest_and_repacks_only_the_selected_image() {
         let (selected, anchor, _, _proof) =
             reader.load_durable_index_with_catalog(1, false).unwrap();
         let counts_after = bucket_dump_manifest_io_counts();
-        assert!(counts_after.parse_hits > counts_before.parse_hits, "{case}");
+        assert_eq!(counts_after.parse_hits, counts_before.parse_hits, "{case}");
         assert_eq!(counts_after.owned_copies, counts_before.owned_copies, "{case}");
         assert_eq!(counts_after.owned_copy_bytes, counts_before.owned_copy_bytes, "{case}");
         assert_eq!(state::thread_repack_calls() - repacks_before, 1, "{case}");
-        let expected_anchor = if case == "rejected manifest" { old_anchor } else { new_anchor };
+        let expected_anchor = if matches!(case, "newer manifest" | "rejected manifest") { old_anchor } else { new_anchor };
         assert_eq!(anchor, expected_anchor, "{case}");
         assert_eq!(selected.unwrap().applied_wal_sequence, Some(expected_anchor), "{case}");
 

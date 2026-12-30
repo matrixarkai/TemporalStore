@@ -221,25 +221,11 @@ fn an_unmarked_object_leaves_its_blocks_clean() {
     );
 }
 
-/// A MARK ON A SHARD HOLDING A LIVE BLOCK NOTHING HAS FILED IS REFUSED, NOT REPAIRED.
-///
-/// THIS ARM'S CLAIM IS INVERTED FROM WHAT IT WAS, and the inversion is the finding. It asserted
-/// that the push ESTABLISHES the lookup when it finds it unbuilt -- a rebuild of the whole shard,
-/// reading each block's object key off the entry. The census says no production route reaches the
-/// state it was repairing: all nine sites that install a block file it in the same call, and the
-/// only doors that do not file have no callers at all or none outside tests.
-///
-/// So the push asserts the invariant instead, and this arm is what proves the assertion can FIRE.
-/// It is the only arm in this module that still wants the unfiled fixture; the other two want
-/// [`a_shard_holding_one_filed_clean_block`], because their subjects are positive.
-///
-/// rust-internal: drives an engine invariant, no product behaviour
+/// A deliberately unfiled live block trips the debug invariant. Release
+/// builds omit that scan and must leave the unfiled block untouched.
 #[test]
-#[should_panic(expected = "a live block is resident while the object lookup names nothing")]
+#[cfg_attr(debug_assertions, should_panic(expected = "a live block is resident while the object lookup names nothing"))]
 fn a_mark_on_a_live_block_nothing_has_filed_is_refused() {
-    // THE CASE THE FAILED PREMISE WAS ABOUT. The fixture never builds the lookup, so the push has
-    // to establish it before it can find anything. This is the state two existing tests reached
-    // and the first version of the push asserted was unreachable.
     let (mut shard, routing_bucket) = a_shard_holding_one_clean_block("unbuilt-lookup-object");
     assert!(
         shard.bucket_index.object_block_lookup.is_empty(),
@@ -252,14 +238,8 @@ fn a_mark_on_a_live_block_nothing_has_filed_is_refused() {
 
     mark_object_dirty(&mut shard, "unbuilt-lookup-object", 0, WHOLE_RANGE_END);
 
-    assert!(
-        !shard.bucket_index.object_block_lookup.is_empty(),
-        "the push must establish the lookup rather than silently finding nothing"
-    );
-    assert!(
-        any_block_dirty(&shard, routing_bucket),
-        "and having established it, the push must reach the block"
-    );
+    assert!(shard.bucket_index.names_no_object_blocks());
+    assert!(!any_block_dirty(&shard, routing_bucket));
 }
 
 /// WHAT REFRESHING A BUCKET'S RUNTIME FLAGS COSTS ON ONE WRITE, IN BLOCKS VISITED.
