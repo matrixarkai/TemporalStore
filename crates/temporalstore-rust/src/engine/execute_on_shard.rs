@@ -2534,6 +2534,7 @@ pub(crate) fn execute_on_shard(
             let routing_bucket =
                 block_routing_bucket(&key, start_routing_bucket, end_routing_bucket);
             let mut block_keys = crate::engine::BlockKeys::new();
+            let mut local_slab = None;
             let mut entries: Vec<(String, Vec<u8>)> =
                 Vec::with_capacity(indexed.len() + container.map_or(0, |fields| fields.len()));
             let mut read_field =
@@ -2547,6 +2548,7 @@ pub(crate) fn execute_on_shard(
                         // The element the whole-object door handed back beside this address.
                         BlockIdentity::of(shard_id, "hash", &key, Some(name)),
                         cache_key,
+                        &mut local_slab,
                     ) {
                         entries.push((name.to_string(), value));
                     }
@@ -8402,6 +8404,7 @@ pub(super) fn read_list_window(
     routing_bucket: u32,
 ) -> Vec<Option<Vec<u8>>> {
     let mut page_keys = crate::engine::BlockKeys::new();
+    let mut local_slab = None;
     window
         .iter()
         .map(|(seq, address)| {
@@ -8417,6 +8420,7 @@ pub(super) fn read_list_window(
                 address,
                 BlockIdentity::of(shard_id, "list", key, Some(element_name)),
                 cache_key,
+                &mut local_slab,
             )
         })
         .collect()

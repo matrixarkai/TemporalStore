@@ -57,6 +57,44 @@ impl BlockStore {
         self.read_block_with_cache_key(cache, key, address, || self.read_record(address))
     }
 
+    /// Verify the physical record and consume its payload while the cache backing is retained.
+    pub(crate) fn read_block_projected<T>(
+        &self,
+        shard_id: crate::types::ShardId,
+        address: &ElementEntry,
+        project: impl Fn(&[u8]) -> T,
+        local_slab: &mut Option<SlabReadAuthority>,
+    ) -> Result<T, BlockStoreError> {
+        let decode = |record: &[u8]| {
+            let decoded = decode_block_record_view(record, address)?;
+            self.charge_decoded_record(&decoded);
+            Ok(project(decoded.payload.as_ref()))
+        };
+        let Some(cache) = self.block_cache() else {
+            if self.read_view.slab_log.is_none() {
+                let slab = address.block_slab_id();
+                if !local_slab.as_ref().is_some_and(|open| open.is_for_slab(slab)) {
+                    *local_slab = None;
+                    *local_slab = SlabReadAuthority::open_for_local_read(self, slab).ok();
+                }
+                if let Some(open) = local_slab {
+                    return decode(open.read_reused_range(self, address.offset(), address.length())?);
+                }
+            }
+            return decode(&self.read_record(address)?);
+        };
+        *local_slab = None;
+        #[cfg(all(any(test, feature = "navy-recovery"), target_os = "linux"))]
+        if cache.has_durable_navy() {
+            return self.read_durable_cached_projection(cache, shard_id, address, decode);
+        }
+        let key = block_cache::BlockCache::key(
+            self.store_id(), shard_id, address.block_slab_id(), address.offset(), address.length(),
+        );
+        let record = cache.get(&key);
+        self.read_block_with_cached_projection(cache, key, record, || self.read_record(address), decode)
+    }
+
     pub(crate) fn read_block_string_range(
         &self,
         shard_id: crate::types::ShardId,
@@ -110,14 +148,14 @@ impl BlockStore {
         })
     }
 
-    fn read_block_with_cached_projection(
+    fn read_block_with_cached_projection<T>(
         &self,
         cache: &block_cache::BlockCache,
         key: block_cache::BlockCacheKey,
         record: Option<block_cache::CachedBlockRecord>,
         load: impl FnOnce() -> Result<Vec<u8>, BlockStoreError>,
-        decode: impl Fn(&[u8]) -> Result<DecodedBlockRecord, BlockStoreError>,
-    ) -> Result<DecodedBlockRecord, BlockStoreError> {
+        decode: impl Fn(&[u8]) -> Result<T, BlockStoreError>,
+    ) -> Result<T, BlockStoreError> {
         if let Some(record) = record {
             match decode(&record) {
                 Ok(payload) => return Ok(payload),
@@ -283,13 +321,13 @@ impl BlockStore {
     }
 
     #[cfg(any(test, all(feature = "navy-recovery", target_os = "linux")))]
-    fn read_durable_cached_projection(
+    fn read_durable_cached_projection<T>(
         &self,
         cache: &block_cache::BlockCache,
         shard_id: crate::types::ShardId,
         address: &ElementEntry,
-        decode: impl Fn(&[u8]) -> Result<DecodedBlockRecord, BlockStoreError>,
-    ) -> Result<DecodedBlockRecord, BlockStoreError> {
+        decode: impl Fn(&[u8]) -> Result<T, BlockStoreError>,
+    ) -> Result<T, BlockStoreError> {
         let Some((key, authority)) = self.capture_durable_cache_key(shard_id, address) else {
             return decode(&self.read_record(address)?);
         };
