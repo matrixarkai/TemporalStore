@@ -525,3 +525,29 @@ fn new_leader_cannot_read_before_resolving_inherited_suffix() {
     assert!(cluster.read_from_replica(2, get()).is_err());
     assert!(cluster.read_batch_from_replica(2, vec![get()]).is_err());
 }
+
+#[test]
+fn higher_vote_term_fences_shadow_leader_until_fresh_append() {
+    let cluster = RaftCluster::new_single_shard(SHARD, [1, 2, 3]);
+    cluster.set_local_node_id(2);
+    let campaign = cluster.prepare_campaign(2).unwrap();
+    let newer = campaign.term + 1;
+    cluster.observe_higher_term(2, newer).unwrap();
+    assert!(!cluster.conclude_campaign(2, campaign.term, 2).unwrap());
+    let get = || Command::StringGet { key: "later".into() };
+    assert!(matches!(cluster.read_index(2), Err(RaftError::LeaderUnavailable)));
+    assert!(cluster.read_from_replica(2, get()).is_err());
+    assert!(cluster.read_batch_from_replica(2, vec![get()]).is_err());
+    let mut heartbeat = AppendEntriesRequest {
+        rpc: None, shard_id: SHARD, term: campaign.term, leader_id: 1, target_id: 2,
+        prev_log_index: 0, prev_log_term: 0, leader_commit: 0, entries: vec![],
+    };
+    assert!(!cluster.receive_append_entries(heartbeat.clone()).unwrap().success);
+    assert!(cluster.read_index(2).is_err());
+    heartbeat.term = newer;
+    heartbeat.leader_id = 3;
+    assert!(cluster.receive_append_entries(heartbeat).unwrap().success);
+    assert_eq!(cluster.read_index(2).unwrap().read_index, 0);
+    assert!(cluster.read_from_replica(2, get()).is_ok());
+    assert!(cluster.read_batch_from_replica(2, vec![get()]).is_ok());
+}
