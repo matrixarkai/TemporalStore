@@ -15,7 +15,7 @@ use tokio::runtime::{Handle, Runtime};
 
 use super::metadata_consensus_log::{MetaConsensusLog, MetaConsensusTypes, TimedMetaCommand};
 use super::metadata_consensus_network::{
-    MetaConsensusNetwork, PeerRequest, APPEND_PATH, SNAPSHOT_PATH, TRANSFER_PATH, VOTE_PATH,
+    MetaConsensusNetwork, APPEND_PATH, SNAPSHOT_PATH, TRANSFER_PATH, VOTE_PATH,
 };
 use super::metadata_consensus_state::MetaConsensusState;
 use super::{
@@ -24,7 +24,7 @@ use super::{
     RaftMembershipChangeKind, RaftMembershipChangePlan, RaftMembershipChangeReport, RaftNodeStatus,
     RaftReplicaRole, RaftRole, RaftScaleChangeReport, RaftSnapshotTriggerReport, Status,
 };
-use crate::http::{json_response, HttpRequest};
+use crate::http::HttpRequest;
 
 #[derive(Clone)]
 pub(super) struct MetadataConsensus {
@@ -135,60 +135,45 @@ impl MetadataConsensus {
     }
 
     pub(super) fn receive(&self, request: &HttpRequest) -> (u16, Vec<u8>) {
+        use super::metadata_consensus_peer_wire as peer;
+        let refuse = |status: u16, reason: &str| (status, peer::encode_rejection(reason));
         if request.method != "POST" {
-            return json_response(
-                405,
-                &Status::error("method_not_allowed", "metadata peer RPC requires POST"),
-            );
+            return refuse(405, "metadata peer RPC requires POST");
         }
-        macro_rules! receive {
-            ($rpc:ident) => {{
-                match serde_json::from_slice::<PeerRequest<_>>(&request.body) {
-                    Ok(peer) if peer.target_id == self.local_id => {
-                        let result = self.run(self.raft.$rpc(peer.request));
-                        json_response(200, &result)
-                    }
-                    _ => json_response(
-                        400,
-                        &Status::error("bad_request", "invalid metadata peer request"),
-                    ),
-                }
-            }};
-        }
+        let invalid = || refuse(400, "invalid metadata peer request");
         match request.path.as_str() {
-            APPEND_PATH => match serde_json::from_slice::<PeerRequest<_>>(&request.body) {
-                Ok(peer) if peer.target_id == self.local_id => {
+            APPEND_PATH => match peer::decode_append_request(&request.body) {
+                Ok((target, call)) if target == self.local_id => {
                     let result = self
-                        .run(self.raft.append_entries(peer.request))
+                        .run(self.raft.append_entries(call))
                         .map(AppendEntriesResponse::from);
-                    json_response(200, &result)
+                    (200, peer::encode_append_reply(&result))
                 }
-                _ => json_response(
-                    400,
-                    &Status::error("bad_request", "invalid metadata peer request"),
-                ),
+                _ => invalid(),
             },
-            VOTE_PATH => receive!(vote),
-            SNAPSHOT_PATH => receive!(install_snapshot),
-            TRANSFER_PATH => match serde_json::from_slice::<PeerRequest<_>>(&request.body) {
-                Ok(peer) if peer.target_id == self.local_id => {
-                    match self.run(self.raft.handle_transfer_leader(peer.request)) {
-                        Ok(reply) => json_response(200, &reply),
-                        Err(_) => json_response(
-                            503,
-                            &Status::error("raft_unavailable", "metadata peer is unavailable"),
-                        ),
+            VOTE_PATH => match peer::decode_vote_request(&request.body) {
+                Ok((target, call)) if target == self.local_id => {
+                    (200, peer::encode_vote_reply(&self.run(self.raft.vote(call))))
+                }
+                _ => invalid(),
+            },
+            SNAPSHOT_PATH => match peer::decode_snapshot_request(&request.body) {
+                Ok((target, call)) if target == self.local_id => (
+                    200,
+                    peer::encode_snapshot_reply(&self.run(self.raft.install_snapshot(call))),
+                ),
+                _ => invalid(),
+            },
+            TRANSFER_PATH => match peer::decode_transfer_request(&request.body) {
+                Ok((target, call)) if target == self.local_id => {
+                    match self.run(self.raft.handle_transfer_leader(call)) {
+                        Ok(reply) => (200, peer::encode_transfer_reply(&reply)),
+                        Err(_) => refuse(503, "metadata peer is unavailable"),
                     }
                 }
-                _ => json_response(
-                    400,
-                    &Status::error("bad_request", "invalid metadata peer request"),
-                ),
+                _ => invalid(),
             },
-            _ => json_response(
-                404,
-                &Status::error("not_found", "unknown metadata peer RPC"),
-            ),
+            _ => refuse(404, "unknown metadata peer RPC"),
         }
     }
 

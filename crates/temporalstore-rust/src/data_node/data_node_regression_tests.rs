@@ -75,3 +75,30 @@ mod no_writer_leaves_a_dirty_bucket_without_a_log_claim;
 mod a_restart_after_releasing_dirty_containers_finds_every_element;
 #[path = "tests/the_log_stage_dumps_at_most_the_cap_each_round.rs"]
 mod the_log_stage_dumps_at_most_the_cap_each_round;
+
+#[test]
+fn checkpoint_position_skips_busy_stripes_and_stale_generations() {
+    let runtime = DataNodeRuntime::new_without_workers_for_test(TemporalEngine::default(), 4);
+    let sample = |id, version| runtime.try_shared_position(id, version, || Some(42u64));
+    assert_eq!(sample(1, 7), None);
+    for shard_id in [1, 2] {
+        let request = LoadShardRequest {
+            shard_id, load_version: 7, local_node_id: None, shard_uri: String::new(),
+            start_routing_bucket: 0, end_routing_bucket: u32::MAX, readonly: false, table_name: String::new(),
+        };
+        assert!(runtime.load_shard_with(request).status.ok);
+    }
+    assert_eq!(sample(1, 6), None);
+    assert_eq!(sample(1, 7), Some(42));
+    let reject = || {
+        assert_eq!(runtime.try_shared_position::<u64>(1, 7, || panic!("busy sample")), None);
+        assert_eq!(sample(2, 7), Some(42));
+    };
+    let generation = runtime.inner.shard_generation_lock(1).write().unwrap();
+    reject();
+    drop(generation);
+    let publication = runtime.inner.shared_wal_order[1].lock().unwrap();
+    reject();
+    drop(publication);
+    assert_eq!(sample(1, 7), Some(42));
+}

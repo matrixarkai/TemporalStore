@@ -340,6 +340,8 @@ fn the_old_and_the_new_filing_store_the_same() {
 }
 
 fn assert_filing_stores_match() {
+    use crate::block_store::with_slab_token_sequence;
+
     const BOUND: usize = 40;
     const CLOCK: u64 = 1_700_000_000_000;
     let _clock = crate::test_clock::pin_now_ms(CLOCK);
@@ -366,8 +368,10 @@ fn assert_filing_stores_match() {
     }
     let dir_old = tempfile::tempdir().unwrap();
     let dir_new = tempfile::tempdir().unwrap();
-    let old = open(dir_old.path(), BOUND);
-    let new = open(dir_new.path(), BOUND);
+    // The slab index persists identity tokens inside checksummed records. Generate
+    // the same identities in each store so the persisted logs can be compared directly.
+    let old = with_slab_token_sequence(0, || open(dir_old.path(), BOUND));
+    let new = with_slab_token_sequence(0, || open(dir_new.path(), BOUND));
     let mut rng = Rng(11);
     let mut model = BTreeMap::new();
     let mut newest = 1_000 + 90 * 10;
@@ -376,9 +380,10 @@ fn assert_filing_stores_match() {
         let before = model.len();
         let command = step(&mut rng, n, &mut newest, &mut model, BOUND);
         use_the_old_paths(true);
-        run(&old, command.clone());
+        let phase = n as u64 + 1;
+        with_slab_token_sequence(phase, || run(&old, command.clone()));
         use_the_old_paths(false);
-        run(&new, command);
+        with_slab_token_sequence(phase, || run(&new, command));
         trimmed_writes += usize::from(before >= BOUND);
         assert_eq!(series(&old), series(&new), "write {n}: the answers differ");
         assert_eq!(series(&new), model, "write {n}");
@@ -457,8 +462,8 @@ fn assert_filing_stores_match() {
         .sum();
     assert!(index_log_bytes > 50_000, "the index log held only {index_log_bytes} bytes");
     // The same input clock remains pinned through the full-image flush as well.
-    old.flush_shard_index(1);
-    new.flush_shard_index(1);
+    with_slab_token_sequence(201, || old.flush_shard_index(1));
+    with_slab_token_sequence(201, || new.flush_shard_index(1));
     let (old_files, new_files) = (tree_files(dir_old.path()), tree_files(dir_new.path()));
     assert_eq!(old_files.keys().collect::<Vec<_>>(), new_files.keys().collect::<Vec<_>>());
     let differing: Vec<&String> = old_files
@@ -675,17 +680,10 @@ fn a_captured_series_is_written_in_the_bytes_the_value_was() {
                 "{name} / {extra_name}: the JSON text differs"
             );
             assert_eq!(
-                rmp_serde::to_vec(&old).unwrap(),
-                rmp_serde::to_vec(&new).unwrap(),
+                crate::serde_pb::to_vec(&old).unwrap(),
+                crate::serde_pb::to_vec(&new).unwrap(),
                 "{name} / {extra_name}: the msgpack differs"
             );
-            let mut named = Vec::new();
-            let mut ser = rmp_serde::Serializer::new(&mut named).with_struct_map();
-            serde::Serialize::serialize(&new, &mut ser).unwrap();
-            let mut named_old = Vec::new();
-            let mut ser = rmp_serde::Serializer::new(&mut named_old).with_struct_map();
-            serde::Serialize::serialize(&old, &mut ser).unwrap();
-            assert_eq!(named_old, named, "{name} / {extra_name}: the named msgpack differs");
             assert_eq!(new.to_value(), old, "{name} / {extra_name}");
             compared += 1;
         }
@@ -771,8 +769,6 @@ mod probe {
     #[test]
     #[ignore = "measurement: run with --features alloc-probe --ignored"]
     fn an_append_at_the_cap_allocates_the_same_whatever_the_series_length() {
-        const MAX_ALLOC_GROWTH: f64 = 12.0;
-
         let canary = crate::alloc_probe::Probe::start();
         let sink: Vec<u8> = Vec::with_capacity(8192);
         assert!(
@@ -799,27 +795,26 @@ mod probe {
             }
         }
         eprint!("{table}");
+        const MAX_ALLOCATION_GROWTH: f64 = 12.0;
         for label in ["batched", "one-point"] {
             let (short, long) = (narrow[&(label, 100)], narrow[&(label, 1_000)]);
             assert!(
-                long - short < MAX_ALLOC_GROWTH,
+                long - short < MAX_ALLOCATION_GROWTH,
                 "{label}: an append at the cap allocates {short:.1} at 100 points and {long:.1} at 1,000; \
                  the cost still grows with the series\n{table}"
             );
-            // The restating path must fail the same allocation-growth budget. A ratio
-            // between totals also depends on the fixed cost of the common append path.
+            // The restating path must cross the same growth limit the narrow path must stay under.
+            // Its fixed per-append allocations do not affect that difference.
             let (old_short, old_long) = (restating[&(label, 100)], restating[&(label, 1_000)]);
             assert!(
-                old_long - old_short >= MAX_ALLOC_GROWTH,
+                old_long - old_short >= MAX_ALLOCATION_GROWTH,
                 "{label}: the restating control read {old_short:.1} at 100 points and {old_long:.1} at \
                  1,000, so this instrument cannot see the growth\n{table}"
             );
         }
         let (short, long) = (narrow[&("batched", 1_000)], narrow[&("batched", 10_000)]);
-        assert!(
-            long - short < MAX_ALLOC_GROWTH,
-            "batched, 1,000 -> 10,000 points: {short:.1} -> {long:.1}\n{table}"
-        );
+        assert!(long - short < MAX_ALLOCATION_GROWTH,
+            "batched, 1,000 -> 10,000 points: {short:.1} -> {long:.1}\n{table}");
     }
 }
 

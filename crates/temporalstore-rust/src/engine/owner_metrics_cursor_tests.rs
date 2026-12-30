@@ -108,7 +108,7 @@ fn unloading_and_reloading_restarts_only_the_replaced_owners_metrics_cursor() {
     engine.bucket_gauge_sweep_for_maintenance(1, 1);
     engine.bucket_gauge_sweep_for_maintenance(2, 1);
     let old = engine.shards.handle(1).unwrap();
-    let old_after = *old.lock_metrics_reap_after();
+    let old_after = old.lock_metrics_reap_after().after;
     assert!(old_after.is_some());
     let peer_after = engine.metrics_reap_cursor_for_test(2);
     engine.unload_shard(1);
@@ -116,7 +116,7 @@ fn unloading_and_reloading_restarts_only_the_replaced_owners_metrics_cursor() {
     engine.load_shard(1);
     let current = engine.shards.handle(1).unwrap();
     assert!(!old.same_incarnation(&current));
-    assert_eq!(*old.lock_metrics_reap_after(), old_after);
+    assert_eq!(old.lock_metrics_reap_after().after, old_after);
     assert_eq!(engine.metrics_reap_cursor_for_test(1), None);
     assert_eq!(engine.metrics_reap_cursor_for_test(2), peer_after);
     let expected = engine.bucket_gauge_sweep(1, None, 1);
@@ -198,7 +198,7 @@ fn borrowed_barrier_names_keep_the_owned_string_wire_and_decode_independently() 
         ("barrier_beta".to_owned(), 0)].into_iter().collect();
     assert!(report.durability_barriers.keys().all(|key| matches!(key, Cow::Borrowed(_))));
     assert_eq!(serde_json::to_vec(&report.durability_barriers).unwrap(), serde_json::to_vec(&owned).unwrap());
-    assert_eq!(rmp_serde::to_vec_named(&report.durability_barriers).unwrap(), rmp_serde::to_vec_named(&owned).unwrap());
+    assert_eq!(crate::serde_pb::to_vec(&report.durability_barriers).unwrap(), crate::serde_pb::to_vec(&owned).unwrap());
     let wire = serde_json::to_string(&report).unwrap();
     let decoded: crate::data_node::StorageMetricsReapReport = serde_json::from_str(&wire).unwrap();
     drop(wire);
@@ -231,4 +231,233 @@ fn missing_owner_gauge_queries_do_not_publish_handles_or_wait_for_the_directory(
         worker.join().unwrap();
         assert_eq!(before_release.unwrap(), before);
     });
+}
+
+#[test]
+fn maintenance_gauges_resume_before_an_oversized_bucket_and_wrap() {
+    let _physical = crate::engine::value_once_in_test(false);
+    let (_dir, engine) = fixture();
+    let expected = engine.bucket_gauge_sweep(1, None, usize::MAX);
+    assert!(expected.gauges.iter().filter(|g| g.block_count > 0).count() >= 3);
+    for limit in [0, 1, 2, 4096] {
+        let mut all = Vec::new();
+        for _ in 0..expected.buckets_total {
+            let sweep = engine.maintenance_gauges_with_limit(1, 3, limit);
+            assert_eq!(sweep.buckets_total, expected.buckets_total);
+            assert!((1..=3).contains(&sweep.gauges.len()));
+            let blocks: u64 = sweep.gauges.iter().map(|g| g.block_count).sum();
+            assert!(blocks <= limit as u64 || sweep.gauges.len() == 1);
+            all.extend(sweep.gauges);
+            if sweep.next_after.is_none() {
+                break;
+            }
+            assert_eq!(sweep.next_after, all.last().map(|g| g.routing_bucket));
+        }
+        assert_eq!(all, expected.gauges);
+        assert_eq!(engine.metrics_reap_cursor_for_test(1), None);
+    }
+}
+
+#[test]
+fn deferred_gauge_observes_the_captured_bucket_across_an_overwrite() {
+    let _physical = crate::engine::value_once_in_test(false);
+    let (_dir, engine) = fixture();
+    let expected = engine.bucket_gauge_sweep(1, None, 1).gauges.remove(0);
+    assert!(expected.block_count > 0);
+    let (_, pending) = engine.shards.with_shard(1, |shard, visited| {
+        let before = visited.get();
+        let sample = read_bucket_gauges(shard, None, 1, 0, None, visited);
+        assert_eq!(visited.get() - before, 1, "only the bucket header belongs under the guard");
+        sample
+    });
+    let (bucket, node) = pending.unwrap();
+    for key in 0..12 {
+        put(&engine, 1, &format!("metrics-key-{key}"), vec![7; 512]);
+    }
+    assert_eq!(bucket_gauge(bucket, &node), expected);
+    assert_ne!(engine.bucket_gauge_sweep(1, None, 1).gauges[0].block_bytes, expected.block_bytes);
+}
+
+#[test]
+fn oversized_gauge_reuses_only_the_unchanged_node_and_never_pins_its_blocks() {
+    let _physical = crate::engine::value_once_in_test(false);
+    let (_dir, engine) = fixture();
+    let owner = engine.shards.handle(1).unwrap();
+    let first = || {
+        owner.lock_metrics_reap_after().after = None;
+        engine.maintenance_gauges_with_limit(1, 1, 0).gauges.remove(0)
+    };
+    let expected = first();
+    assert!(expected.block_count > 0);
+    let identity = owner.lock_metrics_reap_after().large[0].0.clone();
+    {
+        let mut cursor = owner.lock_metrics_reap_after();
+        engine.shards.with_shard(1, |shard, visited| {
+            let before = visited.get();
+            let (sweep, deferred) = read_bucket_gauges(shard, None, 3, 0, Some(&mut cursor), visited);
+            assert!(deferred.is_none());
+            assert_eq!(sweep.gauges.as_slice(), std::slice::from_ref(&expected));
+            assert_eq!(sweep.next_after, (sweep.buckets_total > 1).then_some(expected.routing_bucket));
+            assert_eq!(visited.get() - before, 1);
+        });
+    }
+    assert_eq!(first(), expected);
+    assert_eq!(owner.lock_metrics_reap_after().scans, 1);
+    for key in 0..12 {
+        put(&engine, 1, &format!("metrics-key-{key}"), vec![8; 512]);
+    }
+    assert!(identity.upgrade().is_none());
+    let changed = first();
+    assert_ne!(changed.block_bytes, expected.block_bytes);
+    assert_eq!(changed, engine.bucket_gauge_sweep(1, None, 1).gauges[0]);
+    assert_eq!(owner.lock_metrics_reap_after().scans, 2);
+}
+
+#[test]
+fn matrixobject_gauge_sweeps_reuse_the_largest_live_nodes_across_wraps() {
+    use crate::served_roots::{serve_shared_roots, stop_shared_roots, SharedRoots};
+    struct Mounted(SharedRoots);
+    impl Drop for Mounted {
+        fn drop(&mut self) { stop_shared_roots(&self.0); }
+    }
+    let _physical = crate::engine::value_once_in_test(false);
+    let dir = tempfile::tempdir().unwrap();
+    let blocks = dir.path().join("blocks");
+    let indexes = dir.path().join("indexes");
+    let roots = SharedRoots::under(&indexes, &blocks);
+    let store = crate::served_storage::tests::matrixobject();
+    serve_shared_roots(&roots, store, "metrics/").unwrap();
+    let _mount = Mounted(roots);
+    let engine = TemporalEngine::with_local_dirs(1 << 20, dir.path().join("cache"), blocks, indexes);
+    engine.load_shard(1);
+    for key in 0..40 {
+        put(&engine, 1, &format!("metrics-key-{key}"), vec![key as u8; 128]);
+    }
+    let owner = engine.shards.handle(1).unwrap();
+    let full = engine.bucket_gauge_sweep(1, None, usize::MAX).gauges;
+    let mut ranked: Vec<_> = full.iter().filter(|g| g.block_count != 0)
+        .map(|g| (g.block_count, g.routing_bucket)).collect();
+    assert!(ranked.len() > 16);
+    let misses = ranked.len() - 16;
+    ranked.sort_unstable();
+    for pass in 0..3 {
+        let before = owner.lock_metrics_reap_after().scans;
+        for (index, gauge) in full.iter().enumerate() {
+            // A zero allowance forces the oversized window. Only misses
+            // need a node snapshot outside the guard.
+            let sweep = engine.maintenance_gauges_with_limit(1, 1, 0);
+            assert_eq!(sweep.gauges.as_slice(), std::slice::from_ref(gauge));
+            assert_eq!(sweep.next_after, (index + 1 < full.len()).then_some(gauge.routing_bucket));
+        }
+        let cursor = owner.lock_metrics_reap_after();
+        assert_eq!(cursor.scans - before, if pass == 0 { ranked.len() } else { misses });
+        let mut cached: Vec<_> = cursor.large.iter()
+            .map(|(_, g)| (g.block_count, g.routing_bucket)).collect();
+        cached.sort_unstable();
+        assert_eq!(cached.as_slice(), &ranked[misses..]);
+    }
+}
+
+#[test]
+fn oversized_gauge_cache_bounds_retained_identities_even_when_all_nodes_stay_live() {
+    let mut cursor = MetricsCursor::default();
+    let nodes: Vec<_> = (0..32u32).map(|routing_bucket| {
+        Arc::new(BucketNode { routing_bucket, ..BucketNode::default() })
+    }).collect();
+    for node in &nodes {
+        cursor.large_gauge(node.routing_bucket, node);
+        assert!(cursor.large.len() <= 16);
+        assert_eq!(Arc::strong_count(node), 1);
+    }
+    cursor.large_gauge(31, &nodes[31]);
+    assert_eq!(cursor.scans, 32);
+    cursor.large_gauge(0, &nodes[0]);
+    assert_eq!(cursor.scans, 33);
+    let replacement = Arc::new((*nodes[0]).clone());
+    cursor.large_gauge(0, &replacement);
+    assert_eq!(cursor.scans, 34);
+
+    // A lower routing number still wins when its scan costs more.
+    let _physical = crate::engine::value_once_in_test(false);
+    let (_dir, engine) = fixture();
+    let (_, capture) = engine.shards.with_shard(1, |shard, visited| {
+        read_bucket_gauges(shard, None, 1, 0, None, visited)
+    });
+    let (_, captured) = capture.unwrap();
+    let mut changed = (*captured).clone();
+    changed.routing_bucket = 0;
+    let costly = Arc::new(changed);
+    let expected = bucket_gauge(0, &costly);
+    assert!(expected.block_count > 0);
+    assert_eq!(cursor.large_gauge(0, &costly), expected);
+    for node in &nodes[1..] {
+        cursor.large_gauge(node.routing_bucket, node);
+    }
+    let before = cursor.scans;
+    assert_eq!(cursor.large_gauge(0, &costly), expected);
+    assert_eq!(cursor.scans, before);
+    assert_eq!(cursor.large.len(), 16);
+    assert_eq!(Arc::strong_count(&costly), 1);
+}
+
+#[test]
+fn warm_gauges_keep_the_same_window_without_revisiting_block_entries() {
+    let _physical = crate::engine::value_once_in_test(false);
+    let (_dir, engine) = fixture();
+    let mut cursor = MetricsCursor::default();
+    let expected = engine.bucket_gauge_sweep(1, None, 3);
+    let blocks: u64 = expected.gauges.iter().map(|g| g.block_count).sum();
+    assert!((1..=16).contains(&blocks));
+    for pass in 0..2 {
+        engine.shards.with_shard(1, |shard, visited| {
+            let before = visited.get();
+            let (sweep, deferred) = read_bucket_gauges(shard, None, 3, 16, Some(&mut cursor), visited);
+            assert!(deferred.is_none());
+            assert_eq!(sweep.gauges, expected.gauges);
+            assert_eq!(sweep.next_after, expected.next_after);
+            let scans = if pass == 0 { blocks } else { 0 };
+            assert_eq!(visited.get() - before, expected.gauges.len() as u64 + scans);
+        });
+    }
+    for key in 0..12 {
+        put(&engine, 1, &format!("metrics-key-{key}"), vec![8; 512]);
+    }
+    let fresh = engine.bucket_gauge_sweep(1, None, 3);
+    assert_ne!(fresh.gauges, expected.gauges);
+    engine.shards.with_shard(1, |shard, visited| {
+        let before = visited.get();
+        let (sweep, _) = read_bucket_gauges(shard, None, 3, 16, Some(&mut cursor), visited);
+        assert_eq!(sweep.gauges, fresh.gauges);
+        assert!(visited.get() - before > fresh.gauges.len() as u64);
+    });
+}
+
+#[test]
+fn metrics_live_bytes_ignore_tombstones_in_each_block_layout() {
+    use crate::engine::state::BlockIndexMap;
+    let _physical = crate::engine::value_once_in_test(false);
+    let (_dir, engine) = fixture();
+    let (_, capture) = engine.shards.with_shard(1, |shard, visited| {
+        read_bucket_gauges(shard, None, 1, 0, None, visited)
+    });
+    let (_, sample) = capture.unwrap();
+    let live = sample.block_index.values()
+        .find(|block| !block.deleted() && block.address.length() > 0).unwrap().clone();
+    let mut deleted = live.clone();
+    deleted.set_deleted(true);
+    let check = |index: BlockIndexMap, count: u64| {
+        let expected: u64 = index.values().filter(|block| !block.deleted())
+            .map(|block| block.address.length()).sum();
+        assert_eq!(expected, live.address.length() * count);
+        assert_eq!(index.gauge_live_bytes(), expected);
+    };
+    check(BlockIndexMap::Empty, 0);
+    check(BlockIndexMap::One(1, Box::new(live.clone())), 1);
+    check(BlockIndexMap::One(1, Box::new(deleted.clone())), 0);
+    for size in [2u64, 255, 256, 4095, 4096, 4097, 131072] {
+        let blocks = (1..=size).map(|id| {
+            (id, if id % 3 == 0 { live.clone() } else { deleted.clone() })
+        }).collect();
+        check(BlockIndexMap::Many(blocks), size / 3);
+    }
 }

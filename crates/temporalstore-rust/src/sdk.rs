@@ -7,6 +7,9 @@ pub mod v1 {
 
 pub(crate) use batch_response_codec::BatchResponseCodec;
 mod batch_response_codec;
+mod cache_upload;
+mod cache_upload_client;
+pub use cache_upload_client::{upload_cache_rows, CacheUploadRow};
 mod segmented_string_response;
 #[doc(hidden)]
 pub use segmented_string_response::SegmentedStringReads;
@@ -20,8 +23,30 @@ use crate::engine::TemporalEngine;
 use crate::types;
 use crate::{ClientError, TableOptions, TemporalStoreClient};
 
+#[doc(hidden)]
+pub enum CacheUploadCommit {
+    Complete(types::BatchExecuteResponse),
+    NeedValues { request: types::BatchExecuteRequest, indexes: Vec<usize> },
+}
+
 pub trait TemporalStoreSdkExecutor: Send + Sync + 'static {
     fn execute_sdk(&self, request: types::ExecuteRequest) -> types::ExecuteResponse;
+
+    #[doc(hidden)]
+    fn commit_cache_upload_sdk(
+        &self,
+        request: types::BatchExecuteRequest,
+        load_version: Option<u64>,
+        omitted: Vec<usize>,
+    ) -> CacheUploadCommit {
+        if !omitted.is_empty() {
+            return CacheUploadCommit::NeedValues { request, indexes: omitted };
+        }
+        CacheUploadCommit::Complete(match load_version {
+            Some(version) => self.batch_execute_checked_sdk(request, version),
+            None => self.batch_execute_sdk(request),
+        })
+    }
 
     fn batch_read_strings_sdk(
         &self,
@@ -77,6 +102,14 @@ pub trait TemporalStoreSdkExecutor: Send + Sync + 'static {
             .map(|response| response.status.clone())
             .unwrap_or_else(types::Status::ok);
         types::BatchExecuteResponse { status, responses }
+    }
+
+    fn batch_hash_bitmap_projection_sdk(
+        &self,
+        _request: types::BatchHashMultiGetRequest,
+        _load_version: Option<u64>,
+    ) -> Result<Vec<u8>, TonicStatus> {
+        Err(TonicStatus::unimplemented("bitmap hash projection is unavailable"))
     }
 
     /// Return the untouched request when the executor cannot use the packed writer.
@@ -338,7 +371,7 @@ impl TemporalStoreTonicAdapter {
         request: types::BatchExecuteRequest,
         load_version: Option<u64>,
     ) -> Result<Response<v1::BatchExecuteResponse>, TonicStatus> {
-        self.execute_batch_with(move || request, load_version, None).await
+        self.execute_batch_with(move || request, load_version, None, None).await
     }
 
     async fn execute_batch_with(
@@ -346,8 +379,9 @@ impl TemporalStoreTonicAdapter {
         build: impl FnOnce() -> types::BatchExecuteRequest + Send + 'static,
         load_version: Option<u64>,
         acknowledge_count: Option<usize>,
+        upload: Option<crate::wal_proto::CacheUploadActivity<'static>>,
     ) -> Result<Response<v1::BatchExecuteResponse>, TonicStatus> {
-        let response = self.execute_batch_response(build, load_version).await?;
+        let response = self.execute_batch_response(build, load_version, upload).await?;
         Ok(Response::new(sdk_batch_reply(response, acknowledge_count)))
     }
 
@@ -355,11 +389,15 @@ impl TemporalStoreTonicAdapter {
         &self,
         build: impl FnOnce() -> types::BatchExecuteRequest + Send + 'static,
         load_version: Option<u64>,
+        upload: Option<crate::wal_proto::CacheUploadActivity<'static>>,
     ) -> Result<types::BatchExecuteResponse, TonicStatus> {
         let executor = Arc::clone(&self.executor);
-        tokio::task::spawn_blocking(move || match load_version {
-            Some(version) => executor.batch_execute_checked_sdk(build(), version),
-            None => executor.batch_execute_sdk(build()),
+        tokio::task::spawn_blocking(move || {
+            let _upload = upload;
+            match load_version {
+                Some(version) => executor.batch_execute_checked_sdk(build(), version),
+                None => executor.batch_execute_sdk(build()),
+            }
         })
         .await
         .map_err(|_| TonicStatus::internal("batch execution failed"))
@@ -477,7 +515,7 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
         let version = request.load_version;
         let request = sdk_batch_request_to_types(request)?;
         let count = request.commands.len();
-        self.execute_batch_with(move || request, version, Some(count)).await
+        self.execute_batch_with(move || request, version, Some(count), None).await
     }
 
     async fn batch_feature_aggregate(
@@ -488,7 +526,7 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
         let version = request.load_version;
         let packed = request.packed_reply;
         let request = sdk_shared_feature_aggregate_request_to_types(request)?;
-        let response = self.execute_batch_response(move || request, version).await?;
+        let response = self.execute_batch_response(move || request, version, None).await?;
         let reply = if packed {
             sdk_packed_aggregate_reply(&response)
         } else {
@@ -508,6 +546,7 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
         let mut stream = request.into_inner();
         let mut part = stream.message().await?
             .ok_or_else(|| TonicStatus::invalid_argument("cache insert stream is empty"))?;
+        let upload = crate::wal_proto::observe_cache_upload();
         let (shard_id, trace_id, load_version) = (part.shard_id, part.trace_id, part.load_version);
         let mut encoded_bytes = 0;
         let mut commands = Vec::new();
@@ -530,10 +569,10 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
             let Some(next) = stream.message().await? else { break };
             part = next;
         }
-        self.execute_batch(
+        let request = sdk_batch_request_to_types(
             v1::BatchExecuteRequest { shard_id, trace_id, load_version, commands },
-            load_version,
-        ).await
+        )?;
+        self.execute_batch_with(move || request, load_version, None, upload).await
     }
 
     async fn batch_insert_cache_chunks(
@@ -548,6 +587,7 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
         let Some(Part::Route(route)) = stream.message().await?.and_then(|frame| frame.part) else {
             return Err(TonicStatus::invalid_argument("missing cache upload route"));
         };
+        let upload = crate::wal_proto::observe_cache_upload();
         let mut commands = Vec::new();
         let mut declared_bytes = 0usize;
         while let Some(frame) = stream.message().await? {
@@ -584,10 +624,34 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
         if commands.is_empty() {
             return Err(TonicStatus::invalid_argument("cache upload is empty"));
         }
-        self.execute_typed_batch(types::BatchExecuteRequest {
+        self.execute_batch_with(move || types::BatchExecuteRequest {
             shard_id: route.shard_id,
             commands,
-        }, route.load_version).await
+        }, route.load_version, None, upload).await
+    }
+
+    type NegotiateCacheUploadStream = std::pin::Pin<Box<
+        dyn futures_util::Stream<Item = Result<v1::CacheUploadResponse, TonicStatus>> + Send,
+    >>;
+
+    async fn negotiate_cache_upload(
+        &self,
+        request: Request<tonic::Streaming<v1::CacheUploadRequest>>,
+    ) -> Result<Response<Self::NegotiateCacheUploadStream>, TonicStatus> {
+        let adapter = self.clone();
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        tokio::spawn(async move {
+            let result = tokio::select! {
+                biased;
+                _ = sender.closed() => return,
+                result = cache_upload::receive(&adapter, request.into_inner(), &sender) => result,
+            };
+            let _ = sender.send(result).await;
+        });
+        let stream = futures_util::stream::unfold(receiver, |mut receiver| async move {
+            receiver.recv().await.map(|item| (item, receiver))
+        });
+        Ok(Response::new(Box::pin(stream)))
     }
 
     async fn batch_read_strings(
@@ -696,6 +760,30 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
         self.execute_hash_projection(request.shard_id, request.keys, request.fields, Some(version)).await
     }
 
+    async fn batch_hash_multi_get_bitmap(
+        &self,
+        request: Request<v1::CheckedHashBatchGetRequest>,
+    ) -> Result<Response<v1::BitmapHashProjectionWire>, TonicStatus> {
+        let request = request.into_inner();
+        if request.keys.len() > 4096 || request.fields.len() > 4096
+            || request.keys.len().saturating_mul(request.fields.len()) > 1_000_000
+        {
+            return Err(TonicStatus::resource_exhausted("bitmap hash projection is too large"));
+        }
+        let executor = Arc::clone(&self.executor);
+        let bytes = tokio::task::spawn_blocking(move || {
+            executor.batch_hash_bitmap_projection_sdk(
+                types::BatchHashMultiGetRequest {
+                    shard_id: request.shard_id,
+                    keys: request.keys,
+                    fields: request.fields,
+                },
+                request.load_version,
+            )
+        }).await.map_err(|_| TonicStatus::internal("bitmap hash projection failed"))??;
+        Ok(Response::new(v1::BitmapHashProjectionWire { projection: bytes.into() }))
+    }
+
     async fn batch_hash_multi_set(
         &self,
         request: Request<v1::SharedHashBatchSetRequest>,
@@ -755,6 +843,43 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
         Ok(Response::new(types_batch_response_to_sdk(response)))
     }
 
+    async fn batch_hash_timestamp_set_compact(
+        &self,
+        request: Request<v1::HashBatchTimestampRequest>,
+    ) -> Result<Response<v1::BatchConditionalOutcome>, TonicStatus> {
+        let request = request.into_inner();
+        check_shared_hash_write_shape(
+            &request.fields,
+            request.rows.len(),
+            request.rows.iter().map(|row| row.values.len()),
+            request.timestamp_field.len(),
+        )?;
+        let executor = Arc::clone(&self.executor);
+        let response = tokio::task::spawn_blocking(move || {
+            let response = executor.batch_hash_timestamp_set_sdk(request);
+            let mut outcome = v1::BatchConditionalOutcome {
+                status: Some(types_status_to_sdk(response.status)),
+                ..Default::default()
+            };
+            for (index, response) in response.responses.into_iter().enumerate() {
+                if !response.status.ok {
+                    outcome.errors.push(v1::BatchRowError {
+                        index: index as u64,
+                        status: Some(types_status_to_sdk(response.status)),
+                    });
+                } else if matches!(response.response, types::CommandResponse::Integer { value: 1 }) {
+                    outcome.applied += 1;
+                } else {
+                    outcome.skipped += 1;
+                }
+            }
+            outcome
+        })
+        .await
+        .map_err(|_| TonicStatus::internal("batch execution failed"))?;
+        Ok(Response::new(response))
+    }
+
     async fn batch_delete(
         &self,
         request: Request<v1::CompactDeleteBatchRequest>,
@@ -796,7 +921,7 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
                 }
             }).collect();
             types::BatchExecuteRequest { shard_id: request.shard_id, commands }
-        }, version, acknowledge_count).await
+        }, version, acknowledge_count, None).await
     }
 
     async fn open_table(
@@ -1644,6 +1769,24 @@ pub fn sdk_command_to_types(command: v1::Command) -> Result<types::Command, Toni
                 // existed was recorded with. Reading absent as "leave the deadline alone" would
                 // change those records' meaning on replay.
                 keep_ttl: command.keep_ttl,
+            }
+        }
+        v1::command::Kind::StringSetConditionalBatch(command) => {
+            types::Command::StringSetConditionalBatch {
+                items: command
+                    .items
+                    .into_iter()
+                    .map(|item| -> Result<_, TonicStatus> {
+                        Ok(types::StringSetConditionalBatchItem {
+                            key: item.key,
+                            value: item.value,
+                            ttl_ms: item.ttl_ms,
+                            condition: string_set_condition_from_proto(item.condition)?,
+                            return_old: item.return_old,
+                            keep_ttl: item.keep_ttl,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, TonicStatus>>()?,
             }
         }
         v1::command::Kind::StringIncrBy(command) => types::Command::StringIncrBy {
@@ -3821,6 +3964,7 @@ mod tests {
         let _client_type =
             std::any::type_name::<TemporalStoreServiceClient<tonic::transport::Channel>>();
         let _server_trait = std::any::type_name::<dyn TemporalStoreService<
+            NegotiateCacheUploadStream = <TemporalStoreTonicAdapter as TemporalStoreService>::NegotiateCacheUploadStream,
             BatchReadStringChunksStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<v1::StringReadChunk, TonicStatus>> + Send>>,
         >>();
     }
