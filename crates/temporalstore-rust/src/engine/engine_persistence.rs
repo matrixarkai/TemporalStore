@@ -809,7 +809,9 @@ impl TemporalEngine {
         let wal_proof = None;
         let mut durable_offsets = std::collections::BTreeMap::<u64, u64>::new();
         let Some((mut state, present, from_manifest)) = selected else {
-            let catalog = self.index_log_store.recover_delta_records(shard_id, |_| {}).ok().flatten();
+            let catalog = self.index_log_store.recover_delta_records(shard_id, |_| {})
+                .map_err(|error| Status::error("index_log_delta_corruption",
+                    format!("cannot recover shard {shard_id} without a valid base: {error}")))?;
             if self.requires_bound_dump_recovery(shard_id) {
                 self.index_log_store.for_each_bucket_dump_record(shard_id, |record| {
                     record_slab_cut(&mut durable_offsets, record.durable_slab_cut);
@@ -847,7 +849,14 @@ impl TemporalEngine {
             .map_or(0, |(wal_sequence, _)| wal_sequence);
         let watermark = watermark.max(recorded);
         stash_bucket_dumped_at_load(shard_id, bucket_dumped);
-        let catalog = self.fold_relocations_and_catalog(shard_id, &mut state);
+        // Only a valid base permits recovery without the optional relocation catalog.
+        // An absent base is represented by a default state with present == false.
+        let catalog = match self.fold_relocations_and_catalog(shard_id, &mut state) {
+            Ok(catalog) => catalog,
+            Err(_) if present => None,
+            Err(error) => return Err(Status::error("index_log_delta_corruption",
+                format!("cannot recover shard {shard_id} without a valid base: {error}"))),
+        };
         prepare_catalog(catalog.as_ref(), &durable_offsets)?;
         let mut loaded = if from_manifest {
             clear_durable_image_dirty_flags(&mut state);
@@ -996,7 +1005,7 @@ impl TemporalEngine {
         &self,
         shard_id: ShardId,
         shard: &mut ShardState,
-    ) -> Option<crate::index_log::MetaItem> {
+    ) -> Result<Option<crate::index_log::MetaItem>, crate::index_log::IndexLogError> {
         let base_anchor = shard.applied_wal_sequence.unwrap_or(0);
         let mut applied = 0;
         let result = self.index_log_store.recover_delta_records(shard_id, |record| {
@@ -1012,7 +1021,7 @@ impl TemporalEngine {
         }
         // A valid base remains usable after a failed optional relocation scan. Never install
         // a catalog recovered from only a prefix of a corrupt stream.
-        result.ok().flatten()
+        result
     }
 
     /// Apply the durable relocation records above the base to a state loaded from the base image

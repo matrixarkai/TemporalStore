@@ -1283,8 +1283,12 @@ fn repro_cursor_pass_at_scale() {
 /// The point of slicing: a writer waits for a slice, not for the pass.
 #[test]
 fn a_writer_waits_less_for_a_sliced_pass_than_for_a_whole_round() {
+    // The probe times an entire foreground write, including its sync. Use
+    // the same memory-backed filesystem for both arms when available so
+    // unrelated disk flushes do not dominate the measured lock contention.
+    let root = tempfile::tempdir_in("/dev/shm").or_else(|_| tempfile::tempdir()).unwrap();
     let measure = |sliced: bool| {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(root.path()).unwrap();
         let engine = Arc::new(open(dir.path()));
         let (_, drain) = seed(&engine, 1500);
         let stall = super::super::writer_stall_probe::measure_writer_stall(&engine, 1, || {

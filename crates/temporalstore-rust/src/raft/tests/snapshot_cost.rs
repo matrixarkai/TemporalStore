@@ -249,8 +249,8 @@ fn a_snapshot_build_walks_the_corpus_once_and_holds_no_guard() {
             counts.live_slab_scan_addresses
         );
         assert_eq!(
-            counts.slab_dir_listings, 1,
-            "the build must list the store's slab directory exactly once"
+            counts.slab_dir_listings, 0,
+            "the live catalog must supply slab identities without a directory scan"
         );
         assert_eq!(
             counts.slab_reads,
@@ -660,8 +660,8 @@ fn the_transfer_policy_entry_point_builds_one_state_image() {
         "one send must walk the corpus for live slab ids once, not once per decision"
     );
     assert_eq!(
-        counts.slab_dir_listings, 1,
-        "one send must list the slab directory once"
+        counts.slab_dir_listings, 0,
+        "a send must use the catalog without a directory scan"
     );
     // The image still ARRIVES: building it once and losing it would satisfy every count above.
     assert_eq!(

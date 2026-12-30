@@ -252,6 +252,7 @@ fn control_api_reads_and_scans_index_log_stream() {
     // field's spelling was an assumption about the encoding, not about the advance this test
     // is for -- and a record's payload need not be text at all. Walk it the way a reader does
     // and assert over the sequences themselves.
+    let mut writes = Vec::new();
     let mut sequences = Vec::new();
     let mut at = 0usize;
     while at < stream.data.len() {
@@ -261,10 +262,15 @@ fn control_api_reads_and_scans_index_log_stream() {
         };
         let record: crate::index_log::IndexDeltaRecord =
             crate::index_log::decode_index_payload(payload).unwrap();
+        if record.meta.is_none() {
+            writes.push(record.applied_wal_sequence);
+        }
         sequences.push(record.sequence);
         at += consumed;
     }
-    assert_eq!(sequences, vec![1, 2], "one record per write, in order");
+    assert_eq!(writes, [Some(1), Some(2)], "one data delta per write");
+    let last = engine.index_log_store().stats(1).last_sequence;
+    assert_eq!(sequences, (1..=last).collect::<Vec<_>>());
 
     let scan = engine.scan_stream(ScanStreamRequest {
         shard_id: 1,
@@ -274,8 +280,7 @@ fn control_api_reads_and_scans_index_log_stream() {
         end_offset: 8192,
         max_bytes: 8192,
     });
-    assert_eq!(scan.records.len(), 2);
-    assert_eq!(engine.index_log_store().stats(1).last_sequence, 2);
+    assert_eq!(scan.records.len(), sequences.len());
 
     // Content is asserted over the folded served-index reconstruction (export_index_bytes),
     // which is the complete, current ShardState in both the whole-index (base-file) and the
@@ -284,11 +289,10 @@ fn control_api_reads_and_scans_index_log_stream() {
     // The served index is written in whichever format the container gate selects, so decode it
     // through the funnel a reader uses and assert over the STATE. Reading the bytes as JSON was an
     // assumption about the encoding, not about the thing being tested.
-    let served: serde_json::Value = serde_json::to_value(
-        crate::engine::decode_index_bytes(&engine.export_index_bytes(1).unwrap())
-            .expect("served index decodes"),
-    )
-    .expect("shard state re-serializes for assertion");
+    let decoded = crate::engine::decode_index_bytes(&engine.export_index_bytes(1).unwrap())
+        .expect("served index decodes");
+    assert!(decoded.string_address("k1").is_some());
+    let served = serde_json::to_value(&decoded).expect("shard state re-serializes for assertion");
     // `hashes` IS SERIALIZED NOW, AND THIS COMMENT SAID THE OPPOSITE. It read "`hashes` is
     // deliberately NOT serialized (`skip_serializing`): it is rebuildable from the durable bucket
     // index on load, and duplicating those block references in every checkpoint is what made large
@@ -351,28 +355,12 @@ fn control_api_reads_and_scans_index_log_stream() {
         "the served index still writes the split slab id and offset: {address}"
     );
     assert_eq!(
-        crate::block_store::extract_block_slab_id(word),
-        0,
-        "the high half of the address word is the slab id"
+        u64::from(crate::block_store::extract_block_slab_id(word)),
+        engine.index_log_store().latest_slab_catalog(1).unwrap().unwrap().slabs.iter()
+            .find(|slab| slab.owner_shard_id == Some(1)).unwrap().block_slab_id,
+        "the high half of the address word is the owned slab id"
     );
-    // THE STRING ROW, UNDER THE CONSOLIDATED MAP'S OWN SPELLING.
-    //
-    // This read `served["strings"]`, and there has been no `strings` field on a `ShardState` since
-    // the string map became one KIND of the consolidated `objects` map, keyed kind then object
-    // key. So the index answered a JSON null, `get("k1")` answered `None`, and the assertion failed
-    // for a row that is present and correct. The same test already reads `served["slot_index"]`
-    // above for exactly this reason; this spelling was the one left behind.
-    //
-    // THE KIND'S SPELLING IS ASKED FOR RATHER THAN WRITTEN OUT. `StoredModelKind` IS what
-    // serializes as the outer key -- through its own `Serialize` impl, which writes `as_str()` --
-    // so taking it from there cannot go stale the way a literal just did.
-    let string_kind = crate::engine::storage_bucket_internals::StoredModelKind::String.as_str();
-    assert!(
-        served["slot_index"]["objects"][string_kind].get("k1").is_some(),
-        "the served index carries no string row for `k1` under `slot_index.objects.{string_kind}`; the \
-         consolidated map holds {}",
-        served["slot_index"]["objects"],
-    );
+
 }
 
 #[test]

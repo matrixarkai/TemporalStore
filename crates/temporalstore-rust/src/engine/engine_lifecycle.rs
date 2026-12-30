@@ -96,10 +96,17 @@ fn note_replayed_owner_claims<'a>(
     range: (u32, u32),
     unknown: &std::collections::BTreeSet<u32>,
     sequence: u64,
+    pages_already_marked: bool,
 ) {
     for key in keys {
         let id = block_routing_bucket(key, range.0, range.1);
-        super::storage_bucket_internals::mark_object_dirty_at_bucket(shard, key, id);
+        if pages_already_marked {
+            // Installing a set member already marked its page. Record the owner
+            // claim without propagating it back onto checkpointed siblings.
+            super::storage_bucket_internals::mark_replayed_page_owner(shard, key, id);
+        } else {
+            super::storage_bucket_internals::mark_object_dirty_at_bucket(shard, key, id);
+        }
         if let Some(mut bucket) = shard.bucket_index.bucket_map.get_mut(&id) {
             if bucket.first_dirty_wal_sequence == 0 && !unknown.contains(&id) {
                 bucket.first_dirty_wal_sequence = sequence;
@@ -2497,10 +2504,6 @@ impl TemporalEngine {
                         };
                         let element_name = element_name.clone();
                         let address = address.clone();
-                    // RECORDED, NOT AN EXCEPTION. This arm re-files the block in the bucket index
-                    // before installing, so it goes through the ordinary recorded path. Hash's
-                    // `context_node` arm needed an exception because it installs and files nothing;
-                    // this one does not, which is the per-kind difference worth noticing.
                         super::recorded_map::install_element::<super::recorded_map::SetKind>(
                             shard,
                             shard_id,
@@ -2788,11 +2791,6 @@ impl TemporalEngine {
                     );
                     true
                 }
-                // A context node's block. Its own kind because the write registers no bucket-index
-                // entry for it, unlike every other hash block -- so installing it as a "hash" would
-                // add an entry the write never made.
-                // An entity, under its node's collection. Like the node above, the write registers
-                // no bucket-index entry for it, so neither does this.
                 // The whole counter series, serialized to one block. The write registers it in the
                 // bucket index through the same upsert the string kind uses, so this does too.
                 "control_state" => {
@@ -2829,7 +2827,11 @@ impl TemporalEngine {
                         .context_entities_mut()
                         .entry(std::sync::Arc::from(&item.object_key[..]))
                         .or_default()
-                        .set(entity_hash, address);
+                        .set(entity_hash, address.clone());
+                    let entity_key = format!("{}:{entity_hash}", item.object_key);
+                    super::sync_bucket_index_object_blocks(
+                        shard, shard_id, "context_entity", &entity_key, vec![address], true,
+                    );
                     true
                 }
                 "context_node" => {
@@ -2837,27 +2839,16 @@ impl TemporalEngine {
                     else {
                         return false;
                     };
-                    // NO OUTCOME RECORD IS FILED HERE, and that is this arm's own rule rather than
-                    // an oversight: the item being replayed IS the record. See
-                    // `replay_install_element`.
-                    //
-                    // CORRECTED, AND THE OLD WORDING SAID SOMETHING FALSE. This read "a context node is
-                    // never registered in the bucket index". It IS registered -- `append_value` files
-                    // the block from its own object-id, element name and routing-bucket arguments, and
-                    // `context_node_survives_reload` reads `("hash", Some("meta"), deleted=false)` back
-                    // out of `bucket_index` for a node written through the command path. What is not
-                    // filed is the OUTCOME record under kind `hash`, which is deliberate: recording it
-                    // as a hash would have a rebuild add an entry naming a block the outcome never
-                    // described. "Not recorded as a hash outcome" is not "absent from the index", and
-                    // conflating the two is what made a whole route look like it had no durable
-                    // source.
-                    shard
-                        .bucket_index.hashes
-                        .replay_install_element(
-                            &item.object_key,
-                            std::sync::Arc::from(&field[..]),
-                            address,
-                        );
+                    // A context node is stored in a hash field. Replay must retire the
+                    // previous frame and file the replacement together, just like a
+                    // hash overwrite. Updating only the field leaves a dirty orphan.
+                    let (start, end) = shard.routing_range();
+                    let routing_bucket = super::hashing::block_routing_bucket(&item.object_key, start, end);
+                    let object_id = super::stable_block_object_id(shard_id, "hash", &item.object_key);
+                    super::recorded_map::install_packed_hash_block_at_bucket(
+                        &self.cache.for_shard(shard_id), shard, shard_id, routing_bucket, object_id,
+                        &item.object_key, std::iter::once(field.as_str()), address, None,
+                    );
                     true
                 }
                 // The counter's RESULTING value at one bucket. Installing a result twice is the same
@@ -4334,7 +4325,11 @@ impl TemporalEngine {
                     self.shards.with_state_mut(shard_id, |state| {
                         let shard = state.ok_or_else(|| Status::error(
                             "shard_not_loaded", "replaying shard disappeared before debt publication"))?;
-                        note_replayed_owner_claims(shard, keys.iter().map(String::as_str), replay_range, &unknown, record.sequence);
+                        let set_additions = record.outcomes.iter().all(|item| item.kind == "set" && !item.deleted);
+                        note_replayed_owner_claims(
+                            shard, keys.iter().map(String::as_str), replay_range,
+                            &unknown, record.sequence, set_additions,
+                        );
                         Ok::<(), Status>(())
                     })?;
                     self.replay_installs.fetch_add(
@@ -4406,7 +4401,7 @@ impl TemporalEngine {
                 self.shards.with_state_mut(shard_id, |state| {
                     let shard = state.ok_or_else(|| Status::error(
                         "shard_not_loaded", "replaying shard disappeared before debt publication"))?;
-                    note_replayed_owner_claims(shard, keys.iter().map(String::as_str), replay_range, &unknown, record.sequence);
+                    note_replayed_owner_claims(shard, keys.iter().map(String::as_str), replay_range, &unknown, record.sequence, false);
                     Ok::<(), Status>(())
                 })?;
                 replayed_through = record.sequence;

@@ -1252,17 +1252,16 @@ fn dump_clears_dumped_buckets_so_they_are_not_redumped() {
         .sum();
     assert!(dirty_before > 0, "writes should leave dirty objects to dump");
 
-    engine.apply_storage_lifecycle(StorageLifecycleRequest {
+    let lifecycle = engine.apply_storage_lifecycle(StorageLifecycleRequest {
         shard_id: 1,
         selected_dump_buckets: Vec::new(),
         max_dump_buckets_per_round: 0,
         min_undumped_wal_records: 0,
         ..StorageLifecycleRequest::default()
     });
-    assert!(
-        !engine.list_bucket_dump_manifests(1).is_empty(),
-        "a dump manifest should have been produced for the dirty buckets"
-    );
+    assert!(lifecycle.dump_manifest.is_some(), "missing dump report");
+    assert!(engine.list_bucket_dump_manifests(1).is_empty());
+    assert!(engine.storage_recovery_boundary_report(1).latest_dump_wal_sequence > 0);
 
     let dirty_after: u64 = engine
         .bucket_storage_summaries(1)
@@ -1580,7 +1579,7 @@ fn storage_wal_index_gc_reclaim_requires_durable_generation_and_retention_releas
             value: b"v1".to_vec(),
         },
     });
-    let parent = engine.create_bucket_dump_manifest(1, Vec::new()).unwrap();
+    let parent = engine.create_bucket_dump_manifest_and_clear(1, [], true).unwrap();
     engine.execute(ExecuteRequest {
         shard_id: 1,
         command: Command::StringSet {
@@ -1588,7 +1587,7 @@ fn storage_wal_index_gc_reclaim_requires_durable_generation_and_retention_releas
             value: b"v2".to_vec(),
         },
     });
-    let child = engine.create_bucket_dump_manifest(1, Vec::new()).unwrap();
+    let child = engine.create_bucket_dump_manifest_and_clear(1, [], true).unwrap();
     assert!(child.wal_sequence > parent.wal_sequence);
     assert!(child.index_log_sequence > parent.index_log_sequence);
 
@@ -1624,7 +1623,7 @@ fn storage_wal_index_gc_reclaim_requires_durable_generation_and_retention_releas
     );
     assert_eq!(
         blocked.durable_bucket_generation_frontier_index_log_sequence,
-        child.index_log_sequence
+        engine.index_log_store().stats(1).last_sequence
     );
     assert_eq!(
         blocked.retain_from_wal_sequence,
@@ -1648,7 +1647,7 @@ fn storage_wal_index_gc_reclaim_requires_durable_generation_and_retention_releas
         raft_snapshot_refs: vec![lagging_snapshot],
         index_gc_index_log_bytes_threshold: 0,
         index_gc_usage_ratio_trigger_basis_points: 10_000,
-        index_gc_max_entries_per_round: 8,
+        index_gc_max_entries_per_round: 1,
         min_undumped_wal_records: 0,
         ..StorageManagerCycleRequest::default()
     });
@@ -1686,7 +1685,7 @@ fn storage_wal_index_gc_reclaim_requires_durable_generation_and_retention_releas
         blocked_cycle
             .stages
             .iter()
-            .find(|stage| stage.stage == "reclaim_wal")
+            .find(|stage| stage.stage == "reclaim_page")
             .unwrap()
             .retention_blockers
             >= 2
@@ -1721,9 +1720,13 @@ fn storage_wal_index_gc_reclaim_requires_durable_generation_and_retention_releas
         released.retain_from_wal_sequence,
         released_anchor.wal_sequence.saturating_add(1)
     );
+    let frontier = released.durable_bucket_generation_frontier_index_log_sequence;
+    assert!(frontier > 0 && frontier <= released_anchor.index_log_sequence);
+    // The first delta above the base is still needed by cold replay.
+    let first_delta = engine.first_bucket_dump_record_above_base(1).expect("unfolded dump");
     assert_eq!(
         released.retain_from_index_log_sequence,
-        released_anchor.index_log_sequence.saturating_add(1)
+        first_delta.min(frontier.saturating_add(1))
     );
 
     let threshold_blocked_cycle = engine.run_storage_manager_cycle(StorageManagerCycleRequest {
@@ -1744,6 +1747,7 @@ fn storage_wal_index_gc_reclaim_requires_durable_generation_and_retention_releas
         "index-log byte threshold not reached"
     );
 
+    engine.flush_shard_index(1);
     let final_anchor = engine.create_bucket_dump_manifest(1, Vec::new()).unwrap();
     let final_cursor = BucketDumpFollowerReplayCursor {
         follower_id: "follower-final".to_string(),
@@ -2695,7 +2699,7 @@ fn storage_log_compatibility_report_counts_jsonl_sequences_and_native_gaps() {
     assert!(report
         .compatibility_gaps
         .iter()
-        .any(|gap| gap.contains("binary/protobuf wal")));
+        .any(|gap| gap.contains("binary/protobuf index-log")));
     assert!(report
         .compatibility_gaps
         .iter()
@@ -3703,11 +3707,8 @@ fn corrupt_index_log_delta_refuses_load_rather_than_silently_skipping() {
         readonly: false,
         table_name: String::new(),
     });
-    // The default load still parses this same index-log delta stream: it folds every bucket-dump
-    // record above the base (`fold_bucket_dump_records`), walking the log sequentially via
-    // `for_each_bucket_dump_record`. A corrupt interior record breaks that walk before it reaches
-    // any dump record the walk needed, so the default load refuses it exactly as the removed
-    // delta-fold path did -- it just never reaches the per-write delta fold that is gone.
+    // Without a base, the catalog cannot be reconstructed from a partial scan.
+    assert_eq!(response.status.code, "index_log_delta_corruption", "{:?}", response.status);
     assert!(
         !response.status.ok,
         "a corrupt interior index-log delta must refuse the load, not be silently skipped: {:?}",
@@ -11555,8 +11556,12 @@ fn a_secondary_serves_reads_for_every_kind_it_caught_up_on() {
         );
     }
 
-    // The secondary shares the ORIGIN'S block store -- which is what a shared-storage secondary
-    // has. It has its own cache and its own index, and knows nothing about the shard.
+    // Physical anchors are validated when the store opens. Supply the matching
+    // index log before opening, without copying the base or WAL into the replica.
+    copy_dir_recursive(
+        &dir.path().join("origin-indexes/indexlogs"),
+        &dir.path().join("second-indexes/indexlogs"),
+    );
     let secondary = TemporalEngine::with_local_dirs(
         1024 * 1024,
         dir.path().join("second-cache"),
@@ -11564,6 +11569,8 @@ fn a_secondary_serves_reads_for_every_kind_it_caught_up_on() {
         dir.path().join("second-indexes"),
     );
     secondary.load_shard(1);
+    assert_eq!(secondary.write_ahead_log_store().stats(1).last_sequence, 0);
+    assert!(secondary.shards.with_state(1, |state| state.unwrap().string_address("sv-string").is_none()));
     let published = origin
         .write_ahead_log_store()
         .scan(1, 0, u64::MAX, u64::MAX)
@@ -11572,6 +11579,7 @@ fn a_secondary_serves_reads_for_every_kind_it_caught_up_on() {
         .filter_map(|(_, line)| crate::wal::decode_wal_line(line).ok())
         .filter(|record| !record.outcomes.is_empty())
         .collect::<Vec<_>>();
+    assert_eq!(published.len(), 6);
     for record in &published {
         assert!(
             secondary.install_shared_outcomes(1, &record.outcomes),
@@ -11670,6 +11678,8 @@ fn a_read_is_answered_from_memory_before_disk_and_the_counters_say_which() {
 
     // COLD: a new engine, empty cache, same block store. Every value must be PROMOTED from disk.
     let reopened = TemporalEngine::with_local_dirs(1024 * 1024, dir.path().join("cache-b"), blocks, indexes);
+    let blocks = crate::block_store::block_cache::BlockCache::for_test(&dir.path().join("blocks-cache"));
+    assert!(reopened.block_store().attach_block_cache(blocks.clone()));
     reopened.load_shard(1);
     let cold_before = reopened.block_store().stats().reads;
     let mut served = 0usize;
@@ -11693,6 +11703,7 @@ fn a_read_is_answered_from_memory_before_disk_and_the_counters_say_which() {
     );
 
     // And once promoted, the SECOND pass should not go back to disk for the same values.
+    let hits_before = blocks.stats().hits;
     let second_before = reopened.block_store().stats().reads;
     for index in 0..KEYS {
         reopened.execute(ExecuteRequest {
@@ -11703,6 +11714,7 @@ fn a_read_is_answered_from_memory_before_disk_and_the_counters_say_which() {
         });
     }
     let second_reads = reopened.block_store().stats().reads - second_before;
+    assert!(blocks.stats().hits > hits_before);
     println!("[tier] promoted: {second_reads} block-store read(s) on the second pass");
     assert!(
         second_reads < cold_reads,
@@ -20081,27 +20093,10 @@ fn restore_keeps_the_wal_suffix_when_the_manifest_lands_on_an_already_loaded_sha
     );
 }
 
-/// THE RESTORE ROUND TRIP, WITH THE TWO MANIFEST ORDERINGS PULLED APART.
-///
-/// The two tests above restore through a single manifest, so "the newest dump" and "the dump with
-/// the highest WAL anchor" are the same file and nothing distinguishes them. A manifest carries
-/// both an `index_log_sequence` and a `wal_sequence`, minted from two different places, and under
-/// `MATRIXARK_BULK_INGEST` the second comes from the FROZEN BASE FILE rather than the live index
-/// -- so a dump taken with that flag set lands NEWEST in index-log order carrying the LOWEST
-/// anchor on disk. `load_shard_with` has to recover from the highest-anchored one
-/// (`durable_recovery_bucket_dump_manifest_at`); recovering from the newest one restarts the
-/// replay below the point the dumped prefix was reclaimed at, and the prefix is gone.
-///
-/// COUNTED IN TWO HALVES, like the round trips above and for the same reason. Restoring the
-/// stale manifest and stopping would return the SEED and nothing else; restoring the right
-/// manifest but replaying nothing would return the pre-dump records and no post-dump ones. A
-/// combined total reads the same for a working restore and for either failure.
-///
-/// VERIFIED BY MUTATION: with `load_shard_with`'s single-barrier arm back on
-/// `latest_bucket_dump_manifest_at`, the restore replays from 1 instead of 7 and returns 0 of 6
-/// pre-dump records.
+/// Publish the pre-dump rows to the index log and reclaim their WAL prefix.
+/// Even with a newer, stale export present, the index and suffix must recover both groups.
 #[test]
-fn a_restore_reads_the_highest_anchored_manifest_not_the_newest_one() {
+fn a_restore_uses_index_deltas_and_wal_despite_a_newer_stale_export() {
     const BEFORE_DUMP: usize = 6;
     const AFTER_DUMP: usize = 4;
     const SHARD: ShardId = 9;
@@ -20141,6 +20136,7 @@ fn a_restore_reads_the_highest_anchored_manifest_not_the_newest_one() {
         });
         assert!(response.status.ok, "pre-write {i} failed: {response:?}");
     }
+    engine.create_bucket_dump_manifest_and_clear(SHARD, [], true).unwrap();
     let anchored = engine
         .create_stored_export_fixture(SHARD, Vec::new())
         .expect("the live dump persists");
@@ -20269,9 +20265,7 @@ fn a_restore_reads_the_highest_anchored_manifest_not_the_newest_one() {
     }
     assert_eq!(
         found_pre, BEFORE_DUMP,
-        "the restore recovered {found_pre} of {BEFORE_DUMP} PRE-dump records. They live only in \
-         the highest-anchored manifest's embedded index -- the log below anchor {} was reclaimed \
-         -- so this is a load that recovered from the newest manifest instead",
+        "lost pre-dump records after trimming through WAL sequence {}",
         anchored.wal_sequence
     );
     assert_eq!(

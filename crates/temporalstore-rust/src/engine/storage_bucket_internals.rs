@@ -1690,6 +1690,12 @@ pub(super) fn mark_object_dirty_at_bucket_deferred(
     mark_object_dirty_at_bucket_with_policy::<false>(shard, object_key, routing_bucket)
 }
 
+/// Replay installed the changed pages individually. Keep the logical debt
+/// for the bucket without changing the remaining pages of this owner.
+pub(super) fn mark_replayed_page_owner(shard: &mut ShardState, key: &str, bucket: u32) {
+    mark_object_dirty_at_bucket_with_policy::<false>(shard, key, bucket);
+}
+
 fn mark_object_dirty_at_bucket_with_policy<const PROPAGATE: bool>(
     shard: &mut ShardState,
     object_key: &str,

@@ -1606,13 +1606,16 @@ fn block_compaction_rewrites_live_addresses_and_allows_old_slab_gc() {
             .status
             .ok
     );
-    assert_eq!(engine.live_block_slab_ids(1), vec![0]);
+    let original = engine.live_block_slab_ids(1);
+    assert_eq!(original.len(), 1);
 
     let report = engine.compact_shard_blocks(1).unwrap();
+    // Sliced compaction has no single predecessor. The stale list names the sources.
     assert_eq!(report.previous_block_slab_id, 0);
-    assert_eq!(report.compacted_block_slab_id, 1);
+    let compacted = report.compacted_block_slab_id;
+    assert_ne!(compacted, original[0]);
     assert_eq!(report.rewritten_block_refs, 2);
-    assert_eq!(report.stale_block_slab_ids, vec![0]);
+    assert_eq!(report.stale_block_slab_ids, original);
     assert_eq!(report.before.live_block_slab_count, 1);
     assert_eq!(report.before.total_block_count, 3);
     assert_eq!(report.before.live_block_refs, 2);
@@ -1623,7 +1626,7 @@ fn block_compaction_rewrites_live_addresses_and_allows_old_slab_gc() {
     assert_eq!(report.after.live_block_refs, 2);
     assert_eq!(report.after.stale_block_estimate, 0);
     assert_eq!(report.after.live_ref_density_basis_points, 10_000);
-    assert_eq!(engine.live_block_slab_ids(1), vec![1]);
+    assert_eq!(engine.live_block_slab_ids(1), vec![compacted]);
     engine.shards.with_state(1, |shard| {
         let shard = shard.expect("loaded shard");
         let string_address = shard.string_address("k").expect("string address");
@@ -1654,10 +1657,10 @@ fn block_compaction_rewrites_live_addresses_and_allows_old_slab_gc() {
     });
 
     let gc = block_store
-        .gc_slabs_before_with_live_refs(1, engine.live_block_slab_ids(1))
+        .gc_slabs_before_with_live_refs(compacted, engine.live_block_slab_ids(1))
         .unwrap();
-    assert_eq!(gc.removed_block_slab_ids, vec![0]);
-    assert_eq!(block_store.slab_ids().unwrap(), vec![1]);
+    assert_eq!(gc.removed_block_slab_ids, original);
+    assert_eq!(block_store.slab_ids().unwrap(), vec![compacted]);
 
     let restarted = TemporalEngine::with_cache_block_store_and_index_dir(
         MultiLayerCache::default(),
@@ -2150,7 +2153,7 @@ fn storage_api_readiness_requires_a_durable_dump() {
         });
         assert!(response.status.ok, "{response:?}");
     }
-    engine.block_store().roll_slab().unwrap();
+    engine.block_store().roll_slab_for_shard(1).unwrap();
     let response = engine.execute(ExecuteRequest {
         shard_id: 1,
         command: Command::FeatureAppend {
@@ -2163,7 +2166,8 @@ fn storage_api_readiness_requires_a_durable_dump() {
     });
     assert!(response.status.ok, "{response:?}");
 
-    engine.create_bucket_dump_manifest(1, []).unwrap();
+    engine.create_bucket_dump_manifest_and_clear(1, [], true).unwrap();
+    assert!(engine.list_bucket_dump_manifests(1).is_empty());
     let report = engine.storage_data_structure_api_parity_report(1);
     assert!(report.ready, "{report:?}");
     assert!(report.bucket_object_block_authority_ready);
@@ -2544,8 +2548,9 @@ fn a_cold_slab_block_read_fills_the_block_cache_and_the_next_read_skips_the_stor
         &index_dir,
     );
     cold_restart.load_shard(1);
+    let after_recovery = cold_restart.block_store().stats().reads;
     assert_eq!(get(&cold_restart).response, expected);
-    assert_eq!(cold_restart.block_store().stats().reads, 1);
+    assert_eq!(cold_restart.block_store().stats().reads, after_recovery + 1);
 }
 
 #[test]

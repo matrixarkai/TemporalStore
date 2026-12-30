@@ -409,10 +409,11 @@ fn build_corpus(
             );
             let manifest = engine
                 .create_stored_export_fixture(1, Vec::<u32>::new())
-                .expect("the corpus needs a durable dump manifest to recover from");
+                .expect("create a legacy export alongside the durable index");
             manifest_anchors.push(manifest.wal_sequence);
             taken += 1;
         }
+        engine.flush_shard_index(1);
         seed(&engine, dumped, records, value_bytes, &roll_at);
         let store = engine.block_store();
         let on_disk = store.slab_ids().map(|ids| ids.len()).unwrap_or(0);
@@ -1448,13 +1449,7 @@ fn a_reflected_suffix_and_an_unreflected_one_are_different_restores() {
     }
 }
 
-/// THE CHECKPOINT PICK TAKES THE MAXIMUM OVER ANCHORS THAT ARE ACTUALLY DIFFERENT.
-///
-/// The load chooses which durable checkpoint to rebuild the shard from by taking a maximum over
-/// every manifest's `wal_sequence`. A fixture whose manifests all carried the same anchor could
-/// not tell that maximum from a constant, from a minimum, or from "whichever was listed first",
-/// so this one asserts the three anchors are DISTINCT in exactly the field the pick compares
-/// before asserting which of them the restore recovered from.
+/// Distinct historical exports must not be opened to recover the final index.
 #[test]
 fn the_checkpoint_pick_takes_the_highest_of_three_distinct_anchors() {
     let restart = measure(GATE, Suffix::Reflected, 3);
@@ -1496,15 +1491,8 @@ fn the_checkpoint_pick_takes_the_highest_of_three_distinct_anchors() {
     );
     // And having read three, it used one: the other two were read whole, parsed whole and
     // re-serialised whole for one integer each.
-    assert_eq!(
-        restart.manifest_file_reads, 3,
-        "every manifest on disk is read whole to pick one of them: {} read(s)",
-        restart.manifest_file_reads
-    );
-    assert!(
-        restart.manifest_checksum_bytes >= restart.manifest_bytes_read * 9 / 10,
-        "and put back through serde to verify a checksum: {} B re-serialised against {} B read",
-        restart.manifest_checksum_bytes,
-        restart.manifest_bytes_read
-    );
+    assert_eq!(restart.corpus.manifest_files, 3);
+    assert_eq!(restart.manifest_file_reads, 0);
+    assert_eq!(restart.manifest_bytes_read, 0);
+    assert_eq!(restart.manifest_checksum_bytes, 0);
 }

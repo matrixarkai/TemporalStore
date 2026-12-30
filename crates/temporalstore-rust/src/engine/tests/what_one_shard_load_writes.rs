@@ -84,6 +84,11 @@ fn load_cost(keys: usize, flush_before_close: bool) -> LoadCost {
             keys, seeded,
             "the seed must have landed, or nothing below means anything"
         );
+        // Both arms measure recovery of a durable WAL. Only the control
+        // advances the served index to the same sequence before closing.
+        let wal = engine.write_ahead_log_store().flush(SHARD).unwrap();
+        assert!(wal.synced);
+        assert_eq!(wal.last_sequence, keys as u64);
         if flush_before_close {
             engine.flush_shard_index(SHARD);
         }
@@ -109,6 +114,15 @@ fn load_cost(keys: usize, flush_before_close: bool) -> LoadCost {
         "the reopened engine serves {served} of {keys} key(s), so this is a load that lost rows \
          rather than a load whose cost is being measured"
     );
+
+    for item in 0..keys {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: SHARD,
+            command: Command::StringGet { key: format!("loaded-{item:06}") },
+        });
+        assert!(response.status.ok, "read {item}: {:?}", response.status);
+        assert_eq!(response.response, CommandResponse::Bytes { value: Some(vec![b'v'; 128]) });
+    }
 
     println!(
         "flushed_before_close={flush_before_close:<5} keys={keys:<6} encodes={:<3} \

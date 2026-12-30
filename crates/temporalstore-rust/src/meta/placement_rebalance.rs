@@ -443,7 +443,9 @@ fn add_reported_replica_domains(
         .map(|server| (server.server_addr.as_str(), Location::parse(&server.location)))
         .collect::<BTreeMap<_, _>>();
     for (&shard, preference) in &index.shard_eligible {
-        if preference == ANY_LOCATION {
+        // Secondary domains must honor the same capacity gate as the primary.
+        // Otherwise a missing preferred location reopens moves via an old voter.
+        if preference == ANY_LOCATION || index.eligible(shard).is_empty() {
             continue;
         }
         let preferred_location = Location::parse(preference);

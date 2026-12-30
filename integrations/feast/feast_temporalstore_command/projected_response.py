@@ -4,6 +4,7 @@
 
 from contextlib import contextmanager
 from inspect import signature
+from io import BytesIO
 from time import time
 from typing import Any, Iterable, Sequence
 
@@ -159,25 +160,31 @@ class _StreamedValues:
 def _append_projected_values(vector, slots, position, *, pack_small):
     if pack_small:
         # A bounded column frame avoids allocating a Python protobuf wrapper per scalar.
-        wire = bytearray()
+        wire = BytesIO()
+        write = wire.write
+        used = 0
+        seek = wire.seek
         merge = vector.MergeFromString
         for values in slots:
             encoded = values[position] if values is not None else None
             length = len(encoded) if encoded else 0
             if length >= _SMALL_VALUE_LIMIT:
-                if wire:
-                    merge(wire)
-                    wire.clear()
+                if used:
+                    merge(wire.getbuffer()[:used])
+                    seek(0)
+                    used = 0
                 vector.values.add().ParseFromString(encoded)
                 continue
-            wire.extend(_SMALL_VALUE_HEADERS[length])
+            write(_SMALL_VALUE_HEADERS[length])
             if length:
-                wire.extend(encoded)
-            if len(wire) >= _COLUMN_WIRE_BYTES:
-                merge(wire)
-                wire.clear()
-        if wire:
-            merge(wire)
+                write(encoded)
+            used += length + 2
+            if used >= _COLUMN_WIRE_BYTES:
+                merge(wire.getbuffer()[:used])
+                seek(0)
+                used = 0
+        if used:
+            merge(wire.getbuffer()[:used])
         return
     append_value = vector.values.add
     for values in slots:

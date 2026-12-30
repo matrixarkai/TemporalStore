@@ -3460,16 +3460,7 @@ impl TemporalEngine {
     pub fn clear_string_model_view_for_test(&self, shard_id: ShardId, key: &str) -> bool {
         self.shards.with_state_mut(shard_id, |state| {
             let Some(shard) = state else { return false };
-            let Some(slot) = shard.remove_string_row(key) else { return false };
-            // Eviction releases the model view but keeps the physical lookup alive.
-            if let Some(refs) = slot.refs() {
-                let model = std::sync::Arc::from(storage_bucket_internals::StoredModelKind::String.as_str());
-                let object = std::sync::Arc::from(key);
-                for block_ref in refs.iter() {
-                    shard.bucket_index.object_block_lookup.file(&model, &object, block_ref.clone());
-                }
-            }
-            true
+            shard.evict_string_model_view_for_test(key)
         })
     }
 
@@ -6081,7 +6072,8 @@ fn collect_index_items_for_filed_bucket(
     // emitted, so naming every other object's blocks was a whole-shard pass (two maps grown to the
     // shard's block count) spent to be thrown away. A deleted block is named by its bucket's
     // tombstone row and never came from this inversion.
-    let identities = crate::engine::state::BlockKeysByPosition::from_homes_for_keys(
+    // Records name blocks by filed position; they never read the handle-only map.
+    let identities = crate::engine::state::BlockKeysByPosition::from_homes_for_record_keys(
         &shard.bucket_index.objects,
         &shard.bucket_index.object_block_lookup,
         &shard.bucket_index.hashes,
@@ -6089,6 +6081,7 @@ fn collect_index_items_for_filed_bucket(
         &shard.bucket_index.zsets,
         &shard.bucket_index.lists,
         single_key.into_iter().chain(keys.iter().copied()),
+        filed_bucket,
     );
     let mut items = Vec::new();
     for routing_bucket in selected_bucket.into_iter().chain(other_buckets) {
