@@ -119,6 +119,7 @@ class CommandClient:
         self._retained_string_load = None
         self._retained_string_load_supported = hasattr(self._service, "BatchReadStrings")
         self._hash_projection = getattr(self._service, "BatchHashMultiGet", None)
+        self._bitmap_projection = getattr(self._service, "BatchHashMultiGetBitmap", None)
         self._checked_hash_projection = getattr(self._service, "BatchHashMultiGetChecked", None)
         self._shared_hash_write = getattr(self._service, "BatchHashMultiSet", None)
         self._shared_timestamp_write = getattr(self._service, "BatchHashTimestampSet", None)
@@ -551,6 +552,41 @@ class CommandClient:
             )
             self._raw_projection[request_type] = call
         return call
+
+    @property
+    def supports_bitmap_projection(self):
+        return self._bitmap_projection is not None
+
+    def bitmap_projection_request(self, shard_id, commands, *, load_version=None):
+        if not self.supports_bitmap_projection or not commands or len(commands) > 4096:
+            return None
+        first = commands[0]
+        if not isinstance(first, HashRead):
+            return None
+        fields = first.fields
+        width = len(fields)
+        if width > 4096 or len(commands) * width > 1_000_000:
+            return None
+        if not all(isinstance(row, HashRead) and row.fields == fields for row in commands):
+            return None
+        return pb.CheckedHashBatchGetRequest(
+            shard_id=shard_id, keys=[row.key for row in commands], fields=fields,
+            load_version=load_version,
+        )
+
+    async def batch_project_bitmap_async(self, request, *, timeout_seconds=None):
+        """Read a shared hash projection, or return None on older servers."""
+        call = self._bitmap_projection
+        if call is None:
+            return None
+        timeout = self._timeout if timeout_seconds is None else timeout_seconds
+        try:
+            return (await _await_rpc(call.future(request, timeout=timeout))).projection
+        except grpc.RpcError as error:
+            if error.code() != grpc.StatusCode.UNIMPLEMENTED:
+                raise
+            self._bitmap_projection = None
+            return None
 
     async def batch_project_wire_async(self, shard_id, commands, *, load_version=None, timeout_seconds=None):
         """Return large shared-projection replies as protobuf wire bytes."""

@@ -6,6 +6,7 @@ import os
 from collections import deque
 from dataclasses import dataclass
 from itertools import chain, islice
+from time import monotonic
 
 from google.protobuf.message import DecodeError
 
@@ -15,6 +16,7 @@ from temporalstore_sdk import (
     decode_value, decode_values,
 )
 
+from temporalstore_sdk.values import decode_bitmap_projection
 from temporalstore_sdk.cache_wire import HashRead, HashWrite, WrappedHashField, encode_cache_batch
 
 from . import _wire
@@ -497,7 +499,9 @@ class TableFeastClient(TemporalStoreClient):
     async def _read_projection_async(self, group, decode=None):
         project = getattr(type(self._table), "batch_project_async", None)
         if project is not None:
-            project_wire = getattr(type(self._table), "batch_project_wire_async", None)
+            project_wire = getattr(type(self._table), "batch_project_bitmap_wire_async", None)
+            if project_wire is None:
+                project_wire = getattr(type(self._table), "batch_project_wire_async", None)
             if project_wire is not None:
                 responses = await project_wire(self._table, group, _wire.decode_canonical_grpc_rows)
             else:
@@ -879,12 +883,28 @@ def _validated_batch_responses(response, count, *, acknowledge_only=False):
     return response.responses
 
 
+def _decode_bitmap_projection(raw, row_count, width):
+    try:
+        result = decode_bitmap_projection(raw, row_count, width)
+    except (DecodeError, ValueError) as error:
+        raise TemporalStoreCommandError("invalid_binary_response", str(error)) from error
+    if isinstance(result, list):
+        return result
+    if not result.status.ok:
+        raise TemporalStoreCommandError(result.status.code or "unknown", result.status.message)
+    for index, row in enumerate(result.responses):
+        if not row.status.ok:
+            raise TemporalStoreCommandError(row.status.code or "unknown", f"read {index}: {row.status.message}")
+    return [decode_values(row) for row in result.responses]
+
+
 class _DirectGrpcCommands:
     """The table command interface routed to one explicitly configured shard."""
 
     def __init__(self, target, shard_id, timeout_seconds):
         self._client = CommandClient(target, timeout_seconds=timeout_seconds)
         self._shard_id = shard_id
+        self._timeout_seconds = timeout_seconds
 
     def _run(self, commands, *, acknowledge_only):
         response = self._client.batch_execute(
@@ -913,13 +933,26 @@ class _DirectGrpcCommands:
         return _validated_aggregate_responses(response, count)
 
     async def batch_project_async(self, commands):
+        fallback_options = {}
+        if getattr(self._client, "supports_bitmap_projection", False):
+            request = self._client.bitmap_projection_request(self._shard_id, commands)
+            if request is not None:
+                deadline = monotonic() + self._timeout_seconds
+                raw = await self._client.batch_project_bitmap_async(request)
+                if raw is not None:
+                    count, width = len(commands), len(request.fields)
+                    if len(raw) > 256 * 1024 or count * width > 256:
+                        return await asyncio.to_thread(_decode_bitmap_projection, raw, count, width)
+                    return _decode_bitmap_projection(raw, count, width)
+                fallback_options["timeout_seconds"] = max(0.0, deadline - monotonic())
+
         project_wire = getattr(type(self._client), "batch_project_wire_async", None)
         if project_wire is not None:
-            response = await project_wire(self._client, self._shard_id, commands)
+            response = await project_wire(self._client, self._shard_id, commands, **fallback_options)
             if isinstance(response, bytes):
                 return response
         else:
-            response = await self._client.batch_project_async(self._shard_id, commands)
+            response = await self._client.batch_project_async(self._shard_id, commands, **fallback_options)
         return _validated_batch_responses(response, len(commands))
 
     def batch_write_failures(self, commands):
