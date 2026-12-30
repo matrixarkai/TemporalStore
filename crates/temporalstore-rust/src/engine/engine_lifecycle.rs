@@ -4054,10 +4054,13 @@ impl TemporalEngine {
                             .map(|index| &record.staged_blocks[*index]);
                         let selected = bound_block.map(std::slice::from_ref)
                             .unwrap_or(&record.staged_blocks);
+                        // Without Index authority the physical namespace rejects appends.
+                        // Keep the recorded address and its existing WAL binding in that case.
                         let remapped = match (address, bound_block) {
                             (Some(address), Some(block))
                                 if item.kind == "string"
                                     && !crate::wal_record::is_wal_resident(address.block_slab_id())
+                                    && self.block_store.admits_owned_writers()
                                     && !self.block_store.read(&address)
                                         .is_ok_and(|bytes| bytes.as_slice() == block.bytes.as_slice()) =>
                             {

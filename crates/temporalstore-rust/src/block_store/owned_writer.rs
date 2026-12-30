@@ -1439,6 +1439,10 @@ impl BlockStore {
 }
 
 impl BlockStore {
+    pub(crate) fn admits_owned_writers(&self) -> bool {
+        self.owned_directory.read().recovery_error.is_none()
+    }
+
     #[cfg(test)]
     pub(crate) fn durable_owned_cursor_for_test(&self, shard_id: u64) -> u64 {
         let path = cursor_path(&self.read_view.root, shard_id);
