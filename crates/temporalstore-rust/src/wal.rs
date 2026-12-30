@@ -237,6 +237,38 @@ fn read_raw_record<R: std::io::BufRead>(reader: &mut R) -> std::io::Result<Optio
     packed_frames::read(reader)
 }
 
+// A point lookup may fall back to the full record decoder. Sequential object reads
+// prefetch a scan window, even for one small record at the front of a large piece.
+// Drive the same decoder from the already opened descriptor with positional reads.
+fn read_point_record(
+    file: &mut StorageFile,
+    physical: u64,
+) -> std::io::Result<Option<packed_frames::ReadRecord>> {
+    if let Some(local) = file.local_file_mut() {
+        local.seek(SeekFrom::Start(physical))?;
+        return read_raw_record(&mut BufReader::with_capacity(1024, local));
+    }
+
+    struct PointBytes<'a> {
+        file: &'a StorageFile,
+        offset: u64,
+    }
+
+    impl Read for PointBytes<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let len = buf.len().min(64 * 1024);
+            let n = self.file.read_at(&mut buf[..len], self.offset)?;
+            self.offset = self.offset.checked_add(n as u64).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "WAL point offset overflow")
+            })?;
+            Ok(n)
+        }
+    }
+
+    let bytes = PointBytes { file, offset: physical };
+    read_raw_record(&mut BufReader::with_capacity(256, bytes))
+}
+
 #[cfg(test)]
 #[path = "wal/packed_frame_tests.rs"]
 mod packed_frame_tests;
@@ -4786,9 +4818,7 @@ impl LocalWriteAheadLogStore {
         };
         #[cfg(test)]
         after_log_frames_opened();
-        file.seek(SeekFrom::Start(physical))?;
-        let mut reader = BufReader::with_capacity(1024, file);
-        let raw = read_raw_record(&mut reader)?;
+        let raw = read_point_record(&mut file, physical)?;
         if let Some(record) = raw.as_ref() {
             writer.count_log_reads(1, record.physical_bytes);
         }
@@ -8666,20 +8696,10 @@ impl CountedWalFile<'_> {
 
     /// Read a bounded prefix without filling the sequential object read-ahead buffer.
     fn read_prefix(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let mut filled = 0usize;
-        while filled < buf.len() {
-            match self.file.read_at(&mut buf[filled..], filled as u64) {
-                Ok(read) => {
-                    self.tally.bytes += read as u64;
-                    self.tally.reads += 1;
-                    if read == 0 { break; }
-                    filled += read;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(filled)
+        read_prefix_at_zero(&self.file, buf, |read| {
+            self.tally.bytes += read as u64;
+            self.tally.reads += 1;
+        })
     }
 
     fn set_len(&self, len: u64) -> std::io::Result<()> {
@@ -9602,14 +9622,35 @@ fn read_wal_base(path: &Path) -> Result<(u64, u64), WriteAheadLogError> {
     }
 }
 
+// A sequential read can prefetch an entire served segment just to identify its base.
+// Keep the open descriptor paired with its payload across concurrent replacement.
+fn read_prefix_at_zero(
+    file: &StorageFile,
+    buf: &mut [u8],
+    mut observe: impl FnMut(usize),
+) -> std::io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match file.read_at(&mut buf[filled..], filled as u64) {
+            Ok(read) => {
+                observe(read);
+                if read == 0 { break; }
+                filled += read;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(filled)
+}
+
 /// Read the base from the same descriptor that will serve the record. A concurrent rename
 /// must not combine an old path header with the bytes of its replacement.
 fn read_wal_base_from_file(file: &mut StorageFile) -> Result<(u64, u64), WriteAheadLogError> {
     #[cfg(test)]
     WAL_SEGMENT_HEADER_READS.with(|reads| reads.set(reads.get() + 1));
-    file.seek(SeekFrom::Start(0))?;
     let mut window = [0u8; WAL_BASE_HEADER_PROBE_BYTES];
-    let read = file.read(&mut window)?;
+    let read = read_prefix_at_zero(file, &mut window, |_| {})?;
     if let Some(base) = decode_wal_base_probe(&window[..read])? { return Ok(base); }
     file.seek(SeekFrom::Start(0))?;
     let mut reader = BufReader::new(file);

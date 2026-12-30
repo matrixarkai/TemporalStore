@@ -569,25 +569,37 @@ fn delete_cleanup_failure_checkpoint_retains_removal() {
             let shard_id = proxy.context_shard_id(tenant);
             source.materialize_synthetic_blocks(shard_id);
             source.flush_shard_index(shard_id);
+            let blocks = source.block_store();
+            blocks.sync_durable().unwrap();
             let bytes = source.export_index_bytes(shard_id).unwrap();
             let (start_routing_bucket, end_routing_bucket) = source.shard_routing_range(shard_id);
             let restored = crate::engine::TemporalEngine::with_local_dirs(
                 16 << 20, dir.path().join("restored-cache"), dir.path().join("restored-blocks"),
                 dir.path().join("restored-index"),
             );
-            // The fresh Index needs its own physical bindings for the checkpoint.
+            // A checkpoint must carry its physical slabs to an independent destination.
             restored.with_pristine_snapshot_destination(shard_id, || {
-                let store = source.block_store();
-                for id in store.slab_ids().unwrap() {
-                    let (slab, owner) = store.read_slab_for_transfer(id).unwrap();
-                    restored.block_store().install_transferred_slab(id, &slab, owner).unwrap();
+                let target = restored.block_store();
+                for id in blocks.slab_ids().unwrap() {
+                    let (data, owner) = blocks.read_slab_for_transfer(id).unwrap();
+                    target.install_transferred_slab(id, &data, owner).unwrap();
                 }
                 restored.install_index_bytes_in_empty_wal(shard_id, &bytes,
                     crate::engine::routing_range_stamp::RoutingRangeStamp {
                         start_routing_bucket, end_routing_bucket,
                     })
             }).unwrap();
-            restored.load_shard(shard_id);
+            let load = restored.load_shard_with(crate::control::LoadShardRequest {
+                shard_id,
+                load_version: 0,
+                local_node_id: None,
+                shard_uri: String::new(),
+                start_routing_bucket,
+                end_routing_bucket,
+                readonly: false,
+                table_name: String::new(),
+            });
+            assert!(load.status.ok, "{:?}", load.status);
             let response = restored.execute(ExecuteRequest {
                 shard_id, command: Command::HashGet {
                     key: if scoped { memory_tombstone_key(tenant) } else { memory_catalog_key(tenant) },
