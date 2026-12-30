@@ -988,7 +988,22 @@ pub(super) const RECORD_HEADER_LEN: usize = 8;
 /// little-endian CRC32C of the payload, then the protobuf envelope. The checksum covers the
 /// payload only. There is no other encoding of a record.
 pub(super) fn encode_record_line(envelope: &RaftWalEnvelope) -> io::Result<Vec<u8>> {
-    let message = envelope_to_proto(envelope)?;
+    encode_record_parts(
+        envelope.sequence,
+        &envelope.record,
+        &envelope.record.entries,
+        envelope.delta.as_ref(),
+    )
+}
+
+/// Borrow the selected log slice while encoding so staging needs no owned entry copies.
+pub(super) fn encode_record_parts(
+    sequence: u64,
+    record: &RaftWalRecord,
+    entries: &[RaftLogEntry],
+    delta: Option<&RaftWalEntryDelta>,
+) -> io::Result<Vec<u8>> {
+    let message = envelope_to_proto(sequence, record, entries, delta)?;
     let payload_size = message.encoded_len();
     let framed_len = payload_size
         .checked_add(RECORD_HEADER_LEN)
@@ -1084,8 +1099,12 @@ pub(crate) fn decode_append_entries(body: &[u8]) -> io::Result<AppendEntriesRequ
     })
 }
 
-fn envelope_to_proto(envelope: &RaftWalEnvelope) -> io::Result<v1::WalEnvelope> {
-    let record = &envelope.record;
+fn envelope_to_proto(
+    sequence: u64,
+    record: &RaftWalRecord,
+    entries: &[RaftLogEntry],
+    delta: Option<&RaftWalEntryDelta>,
+) -> io::Result<v1::WalEnvelope> {
     // The snapshot gets first-class fields: its state image is slab and index BYTES, and in
     // the side blob those become text again -- re-inflating exactly what compaction bounds.
     let installed_snapshot = record
@@ -1135,7 +1154,7 @@ fn envelope_to_proto(envelope: &RaftWalEnvelope) -> io::Result<v1::WalEnvelope> 
     }
 
     Ok(v1::WalEnvelope {
-        sequence: envelope.sequence,
+        sequence,
         record: Some(v1::WalRecord {
             hard_state: Some(v1::WalHardState {
                 current_term: record.hard_state.current_term,
@@ -1159,15 +1178,14 @@ fn envelope_to_proto(envelope: &RaftWalEnvelope) -> io::Result<v1::WalEnvelope> 
                 snapshot_id: record.storage_apply_fence.snapshot_id.clone(),
                 storage_epoch: record.storage_apply_fence.storage_epoch,
             }),
-            entries: record
-                .entries
+            entries: entries
                 .iter()
                 .map(entry_to_proto)
                 .collect::<io::Result<Vec<_>>>()?,
             installed_snapshot,
             rest: rest_message,
         }),
-        delta: envelope.delta.as_ref().map(|delta| v1::WalEntryDelta {
+        delta: delta.map(|delta| v1::WalEntryDelta {
             from_index: delta.from_index,
             log_first_index: delta.log_first_index,
             log_last_index: delta.log_last_index,
@@ -1177,7 +1195,7 @@ fn envelope_to_proto(envelope: &RaftWalEnvelope) -> io::Result<v1::WalEnvelope> 
 
 #[cfg(test)]
 fn encode_envelope(envelope: &RaftWalEnvelope) -> io::Result<Vec<u8>> {
-    Ok(envelope_to_proto(envelope)?.encode_to_vec())
+    Ok(envelope_to_proto(envelope.sequence, &envelope.record, &envelope.record.entries, envelope.delta.as_ref())?.encode_to_vec())
 }
 
 /// Decode one binary message back into an envelope.
@@ -1474,6 +1492,23 @@ fn every_command_the_raft_wal_carries_is_protobuf() {
             value: b"hello".to_vec(),
             ttl_ms: 5_000,
         });
+    }
+
+    #[test]
+    fn borrowed_log_slices_match_owned_frames() {
+        let mut owned = envelope_with(Command::StringDelete { key: "k".into() });
+        let mut metadata = owned.record.clone();
+        let log = std::mem::take(&mut metadata.entries);
+        for delta in [owned.delta.clone(), None] {
+            owned.delta = delta;
+            for entries in [&log[..], &log[1..]] {
+                owned.record.entries = entries.to_vec();
+                assert_eq!(
+                    encode_record_parts(owned.sequence, &metadata, entries, owned.delta.as_ref()).unwrap(),
+                    encode_record_line(&owned).unwrap(),
+                );
+            }
+        }
     }
 
     #[test]
