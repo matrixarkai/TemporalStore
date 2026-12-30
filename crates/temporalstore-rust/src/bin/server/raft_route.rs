@@ -583,12 +583,24 @@ fn server_raft_apply_membership_response(
     }
 }
 
+fn raft_write_status(increment: bool, response: &CommandResponse) -> Status {
+    if increment && matches!(response, CommandResponse::TemporalAggregate { has_value: false, .. }) {
+        Status::error("out_of_range", "aggregate value overflow")
+    } else {
+        Status::ok()
+    }
+}
+
 fn execute_via_server_raft(state: &ServerRaftState, request: ExecuteRequest) -> ExecuteResponse {
     let result = if is_raft_read_command(&request.command) {
         read_via_server_raft(state, request.command)
     } else {
-        state.runtime.propose(request.command).map(|response| ExecuteResponse {
-            status: Status::ok(), response,
+        let increment = matches!(&request.command, Command::TemporalAggregateIncr { .. });
+        state.runtime.propose(request.command).map(|response| {
+            // Overflow is a deterministic no-op. Report it to the caller after
+            // apply so it cannot prevent replicas advancing their applied index.
+            let status = raft_write_status(increment, &response);
+            ExecuteResponse { status, response }
         })
     };
     match result {
@@ -675,6 +687,7 @@ fn is_raft_read_command(command: &Command) -> bool {
             | Command::FeatureReduceQuery { .. }
             | Command::SequenceQuery { .. }
             | Command::SequenceBatchQuery { .. }
+            | Command::TemporalAggregateQuery { .. }
             | Command::WindowReduceRank { .. }
             | Command::WindowReduceFanInRank { .. }
             | Command::WindowReduceRankBatch { .. }

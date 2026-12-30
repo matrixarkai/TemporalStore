@@ -45,6 +45,8 @@ mod membership;
 mod readiness;
 mod cluster_snapshot;
 mod production_runtime;
+mod leadership_wake;
+pub use leadership_wake::{local_election_generation, wait_for_local_election};
 mod metadata_consensus_log;
 mod metadata_consensus_network;
 mod metadata_consensus_peer_wire;
@@ -4446,11 +4448,11 @@ struct CacheReclaimFence<'a> {
 
 #[derive(Debug)]
 struct RaftClusterInner {
-    /// Indices some proposer is waiting on; apply records their responses so each
+    /// (term, index) pairs some proposer is waiting on; apply records their responses so each
     /// waiter gets its own command's answer rather than whichever applied last.
-    response_waiters: BTreeSet<u64>,
-    /// Responses captured for registered waiters, taken by index.
-    pending_responses: BTreeMap<u64, CommandResponse>,
+    response_waiters: BTreeSet<(u64, u64)>,
+    /// Responses captured for registered waiters, fenced by the entry term.
+    pending_responses: BTreeMap<(u64, u64), CommandResponse>,
     shard_id: ShardId,
     leader_id: RaftNodeId,
     nodes: BTreeMap<RaftNodeId, RaftNode>,
@@ -4795,6 +4797,13 @@ impl RaftCluster {
             }
             nodes.insert(node_id, node);
         }
+        // A persisted leader ID is a routing hint, not an election result
+        // for this process incarnation. Another quorum may have elected a
+        // successor while this node was offline. Keep the hint for routing
+        // but wait for AppendEntries or a successful election before serving.
+        let needs_election = local_membership.as_ref().is_some_and(|(membership, joint)| {
+            membership.voters.len() > 1 || joint.is_some()
+        });
         if let Some((membership, joint)) = local_membership {
             if membership.voters.iter().any(|id| !nodes.contains_key(id))
                 || joint.as_ref().is_some_and(|joint| {
@@ -4821,8 +4830,10 @@ impl RaftCluster {
         let leader_id = leader_id
             .or_else(|| nodes.keys().next().copied())
             .unwrap_or(1);
-        if let Some(leader) = nodes.get_mut(&leader_id) {
-            leader.role = RaftRole::Leader;
+        if !needs_election {
+            if let Some(leader) = nodes.get_mut(&leader_id) {
+                leader.role = RaftRole::Leader;
+            }
         }
         if joint_membership.is_some() {
             membership_evidence.pending_joint_consensus_restore_count = membership_evidence
@@ -5281,7 +5292,7 @@ impl RaftCluster {
         T: RaftTransport + Clone + Send + 'static,
     {
         self.ensure_follower_pipeline(transport);
-        let (entry_index, staged) = {
+        let (proposal, staged) = {
             let mut inner = self.inner.write().expect("raft cluster lock poisoned");
             inner.ensure_proposal_leader()?;
             inner.validate_voter_change_proposal(&command, expected_term)?;
@@ -5322,29 +5333,25 @@ impl RaftCluster {
                 shard_id,
                 command,
             };
-            let index = entry.index;
+            let proposal = (entry.term, entry.index);
             let leader = inner
                 .nodes
                 .get_mut(&leader_id)
                 .ok_or(RaftError::LeaderUnavailable)?;
             append_entry(leader, entry);
-            inner.response_waiters.insert(index);
             // Write the record's bytes while the lock orders them; the barrier happens below,
             // off the lock, shared with every concurrent proposer through the flush gate.
             let staged = inner.stage_configured_wal()?;
-            (index, staged)
+            inner.response_waiters.insert(proposal);
+            (proposal, staged)
         };
 
-        // The leader's disk wait runs alongside the followers' replication, exactly like the
-        // fan-out's overlapped barrier -- joined before the ack, never skipped.
-        let entry_barrier = if staged.is_empty() {
-            None
-        } else {
-            let cluster = self.clone();
-            Some(thread::spawn(move || cluster.finish_staged_unlocked(staged)))
-        };
-
+        // The senders run independently. Flush on this proposer while they
+        // replicate, avoiding one OS thread per entry. Charge the disk wait
+        // to the same deadline and always clean up the registered waiter.
         self.ring_replication();
+        let started = std::time::Instant::now();
+        let flushed = self.finish_staged_unlocked(staged);
 
         let deadline_ms = {
             let inner = self.inner.read().expect("raft cluster lock poisoned");
@@ -5356,33 +5363,23 @@ impl RaftCluster {
             }
         };
         let committed =
-            self.wait_for_quorum_commit(entry_index, Duration::from_millis(deadline_ms));
+            self.wait_for_quorum_commit(proposal.1, Duration::from_millis(deadline_ms).saturating_sub(started.elapsed()));
 
         let outcome = {
             let mut inner = self.inner.write().expect("raft cluster lock poisoned");
-            inner.response_waiters.remove(&entry_index);
+            inner.response_waiters.remove(&proposal);
             if !committed {
-                inner.pending_responses.remove(&entry_index);
-                let (live, required) = inner.replication_quorum_progress(entry_index);
+                inner.pending_responses.remove(&proposal);
+                let (live, required) = inner.replication_quorum_progress(proposal.1);
                 // The entry stays in the log and may commit later; the caller only learns that
                 // it did not commit within the deadline, which is all a replication deadline
                 // ever meant.
                 Err(RaftError::NoMajority { live, required })
             } else {
-                Ok(inner
-                    .pending_responses
-                    .remove(&entry_index)
-                    .unwrap_or(CommandResponse::Empty))
+                take_durable_response(&mut inner.pending_responses, proposal)
             }
         };
 
-        // Never ack a write whose barrier failed, and never report a flush error as success.
-        let flushed = match entry_barrier {
-            Some(handle) => handle
-                .join()
-                .unwrap_or_else(|_| Err(RaftError::Wal("barrier thread panicked".to_string()))),
-            None => Ok(()),
-        };
         match (outcome, flushed) {
             (Ok(response), Ok(())) => Ok(response),
             (Ok(_), Err(err)) => Err(err),
@@ -5407,7 +5404,7 @@ impl RaftCluster {
         T: RaftTransport + Clone + Send + 'static,
     {
         self.ensure_follower_pipeline(transport);
-        let entry_index = {
+        let proposal = {
             let mut inner = self.inner.write().expect("raft cluster lock poisoned");
             inner.ensure_proposal_leader()?;
             inner.validate_voter_change_proposal(&command, expected_term)?;
@@ -5448,14 +5445,16 @@ impl RaftCluster {
                 shard_id,
                 command,
             };
-            let index = entry.index;
+            let proposal = (entry.term, entry.index);
             let leader = inner
                 .nodes
                 .get_mut(&leader_id)
                 .ok_or(RaftError::LeaderUnavailable)?;
             append_entry(leader, entry);
-            inner.response_waiters.insert(index);
-            index
+            // Register the append with this proposer's deferred WAL barrier.
+            inner.persist_configured_wal()?;
+            inner.response_waiters.insert(proposal);
+            proposal
         };
 
         // The entry is in the log. Write it and start its barrier NOW, so the leader's disk
@@ -5472,12 +5471,16 @@ impl RaftCluster {
                 .write()
                 .expect("raft cluster lock poisoned")
                 .stage_deferred_persist();
-            if let Ok(staged) = staged {
-                if !staged.is_empty() {
-                    let cluster = self.clone();
-                    *entry_barrier =
-                        Some(thread::spawn(move || cluster.finish_staged_unlocked(staged)));
-                }
+            let staged = staged.map_err(|err| {
+                let mut inner = self.inner.write().expect("raft cluster lock poisoned");
+                inner.response_waiters.remove(&proposal);
+                inner.pending_responses.remove(&proposal);
+                err
+            })?;
+            if !staged.is_empty() {
+                let cluster = self.clone();
+                *entry_barrier =
+                    Some(thread::spawn(move || cluster.finish_staged_unlocked(staged)));
             }
             self.inner
                 .write()
@@ -5497,21 +5500,18 @@ impl RaftCluster {
             }
         };
         let committed =
-            self.wait_for_quorum_commit(entry_index, Duration::from_millis(deadline_ms));
+            self.wait_for_quorum_commit(proposal.1, Duration::from_millis(deadline_ms));
 
         let mut inner = self.inner.write().expect("raft cluster lock poisoned");
-        inner.response_waiters.remove(&entry_index);
+        inner.response_waiters.remove(&proposal);
         if !committed {
-            inner.pending_responses.remove(&entry_index);
-            let (live, required) = inner.replication_quorum_progress(entry_index);
+            inner.pending_responses.remove(&proposal);
+            let (live, required) = inner.replication_quorum_progress(proposal.1);
             // The entry stays in the log and may commit later; the caller only learns that it
             // did not commit within the deadline, which is all a replication deadline ever meant.
             return Err(RaftError::NoMajority { live, required });
         }
-        let response = inner
-            .pending_responses
-            .remove(&entry_index)
-            .unwrap_or(CommandResponse::Empty);
+        let response = take_durable_response(&mut inner.pending_responses, proposal)?;
         // No persist here: the commit advance already persisted the record that carries the new
         // commit index, and the outer deferral flushes what this propose itself owes. A persist
         // here charged every proposer a duplicate barrier.
@@ -6074,9 +6074,9 @@ fn node_term_at_log_or_snapshot_index(node: &RaftNode, index: u64) -> Option<u64
         return Some(0);
     }
     node.log
-        .iter()
-        .find(|entry| entry.index == index)
-        .map(|entry| entry.term)
+        .binary_search_by_key(&index, |entry| entry.index)
+        .ok()
+        .map(|pos| node.log[pos].term)
         .or_else(|| {
             node.installed_snapshot
                 .as_ref()
@@ -6721,14 +6721,25 @@ fn durable_apply_prefix(
     prefix
 }
 
+// A committed index alone is insufficient. A new term may have reused
+// the slot, or durable application may have stopped before this command.
+fn take_durable_response(
+    captured: &mut BTreeMap<(u64, u64), CommandResponse>,
+    proposal: (u64, u64),
+) -> Result<CommandResponse, RaftError> {
+    captured.remove(&proposal).ok_or_else(|| {
+        RaftError::Wal(format!("no durable apply receipt for term {} index {}", proposal.0, proposal.1))
+    })
+}
+
 /// Apply newly committed entries, capturing the response of every index in `waiters` so each
 /// waiting proposer gets its own command's answer. The twin of [`apply_committed`] for the path
 /// where the applier is a sender thread and the interested parties are elsewhere; the exactly-
 /// once and cursor rules are identical, and both run under the caller's `inner` write lock.
 fn apply_committed_recording(
     node: &mut RaftNode,
-    waiters: &BTreeSet<u64>,
-    captured: &mut BTreeMap<u64, CommandResponse>,
+    waiters: &BTreeSet<(u64, u64)>,
+    captured: &mut BTreeMap<(u64, u64), CommandResponse>,
 ) {
     let start = node
         .log
@@ -6767,8 +6778,11 @@ fn apply_committed_recording(
         for (index, response) in batch_indexes.into_iter().zip(responses).take(durable) {
             node.applied_index = index;
             node.max_applied_index = node.max_applied_index.max(index);
-            if waiters.contains(&index) {
-                captured.insert(index, response.response);
+            if let Some(term) = node_term_at_log_or_snapshot_index(node, index) {
+                let proposal = (term, index);
+                if waiters.contains(&proposal) {
+                    captured.insert(proposal, response.response);
+                }
             }
         }
     }
@@ -7091,6 +7105,29 @@ fn raft_storage_apply_fence_checksum(
 }
 
 fn validate_raft_apply_snapshot_fence(record: &RaftWalRecord) -> Result<(), RaftError> {
+    // Check the durable log itself before accepting even a legacy/default
+    // fence. A fence generated from a broken suffix can agree with its first
+    // entry while claiming an applied index above a missing prefix.
+    if record.replica_role.can_serve_data() {
+        let boundary = record.installed_snapshot.as_ref()
+            .map_or(0, |snapshot| snapshot.last_included_index);
+        let mut last = boundary;
+        for entry in record.entries.iter().filter(|entry| entry.index > boundary) {
+            if last.checked_add(1) != Some(entry.index) {
+                return Err(RaftError::ApplySnapshotFence(format!(
+                    "noncontiguous recovered Raft log after index {last}, found {}. Restore from a verified replica",
+                    entry.index
+                )));
+            }
+            last = entry.index;
+        }
+        if last < record.hard_state.commit_index {
+            return Err(RaftError::ApplySnapshotFence(format!(
+                "noncontiguous recovered Raft log ends at {last} before commit {}. Restore from a verified replica",
+                record.hard_state.commit_index
+            )));
+        }
+    }
     let fence = &record.apply_snapshot_fence;
     if fence == &RaftApplySnapshotFence::default()
         && (record.hard_state.commit_index > 0

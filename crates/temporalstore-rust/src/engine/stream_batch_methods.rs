@@ -1709,6 +1709,7 @@ impl TemporalEngine {
                 };
                 let omitted_cache_value = options.omitted_cache_rows
                     .is_some_and(|(indexes, _)| indexes.binary_search(&command_index).is_ok());
+                let aggregate_query = matches!(&command, Command::TemporalAggregateQuery { .. });
                 let (outcome, returned_post_write, hash_index_filed) = match (retained_string, command) {
                     // The commit check resolved this NX at the beginning of the
                     // locked batch. An omitted value must never enter the writer.
@@ -2078,7 +2079,11 @@ impl TemporalEngine {
                 if let Some(command) = command_for_post_write.take() {
                     command_source.recycle(command, outcome.mutated);
                 }
-                results.push_success(outcome.response);
+                if aggregate_query && matches!(outcome.response, CommandResponse::Empty) {
+                    results.push_error(Status::error("out_of_range", "aggregate value overflow"));
+                } else {
+                    results.push_success(outcome.response);
+                }
             }
             // Readers cannot observe the batch until this shard write guard is released.
             for key in dirty_propagation_keys {

@@ -861,3 +861,6 @@ mod a_temporal_aggregate_bucket_folds_under_its_own_op;
 #[path = "tests/a_manager_counter_question_sees_a_plain_increments_series.rs"] mod a_manager_counter_question_sees_a_plain_increments_series;
 #[path = "tests/a_context_compress_events_scan_is_bounded_not_the_whole_window.rs"] mod a_context_compress_events_scan_is_bounded_not_the_whole_window;
 #[path = "tests/a_too_many_entity_hashes_or_predicates_is_refused.rs"] mod a_too_many_entity_hashes_or_predicates_is_refused;
+
+#[path = "tests/temporal_aggregate_cpp_parity.rs"]
+mod temporal_aggregate_cpp_parity;

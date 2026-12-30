@@ -1836,7 +1836,7 @@ pub enum Command {
         #[serde(default)]
         ttl_ms: Option<u64>,
     },
-    /// Folds every bucket of one series in `[start_ms, end_ms)` under `op`, answering one value.
+    /// Folds every bucket of one series overlapping `[start_ms, end_ms)` under `op`, answering one value.
     /// Bounded at `TEMPORAL_AGGREGATE_MAX_BUCKETS` buckets scanned (oldest first): a window
     /// wider than that answers from its first `TEMPORAL_AGGREGATE_MAX_BUCKETS` buckets alone and
     /// says so in `truncated`, rather than folding a response of unbounded size.
