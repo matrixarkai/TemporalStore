@@ -621,6 +621,15 @@ pub(super) fn capture_live_listing_from_nodes<'a>(
         &selected,
         |entry| entries.push(entry),
     );
+    listing_with_selected_facts(shard, buckets, nodes, entries)
+}
+
+fn listing_with_selected_facts<'a>(
+    shard: &ShardState,
+    buckets: &BTreeSet<u32>,
+    nodes: impl Iterator<Item = (&'a u32, &'a super::state::BucketNode)>,
+    entries: Vec<LiveBlockEntry>,
+) -> LiveListing {
     LiveListing {
         entries,
         facts: BucketNodeFacts {
@@ -641,6 +650,71 @@ pub(super) fn capture_live_listing_from_nodes<'a>(
                 .collect(),
         },
     }
+}
+
+/// With one verified string owner and one live block per bucket, each
+/// position can be named without building the general identity inversion.
+pub(super) fn try_capture_single_string_live_listing(
+    shard: &ShardState,
+    buckets: &BTreeSet<u32>,
+    nodes: &[(u32, std::sync::Arc<super::state::BucketNode>)],
+) -> Result<LiveListing, &'static str> {
+    use super::storage_bucket_internals::StoredModelKind;
+
+    if nodes.len() != buckets.len() {
+        return Err("missing_node");
+    }
+    let owners = shard.bucket_index.bucket_owners.get().ok_or("unbuilt_owners")?;
+    let mut entries = Vec::with_capacity(nodes.len());
+    for (bucket, node) in nodes {
+        if *bucket != node.routing_bucket || node.block_index.len() != 1 {
+            return Err("node_shape");
+        }
+        let owners = owners.owners_of(*bucket).ok_or("missing_owners")?;
+        let (handle, block) = node.block_index.iter().next().ok_or("missing_block")?;
+        let kind = block.model_id();
+        if kind != StoredModelKind::String || block.deleted() {
+            return Err("block_shape");
+        }
+        let mut named = None;
+        for (owner_kind, key) in owners.iter() {
+            if owner_kind != StoredModelKind::String {
+                return Err("mixed_owner");
+            }
+            let slot = shard.strings().get_key_value_with_filed_hint(key, *bucket);
+            let lookup = shard.bucket_index.object_block_lookup.get("string", key);
+            for refs in slot.and_then(|(_, slot)| slot.refs()).into_iter().chain(lookup) {
+                for reference in refs.iter() {
+                    if reference.routing_bucket != *bucket {
+                        if buckets.contains(&reference.routing_bucket) {
+                            return Err("cross_selected_ref");
+                        }
+                        continue;
+                    }
+                    if reference.block_ref_key == *handle {
+                        if named.is_some_and(|prior| prior != key) {
+                            return Err("ambiguous_position");
+                        }
+                        named = Some(key);
+                    }
+                }
+            }
+        }
+        let key = named.ok_or("missing_position")?;
+        entries.push(LiveBlockEntry {
+            object_key: std::sync::Arc::clone(key),
+            kind,
+            element_name: None,
+            address: block.address.clone(),
+            dirty: block.dirty(),
+            deleted: false,
+            log_backed: block.log_backed(),
+            filed_routing_bucket: *bucket,
+            filing_is_known: true,
+        });
+    }
+    Ok(listing_with_selected_facts(shard, buckets,
+        nodes.iter().map(|(bucket, node)| (bucket, node.as_ref())), entries))
 }
 
 #[cfg(test)]

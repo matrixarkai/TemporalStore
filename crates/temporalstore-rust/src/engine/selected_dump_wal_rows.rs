@@ -199,9 +199,11 @@ impl SelectedWalRows {
         anchor: u64,
         nodes: Vec<(u32, Arc<BucketNode>)>,
     ) -> Result<(Self, super::super::storage_reporting::BucketSummaryMetadata), SelectedWalRowsUnavailable> {
-        let listing = super::super::storage_reporting::capture_live_listing_from_nodes(
+        let listing = super::super::storage_reporting::try_capture_single_string_live_listing(
+            source, selected, &nodes,
+        ).unwrap_or_else(|_| super::super::storage_reporting::capture_live_listing_from_nodes(
             source, selected, nodes.iter().map(|(bucket, node)| (bucket, node.as_ref())),
-        );
+        ));
         let (entries, metadata) = listing.into_parts();
         let mut keys: BTreeSet<Arc<str>> = entries.iter().map(|entry| entry.object_key.clone()).collect();
         if let Some(strings) = source.bucket_index.objects.get(&super::super::storage_bucket_internals::StoredModelKind::String) {
