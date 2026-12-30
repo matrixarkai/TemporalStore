@@ -18,7 +18,8 @@ _END_OF_PROJECTION = object()
 
 _VALUE_FIELD = GetOnlineFeaturesResponse.FeatureVector.DESCRIPTOR.fields_by_name["values"].number
 _VALUE_TAG = (_VALUE_FIELD << 3) | 2
-_SMALL_VALUE_HEADERS = tuple(bytes((_VALUE_TAG, size)) for size in range(128))
+_SMALL_VALUE_LIMIT = 128
+_SMALL_VALUE_HEADERS = tuple(bytes((_VALUE_TAG, size)) for size in range(_SMALL_VALUE_LIMIT))
 _COLUMN_WIRE_BYTES = 4096
 # Protobuf Timestamp covers UTC years 0001 through 9999.
 _TIMESTAMP_MIN_SECONDS = -62_135_596_800
@@ -68,12 +69,13 @@ class _StreamedValues:
     def write(self, destination, encoded):
         # None leaves an earlier destination untouched, but an ordered empty slot still advances.
         if not self.indexed and (destination == self.next or self.pad_to(destination)):
+            wire = self.wire
             length = len(encoded) if encoded else 0
-            if length < len(_SMALL_VALUE_HEADERS):
-                self.wire.extend(_SMALL_VALUE_HEADERS[length])
+            if length < _SMALL_VALUE_LIMIT:
+                wire.extend(_SMALL_VALUE_HEADERS[length])
                 if length:
-                    self.wire.extend(encoded)
-                if len(self.wire) >= _COLUMN_WIRE_BYTES:
+                    wire.extend(encoded)
+                if len(wire) >= _COLUMN_WIRE_BYTES:
                     self.flush()
             else:
                 self.flush()
@@ -98,7 +100,7 @@ def _append_projected_values(vector, slots, position, *, pack_small):
         for values in slots:
             encoded = values[position] if values is not None else None
             length = len(encoded) if encoded else 0
-            if length >= len(_SMALL_VALUE_HEADERS):
+            if length >= _SMALL_VALUE_LIMIT:
                 if wire:
                     merge(bytes(wire))
                 vector.values.add().ParseFromString(encoded)
