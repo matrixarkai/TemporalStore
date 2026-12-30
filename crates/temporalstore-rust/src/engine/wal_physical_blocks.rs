@@ -179,19 +179,34 @@ pub(super) fn bindings(
         .collect()
 }
 
-pub(super) fn folded(key: PhysicalKey) -> u64 {
+const PHYSICAL_KEY_PRIME: u64 = 0x0000_0100_0000_01b3;
+const PHYSICAL_KEY_PREFIX: u64 = {
+    let domain = b"physical-frame-v1";
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in b"physical-frame-v1"
-        .iter()
-        .copied()
-        .chain(key.0.to_le_bytes())
-        .chain(key.1 .0.to_le_bytes())
-        .chain(key.1 .1.to_le_bytes())
-        .chain(key.1 .2.to_le_bytes())
-    {
-        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    let mut offset = 0;
+    while offset < domain.len() {
+        hash = (hash ^ domain[offset] as u64).wrapping_mul(PHYSICAL_KEY_PRIME);
+        offset += 1;
     }
     hash
+};
+
+pub(super) fn folded((object, (slab, offset, length)): PhysicalKey) -> u64 {
+    let mut hash = PHYSICAL_KEY_PREFIX;
+    for word in [object, slab, offset, length] {
+        for byte in word.to_le_bytes() {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(PHYSICAL_KEY_PRIME);
+        }
+    }
+    hash
+}
+
+#[cfg(test)]
+#[test]
+fn physical_placement_keys_keep_the_existing_encoding() {
+    assert_eq!(folded((0, (0, 0, 0))), 0x1962b4eefadee5fa);
+    assert_eq!(folded((7, (u64::MAX, 8192, 128))), 0x213849abbc4d38d5);
+    assert_eq!(folded((u64::MAX, (23, (1 << 40) + 7, 1 << 24))), 0xddb92495078beb6a);
 }
 
 #[cfg(test)]
