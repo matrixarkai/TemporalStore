@@ -592,17 +592,18 @@ fn raft_write_status(increment: bool, response: &CommandResponse) -> Status {
 }
 
 fn execute_via_server_raft(state: &ServerRaftState, request: ExecuteRequest) -> ExecuteResponse {
-    let result = if is_raft_read_command(&request.command) {
-        read_via_server_raft(state, request.command)
-    } else {
-        let increment = matches!(&request.command, Command::TemporalAggregateIncr { .. });
-        state.runtime.propose(request.command).map(|response| {
-            // Overflow is a deterministic no-op. Report it to the caller after
-            // apply so it cannot prevent replicas advancing their applied index.
-            let status = raft_write_status(increment, &response);
-            ExecuteResponse { status, response }
-        })
-    };
+    if is_raft_read_command(&request.command) {
+        // A remote leader row is replication metadata, not a serving engine.
+        // Use the same local role, term and applied-index gates as batch reads.
+        return crate::grpc::execute_raft_sdk_command(state, request);
+    }
+    let increment = matches!(&request.command, Command::TemporalAggregateIncr { .. });
+    let result = state.runtime.propose(request.command).map(|response| {
+        // Overflow is a deterministic no-op. Report it to the caller after
+        // apply so it cannot prevent replicas advancing their applied index.
+        let status = raft_write_status(increment, &response);
+        ExecuteResponse { status, response }
+    });
     match result {
         Ok(response) => response,
         Err(err) => ExecuteResponse {
@@ -610,32 +611,6 @@ fn execute_via_server_raft(state: &ServerRaftState, request: ExecuteRequest) -> 
             response: CommandResponse::Empty,
         },
     }
-}
-
-fn read_via_server_raft(
-    state: &ServerRaftState,
-    command: Command,
-) -> Result<ExecuteResponse, temporalstore_rust::RaftError> {
-    let (cluster, target_node_id) = read_target_for_server_raft(state)?;
-    cluster.read_from_replica_with_status(target_node_id, command)
-}
-
-fn read_target_for_server_raft(
-    state: &ServerRaftState,
-) -> Result<(RaftCluster, RaftNodeId), temporalstore_rust::RaftError> {
-    let cluster = state.runtime.cluster();
-    let target_node_id = match state.read_policy.mode {
-        DataRaftReadMode::Leader | DataRaftReadMode::Linearizable => cluster.leader_id(),
-        DataRaftReadMode::BoundedStale | DataRaftReadMode::UnsafeAnyReplica => state.local_node_id,
-    };
-    let read_index = cluster.check_data_raft_read_policy(target_node_id, state.read_policy)?;
-    // A committed entry is not visible until the selected replica has applied it.
-    cluster.wait_for_applied_index(
-        target_node_id,
-        read_index.read_index,
-        state.read_policy.read_index_timeout_ms,
-    )?;
-    Ok((cluster, target_node_id))
 }
 
 fn command_response(
