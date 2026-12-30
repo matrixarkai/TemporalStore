@@ -1703,6 +1703,7 @@ where
         } else {
             None
         };
+        let used_container = container.is_some();
         let (wal_payload, entry_spans): (Vec<u8>, Vec<(u64, u64)>) = match container {
             Some(payload) => {
                 let whole = (0u64, payload.len() as u64);
@@ -1723,8 +1724,17 @@ where
         if let Some(max_bytes) = self.wal_segment_max_bytes {
             if wal_payload.len() as u64 > max_bytes && entries.len() > 1 {
                 // Reject an oversized entry before publishing any of this batch.
-                for entry in entries {
-                    let bytes = encode_wal_proto_frame(entry, self.wal_frame_format)?.len() as u64;
+                //
+                // A container has no per-entry frame to measure, so it must still be encoded
+                // here. Entry frames were already encoded above into `wal_payload`, and
+                // `entry_spans` records each one's exact [start, end) within it, so its length
+                // is read back instead of re-encoding the same frame a second time.
+                for (entry, span) in entries.iter().zip(entry_spans.iter()) {
+                    let bytes = if used_container {
+                        encode_wal_proto_frame(entry, self.wal_frame_format)?.len() as u64
+                    } else {
+                        span.1 - span.0
+                    };
                     if bytes > max_bytes {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidInput,
