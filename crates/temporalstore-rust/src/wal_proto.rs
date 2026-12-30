@@ -686,7 +686,9 @@ fn wal_item_body_len(item: &WalOutcomeItem, derived: &DerivedItem<'_>) -> usize 
 
 /// Write an outcome item as field `tag`, its key, element name, value and kind name borrowed.
 fn put_wal_item(tag: u32, item: &WalOutcomeItem, derived: &DerivedItem<'_>, out: &mut Vec<u8>) {
-    let body = wal_item_body_len(item, derived);
+    // `record_parts` already computed this while measuring the record; written here from the
+    // same `DerivedItem` rather than recomputed, so the per-item length math runs once, not twice.
+    let body = derived.body_len;
     prost::encoding::encode_key(tag, prost::encoding::WireType::LengthDelimited, out);
     prost::encoding::encode_varint(body as u64, out);
 
@@ -722,6 +724,9 @@ struct DerivedItem<'a> {
     entry_id: Option<u64>,
     object_deleted: bool,
     block: Option<v1::WalBlockAddress>,
+    /// `wal_item_body_len(item, &self)`, computed once here instead of once per measurement and
+    /// again per write.
+    body_len: usize,
 }
 
 fn derive_item<'a>(
@@ -743,7 +748,7 @@ fn derive_item_with_object_id<'a>(
     // `item_to_proto` calls this three times for three fields; it is one answer.
     let numeric = numeric_element_name(&item.kind, item.element_name.as_deref());
     let code = kind_code(&item.kind);
-    DerivedItem {
+    let mut derived = DerivedItem {
         object_key: item_object_key_to_write(item, command_key),
         object_id: derived_object_id.map_or_else(
             || item_object_id_to_write(item, shard_id),
@@ -768,7 +773,10 @@ fn derive_item_with_object_id<'a>(
             }
             encoded
         }),
-    }
+        body_len: 0,
+    };
+    derived.body_len = wal_item_body_len(item, &derived);
+    derived
 }
 
 // Presence-aware field helpers. `optional` in proto3 means Some(0) and Some("") are written; the
@@ -1092,13 +1100,9 @@ fn record_parts(record: &WriteAheadLogRecord) -> Result<RecordParts<'_>, String>
             )
         })
         .collect::<Vec<_>>();
-    let items_len = record
-        .outcomes
+    let items_len = items
         .iter()
-        .zip(items.iter())
-        .map(|(item, derived)| {
-            crate::raft::wal_proto::len_delimited_len(5, wal_item_body_len(item, derived))
-        })
+        .map(|derived| crate::raft::wal_proto::len_delimited_len(5, derived.body_len))
         .sum::<usize>();
     let len = crate::raft::wal_proto::varint_field_len(1, record.shard_id)
         + crate::raft::wal_proto::varint_field_len(2, record.sequence)
