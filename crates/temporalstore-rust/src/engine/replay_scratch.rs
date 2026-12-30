@@ -90,6 +90,9 @@ fn replay_case(records: usize, keys: usize, legacy: bool, window_bytes: u64) -> 
                     .ok
             );
         }
+        let durable = writer.write_ahead_log_store().flush(SHARD).unwrap();
+        assert!(durable.synced);
+        assert_eq!(durable.last_sequence, records as u64);
         let info = writer.infos.read().unwrap()[&SHARD].clone();
         let records = if legacy {
             writer

@@ -1544,18 +1544,16 @@ fn the_reclaim_plan_pairs_each_manifest_with_its_own_fingerprints() {
 
     let plan = engine.storage_wal_reclaim_plan(1, Vec::new(), Vec::new());
 
-    // The newest manifest is the only one whose fingerprints still match the live state, so it
-    // is the one the frontier must anchor on. Pairing manifest N with manifest N-1's
-    // fingerprints would anchor on an older dump and reclaim a span that dump does not cover.
-    assert_eq!(
-        plan.durable_bucket_generation_frontier_wal_sequence, manifests[2].wal_sequence,
-        "the frontier must anchor on the newest matching manifest: {plan:?}"
-    );
-    assert!(
-        plan.retained_manifest_ids
-            .contains(&manifests[2].manifest_id),
-        "the newest manifest must be retained: {plan:?}"
-    );
+    // Only the newest export matches the current generation. No export
+    // alone can advance the WAL floor before the index records a frontier.
+    assert_eq!(plan.retained_manifest_ids, [manifests[2].manifest_id.clone()]);
+    assert!(!plan.safe_to_reclaim);
+    assert_eq!(plan.durable_bucket_generation_frontier_wal_sequence, 0);
+    assert!(plan.blocker_reasons.iter().any(|reason| reason == "wal_frontier_unrecorded"));
+
+    engine.create_bucket_dump_manifest_and_clear(1, [], true).unwrap();
+    let plan = engine.storage_wal_reclaim_plan(1, [], []);
+    assert_eq!(plan.durable_bucket_generation_frontier_wal_sequence, manifests[2].wal_sequence);
     assert!(
         plan.missing_bucket_generations.is_empty(),
         "every live bucket is covered by the newest dump: {plan:?}"

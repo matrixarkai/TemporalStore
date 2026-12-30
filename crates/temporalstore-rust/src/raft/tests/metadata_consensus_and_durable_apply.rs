@@ -2484,7 +2484,7 @@ fn local_recovery_proof_covers_raft_wal_write_ahead_log_indexlog_and_blocks() {
             .status
             .ok
     );
-    engine.block_store().roll_slab().unwrap();
+    engine.block_store().roll_slab_for_shard(1).unwrap();
     assert!(
         engine
             .execute(ExecuteRequest {
@@ -2507,7 +2507,10 @@ fn local_recovery_proof_covers_raft_wal_write_ahead_log_indexlog_and_blocks() {
     recovered.load_shard(1);
     let recovery = recovered.storage_recovery_report(1);
     assert_eq!(recovery.wal_records, 2);
-    assert_eq!(recovery.index_log_records, 2);
+    let records = recovered.index_log_store().read_delta_records(1, 0).unwrap();
+    assert_eq!(recovery.index_log_records as usize, records.len());
+    assert_eq!(records.iter().filter(|record| record.meta.is_none()).count(), 2);
+    assert!(records.iter().any(|record| record.meta.is_some()));
     assert!(recovery.index_bytes > 0);
     assert!(recovery.index_write_atomic);
     assert!(recovery.active_block_slab_ids.len() >= 2);
