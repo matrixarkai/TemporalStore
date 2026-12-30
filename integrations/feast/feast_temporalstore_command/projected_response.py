@@ -46,9 +46,28 @@ class _StreamedValues:
             self.finish()
             self.indexed = True
 
+    def pad_to(self, destination):
+        # Missing rows are emitted in bounded frames when a later value needs their slots.
+        missing = destination - self.next
+        if missing <= 0:
+            return False
+        header = _SMALL_VALUE_HEADERS[0]
+        if missing == 1:
+            self.wire.extend(header)
+        else:
+            while missing:
+                room = (_COLUMN_WIRE_BYTES - len(self.wire)) // len(header)
+                count = min(missing, max(1, room))
+                self.wire.extend(header * count)
+                missing -= count
+                if len(self.wire) >= _COLUMN_WIRE_BYTES:
+                    self.flush()
+        self.next = destination
+        return True
+
     def write(self, destination, encoded):
         # None leaves an earlier destination untouched, but an ordered empty slot still advances.
-        if not self.indexed and destination == self.next:
+        if not self.indexed and (destination == self.next or self.pad_to(destination)):
             length = len(encoded) if encoded else 0
             if length < len(_SMALL_VALUE_HEADERS):
                 self.wire.extend(_SMALL_VALUE_HEADERS[length])
@@ -63,14 +82,11 @@ class _StreamedValues:
         elif encoded is not None:
             self.make_indexed()
             self.values[destination].ParseFromString(encoded)
-        elif not self.indexed and destination >= self.next:
-            self.make_indexed()
 
     def finish(self):
+        if not self.indexed:
+            self.pad_to(self.size)
         self.flush()
-        remaining = self.size - len(self.values)
-        if remaining:
-            self.values.extend([ValueProto()] * remaining)
 
 
 def _append_projected_values(vector, slots, position, *, pack_small):
@@ -250,9 +266,6 @@ def _projected_response_builder(
                     statuses[destination] = status
                     present_rows += 1
                 else:
-                    if stream_columns:
-                        for _, destination_values in row_columns:
-                            destination_values.write(destination, None)
                     if statuses[destination] != missing_status:
                         statuses[destination] = status
         if next(destinations_by_row, None) is not None:
