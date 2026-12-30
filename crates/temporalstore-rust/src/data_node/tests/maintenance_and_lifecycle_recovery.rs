@@ -475,7 +475,7 @@ fn the_running_scheduler_reaches_every_phase() {
             },
         });
     }
-    for index in 0..(writes / 2) {
+    for index in 0..(writes * 3 / 4) {
         engine.execute(ExecuteRequest {
             shard_id: 1,
             command: Command::StringSet {
@@ -491,6 +491,10 @@ fn the_running_scheduler_reaches_every_phase() {
         });
     }
 
+    engine.block_store().roll_slab_for_shard(1).unwrap();
+    assert!(engine.block_store().pick_reclaim_victim(1,
+        options.compaction_space_utility_threshold_basis_points,
+    ).victim.is_some());
     let runtime = DataNodeRuntime::new_without_workers_with_options(
         engine,
         DataNodeRuntimeOptions {
@@ -1485,6 +1489,23 @@ fn runtime_storage_manager_loop_runs_style_pressure_stages() {
     engine.load_shard(1);
     let runtime = DataNodeRuntime::new_without_workers_for_test(engine.clone(), 8);
 
+    // Seal an underutilized slab with a live survivor. The open writer
+    // slab is never a relocation victim, even with stale records.
+    for generation in 0..8u8 {
+        let write = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet {
+                key: "manager-survivor".into(),
+                value: vec![generation; 4096],
+            },
+        });
+        assert!(write.status.ok);
+    }
+    engine.block_store().roll_slab_for_shard(1).unwrap();
+    assert!(engine.block_store().pick_reclaim_victim(1,
+        StorageManagerOptions::default().compaction_space_utility_threshold_basis_points,
+    ).victim.is_some());
+
     for (key, value) in [
         ("manager-a", b"old".to_vec()),
         ("manager-a", b"new".to_vec()),
@@ -1548,9 +1569,13 @@ fn runtime_storage_manager_loop_runs_style_pressure_stages() {
     }
     assert!(report.pressure.dirty_bucket_count >= 1);
     assert!(report.pressure.undumped_wal_records >= 1);
-    // Ten: seven that ship on, slab collection's relocation, plus evict and cache_budget, which
-    // each report a decision every round whether or not they are enabled.
-    assert_eq!(report.pressure_decisions.len(), 10, "{report:?}");
+    // Cache budget is a signal within eviction. Check the full decision
+    // sequence so duplicates cannot conceal a missing phase.
+    let decisions: Vec<_> = report.pressure_decisions.iter().map(|d| d.stage.as_str()).collect();
+    assert_eq!(decisions, [
+        "prepare", "reclaim_wal", "expire", "evict", "reclaim_page_relocate",
+        "reclaim_page", "reclaim_index", "compact_pages", "reap_metrics",
+    ]);
     for stage in [
         "prepare",
         "reclaim_wal",
@@ -1794,6 +1819,22 @@ fn runtime_storage_manager_scale_repeats_style_pressure_stages() {
     let mut reports = Vec::new();
 
     for round in 0..4 {
+        // Give the collector a sealed slab with both live and stale bytes.
+        for generation in 0..64u8 {
+            let response = runtime.execute(ExecuteRequest {
+                shard_id: 17,
+                command: Command::StringSet {
+                    key: format!("manager-survivor-{round}"),
+                    value: vec![generation; 4096],
+                },
+            });
+            assert!(response.status.ok);
+        }
+        runtime.engine().block_store().roll_slab_for_shard(17).unwrap();
+        let pick = runtime.engine().block_store().pick_reclaim_victim(17,
+            StorageManagerOptions::default().compaction_space_utility_threshold_basis_points,
+        );
+        assert!(pick.victim.is_some(), "round {round}, {pick:?}");
         for key_index in 0..16 {
             let key = format!("manager-scale-{round}-{key_index}");
             let first = runtime.execute(ExecuteRequest {
@@ -3267,6 +3308,24 @@ fn storage_manager_runtime_supports_stop_pause_resume_jitter_backoff_and_phase_f
         },
     });
 
+    // Seed a portable manifest for the lagging readers. The periodic
+    // dump publishes bucket records and need not create this file.
+    let captured = runtime.engine().create_bucket_dump_manifest(8, []).unwrap();
+    assert!(captured.wal_sequence > 1);
+    runtime.engine().store_bucket_dump_manifest(&captured).unwrap();
+    assert!(!runtime.engine().list_bucket_dump_manifests(8).is_empty());
+    // A slab read can populate only the block cache. Warm a shard-owned
+    // resident entry as well and check the counter the cycle reports.
+    runtime.engine().cache().put_memory_only(
+        matrixcache::CacheKey {
+            shard_id: 8,
+            namespace: "runtime-warm".into(),
+            record_key: "runtime-small".into(),
+            selector: "".into(),
+        },
+        vec![b's'; 16],
+    );
+    assert!(runtime.engine().cache().stats().memory_bytes > 0);
     let manager = runtime.start_storage_manager_runtime(StorageManagerRuntimeOptions {
         interval_ms: 5,
         jitter_percent: 50,
@@ -3274,6 +3333,7 @@ fn storage_manager_runtime_supports_stop_pause_resume_jitter_backoff_and_phase_f
         max_backoff_ms: 40,
         request: StorageManagerCycleRequest {
             shard_id: 8,
+            min_undumped_wal_records: 1,
             max_dump_buckets_per_round: 3,
             enable_prepare: true,
             enable_wal_reclaim: true,
@@ -7042,8 +7102,29 @@ fn only_the_block_stage_destroys_an_aged_quarantine() {
 /// keeps the first half from passing because no slab ever went stale.
 #[test]
 fn a_registered_reader_holds_its_slabs_against_the_periodic_loop_until_it_is_dropped() {
+    reader_holds_sealed_slabs(TemporalEngine::default());
+}
+
+#[test]
+fn matrixobject_reader_holds_sealed_slabs_until_release() {
+    use crate::served_roots::{serve_shared_roots, stop_shared_roots, SharedRoots};
+    struct Mount(SharedRoots);
+    impl Drop for Mount {
+        fn drop(&mut self) { stop_shared_roots(&self.0); }
+    }
+    let dir = tempdir().unwrap();
+    let blocks = dir.path().join("blocks");
+    let indexes = dir.path().join("indexes");
+    let roots = SharedRoots::under(&indexes, &blocks);
+    serve_shared_roots(&roots, crate::served_storage::tests::matrixobject(), "reader/").unwrap();
+    let _mount = Mount(roots);
+    reader_holds_sealed_slabs(TemporalEngine::with_local_dirs(
+        1 << 20, dir.path().join("cache"), blocks, indexes,
+    ));
+}
+
+fn reader_holds_sealed_slabs(engine: TemporalEngine) {
     let _physical = crate::engine::value_once_in_test(false);
-    let engine = TemporalEngine::default();
     engine.load_shard(1);
     let runtime = DataNodeRuntime::new_without_workers_with_options(
         engine,
@@ -7053,9 +7134,8 @@ fn a_registered_reader_holds_its_slabs_against_the_periodic_loop_until_it_is_dro
             max_background_queue_depth: 2,
         },
     );
-    // The purge is part of the index stage and would restore a slab in the same round it was
-    // set aside, which leaves nothing for the check below to see. With it off, the only thing
-    // between a stale slab and quarantine is the collection step this test is about.
+    // Isolate page collection. The normal grace keeps the quarantined
+    // slab visible after the registered reader releases it.
     let no_purge = StorageManagerOptions {
         enable_index_gc: false,
         ..StorageManagerOptions::default()
@@ -7077,17 +7157,18 @@ fn a_registered_reader_holds_its_slabs_against_the_periodic_loop_until_it_is_dro
     for _ in 0..6 {
         let engine = runtime.engine();
         for index in 0..400usize {
-            engine.execute(ExecuteRequest {
+            let result = engine.execute(ExecuteRequest {
                 shard_id: 1,
                 command: Command::StringSet {
                     key: format!("reader-{:06}", (written + index) % 100),
                     value: vec![b'v'; 96],
                 },
             });
+            assert!(result.status.ok);
         }
         written += 400;
         engine.block_store().roll_slab_for_shard(1).expect("seal the overwritten batch");
-        runtime.run_storage_manager_once(1, no_purge.clone());
+        assert!(runtime.run_storage_manager_once(1, no_purge.clone()).status.ok);
     }
     assert!(
         quarantined(&runtime).is_empty(),
@@ -7095,7 +7176,7 @@ fn a_registered_reader_holds_its_slabs_against_the_periodic_loop_until_it_is_dro
         quarantined(&runtime)
     );
     drop(lease);
-    runtime.run_storage_manager_once(1, no_purge.clone());
+    assert!(runtime.run_storage_manager_once(1, no_purge.clone()).status.ok);
     assert!(
         !quarantined(&runtime).is_empty(),
         "control: with the lease dropped nothing was quarantined, so the first half proves nothing"
