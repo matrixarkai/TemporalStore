@@ -1156,6 +1156,14 @@ const views = {
     return el('div', {},
       el('div', { class: 'metrics' }, metrics.map(([label, value]) =>
         el('div', { class: 'metric' }, el('span', { class: 'muted' }, label), el('strong', {}, String(value))))),
+      tablePanel('First request', ['Step', 'Status', 'Open'], [
+        ['Configure access', overview.tenants.length + ' tenants - check key scope', 'access'],
+        ['Connect a client', routesOf(current.definition).length + ' routes - Python or cURL', 'api'],
+        ['Verify a response', rows.some(r => r.status >= 200 && r.status < 300)
+          ? 'Recent 2xx response' : 'No recent 2xx response', 'playground'],
+        ['Inspect data', 'Look up your tenant and key', 'state'],
+      ].map(([step, detail, target]) => [step, detail,
+        el('button', { onclick: () => go(target) }, PAGES.find(([id]) => id === target)[1])])),
       panel(current.name + ' · version ' + current.version, flow(current.definition)),
       tablePanel('Latest requests', ['Time', 'Status', 'Tenant', 'Route', 'Key'],
         rows.slice(0, 8).map((r) => [time(r.ts), statusCell(r.status), r.tenant, r.route, r.key ?? '']),
@@ -1289,17 +1297,53 @@ const views = {
     const current = service();
     if (!current) return panel('No service yet', el('p', {}, 'Deploy one in the Service builder.'));
     const spec = await api('openapi?service=' + encodeURIComponent(selected));
-    const route = routesOf(current.definition)[0];
-    const quote = (text) => "'" + text.replaceAll("'", "'\\''") + "'";
-    const curl = 'curl ' + location.origin + '/v1/' + current.name + route +
+    const paths = routesOf(current.definition);
+    const route = el('select', { 'aria-label': 'Endpoint' }, options(paths, paths[0]));
+    const language = el('select', { 'aria-label': 'Language' }, options(['cURL', 'Python'], 'cURL'));
+    const code = el('pre', {});
+    let body;
+    function renderCode() {
+      const url = location.origin + '/v1/' + current.name + route.value;
+      const json = JSON.stringify(body);
+      code.textContent = language.value === 'Python' ? [
+        'import os, urllib.request',
+        'request = urllib.request.Request(' + JSON.stringify(url) + ',',
+        '    data=' + JSON.stringify(json) + '.encode("utf-8"),',
+        '    headers={"Authorization": "Bearer " + os.environ["TSSTUDIO_KEY"],',
+        '             "Content-Type": "application/json"})',
+        'with urllib.request.urlopen(request, timeout=10) as result:',
+        '    print(result.read().decode())',
+      ].join('\n') : 'curl ' + quote(url) +
       ' \\\n  -H "Authorization: Bearer $TSSTUDIO_KEY" \\\n  -H "Content-Type: application/json" \\\n  -d ' +
-      quote(JSON.stringify(sample(current.definition, route)));
+      quote(json);
+    }
+    const quote = (text) => "'" + text.replaceAll("'", "'\\''") + "'";
+    function newSample() {
+      body = sample(current.definition, route.value);
+      renderCode();
+    }
+    route.onchange = newSample;
+    language.onchange = renderCode;
+    newSample();
+    const connect = el('div', {},
+      el('div', { class: 'bar' }, route, language, el('button', { onclick: newSample }, 'New sample')),
+      el('p', { class: 'muted' }, 'Set TSSTUDIO_KEY to a scoped tenant key. Reusing a request ID replays the receipt.'),
+      code, el('div', { class: 'bar' },
+        el('button', { onclick: async () => {
+          try { await navigator.clipboard.writeText(code.textContent); notice('Example copied.'); }
+          catch { notice('Select the example to copy it manually.'); }
+        } }, 'Copy example'),
+        el('button', { onclick: () => {
+          form = { ...form, service: current.name, route: route.value, body: JSON.stringify(body, null, 2) };
+          response = null;
+          go('playground');
+        } }, 'Open in Playground')));
     const download = () => {
       const link = el('a', { href: URL.createObjectURL(new Blob([JSON.stringify(spec, null, 2)])), download: current.name + '.openapi.json' });
       link.click();
       setTimeout(() => URL.revokeObjectURL(link.href), 1000);
     };
-    return el('div', {}, panel('Call it', el('pre', {}, curl)),
+    return el('div', {}, panel('Call it', connect),
       panel('OpenAPI 3.1', el('pre', {}, JSON.stringify(spec, null, 2)), el('button', { onclick: download }, 'Download')));
   },
 
