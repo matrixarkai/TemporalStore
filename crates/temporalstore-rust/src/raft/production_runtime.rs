@@ -749,6 +749,7 @@ impl ProductionRaftRuntime {
             let mut last_snapshot_check = InstantCompat::now();
             let mut last_stall_report = InstantCompat::now();
             let mut last_peers = Arc::new(BTreeMap::new());
+            let vote_round = super::vote_round::VoteRound::default();
             let mut peer_ids = Vec::new();
             while !stop_thread.load(Ordering::SeqCst) {
                 {
@@ -969,20 +970,24 @@ impl ProductionRaftRuntime {
                         // healthy leader to stand down, so a node that cannot reach a majority
                         // must never do it: otherwise one unreachable node walks its term up on a
                         // timer and disrupts the cluster every time it is heard from again.
-                        let could_win = match cluster.prepare_pre_vote(local_node_id) {
-                            Ok(probe) => {
-                                let mut would_grant = BTreeSet::from([local_node_id]);
-                                for target_id in &peer_ids {
-                                    let mut request = probe.clone();
-                                    request.target_id = *target_id;
-                                    if let Ok(response) = transport.request_vote(request) {
-                                        if response.vote_granted {
-                                            would_grant.insert(*target_id);
-                                        }
+                        let collect = |template: VoteRequest| {
+                            let client = transport.clone();
+                            let observer = cluster.clone();
+                            vote_round.collect(
+                                template,
+                                &peer_ids,
+                                Duration::from_millis(rpc_options.deadline_ms.max(1)),
+                                move |request| client.request_vote(request).ok(),
+                                |grants| cluster.voter_quorum_reached(grants),
+                                move |term| {
+                                    if let Err(err) = observer.observe_higher_term(local_node_id, term) {
+                                        tracing::warn!(error = %err, "raft: failed to persist higher election term");
                                     }
-                                }
-                                cluster.voter_quorum_reached(&would_grant)
-                            }
+                                },
+                            )
+                        };
+                        let could_win = match cluster.prepare_pre_vote(local_node_id) {
+                            Ok(probe) => cluster.voter_quorum_reached(&collect(probe).0),
                             Err(_) => false,
                         };
                         if !could_win {
@@ -992,18 +997,7 @@ impl ProductionRaftRuntime {
                         }
                         if let Ok(template) = cluster.prepare_campaign(local_node_id) {
                             // The self-vote was made durable by prepare_campaign.
-                            let mut grants = BTreeSet::from([local_node_id]);
-                            let mut highest_term = template.term;
-                            for target_id in &peer_ids {
-                                let mut request = template.clone();
-                                request.target_id = *target_id;
-                                if let Ok(response) = transport.request_vote(request) {
-                                    if response.vote_granted {
-                                        grants.insert(*target_id);
-                                    }
-                                    highest_term = highest_term.max(response.term);
-                                }
-                            }
+                            let (grants, highest_term) = collect(template.clone());
                             if highest_term > template.term {
                                 let _ =
                                     cluster.observe_higher_term(local_node_id, highest_term);
