@@ -143,7 +143,8 @@ fn append_phase(
 /// "flat" rather than "this many".
 #[test]
 fn what_one_index_log_append_costs_at_two_corpus_sizes() {
-    let _rolling = roll_at(DEFAULT_INDEX_LOG_SEGMENT_BYTES);
+    // Hold the fixture's piece counts fixed when the runtime default changes.
+    let _rolling = roll_at(64 * 1024);
     let small_dir = tempfile::tempdir().unwrap();
     let large_dir = tempfile::tempdir().unwrap();
     let (_small_store, small) = append_phase(small_dir.path(), 1_000, 1, 1);
@@ -477,7 +478,8 @@ fn whether_the_index_log_fold_tracks_records_or_bytes() {
 /// piece this fold could decline is exactly a piece reclaim would delete unread.
 #[test]
 fn the_retain_floor_does_not_spare_the_fold_the_records_below_it() {
-    let _rolling = roll_at(DEFAULT_INDEX_LOG_SEGMENT_BYTES);
+    // Hold the fixture's piece counts fixed when the runtime default changes.
+    let _rolling = roll_at(64 * 1024);
     let dir = tempfile::tempdir().unwrap();
     let (store, cost) = append_phase(dir.path(), 10_000, 1, 1);
     assert_eq!(cost.writes, 10_000, "fixture did not append 10,000");
@@ -531,7 +533,8 @@ fn the_retain_floor_does_not_spare_the_fold_the_records_below_it() {
 /// is decided from its NAME (#1635), so the per-piece work is a `stat`, not a read.
 #[test]
 fn what_a_reclaim_round_enumerates_at_two_piece_counts() {
-    let _rolling = roll_at(DEFAULT_INDEX_LOG_SEGMENT_BYTES);
+    // Hold the fixture's piece counts fixed when the runtime default changes.
+    let _rolling = roll_at(64 * 1024);
     let small_dir = tempfile::tempdir().unwrap();
     let large_dir = tempfile::tempdir().unwrap();
     let (small_store, small_append) = append_phase(small_dir.path(), 1_000, 1, 1);
@@ -709,7 +712,8 @@ fn what_a_declined_post_dump_sweep_costs() {
 /// no write asked for it.
 #[test]
 fn what_the_undumped_length_probe_enumerates() {
-    let _rolling = roll_at(DEFAULT_INDEX_LOG_SEGMENT_BYTES);
+    // Hold the fixture's piece counts fixed when the runtime default changes.
+    let _rolling = roll_at(64 * 1024);
     let small_dir = tempfile::tempdir().unwrap();
     let large_dir = tempfile::tempdir().unwrap();
     let (small_store, small_append) = append_phase(small_dir.path(), 1_000, 1, 1);
@@ -1357,7 +1361,8 @@ fn what_an_index_log_replay_reads_at_two_corpus_sizes() {
 /// apparatus never spoke. Print with `--nocapture` to see the rows.
 #[test]
 fn the_load_path_fold_is_the_one_that_declines() {
-    let _rolling = roll_at(DEFAULT_INDEX_LOG_SEGMENT_BYTES);
+    // Hold the fixture's piece counts fixed when the runtime default changes.
+    let _rolling = roll_at(64 * 1024);
     const RECORDS: usize = 4_000;
     let dir = tempfile::tempdir().unwrap();
     climbing_anchor_phase(dir.path(), 22, RECORDS);

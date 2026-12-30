@@ -160,8 +160,8 @@ fn apply_committed_recording_does_not_advance_the_floor_over_a_failed_durable_co
     assert_every_apply_is_a_durability_failure(&node);
     commit_string_writes(&mut node);
 
-    let waiters: BTreeSet<u64> = (1..=COMMITTED).collect();
-    let mut captured: BTreeMap<u64, CommandResponse> = BTreeMap::new();
+    let waiters: BTreeSet<_> = (1..=COMMITTED).map(|index| (1, index)).collect();
+    let mut captured = BTreeMap::new();
     apply_committed_recording(&mut node, &waiters, &mut captured);
 
     assert_eq!(
@@ -247,4 +247,281 @@ fn a_healthy_batch_still_advances_the_apply_floor_to_every_index() {
         COMMITTED,
         "all {COMMITTED} indexes stay in the applied set on the healthy path"
     );
+}
+
+#[test]
+fn a_reused_log_index_cannot_supply_an_earlier_terms_receipt() {
+    let mut captured = BTreeMap::from([((2, 7), CommandResponse::Empty)]);
+    assert!(take_durable_response(&mut captured, (1, 7)).is_err());
+    assert!(matches!(take_durable_response(&mut captured, (2, 7)), Ok(CommandResponse::Empty)));
+    assert!(take_durable_response(&mut captured, (2, 7)).is_err());
+}
+
+#[test]
+fn recording_only_answers_waiters_for_the_applied_term() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut node = new_node(1, RaftRole::Follower, SHARD);
+    node.engine = TemporalEngine::with_local_dirs(
+        1 << 20,
+        dir.path().join("cache"),
+        dir.path().join("blocks"),
+        dir.path().join("indexes"),
+    );
+    node.engine.load_shard(SHARD);
+    commit_string_writes(&mut node);
+    let waiters = BTreeSet::from([(1, 1), (2, 1), (2, 2), (1, 3)]);
+    let mut captured = BTreeMap::new();
+    apply_committed_recording(&mut node, &waiters, &mut captured);
+    assert_eq!(node.applied_index, COMMITTED);
+    assert_eq!(captured.keys().copied().collect::<Vec<_>>(), [(1, 1), (1, 3)]);
+}
+
+#[test]
+fn recovery_requires_contiguous_committed_entries_even_with_a_legacy_fence() {
+    let dir = tempfile::tempdir().unwrap();
+    let cluster = RaftCluster::new_single_shard_with_wal(
+        dir.path(), SHARD, [1, 2, 3], RaftConfig::default(),
+    ).unwrap();
+    for i in 1..=COMMITTED {
+        cluster.propose(Command::StringSet {
+            key: format!("k{i}"),
+            value: vec![i as u8],
+        }).unwrap();
+    }
+    let wal = LocalRaftWal::new(dir.path());
+    let record = wal.load_node(SHARD, 1).unwrap().unwrap();
+    assert_eq!(record.hard_state.commit_index, COMMITTED);
+    assert!(record.installed_snapshot.is_none());
+    assert_eq!(record.entries.len(), COMMITTED as usize);
+    for legacy in [false, true] {
+        let mut valid = record.clone();
+        if legacy {
+            valid.apply_snapshot_fence = Default::default();
+        }
+        validate_raft_apply_snapshot_fence(&valid).unwrap();
+        for missing in 0..valid.entries.len() {
+            let mut damaged = valid.clone();
+            damaged.entries.remove(missing);
+            assert!(matches!(
+                validate_raft_apply_snapshot_fence(&damaged),
+                Err(RaftError::ApplySnapshotFence(message))
+                    if message.contains("noncontiguous recovered")
+            ));
+        }
+    }
+}
+
+#[test]
+fn commit_wal_failure_withholds_only_new_receipts() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocked = dir.path().join("not-a-directory");
+    fs::write(&blocked, b"prevent WAL directory creation").unwrap();
+    let cluster = RaftCluster::new_single_shard(SHARD, [1, 2, 3]);
+    let term = cluster.hard_state(1).unwrap().current_term;
+    for index in 1..=3 {
+        {
+            let mut inner = cluster.inner.write().unwrap();
+            let leader = inner.nodes.get_mut(&1).unwrap();
+            append_entry(leader, RaftLogEntry {
+                term,
+                index,
+                shard_id: SHARD,
+                leader_time_ms: 1,
+                command: Command::StringSet {
+                    key: format!("receipt-{index}"),
+                    value: vec![index as u8],
+                },
+            });
+            inner.response_waiters.insert((term, index));
+            inner.nodes.get_mut(&2).unwrap().pipeline_state.match_index = index;
+            if index == 2 {
+                inner.wal = Some(LocalRaftWal::new(blocked.clone()));
+            }
+        }
+        cluster.advance_quorum_commit();
+    }
+    let inner = cluster.inner.read().unwrap();
+    assert_eq!(inner.nodes[&1].commit_index, 3);
+    assert_eq!(inner.nodes[&1].applied_index, 3);
+    assert!(inner.pending_responses.contains_key(&(term, 1)));
+    assert!(!inner.pending_responses.contains_key(&(term, 2)));
+    assert!(!inner.pending_responses.contains_key(&(term, 3)));
+    assert!(inner.last_durable_fingerprint.is_empty());
+}
+
+#[test]
+fn restored_voter_waits_for_election_before_serving_local_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let cluster = RaftCluster::new_single_shard_with_wal(
+        dir.path(), SHARD, [1, 2, 3], RaftConfig::default(),
+    ).unwrap();
+    cluster.propose(Command::StringSet {
+        key: "before".into(), value: vec![7],
+    }).unwrap();
+    drop(cluster);
+    let get = || Command::StringGet { key: "before".into() };
+    for local in [1, 2] {
+        let recovered = RaftCluster::restore_single_shard_with_factory(
+            dir.path(), SHARD, [1, 2, 3], RaftConfig::default(), None, Some(local),
+        ).unwrap();
+        recovered.set_local_node_id(local);
+        assert!(!recovered.status().leader_lease_valid);
+        assert!(!recovered.is_local_leader(local));
+        assert!(recovered.read_index(local).is_err());
+        assert!(recovered.try_read_point_from_ready_leader(local, get()).is_err());
+        assert!(recovered.read_from_replica(local, get()).is_err());
+        assert!(recovered.read_batch_from_replica(local, vec![get()]).is_err());
+    }
+    let fixture = RaftCluster::restore_single_shard_from_wal(
+        dir.path(), SHARD, [1, 2, 3], RaftConfig::default(),
+    ).unwrap();
+    assert_eq!(fixture.read_from_replica(1, get()).unwrap(),
+               CommandResponse::Bytes { value: Some(vec![7]) });
+}
+
+#[test]
+fn restored_single_voter_keeps_local_read_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let cluster = RaftCluster::new_single_shard_with_wal(
+        dir.path(), SHARD, [1], RaftConfig::default(),
+    ).unwrap();
+    cluster.propose(Command::StringSet {
+        key: "before".into(), value: vec![7],
+    }).unwrap();
+    drop(cluster);
+    let recovered = RaftCluster::restore_single_shard_with_factory(
+        dir.path(), SHARD, [1], RaftConfig::default(), None, Some(1),
+    ).unwrap();
+    recovered.set_local_node_id(1);
+    assert!(recovered.is_local_leader(1));
+    assert!(recovered.read_index(1).is_ok());
+    assert_eq!(recovered.read_from_replica(1, Command::StringGet {
+        key: "before".into(),
+    }).unwrap(), CommandResponse::Bytes { value: Some(vec![7]) });
+}
+
+#[test]
+fn deployed_read_index_does_not_rebuild_a_wal_fingerprint() {
+    let dir = tempfile::tempdir().unwrap();
+    let cluster = RaftCluster::new_single_shard_with_wal(
+        dir.path(), SHARD, [1, 2, 3], RaftConfig::default(),
+    ).unwrap();
+    cluster.set_local_node_id(1);
+    cluster.inner.write().unwrap().last_durable_fingerprint.clear();
+    let initial = cluster.read_safety_runtime_state().read_index_requests;
+    for _ in 0..10 {
+        cluster.read_index(1).unwrap();
+    }
+    assert!(cluster.read_index(9).is_err());
+    assert_eq!(cluster.read_safety_runtime_state().read_index_requests, initial + 11);
+    assert!(cluster.inner.read().unwrap().last_durable_fingerprint.is_empty());
+    cluster.propose(Command::StringSet {
+        key: "still-durable".into(), value: vec![1],
+    }).unwrap();
+    let record = LocalRaftWal::new(dir.path()).load_node(SHARD, 1).unwrap().unwrap();
+    assert_eq!(record.hard_state.commit_index, 1);
+}
+
+#[test]
+fn deployed_follower_waits_for_reported_commit_even_after_short_probe() {
+    let cluster = RaftCluster::new_single_shard(SHARD, [1, 2, 3]);
+    cluster.set_local_node_id(2);
+    let probe = |leader_commit| AppendEntriesRequest {
+        rpc: None,
+        shard_id: SHARD,
+        term: 2,
+        leader_id: 1,
+        target_id: 2,
+        prev_log_index: 0,
+        prev_log_term: 0,
+        entries: vec![],
+        leader_commit,
+    };
+    let get = || Command::StringGet { key: "late".into() };
+    assert!(cluster.receive_append_entries(probe(0)).unwrap().success);
+    assert!(cluster.read_index(2).is_ok());
+    for commit in [6, 0] {
+        assert!(cluster.receive_append_entries(probe(commit)).unwrap().success);
+        assert!(matches!(cluster.read_index(2),
+            Err(RaftError::ReplicaLagging { leader_commit_index: 6, .. })));
+        assert!(cluster.read_from_replica(2, get()).is_err());
+        assert!(cluster.read_batch_from_replica(2, vec![get()]).is_err());
+    }
+    let mut outdated = probe(99);
+    outdated.term = 1;
+    assert!(!cluster.receive_append_entries(outdated).unwrap().success);
+    let mut catch_up = probe(6);
+    catch_up.entries = (1..=6).map(|index| RaftLogEntry {
+        term: 2,
+        index,
+        shard_id: SHARD,
+        leader_time_ms: 1,
+        command: Command::StringSet { key: "late".into(), value: vec![index as u8] },
+    }).collect();
+    let last = catch_up.entries.pop().unwrap();
+    assert!(cluster.receive_append_entries(catch_up).unwrap().success);
+    assert!(cluster.read_index(2).is_err());
+    let mut finish = probe(6);
+    finish.prev_log_index = 5;
+    finish.prev_log_term = 2;
+    finish.entries.push(last);
+    assert!(cluster.receive_append_entries(finish).unwrap().success);
+    assert_eq!(cluster.read_index(2).unwrap().read_index, 6);
+    assert!(cluster.read_from_replica(2, get()).is_ok());
+}
+
+#[test]
+fn old_term_suffix_cannot_be_read_as_an_empty_committed_prefix() {
+    let cluster = RaftCluster::new_single_shard(SHARD, [1, 2, 3]);
+    cluster.set_local_node_id(2);
+    let old = RaftLogEntry {
+        index: 1, term: 1, shard_id: SHARD, leader_time_ms: 1,
+        command: Command::StringSet { key: "prior".into(), value: vec![9] },
+    };
+    let mut request = AppendEntriesRequest {
+        rpc: None, shard_id: SHARD, term: 2, leader_id: 1, target_id: 2,
+        prev_log_index: 0, prev_log_term: 0, entries: vec![old], leader_commit: 0,
+    };
+    let get = || Command::StringGet { key: "prior".into() };
+    assert!(cluster.receive_append_entries(request.clone()).unwrap().success);
+    assert!(cluster.read_index(2).is_err());
+    assert!(cluster.read_from_replica(2, get()).is_err());
+    request.prev_log_index = 1;
+    request.prev_log_term = 1;
+    request.entries = vec![RaftLogEntry {
+        index: 2, term: 2, shard_id: SHARD, leader_time_ms: 2,
+        command: Command::LeaderEstablish,
+    }];
+    assert!(cluster.receive_append_entries(request.clone()).unwrap().success);
+    assert!(cluster.read_batch_from_replica(2, vec![get()]).is_err());
+    request.prev_log_index = 2;
+    request.prev_log_term = 2;
+    request.entries.clear();
+    request.leader_commit = 2;
+    assert!(cluster.receive_append_entries(request).unwrap().success);
+    assert_eq!(cluster.read_index(2).unwrap().read_index, 2);
+    assert!(cluster.read_from_replica(2, get()).is_ok());
+}
+
+#[test]
+fn new_leader_cannot_read_before_resolving_inherited_suffix() {
+    let cluster = RaftCluster::new_single_shard(SHARD, [1, 2, 3]);
+    cluster.set_local_node_id(2);
+    let request = AppendEntriesRequest {
+        rpc: None, shard_id: SHARD, term: 2, leader_id: 1, target_id: 2,
+        prev_log_index: 0, prev_log_term: 0, leader_commit: 0,
+        entries: vec![RaftLogEntry {
+            index: 1, term: 2, shard_id: SHARD, leader_time_ms: 1,
+            command: Command::StringSet { key: "inherited".into(), value: vec![4] },
+        }],
+    };
+    assert!(cluster.receive_append_entries(request).unwrap().success);
+    let vote = cluster.prepare_campaign(2).unwrap();
+    assert!(cluster.conclude_campaign(2, vote.term, 2).unwrap());
+    assert!(cluster.is_local_leader(2));
+    let get = || Command::StringGet { key: "inherited".into() };
+    assert!(cluster.read_index(2).is_err());
+    assert!(cluster.try_read_point_from_ready_leader(2, get()).is_err());
+    assert!(cluster.read_from_replica(2, get()).is_err());
+    assert!(cluster.read_batch_from_replica(2, vec![get()]).is_err());
 }

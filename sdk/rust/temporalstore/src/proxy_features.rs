@@ -2,7 +2,7 @@
 // Copyright 2026 MatrixArkAI
 
 use crate::proxy_client::ProxyClient;
-use crate::proxy_helpers::{json_error, response_feature_points};
+use crate::proxy_helpers::{json_error, PointsPayload};
 use crate::{FeatureFilter, FeaturePoint, FeatureWritePolicy, Result};
 
 #[cfg(feature = "proxy")]
@@ -56,17 +56,17 @@ impl ProxyClient {
     ) -> Result<crate::CellMergeReceipt> {
         let body = self.proxy_service_body(
             key,
-            &[
+            [
                 ("format", serde_json::json!("protobuf")),
                 ("points", serde_json::to_value(points).map_err(json_error)?),
                 (
                     "policy",
-                    serde_json::to_value(Some(FeatureWritePolicy::MergeReduce)).map_err(json_error)?,
+                    serde_json::to_value(Some(FeatureWritePolicy::MergeReduce))
+                        .map_err(json_error)?,
                 ),
             ],
         );
-        let response = self.proxy_service_execute("/ProxyService/FeatureAdd", body)?;
-        serde_json::from_value(response).map_err(json_error)
+        self.proxy_service_execute_required("/ProxyService/FeatureAdd", body)
     }
 
     pub fn feature_add_with_policy(
@@ -77,14 +77,13 @@ impl ProxyClient {
     ) -> Result<()> {
         let body = self.proxy_service_body(
             key,
-            &[
+            [
                 ("format", serde_json::json!("protobuf")),
                 ("points", serde_json::to_value(points).map_err(json_error)?),
                 ("policy", serde_json::to_value(policy).map_err(json_error)?),
             ],
         );
-        self.proxy_service_execute("/ProxyService/FeatureAdd", body)
-            .map(|_| ())
+        self.proxy_service_execute_ignoring_answer("/ProxyService/FeatureAdd", body)
     }
 
     pub fn feature_query(
@@ -107,7 +106,7 @@ impl ProxyClient {
     ) -> Result<Vec<FeaturePoint>> {
         let body = self.proxy_service_body(
             key,
-            &[
+            [
                 ("start_ms", serde_json::json!(start_ms)),
                 ("end_ms", serde_json::json!(end_ms)),
                 ("count", serde_json::json!(count)),
@@ -118,8 +117,9 @@ impl ProxyClient {
                 ),
             ],
         );
-        let response = self.proxy_service_execute("/ProxyService/FeatureQuery", body)?;
-        response_feature_points(response)
+        let payload: PointsPayload =
+            self.proxy_service_execute_as("/ProxyService/FeatureQuery", body)?;
+        Ok(payload.points)
     }
 
     pub fn feature_replace(
@@ -131,20 +131,17 @@ impl ProxyClient {
     ) -> Result<()> {
         let body = self.proxy_service_body(
             key,
-            &[
+            [
                 ("start_ms", serde_json::json!(start_ms)),
                 ("end_ms", serde_json::json!(end_ms)),
                 ("points", serde_json::to_value(points).map_err(json_error)?),
             ],
         );
-        self.proxy_service_execute("/ProxyService/FeatureReplace", body)
-            .map(|_| ())
+        self.proxy_service_execute_ignoring_answer("/ProxyService/FeatureReplace", body)
     }
 
     pub fn feature_delete(&self, key: &str) -> Result<()> {
-        let body = self.proxy_service_body(key, &[]);
-        self.proxy_service_execute("/ProxyService/FeatureDelete", body)
-            .map(|_| ())
+        let body = self.proxy_service_body(key, []);
+        self.proxy_service_execute_ignoring_answer("/ProxyService/FeatureDelete", body)
     }
-
 }

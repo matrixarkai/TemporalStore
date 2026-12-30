@@ -117,6 +117,23 @@ class AsyncReadTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows, [[b"a/f", None, b"a/f"], [b"b/f", None, b"b/f"], [b"a/f", None, b"a/f"]])
         self.assertIsNotNone(self.client._async_read_transport)
 
+    async def test_known_length_buffer_retries_truncated_body(self):
+        self.server.actions[:] = ["partial", "ok"]
+        transport = self.transport()
+        field = "x" * (1024 * 1024)
+        request = _wire.encode_get_request(1, ["a"], [field])
+        raw = await transport.read("/batch_hash_multi_get_protobuf", request, use_body_buffer=True)
+        self.assertEqual(len(self.server.requests), 2)
+        self.assertEqual((transport._requests, transport._bytes), (0, 0))
+        self.assertIs(type(raw), bytearray)
+        copied = _wire.decode_canonical_get_rows(raw, 1)
+        borrowed = _wire.decode_canonical_get_rows(raw, 1, borrow_large=True)
+        expected = [[b"a/" + field.encode()]]
+        self.assertEqual(copied, expected)
+        self.assertEqual(borrowed, expected)
+        self.assertIs(type(copied[0][0]), bytes)
+        self.assertTrue(borrowed[0][0].readonly)
+
     async def test_bounded_chunks_reuse_the_loop_connection(self):
         self.client.max_batch_commands = 1
         self.client.max_async_read_batches = 1

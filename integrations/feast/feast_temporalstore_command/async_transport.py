@@ -125,7 +125,9 @@ class AsyncReadTransport:
             and error.errno in {errno.EPIPE, errno.ECONNRESET, errno.ECONNABORTED}
         )
 
-    async def read(self, path: str, body: Union[bytes, bytearray]) -> bytes:
+    async def read(
+        self, path: str, body: Union[bytes, bytearray], *, use_body_buffer: bool = False,
+    ) -> Union[bytes, bytearray]:
         if path not in self.ROUTES:
             raise ValueError("async transport accepts only shared-field read routes")
         size = len(body)
@@ -152,6 +154,10 @@ class AsyncReadTransport:
                             except asyncio.IncompleteReadError as error:
                                 detail = error.partial
                             raise AsyncReadHttpError(response.status, detail.decode("utf-8", "replace")[:512])
+                        length = response.content_length if use_body_buffer else None
+                        if (length is not None and 1024 * 1024 <= length <= 32 * 1024 * 1024
+                                and response.headers.get("Content-Encoding", "identity").lower() == "identity"):
+                            return await self._read_known_length(response, length)
                         return await response.read()
                 except Exception as error:
                     with self._lock:
@@ -165,6 +171,23 @@ class AsyncReadTransport:
             with self._lock:
                 self._requests -= 1
                 self._bytes -= size
+
+    @staticmethod
+    async def _read_known_length(response, length: int) -> bytearray:
+        import aiohttp
+
+        buffer = bytearray(length)
+        view = memoryview(buffer)
+        offset = 0
+        async for chunk in response.content.iter_chunked(256 * 1024):
+            end = offset + len(chunk)
+            if end > length:
+                raise aiohttp.ClientPayloadError("projection body exceeded Content-Length")
+            view[offset:end] = chunk
+            offset = end
+        if offset != length:
+            raise aiohttp.ClientPayloadError("projection body ended before Content-Length")
+        return buffer
 
     async def _close_session(self, entry: _LoopSession) -> None:
         if entry.session is not None:

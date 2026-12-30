@@ -43,7 +43,7 @@ fn owner_is_serving(state: &MetaState, server_addr: &str) -> bool {
         .unwrap_or(true)
 }
 
-fn data_raft_route(
+pub(super) fn data_raft_route(
     state: &MetaState,
     table: &TableMetaInfo,
     shard_id: ShardId,
@@ -584,6 +584,7 @@ mod raft_route_tests {
         let interim = topology(&meta, version);
         assert!(!interim.unchanged);
         assert!(interim.shards[0].raft_route.as_ref().unwrap().endpoint.is_none());
+        assert!(meta.get_with_route(100).raft_route.unwrap().endpoint.is_none());
 
         let budgets = report("b", 2, true);
         assert_eq!(budgets.len(), 1);
@@ -595,6 +596,13 @@ mod raft_route_tests {
         let route = current.shards[0].raft_route.as_ref().unwrap();
         assert_eq!(route.endpoint.as_ref().unwrap().grpc_addr.as_deref(), Some("b:2000"));
         assert_eq!(route.load_version, 7);
+        let lookup = meta.get_with_route(100);
+        assert_eq!(lookup.registration.location.as_ref().unwrap().server_addr, "a:1000");
+        assert_eq!(lookup.raft_route.as_ref(), Some(route));
+        let json = serde_json::to_vec(&lookup).unwrap();
+        assert_eq!(serde_json::from_slice::<GetShardResponse>(&json).unwrap(), lookup.registration);
+        let old = serde_json::to_vec(&lookup.registration).unwrap();
+        assert!(serde_json::from_slice::<ShardRouteResponse>(&old).unwrap().raft_route.is_none());
         let current_version = current.table.as_ref().unwrap().topology_version;
         report("b", 1, false);
         assert!(topology(&meta, current_version).unchanged);
@@ -608,6 +616,7 @@ mod raft_route_tests {
         let conflicted = topology(&meta, current_version);
         assert!(!conflicted.unchanged);
         assert!(conflicted.shards[0].raft_route.as_ref().unwrap().endpoint.is_none());
+        assert!(meta.get_with_route(100).raft_route.unwrap().endpoint.is_none());
         assert!(report("a", 2, false).is_empty());
         let recovered = report("b", 2, true);
         assert_eq!(recovered, budgets);
