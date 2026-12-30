@@ -154,3 +154,56 @@ fn served_point_record_reads_stop_before_the_unrelated_suffix() {
         assert!(requests.iter().all(|&(at, len)| at >= offset && at + len <= end));
     }
 }
+
+#[test]
+fn served_first_sequence_limits_ranges_and_accounts_for_short_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("first");
+    let observed = Arc::new(Observed {
+        store: crate::served_storage::tests::matrixobject(),
+        armed: AtomicBool::new(false),
+        requests: Mutex::new(Vec::new()),
+        short: true,
+    });
+    crate::served_storage::serve_root_from_object_store(&root, observed.clone(), "first/").unwrap();
+    let _served = Served(root.clone());
+    crate::served_storage::create_dir_all(&root).unwrap();
+    let path = root.join("sealed.log");
+    let mut data = crate::log_framing::encode_base_header(731);
+    let header_len = data.len() as u64;
+    let command = Command::StringSet { key: "first".into(), value: (0..=255).cycle().take(390).collect() };
+    let record = WriteAheadLogRecord {
+        shard_id: 1,
+        sequence: 73,
+        metadata: Some(WriteAheadLogRecordMetadata::single_command(&command)),
+        command: Some(command),
+        staged_blocks: Vec::new(),
+        outcomes: Vec::new(),
+    };
+    data.extend(crate::log_framing::encode_frame(&encode_wal_payload(&record).unwrap()));
+    let end = data.len() as u64;
+    assert!(end > header_len + 256);
+    data.resize(2 << 20, 0x5a);
+    let mut writer = crate::served_storage::open_append(&path).unwrap();
+    writer.write_all(&data).unwrap();
+    writer.sync_all().unwrap();
+    drop(writer);
+    observed.armed.store(true, Ordering::SeqCst);
+    let before = wal_piece_read_counts_on_this_thread();
+    assert_eq!(first_wal_sequence_in(&path).unwrap(), Some(73));
+    let after = wal_piece_read_counts_on_this_thread();
+    let requests = observed.requests.lock().unwrap();
+    assert!(requests.contains(&(header_len, 256)));
+    // The served layer completes each WAL read through successive short ranges.
+    let buffers = (end - header_len).div_ceil(256);
+    let mut actual = requests.iter();
+    for start in std::iter::once(0).chain((0..buffers).map(|i| header_len + i * 256)) {
+        for offset in (0..256).step_by(7) {
+            assert_eq!(actual.next(), Some(&(start + offset, 256 - offset)));
+        }
+    }
+    assert!(actual.next().is_none());
+    assert_eq!(after.1 - before.1, buffers + 1);
+    assert_eq!(after.0 - before.0, (buffers + 1) * 256);
+    assert_eq!(after.0 - before.0, requests.iter().map(|&(_, n)| n.min(7)).sum::<u64>());
+}

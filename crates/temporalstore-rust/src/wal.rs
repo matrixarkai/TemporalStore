@@ -6230,7 +6230,10 @@ impl LocalWriteAheadLogStore {
             inner.root.clone()
         };
         let mut scratch = Vec::new();
-        let mut pieces = wal_segments(&root, shard_id)
+        let segments = wal_segments(&root, shard_id);
+        // An active piece can bound the preceding sealed piece, but cannot match on its own.
+        segments.first()?.starts_at?;
+        let mut pieces = segments
             .into_iter()
             .map(|piece| {
                 let first = first_wal_sequence_in_reusing(&piece.path, &mut scratch).ok().flatten();
@@ -10036,7 +10039,42 @@ fn first_wal_sequence_in_reusing(
     if len <= header_len {
         return Ok(None);
     }
-    let mut reader = BufReader::new(file);
+    // A boundary probe consumes one record. Preserve seeks for a displaced footer,
+    // but keep a served descriptor from fetching the rest of the piece on a miss.
+    struct FirstRecord<'a>(CountedWalFile<'a>);
+
+    impl Seek for FirstRecord<'_> {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.0.seek(pos)
+        }
+    }
+
+    impl Read for FirstRecord<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let file = &mut self.0;
+            let at = file.stream_position()?;
+            let len = buf.len().min(64 * 1024);
+            let n = file.file.read_at(&mut buf[..len], at)?;
+            file.tally.bytes += n as u64;
+            file.tally.reads += 1;
+            file.seek(SeekFrom::Current(n as i64))?;
+            Ok(n)
+        }
+    }
+
+    let mut file = file;
+    if file.file.local_file_mut().is_some() {
+        return first_record_sequence(BufReader::new(file), header_len, len, scratch);
+    }
+    first_record_sequence(BufReader::with_capacity(256, FirstRecord(file)), header_len, len, scratch)
+}
+
+fn first_record_sequence<R: Read + Seek>(
+    mut reader: BufReader<R>,
+    header_len: u64,
+    len: u64,
+    scratch: &mut Vec<u8>,
+) -> Result<Option<u64>, WriteAheadLogError> {
     reader.seek(SeekFrom::Start(header_len))?;
     let record_end = skip_block_footer_if_due(&mut reader, header_len, header_len)?;
     if record_end >= len {
@@ -17260,6 +17298,25 @@ mod tests {
                 .unwrap();
             assert_eq!(6, report.sequence);
         });
+    }
+
+    #[test]
+    fn targeted_sealed_wal_lookup_skips_an_active_only_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalWriteAheadLogStore::new(dir.path());
+        store.append(1, Command::StringSet {
+            key: "active".to_owned(),
+            value: vec![b'v'; 128],
+        }).unwrap();
+        store.flush(1).unwrap();
+        let segments = wal_segments(dir.path(), 1);
+        assert_eq!(segments.len(), 1);
+        assert!(segments[0].starts_at.is_none());
+        assert_eq!(first_wal_sequence_in(&segments[0].path).unwrap(), Some(1));
+
+        let before = wal_piece_read_counts_on_this_thread();
+        assert!(store.sealed_wal_piece_containing(1, 1).is_none());
+        assert_eq!(wal_piece_read_counts_on_this_thread(), before);
     }
 
     #[test]
