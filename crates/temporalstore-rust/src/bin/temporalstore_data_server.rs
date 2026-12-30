@@ -38,7 +38,7 @@ use temporalstore_rust::meta::{
     ShardLoad, ShardSnapshotRef, TableTopologyResponse,
 };
 use temporalstore_rust::raft::{
-    DataRaftReadMode, DataRaftReadPolicy, RaftCluster, RaftReplicaBootstrapPlan,
+    DataRaftReadMode, DataRaftReadPolicy, RaftReplicaBootstrapPlan,
     RaftSnapshotPublishReport, RaftSnapshotTriggerReport, ReadIndexResponse,
 };
 use temporalstore_rust::types::{
@@ -5354,6 +5354,22 @@ mod tests {
                 value: Some(b"ok".to_vec())
             }
         );
+    }
+
+    #[test]
+    fn server_raft_execute_rejects_remote_leader_reads() {
+        let dir = tempdir().unwrap();
+        let mut state = test_server_raft_state(dir.path(), 2, vec![1, 2], false);
+        for mode in [DataRaftReadMode::Leader, DataRaftReadMode::Linearizable] {
+            state.read_policy.mode = mode;
+            for command in [
+                Command::StringGet { key: "remote".into() },
+                Command::StringLen { key: "remote".into() },
+            ] {
+                let read = execute_via_server_raft(&state, ExecuteRequest { shard_id: 1, command });
+                assert_eq!(read.status.code, "raft_not_leader", "{read:?}");
+            }
+        }
     }
 
     #[test]
