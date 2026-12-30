@@ -530,6 +530,7 @@ pub(crate) fn is_write_command(command: &Command) -> bool {
         Command::StringSet { .. } => true,
         Command::StringSetEx { .. } => true,
         Command::StringSetConditional { .. } => true,
+        Command::StringSetConditionalBatch { .. } => true,
         Command::StringIncrBy { .. } => true,
         Command::StringAppend { .. } => true,
         Command::StringDelete { .. } => true,
