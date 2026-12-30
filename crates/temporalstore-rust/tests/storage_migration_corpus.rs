@@ -143,7 +143,7 @@ fn verify_engine_dump_load_recovery(case: &StorageMigrationCase) {
     let report_manifest = lifecycle
         .dump_manifest
         .as_ref()
-        .expect("storage lifecycle should write a slot dump manifest");
+        .expect("storage lifecycle should report its dump");
     assert!(!report_manifest.checksum.is_empty());
     assert!(!report_manifest.bucket_summaries.is_empty());
     assert!(
@@ -161,14 +161,11 @@ fn verify_engine_dump_load_recovery(case: &StorageMigrationCase) {
 
     drop(engine);
     engine = new_engine(dir.path(), &block_dir, &index_dir, case.shard_id);
-    engine
-        .install_bucket_dump_manifest(&installable_manifest)
-        .unwrap_or_else(|status| {
-            panic!(
-                "case={} slot dump manifest install failed after restart: {:?}",
-                case.name, status
-            )
-        });
+    // A restart must serve the published index directly. The earlier export
+    // predates the lifecycle cut and must never overwrite the newer index.
+    assert!(engine.list_bucket_dump_manifests(case.shard_id).is_empty());
+    let stale = engine.install_bucket_dump_manifest(&installable_manifest).unwrap_err();
+    assert_eq!(stale.code, "slot_dump_stale_manifest", "case={}", case.name);
     assert_clean_recovery(&engine, case.shard_id, &case.name);
     execute_steps(&engine, case.shard_id, &case.expected_reads, &case.name);
     verify_redis_admin_replay(&engine, case);
@@ -220,6 +217,7 @@ async fn verify_shared_store_replay(case: &StorageMigrationCase, mode: SharedSto
             .filter(|step| step.storage_mutation)
             .count()
     );
+    follower.cache().invalidate_shard(case.shard_id).unwrap();
     execute_steps(&follower, case.shard_id, &case.expected_reads, &case.name);
     assert_clean_recovery(&follower, case.shard_id, &case.name);
 }
