@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Cell Window Reducer · TemporalStore Studio</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#101213;color:#ecefed;font:14px/1.55 system-ui,sans-serif}
+header,.row,.controls,.flow,.nodes,.bars{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+header{padding:15px 4%;border-bottom:1px solid #323536;background:#17191a}
+a,.green{color:#69e3ad}a{text-decoration:none}a:hover{text-decoration:underline}
+main{max-width:1250px;margin:auto;padding:26px 4%}
+h1,h2,p{margin:0}h1{font-size:26px;letter-spacing:-.8px}h2{font-size:16px}
+small,label,p,.muted{color:#abb6b9}small{font-size:12px}
+.push{margin-left:auto}
+select,button{display:block;border:1px solid #414646;background:#202425;color:inherit;border-radius:7px;padding:9px;font:inherit;cursor:pointer}
+select{color:#f2f5f4;margin-top:4px;width:100%}
+label{flex:1;min-width:130px;font-size:13px}
+.controls{margin:22px 0}
+.flow{gap:8px;align-items:stretch}
+.stage,.box,.node{border:1px solid #343a3b;border-radius:10px;background:#191c1d;padding:16px;min-width:0}
+.stage{flex:1;min-width:170px;border-top:2px solid #63dba6}
+.stage b,.stage small,.node b{display:block}
+.stage b{margin:6px 0}
+.arrow{align-self:center;color:#69e3ad}
+.split{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:14px 0}
+table{border-collapse:collapse;width:100%;margin:12px 0;font-variant-numeric:tabular-nums}
+td,th{text-align:right;padding:8px 3px;border-bottom:1px solid #303435}
+th{color:#a8b2b6;font-size:12px;font-weight:500}
+td:first-child,th:first-child{text-align:left}
+.off{opacity:.46;text-decoration:line-through}
+.track{height:8px;background:#32383b;border-radius:8px;overflow:hidden;flex:1}
+.fill{height:100%;background:#63dbab}
+.bars{margin:16px 0;font-variant-numeric:tabular-nums}
+.bars span{min-width:60px}
+.node{flex:1;min-width:120px;background:#111415}
+.lead{border-color:#63dbab}
+.nodes{margin:14px 0}
+pre{background:#101213;color:#9ceacb;border-radius:8px;padding:14px;white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.65 Consolas,monospace}
+code{color:#aad9ff}
+@media(max-width:800px){.split{grid-template-columns:1fr}.flow{display:grid;grid-template-columns:1fr 1fr}.arrow{display:none}.stage{min-width:0}.push{margin:0}main{padding:18px 3%}}
+input{width:100%;min-width:0;accent-color:#68e2ac;background:#101415;color:#f1f6f5;border:1px solid #414646;border-radius:6px;font:inherit;padding:8px}
+.editor{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:14px 0}
+.editor label{min-width:0}
+button:hover{border-color:#69e3ad}
+button.primary{background:#69e3ad;color:#102a21;font-weight:600}
+button:disabled{opacity:.45}
+#timeline{overflow-x:auto;display:flex;align-items:end;height:96px;gap:6px;margin-top:15px}
+#timeline div{flex:1;text-align:center;min-width:66px}
+#timeline i{display:block;width:75%;background:#69e3ad;margin:4px auto;border-radius:4px 4px 0 0}
+#timeline small{display:block;font-size:11px}
+#timeline .old i{background:#495353}
+.warn{color:#ffc681}
+.kill{border-color:#bc725c}
+td button{display:inline;padding:3px 7px}
+.rack{display:grid;grid-template-columns:repeat(6,1fr);gap:5px;margin:12px 0}
+.rack span{padding:6px 0;text-align:center;background:#272e31;border-radius:5px;font-size:12px}
+.rack .chosen{background:#75dcb2;color:#0c261b;font-weight:bold}
+#source{max-height:350px;overflow:auto}
+@media(max-width:460px){.editor{grid-template-columns:repeat(2,1fr)}.bars{gap:6px}.box{padding:12px}td,th{font-size:12px}.row{gap:8px}}
+</style>
+<header><b>TemporalStore Studio</b><a href="index.html" id="back">← Service builder</a><span class="push muted">Worked example · Placement preview</span></header>
+<main>
+<h1>Cell Window Reducer</h1>
+<p>Which item should we recommend to user 42? Compare one perfect click with a larger sample.</p>
+<div class="controls">
+<label>Tenant<select id="tenant"><option>acme</option><option>orbit</option></select></label>
+<label>Window<select id="windowSize"><option value="25">25 seconds</option><option selected value="60">1 minute</option><option value="900">15 minutes</option></select></label>
+<label>Ranking<select id="score"><option value="wilson">Wilson lower bound</option><option value="ratio">Integer ratio</option></select></label>
+<label>Top K<select id="count"><option>1</option><option>2</option><option selected>3</option></select></label>
+<label>Topology<select id="mode"><option value="1">Local · 1 node</option><option value="3">Preview · 3 nodes</option></select></label>
+</div>
+<div class="flow">
+<div class="stage"><small>01 / Ingest</small><b><span id="total"></span> observations</b><p>Impressions + clicks</p></div><span class="arrow">→</span>
+<div class="stage"><small>02 / Partition</small><b id="partition"></b><p>Channel 3 · Kind 2</p></div><span class="arrow">→</span>
+<div class="stage"><small>03 / MergeReduce</small><b><span id="times"></span> timestamp samples</b><p>Sum both lanes by item</p></div><span class="arrow">→</span>
+<div class="stage"><small>04 / WindowReduceRank</small><b id="winner"></b><p id="summary"></p></div>
+</div>
+<div class="split">
+<section class="box"><h2>Input deltas</h2><table><thead><tr><th>Age</th><th>Item</th><th>Shown</th><th>Clicks</th><th>Write</th><th>Drop</th></tr></thead><tbody id="events"></tbody></table>
+<form id="add">
+<div class="editor">
+<label>Base age (s)<input id="age" type="number" required min="1" max="3600" value="10"></label>
+<label>Item ID<input id="item" type="number" required min="1" max="9999" value="4"></label>
+<label>Shown<input id="shown" type="number" required min="1" max="1000000" value="100"></label>
+<label>Clicks<input id="clicks" type="number" required min="0" max="1000000" value="95"></label>
+</div>
+<div class="row"><button class="primary">+ Add observation</button><button type="button" id="reset">Reset tenant</button></div>
+<p id="error" class="warn" role="alert"></p></form>
+<div id="timeline"></div><small>Impressions per timestamp · Gray falls outside the window</small></section>
+<section class="box" aria-live="polite"><h2>Ranked items</h2><small id="badge">Browser preview · Clicks / shown · Score</small><div id="results"></div><p id="explain"></p>
+<h2 style="margin-top:22px">Compare scores</h2>
+<table><thead><tr><th>Item</th><th>Click rate</th><th>Ratio</th><th>Wilson</th></tr></thead><tbody id="compare"></tbody></table>
+<label>Advance clock · <output id="clock"></output><input type="range" id="advance" min="0" max="120" value="0"></label>
+<small>Advance event ages without changing the stored deltas.</small></section>
+<section class="box"><h2>Routing &amp; placement</h2><pre id="key"></pre><div id="rack" class="rack"></div>
+<div id="nodes" class="nodes"></div>
+<div class="row" id="drill"><button id="fail">Stop leader</button><button id="recover">Restore nodes</button></div><p id="placement"></p><p>Each tenant starts with an independent copy of the same observations. All items for that key stay together.</p></section>
+<section class="box"><h2>Worker capacity · Simulation</h2>
+<label>Offered load · <output id="loadText"></output><input id="load" type="range" min="0" max="12000" step="100"></label>
+<label>Tenant quota · <output id="quotaText"></output><input id="quota" type="range" min="0" max="12000" step="100"></label>
+<label>Pool<select id="pool"><option>Shared</option><option>Dedicated</option></select></label>
+<div id="capacity"></div>
+<small>800 admitted requests/s per worker · 2–10 workers per pool. Scaling workers does not split a hot key.</small></section>
+</div>
+<section class="box"><div class="row"><h2>Python DSL</h2><button class="push" id="download">Download Python ↓</button></div><pre id="source"></pre><p>Run from <code>distributed-services/</code> after building the Rust binary. The Python example always runs locally.</p></section>
+<small id="origin">Browser preview · Fixed example data · No traffic is sent to a cluster.</small>
+</main>
+<script>
+const byId=id=>document.getElementById(id)
+const nativeResults=null
+const fixture=[[600,1,1000,0],[30,1,1,1],[30,2,60,50],[30,2,40,30],[20,3,10,9]]
+const defaults=tenant=>({data:fixture.slice(),advance:0,load:tenant==='acme'?3500:1200,quota:tenant==='acme'?4000:2000,pool:'Shared'})
+const tenants={acme:defaults('acme'),orbit:defaults('orbit')}
+const value=id=>byId(id).value
+const current=()=>tenants[value('tenant')]
+const set=(id,v)=>byId(id).textContent=v
+const offline=new Set()
+let leader=0
+if(nativeResults)byId('back').hidden=true
+function chooseTenant(){
+  for(const k of ['advance','load','quota','pool'])byId(k).value=current()[k]
+  set('error','')
+  draw()
+}
+function wilson(n,c){
+  const z=1.96,p=c/n
+  return Math.max(0,Math.floor(10000*(p+z*z/(2*n)-z*Math.sqrt((p*(1-p)+z*z/(4*n))/n))/(1+z*z/n)))
+}
+function routing(tenant){
+  const distributed=value('mode')==='3'
+  const key=JSON.stringify(['shown',tenant,42,3,2])
+  let shard=0
+  for(const ch of key)shard=(31*shard+ch.charCodeAt(0))%12
+  const quorum=offline.size<2
+  leader=[0,1,2].map(i=>(shard+i)%3).find(i=>!offline.has(i))
+  set('key',key+' → shard '+(distributed?shard+1:1))
+  byId('drill').style.display=distributed?'flex':'none'
+  byId('rack').innerHTML=distributed?Array.from({length:12},(_,i)=>'<span class="'+(i===shard?'chosen':'')+'">S'+(i+1)+'</span>').join(''):''
+  byId('nodes').innerHTML=Array.from({length:distributed?3:1},(_,i)=>{
+    const role=!distributed?'Local engine':offline.has(i)?'Offline':!quorum?'No quorum':i===leader?'Leader':'Follower'
+    return '<div class="node '+(['Local engine','Leader'].includes(role)?'lead':role==='Offline'?'kill':'')+'"><small>Node '+(i+1)+'</small><b>'+role+'</b></div>'
+  }).join('')
+  byId('fail').disabled=!quorum
+  byId('recover').disabled=!offline.size
+  set('placement',!distributed?'One process owns shard 1.':!quorum?'1 of 3 available · Simulated writes paused. Results show the last accepted dataset.':
+    (3-offline.size)+' of 3 available · '+(offline.size?'Replacement leader selected. ':'')+'Proxy → node '+(leader+1)+'. Two votes required. Shard assignment is illustrative.')
+  byId('add').querySelector('button').disabled=distributed&&!quorum
+  return !distributed||quorum
+}
+function capacity(){
+  const selected=current(),pools=new Map()
+  for(const [tenant,t] of Object.entries(tenants)){
+    const name=t.pool==='Shared'?'Shared':tenant+' dedicated'
+    pools.set(name,(pools.get(name)||0)+Math.min(t.load,t.quota))
+  }
+  set('loadText',selected.load+' req/s')
+  set('quotaText',selected.quota+' req/s')
+  byId('capacity').innerHTML='<p style="margin:14px 0">'+Math.min(selected.load,selected.quota)+' admitted · '+Math.max(0,selected.load-selected.quota)+' throttled / s for '+value('tenant')+'</p>'+Array.from(pools,([name,q])=>{
+    const n=Math.max(2,Math.min(10,Math.ceil(q/800)))
+    return '<div class="row"><b>'+name+'</b><span class="push">'+q+' req/s · '+n+' workers</span></div><div class="track" style="margin:8px 0"><div class="fill" style="width:'+n*10+'%"></div></div>'+(q>8000?'<p class="warn">'+(q-8000)+' req/s over target</p>':'')
+  }).join('')
+}
+function draw(){
+  const tenant=value('tenant'),seconds=+value('windowSize'),method=value('score'),k=+value('count')
+  const t=current(),canWrite=routing(tenant)
+  const input=t.data.map(([age,...rest])=>[age+t.advance,...rest])
+  const captured=nativeResults&&JSON.stringify(input)===JSON.stringify(fixture)?nativeResults[tenant][seconds]:null
+  const items=new Map(),samples=new Set(),seen=new Set(),timeline=new Map()
+  byId('events').innerHTML=input.map(([age,item,n,c],i)=>{
+    const id=age+'/'+item,merge=seen.has(id)
+    seen.add(id)
+    timeline.set(age,(timeline.get(age)||0)+n)
+    if(age<seconds){
+      samples.add(age)
+      const row=items.get(item)||{item,n:0,c:0}
+      row.n+=n;row.c+=c;items.set(item,row)
+    }
+    return '<tr class="'+(age>=seconds?'off':'')+'"><td>'+age+' s</td><td>'+item+'</td><td>'+n+'</td><td>'+c+'</td><td>'+(merge?'Merge':'Create')+'</td><td><button aria-label="Remove observation '+(i+1)+'" data-index="'+i+'" '+(!canWrite||input.length===1?'disabled':'')+'>×</button></td></tr>'
+  }).join('')
+  const max=Math.max(...timeline.values())
+  byId('timeline').innerHTML=[...timeline].sort(([a],[b])=>b-a).map(([age,n])=>'<div class="'+(age>=seconds?'old':'')+'"><small>'+n+'</small><i style="height:'+Math.max(2,Math.round(50*n/max))+'px"></i><small>'+age+'s</small></div>').join('')
+  const all=[...items.values()].map(r=>({...r,ratio:Math.floor(r.c/r.n),wilson:wilson(r.n,r.c)}))
+  if(captured)for(const row of all)for(const m of ['ratio','wilson'])row[m]=captured[m].rows.find(r=>r.item===row.item).score
+  all.sort((a,b)=>b[method]-a[method]||a.item-b.item)
+  const rows=all.slice(0,k)
+  set('badge',(captured?'TemporalEngine snapshot':'Browser preview')+' · Clicks / shown · Score')
+  set('origin','Placement and capacity are simulated. Edits stay in this tab. '+(nativeResults?'Reset a tenant to restore captured native results.':'Run export_cells.py for native snapshots.'))
+  set('total',input.length);set('times',timeline.size);set('clock','+'+t.advance+' s')
+  set('partition',tenant+' / user 42')
+  set('winner',rows.length?'Item '+rows[0].item+' leads':'Empty window')
+  set('summary',samples.size+' samples · '+rows.length+' shown')
+  byId('results').innerHTML=rows.map(r=>'<div class="bars"><b>Item '+r.item+'</b><span>'+r.c+' / '+r.n+'</span><div class="track"><div class="fill" style="width:'+100*r[method]/(method==='wilson'?10000:1)+'%"></div></div><b class="green">'+r[method]+'</b></div>').join('')||'<p>No recent observations. Widen the window or rewind the clock.</p>'
+  byId('compare').innerHTML=all.map(r=>'<tr><td>'+r.item+'</td><td>'+(100*r.c/r.n).toFixed(1)+'%</td><td>'+r.ratio+'</td><td>'+r.wilson+'</td></tr>').join('')
+  set('explain',method==='ratio'?'Integer division drops the fraction. Ties favor the smaller item ID.':'Wilson uses a 95% lower confidence bound scaled to 10,000. Larger samples reduce uncertainty.')
+  capacity()
+  const writes=input.map(([age,item,n,c])=>'    cells.add(now - '+age*1000+', item='+item+', impressions='+n+', clicks='+c+')').join('\n')
+  set('source',`from temporalstore import Runtime, Service
+from time import time_ns
+
+with Runtime(Service("shown"), ["${tenant}"]) as rt:
+    cells = rt.cells("${tenant}", user=42, channel=3, kind=2)
+    now = time_ns() // 1_000_000
+${writes}
+    print(cells.rank(seconds=${seconds}, top_k=${k}, score="${method}"))`)
+}
+byId('tenant').onchange=chooseTenant
+for(const id of ['mode','windowSize','count','score'])byId(id).onchange=draw
+for(const id of ['advance','load','quota','pool'])byId(id).oninput=()=>{
+  current()[id]=id==='pool'?value(id):+value(id)
+  draw()
+}
+byId('fail').onclick=()=>{offline.add(leader);draw()}
+byId('recover').onclick=()=>{offline.clear();draw()}
+byId('add').onsubmit=e=>{
+  e.preventDefault()
+  if(!routing(value('tenant')))return
+  const [age,item,n,c]=['age','item','shown','clicks'].map(id=>+value(id))
+  if(c>n)return set('error','Clicks cannot exceed impressions.')
+  if(current().data.length>=32)return set('error','Demo limit reached. Remove a write first.')
+  current().data.push([age,item,n,c])
+  set('error','');draw()
+}
+byId('events').onclick=e=>{
+  if(e.target.dataset.index===undefined||!routing(value('tenant')))return
+  current().data.splice(+e.target.dataset.index,1)
+  set('error','');draw()
+}
+byId('reset').onclick=()=>{tenants[value('tenant')]=defaults(value('tenant'));chooseTenant()}
+byId('download').onclick=()=>{
+  const a=document.createElement('a')
+  a.href=URL.createObjectURL(new Blob([byId('source').textContent],{type:'text/plain'}))
+  a.download='rank_'+value('tenant')+'.py'
+  a.click()
+  setTimeout(()=>URL.revokeObjectURL(a.href),1000)
+}
+chooseTenant()
+</script>
+</html>

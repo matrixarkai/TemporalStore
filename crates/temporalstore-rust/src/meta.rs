@@ -1457,13 +1457,11 @@ pub enum MetaMutation {
 /// freeze aging -- was stamped with `now_ms()` inside the apply path, which
 /// replay also runs, so every clock restarted whenever the metaserver did and
 /// nothing was ever old enough to act on.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct MetaMutationRecord {
-    /// Zero on a line written before this field existed. Replay falls back to
-    /// the current clock for those, which is what they have always been given.
-    #[serde(default)]
+    /// Zero when the record carries no time. Replay falls back to the current
+    /// clock for those.
     pub at_ms: u64,
-    #[serde(flatten)]
     pub mutation: MetaMutation,
 }
 
@@ -1521,12 +1519,7 @@ impl LocalMetaMutationLog {
                     OpenOptions::new().create(true).append(true).open(&self.path)?,
                 ),
             };
-            let record = MetaMutationRecord {
-                at_ms,
-                mutation: mutation.clone(),
-            };
-            serde_json::to_writer(&mut *file, &record).map_err(io::Error::other)?;
-            file.write_all(b"\n")?;
+            file.write_all(&frame_meta_log_mutation(at_ms, mutation))?;
             self.written.fetch_add(1, Ordering::SeqCst) + 1
         };
         self.sync_through(mine)
@@ -1616,14 +1609,6 @@ impl LocalMetaMutationLog {
         let mut number = 0usize;
 
         while offset < data.len() {
-            // A blank separator is not a record. Bare newlines are what the line format leaves
-            // between records and at the end of the file.
-            if data[offset] == b'\n' || data[offset] == b'\r' {
-                offset += 1;
-                good_end = good_end.max(offset);
-                continue;
-            }
-
             let (consumed, payload) = match crate::log_framing::next_frame(&data[offset..]) {
                 // A WHOLE RECORD whose checksum matched, or an unframed line ending at its
                 // newline. `next_frame` reads all four shapes this log can hold.
@@ -1725,71 +1710,49 @@ impl LocalMetaMutationLog {
 
 /// THE META LOG'S RECORD FRAME IS [`crate::log_framing`]'S, NOT ITS OWN.
 ///
-/// THIS REPLACES A WORSE REIMPLEMENTATION. The first version of this framing hand-rolled a
-/// magic byte, a `u32` big-endian length and no checksum. Everything it was reaching for already
-/// existed one module away, and in a better form:
-///
-///   * the binary frame is `[0xB3][varint length][CRC32C, four bytes little-endian][payload]`,
-///     and `0xB3` was chosen precisely so no earlier record shape can begin with it -- the text
-///     frames start with `#`, and an unframed record is a JSON document starting with `{`;
-///   * a VARINT length rather than a fixed four bytes, so a small record does not pay for a
-///     large one;
-///   * a CHECKSUM, which a length alone cannot substitute for -- see the policy below;
-///   * and little-endian, which is what the frame's own checksum already used.
-///
-/// THE BYTE ORDER, PRECISELY, because the first version justified itself wrongly in both
-/// directions. The shared store's WAL frame really is `u32` BIG-endian, so matching it was not an
-/// invention. But the local WAL's length is a `u16` LITTLE-endian field inside a fixed block
-/// footer, so there was never one house convention to match. The frame here is the only structure
-/// that is actually the same thing -- a length-prefixed, checksummed record in a log that also
-/// holds JSON lines -- and it is little-endian. Matching the structure beats matching a number
-/// that happens to be four bytes wide somewhere else.
+/// A record is `[0xB3][varint length][CRC32C, four bytes little-endian][payload]`, and the payload
+/// is a [`MetaMutationLogRecord`](crate::sdk::v1::MetaMutationLogRecord) protobuf message. There is
+/// no other shape: no JSON line, and no byte in front of the payload to say which of two shapes
+/// follows.
 ///
 /// WHY A CHECKSUM IS NOT OPTIONAL ONCE THE PAYLOAD IS BINARY. Newline framing could always
-/// resync by scanning for the next `\n`. A length prefix cannot, and the fallback -- scanning for
-/// the magic byte -- works only while every payload is JSON text, because a JSON payload cannot
-/// contain a raw control byte. The moment a payload is protobuf, the magic byte appears inside
-/// payloads freely and is no longer a boundary. A checksum is what lets a reader say "this frame
-/// is not valid" without needing to trust the length field to find the next one.
+/// resync by scanning for the next `\n`. A length prefix cannot, and a payload that is protobuf
+/// can contain any byte, so no byte is a boundary. A checksum is what lets a reader say "this
+/// frame is not valid" without needing to trust the length field to find the next one.
 ///
-/// `next_frame` reads all four shapes this file can hold -- the binary frame, the two text
-/// frames, and a bare JSON line -- so lines and frames coexist without a second decision point.
-/// Its contract is the one `load` is built on: `Ok(None)` is a torn tail, and `Err` is a complete
+/// `load` is built on `next_frame`'s contract: `Ok(None)` is a torn tail, and `Err` is a complete
 /// record whose checksum failed.
-
-/// Marks a framed payload as binary rather than text, using the same one-byte convention
-/// `log_framing` already defines for exactly this question.
 ///
-/// A payload that does not begin with it is the JSON the line format carries, which is what every
-/// record on disk is today.
-const META_PAYLOAD_BINARY: u8 = crate::log_framing::BINARY_PAYLOAD_MAGIC;
-
-/// Decode a framed record's payload.
-///
-/// Only the JSON shape is decoded. A binary payload arrives with its length and checksum already
-/// verified by the frame, so it is reported BY NAME as written by a newer build rather than
-/// guessed at -- and because the frame bounded it, the reader stepped over it cleanly rather than
-/// losing its place.
-fn decode_meta_log_payload(payload: &[u8]) -> Result<MetaMutationRecord, String> {
-    if payload.first() == Some(&META_PAYLOAD_BINARY) {
-        return Err(
-            "the record carries a binary payload this build does not decode; it was written by a \
-             newer build"
-                .to_string(),
-        );
+/// Frame one change and the time it was accepted.
+fn frame_meta_log_mutation(at_ms: u64, mutation: &MetaMutation) -> Vec<u8> {
+    use prost::Message as _;
+    let payload = crate::sdk::v1::MetaMutationLogRecord {
+        at_ms,
+        mutation: Some(crate::metaserver_files_proto::meta_mutation_to_proto(mutation)),
     }
-    serde_json::from_slice::<MetaMutationRecord>(payload).map_err(|err| err.to_string())
+    .encode_to_vec();
+    crate::log_framing::encode_frame(&payload)
 }
 
-/// Frame one record for the log. Test-only, because nothing writes frames yet.
-///
-/// The WRITER still appends lines. Reader first: the format has to be readable before anything
-/// emits it, and the whole point of correcting the frame now is that no frame has ever reached
-/// disk -- so this is a change to an unused encoder rather than a migration of live data.
+/// Frame one record, for tests that build a log by hand.
 #[cfg(test)]
-fn frame_meta_log_record(record: &MetaMutationRecord) -> io::Result<Vec<u8>> {
-    let payload = serde_json::to_vec(record).map_err(io::Error::other)?;
-    Ok(crate::log_framing::encode_frame(&payload))
+fn frame_meta_log_record(record: &MetaMutationRecord) -> Vec<u8> {
+    frame_meta_log_mutation(record.at_ms, &record.mutation)
+}
+
+/// Decode a framed record's payload. A payload that is not a whole record, or carries no mutation,
+/// is an error naming which, and `load` decides from where it sits whether that is a torn tail.
+fn decode_meta_log_payload(payload: &[u8]) -> Result<MetaMutationRecord, String> {
+    use prost::Message as _;
+    let wire = crate::sdk::v1::MetaMutationLogRecord::decode(payload)
+        .map_err(|err| format!("the record does not decode: {err}"))?;
+    let mutation = wire
+        .mutation
+        .ok_or_else(|| "the record carries no mutation".to_string())?;
+    Ok(MetaMutationRecord {
+        at_ms: wire.at_ms,
+        mutation: crate::metaserver_files_proto::meta_mutation_from_proto(mutation)?,
+    })
 }
 
 /// Service counters, held outside the metadata lock.
@@ -6057,39 +6020,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_log_written_before_the_time_was_recorded_still_replays() {
-        // Lines already on disk have no time in them. They must still load, and
-        // fall back to the current clock, which is what they have always been
-        // given -- not be rejected as malformed.
-        let dir = tempfile::tempdir().unwrap();
-        let log_path = dir.path().join("meta.log");
-        clocks_before_restart(&log_path);
-
-        let older: String = std::fs::read_to_string(&log_path)
-            .unwrap()
-            .lines()
-            .map(|line| {
-                let mut value: serde_json::Value = serde_json::from_str(line).unwrap();
-                value
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("at_ms")
-                    .expect("the time was written");
-                format!("{}\n", serde_json::to_string(&value).unwrap())
-            })
-            .collect();
-        std::fs::write(&log_path, older).unwrap();
-
-        let restarted = SingleNodeMeta::with_mutation_log(&log_path).unwrap();
-        let snapshot = restarted.export_snapshot();
-        assert!(
-            !snapshot.frozen_since_ms.is_empty(),
-            "an older log did not replay"
-        );
-        assert_eq!(snapshot.tables.len(), 2);
-    }
-
     fn namespace_mutation(name: &str) -> MetaMutation {
         MetaMutation::AddNamespace(AddNamespaceRequest {
             namespace: name.to_string(),
@@ -6139,28 +6069,32 @@ mod tests {
         }
     }
 
-    /// ONE FILE, BOTH SHAPES, IN ORDER.
+    /// RECORDS COME BACK IN THE ORDER THEY WERE WRITTEN, AND THE WRITER WRITES FRAMES.
     ///
-    /// An existing log holds lines. Anything appended after an upgrade lands AFTER them, so a
-    /// reader that could only do one of the two could not read a file that had seen both builds.
+    /// The file the shipped writer produces is read, then extended by hand with two more framed
+    /// records, so the reader is shown both what the writer emits and what a frame builder emits.
     #[test]
-    fn the_log_reads_lines_and_framed_records_from_one_file() {
+    fn the_log_reads_appended_and_hand_framed_records_in_order() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("meta.log");
         let log = LocalMetaMutationLog::new(&path).unwrap();
 
-        log.append(&namespace_mutation("line-a"), 11).unwrap();
-        log.append(&namespace_mutation("line-b"), 22).unwrap();
-        let after_lines = std::fs::read(&path).unwrap();
+        log.append(&namespace_mutation("first-a"), 11).unwrap();
+        log.append(&namespace_mutation("first-b"), 22).unwrap();
+        let after_appends = std::fs::read(&path).unwrap();
         assert_eq!(
-            after_lines.iter().filter(|b| **b == b'\n').count(),
-            2,
-            "the shipped writer must still be writing lines"
+            after_appends.first(),
+            Some(&0xB3),
+            "the shipped writer must write binary frames"
+        );
+        assert!(
+            serde_json::from_slice::<serde_json::Value>(&after_appends).is_err(),
+            "the log is not JSON"
         );
 
-        let mut bytes = after_lines;
-        bytes.extend_from_slice(&frame_meta_log_record(&record_of("framed-c", 33)).unwrap());
-        bytes.extend_from_slice(&frame_meta_log_record(&record_of("framed-d", 44)).unwrap());
+        let mut bytes = after_appends;
+        bytes.extend_from_slice(&frame_meta_log_record(&record_of("framed-c", 33)));
+        bytes.extend_from_slice(&frame_meta_log_record(&record_of("framed-d", 44)));
         std::fs::write(&path, &bytes).unwrap();
 
         let loaded = log.load().unwrap();
@@ -6173,16 +6107,16 @@ mod tests {
                 other => panic!("unexpected mutation {other:?}"),
             })
             .collect();
-        assert_eq!(names, vec!["line-a", "line-b", "framed-c", "framed-d"]);
+        assert_eq!(names, vec!["first-a", "first-b", "framed-c", "framed-d"]);
         assert_eq!(
             loaded.iter().map(|r| r.at_ms).collect::<Vec<_>>(),
             vec![11, 22, 33, 44],
-            "the time must travel with each record in both shapes"
+            "the time must travel with each record"
         );
         assert_eq!(std::fs::metadata(&path).unwrap().len() as usize, bytes.len());
     }
 
-    /// TORN TAIL, ALL THREE WAYS, EACH DROPPED *AND REMOVED*.
+    /// TORN TAIL, BOTH WAYS, EACH DROPPED *AND REMOVED*.
     ///
     /// Four properties are held here, and each is a silent-data-loss path if dropped:
     ///  1. a partial record at the END is dropped, not refused -- it was never acknowledged;
@@ -6199,23 +6133,18 @@ mod tests {
     #[test]
     fn every_shape_of_torn_tail_is_dropped_and_cut_back_to_a_record_boundary() {
         let good = {
-            let mut bytes = frame_meta_log_record(&record_of("kept-a", 1)).unwrap();
-            bytes.extend_from_slice(&frame_meta_log_record(&record_of("kept-b", 2)).unwrap());
+            let mut bytes = frame_meta_log_record(&record_of("kept-a", 1));
+            bytes.extend_from_slice(&frame_meta_log_record(&record_of("kept-b", 2)));
             bytes
         };
-        let whole = frame_meta_log_record(&record_of("torn", 3)).unwrap();
+        let whole = frame_meta_log_record(&record_of("torn", 3));
         let cases: Vec<(&str, Vec<u8>)> = vec![
             // (a) torn inside the header, before the checksum is complete.
             ("torn header", whole[..3].to_vec()),
             // (b) the header is whole and declares more payload than remains.
             ("torn payload", whole[..whole.len() - 4].to_vec()),
-            // (c) an unterminated line, which is what the old format's torn tail looked like.
-            (
-                "unterminated line",
-                serde_json::to_vec(&record_of("torn", 3)).unwrap(),
-            ),
         ];
-        assert_eq!(cases.len(), 3, "three shapes of torn tail");
+        assert_eq!(cases.len(), 2, "two shapes of torn tail");
 
         for (name, fragment) in cases {
             let dir = tempfile::tempdir().unwrap();
@@ -6257,20 +6186,19 @@ mod tests {
         let mut checked = 0;
         for (name, bad) in [
             (
-                "a corrupt line",
+                "a JSON line, which is not a shape this log holds",
                 b"{\"at_ms\":1,\"not_a_mutation\":true}\n".to_vec(),
             ),
-            ("a framed record with a binary payload", {
-                let mut payload = vec![crate::log_framing::BINARY_PAYLOAD_MAGIC];
-                payload.extend_from_slice(b"\x08\x01");
-                crate::log_framing::encode_frame(&payload)
-            }),
+            (
+                "a whole frame whose payload is not a record",
+                crate::log_framing::encode_frame(&[0xff, 0xff]),
+            ),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("meta.log");
-            let mut bytes = frame_meta_log_record(&record_of("first", 1)).unwrap();
+            let mut bytes = frame_meta_log_record(&record_of("first", 1));
             bytes.extend_from_slice(&bad);
-            bytes.extend_from_slice(&frame_meta_log_record(&record_of("last", 2)).unwrap());
+            bytes.extend_from_slice(&frame_meta_log_record(&record_of("last", 2)));
             std::fs::write(&path, &bytes).unwrap();
 
             let log = LocalMetaMutationLog::new(&path).unwrap();
@@ -6312,8 +6240,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("meta.log");
 
-        let good = frame_meta_log_record(&record_of("kept", 1)).unwrap();
-        let mut damaged = frame_meta_log_record(&record_of("damaged", 2)).unwrap();
+        let good = frame_meta_log_record(&record_of("kept", 1));
+        let mut damaged = frame_meta_log_record(&record_of("damaged", 2));
         // Flip a bit in the PAYLOAD, leaving the length intact: the record stays complete and
         // only its checksum disagrees.
         let last = damaged.len() - 1;
@@ -6342,27 +6270,10 @@ mod tests {
         // attributable to the flipped bit and not to the fixture.
         let clean = dir.path().join("clean.log");
         let mut ok_bytes = good;
-        ok_bytes.extend_from_slice(&frame_meta_log_record(&record_of("damaged", 2)).unwrap());
+        ok_bytes.extend_from_slice(&frame_meta_log_record(&record_of("damaged", 2)));
         std::fs::write(&clean, &ok_bytes).unwrap();
         let ok_log = LocalMetaMutationLog::new(&clean).unwrap();
         assert_eq!(ok_log.load().unwrap().len(), 2, "the undamaged control must load");
-    }
-
-    #[test]
-    fn a_line_carrying_the_time_is_still_readable_without_it() {
-        // The time is an added field on the log line, so a build that predates
-        // it must still be able to read what a newer one wrote.
-        let mutation = MetaMutation::AddNamespace(AddNamespaceRequest {
-            namespace: "ns".to_string(),
-        });
-        let line = serde_json::to_string(&MetaMutationRecord {
-            at_ms: 1234,
-            mutation: mutation.clone(),
-        })
-        .unwrap();
-        let without_the_field: MetaMutation = serde_json::from_str(&line)
-            .expect("a line carrying the time must still read as a bare change");
-        assert_eq!(without_the_field, mutation);
     }
 
     #[test]
@@ -11466,9 +11377,10 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
         }
 
         // What a process dying partway through an append leaves: a record that
-        // starts and stops, with no newline after it.
+        // starts and stops short of the length it declares.
+        let torn = frame_meta_log_mutation(123, &namespace_mutation("torn"));
         let mut file = OpenOptions::new().append(true).open(&log_path).unwrap();
-        file.write_all(b"{\"at_ms\":123,\"mutation\":{\"RegisterSha").unwrap();
+        file.write_all(&torn[..torn.len() - 2]).unwrap();
         drop(file);
 
         // It comes back, with everything that was acknowledged.
@@ -11517,8 +11429,9 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
             }
         }
         // A crash partway through an append.
+        let torn = frame_meta_log_mutation(9, &namespace_mutation("torn"));
         let mut file = OpenOptions::new().append(true).open(&log_path).unwrap();
-        file.write_all(b"{\"at_ms\":9,\"mutation\":{\"RegisterSha").unwrap();
+        file.write_all(&torn[..torn.len() - 2]).unwrap();
         drop(file);
 
         // Come back and keep serving, which is the whole point of recovering.
@@ -11561,18 +11474,19 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
             "a write acknowledged after recovery was lost on the next restart"
         );
 
-        // And the file itself is clean: every line parses, so no fragment is
+        // And the file itself is clean: it reads whole without being cut, so no fragment is
         // waiting to swallow the next record.
-        for (number, line) in fs::read_to_string(&log_path).unwrap().lines().enumerate() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            assert!(
-                serde_json::from_str::<MetaMutationRecord>(line).is_ok(),
-                "line {} of the recovered log does not parse: {line}",
-                number + 1
-            );
-        }
+        let size = fs::metadata(&log_path).unwrap().len();
+        let loaded = LocalMetaMutationLog::new(&log_path)
+            .unwrap()
+            .load()
+            .expect("the recovered log reads whole");
+        assert!(loaded.len() >= 3, "the three shard records are all there");
+        assert_eq!(
+            fs::metadata(&log_path).unwrap().len(),
+            size,
+            "a clean log is not cut back"
+        );
     }
 
     #[test]
@@ -11598,11 +11512,14 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
         // Damage a line that has records after it. Those later records were
         // acknowledged, so stopping at the damage would lose them silently --
         // which is the thing that must not happen quietly.
-        let text = fs::read_to_string(&log_path).unwrap();
-        let mut lines = text.lines().collect::<Vec<_>>();
-        assert!(lines.len() >= 3, "need a line with records after it");
-        lines[1] = "{ this is not a record";
-        fs::write(&log_path, lines.join("\n") + "\n").unwrap();
+        let bytes = fs::read(&log_path).unwrap();
+        let first = crate::log_framing::next_frame(&bytes).unwrap().unwrap().0;
+        let second = crate::log_framing::next_frame(&bytes[first..]).unwrap().unwrap().0;
+        assert!(bytes.len() > first + second, "need a record with records after it");
+        let mut damaged = bytes[..first].to_vec();
+        damaged.extend_from_slice(&crate::log_framing::encode_frame(&[0xff, 0xff]));
+        damaged.extend_from_slice(&bytes[first + second..]);
+        fs::write(&log_path, damaged).unwrap();
 
         let refused = SingleNodeMeta::with_mutation_log(&log_path);
         assert!(

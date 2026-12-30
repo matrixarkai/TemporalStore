@@ -22,6 +22,7 @@ element is always written, and an ``optional`` field is written whenever it is s
 
 from __future__ import annotations
 
+from io import BytesIO
 from itertools import chain
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -38,6 +39,34 @@ __all__ = [
 ]
 
 _MASK64 = (1 << 64) - 1
+_HTTP_BODY_CHUNK_BYTES = 256 * 1024
+
+
+class ChunkedProtobufBody:
+    """A replayable, fixed-length HTTP body backed by existing value bytes."""
+
+    def __init__(self, parts: Iterable[bytes]):
+        self._parts = tuple(part for part in parts if part)
+        self._length = sum(map(len, self._parts))
+
+    def __len__(self) -> int:
+        return self._length
+
+    def __iter__(self):
+        pending = []
+        size = 0
+        for part in self._parts:
+            if pending and size + len(part) > _HTTP_BODY_CHUNK_BYTES:
+                yield b"".join(pending)
+                pending = []
+                size = 0
+            if len(part) >= _HTTP_BODY_CHUNK_BYTES:
+                yield part
+            else:
+                pending.append(part)
+                size += len(part)
+        if pending:
+            yield b"".join(pending)
 
 
 class WireError(ValueError):
@@ -143,15 +172,31 @@ def encode_set_request(
     encoded_rows: Iterable[bytes],
     ttl_ms: Optional[int] = None,
 ) -> bytes:
+    return b"".join(_set_request_parts(shard_id, fields, encoded_rows, ttl_ms))
+
+
+def _set_request_parts(shard_id, fields, encoded_rows, ttl_ms):
     prefix = (_optional_varint(1, shard_id), _fields(2, fields))
     suffix = (_varint_field(4, ttl_ms),) if ttl_ms is not None else ()
-    return b"".join(chain(prefix, encoded_rows, suffix))
+    return chain(prefix, encoded_rows, suffix)
 
 
-def encode_set_rows_request(shard_id, fields, rows, ttl_ms=None):
+def encode_set_rows_request(shard_id, fields, rows, ttl_ms=None, *, chunked=False):
+    if chunked:
+        parts = chain.from_iterable(_set_row_parts(*row) for row in rows)
+        return ChunkedProtobufBody(_set_request_parts(shard_id, fields, parts, ttl_ms))
     return encode_set_request(
         shard_id, fields, chain.from_iterable(_batch_row_parts(_set_row_parts(*row)) for row in rows), ttl_ms,
     )
+
+
+def encode_buffered_shared_set_rows_request(shard_id, fields, rows, ttl_ms=None):
+    """Encode a SharedHashBatchSetRequest with acknowledge_only enabled."""
+    parts = chain.from_iterable(_set_row_parts(*row) for row in rows)
+    output = BytesIO()
+    output.writelines(_set_request_parts(shard_id, fields, parts, ttl_ms))
+    output.write(_varint_field(6, 1))
+    return output.getvalue()
 
 
 def encode_timestamp_row(
@@ -179,20 +224,35 @@ def encode_timestamp_request(
     encoded_rows: Iterable[bytes],
     ttl_ms: Optional[int] = None,
 ) -> bytes:
+    return b"".join(_timestamp_request_parts(shard_id, fields, timestamp_field, encoded_rows, ttl_ms))
+
+
+def _timestamp_request_parts(shard_id, fields, timestamp_field, encoded_rows, ttl_ms):
     prefix = (
         _optional_varint(1, shard_id),
         _fields(2, fields),
         _optional_text(3, timestamp_field),
         _varint_field(4, ttl_ms) if ttl_ms is not None else b"",
     )
-    return b"".join(chain(prefix, encoded_rows))
+    return chain(prefix, encoded_rows)
 
 
-def encode_timestamp_rows_request(shard_id, fields, timestamp_field, rows, ttl_ms=None):
+def encode_timestamp_rows_request(shard_id, fields, timestamp_field, rows, ttl_ms=None, *, chunked=False):
+    if chunked:
+        parts = chain.from_iterable(_timestamp_row_parts(*row) for row in rows)
+        return ChunkedProtobufBody(_timestamp_request_parts(shard_id, fields, timestamp_field, parts, ttl_ms))
     return encode_timestamp_request(
         shard_id, fields, timestamp_field,
         chain.from_iterable(_batch_row_parts(_timestamp_row_parts(*row)) for row in rows), ttl_ms,
     )
+
+
+def encode_buffered_timestamp_rows_request(shard_id, fields, timestamp_field, rows, ttl_ms=None):
+    """Build the contiguous body required by a unary gRPC write."""
+    parts = chain.from_iterable(_timestamp_row_parts(*row) for row in rows)
+    output = BytesIO()
+    output.writelines(_timestamp_request_parts(shard_id, fields, timestamp_field, parts, ttl_ms))
+    return output.getvalue()
 
 
 def _batch_row_parts(parts: List[bytes]) -> Sequence[bytes]:
@@ -384,16 +444,29 @@ def _decode_cells(buf: bytes, start: int, stop: int) -> List[Optional[bytes]]:
 
 # HashBatchGetResponse with exactly one successful Status(ok=True, code="ok").
 _OK_GET_PREFIX = b"\x0a\x06\x08\x01\x12\x02ok"
+_FULL_BITMAP_BYTE = b"\xff"
 
 
 def _canonical_message_span(reader: _Reader, tag: int) -> Tuple[int, int]:
-    if reader.done() or reader.buf[reader.pos] != tag:
+    raw, offset, limit = reader.buf, reader.pos, reader.end
+    if offset + 1 >= limit or raw[offset] != tag:
         raise WireError("noncanonical projection field")
-    reader.pos += 1
-    length_offset = reader.pos
-    start, end = reader.span()
-    if start - length_offset != max(1, ((end - start).bit_length() + 6) // 7):
-        raise WireError("noncanonical projection length")
+    first = raw[offset + 1]
+    if first < 128:
+        start = offset + 2
+        end = start + first
+    elif offset + 2 < limit and 0 < (second := raw[offset + 2]) < 128:
+        start = offset + 3
+        end = start + ((first & 127) | (second << 7))
+    else:
+        reader.pos = offset + 1
+        start, end = reader.span()
+        if start - offset - 1 != max(1, ((end - start).bit_length() + 6) // 7):
+            raise WireError("noncanonical projection length")
+        return start, end
+    if end > limit:
+        raise WireError("field runs past the end")
+    reader.pos = end
     return start, end
 
 
@@ -413,6 +486,15 @@ def decode_canonical_get_rows(raw: bytes, count: int) -> Optional[List[List[Opti
                 if start == end:
                     cells.append(None)
                     continue
+                size = end - start
+                if 2 <= size <= 129 and raw[start] == 10 and raw[start + 1] == size - 2:
+                    cells.append(raw[start + 2:end])
+                    continue
+                if 131 <= size <= 16386 and raw[start] == 10:
+                    length = size - 3
+                    if raw[start + 1] == (128 | (length & 127)) and raw[start + 2] == length >> 7:
+                        cells.append(raw[start + 3:end])
+                        continue
                 cell = _Reader(raw, start, end)
                 start, end = _canonical_message_span(cell, 10)
                 if not cell.done():
@@ -445,6 +527,12 @@ def _canonical_projection_values(raw: bytes, start: int, end: int) -> Optional[L
             return None
     if present is None or len(present) != (len(spans) + 7) // 8:
         return None
+    if len(spans) >= 32:
+        full_bytes, remaining = divmod(len(spans), 8)
+        tail_mask = (1 << remaining) - 1
+        if (present.count(_FULL_BITMAP_BYTE, 0, full_bytes) == full_bytes
+                and (not remaining or present[-1] & tail_mask == tail_mask)):
+            return [raw[start:end] for start, end in spans]
     return [
         raw[start:end] if present[i // 8] & (1 << (i % 8)) else None
         for i, (start, end) in enumerate(spans)

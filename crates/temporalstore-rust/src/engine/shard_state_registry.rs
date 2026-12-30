@@ -576,6 +576,7 @@ mod tests {
         take: impl Fn(&std::sync::atomic::AtomicU64) -> u64,
     ) -> Vec<u64> {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        const MAX_HOLDS_PER_TRIAL: usize = 16;
         let hold = Arc::new(hold);
         let mut counts = Vec::with_capacity(trials);
         for _ in 0..trials {
@@ -586,7 +587,12 @@ mod tests {
                 let (hold, holds, inside, stop) =
                     (Arc::clone(&hold), Arc::clone(&holds), Arc::clone(&inside), Arc::clone(&stop));
                 std::thread::spawn(move || {
-                    while !stop.load(Ordering::Acquire) {
+                    // A plain lock may starve the probe writer until the looper stops.
+                    // Allow enough holds to observe a bypass without waiting indefinitely.
+                    for _ in 0..MAX_HOLDS_PER_TRIAL {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
                         hold(&holds, &inside);
                     }
                 })

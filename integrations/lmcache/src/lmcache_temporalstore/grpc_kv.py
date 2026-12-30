@@ -392,14 +392,26 @@ class TableValueBackend(ValueBackend):
         chunks = iter(self._load_batches(
             items, direct_grpc=direct_grpc, streamed=streamed, coalesce=coalesce,
         ))
+        if streamed or not direct_grpc:
+            for batch, entries in chunks:
+                yield from self._fetch_chunk(batch, entries, streamed, options)
+            return
+
+        initial = list(islice(chunks, _MAX_INFLIGHT_LOAD_CHUNKS))
+        if len(initial) < 2:
+            for batch, entries in initial:
+                yield from self._fetch_chunk(batch, entries, streamed, options)
+            return
+
         # Overlap a bounded window of chunk round trips instead of waiting for
-        # each one to finish before starting the next.
+        # each one to finish before starting the next. Unary workers only fetch
+        # replies. The iterator copies into destinations in request order.
         with ThreadPoolExecutor(
             max_workers=_MAX_INFLIGHT_LOAD_CHUNKS, thread_name_prefix="ts-load-into",
         ) as pool:
             inflight = deque(
                 pool.submit(self._fetch_chunk, batch, entries, streamed, options)
-                for batch, entries in islice(chunks, _MAX_INFLIGHT_LOAD_CHUNKS)
+                for batch, entries in initial
             )
             for batch, entries in chunks:
                 yield from inflight.popleft().result()
