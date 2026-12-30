@@ -121,3 +121,25 @@ cargo run -p temporalstore-rust --bin raft_secondary_replication_harness -- --ro
 Keep benchmark and production-readiness documents strict: deterministic
 engineering evidence, live-reader evidence, and paper-comparable evidence are
 different labels and should not be collapsed into one claim.
+
+### Slab recovery and upgrades
+
+The engine opens the normal shard index logs before opening the slabs. Each
+shard records its owned descriptors in Index metadata. A single shard also
+records the shared physical bindings, quarantine history, allocation limits,
+unowned descriptors and pending changes. This keeps a multi-shard rename or
+rollback in one durable record. The first publication selects an owner or
+an existing shard, falling back to shard zero when neither is available.
+Startup looks through the shard logs for that metadata. Later metadata
+updates carry the physical snapshot forward, increasing their size.
+
+Recovery rolls back pending changes and verifies committed names against
+their hard-link anchors. Keep the block and index directories together,
+including the anchors. Use BlockStore::with_index_dir for an engine with
+separate directories. A standalone BlockStore keeps indexlogs under its root.
+
+**Upgrade is one-way.** Back up the stopped store before upgrading. Recovery
+imports the old slab_manifest.pb or the committed prefix of the rotating slab
+journal and retires the old files and marker after the Index record is
+durable. After interruption the Index record wins over leftover files.
+For downgrade, restore the complete backup into a separate directory.

@@ -18,6 +18,7 @@ not notice.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import http.client
 import json
@@ -176,6 +177,20 @@ class ByteEncodingTest(unittest.TestCase):
 
 
 class TimestampPrefetchPolicyTest(unittest.TestCase):
+    @unittest.skipUnless(FEAST_AVAILABLE, "feast is not installed")
+    def test_half_stale_hint_only_prefetches_wide_batches(self):
+        from feast.protos.feast.types.Value_pb2 import Value
+
+        client = TemporalStoreClient()
+        wide = (None, {"feature": Value(string_val="x" * 4096)}, None, None)
+        narrow = (None, {"feature": Value(string_val="x")}, None, None)
+        client.observe_timestamp_dedup(8, 4)
+        self.assertFalse(client.timestamp_prefetch_preferred([narrow] * 8))
+        self.assertFalse(client.timestamp_prefetch_preferred([wide, narrow] * 4 + [narrow] * 8))
+        self.assertTrue(client.timestamp_prefetch_preferred([wide] * 8))
+        client.observe_timestamp_dedup(8, 3)
+        self.assertFalse(client.timestamp_prefetch_preferred([wide] * 8))
+
     def test_bulk_threshold_and_hysteresis(self):
         client = TemporalStoreClient()
         for total, skipped, expected in (
@@ -206,7 +221,10 @@ class TimestampPrefetchPolicyTest(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=1) as pool:
             self.assertEqual(pool.submit(other_thread).result(), (False, False))
         self.assertTrue(client.timestamp_prefetch_preferred())
-        self.assertEqual(vars(client._local), {"prefer_timestamp_prefetch": True})
+        self.assertEqual(vars(client._local), {
+            "prefer_timestamp_prefetch": True,
+            "wide_prefetch_candidate": True,
+        })
         client.close()
         self.assertFalse(client.timestamp_prefetch_preferred())
 
@@ -1272,6 +1290,36 @@ class PackageImportTest(unittest.TestCase):
 
 @unittest.skipUnless(FEAST_AVAILABLE, "feast is not installed")
 class OnlineStoreTest(unittest.TestCase):
+    def test_wide_http_write_body_matches_generated_protobuf(self):
+        from feast_temporalstore_command.table_client import _http_hash_write_body, pb
+
+        variants = (
+            (pb.HashBatchSetRequest, pb.HashBatchSetRow, {}),
+            (
+                pb.HashBatchTimestampRequest,
+                pb.HashBatchTimestampRow,
+                {"timestamp_field": "_ts"},
+            ),
+        )
+        for request, row, extra in variants:
+            for ttl in (None, 0, 3600):
+                for size in (8, 2 * 1024 * 1024):
+                    with self.subTest(request=request.DESCRIPTOR.name, ttl=ttl, size=size):
+                        attrs = {"key": "wide", "values": [b"x" * size, b""]}
+                        if extra:
+                            attrs.update(timestamp_seconds=-1, timestamp_nanos=1000)
+                        rows = [row(**attrs), row(**attrs)]
+                        fields = {"shard_id": 1, "fields": ["first", "second"], "ttl_ms": ttl, **extra}
+                        expected = request(rows=rows, **fields).SerializeToString()
+                        body = _http_hash_write_body(request, rows, **fields)
+                        self.assertEqual(len(body), len(expected))
+                        if size > 8:
+                            self.assertNotIsInstance(body, (bytes, bytearray))
+                            self.assertEqual(b"".join(body), expected)
+                            self.assertEqual(b"".join(body), expected)
+                        else:
+                            self.assertEqual(body, expected)
+
     """The commands the online store emits for a write and for a read."""
 
     def setUp(self):
@@ -1348,6 +1396,28 @@ class OnlineStoreTest(unittest.TestCase):
         self.assertEqual(client.max_async_read_batches, 2)
         closed.assert_called_once_with()
         client.close()
+
+    def test_async_batch_command_limit_keeps_sync_grouping_and_rebuilds_the_client(self):
+        self.config.online_store.max_batch_commands = 4
+        original = self._install()
+        self.config.online_store.max_async_read_batch_commands = 2
+        with mock.patch.object(original, "close") as closed:
+            client = self.store._get_client(self.config)
+        closed.assert_called_once_with()
+        keys = ["a", "b", "c", "d", "e"]
+
+        async def read(group):
+            return [request.key for request in group]
+
+        try:
+            self.assertFalse(self.store._projection_spans_batches(client, keys[:4], ["value"]))
+            self.assertTrue(self.store._projection_spans_batches(client, keys[:4], ["value"], async_read=True))
+            self.assertEqual([len(group) for group in client._projection_groups(keys, ["value"])], [4, 1])
+            with mock.patch.object(client, "_read_projection_async", side_effect=read) as read_group:
+                self.assertEqual(asyncio.run(client.batch_hash_multi_get_async(keys, ["value"])), keys)
+            self.assertEqual([len(call.args[0]) for call in read_group.call_args_list], [2, 2, 1])
+        finally:
+            client.close()
 
     def _timestamp_client(self):
         from google.protobuf.timestamp_pb2 import Timestamp
@@ -1942,7 +2012,7 @@ class OnlineStoreTest(unittest.TestCase):
             for i, event_time in enumerate((first, first.replace(), second, second.replace()))
         ]
         with mock.patch.object(
-            online_store_module, "timegm", wraps=online_store_module.timegm
+            online_store_module, "_write_timestamp_parts", wraps=online_store_module._write_timestamp_parts
         ) as convert:
             self.store.online_write_batch(self.config, self.view, rows, None)
 
@@ -3201,6 +3271,97 @@ class OnlineStoreTest(unittest.TestCase):
             {"kind": "common_delete", "key": set_key}
         ])
 
+    def test_batched_projection_values_preserve_order_across_buffer_boundaries(self):
+        from unittest.mock import patch
+
+        from feast.protos.feast.serving.ServingService_pb2 import GetOnlineFeaturesResponse
+        from feast.protos.feast.types.Value_pb2 import Value
+        from feast_temporalstore_command.projected_response import _VALUE_WIRE_BUDGET, _append_batched_values
+
+        values = [Value(int64_val=7), Value(bytes_val=b"small" * 5), Value(),
+                  Value(bytes_val=b"x" * 1024), Value(bytes_val=b"y" * (300 * 1024)),
+                  Value(string_val="end")]
+        encoded = [[value.SerializeToString()] for value in values]
+        for budget in (32, _VALUE_WIRE_BUDGET):
+            with self.subTest(budget=budget):
+                vector = GetOnlineFeaturesResponse.FeatureVector()
+                with patch("feast_temporalstore_command.projected_response._VALUE_WIRE_BUDGET", budget):
+                    _append_batched_values(vector, encoded + [None] * 35 + encoded[:1], 0)
+                self.assertEqual(list(vector.values), values + [Value()] * 35 + values[:1])
+
+    def test_wide_empty_projection_values_match_per_cell_placeholders(self):
+        from datetime import timedelta
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from feast.protos.feast.serving.ServingService_pb2 import GetOnlineFeaturesResponse
+        from feast.protos.feast.types.Value_pb2 import Value
+        from google.protobuf.timestamp_pb2 import Timestamp
+        from feast_temporalstore_command import projected_response
+        from feast_temporalstore_command.client import _BinaryProjectionRows
+
+        count = 257
+        names = ["repeated", "other", "repeated", "last"]
+        positions = list(range(len(names) + 1))
+        indexes = [[index] for index in range(count)]
+        table = SimpleNamespace(name="stats", ttl=timedelta(seconds=10), projection=SimpleNamespace(
+            name="stats", name_alias=None, name_to_use=lambda: "stats"))
+        encoded = Value(int64_val=7).SerializeToString()
+        recent = Timestamp(seconds=995, nanos=123456789).SerializeToString() + b"\xa0\x06\x01"
+        expired = Timestamp(seconds=980, nanos=987654321).SerializeToString()
+        rows = _BinaryProjectionRows([[None] * len(positions) for _ in range(count)])
+
+        def build(stream, threshold):
+            response = GetOnlineFeaturesResponse()
+            with patch.object(projected_response, "_BATCHED_VALUE_ROWS", threshold), patch.object(
+                projected_response, "_VALUE_WIRE_BUDGET", 32
+            ), patch.object(projected_response, "time", return_value=1000):
+                if stream:
+                    projected_response.populate_streamed_projections(
+                        rows, [(table, None, indexes, count)], [(names, positions)], response, False, False,
+                    )
+                else:
+                    projected_response.populate_projected_response(
+                        rows, positions, names, indexes, response, False, table, count,
+                    )
+            self.assertTrue(all(len(column.values) == count for column in response.results))
+            return response.SerializeToString(deterministic=True)
+
+        for has_present_row in (False, True):
+            if has_present_row:
+                rows[17] = [encoded] * len(names) + [recent]
+                rows[18] = [encoded] * len(names) + [expired]
+                rows[19] = [encoded] * len(names) + [recent]
+            for stream in (False, True):
+                with self.subTest(stream=stream, has_present_row=has_present_row):
+                    self.assertEqual(build(stream, 256), build(stream, count + 1))
+
+    def test_projected_response_validates_timestamp_bounds_without_materializing_datetime(self):
+        from types import SimpleNamespace
+        from feast.protos.feast.serving.ServingService_pb2 import GetOnlineFeaturesResponse
+        from feast_temporalstore_command.client import _BinaryProjectionRows
+        from feast_temporalstore_command.projected_response import populate_projected_response
+        from google.protobuf.timestamp_pb2 import Timestamp
+
+        table = SimpleNamespace(name="stats", projection=SimpleNamespace(
+            name="stats", name_alias=None, name_to_use=lambda: "stats"))
+
+        def append(timestamp, response):
+            rows = _BinaryProjectionRows([[None, timestamp.SerializeToString()]])
+            populate_projected_response(rows, [0, 1], ["value"], [[0]], response, False, table, 1)
+
+        response = GetOnlineFeaturesResponse()
+        for seconds, nanos in ((-62135596800, 0), (253402300799, 999999999)):
+            append(Timestamp(seconds=seconds, nanos=nanos), response)
+            stamp = response.results[-1].event_timestamps[0]
+            self.assertEqual((stamp.seconds, stamp.nanos), (seconds, nanos - nanos % 1000))
+
+        before = response.SerializeToString(deterministic=True)
+        for seconds, nanos in ((-62135596801, 0), (253402300800, 0), (0, -1), (0, 1000000000)):
+            with self.subTest(seconds=seconds, nanos=nanos):
+                with self.assertRaises(ValueError):
+                    append(Timestamp(seconds=seconds, nanos=nanos), response)
+                self.assertEqual(response.SerializeToString(deterministic=True), before)
+
     def test_projected_response_matches_feast_columns_and_status_counts(self):
         from feast_temporalstore_command.client import _BinaryProjectionRows
         from types import SimpleNamespace
@@ -3348,10 +3509,22 @@ class OnlineStoreTest(unittest.TestCase):
         table = SimpleNamespace(name="stats", current_version_number=1, projection=SimpleNamespace(
             name="stats", name_alias=None, name_to_use=lambda: "stats"))
         good = Value(int64_val=7).SerializeToString()
+        valid = [Timestamp(seconds=-62_135_596_800, nanos=999),
+                 Timestamp(seconds=253_402_300_799, nanos=999_999_999)]
+        rows = [[good, stamp.SerializeToString() + b"\x18\x01"] for stamp in valid]
+        for stream_columns in (False, True):
+            response = GetOnlineFeaturesResponse()
+            populate_projected_response(rows, [0, 1], ["f"], [[0], [1]], response, False, table, 2,
+                                        stream_columns=stream_columns)
+            self.assertEqual(list(response.results[0].event_timestamps),
+                             [Timestamp(seconds=stamp.seconds, nanos=stamp.nanos // 1000 * 1000)
+                              for stamp in valid])
         for existing in (False, True):
             for rows, error in (([[good, b""], [b"\xff", b""]], DecodeError),
                                 ([[good, b"\xff"]], DecodeError),
-                                ([[good, Timestamp(seconds=253402300800).SerializeToString()]], ValueError),
+                                ([[good, Timestamp(seconds=-62_135_596_801).SerializeToString()]], ValueError),
+                                ([[good, Timestamp(seconds=253_402_300_800).SerializeToString()]], ValueError),
+                                ([[good, Timestamp(nanos=-1).SerializeToString()]], ValueError),
                                 ([[good, Timestamp(nanos=1000000001).SerializeToString()]], ValueError)):
                 response = GetOnlineFeaturesResponse()
                 if existing:

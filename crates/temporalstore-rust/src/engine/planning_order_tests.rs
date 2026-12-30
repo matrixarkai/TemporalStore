@@ -5,7 +5,7 @@ use super::*;
 
 fn previous_order(
     summaries: &[BucketStorageSummary],
-    claims: &BTreeMap<u32, (u64, u64)>,
+    claims: &BTreeMap<u32, (u64, u64, u64)>,
 ) -> (Vec<u32>, usize) {
     let lookups = std::cell::Cell::new(0);
     let mut rows = summaries
@@ -31,7 +31,7 @@ fn previous_order(
     (rows.iter().map(|row| row.routing_bucket).collect(), lookups.get())
 }
 
-fn fixture(count: u32, seed: u64) -> (Vec<BucketStorageSummary>, BTreeMap<u32, (u64, u64)>) {
+fn fixture(count: u32, seed: u64) -> (Vec<BucketStorageSummary>, BTreeMap<u32, (u64, u64, u64)>) {
     let mut summaries = Vec::new();
     let mut claims = BTreeMap::new();
     let mut random = seed;
@@ -51,7 +51,7 @@ fn fixture(count: u32, seed: u64) -> (Vec<BucketStorageSummary>, BTreeMap<u32, (
             3 => u64::MAX - 1,
             _ => random % 97 + 1,
         };
-        claims.insert(routing_bucket, (wal, random));
+        claims.insert(routing_bucket, (wal, random, 0));
     }
     for index in (1..summaries.len()).rev() {
         random ^= random << 13;
@@ -238,7 +238,7 @@ fn captured_claim_summary_matches_independent_bucket_validation() {
             }
             let buckets = &shard.bucket_index.bucket_map;
             let expected: BTreeMap<_, _> = buckets.dirty_buckets().iter().filter_map(|key| {
-                buckets.get(key).map(|node| (*key, (node.first_dirty_wal_sequence, node.first_dirty_index_log_sequence)))
+                buckets.get(key).map(|node| (*key, (node.first_dirty_wal_sequence, node.first_dirty_index_log_sequence, node.object_index.object_count() as u64)))
             }).collect();
             let expected_marked = expected.keys().all(|key| buckets.get(key).unwrap().dirty());
             let (actual, marked) = storage_reporting::dirty_bucket_claims_with_summary_state(shard);
@@ -366,6 +366,61 @@ fn covered_clean_and_stale_dirty_membership_do_not_supply_a_log_pin() {
 }
 
 #[test]
+fn matrixobject_page_pin_check_skips_dirty_buckets_after_a_recorded_dump() {
+    use crate::served_storage::{serve_root_from_object_store_batched, stop_serving_root};
+    struct Reset(std::path::PathBuf);
+    impl Drop for Reset {
+        fn drop(&mut self) { stop_serving_root(&self.0); }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let indexes = dir.path().join("indexes");
+    let root = indexes.join("wals");
+    let _reset = Reset(root.clone());
+    serve_root_from_object_store_batched(
+        &root, crate::served_storage::tests::matrixobject(), "page-pin/",
+    ).unwrap();
+    let engine = TemporalEngine::with_local_dirs(
+        64 << 20, dir.path().join("cache"), dir.path().join("blocks"), indexes,
+    );
+    engine.load_shard(1);
+    let write = |id| {
+        let command = Command::StringSet { key: format!("pin-{id:06}"), value: vec![4; 64] };
+        let response = engine.execute(ExecuteRequest { shard_id: 1, command });
+        assert!(response.status.ok, "{:?}", response.status);
+    };
+    let dirty = || engine.shards.with_state(1, |state| {
+        state.unwrap().bucket_index.bucket_map.dirty_buckets().iter().copied().collect::<Vec<_>>()
+    });
+    let probe = || {
+        PERIODIC_PIN_VISITS.with(|seen| seen.set(0));
+        let pinned = engine.periodic_wal_reclaim_is_pinned(1);
+        (pinned, PERIODIC_PIN_VISITS.with(std::cell::Cell::get))
+    };
+    for id in 0..32 { write(id); }
+    let initial = dirty();
+    assert!(!initial.is_empty());
+    assert_eq!(probe(), (true, initial.len() as u64));
+    engine.create_bucket_dump_manifest_and_clear(1, initial, true).unwrap();
+    let cut = engine.storage_dump_wal_sequence(1).unwrap();
+    assert!(cut > 0);
+    let mut prior = 0;
+    for range in [32..64, 64..544] {
+        for id in range { write(id); }
+        let suffix = dirty();
+        assert!(suffix.len() > prior);
+        prior = suffix.len();
+        assert_eq!(probe(), (false, 0));
+        assert_eq!(engine.storage_dump_wal_sequence(1), Some(cut));
+        assert_eq!(dirty(), suffix);
+    }
+    // A durable cut remains visible when there is no in-memory dump.
+    engine.shards.with_state_mut(1, |state| state.unwrap().dumped_log_frontier = None);
+    assert_eq!(engine.storage_dump_wal_sequence(1), Some(cut));
+    assert_eq!(probe(), (false, 0));
+    assert!(engine.storage_wal_reclaim_plan_from_recorded_frontier_only(1, &[], &[]).is_none());
+}
+
+#[test]
 fn periodic_page_log_declines_a_proven_pin_and_retries_after_dump() {
     for hash in [false, true] {
         let dir = tempfile::tempdir().unwrap();
@@ -469,9 +524,7 @@ fn wal_reclaim_refuses_a_plan_from_before_a_durable_base_replacement() {
     assert!(engine.storage_lifecycle_plan(StorageLifecycleRequest {
         shard_id: 1, ..Default::default()
     }).dirty_buckets.is_empty());
-    // Remove the redundant manifest from this fixture while the durable base
-    // still covers the same records, leaving that base as the sole replay image.
-    std::fs::remove_file(bucket_dump_manifest_path(&engine.index_dir, 1, &current.manifest_id)).unwrap();
+    // The dump writes Index records, and the durable base supplies the replay image.
     assert!(engine.list_bucket_dump_manifests(1).is_empty());
     let stale = engine.storage_wal_reclaim_plan(1, [], []);
     assert!(stale.safe_to_reclaim, "{stale:?}");
@@ -543,6 +596,15 @@ fn manifest_install_drains_admitted_wal_reclaim_without_blocking_peer_publicatio
     assert!(engine.bucket_dump_install_preflight_report(&manifest).install_safe);
     let plan = engine.storage_wal_reclaim_plan(1, [], []);
     assert!(plan.safe_to_reclaim && plan.retain_from_wal_sequence > 1, "{plan:?}");
+
+    BEFORE_WAL_RECLAIM_TRUNCATE.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(|| panic!("zero allowance reached WAL truncation")));
+    });
+    let idle = engine.apply_periodic_wal_cut(plan.clone(), 0);
+    assert!(!idle.applied);
+    assert_eq!(idle.plan, plan);
+    assert_eq!(idle.wal_segments_dropped, 0);
+    BEFORE_WAL_RECLAIM_TRUNCATE.with(|slot| assert!(slot.borrow_mut().take().is_some()));
 
     let before = engine.checkpoint_publications.capture(1);
     assert_eq!(engine.checkpoint_publications.publish(&before, || Ok(())).unwrap(), Some(()));

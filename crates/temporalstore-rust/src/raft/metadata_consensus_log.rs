@@ -11,8 +11,9 @@ use openraft::storage::{IOFlushed, LogState, RaftLogStorage};
 use openraft::type_config::alias::{EntryOf, LogIdOf, VoteOf};
 use openraft::RaftLogReader;
 use rocksdb::{Direction, IteratorMode, WriteBatch, WriteOptions, DB};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 
+use super::metadata_consensus_wire as wire;
 use super::{MetaCommand, Status};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,11 +55,15 @@ impl MetaConsensusLog {
             .map_err(io::Error::other)
     }
 
-    fn get<T: DeserializeOwned>(&self, key: &[u8]) -> Result<Option<T>, io::Error> {
+    fn get<T>(
+        &self,
+        key: &[u8],
+        decode: fn(&[u8]) -> io::Result<T>,
+    ) -> Result<Option<T>, io::Error> {
         self.0
             .get(key)
             .map_err(io::Error::other)?
-            .map(|bytes| serde_json::from_slice(&bytes).map_err(io::Error::other))
+            .map(|bytes| decode(&bytes))
             .transpose()
     }
 
@@ -83,7 +88,7 @@ fn log_key(index: u64) -> [u8; 9] {
 
 impl RaftLogReader<MetaConsensusTypes> for MetaConsensusLog {
     async fn read_vote(&mut self) -> Result<Option<Vote>, StoreError> {
-        self.get(VOTE)
+        self.get(VOTE, wire::decode_vote)
     }
 
     async fn try_get_log_entries<R: RangeBounds<u64> + Clone + Debug + Send>(
@@ -107,7 +112,7 @@ impl RaftLogReader<MetaConsensusTypes> for MetaConsensusLog {
             if key.first() != Some(&b'l') {
                 break;
             }
-            let entry: LogEntry = serde_json::from_slice(&value).map_err(io::Error::other)?;
+            let entry: LogEntry = wire::decode_entry(&value)?;
             if !range.contains(&entry.log_id.index) {
                 break;
             }
@@ -121,7 +126,7 @@ impl RaftLogStorage<MetaConsensusTypes> for MetaConsensusLog {
     type LogReader = Self;
 
     async fn get_log_state(&mut self) -> Result<LogState<MetaConsensusTypes>, StoreError> {
-        let last_purged_log_id = self.get(PURGED)?;
+        let last_purged_log_id = self.get(PURGED, wire::decode_log_id)?;
         let mut last_log_id = last_purged_log_id;
         if let Some(record) = self
             .0
@@ -130,7 +135,7 @@ impl RaftLogStorage<MetaConsensusTypes> for MetaConsensusLog {
         {
             let (key, bytes) = record.map_err(io::Error::other)?;
             if key.first() == Some(&b'l') {
-                let entry: LogEntry = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+                let entry: LogEntry = wire::decode_entry(&bytes)?;
                 last_log_id = Some(entry.log_id);
             }
         }
@@ -146,8 +151,7 @@ impl RaftLogStorage<MetaConsensusTypes> for MetaConsensusLog {
 
     async fn save_vote(&mut self, vote: &Vote) -> Result<(), StoreError> {
         let mut batch = WriteBatch::default();
-        let value = serde_json::to_vec(vote).map_err(io::Error::other)?;
-        batch.put(VOTE, value);
+        batch.put(VOTE, wire::encode_vote(vote));
         self.write(batch).await
     }
 
@@ -162,7 +166,7 @@ impl RaftLogStorage<MetaConsensusTypes> for MetaConsensusLog {
     }
 
     async fn read_committed(&mut self) -> Result<Option<LogId>, StoreError> {
-        self.get(COMMITTED)
+        self.get(COMMITTED, wire::decode_log_id)
     }
 
     async fn append<I>(
@@ -176,8 +180,7 @@ impl RaftLogStorage<MetaConsensusTypes> for MetaConsensusLog {
     {
         let mut batch = WriteBatch::default();
         for entry in entries {
-            let value = serde_json::to_vec(&entry).map_err(io::Error::other)?;
-            batch.put(log_key(entry.log_id.index), value);
+            batch.put(log_key(entry.log_id.index), wire::encode_entry(&entry));
         }
         let result = self.write(batch).await;
         callback.io_completed(
@@ -212,7 +215,6 @@ impl RaftLogStorage<MetaConsensusTypes> for MetaConsensusLog {
 }
 
 fn put_log_id(batch: &mut WriteBatch, key: &[u8], log_id: LogId) -> Result<(), StoreError> {
-    let value = serde_json::to_vec(&log_id).map_err(io::Error::other)?;
-    batch.put(key, value);
+    batch.put(key, wire::encode_log_id(&log_id));
     Ok(())
 }
