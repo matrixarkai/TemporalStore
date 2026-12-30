@@ -127,7 +127,7 @@ fn a_dump_serialises_its_whole_manifest_more_than_once_at_every_corpus_size() {
         crate::engine::reset_bucket_dump_manifest_io_counts();
         let started = std::time::Instant::now();
         let manifest = engine
-            .create_bucket_dump_manifest(1, Vec::<u32>::new())
+            .create_stored_export_fixture(1, Vec::<u32>::new())
             .expect("dump");
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let counts = crate::engine::bucket_dump_manifest_io_counts();
@@ -237,7 +237,7 @@ fn a_round_reads_each_distinct_manifest_once_to_answer_four_small_questions() {
         seed_in_batches(&engine, 1, records, 100);
         // One dump, so the directory holds exactly one manifest when the round starts.
         engine
-            .create_bucket_dump_manifest(1, Vec::<u32>::new())
+            .create_stored_export_fixture(1, Vec::<u32>::new())
             .expect("dump");
         let manifests = engine.list_bucket_dump_manifests(1).len() as u64;
         crate::engine::reset_bucket_dump_manifest_io_counts();
@@ -405,7 +405,7 @@ fn a_listing_no_longer_copies_every_manifest_to_check_its_checksum() {
     let engine = dump_engine(dir.path());
     seed_in_batches(&engine, 1, SMALL, 100);
     engine
-        .create_bucket_dump_manifest(1, Vec::<u32>::new())
+        .create_stored_export_fixture(1, Vec::<u32>::new())
         .expect("dump");
 
     // CONTROL FIRST, so a treatment that somehow removed the manifest cannot make the control
@@ -738,7 +738,7 @@ fn a_listing_reuses_the_manifest_it_already_read_and_verified() {
     let engine = dump_engine(dir.path());
     seed_in_batches(&engine, 1, SMALL, 100);
     engine
-        .create_bucket_dump_manifest(1, Vec::<u32>::new())
+        .create_stored_export_fixture(1, Vec::<u32>::new())
         .expect("dump");
 
     fn list_n_times(engine: &TemporalEngine, times: usize) -> Vec<BucketDumpManifest> {
@@ -852,7 +852,7 @@ fn a_manifest_deleted_behind_the_memos_back_stops_being_listed() {
     let engine = dump_engine(dir.path());
     seed_in_batches(&engine, 1, SMALL, 100);
     engine
-        .create_bucket_dump_manifest(1, Vec::<u32>::new())
+        .create_stored_export_fixture(1, Vec::<u32>::new())
         .expect("first dump");
 
     // Warm the memo, then measure everything below as a DIFFERENCE -- resetting the counters
@@ -864,7 +864,7 @@ fn a_manifest_deleted_behind_the_memos_back_stops_being_listed() {
     // A NEW MANIFEST IS SEEN, and only it is read.
     let before = crate::engine::bucket_dump_manifest_io_counts();
     engine
-        .create_bucket_dump_manifest(1, Vec::<u32>::new())
+        .create_stored_export_fixture(1, Vec::<u32>::new())
         .expect("second dump");
     let after_write = engine.list_bucket_dump_manifests(1);
     let after = crate::engine::bucket_dump_manifest_io_counts();
@@ -944,7 +944,7 @@ fn a_manifest_rewritten_at_the_same_path_is_read_again() {
     let engine = dump_engine(dir.path());
     seed_in_batches(&engine, 1, SMALL, 100);
     engine
-        .create_bucket_dump_manifest(1, Vec::<u32>::new())
+        .create_stored_export_fixture(1, Vec::<u32>::new())
         .expect("dump");
 
     // Warm the memo on the manifest as written.

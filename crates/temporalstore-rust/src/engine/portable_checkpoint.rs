@@ -62,9 +62,17 @@ pub(super) fn portable_dependencies(snapshot: &ShardState) -> Result<(BTreeSet<u
     };
     {
         let mut entry = |address: &ElementEntry| observe(address.block_slab_id(), address.offset(), address.length());
+        #[cfg(test)]
+        let mut visited = 0;
         storage_bucket_internals::visit_model_live_blocks(snapshot,
             storage_bucket_internals::ModelWalkTally::WholeShardEntries,
-            |_, _| true, |_, _, _, address| entry(address));
+            |_, _| true, |_, _, _, address| {
+                #[cfg(test)]
+                { visited += 1; }
+                entry(address);
+            });
+        #[cfg(test)]
+        crate::snapshot_probe::note_live_slab_scan(visited);
         for slots in snapshot.bucket_index.objects.values() {
             for slot in slots.values() {
                 if let Some(elements) = slot.owned_elements() {

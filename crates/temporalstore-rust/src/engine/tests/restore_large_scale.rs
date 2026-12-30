@@ -408,7 +408,7 @@ fn build_corpus(
                 &roll_at,
             );
             let manifest = engine
-                .create_bucket_dump_manifest(1, Vec::<u32>::new())
+                .create_stored_export_fixture(1, Vec::<u32>::new())
                 .expect("the corpus needs a durable dump manifest to recover from");
             manifest_anchors.push(manifest.wal_sequence);
             taken += 1;
@@ -468,7 +468,7 @@ fn seed(
         {
             engine
                 .block_store()
-                .roll_slab()
+                .roll_slab_for_shard(1)
                 .expect("the fixture must be able to roll a slab");
         }
         let mut commands = Vec::new();

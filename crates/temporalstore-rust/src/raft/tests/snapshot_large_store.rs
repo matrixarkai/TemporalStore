@@ -106,6 +106,10 @@ const INCREMENT_RECORDS: usize = 1;
 /// `snapshot_cost` measures the same 140 at 1,000 and 4,000.
 const SLAB_BYTES_PER_RECORD: u64 = 140;
 
+fn stored_bytes(records: u64, slabs: u64) -> u64 {
+    SLAB_BYTES_PER_RECORD * records + slabs * crate::block_store::owned_slab_header_len_for_test() as u64
+}
+
 /// Which regime a row was measured in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Regime {
@@ -336,9 +340,9 @@ fn a_snapshot_reads_the_whole_store_however_little_log_it_discards() {
         );
         assert_eq!(
             row.counts.slab_read_bytes,
-            SLAB_BYTES_PER_RECORD * row.store_records,
+            stored_bytes(row.store_records, row.counts.slab_reads),
             "{} at store={}: slab bytes read must be exactly {SLAB_BYTES_PER_RECORD} per record \
-             of STORE, and were {}",
+             of STORE plus one header per slab, and were {}",
             row.regime.label(),
             row.store_records,
             row.counts.slab_read_bytes
@@ -796,7 +800,7 @@ fn what_a_store_pays_in_total_to_reach_a_size_grows_with_the_square_of_it() {
         let (slab_bytes, addresses, reached) = run_to(rounds);
         // The closed form, computed from the cadence alone and compared with what was counted.
         let expected_bytes =
-            SLAB_BYTES_PER_RECORD * STEP as u64 * (rounds as u64) * (rounds as u64 + 1) / 2;
+            stored_bytes(STEP as u64, 1) * (rounds as u64) * (rounds as u64 + 1) / 2;
         let expected_addresses = STEP as u64 * (rounds as u64) * (rounds as u64 + 1) / 2;
         println!(
             "  reached {reached} records over {rounds} snapshots: {slab_bytes} slab bytes read \

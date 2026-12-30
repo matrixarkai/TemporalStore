@@ -67,7 +67,7 @@ fn unavailable_physical_capture_is_an_explicit_snapshot_error() {
     write_records(&engine, 1, "captured", 2);
     let captured = engine.export_portable_checkpoint_index(1).unwrap();
     let id = *captured.block_slab_ids.first().expect("fixture needs a physical slab");
-    std::fs::remove_file(root.path().join("blocks").join(format!("block_segment_{id:020}.seg"))).unwrap();
+    std::fs::remove_file(engine.block_store().slab_file(id)).unwrap();
     assert!(matches!(build_state_image(&engine, 1),
         Err(RaftError::SnapshotReadUnavailable { shard_id: 1, block_slab_id: Some(missing), .. }) if missing == id));
 }
@@ -87,7 +87,7 @@ fn engine_hosting(shards: &[ShardId]) -> TemporalEngine {
             write_records(&engine, *shard_id, &tag, 40);
             engine
                 .block_store()
-                .roll_slab()
+                .roll_slab_for_shard(*shard_id)
                 .expect("rolling the active slab must succeed");
             write_records(&engine, *shard_id, &format!("{tag}b"), 40);
         } else {
@@ -95,7 +95,7 @@ fn engine_hosting(shards: &[ShardId]) -> TemporalEngine {
         }
         engine
             .block_store()
-            .roll_slab()
+            .roll_slab_for_shard(*shard_id)
             .expect("rolling the active slab must succeed");
     }
     engine
@@ -339,7 +339,7 @@ fn installing_a_snapshot_does_no_slab_work_under_the_cluster_write_guard() {
         }
         leader
             .block_store()
-            .roll_slab()
+            .roll_slab_for_shard(1)
             .expect("rolling the active slab must succeed");
         batch += 1;
     }
