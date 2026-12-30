@@ -3,6 +3,7 @@
 
 use super::{sdk_batch_reply, types, v1, CacheUploadCommit, TemporalStoreTonicAdapter, TonicStatus};
 use std::collections::HashSet;
+use std::time::Instant;
 use tonic::Streaming;
 use tokio::sync::{mpsc, Semaphore};
 
@@ -180,6 +181,9 @@ pub(super) async fn receive(
     let whole_row_frames = crate::env_flag::env_bool("TS_KV_CACHE_UPLOAD_WHOLE_ROW", false);
     let pipeline = crate::env_flag::env_bool("TS_KV_CACHE_UPLOAD_PIPELINE", false);
     let mut upload = crate::wal_proto::observe_cache_upload();
+    let trace_phases = tracing::enabled!(target: "temporalstore::cache_upload", tracing::Level::DEBUG);
+    let mut receive_started = trace_phases.then(Instant::now);
+    let mut attempt_number = 1;
     let mut pending = None;
     for index in 0..rows.len() {
         let row = &rows[index];
@@ -189,6 +193,7 @@ pub(super) async fn receive(
     }
     finish_pending_row(&mut rows, &mut pending);
     loop {
+        let received = trace_phases.then(Instant::now);
         let omitted: Vec<_> = rows.iter().enumerate()
             .filter_map(|(index, row)| row.value.is_none().then_some(index))
             .collect();
@@ -203,8 +208,28 @@ pub(super) async fn receive(
         }).collect();
         let executor = adapter.executor.clone();
         let request = types::BatchExecuteRequest { shard_id: route.shard_id, commands };
+        let row_count = rows.len();
+        let current_attempt = attempt_number;
+        let queued = trace_phases.then(Instant::now);
         let (attempt, upload_activity) = tokio::task::spawn_blocking(move || {
+            let started = trace_phases.then(Instant::now);
             let attempt = executor.commit_cache_upload_sdk(request, route.load_version, omitted);
+            if let (Some(receive_started), Some(received), Some(queued), Some(started)) =
+                (receive_started, received, queued, started)
+            {
+                tracing::debug!(
+                    target: "temporalstore::cache_upload",
+                    shard_id = route.shard_id,
+                    rows = row_count,
+                    attempt = current_attempt,
+                    needs_values = matches!(&attempt, CacheUploadCommit::NeedValues { .. }),
+                    receive_us = received.duration_since(receive_started).as_micros() as u64,
+                    prepare_us = queued.duration_since(received).as_micros() as u64,
+                    blocking_queue_us = started.duration_since(queued).as_micros() as u64,
+                    commit_us = started.elapsed().as_micros() as u64,
+                    "cache upload commit attempt"
+                );
+            }
             (attempt, upload)
         }).await.map_err(|_| TonicStatus::internal("cache upload commit failed"))?;
         upload = upload_activity;
@@ -228,6 +253,8 @@ pub(super) async fn receive(
                 let part = cache_upload_response::Part::NeedValues(cache_upload_response::NeedValues {
                     row_indexes: indexes.iter().map(|&index| index as u32).collect(),
                 });
+                receive_started = trace_phases.then(Instant::now);
+                attempt_number += 1;
                 replies.send(Ok(v1::CacheUploadResponse { part: Some(part) })).await
                     .map_err(|_| TonicStatus::cancelled("cache upload response closed"))?;
                 for index in indexes {
