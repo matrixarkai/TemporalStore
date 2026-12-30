@@ -400,6 +400,7 @@ fn expected_kind(expected: &UnifiedExpected) -> String {
 fn response_kind(response: &CommandResponse) -> &'static str {
     match response {
         CommandResponse::Empty => "empty",
+        CommandResponse::StringSetConditionalBatchResult { .. } => "string_set_conditional_batch_result",
         CommandResponse::Bytes { .. } => "bytes",
         CommandResponse::Integer { .. } => "integer",
         CommandResponse::Members { .. } => "members",

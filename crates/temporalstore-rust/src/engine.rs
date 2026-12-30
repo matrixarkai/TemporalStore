@@ -79,6 +79,8 @@ mod window_reduce_remove_apply;
 // Merged cell sets: the key, the per-key header and the packed snapshot. The merge-reduce write
 // policy of the feature append is its caller.
 mod cell_set;
+#[doc(hidden)]
+pub mod window_raft_fixture;
 pub mod sum_cells;
 // The cell protocol as a pure translator between wire messages and commands; its wiring into a
 // route is a separate change, so nothing calls it yet.
