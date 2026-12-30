@@ -327,6 +327,20 @@ fn append_entries_ignores_entries_at_or_below_snapshot_floor() {
         ],
         leader_commit: 3,
     };
+    // Only an exact boundary overlap can be skipped, and the suffix
+    // must still begin immediately after the installed image.
+    let mut wrong_term = request.clone();
+    wrong_term.entries[0].term = 0;
+    let mut hole = request.clone();
+    hole.entries[1].index += 1;
+    let mut duplicate = request.clone();
+    duplicate.entries.insert(0, request.entries[0].clone());
+    for invalid in [wrong_term, hole, duplicate] {
+        let reply = cluster.receive_append_entries(invalid).unwrap();
+        assert!(!reply.success);
+        assert_eq!(reply.reject_reason.as_deref(), Some("noncontiguous_log"));
+        assert_eq!(cluster.commit_index(3).unwrap(), 2);
+    }
     let response = cluster.receive_append_entries(request).unwrap();
     assert!(response.success);
     assert_eq!(response.match_index, 3);
