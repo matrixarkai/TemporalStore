@@ -1460,19 +1460,10 @@ fn the_round_report_says_whether_the_wal_reclaim_stage_dumped() {
     assert!(both_off.page_log_reclaim.is_none());
 }
 
-/// A DIRTY ROUND READS THE LIVE BLOCKS OF THE SHARD NO MORE THAN `DIRTY_ROUND_WALK_BOUND` TIMES.
-///
-/// A shard that takes writes between rounds is dirty at every round, and the round then builds its
-/// plans from a listing of every live block. The WAL reclaim plan needs the bucket summaries and the
-/// live digests; those come off ONE listing, so each plan build lists the shard once instead of twice
-/// and the round totals 15 listings of the shard. Counted in live-block entries visited, not timed, because a stopwatch on a shared box
-/// measures the other tenants.
-///
-/// THE BOUND IS EXACT, so a plan that lists the shard once more fails it. The bound is on the TOTAL
-/// of the round and not on one stage: dropping one stage's walks has moved them to a later stage
-/// before. The control is that the walk is large enough to mean something and that the round did
-/// dump (a round that did nothing would pass a bound trivially).
-const DIRTY_ROUND_WALK_BOUND: u64 = 15;
+/// The detailed report walks the shard once for pressure and twice for WAL
+/// summaries. Reading the selected buckets can also visit untouched neighbors.
+/// A fourth complete walk on top of those selected entries must fail the cap.
+const DIRTY_ROUND_WALK_BOUND: u64 = 4;
 
 #[test]
 fn a_dirty_round_lists_the_shards_live_blocks_no_more_than_the_bound() {
@@ -1511,13 +1502,17 @@ fn a_dirty_round_lists_the_shards_live_blocks_no_more_than_the_bound() {
         if round == 0 {
             continue;
         }
-        // THE CONTROL IS THE DUMP, and the floor is what this fixture's round lists today: 4. The
-        // compaction and collection gates exclude the writer's open slab, which holds everything
-        // this small fixture writes, so they list nothing here.
         assert!(report.wal_reclaim_round.dumped, "dirty round {round} did not dump: {:?}", report.wal_reclaim_round);
-        assert!(walked >= keys as u64 * 4, "the round listed only {walked} entries");
-        // PLANT: `TS_PLANT_DIRTY_ROUND_WALK_BOUND=3` sets the bound below the 4 listings this round
-        // makes, and must turn this test red; that is what shows the bound is live.
+        let charged = |stage: &str| report.stage_spans.iter()
+            .filter(|span| span.stage == stage && span.executed)
+            .map(|span| span.walk.live_block_entries)
+            .sum::<u64>();
+        let pressure = charged("pressure_snapshot");
+        let reclaim = charged("reclaim_wal");
+        assert_eq!(pressure, keys as u64);
+        assert!(reclaim >= (keys * 2 + writes) as u64, "missing selected bucket work: {reclaim}");
+        assert_eq!(walked, pressure + reclaim, "another stage listed live entries");
+        // TS_PLANT_DIRTY_ROUND_WALK_BOUND=3 excludes the selected entries.
         let bound = std::env::var("TS_PLANT_DIRTY_ROUND_WALK_BOUND")
             .ok()
             .and_then(|value| value.parse::<u64>().ok())
