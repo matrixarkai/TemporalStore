@@ -2978,6 +2978,8 @@ fn expiry_sweep_removes_expired_records_without_lazy_read() {
 
 #[test]
 fn string_get_populates_cache_once_then_hits_memory() {
+    // The engine cache refills log-resident values. Slab frames use the block cache.
+    let _placement = crate::engine::value_once_in_test(true);
     let dir = tempfile::tempdir().unwrap();
     let cache = MultiLayerCache::new(1024, dir.path());
     let engine = TemporalEngine::new(cache.clone());

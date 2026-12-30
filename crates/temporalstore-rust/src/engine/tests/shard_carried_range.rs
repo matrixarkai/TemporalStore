@@ -813,10 +813,10 @@ fn a_manifest_installed_across_ranges_leaves_the_target_carrying_its_own_range()
     let target = TemporalEngine::with_local_dirs(
         64 * 1024 * 1024,
         target_dir.path().join("cache"),
-        // The blocks live where the source wrote them; only the index is restored.
-        source_dir.path().join("blocks"),
+        target_dir.path().join("blocks"),
         target_dir.path().join("indexes"),
     );
+    source.transfer_fixture_slabs_to(&target);
     load_on(&target, NARROW_END);
     target
         .install_bucket_dump_manifest(&manifest)
@@ -1190,9 +1190,10 @@ fn a_manifest_install_records_the_range_it_filed_under() {
     let unloaded = TemporalEngine::with_local_dirs(
         64 * 1024 * 1024,
         unloaded_dir.path().join("cache"),
-        source_dir.path().join("blocks"),
+        unloaded_dir.path().join("blocks"),
         unloaded_dir.path().join("indexes"),
     );
+    source.transfer_fixture_slabs_to(&unloaded);
     let unloaded_index_dir = unloaded_dir.path().join("indexes");
     assert!(
         read_routing_range_stamp(&unloaded_index_dir, 1).is_none(),
@@ -1233,9 +1234,10 @@ fn a_manifest_install_records_the_range_it_filed_under() {
     let loaded = TemporalEngine::with_local_dirs(
         64 * 1024 * 1024,
         loaded_dir.path().join("cache"),
-        source_dir.path().join("blocks"),
+        loaded_dir.path().join("blocks"),
         loaded_dir.path().join("indexes"),
     );
+    source.transfer_fixture_slabs_to(&loaded);
     load_on(&loaded, NARROW_END);
     loaded
         .install_bucket_dump_manifest(&manifest)

@@ -326,11 +326,12 @@ fn bucket_dump_capture_omits_deadline_tree_but_keeps_the_ttl_ledger() {
         assert_eq!(image.expires_at_ms().get(key), Some(deadline));
         assert!(image.string_address(key).is_some());
     }
-    drop(engine);
     let restored = TemporalEngine::with_local_dirs(
-        16 << 20, dir.path().join("manifest-cache"), dir.path().join("blocks"),
+        16 << 20, dir.path().join("manifest-cache"), dir.path().join("manifest-blocks"),
         dir.path().join("manifest-indexes"),
     );
+    engine.transfer_fixture_slabs_to(&restored);
+    drop(engine);
     restored.load_shard(1);
     assert_eq!(restored.wal_store.stats_without_rescan(1).last_sequence, 0);
     restored.install_bucket_dump_manifest(&manifest).unwrap();
@@ -437,11 +438,12 @@ fn owned_dump_capture_keeps_released_buckets_and_installs_without_source_logs() 
         assert_eq!(state.unwrap().bucket_index.released_buckets.len(), released.len());
     });
     engine.validate_bucket_dump_manifest(&manifest).unwrap();
-    drop(engine);
     let restored = TemporalEngine::with_local_dirs(
-        16 << 20, dir.path().join("fresh-cache"), dir.path().join("blocks"),
+        16 << 20, dir.path().join("fresh-cache"), dir.path().join("fresh-blocks"),
         dir.path().join("fresh-indexes"),
     );
+    engine.transfer_fixture_slabs_to(&restored);
+    drop(engine);
     restored.load_shard(1);
     assert_eq!(restored.wal_store.stats_without_rescan(1).last_sequence, 0);
     restored.install_bucket_dump_manifest(&manifest).unwrap();

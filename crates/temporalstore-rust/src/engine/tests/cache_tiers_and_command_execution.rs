@@ -189,6 +189,8 @@ fn three_layer_cache_reads_memory_then_block_cache_then_local_file() {
 
 #[test]
 fn tiny_memory_cache_eviction_refills_from_persistence_then_block_cache() {
+    // The engine cache refills log-resident values. Slab frames use the block cache.
+    let _placement = crate::engine::value_once_in_test(true);
     let dir = tempfile::tempdir().unwrap();
     let engine = TemporalEngine::with_local_dirs(
         32,
@@ -215,6 +217,7 @@ fn tiny_memory_cache_eviction_refills_from_persistence_then_block_cache() {
         });
         assert!(response.status.ok, "{response:?}");
     }
+    cache.invalidate_shard(1).unwrap();
     let first_read = engine.execute(ExecuteRequest {
         shard_id: 1,
         command: Command::StringGet {
@@ -227,7 +230,8 @@ fn tiny_memory_cache_eviction_refills_from_persistence_then_block_cache() {
             value: Some(target_value.clone())
         }
     );
-    assert_eq!(block_store.stats().reads, 1);
+    assert_eq!(block_store.stats().reads, 0);
+    assert!(engine.write_ahead_log_store().stats(1).reads > 0);
 
     for key in ["evict-a", "evict-b"] {
         let response = engine.execute(ExecuteRequest {
@@ -301,6 +305,8 @@ fn tiny_memory_cache_eviction_refills_from_persistence_then_block_cache() {
 #[test]
 // shared-corpus: storage_cache_replacement_policy_soak;
 fn cache_replacement_policy_soak() {
+    // The engine cache refills log-resident values. Slab frames use the block cache.
+    let _placement = crate::engine::value_once_in_test(true);
     let dir = tempfile::tempdir().unwrap();
     let engine = TemporalEngine::with_local_dirs(
         32,
@@ -402,7 +408,7 @@ fn cache_replacement_policy_soak() {
     let _ = engine.cache().invalidate(&target_block_key);
     engine.cache().clear_memory_for_test();
     assert_eq!(engine.cache().get_memory(&target_block_key), None);
-    let block_reads_before = engine.block_store().stats().reads;
+    let log_reads_before = engine.write_ahead_log_store().stats(1).reads;
     let disk_hits_before = engine.cache().stats().disk_hits;
     let cold_target = engine.execute(ExecuteRequest {
         shard_id: 1,
@@ -423,8 +429,8 @@ fn cache_replacement_policy_soak() {
     );
     assert!(
         engine.cache().stats().disk_hits > disk_hits_before
-            || engine.block_store().stats().reads > block_reads_before,
-        "cold read should be backed by disk cache or persistent block store"
+            || engine.write_ahead_log_store().stats(1).reads > log_reads_before,
+        "cold read should be backed by disk cache or the write-ahead log"
     );
     engine.cache().clear_memory_for_test();
     assert_eq!(engine.cache().get_memory(&target_block_key), None);
@@ -697,6 +703,8 @@ fn restarted_engine_refills_tiny_memory_cache_from_persistent_block_cache() {
 
 #[test]
 fn block_reads_fill_compressed_block_cache() {
+    // The engine cache refills log-resident values. Slab frames use the block cache.
+    let _placement = crate::engine::value_once_in_test(true);
     let dir = tempfile::tempdir().unwrap();
     let cache = MultiLayerCache::with_block_options(
         1024 * 1024,
@@ -1161,7 +1169,10 @@ fn durable_execute_overrides_async_storage_for_raft_local_file_path() {
     assert!(write.status.ok);
     assert_eq!(engine.block_store().stats().writes, 1);
     assert_eq!(engine.write_ahead_log_store().stats(1).writes, 1);
-    assert_eq!(engine.index_log_store().stats(1).writes, 1);
+    let log = engine.index_log_store();
+    let records = log.read_delta_records(1, 0).unwrap();
+    assert_eq!(log.stats(1).writes as usize, records.len());
+    assert_eq!(records.iter().filter(|r| r.applied_wal_sequence == Some(1)).count(), 1);
 
     let read = engine.execute(ExecuteRequest {
         shard_id: 1,

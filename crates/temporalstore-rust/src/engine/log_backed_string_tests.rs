@@ -171,15 +171,16 @@ fn large_async_strings_keep_log_placement_until_portable_export() {
     assert_eq!(engine.materialize_synthetic_blocks(1), 4);
     assert!(engine.block_store.stats().bytes_written > 0);
     let portable = engine.create_bucket_dump_manifest(1, []).unwrap();
-    drop(engine);
     let target = TemporalEngine::with_local_dirs_block_store_options_and_disk_cache(
         64 * 1024,
         dir.path().join("portable-cache"),
-        dir.path().join("blocks"),
+        dir.path().join("portable-blocks"),
         dir.path().join("portable-indexes"),
         crate::block_store::BlockStoreOptions::default(),
         false,
     );
+    engine.transfer_fixture_slabs_to(&target);
+    drop(engine);
     target.load_shard(1);
     assert_eq!(
         target

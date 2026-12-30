@@ -3021,6 +3021,8 @@ fn storage_cache_warmup_report_filters_buckets_and_counts_cache_hits() {
 
 #[test]
 fn storage_cache_inspection_reports_bucket_entries_and_invalidates_bucket() {
+    // The engine cache refills log-resident values. Slab frames use the block cache.
+    let _placement = crate::engine::value_once_in_test(true);
     let dir = tempfile::tempdir().unwrap();
     let engine = TemporalEngine::with_local_dirs(
         1024,

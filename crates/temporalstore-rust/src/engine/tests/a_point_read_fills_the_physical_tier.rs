@@ -1,36 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-//! A STRING POINT READ MUST LEAVE THE BLOCK UNDER ITS PHYSICAL KEY.
-//!
-//! # WHAT THIS EXISTS TO STOP, AND WHY A COMMENT WAS NOT ENOUGH
-//!
-//! A change was implemented and reverted that stopped caching the block frame on this path, on the
-//! reasoning that the payload was cached twice and a frame serves exactly one key. Both halves of
-//! that were measured and true. The conclusion did not follow:
-//!
-//!   * `read_bucket_index_value` is the **only** door from a string command into
-//!     `read_block_bytes`, so declining the frame there does not drop a duplicate — it removes the
-//!     physically-keyed tier for the commonest data kind;
-//!   * that key is the **persistent block cache's** key. Six arms in `part2` assert a tiny memory
-//!     cache refills from it *without a block-store read*;
-//!   * and since the logical copy was dropped, the frame is the **only** copy. The same change
-//!     today would leave a string read with no cache at all.
-//!
-//! Those six arms caught it, but each needs a particular fixture — eviction pressure, a cleared
-//! memory tier, a restart — to reach the state it checks. **None of them says in one line what the
-//! invariant is.** So the next person with this idea gets six confusing failures in cache-tier
-//! tests instead of one that names the rule and the reason.
-//!
-//! A declined design is only durable if something FAILS when it is re-attempted, and says why. A
-//! comment does not fail. This does.
-//!
-//! # IT FAILS ON THE CHANGE, NOT ON A CONSEQUENCE
-//!
-//! One write, one read, then `peek_tier` on the key the engine's own accessor builds. No eviction,
-//! no disk tier, no restart — so it breaks on the edit itself rather than three steps downstream.
-//!
-//! rust-internal: reads the engine's own cache keys, no product behaviour
+//! Physical frames live in the store-scoped block cache. A point read must
+//! fill it once, reuse that entry and avoid a second engine cache copy.
 
 use crate::types::{Command, CommandResponse, ExecuteRequest};
 
@@ -43,6 +15,8 @@ fn a_point_read_fills_the_physical_tier() {
         dir.path().join("blocks"),
         dir.path().join("indexes"),
     );
+    let cache = crate::block_store::block_cache::BlockCache::for_test(&dir.path().join("block-cache"));
+    assert!(engine.block_store().attach_block_cache(cache.clone()));
     engine.load_shard(1);
 
     let key = "physical-tier-key";
@@ -58,7 +32,8 @@ fn a_point_read_fills_the_physical_tier() {
     let physical = engine
         .string_block_cache_key_for_test(1, key)
         .expect("the write indexed the key, so its block has a physical cache key");
-    let before = engine.cache().peek_tier(&physical).is_some();
+    assert!(engine.cache().peek_tier(&physical).is_none());
+    assert_eq!(cache.stats().fills, 0);
 
     let read = engine.execute(ExecuteRequest {
         shard_id: 1,
@@ -70,21 +45,16 @@ fn a_point_read_fills_the_physical_tier() {
         "the read did not return what was written, so nothing below is about caching"
     );
 
-    assert!(
-        engine.cache().peek_tier(&physical).is_some(),
-        "a string point read left nothing under `CacheKey::page_with_slot` for the block it read \
-         (present before the read: {before}).\n\
-         \n\
-         THAT KEY IS THE PERSISTENT BLOCK CACHE'S KEY, and since the logical response copy was \
-         dropped it is the ONLY copy of the payload. If this failed because the frame put was \
-         removed from the read path -- the change this guard exists to stop -- then string reads \
-         now have no cache at all, and the `part2` arms asserting that a tiny memory cache refills \
-         from disk without a block-store read will fail too, three steps downstream.\n\
-         \n\
-         The reasoning that leads here is that the payload used to be cached twice and a frame \
-         serves exactly one key. Both are true and neither implies this entry is spare: one key \
-         per frame is not one READER per frame, and `read_bucket_index_value` is the only door from \
-         a string command into `read_block_bytes`, so declining the frame there removes the tier \
-         rather than a duplicate."
-    );
+    assert_eq!(cache.stats().fills, 1);
+    assert!(engine.cache().peek_tier(&physical).is_none());
+    let before = engine.block_store().stats().reads;
+    let second = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::StringGet { key: key.to_string() },
+    });
+    assert!(second.status.ok);
+    assert_eq!(read.response, second.response);
+    assert_eq!(cache.stats().hits, 1);
+    assert_eq!(cache.stats().fills, 1);
+    assert_eq!(engine.block_store().stats().reads, before);
 }

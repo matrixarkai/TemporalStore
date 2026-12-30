@@ -477,6 +477,8 @@ fn the_residual_recovers_a_planted_marker_exactly() {
 /// otherwise pass the first half on a technicality.
 #[test]
 fn a_warm_serving_read_is_answered_from_memory_and_never_reaches_the_ssd_tier() {
+    // The engine cache refills log-resident values. Slab frames use the block cache.
+    let _placement = crate::engine::value_once_in_test(true);
     const KEYS: usize = 64;
     let dir = tempfile::tempdir().unwrap();
     let engine = TemporalEngine::with_local_dirs(

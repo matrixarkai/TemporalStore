@@ -1077,13 +1077,14 @@ fn a_partial_dump_keeps_released_bucket_slabs_and_restores_without_the_source_lo
         state.unwrap().bucket_index.released_buckets.contains(&released_bucket)
     }),
         "checkpoint capture must not reload the live shard");
-    drop(engine);
 
     // Only the slabs and this manifest reach the destination, not the source WAL or cache.
     let restored = TemporalEngine::with_local_dirs(
-        1 << 20, dir.path().join("restore-cache"), dir.path().join("released-slab-blocks"),
+        1 << 20, dir.path().join("restore-cache"), dir.path().join("restore-blocks"),
         dir.path().join("restore-indexes"),
     );
+    engine.transfer_fixture_slabs_to(&restored);
+    drop(engine);
     restored.load_shard(RECLAIM_DUMP_SHARD);
     assert_eq!(restored.wal_store.stats_without_rescan(RECLAIM_DUMP_SHARD).last_sequence, 0);
     restored.install_bucket_dump_manifest(&manifest).unwrap();
@@ -1316,8 +1317,9 @@ fn manifest_install_keeps_index_only_state_without_the_source_wal() {
 
     let target_indexes = dir.path().join("target-index");
     let target = TemporalEngine::with_local_dirs(
-        1 << 20, dir.path().join("target-cache"), &blocks, &target_indexes,
+        1 << 20, dir.path().join("target-cache"), dir.path().join("target-blocks"), &target_indexes,
     );
+    source.transfer_fixture_slabs_to(&target);
     target.load_shard(RECLAIM_DUMP_SHARD);
     assert_eq!(target.write_ahead_log_store().stats(RECLAIM_DUMP_SHARD).last_sequence, 0);
     target.install_bucket_dump_manifest(&manifest).unwrap();
@@ -1341,7 +1343,7 @@ fn manifest_install_keeps_index_only_state_without_the_source_wal() {
     check(&target);
     drop(target);
     let restarted = TemporalEngine::with_local_dirs(
-        1 << 20, dir.path().join("restart-cache"), &blocks, &target_indexes,
+        1 << 20, dir.path().join("restart-cache"), dir.path().join("target-blocks"), &target_indexes,
     );
     restarted.load_shard(RECLAIM_DUMP_SHARD);
     check(&restarted);
