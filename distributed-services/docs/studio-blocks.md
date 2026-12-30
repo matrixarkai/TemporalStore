@@ -54,33 +54,41 @@ Order to add them: window reducer wiring, since its block already runs; then con
 
 ## Block manifest
 
-Any service, ours or third-party, is described by one manifest. Redis and Kafka fit the same shape.
+Any service, ours or third-party, is described by one manifest, so an open source server plugs in
+without a change to Studio. This one is built in:
 
 ```json
 {
-  "block": "redis-cache",
-  "version": "1",
-  "runtime": {"kind": "external", "image": "redis:7", "license": "check before use"},
-  "inputs": [{"route": "/set", "type": {"key": "string", "value": "bytes"}},
-             {"route": "/get", "type": {"key": "string"}}],
-  "outputs": [{"event": "expired", "type": {"key": "string"}}],
-  "tenancy": "key_prefix",
-  "guarantees": {"durability": "best_effort", "delivery": "at_most_once"},
-  "health": "/healthz",
-  "metrics": "/metrics",
-  "scale_on": "connections"
+  "schema": 2,
+  "block": "redis-exporter",
+  "title": "Redis exporter",
+  "kind": "external",
+  "image": "oliver006/redis_exporter:v1.62.0",
+  "port": 9121, "container_port": 9121,
+  "health": "/metrics", "metrics": "/metrics",
+  "provides": "redis-metrics",
+  "requires": ["redis"],
+  "binds": {"redis": {"REDIS_ADDR": "redis://{host}:{port}"}},
+  "settings": [{"name": "password", "env": "REDIS_PASSWORD", "type": "string", "secret": true}],
+  "labels": {"role": "monitoring"},
+  "license": "MIT",
+  "runnable": true
 }
 ```
 
-A block moves through three states, and the canvas shows which:
+[How blocks and graphs are configured](config-design.md) explains each part. The published schema
+is `distributed-services/block.schema.json`. Operators add files to `TSSTUDIO_BLOCKS`.
+
+A block is in one of two states today, and the canvas shows which:
 
 | State | Needs | On the canvas |
 |---|---|---|
-| Listed | A valid manifest | Greyed, with the reason |
-| Wireable | Port types that check | Can be drafted and planned, not applied |
-| Runnable | An adapter that passes the contract tests, and a license check | Can be applied |
+| Listed | A valid manifest, `runnable: false` | Dashed, "planned only"; can be wired, planned and applied, and is left out of the launch file |
+| Runnable | A binary or an image | Also written into the launch file |
 
-The contract tests cover: tenant isolation, duplicate delivery, restart, health and metrics. A first form of the manifest is built for infrastructure blocks: how a block starts, its port types and its settings (see the README). Route and event types, tenancy, guarantees, adapters and the contract tests are not built yet.
+**Proposed:** contract tests a block must pass before it is offered to others (tenant isolation,
+duplicate delivery, restart, health and metrics), typed routes and events on the wires, and a
+block that reports its own manifest.
 
 ## Refactoring modules so they can be deployed from the canvas
 

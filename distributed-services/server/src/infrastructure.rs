@@ -107,15 +107,23 @@ pub fn normalize(nodes: &Value) -> Result<Vec<Value>, Fail> {
     }
     for node in &clean {
         let own = manifest(catalog, node).expect("checked above");
+        if let Some(missing) = own["settings"].as_array().into_iter().flatten()
+            .filter(|s| s["required"] == true && s.get("default").is_none())
+            .find(|s| node["settings"].get(text(&s["name"])).is_none()) {
+            return Err(Fail::invalid(format!("{}: set {}", text(&node["name"]), text(&missing["name"]))));
+        }
         let mut provided: Vec<&str> = Vec::new();
         for used in list(&node["uses"]) {
             let found = clean.iter().find(|n| n["name"] == used);
-            let gives = found.and_then(|n| manifest(catalog, n)).map(|m| text(&m["provides"]));
+            let gives = found.and_then(|n| manifest(catalog, n)).map(|m| &m["provides"]);
             let gives = gives.ok_or_else(|| Fail::invalid(format!("{}: there is no block {used}", text(&node["name"]))))?;
-            if !list(&own["requires"]).chain(list(&own["accepts"])).any(|wanted| wanted == gives) {
+            let before = provided.len();
+            provided.extend(list(gives).filter(|gives| {
+                list(&own["requires"]).chain(list(&own["accepts"])).any(|wanted| wanted == *gives)
+            }));
+            if provided.len() == before {
                 return Err(Fail::invalid(format!("{}: cannot use {used}", text(&node["name"]))));
             }
-            provided.push(gives);
         }
         if let Some(missing) = list(&own["requires"]).find(|wanted| !provided.contains(wanted)) {
             return Err(Fail::invalid(format!("{} needs {missing}: wire it to a block that provides it",
@@ -166,6 +174,16 @@ pub fn differences(before: &[Value], after: &[Value], breaking: &str) -> Vec<Val
                 }
             }
             None => changes.push(json!({"level": "compatible", "text": format!("{name}: new block")})),
+        }
+        // A container cannot reach a service that listens on this machine's loopback address.
+        if let Some(own) = manifest(catalog, new).filter(|m| m["kind"] == "external") {
+            for used in list(&new["uses"]) {
+                let other = after.iter().find(|n| n["name"] == used).and_then(|n| manifest(catalog, n));
+                if other.is_some_and(|m| m["kind"] == "process" && list(&m["provides"]).any(|c| !own["binds"][c].is_null())) {
+                    let text = format!("{name} runs in a container and cannot reach {used}, a process on this machine");
+                    changes.push(json!({"level": "behavior_change", "text": text}));
+                }
+            }
         }
         if let Some(found) = manifest(catalog, new).filter(|m| m["runnable"] == false) {
             let text = format!("{name} is planned only. {}", text(&found["note"]));
@@ -223,14 +241,31 @@ fn processes<'a>(nodes: &'a [Value], catalog: &'a [Value], studio_port: u16) -> 
 
 /// One variable as a shell word. The manifest check leaves only {dir} and {secret} needing quotes.
 fn assignment(name: &str, template: &str, process: &Process, member: usize, peers: &str) -> String {
+    let value = fill(template, process, member, peers, "127.0.0.1", process.port);
+    if value.contains('$') { format!("{name}=\"{value}\"") } else { format!("{name}={value}") }
+}
+
+/// An argument or a variable as a shell word.
+fn word(value: String) -> String {
+    if value.contains('$') { format!("\"{value}\"") } else { value }
+}
+
+fn fill(template: &str, process: &Process, member: usize, peers: &str, host: &str, port: u64) -> String {
     let mut value = template.to_string();
     // gRPC ports are far above every HTTP port, so no number of instances makes the two meet.
-    let filled = [process.port.to_string(), (process.port + 10_000).to_string(), process.index.to_string(),
-                  member.to_string(), peers.to_string(), format!("$RUN/{}", process.name), "$RAFT_TOKEN".into()];
+    let filled = [port.to_string(), (process.port + 10_000).to_string(), process.index.to_string(),
+                  member.to_string(), peers.to_string(), format!("$RUN/{}", process.name), "$RAFT_TOKEN".into(),
+                  host.to_string()];
     for (placeholder, filled) in PLACEHOLDERS.iter().zip(filled) {
         value = value.replace(placeholder, &filled);
     }
-    if value.contains('$') { format!("{name}=\"{value}\"") } else { format!("{name}={value}") }
+    value
+}
+
+/// Two containers reach each other by name on a shared network, on the port inside the container.
+fn linked(user: &Value, provider: &Value) -> bool {
+    user["kind"] == "external" && provider["kind"] == "external"
+        && list(&provider["provides"]).any(|capability| !user["binds"][capability].is_null())
 }
 
 /// The block's own variables, then what each block it uses gives it.
@@ -256,6 +291,20 @@ fn environment(process: &Process, nodes: &[Value], processes: &[Process], catalo
             env.push(assignment(name, text(value), source_or_self(source, process, text(value)),
                                 member, &peers.join(",")));
         }
+        // What this block asked to be told about a capability, filled with the provider's address.
+        if provider["kind"] != "option" {
+            let (host, port) = if linked(process.manifest, provider) {
+                (format!("studio-{}", source.name), provider["container_port"].as_u64().unwrap_or(source.port))
+            } else {
+                ("127.0.0.1".to_string(), source.port)
+            };
+            for capability in list(&provider["provides"]) {
+                for (name, value) in process.manifest["binds"][capability].as_object().into_iter().flatten() {
+                    let value = fill(text(value), source, member, &peers.join(","), &host, port);
+                    env.push(format!("{name}={}", word(value)));
+                }
+            }
+        }
         // An option has no process, so what its node changes lands on the blocks that use it.
         if provider["kind"] == "option" {
             env.extend(changed(node, provider));
@@ -275,11 +324,27 @@ fn environment(process: &Process, nodes: &[Value], processes: &[Process], catalo
 /// The variables for the settings this node changes. Values were checked when the graph was taken.
 fn changed(node: &Value, manifest: &Value) -> Vec<String> {
     manifest["settings"].as_array().into_iter().flatten()
+        .filter(|setting| setting["env"].is_string())
         .filter_map(|setting| {
             let value = node["settings"].get(text(&setting["name"]))?;
-            Some(format!("{}={}", text(&setting["env"]), setting_text(setting, value).ok()?))
+            Some(format!("{}={}", text(&setting["env"]), word(setting_text(setting, value).ok()?)))
         })
         .collect()
+}
+
+/// The block's arguments, then those of the settings this node changes.
+fn arguments(process: &Process) -> Vec<String> {
+    let mut args: Vec<String> = list(&process.manifest["args"])
+        .map(|arg| word(fill(arg, process, 1, "", "127.0.0.1", process.port)))
+        .collect();
+    for setting in process.manifest["settings"].as_array().into_iter().flatten().filter(|s| s["arg"].is_string()) {
+        let value = process.node["settings"].get(text(&setting["name"]));
+        if let Some(value) = value.and_then(|value| setting_text(setting, value).ok()) {
+            args.push(text(&setting["arg"]).to_string());
+            args.push(word(value));
+        }
+    }
+    args
 }
 
 /// {port}, {grpc_port} and {index} name the provider; {dir} names the block being started.
@@ -298,18 +363,26 @@ fn script(nodes: &[Value], processes: &[Process], catalog: &[Value]) -> String {
          mkdir -p \"$RUN\"\n\
          RAFT_TOKEN=\"$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n')\"\n\
          \n\
-         start() {  # name port health binary VAR=value...\n\
+         start() {  # name port health binary VAR=value... [-- argument...]\n\
          \x20 local name=$1 port=$2 health=$3 binary=$4; shift 4\n\
-         \x20 env \"$@\" \"$TS_BIN/$binary\" >\"$RUN/$name.log\" 2>&1 &\n\
+         \x20 local vars=(); while [ $# -gt 0 ] && [ \"$1\" != -- ]; do vars+=(\"$1\"); shift; done\n\
+         \x20 [ $# -gt 0 ] && shift\n\
+         \x20 env \"${vars[@]}\" \"$TS_BIN/$binary\" \"$@\" >\"$RUN/$name.log\" 2>&1 &\n\
          \x20 echo $! >\"$RUN/$name.pid\"\n\
          \x20 wait_for \"$name\" \"$port\" \"$health\" kill -0 \"$(cat \"$RUN/$name.pid\")\"\n\
          }\n\
          \n\
-         container() {  # name port container_port health image VAR=value...\n\
+         container() {  # name port container_port health image VAR=value... [-- argument...]\n\
          \x20 local name=$1 port=$2 inside=$3 health=$4 image=$5; shift 5\n\
-         \x20 local vars=(); for var in \"$@\"; do vars+=(-e \"$var\"); done\n\
-         \x20 docker run -d --name \"studio-$name\" -p \"127.0.0.1:$port:$inside\" \"${vars[@]}\" \"$image\" >/dev/null\n\
+         \x20 local vars=(); while [ $# -gt 0 ] && [ \"$1\" != -- ]; do vars+=(-e \"$1\"); shift; done\n\
+         \x20 [ $# -gt 0 ] && shift\n\
+         \x20 docker run -d --name \"studio-$name\" -p \"127.0.0.1:$port:$inside\" \"${NETWORK[@]}\" \"${vars[@]}\" \\\n\
+         \x20   \"$image\" \"$@\" >/dev/null\n\
          \x20 wait_for \"$name\" \"$port\" \"$health\" docker inspect \"studio-$name\"\n\
+         \x20 # Docker accepts connections on a published port before the program inside does.\n\
+         \x20 sleep 2\n\
+         \x20 [ \"$(docker inspect -f '{{.State.Running}}' \"studio-$name\")\" = true ] ||\n\
+         \x20   { echo \"$name stopped; see docker logs studio-$name\" >&2; exit 1; }\n\
          }\n\
          \n\
          wait_for() {  # name port health command-that-fails-once-it-is-gone...\n\
@@ -324,10 +397,23 @@ fn script(nodes: &[Value], processes: &[Process], catalog: &[Value]) -> String {
          \x20 echo \"$name did not become healthy; see $RUN or docker logs\" >&2; exit 1\n\
          }\n\n",
     );
+    // Containers that talk to each other share a network.
+    let network = processes.iter().any(|p| list(&p.node["uses"]).any(|used| {
+        processes.iter().any(|other| other.node["name"] == used && linked(p.manifest, other.manifest))
+    }));
+    out.push_str(if network {
+        "NETWORK=(--network studio)\ndocker network create studio >/dev/null 2>&1 || true\n\n"
+    } else {
+        "NETWORK=()\n\n"
+    });
     let mut containers = Vec::new();
     for process in processes {
         let manifest = process.manifest;
-        let env = environment(process, nodes, processes, catalog).join(" ");
+        let mut env = environment(process, nodes, processes, catalog).join(" ");
+        let args = arguments(process);
+        if !args.is_empty() {
+            env = format!("{env} -- {}", args.join(" ")).trim_start().to_string();
+        }
         let health = match text(&manifest["health"]) { "" => "tcp", path => path };
         let line = if manifest["kind"] == "external" {
             containers.push(format!("studio-{}", process.name));
@@ -341,7 +427,8 @@ fn script(nodes: &[Value], processes: &[Process], catalog: &[Value]) -> String {
     }
     out.push_str("\necho \"Stop with: kill \\$(cat $RUN/*.pid)\"\n");
     if !containers.is_empty() {
-        out.push_str(&format!("echo \"and: docker rm -f {}\"\n", containers.join(" ")));
+        let shared = if network { "; docker network rm studio" } else { "" };
+        out.push_str(&format!("echo \"and: docker rm -f {}{shared}\"\n", containers.join(" ")));
     }
     out
 }

@@ -137,6 +137,10 @@ Every block is a manifest: the built-in ones are in `server/src/blocks.json`. To
 | `gives` | Variables added to each block that uses this one |
 | `health`, `metrics` | A path, or `tcp` for health; without `metrics` there is no scrape job |
 | `min_members`, `max_instances` | Limits on the graph |
+| `args` | Arguments for the binary or image |
+| `binds` | The variables this block wants a provider's `{host}` and `{port}` in |
+| `settings` | What a graph may change: variable or argument, with units, choices and secrets |
+| `x-...`, `labels`, `version` | Your own data; Studio never acts on it |
 
 Values may use `{port}`, `{grpc_port}`, `{index}`, `{dir}`, `{secret}`, and in `gives` also `{member}` and `{peers}`. The server refuses to start on an unknown field or on text a shell would interpret. A manifest decides what `launch.sh` runs, so add only ones you trust.
 
