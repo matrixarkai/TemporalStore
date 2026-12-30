@@ -572,13 +572,21 @@ fn delete_cleanup_failure_checkpoint_retains_removal() {
             let bytes = source.export_index_bytes(shard_id).unwrap();
             let (start_routing_bucket, end_routing_bucket) = source.shard_routing_range(shard_id);
             let restored = crate::engine::TemporalEngine::with_local_dirs(
-                16 << 20, dir.path().join("restored-cache"), dir.path().join("blocks"),
+                16 << 20, dir.path().join("restored-cache"), dir.path().join("restored-blocks"),
                 dir.path().join("restored-index"),
             );
-            restored.install_index_bytes_in_empty_wal(shard_id, &bytes,
-                crate::engine::routing_range_stamp::RoutingRangeStamp {
-                    start_routing_bucket, end_routing_bucket,
-                }).unwrap();
+            // The fresh Index needs its own physical bindings for the checkpoint.
+            restored.with_pristine_snapshot_destination(shard_id, || {
+                let store = source.block_store();
+                for id in store.slab_ids().unwrap() {
+                    let (slab, owner) = store.read_slab_for_transfer(id).unwrap();
+                    restored.block_store().install_transferred_slab(id, &slab, owner).unwrap();
+                }
+                restored.install_index_bytes_in_empty_wal(shard_id, &bytes,
+                    crate::engine::routing_range_stamp::RoutingRangeStamp {
+                        start_routing_bucket, end_routing_bucket,
+                    })
+            }).unwrap();
             restored.load_shard(shard_id);
             let response = restored.execute(ExecuteRequest {
                 shard_id, command: Command::HashGet {
