@@ -77,7 +77,7 @@ class CapacityTests(unittest.TestCase):
     def test_duplicate_sets_rejected_before_launch(self):
         with tempfile.TemporaryDirectory() as tmp:
             for n in range(2):
-                (Path(tmp) / f"oracle-{n:03d}.tsv").write_text("identical")
+                (Path(tmp) / f"oracle-{n:03d}.tsv").write_text("identical\n" * 4096)
             with patch("sys.argv", ["runner", "unused", "--oracle-dir", tmp, "--segments",
                                     "2", "--per-worker", "400"]), patch("sys.stderr"):
                 with self.assertRaises(SystemExit) as error:
@@ -93,3 +93,21 @@ class CapacityTests(unittest.TestCase):
                 with self.assertRaises(SystemExit) as error:
                     segmented.main()
                 self.assertEqual(error.exception.code, 2)
+
+    def test_multi_set_oracle_checks_size_and_overlap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "fixture.tsv"
+            a, b = b"a\n" * 4096, b"b\n" * 4096
+            path.write_bytes(a + b)
+            seen = set()
+            self.assertEqual(segmented.oracle_pin(path, 32768, seen), segmented.digest(path))
+            for bad in [b"", a, a + b[:-2]]:
+                path.write_bytes(bad)
+                with self.assertRaisesRegex(ValueError, "complete 4096"):
+                    segmented.oracle_pin(path, 32768, set())
+            path.write_bytes(a + a)
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                segmented.oracle_pin(path, 32768, set())
+            path.write_bytes(b"b\r\n" * 4096)
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                segmented.oracle_pin(path, 16384, seen)

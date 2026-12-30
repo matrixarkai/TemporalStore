@@ -133,6 +133,26 @@ def validate(directory, args, offset):
     return gates
 
 
+def oracle_pin(path, writes, seen):
+    """Pin the same bytes checked for capacity and repeated 4096-case sets."""
+    file_hash = hashlib.sha256()
+    block_hash = hashlib.sha256()
+    rows = 0
+    with path.open("rb") as source:
+        for rows, line in enumerate(source, 1):
+            file_hash.update(line)
+            block_hash.update(line.rstrip(b"\r\n") + b"\n")
+            if rows % 4096 == 0:
+                pin = block_hash.digest()
+                if pin in seen:
+                    raise ValueError("duplicate oracle sets")
+                seen.add(pin)
+                block_hash = hashlib.sha256()
+    if not rows or rows % 4096 or writes > 4 * rows:
+        raise ValueError("need complete 4096-row oracle sets with one row per four writes")
+    return file_hash.hexdigest()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
@@ -159,15 +179,13 @@ def main():
     if args.oracle_dir:
         if args.offset % 4 or args.per_worker % 4:
             parser.error("aggregate offsets and lengths must align to four, with no case reuse")
+        seen = set()
         for i in range(args.segments):
-            path = (args.oracle_dir / f"oracle-{i:03d}.tsv").resolve(strict=True)
-            with path.open("rb") as source:
-                rows = sum(1 for _ in source)
-            if not rows or rows % 4096 or writes > 4 * rows:
-                parser.error("need complete 4096-row oracle sets with one row per four writes")
-            fixtures[path] = digest(path)
-        if len(set(fixtures.values())) != args.segments:
-            parser.error("duplicate oracle sets")
+            try:
+                path = (args.oracle_dir / f"oracle-{i:03d}.tsv").resolve(strict=True)
+                fixtures[path] = oracle_pin(path, writes, seen)
+            except (OSError, ValueError) as error:
+                parser.error(f"invalid oracle for segment {i}: {error}")
     if (
         min(args.segments, args.per_worker, args.qps) <= 0
         or args.offset < 0
