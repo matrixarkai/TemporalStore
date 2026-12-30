@@ -430,7 +430,8 @@ fn bucket_dump_manifest_validation_rejects_checksum_and_missing_slabs() {
     let slab_id = corrupt.block_slab_ids[0];
     let mut slab = engine.block_store().read_slab(slab_id).unwrap();
     *slab.last_mut().unwrap() ^= 0xff;
-    let _ = engine.block_store().install_slab(slab_id, &slab);
+    fs::write(engine.block_store().slab_file(slab_id), &slab).unwrap();
+    assert_eq!(engine.block_store().read_slab(slab_id).unwrap(), slab);
     let corrupt_preflight = engine.bucket_dump_install_preflight_report(&corrupt);
     assert!(!corrupt_preflight.install_safe);
     assert!(corrupt_preflight
@@ -866,9 +867,10 @@ fn bucket_dump_manifest_install_restores_index_and_rejects_partial_or_stale() {
     let restore_engine = TemporalEngine::with_local_dirs(
         1024,
         dir.path().join("restore-cache"),
-        dir.path().join("blocks"),
+        dir.path().join("restore-blocks"),
         dir.path().join("restore-indexes"),
     );
+    engine.transfer_fixture_slabs_to(&restore_engine);
     restore_engine.load_shard(1);
     let safe_preflight = restore_engine.bucket_dump_install_preflight_report(&manifest);
     assert!(safe_preflight.install_safe, "{safe_preflight:?}");
@@ -1004,7 +1006,7 @@ fn bucket_dump_install_roll_forward_completes_safe_installed_marker() {
         },
     });
     let manifest = engine
-        .create_bucket_dump_manifest(1, Vec::new())
+        .create_stored_export_fixture(1, Vec::new())
         .expect("manifest should persist");
     write_bucket_dump_install_marker(
         &engine.index_dir,
@@ -1054,7 +1056,7 @@ fn bucket_dump_install_roll_forward_retries_safe_prepare_marker() {
         },
     });
     let manifest = engine
-        .create_bucket_dump_manifest(1, Vec::new())
+        .create_stored_export_fixture(1, Vec::new())
         .expect("manifest should persist");
     write_bucket_dump_install_marker(
         &engine.index_dir,
@@ -1105,7 +1107,7 @@ fn bucket_dump_manifest_prune_keeps_latest_parent_chain_and_removes_obsolete_for
             value: b"v1".to_vec(),
         },
     });
-    let parent = engine.create_bucket_dump_manifest(1, Vec::new()).unwrap();
+    let parent = engine.create_stored_export_fixture(1, Vec::new()).unwrap();
     engine.execute(ExecuteRequest {
         shard_id: 1,
         command: Command::StringSet {
@@ -1113,7 +1115,7 @@ fn bucket_dump_manifest_prune_keeps_latest_parent_chain_and_removes_obsolete_for
             value: b"v2".to_vec(),
         },
     });
-    let child = engine.create_bucket_dump_manifest(1, Vec::new()).unwrap();
+    let child = engine.create_stored_export_fixture(1, Vec::new()).unwrap();
     let mut fork = parent.clone();
     fork.manifest_id = format!("{}-fork", fork.manifest_id);
     fork.parent_manifest_id = None;
@@ -1298,7 +1300,7 @@ fn a_follower_behind_every_dump_is_reported_and_keeps_the_oldest() {
                 value: value.as_bytes().to_vec(),
             },
         });
-        engine.create_bucket_dump_manifest(1, Vec::new()).unwrap();
+        engine.create_stored_export_fixture(1, Vec::new()).unwrap();
     }
     let plan_before = engine.bucket_dump_manifest_prune_plan(1);
     let oldest = plan_before
@@ -1354,7 +1356,7 @@ fn bucket_dump_manifest_prune_is_blocked_by_lagging_follower_cursor() {
             value: b"v1".to_vec(),
         },
     });
-    let parent = engine.create_bucket_dump_manifest(1, Vec::new()).unwrap();
+    let parent = engine.create_stored_export_fixture(1, Vec::new()).unwrap();
     engine.execute(ExecuteRequest {
         shard_id: 1,
         command: Command::StringSet {
@@ -1362,7 +1364,7 @@ fn bucket_dump_manifest_prune_is_blocked_by_lagging_follower_cursor() {
             value: b"v2".to_vec(),
         },
     });
-    let child = engine.create_bucket_dump_manifest(1, Vec::new()).unwrap();
+    let child = engine.create_stored_export_fixture(1, Vec::new()).unwrap();
     let mut fork = parent.clone();
     fork.manifest_id = format!("{}-follower-anchor", fork.manifest_id);
     fork.parent_manifest_id = None;
@@ -1429,7 +1431,7 @@ fn bucket_dump_manifest_prune_is_blocked_by_raft_snapshot_reference() {
             value: b"v1".to_vec(),
         },
     });
-    let parent = engine.create_bucket_dump_manifest(1, Vec::new()).unwrap();
+    let parent = engine.create_stored_export_fixture(1, Vec::new()).unwrap();
     engine.execute(ExecuteRequest {
         shard_id: 1,
         command: Command::StringSet {
@@ -1437,7 +1439,7 @@ fn bucket_dump_manifest_prune_is_blocked_by_raft_snapshot_reference() {
             value: b"v2".to_vec(),
         },
     });
-    let child = engine.create_bucket_dump_manifest(1, Vec::new()).unwrap();
+    let child = engine.create_stored_export_fixture(1, Vec::new()).unwrap();
     let mut fork = parent.clone();
     fork.manifest_id = format!("{}-snapshot-anchor", fork.manifest_id);
     fork.parent_manifest_id = None;
@@ -1534,7 +1536,7 @@ fn the_reclaim_plan_pairs_each_manifest_with_its_own_fingerprints() {
                 .status
                 .ok
         );
-        manifests.push(engine.create_bucket_dump_manifest(1, Vec::new()).unwrap());
+        manifests.push(engine.create_stored_export_fixture(1, Vec::new()).unwrap());
     }
 
     // Strictly increasing, or the assertion below cannot tell the three apart.
@@ -2149,9 +2151,10 @@ fn bucket_dump_manifest_rejects_generation_mismatch_and_conflicts() {
     let restore_engine = TemporalEngine::with_local_dirs(
         1024,
         dir.path().join("restore-cache"),
-        dir.path().join("blocks"),
+        dir.path().join("restore-blocks"),
         dir.path().join("restore-indexes"),
     );
+    engine.transfer_fixture_slabs_to(&restore_engine);
     restore_engine.load_shard(1);
     restore_engine
         .install_bucket_dump_manifest(&manifest)
@@ -2424,6 +2427,7 @@ fn bucket_dump_manifest_rejects_non_canonical_bucket_and_block_slab_ids() {
 
 #[test]
 fn storage_lifecycle_plan_and_boundary_report_cover_dirty_and_orphan_slabs() {
+    let _placement = crate::engine::value_once_in_test(false);
     let dir = tempfile::tempdir().unwrap();
     let engine = TemporalEngine::with_local_dirs(
         1024,
@@ -2439,7 +2443,7 @@ fn storage_lifecycle_plan_and_boundary_report_cover_dirty_and_orphan_slabs() {
             value: b"v1".to_vec(),
         },
     });
-    engine.block_store().roll_slab().unwrap();
+    let stale = engine.block_store().roll_slab_for_shard(1).unwrap().previous_block_slab_id;
     engine.execute(ExecuteRequest {
         shard_id: 1,
         command: Command::StringSet {
@@ -2464,12 +2468,12 @@ fn storage_lifecycle_plan_and_boundary_report_cover_dirty_and_orphan_slabs() {
     assert!(!plan.dirty_buckets.is_empty());
     assert_eq!(plan.selected_dump_buckets, plan.dirty_buckets);
     assert!(plan.reasons.contains(&"dirty_slot_dump".to_string()));
-    assert!(plan.stale_block_slab_ids.contains(&0));
+    assert!(plan.stale_block_slab_ids.contains(&stale));
     assert!(plan
         .reasons
         .contains(&"ranked_reclaim_candidates".to_string()));
     assert!(!plan.reclaim_candidates.is_empty());
-    assert_eq!(plan.reclaim_candidates[0].block_slab_id, 0);
+    assert_eq!(plan.reclaim_candidates[0].block_slab_id, stale);
     assert_eq!(plan.reclaim_candidates[0].reason, "orphan_segment");
     assert!(plan.reclaim_candidates[0].stale_physical_bytes > 0);
     assert!(plan.reclaim_candidates[0].reclaim_score > 0);
@@ -2494,7 +2498,7 @@ fn storage_lifecycle_plan_and_boundary_report_cover_dirty_and_orphan_slabs() {
     let boundary = engine.storage_recovery_boundary_report(1);
     assert_eq!(boundary.latest_safe_wal_sequence, 2);
     assert_eq!(boundary.latest_dump_wal_sequence, 2);
-    assert!(boundary.orphan_block_slab_ids.contains(&0));
+    assert!(boundary.orphan_block_slab_ids.contains(&stale));
 }
 
 /// The recovery boundary reads the dumped frontier the dump records in the index log.
@@ -2666,7 +2670,10 @@ fn storage_log_compatibility_report_counts_jsonl_sequences_and_native_gaps() {
         );
     }
 
+    // The shared log includes physical namespace updates as well as both data deltas.
+    let records = engine.index_log_store().read_delta_records(1, 0).unwrap();
     let report = engine.storage_log_compatibility_report(1);
+    assert!(records.iter().any(|r| r.meta.as_ref().is_some_and(|m| !m.physical_namespace.is_empty())));
     assert_eq!(report.shard_id, 1);
     assert_eq!(report.compatibility_mode, "rust_native_migration_only");
     assert!(report.migration_required);
@@ -2674,9 +2681,9 @@ fn storage_log_compatibility_report_counts_jsonl_sequences_and_native_gaps() {
     assert!(!report.native_writer_supported);
     assert!(report.golden_conversion_required);
     assert_eq!(report.wal_last_sequence, 2);
-    assert_eq!(report.index_log_last_sequence, 2);
+    assert_eq!(report.index_log_last_sequence, records.last().unwrap().sequence);
     assert_eq!(report.wal_records, 2);
-    assert_eq!(report.index_log_records, 2);
+    assert_eq!(report.index_log_records as usize, records.len());
     assert!(report.wal_bytes > 0);
     assert!(report.index_log_bytes > 0);
     assert!(report.rust_native_replay_safe);
@@ -3299,17 +3306,18 @@ fn storage_lifecycle_plan_matches_delayed_and_limited_dirty_bucket_dump_policy()
 // passes.
 #[test]
 fn cross_shard_block_reclaim_retains_another_shards_live_slab() {
+    let _placement = crate::engine::value_once_in_test(false);
     let dir = tempfile::tempdir().unwrap();
     let blocks = dir.path().join("blocks");
     let indexes = dir.path().join("indexes");
     // Tiny cache so reads hit the slab on disk rather than an in-memory copy.
     let engine =
         TemporalEngine::with_local_dirs(16, dir.path().join("cache"), &blocks, &indexes);
-    // Two shards hosted by the SAME engine => the SAME page_store + global slab cursor.
+    // Two shards hosted by the SAME engine => one store with shard-owned writers.
     engine.load_shard(1); // shard A -- runs the reclaim cycle
-    engine.load_shard(2); // shard B -- owns the shared slab's live page
+    engine.load_shard(2); // shard B -- owns its slab's live page
 
-    // Shard B's committed block lands in the current slab (slab 0).
+    // Shard B's committed block lands in the current shard-owned slab.
     let response = engine.execute(ExecuteRequest {
         shard_id: 2,
         command: Command::StringSet {
@@ -3319,33 +3327,13 @@ fn cross_shard_block_reclaim_retains_another_shards_live_slab() {
     });
     assert!(response.status.ok, "{response:?}");
 
-    // Identify the slab file backing shard B's block (the only .seg under the blocks root).
-    let shard_b_slabs = fs::read_dir(&blocks)
-        .unwrap()
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .map(|name| name.starts_with("block_segment_") && name.ends_with(".seg"))
-                .unwrap_or(false)
-        })
-        .collect::<Vec<_>>();
-    // The comment above promises exactly one, so count it rather than taking the first that
-    // happens to match: a filter over an on-disk name that has moved finds none, and `find`
-    // would report that as "shard B never wrote" instead of "the name moved".
-    assert_eq!(
-        shard_b_slabs.len(),
-        1,
-        "expected exactly one slab file under {}, found {:?}",
-        blocks.display(),
-        shard_b_slabs
-    );
-    let shard_b_slab_path = shard_b_slabs.into_iter().next().unwrap();
-
-    // Seal slab 0 so future appends go to a fresh slab, then write shard A into slab 1. Slab 0 is
-    // now a non-current slab that is live ONLY in shard B.
-    engine.block_store().roll_slab().unwrap();
+    let live = engine.live_block_slab_ids(2);
+    assert_eq!(live.len(), 1);
+    let id = *live.iter().next().unwrap();
+    let shard_b_slab_path = engine.block_store().slab_file(id);
+    assert!(shard_b_slab_path.is_file());
+    let roll = engine.block_store().roll_slab_for_shard(2).unwrap();
+    assert_eq!(roll.previous_block_slab_id, id);
     let response = engine.execute(ExecuteRequest {
         shard_id: 1,
         command: Command::StringSet {
@@ -3355,15 +3343,15 @@ fn cross_shard_block_reclaim_retains_another_shards_live_slab() {
     });
     assert!(response.status.ok, "{response:?}");
 
-    // Sanity: from shard A's own viewpoint, slab 0 is NOT live (it holds no shard-A blocks), which
+    // Sanity: from shard A's own viewpoint, the sealed slab is NOT live (it holds no shard-A blocks), which
     // is precisely why the legacy per-shard reclaim would delete it.
     assert!(
-        !engine.live_block_slab_ids(1).contains(&0),
-        "slab 0 must be absent from shard A's per-shard live set"
+        !engine.live_block_slab_ids(1).contains(&id),
+        "the sealed slab must be absent from shard A's per-shard live set"
     );
     assert!(
-        engine.live_block_slab_ids_all_shards().contains(&0),
-        "slab 0 must be present in the cross-shard union live set"
+        engine.live_block_slab_ids_all_shards().contains(&id),
+        "the sealed slab must be present in the cross-shard union live set"
     );
 
     // Run shard A's storage-manager cycle with block reclaim (only). Other stages are off so the
@@ -8450,7 +8438,7 @@ fn a_manifest_created_after_a_prune_plan_is_not_pruned_by_it() {
             value: b"v1".to_vec(),
         },
     });
-    engine.create_bucket_dump_manifest(1, Vec::new()).unwrap();
+    engine.create_stored_export_fixture(1, Vec::new()).unwrap();
     engine.execute(ExecuteRequest {
         shard_id: 1,
         command: Command::StringSet {
@@ -8458,7 +8446,7 @@ fn a_manifest_created_after_a_prune_plan_is_not_pruned_by_it() {
             value: b"v2".to_vec(),
         },
     });
-    engine.create_bucket_dump_manifest(1, Vec::new()).unwrap();
+    engine.create_stored_export_fixture(1, Vec::new()).unwrap();
 
     let _plan = engine.bucket_dump_manifest_prune_plan(1);
 
@@ -8470,7 +8458,7 @@ fn a_manifest_created_after_a_prune_plan_is_not_pruned_by_it() {
             value: b"v3".to_vec(),
         },
     });
-    let newest = engine.create_bucket_dump_manifest(1, Vec::new()).unwrap();
+    let newest = engine.create_stored_export_fixture(1, Vec::new()).unwrap();
 
     let _report = engine.apply_bucket_dump_manifest_prune(1);
 
@@ -19998,9 +19986,10 @@ fn restore_round_trip_counts(
     let restored = TemporalEngine::with_local_dirs(
         1024 * 1024,
         dir.path().join("restore-cache"),
-        dir.path().join("blocks"),
+        dir.path().join("restore-blocks"),
         &restore_index_dir,
     );
+    engine.transfer_fixture_slabs_to(&restored);
     if install_before_load {
         restored
             .install_bucket_dump_manifest(&manifest)
@@ -20151,7 +20140,7 @@ fn a_restore_reads_the_highest_anchored_manifest_not_the_newest_one() {
         assert!(response.status.ok, "pre-write {i} failed: {response:?}");
     }
     let anchored = engine
-        .create_bucket_dump_manifest(SHARD, Vec::new())
+        .create_stored_export_fixture(SHARD, Vec::new())
         .expect("the live dump persists");
     for i in 0..AFTER_DUMP {
         let response = engine.execute(ExecuteRequest {
@@ -20169,7 +20158,7 @@ fn a_restore_reads_the_highest_anchored_manifest_not_the_newest_one() {
     // entry point -- `create_bucket_dump_manifest` is the only place a manifest's two sequences
     // are ever assigned.
     std::env::set_var("MATRIXARK_BULK_INGEST", "1");
-    let stale = engine.create_bucket_dump_manifest(SHARD, Vec::new());
+    let stale = engine.create_stored_export_fixture(SHARD, Vec::new());
     std::env::remove_var("MATRIXARK_BULK_INGEST");
     let stale = stale.expect("the bulk-ingest dump persists");
 
@@ -20566,9 +20555,10 @@ fn the_newest_dump_manifest_alone_restores_the_buckets_it_does_not_name() {
     let restored = TemporalEngine::with_local_dirs(
         1024 * 1024,
         dir.path().join("restore-cache"),
-        dir.path().join("blocks"),
+        dir.path().join("restore-blocks"),
         &restore_index_dir,
     );
+    engine.transfer_fixture_slabs_to(&restored);
     assert!(
         restored.list_bucket_dump_manifests(SHARD).is_empty(),
         "the restore target was handed a manifest it was supposed to recover without"

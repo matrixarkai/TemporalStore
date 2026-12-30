@@ -143,7 +143,7 @@ fn round_engine(dir: &std::path::Path) -> TemporalEngine {
 /// measurement does.
 fn roll_slab(engine: &TemporalEngine) {
     let before = engine.block_store.slab_ids().unwrap_or_default().len();
-    engine.block_store.roll_slab().expect("roll a data slab");
+    engine.block_store.roll_slab_for_shard(1).expect("roll a data slab");
     let after = engine.block_store.slab_ids().unwrap_or_default().len();
     assert!(
         after > before,

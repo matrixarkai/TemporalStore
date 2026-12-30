@@ -186,7 +186,7 @@ fn operator_cycles_relocate_only_live_blocks_on_drain_slabs() {
             });
             assert!(result.status.ok);
             if index == 15 || index == 31 {
-                engine.block_store.roll_slab().unwrap();
+                engine.block_store.roll_slab_for_shard(1).unwrap();
             }
         }
         for index in 0..overwritten {

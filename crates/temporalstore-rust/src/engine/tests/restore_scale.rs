@@ -277,7 +277,7 @@ fn build_corpus(
                 value_bytes,
             );
             let manifest = engine
-                .create_bucket_dump_manifest(1, Vec::<u32>::new())
+                .create_stored_export_fixture(1, Vec::<u32>::new())
                 .expect("the corpus needs a durable dump manifest to recover from");
             manifest_wal_sequence = manifest.wal_sequence;
             taken += 1;

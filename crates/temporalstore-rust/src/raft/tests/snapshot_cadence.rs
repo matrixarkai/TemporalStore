@@ -78,6 +78,10 @@ const MAX_BATCHES_PER_ROUND: usize = 400;
 /// 4,000; `snapshot_large_store` measures 140 at 25,000 and 100,000. Asserted here too.
 const SLAB_BYTES_PER_RECORD: u64 = 140;
 
+fn stored_bytes(records: u64, slabs: u64) -> u64 {
+    SLAB_BYTES_PER_RECORD * records + slabs * crate::block_store::owned_slab_header_len_for_test() as u64
+}
+
 /// Which cadence a round ran under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Cadence {
@@ -312,9 +316,9 @@ fn assert_the_guard_results_hold(round: &Round, where_: &str) {
     );
     assert_eq!(
         round.counts.slab_read_bytes,
-        SLAB_BYTES_PER_RECORD * round.store_records,
+        stored_bytes(round.store_records, round.image_slabs),
         "{where_}: slab bytes read must still be exactly {SLAB_BYTES_PER_RECORD} per record of \
-         STORE, and were {}. The cadence changes HOW OFTEN a snapshot runs and nothing about what \
+         STORE plus one header per slab, and were {}. The cadence changes HOW OFTEN a snapshot runs and nothing about what \
          one reads; if this moves, the read has changed and every ratio here is against a \
          different subject",
         round.counts.slab_read_bytes
@@ -636,8 +640,8 @@ fn the_slab_read_is_what_a_snapshot_is() {
         assert!(total > 0, "a snapshot that moved no bytes measures nothing");
         assert_eq!(
             read,
-            SLAB_BYTES_PER_RECORD * store_records as u64,
-            "the read must be {SLAB_BYTES_PER_RECORD} slab bytes per record of store"
+            stored_bytes(store_records as u64, slabs as u64),
+            "the read must be {SLAB_BYTES_PER_RECORD} slab bytes per record of store plus each slab header"
         );
         rows.push((store_records as u64, read, encoded, installed, copied, total));
     }

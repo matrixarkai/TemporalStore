@@ -1114,6 +1114,31 @@ impl TemporalEngine {
         }
     }
 
+    /// A new index root cannot infer ownership from another store's slab filenames.
+    /// Give the destination a separate block root and import the actual slab bytes.
+    #[cfg(test)]
+    pub(crate) fn transfer_fixture_slabs_to(&self, destination: &Self) {
+        let blocks = self.block_store();
+        blocks.sync_durable().unwrap();
+        for id in blocks.slab_ids().unwrap() {
+            let (bytes, owner) = blocks.read_slab_for_transfer(id).unwrap();
+            destination.block_store().install_transferred_slab(id, &bytes, owner).unwrap();
+        }
+    }
+
+    /// Compatibility fixtures that exercise retained exports must explicitly store
+    /// them. An ordinary dump publishes only to the index log.
+    #[cfg(test)]
+    pub(crate) fn create_stored_export_fixture(
+        &self,
+        shard_id: ShardId,
+        selected_buckets: impl IntoIterator<Item = u32>,
+    ) -> Result<BucketDumpManifest, Status> {
+        let export = self.create_bucket_dump_manifest(shard_id, selected_buckets)?;
+        self.store_bucket_dump_manifest(&export).expect("store compatibility export");
+        Ok(export)
+    }
+
     pub fn create_bucket_dump_manifest(
         &self,
         shard_id: ShardId,

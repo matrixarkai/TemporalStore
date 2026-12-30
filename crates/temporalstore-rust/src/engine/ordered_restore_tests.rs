@@ -32,7 +32,7 @@ fn append_catalog(engine: &TemporalEngine) -> crate::index_log::MetaItem {
         slab_version: anchor, slabs: engine.block_store.slab_catalog(anchor),
         dumped_wal_sequence: 0,
         dumped_index_sequence: 0,
-        physical_namespace: Vec::new(),
+        physical_namespace: engine.index_log_store.physical_namespace(1).unwrap().unwrap(),
     };
     assert!(!meta.slabs.is_empty());
     engine.index_log_store.append_delta(1, vec![], vec![], Some(anchor), Some(meta.clone()), false, true).unwrap();
@@ -53,8 +53,9 @@ fn durable_restore_reads_the_base_and_catalog_in_one_pass() {
     let dir = tempfile::tempdir().unwrap();
     let engine = seed(dir.path());
     let expected = append_catalog(&engine);
-    let count = frames(&engine);
     let reader = open(dir.path(), "cold-reader-cache");
+    // Opening binds the physical namespace in the same stream. Count after open.
+    let count = frames(&reader);
     crate::index_log::probe::reset();
     let (state, anchor, catalog, _proof) = reader.load_durable_index_with_catalog(1, false).unwrap();
     assert_eq!(crate::index_log::probe::fold_frames_read(), count);
@@ -69,7 +70,7 @@ fn durable_restore_selects_the_newer_manifest_before_its_only_pass() {
     let engine = seed(dir.path());
     let old_base = fs::read(engine.index_path(1)).unwrap();
     put(&engine, "newer", b"in the manifest");
-    let manifest = engine.create_bucket_dump_manifest(1, []).unwrap();
+    let manifest = engine.create_stored_export_fixture(1, []).unwrap();
     fs::write(engine.index_path(1), old_base).unwrap();
     let count = frames(&engine);
     crate::index_log::probe::reset();
@@ -92,10 +93,10 @@ fn default_recovery_copies_no_manifest_and_repacks_only_the_selected_image() {
         let old_anchor = decode_index_bytes(&old_bytes).unwrap().applied_wal_sequence.unwrap();
 
         let manifest = if case == "older manifest" {
-            engine.create_bucket_dump_manifest(1, []).unwrap()
+            engine.create_stored_export_fixture(1, []).unwrap()
         } else {
             put(&engine, "base", b"new value");
-            engine.create_bucket_dump_manifest(1, []).unwrap()
+            engine.create_stored_export_fixture(1, []).unwrap()
         };
         if case == "older manifest" {
             put(&engine, "base", b"new value");

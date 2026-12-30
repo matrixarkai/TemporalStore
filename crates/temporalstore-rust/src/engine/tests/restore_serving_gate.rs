@@ -162,9 +162,10 @@ fn a_dump_install_onto_a_loaded_shard_replays_with_the_serving_gate_shut() {
     let restored = TemporalEngine::with_local_dirs(
         1024 * 1024,
         dir.path().join("restore-cache"),
-        dir.path().join("blocks"),
+        dir.path().join("restore-blocks"),
         &restore_index_dir,
     );
+    engine.transfer_fixture_slabs_to(&restored);
     // The already-loaded shard the install lands on.
     restored.load_shard(SHARD);
 
