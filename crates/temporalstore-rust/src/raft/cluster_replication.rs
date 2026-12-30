@@ -273,7 +273,11 @@ impl RaftCluster {
         if let Some(target) = inner.nodes.get_mut(&target_id) {
             target.pipeline_state.append_accepted =
                 target.pipeline_state.append_accepted.saturating_add(1);
-            target.pipeline_state.match_index = target.commit_index;
+            // A follower can acknowledge entries before it learns their commit.
+            // Reserving the next send must preserve that confirmed prefix, even
+            // if this request never reaches the follower. Elections reset it.
+            target.pipeline_state.match_index =
+                target.pipeline_state.match_index.max(target.commit_index);
             target.pipeline_state.next_index = prev_log_index.saturating_add(1);
             target.pipeline_state.inflight_entries =
                 current_inflight_entries.saturating_add(entries.len() as u64);
