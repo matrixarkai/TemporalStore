@@ -49,7 +49,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::{Bytes, BytesMut};
 use prost::Message;
-use temporalstore_snapshot::object_store::{AppendRangeProof, ObjectStore, ObjectStoreError, ObservedAppendBlob};
+use temporalstore_snapshot::object_store::{AppendObjectLimits, AppendRangeProof, ObjectStore, ObjectStoreError, ObservedAppendBlob};
 
 // ---------------------------------------------------------------------------------------------
 // Which roots are served from an object store.
@@ -348,11 +348,8 @@ impl MaintenanceOwner {
         }
         let mut next = directory.clone();
         let file = next.new_file();
-        let len = value.len() as u64;
-        let object = root.new_object(&mut next, Bytes::from(value))?;
-        next.files.get_mut(&file).expect("new mark").extents_mut().push(Extent {
-            object, start: 0, len, sealed: false,
-        });
+        let extent = root.new_extent(&mut next, Bytes::from(value))?;
+        next.files.get_mut(&file).expect("new mark").extents_mut().push(extent);
         let previous = next.insert_name(name, file);
         let orphaned = previous.map_or_else(Vec::new, |id| next.release(id));
         let gone = previous.filter(|id| !next.files.contains_key(id));
@@ -1254,6 +1251,9 @@ struct Extent {
     object: u64,
     len: u64,
     sealed: bool,
+    // Only the current owner appends. Load seals the old objects before it
+    // returns, so the upper bound need not change the directory wire format.
+    charged_pages: usize,
 }
 
 struct AppendEvidence {
@@ -2227,6 +2227,7 @@ impl AppendGates {
 struct ServedRoot {
     counts: RequestCounts,
     store: Arc<dyn ObjectStore>,
+    append_limits: Option<AppendObjectLimits>,
     prefix: String,
     directory: Mutex<Directory>,
     /// Set once another writer is known to have reached this root (a refused swap, or an append
@@ -2386,6 +2387,7 @@ impl ServedRoot {
 
     fn load(store: Arc<dyn ObjectStore>, prefix: &str) -> io::Result<Self> {
         let served = Self {
+            append_limits: store.append_object_limits(),
             store,
             prefix: prefix.to_string(),
             directory: Mutex::new(Directory::default()),
@@ -2425,7 +2427,7 @@ impl ServedRoot {
                     let mut extents = Vec::with_capacity(file.extents.len());
                     for extent in file.extents {
                         extents.push(Extent {
-                            start, object: extent.object, len: extent.len, sealed: extent.sealed,
+                            start, object: extent.object, len: extent.len, sealed: extent.sealed, charged_pages: 0,
                         });
                         start = start.checked_add(extent.len).ok_or_else(|| invalid("extent length overflow"))?;
                     }
@@ -2677,6 +2679,33 @@ impl ServedRoot {
         Ok(object)
     }
 
+    fn append_pages(&self, bytes: usize) -> usize {
+        self.append_limits.map_or(0, |limits| bytes.div_ceil(limits.page_bytes.get()))
+    }
+
+    fn has_append_room(&self, length: u64, pages: usize, extra: usize, extra_pages: usize) -> bool {
+        self.append_limits.is_none_or(|limits| {
+            // A takeover appends a UUID seal. Leave room for interrupted
+            // takeovers as well as the first one, even on a small-write object.
+            const SEAL_BYTES: usize = 16;
+            const RESERVED_SEALS: usize = 8;
+            let reserved_pages = RESERVED_SEALS * SEAL_BYTES.div_ceil(limits.page_bytes.get());
+            length.saturating_add(extra as u64)
+                <= limits.max_bytes.saturating_sub(RESERVED_SEALS * SEAL_BYTES) as u64
+                && pages.saturating_add(extra_pages) <= limits.max_extents.saturating_sub(reserved_pages)
+        })
+    }
+
+    fn new_extent(&self, directory: &mut Directory, bytes: Bytes) -> io::Result<Extent> {
+        let length = bytes.len();
+        let charged_pages = self.append_pages(length);
+        if !self.has_append_room(0, 0, length, charged_pages) {
+            return Err(invalid("served object payload exceeds the append budget"));
+        }
+        let object = self.new_object(directory, bytes)?;
+        Ok(Extent { start: 0, object, len: length as u64, sealed: false, charged_pages })
+    }
+
     /// The gate that holds one append or truncation at a time to `file`.
     fn append_gate(&self, file: u64) -> Arc<Mutex<()>> {
         self.appending.lock().expect("served append gates").acquire(file)
@@ -2910,13 +2939,8 @@ impl ServedRoot {
         let old = next.names.remove(active).ok_or_else(|| not_found(active))?;
         next.insert_name(sealed.to_string(), old);
         let new = next.new_file();
-        let object = self.new_object(&mut next, Bytes::copy_from_slice(header))?;
-        next.files.get_mut(&new).expect("new active WAL file").extents_mut().push(Extent {
-            start: 0,
-            object,
-            len: header.len() as u64,
-            sealed: false,
-        });
+        let extent = self.new_extent(&mut next, Bytes::copy_from_slice(header))?;
+        next.files.get_mut(&new).expect("new active WAL file").extents_mut().push(extent);
         next.insert_name(active.to_string(), new);
         if let Err(error) = self.publish(&mut next) {
             // A lost reply can leave the new names published. Never append using the old map.
@@ -3113,26 +3137,41 @@ impl ServedRoot {
         -> io::Result<(u64, Option<AppendEvidence>)>
     {
         self.check_fence()?;
+        let bytes = payload.len() as u64;
+        let pages = self.append_pages(payload.len());
+        if !self.has_append_room(0, 0, payload.len(), pages) {
+            return Err(invalid("served append does not fit an empty object"));
+        }
         let (object, expected, before) = {
             let mut directory = self.lock();
             let state = directory.files.get(&file).ok_or_else(moved_error)?;
             let len = state.len();
-            match state.open_extent() {
+            let open = state.open_extent();
+            match open.filter(|extent| self.has_append_room(extent.len, extent.charged_pages, payload.len(), pages)) {
                 Some(extent) => (extent.object, extent.len, len - extent.len),
                 None => {
                     let mut next = directory.clone();
-                    let object = self.new_object(&mut next, Bytes::new())?;
                     next.names.touch(file);
-                    next.files.get_mut(&file).expect("live above").extents_mut().push(Extent { start: len, object, len: 0, sealed: false });
-                    self.publish(&mut next)?;
+                    let mut extent = self.new_extent(&mut next, Bytes::new())?;
+                    extent.start = len;
+                    let file = next.files.get_mut(&file).expect("live above");
+                    if open.is_some() {
+                        file.extents_mut().last_mut().expect("open extent").sealed = true;
+                    }
+                    file.extents_mut().push(extent);
+                    if let Err(err) = self.publish(&mut next) {
+                        // A lost reply may have switched the mapping. Never
+                        // issue the payload using the old object after that.
+                        if self.append_limits.is_some() { self.fence(FenceReason::LayoutUnknown); }
+                        return Err(err);
+                    }
                     *directory = next;
-                    (object, 0, len)
+                    (extent.object, 0, len)
                 }
             }
         };
         self.check_fence()?;
         let key = self.object_key(object);
-        let bytes = payload.len() as u64;
         let (key, ObservedAppendBlob { receipt, proof }) = self.call_raw(move |store| async move {
             let observed = if observe {
                 store.append_blob_with_proof(&key, payload).await?
@@ -3140,7 +3179,10 @@ impl ServedRoot {
                 ObservedAppendBlob { receipt: store.append_blob(&key, payload).await?, proof: None }
             };
             Ok((key, observed))
-        }).map_err(|error| self.mutation_error(error))?;
+        }).map_err(|error| {
+            if self.append_limits.is_some() { self.fence(FenceReason::LayoutUnknown); }
+            self.mutation_error(error)
+        })?;
         self.count(|c| &c.append_requests, 1);
         self.count(|c| &c.append_bytes, bytes);
         let mut unwritten = self.unwritten();
@@ -3180,6 +3222,7 @@ impl ServedRoot {
         };
         let extent = state.extents_mut().last_mut().expect("open above");
         extent.len = receipt.end_offset;
+        extent.charged_pages += pages;
         state.touch();
         directory.names.resized(file, len);
         if held {
@@ -3271,8 +3314,9 @@ impl ServedRoot {
                 if start < len {
                     let keep = len - start;
                     let bytes = self.exact_object_range(extent.object, 0, keep)?;
-                    let object = self.new_object(&mut next, bytes)?;
-                    kept.push(Extent { start, object, len: keep, sealed: false });
+                    let mut extent = self.new_extent(&mut next, bytes)?;
+                    extent.start = start;
+                    kept.push(extent);
                 }
                 dropped.push(extent.object);
             }

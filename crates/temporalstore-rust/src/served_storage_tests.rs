@@ -89,6 +89,7 @@ fn sealed_prefix_preserves_directory_bytes_for_aliases_and_varint_boundaries() {
             for i in 0..count {
                 let start = state.len();
                 state.extents_mut().push(Extent {
+                    charged_pages: 0,
                     object: i as u64,
                     start,
                     len: [0, 127, 128, 16_384][i % 4],
@@ -98,6 +99,7 @@ fn sealed_prefix_preserves_directory_bytes_for_aliases_and_varint_boundaries() {
             if open {
                 let start = state.len();
                 state.extents_mut().push(Extent {
+                    charged_pages: 0,
                     object: u64::MAX, start, len: 33, sealed: false,
                 });
                 state.modified = u64::MAX;
@@ -123,11 +125,11 @@ fn sealed_prefix_preserves_directory_bytes_for_aliases_and_varint_boundaries() {
 fn extent_lookup_skips_empty_objects_at_the_requested_boundary() {
     let state = FileState {
         extents: Arc::new(vec![
-            Extent { start: 0, object: 1, len: 0, sealed: true },
-            Extent { start: 0, object: 2, len: 3, sealed: true },
-            Extent { start: 3, object: 3, len: 0, sealed: true },
-            Extent { start: 3, object: 4, len: 5, sealed: true },
-            Extent { start: 8, object: 5, len: 0, sealed: false },
+            Extent { charged_pages: 0, start: 0, object: 1, len: 0, sealed: true },
+            Extent { charged_pages: 0, start: 0, object: 2, len: 3, sealed: true },
+            Extent { charged_pages: 0, start: 3, object: 3, len: 0, sealed: true },
+            Extent { charged_pages: 0, start: 3, object: 4, len: 5, sealed: true },
+            Extent { charged_pages: 0, start: 8, object: 5, len: 0, sealed: false },
         ]),
         ..FileState::default()
     };
@@ -700,8 +702,8 @@ fn directory_encoding_matches_the_persisted_protobuf_format() {
     let first = FileState {
         aliases: 1,
         extents: Arc::new(vec![
-            Extent { start: 0, object: 11, len: 256, sealed: true },
-            Extent { start: 256, object: 12, len: 0, sealed: false },
+            Extent { charged_pages: 0, start: 0, object: 11, len: 256, sealed: true },
+            Extent { charged_pages: 0, start: 256, object: 12, len: 0, sealed: false },
         ]),
         sealed_prefix: None,
         created: 250,
@@ -1714,7 +1716,7 @@ fn an_old_owner_names_during_a_load() -> SweepRace {
     let mut next = old.lock().clone();
     let object = old.new_object(&mut next, Bytes::from_static(b"orphan")).unwrap();
     let file = next.new_file();
-    next.files.get_mut(&file).unwrap().extents_mut().push(Extent { start: 0, object, len: 6, sealed: false });
+    next.files.get_mut(&file).unwrap().extents_mut().push(Extent { charged_pages: 0, start: 0, object, len: 6, sealed: false });
     next.names.insert("f".to_string(), file);
     let published = Rc::new(Cell::new(None));
     {
