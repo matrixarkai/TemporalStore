@@ -70,6 +70,9 @@ fn check_recovery(root: &Path, anchor: bool) {
     );
     std::fs::remove_dir_all(indexlogs).unwrap();
     if anchor {
+        // Restore the Index at the same checkpoint as the retained slab bytes.
+        // Its physical namespace authenticates those slab identities on reopen.
+        std::fs::rename(root.join("anchor-indexlogs"), root.join("indexes/indexlogs")).unwrap();
         let lengths: Vec<(String, u64)> =
             serde_json::from_slice(&std::fs::read(root.join("durable-lengths.json")).unwrap())
                 .unwrap();
@@ -227,6 +230,15 @@ fn batch_wal_barrier_child() {
             if round == 7 && std::env::var("TS_TEST_BATCH_BARRIER_ANCHOR").unwrap() == "1" {
                 engine.materialize_synthetic_blocks(1);
                 engine.flush_shard_index(1);
+                assert!(engine.index_path(1).is_file(), "checkpoint must publish the base Index");
+                let log_store = &engine.index_log_store;
+                assert!(log_store.logged_shards().unwrap().into_iter().any(|shard| {
+                    log_store.physical_namespace(shard).unwrap().is_some()
+                }), "checkpoint must retain the slab identity records");
+                assert!(crate::test_fs::copy_tree_preserving_links(
+                    &root.join("indexes/indexlogs"),
+                    &root.join("anchor-indexlogs"),
+                ) > 0);
                 let lengths: Vec<_> = slab_files(&root.join("blocks"))
                     .into_iter()
                     .map(|(name, path)| (name, path.metadata().unwrap().len()))
