@@ -47,11 +47,11 @@ class CapacityTests(unittest.TestCase):
     def test_reject_wrong_workload_and_duplicate_ack(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            args = SimpleNamespace(oracle_dir=root, per_worker=4, qps=10000, workers=3)
+            args = SimpleNamespace(shards=2, oracle_dir=root, per_worker=4, qps=10000, workers=3)
             phase = dict(successful_ops=24, failed_ops=0, target_qps=10000,
                          ops_per_sec=8000, latency={"p99_us": 500},
                          max_gap_us_by_shard=[1500000, 100])
-            summary = dict(shards=2, restarted=True, replication_factor=3,
+            summary = dict(shards=2, raft_node_processes=6, restarted=True, replication_factor=3,
                            workload="temporal_aggregate_cpp", key_offset=8,
                            applied_by_shard=[True, True], threads_per_shard=3,
                            write_phase=phase, read_phase=phase)

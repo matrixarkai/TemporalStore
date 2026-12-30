@@ -100,11 +100,13 @@ def audit(root, segment):
     assert hashlib.sha256(source).hexdigest() == pins[f"oracle-{segment:03d}.tsv"]
     rows = [list(map(int, line.split())) for line in source.splitlines()]
     n = config["per_worker"]
+    shards = config.get("shards", 2)
+    assert shards > 0
     workers = config.get("workers", 20)
-    assert len(rows) == 4096 and n % 4 == 0 and 2 * workers * n <= 4 * len(rows)
+    assert len(rows) == 4096 and n % 4 == 0 and shards * workers * n <= 4 * len(rows)
     offset = config["offset"] + n * segment
     frames = 0
-    for shard in (1, 2):
+    for shard in range(1, shards + 1):
         canonical = None
         for node in (1, 2, 3):
             wal = directory / "window-raft" / f"shard-{shard}" / f"node-{node}-wal"
@@ -116,7 +118,7 @@ def audit(root, segment):
                 canonical = entries
             else:
                 assert entries == canonical, (path, "replica divergence")
-    return dict(segment=segment, frames=frames, replicas=6, logical_writes=2*workers*n)
+    return dict(segment=segment, frames=frames, replicas=3*shards, logical_writes=shards*workers*n)
 
 
 if __name__ == "__main__":

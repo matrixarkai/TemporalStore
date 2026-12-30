@@ -42,11 +42,13 @@ def verify(entries, shard, offset, workers, count):
 def audit(root, segment):
     config = json.loads((root / "config.json").read_text())["arguments"]
     count = config["per_worker"]
+    shards = config.get("shards", 2)
+    assert shards > 0
     workers = config.get("workers", 20)
     offset = config["offset"] + segment * count
     directory = root / f"segment-{segment:03d}" / "window-raft"
     frames = markers = 0
-    for shard in (1, 2):
+    for shard in range(1, shards + 1):
         for worker in range(workers):
             data = (directory / f"ack-{shard-1}-{worker}.le64").read_bytes()
             assert len(data) == count * 8
@@ -63,7 +65,7 @@ def audit(root, segment):
                 canonical = entries
             else:
                 assert canonical == entries, paths
-    return dict(segment=segment, frames=frames, markers=markers, logical_writes=2*workers*count)
+    return dict(segment=segment, frames=frames, markers=markers, logical_writes=shards*workers*count)
 
 
 if __name__ == "__main__":
