@@ -469,7 +469,7 @@ impl LocalRaftWal {
             });
 
         let encode = |as_delta: bool| -> io::Result<Vec<u8>> {
-            let envelope = if as_delta {
+            if as_delta {
                 let from_index = cursor.persisted_last_index;
                 let delta_record = RaftWalRecord {
                     hard_state: record.hard_state.clone(),
@@ -497,29 +497,27 @@ impl LocalRaftWal {
                     pipeline_state: RaftPeerPipelineRuntimeState::default(),
                     read_safety_state: RaftReadSafetyRuntimeState::default(),
                     membership_evidence: record.membership_evidence.clone(),
-                    entries: entries[tail_start..].to_vec(),
+                    entries: Vec::new(),
                 };
-                RaftWalEnvelope {
+                let delta = RaftWalEntryDelta {
+                    from_index,
+                    log_first_index,
+                    log_last_index,
+                };
+                wal_proto::encode_record_parts(
                     sequence,
-                    record: delta_record,
-                    delta: Some(RaftWalEntryDelta {
-                        from_index,
-                        log_first_index,
-                        log_last_index,
-                    }),
-                }
+                    &delta_record,
+                    &entries[tail_start..],
+                    Some(&delta),
+                )
             } else {
-                let mut base = record.clone();
-                if base.entries.is_empty() {
-                    base.entries = entries.to_vec();
-                }
-                RaftWalEnvelope {
-                    sequence,
-                    record: base,
-                    delta: None,
-                }
-            };
-            wal_proto::encode_record_line(&envelope)
+                let base_entries = if record.entries.is_empty() {
+                    entries
+                } else {
+                    &record.entries
+                };
+                wal_proto::encode_record_parts(sequence, record, base_entries, None)
+            }
         };
 
         let mut wrote_base = !delta_safe;
