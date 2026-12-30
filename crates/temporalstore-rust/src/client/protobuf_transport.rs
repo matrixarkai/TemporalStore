@@ -142,11 +142,75 @@ fn length_delimited<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], prost::DecodeE
     Ok(value)
 }
 
+/// The field number of the command variant a serialized `Command` selects, or `None` if the bytes do not start
+/// with a length-delimited field.
+pub(crate) fn protobuf_command_field(mut input: &[u8]) -> Option<u32> {
+    match decode_key(&mut input) {
+        Ok((field, WireType::LengthDelimited)) => Some(field),
+        _ => None,
+    }
+}
+
+/// The `Command` field number of a ranked read over several keys, named once so the proxy and its tests agree.
+pub(crate) const WINDOW_REDUCE_RANK_BATCH_FIELD: u32 = 140;
+
+/// The `Command` field number of a ranked read over several keys that is merged into one answer.
+pub(crate) const WINDOW_REDUCE_FAN_IN_RANK_FIELD: u32 = 138;
+
+/// The keys a serialized `WindowReduceFanInRank` command names, in request order. `Ok(None)` when the bytes are some
+/// other command.
+pub(crate) fn window_reduce_fan_in_keys(command: &[u8]) -> Result<Option<Vec<String>>, prost::DecodeError> {
+    if protobuf_command_field(command) != Some(WINDOW_REDUCE_FAN_IN_RANK_FIELD) {
+        return Ok(None);
+    }
+    match v1::Command::decode(command)?.kind {
+        Some(v1::command::Kind::WindowReduceFanInRank(fan_in)) => Ok(Some(fan_in.keys)),
+        _ => Err(prost::DecodeError::new("expected a window reducer fan-in rank")),
+    }
+}
+
+/// Take a serialized `WindowReduceRankBatch` command apart into one serialized `WindowReduceRank` command per
+/// query, in request order, so each can be routed by its own key. `Ok(None)` when the bytes are some other command.
+pub(crate) fn window_reduce_rank_batch_queries(command: &[u8]) -> Result<Option<Vec<Bytes>>, prost::DecodeError> {
+    if protobuf_command_field(command) != Some(WINDOW_REDUCE_RANK_BATCH_FIELD) {
+        return Ok(None);
+    }
+    let decoded = v1::Command::decode(command)?;
+    let Some(v1::command::Kind::WindowReduceRankBatch(batch)) = decoded.kind else {
+        return Err(prost::DecodeError::new("expected a window reducer rank batch"));
+    };
+    Ok(Some(
+        batch
+            .queries
+            .into_iter()
+            .map(|query| {
+                Bytes::from(
+                    v1::Command {
+                        kind: Some(v1::command::Kind::WindowReduceRank(v1::WindowReduceRank {
+                            key: query.key,
+                            spec: query.spec,
+                        })),
+                    }
+                    .encode_to_vec(),
+                )
+            })
+            .collect(),
+    ))
+}
+
 pub(crate) fn protobuf_command_key(mut input: &[u8]) -> Result<(&str, bool), prost::DecodeError> {
     let (kind, wire) = decode_key(&mut input)?;
     // Keyed string, hash, common, list, set, sorted-set and feature
     // commands carry the key at field 1 of the selected message.
-    let allowed = matches!(kind, 1..=13 | 20..=30 | 38..=42 | 44 | 63..=68 | 70..=74 | 76..=88);
+    //
+    // 139 (WindowReduceRank) joins them: one key, at field 1, same as every other single-key read
+    // here. 138 (WindowReduceFanInRank) and 140 (WindowReduceRankBatch) are deliberately left out --
+    // a fan-in read names several keys and a batch names one key PER QUERY, nested inside each
+    // query rather than at field 1 of this message, so neither fits the one-key-at-field-1 shape
+    // this fast path assumes. The proxy takes a batch apart before it gets here (see
+    // `window_reduce_rank_batch_queries`); a wrong guess for either (first key, last key) would pick a
+    // shard silently rather than refuse.
+    let allowed = matches!(kind, 1..=13 | 20..=30 | 38..=42 | 44 | 63..=88 | 139);
     if !allowed || wire != WireType::LengthDelimited {
         return Err(prost::DecodeError::new(
             "expected a key-routed protobuf command",
@@ -171,7 +235,7 @@ pub(crate) fn protobuf_command_key(mut input: &[u8]) -> Result<(&str, bool), pro
             skip_field(wire, tag, &mut body, DecodeContext::default())?;
         }
     }
-    let read = matches!(kind, 2 | 5 | 7 | 9 | 11 | 13 | 21 | 64 | 68 | 82..=88);
+    let read = matches!(kind, 2 | 5 | 7 | 9 | 11 | 13 | 21 | 64 | 68 | 82..=88 | 139);
     Ok((key, read))
 }
 
@@ -349,6 +413,7 @@ impl TemporalStoreTable {
             responses,
             topology_version: reply.topology_version,
             acknowledged_count: None,
+            aggregate_values: Vec::new(),
         })
     }
 
@@ -1583,5 +1648,32 @@ mod tests {
         duplicate.extend_from_slice(&command);
         assert!(protobuf_command_key(&duplicate).is_err());
         assert!(protobuf_command_key(&command[..1]).is_err());
+    }
+
+    /// A window reducer rollup (69) and removal (75) carry their key at field 1 like their neighbours, and both
+    /// are writes. Neither was routable before: the allowed range skipped exactly those two numbers.
+    #[test]
+    fn a_window_reducer_rollup_and_remove_route_by_their_key_as_writes() {
+        let rollup = v1::Command {
+            kind: Some(v1::command::Kind::WindowReduceRollup(v1::WindowReduceRollup {
+                key: "cells:rollup".to_string(),
+                older_than_ms: 60_000,
+                bucket_ms: 1_000,
+                ..Default::default()
+            })),
+        }
+        .encode_to_vec();
+        assert_eq!(protobuf_command_key(&rollup).unwrap(), ("cells:rollup", false));
+
+        let remove = v1::Command {
+            kind: Some(v1::command::Kind::WindowReduceRemove(v1::WindowReduceRemove {
+                key: "cells:remove".to_string(),
+                start_ms: Some(1),
+                end_ms: Some(2),
+                ..Default::default()
+            })),
+        }
+        .encode_to_vec();
+        assert_eq!(protobuf_command_key(&remove).unwrap(), ("cells:remove", false));
     }
 }

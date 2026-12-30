@@ -4,9 +4,7 @@
 //! The index-log retain floor never passes the durable frontier.
 //!
 //! WHY THIS EXISTS. Under the shipped default, the served-index delta record is NOT fsync'd on any
-//! production path: both callers compute `!raft_applying() && !wal_single_barrier()`, and
-//! `wal_single_barrier()` is `!wal_legacy_recovery()`, which reads an environment flag that is off
-//! by default. So every single-node write leaves an unsynced delta tail, and what makes that safe is
+//! production path: the callers pass a literal `false`. So every single-node write leaves an unsynced delta tail, and what makes that safe is
 //! that the WAL barrier has already committed and a lost tail is rebuilt by replay.
 //!
 //! That safety has a second half: the collector must not truncate such a tail. `append_delta`'s doc

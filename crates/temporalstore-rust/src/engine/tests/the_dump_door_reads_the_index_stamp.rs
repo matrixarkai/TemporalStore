@@ -314,7 +314,7 @@ fn the_base_index_door_refuses_a_stale_stamp() {
     let (_dir, engine) = engine_over_a_planted_base_index(stale);
     crate::engine::persistence::reset_index_load_path_counts();
     let loaded = engine
-        .load_index_checked(SHARD, false)
+        .load_index_base(SHARD, false)
         .expect("a refusal is Ok(None), not Err");
     let (accepted, absent, undecodable) = crate::engine::persistence::index_load_path_counts();
     println!(
@@ -335,7 +335,7 @@ fn the_base_index_door_refuses_a_stale_stamp() {
 fn the_base_index_door_accepts_the_same_image_at_the_current_stamp() {
     let (_dir, engine) = engine_over_a_planted_base_index(SHARD_INDEX_FORMAT_VERSION);
     let loaded = engine
-        .load_index_checked(SHARD, false)
+        .load_index_base(SHARD, false)
         .expect("the load must not error");
     let state = loaded.expect(
         "the same image at the CURRENT stamp was refused, so arm 1 proves nothing about the stamp",

@@ -70,7 +70,7 @@ COMMAND_WIRE_FLOOR = 10
 # FEAST_CONFORMANCE_REQUIRED=1 turns a skip into a failure for the one caller
 # that knows a node should be reachable. The floor is a count a real run
 # produced, not a guess.
-CONFORMANCE_FLOOR_WHEN_REQUIRED = 5
+CONFORMANCE_FLOOR_WHEN_REQUIRED = 6
 
 
 def _conformance_required() -> bool:

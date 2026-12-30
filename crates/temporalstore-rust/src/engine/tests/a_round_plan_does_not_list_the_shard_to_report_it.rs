@@ -52,9 +52,16 @@ fn whole_shard_listings() -> u64 {
 
 /// A round that only plans: every stage that acts is off and the dump is held back, so nothing
 /// but the round's plan can ask about the shard's live blocks.
+///
+/// `dry_run: true` IS LOAD-BEARING HERE, not cosmetic. `run_storage_manager_cycle` calls
+/// `apply_storage_lifecycle` unconditionally -- dump and warmup are charged to the WAL-reclaim
+/// stage and are not gated by any of the `enable_*` flags below -- unless `dry_run` suppresses it.
+/// Without this, that second call takes its own detailed, summary-requesting plan, which lists the
+/// shard exactly once despite every `enable_*` flag here reading false.
 fn planning_round() -> StorageManagerCycleRequest {
     StorageManagerCycleRequest {
         shard_id: 1,
+        dry_run: true,
         enable_wal_reclaim: false,
         enable_expire: false,
         enable_evict: false,

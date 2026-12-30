@@ -20,7 +20,13 @@ fn open(dir: &std::path::Path) -> TemporalEngine {
         dir.join("blocks"),
         dir.join("indexes"),
     );
-    let response = engine.load_shard_with(crate::control::LoadShardRequest {
+    let response = engine.load_shard_with(load_request());
+    assert!(response.status.ok, "load shard 1: {:?}", response.status);
+    engine
+}
+
+fn load_request() -> crate::control::LoadShardRequest {
+    crate::control::LoadShardRequest {
         shard_id: 1,
         table_name: "recorded-frontier".to_string(),
         shard_uri: "local://recorded-frontier/1".to_string(),
@@ -29,9 +35,7 @@ fn open(dir: &std::path::Path) -> TemporalEngine {
         readonly: false,
         load_version: 1,
         local_node_id: Some(1),
-    });
-    assert!(response.status.ok, "load shard 1: {:?}", response.status);
-    engine
+    }
 }
 
 fn set(engine: &TemporalEngine, key: &str, value: &[u8]) {
@@ -518,6 +522,8 @@ fn a_completing_dump_encodes_no_image_and_an_export_still_does() {
         "the dump reported no capture phase: {phases:?}",
     );
     assert!(durable(&engine).is_some(), "the completing dump recorded no frontier");
+    let dumps = crate::engine::bucket_dump_io::bucket_dump_manifest_dir(&engine.index_dir, 1);
+    assert!(!dumps.exists() || std::fs::read_dir(dumps).unwrap().next().is_none());
     drop(engine);
     let reopened = open(dir.path());
     for item in 0..16 {
@@ -648,6 +654,169 @@ fn a_write_between_a_dumps_capture_and_its_clear_survives_a_trim_and_a_reload() 
     assert_eq!(lost, 0, "a write between a dump's capture and its clear was lost after a trim and a reload");
 }
 
+
+#[test]
+fn same_segment_engine_frontier_survives_late_writes_and_reopen() {
+    use crate::engine::bucket_dump_manifest_methods::BEFORE_DUMP_DIRTY_COMPLETION;
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    set(&engine, "same-segment-padding", b"padding");
+    dump_everything(&engine, true);
+    assert!(durable(&engine).is_some());
+    let key = "same-segment-covered";
+    let bucket = engine.routing_bucket_for_key(1, key);
+    let peer = (0..1024)
+        .map(|i| format!("same-segment-peer-{i}"))
+        .find(|key| engine.routing_bucket_for_key(1, key) != bucket)
+        .unwrap();
+    let peer_bucket = engine.routing_bucket_for_key(1, &peer);
+    set(&engine, key, b"captured");
+    let writer = engine.clone();
+    let later_peer = peer.clone();
+    BEFORE_DUMP_DIRTY_COMPLETION.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(move || {
+            let bucket_record = writer.index_log_store.latest_noted_bucket_record(1, bucket)
+                .expect("the bucket record must be durable before dirty completion");
+            assert_eq!(writer.index_log_store.last_sequence_unflushed(1), bucket_record + 1,
+                "the frontier must follow the bucket record before dirty completion");
+            set(&writer, key, b"late");
+            set(&writer, &later_peer, b"peer");
+        }));
+    });
+    let before = TemporalEngine::same_segment_dump_hits_for_sample();
+    let manifest = engine.create_bucket_dump_manifest_and_clear(1, vec![bucket], true).unwrap();
+    assert_eq!(TemporalEngine::same_segment_dump_hits_for_sample(), before + 1);
+    let (wal, index) = durable(&engine).expect("combined frontier");
+    assert!(wal <= manifest.wal_sequence);
+    assert!(index <= manifest.index_log_sequence);
+    engine.wal_store.flush(1).unwrap();
+    let dirty = engine.shards.with_state(1, |state| {
+        let shard = state.unwrap();
+        (shard.dirty_objects.has_bucket(bucket),
+            shard.dirty_objects.has_bucket(peer_bucket))
+    });
+    assert_eq!(dirty, (true, true));
+
+    let plan = engine.storage_wal_reclaim_plan_for_round(1, Vec::new(), Vec::new());
+    let _ = engine.apply_storage_wal_reclaim(plan);
+    drop(engine);
+    let reopened = open(dir.path());
+    assert_eq!(read_back(&reopened, key), Some(b"late".to_vec()));
+    assert_eq!(read_back(&reopened, &peer), Some(b"peer".to_vec()));
+}
+
+#[test]
+fn same_segment_engine_frontier_preserves_an_unselected_dirty_buckets_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    set(&engine, "single-sync-peer-padding", b"padding");
+    dump_everything(&engine, true);
+
+    let target = "single-sync-peer-target";
+    let bucket = engine.routing_bucket_for_key(1, target);
+    let peer = (0..1024)
+        .map(|i| format!("single-sync-unselected-{i}"))
+        .find(|key| engine.routing_bucket_for_key(1, key) != bucket)
+        .unwrap();
+    let peer_bucket = engine.routing_bucket_for_key(1, &peer);
+    set(&engine, &peer, b"peer");
+    set(&engine, target, b"target");
+    let claim = engine.shards.with_state(1, |state| {
+        let node = state.unwrap().bucket_index.bucket_map.get(&peer_bucket).unwrap();
+        (node.first_dirty_wal_sequence, node.first_dirty_index_log_sequence)
+    });
+    assert!(claim.0 > 1, "peer must have a known claim");
+    let previous_peer_record = engine.index_log_store.latest_noted_bucket_record(1, peer_bucket);
+
+    let before = TemporalEngine::same_segment_dump_hits_for_sample();
+    let manifest = engine.create_bucket_dump_manifest_and_clear(1, [bucket], true).unwrap();
+    assert_eq!(TemporalEngine::same_segment_dump_hits_for_sample(), before + 1);
+    let (wal, index) = durable(&engine).expect("a scoped dump must record its frontier");
+    assert!(wal < claim.0 && wal <= manifest.wal_sequence);
+    assert!(claim.1 == 0 || index < claim.1);
+    assert_eq!(engine.index_log_store.latest_noted_bucket_record(1, peer_bucket), previous_peer_record);
+    assert!(engine.shards.with_state(1, |state| {
+        state.unwrap().dirty_objects.has_bucket(peer_bucket)
+    }));
+
+    engine.wal_store.flush(1).unwrap();
+    let plan = engine.storage_wal_reclaim_plan_for_round(1, Vec::new(), Vec::new());
+    let _ = engine.apply_storage_wal_reclaim(plan);
+    drop(engine);
+    let reopened = open(dir.path());
+    assert_eq!(read_back(&reopened, &peer), Some(b"peer".to_vec()));
+    assert_eq!(read_back(&reopened, target), Some(b"target".to_vec()));
+}
+
+#[test]
+fn an_unknown_peer_claim_leaves_the_combined_frontier_unpublished() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    set(&engine, "unknown-peer-padding", b"padding");
+    dump_everything(&engine, true);
+    let previous_frontier = durable(&engine).expect("earlier dump established a frontier");
+
+    let key = "unknown-peer-target";
+    let bucket = engine.routing_bucket_for_key(1, key);
+    let peer = (0..1024)
+        .map(|i| format!("unknown-peer-{i}"))
+        .find(|key| engine.routing_bucket_for_key(1, key) != bucket)
+        .unwrap();
+    let peer_bucket = engine.routing_bucket_for_key(1, &peer);
+    set(&engine, &peer, b"peer");
+    set(&engine, key, b"target");
+    engine.shards.with_state_mut(1, |state| {
+        let shard = state.unwrap();
+        let mut node = shard.bucket_index.bucket_map.get_mut(&peer_bucket).unwrap();
+        assert!(node.dirty());
+        node.first_dirty_wal_sequence = 0;
+    });
+
+    let before = TemporalEngine::same_segment_dump_hits_for_sample();
+    let before_record = engine.index_log_store.latest_noted_bucket_record(1, bucket);
+    engine.create_bucket_dump_manifest_and_clear(1, [bucket], true).unwrap();
+    assert_eq!(TemporalEngine::same_segment_dump_hits_for_sample(), before);
+    assert_eq!(durable(&engine), Some(previous_frontier));
+    assert!(engine.index_log_store.latest_noted_bucket_record(1, bucket) > before_record);
+    assert!(engine.shards.with_state(1, |state| state.unwrap().dirty_objects.has_bucket(peer_bucket)));
+}
+
+#[test]
+fn same_segment_engine_dump_uses_regular_path_when_batch_will_not_fit() {
+    use crate::index_log::set_index_log_segment_bytes_for_test;
+
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            set_index_log_segment_bytes_for_test(None);
+            TemporalEngine::set_same_segment_dump_for_sample(false);
+        }
+    }
+    let _reset = Reset;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    set(&engine, "same-segment-refusal-padding", b"padding");
+    dump_everything(&engine, true);
+    let key = "same-segment-refused-batch";
+    let bucket = engine.routing_bucket_for_key(1, key);
+    set(&engine, key, b"complete");
+    set_index_log_segment_bytes_for_test(Some(1));
+    let before = TemporalEngine::same_segment_dump_hits_for_sample();
+    TemporalEngine::set_same_segment_dump_for_sample(true);
+    let manifest = engine.create_bucket_dump_manifest_and_clear(1, [bucket], true).unwrap();
+    assert_eq!(TemporalEngine::same_segment_dump_hits_for_sample(), before);
+    let (wal, index) = durable(&engine).expect("regular append publishes the frontier");
+    assert!(wal <= manifest.wal_sequence);
+    assert!(index <= manifest.index_log_sequence);
+    assert!(engine.index_log_store.latest_noted_bucket_record(1, bucket).is_some());
+    assert!(engine.shards.with_state(1, |state| {
+        !state.unwrap().dirty_objects.has_bucket(bucket)
+    }));
+    engine.wal_store.flush(1).unwrap();
+    drop(engine);
+    assert_eq!(read_back(&open(dir.path()), key), Some(b"complete".to_vec()));
+}
 
 fn open_log_carried(dir: &std::path::Path) -> TemporalEngine {
     let engine = open(dir);
@@ -969,4 +1138,93 @@ fn under_synchronous_acknowledgement_a_dump_syncs_nothing_in_the_log() {
         "the plant synced nothing, so this test cannot see the dump's log sync");
     assert_eq!(log_syncs_during_a_dump(false), 0,
         "a dump synced the log although every write it captured was already durable");
+}
+
+#[test]
+fn an_index_bound_physical_dump_recovers_after_reopen() {
+    let _placement = crate::engine::value_once_in_test(false);
+    for unreadable_base in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let engine = open(root.path());
+        for row in 0..16 {
+            set(&engine, &format!("bound-index-dump-{row}"), &[0x56; 64]);
+        }
+        engine.enable_bound_dumps_for_test(1);
+        let (minimum, expected_phase) = if unreadable_base {
+            (0, "join_slab_data_sync_for_index_cut")
+        } else {
+            (u64::MAX, "slab_data_sync_for_index_cut")
+        };
+        TemporalEngine::with_overlapping_block_sync_for_test(minimum, || dump_everything(&engine, true));
+        let phases = crate::engine::bucket_dump_manifest_methods::take_last_dump_phases();
+        assert!(phases.iter().any(|(phase, _)| phase == expected_phase), "{phases:?}");
+        let mut recorded = Vec::new();
+        engine.index_log_store.for_each_bucket_dump_record(1, |record| {
+            recorded.push(record.durable_slab_cut);
+        }).unwrap();
+        assert!(recorded.iter().any(Option::is_some), "fixture must exercise the index-bound write");
+        let base = engine.index_path(1);
+        assert!(!base.exists(), "a completing dump must leave the base absent");
+        drop(engine);
+        if unreadable_base {
+            std::fs::write(base, b"invalid index fixture").unwrap();
+        }
+
+        let reopened = open(root.path());
+        for row in 0..16 {
+            assert_eq!(
+                get(&reopened, &format!("bound-index-dump-{row}")),
+                Some(vec![0x56; 64]),
+                "unreadable_base={unreadable_base}",
+            );
+        }
+        if !unreadable_base {
+            drop(reopened);
+            let index_dir = root.path().join("indexes");
+            let stamp_path = crate::engine::routing_range_stamp::routing_range_stamp_path(&index_dir, 1);
+            let legacy = crate::shared_store::encode_routing_range_stamp(
+                &crate::engine::routing_range_stamp::RoutingRangeStamp {
+                    start_routing_bucket: 0,
+                    end_routing_bucket: 1023,
+                },
+            ).unwrap();
+            std::fs::write(stamp_path, legacy).unwrap();
+            let engine = TemporalEngine::with_local_dirs(
+                16 << 20, root.path().join("cache"), root.path().join("blocks"), index_dir,
+            );
+            let response = engine.load_shard_with(load_request());
+            assert_eq!(response.status.code, "index_dump_format", "{response:?}");
+        }
+    }
+}
+
+
+#[test]
+fn an_index_bound_dump_checkpoints_the_cursor_when_the_combined_write_declines() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TemporalEngine::set_same_segment_dump_for_sample(true);
+        }
+    }
+    let _reset = Reset;
+    let _placement = crate::engine::value_once_in_test(false);
+    let root = tempfile::tempdir().unwrap();
+    let engine = open(root.path());
+    engine.enable_bound_dumps_for_test(1);
+    set(&engine, "bound-fallback", b"checkpoint the cursor");
+    let (_, staged_offset) = engine.block_store.owned_slab_position_for_test(1).unwrap();
+    assert!(engine.block_store.durable_owned_cursor_for_test(1) < staged_offset);
+    TemporalEngine::set_same_segment_dump_for_sample(false);
+    dump_everything(&engine, true);
+
+    assert_eq!(engine.block_store.durable_owned_cursor_for_test(1), staged_offset);
+    let mut records = 0;
+    engine.index_log_store.for_each_bucket_dump_record(1, |record| {
+        assert!(record.durable_slab_cut.is_none());
+        records += 1;
+    }).unwrap();
+    assert!(records > 0);
+    drop(engine);
+    assert_eq!(get(&open(root.path()), "bound-fallback"), Some(b"checkpoint the cursor".to_vec()));
 }
