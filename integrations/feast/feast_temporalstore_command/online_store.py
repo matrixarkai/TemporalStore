@@ -1232,9 +1232,8 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                 event_timestamp = timestamp_cache.get(ts_bytes)
             if event_timestamp is None:
                 event_timestamp = Timestamp.FromString(ts_bytes).ToDatetime()
-                if timestamp_cache is not None:
-                    timestamp_cache[0] = bytes(ts_bytes)
-                    timestamp_cache[1] = event_timestamp
+                if timestamp_cache is not None and type(ts_bytes) is bytes and len(timestamp_cache) < 64:
+                    timestamp_cache[ts_bytes] = event_timestamp
 
         if event_timestamp is None and not any(decoded):
             return None, None
