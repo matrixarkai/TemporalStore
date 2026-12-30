@@ -317,8 +317,11 @@ fn redump_every_bucket(engine: &TemporalEngine) -> Vec<(u32, u64, u64)> {
 /// What the collector does once the ledger lets it: the WAL is reclaimed, then the index log is cut
 /// to the oldest of the new records. Returns the WAL records removed.
 fn reclaim_and_collect(engine: &TemporalEngine, done: &[(u32, u64, u64)]) -> usize {
-    // The periodic meta refresh keeps the shard's meta record above what is collected.
-    engine.index_log_store.refresh_meta(SHARD).unwrap();
+    // A queued refresh cannot release a physical namespace pin. Persist
+    // the existing frontier unchanged above the records we force out.
+    let (wal, index) = engine.index_log_store.dumped_wal_sequence(SHARD).unwrap().unwrap();
+    let refreshed = engine.index_log_store.set_dumped_wal_sequence(SHARD, wal, index).unwrap();
+    assert!(done.iter().all(|(_, _, new)| *new < refreshed));
     assert!(
         engine.index_log_store.dumped_wal_sequence(SHARD).unwrap().is_some(),
         "CONTROL: the dump recorded no frontier, so nothing could be trimmed"

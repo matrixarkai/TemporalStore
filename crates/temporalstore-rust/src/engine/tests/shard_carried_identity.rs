@@ -506,10 +506,12 @@ const OWNER_RETIREMENT: &str = concat!(
 
 const OWNER_REPLACEMENT: &str = concat!(
     "letreplacement=Arc::new(ShardStateOwner{",
+    "piece_scan:Mutex::new(PieceScan::default()),",
     "value:diagnostics::StateLock::new(Some(state)),",
     "fast_read_recency:Mutex::new(BTreeMap::new()),",
-    "metrics_reap_after:Mutex::new(None),",
+    "metrics_reap_after:Mutex::default(),",
     "evict_sampler:Mutex::new(Default::default()),",
+    "prepare_refresh:Mutex::new(None),",
     "});",
 );
 
@@ -685,11 +687,13 @@ fn the_only_production_site_that_installs_a_shard_stamps_the_id_it_inserts_under
         Err("registry must publish the replacement at the same shard ID on both paths"),
     );
     for changed in [
+        registry.replacen("piece_scan:Mutex::new(PieceScan::default()),", "piece_scan:peer_scan.clone(),", 1),
+        registry.replacen("prepare_refresh:Mutex::new(None),", "prepare_refresh:peer_refresh.clone(),", 1),
         registry.replacen("Some(state)", "Some(other_state)", 1),
         registry.replacen("Some(state)", "None", 1),
         registry.replacen("Mutex::new(BTreeMap::new())", "peer_recency.clone()", 1),
-        registry.replacen("metrics_reap_after:Mutex::new(None),", "metrics_reap_after:Mutex::new(Some(4)),", 1),
-        registry.replacen("metrics_reap_after:Mutex::new(None),", "metrics_reap_after:peer_cursor.clone(),", 1),
+        registry.replacen("metrics_reap_after:Mutex::default(),", "metrics_reap_after:Mutex::new(Some(4)),", 1),
+        registry.replacen("metrics_reap_after:Mutex::default(),", "metrics_reap_after:peer_cursor.clone(),", 1),
         registry.replacen(OWNER_REPLACEMENT, "letreplacement=Arc::new(RwLock::new(Some(state)));", 1),
         format!("{}{}", registry.replacen(OWNER_REPLACEMENT, "", 1), OWNER_REPLACEMENT),
         format!("{}{}", OWNER_REPLACEMENT, registry),

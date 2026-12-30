@@ -229,7 +229,10 @@ fn chosen_prefix_cleanup_does_not_clear_a_readded_wal_suffix_owner() {
     exact_index_predecessor(&reopened);
     let cycle = reopened.run_storage_manager_cycle(StorageManagerCycleRequest {
         shard_id: 1, enable_prepare: false, enable_wal_reclaim: true,
-        enable_evict: false, enable_expire: false, enable_block_reclaim: true,
+        enable_evict: false, enable_expire: false,
+        // Keep the prefix for the explicit reclaim below. Otherwise this
+        // very cycle can already collect it after publishing the Dump.
+        enable_block_reclaim: false,
         enable_block_compaction: false, enable_index_gc: false,
         min_undumped_wal_records: 0, min_undumped_wal_bytes: 0,
         max_dump_buckets_per_round: 0,
@@ -249,6 +252,7 @@ fn chosen_prefix_cleanup_does_not_clear_a_readded_wal_suffix_owner() {
     assert!(recorded_suffix, "durable bucket coverage must include the replayed suffix");
     // Local dumps publish bucket records. Exercise the reclaim planner directly
     // after checking those records rather than using the page collector's gate.
+    assert!(!cycle.wal_reclaim_report.as_ref().unwrap().applied);
     let plan = reopened.storage_wal_reclaim_plan(1, [], []);
     let reclaimed = reopened.apply_storage_wal_reclaim(plan);
     assert!(reclaimed.applied, "a refusal is not a passing reclaim control: {reclaimed:?}");

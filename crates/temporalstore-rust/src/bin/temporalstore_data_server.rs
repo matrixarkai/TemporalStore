@@ -5094,7 +5094,7 @@ mod tests {
             let rt = Arc::new(tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1).enable_all().build().unwrap());
             let store = Arc::new(FileObjectStore::new(dir.path().join("objects")));
-            let shared = Arc::new(SharedStoreReplicator::new("two-hop", store).with_wal_append_mode(mode));
+            let shared = Arc::new(SharedStoreReplicator::new("two-hop", store.clone()).with_wal_append_mode(mode));
             let replicator = Some(Arc::clone(&shared));
             let source = test_engine(dir.path(), "source");
             source.load_shard(1);
@@ -5125,6 +5125,17 @@ mod tests {
             apply(&receiver, 4);
             assert_eq!(receiver.write_ahead_log_store().stats(1).last_sequence, 1);
             let fetches = receiver.block_store().stats().shared_slab_fetches;
+            // A corrupt lazy dependency cannot authorize a new checkpoint or
+            // consume the tail. Repairing the source must permit a fresh capture.
+            let first = rt.block_on(shared.newest_checkpoint(1)).unwrap().unwrap();
+            let slab = store.object_path(&first.block_slabs[0].key).unwrap();
+            let original = std::fs::read(&slab).unwrap();
+            std::fs::write(&slab, b"corrupt checkpoint slab").unwrap();
+            assert!(rt.block_on(shared.publish_file_checkpoint(
+                1, &receiver, &receiver.block_store(), |_| panic!("tail before verified slab"),
+            )).is_err());
+            assert_eq!(rt.block_on(shared.newest_checkpoint(1)).unwrap().unwrap().checkpoint_id, first.checkpoint_id);
+            std::fs::write(&slab, original).unwrap();
             let second = rt.block_on(shared.publish_file_checkpoint(
                 1, &receiver, &receiver.block_store(), |local_frontier| {
                     assert_eq!(local_frontier, 1);
