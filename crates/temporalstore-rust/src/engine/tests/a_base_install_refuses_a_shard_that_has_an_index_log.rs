@@ -28,12 +28,11 @@ const SHARD: u64 = 1;
 const KEYS: usize = 16;
 
 fn engine_in(root: &std::path::Path, cache: &str, indexes: &str) -> TemporalEngine {
-    // Every engine of one test shares the block directory, so a base built by one engine names
-    // slabs another can read.
+    // Every Index owns its matching physical namespace.
     TemporalEngine::with_local_dirs(
         16 * 1024 * 1024,
         root.join(cache),
-        root.join("blocks"),
+        root.join(format!("{indexes}-blocks")),
         root.join(indexes),
     )
 }
@@ -130,7 +129,7 @@ fn old_life(root: &std::path::Path) -> OldLife {
 }
 
 /// An index built elsewhere: every key holds 'z', and one more key only this base has. Its values are
-/// in the shared block directory, none of them in a write-ahead log.
+/// in the source block directory, none of them in a write-ahead log.
 fn foreign_base(root: &std::path::Path) -> (Vec<u8>, crate::engine::routing_range_stamp::RoutingRangeStamp) {
     let source = engine_in(root, "src-cache", "src-indexes");
     assert!(load(&source).status.ok);
@@ -144,6 +143,22 @@ fn foreign_base(root: &std::path::Path) -> (Vec<u8>, crate::engine::routing_rang
     let bytes = source.export_index_bytes(SHARD).unwrap();
     let (start_routing_bucket, end_routing_bucket) = source.shard_routing_range(SHARD);
     (bytes, crate::engine::routing_range_stamp::RoutingRangeStamp { start_routing_bucket, end_routing_bucket })
+}
+
+/// Transfer the same physical bytes instead of pairing foreign anchors with
+/// an empty Index. Keep them present in the old life too, so the negative
+/// control can fail only because of the replay history.
+fn transfer(root: &std::path::Path, target: &TemporalEngine, install: impl FnOnce()) {
+    let source = engine_in(root, "src-cache", "src-indexes");
+    assert!(load(&source).status.ok);
+    target.with_pristine_snapshot_destination(SHARD, || {
+        for id in source.block_store.slab_ids().unwrap() {
+            let (bytes, owner) = source.block_store.read_slab_for_transfer(id).unwrap();
+            target.block_store.install_transferred_slab(id, &bytes, owner).unwrap();
+        }
+        install();
+        Ok(())
+    }).unwrap();
 }
 
 /// A range that is not the one the shard holds, so a stamp that was written shows.
@@ -199,7 +214,7 @@ fn an_install_on_a_shard_with_no_index_log_installs_and_every_key_reads_back() {
         "CONTROL: the destination already holds an index log"
     );
     assert_eq!(on_disk(&destination).0, None, "CONTROL: the destination already holds a base");
-    destination.install_index_bytes_in_empty_wal(SHARD, &bytes, range).unwrap();
+    transfer(root.path(), &destination, || destination.install_index_bytes_in_empty_wal(SHARD, &bytes, range).unwrap());
     assert!(on_disk(&destination).0.is_some(), "the install wrote no base");
     assert!(load(&destination).status.ok);
     for item in 0..KEYS {
@@ -251,11 +266,12 @@ fn the_entries_that_rebase_or_ship_a_log_tail_refuse_an_index_log_and_append_not
 fn a_foreign_base_over_an_old_life(plant: bool) -> (usize, usize, bool, usize, bool) {
     let root = tempfile::tempdir().unwrap();
     let (foreign, range) = foreign_base(root.path());
+    transfer(root.path(), &engine_in(root.path(), "cache", "indexes"), || {});
     let life = old_life(root.path());
 
     // CONTROL: the same base on a shard with no index log reads 'z' for every key.
     let clean = engine_in(root.path(), "clean-cache", "clean-indexes");
-    clean.install_index_bytes_in_empty_wal(SHARD, &foreign, range).unwrap();
+    transfer(root.path(), &clean, || clean.install_index_bytes_in_empty_wal(SHARD, &foreign, range).unwrap());
     assert!(load(&clean).status.ok);
     for item in 0..KEYS {
         assert_eq!(get(&clean, &key(item)), Some(vec![b'z'; 48]), "CONTROL: {} on a clean shard", key(item));
@@ -323,6 +339,7 @@ fn an_older_base_installed_over_an_old_index_log_corrupts_the_load_without_the_g
 fn a_base_built_elsewhere_over_the_same_old_index_log_is_refused_with_the_guard_and_the_log_is_untouched() {
     let root = tempfile::tempdir().unwrap();
     let (foreign, range) = foreign_base(root.path());
+    transfer(root.path(), &engine_in(root.path(), "cache", "indexes"), || {});
     let life = old_life(root.path());
     let destination = engine_in(root.path(), "cache", "indexes");
     let before = on_disk(&destination);

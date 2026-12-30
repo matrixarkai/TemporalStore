@@ -69,6 +69,7 @@ tests=(
   engine::bucket_dump_manifest_methods::selected_dump_record_capture::tests::completing_one_dirty_string_verifies_one_frame_and_reopens_all_clean_values
   engine::bucket_dump_manifest_methods::selected_dump_record_capture::tests::completing_a_dirty_string_refuses_a_tampered_frame_before_clearing_and_retries
   engine::bucket_dump_manifest_methods::selected_dump_record_capture::tests::selected_string_completion_keeps_an_unselected_physical_owner_live
+  engine::bucket_dump_manifest_methods::selected_dump_record_capture::tests::selected_string_completion_reads_parent_metadata_without_copying_its_image
   engine::bucket_dump_manifest_methods::selected_dump_record_capture::tests::selected_string_completion_does_not_clear_a_later_same_owner_write
   engine::bucket_dump_manifest_methods::selected_dump_record_capture::tests::selected_wal_rows_match_the_scoped_verifier_and_keep_sources_after_owner_drop
   engine::bucket_dump_manifest_methods::selected_dump_record_capture::tests::dense_selected_wal_verification_reuses_the_open_extent_and_still_refuses_tampering
@@ -87,7 +88,7 @@ tests=(
   engine::bucket_dump_manifest_methods::wal_inventory_tests::a_completing_dump_reuses_its_verified_whole_image_floor
   engine::bucket_dump_manifest_methods::wal_inventory_tests::an_unproved_physical_dump_keeps_its_image_floor_scan
 )
-[[ ${#tests[@]} -eq 80 ]]
+[[ ${#tests[@]} -eq 81 ]]
 cargo test --locked -r -p temporalstore-rust --features alloc-probe --lib \
   -- --list --color never 2>&1 | tee "$out/list.log"
 for test in "${tests[@]}"; do
