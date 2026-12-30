@@ -1,0 +1,7 @@
+{
+  "name": "ranking",
+  "kind": "ranking",
+  "window_seconds": 60,
+  "top_k": 3,
+  "score": "wilson"
+}

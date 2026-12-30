@@ -21,16 +21,18 @@ use temporalstore_rust::types::{
 use tonic::{Request, Response, Status as RpcStatus, Streaming, transport::{server::TcpIncoming, Server}};
 
 use super::{
-    is_raft_read_command, BatchExecuteRequest, CommandResponse, DataNodeRuntime,
+    is_raft_read_command, BatchExecuteRequest, Command, CommandResponse, DataNodeRuntime,
     DataRaftReadMode, ExecuteRequest, ExecuteResponse, ServerRaftGroups, ServerRaftState, Status,
+    StringSetConditionalBatchItem,
 };
 
 const MAX_MESSAGE_BYTES: usize = 40 * 1024 * 1024;
 const TRANSPORT_WORKERS: usize = 2;
 
-struct DataNodeExecutor {
-    runtime: DataNodeRuntime,
-    raft: Option<Arc<ServerRaftGroups>>,
+#[derive(Clone)]
+pub(super) struct DataNodeExecutor {
+    pub(super) runtime: DataNodeRuntime,
+    pub(super) raft: Option<Arc<ServerRaftGroups>>,
 }
 
 type Replies<T> = Pin<Box<dyn Stream<Item = Result<T, RpcStatus>> + Send>>;
@@ -141,9 +143,10 @@ pub(super) fn execute_raft_sdk_command(
             },
         };
     }
+    let increment = matches!(&request.command, super::Command::TemporalAggregateIncr { .. });
     match raft.runtime.propose_with_admission(request.command) {
         Ok(response) => ExecuteResponse {
-            status: Status::ok(),
+            status: super::raft_write_status(increment, &response),
             response,
         },
         Err(error) => {
@@ -231,6 +234,29 @@ impl TemporalStoreSdkExecutor for DataNodeExecutor {
                 }),
             None => write(),
         }
+    }
+
+    fn batch_hash_bitmap_projection_sdk(
+        &self,
+        request: temporalstore_rust::types::BatchHashMultiGetRequest,
+        load_version: Option<u64>,
+    ) -> Result<Vec<u8>, tonic::Status> {
+        if self.raft.is_some() {
+            return Err(tonic::Status::unimplemented("bitmap projection requires a local read"));
+        }
+        let shard_id = request.shard_id;
+        let read = || self.runtime.batch_hash_multi_get_bitmap_protobuf(request);
+        Ok(match load_version {
+            Some(version) => self.runtime.with_load_version(shard_id, version, read)
+                .unwrap_or_else(|status| temporalstore_rust::hash_lane_wire::encode_get_response(
+                    &temporalstore_rust::types::BatchHashMultiGetResponse {
+                        status,
+                        rows: Vec::new(),
+                        errors: Vec::new(),
+                    },
+                )),
+            None => read(),
+        })
     }
 
     fn execute_checked_sdk(&self, request: ExecuteRequest, load_version: u64) -> ExecuteResponse {
@@ -351,16 +377,86 @@ impl TemporalStoreSdkExecutor for DataNodeExecutor {
             };
         }
 
-        let responses: Vec<_> = request
+        // ONE PROPOSAL FOR THE WHOLE BATCH, when every command in it is something the engine
+        // can apply as a single packed write (today: StringSetConditional only) AND the batch's
+        // total value bytes stay small. Packing N items into one Command::StringSetConditionalBatch
+        // means ONE Raft log entry, so N writes pay the leader-propose/engine-WAL fsync pair ONCE
+        // instead of N times -- the same win a thread-per-command fan-out was tried for, but with
+        // no new threads and no new concurrency to reason about: this is still exactly one
+        // synchronous call.
+        //
+        // THE SIZE CAP IS LOAD-BEARING, not a nicety. Measured end to end: batching 16 small
+        // (~1 KB) items is a ~10x win (one fsync instead of sixteen), but batching 16 LARGE
+        // (~1 MiB) items -- turning 16 medium writes into one ~16 MiB write -- was measured
+        // SLOWER than the unbatched sequential loop, not faster, on this storage layer. The
+        // fsync-count theory that motivates batching does not explain that regression by
+        // itself; what's confirmed is that collapsing many medium writes into one giant write
+        // can cost more than it saves. BATCH_VALUE_BYTES_LIMIT keeps this path to the small-write
+        // case it was built and measured for (LMCache's per-key cache-ack/metadata writes), and
+        // anything bigger takes the unchanged, already-safe sequential path below.
+        const BATCH_VALUE_BYTES_LIMIT: usize = 256 * 1024;
+        if request.commands.len() > 1
+            && request
+                .commands
+                .iter()
+                .all(|command| matches!(command, Command::StringSetConditional { .. }))
+            && request
+                .commands
+                .iter()
+                .map(|command| match command {
+                    Command::StringSetConditional { value, .. } => value.len(),
+                    _ => 0,
+                })
+                .sum::<usize>()
+                <= BATCH_VALUE_BYTES_LIMIT
+        {
+            let items = request
+                .commands
+                .into_iter()
+                .map(|command| match command {
+                    Command::StringSetConditional {
+                        key,
+                        value,
+                        ttl_ms,
+                        condition,
+                        return_old,
+                        keep_ttl,
+                    } => StringSetConditionalBatchItem {
+                        key,
+                        value,
+                        ttl_ms,
+                        condition,
+                        return_old,
+                        keep_ttl,
+                    },
+                    _ => unreachable!("checked above: every command is StringSetConditional"),
+                })
+                .collect();
+            let response = execute_raft_sdk_command(
+                &raft,
+                ExecuteRequest {
+                    shard_id: request.shard_id,
+                    command: Command::StringSetConditionalBatch { items },
+                },
+            );
+            return match response.response {
+                CommandResponse::StringSetConditionalBatchResult { responses } => {
+                    BatchExecuteResponse { status: response.status, responses }
+                }
+                other => BatchExecuteResponse {
+                    status: response.status.clone(),
+                    responses: vec![ExecuteResponse { status: response.status, response: other }],
+                },
+            };
+        }
+
+        let responses: Vec<ExecuteResponse> = request
             .commands
             .into_iter()
             .map(|command| {
                 execute_raft_sdk_command(
                     &raft,
-                    ExecuteRequest {
-                        shard_id: request.shard_id,
-                        command,
-                    },
+                    ExecuteRequest { shard_id: request.shard_id, command },
                 )
             })
             .collect();

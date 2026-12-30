@@ -62,8 +62,8 @@ fn large_set_reference_tree_survives_index_flush_and_wal_restart() {
                 index.object_block_refs("set", "order"),
                 Some(BlockRefs::Large(_))
             ));
-            let bytes = rmp_serde::to_vec_named(index).unwrap();
-            let loaded: CoreIndex = rmp_serde::from_slice(&bytes).unwrap();
+            let bytes = crate::serde_pb::to_vec(index).unwrap();
+            let loaded: CoreIndex = crate::serde_pb::from_slice(&bytes).unwrap();
             assert_eq!(
                 loaded.object_block_refs("set", "order"),
                 index.object_block_refs("set", "order")

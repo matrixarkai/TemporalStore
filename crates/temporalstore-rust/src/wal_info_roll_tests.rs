@@ -30,6 +30,13 @@ fn sealed_records_define_the_tail_with_an_empty_or_missing_active_piece() {
             .unwrap();
         ids.push(id);
     }
+    // Appends seal the preceding piece before writing the next record. Seal the
+    // last record without appending so this fixture has a genuinely empty tail.
+    {
+        let writer = store.shard_writer(1);
+        let mut inner = writer.lock_inner_raw();
+        assert!(roll_before_append(&mut inner, 1).unwrap());
+    }
     assert_eq!(wal_segment_paths(dir.path(), 1).len(), 3);
     assert_eq!(store.info(1).unwrap().current_sequence, 2);
     drop(store);

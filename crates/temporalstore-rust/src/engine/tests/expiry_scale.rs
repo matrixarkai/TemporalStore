@@ -3284,7 +3284,7 @@ fn a_due_round_examines_its_cap_however_large_the_backlog_and_the_next_round_res
         now: u64,
         limit: usize,
         scan_budget: usize,
-    ) -> (usize, Vec<(String, u64)>) {
+    ) -> (usize, Vec<(std::sync::Arc<str>, u64)>) {
         let visits = std::cell::Cell::new(0usize);
         let selected = crate::engine::due_window(shard, now, limit, scan_budget, |_| {
             visits.set(visits.get() + 1);
@@ -3319,7 +3319,7 @@ fn a_due_round_examines_its_cap_however_large_the_backlog_and_the_next_round_res
             );
 
             // RESUME: remove what the round took; the next round starts at the following deadline.
-            let taken: Vec<String> = first.iter().map(|(key, _)| key.clone()).collect();
+            let taken: Vec<std::sync::Arc<str>> = first.iter().map(|(key, _)| key.clone()).collect();
             for key in &taken {
                 assert!(crate::engine::clear_expiry(shard, key));
             }

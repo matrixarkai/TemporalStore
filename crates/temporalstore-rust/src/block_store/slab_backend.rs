@@ -129,6 +129,25 @@ pub(crate) struct BlockStoreReadTally {
 }
 
 impl BlockStoreReadTally {
+    pub(super) fn read_exact_at(
+        &mut self,
+        file: &crate::served_storage::StorageFile,
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> io::Result<()> {
+        file.read_exact_at(buffer, offset)?;
+        self.bytes += buffer.len() as u64;
+        self.reads += 1;
+        Ok(())
+    }
+
+    pub(super) fn charge_record(&self, counters: &ReadCounters) {
+        if self.reads != 0 {
+            counters.reads.fetch_add(1, Ordering::Relaxed);
+            counters.bytes_read.fetch_add(self.bytes, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn start() -> Self {
         Self { bytes: 0, reads: 0 }
     }
@@ -178,6 +197,18 @@ pub(super) fn read_open_slab_range<'a>(
     let mut bytes = vec![0_u8; length as usize];
     file.read_exact_at(&mut bytes, offset)?;
     Ok(CountedSlabRead::of(bytes, tally))
+}
+
+pub(super) fn read_open_slab_range_buffered<'a>(
+    file: &crate::served_storage::StorageFile,
+    offset: u64,
+    length: u64,
+    tally: &'a mut BlockStoreReadTally,
+    buffer: &mut Vec<u8>,
+) -> io::Result<CountedSlabRead<'a>> {
+    buffer.resize(length as usize, 0);
+    file.read_exact_at(buffer, offset)?;
+    Ok(CountedSlabRead::of(std::mem::take(buffer), tally))
 }
 
 /// Bytes read off a block-store file, and the charge for having read them.

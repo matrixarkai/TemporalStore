@@ -10,23 +10,26 @@ from importlib.metadata import distribution
 
 
 _TIMESTAMP_CACHE_LIMIT = 128
+_SHARED_COLUMN_TIMESTAMP_LIMIT = 512
 
 
-def _format_feast_067_timestamp(seconds, nanos, timestamp, fallback):
+class _SharedColumnTimestampCache(dict):
+    __slots__ = ("limit",)
+
+
+def _format_feast_067_timestamp(seconds, nanos):
     if seconds == 0 and nanos == 0:
         return "1970-01-01T00:00:00Z"
-    instant = datetime.fromtimestamp(seconds, tz=timezone.utc)
-    if instant.year < 1000:
-        # Preserve the installed formatter's platform-dependent early-year padding.
-        return fallback(timestamp)
-    base = instant.isoformat()[:-6]
+    date = datetime.fromtimestamp(seconds, tz=timezone.utc)
+    # Preserve the platform's strftime padding for years below 1000.
+    base = date.isoformat()[:-6] if date.year >= 1000 else date.strftime("%Y-%m-%dT%H:%M:%S")
     if nanos == 0:
         return base + "Z"
     if nanos % 1_000_000 == 0:
-        return f"{base}.{nanos // 1_000_000:03d}Z"
+        return base + ".%03dZ" % (nanos // 1_000_000)
     if nanos % 1_000 == 0:
-        return f"{base}.{nanos // 1_000:06d}Z"
-    return f"{base}.{nanos:09d}Z"
+        return base + ".%06dZ" % (nanos // 1_000)
+    return base + ".%09dZ" % nanos
 
 
 @contextmanager
@@ -51,11 +54,11 @@ def cached_feast_timestamps():
         yield
         return
 
-    use_fast_formatter = (
+    active_cache = ContextVar("feast_timestamp_cache", default=None)
+    use_isoformat = (
         getattr(format_timestamp, "__module__", None) == feature_server_utils.__name__
         and distribution("feast").version == "0.67.0"
     )
-    active_cache = ContextVar("feast_timestamp_cache", default=None)
 
     def cached_timestamp(timestamp):
         cache = active_cache.get()
@@ -65,15 +68,32 @@ def cached_feast_timestamps():
         formatted = cache.get(key)
         if formatted is None:
             formatted = (
-                _format_feast_067_timestamp(*key, timestamp, format_timestamp)
-                if use_fast_formatter else format_timestamp(timestamp)
+                _format_feast_067_timestamp(*key) if use_isoformat else format_timestamp(timestamp)
             )
-            if len(cache) < _TIMESTAMP_CACHE_LIMIT:
+            if len(cache) < _TIMESTAMP_CACHE_LIMIT or (
+                type(cache) is _SharedColumnTimestampCache and len(cache) < cache.limit
+            ):
                 cache[key] = formatted
         return formatted
 
     def cached_conversion(response):
-        token = active_cache.set({})
+        cache = {}
+        if use_isoformat and len(response.results) > 1:
+            first = response.results[0].event_timestamps
+            second = response.results[1].event_timestamps
+            count = min(len(first), len(second), _SHARED_COLUMN_TIMESTAMP_LIMIT)
+            # Sample alignment before reserving more cache entries. Lookups
+            # still compare full timestamps, so sampling only affects capacity.
+            if (
+                count > _TIMESTAMP_CACHE_LIMIT
+                and first[0] != first[count - 1]
+                and first[0] == second[0]
+                and first[count // 2] == second[count // 2]
+                and first[count - 1] == second[count - 1]
+            ):
+                cache = _SharedColumnTimestampCache()
+                cache.limit = count
+        token = active_cache.set(cache)
         try:
             return convert(response)
         finally:

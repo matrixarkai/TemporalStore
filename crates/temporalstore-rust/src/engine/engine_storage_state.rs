@@ -264,6 +264,19 @@ pub(super) struct ReconstructedStringRow {
 pub(super) struct ExpiryByBucket {
     pub(super) range: (u32, u32),
     pub(super) entries: BTreeMap<(u32, u64, Arc<str>), ()>,
+    // A nonempty range with no count has exactly one deadline.
+    multiple: BTreeMap<u32, usize>,
+    // Materialize only for a shard with a cache budget. Store counts so
+    // removing the earliest deadline never needs a ledger scan.
+    budget_deadlines: std::sync::OnceLock<BTreeMap<u64, usize>>,
+    // A loaded cold bucket can outlive a partial batch or a failed WAL append.
+    pub(super) loaded_for_expiry: Option<u32>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static EXPIRY_SWEEP_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static EXPIRY_RANGE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl ExpiryByBucket {
@@ -277,14 +290,61 @@ impl ExpiryByBucket {
 
     pub(super) fn clear(&mut self) {
         self.entries.clear();
+        self.multiple.clear();
+        self.budget_deadlines.take();
+        self.loaded_for_expiry = None;
+    }
+
+    pub(super) fn rebuilt(range: (u32, u32), entries: BTreeMap<(u32, u64, Arc<str>), ()>) -> Self {
+        let mut multiple = BTreeMap::new();
+        let mut keys = entries.keys().peekable();
+        while let Some((bucket, _, _)) = keys.next() {
+            let mut count = 1;
+            while keys.peek().is_some_and(|next| next.0 == *bucket) {
+                keys.next();
+                count += 1;
+            }
+            if count > 1 {
+                multiple.insert(*bucket, count);
+            }
+        }
+        Self { range, entries, multiple, budget_deadlines: Default::default(), loaded_for_expiry: None }
     }
 
     pub(super) fn insert(&mut self, bucket: u32, deadline: u64, key: Arc<str>) {
-        self.entries.insert((bucket, deadline, key), ());
+        if self.entries.insert((bucket, deadline, key), ()).is_some() {
+            return;
+        }
+        if let Some(count) = self.multiple.get_mut(&bucket) {
+            *count += 1;
+        } else if self.bucket(bucket).nth(1).is_some() {
+            self.multiple.insert(bucket, 2);
+        }
     }
 
     pub(super) fn remove(&mut self, bucket: u32, deadline: u64, key: Arc<str>) -> bool {
-        self.entries.remove(&(bucket, deadline, key)).is_some()
+        if self.entries.remove(&(bucket, deadline, key)).is_none() {
+            return false;
+        }
+        if let Some(count) = self.multiple.get_mut(&bucket) {
+            *count -= 1;
+            if *count == 1 {
+                self.multiple.remove(&bucket);
+            }
+        }
+        true
+    }
+
+    pub(super) fn covered_deadline(&self, bucket: u32, objects: usize, now: u64) -> u64 {
+        // Missing deadlines count as zero in the cold bucket minimum.
+        if objects > 1 && self.multiple.get(&bucket).copied().unwrap_or(1) < objects {
+            return 0;
+        }
+        let Some((first, _)) = self.bucket(bucket).next() else { return 0 };
+        if first == 0 || first > now {
+            return 0;
+        }
+        first
     }
 
     pub(super) fn contains(&self, bucket: u32, deadline: u64, key: &Arc<str>) -> bool {
@@ -293,14 +353,52 @@ impl ExpiryByBucket {
 
     /// Every `(deadline, key)` in `bucket`, earliest deadline first.
     pub(super) fn bucket(&self, bucket: u32) -> impl Iterator<Item = (u64, &Arc<str>)> + '_ {
-        use std::ops::Bound::{Excluded, Included};
-        let low = (bucket, 0u64, Arc::<str>::from(""));
-        let high = bucket.checked_add(1).map(|next| (next, 0u64, Arc::<str>::from("")));
-        let range = match high {
-            Some(high) => self.entries.range((Included(low), Excluded(high))),
-            None => self.entries.range((Included(low), std::ops::Bound::Unbounded)),
-        };
-        range.map(|((_, deadline, key), ())| (*deadline, key))
+        self.from_deadline(bucket, 0)
+    }
+
+    pub(super) fn due(&self, bucket: u32, now: u64) -> impl Iterator<Item = (u64, &Arc<str>)> + '_ {
+        self.from_deadline(bucket, 1).take_while(move |(deadline, _)| *deadline <= now)
+    }
+
+    fn from_deadline(&self, bucket: u32, start: u64) -> impl Iterator<Item = (u64, &Arc<str>)> + '_ {
+        thread_local! { static FIRST: Arc<str> = Arc::from(""); }
+        let low = (bucket, start, FIRST.with(Arc::clone));
+        self.entries.range(low..)
+            .take_while(move |((id, _, _), _)| *id == bucket)
+            .map(|((_, deadline, key), ())| {
+                #[cfg(test)]
+                EXPIRY_RANGE_READS.with(|count| count.set(count.get().saturating_add(1)));
+                (*deadline, key)
+            })
+    }
+
+    /// Explicit sweeps must reach later buckets even after rejected keys.
+    /// Walk sparse buckets in order. Within a dense bucket the first future
+    /// deadline proves that its entire remaining suffix is also in the future.
+    pub(super) fn due_across_buckets(&self, now: u64) -> impl Iterator<Item = (u64, &Arc<str>)> + '_ {
+        let mut rows = self.entries.range(..);
+        let mut previous = None;
+        let mut consecutive = 0usize;
+        std::iter::from_fn(move || loop {
+            let ((bucket, deadline, key), _) = rows.next()?;
+            #[cfg(test)]
+            EXPIRY_SWEEP_READS.with(|count| count.set(count.get().saturating_add(1)));
+            if *deadline <= now {
+                return Some((*deadline, key));
+            }
+            if previous != Some(*bucket) {
+                previous = Some(*bucket);
+                consecutive = 0;
+            }
+            consecutive += 1;
+            // Avoid a tree descent for every singleton. After eight future
+            // rows seek to the first possible key in the following bucket.
+            if consecutive == 8 {
+                let next = bucket.checked_add(1)?;
+                thread_local! { static FIRST: Arc<str> = Arc::from(""); }
+                rows = self.entries.range((next, 0u64, FIRST.with(Arc::clone))..);
+            }
+        }).fuse()
     }
 
     /// Every entry, in (bucket, deadline, key) order.
@@ -428,8 +526,8 @@ pub(super) struct ShardState {
     /// The expirer works per bucket. Its in-memory arm reads each scanned bucket's range, and
     /// its cold arm asks each scanned released bucket for its EARLIEST deadline
     /// (`bucket_min_ttl`), which is the first entry of that range unless some object in the
-    /// bucket carries no deadline at all. Grouping the one existing mirror by bucket answers
-    /// both with no second index, so a timed key costs exactly what it did.
+    /// bucket carries no deadline at all. A sparse count for buckets with multiple
+    /// deadlines avoids walking the future suffix to check object coverage.
     ///
     /// Derived, never persisted: rebuilt from `expires_at_ms` on first use after a load, and
     /// again whenever the shard's routing range differs from the one the buckets were computed
@@ -1818,7 +1916,7 @@ mod checkpoint_identity_tests {
         let old = BucketMapAt { buckets: &index.bucket_map, keys: &full };
         let new = BucketMapAt { buckets: &index.bucket_map, keys: &encoding };
         assert_eq!(serde_json::to_vec(&new).unwrap(), serde_json::to_vec(&old).unwrap());
-        assert_eq!(rmp_serde::to_vec_named(&new).unwrap(), rmp_serde::to_vec_named(&old).unwrap());
+        assert_eq!(crate::serde_pb::to_vec(&new).unwrap(), crate::serde_pb::to_vec(&old).unwrap());
     }
 
     #[test]
@@ -1861,9 +1959,9 @@ mod checkpoint_identity_tests {
                     node.tombstone_elements = TombstoneElements::default();
                 }
             }
-            assert!(rmp_serde::to_vec_named(&index).is_err());
+            assert!(crate::serde_pb::to_vec(&index).is_err());
             let keys = index.block_identities();
-            assert!(rmp_serde::to_vec_named(&BucketMapAt {
+            assert!(crate::serde_pb::to_vec(&BucketMapAt {
                 buckets: &index.bucket_map, keys: &keys,
             }).is_err());
         }
@@ -1911,6 +2009,23 @@ pub(super) fn measure_block_identity_builds_for_test<T>(work: impl FnOnce() -> T
     BLOCK_IDENTITY_BUILDS.with(|count| count.set(0));
     let result = work();
     (result, BLOCK_IDENTITY_BUILDS.with(|count| count.get()))
+}
+
+// The caller is iterating the requested buckets, so a matching owner
+// already proves membership. Stale owner records can name other buckets.
+pub(super) fn requested_block_bucket(
+    buckets: &[u32],
+    owner: u32,
+    actual: u32,
+    other: &mut Option<std::collections::HashSet<u32>>,
+) -> bool {
+    if actual == owner {
+        return true;
+    }
+    if buckets.len() <= 8 {
+        return buckets.contains(&actual);
+    }
+    other.get_or_insert_with(|| buckets.iter().copied().collect()).contains(&actual)
 }
 
 impl<'a> BlockKeysByPosition<'a> {
@@ -1990,7 +2105,7 @@ impl<'a> BlockKeysByPosition<'a> {
         sets: &'a super::recorded_map::RecordedMap<S>,
         zsets: &'a super::recorded_map::RecordedMap<Z>,
         lists: &'a super::recorded_map::RecordedMap<L>,
-        keys: impl IntoIterator<Item = &'k str>,
+        keys: impl Iterator<Item = &'k str> + Clone,
     ) -> Self
     where
         H: super::recorded_map::RecordedKind,
@@ -1998,10 +2113,8 @@ impl<'a> BlockKeysByPosition<'a> {
         Z: super::recorded_map::RecordedKind,
         L: super::recorded_map::RecordedKind,
     {
-        // Walked twice -- once by the keyed whole-index inversion, once for the rows -- so the keys
-        // are held; there are as many as the command touched and no more.
-        let keys: Vec<&'k str> = keys.into_iter().collect();
-        let mut inversion = Self::from_parts_for_keys(objects, lookup, keys.iter().copied());
+        // Each caller borrows the keys. Replay the iterator for the second pass.
+        let mut inversion = Self::from_parts_for_keys(objects, lookup, keys.clone());
         for key in keys {
             if let Some((object_key, refs)) = hashes.refs_with_key(key) {
                 inversion.file_identity(H::KIND, object_key, refs);
@@ -2131,9 +2244,10 @@ impl<'a> BlockKeysByPosition<'a> {
         #[cfg(test)]
         BLOCK_IDENTITY_BUILDS.with(|count| count.set(count.get() + 1));
         let mut by_position = std::collections::HashMap::new();
-        let mut file = |model_id: &'a str, object_key: &'a Arc<str>, refs: &'a BlockRefs| {
+        let mut other = None;
+        let mut file = |owner: u32, model_id: &'a str, object_key: &'a Arc<str>, refs: &'a BlockRefs| {
             for block_ref in refs.iter() {
-                if !buckets.contains(&block_ref.routing_bucket) {
+                if !requested_block_bucket(buckets, owner, block_ref.routing_bucket, &mut other) {
                     continue;
                 }
                 by_position.insert(
@@ -2152,10 +2266,10 @@ impl<'a> BlockKeysByPosition<'a> {
                 // THE SLOT HOME FIRST, then the lookup, as in the whole-shard walk.
                 if let Some((object_key, slot)) = objects
                     .get(&kind)
-                    .and_then(|table| table.get_key_value(&**key))
+                    .and_then(|table| table.get_key_value_with_filed_hint(key, routing_bucket))
                 {
                     if let Some(refs) = slot.refs() {
-                        file(kind.as_str(), object_key, refs);
+                        file(routing_bucket, kind.as_str(), object_key, refs);
                     }
                 }
                 if let Some((object_key, refs)) = lookup
@@ -2163,7 +2277,7 @@ impl<'a> BlockKeysByPosition<'a> {
                     .get(kind.as_str())
                     .and_then(|table| table.get_key_value(&**key))
                 {
-                    file(kind.as_str(), object_key, refs);
+                    file(routing_bucket, kind.as_str(), object_key, refs);
                 }
                 let row = if kind.as_str() == H::KIND {
                     hashes.refs_with_key(key)
@@ -2177,7 +2291,7 @@ impl<'a> BlockKeysByPosition<'a> {
                     None
                 };
                 if let Some((object_key, refs)) = row {
-                    file(kind.as_str(), object_key, refs);
+                    file(routing_bucket, kind.as_str(), object_key, refs);
                 }
             }
         }
@@ -2900,6 +3014,15 @@ impl<'a, I: DoubleEndedIterator<Item = &'a Arc<BucketNode>>> DoubleEndedIterator
 impl<'a, I: ExactSizeIterator<Item = &'a Arc<BucketNode>>> ExactSizeIterator for NodeValues<I> {}
 
 impl BucketMap {
+    pub(super) fn shared_node(&self, bucket: &u32) -> Option<&Arc<BucketNode>> {
+        self.nodes.get(bucket)
+    }
+
+    /// A detached capture starts with empty derived caches and shared bucket nodes.
+    pub(super) fn captured_nodes(nodes: impl IntoIterator<Item = (u32, Arc<BucketNode>)>) -> Self {
+        Self { nodes: nodes.into_iter().collect(), ..Self::default() }
+    }
+
     pub(super) fn get(&self, routing_bucket: &u32) -> Option<&BucketNode> {
         self.nodes.get(routing_bucket).map(|node| &**node)
     }
@@ -2924,11 +3047,18 @@ impl BucketMap {
         &self,
         after: Option<u32>,
     ) -> NodeRefs<std::collections::btree_map::Range<'_, u32, Arc<BucketNode>>> {
+        NodeRefs(self.shared_nodes_after(after))
+    }
+
+    pub(super) fn shared_nodes_after(
+        &self,
+        after: Option<u32>,
+    ) -> std::collections::btree_map::Range<'_, u32, Arc<BucketNode>> {
         use std::ops::Bound;
-        NodeRefs(match after {
+        match after {
             Some(bucket) => self.nodes.range((Bound::Excluded(bucket), Bound::Unbounded)),
             None => self.nodes.range(..),
-        })
+        }
     }
 
     pub(super) fn iter(&self) -> NodeRefs<std::collections::btree_map::Iter<'_, u32, Arc<BucketNode>>> {
@@ -2970,7 +3100,7 @@ impl BucketMap {
 
     pub(super) fn get_mut(&mut self, routing_bucket: &u32) -> Option<BucketMut<'_>> {
         // The first write to a node a capture still holds copies that node, once.
-        let node = Arc::make_mut(self.nodes.get_mut(routing_bucket)?);
+        let node = mutable_bucket_node(self.nodes.get_mut(routing_bucket)?);
         let was_block_heap = self.resident_block_heap.get()
             .map(|_| node.block_index.resident_heap_bytes()).unwrap_or_default();
         Some(BucketMut {
@@ -3009,7 +3139,8 @@ impl BucketMap {
         BucketEntry { map: self, routing_bucket }
     }
 
-    pub(super) fn insert(&mut self, routing_bucket: u32, node: BucketNode) -> Option<BucketNode> {
+    pub(super) fn insert(&mut self, routing_bucket: u32, mut node: BucketNode) -> Option<BucketNode> {
+        node.forget_wal_address_scan();
         let now_dirty = node.dirty();
         let now_claim = node.first_dirty_wal_sequence;
         let block_heap = node.block_index.resident_heap_bytes();
@@ -3069,7 +3200,7 @@ impl BucketMap {
         self.dirty = std::sync::OnceLock::new();
         self.dirty_by_claim = DirtyOrderCache::default();
         self.resident_block_heap = std::sync::OnceLock::new();
-        self.nodes.values_mut().map(Arc::make_mut)
+        self.nodes.values_mut().map(mutable_bucket_node)
     }
 
     /// As [`BucketMap::values_mut`], with the keys.
@@ -3079,7 +3210,7 @@ impl BucketMap {
         self.dirty = std::sync::OnceLock::new();
         self.dirty_by_claim = DirtyOrderCache::default();
         self.resident_block_heap = std::sync::OnceLock::new();
-        self.nodes.iter_mut().map(|(key, node)| (&*key, Arc::make_mut(node)))
+        self.nodes.iter_mut().map(|(key, node)| (&*key, mutable_bucket_node(node)))
     }
 
     /// The maintained order (filled if absent) and the order a walk of the flags derives now.
@@ -3093,7 +3224,7 @@ impl BucketMap {
         self.dirty_by_claim = DirtyOrderCache::default();
         self.resident_block_heap = std::sync::OnceLock::new();
         let mut keep = keep;
-        self.nodes.retain(|key, node| keep(key, Arc::make_mut(node)));
+        self.nodes.retain(|key, node| keep(key, mutable_bucket_node(node)));
     }
 }
 
@@ -3123,13 +3254,53 @@ impl<'a> IntoIterator for &'a BucketMap {
     }
 }
 
-/// The dirty buckets of `nodes` by claim: what the maintained order must always equal.
+#[cfg(test)]
+#[test]
+fn wal_address_absence_is_invalidated_on_mutation() {
+    let mut live = BucketMap::default();
+    live.insert(
+        7,
+        BucketNode {
+            routing_bucket: 7,
+            ..BucketNode::default()
+        },
+    );
+    live.get(&7).unwrap().remember_no_wal_addresses();
+    let captured = live.clone();
+
+    assert!(!live.get_mut(&7).unwrap().has_no_wal_addresses());
+    assert!(captured.get(&7).unwrap().has_no_wal_addresses());
+
+    live.insert(7, captured.get(&7).unwrap().clone());
+    assert!(!live.get(&7).unwrap().has_no_wal_addresses());
+
+    live.get(&7).unwrap().remember_no_wal_addresses();
+    assert!(!live.values_mut().next().unwrap().has_no_wal_addresses());
+
+    live.get(&7).unwrap().remember_no_wal_addresses();
+    assert!(!live.iter_mut().next().unwrap().1.has_no_wal_addresses());
+
+    live.get(&7).unwrap().remember_no_wal_addresses();
+    live.retain(|_, node| {
+        assert!(!node.has_no_wal_addresses());
+        true
+    });
+    assert!(captured.get(&7).unwrap().has_no_wal_addresses());
+}
+
+fn mutable_bucket_node(node: &mut Arc<BucketNode>) -> &mut BucketNode {
+    let node = Arc::make_mut(node);
+    node.forget_wal_address_scan();
+    node
+}
+
 /// A node taken out of the map: moved out when this is the only holder, copied when a capture still
 /// holds it.
 fn unshare_node(node: Arc<BucketNode>) -> BucketNode {
     Arc::try_unwrap(node).unwrap_or_else(|shared| (*shared).clone())
 }
 
+/// The dirty buckets of `nodes` by claim: what the maintained order must always equal.
 pub(super) fn derive_dirty_by_claim(nodes: &BTreeMap<u32, Arc<BucketNode>>) -> BTreeSet<(u64, u32)> {
     nodes
         .iter()
@@ -4885,6 +5056,8 @@ impl SlabStaleSummary {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct BlockSlabLiveIndex {
     by_slab: BTreeMap<u64, SlabLiveTally>,
+    // Shared by identical clones until either changes its live slab membership.
+    pin_membership: std::sync::Arc<()>,
     /// WHAT LEFT, beside what is still there.
     ///
     /// LIVE AND STALE ARE PEERS, WHICH IS THE STRUCTURAL POINT. Staleness is RECORDED beside
@@ -5086,9 +5259,40 @@ impl BlockSlabLiveIndex {
     #[cfg(test)]
     pub(super) fn drop_slab_for_test(&mut self, block_slab_id: u64) {
         if let Some(before) = self.by_slab.remove(&block_slab_id) {
+            std::sync::Arc::make_mut(&mut self.pin_membership);
             self.total_block_refs = self.total_block_refs.saturating_sub(u128::from(before.block_refs));
             self.forward(block_slab_id, before, SlabLiveTally::default());
         }
+    }
+
+    pub(super) fn exclude_live_slabs(&self, dead: &mut std::collections::BTreeSet<u64>) {
+        let (Some(&first), Some(&last), Some((&low, _)), Some((&high, _))) =
+            (dead.first(), dead.last(), self.by_slab.first_key_value(), self.by_slab.last_key_value())
+        else {
+            return;
+        };
+        let start = first.max(low);
+        let end = last.min(high);
+        if start > end {
+            return;
+        }
+        // Final confirmation holds every shard guard. Restrict the walk
+        // to the shared interval or probe the smaller candidate set.
+        if self.by_slab.len() <= dead.len() || end - start < dead.len() as u64 {
+            for (id, row) in self.by_slab.range(start..=end) {
+                if row.block_refs > 0 {
+                    dead.remove(id);
+                }
+            }
+        } else {
+            dead.retain(|id| self.tally(*id).block_refs == 0);
+        }
+    }
+
+    pub(super) fn compaction_pins(
+        &self, store: &crate::block_store::BlockStore,
+    ) -> std::sync::Arc<std::collections::BTreeSet<u64>> {
+        store.compaction_pin_snapshot(&self.pin_membership, self.live_slab_ids())
     }
 
     /// The slabs this tally says hold at least one live block, in order.
@@ -5104,6 +5308,9 @@ impl BlockSlabLiveIndex {
         let block_slab_id = address.block_slab_id();
         let tally = self.by_slab.entry(block_slab_id).or_default();
         let before = *tally;
+        if before.block_refs == 0 {
+            std::sync::Arc::make_mut(&mut self.pin_membership);
+        }
         tally.block_refs = tally.block_refs.saturating_add(1);
         tally.bytes = tally.bytes.saturating_add(address.length());
         let after = *tally;
@@ -5151,6 +5358,9 @@ impl BlockSlabLiveIndex {
         let before = *tally;
         // The tally gives up at most what it holds, and the total must give up the same.
         let discharged = tally.bytes.min(address.length());
+        if before.block_refs == 1 {
+            std::sync::Arc::make_mut(&mut self.pin_membership);
+        }
         tally.block_refs = tally.block_refs.saturating_sub(1);
         tally.bytes = tally.bytes.saturating_sub(address.length());
         let after = *tally;
@@ -5381,6 +5591,7 @@ impl BlockSlabLiveIndex {
     /// figure that understates garbage under-recommends a compaction, where one that overstates it
     /// would recommend discarding bytes that are live.
     pub(super) fn clear(&mut self) {
+        std::sync::Arc::make_mut(&mut self.pin_membership);
         let cleared = std::mem::take(&mut self.by_slab);
         for (block_slab_id, before) in cleared {
             self.forward(block_slab_id, before, SlabLiveTally::default());
@@ -5409,6 +5620,7 @@ impl BlockSlabLiveIndex {
         self.total_live_bytes = tallies
             .values()
             .fold(0_u64, |sum, tally| sum.saturating_add(tally.bytes));
+        std::sync::Arc::make_mut(&mut self.pin_membership);
         let previous = std::mem::replace(&mut self.by_slab, tallies);
         if self.sink.0.is_some() {
             for (block_slab_id, before) in &previous {
@@ -5791,6 +6003,19 @@ impl BlockIndexMap {
                 BlockIndexIter::One(std::iter::once((handle, &**block)))
             }
             BlockIndexMap::Many(blocks) => BlockIndexIter::Many(blocks.iter()),
+        }
+    }
+
+    /// Select the representation once per bucket. The multi-block case
+    /// scans its flat slice directly, without looking up block handles.
+    pub(super) fn gauge_live_bytes(&self) -> u64 {
+        fn bytes(block: &BlockIndex) -> u64 {
+            if block.deleted() { 0 } else { block.address.length() }
+        }
+        match self {
+            Self::Empty => 0,
+            Self::One(_, block) => bytes(block),
+            Self::Many(blocks) => blocks.iter().map(|(_, block)| bytes(block)).sum(),
         }
     }
 
@@ -7385,6 +7610,27 @@ impl DirtyObjectIndex {
         }
     }
 
+    pub(super) fn with_bucket_keys<T>(&self, routing_bucket: u32, visit: impl FnOnce(&[&str]) -> T) -> T {
+        match self.by_bucket.get(&routing_bucket) {
+            None | Some(DirtyKeySet::Empty) => visit(&[]),
+            Some(DirtyKeySet::One(key)) => visit(&[key.as_ref()]),
+            Some(DirtyKeySet::Many(keys)) => {
+                let borrowed: Vec<_> = keys.iter().map(AsRef::as_ref).collect();
+                visit(&borrowed)
+            }
+        }
+    }
+
+    pub(super) fn extend_bucket_keys(&self, routing_bucket: u32, keys: &mut BTreeSet<Arc<str>>) {
+        match self.by_bucket.get(&routing_bucket) {
+            None | Some(DirtyKeySet::Empty) => {}
+            Some(DirtyKeySet::One(key)) => {
+                keys.insert(Arc::clone(key));
+            }
+            Some(DirtyKeySet::Many(bucket_keys)) => keys.extend(bucket_keys.iter().cloned()),
+        }
+    }
+
     /// The routing buckets holding at least one dirty object.
     pub(super) fn bucket_ids(&self) -> impl Iterator<Item = u32> + '_ {
         self.by_bucket.keys().copied()
@@ -7606,8 +7852,25 @@ impl std::fmt::Debug for BucketFlags {
 const _: () = assert!(std::mem::size_of::<BucketFlags>() == 1);
 
 /// Index -> BucketMap -> BucketNode -> BlockIndex/ObjectIndex.
+#[derive(Default)]
+pub(super) struct WalAddressAbsence(std::sync::atomic::AtomicBool);
+
+impl std::fmt::Debug for WalAddressAbsence {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("<derived from the block index>")
+    }
+}
+
+impl Clone for WalAddressAbsence {
+    fn clone(&self) -> Self {
+        Self(std::sync::atomic::AtomicBool::new(self.0.load(std::sync::atomic::Ordering::Relaxed)))
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub(super) struct BucketNode {
+    // Runtime proof scoped to this immutable node. Never encoded with the bucket.
+    pub(super) wal_address_absence: WalAddressAbsence,
     pub(super) routing_bucket: u32,
     pub(super) layout: BucketLayoutState,
     /// The three flags of a per-bucket residency lifecycle. They are SET now, by
@@ -7950,6 +8213,17 @@ pub(super) fn tombstone_block_key(address: &ElementEntry) -> (u64, u64, u64) {
 const _: () = assert!(std::mem::size_of::<BucketNode>() == 96);
 
 impl BucketNode {
+    pub(super) fn has_no_wal_addresses(&self) -> bool {
+        self.wal_address_absence.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(super) fn remember_no_wal_addresses(&self) {
+        self.wal_address_absence.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn forget_wal_address_scan(&mut self) {
+        *self.wal_address_absence.0.get_mut() = false;
+    }
     /// Install a block in this bucket, charge it to the live tally, and return its handle.
     ///
     /// THE HANDLE IS COMPUTED HERE, one level above the map, and that is the point of this method
@@ -8513,6 +8787,7 @@ impl<'de> Deserialize<'de> for BucketNodeWithBlockKeys {
 
                 Ok(BucketNodeWithBlockKeys {
                     node: BucketNode {
+                        wal_address_absence: WalAddressAbsence::default(),
                         routing_bucket: routing_bucket
                             .ok_or_else(|| M::Error::missing_field("routing_slot"))?,
                         layout: layout.unwrap_or_default(),
@@ -11985,6 +12260,12 @@ pub(super) enum SideTable {
     /// The retry ring of each feature key that has used a retry token. A key that never has is
     /// not in the table, and the table is not in the image while it is empty.
     RetryRings,
+    /// The sample tails of each feature key that holds any: the merge writes a stored cell sample
+    /// has not absorbed yet, by sample stamp (`engine/sample_tail.rs`, and
+    /// `docs/WINDOW_REDUCE_SAMPLE_TAILS.md`). A key without one is not in the table, and the table
+    /// is not in the image while it is empty, so a shard that never held a tail stores the bytes it
+    /// always stored.
+    SampleTails,
 }
 
 /// WHICH TABLE SHAPE A DOMAIN HOLDS. Three of them, so this is an enum and not the bool it was --
@@ -12002,6 +12283,9 @@ pub(super) enum SideTableShape {
     /// One retry ring per object key, ORDERED for the same reason, stored as the ring's own byte
     /// string. An empty table is never written.
     Rings,
+    /// One [`SampleTails`](super::sample_tail::SampleTails) per object key, ORDERED, stored as its
+    /// own byte string. An empty table is never written.
+    Tails,
 }
 
 impl SideTable {
@@ -12014,6 +12298,7 @@ impl SideTable {
         SideTable::ContextCompressionWatermark,
         SideTable::Expiry,
         SideTable::RetryRings,
+        SideTable::SampleTails,
     ];
 
     /// THE STORED SPELLING, which is the old field or domain name in every case. A serialized map
@@ -12027,6 +12312,7 @@ impl SideTable {
             SideTable::ContextCompressionWatermark => "context_compression_watermark",
             SideTable::Expiry => "expires_at_ms",
             SideTable::RetryRings => "retry_rings",
+            SideTable::SampleTails => "sample_tails",
         }
     }
 
@@ -12040,6 +12326,7 @@ impl SideTable {
             "context_compression_watermark" => Some(SideTable::ContextCompressionWatermark),
             "expires_at_ms" => Some(SideTable::Expiry),
             "retry_rings" => Some(SideTable::RetryRings),
+            "sample_tails" => Some(SideTable::SampleTails),
             _ => None,
         }
     }
@@ -12056,6 +12343,7 @@ impl SideTable {
             | SideTable::ContextCompressionWatermark
             | SideTable::Expiry => SideTableShape::U64s,
             SideTable::RetryRings => SideTableShape::Rings,
+            SideTable::SampleTails => SideTableShape::Tails,
         }
     }
 }
@@ -12078,6 +12366,8 @@ pub(super) enum SideTableData {
     U64s(BTreeMap<ModelKey, u64>),
     /// One retry ring per object key, ordered for the same reason.
     Rings(BTreeMap<ModelKey, super::cell_retry_ring::RetryRing>),
+    /// The tails of each key's samples, ordered for the same reason.
+    Tails(BTreeMap<ModelKey, super::sample_tail::SampleTails>),
 }
 
 impl SideTableData {
@@ -12096,6 +12386,7 @@ impl SideTableData {
             Self::Counters(table) => Self::Counters(capture!(table)),
             Self::U64s(table) => Self::U64s(capture!(table)),
             Self::Rings(table) => Self::Rings(capture!(table)),
+            Self::Tails(table) => Self::Tails(capture!(table)),
         }
     }
 }
@@ -12161,6 +12452,7 @@ mod selected_side_table_capture_tests {
             samples_written: 5, cells_created: 2, cells_merged: 3,
         }).unwrap();
         check!(Rings, ring);
+        check!(Tails, super::super::sample_tail::SampleTails::new());
     }
 
     #[test]
@@ -12315,6 +12607,7 @@ pub(super) mod side_table_serde {
         let written = tables
             .values()
             .filter(|table| !matches!(table, SideTableData::Rings(rings) if rings.is_empty()))
+            .filter(|table| !matches!(table, SideTableData::Tails(tails) if tails.is_empty()))
             .count();
         let mut map = serializer.serialize_map(Some(written))?;
         // ORDERED BY THE DECLARATION, not by the hash, so the stored bytes do not depend on a
@@ -12326,6 +12619,11 @@ pub(super) mod side_table_serde {
                 Some(SideTableData::Counters(table)) => map.serialize_entry(domain, table)?,
                 Some(SideTableData::U64s(table)) => map.serialize_entry(domain, table)?,
                 Some(SideTableData::Rings(table)) => {
+                    if !table.is_empty() {
+                        map.serialize_entry(domain, table)?
+                    }
+                }
+                Some(SideTableData::Tails(table)) => {
                     if !table.is_empty() {
                         map.serialize_entry(domain, table)?
                     }
@@ -12371,6 +12669,11 @@ pub(super) mod side_table_serde {
                             let table: BTreeMap<ModelKey, super::super::cell_retry_ring::RetryRing> =
                                 access.next_value()?;
                             out.insert(domain, SideTableData::Rings(table));
+                        }
+                        Some((domain, SideTableShape::Tails)) => {
+                            let table: BTreeMap<ModelKey, super::super::sample_tail::SampleTails> =
+                                access.next_value()?;
+                            out.insert(domain, SideTableData::Tails(table));
                         }
                         // A spelling this binary does not declare. Skipped, not refused: see the
                         // module note above.
@@ -12897,7 +13200,66 @@ impl ShardState {
 
     /// The expiry instants, for writing. Creates the domain's table on first use.
     pub(super) fn expires_at_ms_mut(&mut self) -> &mut BTreeMap<ModelKey, u64> {
+        self.expiry_by_bucket.budget_deadlines.take();
         u64s_in(&mut self.side_tables, SideTable::Expiry)
+    }
+
+    pub(super) fn insert_deadline(&mut self, key: ModelKey, deadline: u64) -> Option<u64> {
+        if self.expiry_by_bucket.budget_deadlines.get().is_none() {
+            return self.expires_at_ms_mut().insert(key, deadline);
+        }
+        let prior = u64s_in(&mut self.side_tables, SideTable::Expiry).insert(key, deadline);
+        if prior != Some(deadline) {
+            self.update_budget_deadlines(prior, Some(deadline));
+        }
+        prior
+    }
+
+    pub(super) fn remove_deadline(&mut self, key: &str) -> Option<(ModelKey, u64)> {
+        // A write without a TTL often clears an absent deadline. Leave
+        // missing ledgers absent and avoid touching the budget on a miss.
+        let removed = u64s_mut(&mut self.side_tables, SideTable::Expiry)?.remove_entry(key)?;
+        self.update_budget_deadlines(Some(removed.1), None);
+        Some(removed)
+    }
+
+    fn update_budget_deadlines(&mut self, removed: Option<u64>, added: Option<u64>) {
+        let cache = &mut self.expiry_by_bucket.budget_deadlines;
+        let Some(counts) = cache.get_mut() else { return };
+        if let Some(old) = removed {
+            let Some(count) = counts.get_mut(&old) else {
+                // An inconsistent count must never authorize skipping eviction.
+                cache.take();
+                return;
+            };
+            if *count == 1 {
+                counts.remove(&old);
+            } else {
+                *count -= 1;
+            }
+        }
+        if let Some(new) = added {
+            *counts.entry(new).or_default() += 1;
+        }
+    }
+
+    pub(super) fn deadlines_after(&self, now: u64) -> bool {
+        let ledger = self.expires_at_ms();
+        if ledger.is_empty() { return true; }
+        if self.expiry_by_bucket.len() != ledger.len() { return false; }
+        let counts = self.expiry_by_bucket.budget_deadlines.get_or_init(|| {
+            let mut counts = BTreeMap::new();
+            for &deadline in ledger.values() {
+                *counts.entry(deadline).or_insert(0usize) += 1;
+            }
+            counts
+        });
+        counts.first_key_value().is_some_and(|(&first, _)| first > now)
+    }
+
+    #[cfg(test)]
+    pub(super) fn budget_deadlines_for_test(&self) -> Option<&BTreeMap<u64, usize>> {
+        self.expiry_by_bucket.budget_deadlines.get()
     }
 
     /// The retry ring of `key`, if it has used a retry token and still holds one.
@@ -12948,6 +13310,66 @@ impl ShardState {
         let forgot = table.remove(key).is_some();
         if table.is_empty() {
             self.side_tables.remove(&SideTable::RetryRings);
+        }
+        forgot
+    }
+
+    /// The sample tails of `key`, if any stamp of it holds one.
+    #[allow(dead_code)]
+    pub(super) fn sample_tails(&self, key: &str) -> Option<&super::sample_tail::SampleTails> {
+        match self.side_tables.get(&SideTable::SampleTails) {
+            Some(SideTableData::Tails(table)) => table.get(key),
+            _ => None,
+        }
+    }
+
+    /// The tails of `key` for writing, starting them and the table on first use. The only door that
+    /// creates either. A caller that leaves them empty calls [`Self::drop_empty_sample_tails`].
+    #[allow(dead_code)]
+    pub(super) fn sample_tails_for_write(&mut self, key: &str) -> &mut super::sample_tail::SampleTails {
+        let table = match self
+            .side_tables
+            .entry(SideTable::SampleTails)
+            .or_insert_with(|| SideTableData::Tails(BTreeMap::new()))
+        {
+            SideTableData::Tails(table) => table,
+            _ => unreachable!(
+                "the sample_tails domain does not hold tails; a table's shape is resolved from its \
+                 spelling on decode, so this cannot come off the wire"
+            ),
+        };
+        if !table.contains_key(key) {
+            table.insert(std::sync::Arc::from(key), super::sample_tail::SampleTails::new());
+        }
+        table.get_mut(key).expect("the tails were just filed")
+    }
+
+    /// Removes `key`'s tails when none is left in them, and the table when it was the last. Never
+    /// creates anything.
+    #[allow(dead_code)]
+    pub(super) fn drop_empty_sample_tails(&mut self, key: &str) {
+        let Some(SideTableData::Tails(table)) = self.side_tables.get_mut(&SideTable::SampleTails)
+        else {
+            return;
+        };
+        if table.get(key).is_some_and(|tails| tails.is_empty()) {
+            table.remove(key);
+        }
+        if table.is_empty() {
+            self.side_tables.remove(&SideTable::SampleTails);
+        }
+    }
+
+    /// Forgets every tail of `key`, and the table when it was the last. Never creates anything, so a
+    /// shard that never held a tail is not touched by the deletes that call this.
+    pub(super) fn forget_sample_tails(&mut self, key: &str) -> bool {
+        let Some(SideTableData::Tails(table)) = self.side_tables.get_mut(&SideTable::SampleTails)
+        else {
+            return false;
+        };
+        let forgot = table.remove(key).is_some();
+        if table.is_empty() {
+            self.side_tables.remove(&SideTable::SampleTails);
         }
         forgot
     }
@@ -13957,5 +14379,61 @@ impl ShardState {
                     .collect()
             })
             .unwrap_or_default()
+    }
+}
+
+#[test]
+fn pin_membership_tracks_only_live_slab_transitions_and_separates_clones() {
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::block_store::BlockStore::new(dir.path());
+    let entry = store.append(&[7; 64]).unwrap();
+    let mut tally = BlockSlabLiveIndex::default();
+    let empty = tally.compaction_pins(&store);
+    let empty_membership = tally.pin_membership.clone();
+    tally.add_address(&entry);
+    let first = tally.compaction_pins(&store);
+    assert!(!Arc::ptr_eq(&empty_membership, &tally.pin_membership));
+    assert!(first.contains(&entry.block_slab_id()));
+    assert_eq!(first.as_ref(), &empty.iter().copied().chain([entry.block_slab_id()]).collect::<std::collections::BTreeSet<_>>());
+    let mut copy = tally.clone();
+    copy.add_address(&entry);
+    assert!(Arc::ptr_eq(&copy.pin_membership, &tally.pin_membership));
+    assert!(Arc::ptr_eq(&first, &copy.compaction_pins(&store)));
+    copy.remove_address_unrecorded(&entry);
+    assert!(Arc::ptr_eq(&copy.pin_membership, &tally.pin_membership));
+    assert!(Arc::ptr_eq(&first, &copy.compaction_pins(&store)));
+    copy.remove_address_unrecorded(&entry);
+    assert!(!Arc::ptr_eq(&copy.pin_membership, &tally.pin_membership));
+    assert_eq!(*empty, *copy.compaction_pins(&store));
+    assert_eq!(tally.live_slab_ids().collect::<Vec<_>>(), vec![entry.block_slab_id()]);
+    copy.reset_from(std::collections::BTreeMap::from([
+        (97, SlabLiveTally { block_refs: 1, bytes: 1 }),
+    ]));
+    let old = copy.compaction_pins(&store);
+    assert!(old.contains(&97));
+    copy.clear();
+    assert!(!copy.compaction_pins(&store).contains(&97));
+    assert!(old.contains(&97));
+}
+
+#[test]
+fn final_slab_check_preserves_zero_ref_rows_and_handles_sparse_endpoints() {
+    use std::collections::BTreeSet;
+    let mut tally = BlockSlabLiveIndex::default();
+    for id in (0..65_536u64).chain([u64::MAX]) {
+        tally.by_slab.insert(id, SlabLiveTally { block_refs: id % 2, bytes: 0 });
+    }
+    let live = tally.live_slab_ids().collect::<BTreeSet<_>>();
+    for mut dead in [
+        BTreeSet::new(),
+        BTreeSet::from([0, 1, 2, u64::MAX]),
+        BTreeSet::from([u64::MAX - 1, u64::MAX]),
+        (65_534..140_000u64).collect(),
+        (0..=65_536u64).collect(),
+    ] {
+        let expected = &dead - &live;
+        tally.exclude_live_slabs(&mut dead);
+        assert_eq!(dead, expected);
     }
 }

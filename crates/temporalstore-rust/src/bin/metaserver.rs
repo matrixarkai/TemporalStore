@@ -2543,7 +2543,7 @@ fn handle(
                 .trim_start_matches("/shards/")
                 .parse()
                 .unwrap_or_default();
-            json_response(200, &backend_call!(meta, get, shard_id))
+            json_response(200, &backend_call!(meta, get_with_route, shard_id))
         }
         ("POST", "/shards/freeze") => parse_or(&request.body, |req: ShardStateRequest| {
             json_response(200, &backend_call!(meta, freeze_shard, req))

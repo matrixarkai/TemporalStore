@@ -27,9 +27,15 @@ import http.client
 import json
 from itertools import chain
 import threading
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple, Union
 
 from . import _wire
+
+
+class _SizedHttpBody(Protocol):
+    def __len__(self) -> int: ...
+    def __iter__(self) -> Iterator[bytes]: ...
+
 
 _PROTOBUF = "application/x-protobuf"
 _HASH_GET_ROUTE = "/batch_hash_multi_get_protobuf"
@@ -168,6 +174,7 @@ class TemporalStoreClient:
         max_async_read_batches: int = 1,
         *,
         history_base64_json: bool = False,
+        max_async_read_batch_commands: Optional[int] = None,
     ) -> None:
         write_batch_commands = (
             max_batch_commands
@@ -191,7 +198,11 @@ class TemporalStoreClient:
         self.max_batch_commands = max_batch_commands
         self.max_write_batch_commands = write_batch_commands
         self.max_batch_request_bytes = max_batch_request_bytes
+        if (max_async_read_batch_commands is not None
+                and (type(max_async_read_batch_commands) is not int or max_async_read_batch_commands < 1)):
+            raise ValueError("async read batch command limit must be a positive integer")
         self.max_async_read_batches = max_async_read_batches
+        self.max_async_read_batch_commands = max_async_read_batch_commands
         self._history_base64_json = history_base64_json
         self._local = threading.local()
         # EVERY connection this client ever opened, not just this thread's.
@@ -217,14 +228,24 @@ class TemporalStoreClient:
         self._conditional_shared_field_ttl_write_supported: Optional[bool] = None
         self._interleaved_conditional_write_supported: Optional[bool] = None
 
-    def timestamp_prefetch_preferred(self) -> bool:
-        """Whether this thread recently observed mostly stale bulk writes."""
-        return getattr(self._local, "prefer_timestamp_prefetch", False)
+    def timestamp_prefetch_preferred(self, rows=None) -> bool:
+        """Use recent stale counts and a bounded sample of the current batch."""
+        if getattr(self._local, "prefer_timestamp_prefetch", False):
+            return True
+        if (not getattr(self._local, "wide_prefetch_candidate", False)
+                or rows is None or len(rows) < 8):
+            return False
+        wide_rows = 0
+        for index in range(4):
+            values = rows[index * len(rows) // 4][1]
+            wide_rows += sum(value.ByteSize() for value in values.values()) >= 4096
+        return wide_rows >= 3
 
     def observe_timestamp_dedup(self, total_rows: int, skipped_rows: int) -> None:
         """Keep a routing hint, never cached timestamps or feature values."""
         if total_rows <= 0 or skipped_rows < 0 or skipped_rows > total_rows:
             return
+        self._local.wide_prefetch_candidate = total_rows >= 8 and skipped_rows * 2 >= total_rows
         if total_rows >= 8 and skipped_rows * 4 >= total_rows * 3:
             self._local.prefer_timestamp_prefetch = True
         elif skipped_rows * 4 <= total_rows:
@@ -310,7 +331,7 @@ class TemporalStoreClient:
             return self._async_read_transport
 
     def _request_encoded(
-        self, path: str, body: Union[bytes, bytearray], content_type: str = "application/json"
+        self, path: str, body: Union[bytes, bytearray, _wire.ChunkedProtobufBody], content_type: str = "application/json"
     ) -> bytes:
         headers = {"Content-Type": content_type, "Content-Length": str(len(body))}
         # A timeout can happen after the server applied a write but before its
