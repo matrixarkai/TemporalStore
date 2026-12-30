@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Internal views over gRPC replies for large string loads."""
 
+from ctypes import addressof, c_char
 from dataclasses import dataclass
+from itertools import islice
 
 from temporalstore.v1 import temporalstore_pb2 as pb
 
@@ -96,3 +98,72 @@ def decode_load_batch(encoded: bytes) -> LoadBatch | pb.BatchExecuteResponse:
     except ValueError:
         return pb.BatchExecuteResponse.FromString(encoded)
     return LoadBatch(status, replies)
+
+
+def nonoverlapping_destinations(buffers):
+    ranges = []
+    try:
+        for buffer in buffers:
+            if buffer.nbytes:
+                start = addressof(c_char.from_buffer(buffer))
+                ranges.append((start, start + buffer.nbytes))
+    except (TypeError, BufferError):
+        return False
+    ranges.sort()
+    return all(end <= start for (_, end), (start, _) in zip(ranges, islice(ranges, 1, None)))
+
+
+def copy_string_chunks(replies, destinations, *, grouped=False):
+    """Copy complete rows into caller-owned destinations as fragments arrive."""
+    from .metadata import MetadataError
+
+    def check(status):
+        if not status.ok:
+            raise MetadataError(status.code, status.message)
+
+    def header(kind):
+        encoded = next(replies, None)
+        if encoded is None:
+            raise ValueError("incomplete string read stream")
+        frame = pb.StringReadChunk.FromString(encoded)
+        if frame.WhichOneof("part") != kind:
+            raise ValueError("unexpected string read frame")
+        return getattr(frame, kind)
+
+    replies = iter(replies)
+    check(header("status"))
+    hits = []
+    for destination in destinations:
+        row = header("row")
+        check(row.status)
+        length = row.value_bytes
+        if length and not row.value_present:
+            raise ValueError("string read supplied bytes for a missing value")
+        present = row.value_present and length > 0
+        if grouped:
+            found = [present and length == len(target) for target in destination]
+            matching = [target for target, hit in zip(destination, found) if hit]
+            hits.extend(found)
+        else:
+            found = present and length == len(destination)
+            hits.append(found)
+        offset = 0
+        while offset < length:
+            encoded = next(replies, None)
+            if encoded is None:
+                raise ValueError("incomplete string read value")
+            body = memoryview(encoded)
+            ((field, data),) = _length_fields(body, 0, len(body))
+            if field != 3 or len(data) != min(512 * 1024, length - offset):
+                raise ValueError("invalid string read fragment")
+            end = offset + len(data)
+            if grouped:
+                for target in matching:
+                    target[offset:end] = data
+            elif found:
+                destination[offset:end] = data
+            offset = end
+            del data, body, encoded
+    if next(replies, None) is not None:
+        raise ValueError("unexpected trailing string read frame")
+    return hits

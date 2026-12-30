@@ -124,10 +124,10 @@ impl ProductionRaftRuntime {
     ) -> Result<Self, RaftError> {
         options.validate()?;
         let mut peers = options.peer_map();
-        let peer_file = Path::new(&options.wal_dir).join("rebalance-peers.json");
+        let peer_file = Path::new(&options.wal_dir).join("rebalance-peers.pb");
         match std::fs::read(&peer_file) {
             Ok(bytes) => {
-                let registered: BTreeMap<RaftNodeId, String> = serde_json::from_slice(&bytes)
+                let registered = crate::rebalance_peer_file::decode_peers(&bytes)
                     .map_err(|error| RaftError::Wal(error.to_string()))?;
                 if !registered.is_empty()
                     && LocalRaftWal::new(PathBuf::from(&options.wal_dir))
@@ -213,14 +213,15 @@ impl ProductionRaftRuntime {
         next.insert(node_id, addr);
         let registered = next.iter()
             .filter(|(id, _)| self.options.node_addr(**id).is_none())
+            .map(|(id, addr)| (*id, addr.clone()))
             .collect::<BTreeMap<_, _>>();
         let directory = Path::new(&self.options.wal_dir);
         (|| -> std::io::Result<()> {
             let mut file = tempfile::NamedTempFile::new_in(directory)?;
-            serde_json::to_writer(&mut file, &registered).map_err(std::io::Error::other)?;
+            file.write_all(&crate::rebalance_peer_file::encode_peers(&registered))?;
             file.flush()?;
             file.as_file().sync_all()?;
-            file.persist(directory.join("rebalance-peers.json")).map_err(|error| error.error)?;
+            file.persist(directory.join("rebalance-peers.pb")).map_err(|error| error.error)?;
             #[cfg(unix)]
             std::fs::File::open(directory)?.sync_all()?;
             Ok(())
@@ -496,6 +497,9 @@ impl ProductionRaftRuntime {
             }
             (leader.engine.clone(), fence)
         };
+        if let Some(bytes) = engine.cache_payload_within_budget(budget.shard_id, budget.bytes) {
+            return Some((bytes, 0));
+        }
         let (before, victims) = engine.plan_cache_reclamation(budget.shard_id, limit)?;
         let mut remaining = before;
         let mut deleted = 0;
@@ -799,7 +803,16 @@ impl ProductionRaftRuntime {
                     cluster.advance_time_ms(elapsed_ms);
                 }
 
-                if cluster.is_local_leader(local_node_id) {
+                // The follower election tick can exceed the entire check-quorum
+                // window. A leader must wake for heartbeats even in that case.
+                // Keep follower silence counting on its configured cadence.
+                let is_leader = cluster.is_local_leader(local_node_id);
+                let timer_sleep = if is_leader {
+                    election_tick.min(heartbeat_interval)
+                } else {
+                    election_tick
+                };
+                if is_leader {
                     silent_ticks = 0;
                     last_contact_epoch = cluster.leader_contact_epoch();
                     if force_heartbeat || last_heartbeat.elapsed() >= heartbeat_interval {
@@ -841,7 +854,7 @@ impl ProductionRaftRuntime {
                             }
                             last_heartbeat = InstantCompat::now();
                             let _ = cluster.tick_election();
-                            thread::sleep(election_tick);
+                            thread::sleep(timer_sleep);
                             continue;
                         }
                         let transport = RaftRpcRuntime::with_auth_token(
@@ -974,7 +987,7 @@ impl ProductionRaftRuntime {
                         };
                         if !could_win {
                             let _ = cluster.tick_election();
-                            thread::sleep(election_tick);
+                            thread::sleep(timer_sleep);
                             continue;
                         }
                         if let Ok(template) = cluster.prepare_campaign(local_node_id) {
@@ -1045,7 +1058,7 @@ impl ProductionRaftRuntime {
                     }
                 }
                 let _ = cluster.tick_election();
-                thread::sleep(election_tick);
+                thread::sleep(timer_sleep);
             }
         });
         ProductionRaftTimerHandle { stop, handle }

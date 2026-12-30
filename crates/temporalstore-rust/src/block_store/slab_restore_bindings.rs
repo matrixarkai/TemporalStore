@@ -2,7 +2,7 @@
 // Copyright 2026 MatrixArkAI
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
+use crate::served_storage::MaintenanceOwner;
 use std::io::{self, ErrorKind};
 use std::path::Path;
 
@@ -42,6 +42,7 @@ pub(super) fn read_restore_watermark(root: &Path) -> io::Result<Option<(u64, u64
 }
 
 pub(super) fn persist_restore_watermark(
+    owner: &MaintenanceOwner,
     root: &Path,
     high: u64,
     legacy_cursor: u64,
@@ -52,15 +53,12 @@ pub(super) fn persist_restore_watermark(
     bytes[16..24].copy_from_slice(&legacy_cursor.to_le_bytes());
     let checksum = crate::checksum::crc32c(&bytes[..24]);
     bytes[24..].copy_from_slice(&checksum.to_le_bytes());
-    persist_restore_metadata(&root.join(WATERMARK_NAME), &bytes)
+    persist_restore_metadata(owner, &root.join(WATERMARK_NAME), &bytes)
 }
 
-fn persist_restore_metadata(path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn persist_restore_metadata(owner: &MaintenanceOwner, path: &Path, bytes: &[u8]) -> io::Result<()> {
     let temp = path.with_extension("tmp");
-    let mut file = crate::served_storage::create(&temp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    crate::served_storage::rename(temp, path)?;
+    crate::served_storage::write_restore_metadata(owner, &temp, path, bytes)?;
     super::sync_parent_dir(path)
 }
 
@@ -68,20 +66,29 @@ fn valid_generation(generation: &str) -> bool {
     generation.len() == 64 && generation.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-pub(super) fn persist_lazy_manifest(root: &Path, generation: &str, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn persist_lazy_manifest(owner: &MaintenanceOwner, root: &Path, generation: &str, bytes: &[u8]) -> io::Result<()> {
     if !valid_generation(generation) {
         return Err(invalid("invalid checkpoint generation fingerprint"));
     }
     let path = root.join(format!("lazy-checkpoint-{generation}.manifest"));
+    owner.check(&path)?;
     match crate::served_storage::read(&path) {
-        Ok(existing) if existing == bytes => Ok(()),
+        Ok(existing) if existing == bytes => owner.check(&path),
         Ok(_) => Err(invalid("saved lazy checkpoint manifest changed")),
-        Err(error) if error.kind() == ErrorKind::NotFound => persist_restore_metadata(&path, bytes),
+        Err(error) if error.kind() == ErrorKind::NotFound => persist_restore_metadata(owner, &path, bytes),
         Err(error) => Err(error),
     }
 }
 
-pub(super) fn read_lazy_manifests(root: &Path) -> io::Result<Vec<(String, Vec<u8>)>> {
+pub(super) fn lazy_manifest_reads(
+    root: &Path,
+) -> io::Result<impl Iterator<Item = io::Result<(String, Vec<u8>)>>> {
+    Ok(lazy_manifest_paths(root)?.into_iter().map(|(generation, path)| {
+        Ok((generation, crate::served_storage::read(path)?))
+    }))
+}
+
+fn lazy_manifest_paths(root: &Path) -> io::Result<Vec<(String, std::path::PathBuf)>> {
     let entries = match crate::served_storage::list(root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -101,7 +108,7 @@ pub(super) fn read_lazy_manifests(root: &Path) -> io::Result<Vec<(String, Vec<u8
         if !valid_generation(generation) {
             return Err(invalid("invalid saved lazy checkpoint name"));
         }
-        manifests.push((generation.to_owned(), crate::served_storage::read(entry.path())?));
+        manifests.push((generation.to_owned(), entry.path()));
     }
     Ok(manifests)
 }
@@ -124,6 +131,54 @@ pub(super) fn has_lazy_manifests(root: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
+fn ordered_source_ids(ids: &[u32]) -> std::borrow::Cow<'_, [u32]> {
+    if ids.windows(2).all(|pair| pair[0] < pair[1]) {
+        return std::borrow::Cow::Borrowed(ids);
+    }
+    let mut sorted = ids.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    std::borrow::Cow::Owned(sorted)
+}
+
+#[cfg(test)]
+thread_local! {
+    static BINDING_PROBE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn binding_probe() {
+    let check = BINDING_PROBE.with(|probe| probe.borrow_mut().take());
+    if let Some(check) = check { check(); }
+}
+
+impl super::BlockStore {
+    // A retry may find this destination's earlier transfers recorded in the
+    // same Index. Only checked allocator bindings can explain those slab IDs.
+    pub(crate) fn prior_transfer_ids(&self) -> io::Result<BTreeSet<u64>> {
+        let root = &self.read_view.root;
+        self.manifest_owner.check(root)?;
+        let mut ids = BTreeSet::new();
+        let Some((high, _)) = read_restore_watermark(root)? else { return Ok(ids) };
+        for entry in crate::served_storage::list(root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(lineage) = name.to_str().and_then(|name| name.strip_prefix("slab-restore-"))
+                .and_then(|name| name.strip_suffix(".bindings")) else { continue };
+            if !valid_generation(lineage) { return Err(invalid("invalid restore lineage")); }
+            let bytes = crate::served_storage::read(entry.path())?;
+            let bindings = SlabRestoreBindings::decode(&bytes, MAX_ADDRESSABLE_BLOCK_SLAB_ID as u32)?;
+            if bindings.by_source.len() != 1 { return Err(invalid("ambiguous restore lineage")); }
+            for id in bindings.local_slab_ids(lineage)? {
+                if id > high || !ids.insert(id) { return Err(invalid("invalid restore allocation")); }
+            }
+        }
+        self.manifest_owner.check(root)?;
+        Ok(ids)
+    }
+}
+
 pub(super) fn load_or_bind_checkpoint(
     inner: &mut CatalogGuard<'_>,
     generation: &str,
@@ -135,54 +190,66 @@ pub(super) fn load_or_bind_checkpoint(
         return Err(invalid("invalid checkpoint generation fingerprint").into());
     }
     let max = MAX_ADDRESSABLE_BLOCK_SLAB_ID as u32;
-    let source_ids = source_ids.iter().copied().collect::<BTreeSet<_>>();
-    if source_ids.last().is_some_and(|&id| id > max) {
-        return Err(invalid("invalid source slab ID").into());
-    }
     if source_ids.is_empty() {
         return Ok(SlabRestoreBindings::default());
     }
-    let path = inner
-        .root
-        .join(format!("slab-restore-{generation}.bindings"));
-    let bytes = inner.unlocked(|| Ok(match crate::served_storage::read(&path) {
-        Ok(bytes) => Some(bytes),
-        Err(error) if error.kind() == ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
-    }))?;
-    match bytes {
-        Some(bytes) => {
-            let bindings = SlabRestoreBindings::decode(&bytes, max)?;
-            let valid = bindings.by_source.len() == 1
-                && bindings.by_source.get(generation).is_some_and(|slabs| {
-                    slabs.keys().copied().eq(source_ids.iter().copied())
-                        && slabs
-                            .values()
-                            .all(|&id| u64::from(id) <= inner.owned_highest_id)
-                });
-            if !valid {
-                return Err(invalid("stored bindings disagree with checkpoint generation").into());
-            }
-            Ok(bindings)
+    let owner = inner.store().manifest_owner.clone();
+    let path = inner.root.join(format!("slab-restore-{generation}.bindings"));
+    owner.check(&path)?;
+    // The caller holds the legacy writer across both unlocked sections.
+    // Sorting, checksum verification and map construction need no catalog.
+    let (ids, existing) = inner.unlocked(|| {
+        let ids = ordered_source_ids(source_ids);
+        if ids.last().is_some_and(|&id| id > max) {
+            return Err(invalid("invalid source slab ID").into());
         }
-        None if allow_reserve => {
-            let reserved = inner.reserve_checkpoint_slab_ids(source_ids.len() as u64)?;
-            let mut bindings = SlabRestoreBindings::default();
-            for (slab_id, local_id) in source_ids.into_iter().zip(reserved) {
-                bindings.bind(
-                    SourceSlab {
-                        lineage: generation.to_owned(),
-                        slab_id,
-                    },
-                    local_id as u32,
-                    max,
-                )?;
+        let bytes = match crate::served_storage::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::NotFound && allow_reserve => {
+                return Ok((ids, None));
             }
-            inner.unlocked(|| Ok(persist_restore_metadata(&path, &bindings.encode())?))?;
-            Ok(bindings)
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Err(io::Error::new(ErrorKind::NotFound, "checkpoint bindings not found").into());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        #[cfg(test)]
+        binding_probe();
+        let bindings = SlabRestoreBindings::decode(&bytes, max)?;
+        if bindings.by_source.len() != 1 || !bindings.by_source.get(generation)
+            .is_some_and(|slabs| slabs.keys().copied().eq(ids.iter().copied()))
+        {
+            return Err(invalid("stored bindings disagree with checkpoint generation").into());
         }
-        None => Err(io::Error::new(ErrorKind::NotFound, "checkpoint bindings not found").into()),
+        Ok((ids, Some(bindings)))
+    })?;
+    inner.check_owned_recovery()?;
+    owner.check(&path)?;
+    if let Some(bindings) = existing {
+        if bindings.destination_ids.last().is_some_and(|&id| u64::from(id) > inner.owned_highest_id) {
+            return Err(invalid("stored bindings disagree with checkpoint generation").into());
+        }
+        return Ok(bindings);
     }
+    let reserved = inner.reserve_checkpoint_slab_ids(ids.len() as u64)?;
+    let bindings = inner.unlocked(|| {
+        #[cfg(test)]
+        binding_probe();
+        let mut bindings = SlabRestoreBindings::default();
+        let mut slabs = BTreeMap::new();
+        for (source, local) in ids.iter().copied().zip(reserved) {
+            let local = u32::try_from(local).map_err(|_| invalid("invalid physical slab binding"))?;
+            bindings.insert_ordered(&mut slabs, source, local, max)?;
+        }
+        if slabs.len() != ids.len() {
+            return Err(invalid("incomplete slab reservation").into());
+        }
+        bindings.by_source.insert(generation.to_owned(), slabs);
+        persist_restore_metadata(&owner, &path, &bindings.encode())?;
+        Ok(bindings)
+    })?;
+    inner.check_owned_recovery()?;
+    Ok(bindings)
 }
 
 /// Exact durable identity of a source allocation lineage. This value must come
@@ -206,6 +273,45 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, message)
 }
 
+/// The allocator reserves consecutive local IDs even when source IDs
+/// are sparse. Keep only the original ID at each local offset after restore.
+#[derive(Debug)]
+pub(crate) struct CheckpointSlabIds {
+    first: u32,
+    originals: Box<[u32]>,
+}
+
+impl CheckpointSlabIds {
+    pub(crate) fn bounds(&self) -> (u64, u64) {
+        let first = u64::from(self.first);
+        (first, first + self.originals.len() as u64 - 1)
+    }
+
+    pub(crate) fn original(&self, local: u64) -> Option<u32> {
+        let offset = usize::try_from(local.checked_sub(u64::from(self.first))?).ok()?;
+        self.originals.get(offset).copied()
+    }
+
+    pub(crate) fn translate(
+        &self, local: u64, bytes: &mut [u8], owner: Option<u64>,
+    ) -> Result<(), BlockStoreError> {
+        let original = self.original(local).ok_or_else(|| invalid("missing physical slab binding"))?;
+        retarget_slab(original, local, bytes, owner)
+    }
+}
+
+fn retarget_slab(
+    original: u32, local: u64, bytes: &mut [u8], owner: Option<u64>,
+) -> Result<(), BlockStoreError> {
+    if let Some(owner) = owner {
+        if slab_owner(bytes, u64::from(original))? != Some(owner) {
+            return Err(invalid("slab does not match the declared transfer owner").into());
+        }
+        bytes[..OWNED_SLAB_HEADER_LEN].copy_from_slice(&encode_slab_owner(local, owner));
+    }
+    Ok(())
+}
+
 impl SlabRestoreBindings {
     pub(crate) fn translate_entry(
         &self,
@@ -224,6 +330,25 @@ impl SlabRestoreBindings {
         }
         let source_id = u32::try_from(source_id).map_err(|_| invalid("invalid source slab ID"))?;
         self.resolve_physical(lineage, source_id)
+    }
+
+    // Used only while constructing a new table. The caller validates and
+    // stores the lineage once for the entire run of ordered source IDs.
+    fn insert_ordered(
+        &mut self, slabs: &mut BTreeMap<u32, u32>, source: u32, local: u32, limit: u32,
+    ) -> io::Result<()> {
+        let limit = limit.min(MAX_ADDRESSABLE_BLOCK_SLAB_ID as u32);
+        if source > limit || local > limit {
+            return Err(invalid("invalid physical slab binding"));
+        }
+        if slabs.last_key_value().is_some_and(|(&prior, _)| prior >= source) {
+            return Err(invalid("source slabs must be unique and ordered"));
+        }
+        if !self.destination_ids.insert(local) {
+            return Err(invalid("destination slab already belongs to a different source"));
+        }
+        slabs.insert(source, local);
+        Ok(())
     }
 
     pub fn bind(&mut self, source: SourceSlab, local_id: u32, max_id: u32) -> io::Result<()> {
@@ -281,25 +406,27 @@ impl SlabRestoreBindings {
         owner: Option<u64>,
     ) -> Result<u32, BlockStoreError> {
         let local = self.resolve(source)?;
-        if let Some(owner) = owner {
-            if slab_owner(bytes, u64::from(source.slab_id))? != Some(owner) {
-                return Err(invalid("slab does not match the declared transfer owner").into());
-            }
-            bytes[..OWNED_SLAB_HEADER_LEN]
-                .copy_from_slice(&encode_slab_owner(u64::from(local), owner));
-        }
+        retarget_slab(source.slab_id, u64::from(local), bytes, owner)?;
         Ok(local)
     }
 
-    pub(crate) fn local_sources(&self, lineage: &str) -> io::Result<BTreeMap<u64, u32>> {
-        let mappings = self
-            .by_source
-            .get(lineage)
-            .ok_or_else(|| invalid("missing source lineage"))?;
-        Ok(mappings
-            .iter()
-            .map(|(&source, &local)| (u64::from(local), source))
-            .collect())
+    pub(crate) fn local_slab_ids(&self, lineage: &str) -> io::Result<impl Iterator<Item = u64> + '_> {
+        let mappings = self.by_source.get(lineage).ok_or_else(|| invalid("missing source lineage"))?;
+        Ok(mappings.values().copied().map(u64::from))
+    }
+
+    pub(crate) fn local_sources(&self, lineage: &str) -> io::Result<CheckpointSlabIds> {
+        let mappings = self.by_source.get(lineage).ok_or_else(|| invalid("missing source lineage"))?;
+        let first = *mappings.values().min().ok_or_else(|| invalid("empty source lineage"))?;
+        // bind rejects duplicate destinations, including during decode.
+        // If every offset is in bounds, each position is filled exactly once.
+        let mut originals = vec![0; mappings.len()].into_boxed_slice();
+        for (&source, &local) in mappings {
+            let slot = originals.get_mut((local - first) as usize)
+                .ok_or_else(|| invalid("saved lazy checkpoint has a noncontiguous allocation"))?;
+            *slot = source;
+        }
+        Ok(CheckpointSlabIds { first, originals })
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -354,23 +481,13 @@ impl SlabRestoreBindings {
             if slab_count == 0 || slab_count > (bytes.len() / 8) as u64 {
                 return Err(invalid("invalid source slab count"));
             }
-            let mut previous_id = None;
+            let mut slabs = BTreeMap::new();
             for _ in 0..slab_count {
                 let slab_id = u32::from_le_bytes(take(&mut bytes)?);
                 let local_id = u32::from_le_bytes(take(&mut bytes)?);
-                if previous_id.is_some_and(|previous| previous >= slab_id) {
-                    return Err(invalid("source slabs must be unique and ordered"));
-                }
-                bindings.bind(
-                    SourceSlab {
-                        lineage: lineage.to_owned(),
-                        slab_id,
-                    },
-                    local_id,
-                    max_id,
-                )?;
-                previous_id = Some(slab_id);
+                bindings.insert_ordered(&mut slabs, slab_id, local_id, max_id)?;
             }
+            bindings.by_source.insert(lineage.to_owned(), slabs);
         }
         if !bytes.is_empty() {
             return Err(invalid("trailing bytes in slab binding table"));
@@ -445,6 +562,85 @@ mod tests {
             lineage: lineage.to_owned(),
             slab_id,
         }
+    }
+
+    #[test]
+    fn lazy_validation_reads_one_body_at_a_time_and_reports_a_lost_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        for id in ["a".repeat(64), "b".repeat(64)] {
+            persist_lazy_manifest(&MaintenanceOwner::capture(dir.path()), dir.path(), &id, id.as_bytes()).unwrap();
+        }
+        let mut reads = lazy_manifest_reads(dir.path()).unwrap();
+        let (first, bytes) = reads.next().unwrap().unwrap();
+        assert_eq!(bytes.as_slice(), first.as_bytes());
+        let other = if first == "a".repeat(64) { "b".repeat(64) } else { "a".repeat(64) };
+        std::fs::remove_file(dir.path().join(format!("lazy-checkpoint-{other}.manifest"))).unwrap();
+        assert_eq!(reads.next().unwrap().unwrap_err().kind(), ErrorKind::NotFound);
+        assert!(reads.next().is_none());
+    }
+
+    #[test]
+    fn checkpoint_binding_build_and_decode_release_the_catalog_but_keep_the_writer() {
+        let root = tempfile::tempdir().unwrap();
+        let generation = "a".repeat(64);
+        let ids = (0..4096u32).rev().chain([7, 5]).collect::<Vec<_>>();
+        let mut wire = Vec::new();
+        for reserve in [true, false] {
+            let store = BlockStore::new(root.path());
+            let held = store.clone();
+            BINDING_PROBE.with(|probe| {
+                *probe.borrow_mut() = Some(Box::new(move || {
+                    assert!(held.inner.inner.try_lock().is_ok());
+                    assert!(matches!(held.legacy_writer.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+                }));
+            });
+            let binding = store.bind_checkpoint_slab_ids(&generation, &ids, reserve).unwrap();
+            BINDING_PROBE.with(|probe| assert!(probe.borrow().is_none()));
+            let dense = binding.local_sources(&generation).unwrap();
+            let (first, last) = dense.bounds();
+            assert_eq!(last - first + 1, 4096);
+            assert_eq!(dense.original(first), Some(0));
+            assert_eq!(dense.original(last), Some(4095));
+            if reserve { wire = binding.encode(); } else { assert_eq!(binding.encode(), wire); }
+            assert!(store.bind_checkpoint_slab_ids(&generation, &[0, 1], false).is_err());
+        }
+    }
+
+    #[test]
+    fn ordered_checkpoint_ids_borrow_input_and_local_ids_stay_in_their_lineage() {
+        let ids: Vec<u32> = (0..65_536).collect();
+        assert!(matches!(ordered_source_ids(&ids), std::borrow::Cow::Borrowed(_)));
+        assert_eq!(ordered_source_ids(&[9, 8, 9, 1]).as_ref(), &[1, 8, 9]);
+        assert!(ordered_source_ids(&[]).is_empty());
+        let mut map = SlabRestoreBindings::default();
+        map.bind(source("one", 1), 11, MAX).unwrap();
+        map.bind(source("two", 1), 12, MAX).unwrap();
+        map.bind(source("one", 2), 10, MAX).unwrap();
+        let reopened = SlabRestoreBindings::decode(&map.encode(), MAX).unwrap();
+        assert_eq!(reopened.local_slab_ids("one").unwrap().collect::<Vec<_>>(), [11, 10]);
+        assert_eq!(reopened.local_slab_ids("two").unwrap().collect::<Vec<_>>(), [12]);
+        assert!(reopened.local_slab_ids("missing").is_err());
+        let dense = reopened.local_sources("one").unwrap();
+        assert_eq!(dense.bounds(), (10, 11));
+        assert_eq!(dense.original(10), Some(2));
+        assert_eq!(dense.original(11), Some(1));
+        assert_eq!(reopened.local_sources("two").unwrap().original(12), Some(1));
+        assert!(reopened.local_sources("missing").is_err());
+        let mut bytes = encode_slab_owner(2, 42).to_vec();
+        bytes.extend_from_slice(b"payload");
+        let original = bytes.clone();
+        for id in [0, 9, 12, u64::MAX] {
+            assert_eq!(dense.original(id), None);
+            assert!(dense.translate(id, &mut bytes, Some(42)).is_err());
+        }
+        assert!(dense.translate(11, &mut bytes, Some(42)).is_err());
+        assert!(dense.translate(10, &mut bytes, Some(43)).is_err());
+        assert_eq!(bytes, original);
+        dense.translate(10, &mut bytes, Some(42)).unwrap();
+        assert_eq!(slab_owner(&bytes, 10).unwrap(), Some(42));
+        assert_eq!(&bytes[OWNED_SLAB_HEADER_LEN..], b"payload");
+        map.bind(source("one", 0), 14, MAX).unwrap();
+        assert!(map.local_sources("one").is_err());
     }
 
     #[test]

@@ -436,6 +436,7 @@ fn scenario_risk_suppression(engine: &TemporalEngine, shard: u64, opt: &Options)
                         amount: 1,
                         precision_ms: Some(MINUTE_MS),
                         ttl_ms: Some(DAY_MS),
+                        uuid: None,
                     },
                 })
                 .response;
@@ -755,6 +756,14 @@ fn emit_json(
 }
 
 fn main() {
+    // Day/hour-precision control-state buckets are cut on the server's LOCAL wall clock by
+    // design. This harness's scenarios build their windows from a fixed UTC instant
+    // (BASE_DAY_START_MS), so on a box whose local zone isn't UTC a write near the edge of that
+    // window lands in a different local-day bucket than the window the scenario reads back --
+    // making every scenario's pass/fail depend on the operator's timezone instead of on the
+    // control-state logic this harness exists to measure. Force UTC so a run is reproducible
+    // wherever it's run.
+    std::env::set_var("TZ", "UTC");
     let opt = parse_args();
     // Back the engine with tmpfs (/dev/shm) storage and async durability — the
     // blog's documented default for high-QPS control state ("Async durability is

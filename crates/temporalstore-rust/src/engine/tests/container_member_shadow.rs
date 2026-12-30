@@ -1293,7 +1293,7 @@ fn what_one_more_member_rewrites_against_what_one_packed_buffer_would() {
         .iter()
         .map(|(member, biased)| (member.as_slice(), *biased))
         .collect();
-    let buffer = rmp_serde::to_vec(&packed).expect("the index encoder writes the packed shape");
+    let buffer = crate::serde_pb::to_vec(&packed).expect("the index encoder writes the packed shape");
     assert!(
         buffer.len() > MEMBERS * (8 + MEMBER_WIDTH) / 2,
         "the packed buffer is implausibly small for {MEMBERS} members, so it is not the shape it \

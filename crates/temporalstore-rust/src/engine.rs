@@ -6,7 +6,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
@@ -28,6 +28,8 @@ mod context;
 mod context_embedding_index;
 mod context_series_index;
 #[cfg(test)]
+mod wal_placement_columns;
+#[cfg(test)]
 mod all_shard_walk_tests;
 #[cfg(test)]
 mod dump_growth_tests;
@@ -36,7 +38,7 @@ mod async_stream_tests;
 #[cfg(test)]
 mod view_rebuild_log_tests;
 mod index_delta_plan;
-use index_delta_plan::{BatchIndexDeltaPlan, fold_planned_index_delta};
+use index_delta_plan::fold_planned_index_delta;
 #[cfg(test)]
 mod series_state_identity_tests;
 #[path = "engine/engine_lifecycle.rs"]
@@ -77,10 +79,15 @@ mod window_reduce_remove_apply;
 // Merged cell sets: the key, the per-key header and the packed snapshot. The merge-reduce write
 // policy of the feature append is its caller.
 mod cell_set;
+pub mod sum_cells;
 // The cell protocol as a pure translator between wire messages and commands; its wiring into a
 // route is a separate change, so nothing calls it yet.
 #[allow(dead_code)]
 mod window_reduce_protocol;
+// The table profiles of that translator, read from one JSON file. The route that calls the loader is a
+// separate change, so nothing outside the tests calls it yet.
+#[allow(dead_code)]
+mod window_reduce_profile_config;
 // Step one of three: the container lands with nothing using it, so the design can be reviewed
 // without a call-site conversion riding on it. The allow is the honest consequence and comes off
 // in the step that converts a map to it.
@@ -259,6 +266,7 @@ pub use shard_write_guard::{
 #[path = "engine/shard_guard.rs"]
 pub mod shard_guard;
 mod shard_state_registry;
+mod shard_lane_pool;
 #[path = "engine/engine_compaction.rs"]
 mod compaction;
 // The maintenance round in `data_node` asks this before compacting; see the function's doc.
@@ -336,7 +344,7 @@ use self::bucket_dump_io::*;
 use self::control_state_block::*;
 use self::sequence_row_value::*;
 use self::bucket_dump_codec::*;
-use self::bucket_store::{read_bucket_index_value, read_bucket_index_value_shared, bucket_index_element_name_block_addresses};
+use self::bucket_store::{read_bucket_index_value, bucket_index_element_name_block_addresses};
 use self::state::*;
 use crate::block_store::BlockAppendRecord;
 // FOR `set` ON A SLOT. A migrated series map's writer records a point through the write
@@ -377,6 +385,17 @@ use matrixcache::{
 // scope here. Anonymous, because only the methods are wanted.
 use crate::engine::timestamped_series::TimestampedSeries as _;
 
+/// Identity of one load. Retirement removes the state from this handle.
+#[derive(Clone)]
+pub(crate) struct MaintenanceOwner(shard_guard::ShardHandle);
+
+impl MaintenanceOwner {
+    pub(crate) fn is_current(&self, engine: &TemporalEngine) -> bool {
+        engine.shards.handle(self.0.shard_id())
+            .is_some_and(|current| self.0.same_incarnation(&current))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TemporalEngine {
     shards: Arc<shard_guard::ShardsLock>,
@@ -384,10 +403,16 @@ pub struct TemporalEngine {
     block_store: BlockStore,
     wal_store: LocalWriteAheadLogStore,
     index_log_store: LocalIndexLogStore,
+    maintenance_origins: crate::served_storage::MaintenanceOrigins,
     index_dir: PathBuf,
     // Serialize ingestion read-modify-write transactions across clones of this engine.
     pub(crate) ingestion_writer: Arc<std::sync::Mutex<()>>,
     checkpoint_publications: Arc<checkpoint_publication::CheckpointPublications>,
+    // Bound overlapping dump sync to one worker across all clones of this engine.
+    dump_block_sync_in_flight: Arc<std::sync::atomic::AtomicBool>,
+    index_bound_dump_shards: Arc<RwLock<std::collections::BTreeSet<ShardId>>>,
+    #[cfg(test)]
+    force_bound_dump_writes: Arc<std::sync::atomic::AtomicBool>,
     retention_registry: Arc<retention_registry::RetentionRegistry>,
     // Set only when the engine minted its own index_dir (no caller-supplied one): the
     // engine owns that scratch directory, and the last clone's drop removes it.
@@ -449,7 +474,7 @@ pub struct TemporalEngine {
     /// from the volatile live set and would destroy them, and a restart would then load an index
     /// that dangles. These ids are held live until a round publishes. Not durable: a restart
     /// reloads the on-disk index, which names them.
-    unpublished_compaction_slabs: Arc<RwLock<HashMap<ShardId, BTreeSet<u64>>>>,
+    unpublished_compaction_slabs: Arc<RwLock<HashMap<ShardId, Arc<BTreeSet<u64>>>>>,
     /// Where the bounded readability probe should START reading on this shard's next round.
     ///
     /// The probe reads at most `RECOVERY_READABLE_PROBE_PER_ROUND` live blocks per round so its
@@ -497,9 +522,8 @@ pub struct TemporalEngine {
     /// everything, measured in the same process on the same fixture. Without it a guard
     /// asserting flat bytes would pass just as well against a round that stopped writing.
     expiry_index_flush_whole: Arc<std::sync::atomic::AtomicBool>,
-    /// Test switch: an expiry round writes its index-log delta even on the single-barrier path,
-    /// as the legacy-recovery path does, so the tests of that delta's admission keep a subject.
-    /// The legacy switch itself is read once per process and cannot be set per test.
+    /// Test switch: an expiry round writes its index-log delta, so the tests of that delta's
+    /// admission keep a subject.
     expiry_index_delta_forced: Arc<std::sync::atomic::AtomicBool>,
     /// Whether loading a shard warms the in-memory cache tier from the block store as part of
     /// the load, rather than leaving it to be warmed in the background.
@@ -619,6 +643,14 @@ struct RequestShardInfo {
 }
 
 impl TemporalEngine {
+    pub(crate) fn maintenance_roots(&self) -> crate::served_storage::MaintenanceRoots {
+        crate::served_storage::MaintenanceRoots::capture([
+            self.wal_store.maintenance_root(),
+            self.index_log_store.maintenance_root(),
+            self.block_store.maintenance_root(),
+        ]).verify(&self.maintenance_origins)
+    }
+
     fn request_shard_info(&self, shard_id: ShardId, copy_table_name: bool) -> RequestShardInfo {
         let infos = self.infos.read().expect("info lock poisoned");
         let Some(info) = infos.get(&shard_id) else {
@@ -1156,6 +1188,17 @@ impl TemporalEngine {
     /// Writes keep their response: a write's reads happen before it mutates, and turning its
     /// response into an error after the mutation is applied would misreport what was written. The
     /// failure is still counted for them.
+    // STAGE A: lane-routed through shard_lane_pool.rs for the ordinary (ambient-context-free)
+    // case: shard_id % N picks a worker thread, and a shard's own commands no longer contend
+    // with a different shard's. DELIBERATELY BYPASSED (runs inline on the calling thread,
+    // exactly as before this stage) whenever the caller has already set one of the ambient
+    // thread-locals that must be visible on ITS OWN thread for this call -- raft_applying,
+    // replaying_wal, a coalesced apply batch, or an ingest reconstruct window. Those are set by
+    // the caller BEFORE this call and read deep inside it; moving the call to a different
+    // (lane) thread would make them invisible there. Each is a narrower, lower-volume path than
+    // ordinary command execution, so this still routes the bulk of traffic through the lane
+    // while leaving raft apply / WAL replay / coalesced batches / ingest exactly as they were.
+    // Extending lane affinity to those paths too is tracked as Stage A-2, not done here.
     fn execute_with_storage_override(
         &self,
         request: ExecuteRequest,
@@ -1163,24 +1206,37 @@ impl TemporalEngine {
         carried_blocks: Vec<crate::wal::StagedBlock>,
         shared_wal_replay: bool,
     ) -> ExecuteResponse {
-        if matches!(request.command, Command::RaftVoterChange { .. }) {
-            return ExecuteResponse {
-                status: Status::error("invalid_argument", "voter changes are applied by Raft"),
-                response: CommandResponse::Empty,
-            };
+        let shard_id = request.shard_id;
+        let run = move |engine: &Self| -> ExecuteResponse {
+            if matches!(request.command, Command::RaftVoterChange { .. }) {
+                return ExecuteResponse {
+                    status: Status::error("invalid_argument", "voter changes are applied by Raft"),
+                    response: CommandResponse::Empty,
+                };
+            }
+            let read = !command_validation::is_write_command(&request.command);
+            block_read_failure::clear();
+            let response = engine.execute_command_unchecked(
+                request, async_storage_override, carried_blocks, shared_wal_replay,
+            );
+            match block_read_failure::take() {
+                Some(detail) if read && response.status.ok => ExecuteResponse {
+                    status: Status::error("block_read_failed", detail),
+                    response: CommandResponse::Empty,
+                },
+                _ => response,
+            }
+        };
+        if !shard_lane_pool::shard_lane_routing_enabled()
+            || raft_applying()
+            || replaying_wal()
+            || coalesced_apply_batch_active()
+            || coalescing_index_reconstruct()
+        {
+            return run(self);
         }
-        let read = !command_validation::is_write_command(&request.command);
-        block_read_failure::clear();
-        let response = self.execute_command_unchecked(
-            request, async_storage_override, carried_blocks, shared_wal_replay,
-        );
-        match block_read_failure::take() {
-            Some(detail) if read && response.status.ok => ExecuteResponse {
-                status: Status::error("block_read_failed", detail),
-                response: CommandResponse::Empty,
-            },
-            _ => response,
-        }
+        let engine = self.clone();
+        self.shards.lane_submit(shard_id, move || run(&engine))
     }
 
     fn execute_command_unchecked(
@@ -1434,33 +1490,28 @@ impl TemporalEngine {
         // Start this write with nothing staged, so a block put aside by a command that never
         // appended cannot ride along on the next command's record.
         block_in_wal::begin_write();
-        // What the touched keys held before this command, so the capture below can be
-        // skipped when nothing was removed. Sizes and one `u64` -- no allocation.
-        //
-        // THE DEADLINE'S VALUE IS CARRIED SEPARATELY BECAUSE `key_membership_size` ONLY COUNTS
-        // ITS PRESENCE. It adds `expires_at_ms.contains_key(key)` as one unit, which notices a
-        // deadline being removed (a shrink) but not one being ARMED (a growth) or MOVED (no
-        // change at all). Keeping the millisecond itself is what lets those two be seen. See
-        // `delta_key_state_change` below.
         let object_keys = command_object_keys(&command);
-        let context_before = context_series_index::ContextSeriesBefore::capture(shard, &object_keys);
-        let context_outcome_start = context_before.outcome_start();
+        // Captured BEFORE this command applies, for the same reason the FULL_INDEX_RECORD_FOR_TEST
+        // plant below needs it: the key-state capture it restores only fires on a membership
+        // shrink or a deadline change, exactly as the removed per-write fold did, and both of
+        // those are before/after comparisons.
+        #[cfg(test)]
         let membership_before = key_state_before(shard, &object_keys);
+        #[cfg(test)]
         let feature_trimmed_membership = command_will_trim_feature_membership(
             &command,
             shard,
             config.feature_max_size,
         );
-        // A WRITE THAT REPLACES A RANGE OF A SERIES takes points out and puts others in, so the size
-        // after it can equal or exceed the size before while the MEMBERSHIP is not the one the blocks
-        // give back: `delta_key_state_change` compares sizes and misses it. These commands state the
-        // series they leave.
+        #[cfg(test)]
         let feature_range_replaced = matches!(
             &command,
             Command::FeatureReplace { .. }
                 | Command::WindowReduceRollup { .. }
                 | Command::WindowReduceRemove { .. }
         );
+        let context_before = context_series_index::ContextSeriesBefore::capture(shard, &object_keys);
+        let context_outcome_start = context_before.outcome_start();
         let context_embedding_command =
             Self::command_updates_context_embedding(&command).then(|| command.clone());
         let read_recency_bucket = if object_keys.is_empty() {
@@ -1488,6 +1539,7 @@ impl TemporalEngine {
         };
         // Preserve the writer's proof so maintenance does not file its fields twice.
         shard.feature_max_age_ms = config.feature_max_age_ms();
+        let aggregate_query = matches!(&execution_command, Command::TemporalAggregateQuery { .. });
         let (outcome, hash_index_filed) = match execution_command {
             Command::HashMultiSet { key, entries } => {
                 shard.control_coalesce_persist = config.control_coalesce_persist_enabled();
@@ -1529,6 +1581,12 @@ impl TemporalEngine {
                 None,
             ),
         };
+        if aggregate_query && matches!(outcome.response, CommandResponse::Empty) {
+            return Err(ExecuteResponse {
+                status: Status::error("out_of_range", "aggregate value overflow"),
+                response: CommandResponse::Empty,
+            });
+        }
         // LRU recency: record that this command touched its
         // bucket(s), read or write, so eviction can prefer least-recently-used buckets.
         {
@@ -1558,16 +1616,13 @@ impl TemporalEngine {
             let command = retained_command.expect(
                 "a mutating command must be retained for WAL and index-log metadata",
             );
-            // Captured here for the same reason as the keys above: the command is moved into
-            // the WAL append before the index-log items are built, so anything the items need
-            // from it has to be taken while it is still owned.
+            #[cfg(test)]
             let removed_element_name = command_removed_element_name(&command);
-            let upsert_element_names = command_upsert_element_names(&command, shard);
-            // Taken here, beside the element names, for the same ownership reason and -- for a list
-            // push -- at the same point, because the sequence it files under is only knowable
-            // post-apply.
-            let touched_container_elements =
-                command_touched_container_elements(&command, shard);
+            // Captured here, before `command` moves into the WAL append below: the
+            // FULL_INDEX_RECORD_FOR_TEST plant needs this to restore the key-state capture that
+            // read a real per-write record, and `command` is gone by the time that plant runs.
+            #[cfg(test)]
+            let touched_container_elements = command_touched_container_elements(&command, shard);
             // A mutating TTL has already filed its lazy-expiry deletions.
             let expiry_maintained_index = matches!(&command, Command::CommonTtl { .. });
             if object_keys.is_empty() && !expiry_maintained_index {
@@ -1935,91 +1990,58 @@ impl TemporalEngine {
                 // stream. The whole base index is NOT rewritten per write (that O(store) path
                 // is gone); the base is materialized at compaction/unload, the funnel serves
                 // the live in-memory shard between them, and cold reload folds base + deltas.
-                // Collected only when something folds the record; see
-                // `command_index_record_is_foldable`.
-                let foldable = command_index_record_is_foldable();
-                let (items, upsert_record) = if !foldable {
-                    (Vec::new(), false)
-                } else { match upsert_element_names
-                    .as_ref()
-                {
-                    Some(element_names) => (
-                        collect_upsert_index_items(
-                            shard,
-                            request.shard_id,
-                            element_names,
-                            start_routing_bucket,
-                            end_routing_bucket,
-                        ),
-                        true,
-                    ),
-                    None => (
-                        collect_command_index_items_for(
-                            shard,
-                            &delta_command_keys,
-                            start_routing_bucket,
-                            end_routing_bucket,
-                            // A removal that can name its element name states that one block, not
-                            // every block the object holds.
-                            removed_element_name
-                                .as_ref()
-                                .map(|(kind, element_name)| (*kind, element_name.as_deref())),
-                        ),
-                        false,
-                    ),
-                } };
-                // Capture the authoritative per-key state only when this write produced some
-                // that reconstruction from blocks cannot redo: a membership SHRINK, or a
-                // DEADLINE CHANGE. See `delta_key_state_change` for both halves and for why
-                // the second one has to be asked separately.
-                //
-                // The capture exists so a reload after WAL replay does not resurrect an entry
-                // the write evicted or tombstoned -- reconstruction from physical blocks would
-                // otherwise find it again. A write that only ADDED leaves nothing to resurrect:
-                // replay rebuilds the same membership from the same blocks.
-                //
-                // It is not free. Capturing serializes every entry the per-key maps hold for the
-                // key, so appending to a node that held 850 events serialized all 850 -- 8,647 of
-                // the 8,838 allocations a message write cost, and the reason filling a node cost
-                // the square of its length.
-                let key_state_changed = foldable && (feature_trimmed_membership
-                    || feature_range_replaced
-                    || delta_key_state_change(
+                // The record is EMPTY. It still advances the index-log sequence and stamps the
+                // bucket's claim below, so nothing that bounds either log moves, but no load
+                // reads a per-write record -- recovery is the base image plus a WAL replay --
+                // so nothing is collected, captured or encoded for it.
+                #[cfg(test)]
+                let items = if FULL_INDEX_RECORD_FOR_TEST.with(std::cell::Cell::get) {
+                    collect_command_index_items_for(
                         shard,
                         &delta_command_keys,
-                        membership_before.as_slice(),
-                    ));
-                let mut key_states = if key_state_changed {
-                    capture_key_states(shard, &delta_command_keys)
+                        start_routing_bucket,
+                        end_routing_bucket,
+                        removed_element_name
+                            .as_ref()
+                            .map(|(kind, element_name)| (*kind, element_name.as_deref())),
+                    )
                 } else {
                     Vec::new()
                 };
-                // The container elements this write touched, carried whether or not the capture
-                // above ran. NOT gated on `key_state_changed`, and that is the point: that gate
-                // asks whether membership SHRANK or a deadline moved, and a pure ADD -- which is
-                // the write whose element the fold could not restore -- answers no. The gate's own
-                // reasoning is that an add "leaves nothing to resurrect: replay rebuilds the same
-                // membership from the same blocks", which is true only because rebuilding decodes
-                // the member out of the element name. This is what stops that being load-bearing.
-                //
-                // It costs one blob per touched key holding one entry per touched element, so it
-                // does not reintroduce the whole-collection capture that gate exists to avoid.
-                if foldable {
+                #[cfg(not(test))]
+                let items = Vec::new();
+                // Same plant as `items` above: the test flag restores the key-state half of the
+                // record the fold used to read, so the index-log collection controls still have a
+                // real record (with real block items and real key states) to collect.
+                #[cfg(test)]
+                let key_states = if FULL_INDEX_RECORD_FOR_TEST.with(std::cell::Cell::get) {
+                    // Same gate the removed per-write fold used: only a membership SHRINK or a
+                    // DEADLINE CHANGE captures. A pure add leaves this empty, exactly as before --
+                    // see `delta_key_state_change` and the tests that plant a record with items
+                    // but no key states.
+                    let key_state_changed = feature_trimmed_membership
+                        || feature_range_replaced
+                        || delta_key_state_change(
+                            shard,
+                            &delta_command_keys,
+                            membership_before.as_slice(),
+                        );
+                    let mut key_states = if key_state_changed {
+                        capture_key_states(shard, &delta_command_keys)
+                    } else {
+                        Vec::new()
+                    };
                     key_states.extend(
                         capture_container_element_states(shard, &touched_container_elements)
                             .into_iter()
                             .map(crate::index_log::KeyState::from),
                     );
-                }
-                // `durable` fsyncs the delta record before returning. Deferred on the raft
-                // apply path (raft log is the durability source) and, under the single-barrier
-                // default, on the single-node path too: the record is still written (so the
-                // served-index stream is unchanged), but the durable WAL barrier already
-                // committed above makes the lost delta tail recoverable by base-only WAL replay,
-                // so its fdatasync leaves the ack critical path. Restored to a synchronous
-                // barrier only under the TS_WAL_LEGACY_RECOVERY escape hatch (wal_single_barrier
-                // false -> delta-fold recovery, which trusts the durable delta).
-                let index_log_durable = !raft_applying() && !wal_single_barrier();
+                    key_states
+                } else {
+                    Vec::new()
+                };
+                #[cfg(not(test))]
+                let key_states = Vec::new();
                 let appended_index_log_sequence = self
                     .index_log_store
                     .append_delta(
@@ -2028,8 +2050,9 @@ impl TemporalEngine {
                         key_states,
                         shard.applied_wal_sequence,
                         None,
-                        upsert_record,
-                        index_log_durable,
+                        false,
+                        // Deferred: the WAL barrier above is the durable one.
+                        false,
                     )
                     .unwrap_or(0);
                 // The index-log half of what each dirtied bucket holds, stamped the same way as
@@ -2316,13 +2339,14 @@ impl TemporalEngine {
                     let bound = self.feature_read_bound(request.shard_id);
                     FastPathRead::FeatureRange {
                         key: key.as_str(),
+                        tails: shard.sample_tails(key.as_str()).cloned(),
                         window: shard
                             .features()
                             .get(key.as_str())
                             .map(|series| {
                                 series
                                     .range_prefix(
-                                        timestamp_range_bounds(*start_ms, *end_ms),
+                                        feature_query_bounds(*start_ms, *end_ms),
                                         count.unwrap_or(bound),
                                     )
                                     .map(|(instant, address)| (instant, address.clone()))
@@ -2351,13 +2375,14 @@ impl TemporalEngine {
                     let bound = self.feature_read_bound(request.shard_id);
                     FastPathRead::FeatureRange {
                         key: key.as_str(),
+                        tails: shard.sample_tails(key.as_str()).cloned(),
                         window: shard
                             .features()
                             .get(key.as_str())
                             .map(|series| {
                                 series
                                     .range_prefix(
-                                        timestamp_range_bounds(*start_ms, *end_ms),
+                                        feature_query_bounds(*start_ms, *end_ms),
                                         count.unwrap_or(bound).min(bound),
                                     )
                                     .map(|(instant, address)| (instant, address.clone()))
@@ -2385,6 +2410,7 @@ impl TemporalEngine {
                     let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
                     FastPathRead::FeatureRange {
                         key: key.as_str(),
+                        tails: shard.sample_tails(key.as_str()).cloned(),
                         window: shard
                             .features()
                             .get(key.as_str())
@@ -2432,7 +2458,7 @@ impl TemporalEngine {
                         held: shard
                             .features()
                             .get(key.as_str())
-                            .map(|series| window_reduce_rank_read::snapshot(series, spec, now_ms))
+                            .map(|series| window_reduce_rank_read::snapshot(series, shard.sample_tails(key.as_str()), spec, now_ms))
                             .unwrap_or_default(),
                         start_routing_bucket,
                         end_routing_bucket,
@@ -2463,7 +2489,7 @@ impl TemporalEngine {
                                 shard
                                     .features()
                                     .get(query.key.as_str())
-                                    .map(|series| window_reduce_rank_read::snapshot(series, &query.spec, now_ms))
+                                    .map(|series| window_reduce_rank_read::snapshot(series, shard.sample_tails(query.key.as_str()), &query.spec, now_ms))
                                     .unwrap_or_default()
                             })
                             .collect(),
@@ -2570,6 +2596,11 @@ impl TemporalEngine {
                 // the counter rollup on, whose windowed sum is the ordinary arm's own.
                 Command::ControlStateCount { key, start_ms, end_ms }
                 | Command::ControlStateQuery { key, start_ms, end_ms, .. } => {
+                    // `with_detail` answers with the window's members, not an `Integer`, which this
+                    // fast path never builds -- decline it and let the ordinary arm answer.
+                    if matches!(&request.command, Command::ControlStateQuery { with_detail: true, .. }) {
+                        return Err(None);
+                    }
                     if control_key_lapsed(shard, key) || self.control_rollup_on(request.shard_id) {
                         return Err(None);
                     }
@@ -2680,6 +2711,9 @@ impl TemporalEngine {
             let wal_snapshot = plan.pin_log_locations(&self.block_store, request.shard_id);
             let slab_snapshot = match plan.pin_feature_slabs(&self.block_store) {
                 Ok(snapshot) => snapshot,
+                // The fast path cannot serve without a pinned slab. The guarded read can
+                // still resolve the same address through its WAL copy after a power cut.
+                Err(BlockStoreError::SlabReadUnavailable { .. }) => return Err(None),
                 Err(error) => return Err(Some(ExecuteResponse {
                     status: Status::error("slab_read_unavailable", error.to_string()),
                     response: CommandResponse::Empty,
@@ -2787,6 +2821,7 @@ impl TemporalEngine {
             FastPathRead::FeatureRange {
                 key,
                 window,
+                tails,
                 routing_bucket,
                 filters,
                 rows,
@@ -2830,8 +2865,11 @@ impl TemporalEngine {
                 // invalidated the key, and nothing in the entry says so. The window is read off
                 // the blocks each time, as the ordinary path does on a miss.
                 let identity = BlockIdentity::of(request.shard_id, "feature", key, None);
-                let mut reader = crate::engine::packed_blocks::FeatureRangeReader::new();
-                let capacity = if filters.is_none() { window.len() } else { 0 };
+                let mut reader = crate::engine::packed_blocks::FeatureRangeReader::over(tails.as_ref());
+                let filters_accept_every_valid_row = filters.is_none_or(|filters| {
+                    filters.iter().all(product_model::sequence_filter_is_unconditional)
+                });
+                let capacity = if filters_accept_every_valid_row { window.len() } else { 0 };
                 let mut points = Vec::with_capacity(capacity);
                 points.extend(window.iter().filter_map(|(instant, address)| {
                     let instant = *instant;
@@ -2850,13 +2888,8 @@ impl TemporalEngine {
                                     value: value.to_vec(),
                                 }),
                                 Some(filters) => {
-                                    let row = crate::engine::decode_or_count_sequence_row(
-                                        instant, value,
-                                    )?;
-                                    filters
-                                        .iter()
-                                        .all(|filter| sequence_filter_matches(&row, filter))
-                                        .then(|| FeaturePoint {
+                                    feature_matches(instant, value, filters)
+    .then(|| FeaturePoint {
                                             timestamp_ms: instant,
                                             value: value.to_vec(),
                                         })
@@ -3035,16 +3068,15 @@ impl TemporalEngine {
                     Some((start, end)) => {
                         let value = match address {
                             Some(address) => {
-                                let bytes = read_block_shared(
+                                Some(read_string_range(
                                     &self.cache.for_shard(request.shard_id),
                                     &self.block_store,
                                     request.shard_id,
                                     &address,
-                                    BlockIdentity::of(request.shard_id, "string", key, None),
-                                    Some(routing_bucket),
-                                )?;
-                                let (from, to) = crate::redis::normalize_range(start, end, bytes.len());
-                                Some(bytes[from..to].to_vec())
+                                    key,
+                                    routing_bucket,
+                                    (start, end),
+                                )?)
                             }
                             None => None,
                         };
@@ -3089,17 +3121,25 @@ impl TemporalEngine {
                 // share their record key: building each from scratch spent three allocations a
                 // field, two of them spelling the same slab name again.
                 let mut block_keys = BlockKeys::new();
+                let mut local_slab = None;
                 let mut entries = Vec::with_capacity(fields.len());
+                let cache = self.cache.for_shard(request.shard_id);
+                let mut selector = String::new();
                 for (field, address) in &fields {
-                    let cache_key = block_keys.key(request.shard_id, address, Some(routing_bucket));
-                    let value = read_block_value_keyed(
-                        &self.cache.for_shard(request.shard_id),
-                        &self.block_store,
-                        request.shard_id,
-                        address,
-                        BlockIdentity::of(request.shard_id, "hash", key, Some(&field[..])),
-                        cache_key,
-                    )?;
+                    let cache_key = block_keys.key_with_selector(
+                        request.shard_id, address, Some(routing_bucket), std::mem::take(&mut selector),
+                    );
+                    let identity = BlockIdentity::of(request.shard_id, "hash", key, Some(&field[..]));
+                    let value = match read_cached_block_value(&cache, &cache_key, identity) {
+                        Some(value) => {
+                            // A hit only borrows the key, so the next field can reuse its buffer.
+                            selector = cache_key.selector.into_owned();
+                            value
+                        }
+                        None => read_block_bytes_after_cache_miss(
+                            &cache, &self.block_store, request.shard_id, address, identity, cache_key, &mut local_slab,
+                        ),
+                    }?;
                     entries.push((field.to_string(), value));
                 }
                 entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -3300,6 +3340,25 @@ impl TemporalEngine {
             .unwrap_or(false)
     }
 
+    /// Snapshot a writable placement without retaining a registry or info lock
+    /// during remote collection. Reload can reuse a version and a writer.
+    pub fn networked_collection_owner(
+        &self, shard: ShardId,
+    ) -> Option<(u64, u64, impl Fn() -> bool + '_)> {
+        let owner = self.shards.handle(shard)?;
+        let placement = move || self.infos.with(shard, |info| {
+            let info = info?;
+            (info.loaded && !info.readonly && !info.recovering && info.load_version != 0)
+                .then_some((info.load_version, info.local_node_id.unwrap_or(0)))
+        });
+        let (version, node) = placement()?;
+        let current = move || {
+            placement() == Some((version, node))
+                && self.shards.handle(shard).is_some_and(|live| live.same_incarnation(&owner))
+        };
+        current().then_some((version, node, current))
+    }
+
     pub fn get_info(&self, shard_id: ShardId) -> GetInfoResponse {
         let info = self
             .infos
@@ -3420,6 +3479,10 @@ impl TemporalEngine {
                 )
             })
             .collect()
+    }
+
+    pub(crate) fn maintenance_owner(&self, shard: ShardId) -> Option<MaintenanceOwner> {
+        self.shards.handle(shard).map(MaintenanceOwner)
     }
 
     pub fn loaded_shard_ids(&self) -> Vec<ShardId> {
@@ -3557,9 +3620,9 @@ impl TemporalEngine {
     fn dirty_buckets_that_moved(
         &self,
         shard_id: ShardId,
-        claims: &BTreeMap<u32, (u64, u64)>,
+        claims: &BTreeMap<u32, (u64, u64, u64)>,
         generations: &BTreeMap<u32, u64>,
-    ) -> (Vec<u32>, BTreeMap<u32, (u64, u64)>) {
+    ) -> (Vec<u32>, BTreeMap<u32, (u64, u64, u64)>) {
         self.shards.with_state(shard_id, |shard| {
             let Some(shard) = shard else { return (claims.keys().copied().collect(), BTreeMap::new()) };
             let mut late = storage_reporting::dirty_bucket_claims(shard);
@@ -3569,7 +3632,7 @@ impl TemporalEngine {
                 .filter(|(routing_bucket, claim)| {
                     let Some(node) = shard.bucket_index.bucket_map.get(*routing_bucket) else { return true };
                     !node.dirty()
-                        || (node.first_dirty_wal_sequence, node.first_dirty_index_log_sequence) != **claim
+                        || (node.first_dirty_wal_sequence, node.first_dirty_index_log_sequence) != (claim.0, claim.1)
                         || generations.get(*routing_bucket) != Some(&node.dirty_generation)
                 })
                 .map(|(routing_bucket, _)| *routing_bucket)
@@ -4061,6 +4124,74 @@ impl TemporalEngine {
 
 }
 
+// The embedded Rust API historically includes both endpoints. Serving binaries
+// select the C++ FeatureOrSet::Query convention before starting any worker.
+// This setting must never affect ranked windows, sequences or other commands.
+// Proto3 omits zero-valued scalars. The strict sequence decoder deliberately
+// requires all four fields, so it cannot implement C++ FeaturePoint filters.
+#[derive(Clone, PartialEq, prost::Message)]
+struct FilterPoint {
+    #[prost(uint64, tag = "1")]
+    gid: u64,
+    #[prost(uint32, tag = "2")]
+    action_type: u32,
+    #[prost(uint32, tag = "3")]
+    duration: u32,
+    #[prost(uint64, tag = "4")]
+    author_id: u64,
+}
+
+fn feature_matches(instant: u64, value: &[u8], filters: &[crate::types::FeatureFilter]) -> bool {
+    use prost::Message as _;
+    if FEATURE_QUERY_EXCLUSIVE_END.get().is_none() {
+        return decode_or_count_sequence_row(instant, value)
+            .is_some_and(|row| filters.iter().all(|f| sequence_filter_matches(&row, f)));
+    }
+    if filters.is_empty() {
+        return true;
+    }
+    let Ok(row) = FilterPoint::decode(value) else {
+        return false;
+    };
+    // C++ ParseFilter stores one predicate per field. Walk backwards to
+    // implement last assignment wins without allocating a map for each row.
+    let mut seen = 0u8;
+    for f in filters.iter().rev() {
+        let (bit, lhs) = match f.field.as_str() {
+            "gid" => (1, row.gid),
+            "action_type" => (2, u64::from(row.action_type)),
+            "duration" => (4, u64::from(row.duration)),
+            "author_id" => (8, row.author_id),
+            _ => return false,
+        };
+        if seen & bit == 0 && !filter_op_holds(&f.op, lhs, f.value) {
+            return false;
+        }
+        seen |= bit;
+    }
+    true
+}
+
+static FEATURE_QUERY_EXCLUSIVE_END: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Configure plain and filtered feature reads once, before starting the server.
+pub fn configure_feature_query_end(exclusive: bool) {
+    FEATURE_QUERY_EXCLUSIVE_END.set(exclusive)
+        .expect("feature range convention already configured");
+}
+
+fn feature_query_bounds(
+    start: u64,
+    end: u64,
+) -> (std::ops::Bound<u64>, std::ops::Bound<u64>) {
+    if FEATURE_QUERY_EXCLUSIVE_END.get().copied().unwrap_or(false) {
+        // Clamp reversed bounds to an empty range, including when end is zero.
+        (std::ops::Bound::Included(start.min(end)), std::ops::Bound::Excluded(end))
+    } else {
+        timestamp_range_bounds(start, end)
+    }
+}
+
 /// Inclusive `[start, end]` timestamp bounds for `BTreeMap::range` that yield an EMPTY range
 /// (never panic) when `start > end`. `BTreeMap::range` panics on reversed bounds, and every
 /// range query runs under the shard write lock, so a client sending `start_ms > end_ms` would
@@ -4524,7 +4655,7 @@ pub(crate) fn visibility_publish_index_flush_interval_from_env() -> u64 {
 /// the cost of the step is one replay for each existing store, spent deliberately.
 ///
 /// `SHARD_INDEX_FORMAT_VERSION` 26 and below is what every paragraph below describes.
-pub(super) const SHARD_INDEX_FORMAT_VERSION: u32 = 35;
+pub(super) const SHARD_INDEX_FORMAT_VERSION: u32 = 36;
 
 /// Whether `key`, or one of the control-state family keys the ordinary read would also drop with
 /// it, has a deadline that lapsed. The same three families `remove_if_expired_with` examines, asked
@@ -4630,6 +4761,9 @@ enum FastPathRead<'a> {
     FeatureRange {
         key: &'a str,
         window: Vec<(u64, ElementEntry)>,
+        /// The key's sample tails, copied under the guard with the window, so the points are folded
+        /// against what the window was taken against.
+        tails: Option<crate::engine::sample_tail::SampleTails>,
         routing_bucket: u32,
         /// `Some` for the filtered read, which keeps the points whose row every filter holds for.
         filters: Option<&'a [crate::types::FeatureFilter]>,
@@ -5080,27 +5214,32 @@ fn serialize_index(shard: &ShardState) -> Vec<u8> {
 /// Container magic of a served index. Bytes that do not start with it are not a served index.
 const INDEX_CONTAINER_MAGIC: &[u8] = b"TSIDX\x01";
 
-/// Payload codec ids inside the container. Id 1 was the struct's JSON, compressed; nothing writes it
-/// and nothing reads it, so it is not named here and the reader refuses it like any unknown id.
+/// Payload codec ids inside the container. Ids 1 and 2 were the struct's JSON and its MessagePack;
+/// nothing writes either and the reader refuses both like any unknown id.
 ///
-/// The struct's own serde model in a binary encoding, then compressed.
+/// The struct's own serde model written as a protobuf-wire document (`crate::serde_pb`), then
+/// compressed.
 ///
-/// Two decisions are baked in here, and measurement forced both.
-///
-/// NOT a hand-written protobuf schema. The served index IS a `ShardState` and has to round-trip
-/// one exactly. A schema mirroring its ~26 fields and their nested maps is a second definition of
-/// the same type, and the two drifting apart fails SILENTLY -- a field added here and forgotten
+/// NOT a hand-written message per type. The served index IS a `ShardState` and has to round-trip
+/// one exactly. A schema mirroring its fields and their nested maps is a second definition of the
+/// same type, and the two drifting apart fails SILENTLY -- a field added here and forgotten
 /// there simply disappears from the durable image, and the loss surfaces as missing data after a
 /// reload. Riding the existing derives means a new field participates because it exists, not
-/// because someone remembered to add it in two places.
+/// because someone remembered to add it in two places. The document is still protobuf on the
+/// wire; it is the data model that is generic, not the encoding.
 ///
-/// NOT a field-ORDER encoding either, which is what an earlier attempt at this used. These structs
-/// lean on `#[serde(skip_serializing_if)]` and `#[serde(default)]` -- `BlockAddress` alone skips
-/// six optional fields -- so the writer omits fields that a positional decoder still expects and
-/// the stream slides out of alignment. Tried directly here: the round-trip fails with "tag for
-/// enum is not valid, found 9". A self-describing encoding (field names, struct-as-map) keeps
-/// exactly the semantics JSON had, which is the only way those attributes stay honest.
-const INDEX_CODEC_ZSTD_MSGPACK: u8 = 2;
+/// And NOT a field-ORDER encoding. These structs lean on `#[serde(skip_serializing_if)]` and
+/// `#[serde(default)]` -- `BlockAddress` alone skips six optional fields -- so a writer that omits
+/// fields leaves a positional decoder out of alignment. A self-describing encoding (field names,
+/// struct-as-map) keeps exactly the semantics JSON had, which is the only way those attributes
+/// stay honest.
+const INDEX_CODEC_ZSTD_DOCUMENT: u8 = 5;
+
+// Reader-first: the stock encoder still emits codec 2 and the existing version.
+#[cfg(test)]
+const INDEX_CODEC_WAL_PLACEMENT_COLUMNS: u8 = 4;
+#[cfg(test)]
+const INDEX_WAL_PLACEMENT_COLUMNS_VERSION: u32 = 37;
 
 /// Binary payloads carry the struct version they were written from, big-endian, right after the
 /// codec id. A name-free encoding read against a different struct does not fail, it MIS-READS --
@@ -5109,6 +5248,10 @@ const INDEX_CODEC_ZSTD_MSGPACK: u8 = 2;
 /// `index_format_version` field lives INSIDE the payload, so it cannot be consulted until after
 /// the decode it is supposed to guard, and a fresh shard carries 0 there regardless.
 const INDEX_BINARY_VERSION_BYTES: usize = 4;
+
+const MAX_RETAINED_INDEX_DECODE_BYTES: usize = 2 * 1024 * 1024;
+// Keep one buffer for repeated loads. Concurrent readers without the buffer use their own.
+static INDEX_DECODE_BUFFER: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
 /// Compaction publishes this frame under the shard write guard. Favor low encoding cost;
 /// the codec and decoder are independent of the compression level.
@@ -5130,21 +5273,20 @@ pub(crate) fn bytes_look_like_served_index(bytes: &[u8]) -> bool {
     bytes.starts_with(INDEX_CONTAINER_MAGIC)
 }
 
-/// Encode a shard with the container's binary payload: the serde model as a binary map,
+/// Encode a shard with the container's payload: the serde model as a protobuf-wire document,
 /// compressed, behind the magic, the codec id and the struct version.
-fn encode_index_msgpack(shard: &ShardState) -> Option<Vec<u8>> {
+fn encode_index_document(shard: &ShardState) -> Option<Vec<u8>> {
     // struct-as-MAP, not struct-as-array: the array form is positional, and positional is what
     // mis-reads a struct that skipped an absent optional.
     let mut out = Vec::new();
     out.extend_from_slice(INDEX_CONTAINER_MAGIC);
-    out.push(INDEX_CODEC_ZSTD_MSGPACK);
+    out.push(INDEX_CODEC_ZSTD_DOCUMENT);
     out.extend_from_slice(&SHARD_INDEX_FORMAT_VERSION.to_be_bytes());
     // Bound the writer buffer instead of retaining the whole uncompressed index.
-    // Buffer the small Msgpack writes before they reach the compression stream.
+    // Buffer the small writes before they reach the compression stream.
     let encoder = zstd::stream::write::Encoder::new(out, INDEX_ZSTD_LEVEL).ok()?;
     let mut buffered = std::io::BufWriter::with_capacity(64 * 1024, encoder);
-    let mut serializer = rmp_serde::Serializer::new(&mut buffered).with_struct_map();
-    serde::Serialize::serialize(shard, &mut serializer).ok()?;
+    crate::serde_pb::to_writer(&mut buffered, shard).ok()?;
     buffered.into_inner().ok()?.finish().ok()
 }
 
@@ -5183,15 +5325,15 @@ fn encode_index_msgpack(shard: &ShardState) -> Option<Vec<u8>> {
 /// above are reachable now.
 ///
 /// Writing raw JSON was a switch until nothing selected it, and the setting that chose between the
-/// two payloads (`TS_INDEX_CODEC`) is gone: the payload is msgpack, and msgpack is the only payload
-/// `decode_index_bytes` reads. `encode_index_bytes_as_plain_json` keeps the raw-JSON shape reachable
+/// two payloads (`TS_INDEX_CODEC`) is gone: the payload is the protobuf-wire document, and it is the only
+/// payload `decode_index_bytes` reads. `encode_index_bytes_as_plain_json` keeps the raw-JSON shape reachable
 /// from tests, which is where the claim that the reader REFUSES it has to be proved.
 pub(super) fn encode_index_bytes(shard: &ShardState) -> Vec<u8> {
-    // MSGPACK ONLY, AND NO FALLBACK. There is no setting that selects another payload, and this
-    // does not fall through to JSON when the binary encode returns `None`: a `ShardState` that
-    // msgpack refuses and JSON accepts is not a shape any type in it can produce. No JSON write
+    // ONE DOCUMENT CODEC, AND NO FALLBACK. There is no setting that selects another payload, and this
+    // does not fall through to JSON when the document encode returns `None`: a `ShardState` that
+    // the document refuses and JSON accepts is not a shape any type in it can produce. No JSON write
     // is left in this file outside the test-only fixture producers.
-    encode_index_msgpack(shard).expect("shard index should serialize")
+    encode_index_document(shard).expect("shard index should serialize")
 }
 
 /// The served index container as a binary of ANOTHER struct version wrote it: this shard's msgpack
@@ -5232,17 +5374,14 @@ pub(super) fn encode_index_bytes_with_extra_field(
     }
     let mut extra = std::collections::BTreeMap::new();
     extra.insert(field.to_string(), value.clone());
-    let mut encoded = Vec::new();
-    let mut serializer = rmp_serde::Serializer::new(&mut encoded).with_struct_map();
-    serde::Serialize::serialize(&WithExtra { shard, extra }, &mut serializer)
-        .expect("the image serializes");
+    let encoded = crate::serde_pb::to_vec(&WithExtra { shard, extra }).expect("the image serializes");
     let payload = zstd::stream::encode_all(encoded.as_slice(), INDEX_ZSTD_LEVEL)
         .expect("the payload compresses");
     let mut out = Vec::with_capacity(
         payload.len() + INDEX_CONTAINER_MAGIC.len() + 1 + INDEX_BINARY_VERSION_BYTES,
     );
     out.extend_from_slice(INDEX_CONTAINER_MAGIC);
-    out.push(INDEX_CODEC_ZSTD_MSGPACK);
+    out.push(INDEX_CODEC_ZSTD_DOCUMENT);
     out.extend_from_slice(&version.to_be_bytes());
     out.extend_from_slice(&payload);
     out
@@ -5260,7 +5399,7 @@ pub(super) fn encode_index_bytes_as_plain_json(shard: &ShardState) -> Vec<u8> {
 
 /// The single place served-index bytes become a `ShardState`.
 ///
-/// Only the msgpack container is read. Raw JSON, and the compressed-JSON payload an older binary
+/// Only the document container is read. Raw JSON, and the compressed-JSON payload an older binary
 /// wrote, are refused like any unknown codec: nothing writes them, and a reader for a shape no
 /// writer produces is a door a stale image can walk through. Every decode site goes through here;
 /// the previous attempt at a binary index failed precisely because the decoders were scattered and
@@ -5300,7 +5439,7 @@ fn decode_index_bytes_inner(bytes: &[u8]) -> Result<ShardState, String> {
         .split_first()
         .ok_or_else(|| "served index container is truncated".to_string())?;
     match *codec {
-        INDEX_CODEC_ZSTD_MSGPACK => {
+        INDEX_CODEC_ZSTD_DOCUMENT => {
             if payload.len() < INDEX_BINARY_VERSION_BYTES {
                 return Err("served index binary payload is truncated".to_string());
             }
@@ -5310,26 +5449,40 @@ fn decode_index_bytes_inner(bytes: &[u8]) -> Result<ShardState, String> {
                     .try_into()
                     .map_err(|_| "served index version stamp is malformed".to_string())?,
             );
-            // Versions 32 and 34 use flat String maps. Version 33 uses the
-            // same ordered String rows as version 35, without source-range authority.
-            if !matches!(version, 32 | 33 | 34 | SHARD_INDEX_FORMAT_VERSION) {
+            if version != SHARD_INDEX_FORMAT_VERSION {
                 return Err(format!(
                     "served index was written from struct version {version}, this binary is {}",
                     SHARD_INDEX_FORMAT_VERSION
                 ));
             }
-            let decoded = zstd::stream::decode_all(body)
+            let mut decoded = INDEX_DECODE_BUFFER
+                .try_lock()
+                .map(|mut buffer| std::mem::take(&mut *buffer))
+                .unwrap_or_default();
+            let mut decoder = zstd::stream::read::Decoder::with_buffer(body)
                 .map_err(|error| format!("served index payload did not decompress: {error}"))?;
-            let mut state = rmp_serde::from_slice::<ShardState>(&decoded)
-                .map_err(|error| error.to_string())?;
-            if matches!(version, 32 | 33) {
-                // Neither format can certify the source range for the full image.
-                state.source_owner_range = None;
+            std::io::copy(&mut decoder, &mut decoded)
+                .map_err(|error| format!("served index payload did not decompress: {error}"))?;
+            let decoded_state = crate::serde_pb::from_slice::<ShardState>(&decoded);
+            if decoded.capacity() <= MAX_RETAINED_INDEX_DECODE_BYTES {
+                decoded.clear();
+                if let Ok(mut buffer) = INDEX_DECODE_BUFFER.try_lock() {
+                    if buffer.capacity() < decoded.capacity() {
+                        *buffer = decoded;
+                    }
+                }
             }
+            let mut state = decoded_state.map_err(|error| error.to_string())?;
             // Keep the covered WAL cut and physical image intact.
             state.index_format_version = SHARD_INDEX_FORMAT_VERSION;
             Ok(state)
         }
+        #[cfg(test)]
+        INDEX_CODEC_WAL_PLACEMENT_COLUMNS => decode_index_wal_placement_columns(payload),
+        1 | 2 => Err(format!(
+            "served index uses payload codec {}, a JSON or MessagePack image, which this binary does not read",
+            body[0]
+        )),
         other => Err(format!(
             "served index uses payload codec {other}, which this binary cannot read"
         )),
@@ -5337,176 +5490,107 @@ fn decode_index_bytes_inner(bytes: &[u8]) -> Result<ShardState, String> {
 }
 
 #[cfg(test)]
+fn decode_index_wal_placement_columns(payload: &[u8]) -> Result<ShardState, String> {
+    let body = payload.strip_prefix(&INDEX_WAL_PLACEMENT_COLUMNS_VERSION.to_be_bytes())
+        .ok_or_else(|| "unsupported served index WAL placement column version".to_string())?;
+    let decoded = zstd::stream::decode_all(body)
+        .map_err(|error| format!("served index payload did not decompress: {error}"))?;
+    let (columns, image) = wal_placement_columns::split_payload(&decoded).map_err(str::to_string)?;
+    let mut state = crate::serde_pb::from_slice::<ShardState>(image).map_err(|error| error.to_string())?;
+    if !state.wal_resident_blocks.is_empty() {
+        return Err("served index contains both legacy WAL placements and placement columns".to_string());
+    }
+    state.wal_resident_blocks = wal_placement_columns::decode(columns)
+        .ok_or_else(|| "invalid served index WAL placement columns".to_string())?;
+    state.index_format_version = SHARD_INDEX_FORMAT_VERSION;
+    Ok(state)
+}
+
+#[cfg(test)]
 mod owner_rows_checkpoint_tests {
     use super::*;
 
-    fn legacy_map_checkpoint(version: u32) -> Vec<u8> {
+    fn checkpoint() -> Vec<u8> {
         use super::object_record::ObjectSlot;
         use super::object_rows::ObjectRows;
         use super::storage_bucket_internals::StoredModelKind;
         let mut shard = ShardState::default();
-        shard.index_format_version = version;
         shard.source_owner_range = Some((10, 20));
         shard.applied_wal_sequence = Some(77);
         let mut slot = ObjectSlot::default();
         // The packed size class stores 91 bytes as 92.
         slot.set_logical_size(91);
-        let key: state::ModelKey = std::sync::Arc::from("legacy-checkpoint-row");
+        let key: state::ModelKey = std::sync::Arc::from("checkpoint-row");
         shard.bucket_index.objects.insert(StoredModelKind::String,
             ObjectRows::Flat(std::collections::BTreeMap::from([(key, slot)])));
-        // Encode the legacy map schema, not a restamped owner-row tuple.
-        let payload = rmp_serde::to_vec_named(&shard).unwrap();
-        let mut bytes = INDEX_CONTAINER_MAGIC.to_vec();
-        bytes.push(INDEX_CODEC_ZSTD_MSGPACK);
-        bytes.extend_from_slice(&version.to_be_bytes());
-        bytes.extend(zstd::stream::encode_all(payload.as_slice(), INDEX_ZSTD_LEVEL).unwrap());
-        bytes
+        encode_index_bytes(&shard)
     }
 
     #[test]
-    fn legacy_map_checkpoint_preserves_its_cut_and_unresolved_filing() {
-        let bytes = legacy_map_checkpoint(32);
-        let decoded = decode_index_bytes_inner(&bytes).unwrap();
+    fn checkpoint_decode_proceeds_when_the_shared_buffer_is_busy() {
+        let bytes = checkpoint();
+        let mut truncated = bytes.clone();
+        let extra_frame = zstd::stream::encode_all(b"trailing data".as_slice(), 1).unwrap();
+        truncated.extend_from_slice(&extra_frame[..extra_frame.len() - 1]);
+        std::thread::scope(|scope| {
+            let buffer = INDEX_DECODE_BUFFER.lock().unwrap();
+            let (send, receive) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let decoded = decode_index_bytes(&bytes).unwrap();
+                let tail_rejected = decode_index_bytes(&truncated).is_err();
+                send.send((decoded.applied_wal_sequence, tail_rejected)).unwrap();
+            });
+            let result = receive.recv_timeout(std::time::Duration::from_secs(5));
+            drop(buffer);
+            assert_eq!(result.unwrap(), (Some(77), true));
+        });
+    }
+
+    #[test]
+    fn a_checkpoint_keeps_its_cut_its_rows_and_its_owner_range() {
+        let decoded = decode_index_bytes_inner(&checkpoint()).unwrap();
         assert_eq!(decoded.index_format_version, SHARD_INDEX_FORMAT_VERSION);
         assert_eq!(decoded.applied_wal_sequence, Some(77));
-        assert_eq!(decoded.string_row("legacy-checkpoint-row").unwrap().logical_size(), Some(92));
-        assert!(decoded.strings().selected_strings(0).is_none());
-        let current = encode_index_bytes(&decoded);
+        assert_eq!(decoded.source_owner_range, Some((10, 20)));
+        assert_eq!(decoded.string_row("checkpoint-row").unwrap().logical_size(), Some(92));
+        let again = encode_index_bytes(&decoded);
         let offset = INDEX_CONTAINER_MAGIC.len() + 1;
-        assert_eq!(&current[offset..offset + 4], &SHARD_INDEX_FORMAT_VERSION.to_be_bytes());
-        assert_eq!(decode_index_bytes_inner(&current).unwrap().applied_wal_sequence, Some(77));
+        assert_eq!(&again[offset..offset + 4], &SHARD_INDEX_FORMAT_VERSION.to_be_bytes());
+        assert_eq!(decode_index_bytes_inner(&again).unwrap().applied_wal_sequence, Some(77));
     }
 
     #[test]
-    fn legacy_string_upgrade_preserves_only_authenticated_owner_range() {
-        let converted_v32 = decode_index_bytes_inner(&legacy_map_checkpoint(32)).unwrap();
-        assert_eq!(converted_v32.source_owner_range, None);
-        let mut converted_v34 = decode_index_bytes_inner(&legacy_map_checkpoint(34)).unwrap();
-        assert_eq!(converted_v34.applied_wal_sequence, Some(77));
-        assert_eq!(converted_v34.source_owner_range, Some((10, 20)));
-        converted_v34.set_routing_range(10, 20);
-        assert_eq!(converted_v34.source_owner_range, Some((10, 20)));
-        converted_v34.set_routing_range(11, 20);
-        assert_eq!(converted_v34.source_owner_range, None);
-    }
-
-    // The named map written by the released v33 ShardState encoder. This fixture
-    // writes predecessor fields directly, using the shared v1 String row codec
-    // and the predecessor's compact WAL coordinates.
-    fn released_v33_checkpoint(
-        shard: &ShardState,
-        unexpected_source_range: Option<(u32, u32)>,
-    ) -> Vec<u8> {
-        #[derive(serde::Serialize)]
-        struct ServedIndexV33<'a> {
-            index_format_version: u32,
-            wal_resident_blocks: BTreeMap<u64, (u64, u64)>,
-            #[serde(serialize_with = "state::side_table_serde::serialize")]
-            side_tables: &'a HashMap<SideTable, SideTableData>,
-            #[serde(serialize_with = "seen_index_serde::serialize")]
-            seen: &'a HashMap<ModelKey, SeenSet>,
-            buckets: &'a HashMap<ModelKey, (f64, u64)>,
-            object_block_layouts: &'a object_record::BlockLayoutStore,
-            control_state_changes: &'a HashMap<ModelKey, BTreeMap<u64, hll::DistinctBucket>>,
-            control_state_selection: &'a HashMap<ModelKey, ControlStateSelectionValue>,
-            context_event_timeline: &'a HashMap<ModelKey, BTreeMap<u64, u64>>,
-            slot_index: &'a CoreIndex,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            applied_wal_sequence: Option<u64>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            file_restore_frontier: Option<(String, u64)>,
-            captured_relocation_sequence: u64,
-            // Populated only by the hostile-field control. The v33 writer omitted it.
-            #[serde(rename = "source_owner_range", skip_serializing_if = "Option::is_none")]
-            unexpected_source_range: Option<(u32, u32)>,
-        }
-
-        let predecessor = ServedIndexV33 {
-            index_format_version: 33,
-            wal_resident_blocks: shard
-                .wal_resident_blocks
-                .iter()
-                .map(|(&id, block)| (id, (block.log_id, block.sequence)))
-                .collect(),
-            side_tables: &shard.side_tables,
-            seen: &shard.seen,
-            buckets: &shard.buckets,
-            object_block_layouts: &shard.object_block_layouts,
-            control_state_changes: &shard.control_state_changes,
-            control_state_selection: &shard.control_state_selection,
-            context_event_timeline: &shard.context_event_timeline,
-            slot_index: &shard.bucket_index,
-            applied_wal_sequence: shard.applied_wal_sequence,
-            file_restore_frontier: shard.file_restore_frontier.clone(),
-            captured_relocation_sequence: shard.captured_relocation_sequence,
-            unexpected_source_range,
-        };
-        let payload = rmp_serde::to_vec_named(&predecessor).unwrap();
-        let mut bytes = INDEX_CONTAINER_MAGIC.to_vec();
-        bytes.push(INDEX_CODEC_ZSTD_MSGPACK);
-        bytes.extend_from_slice(&33_u32.to_be_bytes());
-        bytes.extend(zstd::stream::encode_all(payload.as_slice(), INDEX_ZSTD_LEVEL).unwrap());
-        bytes
-    }
-
-    #[test]
-    fn released_v33_checkpoint_preserves_filing_and_coordinates_without_source_authority() {
-        let mut shard = ShardState::default();
-        shard.set_routing_range(10, 20);
-        let key: ModelKey = Arc::from("filed-v33-string");
-        let address = ElementEntry::from_parts(3, 128, 64, Some(11), None);
-        let mut slot = object_record::ObjectSlot::default();
-        slot.set_address(&address);
-        slot.set_logical_size(91);
-        let address = slot.address();
-        shard.strings_mut().insert(Arc::clone(&key), slot);
-        assert!(shard.strings_mut().file_string(&key, 17));
-        shard.expires_at_ms_mut().insert(Arc::clone(&key), 9_000);
-        shard.wal_resident_blocks.insert(11, WalResidentBlock {
-            log_id: 2_481,
-            sequence: 76,
-        });
-        shard.applied_wal_sequence = Some(77);
-        shard.file_restore_frontier = Some(("wal-0003".to_owned(), 73));
-        shard.captured_relocation_sequence = 102;
-
-        // File the String at 17 regardless of hash routing. A later target stamp
-        // cannot turn this per-row filing into full-image source authority.
-        for source_field in [None, Some((10, 20))] {
-            let bytes = released_v33_checkpoint(&shard, source_field);
-            let mut decoded = decode_index_bytes_inner(&bytes).unwrap();
-            assert_eq!(decoded.index_format_version, SHARD_INDEX_FORMAT_VERSION);
-            assert_eq!(decoded.source_owner_range, None);
-            assert_eq!(decoded.applied_wal_sequence, Some(77));
-            assert_eq!(decoded.file_restore_frontier, shard.file_restore_frontier);
-            assert_eq!(decoded.captured_relocation_sequence, 102);
-            assert_eq!(decoded.wal_resident_blocks, shard.wal_resident_blocks);
-            assert_eq!(decoded.expires_at_ms().get(&key), Some(&9_000));
-            let mut selected = decoded.strings().selected_strings(17).unwrap();
-            let (filed_key, slot) = selected.next().expect("the filed String survived");
-            assert_eq!(filed_key, &key);
-            assert_eq!(slot.address(), address);
-            assert_eq!(slot.logical_size(), Some(92));
-            assert!(selected.next().is_none());
-            drop(selected);
-
-            decoded.set_routing_range(10, 20);
-            assert_eq!(decoded.source_owner_range, None);
-            let current = encode_index_bytes(&decoded);
-            let decoded = decode_index_bytes_inner(&current).unwrap();
-            assert_eq!(decoded.source_owner_range, None);
-            assert_eq!(decoded.applied_wal_sequence, Some(77));
-            assert_eq!(decoded.strings().selected_strings(17).unwrap().count(), 1);
-        }
-    }
-
-    #[test]
-    fn owner_checkpoint_reader_still_refuses_unsupported_versions() {
-        for version in [0_u32, 31, u32::MAX] {
-            let mut bytes = legacy_map_checkpoint(32);
-            let offset = INDEX_CONTAINER_MAGIC.len() + 1;
+    fn the_reader_refuses_every_other_struct_version() {
+        let offset = INDEX_CONTAINER_MAGIC.len() + 1;
+        for version in [0_u32, 32, 33, 34, 35, SHARD_INDEX_FORMAT_VERSION + 1, u32::MAX] {
+            let mut bytes = checkpoint();
             bytes[offset..offset + 4].copy_from_slice(&version.to_be_bytes());
-            assert!(decode_index_bytes_inner(&bytes).unwrap_err().contains("struct version"));
+            assert!(
+                decode_index_bytes_inner(&bytes).unwrap_err().contains("struct version"),
+                "version {version}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_reader_names_a_json_or_message_pack_image_and_refuses_it() {
+        let mut bytes = checkpoint();
+        let at = INDEX_CONTAINER_MAGIC.len();
+        for codec in [1_u8, 2] {
+            bytes[at] = codec;
+            let error = decode_index_bytes_inner(&bytes).unwrap_err();
+            assert!(error.contains("JSON or MessagePack"), "{error}");
+        }
+        bytes[at] = 99;
+        assert!(decode_index_bytes_inner(&bytes).unwrap_err().contains("cannot read"));
+    }
+
+    #[test]
+    fn every_truncation_of_a_checkpoint_is_refused() {
+        let bytes = checkpoint();
+        // DENOMINATOR FIRST: every strict prefix.
+        for end in 0..bytes.len() {
+            assert!(decode_index_bytes_inner(&bytes[..end]).is_err(), "prefix {end}");
         }
     }
 }
@@ -5722,6 +5806,7 @@ fn command_upsert_element_names(
 /// element name's address is read back from the map the write just updated, so the logged block is
 /// precisely the one a reload must serve. An element name absent from the map (its append failed)
 /// is skipped -- it produced no block to pin.
+#[cfg(test)]
 fn collect_upsert_index_items(
     shard: &ShardState,
     shard_id: ShardId,
@@ -5868,6 +5953,7 @@ fn collect_upsert_index_items(
 /// from the command like a set's. ListPop's is the sequence it just took, which does not survive
 /// the operation and cannot be named from the command afterwards -- and need not be, for the reason
 /// above, so it answers with an empty name.
+#[cfg(test)]
 fn command_removed_element_name(command: &Command) -> Option<(&'static str, Option<String>)> {
     match command {
         Command::ZSetRemove { member, .. } => Some((
@@ -5890,6 +5976,7 @@ fn command_removed_element_name(command: &Command) -> Option<(&'static str, Opti
     }
 }
 
+#[cfg(test)]
 fn collect_command_index_items(
     shard: &ShardState,
     command_keys: &[String],
@@ -5910,6 +5997,7 @@ fn collect_command_index_items(
 /// The block is still found: a typed removal marks its block deleted in the bucket index rather
 /// than dropping it, so the item this emits carries `deleted: true` and the deletion is recorded
 /// exactly as before -- the guarantee that keeps a replay from resurrecting it.
+#[cfg(test)]
 fn collect_command_index_items_for(
     shard: &ShardState,
     command_keys: &[String],
@@ -5925,14 +6013,14 @@ fn collect_command_index_items_for(
 fn collect_bucket_dump_index_items(
     shard: &ShardState,
     routing_bucket: u32,
-    keys: &[String],
+    keys: &[impl AsRef<str>],
 ) -> Vec<crate::index_log::IndexItem> {
     collect_index_items_for_filed_bucket(shard, keys, 0, 0, None, Some(routing_bucket))
 }
 
 fn collect_index_items_for_filed_bucket(
     shard: &ShardState,
-    command_keys: &[String],
+    command_keys: &[impl AsRef<str>],
     start_routing_bucket: u32,
     end_routing_bucket: u32,
     only: Option<(&str, Option<&str>)>,
@@ -5945,11 +6033,7 @@ fn collect_index_items_for_filed_bucket(
     // holds, which for a removal from a thousand-member collection is a thousand entries in two
     // hash maps, thrown away unread. Measured at ~307 KB and 86% of the instructions of one
     // ZSetRemove at 1,000 members.
-    if matches!(only, Some((_, Some(_)))) {
-        return Vec::new();
-    }
-    let keys: BTreeSet<&str> = command_keys.iter().map(String::as_str).collect();
-    if keys.is_empty() {
+    if command_keys.is_empty() || matches!(only, Some((_, Some(_)))) {
         return Vec::new();
     }
     // NO SHARD, NO ITEMS. Each item states an object id derived from (shard, kind, key). A state
@@ -5958,11 +6042,21 @@ fn collect_index_items_for_filed_bucket(
     let Some(shard_id) = shard.shard_id() else {
         return Vec::new();
     };
-    let buckets: BTreeSet<u32> = match filed_bucket {
-        Some(bucket) => BTreeSet::from([bucket]),
-        None => keys.iter()
+    // A selected dump commonly captures one dirty key per bucket. Keep single entries
+    // inline and retain ordered, deduplicated traversal when there are multiple entries.
+    let (single_key, keys): (_, BTreeSet<&str>) = match command_keys {
+        [key] => (Some(key.as_ref()), BTreeSet::new()),
+        _ => (None, command_keys.iter().map(AsRef::as_ref).collect()),
+    };
+    let selected_bucket = filed_bucket.or_else(|| {
+        single_key.map(|key| block_routing_bucket(key, start_routing_bucket, end_routing_bucket))
+    });
+    let other_buckets: BTreeSet<u32> = if selected_bucket.is_some() {
+        BTreeSet::new()
+    } else {
+        keys.iter()
             .map(|key| block_routing_bucket(key, start_routing_bucket, end_routing_bucket))
-            .collect(),
+            .collect()
     };
     // THE IDENTITY COMES FROM BESIDE THE BLOCK, AND THE INVERSION IS HOISTED OUT OF THE WALK.
     //
@@ -5982,10 +6076,10 @@ fn collect_index_items_for_filed_bucket(
         &shard.bucket_index.sets,
         &shard.bucket_index.zsets,
         &shard.bucket_index.lists,
-        keys.iter().copied(),
+        single_key.into_iter().chain(keys.iter().copied()),
     );
     let mut items = Vec::new();
-    for routing_bucket in buckets {
+    for routing_bucket in selected_bucket.into_iter().chain(other_buckets) {
         let Some(bucket) = shard.bucket_index.bucket_map.get(&routing_bucket) else {
             continue;
         };
@@ -6004,7 +6098,8 @@ fn collect_index_items_for_filed_bucket(
                 );
                 continue;
             };
-            if !keys.contains(beside.object_key.as_ref()) {
+            let key = beside.object_key.as_ref();
+            if single_key != Some(key) && !keys.contains(key) {
                 continue;
             }
             if let Some((kind, element_name)) = only {
@@ -6072,6 +6167,7 @@ fn collect_index_items_for_filed_bucket(
 ///
 /// Counting, not capturing: twelve `len()` calls and no allocation, against serializing every
 /// entry those maps hold for the key. Used to decide whether the capture below is needed at all.
+#[cfg(test)]
 fn key_membership_size(shard: &ShardState, key: &str) -> usize {
     shard.features().get(key).map_or(0, |v| v.len())
         + usize::from(shard.expires_at_ms().contains_key(key))
@@ -6087,9 +6183,13 @@ fn key_membership_size(shard: &ShardState, key: &str) -> usize {
         + shard.context_entities().get(key).map_or(0, |v| v.len())
 }
 
-/// Whether applying this command can exceed the retained feature count and remove timestamps.
-/// A trim can replace one timestamp with another without changing the series length, so the
-/// ordinary before/after membership count cannot identify it.
+/// Test-only restoration of the removed per-write fold's gate: whether applying this command can
+/// exceed the retained feature count and remove timestamps. A trim can replace one timestamp with
+/// another without changing the series length, so the ordinary before/after membership count
+/// cannot identify it. Used only by the FULL_INDEX_RECORD_FOR_TEST plant, which needs the same
+/// key-state capture the removed fold made so the index-log collection controls keep a record
+/// that carries real key states, not just block items.
+#[cfg(test)]
 fn command_will_trim_feature_membership(
     command: &Command,
     shard: &ShardState,
@@ -6143,45 +6243,17 @@ fn command_will_trim_feature_membership(
     current_len.saturating_add(new_timestamps.len()) > feature_max_size
 }
 
-/// Did this write produce per-key state that reconstruction from physical blocks cannot redo?
-///
-/// TWO REASONS, AND THE SECOND ONE COVERS THE HALF THE FIRST CANNOT SEE.
-///
-/// The first is a MEMBERSHIP SHRINK: an entry was evicted or tombstoned, and rebuilding the
-/// index from the blocks on disk would find it again and resurrect it. That is what this used
-/// to ask on its own, and it is still asked first because it is the cheap half.
-///
-/// The second is a DEADLINE CHANGE. `key_membership_size` DOES count the deadline -- but only
-/// as `expires_at_ms.contains_key(key)`, one unit of presence. That is enough to notice a
-/// deadline being REMOVED (1 -> 0 is a shrink, so `CommonPersist` and `SET` without `KEEPTTL`
-/// were always captured) and blind to the other two directions:
-///
-///   * ARMING a deadline where there was none is 0 -> 1, a GROWTH, and the gate only fires on
-///     a shrink;
-///   * MOVING a deadline to a different millisecond leaves `contains_key` true on both sides,
-///     so the size does not move at all.
-///
-/// Either of those left `key_states` empty while the delta record it rode on still advanced
-/// `applied_wal_sequence` to cover the WAL entry that set the deadline. On the legacy-recovery
-/// load path the fold trusts that anchor and replays only the WAL tail BEYOND it, so the
-/// command that armed the deadline is replayed by nobody, and the deadline is recovered from
-/// neither the base, nor the record, nor the log. The anchor advance is what makes this a loss
-/// rather than a slow path.
-///
-/// WHY THIS DOES NOT REINTRODUCE THE CAPTURE COST. Capturing serializes every entry the
-/// per-key maps hold, which is why it is gated at all -- on a real corpus the unconditional
-/// version wrote 3.53 GB of index log against 16 MB for the same 20,001 messages. That cost
-/// came from APPENDS to long postings, and an append does not move a deadline, so it still
-/// takes the cheap path. What newly captures is a write that armed or moved a key's deadline,
-/// which is a deliberate and far rarer act than appending to a node.
-///
-/// The comparison is on `Option<u64>`, so a re-arm to the SAME millisecond correctly is not a
-/// change and does not capture.
+/// Test-only restoration of the removed per-write fold's other gate half: did this write produce
+/// per-key state that reconstruction from physical blocks cannot redo (a membership shrink, or a
+/// deadline change `key_membership_size` alone cannot see)? See `command_will_trim_feature_membership`
+/// for why this is test-only now: the FULL_INDEX_RECORD_FOR_TEST plant is its only caller.
+#[cfg(test)]
 enum KeyStateBefore {
     One([(usize, Option<u64>); 1]),
     Many(Vec<(usize, Option<u64>)>),
 }
 
+#[cfg(test)]
 impl KeyStateBefore {
     fn as_slice(&self) -> &[(usize, Option<u64>)] {
         match self {
@@ -6192,6 +6264,7 @@ impl KeyStateBefore {
 }
 
 /// Capture pre-write membership without allocating for the ordinary one-key command.
+#[cfg(test)]
 fn key_state_before(shard: &ShardState, keys: &[String]) -> KeyStateBefore {
     let state = |key: &String| {
         (
@@ -6205,6 +6278,7 @@ fn key_state_before(shard: &ShardState, keys: &[String]) -> KeyStateBefore {
     }
 }
 
+#[cfg(test)]
 fn delta_key_state_change(
     shard: &ShardState,
     keys: &[String],
@@ -6266,6 +6340,7 @@ impl TouchedContainerElement {
 /// finished fold still holds a block at the address it was carried with, so a removal needs to say
 /// nothing: taking the block away is already the whole answer. See
 /// [`fold_carried_container_elements`].
+#[cfg(test)]
 fn command_touched_container_elements(
     command: &Command,
     shard: &ShardState,
@@ -6377,27 +6452,35 @@ pub(super) const CARRIED_CONTAINER_FIELDS: [&str; 4] =
 
 /// Every element of each of `keys` that is a container: what a dump record carries so the load's
 /// fold restores the element rows of the keys it dumped.
-fn every_container_element_of(shard: &ShardState, keys: &[String]) -> Vec<TouchedContainerElement> {
+fn every_container_element_of(shard: &ShardState, keys: &[impl AsRef<str>]) -> Vec<TouchedContainerElement> {
+    if shard.bucket_index.hashes.is_empty()
+        && shard.bucket_index.sets.is_empty()
+        && shard.bucket_index.zsets.is_empty()
+        && shard.bucket_index.lists.is_empty()
+    {
+        return Vec::new();
+    }
     let mut elements = Vec::new();
     for key in keys {
+        let key = key.as_ref();
         if let Some(fields) = shard.bucket_index.hashes.get(key) {
             for (field, _) in fields {
-                elements.push(TouchedContainerElement::Hash { key: key.clone(), field: field.to_string() });
+                elements.push(TouchedContainerElement::Hash { key: key.to_owned(), field: field.to_string() });
             }
         }
         if let Some(members) = shard.bucket_index.sets.get(key) {
             for member in members.keys() {
-                elements.push(TouchedContainerElement::Set { key: key.clone(), member: member.clone() });
+                elements.push(TouchedContainerElement::Set { key: key.to_owned(), member: member.clone() });
             }
         }
         if let Some(members) = shard.bucket_index.zsets.get(key) {
             for member in members.keys() {
-                elements.push(TouchedContainerElement::ZSet { key: key.clone(), member: member.clone() });
+                elements.push(TouchedContainerElement::ZSet { key: key.to_owned(), member: member.clone() });
             }
         }
         if let Some(entries) = shard.bucket_index.lists.get(key) {
             for sequence in entries.keys() {
-                elements.push(TouchedContainerElement::List { key: key.clone(), sequence: *sequence });
+                elements.push(TouchedContainerElement::List { key: key.to_owned(), sequence: *sequence });
             }
         }
     }
@@ -6473,15 +6556,24 @@ thread_local! {
     pub(crate) static CAPTURE_SERIES_AS_VALUES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn capture_key_states(shard: &ShardState, keys: &[String]) -> Vec<crate::index_log::KeyState> {
+fn capture_key_states(shard: &ShardState, keys: &[impl AsRef<str>]) -> Vec<crate::index_log::KeyState> {
+    capture_key_states_with(shard, keys, |_| None, std::convert::identity)
+}
+
+fn capture_key_states_with<K>(
+    shard: &ShardState,
+    keys: &[impl AsRef<str>],
+    key_only: impl Fn(&str) -> Option<K>,
+    full: impl Fn(crate::index_log::KeyState) -> K,
+) -> Vec<K> {
     keys.iter()
         .map(|key| {
+            let key = key.as_ref();
             let mut blob = serde_json::Map::new();
-            blob.insert("key".to_string(), serde_json::Value::String(key.clone()));
             // THE SERIES IS NOT TURNED INTO A `Value`. That built a map, five keys and a node per
             // point on every write that trimmed one; the points are carried as they are and
             // written straight to the encoder, in the same bytes (`KeyState`).
-            let features: Option<Vec<(u64, ElementEntry)>> = shard.features().get(&key[..]).map(|series| {
+            let features: Option<Vec<(u64, ElementEntry)>> = shard.features().get(key).map(|series| {
                 let mut points: Vec<(u64, ElementEntry)> =
                     series.points().map(|(at, address)| (at, address.clone())).collect();
                 points.sort_unstable_by(|left, right| {
@@ -6499,14 +6591,14 @@ fn capture_key_states(shard: &ShardState, keys: &[String]) -> Vec<crate::index_l
             // THE BLOB KEEPS THE STORED SHAPE. The map holds the owned array; the capture field has
         // always been the B-tree object, and changing it here would change the blob format for
         // a representation change that is supposed to be invisible outside the map.
-            put("expires_at_ms", shard.expires_at_ms().get(key.as_str()).and_then(|v| serde_json::to_value(v).ok()));
-            put("control_state_changes", shard.control_state_changes.get(&key[..]).and_then(|v| serde_json::to_value(v).ok()));
-            put("control_state_selection", shard.control_state_selection.get(&key[..]).and_then(|v| serde_json::to_value(v).ok()));
+            put("expires_at_ms", shard.expires_at_ms().get(key).and_then(|v| serde_json::to_value(v).ok()));
+            put("control_state_changes", shard.control_state_changes.get(key).and_then(|v| serde_json::to_value(v).ok()));
+            put("control_state_selection", shard.control_state_selection.get(key).and_then(|v| serde_json::to_value(v).ok()));
             put(
             "context_nodes",
             shard
                 .context_nodes()
-                .get(key.as_str())
+                .get(key)
                 .and_then(|v| serde_json::to_value(v).ok()),
         );
             // CAPTURED AS THE B-TREE IT HAS ALWAYS BEEN CAPTURED AS. The representation behind the
@@ -6517,7 +6609,7 @@ fn capture_key_states(shard: &ShardState, keys: &[String]) -> Vec<crate::index_l
                 "context_events",
                 shard
                     .context_events()
-                    .get(&**key)
+                    .get(key)
                     .and_then(|series| serde_json::to_value(series.to_btree()).ok()),
             );
             // CAPTURED AS THE B-TREE IT HAS ALWAYS BEEN CAPTURED AS, for the reason stated over
@@ -6528,7 +6620,7 @@ fn capture_key_states(shard: &ShardState, keys: &[String]) -> Vec<crate::index_l
                 "context_indexes",
                 shard
                     .context_indexes()
-                    .get(&key[..])
+                    .get(key)
                     .and_then(|series| serde_json::to_value(series.to_btree()).ok()),
             );
             // The B-tree shape, as the `context_events` note above requires: a blob this
@@ -6537,7 +6629,7 @@ fn capture_key_states(shard: &ShardState, keys: &[String]) -> Vec<crate::index_l
                 "context_audits",
                 shard
                     .context_audits()
-                    .get(&key[..])
+                    .get(key)
                     .and_then(|series| serde_json::to_value(series.to_btree()).ok()),
             );
             // The B-tree shape, as the `context_events` note above requires: a blob this
@@ -6546,7 +6638,7 @@ fn capture_key_states(shard: &ShardState, keys: &[String]) -> Vec<crate::index_l
                 "context_children",
                 shard
                     .context_children()
-                    .get(&key[..])
+                    .get(key)
                     .and_then(|series| serde_json::to_value(series.to_btree()).ok()),
             );
             // The B-tree shape, as the `context_events` note above requires: a blob this
@@ -6555,7 +6647,7 @@ fn capture_key_states(shard: &ShardState, keys: &[String]) -> Vec<crate::index_l
                 "context_summaries",
                 shard
                     .context_summaries()
-                    .get(&key[..])
+                    .get(key)
                     .and_then(|series| serde_json::to_value(series.to_btree()).ok()),
             );
             // The B-tree shape, as the `context_events` note above requires: a blob this
@@ -6564,11 +6656,17 @@ fn capture_key_states(shard: &ShardState, keys: &[String]) -> Vec<crate::index_l
                 "context_compressions",
                 shard
                     .context_compressions()
-                    .get(&key[..])
+                    .get(key)
                     .and_then(|series| serde_json::to_value(series.to_btree()).ok()),
             );
-            put("context_entities", shard.context_entities().get(&key[..]).and_then(|v| serde_json::to_value(v).ok()));
-            match features {
+            put("context_entities", shard.context_entities().get(key).and_then(|v| serde_json::to_value(v).ok()));
+            if blob.is_empty() && features.is_none() {
+                if let Some(state) = key_only(key) {
+                    return state;
+                }
+            }
+            blob.insert("key".to_string(), serde_json::Value::String(key.to_owned()));
+            full(match features {
                 #[cfg(test)]
                 Some(features) if CAPTURE_SERIES_AS_VALUES.with(std::cell::Cell::get) => {
                     // The path every capture took before: the series as a `Value`.
@@ -6578,7 +6676,7 @@ fn capture_key_states(shard: &ShardState, keys: &[String]) -> Vec<crate::index_l
                 }
                 Some(features) => crate::index_log::KeyState::Captured { rest: blob, features },
                 None => crate::index_log::KeyState::Json(serde_json::Value::Object(blob)),
-            }
+            })
         })
         .collect()
 }
@@ -6908,6 +7006,7 @@ fn merge_container_elements<M>(
 /// correct however the block went away -- a covered-key wipe, a tombstone, or an upsert record
 /// replacing its predecessor at a new address (in which case the stale carry is skipped and the
 /// fresh one applied, with no reliance on record order).
+#[cfg(test)]
 fn fold_carried_container_elements(shard: &mut ShardState, carried: &[serde_json::Value]) {
     fold_carried_container_elements_with_mode(shard, carried, false);
 }
@@ -7690,24 +7789,6 @@ fn fold_delta_block_items_replacing(
     }
 }
 
-/// Collect the object keys a delta record touched, read from its per-key state blobs.
-fn delta_record_covered_keys(record: &crate::index_log::IndexDeltaRecord) -> BTreeSet<String> {
-    let mut keys: BTreeSet<String> = record
-        .key_states
-        .iter()
-        .filter_map(|blob| blob.get("key").and_then(|value| value.as_str()))
-        .map(str::to_string)
-        .collect();
-    if let Some(replacements) = record.upsert.replacement_keys() {
-        keys.extend(replacements.iter().cloned());
-    }
-    // Fall back to the items' own object keys if a record carried block items but no blobs.
-    for item in &record.items {
-        keys.insert(item.object_key.to_string());
-    }
-    keys
-}
-
 thread_local! {
     // Set while replaying the WAL into a shard on load. Writes issued during replay
     // must NOT re-append to the WAL (they are already logged) and must not re-persist
@@ -8022,79 +8103,13 @@ fn sync_parent_dir(path: &Path) -> Result<(), std::io::Error> {
     Ok(())
 }
 
-/// TS_WAL_LEGACY_RECOVERY: emergency escape hatch. When set, the engine falls back to the
-/// legacy multi-barrier write path (WAL + data-block + served-index delta all fsync'd on the ack
-/// path) AND delta-fold recovery. Default OFF -> the single write-path durability barrier
-/// (WAL-only fsync) + base-only recovery is the DEFAULT. This exists solely so an operator can
-/// revert the default in the field without a rebuild; steady state runs single-barrier.
-pub(crate) fn wal_legacy_recovery() -> bool {
-    // Asked several times on every write; read once per process (`startup_value`).
-    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    crate::env_flag::startup_value(&LEGACY, || env_flag_on("TS_WAL_LEGACY_RECOVERY"))
-}
-
-/// On the write/ack path only the WAL takes a synchronous durability barrier; the served-index
-/// checkpoint write is issued but its fsync is deferred to the background flush / OS writeback
-/// (reconstructable from the WAL on recovery). Implied by the single-barrier default; disabled
-/// only by the TS_WAL_LEGACY_RECOVERY escape hatch.
-pub(super) fn wal_only_sync() -> bool {
-    wal_single_barrier()
-}
-
-/// The true SINGLE write-path durability barrier. Only the WAL takes a
-/// synchronous fdatasync per write (1.00/write); the data-block fdatasync, the served-index
-/// delta-log fdatasync, the slab-manifest persist, and the base-index sync are all deferred.
-/// Correctness rests on the WAL + the durable dump checkpoint being a COMPLETE source of truth:
-///  - config changes (feature_max_size etc.) become durable and WAL-sequence-ordered via a
-///    per-shard config-log, so replay re-derives config-driven eviction (trims) at the exact
-///    frontier they took effect (see `append_config_log_entry` / `config_log_entries`). Without
-///    this, WAL-only replay re-executed feature appends with the default config and resurrected
-///    evicted points.
-///  - expiry (TTL) resolves against the leader timestamp captured in each WAL record (replay
-///    clock) and applies lazily; compaction is background + non-destructive to logical
-///    membership -- both already WAL-re-derivable.
-///  - `flush_shard_index` fsyncs every data block (and the WAL) BEFORE advancing the dump
-///    watermark, so every block at/below the watermark is durable. Recovery is BASE-ONLY: it
-///    trusts only the durable base/manifest checkpoint (never the un-synced delta or the anchor
-///    it advances), then replays the WAL tail from the watermark, re-deriving every post-dump
-///    block EXACTLY ONCE. A block written but never fsync'd is rebuilt from its WAL command rather
-///    than left dangling -- no block loss, no double-apply.
-/// Default ON (the productionized write/recovery path). Set TS_WAL_LEGACY_RECOVERY=1 to fall
-/// back to the legacy multi-barrier write path + delta-fold recovery.
-///
-/// This block used to open by naming `TS_WAL_SINGLE_BARRIER`, which is read by nothing -- the
-/// only variable in it is TS_WAL_LEGACY_RECOVERY, two lines up. The two halves of one comment
-/// named two different variables, and `tools/deploy_profile_common.sh` exported the dead one on
-/// every deploy profile. Same shape as the two notes below about `TS_ENGINE_CONCURRENT_COMMIT`
-/// and `TS_RAFT_APPLY_COALESCE`: the name is recorded rather than removed, so setting it still
-/// finds an explanation.
-pub(super) fn wal_single_barrier() -> bool {
-    !wal_legacy_recovery()
-}
-
 #[cfg(test)]
 thread_local! {
-    /// A default-mode write appends the full record again (items and key states), as before. The
-    /// plant for `a_default_write_appends_an_empty_index_record`, and the fixture for the tests
-    /// whose subject needs records of real size or content (index-GC byte gates, collection cost).
+    /// Test fixture, absent from every non-test build: a single-command write appends the block
+    /// items it changed, as the per-write record once did. The index-log collection controls need
+    /// records that carry superseded items, and a default write appends an empty one. Removed when
+    /// those controls are driven by the dump's own records instead.
     pub(crate) static FULL_INDEX_RECORD_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Whether a command's index-log record carries the blocks and key states it changed.
-///
-/// ONLY WHEN SOMETHING FOLDS IT. The default load is the base image, the relocation and catalog
-/// records above it, and a WAL replay from the base anchor; it applies no command's record. Only the
-/// legacy-recovery escape hatch folds them. A write in the default mode therefore appends an EMPTY
-/// record: it still advances the index-log sequence and still stamps its bucket's claim, so nothing
-/// that bounds either log moves, but it no longer collects, encodes and appends the items and key
-/// states nothing reads. A foreground write in the format this follows writes no index record at
-/// all; that last step waits for the claims to stop depending on this record.
-pub(super) fn command_index_record_is_foldable() -> bool {
-    #[cfg(test)]
-    if FULL_INDEX_RECORD_FOR_TEST.with(std::cell::Cell::get) {
-        return true;
-    }
-    !wal_single_barrier()
 }
 
 /// Whether a synchronous string write keeps its value in its WAL record ALONE.
@@ -8118,8 +8133,6 @@ pub(super) fn command_index_record_is_foldable() -> bool {
 /// sustained write rate above the cap should set `TS_SYNC_VALUE_ONCE=0` until the loop drains
 /// log-resident values at the write rate.
 ///
-/// Only under the single-barrier recovery default: the legacy delta-fold recovery trusts the
-/// index log, and a value-once write records no per-write index delta.
 impl TemporalEngine {
     /// Whether a synchronous string write keeps its value in its WAL record alone, for THIS engine:
     /// read once, when it was built, instead of through the process-wide environment lock on every
@@ -8142,7 +8155,7 @@ pub(super) fn sync_value_once_enabled() -> bool {
     let default_on = VALUE_ONCE_IN_TEST.with(std::cell::Cell::get);
     #[cfg(not(test))]
     let default_on = SYNC_VALUE_ONCE_DEFAULT_ON;
-    wal_single_barrier() && crate::env_flag::env_bool("TS_SYNC_VALUE_ONCE", default_on)
+    crate::env_flag::env_bool("TS_SYNC_VALUE_ONCE", default_on)
 }
 
 /// The shipped default of `TS_SYNC_VALUE_ONCE`. A test pins it; see the note on
@@ -8193,10 +8206,6 @@ pub(crate) fn value_once_in_test(on: bool) -> impl Drop {
 // This is the `raft_apply_coalesce` field, per engine, true everywhere but the test that measures
 // the per-entry loop. `TS_RAFT_APPLY_COALESCE` used to decide it for every engine in the process
 // at once; it is read by nothing now, so setting it does nothing.
-
-fn env_flag_on(name: &str) -> bool {
-    crate::env_flag::env_bool(name, false)
-}
 
 
 /// THE ONE-ENTRY-A-PAGE GATE IS RETIRED, AND THIS IS WHERE IT WAS.
@@ -8683,11 +8692,12 @@ pub(in crate::engine) fn set_expiry(shard: &mut ShardState, key: String, expires
         .bucket_index
         .any_shared_object_key(&key);
     let shared: std::sync::Arc<str> = existing.unwrap_or_else(|| std::sync::Arc::from(key));
+    let previous = shard.insert_deadline(std::sync::Arc::clone(&shared), expires_at);
+    if previous == Some(expires_at) {
+        return;
+    }
     let bucket = expiry_bucket_of(shard, &shared);
-    if let Some(previous) = shard
-        .expires_at_ms_mut()
-        .insert(std::sync::Arc::clone(&shared), expires_at)
-    {
+    if let Some(previous) = previous {
         shard.expiry_by_bucket.remove(bucket, previous, std::sync::Arc::clone(&shared));
     }
     shard.expiry_by_bucket.insert(bucket, expires_at, shared);
@@ -8696,11 +8706,11 @@ pub(in crate::engine) fn set_expiry(shard: &mut ShardState, key: String, expires
 /// Drop any deadline for `key`. Returns whether there was one.
 pub(in crate::engine) fn clear_expiry(shard: &mut ShardState, key: &str) -> bool {
     ensure_expiry_order(shard);
-    let bucket = expiry_bucket_of(shard, key);
     // `remove_entry` HANDS BACK THE HANDLE BOTH MAPS HOLD, so the tuple that probes the mirror
     // is a move of that handle rather than a fresh allocation of the same text.
-    match shard.expires_at_ms_mut().remove_entry(key) {
+    match shard.remove_deadline(key) {
         Some((shared, previous)) => {
+            let bucket = expiry_bucket_of(shard, &shared);
             shard.expiry_by_bucket.remove(bucket, previous, shared);
             true
         }
@@ -8740,14 +8750,14 @@ pub(in crate::engine) fn ensure_expiry_order(shard: &mut ShardState) {
             ((crate::engine::hashing::block_routing_bucket(key, start, end), *expires_at, key.clone()), ())
         })
         .collect();
-    shard.expiry_by_bucket = crate::engine::state::ExpiryByBucket { range, entries };
+    shard.expiry_by_bucket = crate::engine::state::ExpiryByBucket::rebuilt(range, entries);
 }
 
 /// The keys whose deadline has passed, up to `limit` (0 = no limit) that `keep` accepts.
 ///
 /// THE EXPLICIT SWEEP'S SELECTION, and only that: the periodic expirer reads per bucket
 /// (`in_memory_expiry_scan`, `cold_expiry_scan`). The deadline view is grouped by bucket, so the
-/// due keys are not a prefix of it; this walks every timed key once. `scan_budget` is accepted
+/// due keys can occur in later buckets. Stop as soon as the selection is full. `scan_budget` is accepted
 /// for the callers' signature and does not bound the walk, because a bound in bucket order would
 /// stop short of due keys sitting in later buckets.
 pub(in crate::engine) fn due_window<F>(
@@ -8756,20 +8766,17 @@ pub(in crate::engine) fn due_window<F>(
     limit: usize,
     _scan_budget: usize,
     keep: F,
-) -> Vec<(String, u64)>
+) -> Vec<(std::sync::Arc<str>, u64)>
 where
     F: Fn(&str) -> bool,
 {
     let mut selected = Vec::new();
-    for (_bucket, expires_at, key) in shard.expiry_by_bucket.iter() {
-        if expires_at > now {
-            continue;
-        }
-        if limit > 0 && selected.len() >= limit {
-            break;
-        }
+    for (expires_at, key) in shard.expiry_by_bucket.due_across_buckets(now) {
         if keep(key) {
-            selected.push((key.to_string(), expires_at));
+            selected.push((std::sync::Arc::clone(key), expires_at));
+            if limit > 0 && selected.len() == limit {
+                break;
+            }
         }
     }
     selected
@@ -8944,6 +8951,7 @@ fn delete_record_exact_with_identity_batch(
     // delete, an expiry, a sweep. A key written again afterwards is a new key, and a token it saw
     // before is not a replay. Never creates the table, so a shard without tokens is untouched.
     shard.forget_retry_ring(key);
+    shard.forget_sample_tails(key);
     if shard.features_mut().remove(key).is_some() {
         removed = true;
         control_rollup::feature_forget(shard, key);
@@ -8954,6 +8962,7 @@ fn delete_record_exact_with_identity_batch(
     }
     removed |= shard.remove_control_state_block(key).is_some();
     removed |= shard.control_state_changes.remove(key).is_some();
+    removed |= shard.control_state_distinct_dont_upgrade.remove(key).is_some();
     removed |= shard.control_state_selection.remove(key).is_some();
     removed |= shard.context_nodes_mut().remove(key).is_some();
     removed |= shard.context_events_mut().remove(key).is_some();
@@ -9062,7 +9071,7 @@ fn mark_bucket_index_object_deleted_with_identity_batch(
             &shard.bucket_index.sets,
             &shard.bucket_index.zsets,
             &shard.bucket_index.lists,
-                [key],
+                std::iter::once(key),
             )
         });
     // THE OBJECT'S OWN REFS NAME ITS OWN BLOCKS. With the lookup retained, the handles of this key's
@@ -9975,23 +9984,32 @@ fn append_owned_value_of_object(
     frame_cache: execute_on_shard::PackedFrameCache,
     block_ordinal: impl FnOnce() -> u32,
 ) -> Result<ElementEntry, BlockStoreError> {
-    if let Some(offset) = (async_storage && bytes.len() < 8 * 1024)
+    // Read-through shared rows can source larger values from the WAL without
+    // retaining a second payload in the resident cache at write time.
+    let resident_limit = if frame_cache == execute_on_shard::PackedFrameCache::ReadThrough {
+        128 * 1024
+    } else {
+        8 * 1024 - 1
+    };
+    if let Some(offset) = (async_storage && bytes.len() <= resident_limit)
         .then(|| reserve_hot_block_offset(&HOT_BLOCK_OFFSET)).flatten()
     {
         return crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::SlabAppend, || {
             let address = ElementEntry::try_from_parts(
                 HOT_BLOCK_SLAB_ID, offset, bytes.len() as u64, None, Some(object_id),
             )?;
-            let cached = (frame_cache == execute_on_shard::PackedFrameCache::Eager).then(||
-                crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::BlockBytes,
-                    || bytes.clone()));
-            block_in_wal::stage_owned(object_id, None, bytes);
-            if let Some(cached) = cached {
-                cache.put_memory_only(CacheKey::page_with_slot(
-                    shard_id, address.block_slab_id(), address.offset(), address.length(),
-                    Some(routing_bucket),
-                ), cached);
+            if frame_cache == execute_on_shard::PackedFrameCache::Eager {
+                crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::BlockBytes, || {
+                    cache.put_memory_only_slice(
+                        CacheKey::page_with_slot(
+                            shard_id, address.block_slab_id(), address.offset(), address.length(),
+                            Some(routing_bucket),
+                        ),
+                        &bytes,
+                    );
+                });
             }
+            block_in_wal::stage_owned(object_id, None, bytes);
             Ok(address)
         });
     }
@@ -10082,15 +10100,14 @@ fn append_value_inner(
     // above, without wrapping onto a live frame; recovery raises the counter past retained tickets.
     let address = ElementEntry::try_from_parts(HOT_BLOCK_SLAB_ID, hot_offset.expect("reserved hot offset"), bytes.len() as u64, None, object_id)?;
     crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::BlockBytes, || {
-        let bytes = bytes.to_vec();
-        cache.put_memory_only(
+        cache.put_memory_only_slice(
             CacheKey::page_with_slot(
                 shard_id,
                 address.block_slab_id(),
                 address.offset(),
                 address.length(),
                 routing_bucket),
-            bytes,
+            &bytes,
         );
     });
     // The cache has its copy, so an owned command can hand its payload to the WAL.
@@ -10716,6 +10733,17 @@ fn finish_physical_block_read<T: From<Vec<u8>>>(
     identity: BlockIdentity<'_>,
     result: Result<T, BlockStoreError>,
 ) -> Option<T> {
+    finish_physical_block_read_mapped(block_store, shard_id, address, identity, result, T::from)
+}
+
+fn finish_physical_block_read_mapped<T>(
+    block_store: &BlockStore,
+    shard_id: ShardId,
+    address: &ElementEntry,
+    identity: BlockIdentity<'_>,
+    result: Result<T, BlockStoreError>,
+    map_wal: impl FnOnce(Vec<u8>) -> T,
+) -> Option<T> {
     let store_error = match result {
         Ok(bytes) => return Some(bytes),
         Err(error) => error,
@@ -10742,7 +10770,7 @@ fn finish_physical_block_read<T: From<Vec<u8>>>(
         identity.element_name(),
         address,
     ) {
-        return Some(bytes.into());
+        return Some(map_wal(bytes));
     }
     // NO COPY ANSWERED: the index names this block and neither the store nor the log can produce
     // it. That is not the absence of a value, and it must not reach a client as one -- whether the
@@ -10866,10 +10894,7 @@ fn read_block_bytes(
         identity,
         routing_bucket,
     )?;
-    let Some(element_name) = identity.element_name() else {
-        return Some(bytes);
-    };
-    select_container_value(&bytes, element_name)
+    select_owned_block_value(bytes, identity)
 }
 
 /// One element's value, for a caller that reads many elements and built their block keys itself
@@ -10888,17 +10913,28 @@ fn read_block_value_keyed(
     address: &ElementEntry,
     identity: BlockIdentity<'_>,
     cache_key: CacheKey,
+    local_slab: &mut Option<crate::block_store::SlabReadAuthority>,
 ) -> Option<Vec<u8>> {
-    let cached = crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::CacheRead, || {
-        cache.get_shared(&cache_key)
-    });
-    if let Ok(Some(frame)) = cached {
-        let Some(element_name) = identity.element_name() else {
-            return Some(frame.to_vec());
-        };
-        return select_container_value(&frame, element_name);
+    match read_cached_block_value(cache, &cache_key, identity) {
+        Some(value) => value,
+        None => read_block_bytes_after_cache_miss(cache, block_store, shard_id, address, identity, cache_key, local_slab),
     }
-    read_block_bytes_after_cache_miss(cache, block_store, shard_id, address, identity, cache_key)
+}
+
+/// The outer option indicates a cache hit. A cached frame can lack the named element.
+fn read_cached_block_value(
+    cache: &MultiLayerCache,
+    cache_key: &CacheKey,
+    identity: BlockIdentity<'_>,
+) -> Option<Option<Vec<u8>>> {
+    let cached = crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::CacheRead, || {
+        cache.get_shared(cache_key)
+    });
+    let frame = cached.ok().flatten()?;
+    Some(match identity.element_name() {
+        Some(element_name) => select_container_value(&frame, element_name),
+        None => Some(frame.to_vec()),
+    })
 }
 
 fn read_block_bytes_after_cache_miss(
@@ -10908,7 +10944,23 @@ fn read_block_bytes_after_cache_miss(
     address: &ElementEntry,
     identity: BlockIdentity<'_>,
     cache_key: CacheKey,
+    local_slab: &mut Option<crate::block_store::SlabReadAuthority>,
 ) -> Option<Vec<u8>> {
+    if !refills_engine_cache(address) {
+        if let Some(element_name) = identity.element_name() {
+            let project = |frame: &[u8]| select_container_value(frame, element_name);
+            shard_write_guard::note_block_read();
+            let result = block_store.read_block_projected(shard_id, address, project, local_slab);
+            if result.is_err() {
+                *local_slab = None;
+            }
+            return finish_physical_block_read_mapped(
+                block_store, shard_id, address, identity, result,
+                |bytes| select_owned_block_value(bytes, identity),
+            ).flatten();
+        }
+    }
+    *local_slab = None;
     let bytes = read_block_frame_bytes_after_cache_miss(
         cache,
         block_store,
@@ -10917,10 +10969,7 @@ fn read_block_bytes_after_cache_miss(
         identity,
         cache_key,
     )?;
-    let Some(element_name) = identity.element_name() else {
-        return Some(bytes);
-    };
-    select_container_value(&bytes, element_name)
+    select_owned_block_value(bytes, identity)
 }
 
 /// Builds the physical block key for a run of reads, sharing the record key between blocks of one
@@ -10951,6 +11000,16 @@ impl BlockKeys {
         address: &ElementEntry,
         routing_bucket: Option<u32>,
     ) -> CacheKey {
+        self.key_with_selector(shard_id, address, routing_bucket, String::new())
+    }
+
+    fn key_with_selector(
+        &mut self,
+        shard_id: ShardId,
+        address: &ElementEntry,
+        routing_bucket: Option<u32>,
+        mut selector: String,
+    ) -> CacheKey {
         let slab = address.block_slab_id();
         let record_key = match &self.slab {
             Some((held, record_key)) if *held == (shard_id, slab) => std::sync::Arc::clone(record_key),
@@ -10961,14 +11020,14 @@ impl BlockKeys {
                 record_key
             }
         };
-        // Sized exactly: a miss stores this key, and a string grown by appends can sit on up to
-        // twice the bytes it holds for as long as the entry does.
+        // Reserve the digits up front. A miss may retain the key, so avoid geometric growth.
         let width = |n: u64| n.checked_ilog10().map_or(1, |digits| digits as usize + 1);
         let capacity = width(address.offset())
             + 1
             + width(address.length())
             + routing_bucket.map_or(0, |bucket| "slot-".len() + width(u64::from(bucket)) + 1);
-        let mut selector = String::with_capacity(capacity);
+        selector.clear();
+        selector.reserve_exact(capacity);
         // THE DIGITS ARE WRITTEN DIRECTLY, NOT THROUGH THE FORMATTER. Three integers per key, on
         // every block a read touches, went through `core::fmt` -- over a quarter of the
         // instructions of a whole-series feature read. The spelling is the formatter's, byte for
@@ -11026,7 +11085,7 @@ fn read_block_key(
 /// Keeping this separate from the storage funnel lets a multi-field projection retain one packed
 /// frame and select several values without repeating the cache lookup or block read.
 fn select_container_value(bytes: &[u8], element_name: &str) -> Option<Vec<u8>> {
-    match container_blocks::select_container_element(&bytes, element_name) {
+    match container_blocks::select_container_element(bytes, element_name) {
         container_blocks::ContainerElementRead::NotFramed => Some(bytes.to_vec()),
         container_blocks::ContainerElementRead::Found(value) => Some(value),
         // A BLOCK THAT STATES THE REMOVAL HAS NO VALUE TO HAND BACK, and this funnel's contract is a
@@ -11115,6 +11174,50 @@ fn read_string_length(
         cache_key,
     )
     .map(|bytes| bytes.len() as i64)
+}
+
+fn read_string_range(
+    cache: &MultiLayerCache,
+    block_store: &BlockStore,
+    shard_id: ShardId,
+    address: &ElementEntry,
+    key: &str,
+    routing_bucket: u32,
+    (start, end): (i64, i64),
+) -> Option<Vec<u8>> {
+    let cache_key = read_block_key(shard_id, address, Some(routing_bucket));
+    let slice = |bytes: &[u8]| {
+        let (from, to) = crate::redis::normalize_range(start, end, bytes.len());
+        bytes[from..to].to_vec()
+    };
+    let cached = crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::CacheRead, || {
+        cache.get_shared(&cache_key)
+    });
+    if let Ok(Some(bytes)) = cached {
+        return Some(slice(&bytes));
+    }
+    let identity = BlockIdentity::of(shard_id, "string", key, None);
+    if refills_engine_cache(address) {
+        let frame = read_block_frame_shared_after_cache_miss(cache, block_store, shard_id, address, identity, cache_key)?;
+        return Some(slice(&frame));
+    }
+    match block_store.try_read_local_block_range(address, |length| {
+        crate::redis::normalize_range(start, end, length)
+    }) {
+        Ok(Some(range)) => {
+            shard_write_guard::note_block_read();
+            return Some(range);
+        }
+        Err(error) => {
+            shard_write_guard::note_block_read();
+            return finish_physical_block_read_mapped(
+                block_store, shard_id, address, identity, Err(error), |bytes| slice(&bytes),
+            );
+        }
+        Ok(None) => {}
+    }
+    let frame = read_block_frame_from_storage(block_store, shard_id, address, identity)?;
+    Some(slice(&frame))
 }
 
 fn read_block_shared(
@@ -11220,6 +11323,15 @@ fn read_blocks_shared<T>(
             decode(select_block_value_slice(&frame, read.identity)?)
         })
         .collect()
+}
+
+fn select_owned_block_value(bytes: Vec<u8>, identity: BlockIdentity<'_>) -> Option<Vec<u8>> {
+    let selected = select_block_value_slice(&bytes, identity)?;
+    if std::ptr::eq(selected, bytes.as_slice()) {
+        Some(bytes)
+    } else {
+        Some(selected.to_vec())
+    }
 }
 
 fn select_shared_block_value(
@@ -11775,7 +11887,7 @@ mod key_state_shape_tests {
 /// `TemporalEngine::dirty_bucket_plan_inputs`.
 #[derive(Default)]
 pub(crate) struct DirtyBucketPlanInputs {
-    pub(crate) claims: BTreeMap<u32, (u64, u64)>,
+    pub(crate) claims: BTreeMap<u32, (u64, u64, u64)>,
     pub(crate) summaries: Vec<BucketStorageSummary>,
     pub(crate) digests: BTreeMap<u32, BucketFingerprintDigest>,
     pub(crate) bucket_node_count: usize,
@@ -11785,7 +11897,7 @@ pub(crate) struct DirtyBucketPlanInputs {
     /// Claims of buckets that were clean at the first hold and dirty at the last. Not listed; the
     /// plan keeps its frontiers below each of them, so an append that landed while the listing
     /// was taken is never behind the floor.
-    pub(crate) late_claims: BTreeMap<u32, (u64, u64)>,
+    pub(crate) late_claims: BTreeMap<u32, (u64, u64, u64)>,
 }
 
 /// The most blocks one read of the shard lists for the reclaim plan. A read hold blocks every
@@ -11879,6 +11991,49 @@ fn a_durable_direct_write_does_not_wait_for_another_shards_state_owner() {
     assert!(matches!(engine.execute(ExecuteRequest {
         shard_id: 2, command: Command::StringGet { key: "independent-owner".into() },
     }).response, CommandResponse::Bytes { value: Some(bytes) } if bytes == [2, 4, 8]));
+}
+
+#[cfg(test)]
+#[test]
+fn networked_collection_rechecks_owner_after_same_version_reload() {
+    let engine = TemporalEngine::default();
+    let load = || engine.load_shard_with(LoadShardRequest {
+        shard_id: 7, load_version: 3, local_node_id: Some(9), shard_uri: String::new(),
+        start_routing_bucket: 0, end_routing_bucket: u32::MAX,
+        readonly: false, table_name: String::new(),
+    });
+    assert!(engine.networked_collection_owner(7).is_none());
+    assert!(load().status.ok);
+    let (version, node, current) = engine.networked_collection_owner(7).unwrap();
+    assert_eq!((version, node), (3, 9));
+    assert!(current());
+    {
+        let mut infos = engine.infos.write().unwrap();
+        infos.get_mut(&7).unwrap().recovering = true;
+        // Readers see only the last published snapshot until the writer drops.
+        assert!(current());
+    }
+    assert!(!current());
+    engine.infos.update(|infos| {
+        let info = infos.get_mut(&7).unwrap();
+        info.recovering = false;
+        info.readonly = true;
+    });
+    assert!(!current());
+    engine.infos.update(|infos| {
+        let info = infos.get_mut(&7).unwrap();
+        info.readonly = false;
+        info.local_node_id = Some(10);
+    });
+    assert!(!current());
+    engine.infos.update(|infos| infos.get_mut(&7).unwrap().local_node_id = Some(9));
+    assert!(current());
+    engine.unload_shard(7);
+    assert!(!current());
+    assert!(load().status.ok);
+    let (_, _, next) = engine.networked_collection_owner(7).unwrap();
+    assert!(next());
+    assert!(!current());
 }
 
 #[cfg(test)]

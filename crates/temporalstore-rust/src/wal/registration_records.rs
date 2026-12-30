@@ -74,9 +74,53 @@ impl Record {
     }
 }
 
+// A sealed piece has stable inclusive endpoints. Keep disjoint sums for
+// ranges already asked about. Each cached range contains at least one
+// current record, so dead pieces and empty probes cannot grow this map.
+#[derive(Debug)]
+struct PieceSum {
+    last: u64,
+    live: u64,
+    // A saturated public result must become exact again on removal.
+    bytes: u128,
+}
+
+#[derive(Debug, Default)]
+struct PieceSums(BTreeMap<u64, PieceSum>);
+
+impl PieceSums {
+    fn adjust(&mut self, sequence: u64, adding: bool, before: u64, after: u64) {
+        if self.0.is_empty() { return; }
+        let Some((&first, sum)) = self.0.range_mut(..=sequence).next_back() else { return };
+        if sequence > sum.last { return; }
+        sum.bytes = sum.bytes - u128::from(before) + u128::from(after);
+        if adding {
+            sum.live += 1;
+        } else {
+            sum.live -= 1;
+            if sum.live == 0 {
+                self.0.remove(&first);
+            }
+        }
+    }
+
+    fn remember(&mut self, first: u64, sum: PieceSum) {
+        if sum.live == 0 { return; }
+        // Overlapping diagnostic ranges do not evict sealed pieces or
+        // leave more than one sum for a write to update.
+        if self.0.range(..=sum.last).next_back().is_some_and(|(_, prev)| prev.last >= first) {
+            return;
+        }
+        self.0.insert(first, sum);
+    }
+}
+
 #[derive(Debug, Default)]
 struct Scope {
     records: BTreeMap<u64, Record>,
+    sums: PieceSums,
+    #[cfg(test)]
+    records_visited: usize,
     incomplete: usize,
 }
 
@@ -88,7 +132,9 @@ impl Scope {
             .live
             .checked_add(1)
             .expect("registration count exhausted");
+        let before = record.bytes;
         record.bytes = record.bytes.saturating_add(bytes);
+        self.sums.adjust(sequence, true, before, record.bytes);
         record.add_expected(expected);
         self.incomplete += usize::from(record.incomplete());
     }
@@ -101,11 +147,31 @@ impl Scope {
         self.incomplete -= usize::from(record.incomplete());
         record.remove_expected(expected);
         record.live -= 1;
+        let before = record.bytes;
         record.bytes = record.bytes.saturating_sub(bytes);
+        let after = if record.live == 0 { 0 } else { record.bytes };
+        self.sums.adjust(sequence, false, before, after);
         self.incomplete += usize::from(record.incomplete());
         if record.live == 0 {
             self.records.remove(&sequence);
         }
+    }
+
+    fn range_sum(&mut self, first: u64, last: u64) -> (u64, u64) {
+        if first > last { return (0, 0); }
+        if let Some(sum) = self.sums.0.get(&first).filter(|sum| sum.last == last) {
+            return (sum.live, sum.bytes.min(u128::from(u64::MAX)) as u64);
+        }
+        let mut sum = PieceSum { last, live: 0, bytes: 0 };
+        for record in self.records.range(first..=last).map(|(_, record)| record) {
+            #[cfg(test)]
+            { self.records_visited += 1; }
+            sum.live += record.live as u64;
+            sum.bytes += u128::from(record.bytes);
+        }
+        let result = (sum.live, sum.bytes.min(u128::from(u64::MAX)) as u64);
+        self.sums.remember(first, sum);
+        result
     }
 
     fn has_holes(&self) -> bool {
@@ -129,6 +195,14 @@ pub(super) struct RegistrationRecords {
 }
 
 impl RegistrationRecords {
+    // A record is removed with its last registration. Existence is sufficient
+    // for deletion, even when the frame has many fields or several owners.
+    pub(super) fn has_live_in(&self, shard: ShardId, first: u64, last: u64) -> bool {
+        first <= last && self.scopes.iter().any(|((_, id), scope)| {
+            *id == shard && scope.records.range(first..=last).next().is_some()
+        })
+    }
+
     pub(super) fn floor_for_shard(&self, shard: ShardId) -> Option<u64> {
         self.scopes.iter()
             .filter(|((_, scope_shard), _)| *scope_shard == shard)
@@ -203,6 +277,15 @@ impl LocalWriteAheadLogStore {
             .remove(owner, shard, sequence, expected, bytes);
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_block_registration_retention_for_test<R>(
+        &self, shard: ShardId, run: impl FnOnce() -> R,
+    ) -> R {
+        let coordinator = self.group_commit_coordinator(shard);
+        let _guard = coordinator.read_retention.lock().expect("registration records lock poisoned");
+        run()
+    }
+
     /// `(sequence, bytes)` for every sequence with a live registration in this scope, lowest
     /// first: the oracle a range sum of the same bytes is tested against.
     pub(crate) fn registered_bytes_by_sequence(&self, owner: usize, shard: ShardId) -> Vec<(u64, u64)> {
@@ -252,11 +335,11 @@ impl LocalWriteAheadLogStore {
         let short = std::env::var_os("TS_PLANT_PIECE_LIVE_DROPS_LAST_RECORD").is_some();
         #[cfg(not(test))]
         let short = false;
-        let retention = coordinator
+        let mut retention = coordinator
             .read_retention
             .lock()
             .expect("registration records lock poisoned");
-        for ((_, scope_shard), scope) in &retention.registrations.scopes {
+        for ((_, scope_shard), scope) in &mut retention.registrations.scopes {
             if *scope_shard != shard {
                 continue;
             }
@@ -268,10 +351,9 @@ impl LocalWriteAheadLogStore {
                 if end < *first {
                     continue;
                 }
-                for (_, record) in scope.records.range(*first..=end) {
-                    count.0 += record.live as u64;
-                    count.1 = count.1.saturating_add(record.bytes);
-                }
+                let (live, bytes) = scope.range_sum(*first, end);
+                count.0 += live;
+                count.1 = count.1.saturating_add(bytes);
             }
         }
         counts
@@ -307,6 +389,99 @@ impl LocalWriteAheadLogStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matrixobject_piece_totals_follow_owner_moves_and_shard_retention() {
+        use crate::served_storage::{serve_root_from_object_store_batched, stop_serving_root};
+        struct Reset(std::path::PathBuf);
+        impl Drop for Reset {
+            fn drop(&mut self) { stop_serving_root(&self.0); }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        serve_root_from_object_store_batched(root, crate::served_storage::tests::matrixobject(), "piece-sums/").unwrap();
+        let _reset = Reset(root.to_owned());
+        let wal = LocalWriteAheadLogStore::new(root);
+        let ranges = [(1, 8), (9, 16), (8, 9), (7, 6), (1, 8)];
+        wal.replace_block_location(1, 7, 8, 1, 10, None);
+        wal.replace_block_location(2, 7, 8, 1, 20, None);
+        wal.replace_block_location(1, 7, 16, 1, 50, None);
+        wal.replace_block_location(1, 8, 8, 1, 1000, None);
+        assert_eq!(wal.registered_in_ranges(7, &ranges),
+            [(2, 30), (1, 50), (2, 30), (0, 0), (2, 30)]);
+        wal.replace_block_location(1, 7, 9, 1, 40, Some((&wal, 8, 1, 10)));
+        assert_eq!(wal.registered_in_ranges(7, &ranges),
+            [(1, 20), (2, 90), (2, 60), (0, 0), (1, 20)]);
+        assert_eq!(wal.lowest_registered_sequence(7), Some(8));
+        wal.remove_block_location(2, 7, 8, 1, 20);
+        assert_eq!(wal.lowest_registered_sequence(7), Some(9));
+        assert_eq!(wal.registered_in_ranges(7, &ranges),
+            [(0, 0), (2, 90), (1, 40), (0, 0), (0, 0)]);
+        assert_eq!(wal.registered_in_ranges(8, &ranges),
+            [(1, 1000), (0, 0), (1, 1000), (0, 0), (1, 1000)]);
+    }
+
+    #[test]
+    fn repeated_piece_queries_visit_no_records_after_registration_changes() {
+        for size in [32, 4096, 65536] {
+            let mut scope = Scope::default();
+            for sequence in 1..=size {
+                scope.add(sequence, 1, 5);
+            }
+            assert_eq!(scope.range_sum(1, size), (size, size * 5));
+            assert_eq!(scope.records_visited as u64, size);
+            scope.remove(1, 1, 5);
+            scope.add(size, 2, 17);
+            scope.add(size + 1, 1, 99);
+            for _ in 0..16 {
+                assert_eq!(scope.range_sum(1, size), (size, size * 5 + 12));
+            }
+            assert_eq!(scope.records_visited as u64, size);
+            assert_eq!(scope.range_sum(size, size + 1), (3, 121));
+            let visits = scope.records_visited;
+            scope.remove(size, 2, 17);
+            scope.add(1, 1, 9);
+            assert_eq!(scope.range_sum(1, size), (size, size * 5 + 4));
+            assert_eq!(scope.records_visited, visits);
+            scope.remove(1, 1, 9);
+            for sequence in 2..=size { scope.remove(sequence, 1, 5); }
+            assert!(scope.sums.0.is_empty());
+            assert_eq!(scope.range_sum(1, size), (0, 0));
+            assert!(scope.sums.0.is_empty());
+        }
+    }
+
+    #[test]
+    fn piece_sums_match_direct_ranges_after_saturation_and_sparse_moves() {
+        let mut scope = Scope::default();
+        for sequence in [0, 1, 8, 9, 15, u64::MAX] {
+            scope.add(sequence, 1, 11);
+        }
+        let check = |scope: &mut Scope| {
+            for (first, last) in [(0, 8), (9, u64::MAX), (7, 15), (0, u64::MAX),
+                (9, 8), (0, 0), (1, 7), (u64::MAX, u64::MAX)] {
+                let mut expected = (0u64, 0u64);
+                for (&sequence, record) in &scope.records {
+                    if first <= sequence && sequence <= last {
+                        expected.0 += record.live as u64;
+                        expected.1 = expected.1.saturating_add(record.bytes);
+                    }
+                }
+                assert_eq!(scope.range_sum(first, last), expected, "{first}..={last}");
+            }
+        };
+        check(&mut scope);
+        scope.add(2, 1, u64::MAX);
+        scope.add(9, 2, u64::MAX);
+        check(&mut scope);
+        scope.remove(2, 1, u64::MAX);
+        scope.remove(9, 2, u64::MAX);
+        check(&mut scope);
+        scope.remove(9, 1, 11);
+        scope.remove(u64::MAX, 1, 11);
+        scope.add(14, 1, 31);
+        check(&mut scope);
+    }
 
     #[test]
     fn mutations_match_an_independent_slot_model() {
@@ -346,6 +521,14 @@ mod tests {
                         .map(|scope| scope.records.iter().map(|(sequence, record)| (*sequence, record.bytes)).collect())
                         .unwrap_or_default();
                     assert_eq!(held_bytes, bytes, "per-sequence registered bytes drifted from the slot model");
+                    if let Some(scope) = index.scopes.get_mut(&(owner, shard)) {
+                        for (start, end) in [(0, 15), (16, 31), (7, 24)] {
+                            let n = records.range(start..=end).map(|(_, r)| r.len() as u64).sum::<u64>();
+                            let total = bytes.range(start..=end).map(|(_, b)| *b).sum::<u64>();
+                            assert_eq!(scope.range_sum(start, end), (n, total));
+                        }
+                        assert!(scope.sums.0.len() <= records.len());
+                    }
                     let wanted_floor = records.first_key_value().map(|(sequence, _)| *sequence);
                     let wanted_holes = records.values().any(|expected| {
                         expected[0] == 0

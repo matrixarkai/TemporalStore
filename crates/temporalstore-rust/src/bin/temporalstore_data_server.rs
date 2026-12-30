@@ -38,7 +38,7 @@ use temporalstore_rust::meta::{
     ShardLoad, ShardSnapshotRef, TableTopologyResponse,
 };
 use temporalstore_rust::raft::{
-    DataRaftReadMode, DataRaftReadPolicy, RaftCluster, RaftReplicaBootstrapPlan,
+    DataRaftReadMode, DataRaftReadPolicy, RaftReplicaBootstrapPlan,
     RaftSnapshotPublishReport, RaftSnapshotTriggerReport, ReadIndexResponse,
 };
 use temporalstore_rust::types::{
@@ -75,6 +75,7 @@ mod cache_tiers;
 
 #[path = "server/grpc.rs"]
 mod grpc;
+use temporalstore_rust::sdk::TemporalStoreSdkExecutor;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct ServerTopologyValidationRequest {
@@ -116,6 +117,9 @@ mod shared_blob;
 mod navy_shutdown;
 
 fn main() {
+    temporalstore_rust::engine::configure_feature_query_end(
+        !env_bool("TS_FEATURE_QUERY_INCLUSIVE_END", false),
+    );
     // Off unless asked for: the probe records every shard-lock hold by call site.
     if std::env::var("TS_HOLD_PROBE").as_deref() == Ok("1") {
         temporalstore_rust::engine::shard_guard::set_hold_probe(true);
@@ -241,9 +245,16 @@ fn main() {
     // the engine opens them, and the old mirror (a second copy written after the local commit, and
     // a restore that replayed it) is off, because a node that restored a checkpoint and then
     // loaded the served log would apply the log's tail twice. Without the setting nothing changes.
-    let networked_target = matrixobject_networked_target();
+    let server_raft = env_bool("TS_SERVER_RAFT", false);
+    if server_raft && matches!(storage_backend, StorageBackend::MatrixObject { .. }) {
+        eprintln!("refusing to start: MatrixObject durability requires TS_SERVER_RAFT=false");
+        std::process::exit(2);
+    }
+    let networked_target = storage_config.allow_networked_durability(server_raft)
+        .then(matrixobject_networked_target)
+        .flatten();
 
-    if serve_roots && env_bool("TS_SERVER_RAFT", false) {
+    if serve_roots && server_raft {
         eprintln!("refusing to start: TS_SERVED_ROOTS=1 on a shared backend requires TS_SERVER_RAFT=false");
         std::process::exit(2);
     }
@@ -309,7 +320,7 @@ fn main() {
     .and_then(|options| {
         TemporalEngine::with_cache_factory(
             temporalstore_rust::engine::CacheFactory::new(options, &cache_dir),
-            temporalstore_rust::BlockStore::with_options(block_store_dir, block_store_options),
+            temporalstore_rust::BlockStore::with_index_dir(block_store_dir, block_store_options, std::path::Path::new(&index_dir)),
             index_dir,
         )
     }) {
@@ -400,9 +411,9 @@ fn main() {
             std::process::exit(1);
         }
     }
-    let defer_startup_load_to_networked_restore = !join_empty
-        && networked_uri.is_some()
-        && (!local_state_present || has_lazy_checkpoints);
+    let networked_startup = NetworkedStartup::select(join_empty, local_state_present, has_lazy_checkpoints);
+    let defer_startup_load_to_networked_restore = networked_uri.is_some()
+        && matches!(networked_startup, NetworkedStartup::Restore | NetworkedStartup::ReloadLazy);
     if !join_empty && !defer_startup_load_to_networked_restore {
         let startup_load = startup_load_shard_request(shard_id, node_id);
         let load_response = engine.load_shard_with(startup_load);
@@ -412,6 +423,8 @@ fn main() {
                 message = %load_response.status.message,
                 "startup shard load failed"
             );
+            // Never publish a checkpoint from a shard that failed to load.
+            std::process::exit(1);
         }
     } else if join_empty {
         info!("join-empty datanode: awaiting metaserver shard placement");
@@ -495,20 +508,6 @@ fn main() {
             .unwrap_or(temporalstore_rust::engine::reports::DEFAULT_INDEX_RESIDENT_LIMIT_BYTES),
         ..temporalstore_rust::data_node::StorageManagerOptions::default()
     };
-    let _storage_manager_scheduler = (storage_manager_tick_ms > 0).then(|| {
-        eprintln!(
-            "matrixark_storage_manager_scheduler tick_ms={storage_manager_tick_ms} \
-             phases=prepare,reclaim,evict,expire,page_gc,compaction,index_gc \
-             evict_enabled={} index_resident_limit_bytes={}",
-            storage_manager_options.enable_evict, storage_manager_options.index_resident_limit_bytes
-        );
-        runtime.start_storage_manager_tick_scheduler_for_all_shards(
-            std::time::Duration::from_millis(storage_manager_tick_ms),
-            std::time::Duration::from_secs(30),
-            storage_manager_options.clone(),
-        )
-    });
-
     // Async embedding drainer (gated by MATRIXARK_EMBED_DRAINER, default off).
     // Attaches vectors to nodes left embedding-dirty by raw-first bulk ingest or a
     // live-path embed failure, so a bulk-loaded store becomes semantically
@@ -555,8 +554,7 @@ fn main() {
             &runtime,
             shard_id,
             node_id,
-            local_state_present,
-            defer_startup_load_to_networked_restore,
+            networked_startup,
         )
     });
     if networked_uri.is_some() && _matrixobject_networked_durability.is_none() {
@@ -595,11 +593,7 @@ fn main() {
     );
     let raft_state = raft_groups.as_ref().map(|groups| groups.primary().clone());
 
-    // The maintenance scheduler was started ~80 lines above this, BEFORE consensus existed, and
-    // it re-reads this slot every round -- so the rounds before this point see `Unknown` and
-    // compact, and the rounds after see a real answer. With `TS_SERVER_RAFT` unset (the shipped
-    // default) nothing is installed at all and every round sees `Unknown` for ever, which is
-    // byte-for-byte the behaviour this server had before the check existed.
+    // Install the leadership source before the first maintenance round.
     if let Some(groups) = raft_groups.as_ref() {
         runtime.set_shard_leadership_source(std::sync::Arc::new(RaftShardLeadership {
             groups: Arc::clone(groups),
@@ -795,6 +789,22 @@ fn main() {
         }
     }
 
+    // A loaded shard can still be replaying its shared tail. Start only after
+    // recovery, WAL sink installation and serving restoration have succeeded.
+    let _storage_manager_scheduler = (storage_manager_tick_ms > 0).then(|| {
+        eprintln!(
+            "matrixark_storage_manager_scheduler tick_ms={storage_manager_tick_ms} \
+             phases=prepare,reclaim,evict,expire,page_gc,compaction,index_gc \
+             evict_enabled={} index_resident_limit_bytes={}",
+            storage_manager_options.enable_evict, storage_manager_options.index_resident_limit_bytes
+        );
+        runtime.start_storage_manager_tick_scheduler_for_all_shards(
+            std::time::Duration::from_millis(storage_manager_tick_ms),
+            std::time::Duration::from_secs(30),
+            storage_manager_options.clone(),
+        )
+    });
+
     // NOTHING COLLECTED THE SHARED TIER. The local write-ahead and index logs have the
     // storage-manager scheduler started above; the objects a shared-path backend publishes had
     // four collectors in `shared_store` and not one caller, so a shared-path deployment's object
@@ -810,9 +820,54 @@ fn main() {
     // shared objects needs them collected whether or not shards ever move. Zero disables it.
     let shared_store_collect_interval_ms = env_u64("TS_SHARED_STORE_COLLECT_INTERVAL_MS", 60_000);
     let shared_store_keep_checkpoints = env_usize("TS_SHARED_STORE_KEEP_CHECKPOINTS", 2);
+    let _networked_collector = _matrixobject_networked_durability.as_ref()
+        .filter(|_| shared_store_collect_interval_ms > 0)
+        .map(|owner| {
+            let sink = Arc::downgrade(&owner.sink);
+            let engine = engine.clone();
+            let policy = temporalstore_rust::SharedStoreCursorAbandonPolicy {
+                max_cursor_age_ms: env_u64("TS_SHARED_STORE_CURSOR_MAX_AGE_MS", 0),
+                max_cursor_lag_entries: env_u64("TS_SHARED_STORE_CURSOR_MAX_LAG_ENTRIES", 0),
+            };
+            NetworkedCollector::start(shared_store_collect_interval_ms, move |stop| {
+                let Some(sink) = sink.upgrade() else { return };
+                NetworkedCollector::for_each_shard(&engine.loaded_shard_ids(), stop, |shard| {
+                    if NetworkedCollector::stopping(stop) { return; }
+                    let Some((version, node, current)) = engine.networked_collection_owner(shard) else {
+                        return;
+                    };
+                    let Some(writer) = sink.writer(shard) else { return };
+                    if !writer.matches_networked_placement(shard, version, node, false) {
+                        return;
+                    }
+                    let cancelled = || {
+                        NetworkedCollector::stopping(stop) || !current()
+                            || !sink.writers.try_read().is_ok_and(|writers| {
+                                writers.get(&shard).is_some_and(|live| Arc::ptr_eq(live, &writer))
+                            })
+                    };
+                    if cancelled() { return; }
+                    match sink.handle.block_on(writer.collect_networked_checkpoint_until(
+                        shard, shared_store_keep_checkpoints, policy, cancelled,
+                    )) {
+                        Ok(report) if !report.blocked_reason.is_empty() => {
+                            warn!(shard, reason = %report.blocked_reason, "networked collection deferred");
+                        }
+                        Ok(report) if report.deleted_wal_objects + report.deleted_checkpoint_objects > 0 => {
+                            info!(shard, retained_from = report.retain_from_wal_index,
+                                deleted_wal = report.deleted_wal_objects,
+                                deleted_objects = report.deleted_checkpoint_objects,
+                                "networked checkpoint collection");
+                        }
+                        Ok(_) => {}
+                        Err(err) => warn!(shard, %err, "networked checkpoint collection failed"),
+                    }
+                });
+            })
+        });
     let _shared_store_collector = match &storage_backend {
         StorageBackend::SharedPath { root, cluster_id }
-            if shared_store_collect_interval_ms > 0 =>
+            if shared_store_collect_interval_ms > 0 && _matrixobject_networked_durability.is_none() =>
         {
             // OFF BY DEFAULT, and that is a decision rather than caution. Dropping a
             // consumer's cursor is the only thing that bounds a log a consumer is pinning, but
@@ -891,10 +946,13 @@ fn main() {
     let stream_blob_runtime = Arc::clone(&blob_runtime);
     let stream_blob_peer_addrs = blob_peer_addrs.clone();
     let stream_blob_peer_timeout_ms = blob_peer_timeout_ms;
+    let placement_sink = _matrixobject_networked_durability.as_ref().map(|owner| owner.sink.clone());
     let handler_replicator = shard_replicator.clone();
     let handler_block_runtime = Arc::clone(&blob_runtime);
     let stream_chunk_bytes = blob_chunk_bytes;
     let stream_context_engine = engine.clone();
+    let executor = grpc::DataNodeExecutor { runtime: runtime.clone(), raft: raft_groups.clone() };
+    let stream_aggregate_runtime = executor.clone();
     let rebalance_admin_token = temporalstore_rust::meta::admin_auth_token();
     let raft_peer_token = raft_groups.as_ref()
         .and_then(|groups| groups.primary().runtime.peer_auth_token())
@@ -909,7 +967,7 @@ fn main() {
     } else {
         RequestController::default()
     };
-    if let Err(err) = serve_data_connections(
+    let serve_result = serve_data_connections(
         &addr,
         #[cfg(all(feature = "navy-recovery", target_os = "linux"))]
         shutdown.as_ref(),
@@ -942,6 +1000,10 @@ fn main() {
                 return StreamAction::Handled;
             }
             if let StreamAction::Handled = context_explicit_route::handle(&stream_context_engine, head, transfer) {
+                return StreamAction::Handled;
+            }
+            if head.method == "POST" && head.path == "/batch_feature_aggregate_protobuf" {
+                handle_shared_feature_aggregate(&stream_aggregate_runtime, transfer);
                 return StreamAction::Handled;
             }
             handle_blob_stream(
@@ -989,7 +1051,8 @@ fn main() {
                 append_ingestion_metrics(&mut metrics, &engine);
                 append_runtime_metrics(&mut metrics, &runtime);
                 append_storage_backend_metric(&mut metrics, &storage_backend, &storage_reason);
-                append_networked_wal_hole_metrics(&mut metrics);
+                let holes = placement_sink.as_ref().map(|sink| sink.open_wal_holes()).unwrap_or_default();
+                append_networked_wal_hole_metrics(&mut metrics, holes);
                 if let Some(raft_state) = &raft_state {
                     metrics.push_str(&raft_state.runtime.cluster().prometheus_metrics());
                 }
@@ -1178,12 +1241,12 @@ fn main() {
                 match parse_json::<PublishShardCheckpointRequest>(&request.body) {
                     Ok(req) => json_response(
                         200,
-                        &publish_shard_checkpoint(
-                            &handler_replicator,
-                            &handler_block_runtime,
-                            &engine,
-                            req.shard_id,
-                        ),
+                        &match &placement_sink {
+                            Some(sink) => sink.publish_position(&runtime, &engine, req.shard_id),
+                            None => publish_shard_checkpoint(
+                                &handler_replicator, &handler_block_runtime, &engine, req.shard_id,
+                            ),
+                        },
                     ),
                     Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
                 }
@@ -1206,9 +1269,12 @@ fn main() {
             },
             ("POST", "/load") => match parse_json::<LoadShardRequest>(&request.body) {
                 Ok(req) => {
-                    let load = |req| load_with_shared_storage(
-                        &runtime, &handler_replicator, &handler_block_runtime, &engine, req,
-                    );
+                    let load = |req| match &placement_sink {
+                        Some(sink) => sink.place(&runtime, &engine, req, false),
+                        None => load_with_shared_storage(
+                            &runtime, &handler_replicator, &handler_block_runtime, &engine, req,
+                        ),
+                    };
                     let load_response = match &raft_groups {
                         Some(groups) if groups.for_shard(req.shard_id).is_ok_and(|group| group.bootstrap_learner) => {
                             match &groups.bootstrap {
@@ -1223,7 +1289,13 @@ fn main() {
                 Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
             },
             ("POST", "/reload") => match parse_json::<LoadShardRequest>(&request.body) {
-                Ok(req) => json_response(200, &runtime.reload_shard_with(req)),
+                Ok(req) => {
+                    let result = match &placement_sink {
+                        Some(sink) => sink.place(&runtime, &engine, req, true),
+                        None => runtime.reload_shard_with(req),
+                    };
+                    json_response(200, &result)
+                }
                 Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
             },
             ("POST", "/unload") => match parse_json::<UnloadShardRequest>(&request.body) {
@@ -1303,6 +1375,14 @@ fn main() {
             },
             ("POST", "/execute_checked") => {
                 match parse_json::<CheckedExecuteRequest>(&request.body) {
+                    Ok(req) if raft_groups.is_some() => {
+                        let response = executor.execute_checked_sdk(ExecuteRequest {
+                            shard_id: req.shard_id, command: req.command,
+                        }, req.load_version);
+                        json_response(200, &temporalstore_rust::CheckedExecuteResponse {
+                            status: response.status.clone(), response,
+                        })
+                    }
                     Ok(req) => json_response(200, &runtime.execute_checked(req)),
                     Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
                 }
@@ -1324,12 +1404,18 @@ fn main() {
                 }
             }
             ("POST", "/batch_execute") => match parse_json::<BatchExecuteRequest>(&request.body) {
-                Ok(req) => json_response(200, &runtime.batch_execute(req)),
+                Ok(req) => json_response(200, &executor.batch_execute_sdk(req)),
                 Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
             },
             ("POST", "/batch_execute_protobuf") => {
-                match hash_lane_wire::decode_batch_request(&request.body) {
-                    Ok(req) => (200, hash_lane_wire::encode_batch_response(runtime.batch_execute(req))),
+                match decode_http_batch(&request.body) {
+                    Ok((req, version)) => {
+                        let result = match version {
+                            Some(v) => executor.batch_execute_checked_sdk(req, v),
+                            None => executor.batch_execute_sdk(req),
+                        };
+                        (200, hash_lane_wire::encode_batch_response(result))
+                    }
                     Err(err) => json_response(400, &Status::error("bad_request", err)),
                 }
             }
@@ -1397,12 +1483,28 @@ fn main() {
                 }
             }
             ("POST", "/batch_write_protobuf") => {
-                match hash_lane_wire::decode_batch_request(&request.body) {
-                    Ok(req) => (200, hash_lane_wire::encode_write_response(&runtime.batch_write(req))),
+                match decode_http_batch(&request.body) {
+                    Ok((req, version)) => {
+                        let shard_id = req.shard_id;
+                        let write = || if raft_groups.is_some() {
+                            raft_batch_write(&executor, req)
+                        } else {
+                            runtime.batch_write(req)
+                        };
+                        let outcome = match version {
+                            Some(v) => runtime.with_load_version(shard_id, v, write)
+                                .unwrap_or_else(|status| temporalstore_rust::types::BatchWriteResponse {
+                                    status, applied: 0, errors: Vec::new(),
+                                }),
+                            None => write(),
+                        };
+                        (200, hash_lane_wire::encode_write_response(&outcome))
+                    }
                     Err(err) => json_response(400, &Status::error("bad_request", err)),
                 }
             }
             ("POST", "/batch_write") => match parse_json::<BatchExecuteRequest>(&request.body) {
+                Ok(req) if raft_groups.is_some() => json_response(200, &raft_batch_write(&executor, req)),
                 Ok(req) => json_response(200, &runtime.batch_write(req)),
                 Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
             },
@@ -1465,6 +1567,14 @@ fn main() {
             }
             ("POST", "/batch_execute_checked") => {
                 match parse_json::<CheckedBatchExecuteRequest>(&request.body) {
+                    Ok(req) if raft_groups.is_some() => {
+                        let response = executor.batch_execute_checked_sdk(BatchExecuteRequest {
+                            shard_id: req.shard_id, commands: req.commands,
+                        }, req.load_version);
+                        json_response(200, &temporalstore_rust::CheckedBatchExecuteResponse {
+                            status: response.status.clone(), response,
+                        })
+                    }
                     Ok(req) => json_response(200, &runtime.batch_execute_checked(req)),
                     Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
                 }
@@ -1560,7 +1670,16 @@ fn main() {
             _ => json_response(404, &Status::error("not_found", "unknown server route")),
         }
         },
-    ) {
+    );
+    // Signal both workers before waiting for either. Keep durability and
+    // the cache alive until outstanding maintenance requests have returned.
+    let mut collector = _networked_collector;
+    if let Some(handle) = &mut collector {
+        handle.request_stop();
+    }
+    drop(_storage_manager_scheduler);
+    drop(collector);
+    if let Err(err) = serve_result {
         error!(%err, "server serve loop exited");
         std::process::exit(1);
     }
@@ -2226,6 +2345,93 @@ fn write_stream_json<T: Serialize>(transfer: &mut StreamTransfer, status: u16, v
     let _ = transfer.flush();
 }
 
+fn decode_http_batch(body: &[u8]) -> Result<(BatchExecuteRequest, Option<u64>), String> {
+    use prost::Message;
+    use temporalstore_rust::sdk::{sdk_batch_request_to_types, v1};
+    let wire = v1::BatchExecuteRequest::decode(body)
+        .map_err(|error| format!("invalid protobuf body: {error}"))?;
+    let version = wire.load_version;
+    sdk_batch_request_to_types(wire)
+        .map(|request| (request, version))
+        .map_err(|error| error.message().to_owned())
+}
+
+fn raft_batch_write(
+    executor: &grpc::DataNodeExecutor,
+    request: BatchExecuteRequest,
+) -> temporalstore_rust::types::BatchWriteResponse {
+    use temporalstore_rust::types::{BatchWriteError, BatchWriteResponse};
+    if let Some(index) = request.commands.iter().position(|command| {
+        ProductionRaftRuntime::validate_proposal_command(command).is_err()
+    }) {
+        return BatchWriteResponse {
+            status: Status::error("read_in_write_batch", format!("command {index} is not a write")),
+            applied: 0, errors: Vec::new(),
+        };
+    }
+    let result = executor.batch_execute_sdk(request);
+    let mut applied = 0;
+    let mut errors = Vec::new();
+    for (index, item) in result.responses.into_iter().enumerate() {
+        if item.status.ok {
+            applied += 1;
+        } else {
+            errors.push(BatchWriteError { index, status: item.status });
+        }
+    }
+    BatchWriteResponse { status: result.status, applied, errors }
+}
+
+fn handle_shared_feature_aggregate(executor: &grpc::DataNodeExecutor, transfer: &mut StreamTransfer) {
+    use prost::Message;
+    use temporalstore_rust::sdk::{sdk_packed_aggregate_reply, sdk_shared_feature_aggregate_request_to_types, v1};
+    use temporalstore_rust::types::BatchExecuteResponse;
+
+    let decoded = (|| -> Result<_, String> {
+        if transfer.body_len() > 32 * 1024 * 1024 {
+            return Err("shared feature aggregate request exceeds the body limit".into());
+        }
+        let mut body = vec![0; transfer.body_len()];
+        let mut received = 0;
+        while received < body.len() {
+            let count = transfer.read_body(&mut body[received..]).map_err(|error| error.to_string())?;
+            if count == 0 {
+                return Err("incomplete shared feature aggregate request".into());
+            }
+            received += count;
+        }
+        let request = v1::SharedFeatureAggregateRequest::decode(body.as_slice())
+            .map_err(|error| error.to_string())?;
+        let version = request.load_version;
+        let packed = request.packed_reply;
+        let request = sdk_shared_feature_aggregate_request_to_types(request)
+            .map_err(|error| error.message().to_owned())?;
+        Ok((request, version, packed))
+    })();
+    let (code, reply, packed) = match decoded {
+        Ok((request, Some(load_version), packed)) => (
+            200,
+            executor.batch_execute_checked_sdk(request, load_version),
+            packed,
+        ),
+        Ok((request, None, packed)) => (200, executor.batch_execute_sdk(request), packed),
+        Err(error) => {
+            let _ = transfer.drain_body();
+            (400, BatchExecuteResponse {
+                status: Status::error("bad_request", error),
+                responses: Vec::new(),
+            }, false)
+        }
+    };
+    let compact = if packed { sdk_packed_aggregate_reply(&reply) } else { None };
+    let body = compact.map(|response| response.encode_to_vec())
+        .unwrap_or_else(|| hash_lane_wire::encode_batch_response(reply));
+    if transfer.send_head(code, "application/x-protobuf", body.len()).is_ok() {
+        let _ = transfer.write_chunk(&body);
+        let _ = transfer.flush();
+    }
+}
+
 /// Stream a `POST|PUT /blob/<key>` body from the socket into the object store in
 /// `chunk_bytes` appends. Memory is bounded to one `chunk_bytes` buffer, never
 /// the whole upload. Returns `(bytes_written, object_length, chunks)`.
@@ -2844,7 +3050,8 @@ fn connect_networked_store(
 /// no enterprise crate.
 struct MatrixObjectNetworkedWalSink {
     handle: tokio::runtime::Handle,
-    writer: Arc<temporalstore_rust::SharedStoreStorageWriter<NetworkedMatrixObject>>,
+    replicator: Arc<SharedStoreReplicator<NetworkedMatrixObject>>,
+    writers: std::sync::RwLock<std::collections::HashMap<u64, Arc<NetworkedWriter>>>,
 }
 
 impl std::fmt::Debug for MatrixObjectNetworkedWalSink {
@@ -2878,13 +3085,11 @@ impl temporalstore_rust::SharedWalSink for MatrixObjectNetworkedWalSink {
                 None => Ok(()),
             };
         }
-        match self.handle.block_on(self.writer.write_sync_batch_counted(shard_id, commands)) {
-            Ok(()) => {
-                self.observe_write_result(shard_id, Ok(()));
-                Ok(())
-            }
+        let writer = self.writer(shard_id).ok_or(0usize)?;
+        match self.handle.block_on(writer.write_sync_batch_counted(shard_id, commands)) {
+            Ok(()) => Ok(()),
             Err((confirmed, error)) => {
-                self.observe_write_result(shard_id, Err(error));
+                Self::log_write_failure(shard_id, &writer, &error);
                 Err(confirmed)
             }
         }
@@ -2895,78 +3100,221 @@ impl temporalstore_rust::SharedWalSink for MatrixObjectNetworkedWalSink {
     }
 }
 
+type NetworkedWriter = temporalstore_rust::SharedStoreStorageWriter<NetworkedMatrixObject>;
+
+enum PlacementSource {
+    Checkpoint(u64),
+    Retained(Arc<NetworkedWriter>),
+}
+
 impl MatrixObjectNetworkedWalSink {
+    fn writer(&self, shard: u64) -> Option<Arc<NetworkedWriter>> {
+        self.writers.read().expect("writer map poisoned").get(&shard).cloned()
+    }
+
+    fn place(&self, runtime: &DataNodeRuntime, engine: &TemporalEngine, request: LoadShardRequest, reload: bool)
+        -> temporalstore_rust::LoadShardResponse
+    {
+        let version = request.load_version;
+        let readonly = request.readonly;
+        let node = request.local_node_id.unwrap_or(0);
+        let shard = request.shard_id;
+        let failed = |err: SharedStoreReplicationError| Status::error("networked_restore_failed", err.to_string());
+        let validate = || {
+            let writer = self.writer(shard).ok_or_else(||
+                Status::error("networked_writer_missing", "shard has no networked writer"))?;
+            if writer.unresolved_hole().is_some() {
+                return Err(Status::error("networked_wal_hole", "unresolved local publication failure"));
+            }
+            Ok(writer)
+        };
+        let verify_position = |writer: &NetworkedWriter| {
+            let checkpoint = self.handle.block_on(self.replicator.newest_checkpoint(shard))
+                .map_err(failed)?.map_or(0, |manifest| manifest.checkpoint_wal_index);
+            let latest = self.handle.block_on(async {
+                let probe = self.replicator.bind_networked_shard(shard, version, node, true).await?;
+                probe.latest_persisted_wal_index(shard).await
+            }).map_err(failed)?;
+            if !writer.matches_persisted_tail(latest.max(checkpoint)) {
+                return Err(Status::error("networked_wal_changed", "retained writer no longer matches remote state"));
+            }
+            Ok(latest.max(checkpoint))
+        };
+        let bind = |cut: u64| {
+            let next = cut.checked_add(1)
+                .ok_or_else(|| Status::error("networked_wal_changed", "networked WAL exhausted"))?;
+            let bound = self.handle.block_on(self.replicator.bind_networked_shard(
+                shard, version, node, readonly,
+            )).map_err(failed)?;
+            let writer = bound.storage_writer(temporalstore_rust::SharedStoreStorageMode::Sync, next);
+            verify_position(&writer)?;
+            if !readonly {
+                self.handle.block_on(writer.check_networked_writer(shard)).map_err(failed)?;
+            }
+            self.writers.write().expect("writer map poisoned").insert(shard, Arc::new(writer));
+            Ok(())
+        };
+        let resume = |writer: &NetworkedWriter| -> Result<(), Status> {
+            let cut = verify_position(writer)?;
+            if !writer.matches_networked_placement(shard, version, node, readonly) {
+                return bind(cut);
+            }
+            if !readonly {
+                self.handle.block_on(writer.check_networked_writer(shard)).map_err(failed)?;
+            }
+            Ok(())
+        };
+        let install = || {
+            if self.writer(shard).is_some() {
+                return validate().map(PlacementSource::Retained);
+            }
+            if engine.write_ahead_log_store().stats(shard).last_sequence != 0 {
+                return Err(Status::error("networked_unverified_local_wal", "cannot infer remote position from local WAL"));
+            }
+            let checkpoint = match self.handle.block_on(self.replicator
+                .restore_networked_index_into_empty_local_wal(shard, engine, &engine.block_store())) {
+                Ok(manifest) => manifest.checkpoint_wal_index,
+                Err(SharedStoreReplicationError::CheckpointNotFound(_)) =>
+                    self.replicator.restored_file_frontier(shard, engine)?.unwrap_or(0),
+                Err(err) => return Err(failed(err)),
+            };
+            Ok(PlacementSource::Checkpoint(checkpoint))
+        };
+        let replay = |position: PlacementSource| {
+            let checkpoint = match position {
+                PlacementSource::Checkpoint(cut) => cut,
+                PlacementSource::Retained(current) => return resume(&current),
+            };
+            // Decode and verify the tail with shard-scoped reads before
+            // claiming a writable lease. Do not inherit a prior owner's cache.
+            let reader = self.handle.block_on(self.replicator.bind_networked_shard(
+                shard, version, node, true,
+            )).map_err(failed)?;
+            let report = self.handle.block_on(reader.recover_file_wal(shard, checkpoint, engine))
+                .map_err(failed)?;
+            let latest = self.handle.block_on(reader.latest_persisted_wal_index(shard)).map_err(failed)?;
+            let cut = NetworkedStartup::recovered_cut(checkpoint, report.last_wal_index, latest)
+                .ok_or_else(|| Status::error("networked_wal_changed", "cannot resume at recovered position"))?;
+            bind(cut)
+        };
+        if reload {
+            runtime.reload_shard_with_shared_install(request, install, replay, || {
+                let writer = validate()?;
+                resume(&writer)
+            })
+        } else {
+            runtime.load_shard_with_shared_install(request, install, replay)
+        }
+    }
+
     fn record_entry(
         &self,
         shard_id: u64,
         command: Option<Command>,
         outcomes: Vec<temporalstore_rust::wal::WalOutcomeItem>,
     ) -> bool {
-        let writer = Arc::clone(&self.writer);
+        let Some(writer) = self.writer(shard_id) else { return false };
         let result = self
             .handle
-            .block_on(async move {
+            .block_on(async {
                 match command {
                     Some(command) => writer.write(shard_id, command).await,
                     None => writer.write_outcomes(shard_id, outcomes).await,
                 }
             });
-        let published = result.is_ok();
-        self.observe_write_result(shard_id, result.map(|_| ()));
-        published
+        if let Err(err) = &result {
+            Self::log_write_failure(shard_id, &writer, err);
+        }
+        result.is_ok()
     }
 
-    fn observe_write_result(
-        &self,
-        shard_id: u64,
-        result: Result<(), SharedStoreReplicationError>,
-    ) {
-        match result {
-            Ok(()) => {}
-            Err(err) => {
-                // The local write already succeeded, so the node stays available. The shared log
-                // does NOT catch up by itself: a publish that failed after its retries leaves an
-                // open hole, every later write is refused until a checkpoint covers it, and a
-                // replay would stop at it. Say so, and publish the state for /metrics.
+    fn log_write_failure(shard: u64, writer: &NetworkedWriter, err: &SharedStoreReplicationError) {
+        eprintln!("matrixobject networked durable write failed for shard {shard}: {err}");
+        if !matches!(err, SharedStoreReplicationError::UnresolvedWalHole { .. }) {
+            if let Some((first, last)) = writer.unresolved_hole() {
                 eprintln!(
-                    "matrixobject networked durable write failed for shard {shard_id}: {err}"
+                    "matrixobject networked WAL has an unresolved hole at indexes {first}..={last} for shard {shard}: \
+                     further shared writes are refused until a checkpoint at or above {last} covers it"
                 );
             }
         }
-        match self.writer.unresolved_hole() {
-            Some((first, last)) => {
-                let previous = NETWORKED_WAL_HOLE_FIRST.swap(first, std::sync::atomic::Ordering::Relaxed);
-                NETWORKED_WAL_HOLE_LAST.store(last, std::sync::atomic::Ordering::Relaxed);
-                NETWORKED_WAL_HOLE_OPEN.store(1, std::sync::atomic::Ordering::Relaxed);
-                if previous != first {
-                    eprintln!(
-                        "matrixobject networked WAL has an unresolved hole at indexes {first}..={last} for shard {shard_id}: \
-                         further shared writes are refused until a checkpoint at or above {last} covers it"
-                    );
-                }
-            }
-            None => NETWORKED_WAL_HOLE_OPEN.store(0, std::sync::atomic::Ordering::Relaxed),
+    }
+
+    fn publish_position(
+        &self, runtime: &DataNodeRuntime, engine: &TemporalEngine, shard: ShardId,
+    ) -> PublishShardCheckpointResponse {
+        let failed = |message: String| PublishShardCheckpointResponse {
+            status: Status::error("publish_checkpoint_failed", message),
+            checkpoint_id: None,
+            block_slab_count: 0,
+            checkpoint_wal_index: 0,
+        };
+        let Some(writer) = self.writer(shard) else {
+            return failed("no writer for this placement".into());
+        };
+        let Some((version, node, active)) = engine.networked_collection_owner(shard) else {
+            return failed("checkpoint requires a writable placement".into());
+        };
+        if !writer.matches_networked_placement(shard, version, node, false) {
+            return failed("checkpoint writer no longer owns this placement".into());
         }
+        let current = || active() && self.writers.try_read().is_ok_and(|writers| {
+            writers.get(&shard).is_some_and(|live| Arc::ptr_eq(live, &writer))
+        });
+        let sample = |version| runtime.try_shared_position(shard, version, || {
+            let current = self.writer(shard)?;
+            if !Arc::ptr_eq(&current, &writer) {
+                return None;
+            }
+            writer.published_networked_position()
+        });
+        match self.handle.block_on(writer.publish_networked_position(shard, engine, current, sample)) {
+            Ok(manifest) => PublishShardCheckpointResponse {
+                status: Status::ok(),
+                checkpoint_id: Some(manifest.checkpoint_id),
+                block_slab_count: manifest.block_slabs.len(),
+                checkpoint_wal_index: manifest.checkpoint_wal_index,
+            },
+            Err(err) => failed(err.to_string()),
+        }
+    }
+
+    fn open_wal_holes(&self) -> Vec<(u64, (u64, u64))> {
+        sample_networked_holes(&self.writers, |writer| writer.unresolved_hole())
     }
 }
 
-static NETWORKED_WAL_HOLE_OPEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static NETWORKED_WAL_HOLE_FIRST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static NETWORKED_WAL_HOLE_LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn sample_networked_holes<W>(
+    writers: &std::sync::RwLock<std::collections::HashMap<u64, Arc<W>>>,
+    mut sample: impl FnMut(&W) -> Option<(u64, u64)>,
+) -> Vec<(u64, (u64, u64))> {
+    // Keep one placement snapshot, but never wait for a writer's hole
+    // mutex while holding the map needed by placement and foreground WAL.
+    let snapshot: Vec<_> = writers.read().expect("writer map poisoned").iter()
+        .map(|(&shard, writer)| (shard, Arc::clone(writer)))
+        .collect();
+    snapshot.into_iter()
+        .filter_map(|(shard, writer)| sample(writer.as_ref()).map(|range| (shard, range)))
+        .collect()
+}
 
-fn append_networked_wal_hole_metrics(metrics: &mut String) {
-    use std::sync::atomic::Ordering::Relaxed;
-    metrics.push_str("# TYPE temporalstore_shared_wal_hole_open gauge\\n");
-    metrics.push_str(&format!(
-        "temporalstore_shared_wal_hole_open {}\\n",
-        NETWORKED_WAL_HOLE_OPEN.load(Relaxed)
-    ));
-    if NETWORKED_WAL_HOLE_OPEN.load(Relaxed) == 1 {
-        metrics.push_str(&format!(
-            "temporalstore_shared_wal_hole_first_index {}\\ntemporalstore_shared_wal_hole_last_index {}\\n",
-            NETWORKED_WAL_HOLE_FIRST.load(Relaxed),
-            NETWORKED_WAL_HOLE_LAST.load(Relaxed)
-        ));
+fn append_networked_wal_hole_metrics(metrics: &mut String, mut holes: Vec<(u64, (u64, u64))>) {
+    use std::fmt::Write as _;
+    holes.sort_unstable_by_key(|(shard, _)| *shard);
+    metrics.push_str("# TYPE temporalstore_shared_wal_hole_open gauge\n");
+    let _ = writeln!(metrics, "temporalstore_shared_wal_hole_open {}", u8::from(!holes.is_empty()));
+    // The unlabelled indexes describe one actual interval, never the first
+    // index of one shard and the last index of a different shard.
+    if let Some(&(shard, (first, last))) = holes.first() {
+        let _ = writeln!(metrics, "temporalstore_shared_wal_hole_shard_id {shard}");
+        let _ = writeln!(metrics, "temporalstore_shared_wal_hole_first_index {first}");
+        let _ = writeln!(metrics, "temporalstore_shared_wal_hole_last_index {last}");
+    }
+    for (shard, (first, _)) in &holes {
+        let _ = writeln!(metrics, "temporalstore_shared_wal_shard_hole_first_index{{shard_id=\"{shard}\"}} {first}");
+    }
+    for (shard, (_, last)) in &holes {
+        let _ = writeln!(metrics, "temporalstore_shared_wal_shard_hole_last_index{{shard_id=\"{shard}\"}} {last}");
     }
 }
 
@@ -2975,7 +3323,108 @@ fn append_networked_wal_hole_metrics(metrics: &mut String) {
 /// drop; keeping the runtime alive is all that is required.
 struct MatrixObjectNetworkedDurability {
     _rt: tokio::runtime::Runtime,
-    _writer: Arc<temporalstore_rust::SharedStoreStorageWriter<NetworkedMatrixObject>>,
+    sink: Arc<MatrixObjectNetworkedWalSink>,
+}
+
+struct NetworkedCollector {
+    wake: Option<std::sync::mpsc::Sender<()>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl NetworkedCollector {
+    fn start(
+        interval_ms: u64,
+        mut collect: impl FnMut(&std::sync::Mutex<std::sync::mpsc::Receiver<()>>) + Send + 'static,
+    ) -> Self {
+        let (wake, stop) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let interval = std::time::Duration::from_millis(interval_ms);
+            let mut stop = std::sync::Mutex::new(stop);
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                stop.get_mut().expect("collector stop poisoned").recv_timeout(interval)
+            {
+                if Self::stopping(&stop) { break; }
+                collect(&stop);
+            }
+        });
+        Self { wake: Some(wake), worker: Some(worker) }
+    }
+
+    fn stopping(stop: &std::sync::Mutex<std::sync::mpsc::Receiver<()>>) -> bool {
+        !matches!(stop.lock().expect("collector stop poisoned").try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty))
+    }
+
+    fn for_each_shard(
+        shards: &[u64], stop: &std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        collect: impl Fn(u64) + Sync,
+    ) {
+        // The registry snapshot contains one entry per shard. Share the
+        // next slot so a slow request does not hold up a fixed second queue.
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let drain = || {
+            while !Self::stopping(stop) {
+                let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(&shard) = shards.get(index) else { break };
+                collect(shard);
+            }
+        };
+        if shards.len() < 2 {
+            drain();
+            return;
+        }
+        std::thread::scope(|scope| {
+            let _peer = std::thread::Builder::new().name("checkpoint-peer".into())
+                .spawn_scoped(scope, &drain);
+            // If a peer cannot start, the current thread still drains the snapshot.
+            drain();
+        });
+    }
+
+    fn request_stop(&mut self) {
+        drop(self.wake.take());
+    }
+}
+
+impl Drop for NetworkedCollector {
+    fn drop(&mut self) {
+        self.request_stop();
+        if let Some(worker) = self.worker.take() {
+            if worker.join().is_err() {
+                error!("networked checkpoint collector panicked");
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NetworkedStartup {
+    AwaitPlacement,
+    Restore,
+    ReloadLazy,
+    AlreadyLoaded,
+}
+
+impl NetworkedStartup {
+    fn select(join_empty: bool, local: bool, lazy: bool) -> Self {
+        if join_empty {
+            Self::AwaitPlacement
+        } else if !local {
+            Self::Restore
+        } else if lazy {
+            Self::ReloadLazy
+        } else {
+            Self::AlreadyLoaded
+        }
+    }
+
+    fn recovered_cut(checkpoint: u64, applied: u64, persisted: u64) -> Option<u64> {
+        (applied >= checkpoint && persisted.max(checkpoint) == applied).then_some(applied)
+    }
+
+    fn publish_local(self) -> bool {
+        matches!(self, Self::AlreadyLoaded | Self::ReloadLazy)
+    }
 }
 
 /// Wire the NETWORKED matrixobject shared store into the running node so shard data
@@ -2996,8 +3445,7 @@ fn wire_matrixobject_networked_durability(
     runtime: &DataNodeRuntime,
     shard_id: u64,
     node_id: u64,
-    local_state_present: bool,
-    auto_load: bool,
+    startup: NetworkedStartup,
 ) -> Option<MatrixObjectNetworkedDurability> {
     let store = match connect_networked_store(mode, uri) {
         Ok(store) => store,
@@ -3031,7 +3479,7 @@ fn wire_matrixobject_networked_durability(
         error!(shard_id, %err, "cannot reattach saved lazy checkpoints");
         return None;
     }
-    if local_state_present && auto_load {
+    if startup == NetworkedStartup::ReloadLazy {
         let load = engine.load_shard_with(startup_load_shard_request(shard_id, node_id));
         if !load.status.ok {
             error!(shard_id, message = %load.status.message, "local reload after lazy source attachment failed");
@@ -3041,7 +3489,8 @@ fn wire_matrixobject_networked_durability(
 
     // Fresh node: rebuild from the networked store via conformance lazy
     // data-follow (index + address map, then WAL tail; old blocks fetched on demand).
-    if !local_state_present {
+    let mut replay_cut = None;
+    if startup == NetworkedStartup::Restore {
         let after_wal_index = match rt.block_on(replicator.restore_index_and_block_addresses(
             shard_id,
             engine,
@@ -3063,27 +3512,27 @@ fn wire_matrixobject_networked_durability(
                 return None;
             }
         };
-        // Read the just-restored on-disk index into memory so this node auto-serves the
-        // followed data. The process-level startup load was deferred to here precisely
-        // so it observes the index installed by `restore_index_and_block_addresses`
-        // above; the shared WAL-tail replay below then needs a loaded shard (it applies
-        // through `engine.execute`). Join-empty placement instead loads via a later
-        // `/load`, so `auto_load` is false and the load is skipped here (behavior
-        // unchanged for that mode).
-        if auto_load {
-            let load = startup_load_shard_request(shard_id, node_id);
-            let load_response = engine.load_shard_with(load);
-            if !load_response.status.ok {
-                warn!(
-                    shard_id,
-                    message = %load_response.status.message,
-                    "load of restored networked shard index failed"
-                );
-                return None;
-            }
+        // Restore the index before loading, then replay into the loaded shard.
+        // A join-empty process leaves these steps to placement.
+        let load = startup_load_shard_request(shard_id, node_id);
+        let load_response = engine.load_shard_with(load);
+        if !load_response.status.ok {
+            error!(
+                shard_id,
+                message = %load_response.status.message,
+                "load of restored networked shard index failed"
+            );
+            return None;
         }
-        match rt.block_on(replicator.replay_wal(shard_id, after_wal_index, engine)) {
+        let replay = rt.block_on(async {
+            let reader = replicator.bind_networked_shard(
+                shard_id, startup_load_shard_request(shard_id, node_id).load_version, node_id, true,
+            ).await?;
+            reader.replay_wal(shard_id, after_wal_index, engine).await
+        });
+        match replay {
             Ok(report) => {
+                replay_cut = Some((after_wal_index, report.last_wal_index));
                 if report.applied > 0 {
                     info!(
                         shard_id,
@@ -3094,11 +3543,8 @@ fn wire_matrixobject_networked_durability(
                     );
                 }
             }
-            // A hole here is FATAL, matching the node-local startup path above rather than the
-            // `/load` path. This is startup on a node with no local state: it has nothing to fall
-            // back to, and `return None` would only switch durability off and leave the shard
-            // loaded and serving the truncated history it just restored. A node that cannot
-            // reconstruct the shard it was given should not come up holding it.
+            // A failed replay may already have applied a prefix. Do not start a
+            // writer at the remote tail or expose the partial shard.
             Err(err @ SharedStoreReplicationError::ReplayGap { .. }) => {
                 error!(
                     shard_id,
@@ -3114,25 +3560,70 @@ fn wire_matrixobject_networked_durability(
                 error!(shard_id, message = %status.message, "networked shared WAL tail has an unbound address");
                 return None;
             }
-            // Unchanged for every other replay failure, for the reason given at the `/load` site.
             Err(err) => {
-                warn!(shard_id, %err, "no networked matrixobject data replayed for shard")
+                error!(shard_id, %err, after_wal_index, "networked matrixobject WAL replay failed");
+                return None;
             }
         }
     }
 
     // Resume publishing at latest + 1 so we never clobber persisted WAL entries.
-    let latest = match rt.block_on(replicator.latest_persisted_wal_index(shard_id)) {
+    let latest = if startup == NetworkedStartup::AwaitPlacement { 0 } else { match rt.block_on(async {
+        let probe = replicator.bind_networked_shard(
+            shard_id, startup_load_shard_request(shard_id, node_id).load_version, node_id, true,
+        ).await?;
+        probe.latest_persisted_wal_index(shard_id).await
+    }) {
         Ok(latest) => latest,
         Err(err) => {
             error!(shard_id, %err, "failed to read networked matrixobject WAL state");
             return None;
         }
+    }};
+
+    let latest = if let Some((checkpoint, applied)) = replay_cut {
+        let Some(cut) = NetworkedStartup::recovered_cut(checkpoint, applied, latest) else {
+            error!(shard_id, checkpoint, applied, latest, "networked WAL changed during restore");
+            return None;
+        };
+        cut
+    } else {
+        latest
+    };
+    let Some(next_index) = latest.checked_add(1) else {
+        error!(shard_id, latest, "networked WAL sequence exhausted");
+        return None;
+    };
+
+    let placement = startup_load_shard_request(shard_id, node_id);
+    let base = replicator;
+    let replicator = if startup == NetworkedStartup::AwaitPlacement {
+        base.clone()
+    } else {
+        let bound = match rt.block_on(base.bind_networked_shard(
+            shard_id, placement.load_version, node_id, placement.readonly,
+        )) {
+            Ok(bound) => Arc::new(bound),
+            Err(err) => {
+                error!(shard_id, %err, "networked placement denied");
+                return None;
+            }
+        };
+        let tail = rt.block_on(async {
+            let checkpoint = bound.newest_checkpoint(shard_id).await?
+                .map_or(0, |manifest| manifest.checkpoint_wal_index);
+            bound.latest_persisted_wal_index(shard_id).await.map(|wal| wal.max(checkpoint))
+        });
+        if !matches!(tail, Ok(cut) if cut == latest) {
+            error!(shard_id, latest, "networked tail changed during placement");
+            return None;
+        }
+        bound
     };
 
     // Publish this node's authoritative state as a networked checkpoint (index +
     // slabs) so a future owner can lazily follow it. Opt-out via env.
-    if local_state_present && env_bool("TS_MATRIXOBJECT_NETWORKED_CHECKPOINT_ON_START", true) {
+    if startup.publish_local() && !placement.readonly && env_bool("TS_MATRIXOBJECT_NETWORKED_CHECKPOINT_ON_START", true) {
         match rt.block_on(replicator.publish_checkpoint(
             shard_id,
             latest,
@@ -3146,19 +3637,40 @@ fn wire_matrixobject_networked_durability(
                 checkpoint_wal_index = manifest.checkpoint_wal_index,
                 "published networked matrixobject checkpoint (index + slabs)"
             ),
+            Err(SharedStoreReplicationError::CheckpointSlabNotDurable {
+                shard_id: failed_shard, block_slab_id,
+            }) if startup == NetworkedStartup::ReloadLazy && failed_shard == shard_id => {
+                if let Err(err) = rt.block_on(replicator.verify_lazy_checkpoint_source(
+                    shard_id, block_slab_id, latest, engine,
+                )) {
+                    error!(shard_id, block_slab_id, %err, "cannot verify lazy checkpoint at startup");
+                    return None;
+                }
+                info!(shard_id, block_slab_id, "retaining existing lazy checkpoint at startup");
+            }
             Err(err) => {
-                warn!(shard_id, %err, "failed to publish networked matrixobject checkpoint at startup")
+                error!(shard_id, %err, "failed to publish networked matrixobject checkpoint at startup");
+                return None;
             }
         }
     }
 
-    let writer = Arc::new(
-        replicator.storage_writer(temporalstore_rust::SharedStoreStorageMode::Sync, latest + 1),
-    );
-    runtime.set_shared_wal_sink(Arc::new(MatrixObjectNetworkedWalSink {
+    let sink = Arc::new(MatrixObjectNetworkedWalSink {
         handle: rt.handle().clone(),
-        writer: Arc::clone(&writer),
-    }));
+        replicator: base,
+        writers: Default::default(),
+    });
+    if startup != NetworkedStartup::AwaitPlacement {
+        let writer = replicator.storage_writer(temporalstore_rust::SharedStoreStorageMode::Sync, next_index);
+        if !placement.readonly {
+            if let Err(err) = rt.block_on(writer.check_networked_writer(shard_id)) {
+                error!(shard_id, %err, "networked ownership lost before writer installation");
+                return None;
+            }
+        }
+        sink.writers.write().expect("writer map poisoned").insert(shard_id, Arc::new(writer));
+    }
+    runtime.set_shared_wal_sink(sink.clone());
     info!(
         shard_id,
         uri, "networked matrixobject durability active (sync write mirror + lazy cross-node data-follow)"
@@ -3166,7 +3678,7 @@ fn wire_matrixobject_networked_durability(
 
     Some(MatrixObjectNetworkedDurability {
         _rt: rt,
-        _writer: writer,
+        sink,
     })
 }
 
@@ -3507,6 +4019,17 @@ struct RaftShardLeadership {
 }
 
 impl ShardLeadershipSource for RaftShardLeadership {
+    fn execute_consensus(&self, shard_id: ShardId, command: &Command) -> Option<ExecuteResponse> {
+        // Missing groups must fail closed. Falling back to the local maintenance
+        // engine would acknowledge writes that no other replica can see.
+        Some(match self.groups.for_shard(shard_id) {
+            Ok(raft) => grpc::execute_raft_sdk_command(&raft, ExecuteRequest {
+                shard_id, command: command.clone(),
+            }),
+            Err(status) => ExecuteResponse { status, response: CommandResponse::Empty },
+        })
+    }
+
     fn reclaim_cache_budget(
         &self,
         budget: temporalstore_rust::meta::ShardCacheBudget,
@@ -3692,6 +4215,14 @@ fn start_server_raft_group(
         runtime.initialize_rebalance_learners(&learners)
             .expect("failed to initialize data raft learners");
     }
+    // Cold creation synchronizes the slab reservation, identity and writer cursor.
+    // Do that before serving, on the actual local Raft engine, outside the Raft lock.
+    // Leave the normal on-demand path intact if preparation is temporarily unavailable.
+    if let Some(engine) = runtime.cluster().local_replica_engine(raft_shard_id) {
+        if let Err(err) = engine.block_store().prepare_initial_slab_for_shard(raft_shard_id) {
+            warn!(shard_id = raft_shard_id, ?err, "initial Raft slab preparation failed");
+        }
+    }
     let _timer = runtime.start_timer_loop();
     Ok(ServerRaftState {
         runtime,
@@ -3853,6 +4384,234 @@ fn send_heartbeat(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wal_hole_scrape_releases_placement_lock_before_sampling_writers() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, RwLock};
+        let writers = RwLock::new(HashMap::from([
+            (1u64, Arc::new((10u64, 12u64))),
+            (2, Arc::new((20, 24))),
+        ]));
+        let mut replaced = false;
+        let mut first = super::sample_networked_holes(&writers, |range| {
+            if !replaced {
+                let mut map = writers.try_write().expect("scrape retained placement lock");
+                map.clear();
+                map.insert(1, Arc::new((90, 91)));
+                replaced = true;
+            }
+            Some(*range)
+        });
+        first.sort_unstable();
+        assert_eq!(first, [(1, (10, 12)), (2, (20, 24))]);
+        assert_eq!(super::sample_networked_holes(&writers, |range| Some(*range)),
+            [(1, (90, 91))]);
+    }
+
+    #[test]
+    fn networked_wal_metrics_keep_ranges_together_and_clear_resolved_shards() {
+        let mut metrics = String::new();
+        super::append_networked_wal_hole_metrics(&mut metrics, vec![(8, (2, 5)), (3, (90, 91))]);
+        assert!(metrics.ends_with('\n'));
+        assert!(!metrics.contains("\\n"));
+        let lines = metrics.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 9);
+        assert_eq!(lines[1], "temporalstore_shared_wal_hole_open 1");
+        assert_eq!(lines[2], "temporalstore_shared_wal_hole_shard_id 3");
+        assert_eq!(lines[3], "temporalstore_shared_wal_hole_first_index 90");
+        assert_eq!(lines[4], "temporalstore_shared_wal_hole_last_index 91");
+        assert_eq!(lines[6], "temporalstore_shared_wal_shard_hole_first_index{shard_id=\"8\"} 2");
+        assert_eq!(lines[8], "temporalstore_shared_wal_shard_hole_last_index{shard_id=\"8\"} 5");
+        metrics.clear();
+        super::append_networked_wal_hole_metrics(&mut metrics, vec![(8, (2, 5))]);
+        assert!(metrics.contains("hole_shard_id 8\n"));
+        assert!(!metrics.contains("shard_id=\"3\""));
+        metrics.clear();
+        super::append_networked_wal_hole_metrics(&mut metrics, Vec::new());
+        assert_eq!(metrics.lines().count(), 2);
+        assert!(metrics.ends_with("temporalstore_shared_wal_hole_open 0\n"));
+    }
+
+    #[test]
+    fn networked_collector_stop_interrupts_idle_wait_and_joins_active_pass() {
+        use super::NetworkedCollector;
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        use std::time::Duration;
+        let bound = Duration::from_secs(5);
+        let (control, receiver) = channel();
+        let stop = std::sync::Mutex::new(receiver);
+        let (release, waiting) = channel();
+        let waiting = std::sync::Mutex::new(waiting);
+        let visits = std::sync::Mutex::new(Vec::new());
+        NetworkedCollector::for_each_shard(&[1, 2, 3, 4], &stop, |shard| {
+            visits.lock().unwrap().push(shard);
+            if shard == 1 { waiting.lock().unwrap().recv_timeout(bound).unwrap(); }
+            if shard == 3 { release.send(()).unwrap(); }
+        });
+        let mut seen = visits.into_inner().unwrap();
+        seen.sort_unstable();
+        assert_eq!(seen, vec![1, 2, 3, 4]);
+        drop(control);
+        NetworkedCollector::for_each_shard(&[1, 2], &stop, |_| panic!("collection after stop"));
+        let (tick, ticks) = channel();
+        let idle = NetworkedCollector::start(60_000, move |_| { tick.send(()).unwrap(); });
+        let (ended, done) = channel();
+        let join = std::thread::spawn(move || {
+            drop(idle);
+            ended.send(()).unwrap();
+        });
+        done.recv_timeout(bound).unwrap();
+        join.join().unwrap();
+
+        assert!(matches!(ticks.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
+        let (entered, started) = channel();
+        let (signalled, observed) = channel();
+        let (resume, wait) = channel();
+        let (finished, completion) = channel();
+        let active = NetworkedCollector::start(1, move |stop| {
+            entered.send(()).unwrap();
+            assert_eq!(stop.lock().unwrap().recv_timeout(bound), Err(RecvTimeoutError::Disconnected));
+            signalled.send(()).unwrap();
+            wait.recv_timeout(bound).unwrap();
+            assert!(NetworkedCollector::stopping(stop));
+            finished.send(()).unwrap();
+        });
+        started.recv_timeout(bound).unwrap();
+        let (ended, done) = channel();
+        let join = std::thread::spawn(move || {
+            drop(active);
+            ended.send(()).unwrap();
+        });
+        observed.recv_timeout(bound).unwrap();
+        assert!(matches!(done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        resume.send(()).unwrap();
+        done.recv_timeout(bound).unwrap();
+        completion.try_recv().unwrap();
+        join.join().unwrap();
+        assert!(started.try_recv().is_err());
+    }
+
+    #[test]
+    fn networked_reload_absent_owner_replays_before_open_and_retires_failed_tail() {
+        let dir = tempdir().unwrap();
+        let engine = test_engine(dir.path(), "reload");
+        let runtime = DataNodeRuntime::new(engine.clone(), DataNodeRuntimeOptions::default());
+        let mut request = full_range_checkpoint_load_request();
+        request.load_version = 7;
+        let failed = runtime.reload_shard_with_shared_install(request.clone(), || Ok(41u64), |cut| {
+            assert_eq!(cut, 41);
+            assert!(engine.get_info(1).info.unwrap().recovering);
+            Err(Status::error("tail_failed", "injected"))
+        }, || panic!("no previous owner"));
+        assert_eq!(failed.status.code, "tail_failed");
+        assert!(engine.get_info(1).info.is_none());
+        request.load_version = 8;
+        let loaded = runtime.reload_shard_with_shared_install(request, || Ok(42u64), |cut| {
+            assert_eq!(cut, 42);
+            assert!(engine.get_info(1).info.unwrap().recovering);
+            Ok(())
+        }, || panic!("failed owner must be retired"));
+        assert!(loaded.status.ok, "{:?}", loaded.status);
+        let owner = engine.get_info(1).info.unwrap();
+        assert_eq!(owner.load_version, 8);
+        assert!(!owner.recovering);
+    }
+
+    #[test]
+    fn networked_reload_existing_owner_checks_writer_without_reinstalling() {
+        let dir = tempdir().unwrap();
+        let engine = test_engine(dir.path(), "metadata");
+        let runtime = DataNodeRuntime::new(engine.clone(), DataNodeRuntimeOptions::default());
+        let mut request = full_range_checkpoint_load_request();
+        request.load_version = 10;
+        request.readonly = true;
+        assert!(runtime.load_shard_with(request.clone()).status.ok);
+        request.load_version = 11;
+        request.readonly = false;
+        let reload = |valid: bool| runtime.reload_shard_with_shared_install(request.clone(),
+            || -> Result<(), Status> { panic!("live owner reinstalled") },
+            |_| panic!("live owner replayed"),
+            || if valid { Ok(()) } else { Err(Status::error("networked_writer_missing", "injected")) });
+        assert_eq!(reload(false).status.code, "networked_writer_missing");
+        let owner = engine.get_info(1).info.unwrap();
+        assert_eq!(owner.load_version, 10);
+        assert!(owner.readonly);
+        assert!(reload(true).status.ok);
+        let owner = engine.get_info(1).info.unwrap();
+        assert_eq!(owner.load_version, 11);
+        assert!(!owner.readonly);
+    }
+
+    #[test]
+    fn placement_install_runs_once_before_replay_and_never_on_duplicate_load() {
+        let dir = tempdir().unwrap();
+        let engine = test_engine(dir.path(), "placement");
+        let runtime = DataNodeRuntime::new(engine.clone(), DataNodeRuntimeOptions::default());
+        let phase = std::cell::Cell::new(0);
+        let load = || runtime.load_shard_with_shared_install(full_range_checkpoint_load_request(), || {
+            assert_eq!(phase.replace(1), 0);
+            Ok(27u64)
+        }, |cut| {
+            assert_eq!(cut, 27);
+            assert_eq!(phase.replace(2), 1);
+            Ok(())
+        });
+        let response = load();
+        assert!(response.status.ok, "{:?}", response.status);
+        assert_eq!(phase.get(), 2);
+        assert!(!load().status.ok);
+        assert_eq!(phase.get(), 2);
+    }
+
+    #[test]
+    fn placement_install_failure_skips_replay_and_allows_retry() {
+        let dir = tempdir().unwrap();
+        let engine = test_engine(dir.path(), "retry");
+        let runtime = DataNodeRuntime::new(engine.clone(), DataNodeRuntimeOptions::default());
+        let failed = runtime.load_shard_with_shared_install(full_range_checkpoint_load_request(),
+            || Err::<(), _>(Status::error("install_failed", "injected")),
+            |_| panic!("tail replay after a failed install"));
+        assert_eq!(failed.status.code, "install_failed");
+        let mut request = full_range_checkpoint_load_request();
+        request.load_version += 1;
+        let retry = runtime.load_shard_with_shared_install(request, || Ok(0), |cut| {
+            assert_eq!(cut, 0);
+            Ok(())
+        });
+        assert!(retry.status.ok, "{:?}", retry.status);
+    }
+
+    #[test]
+    fn networked_recovery_requires_a_stable_tail_above_the_checkpoint() {
+        let cut = super::NetworkedStartup::recovered_cut;
+        assert_eq!(cut(0, 0, 0), Some(0));
+        assert_eq!(cut(17, 17, 0), Some(17));
+        assert_eq!(cut(17, 17, 13), Some(17));
+        assert_eq!(cut(17, 18, 18), Some(18));
+        assert_eq!(cut(17, 18, 19), None);
+        assert_eq!(cut(17, 18, 17), None);
+        assert_eq!(cut(17, 16, 16), None);
+    }
+
+    #[test]
+    fn matrixobject_join_empty_waits_for_placement_with_or_without_local_files() {
+        use super::NetworkedStartup;
+        for local in [false, true] {
+            for lazy in [false, true] {
+                let waiting = NetworkedStartup::select(true, local, lazy);
+                assert_eq!(waiting, NetworkedStartup::AwaitPlacement);
+                assert!(!waiting.publish_local());
+                let assigned = NetworkedStartup::select(false, local, lazy);
+                assert_eq!(assigned.publish_local(), local);
+                assert_eq!(assigned, match (local, lazy) {
+                    (false, _) => NetworkedStartup::Restore,
+                    (true, true) => NetworkedStartup::ReloadLazy,
+                    (true, false) => NetworkedStartup::AlreadyLoaded,
+                });
+            }
+        }
+    }
+
     #[test]
     fn navy_recovery_rejects_a_server_cache_shared_across_raft_roots() {
         let root = tempfile::tempdir().unwrap();
@@ -4217,6 +4976,7 @@ mod tests {
             end_ms: 100,
             aggregator: "sum".to_string(),
             precision_ms: None,
+            with_detail: false,
         };
         assert!(
             is_raft_read_command(&read_only),
@@ -5199,6 +5959,22 @@ mod tests {
                 value: Some(b"ok".to_vec())
             }
         );
+    }
+
+    #[test]
+    fn server_raft_execute_rejects_remote_leader_reads() {
+        let dir = tempdir().unwrap();
+        let mut state = test_server_raft_state(dir.path(), 2, vec![1, 2], false);
+        for mode in [DataRaftReadMode::Leader, DataRaftReadMode::Linearizable] {
+            state.read_policy.mode = mode;
+            for command in [
+                Command::StringGet { key: "remote".into() },
+                Command::StringLen { key: "remote".into() },
+            ] {
+                let read = execute_via_server_raft(&state, ExecuteRequest { shard_id: 1, command });
+                assert_eq!(read.status.code, "raft_not_leader", "{read:?}");
+            }
+        }
     }
 
     #[test]

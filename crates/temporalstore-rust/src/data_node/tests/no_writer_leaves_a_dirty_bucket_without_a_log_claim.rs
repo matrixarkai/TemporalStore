@@ -106,20 +106,16 @@ fn walk(async_storage: bool, plant_moved_claim_unknown: bool, with_expiry: bool,
         );
         let engine = &runtime.inner.engine;
         check("a fresh shard", engine, &mut left);
-        write_every_model(engine, 0);
-        check("a write of every model", engine, &mut left);
-        write_every_model(engine, 1);
-        check("an overwrite of every model", engine, &mut left);
-        for item in 0..40 {
-            for prefix in ["s", "h", "l", "st", "z", "c"] {
-                ok(engine, &["DEL", &format!("{prefix}:{item}")]);
-            }
-        }
-        check("a delete of every model", engine, &mut left);
         if with_expiry {
-            for item in 40..80 {
-                ok(engine, &["PEXPIRE", &format!("s:{item}"), "100"]);
+            for item in 0..40 {
+                let key = format!("expiry-claim:{item}");
+                ok(engine, &["SET", &key, "expires"]);
+                ok(engine, &["PEXPIRE", &key, "100"]);
             }
+            engine.write_ahead_log_store().flush(SHARD).unwrap();
+            let dirty = engine.dirty_bucket_plan_inputs(SHARD).claims;
+            engine.dump_without_moving_for_test(SHARD, dirty.into_keys());
+            assert_eq!(engine.dirty_bucket_count(SHARD), 0);
             std::thread::sleep(std::time::Duration::from_millis(250));
             {
                 struct RestoreExpiry(bool);
@@ -132,22 +128,47 @@ fn walk(async_storage: bool, plant_moved_claim_unknown: bool, with_expiry: bool,
                 let _plant = RestoreExpiry(
                     crate::engine::MAINTENANCE_DELETION_LEAVES_ITS_BUCKETS_UNCLAIMED_FOR_PLANT
                         .with(|cell| cell.replace(plant_expiry_unclaimed)));
-                cycle(engine);
+                let sweep = engine.sweep_expired_records(SHARD).unwrap();
+                assert_eq!(sweep.expired_records_removed, 40);
             }
             check("an expiry", engine, &mut left);
         }
+        write_every_model(engine, 0);
+        check("a write of every model", engine, &mut left);
+        write_every_model(engine, 1);
+        check("an overwrite of every model", engine, &mut left);
+        for item in 0..40 {
+            for prefix in ["s", "h", "l", "st", "z", "c"] {
+                ok(engine, &["DEL", &format!("{prefix}:{item}")]);
+            }
+        }
+        check("a delete of every model", engine, &mut left);
         for round in 0..3 {
             cycle(engine);
             check(&format!("a dump cycle round {round}"), engine, &mut left);
         }
-        // THE MOVE COMES BEFORE ANY NEW WRITE: the buckets the cycles dumped are clean while their
-        // strings are still in the log, which is the case a move re-files without a claim. Written
-        // again first, every bucket already holds a claim and the move has nothing to leave at 0.
+        if async_storage {
+            // Give the move clean buckets with known log-resident values. The storage-manager
+            // cycles above may already have relocated the values they encountered.
+            let value = "m".repeat(128);
+            for item in 0..8 {
+                ok(engine, &["SET", &format!("move-claim:{item}"), &value]);
+            }
+            engine.write_ahead_log_store().flush(SHARD).unwrap();
+            let dirty = engine.dirty_bucket_plan_inputs(SHARD).claims;
+            assert!(!dirty.is_empty(), "the move fixture dirtied no buckets");
+            engine.dump_without_moving_for_test(SHARD, dirty.into_keys());
+            assert_eq!(engine.dirty_bucket_count(SHARD), 0);
+            assert!(engine.registration_count_for_test(SHARD) > 0);
+        }
         if plant_moved_claim_unknown {
             crate::engine::MOVED_CLAIM_LEFT_UNKNOWN_FOR_PLANT.with(|cell| cell.set(true));
         }
-        let moved = engine.materialize_periodic_resident_blocks(SHARD, 50);
+        let moved = engine.materialize_periodic_resident_blocks(SHARD, if async_storage { 0 } else { 50 });
         crate::engine::MOVED_CLAIM_LEFT_UNKNOWN_FOR_PLANT.with(|cell| cell.set(false));
+        if async_storage {
+            assert!(moved > 0, "the periodic pass moved no values");
+        }
         check(&format!("a value moved out of the log ({moved} moved)"), engine, &mut left);
         write_every_model(engine, 2);
         check("a write after a dump", engine, &mut left);
@@ -193,11 +214,6 @@ fn no_writer_leaves_a_dirty_bucket_without_a_log_claim_under_synchronous_storage
 #[test]
 fn a_moved_value_planted_to_leave_its_claim_unknown_is_seen_by_the_walk() {
     let left = walk(true, true, false, false);
-    // NON-VACUITY: the move moved something, so the plant had a value to leave unclaimed.
-    assert!(
-        !left.iter().any(|label| label.contains("(0 moved)")),
-        "the bounded move moved nothing, so the plant was not exercised: {left:?}"
-    );
     assert!(
         left.iter().any(|label| label.starts_with("a value moved out of the log")),
         "the planted claim-0 move was not seen, so the walk would miss a real one: {left:?}"

@@ -207,3 +207,13 @@ are skipped. Live conformance additionally needs a running data node; set
 `FEAST_CONFORMANCE_REQUIRED=1` in an environment configured for that node to
 refuse a skipped live tier. An offline pass alone does not qualify distributed
 durability, power-loss recovery, or serving performance.
+
+
+### Async online-read batching
+
+Set `max_async_read_batch_commands` in the online-store config to cap commands
+per asynchronous feature-read request independently of `max_batch_commands`.
+The effective limit is the smaller of the two. When omitted, asynchronous reads
+use the existing shared command limit. `max_async_read_batches` controls how
+many requests can be in flight. Synchronous reads and writes use their existing
+limits.

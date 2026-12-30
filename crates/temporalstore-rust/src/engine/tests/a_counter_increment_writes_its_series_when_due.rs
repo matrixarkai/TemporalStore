@@ -457,6 +457,7 @@ fn arm_write(engine: &TemporalEngine, arm: usize, at: u64, amount: i64, precisio
             amount,
             precision_ms,
             ttl_ms: None,
+            uuid: None,
         },
         1 => Command::ControlStateSet {
             family,

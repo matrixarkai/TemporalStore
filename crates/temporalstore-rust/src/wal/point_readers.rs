@@ -75,6 +75,13 @@ impl Drop for Reservation {
 
 pub(super) fn descriptor_pressure(error: &WriteAheadLogError) -> bool {
     let WriteAheadLogError::Io(error) = error else { return false; };
+    descriptor_pressure_io_error(error)
+}
+
+/// The same question `descriptor_pressure` answers, asked directly of a raw `io::Error` -- for a
+/// call site that has not wrapped one into a `WriteAheadLogError` yet, such as `open` below, which
+/// decides whether to retire an idle reader before the error ever reaches that wrapper.
+fn descriptor_pressure_io_error(error: &std::io::Error) -> bool {
     #[cfg(unix)]
     { matches!(error.raw_os_error(), Some(23 | 24)) }
     #[cfg(not(unix))]
@@ -512,7 +519,11 @@ impl Cache {
             return Err(std::io::Error::from_raw_os_error(code));
         }
         match crate::served_storage::open_read(path) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound && self.retire_oldest() => {
+            // Retiring an idle reader is a trade: give up its warm cache to free a descriptor for
+            // this open. That trade only pays off when the open failed FOR descriptor pressure --
+            // an unrelated error (permissions, a vanished directory) retries into the identical
+            // failure, having spent a peer's warm reader for nothing.
+            Err(error) if descriptor_pressure_io_error(&error) && self.retire_oldest() => {
                 crate::served_storage::open_read(path)
             }
             result => result,
