@@ -72,6 +72,8 @@ class Sweep:
             self.call(i, j, False)
 
     def online(self, primary, addr):
+        origin = time.monotonic_ns()
+        origin_unix_us = time.time_ns() // 1000
         self.write(0)
         stop = threading.Event()
 
@@ -83,7 +85,30 @@ class Sweep:
 
         with futures.ThreadPoolExecutor(17) as pool:
             reader = pool.submit(read)
-            jobs = [pool.submit(self.write, i) for i in range(1, len(self.rows))]
+
+            def checked_write(i):
+                for j in range(4):
+                    try:
+                        self.call(i, j, False)
+                    except Exception as exc:
+                        # Report every failed step, including workers still running
+                        # when another future raises. Never replay an ambiguous sum.
+                        print(
+                            "aggregate_write_error",
+                            json.dumps(
+                                {
+                                    "case": i,
+                                    "step": j,
+                                    "proxy": (i + j) % 2,
+                                    "unix_us": time.time_ns() // 1000,
+                                    "error": str(exc)[:256],
+                                }
+                            ),
+                            flush=True,
+                        )
+                        raise
+
+            jobs = [pool.submit(checked_write, i) for i in range(1, len(self.rows))]
             try:
                 limit = time.monotonic() + 60
                 while (
@@ -159,11 +184,16 @@ class Sweep:
             assert ts[0] < start < end < ts[-1] and any(
                 start <= x <= end for x in ts
             ), (k, ts[0], start, end, ts[-1])
+            left, right = max(
+                itertools.pairwise(ts), key=lambda pair: pair[1] - pair[0]
+            )
             summary[k] = {
                 "count": len(ts),
                 "overlap": overlap,
                 "completed": sum(start <= t <= end for t in ts),
-                "gap_ms": max(b - a for a, b in itertools.pairwise(ts)) / 1e6,
+                "gap_ms": (right - left) / 1e6,
+                "gap_start_from_snapshot_ms": (left - start) / 1e6,
+                "gap_start_unix_us": origin_unix_us + (left - origin) // 1000,
             }
         print(
             "maintenance",
@@ -178,7 +208,13 @@ class Sweep:
             flush=True,
         )
 
-        assert all(flow["gap_ms"] < 1000 for flow in summary.values()), summary
+        self.summary = summary
+
+    def check_progress(self):
+        # Preserve the failure, but collect all three durability sweeps first.
+        assert all(flow["gap_ms"] < 1000 for flow in self.summary.values()), (
+            self.summary
+        )
 
     def verify(self, stage, replica=None):
         def check(i):

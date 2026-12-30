@@ -664,6 +664,7 @@ def main():
                             copies=copies, rows=expected[23]["ranked"]["rows"])), flush=True)
                     if sweep is not None:
                         sweep.verify("rejoined-voter", (leader, addresses[leader]))
+                        sweep.check_progress()
                     print("PASS 24 cross-proxy rankings, leader kill and restart")
 
             print(f"Metaserver moved shard {shard_id}, published route {route}, and unloaded peer 3.")
