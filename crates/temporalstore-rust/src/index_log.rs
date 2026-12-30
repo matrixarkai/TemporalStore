@@ -6093,7 +6093,7 @@ thread_local! {
     static FAIL_PENDING_INDEX_ENCODE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static FAIL_EXPIRY_DELTA_PREPARE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_INDEX_TAIL_TRUNCATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static FAIL_INDEX_APPEND_BARRIER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static FAIL_INDEX_APPEND_BARRIER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BEFORE_INDEX_APPEND_BARRIER: std::cell::RefCell<Option<IndexTestPause>> =
         const { std::cell::RefCell::new(None) };
     static BEFORE_PENDING_INDEX_ENCODE: std::cell::RefCell<Option<IndexTestPause>> =

@@ -3076,11 +3076,11 @@ fn storage_cache_inspection_reports_bucket_entries_and_invalidates_bucket() {
 
 #[test]
 fn tiny_cache_dump_load_restart_refills_from_disk_block_cache() {
+    let _placement = crate::engine::value_once_in_test(true);
     let dir = tempfile::tempdir().unwrap();
     let cache_dir = dir.path().join("cache");
     let block_dir = dir.path().join("blocks");
     let index_dir = dir.path().join("indexes");
-    let restore_index_dir = dir.path().join("restore-indexes");
     let engine = TemporalEngine::with_local_dirs(32, &cache_dir, &block_dir, &index_dir);
     engine.load_shard(1);
     let target_value = b"dump-load-target-1234".to_vec();
@@ -3144,16 +3144,13 @@ fn tiny_cache_dump_load_restart_refills_from_disk_block_cache() {
     assert!(engine.cache().stats().memory_evictions > 0);
     assert!(engine.cache().stats().disk_bytes > 0);
     assert_eq!(engine.cache().get_memory(&target_block_key), None);
-    let manifest = engine
-        .create_bucket_dump_manifest(1, Vec::new())
-        .expect("slot dump manifest should persist");
-    engine.validate_bucket_dump_manifest(&manifest).unwrap();
+    engine.create_bucket_dump_manifest_and_clear(1, ["target", "churn-a", "churn-b"].map(|key| engine.routing_bucket_for_key(1, key)), true).unwrap();
+    drop(engine);
 
-    let restored = TemporalEngine::with_local_dirs(32, &cache_dir, &block_dir, &restore_index_dir);
+    let restored = TemporalEngine::with_local_dirs(32, &cache_dir, &block_dir, &index_dir);
+    restored.warm_cache_in_background_on_load();
     restored.load_shard(1);
-    restored
-        .install_bucket_dump_manifest(&manifest)
-        .expect("slot dump should install after restart");
+    restored.cache().clear_memory_for_test();
     let block_reads_before = restored.block_store().stats().reads;
     let disk_hits_before = restored.cache().stats().disk_hits;
     let response = restored.execute(ExecuteRequest {
@@ -13098,7 +13095,7 @@ fn a_clamped_reclaim_still_serves_what_it_kept_after_a_restart() {
         });
     }
     let anchor = engine
-        .create_bucket_dump_manifest(1, Vec::new())
+        .create_bucket_dump_manifest_and_clear(1, [], true)
         .expect("a dump to anchor the cursor on");
 
     // Written after it: the span the follower has NOT consumed, which must survive.
@@ -13112,7 +13109,7 @@ fn a_clamped_reclaim_still_serves_what_it_kept_after_a_restart() {
         });
     }
     engine
-        .create_bucket_dump_manifest(1, Vec::new())
+        .create_bucket_dump_manifest_and_clear(1, [], true)
         .expect("a dump above the cursor");
 
     let plan = engine.storage_wal_reclaim_plan(

@@ -591,6 +591,8 @@ fn cache_dram_pmem_ssd_tiers_admit_refill_and_evict() {
 
 #[test]
 fn restarted_engine_refills_tiny_memory_cache_from_persistent_block_cache() {
+    // Only WAL-resident values refill the engine cache. Slab pages use BlockCache.
+    let _placement = crate::engine::value_once_in_test(true);
     let dir = tempfile::tempdir().unwrap();
     let block_dir = dir.path().join("blocks");
     let index_dir = dir.path().join("indexes");
@@ -606,10 +608,13 @@ fn restarted_engine_refills_tiny_memory_cache_from_persistent_block_cache() {
         },
     });
     assert!(write.status.ok, "{write:?}");
-    assert_eq!(original.block_store().stats().writes, 1);
+    assert_eq!(original.block_store().stats().writes, 0);
+    original.write_ahead_log_store().flush(1).unwrap();
+    drop(original);
 
     let restarted =
         TemporalEngine::with_local_dirs(32, dir.path().join("cache-b"), &block_dir, &index_dir);
+    restarted.warm_cache_in_background_on_load();
     restarted.load_shard(1);
     let restarted_cache = restarted.cache();
     let restarted_block_store = restarted.block_store();
@@ -645,8 +650,8 @@ fn restarted_engine_refills_tiny_memory_cache_from_persistent_block_cache() {
     );
     assert_eq!(
         restarted_block_store.stats().reads,
-        1,
-        "restart should miss memory and load the persisted block once"
+        0,
+        "the durable WAL value must not require a slab read"
     );
     assert_eq!(
         restarted_cache.get_memory(&target_block_key),
@@ -1383,7 +1388,7 @@ fn control_state_coalesced_write_survives_restart_via_wal_replay() {
     assert!(engine.set_config(SetConfigRequest { shard_id: 1, config }).ok);
 
     for (timestamp_ms, amount) in [(10u64, 1i64), (20, 2), (30, 4), (40, 8)] {
-        engine.execute(ExecuteRequest {
+        let result = engine.execute(ExecuteRequest {
             shard_id: 1,
             command: Command::ControlStateIncrement {
                 key: "cap".to_string(),
@@ -1391,6 +1396,7 @@ fn control_state_coalesced_write_survives_restart_via_wal_replay() {
                 amount,
             },
         });
+        assert!(result.status.ok, "{result:?}");
     }
     // Coalesced: the per-write control_state block rewrite is skipped; the WAL carries durability.
     assert_eq!(
@@ -1401,7 +1407,9 @@ fn control_state_coalesced_write_survives_restart_via_wal_replay() {
     let wal = engine.write_ahead_log_store();
     wal.flush(1).unwrap();
     let (records, truncated) = wal.scan_decoded(1, 0, u64::MAX, 1 << 20).unwrap();
-    assert!(!truncated && records.len() >= 4, "each coalesced increment must still be recorded in the WAL");
+    assert!(!truncated);
+    assert_eq!(records.len(), 4, "each increment must have a replay record");
+    drop(wal);
     drop(engine);
 
     let restarted = TemporalEngine::with_local_dirs(

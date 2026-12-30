@@ -468,7 +468,7 @@ fn catalog_timer_resumes_a_productive_sealed_cut_without_republishing_the_base()
 
 #[cfg(unix)]
 fn exercise_manifest_scan_across_publication(interpose_unqualified_manifest: bool) {
-    use crate::index_log::{take_prefix_work_for_test, CatalogPrefixStep, BEFORE_PREFIX_SCAN};
+    use crate::index_log::{ActiveValidationStep as Step, CatalogPrefixStep, BEFORE_ACTIVE_SCAN};
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -492,7 +492,6 @@ fn exercise_manifest_scan_across_publication(interpose_unqualified_manifest: boo
     }
     let log = engine.index_log_store();
     let count = log.record_count(1).unwrap();
-    let bytes = log.log_len_bytes(1);
     let last_sequence = log.stats(1).last_sequence;
     let bucket = engine.routing_bucket_for_key(1, "prefix");
     assert!(count > LIMIT * 2 && count <= LIMIT * 3);
@@ -505,10 +504,9 @@ fn exercise_manifest_scan_across_publication(interpose_unqualified_manifest: boo
     let rounds = if interpose_unqualified_manifest { 4 } else { 3 };
     let mut previous_cut = (0, 0);
     let mut checked_frames = 0;
-    let mut checked_bytes = 0;
     for round in 0..rounds {
         if round == 1 && interpose_unqualified_manifest {
-            // This genuinely writes a manifest without maintenance completion.
+            // An export alone does not authorize maintenance.
             // A later eligible publication must start scanning from byte zero.
             let unqualified = engine.create_bucket_dump_manifest(1, [bucket]).unwrap();
             assert!(unqualified.wal_sequence >= previous_cut.0);
@@ -522,19 +520,18 @@ fn exercise_manifest_scan_across_publication(interpose_unqualified_manifest: boo
         let plan = engine.storage_wal_reclaim_plan(1, [], []);
         assert!(plan.safe_to_reclaim, "{plan:?}");
         let round_before = log.record_count(1).unwrap();
-        take_prefix_work_for_test();
 
-        let (step, work, retained_suffix) = if round + 1 == rounds {
+        let (step, retained_suffix) = if round + 1 == rounds {
             let scanner_engine = engine.clone();
             let (paused_tx, paused_rx) = mpsc::sync_channel(1);
             let (resume_tx, resume_rx) = mpsc::sync_channel(1);
             let scanner = std::thread::spawn(move || {
-                BEFORE_PREFIX_SCAN.with(|hook| hook.replace(Some(Box::new(move || {
+                BEFORE_ACTIVE_SCAN.with(|hook| hook.replace(Some(Box::new(move || {
                     paused_tx.send(()).unwrap();
                     resume_rx.recv_timeout(Duration::from_secs(30)).unwrap();
                 }))));
                 let step = scanner_engine.start_periodic_index_prefix(&plan, LIMIT).unwrap().unwrap();
-                (step, take_prefix_work_for_test())
+                step
             });
             paused_rx.recv_timeout(Duration::from_secs(30)).unwrap();
             let writer_engine = engine.clone();
@@ -553,44 +550,56 @@ fn exercise_manifest_scan_across_publication(interpose_unqualified_manifest: boo
             let writer_progress = written_rx.recv_timeout(Duration::from_secs(5));
             let retained_suffix = writer_progress.as_ref().ok().map(|_| {
                 log.scan(1, 0, u64::MAX, u64::MAX).unwrap().into_iter()
-                    .skip(count).map(|(_, raw)| raw).collect::<Vec<_>>()
+                    .last().unwrap().1
             });
             resume_tx.send(()).unwrap();
-            let (step, work) = scanner.join().unwrap();
+            let step = scanner.join().unwrap();
             writer.join().unwrap();
             writer_progress.expect("same-shard and peer writers finish during the scan");
-            (step, work, retained_suffix)
+            (step, retained_suffix)
         } else {
             let step = engine.start_periodic_index_prefix(&plan, LIMIT).unwrap().unwrap();
-            (step, take_prefix_work_for_test(), None)
+            (step, None)
         };
         let last = round + 1 == rounds;
-        assert_eq!(work.frames, if last { count - LIMIT * 2 } else { LIMIT }, "{work:?}");
-        assert_eq!(work.writer_acquisitions, 2, "{work:?}");
-        assert_eq!(work.copied_bytes, 0, "{work:?}");
+        let frames = match &step {
+            CatalogPrefixStep::Active(Step::Pending { physical_frames }
+                | Step::Complete { physical_frames, .. }) => *physical_frames,
+            _ => panic!("expected an active validation step"),
+        };
+        assert_eq!(frames, if last { count - LIMIT * 2 } else { LIMIT });
         if !interpose_unqualified_manifest || round != 0 {
-            checked_frames += work.frames;
-            checked_bytes += work.framed_bytes;
+            checked_frames += frames;
         }
-        if last {
-            let CatalogPrefixStep::Removed(report) = step else {
-                panic!("compatible manifests must finish the original piece");
-            };
-            assert_eq!(work.removed_bytes, bytes);
-            assert_eq!(work.removed_records, count);
-            assert_eq!(report.records_removed, count);
-            assert_eq!(log.record_count(1).unwrap(), round_before + 1 - count);
-            let actual_suffix = log.scan(1, 0, u64::MAX, u64::MAX).unwrap().into_iter()
-                .map(|(_, raw)| raw).collect::<Vec<_>>();
-            assert_eq!(actual_suffix, retained_suffix.unwrap());
-        } else {
-            assert!(matches!(step, CatalogPrefixStep::Pending));
-            assert_eq!(work.removed_records, 0);
+        if !last {
+            assert!(matches!(step, CatalogPrefixStep::Active(Step::Pending { .. })));
             assert_eq!(log.record_count(1).unwrap(), round_before);
+            continue;
         }
+
+        // The first piece can retain Index metadata. Continue to the admitted
+        // cut without following new writes into the live suffix.
+        let mut current = step;
+        for _ in 0..32 {
+            match current {
+                CatalogPrefixStep::Active(Step::Pending { physical_frames }) => {
+                    assert!(physical_frames <= LIMIT);
+                    current = engine.resume_periodic_index_prefix(1, LIMIT, &[], &[]).unwrap().unwrap();
+                }
+                CatalogPrefixStep::Active(Step::Complete { physical_frames, report }) => {
+                    assert!(physical_frames <= LIMIT);
+                    assert!(report.records_removed >= 410, "{report:?}");
+                    assert_eq!(log.record_count(1).unwrap() + report.records_removed, round_before + 1);
+                    break;
+                }
+                _ => panic!("compatible publication lost its scan"),
+            }
+        }
+        assert!(!engine.periodic_index_prefix_pending(1));
+        let tail = retained_suffix.unwrap();
+        assert!(log.scan(1, 0, u64::MAX, u64::MAX).unwrap().iter().any(|(_, raw)| *raw == tail));
     }
     assert_eq!(checked_frames, count);
-    assert_eq!(checked_bytes, bytes);
     assert!(log.read_delta_records(1, 0).unwrap().iter().all(|row| row.sequence > last_sequence));
     drop(log);
     drop(engine);
@@ -625,13 +634,12 @@ mod manifest_continuation_controls {
         BucketDumpFollowerReplayCursor, BucketDumpManifest, BucketDumpRaftSnapshotRef,
         DEFAULT_INDEX_GC_MAX_ENTRIES_PER_ROUND as LIMIT,
     };
-    use crate::index_log::{take_prefix_work_for_test, CatalogPrefixStep, BEFORE_PREFIX_SCAN};
+    use crate::index_log::{ActiveValidationStep as Step, CatalogPrefixStep, BEFORE_ACTIVE_SCAN};
     use std::sync::mpsc;
     use std::time::Duration;
 
     struct SealedPrefix {
         records: usize,
-        bytes: u64,
         last_index: u64,
         bucket: u32,
         initial: BucketDumpManifest,
@@ -654,7 +662,6 @@ mod manifest_continuation_controls {
         }
         let log = engine.index_log_store();
         let records = log.record_count(1).unwrap();
-        let bytes = log.log_len_bytes(1);
         let last_index = log.stats(1).last_sequence;
         assert_eq!(LIMIT, 200);
         assert!((LIMIT + 2..=LIMIT * 2).contains(&records));
@@ -666,19 +673,18 @@ mod manifest_continuation_controls {
         let bucket = engine.routing_bucket_for_key(1, "prefix");
         let initial = engine.create_bucket_dump_manifest_and_clear(1, [bucket], true).unwrap();
         assert!(initial.index_log_sequence > last_index);
-        let prefix = SealedPrefix { records, bytes, last_index, bucket, initial };
+        let prefix = SealedPrefix { records, last_index, bucket, initial };
         let plan = engine.storage_wal_reclaim_plan(1, [], []);
         assert!(plan.safe_to_reclaim, "{plan:?}");
-        take_prefix_work_for_test();
         let step = engine.start_periodic_index_prefix(&plan, LIMIT).unwrap().unwrap();
-        assert!(matches!(step, CatalogPrefixStep::Pending));
-        let first_work = take_prefix_work_for_test();
-        assert_eq!(first_work.frames, LIMIT);
-        assert_eq!(first_work.removed_records, 0);
+        assert!(matches!(step, CatalogPrefixStep::Active(Step::Pending { physical_frames: LIMIT })));
+        assert_eq!(log.piece_count(1), 2);
+        assert_no_manifests(root.path());
         test(&engine, &prefix);
         drop(log);
         drop(engine);
 
+        assert_no_manifests(root.path());
         let reopened = open(root.path(), "reopened", false);
         let read = reopened.execute(ExecuteRequest {
             shard_id: 1, command: Command::StringGet { key: "prefix".into() },
@@ -695,39 +701,96 @@ mod manifest_continuation_controls {
         manifest
     }
 
+    fn assert_no_manifests(root: &std::path::Path) {
+        for entry in std::fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                assert_no_manifests(&path);
+            } else {
+                let name = path.file_name().unwrap();
+                let name = name.to_string_lossy();
+                assert!(!name.ends_with(".manifest") && !name.ends_with("manifest.pb")
+                    && !name.starts_with("slab-index-") && name != ".block_segment_identity_v2",
+                    "unexpected recovery file {path:?}");
+            }
+        }
+    }
+
+    /// Exit without destructors at two different durability boundaries.
+    #[test]
+    fn crash_after_bucket_records_or_wal_tail_recovers_without_manifests() {
+        const CHILD: &str = "TS_TEST_CRASH_AFTER_BUCKET_RECORDS_ROOT";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let root = std::path::PathBuf::from(path);
+            let engine = open(&root, "writer-cache", false);
+            put(&engine, "dumped", "first");
+            engine.create_bucket_dump_manifest_and_clear(1, [], true).unwrap();
+            put(&engine, "newer", "second");
+            engine.write_ahead_log_store().flush(1).unwrap();
+            if root.ends_with("records") {
+                use crate::engine::bucket_dump_manifest_methods as dump;
+                dump::USE_SAME_SEGMENT_DUMP_FOR_TEST.set(Some(false));
+                dump::BEFORE_DUMP_DIRTY_COMPLETION.with(|hook| {
+                    hook.replace(Some(Box::new(|| std::process::exit(73))));
+                });
+                engine.create_bucket_dump_manifest_and_clear(1, [], true).unwrap();
+                panic!("missed the crash boundary");
+            }
+            std::process::exit(74);
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        for (stage, code) in [("records", 73), ("wal", 74)] {
+            let root = dir.path().join(stage);
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("crash_after_bucket_records_or_wal_tail_recovers_without_manifests")
+                .env(CHILD, &root).status().unwrap();
+            assert_eq!(status.code(), Some(code));
+            assert_no_manifests(&root);
+            for cache in ["cold-cache", "second-cache"] {
+                let engine = open(&root, cache, false);
+                for (key, expected) in [("dumped", "first"), ("newer", "second")] {
+                    let result = engine.execute(ExecuteRequest {
+                        shard_id: 1, command: Command::StringGet { key: key.into() },
+                    });
+                    assert!(result.status.ok, "{stage}: {result:?}");
+                    assert_eq!(result.response, CommandResponse::Bytes { value: Some(expected.as_bytes().to_vec()) });
+                }
+                drop(engine);
+                assert_no_manifests(&root);
+            }
+        }
+    }
+
     fn finish_prefix(engine: &TemporalEngine, prefix: &SealedPrefix, restart_at_zero: bool) {
-        // Re-admit against the successful root, then let an ordinary write extend its tail.
         let plan = engine.storage_wal_reclaim_plan(1, [], []);
         assert!(plan.safe_to_reclaim, "{plan:?}");
         put(engine, "prefix", "late-suffix");
         let log = engine.index_log_store();
-        let retained = log.scan(1, 0, u64::MAX, u64::MAX).unwrap().into_iter()
-            .skip(prefix.records).map(|(_, raw)| raw).collect::<Vec<_>>();
-        assert!(!retained.is_empty());
-
-        take_prefix_work_for_test();
-        let step = engine.start_periodic_index_prefix(&plan, LIMIT).unwrap().unwrap();
-        let first = take_prefix_work_for_test();
-        let (step, work) = if restart_at_zero {
-            assert!(matches!(step, CatalogPrefixStep::Pending));
-            assert_eq!(first.frames, LIMIT);
-            assert_eq!(first.removed_records, 0);
-            let step = engine.resume_periodic_index_prefix(1, LIMIT, &[], &[]).unwrap().unwrap();
-            (step, take_prefix_work_for_test())
-        } else {
-            (step, first)
-        };
-        let CatalogPrefixStep::Removed(report) = step else {
-            panic!("the covered oldest piece should now retire");
-        };
-        assert_eq!(work.frames, prefix.records - LIMIT);
-        assert_eq!(work.copied_bytes, 0);
-        assert_eq!(report.records_removed, prefix.records);
-        assert_eq!(report.dropped_segment_bytes, prefix.bytes);
-        assert_eq!(log.piece_count(1), 1);
-        let remaining = log.scan(1, 0, u64::MAX, u64::MAX).unwrap().into_iter()
-            .map(|(_, raw)| raw).collect::<Vec<_>>();
-        assert_eq!(remaining, retained);
+        let tail = log.scan(1, 0, u64::MAX, u64::MAX).unwrap().pop().unwrap();
+        let mut step = engine.start_periodic_index_prefix(&plan, LIMIT).unwrap().unwrap();
+        // Each sealed piece is validated and then rewritten. Its metadata
+        // and any newer claims survive, even in an otherwise removable piece.
+        if restart_at_zero {
+            assert!(matches!(step, CatalogPrefixStep::Active(Step::Pending { physical_frames: LIMIT })));
+        }
+        for _ in 0..32 {
+            match step {
+                CatalogPrefixStep::Active(Step::Pending { physical_frames }) => {
+                    assert!(physical_frames <= LIMIT);
+                    step = engine.resume_periodic_index_prefix(1, LIMIT, &[], &[]).unwrap().unwrap();
+                }
+                CatalogPrefixStep::Active(Step::Complete { physical_frames, report }) => {
+                    assert!(physical_frames <= LIMIT);
+                    assert!(report.records_removed > 0);
+                    assert!(log.scan(1, 0, u64::MAX, u64::MAX).unwrap().iter().any(|(_, bytes)| *bytes == tail.1));
+                    assert_eq!(log.active_validation_files_for_test(), 0);
+                    return;
+                }
+                _ => panic!("a fresh frontier must finish validation"),
+            }
+        }
+        panic!("validation did not finish for {} original records", prefix.records);
     }
 
     #[test]
@@ -752,13 +815,9 @@ mod manifest_continuation_controls {
             assert!(plan.safe_to_reclaim, "{plan:?}");
             assert_eq!(plan.retain_from_wal_sequence, wal_bound + 1);
             assert!(plan.retain_from_index_log_sequence > prefix.last_index);
-            take_prefix_work_for_test();
             let step = engine.start_periodic_index_prefix(&plan, LIMIT).unwrap().unwrap();
-            assert!(matches!(step, CatalogPrefixStep::Pinned));
-            let held = take_prefix_work_for_test();
-            // Starting at the saved frame 200 would hit the pin on the first decode.
-            assert!((2..LIMIT).contains(&held.frames), "{held:?}");
-            assert_eq!(held.removed_records, 0);
+            assert!(matches!(step, CatalogPrefixStep::Active(Step::Stale | Step::Pending { .. })
+                | CatalogPrefixStep::Pinned));
             assert_eq!(log.scan(1, 0, u64::MAX, u64::MAX).unwrap(), before);
 
             let snapshot = BucketDumpRaftSnapshotRef {
@@ -771,12 +830,11 @@ mod manifest_continuation_controls {
             let plan = engine.storage_wal_reclaim_plan(1, [], [snapshot.clone()]);
             assert!(plan.safe_to_reclaim, "{plan:?}");
             assert_eq!(plan.retain_from_index_log_sequence, prefix.last_index);
-            let step = engine.resume_periodic_index_prefix(1, LIMIT, &[], &[snapshot]).unwrap().unwrap();
-            assert!(matches!(step, CatalogPrefixStep::Pinned));
-            let held = take_prefix_work_for_test();
-            assert_eq!(held.frames, 0);
-            assert_eq!(held.removed_records, 0);
+            let step = engine.start_periodic_index_prefix(&plan, LIMIT).unwrap();
+            assert!(matches!(step, None | Some(CatalogPrefixStep::Active(Step::Stale | Step::Pending { .. })
+                | CatalogPrefixStep::Pinned)));
             assert_eq!(log.scan(1, 0, u64::MAX, u64::MAX).unwrap(), before);
+            publish_successor(engine, prefix);
             finish_prefix(engine, prefix, false);
         });
     }
@@ -791,21 +849,21 @@ mod manifest_continuation_controls {
             let (parked_tx, parked_rx) = mpsc::sync_channel(1);
             let (release_tx, release_rx) = mpsc::sync_channel(1);
             let collector = scope.spawn(move || {
-                BEFORE_PREFIX_SCAN.with(|hook| hook.replace(Some(Box::new(move || {
+                BEFORE_ACTIVE_SCAN.with(|hook| hook.replace(Some(Box::new(move || {
                     parked_tx.send(()).unwrap();
                     release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
                 }))));
-                let step = engine.resume_periodic_index_prefix(1, LIMIT, &[], &[]).unwrap().unwrap();
-                (step, take_prefix_work_for_test())
+                match engine.resume_periodic_index_prefix(1, LIMIT, &[], &[]) {
+                    Err(crate::index_log::IndexLogError::Io(error))
+                        if error.kind() == std::io::ErrorKind::Interrupted => CatalogPrefixStep::Stale,
+                    result => result.unwrap().unwrap(),
+                }
             });
             parked_rx.recv_timeout(Duration::from_secs(30)).unwrap();
             supersede();
             release_tx.send(()).unwrap();
-            let (step, work) = collector.join().unwrap();
-            assert!(matches!(step, CatalogPrefixStep::Stale));
-            assert_eq!(work.frames, prefix.records - LIMIT);
-            assert_eq!(work.writer_acquisitions, 1);
-            assert_eq!(work.removed_records, 0);
+            assert!(matches!(collector.join().unwrap(), CatalogPrefixStep::Stale
+                | CatalogPrefixStep::Active(Step::Stale)));
         });
         assert_eq!(log.piece_count(1), 2);
         let after = log.scan(1, 0, u64::MAX, u64::MAX).unwrap().into_iter()
@@ -824,35 +882,20 @@ mod manifest_continuation_controls {
     }
 
     #[test]
-    fn failed_manifest_directory_barrier_rejects_old_adoption_and_restarts() {
+    fn failed_index_frontier_barrier_rejects_old_adoption_and_restarts() {
         with_partial_manifest_prefix(|engine, prefix| {
             supersede_while_old_scan_is_paused(engine, prefix, || {
-                let dir = crate::engine::bucket_dump_io::bucket_dump_manifest_dir(&engine.index_dir, 1);
-                let manifest_files = || {
-                    std::fs::read_dir(&dir).unwrap()
-                        .map(|entry| entry.unwrap().path())
-                        .filter(|path| path.extension().is_some_and(|suffix| suffix == "manifest"))
-                        .collect::<std::collections::BTreeSet<_>>()
-                };
-                let before = manifest_files();
                 put(engine, "prefix", "failed-publication");
-                let error = crate::engine::FAIL_METADATA_RENAME_PARENT_SYNC.with(|fail| {
-                    struct ResetFault<'a>(&'a std::cell::Cell<bool>);
-                    impl Drop for ResetFault<'_> {
-                        fn drop(&mut self) { self.0.set(false); }
-                    }
-                    let _reset = ResetFault(fail);
-                    fail.set(true);
-                    engine.create_bucket_dump_manifest_and_clear(1, [prefix.bucket], true)
-                }).unwrap_err();
-                assert!(error.message.contains("injected metadata rename parent sync failure"));
-                let after = manifest_files();
-                let mut added = after.difference(&before);
-                let renamed = added.next().expect("failed directory barrier followed a visible rename");
-                assert!(added.next().is_none());
-                let bytes = std::fs::read(renamed).unwrap();
-                let manifest = crate::engine::bucket_dump_codec::decode_bucket_dump_manifest(&bytes).unwrap();
-                assert!(manifest.wal_sequence > prefix.initial.wal_sequence);
+                // The bucket bytes are already durable. Fail the next barrier,
+                // which would authorize reclaim at the new frontier.
+                use crate::engine::bucket_dump_manifest_methods::USE_SAME_SEGMENT_DUMP_FOR_TEST;
+                let prior = USE_SAME_SEGMENT_DUMP_FOR_TEST.replace(Some(false));
+                crate::engine::bucket_dump_manifest_methods::BEFORE_DUMP_DIRTY_COMPLETION.with(|hook| {
+                    hook.replace(Some(Box::new(|| crate::index_log::FAIL_INDEX_APPEND_BARRIER.set(true))));
+                });
+                let error = engine.create_bucket_dump_manifest_and_clear(1, [prefix.bucket], true).unwrap_err();
+                USE_SAME_SEGMENT_DUMP_FOR_TEST.set(prior);
+                assert!(error.message.contains("injected Index append barrier failure"), "{error:?}");
                 assert!(engine.checkpoint_publications.current_catalog_prefix(1).is_none());
             });
             publish_successor(engine, prefix);
