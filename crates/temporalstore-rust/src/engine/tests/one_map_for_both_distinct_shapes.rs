@@ -78,11 +78,13 @@ fn build_fixture(dir: &std::path::Path) {
         let answer = engine.execute(ExecuteRequest {
             shard_id: SHARD,
             command: Command::ControlStateChangeAdd {
+                values: Vec::new(), dont_upgrade: None,
                 key: KEY.to_string(),
                 timestamp_ms: BUCKET_MS,
                 value,
                 precision_ms: None,
                 ttl_ms: None,
+                uuid: None,
             },
         });
         assert!(answer.status.ok, "a change write failed: {}", answer.status.message);
@@ -260,11 +262,13 @@ fn the_conversion_swaps_the_variant_in_place() {
             .execute(ExecuteRequest {
                 shard_id: SHARD,
                 command: Command::ControlStateChangeAdd {
+                    values: Vec::new(), dont_upgrade: None,
                     key: KEY.to_string(),
                     timestamp_ms: BUCKET_MS,
                     value: b"seed".to_vec(),
                     precision_ms: None,
                     ttl_ms: None,
+                    uuid: None,
                 },
             })
             .status
@@ -398,10 +402,8 @@ fn the_old_overlap_state_would_have_counted_correctly() {
 /// Under one map the bucket stays put and the sum is unchanged, so the conversion is NO LONGER
 /// CAPTURED. The value changed and a length-based detector cannot see a value change.
 ///
-/// WHAT THAT COSTS, STATED RATHER THAN WAVED AT. On the single-barrier default the index-log fold
-/// is never consulted -- `load_shard` reaches `load_index_base_only` with `fold_deltas: false`
-/// (#2152) -- so nothing reads those captures and this is unobservable. On the
-/// `TS_WAL_LEGACY_RECOVERY` arm, a fold could restore the bucket in its PRE-conversion form: an
+/// WHAT THAT COSTS, STATED RATHER THAN WAVED AT. No per-write index-log record is folded on load,
+/// so nothing reads those captures and this is unobservable. Were one folded, it could restore the bucket in its PRE-conversion form: an
 /// exact set of every member rather than a sketch. That is MORE memory and an EXACT count where
 /// an estimate was expected, which is the safe direction of the two -- it cannot produce a wrong
 /// answer, only a bigger bucket -- and WAL replay re-derives the conversion deterministically
@@ -437,11 +439,13 @@ fn the_conversion_no_longer_shrinks_the_membership_sum() {
             .execute(ExecuteRequest {
                 shard_id: SHARD,
                 command: Command::ControlStateChangeAdd {
+                    values: Vec::new(), dont_upgrade: None,
                     key: KEY.to_string(),
                     timestamp_ms: BUCKET_MS,
                     value: b"seed".to_vec(),
                     precision_ms: None,
                     ttl_ms: None,
+                    uuid: None,
                 },
             })
             .status
@@ -510,6 +514,11 @@ fn the_stored_image_no_longer_carries_the_control_state_blocks_key() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = engine_at(dir.path());
     engine.load_shard(SHARD);
+    // The counter-block write is due-gated (see `control_state_block_is_due`); a single
+    // increment does not reach it on its own, and this fixture needs the block filed to have
+    // anything for the assertions below to find. Force it the same way every other test in
+    // this tree that needs a counter block on demand does.
+    crate::engine::ALWAYS_WRITE_COUNTER_BLOCK.with(|flag| flag.set(true));
     let wrote = engine.execute(ExecuteRequest {
         shard_id: SHARD,
         command: Command::ControlStateIncrement {
@@ -518,6 +527,7 @@ fn the_stored_image_no_longer_carries_the_control_state_blocks_key() {
             amount: 3,
         },
     });
+    crate::engine::ALWAYS_WRITE_COUNTER_BLOCK.with(|flag| flag.set(false));
     assert!(wrote.status.ok, "the control-state write failed: {}", wrote.status.message);
     engine.flush_shard_index(SHARD);
 
@@ -547,8 +557,14 @@ fn the_stored_image_no_longer_carries_the_control_state_blocks_key() {
         value.get("control_state_blocks").is_none(),
         "the stored image still spells the top-level `control_state_blocks` key. That is the compatibility shim, and the stamp bump in this change is what paid for taking it out; leaving it means the stamp was spent and the cost it was spent on is still being paid."
     );
+    // `bucket_index` is renamed `slot_index` on the wire and is not flattened, so the
+    // consolidated `objects` map lives nested under it rather than at the top level -- the
+    // same move `block_entry_names.rs`'s version-stamp tripwire narrates at its 29 -> 30 bump.
     assert!(
-        value.get("objects").is_some(),
+        value
+            .get("slot_index")
+            .and_then(|slot_index| slot_index.get("objects"))
+            .is_some(),
         "denominator: the consolidated map is absent from the stored image, so the rows have no home at all rather than having moved"
     );
 

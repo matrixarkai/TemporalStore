@@ -228,6 +228,51 @@ fn failed_append_then_a_later_dump_and_a_trim(plant: bool) -> (usize, usize) {
         engine.create_bucket_dump_manifest_and_clear(SHARD, Vec::<u32>::new(), true).unwrap();
         // The hash that will not be recorded, then a filler key in another bucket, both after it.
         put("kept-hash", FIELDS);
+        let wal = engine.write_ahead_log_store();
+        let kept_sequence = wal.stats_without_rescan(SHARD).last_sequence;
+        let kept_record_is_present = || {
+            wal.scan(SHARD, 0, u64::MAX, u64::MAX).unwrap().iter().any(|(_, frame)| {
+                crate::wal::decode_wal_line(frame).unwrap().sequence == kept_sequence
+            })
+        };
+        assert!(kept_record_is_present(), "CONTROL: the kept Hash has no WAL record");
+
+        // The fixture tests the bucket-record barrier after the Hash is on durable slabs.
+        // The write also registered redundant staged WAL copies. Retire only this fixture's
+        // registrations after validating the physical addresses and syncing their writer.
+        engine.block_store.sync_durable_shard(SHARD).unwrap();
+        let object = super::super::stable_block_object_id(SHARD, "hash", "kept-hash");
+        let registrations = super::super::block_in_wal::oldest_registered_objects(
+            &engine.block_store, SHARD,
+        );
+        let registrations: Vec<_> = registrations.iter()
+            .filter(|(_, key)| key.0 == object)
+            .collect();
+        assert_eq!(registrations.len(), FIELDS);
+        assert!(registrations.iter().all(|(sequence, _)| *sequence == kept_sequence));
+        engine.shards.with_state_mut(SHARD, |state| {
+            let shard = state.unwrap();
+            for (_, key) in registrations {
+                let field = key.1.as_deref().unwrap();
+                let address = shard.bucket_index.hashes.get("kept-hash").unwrap().get(field).unwrap();
+                assert!(address.length() > 0);
+                assert!(!crate::wal_record::is_wal_resident(address.block_slab_id()));
+                let placement = shard.wal_resident_blocks.remove(
+                    &super::super::block_in_wal::wal_resident_key(object, Some(field)),
+                ).expect("CONTROL: the fixture WAL placement is missing");
+                assert_eq!(placement.sequence, kept_sequence);
+                super::super::block_in_wal::deregister(&engine.block_store, SHARD, object, Some(field));
+            }
+        });
+        for field in 0..FIELDS {
+            let response = engine.execute(ExecuteRequest {
+                shard_id: SHARD,
+                command: Command::HashGet { key: "kept-hash".into(), field: field_name(field) },
+            });
+            assert!(response.status.ok);
+            assert_eq!(response.response, CommandResponse::Bytes { value: Some(value(field)) });
+        }
+
         let hash_bucket = engine.routing_bucket_for_key(SHARD, "kept-hash");
         let mut filler_bucket = None;
         for item in 0..64 {
@@ -258,14 +303,16 @@ fn failed_append_then_a_later_dump_and_a_trim(plant: bool) -> (usize, usize) {
         engine.refresh_wal_retention_floor(SHARD).expect("source retention discovery failed");
         let retained_after_refresh = engine.write_ahead_log_store().block_retention_floor(SHARD);
         println!("SOURCE FLOOR before {retained_before_refresh:?} after {retained_after_refresh:?}");
-        assert!(retained_after_refresh.is_some_and(|floor| floor > 1),
-            "CONTROL: actual retained sources still prevent productive prefix reclamation");
+        assert!(retained_after_refresh.is_none_or(|floor| floor > kept_sequence),
+            "CONTROL: a retained source still pins kept Hash sequence {kept_sequence}");
         let before = engine.index_log_store.dumped_wal_sequence(SHARD).unwrap();
         engine.create_bucket_dump_manifest_and_clear(SHARD, vec![filler_bucket], true).unwrap();
         let after = engine.index_log_store.dumped_wal_sequence(SHARD).unwrap();
         println!("RECORDED FRONTIER before {before:?} after {after:?}");
         let plan = engine.storage_wal_reclaim_plan_for_round(SHARD, Vec::new(), Vec::new());
         removed = engine.apply_storage_wal_reclaim(plan).wal_records_removed as usize;
+        assert_eq!(kept_record_is_present(), !plant,
+            "CONTROL: only the early-clear plant should allow reclaim of the kept Hash WAL record");
     }
     let reopened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open(dir.path())));
     let Ok(reopened) = reopened else {

@@ -164,6 +164,19 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+fn compress_payload_to_buffer<C: zstd::zstd_safe::WriteBuf + ?Sized>(
+    encoded: &[u8],
+    out: &mut C,
+) -> Option<usize> {
+    RECORD_COMPRESSOR.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = zstd::bulk::Compressor::new(COMPRESSION_LEVEL).ok();
+        }
+        slot.as_mut()?.compress_to_buffer(encoded, out).ok()
+    })
+}
+
 /// Compress `encoded` if it is worth compressing, returning None when it is not.
 ///
 /// None for a payload under the floor, and None when the compressed form is not actually smaller.
@@ -213,7 +226,13 @@ thread_local! {
 /// older than this -- do not, and neither do frames declaring more than the bound above. Those
 /// fall through to the decoder that shipped, so no record inflates differently than it used to and
 /// none can fail to inflate that would have succeeded.
+#[path = "wal_bf16.rs"]
+mod bf16;
+
 fn decompress_payload(framed: &[u8]) -> Result<Vec<u8>, String> {
+    if let Some(decoded) = indexed::decode_packed_record(framed) {
+        return decoded;
+    }
     if let Some(capacity) = declared_inflated_len(framed) {
         let reused = RECORD_DECOMPRESSOR.with(|cell| {
             let mut slot = cell.borrow_mut();
@@ -559,6 +578,11 @@ fn item_to_proto_with_object_id(
         }
         encoded
     });
+    // Computed once: `numeric_element_name` and `kind_code` are pure lookups over the same
+    // `(item.kind, item.element_name)` pair that several fields below need, so each ran three and
+    // two times respectively for one answer.
+    let numeric = numeric_element_name(&item.kind, item.element_name.as_deref());
+    let code = kind_code(&item.kind);
     v1::EngineWalItem {
         item_kind: 0,
         model: 0,
@@ -575,12 +599,12 @@ fn item_to_proto_with_object_id(
         block_log: false,
         // An element name that IS a number travels as one. What stays in `element_name` is what the
         // field is actually for: a hash field, a set member, a packed score.
-        element_name: match numeric_element_name(&item.kind, item.element_name.as_deref()) {
+        element_name: match numeric {
             Some(_) => None,
             None => item.element_name.clone(),
         },
-        timestamp_ms: numeric_element_name(&item.kind, item.element_name.as_deref()).map(|(key, _)| key),
-        entry_id: numeric_element_name(&item.kind, item.element_name.as_deref()).and_then(|(_, id)| id),
+        timestamp_ms: numeric.map(|(key, _)| key),
+        entry_id: numeric.and_then(|(_, id)| id),
         // A removal with no element name is the whole object, which is now said rather than implied.
         object_deleted: item.deleted && item.element_name.is_none(),
         block,
@@ -588,11 +612,11 @@ fn item_to_proto_with_object_id(
         // The engine names more kinds than the enum does, and the name is what the apply path
         // dispatches on, so it is carried literally rather than squeezed through a lossy mapping.
         // A known kind travels as a code; anything else keeps its name.
-        kind_name: match kind_code(&item.kind) {
+        kind_name: match code {
             Some(_) => None,
             None => Some(item.kind.clone().into()),
         },
-        kind_code: kind_code(&item.kind),
+        kind_code: code,
         routing_bucket: Some(item.routing_bucket),
     }
 }
@@ -667,7 +691,9 @@ fn wal_item_body_len(item: &WalOutcomeItem, derived: &DerivedItem<'_>) -> usize 
 
 /// Write an outcome item as field `tag`, its key, element name, value and kind name borrowed.
 fn put_wal_item(tag: u32, item: &WalOutcomeItem, derived: &DerivedItem<'_>, out: &mut Vec<u8>) {
-    let body = wal_item_body_len(item, derived);
+    // `record_parts` already computed this while measuring the record; written here from the
+    // same `DerivedItem` rather than recomputed, so the per-item length math runs once, not twice.
+    let body = derived.body_len;
     prost::encoding::encode_key(tag, prost::encoding::WireType::LengthDelimited, out);
     prost::encoding::encode_varint(body as u64, out);
 
@@ -703,6 +729,9 @@ struct DerivedItem<'a> {
     entry_id: Option<u64>,
     object_deleted: bool,
     block: Option<v1::WalBlockAddress>,
+    /// `wal_item_body_len(item, &self)`, computed once here instead of once per measurement and
+    /// again per write.
+    body_len: usize,
 }
 
 fn derive_item<'a>(
@@ -711,7 +740,14 @@ fn derive_item<'a>(
     implied_length: Option<u64>,
     command_key: Option<&str>,
 ) -> DerivedItem<'a> {
-    derive_item_with_object_id(item, shard_id, implied_length, command_key, None)
+    derive_item_with_object_id(
+        item,
+        shard_id,
+        implied_length,
+        command_key,
+        None,
+        kind_code(&item.kind),
+    )
 }
 
 fn derive_item_with_object_id<'a>(
@@ -720,11 +756,13 @@ fn derive_item_with_object_id<'a>(
     implied_length: Option<u64>,
     command_key: Option<&str>,
     derived_object_id: Option<u64>,
+    // Callers that already looked this up while picking `derived_object_id` pass it in, so the
+    // per-item linear scan over `KIND_CODES` runs once instead of twice.
+    code: Option<u32>,
 ) -> DerivedItem<'a> {
     // `item_to_proto` calls this three times for three fields; it is one answer.
     let numeric = numeric_element_name(&item.kind, item.element_name.as_deref());
-    let code = kind_code(&item.kind);
-    DerivedItem {
+    let mut derived = DerivedItem {
         object_key: item_object_key_to_write(item, command_key),
         object_id: derived_object_id.map_or_else(
             || item_object_id_to_write(item, shard_id),
@@ -749,7 +787,10 @@ fn derive_item_with_object_id<'a>(
             }
             encoded
         }),
-    }
+        body_len: 0,
+    };
+    derived.body_len = wal_item_body_len(item, &derived);
+    derived
 }
 
 // Presence-aware field helpers. `optional` in proto3 means Some(0) and Some("") are written; the
@@ -1044,9 +1085,8 @@ fn record_parts(record: &WriteAheadLogRecord) -> Result<RecordParts<'_>, String>
         .iter()
         .enumerate()
         .map(|(index, item)| {
-            let kind = kind_code(&item.kind)
-                .and_then(kind_from_code)
-                .unwrap_or(item.kind.as_str());
+            let code = kind_code(&item.kind);
+            let kind = code.and_then(kind_from_code).unwrap_or(item.kind.as_str());
             let derived = previous_object_id
                 .and_then(|(previous_index, previous_id)| {
                     let previous = &record.outcomes[previous_index];
@@ -1070,16 +1110,13 @@ fn record_parts(record: &WriteAheadLogRecord) -> Result<RecordParts<'_>, String>
                 implied_length,
                 command_key.as_deref(),
                 Some(derived),
+                code,
             )
         })
         .collect::<Vec<_>>();
-    let items_len = record
-        .outcomes
+    let items_len = items
         .iter()
-        .zip(items.iter())
-        .map(|(item, derived)| {
-            crate::raft::wal_proto::len_delimited_len(5, wal_item_body_len(item, derived))
-        })
+        .map(|derived| crate::raft::wal_proto::len_delimited_len(5, derived.body_len))
         .sum::<usize>();
     let len = crate::raft::wal_proto::varint_field_len(1, record.shard_id)
         + crate::raft::wal_proto::varint_field_len(2, record.sequence)
@@ -1198,24 +1235,206 @@ pub(crate) fn encode(record: &WriteAheadLogRecord) -> Result<Vec<u8>, String> {
     })
 }
 
+thread_local! {
+    static STREAMING_COMPRESSOR: std::cell::RefCell<zstd::zstd_safe::CCtx<'static>> =
+        std::cell::RefCell::new(zstd::zstd_safe::CCtx::create());
+}
+
+static ACTIVE_CACHE_UPLOADS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn stream_parallel_compression_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::env_flag::startup_value(&ENABLED, || {
+        crate::env_flag::env_bool("TS_WAL_STREAM_LARGE_RECORDS", false)
+            && crate::env_flag::env_bool("TS_WAL_STREAM_PARALLEL_COMPRESSION", false)
+    })
+}
+
+pub(crate) struct CacheUploadActivity<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> CacheUploadActivity<'a> {
+    fn begin(active: &'a std::sync::atomic::AtomicUsize) -> Self {
+        active.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(active)
+    }
+}
+
+impl Drop for CacheUploadActivity<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Track the upload until its blocking write finishes, including after client cancellation.
+pub(crate) fn observe_cache_upload() -> Option<CacheUploadActivity<'static>> {
+    stream_parallel_compression_enabled().then(|| CacheUploadActivity::begin(&ACTIVE_CACHE_UPLOADS))
+}
+
+#[cfg(test)]
+#[test]
+fn cache_upload_activity_releases_each_upload_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    let active = AtomicUsize::new(0);
+    let first = CacheUploadActivity::begin(&active);
+    {
+        let _second = CacheUploadActivity::begin(&active);
+        assert_eq!(active.load(Relaxed), 2);
+    }
+    assert_eq!(active.load(Relaxed), 1);
+    drop(first);
+    assert_eq!(active.load(Relaxed), 0);
+}
+
+/// Compress the existing protobuf header and staged values into a single frame.
+fn compress_staged_record(
+    record: &WriteAheadLogRecord,
+    parts: &RecordParts<'_>,
+    out: &mut Vec<u8>,
+    body_at: usize,
+) -> Result<bool, String> {
+    use zstd::zstd_safe::{zstd_sys::ZSTD_EndDirective, CParameter, InBuffer, OutBuffer, ResetDirective};
+
+    reserve_encode_capacity(
+        out,
+        zstd::zstd_safe::compress_bound(parts.len) + crate::log_framing::MAX_BINARY_HEADER_BYTES + 1,
+    );
+    let mut header = Vec::new();
+    parts.put_header(record, &mut header)?;
+    let mut encode = |context: &mut zstd::zstd_safe::CCtx<'static>, workers| {
+        let error = |code| zstd::zstd_safe::get_error_name(code).to_string();
+        context.reset(ResetDirective::SessionOnly).map_err(error)?;
+        context.set_parameter(CParameter::CompressionLevel(COMPRESSION_LEVEL)).map_err(error)?;
+        if workers != 0 {
+            context.set_parameter(CParameter::NbWorkers(workers)).map_err(error)?;
+        }
+        context.set_pledged_src_size(Some(parts.len as u64)).map_err(error)?;
+        let mut output = OutBuffer::around_pos(out, body_at);
+        let mut push = |bytes: &[u8], end: ZSTD_EndDirective| -> Result<(), String> {
+            let mut input = InBuffer { src: bytes, pos: 0 };
+            loop {
+                let remaining = context.compress_stream2(&mut output, &mut input, end).map_err(error)?;
+                if input.pos == bytes.len()
+                    && (end == ZSTD_EndDirective::ZSTD_e_continue || remaining == 0)
+                {
+                    return Ok(());
+                }
+                if output.pos() == output.capacity() {
+                    return Err("streaming WAL compression exceeded its output capacity".to_owned());
+                }
+            }
+        };
+        push(&header, ZSTD_EndDirective::ZSTD_e_continue)?;
+        let implied = implied_staged_object_id(record);
+        for block in &record.staged_blocks {
+            header.clear();
+            crate::raft::wal_proto::put_staged_block_prefix(6, block, implied, &mut header);
+            push(&header, ZSTD_EndDirective::ZSTD_e_continue)?;
+            push(&block.bytes, ZSTD_EndDirective::ZSTD_e_continue)?;
+        }
+        push(&[], ZSTD_EndDirective::ZSTD_e_end)?;
+        Ok(output.pos() - body_at < parts.len)
+    };
+
+    if stream_parallel_compression_enabled() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::sync::{Mutex, OnceLock};
+        use zstd::zstd_safe::CCtx;
+
+        static SHARED_COMPRESSOR: OnceLock<Mutex<CCtx<'static>>> = OnceLock::new();
+        const STREAM_COMPRESSION_WORKERS: u32 = 4;
+        match ACTIVE_CACHE_UPLOADS.load(Relaxed) {
+            1 => {
+                let shared = SHARED_COMPRESSOR.get_or_init(|| Mutex::new(CCtx::create()));
+                // A competing write can always continue on its own thread.
+                if let Ok(mut context) = shared.try_lock() {
+                    let result = encode(&mut context, STREAM_COMPRESSION_WORKERS);
+                    crate::durability_metrics::record_scan("wal_stream_parallel_compression", 1);
+                    return result;
+                }
+            }
+            0 => {}
+            _ => crate::durability_metrics::record_scan("wal_stream_compression_upload_overlap", 1),
+        }
+    }
+    STREAMING_COMPRESSOR.with(|cell| encode(&mut cell.borrow_mut(), 0))
+}
+
 /// Encode a complete binary frame while retaining the caller's output allocation.
 pub(crate) fn encode_binary_frame_into(
     record: &WriteAheadLogRecord,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
+    encode_binary_frame_with_streaming(record, out, false).map(|_| ())
+}
+
+#[derive(Default)]
+pub(crate) struct EncodedBinaryFrame {
+    pub(crate) start: usize,
+    pub(crate) packed_values: bool,
+}
+
+pub(crate) fn encode_binary_frame_with_streaming(
+    record: &WriteAheadLogRecord,
+    out: &mut Vec<u8>,
+    stream_large_records: bool,
+) -> Result<EncodedBinaryFrame, String> {
     out.clear();
     let result = crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::LogRecord, || {
         let prepared = prepare(record)?;
-        if !compress_records_enabled() || prepared.parts.len < COMPRESSION_MIN_BYTES {
+        let compression = compress_records_enabled()
+            && prepared.parts.len >= COMPRESSION_MIN_BYTES;
+        static PACKED_BF16: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if compression && stream_large_records
+            && crate::env_flag::startup_value(&PACKED_BF16, || {
+                crate::env_flag::env_bool("TS_WAL_PACKED_BF16_EXPERIMENT", false)
+            })
+        {
+            if let Some(start) = indexed::encode_packed(record, &prepared.parts, out)? {
+                crate::durability_metrics::record_scan("wal_packed_bf16", 1);
+                return Ok(EncodedBinaryFrame { start, packed_values: true });
+            }
+        }
+        let indexed = compression && indexed::eligible(record, prepared.parts.len);
+        if !compression
+            || (!indexed && prepared.parts.len >= 8 * 1024 * 1024
+                && large_string_samples_do_not_shrink(record))
+        {
             return crate::log_framing::encode_framed_into(
                 prepared.payload_len(), |out| prepared.put(record, out), out,
-            ).map_err(|err| err.to_string())?;
+            ).map_err(|err| err.to_string())?.map(|_| EncodedBinaryFrame::default());
         }
         let parts = prepared.parts;
-        if indexed::eligible(record, parts.len) {
-            indexed::encode(record, &parts, out)?;
-            crate::log_framing::frame_binary_body_in_place(COMPRESSED_RAW_PAYLOAD_MARKER, out);
-            return Ok(());
+        if indexed {
+            let frame_headroom = if stream_large_records && parts.len >= 8 * 1024 * 1024 {
+                crate::log_framing::MAX_BINARY_HEADER_BYTES + 1
+            } else {
+                0
+            };
+            let body_at = indexed::encode(record, &parts, out, frame_headroom)?;
+            let start = if body_at == 0 {
+                crate::log_framing::frame_binary_body_in_place(COMPRESSED_RAW_PAYLOAD_MARKER, out);
+                0
+            } else {
+                crate::log_framing::frame_binary_body_with_headroom(
+                    COMPRESSED_RAW_PAYLOAD_MARKER, out, body_at,
+                )
+            };
+            return Ok(EncodedBinaryFrame { start, packed_values: false });
+        }
+        if stream_large_records && parts.len >= 8 * 1024 * 1024
+            && record.command.is_none() && !record.staged_blocks.is_empty()
+        {
+            let body_at = crate::log_framing::MAX_BINARY_HEADER_BYTES + 1;
+            if compress_staged_record(record, &parts, out, body_at).unwrap_or(false) {
+                let start = crate::log_framing::frame_binary_body_with_headroom(
+                    COMPRESSED_RAW_PAYLOAD_MARKER, out, body_at,
+                );
+                crate::durability_metrics::record_scan("wal_stream_compressed", 1);
+                return Ok(EncodedBinaryFrame { start, packed_values: false });
+            }
+            out.clear();
         }
         ENCODE_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
@@ -1240,13 +1459,133 @@ pub(crate) fn encode_binary_frame_into(
             if scratch.capacity() > MAX_ENCODE_SCRATCH_BYTES {
                 *scratch = Vec::new();
             }
-            result
+            result.map(|_| EncodedBinaryFrame::default())
         })
     });
     if result.is_err() {
         out.clear();
     }
     result
+}
+
+const MAX_BORROWED_BLOCKS: usize = 32;
+
+/// The raw V3 WAL frame with staged values referenced in place.
+pub(crate) struct BorrowedBinaryFrame<'a> {
+    metadata: Vec<u8>,
+    blocks: &'a [StagedBlock],
+    prefix_offsets: [usize; MAX_BORROWED_BLOCKS + 1],
+    len: usize,
+}
+
+impl BorrowedBinaryFrame<'_> {
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn parts(&self) -> impl Iterator<Item = &[u8]> {
+        std::iter::once(&self.metadata[..self.prefix_offsets[0]]).chain(
+            self.prefix_offsets
+                .windows(2)
+                .zip(self.blocks)
+                .flat_map(|(offsets, block)| {
+                    [&self.metadata[offsets[0]..offsets[1]], block.bytes.as_slice()]
+                }),
+        )
+    }
+}
+
+pub(crate) fn borrow_raw_binary_frame(
+    record: &WriteAheadLogRecord,
+) -> Result<Option<BorrowedBinaryFrame<'_>>, String> {
+    if record.command.is_some()
+        || !matches!(record.staged_blocks.len(), 1..=MAX_BORROWED_BLOCKS)
+        || record
+            .staged_blocks
+            .iter()
+            .any(|block| block.element_name.is_some() || block.bytes.is_empty())
+    {
+        return Ok(None);
+    }
+    let staged_bytes: usize = record.staged_blocks.iter().map(|block| block.bytes.len()).sum();
+    if staged_bytes < 8 * 1024 * 1024 {
+        return Ok(None);
+    }
+    let prepared = prepare(record)?;
+    let payload_len = prepared.payload_len();
+    if payload_len > 32 * 1024 * 1024
+        || (compress_records_enabled()
+            && (indexed::eligible(record, prepared.parts.len)
+                || !large_string_samples_do_not_shrink(record)))
+    {
+        return Ok(None);
+    }
+    let payload_wire_len = prost::encoding::encoded_len_varint(payload_len as u64);
+    let len = 1 + payload_wire_len + 4 + payload_len;
+    let metadata_len = len - staged_bytes;
+    let mut header = Vec::with_capacity(metadata_len);
+    header.push(crate::log_framing::FRAME_MAGIC_V3);
+    prost::encoding::encode_varint(payload_len as u64, &mut header);
+    let checksum_at = header.len();
+    header.extend_from_slice(&[0; 4]);
+    header.push(RAW_PAYLOAD_MARKER);
+    prepared.parts.put_header(record, &mut header)?;
+    let implied_id = implied_staged_object_id(record);
+    // Keep the frame header and all staged-block prefixes in the same allocation.
+    let mut prefix_offsets = [0; MAX_BORROWED_BLOCKS + 1];
+    prefix_offsets[0] = header.len();
+    let mut checksum = crate::checksum::crc32c(&header[checksum_at + 4..]);
+    for (i, block) in record.staged_blocks.iter().enumerate() {
+        let start = header.len();
+        crate::raft::wal_proto::put_staged_block_prefix(6, block, implied_id, &mut header);
+        checksum = crate::checksum::crc32c_update(checksum, &header[start..]);
+        checksum = crate::checksum::crc32c_update(checksum, &block.bytes);
+        prefix_offsets[i + 1] = header.len();
+    }
+    debug_assert_eq!(header.len(), metadata_len);
+    header[checksum_at..checksum_at + 4].copy_from_slice(&checksum.to_le_bytes());
+    let borrowed = BorrowedBinaryFrame {
+        metadata: header,
+        blocks: &record.staged_blocks,
+        prefix_offsets,
+        len,
+    };
+    debug_assert_eq!(borrowed.parts().map(<[u8]>::len).sum::<usize>(), len);
+    Ok(Some(borrowed))
+}
+
+// Large, data-only string writes can carry high-entropy tensors. Try small windows
+// before spending a full compression pass and a second encode buffer on those records.
+// Indexed frames keep their per-block read path even when their samples do not shrink.
+fn large_string_samples_do_not_shrink(record: &WriteAheadLogRecord) -> bool {
+    const SAMPLE_BYTES: usize = 4 * 1024;
+    if record.command.is_some()
+        || !matches!(record.staged_blocks.len(), 1..=32)
+        || record.staged_blocks.iter().any(|block| block.bytes.len() < 256 * 1024)
+        || !record.outcomes.iter().any(|item| item.kind == "string")
+        || record.outcomes.iter().any(|item| item.kind != "string" && !(item.kind == "object" && item.meta))
+    {
+        return false;
+    }
+    RECORD_COMPRESSOR.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = zstd::bulk::Compressor::new(COMPRESSION_LEVEL).ok();
+        }
+        let Some(compressor) = slot.as_mut() else {
+            return false;
+        };
+        let mut output = [0u8; SAMPLE_BYTES * 2];
+        record.staged_blocks.iter().all(|block| {
+            let last = block.bytes.len() - SAMPLE_BYTES;
+            [0, last / 2, last].into_iter().all(|start| {
+                compressor.compress_to_buffer(
+                    &block.bytes[start..start + SAMPLE_BYTES],
+                    &mut output[..],
+                ).is_ok_and(|written| written >= SAMPLE_BYTES)
+            })
+        })
+    })
 }
 
 fn reserve_encode_capacity(out: &mut Vec<u8>, required: usize) {
@@ -1269,13 +1608,7 @@ fn compress_payload_into(encoded: &[u8], out: &mut Vec<u8>) -> bool {
     }
     reserve_encode_capacity(out, zstd::zstd_safe::compress_bound(encoded.len())
         + crate::log_framing::MAX_BINARY_HEADER_BYTES + 1);
-    RECORD_COMPRESSOR.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot.is_none() {
-            *slot = zstd::bulk::Compressor::new(COMPRESSION_LEVEL).ok();
-        }
-        slot.as_mut()?.compress_to_buffer(encoded, out).ok()
-    }).is_some_and(|written| written < encoded.len())
+    compress_payload_to_buffer(encoded, out).is_some_and(|written| written < encoded.len())
 }
 
 #[cfg(test)]
@@ -2286,17 +2619,6 @@ mod tests {
                     ttl_ms: 60_000,
                 })),
             ),
-            // The trap the arm list documents: a zero TTL cannot round-trip through the modelled
-            // form, so it must go verbatim. If the borrowing encoder ever disagreed with
-            // `command_to_proto` about which arm this takes, this case is where it would show.
-            (
-                "string set ex, zero ttl goes verbatim",
-                record_with(Some(Command::StringSetEx {
-                    key: "key".to_string(),
-                    value: vec![1, 2],
-                    ttl_ms: 0,
-                })),
-            ),
             (
                 "hash set",
                 record_with(Some(Command::HashSet {
@@ -2347,6 +2669,33 @@ mod tests {
             ttl: None,
             deleted: false,
             meta: false,
+        }
+    }
+
+    #[test]
+    fn borrowed_large_binary_frame_matches_existing_raw_encoder() {
+        let mut record = record_with(None);
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        for object_id in [7, 9] {
+            let bytes = (0..4 * 1024 * 1024).map(|_| {
+                state ^= state >> 12;
+                state ^= state << 25;
+                state ^= state >> 27;
+                (state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 32) as u8
+            }).collect();
+            record.staged_blocks.push(StagedBlock { object_id, element_name: None, bytes });
+            let mut outcome = outcome_with_object_id(object_id);
+            outcome.kind = "string".into();
+            record.outcomes.push(outcome);
+        }
+        let borrowed = borrow_raw_binary_frame(&record).unwrap().unwrap();
+        let mut encoded = Vec::new();
+        encode_binary_frame_into(&record, &mut encoded).unwrap();
+        assert_eq!(borrowed.len(), encoded.len());
+        assert!(borrowed.parts().flatten().copied().eq(encoded.iter().copied()));
+        let mut parts = borrowed.parts().skip(2).step_by(2);
+        for block in &record.staged_blocks {
+            assert_eq!(parts.next().unwrap().as_ptr(), block.bytes.as_ptr());
         }
     }
 
@@ -2581,6 +2930,31 @@ mod tests {
                 "reserved length disagrees with the message for {label}"
             );
         }
+    }
+
+    /// A zero TTL on `StringSetEx` has no protobuf form (it would read back as a write with no
+    /// expiry, which is not what it means), and the modelled encoder refuses it outright rather
+    /// than writing it some other way -- there is no verbatim/JSON fallback any more. This used
+    /// to be a case in `cases()` that round-tripped through that now-removed fallback; it
+    /// couldn't any more, so it's its own test asserting the refusal directly.
+    #[test]
+    fn a_zero_ttl_string_set_ex_is_refused_not_written_some_other_way() {
+        let record = record_with(Some(Command::StringSetEx {
+            key: "key".to_string(),
+            value: vec![1, 2],
+            ttl_ms: 0,
+        }));
+        let borrowing_error = record_parts(&record)
+            .err()
+            .expect("the borrowing encoder must reject zero TTL");
+        let owned_error = encode(&record).expect_err("the owned encoder must reject zero TTL");
+        let expected = crate::shared_store::command_protobuf_bytes(
+            record.command.as_ref().expect("the record has a command"),
+        )
+        .expect_err("the SDK command encoding must reject zero TTL")
+        .to_string();
+        assert_eq!(borrowing_error, expected);
+        assert_eq!(owned_error, expected);
     }
 
     /// And what it writes still decodes to the record that went in.

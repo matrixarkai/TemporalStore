@@ -216,6 +216,30 @@ fn stage_element_name_outcome(
     });
 }
 
+/// A named element REMOVED from an object, staged so a replay removes it too. The same item shape as
+/// `stage_element_name_outcome` with `deleted` set and no value: the one flag every element kind
+/// already carries for a removal, so no new outcome kind and no new wire field.
+fn stage_element_removed_outcome(
+    shard_id: ShardId,
+    kind: &str,
+    object_key: &str,
+    element_name: String,
+    routing_bucket: u32,
+) {
+    super::block_in_wal::stage_outcome(crate::wal::WalOutcomeItem {
+        kind: kind.into(),
+        object_key: object_key.to_string(),
+        element_name: Some(element_name),
+        object_id: stable_block_object_id(shard_id, kind, object_key),
+        routing_bucket,
+        address: None,
+        value: None,
+        ttl: None,
+        deleted: true,
+        meta: false,
+    });
+}
+
 fn stage_meta_outcome(
     shard_id: ShardId,
     kind: &str,
@@ -240,6 +264,59 @@ fn stage_meta_outcome(
     });
 }
 
+/// FORGETS THE TAILS A WRITE LEFT BEHIND, AND LOGS THAT IT DID.
+///
+/// A tail is a deferred merge into the sample stored at its stamp, so it is meaningful only while
+/// that very sample is the stored one. Any command that stores a sample at a stamp (a whole write, a
+/// replacement) or takes one off the series (a rollup, a removal, a trim by count or by age) ends
+/// the tail of that stamp, in the same record: a tail left over would fold into whatever is stored
+/// there next. `written` names the stamps this command stored a sample at; a tail whose stamp the
+/// series no longer holds at all is gone with its sample, however it left. Each tail forgotten is
+/// one `sample_tail` clear item, so a replay forgets it too. Answers whether anything changed.
+fn settle_sample_tails(
+    shard: &mut ShardState,
+    shard_id: ShardId,
+    key: &str,
+    written: &[u64],
+    start_routing_bucket: u32,
+    end_routing_bucket: u32,
+) -> bool {
+    let Some(tails) = shard.sample_tails(key) else {
+        return false;
+    };
+    let series = shard.features().get(key);
+    let gone: Vec<u64> = tails
+        .stamps()
+        .filter(|stamp| written.contains(stamp) || series.is_none_or(|series| series.get(*stamp).is_none()))
+        .collect();
+    if gone.is_empty() {
+        return false;
+    }
+    for stamp in gone {
+        shard.sample_tails_for_write(key).clear(stamp);
+        stage_meta_outcome(
+            shard_id,
+            // A storage tag, not a name.
+            "sample_tail",
+            key,
+            start_routing_bucket,
+            end_routing_bucket,
+            Some(crate::engine::sample_tail::TailItem::clear(stamp).encode()),
+            None,
+            false,
+        );
+    }
+    shard.drop_empty_sample_tails(key);
+    true
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Planted: a replay installs a removed control-state bucket as a no-op, so a manager DEL that
+    /// only reached the log is undone by the reopen.
+    pub(crate) static REPLAY_IGNORES_CONTROL_REMOVAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[cfg(test)]
 thread_local! {
     /// Planted: the first write of a control-state `uuid` stages no `control_uuid` outcome, so its
@@ -254,6 +331,56 @@ thread_local! {
 /// can state the total they left there, so all five stage it here and let
 /// `persist_control_state_block_after_increment` decide whether the whole series is rewritten.
 #[allow(clippy::too_many_arguments)]
+/// Records one `uuid` for `key` in the dedup ledger and says whether it was already there.
+///
+/// A repeat of a `uuid` inside the window is a duplicate: the caller writes nothing. The ledger entry
+/// is staged as a `control_uuid` outcome either way (a repeat restates the entry it matched, with its
+/// own expiry), so a crash before the next dump does not forget it and a retry after the restart is
+/// still a repeat. An absent or empty `uuid` is never a duplicate and stages nothing.
+fn control_uuid_is_duplicate(
+    shard: &mut ShardState,
+    shard_id: ShardId,
+    key: &str,
+    uuid: &Option<String>,
+    start_routing_bucket: u32,
+    end_routing_bucket: u32,
+) -> bool {
+    let Some(uuid) = uuid.as_ref().filter(|u| !u.is_empty()) else {
+        return false;
+    };
+    let now = resolve_now_ms();
+    let dedup_key = format!("{key}\u{1}{uuid}");
+    gc_control_state_uuid(shard, now);
+    let live = shard
+        .control_state_uuid()
+        .get(&dedup_key[..])
+        .copied()
+        .filter(|expiry| *expiry > now);
+    let duplicate = live.is_some();
+    let expires_at = live.unwrap_or_else(|| now.saturating_add(CONTROL_STATE_UUID_DEDUP_MS));
+    if !duplicate {
+        shard
+            .control_state_uuid_mut()
+            .insert(std::sync::Arc::from(dedup_key.as_str()), expires_at);
+    }
+    #[cfg(test)]
+    let staged = duplicate || !SKIP_CONTROL_UUID_OUTCOME.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let staged = true;
+    if staged {
+        stage_element_name_outcome(
+            shard_id,
+            "control_uuid",
+            key,
+            Some(uuid.clone()),
+            block_routing_bucket(key, start_routing_bucket, end_routing_bucket),
+            None,
+            Some(expires_at.to_le_bytes().to_vec()),
+        );
+    }
+    duplicate
+}
+
 fn record_counter_result(
     cache: &MultiLayerCache,
     block_store: &BlockStore,
@@ -501,6 +628,7 @@ fn delete_whole_feature_series(
     mutated |= mark_bucket_index_object_deleted(shard, key);
     mutated |= shard.features_mut().remove(key).is_some();
     shard.forget_retry_ring(key);
+    shard.forget_sample_tails(key);
     control_rollup::feature_forget(shard, key);
     mutated
 }
@@ -1392,6 +1520,7 @@ fn replace_feature_range(
     );
     let points = sorted_feature_points(points);
     let mut published: Vec<ElementEntry> = Vec::new();
+    let mut stored_at: Vec<u64> = Vec::new();
     if let Ok(addresses) = append_timestamped_kv_blocks(
         cache,
         block_store,
@@ -1412,6 +1541,7 @@ fn replace_feature_range(
             }
             published.push(address.clone());
             series.set(timestamp_ms, address);
+            stored_at.push(timestamp_ms);
             mutated = true;
         }
     }
@@ -1427,6 +1557,9 @@ fn replace_feature_range(
         Some(&mut vacated),
     );
     file_series_blocks_after_write(shard, shard_id, "feature", key, published, vacated, mutated);
+    // The samples of the range were taken off the series and the new ones stored: every tail among
+    // them goes, and so does one whose sample the trim took.
+    mutated |= settle_sample_tails(shard, shard_id, key, &stored_at, start_routing_bucket, end_routing_bucket);
     mutated
 }
 
@@ -1436,6 +1569,70 @@ enum StringChange {
     Add(i64),
     /// `APPEND`: put these bytes after the value.
     Append(Vec<u8>),
+}
+
+/// `StringSetConditionalBatch`: apply every item in order, EACH through the ordinary single-item
+/// `StringSetConditional` arm (so TTL handling, the old-value read, and the stored outcome are
+/// exactly what a loop of standalone commands would produce -- nothing here reimplements that
+/// logic), but as ONE call to this function. The caller above this one WAL-appends and fsyncs
+/// once per call, not once per mutation inside it, so a batch of N items costs the ONE barrier a
+/// single write already costs, not N. A repeated key resolves to its last item's write, the same
+/// as the sequential per-command loop this replaces.
+#[allow(clippy::too_many_arguments)]
+fn execute_string_set_conditional_batch(
+    cache: &MultiLayerCache,
+    block_store: &BlockStore,
+    feature_max_size: usize,
+    async_storage: bool,
+    control_rollup_enabled: bool,
+    control_coalesce_persist: bool,
+    control_state_max_size: usize,
+    control_distinct_sketch: bool,
+    trim_boundary_record: bool,
+    set_listing_from_map: bool,
+    shard_id: ShardId,
+    start_routing_bucket: u32,
+    end_routing_bucket: u32,
+    shard: &mut ShardState,
+    items: Vec<StringSetConditionalBatchItem>,
+) -> ExecuteOutcome {
+    let mut mutated = false;
+    let mut responses = Vec::with_capacity(items.len());
+    for item in items {
+        let outcome = execute_on_shard(
+            cache,
+            block_store,
+            feature_max_size,
+            async_storage,
+            control_rollup_enabled,
+            control_coalesce_persist,
+            control_state_max_size,
+            control_distinct_sketch,
+            trim_boundary_record,
+            set_listing_from_map,
+            shard_id,
+            start_routing_bucket,
+            end_routing_bucket,
+            shard,
+            Command::StringSetConditional {
+                key: item.key,
+                value: item.value,
+                ttl_ms: item.ttl_ms,
+                condition: item.condition,
+                return_old: item.return_old,
+                keep_ttl: item.keep_ttl,
+            },
+        );
+        mutated |= outcome.mutated;
+        responses.push(ExecuteResponse {
+            status: Status::ok(),
+            response: outcome.response,
+        });
+    }
+    ExecuteOutcome {
+        response: CommandResponse::StringSetConditionalBatchResult { responses },
+        mutated,
+    }
 }
 
 /// `INCRBY` and `APPEND` as ONE command: read the value, compute the new one and store it while
@@ -1577,6 +1774,25 @@ pub(crate) fn execute_on_shard(
             )
             .0
         }
+        Command::StringSetConditionalBatch { items } => {
+            return execute_string_set_conditional_batch(
+                cache,
+                block_store,
+                feature_max_size,
+                async_storage,
+                control_rollup_enabled,
+                control_coalesce_persist,
+                control_state_max_size,
+                control_distinct_sketch,
+                trim_boundary_record,
+                set_listing_from_map,
+                shard_id,
+                start_routing_bucket,
+                end_routing_bucket,
+                shard,
+                items,
+            );
+        }
         Command::StringIncrBy { key, increment } => {
             return execute_string_read_modify_write(
                 cache,
@@ -1624,6 +1840,9 @@ pub(crate) fn execute_on_shard(
         // invalidates a cache entry.
         Command::LeaderEstablish => CommandResponse::Empty,
         Command::RaftVoterChange { .. } => unreachable!("voter changes cannot execute on a shard"),
+        Command::StringSetConditionalBatch { .. } => {
+            unreachable!("dispatched and returned by the first match above")
+        }
         // Blob commands are dispatched before the shard lock (they live beside the engine,
         // not in shard record state); reaching this arm means the early dispatch was skipped.
         Command::ContextResourceBlobBegin { .. }
@@ -1741,11 +1960,12 @@ pub(crate) fn execute_on_shard(
             let object_id = stable_block_object_id(shard_id, "string", &key);
             let routing_bucket =
                 block_routing_bucket(&key, start_routing_bucket, end_routing_bucket);
+            let logical_size = value.len() as u64;
             if let Ok(address) = append_string_value(
                 cache,
                 block_store,
                 shard_id,
-                &value,
+                value,
                 object_id,
                 routing_bucket,
                 async_storage,
@@ -1771,7 +1991,7 @@ pub(crate) fn execute_on_shard(
                 // THE WRITER'S OWN LENGTH, which is the only place it is known. `address`
                 // carries the STORED length, so a denominator taken from the index would be
                 // compressed bytes; this is what the caller handed us, before the codec.
-                shard.set_string_logical_size(key.as_str(), value.len() as u64);
+                shard.set_string_logical_size(key.as_str(), logical_size);
                 mutated = true;
             }
             CommandResponse::Empty
@@ -1781,11 +2001,12 @@ pub(crate) fn execute_on_shard(
             let object_id = stable_block_object_id(shard_id, "string", &key);
             let routing_bucket =
                 block_routing_bucket(&key, start_routing_bucket, end_routing_bucket);
+            let logical_size = value.len() as u64;
             if let Ok(address) = append_string_value(
                 cache,
                 block_store,
                 shard_id,
-                &value,
+                value,
                 object_id,
                 routing_bucket,
                 async_storage,
@@ -1811,7 +2032,7 @@ pub(crate) fn execute_on_shard(
                 // THE WRITER'S OWN LENGTH, which is the only place it is known. `address`
                 // carries the STORED length, so a denominator taken from the index would be
                 // compressed bytes; this is what the caller handed us, before the codec.
-                shard.set_string_logical_size(key.as_str(), value.len() as u64);
+                shard.set_string_logical_size(key.as_str(), logical_size);
                 let expires_at = resolve_now_ms().saturating_add(ttl_ms);
                 crate::engine::set_expiry(shard, key.clone(), expires_at);
                 // This write sets a value AND a deadline. Recording only the block passes a probe
@@ -1892,11 +2113,12 @@ pub(crate) fn execute_on_shard(
                 let object_id = stable_block_object_id(shard_id, "string", &key);
                 let routing_bucket =
                     block_routing_bucket(&key, start_routing_bucket, end_routing_bucket);
+                let logical_size = value.len() as u64;
                 if let Ok(address) = append_string_value(
                     cache,
                     block_store,
                     shard_id,
-                    &value,
+                    value,
                     object_id,
                     routing_bucket,
                     async_storage,
@@ -1922,7 +2144,7 @@ pub(crate) fn execute_on_shard(
                     // THE WRITER'S OWN LENGTH, which is the only place it is known. `address`
                     // carries the STORED length, so a denominator taken from the index would be
                     // compressed bytes; this is what the caller handed us, before the codec.
-                    shard.set_string_logical_size(key.as_str(), value.len() as u64);
+                    shard.set_string_logical_size(key.as_str(), logical_size);
                     if let Some(ttl_ms) = ttl_ms {
                         let expires_at = resolve_now_ms().saturating_add(ttl_ms);
                         crate::engine::set_expiry(shard, key.clone(), expires_at);
@@ -2047,22 +2269,10 @@ pub(crate) fn execute_on_shard(
                     mutated: false,
                 };
             }
-            // ONLY THE SLICE IS COPIED. The whole value used to be copied out of the cache and the
-            // door then copied the range out of that copy.
             CommandResponse::Bytes {
-                value: read_bucket_index_value_shared(
-                    cache,
-                    block_store,
-                    shard_id,
-                    shard,
-                    "string",
-                    &key,
-                    None,
-                )
-                .map(|bytes| {
-                    let (from, to) = crate::redis::normalize_range(start, end, bytes.len());
-                    bytes[from..to].to_vec()
-                }),
+                value: bucket_store::read_bucket_index_string_range(
+                    cache, block_store, shard_id, shard, &key, (start, end),
+                ),
             }
         }
         Command::StringDelete { key } => {
@@ -2410,6 +2620,7 @@ pub(crate) fn execute_on_shard(
             let routing_bucket =
                 block_routing_bucket(&key, start_routing_bucket, end_routing_bucket);
             let mut block_keys = crate::engine::BlockKeys::new();
+            let mut local_slab = None;
             let mut entries: Vec<(String, Vec<u8>)> =
                 Vec::with_capacity(indexed.len() + container.map_or(0, |fields| fields.len()));
             let mut read_field =
@@ -2423,6 +2634,7 @@ pub(crate) fn execute_on_shard(
                         // The element the whole-object door handed back beside this address.
                         BlockIdentity::of(shard_id, "hash", &key, Some(name)),
                         cache_key,
+                        &mut local_slab,
                     ) {
                         entries.push((name.to_string(), value));
                     }
@@ -4016,6 +4228,7 @@ pub(crate) fn execute_on_shard(
                 .or_default();
             let points = sorted_feature_points(points);
             let mut published: Vec<ElementEntry> = Vec::new();
+            let mut stored_at: Vec<u64> = Vec::new();
             // THE ADDRESSES THIS WRITE TOOK A POINT OFF: replaced points here, trimmed ones below.
             let mut vacated: Vec<ElementEntry> = Vec::new();
             // feature_append_chunks_and_persists_timestamped_kv_blocks: append each
@@ -4043,6 +4256,7 @@ pub(crate) fn execute_on_shard(
                     }
                     series.set(timestamp_ms, address.clone());
                     published.push(address);
+                    stored_at.push(timestamp_ms);
                     mutated = true;
                 }
             }
@@ -4063,6 +4277,10 @@ pub(crate) fn execute_on_shard(
             // (and 4.07 MB for one point on a 3,200-point series before a pure append stopped it).
             file_series_blocks_after_write(
                 shard, shard_id, "feature", &key, published, vacated, mutated,
+            );
+            // A sample stored over, or trimmed off, takes its tail with it.
+            mutated |= settle_sample_tails(
+                shard, shard_id, &key, &stored_at, start_routing_bucket, end_routing_bucket,
             );
             if let Some(ttl_ms) = ttl_ms {
                 if shard.features().get(&key[..]).is_some_and(|series| series.len() > 0) {
@@ -4124,12 +4342,14 @@ pub(crate) fn execute_on_shard(
             // timestamp -- an ordinary upsert of it. See `cell_merge_append` for where a violation
             // is refused (validation) and why this plan cannot fail here for a validated command.
             let mut merge_receipt = None;
+            let mut tail_ops: Vec<crate::engine::cell_merge_append::TailWriteOp> = Vec::new();
             let points = if policy == FeatureWritePolicy::MergeReduce {
                 match crate::engine::cell_merge_append::plan_cell_merge(
                     cache,
                     block_store,
                     shard_id,
                     shard.features().get(&key[..]),
+                    shard.sample_tails(&key),
                     &key,
                     routing_bucket,
                     &points,
@@ -4137,10 +4357,11 @@ pub(crate) fn execute_on_shard(
                 ) {
                     Ok(plan) => {
                         merge_receipt = Some((
-                            plan.points.len() as u64,
+                            (plan.points.len() + plan.tail_writes.len()) as u64,
                             plan.cells_created,
                             plan.cells_merged,
                         ));
+                        tail_ops = plan.tail_writes;
                         plan.points
                     }
                     Err(_) => {
@@ -4180,6 +4401,8 @@ pub(crate) fn execute_on_shard(
             // Whether THIS command wrote a point. `mutated` can already be set by the expiry
             // above, so it cannot say.
             let mut appended = false;
+            // The stamps this command wrote a whole sample at.
+            let mut written: Vec<u64> = Vec::new();
             // Process points in REQUEST order, NOT pre-collapsed by timestamp. feature ADD
             // FIRST policy walks the point list in order and
             // skips any ts already present, so for an in-batch duplicate timestamp the FIRST
@@ -4221,6 +4444,7 @@ pub(crate) fn execute_on_shard(
                         }
                         series.set(timestamp_ms, address.clone());
                         published.push(address);
+                        written.push(timestamp_ms);
                         mutated = true;
                         appended = true;
                     }
@@ -4241,6 +4465,51 @@ pub(crate) fn execute_on_shard(
             file_series_blocks_after_write(
                 shard, shard_id, "feature", &key, published, vacated, mutated,
             );
+            // THE TAILS, after the series is done with, for the same reason as the token below.
+            //
+            // A request point that rode as a tail write is appended to its stamp's tail and logged as
+            // one `sample_tail` item: the stamp, the cells exactly as the request carried them and the
+            // number of writes the tail held before, so a replay of a record the image already holds
+            // changes nothing. A sample this command wrote whole folded its tail into itself, so its
+            // tail is forgotten, and the item that says so is a clear. A tail whose sample the series
+            // no longer holds (the append's own trim took it) goes the same way.
+            let mut tails_changed = false;
+            if shard.features().get(&key[..]).is_some_and(|series| series.len() > 0) {
+                for op in tail_ops {
+                    if shard.features().get(&key[..]).and_then(|series| series.get(op.stamp)).is_none() {
+                        continue;
+                    }
+                    let at = shard.sample_tails(&key).and_then(|tails| tails.tail(op.stamp)).map_or(0, |tail| tail.write_count());
+                    let tail = shard
+                        .sample_tails_for_write(&key)
+                        .tail_or_start(op.stamp, op.write.base_cells)
+                        .expect("the plan found a free slot for this stamp");
+                    if !tail.has_memo() {
+                        if let Some(memo) = op.memo {
+                            tail.install_memo(memo);
+                        }
+                    }
+                    tail.push(&op.write);
+                    stage_meta_outcome(
+                        shard_id,
+                        // A storage tag, not a name.
+                        "sample_tail",
+                        &key,
+                        start_routing_bucket,
+                        end_routing_bucket,
+                        Some(op.write.item(op.stamp, at).encode()),
+                        None,
+                        false,
+                    );
+                    tails_changed = true;
+                }
+                tails_changed |=
+                    settle_sample_tails(shard, shard_id, &key, &written, start_routing_bucket, end_routing_bucket);
+            }
+            if tails_changed {
+                mutated = true;
+                appended = true;
+            }
             // THE TOKEN IS FILED AFTER THE SERIES IS DONE WITH, because the ring lives in the shard
             // and the series borrows the whole of it until here. It is filed only when this command
             // wrote, and only while the key still holds a series: an append that the trim emptied
@@ -4251,6 +4520,7 @@ pub(crate) fn execute_on_shard(
                 let live = shard.features().get(&key[..]).is_some_and(|series| series.len() > 0);
                 if !live {
                     shard.forget_retry_ring(&key);
+                    shard.forget_sample_tails(&key);
                 } else if appended {
                     let filed = crate::engine::cell_retry_ring::RetryReceipt {
                         samples_written,
@@ -4330,9 +4600,9 @@ pub(crate) fn execute_on_shard(
                             // each point is read out of the block it sits in, so a large single
                             // timestamped value remains readable when it occupies its own block.
                             // The value is copied once, into the point the answer keeps.
-                            let mut reader = crate::engine::packed_blocks::FeatureRangeReader::new();
+                            let mut reader = crate::engine::packed_blocks::FeatureRangeReader::over(shard.sample_tails(&key));
                             series
-                                .range(crate::engine::timestamp_range_bounds(start_ms, end_ms))
+                                .range(crate::engine::feature_query_bounds(start_ms, end_ms))
                                 // Default read bound follows feature_max_size so raising the
                                 // retention cap (long-sequence use) also lifts the read limit.
                                 .take(count.unwrap_or(feature_max_size))
@@ -4389,9 +4659,9 @@ pub(crate) fn execute_on_shard(
                     // copied -- and then dropped. The row is read straight from the cached block's
                     // bytes and the point's value is copied only if every filter holds. The window
                     // is still `limit` points BEFORE the filters, exactly as it was.
-                    let mut reader = crate::engine::packed_blocks::FeatureRangeReader::new();
+                    let mut reader = crate::engine::packed_blocks::FeatureRangeReader::over(shard.sample_tails(&key));
                     series
-                        .range(crate::engine::timestamp_range_bounds(start_ms, end_ms))
+                        .range(crate::engine::feature_query_bounds(start_ms, end_ms))
                         .take(limit)
                         .filter_map(|(timestamp_ms, address)| {
                             reader
@@ -4404,14 +4674,8 @@ pub(crate) fn execute_on_shard(
                                     identity,
                                     routing_bucket,
                                     |value| {
-                                        let row = crate::engine::decode_or_count_sequence_row(
-                                            timestamp_ms,
-                                            value,
-                                        )?;
-                                        filters
-                                            .iter()
-                                            .all(|filter| sequence_filter_matches(&row, filter))
-                                            .then(|| FeaturePoint {
+                                        feature_matches(timestamp_ms, value, &filters)
+    .then(|| FeaturePoint {
                                                 timestamp_ms,
                                                 value: value.to_vec(),
                                             })
@@ -4523,7 +4787,7 @@ pub(crate) fn execute_on_shard(
                 };
                 if stale {
                     // Parse each point in place. An unreadable numeric value contributes zero.
-                    let mut reader = crate::engine::packed_blocks::FeatureRangeReader::new();
+                    let mut reader = crate::engine::packed_blocks::FeatureRangeReader::over(shard.sample_tails(&key));
                     let identity = BlockIdentity::of(shard_id, "feature", &key, None);
                     let routing_bucket = Some(block_routing_bucket(
                         &key,
@@ -4576,7 +4840,7 @@ pub(crate) fn execute_on_shard(
                 };
                 CommandResponse::Aggregate { value }
             } else {
-                let mut reader = crate::engine::packed_blocks::FeatureRangeReader::new();
+                let mut reader = crate::engine::packed_blocks::FeatureRangeReader::over(shard.sample_tails(&key));
                 let count_only = matches!(
                     crate::engine::window_aggregate::AggName::parse(&aggregator),
                     None | Some(
@@ -4657,7 +4921,7 @@ pub(crate) fn execute_on_shard(
             }
             // The same points the name-based aggregate reads, in the same order, each parsed in
             // place and dropped when it is not a number.
-            let mut reader = crate::engine::packed_blocks::FeatureRangeReader::new();
+            let mut reader = crate::engine::packed_blocks::FeatureRangeReader::over(shard.sample_tails(&key));
             let value = shard
                 .features()
                 .get(&key[..])
@@ -4721,6 +4985,7 @@ pub(crate) fn execute_on_shard(
             let points = sorted_feature_points(points);
             let mut published: Vec<ElementEntry> = Vec::new();
             let mut vacated: Vec<ElementEntry> = Vec::new();
+            let mut stored_at: Vec<u64> = Vec::new();
             if let Ok(addresses) = append_timestamped_kv_blocks(
                 cache,
                 block_store,
@@ -4743,6 +5008,7 @@ pub(crate) fn execute_on_shard(
                     }
                     series.set(timestamp_ms, address.clone());
                     published.push(address);
+                    stored_at.push(timestamp_ms);
                     mutated = true;
                 }
             }
@@ -4760,6 +5026,9 @@ pub(crate) fn execute_on_shard(
             mutated |= trimmed;
             file_series_blocks_after_write(
                 shard, shard_id, "feature", &key, published, vacated, mutated,
+            );
+            mutated |= settle_sample_tails(
+                shard, shard_id, &key, &stored_at, start_routing_bucket, end_routing_bucket,
             );
             // A sequence row is a feature point: retire cached feature answers, as the append does.
             CommandResponse::Empty
@@ -4878,6 +5147,7 @@ pub(crate) fn execute_on_shard(
                 block_store,
                 shard_id,
                 shard.features().get(&key[..]),
+                shard.sample_tails(&key),
                 &key,
                 routing_bucket,
                 &spec,
@@ -4943,6 +5213,7 @@ pub(crate) fn execute_on_shard(
                 block_store,
                 shard_id,
                 shard.features().get(&key[..]),
+                shard.sample_tails(&key),
                 &key,
                 routing_bucket,
                 &spec,
@@ -5055,6 +5326,131 @@ pub(crate) fn execute_on_shard(
                 ),
             }
         }
+        Command::TemporalAggregateIncr {
+            key,
+            metric,
+            dimensions,
+            timestamp_ms,
+            bucket_width_ms,
+            value,
+            op,
+            ttl_ms,
+        } => {
+            let series_key = temporal_aggregate_series_key(&key, &metric, &dimensions, bucket_width_ms);
+            mutated |= drop_if_expired(cache, shard_id, shard, &series_key);
+            let bucket_start_ms = timestamp_ms - (timestamp_ms % bucket_width_ms.max(1));
+            let existing = shard
+                .control_state()
+                .get(series_key.as_str())
+                .and_then(|series| series.get(&bucket_start_ms))
+                .copied();
+            // Overflow leaves the bucket untouched and answers no value, mirroring how
+            // `StringIncrBy`'s own overflow check (just above this arm) no-ops rather than
+            // raising an error this response shape has no field for.
+            let Ok(resulting) = temporal_aggregate_apply(existing, value, op) else {
+                return ExecuteOutcome {
+                    response: CommandResponse::TemporalAggregate {
+                        value: 0,
+                        bucket_start_ms,
+                        has_value: false,
+                        truncated: false,
+                    },
+                    mutated,
+                };
+            };
+            *slot_for_write(shard.control_state_mut(), &series_key)
+                .entry(bucket_start_ms)
+                .or_default() = resulting;
+            mutated |= record_counter_result(
+                cache,
+                block_store,
+                shard_id,
+                shard,
+                &series_key,
+                start_routing_bucket,
+                end_routing_bucket,
+                async_storage,
+                bucket_start_ms,
+                resulting,
+            );
+            // Expired fields belong to an earlier incarnation. Remove them
+            // at the replicated write time so a clock rollback after restart
+            // cannot make them visible alongside the new value.
+            let now = resolve_now_ms();
+            let (inherited, expired) = aggregate_deadline(shard, &key, now);
+            for sibling in expired {
+                mutated |= drop_if_expired(cache, shard_id, shard, &sibling);
+            }
+            if let Some(ttl_ms) = ttl_ms.filter(|ms| *ms > 0) {
+                let deadline = now.saturating_add(ttl_ms);
+                let mut members: Vec<_> = shard.control_state().keys()
+                    .filter(|name| aggregate_owner(name) == Some(key.as_str()))
+                    .cloned()
+                    .collect();
+                members.sort_unstable();
+                for member in members {
+                    set_expiry(shard, member.to_string(), deadline);
+                }
+            } else if !shard.expires_at_ms().contains_key(series_key.as_str()) {
+                if let Some(deadline) = inherited {
+                    set_expiry(shard, series_key, deadline);
+                }
+            }
+            CommandResponse::TemporalAggregate {
+                value: resulting,
+                bucket_start_ms,
+                has_value: true,
+                truncated: false,
+            }
+        }
+        Command::TemporalAggregateQuery {
+            key,
+            metric,
+            dimensions,
+            bucket_width_ms,
+            start_ms,
+            end_ms,
+            op,
+        } => {
+            let series_key = temporal_aggregate_series_key(&key, &metric, &dimensions, bucket_width_ms);
+            let hidden = expired_now(shard, &series_key);
+            let (values, truncated): (Vec<i64>, bool) = shard
+                .control_state()
+                .get(series_key.as_str())
+                .filter(|_| !hidden)
+                .map(|series| {
+                    // C++ Query includes the entire bucket containing the lower
+                    // bound. Stored timestamps are bucket starts, so the exclusive
+                    // upper bound already selects the correct final bucket.
+                    let first_bucket = start_ms - start_ms % bucket_width_ms.max(1);
+                    let mut scanned = series.range(first_bucket..end_ms);
+                    let values: Vec<i64> = scanned
+                        .by_ref()
+                        .take(TEMPORAL_AGGREGATE_MAX_BUCKETS)
+                        .map(|(_, value)| *value)
+                        .collect();
+                    let truncated = scanned.next().is_some();
+                    (values, truncated)
+                })
+                .unwrap_or_default();
+            match temporal_aggregate_fold(op, values.into_iter()) {
+                Ok(Some(value)) => CommandResponse::TemporalAggregate {
+                    value,
+                    bucket_start_ms: 0,
+                    has_value: true,
+                    truncated,
+                },
+                Ok(None) => CommandResponse::TemporalAggregate {
+                    value: 0,
+                    bucket_start_ms: 0,
+                    has_value: false,
+                    truncated,
+                },
+                // An empty window has a typed response above. Only overflow
+                // produces Empty, which the single and batch callers reject.
+                Err(_) => CommandResponse::Empty,
+            }
+        }
         Command::ControlStateIncrement {
             key,
             timestamp_ms,
@@ -5103,8 +5499,12 @@ pub(crate) fn execute_on_shard(
             amount,
             precision_ms,
             ttl_ms,
+            uuid,
         } => {
             mutated |= drop_if_expired(cache, shard_id, shard, &key);
+            if control_uuid_is_duplicate(shard, shard_id, &key, &uuid, start_routing_bucket, end_routing_bucket) {
+                return ExecuteOutcome { response: CommandResponse::Empty, mutated: true };
+            }
             // The bucket's identity is (precision, start), not start alone -- two precisions
             // used to share a cell whenever their truncations agreed. `control_state_bucket_key`
             // carries both in the `u64` the series already holds.
@@ -5163,14 +5563,209 @@ pub(crate) fn execute_on_shard(
             mutated = true;
             CommandResponse::Empty
         }
+        Command::ControlStateChangeCountWrite {
+            key,
+            timestamp_ms,
+            value,
+            precision_ms,
+            ttl_ms,
+            uuid,
+        } => {
+            mutated |= drop_if_expired(cache, shard_id, shard, &key);
+            if control_uuid_is_duplicate(shard, shard_id, &key, &uuid, start_routing_bucket, end_routing_bucket) {
+                return ExecuteOutcome { response: CommandResponse::Empty, mutated: true };
+            }
+            // The last value lives in the key's selection cell (occur time 0, the bytes exactly as
+            // given), the cell the dump, reload, reclaim and reopen paths already carry. A key that
+            // holds no cell, or an empty one, has no last value, so its first write counts as a
+            // change unless the value is empty too.
+            let changed = shard
+                .control_state_selection
+                .get(&key[..])
+                .map(|cell| cell.value.as_slice())
+                .unwrap_or(&[])
+                != value.as_slice();
+            if changed {
+                let bucket_ms = control_state_bucket_key(timestamp_ms, precision_ms);
+                let resulting = {
+                    let counter = slot_for_write(shard.control_state_mut(), &key)
+                        .entry(bucket_ms)
+                        .or_default();
+                    *counter += 1;
+                    *counter
+                };
+                record_counter_result(
+                    cache,
+                    block_store,
+                    shard_id,
+                    shard,
+                    &key,
+                    start_routing_bucket,
+                    end_routing_bucket,
+                    async_storage,
+                    bucket_ms,
+                    resulting,
+                );
+                stage_element_name_outcome(
+                    shard_id,
+                    "control_selection",
+                    &key,
+                    Some("last".to_string()),
+                    block_routing_bucket(&key, start_routing_bucket, end_routing_bucket),
+                    None,
+                    Some(value.clone()),
+                );
+                store_for_write(
+                    &mut shard.control_state_selection,
+                    &key,
+                    ControlStateSelectionValue {
+                        occur_time_ms: 0,
+                        value,
+                        selection_type: ControlStateSelectionType::Last,
+                    },
+                );
+                storage_bucket_internals::refresh_live_blockless_owner(shard, &key, start_routing_bucket, end_routing_bucket);
+                mutated = true;
+            }
+            if let Some(ttl_ms) = ttl_ms {
+                let expires_at = resolve_now_ms().saturating_add(ttl_ms);
+                crate::engine::set_expiry(shard, key.clone(), expires_at);
+                stage_meta_outcome(
+                    shard_id,
+                    "object",
+                    &key,
+                    start_routing_bucket,
+                    end_routing_bucket,
+                    None,
+                    Some(expires_at),
+                    false,
+                );
+                mutated = true;
+            }
+            CommandResponse::Empty
+        }
+        Command::ControlStateExtremumWrite {
+            key,
+            timestamp_ms,
+            value,
+            mode,
+            precision_ms,
+            ttl_ms,
+            uuid,
+        } => {
+            mutated |= drop_if_expired(cache, shard_id, shard, &key);
+            if control_uuid_is_duplicate(shard, shard_id, &key, &uuid, start_routing_bucket, end_routing_bucket) {
+                return ExecuteOutcome { response: CommandResponse::Empty, mutated: true };
+            }
+            let bucket_ms = control_state_bucket_key(timestamp_ms, precision_ms);
+            // The bucket is created holding nothing, so the first value is taken as it is. A
+            // default of zero would make every `min` of a positive value read zero.
+            let held = shard
+                .control_state()
+                .get(&key[..])
+                .and_then(|series| series.get(&bucket_ms))
+                .copied();
+            let resulting = match (held, mode) {
+                (None, _) => value,
+                (Some(held), crate::types::ControlStateExtremum::Min) => held.min(value),
+                (Some(held), crate::types::ControlStateExtremum::Max) => held.max(value),
+            };
+            // A value that does not move the bucket writes nothing. A bucket that is being
+            // created always does, whatever the value.
+            if held != Some(resulting) {
+                *slot_for_write(shard.control_state_mut(), &key)
+                    .entry(bucket_ms)
+                    .or_default() = resulting;
+                record_counter_result(
+                    cache,
+                    block_store,
+                    shard_id,
+                    shard,
+                    &key,
+                    start_routing_bucket,
+                    end_routing_bucket,
+                    async_storage,
+                    bucket_ms,
+                    resulting,
+                );
+                mutated = true;
+            }
+            if let Some(ttl_ms) = ttl_ms {
+                let expires_at = resolve_now_ms().saturating_add(ttl_ms);
+                crate::engine::set_expiry(shard, key.clone(), expires_at);
+                stage_meta_outcome(
+                    shard_id,
+                    "object",
+                    &key,
+                    start_routing_bucket,
+                    end_routing_bucket,
+                    None,
+                    Some(expires_at),
+                    false,
+                );
+                mutated = true;
+            }
+            CommandResponse::Empty
+        }
         Command::ControlStateChangeAdd {
             key,
             timestamp_ms,
             value,
             precision_ms,
             ttl_ms,
+            uuid,
+            values,
+            dont_upgrade,
         } => {
             mutated |= drop_if_expired(cache, shard_id, shard, &key);
+            if control_uuid_is_duplicate(shard, shard_id, &key, &uuid, start_routing_bucket, end_routing_bucket) {
+                return ExecuteOutcome { response: CommandResponse::Empty, mutated: true };
+            }
+            // Set before any member is recorded, so the pin (or its release) governs every
+            // member this call writes, not just ones after it happens to be threaded through.
+            if let Some(dont_upgrade) = dont_upgrade {
+                let changed = shard.control_state_distinct_dont_upgrade.get(&key[..]).copied()
+                    != Some(dont_upgrade);
+                if changed {
+                    if dont_upgrade {
+                        shard
+                            .control_state_distinct_dont_upgrade
+                            .insert(std::sync::Arc::from(&key[..]), true);
+                    } else {
+                        shard.control_state_distinct_dont_upgrade.remove(&key[..]);
+                    }
+                    stage_meta_outcome(
+                        shard_id,
+                        "control_change_pin",
+                        &key,
+                        start_routing_bucket,
+                        end_routing_bucket,
+                        Some(vec![dont_upgrade as u8]),
+                        None,
+                        false,
+                    );
+                }
+            }
+            // `values` carries a member list; an empty one falls back to the single `value`, so an
+            // old caller that only ever set `value` is unaffected.
+            let members: Vec<Vec<u8>> = if values.is_empty() { vec![value] } else { values };
+            // A distinct add keeps no counter series, and a dump carries a key's dedup entries in that
+            // series' block, so a key that only ever holds distinct members would lose its ledger at
+            // the first dump and reclaim. Give it an empty series and write its block, so the entries
+            // ride the dump as they do for the counter writes.
+            if uuid.as_ref().is_some_and(|u| !u.is_empty()) {
+                slot_for_write(shard.control_state_mut(), &key);
+                persist_control_state_block_after_increment(
+                    cache,
+                    block_store,
+                    shard_id,
+                    shard,
+                    &key,
+                    start_routing_bucket,
+                    end_routing_bucket,
+                    async_storage,
+                );
+            }
             // The bucket's identity is (precision, start), not start alone -- two precisions
             // used to share a cell whenever their truncations agreed. `control_state_bucket_key`
             // carries both in the `u64` the series already holds.
@@ -5192,19 +5787,21 @@ pub(crate) fn execute_on_shard(
                     .collect()
             };
             for bucket_ms in buckets {
-                // One outcome PER LEVEL. A replay that installs outcomes instead of re-executing
-                // the command rebuilds exactly what was staged, so a level that is not staged is
-                // a level that does not survive recovery.
-                stage_element_name_outcome(
-                    shard_id,
-                    "control_change",
-                    &key,
-                    Some(bucket_ms.to_string()),
-                    block_routing_bucket(&key, start_routing_bucket, end_routing_bucket),
-                    None,
-                    Some(value.clone()),
-                );
-                hll::record_change(shard, &key, bucket_ms, value.clone());
+                for member in &members {
+                    // One outcome PER LEVEL PER MEMBER. A replay that installs outcomes instead
+                    // of re-executing the command rebuilds exactly what was staged, so a level or
+                    // member that is not staged is one that does not survive recovery.
+                    stage_element_name_outcome(
+                        shard_id,
+                        "control_change",
+                        &key,
+                        Some(bucket_ms.to_string()),
+                        block_routing_bucket(&key, start_routing_bucket, end_routing_bucket),
+                        None,
+                        Some(member.clone()),
+                    );
+                    hll::record_change(shard, &key, bucket_ms, member.clone());
+                }
             }
             storage_bucket_internals::refresh_live_blockless_owner(shard, &key, start_routing_bucket, end_routing_bucket);
             if let Some(ttl_ms) = ttl_ms {
@@ -5257,23 +5854,39 @@ pub(crate) fn execute_on_shard(
             end_ms,
             aggregator,
             precision_ms,
+            with_detail,
         } => {
             if expired_now(shard, &key) {
                 return ExecuteOutcome {
-                    response: CommandResponse::Integer { value: 0 },
+                    response: if with_detail && is_control_state_change_aggregator(&aggregator) {
+                        CommandResponse::DistinctDetail { count: 0, members: Vec::new(), detail_available: true }
+                    } else {
+                        CommandResponse::Integer { value: 0 }
+                    },
                     mutated: false,
                 };
             }
             if is_control_state_change_aggregator(&aggregator) {
-                CommandResponse::Integer {
-                    // A distinct count naming a precision is covered by the coarse level the
-                    // write stored beside it, instead of merging every fine bucket in the window.
-                    value: match precision_ms.filter(|precision_ms| *precision_ms > 0) {
-                        Some(precision_ms) => count_control_state_changes_at_precision(
-                            shard, &key, precision_ms, start_ms, end_ms,
-                        ),
-                        None => count_control_state_changes(shard, &key, start_ms, end_ms),
-                    },
+                let named_precision = precision_ms.filter(|precision_ms| *precision_ms > 0);
+                if with_detail {
+                    let (count, detail_available, members) = match named_precision {
+                        Some(precision_ms) => {
+                            hll::detail_changes_at_precision(shard, &key, precision_ms, start_ms, end_ms)
+                        }
+                        None => hll::detail_changes(shard, &key, start_ms, end_ms),
+                    };
+                    CommandResponse::DistinctDetail { count, members, detail_available }
+                } else {
+                    CommandResponse::Integer {
+                        // A distinct count naming a precision is covered by the coarse level the
+                        // write stored beside it, instead of merging every fine bucket in the window.
+                        value: match named_precision {
+                            Some(precision_ms) => count_control_state_changes_at_precision(
+                                shard, &key, precision_ms, start_ms, end_ms,
+                            ),
+                            None => count_control_state_changes(shard, &key, start_ms, end_ms),
+                        },
+                    }
                 }
             } else {
                 // A NAMED PRECISION SCOPES THE READ, for every aggregator: the format's query names
@@ -5716,6 +6329,90 @@ pub(crate) fn execute_on_shard(
                 is_distinct,
             );
             CommandResponse::HashEntries { entries }
+        }
+        Command::ControlStateManagerWrite { key, op_type: _, field_list, is_distinct } => {
+            mutated |= drop_if_expired(cache, shard_id, shard, &key);
+            let family = if is_distinct { ControlStateFamily::Distinct } else { ControlStateFamily::Counter };
+            let family_key = control_state_family_key(family, &key);
+            let mut removed_keys = Vec::new();
+            {
+                let series = slot_for_write(shard.control_state_mut(), &family_key);
+                for field in &field_list {
+                    if let Ok(packed_key) = field.parse::<u64>() {
+                        if series.remove(&packed_key).is_some() {
+                            removed_keys.push(packed_key);
+                        }
+                    }
+                }
+            }
+            // The removals as outcomes, so a replay that installs outcomes removes the same
+            // buckets, and the series block is rewritten when it is due. A name that held nothing
+            // stages nothing, so a retry of a delete that already landed writes nothing.
+            for packed_key in &removed_keys {
+                stage_element_removed_outcome(
+                    shard_id,
+                    "control_counter",
+                    &family_key,
+                    packed_key.to_string(),
+                    block_routing_bucket(&family_key, start_routing_bucket, end_routing_bucket),
+                );
+            }
+            if !removed_keys.is_empty() {
+                persist_control_state_block_after_increment(
+                    cache,
+                    block_store,
+                    shard_id,
+                    shard,
+                    &family_key,
+                    start_routing_bucket,
+                    end_routing_bucket,
+                    async_storage,
+                );
+                mutated = true;
+            }
+            // A counter key is nominally one series on two storage locations: the family-prefixed
+            // one above, and the bare key a plain `ControlStateIncrement` files it under. A DEL
+            // naming a field that series holds must remove it there too, or the manager's own
+            // delete would leave a plain increment's buckets behind it believed gone.
+            let mut removed_bare_keys = Vec::new();
+            if !is_distinct {
+                if let Some(series) = shard.control_state_mut().get_mut(&key[..]) {
+                    for field in &field_list {
+                        if let Ok(packed_key) = field.parse::<u64>() {
+                            if series.remove(&packed_key).is_some() {
+                                removed_bare_keys.push(packed_key);
+                            }
+                        }
+                    }
+                }
+            }
+            for packed_key in &removed_bare_keys {
+                stage_element_removed_outcome(
+                    shard_id,
+                    "control_counter",
+                    &key,
+                    packed_key.to_string(),
+                    block_routing_bucket(&key, start_routing_bucket, end_routing_bucket),
+                );
+            }
+            if !removed_bare_keys.is_empty() {
+                persist_control_state_block_after_increment(
+                    cache,
+                    block_store,
+                    shard_id,
+                    shard,
+                    &key,
+                    start_routing_bucket,
+                    end_routing_bucket,
+                    async_storage,
+                );
+                mutated = true;
+            }
+            // A field removed from both locations (a bucket a key held under each path) still
+            // counts once: it is one field the caller named, and removed_keys already named it.
+            let total_removed = removed_keys.len()
+                + removed_bare_keys.iter().filter(|k| !removed_keys.contains(k)).count();
+            CommandResponse::Integer { value: total_removed as i64 }
         }
         Command::ControlStateDebug {
             key,
@@ -6454,9 +7151,15 @@ pub(crate) fn execute_on_shard(
             scope_hash,
             event_time_ms,
             index_ref,
+            time_bucket_ms,
         } => {
-            let object_key =
-                context_index_key(tenant_hash, &index_name, index_value_hash, scope_hash);
+            let object_key = context_index_bucketed_key(
+                tenant_hash,
+                &index_name,
+                index_value_hash,
+                scope_hash,
+                time_bucket_ms,
+            );
             mutated |= drop_if_expired(cache, shard_id, shard, &object_key);
             let timeline_key = context_timeline_key(event_time_ms, index_ref.event_id_hash);
             let value = context_bytes(&index_ref);
@@ -6501,9 +7204,15 @@ pub(crate) fn execute_on_shard(
             start_time_ms,
             end_time_ms,
             limit,
+            time_bucket_ms,
         } => {
-            let object_key =
-                context_index_key(tenant_hash, &index_name, index_value_hash, scope_hash);
+            let object_key = context_index_bucketed_key(
+                tenant_hash,
+                &index_name,
+                index_value_hash,
+                scope_hash,
+                time_bucket_ms,
+            );
             // An expired key is hidden (no refs, as a missing key answers), not removed.
             let hidden = expired_now(shard, &object_key);
             let refs = shard
@@ -7112,10 +7821,12 @@ pub(crate) fn execute_on_shard(
         } => {
             let object_key = context_child_key(tenant_hash, parent_hash);
             // An expired key is hidden (no children, as a missing key answers), not removed.
+            let keep = context_limit(limit);
             let mut refs = if expired_now(shard, &object_key) {
                 Vec::new()
             } else {
-                load_context_children(cache, block_store, shard_id, shard, &object_key)
+                // Only the newest `keep` are read; the rest were about to be dropped unread-worthy.
+                load_newest_context_children(cache, block_store, shard_id, shard, &object_key, keep).0
             };
             refs.sort_by_key(|child_ref| (child_ref.updated_at_ms, child_ref.child_hash));
             // Keep the NEWEST `limit`, not the oldest. Sorting ascending and truncating handed back
@@ -7126,7 +7837,6 @@ pub(crate) fn execute_on_shard(
             // recently ingested were the first to become invisible, which is the opposite of what
             // a store keyed on time should do. The listing stays in chronological order, which is
             // what an unlimited query already returned.
-            let keep = context_limit(limit);
             if refs.len() > keep {
                 refs.drain(..refs.len() - keep);
             }
@@ -7429,27 +8139,77 @@ pub(crate) fn execute_on_shard(
             let source_event_key = context_event_key(tenant_hash, node_hash);
             mutated |= drop_if_expired(cache, shard_id, shard, &source_event_key);
             let source_limit = context_limit(max_source_events);
-            let mut selected = shard
+            // BOUNDED TO THE FIRST `source_limit` QUALIFYING EVENTS, PLUS THEIR WHOLE TIE GROUP,
+            // NOT THE WHOLE WINDOW. `context_event_time_range` walks the timeline in ascending
+            // `timeline_key` order, which is ascending `event_time_ms` with ties broken by
+            // `event_id_hash % CONTEXT_TIMELINE_FANOUT` -- NOT by raw `event_id_hash`, which is
+            // what the final sort below breaks ties by. Those two tie-break orders can disagree
+            // (a larger raw hash can still reduce to a smaller value mod the fanout), so stopping
+            // the instant `source_limit` qualifying events are collected could drop one that
+            // belongs ahead of one already kept, and keep one that belongs behind it, whenever a
+            // whole millisecond's worth of events straddles the cutoff.
+            //
+            // So the scan keeps going, once the count is reached, until `event_time_ms` strictly
+            // exceeds the boundary event's own time -- collecting that WHOLE tied millisecond,
+            // however many events it holds. Every event at a smaller time is already in by then
+            // (the walk is monotonic), every event at the boundary time is now in too, and
+            // anything strictly later always sorts after all of those regardless of hash, so it
+            // can never have been selected by the unbounded scan either. The final sort+truncate
+            // below therefore answers exactly what the unbounded scan would have.
+            //
+            // `truncated_source_events` still has to answer the question honestly: is there a
+            // qualifying event the window held that this did not keep. Reaching the limit and
+            // finishing the tied millisecond does not answer that on its own -- a window with
+            // many MORE distinct, un-tied milliseconds after the cutoff would otherwise be
+            // reported as not truncated, which is wrong. So once past the boundary, the scan
+            // keeps looking, but only for ONE more qualifying event: the moment it finds one (or
+            // the window ends), it has its answer and stops -- it never needs to find all of them.
+            let (mut selected, truncated_beyond_boundary) = shard
                 .context_events()
                 .get(&*context_event_key(tenant_hash, node_hash))
                 .map(|_series| {
-                    context_event_time_range(
+                    let mut collected = Vec::new();
+                    let mut boundary_time_ms: Option<u64> = None;
+                    let mut truncated_beyond_boundary = false;
+                    for (timeline_key, address) in context_event_time_range(
                         shard,
                         &context_event_key(tenant_hash, node_hash),
                         source_start_ms,
                         source_end_ms,
-                    )
-                    .filter_map(|(timeline_key, address)| {
-                        read_context_value_cold::<ContextEvent>(block_store, timeline_key, address)
-                    })
-                    .filter(|event| {
-                        event.confidence >= min_confidence && event.importance >= min_importance
-                    })
-                    .collect::<Vec<_>>()
+                    ) {
+                        let event_time_ms = timeline_key / CONTEXT_TIMELINE_FANOUT;
+                        if boundary_time_ms.is_some_and(|boundary| event_time_ms > boundary) {
+                            let qualifies = read_context_value_cold::<ContextEvent>(
+                                block_store,
+                                timeline_key,
+                                address,
+                            )
+                            .is_some_and(|event| {
+                                event.confidence >= min_confidence && event.importance >= min_importance
+                            });
+                            if qualifies {
+                                truncated_beyond_boundary = true;
+                                break;
+                            }
+                            continue;
+                        }
+                        let Some(event) =
+                            read_context_value_cold::<ContextEvent>(block_store, timeline_key, address)
+                        else {
+                            continue;
+                        };
+                        if event.confidence >= min_confidence && event.importance >= min_importance {
+                            collected.push(event);
+                            if boundary_time_ms.is_none() && collected.len() >= source_limit {
+                                boundary_time_ms = Some(event_time_ms);
+                            }
+                        }
+                    }
+                    (collected, truncated_beyond_boundary)
                 })
                 .unwrap_or_default();
             selected.sort_by_key(|event| (event.event_time_ms, event.event_id_hash));
-            let truncated = selected.len() > source_limit;
+            let truncated = truncated_beyond_boundary || selected.len() > source_limit;
             selected.truncate(source_limit);
             if selected.is_empty() {
                 CommandResponse::ContextCompressionEvents {
@@ -7750,6 +8510,7 @@ pub(super) fn read_list_window(
     routing_bucket: u32,
 ) -> Vec<Option<Vec<u8>>> {
     let mut page_keys = crate::engine::BlockKeys::new();
+    let mut local_slab = None;
     window
         .iter()
         .map(|(seq, address)| {
@@ -7765,6 +8526,7 @@ pub(super) fn read_list_window(
                 address,
                 BlockIdentity::of(shard_id, "list", key, Some(element_name)),
                 cache_key,
+                &mut local_slab,
             )
         })
         .collect()

@@ -25,17 +25,26 @@ pub(super) struct ShardStateRegistry<T> {
 
 // Transient recency belongs to the allocation, not the reusable shard ID or a
 // cloned payload. Retired plans retain only their own incarnation's stamps.
+#[derive(Default)]
+pub(super) struct PieceScan {
+    pub(super) piece: Option<(u64, u64)>,
+    pub(super) after: Option<(u32, Arc<str>)>,
+    pub(super) end: Option<(u32, Arc<str>)>,
+}
+
 struct ShardStateOwner<T> {
+    piece_scan: Mutex<PieceScan>,
     value: diagnostics::StateLock<Option<T>>,
     fast_read_recency: Mutex<BTreeMap<u32, u64>>,
     /// This owner's gauge iterator. Take before the state read; it guards only metrics scans.
-    metrics_reap_after: Mutex<Option<u32>>,
+    metrics_reap_after: Mutex<super::storage_reports::MetricsCursor>,
     /// Sampled-eviction resume point and candidate pool, per incarnation like the stamps above.
     /// Kept off the state so victim selection needs only a READ guard on `value`. A load or a
     /// replacement builds a new owner, so the sampler restarts from the top exactly as it did when
     /// it was a `#[serde(skip)]` field of the state. LOCK ORDER: this mutex FIRST, then `value`
     /// for read; it is never taken while `value` is held for write.
     evict_sampler: Mutex<super::eviction_sampler::EvictionSamplerState>,
+    prepare_refresh: Mutex<Option<std::time::Instant>>,
 }
 
 pub(super) struct ShardStateHandle<T> {
@@ -50,8 +59,18 @@ impl<T> Clone for ShardStateHandle<T> {
 }
 
 impl<T> ShardStateHandle<T> {
-    pub(super) fn lock_metrics_reap_after(&self) -> std::sync::MutexGuard<'_, Option<u32>> {
+    pub(super) fn lock_metrics_reap_after(&self) -> std::sync::MutexGuard<'_, super::storage_reports::MetricsCursor> {
         self.state.metrics_reap_after.lock().expect("metrics cursor lock poisoned")
+    }
+
+    pub(super) fn try_prepare_refresh(
+        &self,
+    ) -> Option<std::sync::MutexGuard<'_, Option<std::time::Instant>>> {
+        match self.state.prepare_refresh.try_lock() {
+            Ok(slot) => Some(slot),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+            Err(std::sync::TryLockError::Poisoned(_)) => panic!("prepare refresh clock poisoned"),
+        }
     }
 
     pub(super) fn note_fast_read_recency(&self, bucket: u32, stamp: u64) {
@@ -84,6 +103,14 @@ impl<T> ShardStateHandle<T> {
     pub(super) fn shard_id(&self) -> u64 {
         self.shard_id
     }
+    pub(super) fn try_piece_scan(&self) -> Option<std::sync::MutexGuard<'_, PieceScan>> {
+        match self.state.piece_scan.try_lock() {
+            Ok(scan) => Some(scan),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+            Err(std::sync::TryLockError::Poisoned(_)) => panic!("piece cursor poisoned"),
+        }
+    }
+
 
     pub(super) fn same_incarnation(&self, other: &Self) -> bool {
         self.shard_id == other.shard_id && Arc::ptr_eq(&self.state, &other.state)
@@ -181,10 +208,12 @@ impl<T> ShardStateRegistry<T> {
     // The old state is returned so its destruction occurs outside registry guards.
     pub(super) fn replace(&self, shard_id: u64, state: T) -> Option<T> {
         let replacement = Arc::new(ShardStateOwner {
+            piece_scan: Mutex::new(PieceScan::default()),
             value: diagnostics::StateLock::new(Some(state)),
             fast_read_recency: Mutex::new(BTreeMap::new()),
-            metrics_reap_after: Mutex::new(None),
+            metrics_reap_after: Mutex::default(),
             evict_sampler: Mutex::new(Default::default()),
+            prepare_refresh: Mutex::new(None),
         });
         loop {
             let Some(previous) = self.handle(shard_id) else {
@@ -568,74 +597,96 @@ mod tests {
         }
     }
 
-    // Count maintenance slices started after a real same-owner write attempt.
-    fn holds_started_while_a_writer_waits(planted: bool) -> u64 {
+    /// How many holds the looping thread STARTED while one writer waited, per trial. `hold` takes
+    /// one maintenance hold and returns.
+    fn holds_started_while_a_writer_waits(
+        trials: usize,
+        hold: impl Fn(&std::sync::atomic::AtomicU64, &std::sync::atomic::AtomicBool) + Send + Sync + 'static,
+        take: impl Fn(&std::sync::atomic::AtomicU64) -> u64,
+    ) -> Vec<u64> {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-        const WAIT: Duration = Duration::from_secs(5);
-        let states = Arc::new(ShardStateRegistry::default());
-        states.replace(1, 0_u64);
-        let holds = Arc::new(AtomicU64::new(0));
-        let done = Arc::new(AtomicBool::new(false));
-        let (inside, entered) = mpsc::sync_channel(1);
-        let (attempted, attempt) = mpsc::sync_channel(1);
-        let (result, finished) = mpsc::sync_channel(1);
-        let maintenance = {
-            let (states, holds, done) = (Arc::clone(&states), Arc::clone(&holds), Arc::clone(&done));
-            std::thread::spawn(move || {
-                states.with_shard_mut_fair(1, |owner| {
-                    assert!(owner.is_some());
-                    holds.fetch_add(1, Ordering::AcqRel);
-                    inside.send(()).unwrap();
-                    attempt.recv_timeout(WAIT).expect("writer did not attempt the held shard");
-                    if planted {
-                        // Deliberately start two more slices without handing back the guard.
-                        for _ in 0..2 {
-                            holds.fetch_add(1, Ordering::AcqRel);
-                        }
-                    } else {
-                        std::thread::sleep(Duration::from_millis(2));
-                    }
-                });
-                if !planted {
-                    for _ in 0..24 {
-                        if done.load(Ordering::Acquire) {
+        const MAX_HOLDS_PER_TRIAL: usize = 16;
+        let hold = Arc::new(hold);
+        let mut counts = Vec::with_capacity(trials);
+        for _ in 0..trials {
+            let holds = Arc::new(AtomicU64::new(0));
+            let inside = Arc::new(AtomicBool::new(false));
+            let stop = Arc::new(AtomicBool::new(false));
+            let looping = {
+                let (hold, holds, inside, stop) =
+                    (Arc::clone(&hold), Arc::clone(&holds), Arc::clone(&inside), Arc::clone(&stop));
+                std::thread::spawn(move || {
+                    // A plain lock may starve the probe writer until the looper stops.
+                    // Allow enough holds to observe a bypass without waiting indefinitely.
+                    for _ in 0..MAX_HOLDS_PER_TRIAL {
+                        if stop.load(Ordering::Acquire) {
                             break;
                         }
-                        states.with_shard_mut_fair(1, |owner| {
-                            assert!(owner.is_some());
-                            holds.fetch_add(1, Ordering::AcqRel);
-                            std::thread::sleep(Duration::from_millis(2));
-                        });
+                        hold(&holds, &inside);
                     }
-                }
-            })
-        };
-        let writer = std::thread::spawn(move || {
-            entered.recv_timeout(WAIT).expect("maintenance did not start");
-            assert!(matches!(
-                states.handle(1).unwrap().try_write_loaded_for_test(),
-                Err(std::sync::TryLockError::WouldBlock)
-            ));
+                })
+            };
+            while !inside.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
             let before = holds.load(Ordering::Acquire);
-            attempted.send(()).unwrap();
-            let after = states.with_shard_mut(1, |owner| {
-                assert!(owner.is_some());
-                done.store(true, Ordering::Release);
-                holds.load(Ordering::Acquire)
-            });
-            result.send(after - before).unwrap();
-        });
-        let count = finished.recv_timeout(WAIT).expect("waiting writer did not acquire the shard");
-        writer.join().unwrap();
-        maintenance.join().unwrap();
-        count
+            let after = take(&holds);
+            stop.store(true, Ordering::Release);
+            looping.join().unwrap();
+            counts.push(after - before);
+        }
+        counts
     }
 
+    /// A WRITER WAITING FOR A SHARD GETS IT BEFORE THE NEXT FAIRLY RELEASED HOLD. One thread takes
+    /// back-to-back 2 ms holds through `with_shard_mut_fair`, as a sliced maintenance pass does;
+    /// another asks for one plain write hold while the first is inside a hold. At most one hold may
+    /// START between that request and its grant. CONTROL: the same loop over a plain `std` lock,
+    /// which lets the releasing thread take it straight back, must show two or more, or this
+    /// instrument cannot see the starvation it guards against.
     #[test]
     fn a_waiting_writer_gets_the_shard_before_the_next_fair_hold() {
-        assert_eq!(holds_started_while_a_writer_waits(true), 2);
-        let fair: Vec<_> = (0..40).map(|_| holds_started_while_a_writer_waits(false)).collect();
-        // The first fair release can race the blocking write after its failed try.
+        use std::sync::atomic::Ordering;
+        const TRIALS: usize = 40;
+        let states = Arc::new(ShardStateRegistry::default());
+        states.replace(1, 0_u64);
+        let looped = Arc::clone(&states);
+        let fair = holds_started_while_a_writer_waits(
+            TRIALS,
+            move |holds, inside| {
+                looped.with_shard_mut_fair(1, |_| {
+                    holds.fetch_add(1, Ordering::AcqRel);
+                    inside.store(true, Ordering::Release);
+                    std::thread::sleep(Duration::from_millis(2));
+                });
+            },
+            |holds| states.with_shard_mut(1, |_| holds.load(Ordering::Acquire)),
+        );
+        let plain = Arc::new(RwLock::new(0_u64));
+        let looped = Arc::clone(&plain);
+        let control = holds_started_while_a_writer_waits(
+            TRIALS,
+            move |holds, inside| {
+                let _guard = looped.write().unwrap();
+                holds.fetch_add(1, Ordering::AcqRel);
+                inside.store(true, Ordering::Release);
+                std::thread::sleep(Duration::from_millis(2));
+            },
+            |holds| {
+                let _guard = plain.write().unwrap();
+                holds.load(Ordering::Acquire)
+            },
+        );
+        println!("holds started while one writer waited: fair max {:?}, std max {:?}",
+            fair.iter().max(), control.iter().max());
+        // ONE hold is allowed under a fair release: the hold in progress can end and the next start
+        // in the instant between the writer reading its count and queueing. Two or more means the
+        // looping thread took the lock back while the writer was already queued.
+        assert!(
+            control.iter().any(|&count| count >= 2),
+            "CONTROL: a plain lock never let the looping thread take it back twice over {TRIALS} trials, \
+             so this test cannot see a writer being passed over: {control:?}"
+        );
         assert!(
             fair.iter().all(|&count| count <= 1),
             "a waiting writer was passed over by later maintenance holds: {fair:?}"

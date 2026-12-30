@@ -49,6 +49,7 @@ fn merge_step_time() -> Duration {
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static FAIL_NEXT_MERGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// A test's step time, in place of [`COMPACTION_STEP_TIME`].
     pub(crate) static MERGE_STEP_TIME_FOR_TEST: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
     /// PLANT: a step merges every candidate it has, whatever its time. The budget test must go red.
@@ -175,6 +176,9 @@ impl BoundedStage for CompactionStage<'_> {
         budget: &mut StageBudget,
         context: &StageContext<'_>,
     ) -> StageStep {
+        if budget.exhausted() {
+            return StageStep { progress: StageProgress::More, work_done: 0, status: Status::ok() };
+        }
         if cursor.drain_block_slab_ids.is_none() {
             // A pass the engine still holds from a step whose cursor was lost resumes under the
             // slabs it began with, so the set chosen here only matters for a pass that starts now.
@@ -185,15 +189,16 @@ impl BoundedStage for CompactionStage<'_> {
         }
         let drain = cursor
             .drain_block_slab_ids
-            .clone()
+            .as_ref()
             .expect("the drain set was just chosen");
         let mut work_done = 0_u64;
         loop {
+            let slice = self.round_size.min(budget.work_left().min(usize::MAX as u64) as usize);
             match self
                 .runtime
                 .inner
                 .engine
-                .compact_shard_blocks_slice(shard, &drain, self.round_size)
+                .compact_shard_blocks_slice(shard, drain, slice)
             {
                 Ok(crate::engine::SliceProgress::Done) => {
                     *cursor = CompactionCursor::default();
@@ -204,8 +209,8 @@ impl BoundedStage for CompactionStage<'_> {
                     };
                 }
                 Ok(crate::engine::SliceProgress::More) => {
-                    work_done += self.round_size as u64;
-                    budget.spend(self.round_size as u64);
+                    work_done += slice as u64;
+                    budget.spend(slice as u64);
                     if budget.exhausted() {
                         return StageStep {
                             progress: StageProgress::More,
@@ -249,7 +254,7 @@ impl DataNodeRuntime {
         let enabled = options.enable_block_compaction
             && !self.shard_leadership(shard_id).is_known_not_leading();
         // WHAT AN EARLIER STEP LEFT IS MERGED FIRST; the scan moves on only once it is done.
-        let candidates = if !enabled {
+        let mut candidates = if !enabled {
             Vec::new()
         } else if !state.cursors.compaction.pending_merges.is_empty() {
             std::mem::take(&mut state.cursors.compaction.pending_merges)
@@ -265,8 +270,15 @@ impl DataNodeRuntime {
         };
         let (merged, reached, status) =
             self.merge_candidates_until(shard_id, &candidates, Some(started + merge_step_time()));
-        if status.ok && reached < candidates.len() {
-            state.cursors.compaction.pending_merges = candidates[reached..].to_vec();
+        // The scan already advanced past this batch. Only retry untouched
+        // candidates here. A later scan will reconsider the failed object.
+        let had_candidates = !candidates.is_empty();
+        if reached < candidates.len() {
+            let roots = self.inner.engine.maintenance_roots();
+            if !roots.lost_owner() && !roots.layout_fenced() {
+                candidates.drain(..reached);
+                state.cursors.compaction.pending_merges = candidates;
+            }
         }
         let progress = if !state.cursors.compaction.pending_merges.is_empty() {
             StageProgress::More
@@ -289,13 +301,7 @@ impl DataNodeRuntime {
             // it is what makes the series comparable with a compactor timed on every tick. The run
             // counters above still count only steps that did work.
             let step_us = started.elapsed().as_micros() as u64;
-            let timing = stats
-                .storage_manager_stage_timing
-                .entry(<CompactionStage<'_> as BoundedStage>::NAME.to_string())
-                .or_default();
-            timing.rounds_executed += 1;
-            timing.total_us = timing.total_us.saturating_add(step_us);
-            timing.max_us = timing.max_us.max(step_us);
+            Self::record_stage_elapsed(&mut stats, <CompactionStage<'_> as BoundedStage>::NAME, step_us);
         }
         let now = std::time::Instant::now();
         match step.progress {
@@ -305,9 +311,11 @@ impl DataNodeRuntime {
         self.note_round_overrun(started.elapsed(), period);
         let (executed_stages, skipped_stages) = if merged > 0 {
             (vec!["compact_pages".to_string()], Vec::new())
+        } else if !step.status.ok {
+            (Vec::new(), vec!["compact_pages_failed".to_string()])
         } else if !enabled {
             (Vec::new(), vec!["compact_pages_disabled".to_string()])
-        } else if !candidates.is_empty() {
+        } else if had_candidates {
             // Candidates found but none merged: another pass held the shard this tick.
             (Vec::new(), vec!["compact_pages_merge_pending".to_string()])
         } else {
@@ -359,6 +367,10 @@ impl DataNodeRuntime {
         for (reached, candidate) in candidates.iter().enumerate() {
             if reached > 0 && deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
                 return (merged, reached, Status::ok());
+            }
+            #[cfg(test)]
+            if FAIL_NEXT_MERGE.with(|flag| flag.replace(false)) {
+                return (merged, reached + 1, Status::error("merge_read_failed", "injected read failure"));
             }
             match self.inner.engine.merge_object_blocks(shard_id, candidate) {
                 Ok(true) => merged += 1,

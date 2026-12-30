@@ -1201,6 +1201,7 @@ fn index_record_shapes() -> Vec<(String, crate::index_log::IndexDeltaRecord)> {
             slab_version: 4,
             dumped_wal_sequence: 0,
             dumped_index_sequence: 0,
+            physical_namespace: Vec::new(),
         });
         record.applied_wal_sequence = Some(77);
         record

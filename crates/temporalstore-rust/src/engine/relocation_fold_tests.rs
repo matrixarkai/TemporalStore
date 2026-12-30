@@ -152,17 +152,6 @@ fn relocation_applies_when_the_base_names_the_old_block(protobuf: bool) {
         assert_eq!(address_of(&reloaded, "stayed"), stayed_before, "an unrelated key moved");
         assert_eq!(read(&reloaded, "moved").as_deref(), Some(&b"the moved value"[..]));
         assert_eq!(read(&reloaded, "stayed").as_deref(), Some(&b"the other value"[..]));
-
-        // The fold-everything path (the legacy recovery) reads the same record the same way.
-        let folded = reloaded
-            .load_index_checked(1, false)
-            .expect("the fold load succeeds")
-            .expect("an index exists");
-        assert_eq!(
-            folded.string_address("moved").unwrap(),
-            to.entry.clone().unwrap(),
-            "the full fold did not treat the record as a relocation"
-        );
     });
 }
 

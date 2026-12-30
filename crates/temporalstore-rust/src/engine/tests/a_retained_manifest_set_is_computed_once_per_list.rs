@@ -47,8 +47,14 @@ fn set(engine: &TemporalEngine, key: &str, value: &[u8]) {
 }
 
 fn dump(engine: &TemporalEngine, which: &str) {
+    // create_bucket_dump_manifest only CAPTURES a manifest; it deliberately does not persist
+    // one (bucket_dump_binary_shape.rs asserts this directly: "capture must not implicitly
+    // persist a manifest"). A caller that wants it listable has to write it explicitly.
     let manifest = engine.create_bucket_dump_manifest(1, Vec::new());
     assert!(manifest.is_ok(), "{which}: {:?}", manifest.err());
+    engine
+        .persist_bucket_dump_manifest(manifest.as_ref().unwrap())
+        .expect("persist the captured manifest so it is listable");
 }
 
 #[test]

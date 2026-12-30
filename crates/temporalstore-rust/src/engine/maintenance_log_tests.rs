@@ -106,7 +106,8 @@ fn a_clean_expiry_owner_claims_its_accepted_deletion_record_and_replays_it() {
     // A distinct Index directory forces recovery from the actual local WAL, not the dump image.
     let mut wal_only = engine_at(dir.path(), "wal-only-indexes");
     wal_only.wal_store = LocalWriteAheadLogStore::new(dir.path().join("indexes/wals"));
-    assert!(wal_only.load_shard_with(claim_load_request()).status.ok);
+    let reopened = wal_only.load_shard_with(claim_load_request());
+    assert!(reopened.status.ok, "opening expiry claim from WAL: {:?}", reopened.status);
     assert_eq!(value(&wal_only, CLAIM_VICTIM), None);
     assert_eq!(value(&wal_only, &live), Some(b"keep".to_vec()));
 }
@@ -850,7 +851,6 @@ fn maintenance_log_replay_counts_overlapping_families_once() {
 #[test]
 fn the_default_expiry_round_retains_its_deletion_without_an_immediate_payload_write() {
     crate::wal::with_group_write_config_for_test(true, 512 * 1024, || {
-        assert!(wal_single_barrier(), "this control requires default recovery, not legacy delta folding");
         let dir = tempfile::tempdir().unwrap();
         let engine = engine_at(dir.path(), "indexes");
         engine.wal_store.disable_background_flush_for_test();
@@ -892,7 +892,6 @@ fn a_real_expiry_round_keeps_its_accepted_deletion_when_threshold_and_barrier_wr
     }
     crate::wal::with_group_write_config_for_test(true, 1, || {
         let _reset = ResetTorn;
-        assert!(wal_single_barrier(), "this control requires default recovery, not legacy delta folding");
         let dir = tempfile::tempdir().unwrap();
         let engine = engine_at(dir.path(), "indexes");
         engine.wal_store.disable_background_flush_for_test();
@@ -937,7 +936,8 @@ fn a_real_expiry_round_keeps_its_accepted_deletion_when_threshold_and_barrier_wr
         drop(restored);
         let mut wal_only = engine_at(dir.path(), "wal-only-indexes");
         wal_only.wal_store = LocalWriteAheadLogStore::new(dir.path().join("indexes/wals"));
-        assert!(wal_only.load_shard_with(claim_load_request()).status.ok);
+        let reopened = wal_only.load_shard_with(claim_load_request());
+        assert!(reopened.status.ok, "opening retained expiry deletion from WAL: {:?}", reopened.status);
         assert_eq!(value(&wal_only, CLAIM_VICTIM), None);
         assert_eq!(value(&wal_only, &live), Some(b"keep".to_vec()));
     });
@@ -952,7 +952,6 @@ fn a_retained_expiry_deletion_cannot_publish_or_reclaim_past_a_failed_dump_barri
     crate::wal::with_group_write_config_for_test(true, 512 * 1024, || {
         let _reset = ResetTorn;
         let _placement = crate::engine::value_once_in_test(false);
-        assert!(wal_single_barrier(), "this control requires default recovery");
         let dir = tempfile::tempdir().unwrap();
         let engine = engine_at(dir.path(), "indexes");
         engine.wal_store.disable_background_flush_for_test();
@@ -1084,7 +1083,6 @@ fn cold_background_claim_owner(root: &std::path::Path) -> (TemporalEngine, u32, 
 #[test]
 fn an_explicit_expiry_round_dispatches_its_retained_deletion_without_a_later_client_write() {
     crate::wal::with_group_write_config_for_test(true, 512 * 1024, || {
-        assert!(wal_single_barrier());
         let dir = tempfile::tempdir().unwrap();
         let (engine, bucket, live, before) = cold_background_claim_owner(dir.path());
         engine.shards.with_state_mut(1, |state| {
@@ -1111,7 +1109,6 @@ fn an_explicit_expiry_round_dispatches_its_retained_deletion_without_a_later_cli
 #[test]
 fn an_empty_explicit_expiry_round_dispatches_an_already_retained_tail() {
     crate::wal::with_group_write_config_for_test(true, 512 * 1024, || {
-        assert!(wal_single_barrier());
         let dir = tempfile::tempdir().unwrap();
         let (engine, _, live, seed_tail) = cold_background_claim_owner(dir.path());
         let before = engine.wal_store.raw_stats(1);

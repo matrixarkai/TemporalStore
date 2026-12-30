@@ -2,7 +2,7 @@
 import asyncio
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 try:
     import temporalstore_sdk
@@ -45,6 +45,60 @@ class TableFeastClientTest(unittest.TestCase):
         with self.assertRaisesRegex(TemporalStoreCommandError, "read 0: shard offline"):
             _DirectHttpCommands._iter_decoded_projection(response.SerializeToString(), 1)
 
+    def test_bitmap_projection_preserves_empty_and_missing_cells(self):
+        from feast_temporalstore_command.client import TemporalStoreCommandError
+        from feast_temporalstore_command.table_client import _decode_bitmap_projection
+
+        pb = temporalstore_sdk.commands
+        if not hasattr(pb, "BitmapHashProjectionResponse"):
+            self.skipTest("bitmap projection requires the new command schema")
+        response = pb.BitmapHashProjectionResponse(status=pb.Status(ok=True))
+        row = response.rows.add(presence=b"\x05", values=[b"", b"\x00\xff"])
+        self.assertEqual(
+            _decode_bitmap_projection(response.SerializeToString(), 1, 3),
+            [[b"", None, b"\x00\xff"]],
+        )
+        for presence in (b"", b"\x01", b"\x81"):
+            with self.subTest(presence=presence):
+                row.presence = presence
+                with self.assertRaisesRegex(TemporalStoreCommandError, "invalid projection presence bitmap"):
+                    _decode_bitmap_projection(response.SerializeToString(), 1, 3)
+        row.presence = b"\x00"
+        del row.values[:]
+        response.errors.add(index=0, status=pb.Status(code="offline", message="shard offline"))
+        with self.assertRaisesRegex(TemporalStoreCommandError, "read 0: shard offline"):
+            _decode_bitmap_projection(response.SerializeToString(), 1, 3)
+
+    def test_direct_grpc_async_reuses_expanded_projection_when_bitmap_is_unimplemented(self):
+        import grpc
+        from feast_temporalstore_command.table_client import DirectGrpcFeastClient
+        from temporalstore_sdk.cache_wire import HashRead
+
+        pb = temporalstore_sdk.commands
+        commands = [HashRead("first", ("field",)), HashRead("second", ("field",))]
+        client = DirectGrpcFeastClient("localhost", 17202, 1, 4)
+        self.addCleanup(client.close)
+        sdk = client._table._client
+
+        class Unsupported(grpc.RpcError):
+            def code(self):
+                return grpc.StatusCode.UNIMPLEMENTED
+
+        response = pb.BatchExecuteResponse(status=pb.Status(ok=True))
+        for value in (b"", b"abc"):
+            response.responses.add(status=pb.Status(ok=True), values=[value], values_present=b"\x01")
+
+        with patch.object(sdk, "_bitmap_projection") as bitmap, patch.object(
+            type(sdk), "batch_project_wire_async", new_callable=AsyncMock, return_value=response,
+        ) as expanded:
+            bitmap.future.return_value.add_done_callback.side_effect = lambda callback: callback(None)
+            bitmap.future.return_value.result.side_effect = Unsupported()
+            for _ in range(2):
+                self.assertEqual(asyncio.run(client._table.batch_project_async(commands)), response.responses)
+            bitmap.future.assert_called_once()
+            self.assertEqual(expanded.await_count, 2)
+            self.assertIn("timeout_seconds", expanded.await_args_list[0].kwargs)
+
     def test_projection_streaming_uses_the_same_byte_limit_as_transport(self):
         self.client.max_batch_commands = 4
         keys = ["first", "clé", "third"]
@@ -84,6 +138,121 @@ class TableFeastClientTest(unittest.TestCase):
         write, conditional = rpc.batch_execute.call_args_list
         self.assertTrue(write.kwargs["acknowledge_only"])
         self.assertFalse(conditional.kwargs["acknowledge_only"])
+
+    def test_direct_grpc_conditional_writes_use_compact_counts(self):
+        from feast_temporalstore_command.table_client import DirectGrpcFeastClient
+
+        pb = temporalstore_sdk.commands
+        requests = []
+
+        class CompactClient:
+            def compact_timestamp_write(self, request):
+                requests.append(request)
+                return pb.BatchConditionalOutcome(status=pb.Status(ok=True), applied=1, skipped=1)
+
+            def close(self):
+                pass
+
+        with patch("feast_temporalstore_command.table_client.CommandClient", return_value=CompactClient()):
+            client = DirectGrpcFeastClient("localhost", 17202, 7, 4)
+            self.addCleanup(client.close)
+            self.assertEqual(client.batch_hash_timestamp_set(
+                ["value"], "_ts", [("a", 2, 3, [b"x"]), ("b", 5, 7, [b"y"])], ttl_ms=9,
+            ), (1, 1))
+        request, = requests
+        self.assertEqual((request.shard_id, request.timestamp_field, request.ttl_ms), (7, "_ts", 9))
+        self.assertEqual(list(request.fields), ["value"])
+        self.assertEqual([(row.key, row.timestamp_seconds, row.timestamp_nanos, list(row.values))
+                          for row in request.rows], [("a", 2, 3, [b"x"]), ("b", 5, 7, [b"y"])])
+
+    def test_direct_grpc_wide_conditional_write_uses_one_compact_call_before_fallback(self):
+        from google.protobuf.timestamp_pb2 import Timestamp
+        from google.protobuf.wrappers_pb2 import BytesValue
+        from feast_temporalstore_command.table_client import DirectGrpcFeastClient
+
+        pb = temporalstore_sdk.commands
+        stamp = Timestamp(seconds=-4, nanos=20)
+        value = BytesValue(value=b"x" * (1024 * 1024))
+        fields = ["_ts", "value"]
+        expected = pb.HashBatchTimestampRequest(
+            shard_id=7, fields=fields, timestamp_field="_ts", ttl_ms=0,
+            rows=[pb.HashBatchTimestampRow(key="driver", timestamp_seconds=-4, timestamp_nanos=20,
+                                           values=[stamp.SerializeToString(), value.SerializeToString()])],
+        )
+        for compact_supported in (True, False):
+            class CompactClient:
+                def compact_timestamp_write_wire(self, body):
+                    self.calls.append("wire")
+                    self.test.assertEqual(body, expected.SerializeToString())
+                    if compact_supported:
+                        return pb.BatchConditionalOutcome(status=pb.Status(ok=True), skipped=1)
+                    return None
+
+                def compact_timestamp_write(self, request):
+                    self.test.fail("typed compact RPC repeated a known refusal")
+
+                def batch_execute(self, shard_id, commands, *, acknowledge_only):
+                    self.calls.append("fallback")
+                    self.test.assertEqual(shard_id, 7)
+                    self.test.assertFalse(acknowledge_only)
+                    self.test.assertEqual(len(commands), 1)
+                    self.test.assertEqual(commands[0].row, expected.rows[0])
+                    return pb.BatchExecuteResponse(status=pb.Status(ok=True), responses=[
+                        pb.CommandResponse(status=pb.Status(ok=True), integer=1),
+                    ])
+
+                def close(self):
+                    pass
+
+            rpc = CompactClient()
+            rpc.calls = []
+            rpc.test = self
+            with self.subTest(compact_supported=compact_supported), patch(
+                "feast_temporalstore_command.table_client.CommandClient", return_value=rpc,
+            ):
+                client = DirectGrpcFeastClient("localhost", 17202, 7, 4)
+                self.addCleanup(client.close)
+                self.assertEqual(client.write_latest_projection(
+                    fields, {"driver": stamp}, {"driver": {"value": value}}, conditional=True, ttl_ms=0,
+                ), int(compact_supported))
+            self.assertEqual(rpc.calls, ["wire"] if compact_supported else ["wire", "fallback"])
+
+    def test_direct_grpc_wide_unconditional_write_preserves_acknowledgement_and_fallback(self):
+        from google.protobuf.timestamp_pb2 import Timestamp
+        from google.protobuf.wrappers_pb2 import BytesValue
+        from feast_temporalstore_command.table_client import DirectGrpcFeastClient
+
+        pb = temporalstore_sdk.commands
+        stamp = Timestamp(seconds=4)
+        value = BytesValue(value=b"x" * (1024 * 1024))
+        fields = ["_ts", "value"]
+        row = pb.HashBatchSetRow(key="driver", values=[stamp.SerializeToString(), value.SerializeToString()])
+        expected = pb.SharedHashBatchSetRequest(
+            shard_id=7, fields=fields, rows=[row], ttl_ms=0, acknowledge_only=True,
+        )
+        acknowledged = pb.BatchExecuteResponse(status=pb.Status(ok=True), acknowledged_count=1)
+
+        class CompactClient:
+            shared_hash_write_wire = Mock(side_effect=[acknowledged, None])
+            batch_execute = Mock(return_value=acknowledged)
+            close = Mock()
+
+        rpc = CompactClient()
+        with patch("feast_temporalstore_command.table_client.CommandClient", return_value=rpc):
+            client = DirectGrpcFeastClient("localhost", 17202, 7, 4)
+            self.addCleanup(client.close)
+            for _ in range(2):
+                self.assertEqual(client.write_latest_projection(
+                    fields, {"driver": stamp}, {"driver": {"value": value}}, conditional=False, ttl_ms=0,
+                ), 0)
+        self.assertEqual([call.args for call in rpc.shared_hash_write_wire.call_args_list],
+                         [(expected.SerializeToString(),)] * 2)
+        rpc.batch_execute.assert_called_once()
+        shard, commands = rpc.batch_execute.call_args.args
+        self.assertEqual(shard, 7)
+        self.assertTrue(rpc.batch_execute.call_args.kwargs["acknowledge_only"])
+        self.assertEqual(commands[0].WhichOneof("kind"), "hash_multi_set_with_ttl")
+        self.assertEqual([item.value for item in commands[0].hash_multi_set_with_ttl.entries], list(row.values))
 
     def test_direct_http_uses_the_binary_batch_endpoint_for_reads_and_vectors(self):
         from feast_temporalstore_command.table_client import DirectHttpFeastClient
@@ -169,6 +338,59 @@ class TableFeastClientTest(unittest.TestCase):
             "/batch_hash_timestamp_set_protobuf",
         ])
         self.assertEqual(calls[0][1], calls[1][1])
+
+    def test_http_wide_latest_writes_match_generated_protobuf(self):
+        from google.protobuf.timestamp_pb2 import Timestamp
+        from google.protobuf.wrappers_pb2 import BytesValue
+        from feast_temporalstore_command import _wire
+        from feast_temporalstore_command.client import TemporalStoreCommandError
+        from feast_temporalstore_command.table_client import DirectHttpFeastClient
+
+        pb = temporalstore_sdk.commands
+        client = DirectHttpFeastClient("localhost", 17102, 7, 4)
+        self.addCleanup(client.close)
+        timestamp = Timestamp(seconds=-4, nanos=20)
+        value = BytesValue(value=b"x" * (1024 * 1024))
+        fields = ["_ts", "value"]
+        rows = {"driver": {"value": value}}
+        encoded = [timestamp.SerializeToString(), value.SerializeToString()]
+        for conditional in (False, True):
+            if conditional:
+                paths = ["/batch_hash_timestamp_set_interleaved_protobuf", "/batch_hash_timestamp_set_protobuf"]
+                encoder = "encode_timestamp_rows_request"
+                response = pb.BatchConditionalOutcome(status=pb.Status(ok=True), applied=1)
+                expected = pb.HashBatchTimestampRequest(
+                    shard_id=7, fields=fields, timestamp_field="_ts", ttl_ms=0,
+                    rows=[pb.HashBatchTimestampRow(key="driver", timestamp_seconds=-4,
+                                                  timestamp_nanos=20, values=encoded)],
+                )
+            else:
+                paths = ["/batch_hash_multi_set_protobuf"]
+                encoder = "encode_set_rows_request"
+                response = pb.BatchWriteOutcome(status=pb.Status(ok=True), applied=1)
+                expected = pb.HashBatchSetRequest(
+                    shard_id=7, fields=fields, ttl_ms=0,
+                    rows=[pb.HashBatchSetRow(key="driver", values=encoded)],
+                )
+            posted = []
+
+            def reply(path, body, content_type):
+                posted.append((path, len(body), b"".join(body), content_type))
+                if path == "/batch_hash_timestamp_set_interleaved_protobuf":
+                    raise TemporalStoreCommandError("http_404", "older node")
+                return response.SerializeToString()
+
+            with self.subTest(conditional=conditional), patch.object(
+                _wire, encoder, wraps=getattr(_wire, encoder),
+            ) as encode, patch.object(
+                client._table, "_request_encoded", side_effect=reply,
+            ):
+                self.assertEqual(client.write_latest_projection(
+                    fields, {"driver": timestamp}, rows, conditional=conditional, ttl_ms=0, interleaved=True,
+                ), 0)
+                encode.assert_called_once()
+                wire = expected.SerializeToString()
+                self.assertEqual(posted, [(path, len(wire), wire, "application/x-protobuf") for path in paths])
 
     def test_client_selects_transport_and_respects_explicit_ports(self):
         from feast_temporalstore_command.online_store import (
@@ -504,6 +726,62 @@ class TableFeastClientTest(unittest.TestCase):
             rpc.execute.return_value = pb.ExecuteResponse(status=pb.Status(code="unavailable", message="offline"))
             with self.assertRaisesRegex(TemporalStoreCommandError, "offline"):
                 client.batch_feature_aggregate_windows(windows)
+
+    def test_grpc_aggregate_shares_a_key_and_preserves_empty_count(self):
+        from feast_temporalstore_command.table_client import DirectGrpcFeastClient
+
+        pb = temporalstore_sdk.commands
+        with patch("feast_temporalstore_command.table_client.CommandClient") as connect:
+            rpc = connect.return_value
+            client = DirectGrpcFeastClient("localhost", 17202, 7, 4)
+            self.addCleanup(client.close)
+            rpc.shared_feature_aggregate.return_value = pb.BatchExecuteResponse(
+                status=pb.Status(ok=True),
+                responses=[
+                    pb.CommandResponse(status=pb.Status(ok=True), integer=-8),
+                    pb.CommandResponse(status=pb.Status(ok=True), integer=0),
+                ],
+            )
+            windows = [
+                ("series", "feature_proto_agg_query", 1000, 2000, "sum", None),
+                ("series", "feature_proto_agg_query", 1001, 2000, "sum", 0),
+            ]
+            self.assertEqual(client.batch_feature_aggregate_windows(windows), [-8, 0])
+            request, = rpc.shared_feature_aggregate.call_args.args
+            self.assertEqual((request.shard_id, request.aggregator, request.windows.key), (7, "sum", "series"))
+            self.assertTrue(request.protobuf_values)
+            self.assertFalse(request.windows.windows[0].HasField("count"))
+            self.assertTrue(request.windows.windows[1].HasField("count"))
+            self.assertEqual(request.windows.windows[1].count, 0)
+            rpc.batch_execute.assert_not_called()
+
+    def test_http_aggregate_shares_a_window_and_falls_back_once(self):
+        from feast_temporalstore_command.client import TemporalStoreCommandError
+        from feast_temporalstore_command.table_client import DirectHttpFeastClient
+
+        pb = temporalstore_sdk.commands
+        client = DirectHttpFeastClient("localhost", 17102, 7, 4)
+        self.addCleanup(client.close)
+        raw = pb.BatchExecuteResponse(
+            status=pb.Status(ok=True),
+            responses=[
+                pb.CommandResponse(status=pb.Status(ok=True), integer=4),
+                pb.CommandResponse(status=pb.Status(ok=True), integer=2),
+            ],
+        ).SerializeToString()
+        windows = [(key, "feature_agg_query", 1000, 2000, "count", 0) for key in ("a", "b")]
+        with patch.object(client._table, "_request_read_encoded", side_effect=TemporalStoreCommandError(
+            "http_404", "old datanode",
+        )) as projected, patch.object(client._table, "_request_encoded", return_value=raw) as legacy:
+            self.assertEqual(client.batch_feature_aggregate_windows(windows), [4, 2])
+            self.assertEqual(client.batch_feature_aggregate_windows(windows), [4, 2])
+        projected.assert_called_once()
+        path, wire, _ = projected.call_args.args
+        self.assertEqual(path, "/batch_feature_aggregate_protobuf")
+        request = pb.SharedFeatureAggregateRequest.FromString(wire)
+        self.assertEqual(list(request.keys.keys), ["a", "b"])
+        self.assertTrue(request.keys.window.HasField("count"))
+        self.assertEqual(legacy.call_count, 2)
 
     def test_aggregate_preserves_negative_values_and_response_kind(self):
         pb = temporalstore_sdk.commands

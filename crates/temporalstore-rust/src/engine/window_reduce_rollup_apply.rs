@@ -107,6 +107,7 @@ pub(super) fn plan_window_reduce_rollup(
     block_store: &BlockStore,
     shard_id: ShardId,
     series: Option<&impl TimestampedSeries>,
+    tails: Option<&super::sample_tail::SampleTails>,
     key: &str,
     routing_bucket: u32,
     spec: &RollupSpec,
@@ -202,6 +203,7 @@ pub(super) fn plan_window_reduce_rollup(
         identity(),
         routing,
         &mut block_keys,
+        tails,
         |bytes| split_value(bytes).map(|(header, _)| header),
     )
     .ok_or_else(|| Status::error("data_loss", format!("{key}: the sample stored at {newest_ms} cannot be read")))?
@@ -220,6 +222,7 @@ pub(super) fn plan_window_reduce_rollup(
             identity(),
             routing,
             &mut block_keys,
+            tails,
             |bytes| -> Result<(FlatCells, Vec<u8>), String> {
                 let (own, packed) = split_value(bytes)?;
                 if own != header {
