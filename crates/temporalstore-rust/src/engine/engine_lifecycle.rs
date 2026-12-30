@@ -96,10 +96,17 @@ fn note_replayed_owner_claims<'a>(
     range: (u32, u32),
     unknown: &std::collections::BTreeSet<u32>,
     sequence: u64,
+    pages_already_marked: bool,
 ) {
     for key in keys {
         let id = block_routing_bucket(key, range.0, range.1);
-        super::storage_bucket_internals::mark_object_dirty_at_bucket(shard, key, id);
+        if pages_already_marked {
+            // Installing a set member already marked its page. Record the owner
+            // claim without propagating it back onto checkpointed siblings.
+            super::storage_bucket_internals::mark_replayed_page_owner(shard, key, id);
+        } else {
+            super::storage_bucket_internals::mark_object_dirty_at_bucket(shard, key, id);
+        }
         if let Some(mut bucket) = shard.bucket_index.bucket_map.get_mut(&id) {
             if bucket.first_dirty_wal_sequence == 0 && !unknown.contains(&id) {
                 bucket.first_dirty_wal_sequence = sequence;
@@ -4318,7 +4325,11 @@ impl TemporalEngine {
                     self.shards.with_state_mut(shard_id, |state| {
                         let shard = state.ok_or_else(|| Status::error(
                             "shard_not_loaded", "replaying shard disappeared before debt publication"))?;
-                        note_replayed_owner_claims(shard, keys.iter().map(String::as_str), replay_range, &unknown, record.sequence);
+                        let set_additions = record.outcomes.iter().all(|item| item.kind == "set" && !item.deleted);
+                        note_replayed_owner_claims(
+                            shard, keys.iter().map(String::as_str), replay_range,
+                            &unknown, record.sequence, set_additions,
+                        );
                         Ok::<(), Status>(())
                     })?;
                     self.replay_installs.fetch_add(
@@ -4390,7 +4401,7 @@ impl TemporalEngine {
                 self.shards.with_state_mut(shard_id, |state| {
                     let shard = state.ok_or_else(|| Status::error(
                         "shard_not_loaded", "replaying shard disappeared before debt publication"))?;
-                    note_replayed_owner_claims(shard, keys.iter().map(String::as_str), replay_range, &unknown, record.sequence);
+                    note_replayed_owner_claims(shard, keys.iter().map(String::as_str), replay_range, &unknown, record.sequence, false);
                     Ok::<(), Status>(())
                 })?;
                 replayed_through = record.sequence;
