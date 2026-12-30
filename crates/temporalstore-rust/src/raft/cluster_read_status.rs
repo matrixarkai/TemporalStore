@@ -844,6 +844,25 @@ impl RaftClusterInner {
         }) {
             return true;
         }
+        if node_id == self.leader_id {
+            if let Some(window) = self.read_contact_window {
+                let now = std::time::Instant::now();
+                let quorum = |voters: &[RaftNodeId]| {
+                    voters.iter().filter(|&&id| {
+                        id == node_id || self.read_contacts.get(&id).is_some_and(|&(term, sent)| {
+                            term == node.current_term && now.duration_since(sent) < window
+                        })
+                    }).count() >= majority(voters.len())
+                };
+                let confirmed = match &self.joint_membership {
+                    Some(joint) => quorum(&joint.old_voters) && quorum(&joint.new_voters),
+                    None => quorum(&self.voting_node_ids()),
+                };
+                if !confirmed {
+                    return true;
+                }
+            }
+        }
         if node.log.last().is_none_or(|last| last.index <= node.commit_index) {
             return false;
         }

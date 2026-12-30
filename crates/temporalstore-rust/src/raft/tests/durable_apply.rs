@@ -551,3 +551,27 @@ fn higher_vote_term_fences_shadow_leader_until_fresh_append() {
     assert!(cluster.read_from_replica(2, get()).is_ok());
     assert!(cluster.read_batch_from_replica(2, vec![get()]).is_ok());
 }
+
+#[test]
+fn leader_read_needs_recent_same_term_contact_with_a_majority() {
+    let cluster = RaftCluster::new_single_shard(SHARD, [1, 2, 3]);
+    cluster.set_local_node_id(1);
+    let window = std::time::Duration::from_secs(30);
+    let term = {
+        let mut inner = cluster.inner.write().unwrap();
+        inner.read_contact_window = Some(window);
+        inner.nodes[&1].current_term
+    };
+    let get = || Command::StringGet { key: "isolated".into() };
+    for (reply_term, age) in [(term + 1, 0), (term, 31)] {
+        let sent = std::time::Instant::now() - std::time::Duration::from_secs(age);
+        cluster.inner.write().unwrap().read_contacts.insert(2, (reply_term, sent));
+        assert!(matches!(cluster.read_index(1), Err(RaftError::LeaderUnavailable)));
+        assert!(cluster.read_from_replica(1, get()).is_err());
+        assert!(cluster.read_batch_from_replica(1, vec![get()]).is_err());
+    }
+    cluster.inner.write().unwrap().read_contacts.insert(3, (term, std::time::Instant::now()));
+    assert!(cluster.read_index(1).is_ok());
+    assert!(cluster.read_from_replica(1, get()).is_ok());
+    assert!(cluster.read_batch_from_replica(1, vec![get()]).is_ok());
+}
