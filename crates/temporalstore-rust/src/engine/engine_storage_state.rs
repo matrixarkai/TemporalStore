@@ -2113,20 +2113,76 @@ impl<'a> BlockKeysByPosition<'a> {
         Z: super::recorded_map::RecordedKind,
         L: super::recorded_map::RecordedKind,
     {
+        Self::from_homes_for_keys_impl::<true, _, _, _, _>(objects, lookup, hashes, sets, zsets, lists, keys, None)
+    }
+
+    pub(super) fn from_homes_for_record_keys<'k, H, S, Z, L>(
+        objects: &'a BTreeMap<
+            super::storage_bucket_internals::StoredModelKind,
+            ObjectRows,
+        >,
+        lookup: &'a ObjectBlockLookup,
+        hashes: &'a super::recorded_map::RecordedMap<H>,
+        sets: &'a super::recorded_map::RecordedMap<S>,
+        zsets: &'a super::recorded_map::RecordedMap<Z>,
+        lists: &'a super::recorded_map::RecordedMap<L>,
+        keys: impl Iterator<Item = &'k str> + Clone,
+        filed_hint: Option<u32>,
+    ) -> Self
+    where
+        H: super::recorded_map::RecordedKind,
+        S: super::recorded_map::RecordedKind,
+        Z: super::recorded_map::RecordedKind,
+        L: super::recorded_map::RecordedKind,
+    {
+        Self::from_homes_for_keys_impl::<false, _, _, _, _>(objects, lookup, hashes, sets, zsets, lists, keys, filed_hint)
+    }
+
+    fn from_homes_for_keys_impl<'k, const WITH_HANDLES: bool, H, S, Z, L>(
+        objects: &'a BTreeMap<
+            super::storage_bucket_internals::StoredModelKind,
+            ObjectRows,
+        >,
+        lookup: &'a ObjectBlockLookup,
+        hashes: &'a super::recorded_map::RecordedMap<H>,
+        sets: &'a super::recorded_map::RecordedMap<S>,
+        zsets: &'a super::recorded_map::RecordedMap<Z>,
+        lists: &'a super::recorded_map::RecordedMap<L>,
+        keys: impl Iterator<Item = &'k str> + Clone,
+        filed_hint: Option<u32>,
+    ) -> Self
+    where
+        H: super::recorded_map::RecordedKind,
+        S: super::recorded_map::RecordedKind,
+        Z: super::recorded_map::RecordedKind,
+        L: super::recorded_map::RecordedKind,
+    {
         // Each caller borrows the keys. Replay the iterator for the second pass.
-        let mut inversion = Self::from_parts_for_keys(objects, lookup, keys.clone());
+        let mut inversion = if WITH_HANDLES {
+            Self::from_parts_for_keys(objects, lookup, keys.clone())
+        } else {
+            KEYED_INVERSIONS.with(|cell| cell.set(cell.get().saturating_add(1)));
+            Self::from_parts_for_keys_impl::<false>(objects, lookup, keys.clone(), filed_hint)
+        };
+        let mut file = |kind, object_key, refs| {
+            if WITH_HANDLES {
+                inversion.file_identity(kind, object_key, refs);
+            } else {
+                inversion.file_identity_by_position(kind, object_key, refs);
+            }
+        };
         for key in keys {
             if let Some((object_key, refs)) = hashes.refs_with_key(key) {
-                inversion.file_identity(H::KIND, object_key, refs);
+                file(H::KIND, object_key, refs);
             }
             if let Some((object_key, refs)) = sets.refs_with_key(key) {
-                inversion.file_identity(S::KIND, object_key, refs);
+                file(S::KIND, object_key, refs);
             }
             if let Some((object_key, refs)) = zsets.refs_with_key(key) {
-                inversion.file_identity(Z::KIND, object_key, refs);
+                file(Z::KIND, object_key, refs);
             }
             if let Some((object_key, refs)) = lists.refs_with_key(key) {
-                inversion.file_identity(L::KIND, object_key, refs);
+                file(L::KIND, object_key, refs);
             }
         }
         inversion
@@ -2566,7 +2622,7 @@ impl<'a> BlockKeysByPosition<'a> {
         keys: impl IntoIterator<Item = &'k str>,
     ) -> Self {
         KEYED_INVERSIONS.with(|cell| cell.set(cell.get().saturating_add(1)));
-        Self::from_parts_for_keys_impl::<true>(objects, lookup, keys)
+        Self::from_parts_for_keys_impl::<true>(objects, lookup, keys, None)
     }
 
     /// TTL recomputation only needs identities for expiring keys and uses filed positions.
@@ -2580,7 +2636,7 @@ impl<'a> BlockKeysByPosition<'a> {
     ) -> Self {
         #[cfg(test)]
         BLOCK_IDENTITY_BUILDS.with(|count| count.set(count.get() + 1));
-        Self::from_parts_for_keys_impl::<false>(objects, lookup, keys)
+        Self::from_parts_for_keys_impl::<false>(objects, lookup, keys, None)
     }
 
     fn from_parts_for_keys_impl<'k, const WITH_HANDLES: bool>(
@@ -2590,6 +2646,7 @@ impl<'a> BlockKeysByPosition<'a> {
         >,
         lookup: &'a ObjectBlockLookup,
         keys: impl IntoIterator<Item = &'k str>,
+        filed_hint: Option<u32>,
     ) -> Self {
         let mut by_position = std::collections::HashMap::new();
         let mut by_handle = std::collections::HashMap::new();
@@ -2611,7 +2668,11 @@ impl<'a> BlockKeysByPosition<'a> {
         for key in keys {
             // THE SLOT HOME FIRST, then the lookup, as in the whole-shard walk.
             for (kind, table) in objects {
-                if let Some((object_key, slot)) = table.get_key_value(key) {
+                let row = match filed_hint {
+                    Some(bucket) => table.get_key_value_with_filed_hint(key, bucket),
+                    None => table.get_key_value(key),
+                };
+                if let Some((object_key, slot)) = row {
                     if let Some(refs) = slot.refs() {
                         file(kind.as_str(), object_key, refs);
                     }
