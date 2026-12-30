@@ -92,12 +92,13 @@ def run_monitored(argv, *, cwd, env, stdout, stderr):
 def validate(directory, args, offset):
     summary = json.loads((directory / "summary.json").read_text())
     check = (
-        summary["shards"] == 2
+        summary["shards"] == args.shards
+        and summary["raft_node_processes"] == 3 * args.shards
         and summary["restarted"]
         and summary["replication_factor"] == 3
         and summary["workload"] == ("temporal_aggregate_cpp" if args.oracle_dir else "window_rank")
         and summary["key_offset"] == offset
-        and summary["applied_by_shard"] == [True, True]
+        and summary["applied_by_shard"] == [True] * args.shards
         and summary["threads_per_shard"] == args.workers
     )
     if not check:
@@ -106,8 +107,9 @@ def validate(directory, args, offset):
     for phase in ("write_phase", "read_phase"):
         row = summary[phase]
         if (
-            row["successful_ops"] != 2 * args.workers * args.per_worker
+            row["successful_ops"] != args.shards * args.workers * args.per_worker
             or row["failed_ops"]
+            or len(row["max_gap_us_by_shard"]) != args.shards
             or row["target_qps"] != args.qps
         ):
             raise ValueError((phase, row))
@@ -118,7 +120,7 @@ def validate(directory, args, offset):
             meets_rate=row["ops_per_sec"] >= args.qps,
             progress_ok=max(row["max_gap_us_by_shard"]) <= 1000000,
         )
-    for shard in range(2):
+    for shard in range(args.shards):
         for worker in range(args.workers):
             f = directory / "window-raft" / f"ack-{shard}-{worker}.le64"
             data = f.read_bytes()
@@ -137,6 +139,7 @@ def main():
     parser.add_argument(
         "--binary", type=Path, default=Path("target/release/window_raft_scale")
     )
+    parser.add_argument("--shards", type=int, default=2)
     parser.add_argument("--workers", type=int, default=20, help="Client workers per shard")
     parser.add_argument("--segments", type=int, default=20)
     parser.add_argument("--per-worker", type=int, default=6250)
@@ -147,9 +150,11 @@ def main():
                         help="gzip validated segment WALs. Decompress before replay.")
     parser.add_argument("--oracle-dir", type=Path, help="One verified 4096-row C++ fixture per segment")
     args = parser.parse_args()
+    if args.shards < 1 or args.base_port < 1 or args.base_port + 10 * args.shards + 3 > 65535:
+        parser.error("invalid shard count or port range")
     if not 1 <= args.workers <= 65536:
         parser.error("worker ID must fit the 16-bit ledger field")
-    writes = 2 * args.workers * args.per_worker
+    writes = args.shards * args.workers * args.per_worker
     fixtures = {}
     if args.oracle_dir:
         if args.offset % 4 or args.per_worker % 4 or writes > 4 * 4096:
@@ -188,7 +193,7 @@ def main():
             # Allow 1 GiB transient space above a 4 GiB floor, rechecked each segment.
             stats["disk"] < (5 if args.compress_wal and writes <= 100000 else 10) * GIB
             or stats["MemAvailable"] + stats["SwapFree"]
-            < 2 * GIB + writes * 20 * 1024 + max(0, args.workers - 20) * 4 * 1024**2
+            < 2 * GIB + writes * 20 * 1024 + max(0, args.shards - 2) * 192 * 1024**2 + max(0, args.workers * args.shards - 40) * 2 * 1024**2
         ):
             raise RuntimeError(("capacity below reserve before launch", stats))
         for name, expected in pins.items():
@@ -209,7 +214,7 @@ def main():
                 [
                     binary,
                     "--shards",
-                    "2",
+                    str(args.shards),
                     "--threads-per-shard",
                     str(args.workers),
                     "--ops-per-thread",
