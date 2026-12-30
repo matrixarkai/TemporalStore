@@ -2150,7 +2150,7 @@ impl TemporalEngine {
     pub(crate) fn purge_with_index_commit(
         &self,
         request: &StorageLifecycleRequest,
-        mut proof: Option<&mut Option<crate::index_log::PageIndexCommit>>,
+        mut proof: Option<&mut Option<crate::index_log::BlockIndexCommit>>,
     ) -> Result<crate::block_store::BlockStorePurgeDelayedDestroyReport, Status> {
         if let Some(slot) = proof.as_deref_mut() { *slot = None; }
         if !request.purge_delayed_destroy {
