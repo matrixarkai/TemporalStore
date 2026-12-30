@@ -1539,6 +1539,7 @@ impl TemporalEngine {
         };
         // Preserve the writer's proof so maintenance does not file its fields twice.
         shard.feature_max_age_ms = config.feature_max_age_ms();
+        let aggregate_query = matches!(&execution_command, Command::TemporalAggregateQuery { .. });
         let (outcome, hash_index_filed) = match execution_command {
             Command::HashMultiSet { key, entries } => {
                 shard.control_coalesce_persist = config.control_coalesce_persist_enabled();
@@ -1580,6 +1581,12 @@ impl TemporalEngine {
                 None,
             ),
         };
+        if aggregate_query && matches!(outcome.response, CommandResponse::Empty) {
+            return Err(ExecuteResponse {
+                status: Status::error("out_of_range", "aggregate value overflow"),
+                response: CommandResponse::Empty,
+            });
+        }
         // LRU recency: record that this command touched its
         // bucket(s), read or write, so eviction can prefer least-recently-used buckets.
         {
@@ -2339,7 +2346,7 @@ impl TemporalEngine {
                             .map(|series| {
                                 series
                                     .range_prefix(
-                                        timestamp_range_bounds(*start_ms, *end_ms),
+                                        feature_query_bounds(*start_ms, *end_ms),
                                         count.unwrap_or(bound),
                                     )
                                     .map(|(instant, address)| (instant, address.clone()))
@@ -2375,7 +2382,7 @@ impl TemporalEngine {
                             .map(|series| {
                                 series
                                     .range_prefix(
-                                        timestamp_range_bounds(*start_ms, *end_ms),
+                                        feature_query_bounds(*start_ms, *end_ms),
                                         count.unwrap_or(bound).min(bound),
                                     )
                                     .map(|(instant, address)| (instant, address.clone()))
@@ -2881,13 +2888,8 @@ impl TemporalEngine {
                                     value: value.to_vec(),
                                 }),
                                 Some(filters) => {
-                                    let row = crate::engine::decode_or_count_sequence_row(
-                                        instant, value,
-                                    )?;
-                                    filters
-                                        .iter()
-                                        .all(|filter| sequence_filter_matches(&row, filter))
-                                        .then(|| FeaturePoint {
+                                    feature_matches(instant, value, filters)
+    .then(|| FeaturePoint {
                                             timestamp_ms: instant,
                                             value: value.to_vec(),
                                         })
@@ -4120,6 +4122,74 @@ impl TemporalEngine {
         })
     }
 
+}
+
+// The embedded Rust API historically includes both endpoints. Serving binaries
+// select the C++ FeatureOrSet::Query convention before starting any worker.
+// This setting must never affect ranked windows, sequences or other commands.
+// Proto3 omits zero-valued scalars. The strict sequence decoder deliberately
+// requires all four fields, so it cannot implement C++ FeaturePoint filters.
+#[derive(Clone, PartialEq, prost::Message)]
+struct FilterPoint {
+    #[prost(uint64, tag = "1")]
+    gid: u64,
+    #[prost(uint32, tag = "2")]
+    action_type: u32,
+    #[prost(uint32, tag = "3")]
+    duration: u32,
+    #[prost(uint64, tag = "4")]
+    author_id: u64,
+}
+
+fn feature_matches(instant: u64, value: &[u8], filters: &[crate::types::FeatureFilter]) -> bool {
+    use prost::Message as _;
+    if FEATURE_QUERY_EXCLUSIVE_END.get().is_none() {
+        return decode_or_count_sequence_row(instant, value)
+            .is_some_and(|row| filters.iter().all(|f| sequence_filter_matches(&row, f)));
+    }
+    if filters.is_empty() {
+        return true;
+    }
+    let Ok(row) = FilterPoint::decode(value) else {
+        return false;
+    };
+    // C++ ParseFilter stores one predicate per field. Walk backwards to
+    // implement last assignment wins without allocating a map for each row.
+    let mut seen = 0u8;
+    for f in filters.iter().rev() {
+        let (bit, lhs) = match f.field.as_str() {
+            "gid" => (1, row.gid),
+            "action_type" => (2, u64::from(row.action_type)),
+            "duration" => (4, u64::from(row.duration)),
+            "author_id" => (8, row.author_id),
+            _ => return false,
+        };
+        if seen & bit == 0 && !filter_op_holds(&f.op, lhs, f.value) {
+            return false;
+        }
+        seen |= bit;
+    }
+    true
+}
+
+static FEATURE_QUERY_EXCLUSIVE_END: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Configure plain and filtered feature reads once, before starting the server.
+pub fn configure_feature_query_end(exclusive: bool) {
+    FEATURE_QUERY_EXCLUSIVE_END.set(exclusive)
+        .expect("feature range convention already configured");
+}
+
+fn feature_query_bounds(
+    start: u64,
+    end: u64,
+) -> (std::ops::Bound<u64>, std::ops::Bound<u64>) {
+    if FEATURE_QUERY_EXCLUSIVE_END.get().copied().unwrap_or(false) {
+        // Clamp reversed bounds to an empty range, including when end is zero.
+        (std::ops::Bound::Included(start.min(end)), std::ops::Bound::Excluded(end))
+    } else {
+        timestamp_range_bounds(start, end)
+    }
 }
 
 /// Inclusive `[start, end]` timestamp bounds for `BTreeMap::range` that yield an EMPTY range

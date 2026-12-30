@@ -803,7 +803,16 @@ impl ProductionRaftRuntime {
                     cluster.advance_time_ms(elapsed_ms);
                 }
 
-                if cluster.is_local_leader(local_node_id) {
+                // The follower election tick can exceed the entire check-quorum
+                // window. A leader must wake for heartbeats even in that case.
+                // Keep follower silence counting on its configured cadence.
+                let is_leader = cluster.is_local_leader(local_node_id);
+                let timer_sleep = if is_leader {
+                    election_tick.min(heartbeat_interval)
+                } else {
+                    election_tick
+                };
+                if is_leader {
                     silent_ticks = 0;
                     last_contact_epoch = cluster.leader_contact_epoch();
                     if force_heartbeat || last_heartbeat.elapsed() >= heartbeat_interval {
@@ -845,7 +854,7 @@ impl ProductionRaftRuntime {
                             }
                             last_heartbeat = InstantCompat::now();
                             let _ = cluster.tick_election();
-                            thread::sleep(election_tick);
+                            thread::sleep(timer_sleep);
                             continue;
                         }
                         let transport = RaftRpcRuntime::with_auth_token(
@@ -978,7 +987,7 @@ impl ProductionRaftRuntime {
                         };
                         if !could_win {
                             let _ = cluster.tick_election();
-                            thread::sleep(election_tick);
+                            thread::sleep(timer_sleep);
                             continue;
                         }
                         if let Ok(template) = cluster.prepare_campaign(local_node_id) {
@@ -1049,7 +1058,7 @@ impl ProductionRaftRuntime {
                     }
                 }
                 let _ = cluster.tick_election();
-                thread::sleep(election_tick);
+                thread::sleep(timer_sleep);
             }
         });
         ProductionRaftTimerHandle { stop, handle }

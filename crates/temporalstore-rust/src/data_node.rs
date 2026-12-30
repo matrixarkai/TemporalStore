@@ -2382,6 +2382,12 @@ impl ShardLeadership {
 pub trait ShardLeadershipSource: std::fmt::Debug + Send + Sync {
     fn shard_leadership(&self, shard_id: ShardId) -> ShardLeadership;
 
+    /// A consensus-backed server routes foreground tasks to its real replica.
+    /// Return None only for a source that does not own command execution.
+    fn execute_consensus(&self, _shard_id: ShardId, _command: &Command) -> Option<ExecuteResponse> {
+        None
+    }
+
     fn shard_storage_engine(&self, _shard_id: ShardId) -> Option<TemporalEngine> {
         None
     }
@@ -2417,6 +2423,11 @@ fn execute_mirrored(
     request: ExecuteRequest,
     sink: Option<&Arc<dyn SharedWalSink>>,
 ) -> ExecuteResponse {
+    if let Some(response) = inner.shard_leadership.get()
+        .and_then(|source| source.execute_consensus(request.shard_id, &request.command))
+    {
+        return response;
+    }
     let Some(sink) = sink else {
         return inner.engine.execute(request);
     };
@@ -2436,6 +2447,18 @@ fn execute_checked_mirrored(
     inner: &DataNodeRuntimeInner,
     request: CheckedExecuteRequest,
 ) -> CheckedExecuteResponse {
+    if let Some(source) = inner.shard_leadership.get() {
+        // Both the worker and the synchronous caller hold the generation guard.
+        if let Err(status) = inner.engine.validate_load_version(request.shard_id, request.load_version) {
+            return CheckedExecuteResponse {
+                status: status.clone(),
+                response: ExecuteResponse { status, response: CommandResponse::Empty },
+            };
+        }
+        if let Some(response) = source.execute_consensus(request.shard_id, &request.command) {
+            return CheckedExecuteResponse { status: response.status.clone(), response };
+        }
+    }
     let Some(sink) = inner.shared_wal_sink.get() else {
         return inner.engine.execute_checked(request);
     };
@@ -3310,7 +3333,7 @@ impl DataNodeRuntime {
             };
         }
         let shared_wal_sink = self.inner.shared_wal_sink.get();
-        if shared_wal_sink.is_none() {
+        if shared_wal_sink.is_none() && self.inner.shard_leadership.get().is_none() {
             // A successful write takes no data-node lock of its own: the engine already files
             // the written routing bucket in its claim-ordered dirty set, and that is the only
             // dirty state a dump consults.

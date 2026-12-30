@@ -38,7 +38,7 @@ use temporalstore_rust::meta::{
     ShardLoad, ShardSnapshotRef, TableTopologyResponse,
 };
 use temporalstore_rust::raft::{
-    DataRaftReadMode, DataRaftReadPolicy, RaftCluster, RaftReplicaBootstrapPlan,
+    DataRaftReadMode, DataRaftReadPolicy, RaftReplicaBootstrapPlan,
     RaftSnapshotPublishReport, RaftSnapshotTriggerReport, ReadIndexResponse,
 };
 use temporalstore_rust::types::{
@@ -75,6 +75,7 @@ mod cache_tiers;
 
 #[path = "server/grpc.rs"]
 mod grpc;
+use temporalstore_rust::sdk::TemporalStoreSdkExecutor;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct ServerTopologyValidationRequest {
@@ -116,6 +117,9 @@ mod shared_blob;
 mod navy_shutdown;
 
 fn main() {
+    temporalstore_rust::engine::configure_feature_query_end(
+        !env_bool("TS_FEATURE_QUERY_INCLUSIVE_END", false),
+    );
     // Off unless asked for: the probe records every shard-lock hold by call site.
     if std::env::var("TS_HOLD_PROBE").as_deref() == Ok("1") {
         temporalstore_rust::engine::shard_guard::set_hold_probe(true);
@@ -947,7 +951,8 @@ fn main() {
     let handler_block_runtime = Arc::clone(&blob_runtime);
     let stream_chunk_bytes = blob_chunk_bytes;
     let stream_context_engine = engine.clone();
-    let stream_aggregate_runtime = runtime.clone();
+    let executor = grpc::DataNodeExecutor { runtime: runtime.clone(), raft: raft_groups.clone() };
+    let stream_aggregate_runtime = executor.clone();
     let rebalance_admin_token = temporalstore_rust::meta::admin_auth_token();
     let raft_peer_token = raft_groups.as_ref()
         .and_then(|groups| groups.primary().runtime.peer_auth_token())
@@ -1370,6 +1375,14 @@ fn main() {
             },
             ("POST", "/execute_checked") => {
                 match parse_json::<CheckedExecuteRequest>(&request.body) {
+                    Ok(req) if raft_groups.is_some() => {
+                        let response = executor.execute_checked_sdk(ExecuteRequest {
+                            shard_id: req.shard_id, command: req.command,
+                        }, req.load_version);
+                        json_response(200, &temporalstore_rust::CheckedExecuteResponse {
+                            status: response.status.clone(), response,
+                        })
+                    }
                     Ok(req) => json_response(200, &runtime.execute_checked(req)),
                     Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
                 }
@@ -1391,12 +1404,18 @@ fn main() {
                 }
             }
             ("POST", "/batch_execute") => match parse_json::<BatchExecuteRequest>(&request.body) {
-                Ok(req) => json_response(200, &runtime.batch_execute(req)),
+                Ok(req) => json_response(200, &executor.batch_execute_sdk(req)),
                 Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
             },
             ("POST", "/batch_execute_protobuf") => {
-                match hash_lane_wire::decode_batch_request(&request.body) {
-                    Ok(req) => (200, hash_lane_wire::encode_batch_response(runtime.batch_execute(req))),
+                match decode_http_batch(&request.body) {
+                    Ok((req, version)) => {
+                        let result = match version {
+                            Some(v) => executor.batch_execute_checked_sdk(req, v),
+                            None => executor.batch_execute_sdk(req),
+                        };
+                        (200, hash_lane_wire::encode_batch_response(result))
+                    }
                     Err(err) => json_response(400, &Status::error("bad_request", err)),
                 }
             }
@@ -1464,12 +1483,28 @@ fn main() {
                 }
             }
             ("POST", "/batch_write_protobuf") => {
-                match hash_lane_wire::decode_batch_request(&request.body) {
-                    Ok(req) => (200, hash_lane_wire::encode_write_response(&runtime.batch_write(req))),
+                match decode_http_batch(&request.body) {
+                    Ok((req, version)) => {
+                        let shard_id = req.shard_id;
+                        let write = || if raft_groups.is_some() {
+                            raft_batch_write(&executor, req)
+                        } else {
+                            runtime.batch_write(req)
+                        };
+                        let outcome = match version {
+                            Some(v) => runtime.with_load_version(shard_id, v, write)
+                                .unwrap_or_else(|status| temporalstore_rust::types::BatchWriteResponse {
+                                    status, applied: 0, errors: Vec::new(),
+                                }),
+                            None => write(),
+                        };
+                        (200, hash_lane_wire::encode_write_response(&outcome))
+                    }
                     Err(err) => json_response(400, &Status::error("bad_request", err)),
                 }
             }
             ("POST", "/batch_write") => match parse_json::<BatchExecuteRequest>(&request.body) {
+                Ok(req) if raft_groups.is_some() => json_response(200, &raft_batch_write(&executor, req)),
                 Ok(req) => json_response(200, &runtime.batch_write(req)),
                 Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
             },
@@ -1532,6 +1567,14 @@ fn main() {
             }
             ("POST", "/batch_execute_checked") => {
                 match parse_json::<CheckedBatchExecuteRequest>(&request.body) {
+                    Ok(req) if raft_groups.is_some() => {
+                        let response = executor.batch_execute_checked_sdk(BatchExecuteRequest {
+                            shard_id: req.shard_id, commands: req.commands,
+                        }, req.load_version);
+                        json_response(200, &temporalstore_rust::CheckedBatchExecuteResponse {
+                            status: response.status.clone(), response,
+                        })
+                    }
                     Ok(req) => json_response(200, &runtime.batch_execute_checked(req)),
                     Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
                 }
@@ -2302,7 +2345,44 @@ fn write_stream_json<T: Serialize>(transfer: &mut StreamTransfer, status: u16, v
     let _ = transfer.flush();
 }
 
-fn handle_shared_feature_aggregate(runtime: &DataNodeRuntime, transfer: &mut StreamTransfer) {
+fn decode_http_batch(body: &[u8]) -> Result<(BatchExecuteRequest, Option<u64>), String> {
+    use prost::Message;
+    use temporalstore_rust::sdk::{sdk_batch_request_to_types, v1};
+    let wire = v1::BatchExecuteRequest::decode(body)
+        .map_err(|error| format!("invalid protobuf body: {error}"))?;
+    let version = wire.load_version;
+    sdk_batch_request_to_types(wire)
+        .map(|request| (request, version))
+        .map_err(|error| error.message().to_owned())
+}
+
+fn raft_batch_write(
+    executor: &grpc::DataNodeExecutor,
+    request: BatchExecuteRequest,
+) -> temporalstore_rust::types::BatchWriteResponse {
+    use temporalstore_rust::types::{BatchWriteError, BatchWriteResponse};
+    if let Some(index) = request.commands.iter().position(|command| {
+        ProductionRaftRuntime::validate_proposal_command(command).is_err()
+    }) {
+        return BatchWriteResponse {
+            status: Status::error("read_in_write_batch", format!("command {index} is not a write")),
+            applied: 0, errors: Vec::new(),
+        };
+    }
+    let result = executor.batch_execute_sdk(request);
+    let mut applied = 0;
+    let mut errors = Vec::new();
+    for (index, item) in result.responses.into_iter().enumerate() {
+        if item.status.ok {
+            applied += 1;
+        } else {
+            errors.push(BatchWriteError { index, status: item.status });
+        }
+    }
+    BatchWriteResponse { status: result.status, applied, errors }
+}
+
+fn handle_shared_feature_aggregate(executor: &grpc::DataNodeExecutor, transfer: &mut StreamTransfer) {
     use prost::Message;
     use temporalstore_rust::sdk::{sdk_packed_aggregate_reply, sdk_shared_feature_aggregate_request_to_types, v1};
     use temporalstore_rust::types::BatchExecuteResponse;
@@ -2331,14 +2411,10 @@ fn handle_shared_feature_aggregate(runtime: &DataNodeRuntime, transfer: &mut Str
     let (code, reply, packed) = match decoded {
         Ok((request, Some(load_version), packed)) => (
             200,
-            runtime.batch_execute_checked(CheckedBatchExecuteRequest {
-                shard_id: request.shard_id,
-                commands: request.commands,
-                load_version,
-            }).response,
+            executor.batch_execute_checked_sdk(request, load_version),
             packed,
         ),
-        Ok((request, None, packed)) => (200, runtime.batch_execute(request), packed),
+        Ok((request, None, packed)) => (200, executor.batch_execute_sdk(request), packed),
         Err(error) => {
             let _ = transfer.drain_body();
             (400, BatchExecuteResponse {
@@ -3943,6 +4019,17 @@ struct RaftShardLeadership {
 }
 
 impl ShardLeadershipSource for RaftShardLeadership {
+    fn execute_consensus(&self, shard_id: ShardId, command: &Command) -> Option<ExecuteResponse> {
+        // Missing groups must fail closed. Falling back to the local maintenance
+        // engine would acknowledge writes that no other replica can see.
+        Some(match self.groups.for_shard(shard_id) {
+            Ok(raft) => grpc::execute_raft_sdk_command(&raft, ExecuteRequest {
+                shard_id, command: command.clone(),
+            }),
+            Err(status) => ExecuteResponse { status, response: CommandResponse::Empty },
+        })
+    }
+
     fn reclaim_cache_budget(
         &self,
         budget: temporalstore_rust::meta::ShardCacheBudget,
@@ -4127,6 +4214,14 @@ fn start_server_raft_group(
             .expect("TS_RAFT_INITIAL_LEARNERS requires comma-separated node IDs");
         runtime.initialize_rebalance_learners(&learners)
             .expect("failed to initialize data raft learners");
+    }
+    // Cold creation synchronizes the slab reservation, identity and writer cursor.
+    // Do that before serving, on the actual local Raft engine, outside the Raft lock.
+    // Leave the normal on-demand path intact if preparation is temporarily unavailable.
+    if let Some(engine) = runtime.cluster().local_replica_engine(raft_shard_id) {
+        if let Err(err) = engine.block_store().prepare_initial_slab_for_shard(raft_shard_id) {
+            warn!(shard_id = raft_shard_id, ?err, "initial Raft slab preparation failed");
+        }
     }
     let _timer = runtime.start_timer_loop();
     Ok(ServerRaftState {
@@ -5864,6 +5959,22 @@ mod tests {
                 value: Some(b"ok".to_vec())
             }
         );
+    }
+
+    #[test]
+    fn server_raft_execute_rejects_remote_leader_reads() {
+        let dir = tempdir().unwrap();
+        let mut state = test_server_raft_state(dir.path(), 2, vec![1, 2], false);
+        for mode in [DataRaftReadMode::Leader, DataRaftReadMode::Linearizable] {
+            state.read_policy.mode = mode;
+            for command in [
+                Command::StringGet { key: "remote".into() },
+                Command::StringLen { key: "remote".into() },
+            ] {
+                let read = execute_via_server_raft(&state, ExecuteRequest { shard_id: 1, command });
+                assert_eq!(read.status.code, "raft_not_leader", "{read:?}");
+            }
+        }
     }
 
     #[test]
