@@ -55,7 +55,7 @@ def read_log(path, shard, size):
             committed = record.hard_state.commit_index
             assert applied <= record.apply_snapshot_fence.applied_index <= committed
             applied = record.apply_snapshot_fence.applied_index
-        assert committed == applied == len(entries) == size, (path, committed, applied, len(entries))
+        assert committed == applied == len(entries) and (size is None or len(entries) == size), (path, committed, applied, len(entries))
     return entries, sequence
 
 
