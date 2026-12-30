@@ -269,8 +269,12 @@ impl TemporalEngine {
 
     /// Called before the startup writer and maintenance workers are installed.
     pub(crate) fn startup_physical_slabs(&self, shard_id: ShardId) -> std::io::Result<BTreeSet<u64>> {
+        self.checkpoint_slab_hints(shard_id)
+    }
+
+    fn checkpoint_slab_hints(&self, shard_id: ShardId) -> std::io::Result<BTreeSet<u64>> {
         let mut snapshot = self.shards.with_state(shard_id, |shard| shard.cloned())
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::WouldBlock, "startup shard unavailable"))?;
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::WouldBlock, "checkpoint shard unavailable"))?;
         storage_bucket_internals::restore_released_buckets_in_checkpoint(&mut snapshot, shard_id);
         let (mut ids, _) = portable_dependencies(&snapshot)?;
         ids.retain(|id| !crate::wal_record::is_wal_resident(*id));
@@ -312,7 +316,31 @@ impl TemporalEngine {
         &self,
         shard_id: ShardId,
     ) -> Result<PortableCheckpointImage, std::io::Error> {
-        self.export_portable_checkpoint_index_inner(shard_id, true, false)
+        let export = || self.export_portable_checkpoint_index_inner(shard_id, true, false);
+        let error = match export() {
+            Ok(image) => return Ok(image),
+            Err(error) => error,
+        };
+        // Only an absent physical dependency can be supplied by a lazy restore.
+        // A busy or fenced namespace must fail without starting a provider read.
+        use crate::block_store::BlockStoreError;
+        let Some(cause @ BlockStoreError::SlabReadUnavailable { block_slab_id, .. }) =
+            error.get_ref().and_then(|source| source.downcast_ref::<BlockStoreError>())
+        else {
+            return Err(error);
+        };
+        if !cause.is_absent_slab_file(*block_slab_id) || !self.block_store.has_shared_slab_source() {
+            return Err(error);
+        }
+        // The failed capture released its pins and shard lock. Use one detached
+        // inventory only as a fill hint. Recapture every authority and the WAL
+        // frontier together, even if writes or a remount raced the fetch.
+        for id in self.checkpoint_slab_hints(shard_id)? {
+            if !self.block_store.has_local_slab(id)? {
+                self.block_store.ensure_slab_present(id).map_err(std::io::Error::other)?;
+            }
+        }
+        export()
     }
 
     /// Export the shard's index and the log records its slabs do not cover, writing nothing: no value

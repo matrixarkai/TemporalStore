@@ -231,16 +231,22 @@ pub(crate) fn is_served(path: impl AsRef<Path>) -> bool {
     served(path.as_ref()).is_some()
 }
 
+fn enclosing_root<'a>(
+    roots: &'a [(PathBuf, Arc<ServedRoot>)],
+    path: &Path,
+) -> Option<&'a (PathBuf, Arc<ServedRoot>)> {
+    roots.iter()
+        .filter(|(root, _)| path.starts_with(root))
+        .max_by_key(|(root, _)| root.components().count())
+}
+
 /// The served root `path` is under, and its name relative to that root (`""` for the root).
 fn served(path: &Path) -> Option<(Arc<ServedRoot>, String)> {
     let roots = served_roots().read().expect("served roots lock");
     if roots.is_empty() {
         return None;
     }
-    let (root, served) = roots
-        .iter()
-        .filter(|(root, _)| path.starts_with(root))
-        .max_by_key(|(root, _)| root.components().count())?;
+    let (root, served) = enclosing_root(&roots, path)?;
     let mut parts = Vec::new();
     for component in path.strip_prefix(root).ok()?.components() {
         match component {
@@ -2147,10 +2153,7 @@ impl MaintenanceRoots {
     pub(crate) fn capture(paths: [&Path; 3]) -> Self {
         let roots = served_roots().read().expect("served roots lock");
         Self(paths.map(|path| {
-            roots.iter()
-                .filter(|(root, _)| path.starts_with(root))
-                .max_by_key(|(root, _)| root.components().count())
-                .map(|(_, root)| Arc::clone(root))
+            enclosing_root(&roots, path).map(|(_, root)| Arc::clone(root))
         }), false)
     }
 
@@ -2574,14 +2577,33 @@ impl ServedRoot {
     // Each caller has already clipped its request to an extent or a
     // confirmed seal offset. Short reads here are not logical file EOF.
     fn exact_object_range(&self, object: u64, offset: u64, count: u64) -> io::Result<Bytes> {
-        let key = self.object_key(object);
-        let bytes = self.call(move |store| async move { store.get_range(&key, offset, count).await })?;
-        if bytes.len() as u64 != count {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, format!(
-                "object {object} at {offset} returned {} bytes, expected {count}", bytes.len(),
-            )));
+        if count == 0 {
+            return Ok(Bytes::new());
         }
-        Ok(bytes)
+        let mut result = Vec::new();
+        let mut at = offset;
+        let mut remaining = count;
+        loop {
+            let key = self.object_key(object);
+            let bytes = self.call(move |store| async move { store.get_range(&key, at, remaining).await })?;
+            let got = bytes.len() as u64;
+            if got == 0 || got > remaining {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!(
+                    "object {object} at {at} returned {got} bytes for {remaining} remaining",
+                )));
+            }
+            if got == count {
+                return Ok(bytes);
+            }
+            result.extend_from_slice(&bytes);
+            remaining -= got;
+            if remaining == 0 {
+                return Ok(Bytes::from(result));
+            }
+            at = at.checked_add(got).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "object range offset overflow")
+            })?;
+        }
     }
 
     /// Where the first of `seals` starts in `object` between `from` and `to`, read a chunk at a

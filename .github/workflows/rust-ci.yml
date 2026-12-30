@@ -5242,7 +5242,7 @@ jobs:
             ${{ runner.temp }}/owned-slab-locking/receipt.json
             ${{ runner.temp }}/owned-slab-locking/*.log
 
-      - name: cargo test (shared slab read capture, nineteen tests, hard gate)
+      - name: cargo test (shared slab read capture, twenty tests, hard gate)
         if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 45
         run: |
@@ -5253,14 +5253,15 @@ jobs:
           log=/tmp/shared-slab-read-capture/tests.log
           cargo test --locked --release -p temporalstore-rust --lib block_store::read_retention::tests:: \
             -- --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
-          [ "$(grep -Fxc 'running 19 tests' "$log" || true)" = 1 ]
-          [ "$(grep -Ec '^test block_store::read_retention::tests::[^ ]+ \.\.\. ok$' "$log" || true)" = 19 ]
+          [ "$(grep -Fxc 'running 20 tests' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test block_store::read_retention::tests::[^ ]+ \.\.\. ok$' "$log" || true)" = 20 ]
           [ "$(grep -Fxc 'test block_store::read_retention::tests::a_read_capture_shares_the_incarnation_with_an_active_reader ... ok' "$log" || true)" = 1 ]
           [ "$(grep -Fxc 'test block_store::read_retention::tests::two_read_captures_pin_the_same_incarnation_independently ... ok' "$log" || true)" = 1 ]
           [ "$(grep -Fxc 'test block_store::read_retention::tests::a_foreign_cold_export_pin_cannot_install_a_partial_census ... ok' "$log" || true)" = 1 ]
           [ "$(grep -Fxc 'test block_store::read_retention::tests::cold_census_wait_blocks_collection_until_the_complete_set_is_admitted ... ok' "$log" || true)" = 1 ]
           [ "$(grep -Fxc 'test block_store::read_retention::tests::stored_export_pin_transfer_protects_a_slab_from_an_older_empty_gc_set ... ok' "$log" || true)" = 1 ]
-          [ "$(grep -Ec '^test result: ok\. 19 passed; 0 failed; 0 ignored;' "$log" || true)" = 1 ]
+          [ "$(grep -Fxc 'test block_store::read_retention::tests::lazy_source_batch_rejects_late_overlap_without_exposing_the_prefix ... ok' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test result: ok\. 20 passed; 0 failed; 0 ignored;' "$log" || true)" = 1 ]
 
       - name: Archive shared slab read capture execution
         if: always()
@@ -5378,7 +5379,7 @@ jobs:
           grep -q 'test result: FAILED. 0 passed; 1 failed' /tmp/pin-lazy-owner-plant.log || { echo "::error::the planted run did not fail by an assertion"; cat /tmp/pin-lazy-owner-plant.log; exit 1; }
           grep -q 'entered the shard.s owned set' /tmp/pin-lazy-owner-plant.log || { echo "::error::the planted run failed for another reason"; cat /tmp/pin-lazy-owner-plant.log; exit 1; }
 
-      - name: cargo test (WAL frame metadata, three tests, hard gate)
+      - name: cargo test (WAL frame metadata, five tests, hard gate)
         if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 45
         run: |
@@ -5389,9 +5390,11 @@ jobs:
           log=/tmp/wal-frame-metadata/tests.log
           cargo test --locked --release -p temporalstore-rust --lib shared_store::wal_frame_metadata_tests:: \
             -- --include-ignored --test-threads=1 --color never 2>&1 | tee "$log"
-          [ "$(grep -Fxc 'running 3 tests' "$log" || true)" = 1 ]
-          [ "$(grep -Ec '^test shared_store::wal_frame_metadata_tests::[^ ]+ \.\.\. ok$' "$log" || true)" = 3 ]
-          [ "$(grep -Ec '^test result: ok\. 3 passed; 0 failed; 0 ignored;' "$log" || true)" = 1 ]
+          [ "$(grep -Fxc 'running 5 tests' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test shared_store::wal_frame_metadata_tests::[^ ]+ \.\.\. ok$' "$log" || true)" = 5 ]
+          [ "$(grep -Fxc 'test shared_store::wal_frame_metadata_tests::batch_sidecar_sizes_follow_the_encoded_commands_and_empty_entries ... ok' "$log" || true)" = 1 ]
+          [ "$(grep -Fxc 'test shared_store::wal_frame_metadata_tests::offset_reservation_covers_the_widest_derived_frames ... ok' "$log" || true)" = 1 ]
+          [ "$(grep -Ec '^test result: ok\. 5 passed; 0 failed; 0 ignored;' "$log" || true)" = 1 ]
 
       - name: Archive WAL frame metadata execution
         if: always()

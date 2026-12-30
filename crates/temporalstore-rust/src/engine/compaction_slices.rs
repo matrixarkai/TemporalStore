@@ -3592,7 +3592,7 @@ fn merge_range_preserves_tier_order_tombstones_and_log_veto() {
     assert_eq!(merge_tier_range(&blocks, 1), Some((0..4, true)));
     assert_eq!(merge_tier_range(&blocks, 2), Some((4..7, false)));
     let mut large = vec![(u64::MAX, false); 32];
-    large.extend([(64, false); 65_536]);
+    large.resize(65_568, (64, false));
     assert_eq!(merge_tier_range(&large, 0), Some((32..65_568, false)));
     large[0].1 = true;
     assert_eq!(merge_tier_range(&large, 0), None);
