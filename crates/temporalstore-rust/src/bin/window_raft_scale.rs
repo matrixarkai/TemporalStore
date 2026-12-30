@@ -664,7 +664,8 @@ fn spawn_shard_group(
                 // re-elections that look like protocol failures but are a benchmark
                 // misconfiguration, not a raft defect.
                 .env("TS_RAFT_HEARTBEAT_INTERVAL_MS", "200")
-                .env("TS_RAFT_ELECTION_TICK_MS", "2000")
+                .env("TS_RAFT_ELECTION_TICK_MS",
+                    std::env::var("TS_SCALE_ELECTION_TICK_MS").unwrap_or_else(|_| "2000".into()))
                 .env("TS_RAFT_RPC_DEADLINE_MS", "5000")
                 .env("TS_RAFT_RPC_RETRIES", "5")
                 .env("TS_RAFT_ALLOW_PLAINTEXT", "true")
@@ -690,14 +691,19 @@ fn spawn_shard_group(
 }
 
 fn wait_for_leader(group: &ShardGroup) {
+    let started = Instant::now();
+    let mut observed = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
+        observed.clear();
         for node in &group.nodes {
             if let Ok(status) = get_json_with_options::<RaftClusterStatus>(
                 &node.addr,
                 "/raft/status",
                 request_options(),
             ) {
+                observed.push((node.node_id, status.leader_id, status.current_term,
+                    status.commit_index, status.leader_lease_valid));
                 if status.has_majority
                     && status.leader_id == node.node_id
                     && status.nodes.iter().any(|local| {
@@ -712,6 +718,8 @@ fn wait_for_leader(group: &ShardGroup) {
                     {
                         *group.leader.write().expect("leader lock poisoned") =
                             (leader_node.node_id, leader_node.addr.clone());
+                        eprintln!("shard {} leader {} term {} after {} ms of polling",
+                            group.shard_id, leader_node.node_id, status.current_term, started.elapsed().as_millis());
                         return;
                     }
                 }
@@ -719,7 +727,7 @@ fn wait_for_leader(group: &ShardGroup) {
         }
         assert!(
             Instant::now() < deadline,
-            "shard {} did not elect a leader in time",
+            "shard {} did not elect a leader in time. Last poll (node, leader, term, commit, lease) {observed:?}",
             group.shard_id
         );
         thread::sleep(Duration::from_millis(50));
