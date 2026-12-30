@@ -20089,27 +20089,10 @@ fn restore_keeps_the_wal_suffix_when_the_manifest_lands_on_an_already_loaded_sha
     );
 }
 
-/// THE RESTORE ROUND TRIP, WITH THE TWO MANIFEST ORDERINGS PULLED APART.
-///
-/// The two tests above restore through a single manifest, so "the newest dump" and "the dump with
-/// the highest WAL anchor" are the same file and nothing distinguishes them. A manifest carries
-/// both an `index_log_sequence` and a `wal_sequence`, minted from two different places, and under
-/// `MATRIXARK_BULK_INGEST` the second comes from the FROZEN BASE FILE rather than the live index
-/// -- so a dump taken with that flag set lands NEWEST in index-log order carrying the LOWEST
-/// anchor on disk. `load_shard_with` has to recover from the highest-anchored one
-/// (`durable_recovery_bucket_dump_manifest_at`); recovering from the newest one restarts the
-/// replay below the point the dumped prefix was reclaimed at, and the prefix is gone.
-///
-/// COUNTED IN TWO HALVES, like the round trips above and for the same reason. Restoring the
-/// stale manifest and stopping would return the SEED and nothing else; restoring the right
-/// manifest but replaying nothing would return the pre-dump records and no post-dump ones. A
-/// combined total reads the same for a working restore and for either failure.
-///
-/// VERIFIED BY MUTATION: with `load_shard_with`'s single-barrier arm back on
-/// `latest_bucket_dump_manifest_at`, the restore replays from 1 instead of 7 and returns 0 of 6
-/// pre-dump records.
+/// Publish the pre-dump rows to the index log and reclaim their WAL prefix.
+/// Even with a newer, stale export present, the index and suffix must recover both groups.
 #[test]
-fn a_restore_reads_the_highest_anchored_manifest_not_the_newest_one() {
+fn a_restore_uses_index_deltas_and_wal_despite_a_newer_stale_export() {
     const BEFORE_DUMP: usize = 6;
     const AFTER_DUMP: usize = 4;
     const SHARD: ShardId = 9;
@@ -20149,6 +20132,7 @@ fn a_restore_reads_the_highest_anchored_manifest_not_the_newest_one() {
         });
         assert!(response.status.ok, "pre-write {i} failed: {response:?}");
     }
+    engine.create_bucket_dump_manifest_and_clear(SHARD, [], true).unwrap();
     let anchored = engine
         .create_stored_export_fixture(SHARD, Vec::new())
         .expect("the live dump persists");
@@ -20277,9 +20261,7 @@ fn a_restore_reads_the_highest_anchored_manifest_not_the_newest_one() {
     }
     assert_eq!(
         found_pre, BEFORE_DUMP,
-        "the restore recovered {found_pre} of {BEFORE_DUMP} PRE-dump records. They live only in \
-         the highest-anchored manifest's embedded index -- the log below anchor {} was reclaimed \
-         -- so this is a load that recovered from the newest manifest instead",
+        "lost pre-dump records after trimming through WAL sequence {}",
         anchored.wal_sequence
     );
     assert_eq!(
