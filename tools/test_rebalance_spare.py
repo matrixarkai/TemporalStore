@@ -18,6 +18,67 @@ from urllib.error import HTTPError
 from test_rebalance_failover import admin_token, request, wait_for
 
 
+def _wire_fields(buf):
+    """The (field number, value) pairs of one protobuf message; a varint is an int, anything else bytes."""
+    i, out = 0, []
+    while i < len(buf):
+        key, i = _varint(buf, i)
+        number, wire = key >> 3, key & 7
+        if wire == 0:
+            value, i = _varint(buf, i)
+        elif wire == 2:
+            size, i = _varint(buf, i)
+            value, i = buf[i:i + size], i + size
+        else:
+            raise AssertionError(f"unexpected wire type {wire} in a bootstrap record")
+        out.append((number, value))
+    return out
+
+
+def _varint(buf, i):
+    result, shift = 0, 0
+    while True:
+        byte = buf[i]
+        i += 1
+        result |= (byte & 0x7F) << shift
+        if not byte & 0x80:
+            return result, i
+        shift += 7
+
+
+def read_assignments(path):
+    """The shard assignments a data server persisted: shard id -> the assignment request body.
+
+    The file is a protobuf message behind one container byte, so it is decoded here by field number
+    (`BfBootstrapAssignments`: map<shard id, `BfLocalAssignment`>).
+    """
+    data = Path(path).read_bytes()
+    assert data[:1] == b"\x01", f"not a protobuf bootstrap file: {data[:8]!r}"
+    out = {}
+    for number, entry in _wire_fields(data[1:]):
+        assert number == 1, number
+        shard_id = assignment = None
+        for entry_number, value in _wire_fields(entry):
+            if entry_number == 1:
+                shard_id = value
+            elif entry_number == 2:
+                assignment = value
+        body = {"nodes": []}
+        for local_number, value in _wire_fields(assignment):
+            if local_number != 1:
+                continue
+            for field, item in _wire_fields(value):
+                if field == 1:
+                    body["shard_id"] = item
+                elif field == 2:
+                    body["table_id"] = item
+                elif field == 3:
+                    node = dict(_wire_fields(item))
+                    body["nodes"].append({"node_id": node[1], "addr": node.get(2, b"").decode()})
+        out[shard_id] = body
+    return out
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("datanode", type=Path)
@@ -192,7 +253,7 @@ def main():
             missing = request(meta_leader(), f"/shards/{unavailable_shard}")
             assert missing.get("location") is None, missing
             for node in data_nodes[:3]:
-                manifest = root / str(node) / "raft" / "online-shards" / "assignments.json"
+                manifest = root / str(node) / "raft" / "online-shards" / "assignments.pb"
                 assert not manifest.exists(), manifest
 
             mutate("/namespaces", dict(namespace="provision"))
@@ -203,7 +264,7 @@ def main():
                                       shard_count=1, replica_count=3,
                                       serving_options=dict(preferred_location="zone3")))
                 wait_for("assignment on first datanode", lambda: (
-                    root / "1" / "raft" / "online-shards" / "assignments.json").exists())
+                    root / "1" / "raft" / "online-shards" / "assignments.pb").exists())
                 owner = request(meta_leader(), f"/shards/{new_shard}")
                 assert owner.get("location") is None, owner
                 topology = request(meta_leader(), "/tables/topology",
@@ -226,7 +287,7 @@ def main():
             time.sleep(1.1)
             frozen = request(meta_leader(), f"/shards/{new_shard}")
             assert frozen.get("location") is None, frozen
-            serving = root / "1" / "raft" / "online-shards" / str(new_shard) / "serving.json"
+            serving = root / "1" / "raft" / "online-shards" / str(new_shard) / "serving.pb"
             assert not serving.exists(), serving
             mutate("/namespaces/unfreeze", dict(namespace="provision"))
             resumed = time.monotonic()
@@ -237,12 +298,12 @@ def main():
 
             route = wait_for("successor publishes provisioned shard", published)
             assert route["server_addr"] == addresses[3], route
-            manifest = root / "1" / "raft" / "online-shards" / "assignments.json"
-            assignment = json.loads(manifest.read_text())[str(new_shard)]
+            manifest = root / "1" / "raft" / "online-shards" / "assignments.pb"
+            assignment = read_assignments(manifest)[new_shard]
             conflicting = dict(assignment, table_id=assignment["table_id"] + 1)
             response = request(addresses[1], "/raft/bootstrap_shard", conflicting)
             assert response["code"] == "bootstrap_conflict", response
-            assert json.loads(manifest.read_text())[str(new_shard)] == assignment
+            assert read_assignments(manifest)[new_shard] == assignment
             assert wait_for("three independent voters", lambda: group(new_shard, data_nodes[:3])) == [1, 2, 3]
 
             def elected_sdk_route():
@@ -284,7 +345,7 @@ def main():
             assert recovered.get("value") == [9], recovered
             print("All datanodes restarted and restored the SDK route and committed value.", flush=True)
             source = 1
-            serving_file = root / str(source) / "raft" / "online-shards" / str(new_shard) / "serving.json"
+            serving_file = root / str(source) / "raft" / "online-shards" / str(new_shard) / "serving.pb"
             token = dict(task_id=1, shard_id=new_shard, operation="unload", load_version=2, generation=1)
             stale = request(addresses[source], "/shards/unload_rebalance_source", token)
             assert stale["status"]["code"] == "lifecycle_token_mismatch", stale

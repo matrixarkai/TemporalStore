@@ -18,6 +18,7 @@ not notice.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import http.client
 import json
@@ -176,6 +177,20 @@ class ByteEncodingTest(unittest.TestCase):
 
 
 class TimestampPrefetchPolicyTest(unittest.TestCase):
+    @unittest.skipUnless(FEAST_AVAILABLE, "feast is not installed")
+    def test_half_stale_hint_only_prefetches_wide_batches(self):
+        from feast.protos.feast.types.Value_pb2 import Value
+
+        client = TemporalStoreClient()
+        wide = (None, {"feature": Value(string_val="x" * 4096)}, None, None)
+        narrow = (None, {"feature": Value(string_val="x")}, None, None)
+        client.observe_timestamp_dedup(8, 4)
+        self.assertFalse(client.timestamp_prefetch_preferred([narrow] * 8))
+        self.assertFalse(client.timestamp_prefetch_preferred([wide, narrow] * 4 + [narrow] * 8))
+        self.assertTrue(client.timestamp_prefetch_preferred([wide] * 8))
+        client.observe_timestamp_dedup(8, 3)
+        self.assertFalse(client.timestamp_prefetch_preferred([wide] * 8))
+
     def test_bulk_threshold_and_hysteresis(self):
         client = TemporalStoreClient()
         for total, skipped, expected in (
@@ -206,7 +221,10 @@ class TimestampPrefetchPolicyTest(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=1) as pool:
             self.assertEqual(pool.submit(other_thread).result(), (False, False))
         self.assertTrue(client.timestamp_prefetch_preferred())
-        self.assertEqual(vars(client._local), {"prefer_timestamp_prefetch": True})
+        self.assertEqual(vars(client._local), {
+            "prefer_timestamp_prefetch": True,
+            "wide_prefetch_candidate": True,
+        })
         client.close()
         self.assertFalse(client.timestamp_prefetch_preferred())
 
@@ -1294,8 +1312,13 @@ class OnlineStoreTest(unittest.TestCase):
                         fields = {"shard_id": 1, "fields": ["first", "second"], "ttl_ms": ttl, **extra}
                         expected = request(rows=rows, **fields).SerializeToString()
                         body = _http_hash_write_body(request, rows, **fields)
-                        self.assertEqual(body, expected)
-                        self.assertIsInstance(body, bytearray if size > 8 else bytes)
+                        self.assertEqual(len(body), len(expected))
+                        if size > 8:
+                            self.assertNotIsInstance(body, (bytes, bytearray))
+                            self.assertEqual(b"".join(body), expected)
+                            self.assertEqual(b"".join(body), expected)
+                        else:
+                            self.assertEqual(body, expected)
 
     """The commands the online store emits for a write and for a read."""
 
@@ -1373,6 +1396,28 @@ class OnlineStoreTest(unittest.TestCase):
         self.assertEqual(client.max_async_read_batches, 2)
         closed.assert_called_once_with()
         client.close()
+
+    def test_async_batch_command_limit_keeps_sync_grouping_and_rebuilds_the_client(self):
+        self.config.online_store.max_batch_commands = 4
+        original = self._install()
+        self.config.online_store.max_async_read_batch_commands = 2
+        with mock.patch.object(original, "close") as closed:
+            client = self.store._get_client(self.config)
+        closed.assert_called_once_with()
+        keys = ["a", "b", "c", "d", "e"]
+
+        async def read(group):
+            return [request.key for request in group]
+
+        try:
+            self.assertFalse(self.store._projection_spans_batches(client, keys[:4], ["value"]))
+            self.assertTrue(self.store._projection_spans_batches(client, keys[:4], ["value"], async_read=True))
+            self.assertEqual([len(group) for group in client._projection_groups(keys, ["value"])], [4, 1])
+            with mock.patch.object(client, "_read_projection_async", side_effect=read) as read_group:
+                self.assertEqual(asyncio.run(client.batch_hash_multi_get_async(keys, ["value"])), keys)
+            self.assertEqual([len(call.args[0]) for call in read_group.call_args_list], [2, 2, 1])
+        finally:
+            client.close()
 
     def _timestamp_client(self):
         from google.protobuf.timestamp_pb2 import Timestamp
@@ -1967,7 +2012,7 @@ class OnlineStoreTest(unittest.TestCase):
             for i, event_time in enumerate((first, first.replace(), second, second.replace()))
         ]
         with mock.patch.object(
-            online_store_module, "timegm", wraps=online_store_module.timegm
+            online_store_module, "_write_timestamp_parts", wraps=online_store_module._write_timestamp_parts
         ) as convert:
             self.store.online_write_batch(self.config, self.view, rows, None)
 
@@ -3447,9 +3492,22 @@ class OnlineStoreTest(unittest.TestCase):
         table = SimpleNamespace(name="stats", current_version_number=1, projection=SimpleNamespace(
             name="stats", name_alias=None, name_to_use=lambda: "stats"))
         good = Value(int64_val=7).SerializeToString()
+        valid = [Timestamp(seconds=-62_135_596_800, nanos=999),
+                 Timestamp(seconds=253_402_300_799, nanos=999_999_999)]
+        rows = [[good, stamp.SerializeToString() + b"\x18\x01"] for stamp in valid]
+        for stream_columns in (False, True):
+            response = GetOnlineFeaturesResponse()
+            populate_projected_response(rows, [0, 1], ["f"], [[0], [1]], response, False, table, 2,
+                                        stream_columns=stream_columns)
+            self.assertEqual(list(response.results[0].event_timestamps),
+                             [Timestamp(seconds=stamp.seconds, nanos=stamp.nanos // 1000 * 1000)
+                              for stamp in valid])
         for existing in (False, True):
             for rows, error in (([[good, b""], [b"\xff", b""]], DecodeError),
                                 ([[good, b"\xff"]], DecodeError),
+                                ([[good, Timestamp(seconds=-62_135_596_801).SerializeToString()]], ValueError),
+                                ([[good, Timestamp(seconds=253_402_300_800).SerializeToString()]], ValueError),
+                                ([[good, Timestamp(nanos=-1).SerializeToString()]], ValueError),
                                 ([[good, Timestamp(nanos=1000000001).SerializeToString()]], ValueError)):
                 response = GetOnlineFeaturesResponse()
                 if existing:

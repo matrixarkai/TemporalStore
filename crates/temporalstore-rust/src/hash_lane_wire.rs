@@ -189,6 +189,39 @@ pub(crate) fn push_get_row<'a>(
     }
 }
 
+/// A positional row with a presence bitmap and only the bytes of present fields.
+pub(crate) fn push_bitmap_get_row<'a>(
+    body: &mut Vec<u8>,
+    count: usize,
+    cell: impl Fn(usize) -> Option<&'a [u8]>,
+) {
+    body.push(FIELD_ROWS);
+    let slot = body.len();
+    body.push(0);
+    let bitmap_len = count.div_ceil(8);
+    body.push(0x0a);
+    put_varint(body, bitmap_len as u64);
+    let bitmap_start = body.len();
+    body.resize(bitmap_start + bitmap_len, 0);
+    for index in 0..count {
+        if let Some(value) = cell(index) {
+            body[bitmap_start + index / 8] |= 1 << (index % 8);
+            body.push(0x12);
+            put_varint(body, value.len() as u64);
+            body.extend_from_slice(value);
+        }
+    }
+    let row_len = body.len() - slot - 1;
+    if row_len < 0x80 {
+        body[slot] = row_len as u8;
+    } else {
+        let mut width = [0u8; 10];
+        let length = varint_len(row_len as u64);
+        prost::encoding::encode_varint(row_len as u64, &mut &mut width[..]);
+        body.splice(slot..=slot, width[..length].iter().copied());
+    }
+}
+
 /// The sparse errors of a read, written after the rows because they are only known once every
 /// row has been visited.
 pub(crate) fn push_get_errors(body: &mut Vec<u8>, errors: &[BatchHashMultiGetError]) {
