@@ -5,7 +5,7 @@
 //!
 //! Every open, listing, measurement and existence check `block_store.rs` and `slab_operations.rs`
 //! make outside tests goes through that module, which is what lets a slab root be served
-//! from MatrixObject. `BlockStore::with_options` is the one function still exempt: its open path is
+//! from MatrixObject. `BlockStore::open_with_log` is the one function still exempt: its open path is
 //! being routed in a change of its own, and the exemption goes when that lands.
 
 const FILES: [(&str, &str); 2] = [
@@ -51,7 +51,7 @@ fn production_lines(source: &str) -> Vec<(usize, &str)> {
     kept
 }
 
-/// The line numbers `exempt` covers: the `use` of `OpenOptions` and the body of `with_options`
+/// The line numbers `exempt` covers: the `use` of `OpenOptions` and the body of `open_with_log`
 /// (from its `fn` line to the first later line that is exactly four spaces and `}`).
 fn exempt_lines(source: &str, exempt: &[&str]) -> Vec<usize> {
     let lines: Vec<&str> = source.lines().collect();
@@ -72,7 +72,14 @@ fn exempt_lines(source: &str, exempt: &[&str]) -> Vec<usize> {
     covered
 }
 
-const EXEMPT: [&str; 2] = ["pub fn with_options(", "use std::fs::OpenOptions;"];
+const EXEMPT: [&str; 3] = [
+    "fn open_with_log(",
+    "use std::fs::OpenOptions;",
+    // A test-only helper, not gated by a `mod tests` block the scanner can skip whole --
+    // named here the same way `open_with_log` is, rather than by teaching the scanner a
+    // second shape of test code to recognize.
+    "pub(crate) fn writer_slab_and_len_for_test(",
+];
 
 /// Direct storage calls in `source`'s production lines outside the exempt ones, and how many
 /// production lines it read.
@@ -131,7 +138,7 @@ fn the_block_store_guard_refuses_a_direct_call() {
     let (found, read) = direct_calls("x.rs", "fn f() {}\n#[cfg(test)]\nmod tests {\n    std::fs::read(p);\n}\nfn g() {}\n", &EXEMPT);
     assert!(found.is_empty(), "a test module is not production code");
     assert_eq!(read, 2, "the lines after a test module are still read");
-    let exempt = "impl S {\n    pub fn with_options(a: u8) {\n        std::fs::create_dir_all(a);\n    }\n    fn other() {\n        std::fs::read(p);\n    }\n}\n";
+    let exempt = "impl S {\n    fn open_with_log(a: u8) {\n        std::fs::create_dir_all(a);\n    }\n    fn other() {\n        std::fs::read(p);\n    }\n}\n";
     let (found, _) = direct_calls("x.rs", exempt, &EXEMPT);
     assert_eq!(found.len(), 1, "only the exempt function is allowed: {found:?}");
     assert!(found[0].starts_with("x.rs:6:"), "{found:?}");

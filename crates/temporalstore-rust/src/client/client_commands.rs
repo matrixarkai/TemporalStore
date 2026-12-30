@@ -38,6 +38,10 @@ pub(super) fn command_key(command: &Command) -> Option<&str> {
     match command {
         // Names no key: it exists to be committed, not to touch a record.
         Command::LeaderEstablish | Command::RaftVoterChange { .. } => None,
+        // Built only server-side, inside `batch_execute_sdk`, from commands the client already
+        // sent -- it holds many keys, not one, so there is no single key to name here. The client
+        // never constructs this command itself.
+        Command::StringSetConditionalBatch { .. } => None,
         Command::CommonDelete { key }
         | Command::CommonExpire { key, .. }
         | Command::CommonTtl { key }
@@ -113,8 +117,13 @@ pub(super) fn command_key(command: &Command) -> Option<&str> {
         | Command::SequenceQuery { key, .. }
         | Command::WindowReduceRank { key, .. }
         | Command::ControlStateIncrement { key, .. }
+        | Command::TemporalAggregateIncr { key, .. }
+        | Command::TemporalAggregateQuery { key, .. }
+        | Command::ControlStateManagerWrite { key, .. }
         | Command::ControlStateIncrementWithOptions { key, .. }
         | Command::ControlStateChangeAdd { key, .. }
+        | Command::ControlStateExtremumWrite { key, .. }
+        | Command::ControlStateChangeCountWrite { key, .. }
         | Command::ControlStateCount { key, .. }
         | Command::ControlStateQuery { key, .. }
         | Command::ControlStateDetail { key, .. }
@@ -226,6 +235,7 @@ pub(super) fn context_command_key(command: &Command) -> Option<String> {
             index_name,
             index_value_hash,
             scope_hash,
+            time_bucket_ms,
             ..
         }
         | Command::ContextQueryIndex {
@@ -233,12 +243,14 @@ pub(super) fn context_command_key(command: &Command) -> Option<String> {
             index_name,
             index_value_hash,
             scope_hash,
+            time_bucket_ms,
             ..
-        } => Some(context_index_key(
+        } => Some(context_index_bucketed_key(
             *tenant_hash,
             index_name,
             *index_value_hash,
             *scope_hash,
+            *time_bucket_ms,
         )),
         Command::ContextQueryIndexIntersection {
             tenant_hash,
@@ -371,6 +383,24 @@ pub(super) fn context_index_key(
     scope_hash: u64,
 ) -> String {
     format!("ctxidx:{tenant_hash}:{index_name}:{index_value_hash}:{scope_hash}")
+}
+
+/// The routing key of a time-bucketed index series; must name exactly the key the engine files
+/// the series under, or a bucketed write is routed to a shard that does not own it.
+pub(super) fn context_index_bucketed_key(
+    tenant_hash: u64,
+    index_name: &str,
+    index_value_hash: u64,
+    scope_hash: u64,
+    time_bucket_ms: u64,
+) -> String {
+    if time_bucket_ms == 0 {
+        context_index_key(tenant_hash, index_name, index_value_hash, scope_hash)
+    } else {
+        format!(
+            "ctxidx2:{tenant_hash}:{index_name}:{index_value_hash}:{scope_hash}:{time_bucket_ms}"
+        )
+    }
 }
 
 pub(super) fn context_audit_key(tenant_hash: u64, session_hash: u64) -> String {

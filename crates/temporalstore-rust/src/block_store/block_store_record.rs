@@ -468,6 +468,96 @@ pub(super) fn decode_block_record_view<'a>(
     })
 }
 
+struct RecordPayloadReader<F> {
+    read_exact: F,
+    offset: u64,
+    remaining: usize,
+}
+
+impl<F: FnMut(u64, &mut [u8]) -> std::io::Result<()>> std::io::Read for RecordPayloadReader<F> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let len = buffer.len().min(self.remaining);
+        if len != 0 {
+            (self.read_exact)(self.offset, &mut buffer[..len])?;
+            self.offset += len as u64;
+            self.remaining -= len;
+        }
+        Ok(len)
+    }
+}
+
+/// Read and verify a payload with bounded scratch space.
+/// The reader takes offsets relative to the start of the record.
+pub(super) fn read_record_range(
+    address: &ElementEntry,
+    bounds: impl FnOnce(usize) -> (usize, usize),
+    mut read_exact: impl FnMut(u64, &mut [u8]) -> std::io::Result<()>,
+) -> Result<DecodedBlockRecord, BlockStoreError> {
+    let mut prefix = [0; BLOCK_RECORD_HEADER_LEN + 4];
+    let prefix_len = address.length().min(prefix.len() as u64) as usize;
+    read_exact(0, &mut prefix[..prefix_len])?;
+    let header = parse_block_record_header(&prefix[..prefix_len], address)?;
+    if let (Some(expected), Some(actual)) = (address.block_id(), header.block_id) {
+        if expected != actual {
+            return Err(corrupt_block_envelope(address, "block id mismatch"));
+        }
+    }
+    if address.length() != (header.header_len + header.stored_len) as u64 {
+        return Err(corrupt_block_envelope(address, "payload length mismatch"));
+    }
+
+    let size_prefix = if header.compression == BlockRecordCompression::Zstd { 4 } else { 0 };
+    let stored_len = header.stored_len.checked_sub(size_prefix).ok_or_else(|| {
+        corrupt_block_envelope(address, "compressed block has no decompressed size")
+    })?;
+    let reader = RecordPayloadReader {
+        read_exact,
+        offset: (header.header_len + size_prefix) as u64,
+        remaining: stored_len,
+    };
+    let (start, end) = bounds(header.payload_len);
+    let payload = match header.compression {
+        BlockRecordCompression::None => read_checked_payload_range(reader, &header, address, start, end)?,
+        BlockRecordCompression::Zstd => {
+            let decoder = zstd::stream::read::Decoder::new(reader)?;
+            read_checked_payload_range(decoder, &header, address, start, end)?
+        }
+    };
+    Ok(DecodedBlockRecord { payload, logical_len: header.payload_len, compression: header.compression })
+}
+
+fn read_checked_payload_range(
+    mut reader: impl std::io::Read,
+    header: &BlockRecordHeader,
+    address: &ElementEntry,
+    start: usize,
+    end: usize,
+) -> Result<Vec<u8>, BlockStoreError> {
+    let mut payload = Vec::new();
+    let mut scratch = [0; 16 * 1024];
+    let mut offset = 0;
+    let mut checksum = 0;
+    while offset < header.payload_len {
+        let chunk_len = scratch.len().min(header.payload_len - offset);
+        let chunk = &mut scratch[..chunk_len];
+        reader.read_exact(chunk)?;
+        checksum = crate::checksum::crc32c_update(checksum, chunk);
+        let from = start.max(offset);
+        let to = end.min(offset + chunk_len);
+        if from < to {
+            payload.extend_from_slice(&chunk[from - offset..to - offset]);
+        }
+        offset += chunk_len;
+    }
+    if reader.read(&mut scratch[..1])? != 0 {
+        return Err(corrupt_block_envelope(address, "payload exceeds declared length"));
+    }
+    if checksum.to_le_bytes() != header.checksum {
+        return Err(corrupt_block_envelope(address, "payload checksum mismatch"));
+    }
+    Ok(payload)
+}
+
 pub(super) fn logical_range_from_slab(
     slab: &[u8],
     block_slab_id: u64,
@@ -1260,7 +1350,7 @@ mod owned_slab_tests {
                 store.catalog().persist_slab_manifest_counted().unwrap();
                 drop(store);
                 if !keep_manifest {
-                    std::fs::remove_file(super::super::slab_manifest_path(root.path())).unwrap();
+                    super::super::slab_index::legacy(root.path());
                 }
                 let reopened = BlockStore::new(root.path());
                 let descriptor = reopened.slab_descriptors().into_iter()
@@ -1384,6 +1474,67 @@ mod block_record_format_tests {
             "the record header has no routing bucket field either -- and the address does not carry \
              one now, so BOTH sides of that comparison are gone. There was no cross-check to lose."
         );
+    }
+
+    #[test]
+    fn bounded_record_range_checks_corruption_outside_the_requested_bytes() {
+        let payload: Vec<u8> = (0..40_000).map(|index| (index % 251) as u8).collect();
+        let options = BlockStoreOptions {
+            compression_enabled: false,
+            ..BlockStoreOptions::default()
+        };
+        let mut encoded = encode_block_record(&payload, 3, None, None, options)
+            .expect("encode uncompressed record")
+            .bytes;
+        let address = ElementEntry::from_parts(0, 0, encoded.len() as u64, Some(3), None);
+        let read_range = |record: &[u8]| {
+            read_record_range(&address, |_| (16_380, 16_396), |offset, buffer| {
+                let offset = offset as usize;
+                buffer.copy_from_slice(&record[offset..offset + buffer.len()]);
+                Ok(())
+            })
+        };
+        let decoded = read_range(&encoded).expect("valid record");
+        assert_eq!(decoded.payload, payload[16_380..16_396]);
+        let last = encoded.last_mut().expect("record has a payload");
+        *last ^= 1;
+        let error = read_range(&encoded).err().expect("reject the corrupt payload");
+        assert!(error.to_string().contains("checksum"));
+    }
+
+    #[test]
+    fn bounded_record_range_checks_compressed_length_and_checksum() {
+        let payload: Vec<u8> = (0..40_000).map(|index| (index % 251) as u8).collect();
+        let options = BlockStoreOptions {
+            compression_enabled: true,
+            compression_min_bytes: 0,
+            ..BlockStoreOptions::default()
+        };
+        let encoded = encode_block_record(&payload, 3, None, None, options)
+            .expect("encode compressed record")
+            .bytes;
+        let address = ElementEntry::from_parts(0, 0, encoded.len() as u64, Some(3), None);
+        let read_range = |record: &[u8]| {
+            read_record_range(&address, |_| (16_380, 16_396), |offset, buffer| {
+                let offset = offset as usize;
+                buffer.copy_from_slice(&record[offset..offset + buffer.len()]);
+                Ok(())
+            })
+        };
+        let decoded = read_range(&encoded).expect("valid compressed record");
+        assert_eq!(decoded.compression, BlockRecordCompression::Zstd);
+        assert_eq!(decoded.payload, payload[16_380..16_396]);
+
+        let mut bad_checksum = encoded.clone();
+        bad_checksum[BLOCK_RECORD_CHECKSUM_OFFSET] ^= 1;
+        let error = read_range(&bad_checksum).err().expect("reject a bad checksum");
+        assert!(error.to_string().contains("checksum"));
+
+        let mut bad_length = encoded;
+        bad_length[BLOCK_RECORD_HEADER_LEN..BLOCK_RECORD_HEADER_LEN + 4]
+            .copy_from_slice(&((payload.len() - 1) as u32).to_le_bytes());
+        let error = read_range(&bad_length).err().expect("reject a short declared length");
+        assert!(error.to_string().contains("declared length"));
     }
 
     /// AND THE ONE CROSS-CHECK THAT CAN FIRE, DRIVEN WITH A MISMATCHED RECORD.

@@ -78,8 +78,8 @@ pub(super) struct WireSlabManifest {
     pub(super) version: u32,
     #[prost(message, repeated, tag = "2")]
     pub(super) slabs: Vec<WireSlabDescriptor>,
-    #[prost(bytes = "vec", tag = "3")]
-    pub(super) identity_catalog: Vec<u8>,
+    #[prost(message, optional, tag = "3")]
+    pub(super) identity_catalog: Option<super::durable_namespace_wire::WireCatalog>,
 }
 
 /// Decode a binary manifest. Every failure is an `Err` naming what was wrong: a manifest that
@@ -89,7 +89,7 @@ pub(super) fn decode_slab_manifest(bytes: &[u8]) -> Result<BlockStoreSlabManifes
 }
 
 pub(super) fn decode_slab_manifest_with_identity(bytes: &[u8]) -> Result<(BlockStoreSlabManifest, Option<super::durable_namespace::Catalog>), String> {
-    let (wire, next) = decode_framed_at::<WireSlabManifest>(bytes, 0)
+    let (mut wire, next) = decode_framed_at::<WireSlabManifest>(bytes, 0)
         .map_err(|error| error.to_string())?;
     if next != bytes.len() {
         return Err(format!(
@@ -97,9 +97,9 @@ pub(super) fn decode_slab_manifest_with_identity(bytes: &[u8]) -> Result<(BlockS
             bytes.len() - next
         ));
     }
-    let identity = match wire.version {
-        1 if wire.identity_catalog.is_empty() => None,
-        2 if !wire.identity_catalog.is_empty() => Some(super::durable_namespace::Catalog::decode(&wire.identity_catalog)?),
+    let identity = match (wire.version, wire.identity_catalog.take()) {
+        (1, None) => None,
+        (2, Some(catalog)) => Some(super::durable_namespace::Catalog::from_wire(catalog)?),
         _ => return Err("unsupported or incomplete slab manifest identity format".into()),
     };
     Ok((from_wire(wire)?, identity))
@@ -117,7 +117,7 @@ fn from_wire(wire: WireSlabManifest) -> Result<BlockStoreSlabManifest, String> {
 // EVERY FIELD IS NAMED ON BOTH SIDES AND NEITHER PATTERN HAS A `..`, so a field added to
 // `BlockStoreSlabDescriptor` is a compile error here rather than a value that quietly stops
 // reaching the stored file.
-fn descriptor_from_wire(wire: WireSlabDescriptor) -> Result<BlockStoreSlabDescriptor, String> {
+pub(super) fn descriptor_from_wire(wire: WireSlabDescriptor) -> Result<BlockStoreSlabDescriptor, String> {
     let WireSlabDescriptor {
         stored_slab_id,
         block_slab_id,
@@ -170,7 +170,7 @@ fn descriptor_from_wire(wire: WireSlabDescriptor) -> Result<BlockStoreSlabDescri
     })
 }
 
-fn descriptor_to_wire(descriptor: &BlockStoreSlabDescriptor) -> WireSlabDescriptor {
+pub(super) fn descriptor_to_wire(descriptor: &BlockStoreSlabDescriptor) -> WireSlabDescriptor {
     let BlockStoreSlabDescriptor {
         stored_slab_id,
         block_slab_id,
@@ -226,7 +226,7 @@ fn wire_from_slabs<'a>(
     WireSlabManifest {
         version,
         slabs: slabs.into_iter().map(descriptor_to_wire).collect(),
-        identity_catalog: Vec::new(),
+        identity_catalog: None,
     }
 }
 
@@ -246,7 +246,7 @@ pub(super) fn encode_slab_record_manifest<'a>(
     let wire = WireSlabManifest {
         version,
         slabs: slabs.into_iter().map(|slab| descriptor_to_wire(&slab)).collect(),
-        identity_catalog: Vec::new(),
+        identity_catalog: None,
     };
     encode_framed(&wire)
 }
@@ -256,7 +256,7 @@ pub(super) fn encode_slab_manifest_with_identity<'a>(
     identity: &super::durable_namespace::Catalog,
 ) -> Result<Vec<u8>, super::BlockStoreError> {
     let mut wire = wire_from_slabs(2, slabs);
-    wire.identity_catalog = identity.encode()?;
+    wire.identity_catalog = Some(identity.to_wire()?);
     Ok(encode_framed(&wire))
 }
 

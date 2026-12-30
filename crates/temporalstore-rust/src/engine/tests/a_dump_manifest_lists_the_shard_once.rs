@@ -63,6 +63,7 @@ fn a_manifest_lists_the_live_blocks_once() {
     assert!(live_blocks >= 64, "{live_blocks}");
     // The counter is global: assert on the walk of THIS call, not on a ratio across tests.
     reset_live_block_scan_entries();
+    crate::engine::storage_bucket_internals::reset_live_block_scan_sites();
     engine.create_bucket_dump_manifest(SHARD, Vec::new()).unwrap();
     let scanned = live_block_scan_entries();
     assert!(
@@ -71,7 +72,8 @@ fn a_manifest_lists_the_live_blocks_once() {
     );
     assert!(
         scanned < 2 * live_blocks,
-        "the live shard was listed again for the summaries: {scanned} entries for {live_blocks} blocks"
+        "the live shard was listed again for the summaries: {scanned} entries for {live_blocks} blocks, by site: {:?}",
+        crate::engine::storage_bucket_internals::live_block_scan_sites_snapshot()
     );
 }
 

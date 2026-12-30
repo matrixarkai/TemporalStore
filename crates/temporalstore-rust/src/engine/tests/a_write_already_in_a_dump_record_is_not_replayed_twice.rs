@@ -326,6 +326,7 @@ fn control_reads(engine: &TemporalEngine, key: &str) -> Vec<String> {
         Command::ControlStateDetail { key: key.to_string(), start_ms: 0, end_ms: u64::MAX, count: None },
         Command::ControlStateCount { key: key.to_string(), start_ms: 0, end_ms: u64::MAX },
         Command::ControlStateQuery {
+            with_detail: false,
             key: key.to_string(),
             start_ms: 0,
             end_ms: u64::MAX,

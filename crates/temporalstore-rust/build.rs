@@ -10,7 +10,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tonic_build::configure()
         .build_client(true)
         .build_server(true)
-        .bytes([".temporalstore.v1.BitmapHashProjectionWire.projection"])
+        .codec_path("crate::sdk::BatchResponseCodec")
+        .bytes([
+            ".temporalstore.v1.BitmapHashProjectionWire.projection",
+            ".temporalstore.v1.RetainedStringResponse.value",
+            ".temporalstore.v1.CacheUploadFrame.data",
+            ".temporalstore.v1.CacheUploadRequest.Payload.data",
+            ".temporalstore.v1.StringReadChunk.data",
+        ])
         .compile_protos(&[proto, window_reduce], &["../../proto"])?;
 
     build_proxy_relay();

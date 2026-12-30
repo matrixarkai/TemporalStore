@@ -105,6 +105,7 @@ fn the_evict_stage_reclaims_the_cache_budget_and_no_budget_stage_runs() {
     assert_eq!(report.executed_stages, vec!["evict".to_string()]);
     let eviction = report.eviction.as_ref().expect("evict reports its eviction");
     assert_eq!(eviction.dropped_object_count, RECLAIMED);
+    assert_eq!(runtime.stats().storage_manager_evict_dropped_objects, RECLAIMED as u64);
 
     // The one-shot round: evict carries the budget's signal; no stage is named for the budget.
     let round = runtime.run_storage_manager_once(1, options());
@@ -138,11 +139,30 @@ fn the_evict_stage_reclaims_the_cache_budget_and_no_budget_stage_runs() {
         "evict's decision does not carry the budget signal: {evict:?}"
     );
     assert!(round.pressure_decisions.iter().all(|decision| decision.stage != "cache_budget"));
+    assert_eq!(runtime.stats().storage_manager_evict_dropped_objects, 2 * RECLAIMED as u64);
 
     // PLANT: evict skips its budget half. Nothing is reclaimed and the slot does not run.
     CACHE_BUDGET_SKIPPED_IN_EVICT_FOR_TEST.with(|planted| planted.set(true));
     let planted = memory_slot_on_one_tick(&runtime);
     CACHE_BUDGET_SKIPPED_IN_EVICT_FOR_TEST.with(|planted| planted.set(false));
     assert_eq!(source.calls.load(Ordering::SeqCst), 2, "the plant did not skip the budget");
+    assert_eq!(runtime.stats().storage_manager_evict_dropped_objects, 2 * RECLAIMED as u64);
     assert!(planted.is_none(), "with no budget work and no limit the slot must not run: {planted:?}");
+}
+
+#[test]
+fn zero_eviction_limits_skip_the_cache_budget_scan() {
+    let (runtime, source) = runtime_with_a_budget();
+    for (batch, count) in [(0, 1), (1, 0), (0, 0)] {
+        let options = StorageManagerOptions {
+            eviction_batch_limit: batch,
+            eviction_count_limit: count,
+            ..options()
+        };
+        let report = runtime.run_storage_manager_once(1, options);
+        assert!(report.status.ok);
+        assert_eq!(report.eviction.unwrap().dropped_object_count, 0);
+        assert_eq!(source.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(runtime.stats().storage_manager_evict_dropped_objects, 0);
+    }
 }
