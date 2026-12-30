@@ -290,6 +290,9 @@ def _projected_response_builder(
             status = present_status
             stamp = values[positions[-1] if stream_uses_positions else stamp_position]
             if stamp:
+                if isinstance(stamp, memoryview):
+                    # A cached timestamp must not pin its full response batch.
+                    stamp = bytes(stamp)
                 if stamp != previous_stamp:
                     timestamp = Timestamp.FromString(stamp)
                     seconds, nanos = timestamp.seconds, timestamp.nanos
