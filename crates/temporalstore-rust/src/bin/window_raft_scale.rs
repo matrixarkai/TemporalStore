@@ -421,15 +421,7 @@ fn run_worker(
                 ),
             }
         } else {
-            let key = encode_key(
-                &key_spec(),
-                &CellKey {
-                    entity: EntityValue::U64(id),
-                    dims: vec![Some(DimValue::U16(3)), Some(DimValue::U16(2))],
-                },
-            )
-            .unwrap();
-
+            let key = window_raft_fixture::key(id);
             let command = match phase {
                 Phase::Write => Command::FeatureAppendWithPolicy {
                     key,
@@ -437,8 +429,7 @@ fn run_worker(
                         .into_iter()
                         .map(|(timestamp_ms, n)| FeaturePoint {
                             timestamp_ms,
-                            value: encode_value(&header(), &[cell(id, 100, x.min(40) * n)])
-                                .unwrap(),
+                            value: window_raft_fixture::value(id, x.min(40) * n),
                         })
                         .collect(),
                     policy: FeatureWritePolicy::MergeReduce,
@@ -848,87 +839,4 @@ use temporalstore_rust::types::{
     CellMemberId, FeaturePoint, FeatureWritePolicy, WindowReduceRankSpec, WindowReduceScore,
     WindowReduceWindow,
 };
-#[allow(dead_code)]
-#[path = "../engine/cell_set.rs"]
-mod cell_set;
-use cell_set::*;
-mod types {
-    pub(crate) fn encode_varint(out: &mut Vec<u8>, mut value: u64) {
-        while value >= 0x80 {
-            out.push((value as u8) | 0x80);
-            value >>= 7;
-        }
-        out.push(value as u8);
-    }
-    pub(crate) fn encode_varint_field(out: &mut Vec<u8>, field_number: u64, value: u64) {
-        encode_varint(out, field_number << 3);
-        encode_varint(out, value);
-    }
-    pub(crate) fn encode_bytes_field(out: &mut Vec<u8>, field_number: u64, value: &[u8]) {
-        if value.is_empty() {
-            return;
-        }
-        encode_varint(out, (field_number << 3) | 2);
-        encode_varint(out, value.len() as u64);
-        out.extend(value);
-    }
-    pub(crate) fn decode_varint(bytes: &[u8], cursor: &mut usize) -> Option<u64> {
-        let mut value = 0_u64;
-        for shift in (0..64).step_by(7) {
-            let byte = *bytes.get(*cursor)?;
-            *cursor += 1;
-            value |= u64::from(byte & 0x7f) << shift;
-            if byte & 0x80 == 0 {
-                return Some(value);
-            }
-        }
-        None
-    }
-}
-fn key_spec() -> KeySpec {
-    KeySpec {
-        namespace: "shown".to_string(),
-        entity: EntityType::U64,
-        dimensions: vec![
-            DimSpec {
-                name: "channel".to_string(),
-                ty: DimType::U16,
-                required: true,
-            },
-            DimSpec {
-                name: "kind".to_string(),
-                ty: DimType::U16,
-                required: true,
-            },
-        ],
-    }
-}
-
-/// The header every write of this key family carries: one label and two lanes, each lane summed
-/// when two writes meet on a member.
-fn header() -> CellHeader {
-    CellHeader {
-        version: HEADER_VERSION,
-        key: key_spec(),
-        labels: vec!["slot".to_string()],
-        lanes: vec![
-            LaneSpec {
-                name: "impressions".to_string(),
-                reducer: LaneReducer::Sum,
-            },
-            LaneSpec {
-                name: "clicks".to_string(),
-                reducer: LaneReducer::Sum,
-            },
-        ],
-    }
-}
-
-/// A cell: the member (an item id), its label (the placement, here `member % 7`) and its lanes.
-fn cell(member: u64, impressions: i64, clicks: i64) -> Cell {
-    Cell {
-        member: Member::U64(member),
-        labels: vec![member % 7],
-        lanes: vec![impressions, clicks],
-    }
-}
+use temporalstore_rust::engine::window_raft_fixture;
