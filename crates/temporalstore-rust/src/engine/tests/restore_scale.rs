@@ -278,10 +278,11 @@ fn build_corpus(
             );
             let manifest = engine
                 .create_stored_export_fixture(1, Vec::<u32>::new())
-                .expect("the corpus needs a durable dump manifest to recover from");
+                .expect("create a legacy export alongside the durable index");
             manifest_wal_sequence = manifest.wal_sequence;
             taken += 1;
         }
+        engine.flush_shard_index(1);
         seed(&engine, dumped, records, value_bytes);
     }
     let (manifest_files, manifest_bytes) =
@@ -955,94 +956,20 @@ fn the_fold_tracks_the_store_and_the_replay_decodes_what_the_checkpoint_already_
     );
 }
 
-/// WHAT THE CHECKPOINT PICK COSTS PER MANIFEST ON DISK -- REPORTED, NOT FIXED.
-///
-/// `durable_recovery_bucket_dump_manifest_at` lists every dump manifest for the shard and takes a
-/// maximum over `wal_sequence`. Listing one means reading the file whole, parsing it whole, and
-/// re-serialising it whole to check its checksum -- and a manifest embeds a whole-shard index
-/// image, so each of those is proportional to the STORE. Every manifest but the winner is read,
-/// parsed, re-serialised, hashed and dropped.
-///
-/// THE CANDIDATE FIX, PRICED AND DECLINED. Deserialise a cheap three-integer header from each
-/// file, take the maximum on that, and read + verify only the winner whole. It was written and
-/// applied as a change and this test re-run against it, on the six-checkpoint arm:
-///
-/// ```text
-///                                       in the tree      candidate
-///   manifests fully parsed + hashed               6              1
-///   bytes re-serialised for a checksum      571,570        165,129     3.46x less
-///   checkpoint phase, allocated bytes       7.23 MB        6.08 MB
-///   checkpoint phase, wall                   78.6 ms        54.2 ms
-///   bytes read off disk                     571,954        737,147     MORE, see below
-/// ```
-///
-/// The bytes read go UP because the winner is read twice, once for its header and once whole;
-/// keeping the first read's buffer would undo that, and would not change the decision.
-///
-/// IT IS NOT TAKEN. The checksum is what says the document on disk is the document that was
-/// written. A pick made on a field read BEFORE that check is a pick made on an unverified number,
-/// and what it selects is the durable checkpoint an entire shard is about to be rebuilt from. A
-/// flipped byte inside `wal_sequence` wins the maximum by construction -- corruption can only
-/// move the number up or down, and up wins -- so the one manifest a bit-rotted file is most
-/// likely to be chosen over is the good one. The load would then verify the winner, find it
-/// intact, and recover from a checkpoint chosen by the damage. Trusting a name ahead of the
-/// header it belongs to is the defect #1762 took out of the walking reader; this would put it
-/// back somewhere that decides what a whole shard becomes.
-///
-/// The cost is real, it is bounded by the retained checkpoint history, and the cheap place to
-/// spend the same effort is retaining fewer of them -- which is a durability decision and not a
-/// tuning one.
+/// Cold recovery should do zero export I/O even when legacy history grows.
 #[test]
-fn the_checkpoint_pick_reads_every_manifest_whole_to_use_one_of_them() {
-    let one = measure_with(SMALL, NARROW, 1, SMALL / 2);
-    report("ONE CHECKPOINT", &one);
-    let six = measure_with(SMALL, NARROW, 6, SMALL / 2);
-    report("SIX CHECKPOINTS -- the same store, six dumps of history", &six);
-    println!(
-        "\n  manifests on disk {} -> {};  read by the pick {} B -> {} B ({:.2}x);  \
-         re-serialised to check a checksum {} B -> {} B ({:.2}x);  used by the pick: one index \
-         image, plus one integer from each of the others",
-        one.corpus.manifest_files,
-        six.corpus.manifest_files,
-        one.manifest_bytes_read,
-        six.manifest_bytes_read,
-        six.manifest_bytes_read as f64 / one.manifest_bytes_read.max(1) as f64,
-        one.manifest_checksum_bytes,
-        six.manifest_checksum_bytes,
-        six.manifest_checksum_bytes as f64 / one.manifest_checksum_bytes.max(1) as f64,
-    );
-
-    // HALF ONE, FIRST: one manifest is read once, which is what makes the six below a multiple of
-    // something rather than a number on its own.
-    assert_eq!(
-        (one.corpus.manifest_files, one.manifest_file_reads, one.manifest_checksum_serializes),
-        (1, 1, 1),
-        "a shard with one checkpoint must have it read and checksummed exactly once"
-    );
-
-    // HALF TWO: six manifests are ALL read and ALL re-serialised, and the pick returns one.
-    assert_eq!(
-        (six.corpus.manifest_files, six.manifest_file_reads, six.manifest_checksum_serializes),
-        (6, 6, 6),
-        "every manifest on disk is read whole and re-serialised whole to pick one of them"
-    );
-    assert_eq!(
-        six.manifest_bytes_read, six.corpus.manifest_bytes,
-        "the pick reads every byte of every manifest file on disk"
-    );
-    assert!(
-        six.manifest_checksum_bytes >= six.manifest_bytes_read * 9 / 10,
-        "and puts all of them back through serde to verify a checksum: {} B re-serialised \
-         against {} B read",
-        six.manifest_checksum_bytes,
-        six.manifest_bytes_read
-    );
-    // And having read six, it recovers from one -- the one carrying the highest WAL anchor.
-    assert_eq!(
-        six.replayed_from, six.corpus.manifest_wal_sequence,
-        "the load recovers from the last checkpoint's anchor, so the other five were read for \
-         one integer each"
-    );
+fn the_checkpoint_pick_ignores_one_or_six_legacy_exports() {
+    for exports in [1, 6] {
+        let restored = measure_with(SMALL, NARROW, exports, SMALL / 2);
+        assert_eq!(restored.corpus.manifest_files, exports);
+        assert!(restored.corpus.manifest_bytes > 0);
+        assert_eq!(restored.manifest_file_reads, 0);
+        assert_eq!(restored.manifest_checksum_serializes, 0);
+        assert_eq!(restored.manifest_bytes_read, 0);
+        assert_eq!(restored.manifest_checksum_bytes, 0);
+        assert_eq!(restored.replayed_from, restored.corpus.manifest_wal_sequence);
+        assert_eq!(restored.readable_after, PROBE_READS);
+    }
 }
 
 /// WHAT THE INDEX FOLD HOLDS THE ENGINE LOCK OVER, AND WHAT IT DOES NOT.
@@ -1094,8 +1021,14 @@ fn the_index_fold_writes_the_shard_image_outside_the_engine_lock() {
 /// would pass while measuring nothing.
 #[test]
 fn the_replay_decodes_records_the_checkpoint_already_covers() {
-    let light = measure_with(SMALL, NARROW, 1, SMALL * 9 / 10);
-    report("TAIL-LIGHT  2,000 records, 200 left to replay", &light);
+    // The eighteenth batch ends a WAL piece. Verify the exact boundary,
+    // then advance one batch so the short tail also has a covered record.
+    let aligned = measure_with(SMALL, NARROW, 1, SMALL * 9 / 10);
+    assert_eq!(aligned.readable_after, PROBE_READS);
+    assert_eq!(aligned.cost.records_decoded, 2);
+    assert_eq!(aligned.cost.records_behind_checkpoint, 0);
+    let light = measure_with(SMALL, NARROW, 1, SMALL * 9 / 10 + 100);
+    report("TAIL-LIGHT  2,000 records, 100 left to replay", &light);
     let heavy = measure_with(SMALL, NARROW, 1, SMALL / 10);
     report("TAIL-HEAVY  2,000 records, 1,800 left to replay", &heavy);
     println!(
@@ -1106,7 +1039,7 @@ fn the_replay_decodes_records_the_checkpoint_already_covers() {
         heavy.cost.records_behind_checkpoint,
     );
 
-    // NON-VACUOUS FIRST: the two arms really do differ by nine times in what there was to
+    // NON-VACUOUS FIRST: the two arms really do differ by eighteen times in what there was to
     // replay, and both recovered the whole key space.
     assert!(
         heavy.corpus.tail >= light.corpus.tail * 8,
@@ -1136,7 +1069,7 @@ fn the_replay_decodes_records_the_checkpoint_already_covers() {
     // piece, it wastes no more.
     assert!(
         light.cost.records_behind_checkpoint <= heavy.cost.records_behind_checkpoint,
-        "a nine times SHORTER tail must not decode MORE already-durable records than a long \
+        "a eighteen times SHORTER tail must not decode MORE already-durable records than a long \
          one: {} against {}",
         light.cost.records_behind_checkpoint,
         heavy.cost.records_behind_checkpoint,
@@ -1146,7 +1079,7 @@ fn the_replay_decodes_records_the_checkpoint_already_covers() {
     // whole of what rolling buys a replay.
     assert!(
         heavy.cost.records_decoded >= light.cost.records_decoded * 3,
-        "a nine times longer tail must cost a materially longer walk: {} records against {}",
+        "a eighteen times longer tail must cost a materially longer walk: {} records against {}",
         heavy.cost.records_decoded,
         light.cost.records_decoded,
     );
