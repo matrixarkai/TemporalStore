@@ -98,7 +98,7 @@ def validate(directory, args, offset):
         and summary["workload"] == ("temporal_aggregate_cpp" if args.oracle_dir else "window_rank")
         and summary["key_offset"] == offset
         and summary["applied_by_shard"] == [True, True]
-        and summary["threads_per_shard"] == 20
+        and summary["threads_per_shard"] == args.workers
     )
     if not check:
         raise ValueError("wrong topology or failed convergence")
@@ -106,7 +106,7 @@ def validate(directory, args, offset):
     for phase in ("write_phase", "read_phase"):
         row = summary[phase]
         if (
-            row["successful_ops"] != 40 * args.per_worker
+            row["successful_ops"] != 2 * args.workers * args.per_worker
             or row["failed_ops"]
             or row["target_qps"] != args.qps
         ):
@@ -119,7 +119,7 @@ def validate(directory, args, offset):
             progress_ok=max(row["max_gap_us_by_shard"]) <= 1000000,
         )
     for shard in range(2):
-        for worker in range(20):
+        for worker in range(args.workers):
             f = directory / "window-raft" / f"ack-{shard}-{worker}.le64"
             data = f.read_bytes()
             if len(data) != 8 * args.per_worker:
@@ -137,6 +137,7 @@ def main():
     parser.add_argument(
         "--binary", type=Path, default=Path("target/release/window_raft_scale")
     )
+    parser.add_argument("--workers", type=int, default=20, help="Client workers per shard")
     parser.add_argument("--segments", type=int, default=20)
     parser.add_argument("--per-worker", type=int, default=6250)
     parser.add_argument("--offset", type=int, default=1000000)
@@ -146,9 +147,12 @@ def main():
                         help="gzip validated segment WALs. Decompress before replay.")
     parser.add_argument("--oracle-dir", type=Path, help="One verified 4096-row C++ fixture per segment")
     args = parser.parse_args()
+    if not 1 <= args.workers <= 65536:
+        parser.error("worker ID must fit the 16-bit ledger field")
+    writes = 2 * args.workers * args.per_worker
     fixtures = {}
     if args.oracle_dir:
-        if args.offset % 4 or args.per_worker % 4 or 10 * args.per_worker > 4096:
+        if args.offset % 4 or args.per_worker % 4 or writes > 4 * 4096:
             parser.error("aggregate offsets and lengths must align to four, with no case reuse")
         for i in range(args.segments):
             path = (args.oracle_dir / f"oracle-{i:03d}.tsv").resolve(strict=True)
@@ -166,7 +170,7 @@ def main():
     root.mkdir(exist_ok=False)
     pins = {p.name: digest(p) for p in (binary, binary.with_name("raft_node"))}
     (root / "config.json").write_text(
-        json.dumps(dict(arguments=vars(args), binaries=pins, apply_limit=os.getenv("TS_RAFT_MAX_INFLIGHTS_APPLY_TASK")), default=str, indent=2)
+        json.dumps(dict(arguments=vars(args), binaries=pins, election_tick_ms=os.getenv("TS_SCALE_ELECTION_TICK_MS", "2000"), apply_limit=os.getenv("TS_RAFT_MAX_INFLIGHTS_APPLY_TASK")), default=str, indent=2)
     )
     env = dict(os.environ, TS_WINDOW_RESTART="1")
     env.pop("TS_AGG_ORACLE", None)
@@ -182,9 +186,9 @@ def main():
         if (
             # For 100k writes, six WALs measured 246 MB raw and 24 MB compressed.
             # Allow 1 GiB transient space above a 4 GiB floor, rechecked each segment.
-            stats["disk"] < (5 if args.compress_wal and args.per_worker <= 2500 else 10) * GIB
+            stats["disk"] < (5 if args.compress_wal and writes <= 100000 else 10) * GIB
             or stats["MemAvailable"] + stats["SwapFree"]
-            < 2 * GIB + args.per_worker * 800 * 1024
+            < 2 * GIB + writes * 20 * 1024 + max(0, args.workers - 20) * 4 * 1024**2
         ):
             raise RuntimeError(("capacity below reserve before launch", stats))
         for name, expected in pins.items():
@@ -207,7 +211,7 @@ def main():
                     "--shards",
                     "2",
                     "--threads-per-shard",
-                    "20",
+                    str(args.workers),
                     "--ops-per-thread",
                     str(args.per_worker),
                     "--target-qps",
@@ -229,7 +233,7 @@ def main():
         line = json.dumps(
             dict(
                 segment=segment,
-                operations=80 * args.per_worker,
+                operations=2 * writes,
                 offset=offset,
                 elapsed_s=time.monotonic() - start,
                 gates=gates,
@@ -242,7 +246,7 @@ def main():
             os.fsync(f.fileno())
     print(
         "verified operations",
-        args.segments * args.per_worker * 80,
+        args.segments * writes * 2,
         "performance gates passed",
         gates_pass,
         flush=True,

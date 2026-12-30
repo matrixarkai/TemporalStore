@@ -47,19 +47,19 @@ class CapacityTests(unittest.TestCase):
     def test_reject_wrong_workload_and_duplicate_ack(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            args = SimpleNamespace(oracle_dir=root, per_worker=4, qps=10000)
-            phase = dict(successful_ops=160, failed_ops=0, target_qps=10000,
+            args = SimpleNamespace(oracle_dir=root, per_worker=4, qps=10000, workers=3)
+            phase = dict(successful_ops=24, failed_ops=0, target_qps=10000,
                          ops_per_sec=8000, latency={"p99_us": 500},
                          max_gap_us_by_shard=[1500000, 100])
             summary = dict(shards=2, restarted=True, replication_factor=3,
                            workload="temporal_aggregate_cpp", key_offset=8,
-                           applied_by_shard=[True, True], threads_per_shard=20,
+                           applied_by_shard=[True, True], threads_per_shard=3,
                            write_phase=phase, read_phase=phase)
             (root / "summary.json").write_text(json.dumps(summary))
             wal = root / "window-raft"
             wal.mkdir()
             for shard in range(2):
-                for worker in range(20):
+                for worker in range(args.workers):
                     path = wal / f"ack-{shard}-{worker}.le64"
                     prefix = ((shard + 1) << 48) | (worker << 32)
                     path.write_bytes(struct.pack("<4Q", *(prefix | i for i in range(8, 12))))
@@ -80,6 +80,16 @@ class CapacityTests(unittest.TestCase):
                 (Path(tmp) / f"oracle-{n:03d}.tsv").write_text("identical")
             with patch("sys.argv", ["runner", "unused", "--oracle-dir", tmp, "--segments",
                                     "2", "--per-worker", "400"]), patch("sys.stderr"):
+                with self.assertRaises(SystemExit) as error:
+                    segmented.main()
+                self.assertEqual(error.exception.code, 2)
+
+    def test_reject_worker_overflow_before_launch(self):
+        for workers, per_worker in [(0, 4), (65537, 4), (100, 84)]:
+            with self.subTest(workers=workers), patch("sys.argv", [
+                "runner", "unused", "--workers", str(workers),
+                "--per-worker", str(per_worker), "--oracle-dir", "unused",
+            ]), patch("sys.stderr"):
                 with self.assertRaises(SystemExit) as error:
                     segmented.main()
                 self.assertEqual(error.exception.code, 2)
