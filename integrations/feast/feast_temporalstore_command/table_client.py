@@ -669,8 +669,8 @@ class TableFeastClient(TemporalStoreClient):
                 if stamp is not previous_stamp:
                     encoded_stamp = stamp.SerializeToString()
                     previous_stamp = stamp
-                values = [encoded_stamp]
-                values.extend(value.SerializeToString() for value in feature_rows[key].values())
+                values = [value.SerializeToString() for value in feature_rows[key].values()]
+                values.insert(0, encoded_stamp)
                 if conditional:
                     yield key, stamp.seconds, stamp.nanos, values
                 else:
@@ -680,7 +680,7 @@ class TableFeastClient(TemporalStoreClient):
 
         def size_of(row):
             key, values = row[0], row[-1]
-            return field_overhead + 4 * len(key) + 33 + sum(len(value) + 5 for value in values)
+            return field_overhead + 4 * len(key) + 33 + sum(map(len, values)) + 5 * len(values)
 
         skipped = 0
         for group in self._groups(encode_rows(), self.max_write_batch_commands, size_of):
