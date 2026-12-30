@@ -24,7 +24,7 @@ use super::state::PackedFeatureBlockDecode;
 use super::hashing::BlockIdentity;
 use super::{
     decode_or_count_sequence_row, note_unreadable_sequence_row, parse_i64, read_block_bytes,
-    read_block_shared_keyed, BlockKeys, ShardState,
+    read_block_for_slice, BlockReadBytes, BlockKeys, ShardState,
 };
 pub(super) fn read_sequence_row(
     cache: &MultiLayerCache,
@@ -63,7 +63,7 @@ pub(super) fn read_sequence_row(
 /// could not be read is asked for again, as before.
 pub(super) struct SequenceBlockReader {
     keys: BlockKeys,
-    last: Option<(ElementEntry, std::sync::Arc<[u8]>)>,
+    last: Option<(ElementEntry, BlockReadBytes)>,
 }
 
 impl SequenceBlockReader {
@@ -92,21 +92,13 @@ pub(super) fn read_sequence_row_in_place(
     routing_bucket: Option<u32>,
     reader: &mut SequenceBlockReader,
 ) -> Option<SequenceFeatureRow> {
-    let held = match &reader.last {
-        Some((held, bytes)) if held == address => Some(std::sync::Arc::clone(bytes)),
-        _ => None,
-    };
-    let bytes = match held {
-        Some(bytes) => bytes,
-        None => {
-            let cache_key = reader.keys.key(shard_id, address, routing_bucket);
-            let bytes =
-                read_block_shared_keyed(cache, block_store, shard_id, address, identity, cache_key)?;
-            reader.last = Some((address.clone(), std::sync::Arc::clone(&bytes)));
-            bytes
-        }
-    };
-    match feature_point_in_place(&bytes, timestamp_ms, |value| {
+    if !reader.last.as_ref().is_some_and(|(held, _)| held == address) {
+        let cache_key = reader.keys.key(shard_id, address, routing_bucket);
+        let bytes = read_block_for_slice(cache, block_store, shard_id, address, identity, cache_key)?;
+        reader.last = Some((address.clone(), bytes));
+    }
+    let (_, bytes) = reader.last.as_ref()?;
+    match feature_point_in_place(bytes.as_slice(), timestamp_ms, |value| {
         decode_or_count_sequence_row(timestamp_ms, value)
     }) {
         PointRead::Found(row) => row,
