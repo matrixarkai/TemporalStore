@@ -154,9 +154,12 @@ impl RaftCluster {
                     reject_reason: Some("stale_term".to_string()),
                 });
             }
-            node.current_term = request.term;
+            // A same-term snapshot must preserve the vote already cast in that term.
+            if request.term > node.current_term {
+                node.current_term = request.term;
+                node.voted_for = None;
+            }
             node.role = RaftRole::Follower;
-            node.voted_for = None;
             node.pipeline_state.snapshot_install_started = node
                 .pipeline_state
                 .snapshot_install_started
@@ -402,9 +405,12 @@ impl RaftCluster {
                 reject_reason: Some("stale_term".to_string()),
             });
         }
-        node.current_term = request.term;
+        // A same-term snapshot must preserve the vote already cast in that term.
+        if request.term > node.current_term {
+            node.current_term = request.term;
+            node.voted_for = None;
+        }
         node.role = RaftRole::Follower;
-        node.voted_for = None;
         if node.pipeline_state.snapshot_install_received_chunks == 0 {
             node.pipeline_state.snapshot_install_started = node
                 .pipeline_state

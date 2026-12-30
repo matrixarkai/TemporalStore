@@ -54,7 +54,11 @@ pub mod client;
 pub mod context_workflow;
 pub mod control;
 pub mod data_node;
+pub mod bootstrap_files;
+pub mod bootstrap_files_proto;
 pub mod metaserver_files;
+pub mod rebalance_peer_file;
+pub mod rebalance_peer_file_proto;
 pub mod metaserver_files_proto;
 pub mod e2e;
 pub mod durability_metrics;
@@ -74,6 +78,7 @@ pub mod ceph_store;
 pub(crate) mod served_storage;
 pub use served_storage::{served_storage_counters, ServedStorageCounters};
 pub(crate) mod log_framing;
+pub(crate) mod serde_pb;
 pub mod matrixobject_direct;
 #[cfg(test)]
 pub(crate) mod matrixobject_test_plane;
@@ -385,7 +390,7 @@ pub use types::{
     ContextTraversedNode, ContextWire, EventReplicationMode, EventReplicationSelectionReport,
     ExecuteRequest, ExecuteResponse, FeaturePoint, InternalContextIndex,
     ReplicatedBatchExecuteRequest, ReplicatedBatchExecuteResponse, ReplicatedCommand,
-    ReplicatedExecuteRequest, ShardId, Status,
+    ReplicatedExecuteRequest, ShardId, Status, StringSetConditionalBatchItem,
 };
 pub use wal::{
     LocalWalStore, WalError, WalGcReport, WalRecord, WalStats,

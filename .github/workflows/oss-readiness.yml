@@ -178,7 +178,24 @@ jobs:
           key: ${{ steps.sbt-cache.outputs.cache-primary-key }}
 
       - name: Compile and run the offline tests
-        run: sbt -batch test
+        run: |
+          set -o pipefail
+          log="$(mktemp)"
+          trap 'rm -f -- "$log"' EXIT
+          # sbt-protoc may first resolve the protoc executable during compilation.
+          for attempt in 1 2 3; do
+            if sbt -batch test 2>&1 | tee "$log"; then
+              exit 0
+            else
+              status=$?
+            fi
+            if [ "$attempt" -eq 3 ] || ! grep -Eq 'HTTP response code: 429 for URL: https://repo1\.maven\.org/maven2/' "$log"; then
+              exit "$status"
+            fi
+            pause=$((attempt * 45))
+            echo "::warning::Maven Central rate-limited sbt test (attempt $attempt of 3); retrying in ${pause}s"
+            sleep "$pause"
+          done
 
   # The same module against a real node. Manual only (Actions -> OSS readiness -> Run workflow):
   # it builds three release binaries, so it must not gate every pull request.

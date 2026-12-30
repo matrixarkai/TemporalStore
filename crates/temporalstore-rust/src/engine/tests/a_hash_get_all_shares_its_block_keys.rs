@@ -152,11 +152,20 @@ mod probe {
     fn per_read(fields: usize) -> f64 {
         let dir = tempfile::tempdir().expect("tempdir");
         let engine = engine_on(dir.path());
+        assert!(engine.set_config(crate::control::SetConfigRequest {
+            shard_id: 1,
+            config: crate::control::Config { version: 2, async_storage: true, ..Default::default() },
+        }).ok);
         for field in 0..fields {
             set(&engine, "h", &format!("f{field:05}"), vec![b'v'; 64]);
         }
         // One warm-up so the span measures the resident answer, not the first fill.
         let _ = all(&engine, "h");
+        let before = engine.cache().stats();
+        assert_eq!(all(&engine, "h").len(), fields);
+        let after = engine.cache().stats();
+        assert!(after.memory_hits > before.memory_hits);
+        assert_eq!(after.misses, before.misses);
         let commands: Vec<Command> = (0..OPS)
             .map(|_| Command::HashGetAll { key: "h".to_string() })
             .collect();

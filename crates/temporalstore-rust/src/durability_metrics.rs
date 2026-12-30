@@ -94,6 +94,21 @@ impl Table {
 
     fn snapshot(&self) -> BTreeMap<&'static str, u64> {
         let mut counts = BTreeMap::new();
+        self.visit(|name, count| *counts.entry(name).or_insert(0) += count);
+        counts
+    }
+
+    fn reap(&self) -> (BTreeMap<std::borrow::Cow<'static, str>, u64>, u64) {
+        let mut counts = BTreeMap::new();
+        let mut total = 0u64;
+        self.visit(|name, count| {
+            *counts.entry(std::borrow::Cow::Borrowed(name)).or_insert(0) += count;
+            total += count;
+        });
+        (counts, total)
+    }
+
+    fn visit(&self, mut emit: impl FnMut(&'static str, u64)) {
         for (position, slot) in self.slots.iter().enumerate() {
             #[cfg(test)]
             test_hooks::pause_reader_mid_walk(position);
@@ -102,15 +117,14 @@ impl Table {
             if let Some(site) = slot.get() {
                 if site.observed.load(Ordering::Acquire) {
                     let count = site.count.load(Ordering::Relaxed);
-                    *counts.entry(site.name).or_insert(0) += count;
+                    emit(site.name, count);
                 }
             }
         }
         if self.overflow_observed.load(Ordering::Acquire) {
             let overflow = self.overflow.load(Ordering::Relaxed);
-            *counts.entry(OVERFLOW_NAME).or_insert(0) += overflow;
+            emit(OVERFLOW_NAME, overflow);
         }
-        counts
     }
 
     fn reset(&self) {
@@ -152,6 +166,11 @@ pub fn record_scan(name: &'static str, count: u64) {
 /// atomics: it takes no lock a recorder takes.
 pub fn snapshot() -> BTreeMap<&'static str, u64> {
     GLOBAL.snapshot()
+}
+
+/// Build the tick report directly from the same loads as its total.
+pub(crate) fn reap() -> (BTreeMap<std::borrow::Cow<'static, str>, u64>, u64) {
+    GLOBAL.reap()
 }
 
 /// Zero every count while retaining site registration. A harness must quiesce
@@ -424,6 +443,33 @@ mod tests {
         table.add("shared_name_probe", 2);
         table.add("shared_name_probe", 3);
         assert_eq!(table.snapshot().get("shared_name_probe"), Some(&5));
+    }
+
+    #[test]
+    fn reap_borrows_sites_and_sums_the_same_samples_including_overflow() {
+        let table = Table::new();
+        let check = || {
+            let (counts, total) = table.reap();
+            assert!(counts.keys().all(|key| matches!(key, std::borrow::Cow::Borrowed(_))));
+            let plain = counts.iter().map(|(key, n)| (key.as_ref(), *n)).collect::<BTreeMap<_, _>>();
+            assert_eq!(plain, table.snapshot());
+            assert_eq!(total, counts.values().copied().sum::<u64>());
+            total
+        };
+        assert_eq!(check(), 0);
+        table.add("empty_work", 0);
+        assert_eq!(table.reap().0.get("empty_work"), Some(&0));
+        table.add(OVERFLOW_NAME, 2);
+        table.add(OVERFLOW_NAME, 3);
+        for index in 2..SLOTS {
+            table.add(Box::leak(format!("reap_{index}").into_boxed_str()), 1);
+        }
+        table.add("another_site", 7);
+        assert_eq!(check(), SLOTS as u64 + 10);
+        assert_eq!(table.reap().0.get(OVERFLOW_NAME), Some(&12));
+        table.reset();
+        assert_eq!(check(), 0);
+        assert!(table.reap().0.is_empty());
     }
 
     #[test]

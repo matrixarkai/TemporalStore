@@ -2,6 +2,7 @@
 """Table-scoped data routing through the metaserver."""
 
 import asyncio
+import os
 from contextlib import closing, contextmanager, ExitStack
 from itertools import chain, count, islice
 from math import isfinite
@@ -13,10 +14,12 @@ from typing import Iterable, Iterator
 import grpc
 from temporalstore.v1 import temporalstore_pb2 as pb
 
-from .cache_load_wire import LoadReply
+from .cache_load_wire import LoadReply, nonoverlapping_destinations
 from .cache_wire import BatchCommand, CacheInsert, DeleteCommand, HashRead, HashWrite, WrappedHashField
 from .client import CommandClient, write_outcome_is_unknown
 from .metadata import MetadataClient, MetadataError, RaftPrimaryUnavailable, Shard, TableTopology
+from .native_cache_read import read_window
+from .values import decode_bitmap_projection
 
 
 _ELECTION_TOPOLOGY_TTL_SECONDS = 0.25
@@ -86,6 +89,7 @@ class TableClient:
         self._topology_ttl = topology_ttl_seconds
         self._timeout = timeout_seconds
         self._parallel_reads = parallel_reads
+        self._native_cache_reads = bool(os.environ.get("TEMPORALSTORE_NATIVE_CACHE_READER"))
         self._preserve_insert_outcomes = preserve_insert_outcomes
         self._lookup_failure_cooldown = lookup_failure_cooldown_seconds
         self._lookup_cooldowns: dict[tuple[int, int, str | None], float] = {}
@@ -318,14 +322,29 @@ class TableClient:
         ])
 
     def read_string_chunks_into(self, commands, destinations, *, grouped=False):
-        """Read into caller-owned buffers when all keys have the same shard."""
+        """Read into caller-owned buffers using one stream per shard."""
+        if not commands:
+            return []
         deadline = monotonic() + self._timeout
         topology = self._current_topology(deadline)
         shard = self._shard_for_command(topology, commands[0])
-        if any(self._shard_for_command(topology, command) != shard for command in islice(commands, 1, None)):
-            return None
         try:
-            return self._channel_for(shard, deadline).read_string_chunks_into(
+            for index, command in enumerate(islice(commands, 1, None), 1):
+                owner = self._shard_for_command(topology, command)
+                if owner != shard:
+                    return self._read_string_chunk_shards(
+                        topology, commands, destinations, index, shard, owner, deadline, grouped,
+                    )
+            channel = self._channel_for(shard, deadline)
+            if self._native_cache_reads and channel._native_cache_read is not None:
+                buffers = chain.from_iterable(destinations) if grouped else destinations
+                if nonoverlapping_destinations(buffers):
+                    result = channel._native_cache_read.read(
+                        shard.shard_id, commands, destinations, shard.load_version, deadline, grouped=grouped,
+                    )
+                    if result is not None:
+                        return result
+            return channel.read_string_chunks_into(
                 shard.shard_id, commands, destinations, load_version=shard.load_version,
                 timeout_seconds=_remaining_batch_timeout(deadline), grouped=grouped,
             )
@@ -342,6 +361,87 @@ class TableClient:
                 raise
             self._invalidate_route(topology)
             return None
+
+    def _read_string_chunk_shards(
+        self, topology, commands, destinations, split, first_shard, next_shard, deadline, grouped,
+    ):
+        # Owners may be drained in a different order from the caller's rows.
+        # Preserve the ordinary read path for destination buffers that alias.
+        buffers = chain.from_iterable(destinations) if grouped else destinations
+        if not nonoverlapping_destinations(buffers):
+            return None
+
+        owners = chain(
+            (first_shard for _ in range(split)), (next_shard,),
+            (self._shard_for_command(topology, command) for command in islice(commands, split + 1, None)),
+        )
+        groups = {}
+        offset = 0
+        for owner, command, destination in zip(owners, commands, destinations, strict=True):
+            end = offset + (len(destination) if grouped else 1)
+            groups.setdefault(owner, []).append((command, destination, offset, end))
+            offset = end
+
+        if self._native_cache_reads:
+            result = self._read_native_chunk_shards(groups, offset, deadline, grouped)
+            if result is not None:
+                return result
+        hits = [False] * offset
+        pending = iter(groups.items())
+        width = _MAX_INFLIGHT_READ_SHARDS if self._parallel_reads else 1
+        while window := list(islice(pending, width)):
+            with ExitStack() as inflight:
+                streams = []
+                for shard, rows in window:
+                    channel = self._channel_for(shard, deadline)
+                    replies = channel._start_string_chunks(
+                        shard.shard_id, (row[0] for row in rows),
+                        shard.load_version, _remaining_batch_timeout(deadline),
+                    )
+                    if replies is None:
+                        return None
+                    inflight.callback(replies.cancel)
+                    streams.append((channel, replies, rows))
+                for channel, replies, rows in streams:
+                    result = channel._copy_string_chunks(
+                        replies, [row[1] for row in rows], grouped=grouped,
+                    )
+                    if result is None:
+                        return None
+                    local = 0
+                    for _, _, start, end in rows:
+                        following = local + end - start
+                        hits[start:end] = result[local:following]
+                        local = following
+        return hits
+
+    def _read_native_chunk_shards(self, groups, count, deadline, grouped):
+        channels = {shard: self._channel_for(shard, deadline)._native_cache_read for shard in groups}
+        if None in channels.values() or len(set(channels.values())) != len(channels):
+            # A native reader serializes calls on its connection. Let gRPC
+            # multiplex streams when several logical shards share an endpoint.
+            return None
+
+        def read_shard(shard, rows):
+            return channels[shard].read(
+                shard.shard_id, [row[0] for row in rows], [row[1] for row in rows],
+                shard.load_version, deadline, grouped=grouped,
+            )
+
+        hits = [False] * count
+        pending = iter(groups.items())
+        width = _MAX_INFLIGHT_READ_SHARDS if self._parallel_reads else 1
+        while window := list(islice(pending, width)):
+            results = read_window(window, read_shard, parallel=self._parallel_reads)
+            for (_, rows), result in zip(window, results):
+                if result is None:
+                    return None
+                local = 0
+                for _, _, start, end in rows:
+                    following = local + end - start
+                    hits[start:end] = result[local:following]
+                    local = following
+        return hits
 
     def execute(self, command: pb.Command) -> pb.ExecuteResponse:
         is_read = command.WhichOneof("kind") in _PARALLEL_READ_KINDS
@@ -431,7 +531,11 @@ class TableClient:
         """Decode large, successful projected rows before merging shard order."""
         return await self.batch_project_async(commands, _decode_wire=decode_wire)
 
-    async def batch_project_async(self, commands, *, _decode_wire=None):
+    async def batch_project_bitmap_wire_async(self, commands, decode_wire):
+        """Use bitmap rows on eligible nodes and preserve the expanded fallback."""
+        return await self.batch_project_async(commands, _decode_wire=decode_wire, _prefer_bitmap=True)
+
+    async def batch_project_async(self, commands, *, _decode_wire=None, _prefer_bitmap=False):
         """Use native gRPC completion while table routes and channels are warm."""
         commands = list(commands)
         if not all(
@@ -457,16 +561,34 @@ class TableClient:
 
         async def read(shard, channel, group):
             try:
-                project_wire = getattr(type(channel), "batch_project_wire_async", None)
-                project = (
-                    channel.batch_project_wire_async if _decode_wire is not None and project_wire is not None
-                    else channel.batch_project_async
-                )
-                response = await project(
-                    shard.shard_id, (command for _, command in group),
-                    load_version=shard.load_version or None,
-                    timeout_seconds=_remaining_batch_timeout(deadline),
-                )
+                projection = None
+                load_version = shard.load_version or None
+                if _prefer_bitmap and getattr(channel, "supports_bitmap_projection", False) is True:
+                    projection = channel.bitmap_projection_request(
+                        shard.shard_id, [command for _, command in group], load_version=shard.load_version,
+                    )
+                response = None
+                if projection is not None:
+                    raw = await channel.batch_project_bitmap_async(
+                        projection, timeout_seconds=_remaining_batch_timeout(deadline),
+                    )
+                    if raw is not None:
+                        width = len(projection.fields)
+                        if len(raw) > 256 * 1024 or len(group) * width > 256:
+                            response = await asyncio.to_thread(decode_bitmap_projection, raw, len(group), width)
+                        else:
+                            response = decode_bitmap_projection(raw, len(group), width)
+                if response is None:
+                    project_wire = getattr(type(channel), "batch_project_wire_async", None)
+                    project = (
+                        channel.batch_project_wire_async if _decode_wire is not None and project_wire is not None
+                        else channel.batch_project_async
+                    )
+                    response = await project(
+                        shard.shard_id, (command for _, command in group),
+                        load_version=load_version,
+                        timeout_seconds=_remaining_batch_timeout(deadline),
+                    )
             except grpc.RpcError as error:
                 if error.code() == grpc.StatusCode.UNAVAILABLE:
                     self._invalidate_route(topology)
@@ -479,10 +601,10 @@ class TableClient:
                     return pb.BatchExecuteResponse.FromString(response) if rows is None else rows
 
                 response = await asyncio.to_thread(decode_or_parse)
-                if isinstance(response, list):
-                    for (position, _), row in zip(group, response, strict=True):
-                        ordered[position] = row
-                    return True
+            if isinstance(response, list):
+                for (position, _), row in zip(group, response, strict=True):
+                    ordered[position] = row
+                return True
             statuses = {response.status.code}
             statuses.update(item.status.code for item in response.responses)
             if statuses & _ROUTE_ERROR_CODES:
@@ -726,9 +848,11 @@ class TableClient:
                             yield group, _undispatched_reads(group)
                         continue
                 try:
-                    response = channels[shard].batch_execute(
+                    channel = channels[shard]
+                    checked_cache = recoverable_inserts and getattr(channel, "_negotiated_cache", None) is not None
+                    response = channel.batch_execute(
                         shard.shard_id, (command for _, command in group),
-                        load_version=shard.load_version or None,
+                        load_version=shard.load_version if checked_cache else (shard.load_version or None),
                         **options,
                     )
                 except grpc.RpcError as error:
