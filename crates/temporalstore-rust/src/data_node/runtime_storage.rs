@@ -57,6 +57,8 @@ pub(super) struct QuietWalReclaimKey {
     wal_last_sequence: u64,
     wal_persistent_bytes: u64,
     resident_blocks: usize,
+    // Moving a registration can release the oldest piece at the same count.
+    lowest_registered: Option<u64>,
     dirty_buckets: usize,
     undumped_wal_records: u64,
     retention_inputs: u64,
@@ -73,6 +75,7 @@ impl QuietWalReclaimKey {
         wal_last_sequence: u64,
         wal_persistent_bytes: u64,
         resident_blocks: usize,
+        lowest_registered: Option<u64>,
         dirty_buckets: usize,
         undumped_wal_records: u64,
         retention_inputs: u64,
@@ -83,6 +86,7 @@ impl QuietWalReclaimKey {
             wal_last_sequence,
             wal_persistent_bytes,
             resident_blocks,
+            lowest_registered,
             dirty_buckets,
             undumped_wal_records,
             retention_inputs,
@@ -199,7 +203,7 @@ fn slot_made_progress(slot: HeavySlot, report: &StorageManagerLoopReport) -> boo
                     .as_ref()
                     .is_some_and(|lifecycle| !lifecycle.delayed_destroy_purged_slabs.is_empty())
                 || report.page_log_reclaim.as_ref().is_some_and(|log| {
-                    log.wal_records_removed > 0 || log.wal_bytes_after < log.wal_bytes_before
+                    log.wal_segments_dropped > 0 || log.wal_records_removed > 0 || log.wal_bytes_after < log.wal_bytes_before
                 })
         }
         HeavySlot::IndexGc => true,
@@ -215,16 +219,159 @@ pub(crate) enum SlotGate {
     Period,
 }
 
+type OwnerLoops<T> = std::collections::HashMap<
+    ShardId,
+    (crate::engine::MaintenanceOwner, Arc<AtomicBool>, T),
+>;
+
+/// A fenced loop stays parked until its owner changes. Checking the owner
+/// also catches unload and reload between two consecutive supervisor polls.
+fn reconcile_owner_loops<T>(
+    engine: &TemporalEngine,
+    loops: &mut OwnerLoops<T>,
+    retired: &mut Vec<T>,
+    mut start: impl FnMut(ShardId, crate::engine::MaintenanceOwner, Arc<AtomicBool>) -> T,
+) {
+    let stale = loops.iter().filter_map(|(&shard, (owner, _, _))| {
+        (!owner.is_current(engine)).then_some(shard)
+    }).collect::<Vec<_>>();
+    for shard in stale {
+        if let Some((_, stop, worker)) = loops.remove(&shard) {
+            stop.store(true, Ordering::Release);
+            retired.push(worker);
+        }
+    }
+    for shard in engine.loaded_shard_ids() {
+        if let std::collections::hash_map::Entry::Vacant(slot) = loops.entry(shard) {
+            let Some(owner) = engine.maintenance_owner(shard) else { continue };
+            let stop = Arc::new(AtomicBool::new(false));
+            let worker = start(shard, owner.clone(), Arc::clone(&stop));
+            slot.insert((owner, stop, worker));
+        }
+    }
+}
+
+// A slow retiring worker must neither stall peer supervision nor outlive
+// the scheduler when the shared storage runtime is being shut down.
+fn join_retired_loops(retired: &mut Vec<thread::JoinHandle<()>>, shutdown: bool) {
+    for i in (0..retired.len()).rev() {
+        if shutdown || retired[i].is_finished() {
+            let _ = retired.swap_remove(i).join();
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_retired_shard_worker_stays_joinable_across_fast_reload() {
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    let mut loops = OwnerLoops::new();
+    let mut retired = Vec::new();
+    let (release, wait) = std::sync::mpsc::channel();
+    let (finished, completion) = std::sync::mpsc::channel();
+    let mut gate = Some((wait, finished));
+    reconcile_owner_loops(&engine, &mut loops, &mut retired, |_, _, stop| {
+        let (gate, finished) = gate.take().unwrap();
+        thread::spawn(move || {
+            gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            finished.send(stop.load(Ordering::Relaxed)).unwrap();
+        })
+    });
+    let old = loops[&1].2.thread().id();
+    engine.unload_shard(1);
+    engine.load_shard(1);
+    reconcile_owner_loops(&engine, &mut loops, &mut retired, |_, _, _| thread::spawn(|| {}));
+    assert_eq!(retired.len(), 1);
+    assert_eq!(retired[0].thread().id(), old);
+    assert_ne!(loops[&1].2.thread().id(), old);
+    join_retired_loops(&mut retired, false);
+    assert_eq!(retired.len(), 1);
+    release.send(()).unwrap();
+    join_retired_loops(&mut retired, true);
+    assert!(retired.is_empty());
+    assert!(completion.try_recv().unwrap());
+    loops.remove(&1).unwrap().2.join().unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn a_fast_reload_replaces_a_parked_loop_without_restarting_its_peer() {
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    engine.load_shard(2);
+    let mut loops = OwnerLoops::new();
+    let poll = |loops: &mut OwnerLoops<()>| reconcile_owner_loops(&engine, loops, &mut Vec::new(), |_, _, _| ());
+    poll(&mut loops);
+    let old = loops[&1].0.clone();
+    let parked = Arc::clone(&loops[&1].1);
+    let peer = Arc::clone(&loops[&2].1);
+    parked.store(true, Ordering::Relaxed);
+    poll(&mut loops);
+    assert!(Arc::ptr_eq(&parked, &loops[&1].1));
+    engine.unload_shard(1);
+    engine.load_shard(1);
+    assert!(!old.is_current(&engine));
+    poll(&mut loops);
+    assert!(loops[&1].0.is_current(&engine));
+    assert!(!Arc::ptr_eq(&parked, &loops[&1].1));
+    assert!(!loops[&1].1.load(Ordering::Relaxed));
+    assert!(Arc::ptr_eq(&peer, &loops[&2].1));
+    assert!(!peer.load(Ordering::Relaxed));
+    let replacement = Arc::clone(&loops[&1].1);
+    engine.unload_shard(1);
+    poll(&mut loops);
+    assert!(replacement.load(Ordering::Relaxed));
+    assert!(!loops.contains_key(&1));
+}
+
+// A wakeup is only a hint. A pending token or a spurious return must
+// never accelerate a round, even when the previous round overran.
+fn wait_for_storage_tick(stop: &AtomicBool, interval: Duration) -> bool {
+    let start = std::time::Instant::now();
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
+        let remaining = interval.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return !stop.load(Ordering::Acquire);
+        }
+        thread::park_timeout(remaining);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn storage_tick_wakes_on_stop_but_ignores_an_unrelated_token() {
+    let tick = Duration::from_millis(30);
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    let (ready, started) = std::sync::mpsc::channel();
+    let (ended, done) = std::sync::mpsc::channel();
+    let worker = thread::spawn(move || {
+        thread::current().unpark();
+        let before = std::time::Instant::now();
+        assert!(wait_for_storage_tick(&flag, tick));
+        assert!(before.elapsed() >= tick);
+        ready.send(()).unwrap();
+        run_tick_loop(&flag, Duration::from_secs(60), || panic!("tick after stop"));
+        ended.send(()).unwrap();
+    });
+    let scheduler = StorageLifecycleScheduler { stop, handle: Some(worker) };
+    let bound = Duration::from_secs(5);
+    started.recv_timeout(bound).unwrap();
+    let join = thread::spawn(move || scheduler.stop());
+    done.recv_timeout(bound).unwrap();
+    join.join().unwrap();
+}
+
 /// The tick loop's pacing: sleep one `tick`, then run one tick, until stopped. The delay is taken
 /// AFTER each tick ends, so the next tick starts at least one `tick` after the last one finished.
 /// A tick that overran is followed by a full sleep, never by a tick back to back (and never by a
 /// run of catch-up ticks).
 fn run_tick_loop(stop: &std::sync::atomic::AtomicBool, tick: Duration, mut tick_once: impl FnMut()) {
-    while !stop.load(Ordering::Relaxed) {
-        std::thread::sleep(tick);
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
+    while wait_for_storage_tick(stop, tick) {
         tick_once();
     }
 }
@@ -337,18 +484,17 @@ impl DataNodeRuntime {
             0
         } else {
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            format!(
-                "{:?}|{:?}",
-                options.follower_replay_cursors, options.raft_snapshot_refs
-            )
-            .hash(&mut hasher);
+            options.follower_replay_cursors.hash(&mut hasher);
+            options.raft_snapshot_refs.hash(&mut hasher);
             hasher.finish()
         };
+        let (dumped, lowest_registered) = self.inner.engine.log_front_inputs(shard_id);
         QuietWalReclaimKey::from_inputs(
-            self.inner.engine.storage_dump_wal_sequence(shard_id).unwrap_or(0),
+            dumped.unwrap_or(0),
             wal.last_sequence,
             wal.persistent_bytes,
             self.inner.engine.wal_resident_block_count(shard_id),
+            lowest_registered,
             dirty_buckets,
             undumped_wal_records,
             retention_inputs,
@@ -360,7 +506,40 @@ impl DataNodeRuntime {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static ITEM_AMPLIFICATION_PPM_OVERRIDE_FOR_TEST: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Test-only: override `item_amplification_full_dump_ppm_override`'s result for this thread,
+/// bypassing the process-wide, once-cached env var read -- the same reason
+/// `set_index_log_segment_bytes_for_test` exists next to `index_log_segment_bytes`.
+#[cfg(test)]
+pub(crate) fn set_item_amplification_full_dump_ppm_for_test(threshold: Option<u64>) {
+    ITEM_AMPLIFICATION_PPM_OVERRIDE_FOR_TEST.with(|value| value.set(threshold));
+}
+
 impl DataNodeRuntime {
+    /// `TS_ITEM_AMPLIFICATION_FULL_DUMP_PPM`: the item-space-amplification ratio, in parts per
+    /// million, past which an ordinary round forces a full dump of every bucket instead of only
+    /// the dirty ones (see `full_dump_forced_by_item_amplification`). Unset or unparsable reads
+    /// as 0, which keeps this off exactly as every caller already shipped it -- this only gives
+    /// an operator a way to turn it on without a code change, not a new default.
+    pub(crate) fn item_amplification_full_dump_ppm_override() -> u64 {
+        #[cfg(test)]
+        if let Some(threshold) = ITEM_AMPLIFICATION_PPM_OVERRIDE_FOR_TEST.with(|value| value.get()) {
+            return threshold;
+        }
+        static PPM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        crate::env_flag::startup_value(&PPM, || {
+            std::env::var("TS_ITEM_AMPLIFICATION_FULL_DUMP_PPM")
+                .ok()
+                .and_then(|value| value.trim().parse().ok())
+        })
+        .unwrap_or(0)
+    }
+
     /// THE LOG STAGE'S DUMP, ONE IMPLEMENTATION for the round's `reclaim_wal` block and for
     /// [`WalDumpStage`]: the dump through the lifecycle apply (its plan, capture and write), the
     /// clear, and the stage's counters and phase rows. The caller has already decided the stage is
@@ -405,10 +584,11 @@ impl DataNodeRuntime {
         let takes_every_bucket = false;
         let dump_cap = if takes_every_bucket { 0 } else { options.max_dump_buckets_per_round };
         let request = StorageLifecycleRequest {
-            item_amplification_full_dump_ppm: 0,
+            item_amplification_full_dump_ppm: Self::item_amplification_full_dump_ppm_override(),
             shard_id,
             selected_dump_buckets: Vec::new(),
             max_dump_buckets_per_round: dump_cap,
+            max_dump_objects_per_round: options.max_dump_objects_per_round,
             // Thresholds of zero when the gate was shut, which the plan's own gate
             // (`dump_gate_delays`) reads
             // as "never wait".
@@ -484,9 +664,12 @@ impl DataNodeRuntime {
         shard_id: ShardId,
         options: &StorageManagerOptions,
         pressure: &StorageManagerPressureSnapshot,
-    ) -> Option<crate::engine::reports::StorageWalReclaimReport> {
+        roots: &crate::served_storage::MaintenanceRoots,
+        mut page_commit: Option<crate::index_log::PageIndexCommit>,
+        allowance: usize,
+    ) -> Result<Option<crate::engine::reports::StorageWalReclaimReport>, Status> {
         if self.inner.engine.storage_dump_wal_sequence(shard_id).unwrap_or(0) == 0 {
-            return None;
+            return Ok(None);
         }
         let key = self.quiet_wal_reclaim_key(
             shard_id, options, pressure.dirty_bucket_count, pressure.undumped_wal_records,
@@ -497,11 +680,11 @@ impl DataNodeRuntime {
             if readers {
                 memo.remove(&shard_id);
             } else if memo.get(&shard_id).is_some_and(|(held, _)| held == &key) {
-                return None;
+                return Ok(None);
             }
         }
         if self.inner.engine.periodic_wal_reclaim_is_pinned(shard_id) {
-            return None;
+            return Ok(None);
         }
         // THE BOUND IS THE FRONTIER THE LAST DUMP RECORDED, AND NOTHING ELSE. This stage truncates
         // the log in whole sealed pieces from the front, up to what a dump has made durable; it
@@ -527,13 +710,31 @@ impl DataNodeRuntime {
         };
         super::task_execution::record_gc_phase(&self.inner, "wal_reclaim_plan", plan_started);
         let Some(plan) = plan else {
-            return None;
+            return Ok(None);
         };
         // WHOLE SEALED PIECES ONLY. The block-reclaim stage runs every round, and the full pass rewrites
         // the active piece every time (scan, copy the survivors, fsync, rename): that rewrite was
         // the stage's longest round. Explicit reclaim and the dump paths keep the full pass.
+        // A quiet or blocked plan never flushes the queue. Before a real
+        // shared trim, persist any queued re-points even on a WAL-only round.
+        if plan.safe_to_reclaim && roots.has_served_recipient() {
+            let log = self.inner.engine.index_log_store();
+            let committed = if page_commit.is_some() {
+                log.commit_page_index(shard_id, &mut page_commit).map(|_| ())
+            } else {
+                log.commit_queued(shard_id)
+            };
+            committed.map_err(|error| Status::error("index_commit_before_wal_trim_failed", error.to_string()))?;
+            if roots.lost_owner() || roots.layout_fenced() {
+                return Err(Status::error("wal_trim_fenced", "shared root changed before WAL trim"));
+            }
+        }
         let apply_started = std::time::Instant::now();
-        let report = self.inner.engine.apply_storage_wal_reclaim_whole_sealed_pieces(plan);
+        let report = if allowance == usize::MAX {
+            self.inner.engine.apply_storage_wal_reclaim_whole_sealed_pieces(plan)
+        } else {
+            self.inner.engine.apply_periodic_wal_cut(plan, allowance)
+        };
         super::task_execution::record_gc_phase(&self.inner, "wal_reclaim_apply", apply_started);
         let unchanged = report.wal_records_removed == 0 && report.wal_segments_dropped == 0;
         let mut memo = self.inner.quiet_wal_reclaim.lock().expect("quiet wal reclaim lock poisoned");
@@ -543,7 +744,7 @@ impl DataNodeRuntime {
         } else {
             memo.remove(&shard_id);
         }
-        Some(report)
+        Ok(Some(report))
     }
 }
 
@@ -553,20 +754,21 @@ mod quiet_wal_reclaim_key_tests {
     const NOW: u64 = 1_800_000_000;
 
     fn base() -> QuietWalReclaimKey {
-        QuietWalReclaimKey::from_inputs(9, 10, 4096, 3, 0, 0, 0, NOW)
+        QuietWalReclaimKey::from_inputs(9, 10, 4096, 3, None, 0, 0, 0, NOW)
     }
 
     #[test]
     fn each_input_the_key_keeps_moves_it_and_nothing_else_does() {
         assert_eq!(base(), base());
         let moved = [
-            ("dump_wal_sequence", QuietWalReclaimKey::from_inputs(10, 10, 4096, 3, 0, 0, 0, NOW)),
-            ("wal_last_sequence", QuietWalReclaimKey::from_inputs(9, 11, 4096, 3, 0, 0, 0, NOW)),
-            ("wal_persistent_bytes", QuietWalReclaimKey::from_inputs(9, 10, 8192, 3, 0, 0, 0, NOW)),
-            ("resident_blocks", QuietWalReclaimKey::from_inputs(9, 10, 4096, 2, 0, 0, 0, NOW)),
-            ("dirty_buckets", QuietWalReclaimKey::from_inputs(9, 10, 4096, 3, 1, 0, 0, NOW)),
-            ("undumped_wal_records", QuietWalReclaimKey::from_inputs(9, 10, 4096, 3, 0, 1, 0, NOW)),
-            ("retention_inputs", QuietWalReclaimKey::from_inputs(9, 10, 4096, 3, 0, 0, 7, NOW)),
+            ("dump_wal_sequence", QuietWalReclaimKey::from_inputs(10, 10, 4096, 3, None, 0, 0, 0, NOW)),
+            ("wal_last_sequence", QuietWalReclaimKey::from_inputs(9, 11, 4096, 3, None, 0, 0, 0, NOW)),
+            ("wal_persistent_bytes", QuietWalReclaimKey::from_inputs(9, 10, 8192, 3, None, 0, 0, 0, NOW)),
+            ("lowest_registered", QuietWalReclaimKey::from_inputs(9, 10, 4096, 3, Some(7), 0, 0, 0, NOW)),
+            ("resident_blocks", QuietWalReclaimKey::from_inputs(9, 10, 4096, 2, None, 0, 0, 0, NOW)),
+            ("dirty_buckets", QuietWalReclaimKey::from_inputs(9, 10, 4096, 3, None, 1, 0, 0, NOW)),
+            ("undumped_wal_records", QuietWalReclaimKey::from_inputs(9, 10, 4096, 3, None, 0, 1, 0, NOW)),
+            ("retention_inputs", QuietWalReclaimKey::from_inputs(9, 10, 4096, 3, None, 0, 0, 7, NOW)),
         ];
         for (name, key) in moved {
             assert_ne!(base(), key, "{name} must move the key");
@@ -574,9 +776,67 @@ mod quiet_wal_reclaim_key_tests {
     }
 
     #[test]
+    fn matrixobject_quiet_key_tracks_same_count_owner_moves_and_retention_changes() {
+        use crate::engine::reports::{BucketDumpFollowerReplayCursor, BucketDumpRaftSnapshotRef};
+        use crate::served_storage::{serve_root_from_object_store_batched, stop_serving_root};
+        struct Reset(std::path::PathBuf);
+        impl Drop for Reset {
+            fn drop(&mut self) { stop_serving_root(&self.0); }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let indexes = dir.path().join("indexes");
+        let root = indexes.join("wals");
+        let _reset = Reset(root.clone());
+        serve_root_from_object_store_batched(&root, crate::served_storage::tests::matrixobject(), "quiet-key/").unwrap();
+        let engine = crate::engine::TemporalEngine::with_local_dirs(
+            16 << 20, dir.path().join("cache"), dir.path().join("blocks"), indexes,
+        );
+        engine.load_shard(1);
+        let wal = engine.write_ahead_log_store();
+        let runtime = DataNodeRuntime::new_without_workers_with_options(
+            engine.clone(), DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2 },
+        );
+        let mut options = StorageManagerOptions::default();
+        let key = |options: &StorageManagerOptions| {
+            let mut key = runtime.quiet_wal_reclaim_key(1, options, 0, 0);
+            key.quiet_minute = 0;
+            key
+        };
+        wal.replace_block_location(7, 1, 8, 1, 16, None);
+        let first = key(&options);
+        assert_eq!(first.lowest_registered, Some(8));
+        wal.replace_block_location(7, 1, 13, 1, 16, Some((&wal, 8, 1, 16)));
+        let moved = key(&options);
+        assert_eq!(moved, QuietWalReclaimKey { lowest_registered: Some(13), ..first.clone() });
+        assert_ne!(first, moved);
+        assert_eq!(moved.retention_inputs, 0);
+        options.follower_replay_cursors.push(BucketDumpFollowerReplayCursor {
+            follower_id: "owner".into(), shard_id: 1, wal_sequence: 3, index_log_sequence: 5,
+        });
+        let reader = key(&options);
+        assert_ne!(reader, moved);
+        options.follower_replay_cursors[0].wal_sequence += 1;
+        assert_ne!(key(&options), reader);
+        options.follower_replay_cursors.clear();
+        assert_eq!(key(&options), moved);
+        options.raft_snapshot_refs.push(BucketDumpRaftSnapshotRef {
+            snapshot_id: "snap".into(), shard_id: 1, last_included_index: 3,
+            last_included_term: 4, wal_sequence: 5, index_log_sequence: 6,
+        });
+        let raft = key(&options);
+        assert_ne!(raft, moved);
+        options.raft_snapshot_refs[0].last_included_term += 1;
+        assert_ne!(key(&options), raft);
+        options.raft_snapshot_refs.clear();
+        assert_eq!(key(&options), moved);
+        wal.remove_block_location(7, 1, 13, 1, 16);
+        assert_eq!(key(&options).lowest_registered, None);
+    }
+
+    #[test]
     fn a_remembered_answer_is_good_for_a_minute_and_no_longer() {
         let start = (NOW / QUIET_WAL_RECLAIM_MAX_AGE_SECS) * QUIET_WAL_RECLAIM_MAX_AGE_SECS;
-        let at = |secs: u64| QuietWalReclaimKey::from_inputs(9, 10, 4096, 3, 0, 0, 0, start + secs);
+        let at = |secs: u64| QuietWalReclaimKey::from_inputs(9, 10, 4096, 3, None, 0, 0, 0, start + secs);
         assert_eq!(at(0), at(QUIET_WAL_RECLAIM_MAX_AGE_SECS - 1));
         assert_ne!(at(0), at(QUIET_WAL_RECLAIM_MAX_AGE_SECS));
     }
@@ -655,11 +915,12 @@ pub(crate) fn eviction_loop_terms_for_batch(
         pressure_gate_open: report.pressure_gate_open,
         more_budget: count_limit > taken && rounds < eviction_loop_round_limit(count_limit),
         still_over: threshold == 0 || report.pressure_after > threshold,
-        // ONLY A BATCH THAT FOUND NOBODY STOPS THE STAGE. While usage is over the limit the stage
+        // A fenced recipient stops selection even if victims were found.
+        // With valid ownership, while usage is over the limit the stage
         // keeps taking batches until the count budget is spent or the sampler returns no victim.
         // A batch that found victims and freed nothing (`cooldown`) is not a stop: the next batch
         // samples other buckets, and `more_budget` charges every batch, so the stage still ends.
-        made_progress: !report.selected_victims.is_empty(),
+        made_progress: !report.selected_victims.is_empty() && report.skipped_reason != "eviction_stream_fenced",
     }
 }
 
@@ -686,6 +947,8 @@ pub(crate) struct EvictionStageTally {
     /// termination guard asserts on.
     pub(crate) rounds: usize,
     pub(crate) first_pressure_before: u64,
+    // The stage owns both vectors above after the progress check.
+    // The last batch supplies the remaining fields of the report.
     pub(crate) last: crate::engine::reports::StorageEvictionReport,
 }
 
@@ -827,6 +1090,9 @@ impl DataNodeRuntime {
         if CACHE_BUDGET_SKIPPED_IN_EVICT_FOR_TEST.with(|planted| planted.get()) {
             return (eviction, None);
         }
+        if eviction.as_ref().is_some_and(|report| report.skipped_reason == "eviction_stream_fenced") {
+            return (eviction, None);
+        }
         let signal = self.cache_budget_step(shard_id, options, &mut eviction);
         (eviction, signal)
     }
@@ -839,13 +1105,18 @@ impl DataNodeRuntime {
         options: &StorageManagerOptions,
         eviction: &mut Option<crate::engine::reports::StorageEvictionReport>,
     ) -> Option<StorageManagerPressureSignal> {
-        let cache_reclaim = options.enable_evict.then(|| {
-            self.inner.reclaim_cache_budget(
-                shard_id,
-                options.eviction_batch_limit.min(options.eviction_count_limit),
-            )
-        }).flatten();
+        let limit = options.eviction_batch_limit.min(options.eviction_count_limit);
+        if !options.enable_evict || limit == 0 {
+            return None;
+        }
+        let cache_reclaim = self.inner.reclaim_cache_budget(shard_id, limit);
         cache_reclaim.map(|(budget, bytes, reclaimed)| {
+            if reclaimed != 0 {
+                let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
+                stats.storage_manager_evict_dropped_objects = stats
+                    .storage_manager_evict_dropped_objects
+                    .saturating_add(reclaimed as u64);
+            }
             if let Some(report) = eviction.as_mut().filter(|_| reclaimed != 0) {
                 report.dropped_object_count = report.dropped_object_count.saturating_add(reclaimed);
                 report.skipped_reason.clear();
@@ -872,10 +1143,10 @@ impl EvictionStageTally {
     /// `pressure_after` from the last.
     pub(crate) fn into_stage_report(self) -> crate::engine::reports::StorageEvictionReport {
         let first_pressure_before = self.first_pressure_before;
-        let skipped_reason = if self.pressure_gate_open {
+        let skipped_reason = if self.pressure_gate_open && self.last.skipped_reason != "eviction_stream_fenced" {
             String::new()
         } else {
-            self.last.skipped_reason.clone()
+            self.last.skipped_reason
         };
         crate::engine::reports::StorageEvictionReport {
             pressure_before: first_pressure_before,
@@ -916,8 +1187,8 @@ where
     F: FnMut(usize) -> crate::engine::reports::StorageEvictionReport,
 {
     let mut tally = EvictionStageTally {
-        victims: first.selected_victims.clone(),
-        dump_manifest_ids: first.dump_manifest_ids.clone(),
+        victims: Vec::new(),
+        dump_manifest_ids: Vec::new(),
         cache_entries_removed: first.cache_entries_removed,
         cache_disk_bytes_removed: first.cache_disk_bytes_removed,
         dropped_object_count: first.dropped_object_count,
@@ -939,6 +1210,15 @@ where
     loop {
         let terms =
             eviction_loop_terms_for_batch(&tally.last, threshold, count_limit, charged, tally.rounds);
+        // Evaluate progress against this batch before moving its selections.
+        // Reuse the first buffers and move later manifest strings intact.
+        if tally.rounds == 0 {
+            tally.victims = std::mem::take(&mut tally.last.selected_victims);
+            tally.dump_manifest_ids = std::mem::take(&mut tally.last.dump_manifest_ids);
+        } else {
+            tally.victims.append(&mut tally.last.selected_victims);
+            tally.dump_manifest_ids.append(&mut tally.last.dump_manifest_ids);
+        }
         debug_assert!(
             terms.stops_only_on_live_conditions(threshold),
             "eviction loop stopped on a condition that cannot fire at threshold {threshold}: {terms:?}",
@@ -955,10 +1235,6 @@ where
         let report = next_batch(remaining);
         charged = charged.saturating_add(report.batch_limit.max(1).min(remaining));
         tally.rounds = tally.rounds.saturating_add(1);
-        tally.victims.extend(report.selected_victims.iter().cloned());
-        tally
-            .dump_manifest_ids
-            .extend(report.dump_manifest_ids.iter().cloned());
         tally.cache_entries_removed = tally
             .cache_entries_removed
             .saturating_add(report.cache_entries_removed);
@@ -1134,21 +1410,27 @@ fn record_pressure_phases(
     stats: &mut super::MutableRuntimeStats,
     phases: &[(&str, u64)],
 ) {
-    for (phase, us) in phases {
-        if let Some(timing) = stats.storage_manager_stage_timing.get_mut(*phase) {
-            timing.rounds_executed += 1;
-            timing.total_us = timing.total_us.saturating_add(*us);
-            timing.max_us = timing.max_us.max(*us);
-        } else {
-            stats.storage_manager_stage_timing.insert((*phase).to_owned(), super::StorageManagerStageTiming {
-                rounds_executed: 1,
-                total_us: *us,
-                max_us: *us,
-                ..Default::default()
-            });
-        }
+    for &(phase, us) in phases {
+        Self::record_stage_elapsed(stats, phase, us);
     }
 }
+
+    // The stats lock is shared across shard loops. Allocate a name only
+    // when the stage is first observed, including for idle samples.
+    pub(super) fn record_stage_elapsed(
+        stats: &mut super::MutableRuntimeStats,
+        stage: &str,
+        us: u64,
+    ) {
+        let rows = &mut stats.storage_manager_stage_timing;
+        let timing = match rows.get_mut(stage) {
+            Some(row) => row,
+            None => rows.entry(stage.to_owned()).or_default(),
+        };
+        timing.rounds_executed = timing.rounds_executed.saturating_add(1);
+        timing.total_us = timing.total_us.saturating_add(us);
+        timing.max_us = timing.max_us.max(us);
+    }
 
     pub(super) fn storage_manager_pressure_snapshot_with_report_details(
         &self,
@@ -1166,10 +1448,11 @@ fn record_pressure_phases(
     /// round's memoised plan (`RoundPlan`) must be the same plan.
     fn pressure_plan_request(shard_id: ShardId, options: &StorageManagerOptions) -> StorageLifecycleRequest {
         StorageLifecycleRequest {
-            item_amplification_full_dump_ppm: 0,
+            item_amplification_full_dump_ppm: Self::item_amplification_full_dump_ppm_override(),
             shard_id,
             selected_dump_buckets: Vec::new(),
             max_dump_buckets_per_round: options.max_dump_buckets_per_round,
+            max_dump_objects_per_round: options.max_dump_objects_per_round,
             min_undumped_wal_records: options.min_undumped_wal_records,
             min_undumped_wal_bytes: options.min_undumped_wal_bytes,
             purge_delayed_destroy: options.enable_block_gc,
@@ -1397,7 +1680,7 @@ fn record_pressure_phases(
         options: StorageManagerOptions,
         detailed_report: bool,
     ) -> StorageManagerLoopReport {
-        self.run_storage_manager_round(shard_id, options, detailed_report, true, true).0
+        self.run_storage_manager_round(shard_id, options, detailed_report, true, true, usize::MAX).0
     }
 
     fn run_storage_manager_round(
@@ -1407,6 +1690,7 @@ fn record_pressure_phases(
         detailed_report: bool,
         scan_page_slabs: bool,
         record_whole_round: bool,
+        page_allowance: usize,
     ) -> (StorageManagerLoopReport, StageProgress) {
         // A SHARD STILL REPLAYING ITS LOG GETS NO ROUND. The all-shards scheduler visits every
         // key of `shards`, and a shard is inserted there BEFORE its replay and flagged
@@ -1416,20 +1700,32 @@ fn record_pressure_phases(
         // re-filed looks dead. The cycle path and the block GC already decline such a shard;
         // this loop did not, and the stages it runs are the ones that change the most.
         // Declined, not failed: the next round after recovery runs normally.
-        if self.inner.engine.shard_is_recovering(shard_id) {
+        let roots = self.inner.engine.maintenance_roots();
+        let decline = if self.inner.engine.shard_is_recovering(shard_id) {
+            Some(("shard_recovering", Status::ok()))
+        } else {
+            if roots.lost_owner() {
+                Some(("maintenance_owner_lost", Status::error("maintenance_owner_lost", "shared storage ownership changed")))
+            } else if roots.layout_fenced() {
+                Some(("maintenance_layout_fenced", Status::error("maintenance_layout_fenced", "shared storage requires remount")))
+            } else {
+                None
+            }
+        };
+        if let Some((reason, status)) = decline {
             {
                 let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
                 stats.storage_manager_stage_skips += 1;
                 *stats
                     .storage_manager_stage_skip_reasons
-                    .entry("shard_recovering".to_string())
+                    .entry(reason.to_string())
                     .or_insert(0) += 1;
             }
             return (StorageManagerLoopReport {
                 shard_id,
                 pressure: StorageManagerPressureSnapshot::default(),
                 executed_stages: Vec::new(),
-                skipped_stages: vec!["shard_recovering".to_string()],
+                skipped_stages: vec![reason.to_string()],
                 pressure_decisions: Vec::new(),
                 lifecycle_plan: StorageLifecyclePlan::default(),
                 lifecycle_report: None,
@@ -1438,7 +1734,7 @@ fn record_pressure_phases(
                 compaction_report: None,
                 gc_report: None,
                 eviction: None,
-                status: Status::ok(),
+                status,
                 stage_spans: Vec::new(),
                 duration_us: 0,
                 wal_reclaim_round: StorageManagerWalReclaimRound::default(),
@@ -1475,10 +1771,44 @@ fn record_pressure_phases(
         // reclaim_wal memo below.
         let round_pruned_manifests = false;
         let mut block_purge_report = None;
+        let mut page_commit = None;
         let mut compaction_report = None;
         let mut gc_report = None;
         let mut expired_records_removed = 0;
         let mut status = Status::ok();
+        let mut wal_reclaim_round = StorageManagerWalReclaimRound::default();
+
+        // Keep the completed prefix in the caller's report. A partial round
+        // must not advance the completed-round counter or reap later metrics.
+        macro_rules! boundary {
+            ($eviction:expr, $page:expr, $failed:expr) => {{
+                let lost = roots.lost_owner();
+                if lost || roots.layout_fenced() || $failed {
+                    if status.ok {
+                        status = if lost {
+                            Status::error("maintenance_owner_lost", "ownership changed during maintenance")
+                        } else {
+                            Status::error("maintenance_layout_fenced", "shared storage requires remount")
+                        };
+                    }
+                    skipped_stages.push(status.code.to_string());
+                    let plan = lifecycle_plan.into_report();
+                    if let Some(purge) = block_purge_report {
+                        record_purge_work(&mut lifecycle_report, &plan, purge, detailed_report);
+                    }
+                    return (StorageManagerLoopReport {
+                        shard_id, pressure, executed_stages, skipped_stages, pressure_decisions,
+                        lifecycle_plan: plan,
+                        lifecycle_report: if detailed_report { lifecycle_report } else { None },
+                        expired_records_removed, metrics_reap: None, compaction_report, gc_report,
+                        eviction: $eviction, status, stage_spans: spans.rows,
+                        duration_us: spans.started.elapsed().as_micros() as u64,
+                        wal_reclaim_round, page_log_reclaim: $page,
+                    }, StageProgress::Idle);
+                }
+            }};
+        }
+        boundary!(None, None, false);
 
         if options.enable_prepare {
             executed_stages.push("prepare".to_string());
@@ -1491,15 +1821,25 @@ fn record_pressure_phases(
             // this design does with PrepareNewZone in the same position of
             // its background cycle.
             //
-            // A no-op while the active slab has room, so this costs a lock and a comparison
-            // on the overwhelming majority of cycles. A failure is recorded and does not stop
-            // the cycle: the inline roll in `append` remains the fallback, so the only
-            // consequence is that the next append pays for the roll, exactly as it does today.
+            // Local rounds can rely on the inline roll fallback. A shared
+            // publication failure ends the round before any later stage.
             let prepared = self.inner.engine.block_store().prepare_next_slab_for_shard(
                 shard_id,
                 crate::storage_config::effective_block_slab_target_bytes(),
             );
-            let failed = prepared.is_err();
+            #[cfg(test)]
+            let prepared = if wal_dump_stage_tests::FAIL_ROUND_PREPARE.with(|flag| flag.take()) {
+                Err(std::io::Error::other("planted prepare failure").into())
+            } else {
+                prepared
+            };
+            let mut failed = prepared.is_err();
+            if !failed && roots.has_served_recipient() && !roots.lost_owner() && !roots.layout_fenced() {
+                if let Err(error) = self.inner.engine.refresh_prepare_meta(shard_id) {
+                    failed = true;
+                    status = Status::error("prepare_index_meta_failed", error.to_string());
+                }
+            }
             match prepared {
                 Ok(Some(roll)) => {
                     tracing::debug!(
@@ -1510,6 +1850,9 @@ fn record_pressure_phases(
                 }
                 Ok(None) => {}
                 Err(error) => {
+                    if roots.has_served_recipient() || self.inner.shared_wal_sink.get().is_some() {
+                        status = Status::error("maintenance_prepare_failed", error.to_string());
+                    }
                     tracing::warn!(
                         %error,
                         "storage manager could not pre-allocate the next data slab; the next append will roll inline"
@@ -1544,6 +1887,7 @@ fn record_pressure_phases(
             (!options.enable_prepare).then(|| "prepare_disabled".to_string()),
         ));
 
+        boundary!(None, None, !status.ok);
         // THE LOG BYTES ARE A TRIGGER OF THEIR OWN, and on a default deployment the only one.
         // Until the undumped log reaches the byte gate nothing here needs to look at a dirty bucket.
         // This stage used to run its dump, two plans and a reclaim on every round that found one
@@ -1591,13 +1935,14 @@ fn record_pressure_phases(
             super::compaction_stage::stale_block_pressure(&pressure, &options);
 
         // This stage publishes dumps. Physical log retirement belongs to slab collection.
-        let mut wal_reclaim_round = StorageManagerWalReclaimRound::default();
         if options.enable_wal_reclaim && dump_pressure {
-            let (round, report) =
-                self.wal_stage_dump(shard_id, &options, gate_pressure, detailed_report, false)
-                    .expect("whole maintenance rounds do not surface a stream abort");
-            wal_reclaim_round = round;
-            lifecycle_report = Some(report);
+            match self.wal_stage_dump(shard_id, &options, gate_pressure, detailed_report, true) {
+                Ok((round, report)) => {
+                    wal_reclaim_round = round;
+                    lifecycle_report = Some(report);
+                }
+                Err(error) => status = error,
+            }
             executed_stages.push("reclaim_wal".to_string());
         } else if !options.enable_wal_reclaim {
             skipped_stages.push("reclaim_wal_disabled".to_string());
@@ -1630,13 +1975,18 @@ fn record_pressure_phases(
             ),
         ));
 
+        boundary!(None, None, !status.ok);
         if options.enable_expire {
-            expired_records_removed = self.sweep_expired_records_with_budget(
+            let (removed, expiry_error) = self.sweep_expired_records_with_budget(
                 shard_id,
                 options.max_expire_hot_buckets_per_round,
                 options.max_expire_cold_buckets_per_round,
                 options.expire_round_budget_micros,
             );
+            expired_records_removed = removed;
+            if let Some(error) = expiry_error {
+                status = error;
+            }
             self.inner
                 .stats
                 .lock()
@@ -1647,6 +1997,7 @@ fn record_pressure_phases(
             skipped_stages.push("expire_disabled".to_string());
         }
         spans.close("expire", &executed_stages);
+        boundary!(None, None, !status.ok);
         pressure_decisions.push(storage_manager_pressure_decision(
             "expire",
             options.enable_expire,
@@ -1695,6 +2046,7 @@ fn record_pressure_phases(
         //
         // Both limits measure resident index bytes. Zero disables a limit; either configured
         // limit can open the stage, and the enable flag controls both eviction routes.
+        boundary!(None, None, false);
         let configured_limit = crate::engine::reports::configured_eviction_memory_limit(
             options.eviction_memory_pressure_threshold, options.index_resident_limit_bytes,
         );
@@ -1763,6 +2115,7 @@ fn record_pressure_phases(
         // picker). Its live blocks move to the slab the writer is filling, through the sliced
         // draining pass, before the relocation dump and collection run. Off for a node known to
         // follow the shard, and whenever relocation or collection is switched off.
+        boundary!(eviction, None, false);
         let relocate_leadership = self.shard_leadership(shard_id);
         let relocate_leading = !relocate_leadership.is_known_not_leading();
         let relocate_enabled = options.enable_block_gc && options.enable_block_compaction;
@@ -1852,6 +2205,7 @@ fn record_pressure_phases(
         // THE STALE SLAB FIRST, THEN THE PLAN. The plan gives the relocation-refresh reason only when
         // a slab no live block names exists (`relocation_dump_selection` reads the stale set), so
         // the counter is an exact gate and a round with no stale slab builds no plan to learn that.
+        boundary!(eviction, None, false);
         let relocation_plan = (options.enable_block_gc
             && scan_page_slabs
             && pressure.stale_block_slab_count > 0)
@@ -1920,19 +2274,7 @@ fn record_pressure_phases(
                 &self.inner, "relocation_dump", relocation_dump_started,
             );
         }
-        let page_log_reclaim = if options.enable_block_gc {
-            // TIMED AS ITS OWN ROW. A round that only reclaims the log runs no collection and
-            // writes no other `reclaim_page.<phase>` row, so its whole duration used to appear as
-            // `reclaim_page` with nothing beneath it, read as page work it never was.
-            let log_started = std::time::Instant::now();
-            let reclaimed = self.reclaim_page_log(shard_id, &options, &pressure);
-            if reclaimed.is_some() {
-                super::task_execution::record_gc_phase(&self.inner, "wal_reclaim", log_started);
-            }
-            reclaimed
-        } else {
-            None
-        };
+        boundary!(eviction, None, false);
         // THE PURGE RUNS BEFORE COLLECTION: slabs set aside long enough ago are destroyed first,
         // then this round sets new ones aside.
         // THE PURGE BELONGS TO THIS STAGE, and to no other: it destroys slabs this stage set aside.
@@ -1989,7 +2331,7 @@ fn record_pressure_phases(
                 let purge = self
                     .inner
                     .engine
-                    .try_purge_storage_delayed_destroy(&StorageLifecycleRequest {
+                    .purge_with_index_commit(&StorageLifecycleRequest {
                         shard_id,
                         purge_delayed_destroy: true,
                         // THIS SHARD'S QUARANTINE ONLY: the slabs it owns and the unowned ones. A
@@ -2005,7 +2347,7 @@ fn record_pressure_phases(
                         block_gc_delayed_destroy_grace_ms:
                             crate::engine::reports::DEFAULT_BLOCK_GC_DELAYED_DESTROY_GRACE_MS,
                         ..StorageLifecycleRequest::default()
-                    });
+                    }, roots.has_served_recipient().then_some(&mut page_commit));
                 super::task_execution::record_gc_phase(&self.inner, "purge", purge_started);
                 let purge = match purge {
                     Ok(purge) => {
@@ -2026,13 +2368,42 @@ fn record_pressure_phases(
                     }
                     Err(error) => {
                         tracing::warn!(shard_id, ?error, "purge deferred");
+                        if roots.has_served_recipient() {
+                            status = error;
+                            boundary!(eviction, None, true);
+                        }
                         Default::default()
                     }
                 };
                 block_purge_report = Some(purge);
             }
         }
-        if options.enable_block_gc && scan_page_slabs && stale_block_pressure {
+        boundary!(eviction, None, false);
+        let page_log_reclaim = if options.enable_block_gc {
+            // TIMED AS ITS OWN ROW. A round that only reclaims the log runs no collection and
+            // writes no other `reclaim_page.<phase>` row, so its whole duration used to appear as
+            // `reclaim_page` with nothing beneath it, read as page work it never was.
+            let log_started = std::time::Instant::now();
+            let reclaimed = match self.reclaim_page_log(
+                shard_id, &options, &pressure, &roots, page_commit, page_allowance,
+            ) {
+                Ok(report) => report,
+                Err(error) => {
+                    status = error;
+                    None
+                }
+            };
+            if reclaimed.is_some() {
+                super::task_execution::record_gc_phase(&self.inner, "wal_reclaim", log_started);
+            }
+            reclaimed
+        } else {
+            None
+        };
+        boundary!(eviction, page_log_reclaim, !status.ok && roots.has_served_recipient());
+        let retired = page_log_reclaim.as_ref().map_or(0, |cut| cut.wal_segments_dropped);
+        let scan_left = page_allowance.saturating_sub(retired);
+        if options.enable_block_gc && scan_page_slabs && stale_block_pressure && scan_left != 0 {
             // THE HIGHEST STALE SLAB, plus one. The predicate downstream is
             // `block_slab_id < retain_from_block_slab_id` (`block_store_gc.rs`), so a floor of
             // `min + 1` would admit exactly one slab however many are collectable, and no per-round
@@ -2082,9 +2453,11 @@ fn record_pressure_phases(
                         .block_gc_max_destroy_physical_bytes_per_round,
                     block_gc_min_slab_garbage_basis_points: options
                         .block_gc_min_slab_garbage_basis_points,
-                    block_gc_max_scan_slabs_per_round: options
-                        .block_gc_scan_window
-                        .map_or(0, |window| window.max_slabs),
+                    block_gc_max_scan_slabs_per_round: match options.block_gc_scan_window {
+                        Some(window) if window.max_slabs != 0 => window.max_slabs.min(scan_left),
+                        _ if page_allowance != usize::MAX => scan_left,
+                        _ => 0,
+                    },
                     block_gc_scan_after_slab_id: options
                         .block_gc_scan_window
                         .and_then(|window| window.after_block_slab_id),
@@ -2185,18 +2558,20 @@ fn record_pressure_phases(
         // It used to read the round's lifecycle plan for manifest-prune and install roll-forward
         // reasons. Both moved to the reclaim_wal stage, which runs them right after its dump, so
         // that input decided nothing this stage does any more.
+        boundary!(eviction, page_log_reclaim, false);
+        let index_admitted = options.enable_index_gc && options.index_gc_max_entries_per_round != 0;
         let index_log_floor = StorageManagerCycleRequest::default().index_gc_index_log_bytes_threshold;
-        let index_log_bytes = if options.enable_index_gc {
+        let index_log_bytes = if index_admitted {
             self.inner.engine.index_log_store().log_len_bytes_unflushed(shard_id)
         } else {
             0
         };
-        let index_gc_pressure = options.enable_index_gc
+        let index_gc_pressure = index_admitted
             && (index_log_floor == 0 || index_log_bytes >= index_log_floor);
         // The first round obtains authority through the normal lifecycle and
         // GC gates. An admitted continuation can finish that immutable cut
         // before another lifecycle dump.
-        let resumed_index_prefix = if options.enable_index_gc {
+        let resumed_index_prefix = if index_admitted {
             match self.inner.engine.resume_periodic_index_prefix(
                 shard_id,
                 options.index_gc_max_entries_per_round,
@@ -2217,6 +2592,9 @@ fn record_pressure_phases(
                 }
                 Err(error) => {
                     tracing::warn!(shard_id, %error, "periodic Index prefix failed");
+                    if status.ok {
+                        status = Status::error("index_gc_failed", error.to_string());
+                    }
                     // Unlink may have happened before a failed barrier.
                     true
                 }
@@ -2259,6 +2637,7 @@ fn record_pressure_phases(
             !resumed_index_prefix && options.enable_index_gc && !index_gc_pressure;
         // The quarantine is the block stage's: this stage no longer purges, so a waiting slab is not its work.
         let index_gc_has_no_work = index_gc_idle_apart_from_quarantine;
+        boundary!(eviction, page_log_reclaim, false);
         if resumed_index_prefix || index_gc_has_no_work {
             self.inner
                 .stats
@@ -2287,6 +2666,7 @@ fn record_pressure_phases(
                 shard_id,
                 selected_dump_buckets: Vec::new(),
                 max_dump_buckets_per_round: 0,
+                max_dump_objects_per_round: 0,
                 min_undumped_wal_records: u64::MAX,
                 min_undumped_wal_bytes: 0,
                 purge_delayed_destroy: false,
@@ -2341,6 +2721,9 @@ fn record_pressure_phases(
                 record_index_stage_phase(&self.inner, "collect", index_gc_timing.collect);
                 #[cfg(test)]
                 LAST_INDEX_COLLECTION_RESULT.with(|result| *result.borrow_mut() = Some(index_gc.clone()));
+                if status.ok {
+                    status = index_collection_status(&index_gc.skipped_reason);
+                }
                 if index_gc.applied {
                     tracing::debug!(
                         shard_id,
@@ -2385,6 +2768,9 @@ fn record_pressure_phases(
             record_index_stage_phase(&self.inner, "collect", index_gc_timing.collect);
             #[cfg(test)]
             LAST_INDEX_COLLECTION_RESULT.with(|result| *result.borrow_mut() = Some(index_gc.clone()));
+            if status.ok {
+                status = index_collection_status(&index_gc.skipped_reason);
+            }
             if index_gc.applied {
                 tracing::debug!(
                     shard_id,
@@ -2435,6 +2821,7 @@ fn record_pressure_phases(
         // blocks the size-tiered hint would merge. A whole round resumes where the shard's last round
         // left off, as the tick does, instead of starting over at the first bucket. No block is read
         // here. Emptying slabs is slab collection's, above.
+        boundary!(eviction, page_log_reclaim, false);
         let compaction_leadership = self.shard_leadership(shard_id);
         let compaction_leading = !compaction_leadership.is_known_not_leading();
         let found = if options.enable_block_compaction && compaction_leading {
@@ -2518,6 +2905,7 @@ fn record_pressure_phases(
         // them would pull the floor out from under anyone diffing two points in time.
         // The per-bucket gauges are a BOUNDED, resumable slice: the cursor says where the last round
         // stopped, so the cost of a round is the buckets it reads and not the size of the shard.
+        boundary!(eviction, page_log_reclaim, false);
         let metrics_reap = options
             .enable_metrics_reap
             .then(|| self.metrics_reap_step(shard_id, &options));
@@ -2682,11 +3070,7 @@ fn record_pressure_phases(
         let scheduler_stop = Arc::clone(&stop);
         let sleep_interval = interval.max(Duration::from_millis(1));
         let handle = thread::spawn(move || {
-            while !scheduler_stop.load(Ordering::Relaxed) {
-                thread::sleep(sleep_interval);
-                if scheduler_stop.load(Ordering::Relaxed) {
-                    break;
-                }
+            while wait_for_storage_tick(&scheduler_stop, sleep_interval) {
                 for shard_id in runtime.inner.engine.loaded_shard_ids() {
                     if scheduler_stop.load(Ordering::Relaxed) {
                         break;
@@ -2765,50 +3149,44 @@ fn record_pressure_phases(
         let scheduler_stop = Arc::clone(&stop);
         let tick = tick.max(Duration::from_millis(1));
         let handle = thread::spawn(move || {
-            let mut loops: std::collections::HashMap<ShardId, (Arc<AtomicBool>, thread::JoinHandle<()>)> =
-                std::collections::HashMap::new();
-            let supervise = |loops: &mut std::collections::HashMap<
-                ShardId,
-                (Arc<AtomicBool>, thread::JoinHandle<()>),
-            >| {
-                let shard_ids = runtime.inner.engine.loaded_shard_ids();
-                // A shard no longer loaded: its loop stops after the round it is in, if any. It is
-                // not joined here, so a long round never holds the supervisor.
-                loops.retain(|shard_id, (shard_stop, _)| {
-                    let keep = shard_ids.contains(shard_id);
-                    if !keep {
-                        shard_stop.store(true, Ordering::Relaxed);
-                    }
-                    keep
-                });
-                for shard_id in shard_ids {
-                    loops.entry(shard_id).or_insert_with(|| {
-                        let shard_stop = Arc::new(AtomicBool::new(false));
-                        let loop_stop = Arc::clone(&shard_stop);
-                        let runtime = runtime.clone();
-                        let options = options.clone();
-                        let handle = thread::spawn(move || {
-                            let mut state = ShardRoundState::new(std::time::Instant::now(), period);
-                            run_tick_loop(&loop_stop, tick, || {
-                                runtime.with_shard_runner_slot(shard_id, || {
-                                    runtime.run_storage_manager_tick_until(
-                                        shard_id, &options, &mut state, period, &loop_stop,
-                                    )
-                                });
+            let mut loops = std::collections::HashMap::new();
+            let mut retired = Vec::new();
+            let mut supervise = |loops: &mut OwnerLoops<thread::JoinHandle<()>>| {
+                join_retired_loops(&mut retired, false);
+                let previous = retired.len();
+                reconcile_owner_loops(&runtime.inner.engine, loops, &mut retired, |shard_id, owner, loop_stop| {
+                    let runtime = runtime.clone();
+                    let options = options.clone();
+                    thread::spawn(move || {
+                        let mut state = ShardRoundState::new(std::time::Instant::now(), period);
+                        run_tick_loop(&loop_stop, tick, || {
+                            runtime.with_shard_runner_slot(shard_id, || {
+                                // A reload can finish while this loop is waiting for the slot.
+                                if loop_stop.load(Ordering::Relaxed) || !owner.is_current(&runtime.inner.engine) {
+                                    loop_stop.store(true, Ordering::Relaxed);
+                                    return;
+                                }
+                                runtime.run_storage_manager_tick_until(
+                                    shard_id, &options, &mut state, period, &loop_stop,
+                                );
                             });
                         });
-                        (shard_stop, handle)
-                    });
+                    })
+                });
+                for worker in &retired[previous..] {
+                    worker.thread().unpark();
                 }
             };
             supervise(&mut loops);
             run_tick_loop(&scheduler_stop, tick, || supervise(&mut loops));
-            for (shard_stop, _) in loops.values() {
-                shard_stop.store(true, Ordering::Relaxed);
+            for (_, shard_stop, worker) in loops.values() {
+                shard_stop.store(true, Ordering::Release);
+                worker.thread().unpark();
             }
-            for (_, (_, handle)) in loops.drain() {
+            for (_, (_, _, handle)) in loops.drain() {
                 let _ = handle.join();
             }
+            join_retired_loops(&mut retired, true);
         });
         StorageLifecycleScheduler {
             stop,
@@ -2849,13 +3227,21 @@ fn record_pressure_phases(
         if self.inner.engine.shard_is_recovering(shard_id) {
             return Vec::new();
         }
-        // A SHARD WHOSE LOG HAS BEEN TAKEN FROM IT RUNS NO STAGE AND ITS LOOP ENDS: the writer
-        // was displaced, every append and commit from here is
-        // refused, and a fence never clears in place, so only a reload (a new writer, a new fence)
-        // brings the shard back. One read of the shard's log fenced state per tick, before any stage,
-        // behind the recovering check. Setting `stop` ends this shard's loop thread; the supervisor
-        // keeps the entry until the shard is unloaded, so the loop is not started again meanwhile.
-        // Logged once, when the flag is first set.
+        let roots = self.inner.engine.maintenance_roots();
+        // A tick already admitted by the scheduler finishes Prepare on
+        // normal shutdown. A displaced recipient cannot start even Prepare.
+        let recipient_fenced = || {
+            let lost = roots.lost_owner();
+            let fenced = lost || roots.layout_fenced();
+            if fenced && !stop.swap(true, Ordering::Relaxed) {
+                tracing::warn!(shard_id, lost, "shared maintenance requires a fresh mount");
+            }
+            fenced
+        };
+        let stopping = || stop.load(Ordering::Relaxed) || recipient_fenced();
+        if recipient_fenced() || (!options.enable_prepare && stop.load(Ordering::Relaxed)) {
+            return Vec::new();
+        }
         let fenced = self.inner.engine.block_store().shard_log_is_fenced(shard_id);
         #[cfg(test)]
         let fenced = fenced || tick_probe::is_fenced(shard_id);
@@ -2882,13 +3268,16 @@ fn record_pressure_phases(
                     crate::storage_config::effective_block_slab_target_bytes(),
                 )
             });
+            // Propagate a takeover before the optional meta write. Account
+            // for the allocation attempt even when it raced with shutdown.
+            recipient_fenced();
             #[cfg(test)]
             let prepared = if tick_probe::prepare_fails(shard_id) {
                 Err(std::io::Error::other("planted prepare failure").into())
             } else {
                 prepared
             };
-            let failed = prepared.is_err();
+            let mut failed = prepared.is_err();
             if let Err(error) = prepared {
                 tracing::warn!(
                     %error,
@@ -2896,29 +3285,33 @@ fn record_pressure_phases(
                      the next append will roll inline, and this tick ends here"
                 );
             }
-            // THE INDEX META IS REFRESHED FROM PREPARE, AT MOST ONCE PER
-            // `INDEX_META_REFRESH_INTERVAL` (the first prepare refreshes it): one queued meta record,
-            // version bumped and timestamp stamped, nothing else changed. Only after a prepare that
-            // succeeded, as a failed prepare ends the tick.
-            if !failed
-                && state
-                    .last_index_meta_refresh
-                    .is_none_or(|at| at.elapsed() > INDEX_META_REFRESH_INTERVAL)
-            {
-                if let Err(error) = super::stage_lock_measurements::measure(shard_id, "prepare.index_meta", || {
-                    self.inner.engine.index_log_store().refresh_meta(shard_id)
+            if !failed && !stop.load(Ordering::Relaxed) {
+                match super::stage_lock_measurements::measure(shard_id, "prepare.index_meta", || {
+                    self.inner.engine.refresh_prepare_meta(shard_id)
                 }) {
-                    tracing::warn!(shard_id, %error, "the storage manager could not refresh the index meta");
+                    Ok(Some(at)) => state.last_index_meta_refresh = Some(at),
+                    Ok(None) => {}
+                    Err(error) => {
+                        failed = true;
+                        tracing::warn!(shard_id, %error, "the storage manager could not refresh the index meta");
+                    }
                 }
-                state.last_index_meta_refresh = Some(std::time::Instant::now());
             }
             {
                 let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
                 stats.storage_manager_prepare_runs += 1;
                 stats.storage_manager_prepare_failures += u64::from(failed);
+                if failed {
+                    // Keep the attempt in the stage series. A failed Prepare
+                    // never reaches the loop count or latency sample.
+                    Self::record_stage_elapsed(&mut stats, "prepare", prepare_started.elapsed().as_micros() as u64);
+                    drop(stats);
+                    stopping();
+                    return Vec::new();
+                }
             }
             timed.push(("prepare", prepare_started.elapsed().as_micros() as u64));
-            if failed {
+            if stopping() {
                 self.record_tick_timings(tick_started, timed);
                 return Vec::new();
             }
@@ -2952,7 +3345,7 @@ fn record_pressure_phases(
         let mut ran = Vec::new();
         for slot in HeavySlot::ALL {
             // A STOPPING LOOP STARTS NO FURTHER STAGE: the check sits at every stage boundary.
-            if stop.load(Ordering::Relaxed) {
+            if stopping() {
                 self.record_tick_timings(tick_started, timed);
                 return ran;
             }
@@ -2966,24 +3359,31 @@ fn record_pressure_phases(
                 .then(std::time::Instant::now);
             if slot == HeavySlot::Memory && options.enable_expire {
                 let started = std::time::Instant::now();
-                let removed = super::stage_lock_measurements::measure(shard_id, "expire", || self
+                let (removed, expiry) = super::stage_lock_measurements::measure(shard_id, "expire", || self
                     .inner
                     .engine
-                    .sweep_expired_records_for_maintenance(crate::engine::reports::ShardExpirySweepRequest {
+                    .sweep_expired_records_counted(crate::engine::reports::ShardExpirySweepRequest {
                         shard_id,
                         max_hot_buckets_per_round: options.max_expire_hot_buckets_per_round,
                         max_cold_buckets_per_round: options.max_expire_cold_buckets_per_round,
                         load_cold_buckets: true,
-                    })
-                    .map(|report| report.expired_records_removed)
-                    .unwrap_or(0));
+                    }));
                 {
                     let mut stats = self.inner.stats.lock().expect("runtime stats lock poisoned");
                     stats.storage_manager_expire_runs += 1;
                     stats.expired_records_removed += removed as u64;
                 }
                 timed.push(("expire", started.elapsed().as_micros() as u64));
-                if stop.load(Ordering::Relaxed) {
+                let stopped = stopping();
+                let failed = expiry.is_err();
+                if let Err(error) = expiry {
+                    let mut report = reclaim_step_report(shard_id, error, started, false);
+                    report.executed_stages.push("expire".to_string());
+                    report.skipped_stages.clear();
+                    report.expired_records_removed = removed;
+                    ran.push((slot, report));
+                }
+                if stopped || failed {
                     self.record_tick_timings(tick_started, timed);
                     return ran;
                 }
@@ -3017,7 +3417,7 @@ fn record_pressure_phases(
         // THE METRICS REAP IS THE LAST STAGE OF EVERY TICK: it reads only counters and one bounded
         // slice of buckets. Its report rides on the last slot that ran; on a tick where none ran it
         // still advances its cursor.
-        if options.enable_metrics_reap && !stop.load(Ordering::Relaxed) {
+        if !stopping() && options.enable_metrics_reap {
             let started = std::time::Instant::now();
             let reap = super::stage_lock_measurements::measure(shard_id, "reap_metrics", || {
                 #[cfg(test)]
@@ -3062,19 +3462,60 @@ fn record_pressure_phases(
             let timed_us: u64 = timed.iter().map(|(_, us)| *us).sum();
             let owner = timed.iter().max_by_key(|(_, us)| *us);
             stats.storage_manager_slowest_tick_us = tick_us;
-            stats.storage_manager_slowest_tick_owner = owner.map_or(String::new(), |(stage, _)| (*stage).to_string());
+            stats.storage_manager_slowest_tick_owner.clear();
+            if let Some((stage, _)) = owner {
+                stats.storage_manager_slowest_tick_owner.push_str(stage);
+            }
             stats.storage_manager_slowest_tick_owner_us = owner.map_or(0, |(_, us)| *us);
             stats.storage_manager_slowest_tick_unattributed_us = tick_us.saturating_sub(timed_us);
         }
         for (stage, us) in timed {
-            // Page collection publishes its inclusive timer from the stage itself.
-            // Keep it in `timed` for whole-tick attribution, not a second publication.
-            if stage == "reclaim_page" { continue; }
-            let timing = stats.storage_manager_stage_timing.entry(stage.to_string()).or_default();
-            timing.rounds_executed += 1;
-            timing.total_us = timing.total_us.saturating_add(us);
-            timing.max_us = timing.max_us.max(us);
+            // These steps publish their own rows. Keep their elapsed times
+            // above for attribution without charging a second sample.
+            if matches!(stage, "reclaim_page" | "compact_pages") {
+                continue;
+            }
+            Self::record_stage_elapsed(&mut stats, stage, us);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_pending_merge_tick_for_test(
+        &self, shard: ShardId, candidate: crate::engine::MergeCandidate, recoverable: bool,
+    ) -> (StorageManagerLoopReport, bool) {
+        let mut options = options_for_slot(&StorageManagerOptions::default(), HeavySlot::Compaction);
+        options.enable_block_compaction = true;
+        options.enable_metrics_reap = true;
+        let period = Duration::from_secs(1);
+        let mut state = ShardRoundState::new(std::time::Instant::now(), period);
+        let stop = AtomicBool::new(false);
+        let mut other = candidate.clone();
+        other.object_key = "unrelated".into();
+        if recoverable {
+            assert!(!candidate.blocks.is_empty());
+            let entries = candidate.blocks.as_ptr();
+            state.cursors.compaction.pending_merges = vec![other, candidate];
+            let batch = state.cursors.compaction.pending_merges.as_ptr();
+            super::compaction_stage::FAIL_NEXT_MERGE.with(|flag| flag.set(true));
+            let first = self.run_storage_manager_tick_until(shard, &options, &mut state, period, &stop);
+            let report = &first.iter().find(|(slot, _)| *slot == HeavySlot::Compaction).unwrap().1;
+            assert_eq!(report.status.code, "merge_read_failed");
+            assert_eq!(report.skipped_stages, ["compact_pages_failed"]);
+            assert!(!stop.load(Ordering::Relaxed));
+            let pending = &state.cursors.compaction.pending_merges;
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending.as_ptr(), batch);
+            assert_eq!(pending[0].blocks.as_ptr(), entries);
+            assert_eq!(&*state.cursors.compaction.pending_merges[0].object_key, "catalog");
+        } else {
+            state.cursors.compaction.pending_merges = vec![candidate, other];
+        }
+        let mut reports = self.run_storage_manager_tick_until(shard, &options, &mut state, period, &stop);
+        assert_eq!(reports.len(), 1, "missing merge outcome: {reports:?}");
+        let (slot, report) = reports.pop().unwrap();
+        assert_eq!(slot, HeavySlot::Compaction);
+        assert!(state.cursors.compaction.pending_merges.is_empty());
+        (report, stop.load(Ordering::Relaxed))
     }
 
     /// One heavy stage's call on this tick. The stage asks its own gate first: a slot with no work
@@ -3148,7 +3589,8 @@ fn record_pressure_phases(
         // quarantine age, the recorded log front) and builds no round, a slab being emptied takes
         // one bounded step, and a due collection builds its round. The call is timed under the
         // stage's name unless it built a round, which times itself; it is reported as having run
-        // only when it collected, destroyed or retired something.
+        // when it collected, destroyed or retired something, or a bounded
+        // move or extent cleanup made progress without building a round.
         if slot == HeavySlot::PageGc {
             if !options.enable_block_gc {
                 return None;
@@ -3157,10 +3599,14 @@ fn record_pressure_phases(
             let stage = BlockGcStage { runtime: self };
             let mut budget = StageBudget::new(PAGE_GC_STEP_TIME, u64::MAX);
             let context = StageContext { options, plan: None };
-            let (_, report) = stage.run(shard_id, &mut state.cursors.page, &mut budget, &context);
+            let (step, report) = stage.run(shard_id, &mut state.cursors.page, &mut budget, &context);
             self.note_round_overrun(started.elapsed(), period);
             timed.push(("reclaim_page", started.elapsed().as_micros() as u64));
-            return slot_made_progress(slot, &report).then_some(report);
+            // A standalone step has no slab or WAL collection report. Do
+            // not count an idle probe or a scan of retained slabs as a removal.
+            let advanced = step.progress == StageProgress::More && step.work_done > 0
+                && report.gc_report.is_none() && report.page_log_reclaim.is_none();
+            return (!report.status.ok || advanced || slot_made_progress(slot, &report)).then_some(report);
         }
         // INDEX-LOG COLLECTION IS CALLED ON EVERY TICK, WITH NO SLOT GATE IN FRONT OF IT. The stage
         // decides inside its own call, from counters first: a covered prefix continues, a log under
@@ -3184,19 +3630,17 @@ fn record_pressure_phases(
         // COMPACTION IS CALLED ON EVERY TICK, WITH NO SLOT GATE IN FRONT OF IT. Its step is the
         // per-object merge scan, gated only on being switched on and this node not following: it
         // reads the next routing buckets of the index, no snapshot and no block read, and a step that
-        // finds nothing to merge is idle. The step times itself under `compact_pages`,
-        // an idle one included, so nothing is pushed into `timed` here. It counts as having run
-        // only when it compacted.
+        // finds nothing to merge is idle. Include this call in tick attribution.
         if slot == HeavySlot::Compaction {
             if !options.enable_block_compaction {
                 return None;
             }
+            let started = std::time::Instant::now();
             let report = self.run_storage_manager_slot_step(shard_id, options, state, period, slot);
-            return report
-                .executed_stages
-                .iter()
-                .any(|stage| stage == "compact_pages")
-                .then_some(report);
+            timed.push(("compact_pages", started.elapsed().as_micros() as u64));
+            // A failed first merge has no completed objects, but the caller
+            // still needs its error and the timing of the attempt.
+            return (!report.status.ok || slot_made_progress(slot, &report)).then_some(report);
         }
         {
             let now = std::time::Instant::now();
@@ -3388,13 +3832,14 @@ fn record_pressure_phases(
     pub(crate) fn undumped_wal_from_counters(&self, shard_id: ShardId) -> Option<(u64, u64)> {
         let engine = &self.inner.engine;
         let Some(claim) = engine.oldest_dirty_claim(shard_id) else {
-            return Some((0, 0));
+            // A missing gauge on a dirty shard leaves the periodic check due.
+            return (engine.dirty_bucket_count(shard_id) == 0).then_some((0, 0));
         };
         let wal = engine.write_ahead_log_store();
         // FROM the claim, its own record included, as the engine's figure counts it (#3660): a claim
         // names the first undumped record, not the last dumped one.
         let bytes = wal.appended_len_from_sequence(shard_id, claim)?;
-        let records = last_log_sequence(&wal, shard_id).saturating_add(1).saturating_sub(claim);
+        let records = crate::engine::TemporalEngine::records_from_claim(last_log_sequence(&wal, shard_id), claim);
         Some((records, bytes))
     }
 
@@ -3498,23 +3943,20 @@ fn record_pressure_phases(
             Default::default()
         };
         // The site names are `&'static str`, so the report borrows them: a tick copies no string.
-        let durability_barriers: std::collections::BTreeMap<std::borrow::Cow<'static, str>, u64> =
-            crate::durability_metrics::snapshot()
-                .into_iter()
-                .map(|(site, count)| (std::borrow::Cow::Borrowed(site), count))
-                .collect();
+        let (durability_barriers, durability_barriers_total) = crate::durability_metrics::reap();
         let wal_store = engine.write_ahead_log_store();
-        let undumped = self.undumped_wal_from_counters(shard_id).unwrap_or((0, 0));
+        let claim = engine.oldest_dirty_claim(shard_id);
+        let (wal, wal_bytes) = wal_store.stats_with_claim(shard_id, claim);
+        let undumped_wal_records = claim.map_or(0, |first|
+            crate::engine::TemporalEngine::records_from_claim(wal.last_sequence, first));
         StorageMetricsReapReport {
-            durability_barriers_total: durability_barriers.values().copied().sum(),
+            durability_barriers_total,
             durability_barriers,
             // From the cache the append path keeps. `stats` answers the last sequence by
             // scanning the active piece.
-            wal: wal_store.stats_without_rescan(shard_id),
-            // From counters; a log whose byte marks do not reach the oldest claim reports 0
-            // here rather than take the shard guard to count the claims.
-            undumped_wal_records: undumped.0,
-            wal_bytes: undumped.1,
+            wal,
+            undumped_wal_records,
+            wal_bytes,
             index_log_bytes: engine.index_log_store().log_len_bytes_unflushed(shard_id),
             cache_memory_bytes: engine.cache().pressure_snapshot().memory_bytes,
             bucket_index_resident_bytes: engine.bucket_index_resident_bytes_gauge(shard_id),
@@ -3551,11 +3993,7 @@ fn record_pressure_phases(
         let scheduler_stop = Arc::clone(&stop);
         let sleep_interval = interval.max(Duration::from_millis(1));
         let handle = thread::spawn(move || {
-            while !scheduler_stop.load(Ordering::Relaxed) {
-                thread::sleep(sleep_interval);
-                if scheduler_stop.load(Ordering::Relaxed) {
-                    break;
-                }
+            while wait_for_storage_tick(&scheduler_stop, sleep_interval) {
                 runtime.with_shard_runner_slot(shard_id, || {
                     let started = std::time::Instant::now();
                     runtime.run_storage_manager_once_with_report_details(shard_id, options.clone(), false);
@@ -3647,11 +4085,7 @@ fn record_pressure_phases(
         let scheduler_stop = Arc::clone(&stop);
         let sleep_interval = interval.max(Duration::from_millis(1));
         let handle = thread::spawn(move || {
-            while !scheduler_stop.load(Ordering::Relaxed) {
-                thread::sleep(sleep_interval);
-                if scheduler_stop.load(Ordering::Relaxed) {
-                    break;
-                }
+            while wait_for_storage_tick(&scheduler_stop, sleep_interval) {
                 runtime.with_shard_runner_slot(request.shard_id, || {
                     runtime.apply_storage_lifecycle_with_report_details(request.clone(), false)
                 });
@@ -3887,7 +4321,7 @@ fn record_pressure_phases(
         hot_limit: usize,
         cold_limit: usize,
     ) -> usize {
-        self.sweep_expired_records_with_budget(shard_id, hot_limit, cold_limit, 0)
+        self.sweep_expired_records_with_budget(shard_id, hot_limit, cold_limit, 0).0
     }
 
     fn sweep_expired_records_with_budget(
@@ -3896,7 +4330,7 @@ fn record_pressure_phases(
         hot_limit: usize,
         cold_limit: usize,
         budget_micros: u64,
-    ) -> usize {
+    ) -> (usize, Option<Status>) {
         // THIS SHARD ONLY. The storage manager runs one round per shard, and this used to sweep
         // every loaded shard from each of them: with S shards a tick took S sweeps of the whole
         // table, each under the shard-table write guard, and the removals of the other shards
@@ -3911,25 +4345,26 @@ fn record_pressure_phases(
         let started = std::time::Instant::now();
         let budget = std::time::Duration::from_micros(budget_micros);
         let mut removed = 0usize;
-        loop {
-            let slice = self
+        let failure = loop {
+            let (slice, result) = self
                 .inner
                 .engine
-                .sweep_expired_records_for_maintenance(
+                .sweep_expired_records_counted(
                     crate::engine::reports::ShardExpirySweepRequest {
                         shard_id,
                         max_hot_buckets_per_round: hot_limit,
                         max_cold_buckets_per_round: cold_limit,
                         load_cold_buckets: true,
                     },
-                )
-                .map(|report| report.expired_records_removed)
-                .unwrap_or(0);
+                );
             removed = removed.saturating_add(slice);
-            if slice == 0 || budget.is_zero() || started.elapsed() >= budget {
-                break;
+            if let Err(error) = result {
+                break Some(error);
             }
-        }
+            if slice == 0 || budget.is_zero() || started.elapsed() >= budget {
+                break None;
+            }
+        };
         let mut stats = self
             .inner
             .stats
@@ -3937,7 +4372,7 @@ fn record_pressure_phases(
             .expect("runtime stats lock poisoned");
         stats.expiry_sweeps += 1;
         stats.expired_records_removed += removed as u64;
-        removed
+        (removed, failure)
     }
 
     /// Test-only: sweeps every loaded shard, unbounded. The loop's expire stage sweeps its own
@@ -4042,6 +4477,21 @@ mod periodic_index_prefix_tests {
             command: Command::StringSet { key: key.into(), value: value.to_vec() },
         });
         assert!(response.status.ok, "{response:?}");
+    }
+
+    #[test]
+    fn failed_index_collection_does_not_cache_an_idle_frontier() {
+        for frontier in [None, Some((17, 23))] {
+            let failure = index_collection_status("index-log truncation failed");
+            assert_eq!(failure.code, "index_gc_failed");
+            assert!(!failure.ok);
+            assert_eq!(idle_index_frontier(frontier, false, false, &failure), None);
+            let idle = index_collection_status("no reclaimable index-log entries");
+            assert!(idle.ok);
+            assert_eq!(idle_index_frontier(frontier, false, false, &idle), Some(frontier));
+            assert_eq!(idle_index_frontier(frontier, true, false, &idle), None);
+            assert_eq!(idle_index_frontier(frontier, false, true, &idle), None);
+        }
     }
 
     #[test]
@@ -4268,6 +4718,24 @@ mod eviction_loop_terms_tests {
     }
 
     #[test]
+    fn a_fenced_eviction_with_victims_keeps_the_reason_and_stops_batching() {
+        let first = crate::engine::reports::StorageEvictionReport {
+            selected_victims: vec![Default::default()],
+            batch_limit: 1,
+            pressure_gate_open: true,
+            pressure_before: 100,
+            pressure_after: 90,
+            skipped_reason: "eviction_stream_fenced".into(),
+            ..Default::default()
+        };
+        let report = super::run_eviction_stage(1, 100, first, |_| {
+            panic!("another batch was admitted after a fence")
+        }).into_stage_report();
+        assert_eq!(report.selected_victims.len(), 1);
+        assert_eq!(report.skipped_reason, "eviction_stream_fenced");
+    }
+
+    #[test]
     fn the_batch_loop_stops_exactly_at_its_configured_limit() {
         let report = crate::engine::reports::StorageEvictionReport {
             pressure_gate_open: true,
@@ -4458,6 +4926,37 @@ mod eviction_loop_termination_guards {
 
     /// The shipped victim budget, which is also the round limit derived from it.
     const BUDGET: usize = crate::data_node::DEFAULT_EVICTION_COUNT_LIMIT;
+
+    #[test]
+    fn eviction_moves_batch_storage_after_testing_progress() {
+        let mut first = batch(1);
+        first.selected_victims[0].routing_bucket = 17;
+        first.selected_victims.reserve(2);
+        first.dump_manifest_ids = vec![String::from("first")];
+        first.dump_manifest_ids.reserve(2);
+        let victims = first.selected_victims.as_ptr();
+        let manifests = first.dump_manifest_ids.as_ptr();
+        let first_id = first.dump_manifest_ids[0].as_ptr();
+        let mut second = batch(1);
+        second.selected_victims[0].routing_bucket = 42;
+        second.dump_manifest_ids = vec![String::from("second")];
+        let second_id = second.dump_manifest_ids[0].as_ptr();
+        let mut next = [second, batch(0)].into_iter();
+        let mut budgets = Vec::new();
+        let tally = run_eviction_stage(0, 4, first, |remaining| {
+            budgets.push(remaining);
+            next.next().expect("advanced after an empty batch")
+        });
+        assert_eq!(budgets, [3, 2]);
+        assert_eq!(tally.rounds, 2);
+        let report = tally.into_stage_report();
+        assert_eq!(report.selected_victims.as_ptr(), victims);
+        assert_eq!(report.dump_manifest_ids.as_ptr(), manifests);
+        assert_eq!(report.dump_manifest_ids[0].as_ptr(), first_id);
+        assert_eq!(report.dump_manifest_ids[1].as_ptr(), second_id);
+        assert_eq!(report.dump_manifest_ids, ["first", "second"]);
+        assert_eq!(report.selected_victims.iter().map(|v| v.routing_bucket).collect::<Vec<_>>(), [17, 42]);
+    }
 
     #[test]
     fn the_terminal_batch_keeps_all_resident_release_work() {
@@ -4727,10 +5226,6 @@ mod eviction_loop_termination_guards {
 /// the real bound; this is the time budget the driver hands the step.
 const PAGE_GC_STEP_TIME: Duration = Duration::from_millis(10);
 
-/// How often the prepare step refreshes the shard's index meta: strictly more than this since the
-/// last refresh. One second.
-pub(crate) const INDEX_META_REFRESH_INTERVAL: Duration = Duration::from_millis(1000);
-
 /// Block collection as a bounded, resumable stage: each step examines a window of candidate slabs
 /// starting behind the cursor, and reports whether more remain.
 pub(crate) struct BlockGcStage<'a> {
@@ -4751,10 +5246,7 @@ impl BlockGcStage<'_> {
         let us = started.elapsed().as_micros() as u64;
         {
             let mut stats = self.runtime.inner.stats.lock().expect("runtime stats lock poisoned");
-            let timing = stats.storage_manager_stage_timing.entry("reclaim_page".to_string()).or_default();
-            timing.rounds_executed = timing.rounds_executed.saturating_add(1);
-            timing.total_us = timing.total_us.saturating_add(us);
-            timing.max_us = timing.max_us.max(us);
+            DataNodeRuntime::record_stage_elapsed(&mut stats, "reclaim_page", us);
         }
         result
     }
@@ -4767,6 +5259,13 @@ impl BlockGcStage<'_> {
         context: &StageContext<'_>,
     ) -> (StageStep, StorageManagerLoopReport) {
         let started = std::time::Instant::now();
+        if budget.exhausted() {
+            return (
+                StageStep { progress: StageProgress::More, work_done: 0, status: Status::ok() },
+                reclaim_step_report(shard, Status::ok(), started, false),
+            );
+        }
+        let move_limit = budget.work_left().min(RECLAIM_STEP_MAX_SLOTS as u64) as usize;
         let engine = &self.runtime.inner.engine;
         // SLABS ARE EMPTIED HERE, ONE AT A TIME. A slab being emptied takes one bounded step of its
         // move per call, and nothing else runs until the move completes; with none in progress the
@@ -4779,7 +5278,26 @@ impl BlockGcStage<'_> {
         // (`slab_collection_empties_one_slab_at_a_time_and_then_collects_it` must fail).
         #[cfg(test)]
         let relocation_on = relocation_on && std::env::var_os("TS_PLANT_RECLAIM_MOVES_NOTHING").is_none();
-        let mut emptied = false;
+        if context.options.enable_block_gc && engine.write_ahead_log_store().piece_cleanup_pending(shard) {
+            let wal = engine.write_ahead_log_store();
+            cursor.log_front_seen = None;
+            let mut requests = 0u64;
+            let result = wal.retry_piece_cleanup(shard, || {
+                if budget.exhausted() { return false; }
+                budget.spend(1);
+                requests += 1;
+                true
+            });
+            let status = match result {
+                Ok(_) => Status::ok(),
+                Err(error) => Status::error("wal_extent_cleanup_pending", error.to_string()),
+            };
+            let worked = requests > 0;
+            return (
+                StageStep { progress: StageProgress::More, work_done: requests, status: status.clone() },
+                reclaim_step_report(shard, status, started, worked),
+            );
+        }
         if let Some(ReclaimVictim::LogPiece { first_sequence, last_sequence }) = cursor.victim {
             // A LOG PIECE'S LIVE VALUES MOVE INTO SLABS, with the dump's mover: each value is
             // written as a block outside the shard lock and re-pointed under it, which retires its
@@ -4790,21 +5308,21 @@ impl BlockGcStage<'_> {
                 let move_started = std::time::Instant::now();
                 // One bounded step per call, like a slab's: the same value and byte caps, and the
                 // piece stays the victim until it holds no log-resident value.
-                let (moved, complete) = engine.relocate_wal_piece_values_bounded(
+                let (moved, examined, complete, status) = engine.scan_wal_piece_strings(
                     shard,
                     first_sequence,
                     last_sequence,
-                    RECLAIM_STEP_MAX_SLOTS,
+                    move_limit,
                     RECLAIM_STEP_MAX_BYTES,
                 );
                 super::task_execution::record_gc_phase(&self.runtime.inner, "relocate_log", move_started);
                 if !complete {
                     cursor.victim = Some(ReclaimVictim::LogPiece { first_sequence, last_sequence });
                 }
-                budget.spend(moved as u64);
+                budget.spend(examined as u64);
                 return (
-                    StageStep { progress: StageProgress::More, work_done: moved as u64, status: Status::ok() },
-                    reclaim_step_report(shard, Status::ok(), started, true),
+                    StageStep { progress: StageProgress::More, work_done: moved as u64, status: status.clone() },
+                    reclaim_step_report(shard, status, started, moved > 0),
                 );
             }
         }
@@ -4818,28 +5336,29 @@ impl BlockGcStage<'_> {
                     shard,
                     victim,
                     &mut cursor.relocate,
-                    RECLAIM_STEP_MAX_SLOTS,
+                    move_limit,
                     RECLAIM_STEP_MAX_BYTES,
                 );
                 super::task_execution::record_gc_phase(&self.runtime.inner, "relocate", move_started);
                 match step {
-                    Ok(step) if !step.complete => {
-                        budget.spend(step.examined_slots as u64);
+                    Ok(step) => {
+                        let examined = step.examined_slots as u64;
+                        budget.spend(examined);
+                        if step.complete {
+                            cursor.victim = None;
+                            cursor.relocate = crate::engine::RelocateCursor::default();
+                            cursor.collect_after_move = true;
+                        }
+                        // Publication finishes this slice. The next call runs
+                        // collection with a fresh budget and retention checks.
                         return (
                             StageStep {
                                 progress: StageProgress::More,
-                                work_done: step.examined_slots as u64,
+                                work_done: examined,
                                 status: Status::ok(),
                             },
-                            reclaim_step_report(shard, Status::ok(), started, true),
+                            reclaim_step_report(shard, Status::ok(), started, examined != 0),
                         );
-                    }
-                    Ok(_) => {
-                        // Published: no index entry names the slab any more. It is collected below,
-                        // in this same call, whatever the collection gate says.
-                        cursor.victim = None;
-                        cursor.relocate = crate::engine::RelocateCursor::default();
-                        emptied = true;
                     }
                     Err(status) => {
                         // The failed step published what it moved; the next pick starts afresh.
@@ -4881,11 +5400,11 @@ impl BlockGcStage<'_> {
                 shard,
                 crate::block_store::DEFAULT_RECLAIM_UTILITY_THRESHOLD_BASIS_POINTS,
             );
-            // A slab this call just emptied is collected now, as the move's last act.
+            // A completed move leaves collection due on the following call.
             // Nothing sealed is nothing to collect, whether or not the tally is ready yet: an
             // unready tally reads as due, and on a store with no sealed slab that made every
             // idle call build a round.
-            scan_page_slabs = (gate.due && gate.logical_bytes > 0) || emptied;
+            scan_page_slabs = (gate.due && gate.logical_bytes > 0) || cursor.collect_after_move;
             super::task_execution::record_gc_phase(&self.runtime.inner, "gate", gate_started);
         }
         // AN IDLE CALL BUILDS NO ROUND. With the gate closed and no collection window open, the
@@ -4895,6 +5414,21 @@ impl BlockGcStage<'_> {
         // configured, both are read from memory here. So the call answers from counters and
         // returns, as a stage called on every tick must: no pressure snapshot, no plan, no listing.
         let log_front = engine.log_front_inputs(shard);
+        // A manifest or persisted base can release a log floor without
+        // changing either front input. Bound idle reuse even when the
+        // inner memo is never consulted. Unrelated slab scans must not
+        // postpone the deadline, and an idle tick needs no memo lock.
+        let mut recheck = false;
+        if options.enable_block_gc && log_front.0.is_some() {
+            recheck = cursor.log_recheck_at.is_some_and(|at| started >= at);
+            if recheck {
+                self.runtime.inner.quiet_wal_reclaim.lock().expect("quiet wal reclaim lock poisoned")
+                    .remove(&shard);
+            }
+            if recheck || cursor.log_recheck_at.is_none() {
+                cursor.log_recheck_at = Some(started + Duration::from_secs(QUIET_WAL_RECLAIM_MAX_AGE_SECS));
+            }
+        }
         // Something other than the dump frontier holds the front of the log: a follower or replay
         // reader, a snapshot reference, a checkpoint floor. Its release moves no figure the idle
         // check compares, so a round taken while it held proves nothing about the round after.
@@ -4910,7 +5444,7 @@ impl BlockGcStage<'_> {
             // (`an_idle_slab_collection_call_takes_no_pressure_snapshot` must fail).
             #[cfg(test)]
             let retention_inputs = retention_inputs || std::env::var_os("TS_PLANT_IDLE_RECLAIM_BUILDS_ROUND").is_some();
-            if !retention_inputs
+            if !retention_inputs && !recheck
                 && cursor.log_front_seen == Some(log_front)
                 && (engine.owned_quarantine_waits_for_age(
                     shard,
@@ -4937,17 +5471,44 @@ impl BlockGcStage<'_> {
         // The picker gate applies only to new slab collection. Eligible log
         // retirement and delayed destruction keep their own retention checks.
         // This step owns its stage rows; the enclosing tick owns the whole-round series.
+        let allowance = budget.work_left().min(usize::MAX as u64) as usize;
         let (report, cleanup_progress) = self.runtime
-            .run_storage_manager_round(shard, options, false, scan_page_slabs, false);
+            .run_storage_manager_round(shard, options, false, scan_page_slabs, false, allowance);
         // The round runs with every other stage masked off for this slot; those maskings are not
         // skips of the stages they name, so take them back out of the skip counts.
         self.runtime.uncount_slot_masked_skips(context.options, HeavySlot::PageGc, &report);
+        if !report.status.ok {
+            // Keep the scan at its last successful boundary. A failed barrier
+            // cannot authorize a new inventory read or victim selection.
+            cursor.log_front_seen = None;
+            cursor.sealed_pieces.clear();
+            let retired = report.page_log_reclaim.as_ref()
+                .map_or(0, |cut| cut.wal_segments_dropped as u64);
+            let examined = report.gc_report.as_ref()
+                .map_or(0, |gc| gc.block_gc_scan_examined_slabs as u64);
+            let work_done = retired.saturating_add(examined);
+            budget.spend(work_done);
+            return (
+                StageStep {
+                    progress: StageProgress::More,
+                    work_done,
+                    status: report.status.clone(),
+                },
+                report,
+            );
+        }
         // THE FRONT AS THE ROUND LEFT IT. The round itself can move it (its truncation takes the
         // registrations below the frontier with the pieces), and recording the figure read before
         // the round made the very next call see a move and build a round of its own.
         let log_front = engine.log_front_inputs(shard);
         // A failed round asks again on the next call, whatever the log front says.
-        if cursor.log_front_seen != Some(log_front) || cursor.sealed_pieces.is_empty() {
+        // A capped cut can leave the same frontier with more pieces to retire.
+        // A failed cut must retry even when no subsequent write moves it.
+        let unfinished = report.page_log_reclaim.as_ref().is_some_and(|trim| {
+            (trim.plan.safe_to_reclaim && !trim.applied)
+                || engine.write_ahead_log_store().periodic_cut_needs_followup(shard, trim.wal_segments_dropped)
+        });
+        if !unfinished && (cursor.log_front_seen != Some(log_front) || cursor.sealed_pieces.is_empty()) {
             // The front moved (or nothing is known yet): list the sealed pieces at or below the
             // DURABLE dump frontier again. The only listing this stage keeps, and only on a moved
             // front. Durable, not since-load: a restarted shard weighs and picks the pieces its
@@ -4962,15 +5523,30 @@ impl BlockGcStage<'_> {
             } else {
                 frontier
             };
-            cursor.sealed_pieces = match frontier {
-                Some(frontier) => engine
-                    .write_ahead_log_store()
-                    .sealed_wal_pieces(shard)
-                    .into_iter()
-                    .filter(|piece| piece.last_sequence <= frontier)
-                    .collect(),
-                None => Vec::new(),
-            };
+            // The durable trim frontier can be pinned by the very value this stage
+            // must relocate. Also consider the sealed piece containing that oldest value
+            // after a completing dump has covered the piece's claims. Relocation does
+            // not delete the piece or change the durable trim frontier.
+            let bootstrap = log_front.1.zip(engine.recorded_dump_frontier(shard));
+            // A pinned value can only belong to a piece starting at or before
+            // that value. Keep the full end-of-piece coverage check below.
+            let last_start = frontier.unwrap_or(0).max(
+                bootstrap.filter(|(oldest, claims)| oldest <= claims)
+                    .map_or(0, |(oldest, _)| oldest),
+            );
+            cursor.sealed_pieces = engine
+                .write_ahead_log_store()
+                .sealed_wal_pieces_starting_through(shard, last_start)
+                .into_iter()
+                .filter(|piece| {
+                    frontier.is_some_and(|limit| piece.last_sequence <= limit)
+                        || bootstrap.is_some_and(|(oldest, claims)| {
+                            piece.first_sequence <= oldest
+                                && oldest <= piece.last_sequence
+                                && piece.last_sequence <= claims
+                        })
+                })
+                .collect();
         }
         // THE FRONT IS RECORDED ONLY WHEN THE ROUND'S TRIM WAS FREE TO RUN. A round that ran while a
         // retention input held the log, or whose trim the plan refused, trimmed nothing it could
@@ -4980,17 +5556,28 @@ impl BlockGcStage<'_> {
             .page_log_reclaim
             .as_ref()
             .is_some_and(|trim| !trim.plan.safe_to_reclaim || !trim.plan.blocker_reasons.is_empty());
-        let free = report.status.ok && !held && !refused;
+        let free = report.status.ok && !held && !refused && !unfinished;
         // Planted: the front is recorded after every round that ended ok
         // (`a_quiet_store_trims_the_log_on_the_call_after_a_follower_releases_it` must fail).
         #[cfg(test)]
         let free = free
             || (report.status.ok && std::env::var_os("TS_PLANT_LOG_FRONT_RECORDED_UNCONDITIONALLY").is_some());
         cursor.log_front_seen = free.then_some(log_front);
+        let retired = report.page_log_reclaim.as_ref().map_or(0, |cut| cut.wal_segments_dropped as u64);
+        budget.spend(retired);
+        if retired != 0 && retired >= allowance as u64 && report.gc_report.is_none() {
+            // No slab window was examined. Preserve an in-progress scan.
+            cursor.log_front_seen = None;
+            cursor.sealed_pieces.clear();
+            return (
+                StageStep { progress: StageProgress::More, work_done: retired, status: report.status.clone() },
+                report,
+            );
+        }
         let (mut progress, work_done, status) = match report.gc_report.as_ref() {
             None => {
                 cursor.after_slab_id = None;
-                (cleanup_progress, 0, report.status.clone())
+                (cleanup_progress, retired, report.status.clone())
             }
             Some(gc) => {
                 let examined = gc.block_gc_scan_examined_slabs as u64;
@@ -4999,11 +5586,18 @@ impl BlockGcStage<'_> {
                 cursor.after_slab_id = if more { gc.block_gc_scan_last_block_slab_id } else { None };
                 (
                     if more { StageProgress::More } else { StageProgress::Done },
-                    examined,
+                    examined.saturating_add(retired),
                     gc.status.clone(),
                 )
             }
         };
+        if report.status.ok && !unfinished && context.options.enable_block_gc {
+            cursor.collect_after_move = false;
+        }
+        if unfinished {
+            cursor.sealed_pieces.clear();
+            return (StageStep { progress: StageProgress::More, work_done, status }, report);
+        }
         // THE NEXT SLAB TO EMPTY is picked only after collection and the purge, and only once the
         // collection scan is not mid-window: the shard's sealed slab with the lowest kept live
         // fraction, when the shard's sealed slabs together are below the utility threshold. Read
@@ -5024,7 +5618,7 @@ impl BlockGcStage<'_> {
     /// THE NEXT THING TO EMPTY, under one gate over the shard's sealed slabs and its sealed log
     /// pieces at or below the recorded dump frontier: (live slab bytes + live log bytes) over
     /// (sealed slab bytes + sealed piece bytes), against the utility threshold. When it is due, the
-    /// victim is the lowest-utility sealed slab, unless the oldest piece that still holds a live
+    /// victim is the lowest-utility sealed slab, unless the first piece holds a live
     /// value has a strictly lower utility. Pieces with no live value are the log front's to drop,
     /// not a move's. Every input is in memory: the slab catalog and kept tally, the cached piece
     /// list, and the registration records.
@@ -5036,7 +5630,7 @@ impl BlockGcStage<'_> {
     ) -> Option<ReclaimVictim> {
         let engine = &self.runtime.inner.engine;
         let threshold = context.options.compaction_space_utility_threshold_basis_points;
-        let slabs = engine.block_store().pick_reclaim_victim(shard, threshold);
+        let (slabs, slab_utility) = engine.block_store().pick_reclaim_with_utility(shard, threshold);
         let ranges: Vec<(u64, u64)> = cursor
             .sealed_pieces
             .iter()
@@ -5045,20 +5639,22 @@ impl BlockGcStage<'_> {
         let live = engine.write_ahead_log_store().registered_in_ranges(shard, &ranges);
         let mut log_total = 0_u64;
         let mut log_live = 0_u64;
-        let mut oldest_live_piece: Option<(ReclaimVictim, u64)> = None;
+        let mut front = None;
         // Planted: the log is left out of the pick, so no piece is ever a victim
         // (`a_mostly_dead_log_piece_is_picked_and_its_live_values_move_into_slabs` must fail).
         #[cfg(test)]
         let ignore_log = std::env::var_os("TS_PLANT_PICK_IGNORES_LOG").is_some();
         #[cfg(not(test))]
         let ignore_log = false;
-        for (piece, (values, bytes)) in cursor.sealed_pieces.iter().zip(&live) {
+        for (index, (piece, (values, bytes))) in cursor.sealed_pieces.iter().zip(&live).enumerate() {
             let used = (*bytes).min(piece.bytes);
             log_total = log_total.saturating_add(piece.bytes);
             log_live = log_live.saturating_add(used);
-            if !ignore_log && oldest_live_piece.is_none() && *values > 0 && piece.bytes > 0 {
-                let utility = (u128::from(used) * 10_000 / u128::from(piece.bytes)) as u64;
-                oldest_live_piece = Some((
+            // All pieces contribute to the gate. Only the front can move.
+            // If it is dead, trim it before relocating any later piece.
+            if !ignore_log && index == 0 && *values > 0 && piece.bytes > 0 {
+                let utility = used as f64 / piece.bytes as f64;
+                front = Some((
                     ReclaimVictim::LogPiece {
                         first_sequence: piece.first_sequence,
                         last_sequence: piece.last_sequence,
@@ -5076,12 +5672,12 @@ impl BlockGcStage<'_> {
         if !gate.due {
             return None;
         }
-        match (slabs.lowest, oldest_live_piece) {
-            (Some((_, slab_utility)), Some((piece, piece_utility))) if piece_utility < slab_utility => Some(piece),
-            (Some((slab, _)), _) => Some(ReclaimVictim::Slab(slab)),
-            (None, Some((piece, _))) => Some(piece),
-            (None, None) => None,
+        if let Some((piece, utility)) = front {
+            if slab_utility.is_none_or(|best| utility < best) {
+                return Some(piece);
+            }
         }
+        slabs.lowest.map(|(id, _)| ReclaimVictim::Slab(id))
     }
 }
 
@@ -5146,6 +5742,7 @@ fn periodic_index_gc_request(shard_id: ShardId, options: &StorageManagerOptions)
         shard_id,
         selected_dump_buckets: Vec::new(),
         max_dump_buckets_per_round: 0,
+        max_dump_objects_per_round: 0,
         min_undumped_wal_records: u64::MAX,
         min_undumped_wal_bytes: 0,
         purge_delayed_destroy: false,
@@ -5190,6 +5787,25 @@ pub(crate) struct IndexGcStage<'a> {
     pub(crate) runtime: &'a DataNodeRuntime,
 }
 
+fn index_collection_status(reason: &str) -> Status {
+    match reason {
+        "index-log truncation failed" => Status::error("index_gc_failed", reason.to_owned()),
+        "Index pressure preparation failed" | "Index pressure preparation blocked" => {
+            Status::error("index_pressure_failed", reason.to_owned())
+        }
+        _ => Status::ok(),
+    }
+}
+
+fn idle_index_frontier(
+    frontier: Option<(u64, u64)>,
+    applied: bool,
+    pending: bool,
+    status: &Status,
+) -> Option<Option<(u64, u64)>> {
+    (status.ok && !applied && !pending).then_some(frontier)
+}
+
 impl IndexGcStage<'_> {
     pub(crate) fn run(
         &self,
@@ -5207,28 +5823,39 @@ impl IndexGcStage<'_> {
                 index_step_report(shard, Status::ok(), started, false),
             )
         };
-        if !options.enable_index_gc {
+        if !options.enable_index_gc || options.index_gc_max_entries_per_round == 0 {
             return idle();
         }
-        match engine.resume_periodic_index_prefix(
+        if budget.exhausted() {
+            return (
+                StageStep { progress: StageProgress::More, work_done: 0, status: Status::ok() },
+                index_step_report(shard, Status::ok(), started, false),
+            );
+        }
+        let entry_limit = options.index_gc_max_entries_per_round.min(
+            budget.work_left().min(usize::MAX as u64) as usize,
+        );
+        let mut scanned = 0;
+        match engine.resume_periodic_index_prefix_metered(
             shard,
-            options.index_gc_max_entries_per_round,
+            entry_limit,
             &options.follower_replay_cursors,
             &options.raft_snapshot_refs,
+            &mut scanned,
         ) {
             Ok(Some(step)) => {
                 let pending = step.is_pending();
-                let frames = step.physical_frames();
+                let frames = scanned.max(step.physical_frames());
                 let active = matches!(&step, crate::index_log::CatalogPrefixStep::Active(_));
                 let removed = matches!(step, crate::index_log::CatalogPrefixStep::Removed(_)
                     | crate::index_log::CatalogPrefixStep::Active(crate::index_log::ActiveValidationStep::Complete { .. }));
-                budget.spend(if active { frames as u64 } else { 1 });
+                budget.spend(if active { frames as u64 } else { frames.max(1) as u64 });
                 cursor.frontier_seen = None;
                 self.count_run();
                 return (
                     StageStep {
                         progress: if pending { StageProgress::More } else { StageProgress::Done },
-                        work_done: if active { frames as u64 } else { u64::from(pending || removed) },
+                        work_done: (frames as u64).max(u64::from(!active && (pending || removed))),
                         status: Status::ok(),
                     },
                     index_step_report(shard, Status::ok(), started, true),
@@ -5238,10 +5865,10 @@ impl IndexGcStage<'_> {
             Err(error) => {
                 tracing::warn!(shard_id = shard, %error, "resuming a covered index prefix failed");
                 cursor.frontier_seen = None;
-                budget.spend(options.index_gc_max_entries_per_round as u64);
+                budget.spend(entry_limit as u64);
                 let status = Status::error("index_gc_failed", error.to_string());
                 return (
-                    StageStep { progress: StageProgress::Done, work_done: 0, status: status.clone() },
+                    StageStep { progress: StageProgress::Done, work_done: scanned as u64, status: status.clone() },
                     index_step_report(shard, status, started, true),
                 );
             }
@@ -5286,7 +5913,7 @@ impl IndexGcStage<'_> {
         let (gc, timing) = engine.apply_periodic_index_gc_timed(
             periodic_index_gc_request(shard, options),
             None,
-            options.index_gc_max_entries_per_round,
+            entry_limit,
         );
         record_index_stage_phase(&self.runtime.inner, "gc_plan", timing.lifecycle_plan);
         record_index_stage_phase(&self.runtime.inner, "wal_plan", timing.wal_plan);
@@ -5296,9 +5923,9 @@ impl IndexGcStage<'_> {
             | "active Index validation pending" | "active Index validation busy"
             | "Index pressure preparation pending" | "Index pressure preparation busy"
             | "Index pressure preparation stale");
-        let pressure_failed = matches!(gc.skipped_reason.as_str(),
-            "Index pressure preparation failed" | "Index pressure preparation blocked");
-        cursor.frontier_seen = if gc.applied || pending || pressure_failed { None } else { Some(frontier) };
+        // A failed barrier can succeed without a new dump or publication.
+        let status = index_collection_status(&gc.skipped_reason);
+        cursor.frontier_seen = idle_index_frontier(frontier, gc.applied, pending, &status);
         cursor.publication_seen = Some(engine.index_gc_image_marker(shard));
         let work = if gc.index_preparation_frames != 0 {
             gc.index_preparation_frames as u64
@@ -5306,8 +5933,6 @@ impl IndexGcStage<'_> {
             gc.active_validation_frames as u64
         } else { gc.records_removed as u64 };
         budget.spend(work);
-        let status = if pressure_failed { Status::error("index_pressure_failed", gc.skipped_reason) }
-            else { Status::ok() };
         (
             StageStep {
                 progress: if pending { StageProgress::More } else { StageProgress::Done },
@@ -5384,9 +6009,7 @@ thread_local! {
 /// floor -- no pressure snapshot, no lifecycle plan, no shard walk. Only a due stage dumps, through
 /// the same [`DataNodeRuntime::wal_stage_dump`] the round uses, so the two cannot drift.
 ///
-/// THE DUMP CAP IS STILL THE INTERIM ONE. A dump captures the shard's whole index image however few
-/// buckets it selects, so at the shipped cap the dump takes every dirty bucket (#3752); the 200-bucket
-/// cap returns when a dump captures only the buckets it selects.
+/// Dirty buckets are selected in first-claim order within the per-call limit.
 pub(crate) struct WalDumpStage<'a> {
     pub(crate) runtime: &'a DataNodeRuntime,
 }
@@ -5411,6 +6034,12 @@ impl WalDumpStage<'_> {
         if !options.enable_wal_reclaim {
             return idle();
         }
+        if budget.exhausted() {
+            return (
+                StageStep { progress: StageProgress::More, work_done: 0, status: Status::ok() },
+                wal_dump_step_report(shard, started, Status::ok(), StorageManagerWalReclaimRound::default(), None),
+            );
+        }
         #[cfg(test)]
         if WAL_DUMP_STAGE_ASKS_THE_ROUND_FOR_PLANT.with(std::cell::Cell::get) {
             let _ = runtime.storage_manager_pressure_snapshot_with_report_details(shard, options, false);
@@ -5427,6 +6056,21 @@ impl WalDumpStage<'_> {
         if !gate_pressure {
             return idle();
         }
+        // Zero in the configuration means unlimited. A finite caller budget
+        // still bounds that choice, without cloning retention data on idle ticks.
+        let limited;
+        let options = if budget.work_left() < usize::MAX as u64
+            && (options.max_dump_buckets_per_round == 0
+                || budget.work_left() < options.max_dump_buckets_per_round as u64)
+        {
+            limited = StorageManagerOptions {
+                max_dump_buckets_per_round: budget.work_left() as usize,
+                ..options.clone()
+            };
+            &limited
+        } else {
+            options
+        };
         let (round, report) = match runtime.wal_stage_dump(shard, options, gate_pressure, false, true) {
             Ok((round, report)) => (round, report),
             Err(status) => {
@@ -5486,6 +6130,60 @@ mod wal_dump_stage_tests {
     use super::*;
 
     const SHARD: u64 = 1;
+    #[test]
+    fn matrixobject_gc_reads_one_successor_past_the_piece_cut() {
+        use crate::served_storage::{serve_root_from_object_store_batched, stop_serving_root};
+        use crate::wal::{PIECE_HEADER_PROBES, WAL_SEGMENT_LISTINGS, WAL_SEGMENT_LISTING_ENTRIES};
+        struct Reset(std::path::PathBuf);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::wal::set_wal_segment_bytes_for_test(None);
+                stop_serving_root(&self.0);
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("indexes/wals");
+        let _reset = Reset(root.clone());
+        serve_root_from_object_store_batched(
+            &root, crate::served_storage::tests::matrixobject(), "piece-cut/",
+        ).unwrap();
+        crate::wal::set_wal_segment_bytes_for_test(Some(4096));
+        let (engine, _runtime) = runtime_over(dir.path());
+        let wal = engine.write_ahead_log_store();
+        let mut written = 0;
+        for target in [160, 480] {
+            for item in written..target {
+                write(&engine, item);
+            }
+            written = target;
+            wal.flush(SHARD).unwrap();
+            WAL_SEGMENT_LISTINGS.with(|count| count.set(0));
+            let all = wal.sealed_wal_pieces(SHARD);
+            WAL_SEGMENT_LISTINGS.with(|count| assert_eq!(count.get(), 1, "roll must refresh names"));
+            assert!(all.len() >= 3, "insufficient sealed pieces: {all:?}");
+            let expected = wal.stats(SHARD);
+            for _ in 0..2 {
+                let gauge = wal.stats_without_rescan(SHARD);
+                assert_eq!(gauge.persistent_bytes, expected.persistent_bytes);
+                assert_eq!(gauge.last_sequence, expected.last_sequence);
+                assert_eq!(gauge.last_flushed_sequence, expected.last_flushed_sequence);
+            }
+            WAL_SEGMENT_LISTINGS.with(|count| count.set(0));
+            assert!(wal.sealed_wal_pieces_starting_through(SHARD, 0).is_empty());
+            WAL_SEGMENT_LISTINGS.with(|count| assert_eq!(count.get(), 0));
+            PIECE_HEADER_PROBES.with(|count| count.set(0));
+            WAL_SEGMENT_LISTING_ENTRIES.with(|seen| seen.set(0));
+            let first = wal.sealed_wal_pieces_starting_through(SHARD, all[0].first_sequence);
+            assert_eq!(first, &all[..1]);
+            WAL_SEGMENT_LISTING_ENTRIES.with(|seen| assert_eq!(seen.replace(0), 2));
+            PIECE_HEADER_PROBES.with(|count| assert_eq!(count.get(), 2));
+            let second = wal.sealed_wal_pieces_starting_through(SHARD, all[1].last_sequence);
+            assert_eq!(second, &all[..2]);
+            WAL_SEGMENT_LISTING_ENTRIES.with(|seen| assert_eq!(seen.get(), 3));
+            WAL_SEGMENT_LISTINGS.with(|count| assert_eq!(count.get(), 0, "unchanged names were listed again"));
+        }
+    }
+
 
     fn runtime_over(root: &std::path::Path) -> (TemporalEngine, DataNodeRuntime) {
         let engine = TemporalEngine::with_local_dirs(64 << 20,
@@ -5497,12 +6195,438 @@ mod wal_dump_stage_tests {
         (engine, runtime)
     }
 
+    #[test]
+    fn page_move_waits_for_the_first_piece_even_with_live_values_behind_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, runtime) = runtime_over(dir.path());
+        let wal = engine.write_ahead_log_store();
+        let stage = BlockGcStage { runtime: &runtime };
+        let options = StorageManagerOptions {
+            compaction_space_utility_threshold_basis_points: 5000,
+            ..Default::default()
+        };
+        let context = StageContext { options: &options, plan: None };
+        let mut cursor = BlockGcCursor::default();
+        for first in [1, 11] {
+            cursor.sealed_pieces.push(crate::wal::SealedWalPiece {
+                base: first, first_sequence: first, last_sequence: first + 9, bytes: 100,
+            });
+        }
+        wal.replace_block_location(12, SHARD, 20, 1, 1, None);
+        assert_eq!(stage.pick_victim(SHARD, &cursor, &context), None);
+        wal.replace_block_location(12, SHARD, 10, 1, 9, None);
+        assert_eq!(stage.pick_victim(SHARD, &cursor, &context),
+            Some(ReclaimVictim::LogPiece { first_sequence: 1, last_sequence: 10 }));
+        wal.remove_block_location(12, SHARD, 10, 1, 9);
+        assert_eq!(stage.pick_victim(SHARD, &cursor, &context), None);
+        cursor.sealed_pieces.remove(0);
+        assert_eq!(stage.pick_victim(SHARD, &cursor, &context),
+            Some(ReclaimVictim::LogPiece { first_sequence: 11, last_sequence: 20 }));
+        wal.remove_block_location(12, SHARD, 20, 1, 1);
+    }
+
     fn write(engine: &TemporalEngine, item: usize) {
         assert!(engine.execute(crate::types::ExecuteRequest { shard_id: SHARD,
             command: crate::types::Command::StringSet {
                 key: format!("wal-dump-stage-{item:07}"), value: vec![b'w'; 64],
             },
         }).status.ok);
+    }
+
+    #[test]
+    fn remount_at_the_same_path_stops_the_old_engine_before_prepare() {
+        use crate::served_storage::{serve_root_from_object_store_batched, stop_serving_root};
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { stop_serving_root(&self.0); }
+        }
+        for path in ["indexes/wals", "indexes/indexlogs", "blocks"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join(path);
+            let backend = crate::served_storage::tests::matrixobject();
+            let _cleanup = Cleanup(root.clone());
+            serve_root_from_object_store_batched(&root, backend.clone(), "same/").unwrap();
+            let (engine, runtime) = runtime_over(dir.path());
+            let before = engine.maintenance_roots();
+            assert!(!before.lost_owner());
+            serve_root_from_object_store_batched(&root, backend, "same/").unwrap();
+            assert!(before.lost_owner());
+            assert!(engine.maintenance_roots().lost_owner());
+            let period = Duration::from_secs(1);
+            let mut state = ShardRoundState::new(std::time::Instant::now(), period);
+            let stop = AtomicBool::new(false);
+            let options = StorageManagerOptions { enable_prepare: true, ..Default::default() };
+            assert!(runtime.run_storage_manager_tick_until(
+                SHARD, &options, &mut state, period, &stop,
+            ).is_empty());
+            assert!(stop.load(Ordering::Relaxed));
+            assert_eq!(runtime.inner.stats.lock().unwrap().storage_manager_prepare_runs, 0);
+            drop(runtime);
+            drop(engine);
+            let (new_engine, next) = runtime_over(dir.path());
+            assert!(!new_engine.maintenance_roots().lost_owner());
+            next.run_storage_manager_tick(SHARD, &options, &mut state, period);
+            assert_eq!(next.inner.stats.lock().unwrap().storage_manager_prepare_runs, 1);
+            assert!(state.last_index_meta_refresh.is_some());
+        }
+    }
+
+    #[test]
+    fn lost_matrixobject_root_stops_maintenance_before_prepare() {
+        use crate::served_storage::{
+            create_dir_all, serve_root_from_object_store_batched, stop_serving_root,
+            ServedRootOwnershipLost,
+        };
+        struct Cleanup(std::path::PathBuf, std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                stop_serving_root(&self.0);
+                stop_serving_root(&self.1);
+            }
+        }
+        for (index, path, uncertain) in ["indexes/wals", "indexes/indexlogs", "blocks"]
+            .into_iter().enumerate()
+            .flat_map(|(index, path)| [false, true].map(|uncertain| (index, path, uncertain)))
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let old = dir.path().join("old");
+            let root = old.join(path);
+            let next = dir.path().join("next");
+            let backend = crate::served_storage::tests::matrixobject();
+            let _cleanup = Cleanup(root.clone(), next.clone());
+            serve_root_from_object_store_batched(&root, backend.clone(), "takeover/").unwrap();
+            let (engine, runtime) = runtime_over(&old);
+            let captured = engine.maintenance_roots();
+            assert!(!captured.lost_owner());
+            if uncertain {
+                captured.fence_layout_for_test(index);
+                assert!(!captured.lost_owner());
+                assert!(captured.layout_fenced());
+            } else {
+                serve_root_from_object_store_batched(&next, backend, "takeover/").unwrap();
+                let error = create_dir_all(root.join("refused")).unwrap_err();
+                assert!(error.get_ref().is_some_and(|e| e.is::<ServedRootOwnershipLost>()));
+                assert!(captured.lost_owner(), "{path}");
+            }
+            let period = Duration::from_secs(1);
+            let mut state = ShardRoundState::new(std::time::Instant::now() - period * 2, period);
+            let stop = AtomicBool::new(false);
+            let options = StorageManagerOptions {
+                enable_prepare: true,
+                enable_metrics_reap: true,
+                ..StorageManagerOptions::default()
+            };
+            assert!(runtime.run_storage_manager_tick_until(
+                SHARD, &options, &mut state, period, &stop,
+            ).is_empty());
+            assert!(stop.load(Ordering::Relaxed), "{path}");
+            let report = runtime.run_storage_manager_once(SHARD, options);
+            let expected = if uncertain { "maintenance_layout_fenced" } else { "maintenance_owner_lost" };
+            assert!(!report.status.ok);
+            assert_eq!(report.status.code, expected);
+            assert_eq!(report.skipped_stages, vec![expected.to_string()]);
+            assert!(report.executed_stages.is_empty());
+            assert!(report.metrics_reap.is_none());
+            let stats = runtime.inner.stats.lock().unwrap();
+            assert_eq!(stats.storage_manager_prepare_runs, 0);
+            assert!(!stats.storage_manager_stage_timing.contains_key("reap_metrics"));
+        }
+    }
+
+    thread_local! {
+        pub(super) static FAIL_ROUND_PREPARE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn matrixobject_expiry_failure_preserves_applied_frames_and_stops_the_round() {
+        use crate::served_roots::{serve_shared_roots, stop_shared_roots, SharedRoots};
+        struct Mounted(SharedRoots);
+        impl Drop for Mounted {
+            fn drop(&mut self) {
+                TemporalEngine::fail_expiry_append_after_for_test(None);
+                stop_shared_roots(&self.0);
+            }
+        }
+        for tick in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let roots = SharedRoots::under(&dir.path().join("indexes"), &dir.path().join("blocks"));
+            serve_shared_roots(&roots, crate::served_storage::tests::matrixobject(), "expiry-error/").unwrap();
+            let _mount = Mounted(roots);
+            let (engine, runtime) = runtime_over(dir.path());
+            let commands = (0..257).map(|id| crate::types::Command::StringSetEx {
+                key: format!("expiry-failure-{id}"), value: vec![3; 16], ttl_ms: 1,
+            }).collect();
+            assert!(engine.batch_execute(crate::types::BatchExecuteRequest { shard_id: SHARD, commands }).status.ok);
+            engine.write_ahead_log_store().flush(SHARD).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+            let options = StorageManagerOptions {
+                enable_prepare: false, enable_wal_reclaim: false, enable_expire: true,
+                max_expire_hot_buckets_per_round: 512, max_expire_cold_buckets_per_round: 0,
+                enable_metrics_reap: true, enable_evict: true, ..Default::default()
+            };
+            let period = Duration::from_secs(1);
+            let mut state = ShardRoundState::new(std::time::Instant::now(), period);
+            let stop = AtomicBool::new(false);
+            TemporalEngine::fail_expiry_append_after_for_test(Some(1));
+            let report = if tick {
+                let mut ran = runtime.run_storage_manager_tick_until(SHARD, &options, &mut state, period, &stop);
+                let (slot, report) = ran.pop().expect("expiry failure must reach the caller");
+                assert_eq!(slot, HeavySlot::Memory);
+                assert!(!stop.load(Ordering::Relaxed));
+                report
+            } else {
+                runtime.run_storage_manager_once(SHARD, options.clone())
+            };
+            assert_eq!(report.status.code, "maintenance_log_append_failed");
+            assert_eq!(report.expired_records_removed, 256);
+            assert_eq!(report.executed_stages.last().map(String::as_str), Some("expire"));
+            assert!(report.metrics_reap.is_none() && report.eviction.is_none());
+            assert_eq!(runtime.stats().expired_records_removed, 256);
+            assert_eq!(engine.expiry_sweep_failures(), 1);
+            if tick {
+                let ran = runtime.run_storage_manager_tick_until(SHARD, &options, &mut state, period, &stop);
+                assert!(ran.iter().all(|(_, report)| report.status.ok));
+                assert!(!stop.load(Ordering::Relaxed));
+            } else {
+                let retry = runtime.run_storage_manager_once(SHARD, options);
+                assert!(retry.status.ok);
+                assert_eq!(retry.expired_records_removed, 1);
+            }
+            assert_eq!(runtime.stats().expired_records_removed, 257);
+            assert_eq!(engine.expiry_sweep_failures(), 1);
+        }
+    }
+
+    #[test]
+    fn matrixobject_shutdown_finishes_admitted_prepare_unless_the_mount_changed() {
+        use crate::served_roots::{serve_shared_roots, stop_shared_roots, SharedRoots};
+        struct Mounted(SharedRoots);
+        impl Drop for Mounted {
+            fn drop(&mut self) { stop_shared_roots(&self.0); }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let roots = SharedRoots::under(&dir.path().join("indexes"), &dir.path().join("blocks"));
+        let backend = crate::served_storage::tests::matrixobject();
+        serve_shared_roots(&roots, backend.clone(), "stop/").unwrap();
+        let mounted = Mounted(roots);
+        let (_engine, runtime) = runtime_over(dir.path());
+        let period = Duration::from_secs(30);
+        let mut state = ShardRoundState::new(std::time::Instant::now(), period);
+        let stop = AtomicBool::new(true);
+        let mut options = StorageManagerOptions::default();
+        let tick = |state: &mut ShardRoundState, options: &StorageManagerOptions| {
+            assert!(runtime.run_storage_manager_tick_until(SHARD, options, state, period, &stop).is_empty());
+            assert!(state.last_slab_tally_publish.is_none());
+            assert!(state.last_index_meta_refresh.is_none());
+        };
+        options.enable_prepare = false;
+        tick(&mut state, &options);
+        assert_eq!(runtime.inner.stats.lock().unwrap().storage_manager_round_runs, 0);
+        options.enable_prepare = true;
+        tick(&mut state, &options);
+        {
+            let stats = runtime.inner.stats.lock().unwrap();
+            assert_eq!(stats.storage_manager_prepare_runs, 1);
+            assert_eq!(stats.storage_manager_stage_timing.len(), 1);
+            assert_eq!(stats.storage_manager_stage_timing["prepare"].rounds_executed, 1);
+            assert_eq!(stats.storage_manager_round_runs, 1);
+        }
+        stop_shared_roots(&mounted.0);
+        serve_shared_roots(&mounted.0, backend, "stop/").unwrap();
+        tick(&mut state, &options);
+        let stats = runtime.inner.stats.lock().unwrap();
+        assert_eq!(stats.storage_manager_prepare_runs, 1);
+        assert_eq!(stats.storage_manager_round_runs, 1);
+    }
+
+    #[test]
+    fn matrixobject_failed_prepare_times_only_the_attempt_and_retry_counts_once() {
+        use crate::served_roots::{serve_shared_roots, stop_shared_roots, SharedRoots};
+        struct Mounted(SharedRoots);
+        impl Drop for Mounted {
+            fn drop(&mut self) {
+                tick_probe::FAIL_NEXT_PREPARE.with(|flag| flag.set(None));
+                stop_shared_roots(&self.0);
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let roots = SharedRoots::under(&dir.path().join("indexes"), &dir.path().join("blocks"));
+        serve_shared_roots(&roots, crate::served_storage::tests::matrixobject(), "tick-retry/").unwrap();
+        let _mounted = Mounted(roots);
+        let (_engine, runtime) = runtime_over(dir.path());
+        let options = StorageManagerOptions::default();
+        let period = Duration::from_secs(30);
+        let mut state = ShardRoundState::new(std::time::Instant::now(), period);
+        tick_probe::FAIL_NEXT_PREPARE.with(|flag| flag.set(Some(SHARD)));
+        runtime.run_storage_manager_tick(SHARD, &options, &mut state, period);
+        {
+            let stats = runtime.inner.stats.lock().unwrap();
+            assert_eq!(stats.storage_manager_prepare_runs, 1);
+            assert_eq!(stats.storage_manager_prepare_failures, 1);
+            assert_eq!(stats.storage_manager_stage_timing.len(), 1);
+            assert_eq!(stats.storage_manager_stage_timing["prepare"].rounds_executed, 1);
+            assert_eq!(stats.storage_manager_round_runs, 0);
+            assert_eq!(stats.storage_manager_round_us_total, 0);
+            assert_eq!(stats.storage_manager_round_us_max, 0);
+            assert_eq!(stats.storage_manager_slowest_tick_us, 0);
+        }
+        runtime.run_storage_manager_tick(SHARD, &options, &mut state, period);
+        let stats = runtime.inner.stats.lock().unwrap();
+        assert_eq!(stats.storage_manager_prepare_runs, 2);
+        assert_eq!(stats.storage_manager_prepare_failures, 1);
+        assert_eq!(stats.storage_manager_stage_timing["prepare"].rounds_executed, 2);
+        assert_eq!(stats.storage_manager_stage_timing["reap_metrics"].rounds_executed, 1);
+        assert_eq!(stats.storage_manager_round_runs, 1);
+        assert_eq!(stats.storage_manager_round_us_total, stats.storage_manager_round_us_max);
+    }
+
+    #[test]
+    fn matrixobject_round_ends_at_failed_prepare_or_displaced_page_commit() {
+        use crate::served_storage::{create_dir_all, serve_root_from_object_store_batched,
+            stop_serving_root, ServedRootOwnershipLost};
+        struct Mounted(std::path::PathBuf, std::path::PathBuf);
+        impl Drop for Mounted {
+            fn drop(&mut self) {
+                FAIL_ROUND_PREPARE.with(|flag| flag.set(false));
+                stop_serving_root(&self.0);
+                stop_serving_root(&self.1);
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("blocks");
+        let next = dir.path().join("next");
+        let _mounted = Mounted(old.clone(), next.clone());
+        let backend = crate::served_storage::tests::matrixobject();
+        serve_root_from_object_store_batched(&old, backend.clone(), "round/").unwrap();
+        let (engine, runtime) = runtime_over(dir.path());
+        let _physical = crate::engine::value_once_in_test(false);
+        write(&engine, 0);
+        engine.block_store().append_block_of_object_for_shard(
+            SHARD, b"page recipient", None, None, 0,
+        ).unwrap();
+        let options = StorageManagerOptions {
+            enable_prepare: true, enable_wal_reclaim: true, min_undumped_wal_records: 1,
+            enable_expire: true, enable_metrics_reap: true, ..StorageManagerOptions::default()
+        };
+        let index = engine.index_log_store();
+        let before = index.dumped_wal_sequence(SHARD).unwrap();
+        let dirty = engine.dirty_bucket_count(SHARD);
+        assert!(dirty > 0);
+        FAIL_ROUND_PREPARE.with(|flag| flag.set(true));
+        let failed = runtime.run_storage_manager_once(SHARD, options.clone());
+        assert_eq!(failed.status.code, "maintenance_prepare_failed");
+        assert_eq!(failed.executed_stages, ["prepare"]);
+        assert_eq!(runtime.inner.stats.lock().unwrap().storage_manager_round_runs, 0);
+        assert!(failed.metrics_reap.is_none());
+        assert_eq!(index.dumped_wal_sequence(SHARD).unwrap(), before);
+        assert_eq!(engine.dirty_bucket_count(SHARD), dirty);
+        let reached = std::rc::Rc::new(std::cell::Cell::new(false));
+        let marker = reached.clone();
+        let report = engine.block_store().with_during_next_sync_for_test(move || {
+            serve_root_from_object_store_batched(&next, backend, "round/").unwrap();
+            let err = create_dir_all(old.join("refused")).unwrap_err();
+            assert!(err.get_ref().is_some_and(|e| e.is::<ServedRootOwnershipLost>()));
+            marker.set(true);
+        }, || runtime.run_storage_manager_once(SHARD, options));
+        assert!(reached.get());
+        assert!(TemporalEngine::is_dump_stream_aborted(&report.status));
+        assert_eq!(report.executed_stages, ["prepare", "reclaim_wal"]);
+        assert!(report.metrics_reap.is_none());
+        assert!(report.lifecycle_report.is_none());
+        assert_eq!(index.dumped_wal_sequence(SHARD).unwrap(), before);
+        assert_eq!(engine.dirty_bucket_count(SHARD), dirty);
+    }
+
+    #[test]
+    fn matrixobject_page_round_commits_queued_index_before_wal_only_trim() {
+        check_page_commit_retry(false);
+    }
+
+    #[test]
+    fn matrixobject_failed_page_barrier_keeps_the_scan_cursor_for_retry() {
+        check_page_commit_retry(true);
+    }
+
+    fn check_page_commit_retry(through_step: bool) {
+        use crate::served_roots::{serve_shared_roots, stop_shared_roots, SharedRoots};
+        struct Reset(SharedRoots);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::wal::set_wal_segment_bytes_for_test(None);
+                stop_shared_roots(&self.0);
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let roots = SharedRoots::under(&dir.path().join("indexes"), &dir.path().join("blocks"));
+        serve_shared_roots(&roots, crate::served_storage::tests::matrixobject(), "trim/").unwrap();
+        let _reset = Reset(roots);
+        let _flusher = crate::index_log::flusher_in_test(false);
+        crate::wal::set_wal_segment_bytes_for_test(Some(1024));
+        let (engine, runtime) = runtime_over(dir.path());
+        for _ in 0..4 {
+            for item in 0..128 { write(&engine, item); }
+        }
+        let wal = engine.write_ahead_log_store();
+        wal.flush(SHARD).unwrap();
+        let options = StorageManagerOptions {
+            enable_wal_reclaim: true, min_undumped_wal_records: 1,
+            max_dump_buckets_per_round: 0, enable_block_gc: true, ..Default::default()
+        };
+        let dump = runtime.run_storage_manager_once_with_report_details(
+            SHARD, options_for_slot(&options, HeavySlot::WalReclaim), false,
+        );
+        assert!(dump.status.ok && dump.wal_reclaim_round.dumped);
+        let before = wal.sealed_wal_pieces(SHARD);
+        assert!(before.len() >= 3);
+        let log = engine.index_log_store();
+        log.commit_queued(SHARD).unwrap();
+        let _queued = crate::index_log::group_write_in_test(true);
+        log.refresh_meta(SHARD).unwrap();
+        assert_eq!(log.queued_records_for_test(SHARD), 1);
+        let page = || runtime.run_storage_manager_once_with_report_details(
+            SHARD, options_for_slot(&options, HeavySlot::PageGc), false,
+        );
+        let mut cursor = BlockGcCursor { after_slab_id: Some(17), ..Default::default() };
+        let mut budget = StageBudget::new(Duration::from_secs(10), 1);
+        let masked = options_for_slot(&options, HeavySlot::PageGc);
+        let context = StageContext { options: &masked, plan: None };
+        crate::index_log::fail_next_pending_index_write_for_test();
+        let failed = if through_step {
+            let (step, failed) = BlockGcStage { runtime: &runtime }.run(
+                SHARD, &mut cursor, &mut budget, &context,
+            );
+            assert_eq!(step.status.code, "index_commit_before_wal_trim_failed");
+            assert_eq!(step.progress, StageProgress::More);
+            assert_eq!(step.work_done, 0);
+            assert_eq!(budget.work_left(), 1);
+            assert_eq!(cursor.after_slab_id, Some(17));
+            assert!(cursor.victim.is_none());
+            assert!(cursor.log_front_seen.is_none());
+            assert!(cursor.sealed_pieces.is_empty());
+            failed
+        } else {
+            page()
+        };
+        assert_eq!(failed.status.code, "index_commit_before_wal_trim_failed");
+        assert!(failed.page_log_reclaim.is_none());
+        assert!(failed.gc_report.is_none());
+        assert_eq!(wal.sealed_wal_pieces(SHARD), before);
+        assert_eq!(log.queued_records_for_test(SHARD), 0);
+        assert_eq!(log.retry_frames_for_test(SHARD), 1);
+        let mut budget = StageBudget::new(Duration::from_secs(10), 1);
+        let (step, retry) = BlockGcStage { runtime: &runtime }.run(
+            SHARD, &mut cursor, &mut budget, &context,
+        );
+        assert!(retry.status.ok);
+        assert_eq!(retry.page_log_reclaim.unwrap().wal_segments_dropped, 1);
+        assert!(retry.gc_report.is_none());
+        assert_eq!(step.progress, StageProgress::More);
+        assert_eq!(step.work_done, 1);
+        assert_eq!(budget.work_left(), 0);
+        assert_eq!(cursor.after_slab_id, Some(17));
+        assert_eq!(wal.sealed_wal_pieces(SHARD), before[1..]);
+        assert_eq!(log.retry_frames_for_test(SHARD), 0);
+        assert_eq!(log.queued_records_for_test(SHARD), 0);
     }
 
     #[test]
@@ -5584,6 +6708,116 @@ mod wal_dump_stage_tests {
         assert!(peer.iter().any(|(slot, report)| *slot == HeavySlot::WalReclaim && report.wal_reclaim_round.dumped));
     }
 
+    #[test]
+    fn idle_tick_updates_warm_rows_and_keeps_inclusive_stage_samples() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_engine, runtime) = runtime_over(dir.path());
+        for us in [0, 9, 2] {
+            {
+                let mut stats = runtime.inner.stats.lock().unwrap();
+                DataNodeRuntime::record_stage_elapsed(&mut stats, "reclaim_page", us);
+                DataNodeRuntime::record_stage_elapsed(&mut stats, "compact_pages", us);
+            }
+            runtime.record_tick_timings(std::time::Instant::now(), vec![
+                ("prepare", us), ("reclaim_page", 100), ("compact_pages", 101),
+            ]);
+        }
+        let mut stats = runtime.inner.stats.lock().unwrap();
+        for name in ["prepare", "reclaim_page", "compact_pages"] {
+            let row = &stats.storage_manager_stage_timing[name];
+            assert_eq!((row.rounds_executed, row.total_us, row.max_us), (3, 11, 9));
+        }
+        let row = stats.storage_manager_stage_timing.get_mut("prepare").unwrap();
+        row.rounds_executed = u64::MAX;
+        row.total_us = u64::MAX - 1;
+        DataNodeRuntime::record_stage_elapsed(&mut stats, "prepare", 12);
+        let row = &stats.storage_manager_stage_timing["prepare"];
+        assert_eq!((row.rounds_executed, row.total_us, row.max_us), (u64::MAX, u64::MAX, 12));
+    }
+
+    #[test]
+    fn compaction_owns_its_tick_time_without_a_second_sample() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_engine, runtime) = runtime_over(dir.path());
+        let options = StorageManagerOptions::default();
+        let period = Duration::from_secs(1);
+        let mut state = ShardRoundState::new(std::time::Instant::now(), period);
+        let mut timed = Vec::new();
+        let _ = runtime.tick_heavy_stage(
+            SHARD, &options, &mut state, period, HeavySlot::Compaction, &mut timed,
+        );
+        assert_eq!(timed.len(), 1);
+        assert_eq!(timed[0].0, "compact_pages");
+        let started = std::time::Instant::now() - Duration::from_millis(1);
+        runtime.record_tick_timings(started, timed);
+        let stats = runtime.stats();
+        assert_eq!(stats.storage_manager_slowest_tick_owner, "compact_pages");
+        assert_eq!(stats.storage_manager_stage_timing["compact_pages"].rounds_executed, 1);
+    }
+
+    #[test]
+    fn matrixobject_tick_preserves_dump_and_dirty_tail_on_a_fresh_disk() {
+        use crate::served_roots::{serve_shared_roots, stop_shared_roots, SharedRoots};
+        use crate::types::{Command, CommandResponse, ExecuteRequest};
+        struct Mounted(SharedRoots);
+        impl Drop for Mounted {
+            fn drop(&mut self) {
+                stop_shared_roots(&self.0);
+            }
+        }
+        let backend = crate::served_storage::tests::matrixobject();
+        let mount = |root: &std::path::Path| {
+            let roots = SharedRoots::under(&root.join("indexes"), &root.join("blocks"));
+            serve_shared_roots(&roots, backend.clone(), "maintenance/").unwrap();
+            Mounted(roots)
+        };
+        let _physical = crate::engine::value_once_in_test(false);
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let _mounted = mount(dir.path());
+            let (engine, runtime) = runtime_over(dir.path());
+            for item in 0..32 {
+                write(&engine, item);
+            }
+            let options = StorageManagerOptions {
+                min_undumped_wal_records: 1,
+                min_undumped_wal_bytes: 1,
+                reap_metrics_max_buckets_per_round: 1,
+                ..StorageManagerOptions::default()
+            };
+            let period = Duration::from_secs(30);
+            let mut state = ShardRoundState::new(std::time::Instant::now(), period);
+            let reports = runtime.run_storage_manager_tick(SHARD, &options, &mut state, period);
+            assert!(reports.iter().any(|(slot, r)| {
+                *slot == HeavySlot::WalReclaim && r.wal_reclaim_round.dumped
+            }));
+            let stats = runtime.stats();
+            for stage in ["prepare", "reclaim_wal", "expire", "evict", "reclaim_page",
+                "reclaim_index", "compact_pages", "reap_metrics"] {
+                assert_eq!(stats.storage_manager_stage_timing[stage].rounds_executed, 1, "{stage}");
+            }
+            assert!(runtime.metrics_reap_step(SHARD, &options).bucket_gauges.len() <= 1);
+            let zero = StorageManagerOptions { reap_metrics_max_buckets_per_round: 0, ..options };
+            assert!(runtime.metrics_reap_step(SHARD, &zero).bucket_gauges.is_empty());
+            for item in 32..48 {
+                write(&engine, item);
+            }
+            assert!(engine.dirty_bucket_count(SHARD) > 0);
+            engine.write_ahead_log_store().flush(SHARD).unwrap();
+        }
+        let fresh = tempfile::tempdir().unwrap();
+        let _mounted = mount(fresh.path());
+        let (engine, _runtime) = runtime_over(fresh.path());
+        for item in 0..48 {
+            let response = engine.execute(ExecuteRequest {
+                shard_id: SHARD,
+                command: Command::StringGet { key: format!("wal-dump-stage-{item:07}") },
+            });
+            assert!(response.status.ok, "{item}: {:?}", response.status);
+            assert_eq!(response.response, CommandResponse::Bytes { value: Some(vec![b'w'; 64]) });
+        }
+    }
+
     fn call(runtime: &DataNodeRuntime, cursor: &mut WalDumpCursor, options: &StorageManagerOptions)
         -> (StageProgress, StorageManagerLoopReport)
     {
@@ -5591,6 +6825,54 @@ mod wal_dump_stage_tests {
         let context = StageContext { options, plan: None };
         let (step, report) = WalDumpStage { runtime }.run(SHARD, cursor, &mut budget, &context);
         (step.progress, report)
+    }
+
+    #[test]
+    fn exhausted_maintenance_preserves_cursors_and_a_small_refill_bounds_dump() {
+        use crate::data_node::compaction_stage::CompactionStage;
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, runtime) = runtime_over(dir.path());
+        for item in 0..64 {
+            write(&engine, item);
+        }
+        let dirty = engine.dirty_bucket_count(SHARD);
+        assert!(dirty > 1);
+        let options = StorageManagerOptions {
+            min_undumped_wal_records: 1,
+            max_dump_buckets_per_round: 0,
+            ..StorageManagerOptions::default()
+        };
+        let context = StageContext { options: &options, plan: None };
+        let mut page = BlockGcCursor { after_slab_id: Some(17), ..Default::default() };
+        let mut index = IndexGcCursor { frontier_seen: Some(None), ..Default::default() };
+        let mut wal = WalDumpCursor::default();
+        let before = dumps();
+        for mut budget in [
+            StageBudget::new(Duration::ZERO, 10),
+            StageBudget::new(Duration::from_secs(1), 0),
+        ] {
+            let results = [
+                WalDumpStage { runtime: &runtime }.step(SHARD, &mut wal, &mut budget, &context),
+                BlockGcStage { runtime: &runtime }.step(SHARD, &mut page, &mut budget, &context),
+                IndexGcStage { runtime: &runtime }.step(SHARD, &mut index, &mut budget, &context),
+                CompactionStage::new(&runtime).step(SHARD, &mut Default::default(), &mut budget, &context),
+            ];
+            for result in results {
+                assert_eq!(result.progress, StageProgress::More);
+                assert_eq!(result.work_done, 0);
+                assert!(result.status.ok);
+            }
+            assert_eq!(page.after_slab_id, Some(17));
+            assert_eq!(index.frontier_seen, Some(None));
+            assert_eq!(engine.dirty_bucket_count(SHARD), dirty);
+            assert_eq!(dumps(), before);
+        }
+        let mut budget = StageBudget::new(Duration::from_secs(1), 1);
+        let step = WalDumpStage { runtime: &runtime }.step(SHARD, &mut wal, &mut budget, &context);
+        assert!(step.status.ok, "{:?}", step.status);
+        assert_eq!(step.work_done, 1);
+        assert_eq!(budget.work_left(), 0);
+        assert_eq!(dumps(), before + 1);
     }
 
     fn snapshots() -> u64 {
@@ -6005,6 +7287,19 @@ mod index_gc_stage_tests {
         let options = StorageManagerOptions { enable_index_gc: true, index_gc_max_entries_per_round: FRAME_BUDGET, ..Default::default() };
         let context = StageContext { options: &options, plan: None };
         let mut cursor = IndexGcCursor::default();
+        let paused = StorageManagerOptions {
+            enable_index_gc: true, index_gc_max_entries_per_round: 0, ..Default::default()
+        };
+        let mut allowance = StageBudget::new(Duration::from_secs(1), 9);
+        let pause = StageContext { options: &paused, plan: None };
+        let step = IndexGcStage { runtime: &runtime }.run(1, &mut cursor, &mut allowance, &pause).0;
+        assert!(step.status.ok);
+        assert_eq!(step.progress, StageProgress::Idle);
+        assert_eq!(step.work_done, 0);
+        assert_eq!(allowance.work_left(), 9);
+        assert!(cursor.frontier_seen.is_none() && cursor.publication_seen.is_none());
+        assert!(!engine.periodic_index_pressure_pending(1));
+        assert_eq!(log.active_validation_mark_for_test(1), mark);
         let mut total = 0;
         let mut completed = false;
         for round in 0..round_limit {
@@ -6056,6 +7351,22 @@ mod index_gc_stage_tests {
     #[cfg(unix)]
     #[test]
     fn multi_piece_survivors_report_more_between_files_before_the_idle_memo() {
+        exercise_multi_piece_survivors(false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn matrixobject_multi_piece_survivors_resume_with_small_budgets_and_reopen_on_an_empty_node() {
+        exercise_multi_piece_survivors(true);
+    }
+
+    #[cfg(unix)]
+    fn exercise_multi_piece_survivors(shared: bool) {
+        use crate::served_roots::{serve_shared_roots, stop_shared_roots, SharedRoots};
+        struct Mount(SharedRoots);
+        impl Drop for Mount {
+            fn drop(&mut self) { stop_shared_roots(&self.0); }
+        }
         struct Reset;
         impl Drop for Reset {
             fn drop(&mut self) { crate::index_log::set_index_log_segment_bytes_for_test(None); }
@@ -6063,6 +7374,13 @@ mod index_gc_stage_tests {
         let _reset = Reset;
         crate::index_log::set_index_log_segment_bytes_for_test(Some(0));
         let root = tempfile::tempdir().unwrap();
+        let backend = shared.then(crate::served_storage::tests::matrixobject);
+        let mount = |base: &std::path::Path| backend.as_ref().map(|store| {
+            let roots = SharedRoots::under(&base.join("indexes"), &base.join("blocks"));
+            serve_shared_roots(&roots, store.clone(), "multi-piece/").unwrap();
+            Mount(roots)
+        });
+        let writer = mount(root.path());
         let engine = TemporalEngine::seed_active_validation_for_test(root.path());
         let log = engine.index_log_store();
         for piece in 0..3u8 {
@@ -6092,10 +7410,12 @@ mod index_gc_stage_tests {
         cursor.frontier_seen = Some(log.dumped_wal_sequence(1).ok().flatten());
         let mut boundaries = 0;
         let mut complete = false;
-        for _ in 0..4096 {
-            let mut budget = StageBudget::new(Duration::from_secs(1), u64::MAX);
+        for tick in 0..4096 {
+            let allowance = if shared { 1 + tick % 3 } else { u64::MAX };
+            let mut budget = StageBudget::new(Duration::from_secs(1), allowance);
             let step = IndexGcStage { runtime: &runtime }.run(1, &mut cursor, &mut budget, &context).0;
-            assert!(step.status.ok && step.work_done <= 3);
+            assert!(step.status.ok && step.work_done <= allowance.min(3));
+            assert_eq!(allowance - budget.work_left(), step.work_done);
             if step.progress == StageProgress::Done { complete = true; break; }
             assert_eq!(step.progress, StageProgress::More);
             assert_eq!(cursor.frontier_seen, None);
@@ -6109,8 +7429,12 @@ mod index_gc_stage_tests {
         assert!(complete && boundaries >= 2, "the actual stage must cross real piece boundaries");
         assert!(!engine.periodic_index_prefix_pending(1));
         drop(runtime); drop(log); drop(engine);
+        drop(writer);
+        let next = tempfile::tempdir().unwrap();
+        let base = if shared { next.path() } else { root.path() };
+        let _reader = mount(base);
         let fresh = TemporalEngine::with_local_dirs(1 << 20,
-            root.path().join("session-stage-cache"), root.path().join("blocks"), root.path().join("indexes"));
+            base.join("session-stage-cache"), base.join("blocks"), base.join("indexes"));
         fresh.load_shard(1);
         for piece in 0..3u8 {
             for item in 0..6u8 {
@@ -6343,6 +7667,164 @@ mod maintenance_expiry_budget_routes {
         assert_eq!(runtime.stats().storage_manager_expire_runs, 1);
         assert_eq!(engine.write_ahead_log_store().stats(1).writes, writes);
         assert_eq!(engine.sweep_expired_records(1).unwrap().expired_records_removed, 8);
+    }
+
+    #[test]
+    fn periodic_eviction_omissions_match_typed_and_cycle_defaults() {
+        let typed = StorageManagerOptions::default();
+        let mut wire = serde_json::to_value(&typed).unwrap();
+        for field in [
+            "enable_evict", "eviction_dump_before_evict", "index_resident_limit_bytes",
+            "eviction_batch_limit", "eviction_count_limit",
+        ] {
+            assert!(wire.as_object_mut().unwrap().remove(field).is_some());
+        }
+        let periodic: StorageManagerOptions = serde_json::from_value(wire.clone()).unwrap();
+        let cycle: crate::engine::reports::StorageManagerCycleRequest =
+            serde_json::from_value(serde_json::json!({ "shard_id": 1 })).unwrap();
+        for settings in [&typed, &periodic] {
+            assert!(settings.enable_evict && settings.eviction_dump_before_evict);
+            assert_eq!(settings.index_resident_limit_bytes, 1 << 30);
+            assert_eq!((settings.eviction_batch_limit, settings.eviction_count_limit), (10, 100));
+            assert_eq!(settings.enable_evict, cycle.enable_evict);
+            assert_eq!(settings.eviction_dump_before_evict, cycle.eviction_dump_before_evict);
+            assert_eq!(settings.index_resident_limit_bytes, cycle.index_resident_limit_bytes);
+        }
+        wire["enable_evict"] = false.into();
+        wire["eviction_dump_before_evict"] = false.into();
+        wire["index_resident_limit_bytes"] = 0.into();
+        wire["eviction_batch_limit"] = 0.into();
+        wire["eviction_count_limit"] = 0.into();
+        let explicit: StorageManagerOptions = serde_json::from_value(wire).unwrap();
+        assert!(!explicit.enable_evict && !explicit.eviction_dump_before_evict);
+        assert_eq!(explicit.index_resident_limit_bytes, 0);
+        assert_eq!((explicit.eviction_batch_limit, explicit.eviction_count_limit), (0, 0));
+    }
+
+    #[test]
+    fn matrixobject_expiry_tick_distinguishes_omitted_limits_from_explicit_zero() {
+        use crate::served_roots::{serve_shared_roots, stop_shared_roots, SharedRoots};
+        struct Mounted(SharedRoots);
+        impl Drop for Mounted {
+            fn drop(&mut self) { stop_shared_roots(&self.0); }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let roots = SharedRoots::under(&dir.path().join("indexes"), &dir.path().join("blocks"));
+        serve_shared_roots(&roots, crate::served_storage::tests::matrixobject(), "expiry-defaults/").unwrap();
+        let _mounted = Mounted(roots);
+        let (engine, runtime) = fixture(dir.path());
+        let mut config = serde_json::to_value(options()).unwrap();
+        let decode = |value: &serde_json::Value| -> StorageManagerOptions {
+            serde_json::from_value(value.clone()).unwrap()
+        };
+        let zero = decode(&config);
+        let period = Duration::from_secs(30);
+        let mut state = ShardRoundState::new(std::time::Instant::now(), period);
+        let wal = engine.write_ahead_log_store();
+        let before = wal.cached_last_sequence(1);
+        assert!(runtime.run_storage_manager_tick(1, &zero, &mut state, period).is_empty());
+        assert_eq!(runtime.stats().expired_records_removed, 0);
+        assert_eq!(wal.cached_last_sequence(1), before);
+
+        config.as_object_mut().unwrap().remove("max_expire_cold_buckets_per_round");
+        let cold = decode(&config);
+        assert_eq!((cold.max_expire_hot_buckets_per_round, cold.max_expire_cold_buckets_per_round), (0, 5));
+        config.as_object_mut().unwrap().remove("max_expire_hot_buckets_per_round");
+        let bounded = decode(&config);
+        let defaults = StorageManagerOptions::default();
+        assert_eq!((bounded.max_expire_hot_buckets_per_round, bounded.max_expire_cold_buckets_per_round), (100, 5));
+        assert_eq!(bounded.max_expire_hot_buckets_per_round, defaults.max_expire_hot_buckets_per_round);
+        assert_eq!(bounded.max_expire_cold_buckets_per_round, defaults.max_expire_cold_buckets_per_round);
+        assert!(runtime.run_storage_manager_tick(1, &bounded, &mut state, period).is_empty());
+        assert_eq!(runtime.stats().expired_records_removed, 8);
+        assert!(wal.cached_last_sequence(1) > before);
+        assert_eq!(engine.sweep_expired_records(1).unwrap().expired_records_removed, 0);
+    }
+
+    #[test]
+    fn matrixobject_memory_steps_respect_caps_and_reopen_after_expiration() {
+        use crate::served_roots::{serve_shared_roots, stop_shared_roots, SharedRoots};
+        use crate::types::{Command, CommandResponse, ExecuteRequest};
+        struct Mounted(SharedRoots);
+        impl Drop for Mounted {
+            fn drop(&mut self) {
+                stop_shared_roots(&self.0);
+            }
+        }
+        let store = crate::served_storage::tests::matrixobject();
+        let mount = |root: &std::path::Path| {
+            let roots = SharedRoots::under(&root.join("indexes"), &root.join("blocks"));
+            serve_shared_roots(&roots, store.clone(), "memory-steps/").unwrap();
+            Mounted(roots)
+        };
+        let _physical = crate::engine::value_once_in_test(false);
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let _mounted = mount(dir.path());
+            let (engine, runtime) = fixture(dir.path());
+            assert_eq!(runtime.sweep_expired_records_bounded(1, 0, 0), 0);
+            let wal = engine.write_ahead_log_store();
+            let before = wal.cached_last_sequence(1);
+            for _ in 0..4 {
+                assert_eq!(runtime.sweep_expired_records_bounded(1, 2, 0), 2);
+            }
+            assert_eq!(runtime.sweep_expired_records_bounded(1, 2, 2), 0);
+            let cut = wal.cached_last_sequence(1);
+            assert!(cut > before);
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while wal.durable_sequence_for_test(1) < cut && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(wal.durable_sequence_for_test(1) >= cut);
+            for item in 0..32 {
+                assert!(engine.execute(ExecuteRequest {
+                    shard_id: 1,
+                    command: Command::StringSet {
+                        key: format!("kept-{item}"), value: vec![item; 96],
+                    },
+                }).status.ok);
+            }
+            let mut limits = StorageManagerOptions {
+                index_resident_limit_bytes: 1,
+                eviction_count_limit: 0,
+                eviction_batch_limit: 8,
+                ..Default::default()
+            };
+            let mut wire = serde_json::to_value(&limits).unwrap();
+            wire["enable_evict"] = false.into();
+            let disabled: StorageManagerOptions = serde_json::from_value(wire.clone()).unwrap();
+            assert!(runtime.evict_step(1, &disabled).is_none());
+            wire.as_object_mut().unwrap().remove("enable_evict");
+            wire.as_object_mut().unwrap().remove("eviction_dump_before_evict");
+            limits = serde_json::from_value(wire).unwrap();
+            assert!(limits.eviction_dump_before_evict);
+            let idle = runtime.evict_step(1, &limits).unwrap();
+            assert!(idle.pressure_gate_open);
+            assert_eq!(idle.skipped_reason, "eviction_count_limit");
+            assert!(idle.selected_victims.is_empty());
+            limits.eviction_count_limit = 2;
+            limits.eviction_batch_limit = 0;
+            assert_eq!(runtime.evict_step(1, &limits).unwrap().skipped_reason, "eviction_batch_limit");
+            limits.eviction_batch_limit = 8;
+            let bounded = runtime.evict_step(1, &limits).unwrap();
+            assert!((1..=2).contains(&bounded.selected_victims.len()), "{bounded:?}");
+            engine.write_ahead_log_store().flush(1).unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let _mounted = mount(dir.path());
+        let engine = TemporalEngine::with_local_dirs(
+            1 << 20, dir.path().join("cache"), dir.path().join("blocks"), dir.path().join("indexes"),
+        );
+        engine.load_shard(1);
+        assert_eq!(engine.sweep_expired_records(1).unwrap().expired_records_removed, 0);
+        for item in 0..32 {
+            let read = engine.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringGet { key: format!("kept-{item}") },
+            });
+            assert!(read.status.ok);
+            assert_eq!(read.response, CommandResponse::Bytes { value: Some(vec![item; 96]) });
+        }
     }
 
     #[test]
@@ -6826,6 +8308,214 @@ mod page_gate_is_timed {
             pieces.iter().any(|(path, named, _, _)| named.is_some() && !path.is_file()),
             "every rolled piece is still on disk after the release"
         );
+    }
+
+    #[test]
+    fn matrixobject_finishing_slab_move_charges_the_last_slot_before_collection() {
+        use crate::served_roots::{serve_shared_roots, stop_shared_roots, SharedRoots};
+        struct Reset(SharedRoots);
+        impl Drop for Reset {
+            fn drop(&mut self) { stop_shared_roots(&self.0); }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let roots = SharedRoots::under(&dir.path().join("indexes"), &dir.path().join("blocks"));
+        serve_shared_roots(&roots, crate::served_storage::tests::matrixobject(), "finish/").unwrap();
+        let _reset = Reset(roots);
+        let engine = TemporalEngine::with_local_dirs(
+            64 << 20, dir.path().join("cache"), dir.path().join("blocks"), dir.path().join("indexes"),
+        );
+        engine.load_shard(1);
+        assert!(engine.set_config(crate::control::SetConfigRequest {
+            shard_id: 1,
+            config: crate::control::Config { version: 2, async_storage: false, ..Default::default() },
+        }).ok);
+        let write = |item, value| {
+            assert!(engine.execute(crate::types::ExecuteRequest {
+                shard_id: 1,
+                command: crate::types::Command::StringSet {
+                    key: format!("finish-{item}"), value: vec![value; 96],
+                },
+            }).status.ok);
+        };
+        for item in 0..32 { write(item, 1); }
+        let slab = engine.block_store().roll_slab_for_shard(1).unwrap().previous_block_slab_id;
+        for item in 8..32 { write(item, 2); }
+        let runtime = DataNodeRuntime::new_without_workers_with_options(
+            engine.clone(),
+            DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2 },
+        );
+        let stage = BlockGcStage { runtime: &runtime };
+        let options = StorageManagerOptions::default();
+        let context = StageContext { options: &options, plan: None };
+        let mut cursor = BlockGcCursor {
+            victim: Some(ReclaimVictim::Slab(slab)), ..Default::default()
+        };
+        for _ in 0..512 {
+            let mut budget = StageBudget::new(Duration::from_secs(10), 1);
+            let (step, report) = stage.run(1, &mut cursor, &mut budget, &context);
+            assert!(report.status.ok && step.status.ok);
+            assert_eq!(step.work_done, 1);
+            assert_eq!(budget.work_left(), 0);
+            assert_eq!(step.progress, StageProgress::More);
+            assert!(report.gc_report.is_none() && report.page_log_reclaim.is_none());
+            if cursor.victim.is_none() { break; }
+        }
+        assert!(cursor.victim.is_none() && cursor.collect_after_move);
+        assert!(engine.block_store().slab_ids().unwrap().contains(&slab));
+        let mut zero = StageBudget::new(Duration::from_secs(10), 0);
+        assert_eq!(stage.run(1, &mut cursor, &mut zero, &context).0.work_done, 0);
+        assert!(cursor.collect_after_move);
+        let mut refill = StageBudget::new(Duration::from_secs(10), u64::MAX);
+        let (_, report) = stage.run(1, &mut cursor, &mut refill, &context);
+        assert!(report.status.ok && !cursor.collect_after_move);
+        engine.cache().invalidate_shard(1).unwrap();
+        for item in 0..32 {
+            let get = engine.execute(crate::types::ExecuteRequest {
+                shard_id: 1, command: crate::types::Command::StringGet { key: format!("finish-{item}") },
+            });
+            assert_eq!(get.response, crate::types::CommandResponse::Bytes {
+                value: Some(vec![if item < 8 { 1 } else { 2 }; 96]),
+            });
+        }
+    }
+
+    #[test]
+    fn matrixobject_quiet_page_ticks_resume_capped_cuts_after_delete_failure() {
+        use crate::types::{Command, ExecuteRequest};
+        use crate::served_storage::{serve_root_from_object_store_batched, stop_serving_root, FAIL_PIECE_DELETE};
+        struct Reset(std::path::PathBuf);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FAIL_PIECE_DELETE.with(|flag| flag.set(false));
+                crate::wal::set_wal_segment_bytes_for_test(None);
+                crate::wal::set_wal_reclaim_max_segments_for_test(None);
+                stop_serving_root(&self.0);
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("indexes/wals");
+        let _reset = Reset(path.clone());
+        serve_root_from_object_store_batched(&path, crate::served_storage::tests::matrixobject(), "ticks/").unwrap();
+        crate::wal::set_wal_segment_bytes_for_test(Some(1024));
+        crate::wal::set_wal_reclaim_max_segments_for_test(Some(1));
+        let engine = TemporalEngine::with_local_dirs(
+            64 * 1024 * 1024, root.path().join("cache"), root.path().join("blocks"), root.path().join("indexes"),
+        );
+        engine.load_shard(1);
+        assert!(engine.set_config(crate::control::SetConfigRequest {
+            shard_id: 1,
+            config: crate::control::Config { version: 2, async_storage: true, ..Default::default() },
+        }).ok);
+        for version in 0..2u8 {
+            for index in 0..64u8 {
+                let response = engine.execute(ExecuteRequest {
+                    shard_id: 1,
+                    command: Command::StringSet {
+                        key: format!("release-{index:04}"),
+                        value: vec![version.wrapping_add(index); 64],
+                    },
+                });
+                assert!(response.status.ok, "{:?}", response.status);
+            }
+        }
+        let wal = engine.write_ahead_log_store();
+        wal.flush(1).unwrap();
+        let before = wal.sealed_wal_pieces(1).len();
+        assert!(before >= 5);
+        let runtime = DataNodeRuntime::new_without_workers_with_options(
+            engine.clone(),
+            DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2 },
+        );
+        let dump_options = StorageManagerOptions {
+            enable_wal_reclaim: true, min_undumped_wal_records: 0, min_undumped_wal_bytes: 0,
+            max_dump_buckets_per_round: 0, ..Default::default()
+        };
+        let dump = runtime.run_storage_manager_once_with_report_details(
+            1, options_for_slot(&dump_options, HeavySlot::WalReclaim), false,
+        );
+        assert!(dump.status.ok && dump.wal_reclaim_round.dumped, "CONTROL: the dump did not complete: {dump:?}");
+        engine.publish_block_slab_live_bytes();
+        let mut cursor = BlockGcCursor::default();
+        let options = StorageManagerOptions {
+            enable_block_gc: true, enable_block_compaction: false, ..Default::default()
+        };
+        // Install both idle decisions without changing any WAL input.
+        // Only the monotonic deadline can reopen this cut.
+        let front = engine.log_front_inputs(1);
+        assert!(front.0.is_some());
+        cursor.log_front_seen = Some(front);
+        let expired = std::time::Instant::now();
+        cursor.log_recheck_at = Some(expired);
+        let (pressure, _) = runtime.storage_manager_pressure_snapshot_with_report_details(1, &options, false);
+        let stale = runtime.quiet_wal_reclaim_key(
+            1, &options, pressure.dirty_bucket_count, pressure.undumped_wal_records,
+        );
+        runtime.inner.quiet_wal_reclaim.lock().unwrap().insert(1, (stale.clone(), true));
+        let mut step = |units| {
+            let context = StageContext { options: &options, plan: None };
+            BlockGcStage { runtime: &runtime }.run(
+                1, &mut cursor, &mut StageBudget::new(Duration::from_secs(10), units), &context,
+            )
+        };
+        let (empty, no_cut) = step(0);
+        assert_eq!(empty.progress, StageProgress::More);
+        assert_eq!(empty.work_done, 0);
+        assert!(no_cut.page_log_reclaim.is_none());
+        assert_eq!(runtime.inner.quiet_wal_reclaim.lock().unwrap().get(&1), Some(&(stale, true)));
+        assert_eq!(engine.log_front_inputs(1), front);
+        assert_eq!(wal.sealed_wal_pieces(1).len(), before);
+        assert!(!wal.piece_cleanup_pending(1));
+        FAIL_PIECE_DELETE.with(|flag| flag.set(true));
+        let (_, report) = step(u64::MAX);
+        assert!(slot_made_progress(HeavySlot::PageGc, &report));
+        assert!(!runtime.inner.quiet_wal_reclaim.lock().unwrap().contains_key(&1));
+        let cut = report.page_log_reclaim.unwrap();
+        assert_eq!(cut.wal_segments_dropped, 1);
+        assert!(!cut.applied);
+        assert!(wal.piece_cleanup_pending(1));
+        let (failed, report) = step(1);
+        assert_eq!(report.status.code, "wal_extent_cleanup_pending");
+        assert_eq!(failed.work_done, 1);
+        assert_eq!(report.executed_stages, ["reclaim_page"]);
+        let period = Duration::from_secs(1);
+        let mut state = ShardRoundState::new(std::time::Instant::now(), period);
+        let masked = options_for_slot(&options, HeavySlot::PageGc);
+        let mut tick = || {
+            let mut reports = runtime.run_storage_manager_tick(1, &masked, &mut state, period);
+            assert_eq!(reports.len(), 1, "missing cleanup outcome: {reports:?}");
+            let (slot, report) = reports.pop().unwrap();
+            assert_eq!(slot, HeavySlot::PageGc);
+            assert_eq!(report.executed_stages, ["reclaim_page"]);
+            assert!(report.page_log_reclaim.is_none());
+            assert!(report.gc_report.is_none());
+            report
+        };
+        assert_eq!(tick().status.code, "wal_extent_cleanup_pending");
+        assert!(wal.piece_cleanup_pending(1));
+        FAIL_PIECE_DELETE.with(|flag| flag.set(false));
+        let (idle, _) = step(0);
+        assert_eq!(idle.work_done, 0);
+        assert!(wal.piece_cleanup_pending(1));
+        assert!(tick().status.ok);
+        assert!(!wal.piece_cleanup_pending(1));
+        assert_eq!(wal.sealed_wal_pieces(1).len(), before - 1);
+        FAIL_PIECE_DELETE.with(|flag| flag.set(true));
+        let cut = step(u64::MAX).1.page_log_reclaim.unwrap();
+        assert_eq!(cut.wal_segments_dropped, 1);
+        assert!(!cut.applied);
+        assert!(wal.piece_cleanup_pending(1));
+        FAIL_PIECE_DELETE.with(|flag| flag.set(false));
+        let (resumed, report) = step(1);
+        assert!(report.status.ok);
+        assert_eq!(resumed.work_done, 1);
+        assert!(!wal.piece_cleanup_pending(1));
+        for _ in 0..2 {
+            let trim = step(u64::MAX).1.page_log_reclaim.expect("quiet tick skipped the unfinished cut");
+            assert!(trim.applied);
+            assert_eq!(trim.wal_segments_dropped, 1);
+        }
+        assert_eq!(wal.sealed_wal_pieces(1).len(), before - 4);
+        assert!(cursor.log_recheck_at.unwrap() >= expired + Duration::from_secs(QUIET_WAL_RECLAIM_MAX_AGE_SECS));
     }
 
     /// THE DURABLE DUMP SEQUENCE SURVIVES A RESTART WITH NO NEW DUMP. A completed dump records its
@@ -7765,7 +9455,12 @@ pub(crate) mod tick_probe {
         *FAIL_PREPARE.lock().unwrap() = shard_id;
     }
 
+    thread_local! {
+        pub(crate) static FAIL_NEXT_PREPARE: std::cell::Cell<Option<ShardId>> = const { std::cell::Cell::new(None) };
+    }
+
     pub(crate) fn prepare_fails(shard_id: ShardId) -> bool {
-        *FAIL_PREPARE.lock().unwrap() == Some(shard_id)
+        FAIL_NEXT_PREPARE.with(|next| next.get() == Some(shard_id) && next.take().is_some())
+            || *FAIL_PREPARE.lock().unwrap() == Some(shard_id)
     }
 }

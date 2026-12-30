@@ -738,9 +738,16 @@ def main():
     ap.add_argument("--out-rust", required=True)
     ap.add_argument("--report", action="store_true")
     ap.add_argument("--path-map", default="", help="private=public,... module path rewrites")
+    ap.add_argument("--drop", default="", help="Name@module,... definitions to ignore when one name is defined in two modules")
     a = ap.parse_args()
 
     defs, aliases = index_crate(a.repo)
+    for item in [x for x in a.drop.split(",") if x]:
+        name, module = item.split("@", 1)
+        kept = [c for c in defs.get(name, []) if c.path != module]
+        if not kept:
+            print("--drop would remove every definition of", name); sys.exit(2)
+        defs[name] = kept
     env = Env(defs, aliases, a.prefix)
     roots = [r for r in a.roots.split(",") if r]
     for r in roots:

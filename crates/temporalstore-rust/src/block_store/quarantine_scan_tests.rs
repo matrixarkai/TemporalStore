@@ -194,7 +194,7 @@ fn a_failed_directory_sync_does_not_publish_manifest_before_reopen() {
     let root = dir.path().join("store");
     let parked = dir.path().join("parked");
     let (store, victim, peer) = fixture(&root);
-    let before = std::fs::read(slab_manifest_path(&root)).unwrap();
+    let (before_slabs, before_names) = super::slab_index::snapshot(&root);
     let from = root.clone();
     let to = parked.clone();
     let failed = with_hook(ScanPoint::BeforeSync, move || std::fs::rename(from, to).unwrap(),
@@ -207,15 +207,11 @@ fn a_failed_directory_sync_does_not_publish_manifest_before_reopen() {
     // The namespace intent is made durable BEFORE the renames, so the manifest file does change:
     // it gains the pending plan. What a failed directory barrier must not publish is the destroy
     // itself, so the committed slab table is unchanged and the intent is what was added.
-    let after = std::fs::read(slab_manifest_path(&root)).unwrap();
-    let (before_slabs, before_names) =
-        super::slab_manifest_wire::decode_slab_manifest_with_identity(&before).unwrap();
-    let (after_slabs, after_names) =
-        super::slab_manifest_wire::decode_slab_manifest_with_identity(&after).unwrap();
+    let (after_slabs, after_names) = super::slab_index::snapshot(&root);
     assert_eq!(after_slabs, before_slabs, "a failed directory barrier must not publish the destroy");
-    assert!(before_names.as_ref().is_none_or(|names| names.pending.is_empty()));
+    assert!(before_names.pending.is_empty());
     assert!(
-        after_names.as_ref().is_some_and(|names| !names.pending.is_empty()),
+        !after_names.pending.is_empty(),
         "the purge intent is durable before its renames"
     );
     assert!(!slab_path(&root, victim.block_slab_id()).exists());

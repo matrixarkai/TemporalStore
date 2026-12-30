@@ -17,6 +17,286 @@ fn collected(store: &BlockStore) {
 }
 
 #[test]
+fn matrixobject_pin_cache_does_not_publish_a_snapshot_across_a_namespace_change() {
+    use crate::served_storage as storage;
+    struct Reset(std::path::PathBuf);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            storage::stop_serving_root(&self.0);
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    storage::serve_root_from_object_store_batched(
+        root.path(), storage::tests::matrixobject(), "pin-cache/",
+    ).unwrap();
+    let _reset = Reset(root.path().to_owned());
+    let store = BlockStore::new(root.path());
+    store.install_slab(0, b"old").unwrap();
+    let tally = Arc::new(());
+    let old = store.compaction_pin_snapshot(&tally, std::iter::once_with(|| {
+        store.install_slab(1, b"new").unwrap();
+        97
+    }));
+    assert_eq!(*old, BTreeSet::from([0, 97]));
+    let fresh = store.compaction_pin_snapshot(&tally, [97].into_iter());
+    assert_eq!(*fresh, BTreeSet::from([0, 1, 97]));
+    let peer = Arc::new(());
+    let same = store.compaction_pin_snapshot(&peer, [97, 0, 97].into_iter());
+    assert!(Arc::ptr_eq(&fresh, &same));
+    let distinct = Arc::new(());
+    let other = store.compaction_pin_snapshot(&distinct, [98].into_iter());
+    assert!(!Arc::ptr_eq(&fresh, &other));
+    for token in [&tally, &peer] {
+        let held = store.compaction_pin_snapshot(token, std::iter::from_fn(|| panic!("lost active union")));
+        assert!(Arc::ptr_eq(&fresh, &held));
+    }
+    let expired = Arc::downgrade(&other);
+    let wider = store.compaction_pin_snapshot(&Arc::new(()), [97, 98].into_iter());
+    assert_eq!(*wider, BTreeSet::from([0, 1, 97, 98]));
+    drop(other);
+    assert!(expired.upgrade().is_none());
+    let rebuilt = std::cell::Cell::new(false);
+    let other = store.compaction_pin_snapshot(&distinct, std::iter::once_with(|| {
+        rebuilt.set(true);
+        98
+    }));
+    assert!(rebuilt.get());
+    let again = store.compaction_pin_snapshot(&distinct, std::iter::from_fn(|| panic!("missed refreshed union")));
+    assert!(Arc::ptr_eq(&other, &again));
+    assert_eq!(*other, BTreeSet::from([0, 1, 98]));
+    let tokens: Vec<_> = (0..crate::block_store::CompactionPinCache::ALIAS_LIMIT)
+        .map(|_| Arc::new(())).collect();
+    let roots = store.compaction_pin_snapshot(&tokens[0], [0].into_iter());
+    assert_eq!(*roots, BTreeSet::from([0, 1]));
+    for (index, token) in tokens.iter().enumerate().skip(1) {
+        let next = store.compaction_pin_snapshot(token, [(index % 2) as u64].into_iter());
+        assert!(Arc::ptr_eq(&roots, &next));
+    }
+    for token in &tokens {
+        let hit = store.compaction_pin_snapshot(token, std::iter::from_fn(|| panic!("rescanned shard")));
+        assert!(Arc::ptr_eq(&roots, &hit));
+    }
+    let overflow = Arc::new(());
+    let hit = store.compaction_pin_snapshot(&overflow, std::iter::empty());
+    assert!(Arc::ptr_eq(&roots, &hit));
+    let visited = std::cell::Cell::new(false);
+    let reloaded = store.compaction_pin_snapshot(&tokens[0], std::iter::once_with(|| {
+        visited.set(true);
+        0
+    }));
+    assert!(visited.get());
+    assert!(Arc::ptr_eq(&roots, &reloaded));
+    store.install_slab(2, b"third").unwrap();
+    let changed = store.compaction_pin_snapshot(&tokens[0], [0].into_iter());
+    assert_eq!(*changed, BTreeSet::from([0, 1, 2]));
+    assert_eq!(*roots, BTreeSet::from([0, 1]));
+    assert_eq!(*fresh, BTreeSet::from([0, 1, 97]));
+}
+
+#[test]
+fn matrixobject_trash_purge_keeps_compaction_pins_until_a_root_changes() {
+    use crate::served_storage as storage;
+    struct Reset(std::path::PathBuf);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            storage::stop_serving_root(&self.0);
+        }
+    }
+    for reused in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        storage::serve_root_from_object_store_batched(
+            root.path(), storage::tests::matrixobject(), "pin-purge/",
+        ).unwrap();
+        let _reset = Reset(root.path().to_owned());
+        let store = BlockStore::new(root.path());
+        collected(&store);
+        if reused {
+            store.install_slab(0, b"replacement").unwrap();
+        }
+        let token = Arc::new(());
+        let before = store.compaction_pin_snapshot(&token, [97].into_iter());
+        let report = store.purge_delayed_destroy_slabs_older_than(0).unwrap();
+        assert_eq!(report.purged_block_slab_ids, vec![0]);
+        let after = store.compaction_pin_snapshot(&token,
+            std::iter::from_fn(|| panic!("purge rescanned live slabs")));
+        assert!(Arc::ptr_eq(&before, &after));
+        assert_eq!(after.contains(&0), reused);
+        if reused {
+            assert_eq!(store.read_slab(0).unwrap(), b"replacement");
+        }
+        let old_token = store.catalog().namespace.current[&1].object().unwrap().to_owned();
+        store.install_slab(1, b"changed bytes").unwrap();
+        let new_token = store.catalog().namespace.current[&1].object().unwrap().to_owned();
+        assert_ne!(old_token, new_token);
+        let replaced = store.compaction_pin_snapshot(&token,
+            std::iter::from_fn(|| panic!("replacement rescanned live slabs")));
+        assert!(Arc::ptr_eq(&after, &replaced));
+        assert_eq!(store.read_slab(1).unwrap(), b"changed bytes");
+        assert_eq!(store.slab_read_guard(1).unwrap().durable_token(&store, 1), Some(new_token));
+        store.install_slab(2, b"new root").unwrap();
+        let changed = store.compaction_pin_snapshot(&token, [97].into_iter());
+        assert!(!Arc::ptr_eq(&after, &changed));
+        assert!(changed.contains(&2));
+        assert!(!before.contains(&2));
+    }
+}
+
+#[test]
+fn matrixobject_private_pin_tree_extends_coverage_and_rechecks_removed_ids() {
+    use crate::served_storage as storage;
+    struct Reset(std::path::PathBuf);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            storage::stop_serving_root(&self.0);
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    storage::serve_root_from_object_store_batched(
+        root.path(), storage::tests::matrixobject(), "pin-delta/",
+    ).unwrap();
+    let _reset = Reset(root.path().to_owned());
+    let store = BlockStore::new(root.path());
+    store.install_slab(0, b"initial").unwrap();
+    let token = Arc::new(());
+    let first = store.compaction_pin_snapshot(&token, [0].into_iter());
+    let address = Arc::as_ptr(&first);
+    drop(first);
+    store.install_slab(1, b"live").unwrap();
+    let next = store.compaction_pin_snapshot(&token,
+        std::iter::from_fn(|| panic!("addition rescanned a covered tally")));
+    assert_eq!(Arc::as_ptr(&next), address);
+    assert_eq!(*next, BTreeSet::from([0, 1]));
+    drop(next);
+    let report = store.gc_slabs_before_with_live_refs_delayed_destroy(1, [1]).unwrap();
+    assert_eq!(report.delayed_destroy_block_slab_ids, vec![0]);
+    let bare = store.compaction_pin_snapshot(&Arc::new(()), std::iter::empty());
+    assert_eq!(Arc::as_ptr(&bare), address);
+    assert_eq!(*bare, BTreeSet::from([1]));
+    let visited = std::cell::Cell::new(false);
+    let live = store.compaction_pin_snapshot(&token, std::iter::once_with(|| {
+        visited.set(true);
+        0
+    }));
+    assert!(visited.get());
+    assert_eq!(*live, BTreeSet::from([0, 1]));
+    store.install_slab(2, b"another").unwrap();
+    let changed = store.compaction_pin_snapshot(&token, [0].into_iter());
+    assert_eq!(*changed, BTreeSet::from([0, 1, 2]));
+    assert_eq!(*bare, BTreeSet::from([1]));
+    assert_eq!(*live, BTreeSet::from([0, 1]));
+}
+
+#[test]
+fn matrixobject_extended_pins_cannot_supply_a_replaced_root_of_equal_size() {
+    use crate::served_storage as storage;
+    struct Reset(std::path::PathBuf);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            storage::stop_serving_root(&self.0);
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    storage::serve_root_from_object_store_batched(
+        root.path(), storage::tests::matrixobject(), "pin-extended/",
+    ).unwrap();
+    let _reset = Reset(root.path().to_owned());
+    let store = BlockStore::new(root.path());
+    store.install_slab(0, b"first").unwrap();
+    store.install_slab(1, b"second").unwrap();
+    let covered = Arc::new(());
+    let token = Arc::new(());
+    let roots = store.compaction_pin_snapshot(&covered, [1].into_iter());
+    let address = Arc::as_ptr(&roots);
+    drop(roots);
+    let previous = store.compaction_pin_snapshot(&token, [97].into_iter());
+    assert_eq!(*previous, BTreeSet::from([0, 1, 97]));
+    store.install_slab(2, b"third").unwrap();
+    let updated = store.compaction_pin_snapshot(&covered,
+        std::iter::from_fn(|| panic!("addition lost covered membership")));
+    assert_eq!(Arc::as_ptr(&updated), address);
+    assert_eq!(*updated, BTreeSet::from([0, 1, 2]));
+    drop(updated);
+    let report = store.gc_slabs_before_with_live_refs_delayed_destroy(1, [1, 2]).unwrap();
+    assert_eq!(report.delayed_destroy_block_slab_ids, vec![0]);
+    let current = store.compaction_pin_snapshot(&token, [97].into_iter());
+    assert_eq!(*current, BTreeSet::from([1, 2, 97]));
+    assert_eq!(*previous, BTreeSet::from([0, 1, 97]));
+    let roots = store.compaction_pin_snapshot(&covered, [1].into_iter());
+    assert_eq!(Arc::as_ptr(&roots), address);
+    assert_eq!(*roots, BTreeSet::from([1, 2]));
+    drop(roots);
+    store.install_slab(3, b"fourth").unwrap();
+    let added = store.compaction_pin_snapshot(&token, [97].into_iter());
+    assert_eq!(*added, BTreeSet::from([1, 2, 3, 97]));
+    assert_eq!(*current, BTreeSet::from([1, 2, 97]));
+}
+
+#[test]
+fn failed_new_root_publication_drops_tentative_compaction_pins() {
+    for phase in ["temp_sync", "directory_sync"] {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        store.install_slab(1, b"survivor").unwrap();
+        let mut ticket = store.slab_operation(0).unwrap();
+        let plan = store.namespace_plan(0, Action::Install).unwrap();
+        let batch = store
+            .prepare_namespace(vec![plan], std::slice::from_mut(&mut ticket))
+            .unwrap();
+        drop(
+            batch
+                .write_candidate(&store, &ticket, b"candidate")
+                .unwrap(),
+        );
+        batch.execute(&store, &ticket).unwrap();
+        sync_names(root.path(), true, false).unwrap();
+        let tally = Arc::new(());
+        let earlier = store.compaction_pin_snapshot(&tally, std::iter::empty());
+        let reader = store.clone();
+        let token = tally.clone();
+        let (send, receive) = std::sync::mpsc::channel();
+        catalog_publication::PUBLICATION_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(("captured", Box::new(move || {
+                send.send(reader.compaction_pin_snapshot(&token, std::iter::empty())).unwrap();
+            })));
+        });
+        catalog_publication::PUBLICATION_ERROR.with(|slot| slot.set(Some(phase)));
+        let failed = batch.commit(&mut store.catalog(), std::slice::from_ref(&ticket));
+        catalog_publication::PUBLICATION_ERROR.with(|slot| slot.set(None));
+        assert!(failed.is_err());
+        let tentative = receive.try_recv().expect("missing new-root capture");
+        assert_eq!(*earlier, BTreeSet::from([1]));
+        assert_eq!(*tentative, BTreeSet::from([0, 1]));
+        assert!(!Arc::ptr_eq(&earlier, &tentative));
+        let restored = store.compaction_pin_snapshot(&tally, std::iter::empty());
+        assert!(!Arc::ptr_eq(&tentative, &restored));
+        assert_eq!(*restored, *earlier);
+        drop(ticket);
+        assert!(store.capture_slab_read(0).is_err());
+    }
+}
+
+#[test]
+fn compaction_catalog_walk_tracks_only_current_root_bindings() {
+    let root = tempfile::tempdir().unwrap();
+    let store = BlockStore::new(root.path());
+    collected(&store);
+    assert_eq!(store.bound_slab_ids(), vec![1]);
+    let tally = Arc::new(());
+    let first = store.compaction_pin_snapshot(&tally, [97].into_iter());
+    assert_eq!(*first, BTreeSet::from([1, 97]));
+    let hit = store.compaction_pin_snapshot(&tally, std::iter::from_fn(|| panic!("walked live slabs")));
+    assert!(Arc::ptr_eq(&first, &hit));
+    store.install_slab(0, b"second incarnation").unwrap();
+    assert_eq!(store.bound_slab_ids(), vec![0, 1]);
+    let second = store.compaction_pin_snapshot(&tally, [97].into_iter());
+    assert_eq!(*second, BTreeSet::from([0, 1, 97]));
+    assert_eq!(*first, BTreeSet::from([1, 97]));
+    drop(store);
+    let reopened = BlockStore::new(root.path());
+    assert_eq!(reopened.bound_slab_ids(), vec![0, 1]);
+}
+
+#[test]
 fn restart_restores_exact_current_among_same_id_histories() {
     let root = tempfile::tempdir().unwrap();
     let second_token;
@@ -168,8 +448,8 @@ fn productive_batches_have_constant_publications_and_syncs_and_idle_has_zero() {
         assert_eq!(gc.delayed_destroy_block_slab_ids.len(), count as usize);
         let gc_io = counts();
         assert_eq!(gc_io.publications, 2);
-        assert_eq!(gc_io.metadata_syncs, 2);
-        assert_eq!(gc_io.directory_syncs, 4); // intent, root+trash, completion
+        assert_eq!(gc_io.metadata_syncs, 2); // one Index barrier per publication
+        assert_eq!(gc_io.directory_syncs, 2); // root and trash
         assert_eq!((gc_io.links, gc_io.data_syncs), (0, 0));
         let idle = store
             .gc_slabs_before_with_live_refs_delayed_destroy(count, [count])
@@ -185,8 +465,8 @@ fn productive_batches_have_constant_publications_and_syncs_and_idle_has_zero() {
         assert_eq!(purge.purged_block_slab_ids.len(), count as usize);
         let purge_io = counts();
         assert_eq!(purge_io.publications, 2);
-        assert_eq!(purge_io.metadata_syncs, 2);
-        assert_eq!(purge_io.directory_syncs, 4); // intent, trash, completion, anchors
+        assert_eq!(purge_io.metadata_syncs, 2); // one Index barrier per publication
+        assert_eq!(purge_io.directory_syncs, 2); // trash and anchors
         assert_eq!((purge_io.links, purge_io.data_syncs), (0, 0));
         assert!(store.catalog().namespace.pending.is_empty());
         assert!(store.catalog().namespace.history.is_empty());
@@ -227,7 +507,7 @@ fn owned_reservation_cleanup_adds_only_a_fixed_number_of_batch_barriers() {
         );
         observed.push(io.directory_syncs);
     }
-    assert_eq!(observed, vec![7, 7]);
+    assert_eq!(observed, vec![5, 5]);
 }
 
 #[test]
@@ -314,10 +594,26 @@ fn post_namespace_manifest_failures_reopen_to_a_valid_committed_binding() {
         );
         batch.execute(&store, &ticket).unwrap();
         sync_names(root.path(), true, false).unwrap();
+        let tally = Arc::new(());
+        let earlier = store.compaction_pin_snapshot(&tally, std::iter::empty());
+        let reader = store.clone();
+        let token = tally.clone();
+        let (send, receive) = std::sync::mpsc::channel();
+        catalog_publication::PUBLICATION_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(("captured", Box::new(move || {
+                send.send(reader.compaction_pin_snapshot(&token, std::iter::empty())).unwrap();
+            })));
+        });
         catalog_publication::PUBLICATION_ERROR.with(|slot| slot.set(Some(phase)));
         let failed = batch.commit(&mut store.catalog(), std::slice::from_ref(&ticket));
         catalog_publication::PUBLICATION_ERROR.with(|slot| slot.set(None));
         assert!(failed.is_err());
+        let tentative = receive.try_recv().expect("missing publication capture");
+        assert!(Arc::ptr_eq(&earlier, &tentative));
+        let restored = store.compaction_pin_snapshot(&tally, std::iter::empty());
+        assert!(Arc::ptr_eq(&tentative, &restored));
+        assert_eq!(*earlier, BTreeSet::from([0]));
+        assert_eq!(*restored, *earlier);
         drop(ticket);
         assert!(store.capture_slab_read(0).is_err());
         drop(store);
@@ -372,7 +668,7 @@ fn legacy_unique_migrates_and_legacy_ambiguous_never_guesses() {
         }
         fs::write(slab_path(root.path(), 1), b"live").unwrap();
         let store = BlockStore::new(root.path());
-        assert!(marker(root.path()).exists());
+        assert!(!marker(root.path()).exists());
         let report = store.purge_delayed_destroy_slabs_checked(0, [0]).unwrap();
         if count == 1 {
             assert_eq!(report.restored_block_slab_ids, vec![0]);
@@ -421,8 +717,9 @@ fn missing_or_corrupt_identity_manifest_rebuilds_and_a_downgraded_one_fails_clos
         store.install_slab(0, b"exact").unwrap();
         let descriptors = store.slab_descriptors();
         drop(store);
+        slab_index::legacy(root.path());
         match corruption {
-            0 => fs::remove_file(slab_manifest_path(root.path())).unwrap(),
+            0 => assert!(!slab_manifest_path(root.path()).exists()),
             1 => fs::write(slab_manifest_path(root.path()), b"broken frame").unwrap(),
             _ => fs::write(
                 slab_manifest_path(root.path()),
@@ -459,7 +756,7 @@ fn a_rebuild_binds_only_files_proven_by_an_anchor() {
     drop(store);
     let foreign = 5;
     fs::write(slab_path(root.path(), foreign), b"not this store's").unwrap();
-    fs::remove_file(slab_manifest_path(root.path())).unwrap();
+    slab_index::legacy(root.path());
 
     let reopened = BlockStore::new(root.path());
     assert_eq!(reopened.read_slab(0).unwrap(), b"exact");
@@ -479,7 +776,7 @@ fn a_slab_file_replaced_under_its_anchor_refuses_the_rebuild() {
     let store = BlockStore::new(root.path());
     store.install_slab(0, b"exact").unwrap();
     drop(store);
-    fs::remove_file(slab_manifest_path(root.path())).unwrap();
+    slab_index::legacy(root.path());
     // A new inode under the bound name: the anchor still holds the original bytes.
     fs::remove_file(slab_path(root.path(), 0)).unwrap();
     fs::write(slab_path(root.path(), 0), b"replaced").unwrap();
@@ -779,6 +1076,7 @@ fn reports_and_scans_refuse_busy_or_failed_identity_authority() {
     assert!(store.slab_block_counts().is_ok());
     let descriptors = store.slab_descriptors();
     drop(store);
+    slab_index::legacy(root.path());
     // A manifest without an identity catalog (a downgrade) still fails identity recovery; a
     // missing one is rebuilt from anchors and would leave nothing to refuse.
     fs::write(
@@ -848,4 +1146,35 @@ fn count_memo_cannot_reuse_a_same_length_same_mtime_replacement() {
         super::super::SLAB_COUNT_FULL_READS.with(|cell| cell.get()),
         1
     );
+}
+
+#[test]
+fn empty_open_defers_catalog_until_first_write() {
+    let root = tempfile::tempdir().unwrap();
+    let path = slab_manifest_path(root.path());
+    drop(BlockStore::new(root.path()));
+    assert!(!durable_namespace::marker(root.path()).exists());
+    assert!(!path.exists());
+    // Interruption before the first catalog rename.
+    fs::write(path.with_extension("tmp.42"), b"torn").unwrap();
+    let store = BlockStore::new(root.path());
+    assert!(!path.exists());
+    let address = store.append(b"first record").unwrap();
+    assert!(!path.exists());
+    drop(store);
+    assert_eq!(BlockStore::new(root.path()).read(&address).unwrap(), b"first record");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn empty_managed_store_commits_catalog_before_binding() {
+    let blocks = tempfile::tempdir().unwrap();
+    let index = tempfile::tempdir().unwrap();
+    let mut store = BlockStore::new(blocks.path());
+    store.begin_stored_export_census(index.path(), true).unwrap();
+    assert!(!slab_manifest_path(blocks.path()).exists());
+    assert!(slab_index::current(blocks.path()).unwrap().is_some());
+    drop(store);
+    let mut reopened = BlockStore::new(blocks.path());
+    reopened.begin_stored_export_census(index.path(), false).unwrap();
 }

@@ -136,6 +136,7 @@ fn remove_timestamped_series(
         "feature" => {
             // The ring of a key that is gone is gone with it (see `delete_record_exact`).
             shard.forget_retry_ring(object_key);
+            shard.forget_sample_tails(object_key);
             shard.features_mut().remove(object_key).is_some()
         }
         "context_index" => shard.context_indexes_mut().remove(object_key).is_some(),
@@ -641,7 +642,7 @@ impl TemporalEngine {
         let cache = open_cache(&scratch.path().join("cache"))?;
         let mut engine = Self::with_cache_block_store_and_index_dir(
             cache,
-            BlockStore::with_options(scratch.path().join("blocks"), block_store_options),
+            BlockStore::with_index_dir(scratch.path().join("blocks"), block_store_options, &scratch.path().join("indexes")),
             scratch.path().join("indexes"),
         );
         engine.index_scratch = Some(scratch);
@@ -651,7 +652,7 @@ impl TemporalEngine {
     pub fn with_cache_and_block_store(cache: MultiLayerCache, block_store: BlockStore) -> Self {
         let scratch = crate::scratch::owned_scratch_dir("indexes");
         let mut engine =
-            Self::with_cache_block_store_and_index_dir(cache, block_store, scratch.path());
+            Self::with_engine_cache_block_store_and_index_dir(EngineCache::shared(cache), block_store, scratch.path(), true);
         engine.index_scratch = Some(scratch);
         engine
     }
@@ -662,7 +663,7 @@ impl TemporalEngine {
         block_store: BlockStore,
         index_dir: impl Into<PathBuf>,
     ) -> Self {
-        Self::with_engine_cache_block_store_and_index_dir(EngineCache::shared(cache), block_store, index_dir)
+        Self::with_engine_cache_block_store_and_index_dir(EngineCache::shared(cache), block_store, index_dir, false)
     }
 
     /// ONE CACHE PER LOADED SHARD, each built by `factory` when its shard loads and dropped when it
@@ -673,17 +674,18 @@ impl TemporalEngine {
         block_store: BlockStore,
         index_dir: impl Into<PathBuf>,
     ) -> Result<Self, String> {
-        Ok(Self::with_engine_cache_block_store_and_index_dir(EngineCache::per_shard(factory)?, block_store, index_dir))
+        Ok(Self::with_engine_cache_block_store_and_index_dir(EngineCache::per_shard(factory)?, block_store, index_dir, false))
     }
 
     fn with_engine_cache_block_store_and_index_dir(
         cache: EngineCache,
         block_store: BlockStore,
         index_dir: impl Into<PathBuf>,
+        scratch_index: bool,
     ) -> Self {
         let index_dir = index_dir.into();
         let wal_store = LocalWriteAheadLogStore::new(index_dir.join("wals"));
-        let index_log_store = LocalIndexLogStore::new(index_dir.join("indexlogs"));
+        let index_log_store = block_store.index_log_for_engine((!scratch_index).then(|| index_dir.join("indexlogs")));
         {
             let log = index_log_store.clone();
             block_store.set_slab_meta_sink(move |shard_id, slabs| {
@@ -691,8 +693,17 @@ impl TemporalEngine {
             });
         }
         let engine = Self {
+            maintenance_origins: crate::served_storage::MaintenanceRoots::capture([
+                wal_store.maintenance_root(),
+                index_log_store.maintenance_root(),
+                block_store.maintenance_root(),
+            ]).origins(),
             shards: Arc::default(),
             checkpoint_publications: Arc::default(),
+            dump_block_sync_in_flight: Arc::default(),
+            index_bound_dump_shards: Arc::default(),
+            #[cfg(test)]
+            force_bound_dump_writes: Arc::default(),
             retention_registry: Arc::default(),
             cache,
             block_store,
@@ -1068,6 +1079,35 @@ impl TemporalEngine {
         self.write_ahead_log_store()
     }
 
+    /// Each loaded owner has one clock across all maintenance callers.
+    /// Contention skips a duplicate refresh without waiting for Index I/O.
+    pub(crate) fn refresh_prepare_meta(
+        &self,
+        shard_id: ShardId,
+    ) -> Result<Option<std::time::Instant>, crate::index_log::IndexLogError> {
+        self.refresh_prepare_meta_at(shard_id, std::time::Instant::now())
+    }
+
+    pub(crate) fn refresh_prepare_meta_at(
+        &self,
+        shard_id: ShardId,
+        now: std::time::Instant,
+    ) -> Result<Option<std::time::Instant>, crate::index_log::IndexLogError> {
+        let Some(owner) = self.shards.handle(shard_id) else { return Ok(None) };
+        let Some(mut last) = owner.try_prepare_refresh() else { return Ok(None) };
+        if last.is_none_or(|at| now.saturating_duration_since(at).as_millis() > 1_000) {
+            self.index_log_store.refresh_meta(shard_id)?;
+            *last = Some(now);
+        }
+        Ok(*last)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_prepare_refresh_for_test(&self, shard_id: ShardId) {
+        let owner = self.shards.handle(shard_id).unwrap();
+        *owner.try_prepare_refresh().unwrap() = None;
+    }
+
     pub fn index_log_store(&self) -> LocalIndexLogStore {
         self.index_log_store.clone()
     }
@@ -1136,9 +1176,10 @@ impl TemporalEngine {
                 matrixcache::CacheBlockOptions::default(),
             )
         };
+        let index_dir = index_dir.into();
         Self::with_cache_block_store_and_index_dir(
             cache,
-            BlockStore::with_options(block_store_dir, block_store_options),
+            BlockStore::with_index_dir(block_store_dir, block_store_options, &index_dir),
             index_dir,
         )
     }
@@ -1183,17 +1224,28 @@ impl TemporalEngine {
         request: LoadShardRequest,
         replay_tail: impl FnOnce() -> Result<(), Status>,
     ) -> LoadShardResponse {
+        self.load_shard_with_shared_install(request, || Ok(()), |()| replay_tail())
+    }
+
+    pub(crate) fn load_shard_with_shared_install<T>(
+        &self,
+        request: LoadShardRequest,
+        install: impl FnOnce() -> Result<T, Status>,
+        replay_tail: impl FnOnce(T) -> Result<(), Status>,
+    ) -> LoadShardResponse {
         let slot = self.pass_slot(request.shard_id);
         let _lifecycle = slot.lock().expect("compaction pass lock poisoned");
         // NO TRIM UNTIL THE FLOOR IS COMPUTED. The load re-registers log-resident values as it
         // replays, and until a refresh computes the floor from them a trim would read "no floor"
         // as unconstrained. Every trim path refreshes first, which makes the floor known again.
         self.wal_store.mark_block_retention_floor_unknown(request.shard_id);
-        self.load_shard_with_shared_tail_reserved(request, replay_tail)
+        self.load_shard_with_shared_tail_reserved(request, install, replay_tail)
     }
 
-    fn load_shard_with_shared_tail_reserved(
-        &self, request: LoadShardRequest, replay_tail: impl FnOnce() -> Result<(), Status>,
+    fn load_shard_with_shared_tail_reserved<T>(
+        &self, request: LoadShardRequest,
+        install: impl FnOnce() -> Result<T, Status>,
+        replay_tail: impl FnOnce(T) -> Result<(), Status>,
     ) -> LoadShardResponse {
         if self
             .infos
@@ -1208,6 +1260,10 @@ impl TemporalEngine {
             };
         }
 
+        let cut = match install() {
+            Ok(cut) => cut,
+            Err(status) => return LoadShardResponse { status },
+        };
         // THE ROUTING RANGE IS SETTLED HERE, BEFORE ANY DECODE, and it is the one place it can be.
         //
         // A block's bucket is the key's hash modulo the RANGE WIDTH, so a store written on one range
@@ -1240,7 +1296,9 @@ impl TemporalEngine {
                 start_routing_bucket,
                 end_routing_bucket,
                 write_stamp,
+                index_bound,
             } => {
+                self.remember_index_bound_dump_stamp(request.shard_id, index_bound);
                 // NO OVERRIDE ARM. A load either runs on the range it asked for or was refused
                 // above, so there is no range the caller has to be told it did not choose. The
                 // warning this replaces said a pre-stamp store "can only have been built on the
@@ -1278,9 +1336,10 @@ impl TemporalEngine {
         restore_phase_probe::begin();
         // Payload-backed views can only read their pages after this catalog is adopted.
         // Prepare it from the same validated fold, before reconstructing the detached state.
-        let prepare_catalog = |catalog: Option<&crate::index_log::MetaItem>| {
+        let prepare_catalog = |catalog: Option<&crate::index_log::MetaItem>,
+                               offsets: &std::collections::BTreeMap<u64, u64>| {
             let slabs = catalog.map(|meta| meta.slabs.as_slice()).unwrap_or(&[]);
-            self.block_store.adopt_shard_slabs(request.shard_id, slabs).map(|_| ()).map_err(|error| {
+            self.block_store.adopt_shard_slabs_with_index_cuts(request.shard_id, slabs, offsets).map(|_| ()).map_err(|error| {
                 Status::error("slab_catalog_refused", format!(
                     "shard {} cannot adopt the slabs its meta lists: {error}", request.shard_id,
                 ))
@@ -1386,7 +1445,7 @@ impl TemporalEngine {
             self.wal_store
                 .seed_undumped_from_sequence(request.shard_id, replay_watermark);
         }
-        let restore_result = restore_result.and_then(|_| replay_tail());
+        let restore_result = restore_result.and_then(|_| replay_tail(cut));
         if let Err(status) = restore_result {
             // ReplayWal returns DataLoss on a WAL hole and aborts Load. Unwind the
             // partially-loaded shard and refuse the load rather than serve truncated
@@ -2341,6 +2400,26 @@ impl TemporalEngine {
                         return true;
                     }
                     shard.record_retry_token(&item.object_key, token, receipt).is_ok()
+                }
+                // One write of a sample's tail, or the clear that says a whole write, a replacement
+                // or a trim took the tail. State no block backs: it lives in the index image, which is
+                // older than the record when the record is only in the log, and it is applied in log
+                // order. A write carries the number of writes the tail held before it, so a record the
+                // image already holds changes nothing when it is replayed again. A key that holds no
+                // series remembers no tail. A value that is not one item in its one spelling is refused,
+                // and a refused item fails the load.
+                "sample_tail" => {
+                    let Some(Ok(tail_item)) = item.value.as_deref().map(super::sample_tail::TailItem::decode) else {
+                        return false;
+                    };
+                    let live = shard.features().get(&item.object_key[..]).is_some_and(|series| series.len() > 0);
+                    if !live {
+                        shard.forget_sample_tails(&item.object_key);
+                        return true;
+                    }
+                    let applied = shard.sample_tails_for_write(&item.object_key).apply_item(&tail_item);
+                    shard.drop_empty_sample_tails(&item.object_key);
+                    applied.is_ok()
                 }
                 "string" => {
                     let Some(address) = item.resolved_address() else {
@@ -3361,7 +3440,112 @@ impl TemporalEngine {
         max_values: usize,
         max_bytes: u64,
     ) -> (usize, bool) {
-        let mut in_piece = self.shards.with_state(shard_id, |state| {
+        self.move_piece_after_selection(
+            shard_id, first_sequence, last_sequence, max_values, max_bytes, || {},
+        )
+    }
+
+    /// Periodic relocation walks filed rows in bounded windows. The owner
+    /// holds only the position between calls. No state guard spans block I/O.
+    pub(crate) fn scan_wal_piece_strings(
+        &self,
+        shard_id: ShardId,
+        first: u64,
+        last: u64,
+        limit: usize,
+        max_bytes: u64,
+    ) -> (usize, usize, bool, Status) {
+        if limit == 0 || max_bytes == 0 { return (0, 0, false, Status::ok()) }
+        let Some(owner) = self.shards.handle(shard_id) else {
+            return (0, 0, false, Status::error("shard_not_loaded", "piece scan lost its shard"));
+        };
+        let Some(mut scan) = owner.try_piece_scan() else {
+            return (0, 0, false, Status::ok());
+        };
+        let Some((window, start, end)) = owner.with_read(|state| {
+            let shard = state?;
+            if scan.piece != Some((first, last)) {
+                scan.piece = Some((first, last));
+                scan.after = None;
+                scan.end = shard.strings().piece_end();
+            }
+            let (start, end) = shard.routing_range();
+            Some((shard.strings().piece_window(scan.after.as_ref(), limit), start, end))
+        }) else {
+            return (0, 0, false, Status::error("shard_not_loaded", "piece scan lost its owner"));
+        };
+        let examined = window.len();
+        let candidates: Vec<_> = window.into_iter().map(|(filed, key, address)| {
+            let id = super::stable_block_object_id(shard_id, "string", &key);
+            ((filed, key), address, id)
+        }).collect();
+        let mut after = None;
+        let mut complete = examined < limit;
+        let mut addresses = Vec::new();
+        let mut bytes = 0_u64;
+        let current = owner.with_read(|state| {
+            let Some(shard) = state else { return false };
+            if shard.routing_range() != (start, end) { return false; }
+            for (position, address, id) in candidates {
+                if scan.end.as_ref().is_none_or(|upper| &position > upper) {
+                    complete = true;
+                    break;
+                }
+                if bytes >= max_bytes {
+                    complete = false;
+                    break;
+                }
+                let key = &position.1;
+                if crate::wal_record::is_wal_resident(address.block_slab_id())
+                    && shard.wal_resident_blocks.get(&id)
+                        .is_some_and(|placement| (first..=last).contains(&placement.sequence))
+                    && shard.string_address(key).as_ref() == Some(&address)
+                {
+                    bytes = bytes.saturating_add(address.length());
+                    addresses.push((key.clone(), address, id));
+                }
+                if Some(&position) == scan.end.as_ref() { complete = true; }
+                after = Some(position);
+            }
+            true
+        });
+        if !current {
+            *scan = Default::default();
+            return (0, examined, false, Status::error("piece_owner_changed", "piece scan lost its route"));
+        }
+        let expected = addresses.clone();
+        let moved = self.materialize_captured_strings(shard_id, ResidentStringCapture {
+            handle: owner.clone(), addresses, start, end,
+        }, |_| {});
+        if moved < expected.len() {
+            let pending = owner.with_read(|state| state.is_none_or(|shard| {
+                expected.iter().any(|(key, address, id)| {
+                    shard.string_address(key).as_ref() == Some(address)
+                        && shard.wal_resident_blocks.get(id)
+                            .is_some_and(|placement| (first..=last).contains(&placement.sequence))
+                })
+            }));
+            if pending {
+                return (moved, examined, false, Status::error(
+                    "wal_piece_copy_incomplete", "a selected source still needs its copy",
+                ));
+            }
+        }
+        if complete { *scan = Default::default(); } else { scan.after = after; }
+        (moved, examined, complete, Status::ok())
+    }
+
+    pub(crate) fn move_piece_after_selection(
+        &self,
+        shard_id: ShardId,
+        first_sequence: u64,
+        last_sequence: u64,
+        max_values: usize,
+        max_bytes: u64,
+        after_selection: impl FnOnce(),
+    ) -> (usize, bool) {
+        let Some(owner) = self.shards.handle(shard_id) else { return (0, true) };
+        let mut in_piece = owner.with_read(|state| {
             state
                 .map(|shard| {
                     shard
@@ -3376,19 +3560,29 @@ impl TemporalEngine {
         if in_piece.is_empty() {
             return (0, true);
         }
+        if max_values == 0 || max_bytes == 0 {
+            return (0, false);
+        }
+        // Only the oldest prefix needs byte marks. Order ties by the folded key.
+        let total = in_piece.len();
+        if max_values < total {
+            in_piece.select_nth_unstable(max_values);
+            in_piece.truncate(max_values);
+        }
         in_piece.sort_unstable();
         let ranges: Vec<(u64, u64)> = in_piece.iter().map(|(sequence, _)| (*sequence, *sequence)).collect();
         let sizes = self.write_ahead_log_store().registered_in_ranges(shard_id, &ranges);
-        let mut selected = std::collections::BTreeSet::new();
+        let mut selected = std::collections::BTreeMap::new();
         let mut bytes = 0_u64;
-        for ((_, key), (_, size)) in in_piece.iter().zip(&sizes) {
+        for ((sequence, key), (_, size)) in in_piece.iter().zip(&sizes) {
             if selected.len() >= max_values || bytes >= max_bytes {
                 break;
             }
-            selected.insert(*key);
+            selected.insert(*key, *sequence);
             bytes = bytes.saturating_add(*size);
         }
-        let complete = selected.len() == in_piece.len();
+        let complete = selected.len() == total;
+        after_selection();
         // Planted: retire the registrations WITHOUT re-pointing the served addresses, so the log
         // floor passes a piece the index still reads from. A reopen after the piece is dropped must
         // then lose keys.
@@ -3396,7 +3590,7 @@ impl TemporalEngine {
         if std::env::var_os("TS_PLANT_RELOCATION_SKIPS_REPOINT").is_some() {
             let moved = self.shards.with_state_mut(shard_id, |state| {
                 let Some(shard) = state else { return 0 };
-                for key in &selected {
+                for key in selected.keys() {
                     shard.wal_resident_blocks.remove(key);
                     super::block_in_wal::deregister(&self.block_store, shard_id, *key, None);
                 }
@@ -3404,11 +3598,27 @@ impl TemporalEngine {
             });
             return (moved, complete);
         }
-        let moved = self.materialize_resident_blocks_with_before_publish(
-            shard_id,
-            |object_id| selected.contains(&object_id),
-            |_| {},
-        );
+        let Some(mut capture) = self.capture_resident_string_blocks(
+            shard_id, |id| selected.contains_key(&id),
+        ) else { return (0, false) };
+        if !owner.same_incarnation(&capture.handle) {
+            return (0, false);
+        }
+        // A later write can reuse the object ID between selection and capture.
+        // Validate the source record before copying. Publication also compares
+        // the address under the original owner's write lock.
+        let current = owner.with_read(|state| {
+            let Some(shard) = state else { return false };
+            capture.addresses.retain(|(_, _, id)| {
+                shard.wal_resident_blocks.get(id)
+                    .is_some_and(|block| selected.get(id) == Some(&block.sequence))
+            });
+            true
+        });
+        if !current {
+            return (0, false);
+        }
+        let moved = self.materialize_captured_strings(shard_id, capture, |_| {});
         (moved, complete)
     }
 
@@ -3426,16 +3636,24 @@ impl TemporalEngine {
         shard_id: ShardId,
         scope: Option<&std::collections::BTreeSet<u32>>,
         wanted: impl Fn(u64) -> bool,
-        mut before_publish: impl FnMut(&str),
+        before_publish: impl FnMut(&str),
     ) -> usize {
-        // The range is read under the same guard as the addresses, so a block is read and
-        // rewritten under the bucket the shard is actually loaded on.
-        let Some(ResidentStringCapture {
-            handle, addresses, start: start_routing_bucket, end: end_routing_bucket,
-        }) = self.capture_selected_resident_string_blocks(shard_id, scope, wanted)
+        let Some(capture) = self.capture_selected_resident_string_blocks(shard_id, scope, wanted)
         else {
             return 0;
         };
+        self.materialize_captured_strings(shard_id, capture, before_publish)
+    }
+
+    fn materialize_captured_strings(
+        &self,
+        shard_id: ShardId,
+        capture: ResidentStringCapture,
+        mut before_publish: impl FnMut(&str),
+    ) -> usize {
+        let ResidentStringCapture {
+            handle, addresses, start: start_routing_bucket, end: end_routing_bucket,
+        } = capture;
         let mut moved = 0usize;
         for (key, address, object_id) in addresses {
             let routing_bucket = super::hashing::block_routing_bucket(
@@ -3806,7 +4024,7 @@ impl TemporalEngine {
         let mut replayed_through = watermark;
         let mut wal_resident_updates = HashMap::<u64, crate::engine::state::WalResidentBlock>::new();
         let mut replayed_any = false;
-        let mut materialized_commands = false;
+        let mut materialized_replay_blocks = false;
 
         // The log is read in BOUNDED WINDOWS rather than all at once. An unbounded scan decoded
         // every un-replayed record -- each carrying its staged block -- into one vector before
@@ -4018,10 +4236,35 @@ impl TemporalEngine {
                                 .with(|skipped| skipped.set(skipped.get() + 1));
                             continue;
                         }
-                        let selected = item.resolved_address()
-                            .and_then(|address| bindings.get(&(item.object_id, super::live_block_key(&address))))
-                            .map(|index| std::slice::from_ref(&record.staged_blocks[*index]))
+                        let address = item.resolved_address();
+                        let bound_block = address.as_ref()
+                            .and_then(|address| bindings.get(&(item.object_id, super::live_block_key(address))))
+                            .map(|index| &record.staged_blocks[*index]);
+                        let selected = bound_block.map(std::slice::from_ref)
                             .unwrap_or(&record.staged_blocks);
+                        let remapped = match (address, bound_block) {
+                            (Some(address), Some(block))
+                                if item.kind == "string"
+                                    && !crate::wal_record::is_wal_resident(address.block_slab_id())
+                                    && !self.block_store.read(&address)
+                                        .is_ok_and(|bytes| bytes.as_slice() == block.bytes.as_slice()) =>
+                            {
+                                // A later replayed command can reuse a missing physical address.
+                                // Install the carried value at an address owned by this replay.
+                                let replacement = self.block_store.append_block_of_object_for_shard(
+                                    shard_id, &block.bytes, Some(item.object_id), Some(item.routing_bucket), 0,
+                                ).map_err(|err| Status::error(
+                                    "wal_replay_materialization_failed",
+                                    format!("could not restore carried string at sequence {}: {err}", record.sequence),
+                                ))?;
+                                materialized_replay_blocks = true;
+                                let mut remapped = item.clone();
+                                remapped.address = Some(replacement);
+                                Some(remapped)
+                            }
+                            _ => None,
+                        };
+                        let item = remapped.as_ref().unwrap_or(item);
                         if !self.apply_outcome_item(shard_id, item, selected) {
                             // Say which precondition was unmet. `apply_outcome_item` answers with a
                             // bool from eighteen different places, so the caller was reporting that
@@ -4156,7 +4399,7 @@ impl TemporalEngine {
                         format!("WAL replay command at sequence {} failed", record.sequence),
                     ));
                 }
-                materialized_commands = true;
+                materialized_replay_blocks = true;
                 self.shards.with_state_mut(shard_id, |state| {
                     let shard = state.ok_or_else(|| Status::error(
                         "shard_not_loaded", "replaying shard disappeared before debt publication"))?;
@@ -4220,8 +4463,8 @@ impl TemporalEngine {
                 hook(self, shard_id);
             }
             // Physical appends can defer their data barrier. Complete it before
-            // publishing an image whose frontier skips these command-only records.
-            if materialized_commands {
+            // publishing an image whose frontier skips the records they came from.
+            if materialized_replay_blocks {
                 self.block_store.sync_durable().map_err(|err| Status::error(
                     "wal_replay_materialization_failed",
                     format!("could not commit materialized replay blocks: {err}"),
@@ -4364,6 +4607,16 @@ impl TemporalEngine {
     }
 
     pub fn reload_shard_with(&self, request: LoadShardRequest) -> LoadShardResponse {
+        self.reload_shard_with_shared_install(request, || Ok(()), |()| Ok(()), || Ok(()))
+    }
+
+    pub(crate) fn reload_shard_with_shared_install<T>(
+        &self,
+        request: LoadShardRequest,
+        install: impl FnOnce() -> Result<T, Status>,
+        replay_tail: impl FnOnce(T) -> Result<(), Status>,
+        validate_loaded: impl FnOnce() -> Result<(), Status>,
+    ) -> LoadShardResponse {
         let slot = self.pass_slot(request.shard_id);
         let _lifecycle = slot.lock().expect("compaction pass lock poisoned");
         let existing = self
@@ -4373,7 +4626,8 @@ impl TemporalEngine {
             .get(&request.shard_id)
             .cloned();
         let Some(existing) = existing else {
-            return self.load_shard_with_shared_tail_reserved(request, || Ok(()));
+            self.wal_store.mark_block_retention_floor_unknown(request.shard_id);
+            return self.load_shard_with_shared_tail_reserved(request, install, replay_tail);
         };
         if request.load_version < existing.load_version {
             return LoadShardResponse {
@@ -4391,6 +4645,9 @@ impl TemporalEngine {
                 status: Status::error("shard_not_found", "shard owner is not loaded"),
             };
         };
+        if let Err(status) = validate_loaded() {
+            return LoadShardResponse { status };
+        }
         let range_changed = (request.start_routing_bucket, request.end_routing_bucket)
             != (existing.start_routing_bucket, existing.end_routing_bucket);
         let replacement = ShardInfo {
@@ -4411,22 +4668,25 @@ impl TemporalEngine {
             // Metadata reload cannot certify a recovery that has not completed.
             recovering: existing.recovering,
         };
-        // No refresh mutex is taken here. The owner write fences old refresh
-        // publication while metadata and its cache incarnation change together.
-        let displaced = self.shards.with_handle_state_mut(&owner, |state| {
-            state.map(|shard| {
-                if range_changed {
-                    // Metadata reload does not re-file the prior image's physical owners.
+        let replace_metadata = || {
+            let mut infos = self.infos.write().expect("info lock poisoned");
+            let scrape_cache = self.detach_scrape_bucket_summaries(&owner);
+            let previous = infos.insert(request.shard_id, replacement);
+            (previous, scrape_cache)
+        };
+        let displaced = if range_changed {
+            // Fence the old physical ownership before publishing a different range.
+            self.shards.with_handle_state_mut(&owner, |state| {
+                state.map(|shard| {
                     shard.source_owner_range = None;
-                }
-                let previous = self
-                    .infos
-                    .write()
-                    .expect("info lock poisoned")
-                    .insert(request.shard_id, replacement);
-                (previous, self.detach_scrape_bucket_summaries(&owner))
+                    replace_metadata()
+                })
             })
-        });
+        } else {
+            // The lifecycle slot pins the owner, and the unchanged range leaves its
+            // physical filing and authority intact. Invalidate any parked scrape.
+            Some(replace_metadata())
+        };
         if displaced.is_none() {
             return LoadShardResponse {
                 status: Status::error("shard_not_found", "shard owner was retired"),
@@ -4470,9 +4730,10 @@ impl TemporalEngine {
     pub(crate) fn test_publish_recovering_shard(&self, shard_id: ShardId) -> u64 {
         let slot = self.pass_slot(shard_id);
         let _lifecycle = slot.lock().expect("compaction pass lock poisoned");
-        let prepare_catalog = |catalog: Option<&crate::index_log::MetaItem>| {
+        let prepare_catalog = |catalog: Option<&crate::index_log::MetaItem>,
+                               offsets: &std::collections::BTreeMap<u64, u64>| {
             let slabs = catalog.map(|meta| meta.slabs.as_slice()).unwrap_or(&[]);
-            self.block_store.adopt_shard_slabs(shard_id, slabs).map(|_| ()).map_err(|error| {
+            self.block_store.adopt_shard_slabs_with_index_cuts(shard_id, slabs, offsets).map(|_| ()).map_err(|error| {
                 Status::error("slab_catalog_refused", format!(
                     "shard {shard_id} cannot adopt the slabs its meta lists: {error}",
                 ))

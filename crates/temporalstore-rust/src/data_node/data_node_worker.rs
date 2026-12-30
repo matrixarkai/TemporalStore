@@ -6,12 +6,18 @@
 use super::*;
 use std::sync::Arc;
 
-pub(super) fn worker_loop(inner: Arc<DataNodeRuntimeInner>) {
+pub(super) fn worker_loop(inner: Arc<DataNodeRuntimeInner>, worker_index: usize, worker_threads: usize) {
+    let pinned = runtime_queue_worker_pinning_enabled();
     loop {
         let task = {
             let mut queue = inner.queue.lock().expect("runtime queue lock poisoned");
             loop {
-                if let Some(task) = queue.pop_ready() {
+                let popped = if pinned {
+                    queue.pop_ready_for_worker(worker_index, worker_threads)
+                } else {
+                    queue.pop_ready()
+                };
+                if let Some(task) = popped {
                     break task;
                 }
                 queue = inner
@@ -69,6 +75,7 @@ pub(super) fn worker_loop(inner: Arc<DataNodeRuntimeInner>) {
                 .lock()
                 .expect("data node jobs lock poisoned");
             jobs.insert(task.job_id, finished);
+            inner.job_signal.notify_all();
             // A finished status carries its whole output, and a dump output carries the
             // serialized index: 2.4 MB for 20k records, 7.3 MB for 60k, growing with the
             // store. Nothing removed these, so every dump a node ever ran stayed resident.
@@ -186,10 +193,12 @@ pub(super) fn execute_task(inner: &DataNodeRuntimeInner, task: &QueuedTask) -> D
                 inner
                     .engine
                     .storage_lifecycle_plan(StorageLifecycleRequest {
-                        item_amplification_full_dump_ppm: 0,
+                        item_amplification_full_dump_ppm:
+                            super::DataNodeRuntime::item_amplification_full_dump_ppm_override(),
                         shard_id: request.shard_id,
                         selected_dump_buckets: Vec::new(),
                         max_dump_buckets_per_round: 0,
+                max_dump_objects_per_round: 0,
                         min_undumped_wal_records: 0,
                         min_undumped_wal_bytes: 0,
                         purge_delayed_destroy: false,
@@ -208,22 +217,23 @@ pub(super) fn execute_task(inner: &DataNodeRuntimeInner, task: &QueuedTask) -> D
             } else {
                 request.selected_routing_buckets.clone()
             };
+            // `_and_clear` (not the plain capture) so an operator-triggered dump clears the
+            // dumped buckets' dirty state and advances the recorded WAL/index-log frontier the
+            // same way an ordinary periodic dump does -- the plain capture used here before left
+            // every dump through this RPC uncounted by every later reclaim/recovery decision
+            // that frontier answers. That family always answers with an empty `index_bytes`
+            // outside bulk-ingest mode, so the response's index-size field now comes from one
+            // plain export instead of being read off the manifest for free; this does serialize
+            // the whole index a second time, same as before the manifest was reused for it.
             let bucket_dump_manifest = inner
                 .engine
-                .create_bucket_dump_manifest(request.shard_id, selected_buckets)
+                .create_bucket_dump_manifest_and_clear(request.shard_id, selected_buckets, true)
                 .ok();
-            // The manifest already carries the serialized index, and the response only wants
-            // its length. Exporting the index a second time just to measure it serialized the
-            // whole thing twice per dump - 403 KB per 4k records here, and it grows with the
-            // store. Fall back to the export only when there is no manifest to measure.
-            let index_bytes = match bucket_dump_manifest.as_ref() {
-                Some(manifest) => manifest.index_bytes.len(),
-                None => inner
-                    .engine
-                    .export_index_bytes(request.shard_id)
-                    .map(|bytes| bytes.len())
-                    .unwrap_or_default(),
-            };
+            let index_bytes = inner
+                .engine
+                .export_index_bytes(request.shard_id)
+                .map(|bytes| bytes.len())
+                .unwrap_or_default();
             inner
                 .stats
                 .lock()
