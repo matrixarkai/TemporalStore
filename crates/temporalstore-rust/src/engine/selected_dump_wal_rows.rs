@@ -19,6 +19,8 @@ pub(super) struct SelectedWalRows {
     // This fragment is reachable only by the existing frame-binding verifier below.
     rows: ShardState,
     entries: Vec<LiveBlockEntry>,
+    // Every retained address and placement belongs to the single-string listing.
+    only_listed_strings: bool,
 }
 
 pub(super) struct PreparedSelectedDumpWal {
@@ -50,6 +52,19 @@ impl SelectedWalRows {
         &mut self,
         records: &[crate::index_log::BucketDump<K>],
     ) -> Result<(), SelectedWalRowsUnavailable> {
+        if self.only_listed_strings && !records.is_empty() && records.len() == self.entries.len()
+            && records.iter().zip(&self.entries).all(|(record, listed)| {
+                let [item] = record.items.as_slice() else { return false; };
+                listed.filed_bucket() == Some(record.routing_bucket)
+                    && item.model_id == "string" && item.object_key == listed.object_key
+                    && item.entry.as_ref().is_some_and(|entry| {
+                        entry.block_slab_id() == super::super::HOT_BLOCK_SLAB_ID
+                            && live_block_key(entry) == live_block_key(&listed.address)
+                    })
+            })
+        {
+            return Ok(());
+        }
         // Every key this call was asked to retain, BEFORE the tier/model filter below --
         // not just the ones that happen to qualify. Comparing the filtered set against this
         // one, rather than against itself, is what lets a non-qualifying item (for example a
@@ -202,17 +217,47 @@ impl SelectedWalRows {
     ) -> Result<(Self, super::super::storage_reporting::BucketSummaryMetadata), SelectedWalRowsUnavailable> {
         let listing = super::super::storage_reporting::try_capture_single_string_live_listing(
             source, selected, &nodes,
-        ).unwrap_or_else(|_| super::super::storage_reporting::capture_live_listing_from_nodes(
-            source, selected, nodes.iter().map(|(bucket, node)| (bucket, node.as_ref())),
-        ));
-        let (entries, metadata) = listing.into_parts();
+        );
+        let single_string_listing = listing.is_ok();
+        let (entries, metadata) = listing.unwrap_or_else(|_| {
+            super::super::storage_reporting::capture_live_listing_from_nodes(
+                source, selected, nodes.iter().map(|(bucket, node)| (bucket, node.as_ref())),
+            )
+        }).into_parts();
         let mut keys: BTreeSet<Arc<str>> = entries.iter().map(|entry| entry.object_key.clone()).collect();
+        let mut listing_covers_strings = single_string_listing && keys.len() == entries.len();
         if let Some(strings) = source.bucket_index.objects.get(&super::super::storage_bucket_internals::StoredModelKind::String) {
+            let mut listed = entries.iter();
             for bucket in selected {
-                let filed = strings.selected_strings(*bucket)
+                let mut filed = strings.selected_strings(*bucket)
                     .ok_or(SelectedWalRowsUnavailable::UnverifiedStringRows)?;
-                keys.extend(filed.map(|(key, _)| key.clone()));
+                if listing_covers_strings {
+                    // In a single-string listing the entries follow the selected nodes.
+                    // Verify the model row before using the listed address for WAL lookup.
+                    listing_covers_strings = match (listed.next(), filed.next()) {
+                        (Some(entry), Some((key, slot))) => {
+                            let matches = entry.filed_bucket() == Some(*bucket)
+                                && &entry.object_key == key
+                                && live_block_key(&entry.address) == live_block_key(&slot.address());
+                            if !matches {
+                                keys.insert(key.clone());
+                            }
+                            matches
+                        }
+                        (None, Some((key, _))) => {
+                            keys.insert(key.clone());
+                            false
+                        }
+                        (_, None) => false,
+                    };
+                }
+                for (key, _) in filed {
+                    keys.insert(key.clone());
+                    listing_covers_strings = false;
+                }
             }
+        } else {
+            listing_covers_strings = false;
         }
         for bucket in selected {
             source.dirty_objects.extend_bucket_keys(*bucket, &mut keys);
@@ -259,6 +304,8 @@ impl SelectedWalRows {
             return Err(SelectedWalRowsUnavailable::CrossBucketReference);
         }
 
+        // A dirty name outside the listing may have added another string slot.
+        let mut only_listed_strings = listing_covers_strings && keys.len() == entries.len();
         let mut placements = BTreeMap::new();
         let mut retain_placement = |key| {
             if let std::collections::btree_map::Entry::Vacant(entry) = placements.entry(key) {
@@ -276,25 +323,31 @@ impl SelectedWalRows {
             super::super::storage_bucket_internals::visit_model_live_blocks(
                 &rows, ModelWalkTally::WholeShardEntries,
                 |_, address| crate::wal_record::is_wal_resident(address.block_slab_id()),
-                |kind, key, field, address| remember(kind.as_str(), key.as_str(),
-                    if kind.as_str() == "feature" { None } else { field }, address),
+                |kind, key, field, address| {
+                    let kind = kind.as_str();
+                    only_listed_strings &= kind == "string";
+                    remember(kind, key.as_str(), if kind == "feature" { None } else { field }, address);
+                },
             );
             // Container page enumeration collapses element names. Preserve the logical
             // selectors separately, using the same canonical names as frame verification.
             for (key, fields) in &rows.bucket_index.hashes {
                 for (field, address) in fields.iter().filter(|(_, address)| crate::wal_record::is_wal_resident(address.block_slab_id())) {
+                    only_listed_strings = false;
                     remember("hash", key, Some(field.as_ref()), address);
                 }
             }
             for (key, members) in &rows.bucket_index.sets {
                 for (member, address) in members.iter().filter(|(_, address)| crate::wal_record::is_wal_resident(address.block_slab_id())) {
                     let name = super::super::execute_on_shard::set_element_name(member);
+                    only_listed_strings = false;
                     remember("set", key, Some(&name), address);
                 }
             }
             for (key, members) in &rows.bucket_index.zsets {
                 for (member, (_, address)) in members.iter().filter(|(_, (_, address))| crate::wal_record::is_wal_resident(address.block_slab_id())) {
                     let name = super::super::execute_on_shard::zset_element_name(member);
+                    only_listed_strings = false;
                     remember("zset", key, Some(&name), address);
                 }
             }
@@ -302,19 +355,21 @@ impl SelectedWalRows {
                 for (sequence, address) in elements.iter().filter(|(_, address)| crate::wal_record::is_wal_resident(address.block_slab_id())) {
                     let sequence = (*sequence as u64).wrapping_sub(i64::MIN as u64);
                     let name = format!("{sequence:016x}");
+                    only_listed_strings = false;
                     remember("list", key, Some(&name), address);
                 }
             }
         }
         for (_, node) in &rows.bucket_index.bucket_map {
             for row in node.tombstone_elements.iter().filter(|row| crate::wal_record::is_wal_resident(row.block.0)) {
+                only_listed_strings = false;
                 let object = stable_block_object_id(shard, row.model_id.as_str(), &row.object_key);
                 retain_placement(block_in_wal::wal_resident_key(object, Some(&row.element_name)));
                 retain_placement(block_in_wal::wal_resident_address_key(object, row.block));
             }
         }
         rows.wal_resident_blocks = placements;
-        Ok((Self { shard, anchor, rows, entries }, metadata))
+        Ok((Self { shard, anchor, rows, entries, only_listed_strings }, metadata))
     }
 
     pub(super) fn prepare(
@@ -410,7 +465,7 @@ mod retained_row_tests {
             address: address(i), dirty: true, deleted: false, log_backed: true,
             filed_routing_bucket: 7, filing_is_known: true,
         }).collect();
-        (SelectedWalRows { shard: 1, anchor: 19, rows, entries }, keys)
+        (SelectedWalRows { shard: 1, anchor: 19, rows, entries, only_listed_strings: false }, keys)
     }
 
     fn record(keys: &[Arc<str>]) -> BucketDump {
@@ -451,6 +506,33 @@ mod retained_row_tests {
                         assert_eq!(selected(actual), selected(&expected));
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn complete_listing_only_skips_restriction_for_matching_hot_records() {
+        for change in 0..3 {
+            let (mut capture, keys) = fragment(true);
+            capture.rows.bucket_index.objects.remove(&StoredModelKind::Feature);
+            capture.only_listed_strings = true;
+            let mut records: Vec<_> = keys.iter().enumerate().map(|(index, key)| {
+                let mut result = record(std::slice::from_ref(key));
+                result.items[0].entry = Some(address(index));
+                result
+            }).collect();
+            match change {
+                1 => { records.pop(); }
+                2 => { records[0].items[0].model_id = "feature".into(); }
+                _ => {}
+            }
+            let result = capture.restrict_to_recorded_strings(&records);
+            if change == 2 {
+                assert_eq!(result, Err(SelectedWalRowsUnavailable::RecordedStringProjection));
+            } else {
+                result.unwrap();
+                assert_eq!(capture.entries.len(), records.len());
+                assert_eq!(capture.rows.bucket_index.objects[&StoredModelKind::String].len(), records.len());
             }
         }
     }
