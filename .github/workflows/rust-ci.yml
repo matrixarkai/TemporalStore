@@ -153,6 +153,36 @@ jobs:
           name: checkpoint-growth-checks
           path: /tmp/checkpoint-growth-checks/
 
+      - name: Manifest-free recovery and conditional write regression checks
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          cases=(
+            engine::persistence::catalog_checkpoint_retirement_tests::manifest_continuation_controls::crash_after_bucket_records_or_wal_tail_recovers_without_manifests
+            engine::persistence::catalog_checkpoint_retirement_tests::manifest_continuation_controls::failed_index_frontier_barrier_rejects_old_adoption_and_restarts
+            engine::persistence::catalog_checkpoint_retirement_tests::manifest_continuation_controls::same_id_replacement_rejects_old_adoption_and_restarts
+            engine::tests::dump_release_scale::a_store_on_the_relative_cadence_serves_what_it_served_before_across_a_restart
+            engine::tests::part2::control_state_coalesced_write_survives_restart_via_wal_replay
+            engine::tests::part2::restarted_engine_refills_tiny_memory_cache_from_persistent_block_cache
+            engine::tests::part4::a_clamped_reclaim_still_serves_what_it_kept_after_a_restart
+            engine::tests::part4::tiny_cache_dump_load_restart_refills_from_disk_block_cache
+            engine::tests::round_walk_scope::a_round_immediately_after_a_restart_sees_every_undumped_bucket
+            engine::tests::expiry_scale::execute_on_shard_guards_every_arm_that_can_hold_a_deadline
+            engine::tests::deadline_source_guards::delegation_scan_requires_a_real_cache_aware_check
+            proxy::memory::write_ack_tests::delete_cleanup_failure_checkpoint_retains_removal
+            engine::tests::a_sequence_query_decodes_each_row_where_it_sits::probe::a_sequence_query_does_not_allocate_per_row
+          )
+          for test in "${cases[@]}"; do
+            extra=()
+            if [[ "$test" == *::probe::* ]]; then extra+=(--ignored); fi
+            log="$RUNNER_TEMP/${test##*::}.log"
+            cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe "$test" \
+              -- --exact --test-threads=1 "${extra[@]}" 2>&1 | tee "$log"
+            grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"
+          done
+
       - name: Mem0 model-free launcher checks
         timeout-minutes: 2
         run: |

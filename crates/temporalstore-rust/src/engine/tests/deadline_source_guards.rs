@@ -217,11 +217,22 @@ impl<'ast> Visit<'ast> for CommandArms<'ast> {
 #[derive(Default)]
 struct Calls {
     names: Vec<String>,
+    dispatches: Vec<String>,
 }
 
 impl<'ast> Visit<'ast> for Calls {
     fn visit_expr_call(&mut self, call: &'ast ExprCall) {
         if let Some(name) = call_name(call) {
+            if name == "execute_on_shard" {
+                if let Some(Expr::Struct(command)) = call.args.last() {
+                    let mut path = command.path.segments.iter().rev();
+                    if let (Some(variant), Some(owner)) = (path.next(), path.next()) {
+                        if owner.ident == "Command" {
+                            self.dispatches.push(variant.ident.to_string());
+                        }
+                    }
+                }
+            }
             self.names.push(name);
         }
         visit::visit_expr_call(self, call);
@@ -237,6 +248,26 @@ fn reaches(
 ) -> bool {
     let mut calls = Calls::default();
     calls.visit_expr(expression);
+    // For recursive dispatch follow only the exact command constructed by the
+    // caller. Walking the entire executor would credit an unrelated arm's check.
+    if !calls.dispatches.is_empty() {
+        if let Some(executor) = functions.get("execute_on_shard") {
+            let mut arms = CommandArms::default();
+            arms.visit_block(&executor.block);
+            for variant in &calls.dispatches {
+                let key = format!("Command::{variant}");
+                if visiting.insert(key.clone()) {
+                    let checked = arms.arms.iter().any(|(names, body)| {
+                        names.contains(variant) && reaches(body, functions, visiting, targets)
+                    });
+                    visiting.remove(&key);
+                    if checked {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
     calls.names.iter().any(|name| {
         if targets.contains(&name.as_str()) {
             return true;
@@ -454,7 +485,14 @@ pub(super) fn assert_command_deadlines(source: &str) {
         }
         // An unreachable fallback is covered only if another real arm dispatches the same
         // variant through a checked helper. Removing that early dispatch must fail this test.
-        if matches!(body, Expr::Macro(value) if value.mac.path.is_ident("unreachable"))
+        let fallback = match body {
+            Expr::Block(block) => match block.block.stmts.as_slice() {
+                [Stmt::Expr(expr, None)] => expr,
+                _ => body,
+            },
+            _ => body,
+        };
+        if matches!(fallback, Expr::Macro(value) if value.mac.path.is_ident("unreachable"))
             && names.iter().all(|name| covered.contains(name))
         {
             continue;
@@ -537,6 +575,13 @@ fn syntax_scan_tells_a_hiding_read_from_one_that_reports_a_mutation() {
 #[test]
 fn delegation_scan_requires_a_real_cache_aware_check() {
     let source = r#"
+        fn execute_on_shard(command: Command) {
+            match command {
+                Command::Checked { .. } => second(),
+                Command::Unchecked { .. } => raw(),
+                Command::Cycle { .. } => execute_on_shard(Command::Cycle {}),
+            }
+        }
         fn first() { second(); }
         fn second() { drop_if_expired(cache, shard_id, shard, key); }
         fn cycle() { cycle(); }
@@ -553,6 +598,9 @@ fn delegation_scan_requires_a_real_cache_aware_check() {
         })
         .collect();
     for (call, expected) in [
+        ("execute_on_shard(Command::Checked {})", true),
+        ("execute_on_shard(Command::Unchecked {})", false),
+        ("execute_on_shard(Command::Cycle {})", false),
         ("first()", true),
         ("missing()", false),
         ("cycle()", false),
