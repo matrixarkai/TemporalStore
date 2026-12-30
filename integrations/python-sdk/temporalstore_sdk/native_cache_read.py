@@ -34,6 +34,32 @@ def _library(path):
         return None
 
 
+@lru_cache(maxsize=4)
+def _routing_bucket_function(path):
+    if not path or not os.path.isabs(path):
+        return None
+    lib = _library(path)
+    function = getattr(lib, "temporalstore_routing_bucket", None)
+    if function is not None:
+        function.argtypes = [c.c_char_p, c.c_size_t]
+        function.restype = c.c_uint32
+    return function
+
+
+def native_routing_path():
+    path = os.environ.get("TEMPORALSTORE_NATIVE_CACHE_READER")
+    return path if _routing_bucket_function(path) is not None else None
+
+
+def routing_bucket(path, key):
+    """Use the optional routing symbol from the configured native bridge."""
+    function = _routing_bucket_function(path)
+    if function is None:
+        return None
+    encoded = key.encode("utf-8")
+    return function(encoded, len(encoded))
+
+
 _NATIVE_READ_WORKERS = ThreadPoolExecutor(max_workers=8, thread_name_prefix="temporalstore-native-read")
 
 
@@ -64,6 +90,8 @@ class NativeCacheRead:
     def __init__(self, lib, target):
         self._lib = lib
         self._target = target.encode()
+        large_window = os.getenv("TEMPORALSTORE_NATIVE_CACHE_READ_LARGE_WINDOW") == "1"
+        self._window = (16 if large_window else 4) << 20
         self._lock = Lock()
         self._handle = None
         self._closed = False
@@ -98,7 +126,7 @@ class NativeCacheRead:
                 if remaining_ms <= 0:
                     return None
                 self._handle = self._lib.native_read_open(
-                    self._target, 4 << 20, 256 << 10, remaining_ms,
+                    self._target, self._window, 256 << 10, remaining_ms,
                 )
                 if not self._handle:
                     return None

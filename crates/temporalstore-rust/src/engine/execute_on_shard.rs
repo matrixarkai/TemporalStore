@@ -264,6 +264,52 @@ fn stage_meta_outcome(
     });
 }
 
+/// FORGETS THE TAILS A WRITE LEFT BEHIND, AND LOGS THAT IT DID.
+///
+/// A tail is a deferred merge into the sample stored at its stamp, so it is meaningful only while
+/// that very sample is the stored one. Any command that stores a sample at a stamp (a whole write, a
+/// replacement) or takes one off the series (a rollup, a removal, a trim by count or by age) ends
+/// the tail of that stamp, in the same record: a tail left over would fold into whatever is stored
+/// there next. `written` names the stamps this command stored a sample at; a tail whose stamp the
+/// series no longer holds at all is gone with its sample, however it left. Each tail forgotten is
+/// one `sample_tail` clear item, so a replay forgets it too. Answers whether anything changed.
+fn settle_sample_tails(
+    shard: &mut ShardState,
+    shard_id: ShardId,
+    key: &str,
+    written: &[u64],
+    start_routing_bucket: u32,
+    end_routing_bucket: u32,
+) -> bool {
+    let Some(tails) = shard.sample_tails(key) else {
+        return false;
+    };
+    let series = shard.features().get(key);
+    let gone: Vec<u64> = tails
+        .stamps()
+        .filter(|stamp| written.contains(stamp) || series.is_none_or(|series| series.get(*stamp).is_none()))
+        .collect();
+    if gone.is_empty() {
+        return false;
+    }
+    for stamp in gone {
+        shard.sample_tails_for_write(key).clear(stamp);
+        stage_meta_outcome(
+            shard_id,
+            // A storage tag, not a name.
+            "sample_tail",
+            key,
+            start_routing_bucket,
+            end_routing_bucket,
+            Some(crate::engine::sample_tail::TailItem::clear(stamp).encode()),
+            None,
+            false,
+        );
+    }
+    shard.drop_empty_sample_tails(key);
+    true
+}
+
 #[cfg(test)]
 thread_local! {
     /// Planted: a replay installs a removed control-state bucket as a no-op, so a manager DEL that
@@ -582,6 +628,7 @@ fn delete_whole_feature_series(
     mutated |= mark_bucket_index_object_deleted(shard, key);
     mutated |= shard.features_mut().remove(key).is_some();
     shard.forget_retry_ring(key);
+    shard.forget_sample_tails(key);
     control_rollup::feature_forget(shard, key);
     mutated
 }
@@ -1473,6 +1520,7 @@ fn replace_feature_range(
     );
     let points = sorted_feature_points(points);
     let mut published: Vec<ElementEntry> = Vec::new();
+    let mut stored_at: Vec<u64> = Vec::new();
     if let Ok(addresses) = append_timestamped_kv_blocks(
         cache,
         block_store,
@@ -1493,6 +1541,7 @@ fn replace_feature_range(
             }
             published.push(address.clone());
             series.set(timestamp_ms, address);
+            stored_at.push(timestamp_ms);
             mutated = true;
         }
     }
@@ -1508,6 +1557,9 @@ fn replace_feature_range(
         Some(&mut vacated),
     );
     file_series_blocks_after_write(shard, shard_id, "feature", key, published, vacated, mutated);
+    // The samples of the range were taken off the series and the new ones stored: every tail among
+    // them goes, and so does one whose sample the trim took.
+    mutated |= settle_sample_tails(shard, shard_id, key, &stored_at, start_routing_bucket, end_routing_bucket);
     mutated
 }
 
@@ -2131,22 +2183,10 @@ pub(crate) fn execute_on_shard(
                     mutated: false,
                 };
             }
-            // ONLY THE SLICE IS COPIED. The whole value used to be copied out of the cache and the
-            // door then copied the range out of that copy.
             CommandResponse::Bytes {
-                value: read_bucket_index_value_shared(
-                    cache,
-                    block_store,
-                    shard_id,
-                    shard,
-                    "string",
-                    &key,
-                    None,
-                )
-                .map(|bytes| {
-                    let (from, to) = crate::redis::normalize_range(start, end, bytes.len());
-                    bytes[from..to].to_vec()
-                }),
+                value: bucket_store::read_bucket_index_string_range(
+                    cache, block_store, shard_id, shard, &key, (start, end),
+                ),
             }
         }
         Command::StringDelete { key } => {
@@ -2494,6 +2534,7 @@ pub(crate) fn execute_on_shard(
             let routing_bucket =
                 block_routing_bucket(&key, start_routing_bucket, end_routing_bucket);
             let mut block_keys = crate::engine::BlockKeys::new();
+            let mut local_slab = None;
             let mut entries: Vec<(String, Vec<u8>)> =
                 Vec::with_capacity(indexed.len() + container.map_or(0, |fields| fields.len()));
             let mut read_field =
@@ -2507,6 +2548,7 @@ pub(crate) fn execute_on_shard(
                         // The element the whole-object door handed back beside this address.
                         BlockIdentity::of(shard_id, "hash", &key, Some(name)),
                         cache_key,
+                        &mut local_slab,
                     ) {
                         entries.push((name.to_string(), value));
                     }
@@ -4100,6 +4142,7 @@ pub(crate) fn execute_on_shard(
                 .or_default();
             let points = sorted_feature_points(points);
             let mut published: Vec<ElementEntry> = Vec::new();
+            let mut stored_at: Vec<u64> = Vec::new();
             // THE ADDRESSES THIS WRITE TOOK A POINT OFF: replaced points here, trimmed ones below.
             let mut vacated: Vec<ElementEntry> = Vec::new();
             // feature_append_chunks_and_persists_timestamped_kv_blocks: append each
@@ -4127,6 +4170,7 @@ pub(crate) fn execute_on_shard(
                     }
                     series.set(timestamp_ms, address.clone());
                     published.push(address);
+                    stored_at.push(timestamp_ms);
                     mutated = true;
                 }
             }
@@ -4147,6 +4191,10 @@ pub(crate) fn execute_on_shard(
             // (and 4.07 MB for one point on a 3,200-point series before a pure append stopped it).
             file_series_blocks_after_write(
                 shard, shard_id, "feature", &key, published, vacated, mutated,
+            );
+            // A sample stored over, or trimmed off, takes its tail with it.
+            mutated |= settle_sample_tails(
+                shard, shard_id, &key, &stored_at, start_routing_bucket, end_routing_bucket,
             );
             if let Some(ttl_ms) = ttl_ms {
                 if shard.features().get(&key[..]).is_some_and(|series| series.len() > 0) {
@@ -4208,12 +4256,14 @@ pub(crate) fn execute_on_shard(
             // timestamp -- an ordinary upsert of it. See `cell_merge_append` for where a violation
             // is refused (validation) and why this plan cannot fail here for a validated command.
             let mut merge_receipt = None;
+            let mut tail_ops: Vec<crate::engine::cell_merge_append::TailWriteOp> = Vec::new();
             let points = if policy == FeatureWritePolicy::MergeReduce {
                 match crate::engine::cell_merge_append::plan_cell_merge(
                     cache,
                     block_store,
                     shard_id,
                     shard.features().get(&key[..]),
+                    shard.sample_tails(&key),
                     &key,
                     routing_bucket,
                     &points,
@@ -4221,10 +4271,11 @@ pub(crate) fn execute_on_shard(
                 ) {
                     Ok(plan) => {
                         merge_receipt = Some((
-                            plan.points.len() as u64,
+                            (plan.points.len() + plan.tail_writes.len()) as u64,
                             plan.cells_created,
                             plan.cells_merged,
                         ));
+                        tail_ops = plan.tail_writes;
                         plan.points
                     }
                     Err(_) => {
@@ -4264,6 +4315,8 @@ pub(crate) fn execute_on_shard(
             // Whether THIS command wrote a point. `mutated` can already be set by the expiry
             // above, so it cannot say.
             let mut appended = false;
+            // The stamps this command wrote a whole sample at.
+            let mut written: Vec<u64> = Vec::new();
             // Process points in REQUEST order, NOT pre-collapsed by timestamp. feature ADD
             // FIRST policy walks the point list in order and
             // skips any ts already present, so for an in-batch duplicate timestamp the FIRST
@@ -4305,6 +4358,7 @@ pub(crate) fn execute_on_shard(
                         }
                         series.set(timestamp_ms, address.clone());
                         published.push(address);
+                        written.push(timestamp_ms);
                         mutated = true;
                         appended = true;
                     }
@@ -4325,6 +4379,51 @@ pub(crate) fn execute_on_shard(
             file_series_blocks_after_write(
                 shard, shard_id, "feature", &key, published, vacated, mutated,
             );
+            // THE TAILS, after the series is done with, for the same reason as the token below.
+            //
+            // A request point that rode as a tail write is appended to its stamp's tail and logged as
+            // one `sample_tail` item: the stamp, the cells exactly as the request carried them and the
+            // number of writes the tail held before, so a replay of a record the image already holds
+            // changes nothing. A sample this command wrote whole folded its tail into itself, so its
+            // tail is forgotten, and the item that says so is a clear. A tail whose sample the series
+            // no longer holds (the append's own trim took it) goes the same way.
+            let mut tails_changed = false;
+            if shard.features().get(&key[..]).is_some_and(|series| series.len() > 0) {
+                for op in tail_ops {
+                    if shard.features().get(&key[..]).and_then(|series| series.get(op.stamp)).is_none() {
+                        continue;
+                    }
+                    let at = shard.sample_tails(&key).and_then(|tails| tails.tail(op.stamp)).map_or(0, |tail| tail.write_count());
+                    let tail = shard
+                        .sample_tails_for_write(&key)
+                        .tail_or_start(op.stamp, op.write.base_cells)
+                        .expect("the plan found a free slot for this stamp");
+                    if !tail.has_memo() {
+                        if let Some(memo) = op.memo {
+                            tail.install_memo(memo);
+                        }
+                    }
+                    tail.push(&op.write);
+                    stage_meta_outcome(
+                        shard_id,
+                        // A storage tag, not a name.
+                        "sample_tail",
+                        &key,
+                        start_routing_bucket,
+                        end_routing_bucket,
+                        Some(op.write.item(op.stamp, at).encode()),
+                        None,
+                        false,
+                    );
+                    tails_changed = true;
+                }
+                tails_changed |=
+                    settle_sample_tails(shard, shard_id, &key, &written, start_routing_bucket, end_routing_bucket);
+            }
+            if tails_changed {
+                mutated = true;
+                appended = true;
+            }
             // THE TOKEN IS FILED AFTER THE SERIES IS DONE WITH, because the ring lives in the shard
             // and the series borrows the whole of it until here. It is filed only when this command
             // wrote, and only while the key still holds a series: an append that the trim emptied
@@ -4335,6 +4434,7 @@ pub(crate) fn execute_on_shard(
                 let live = shard.features().get(&key[..]).is_some_and(|series| series.len() > 0);
                 if !live {
                     shard.forget_retry_ring(&key);
+                    shard.forget_sample_tails(&key);
                 } else if appended {
                     let filed = crate::engine::cell_retry_ring::RetryReceipt {
                         samples_written,
@@ -4414,9 +4514,9 @@ pub(crate) fn execute_on_shard(
                             // each point is read out of the block it sits in, so a large single
                             // timestamped value remains readable when it occupies its own block.
                             // The value is copied once, into the point the answer keeps.
-                            let mut reader = crate::engine::packed_blocks::FeatureRangeReader::new();
+                            let mut reader = crate::engine::packed_blocks::FeatureRangeReader::over(shard.sample_tails(&key));
                             series
-                                .range(crate::engine::timestamp_range_bounds(start_ms, end_ms))
+                                .range(crate::engine::feature_query_bounds(start_ms, end_ms))
                                 // Default read bound follows feature_max_size so raising the
                                 // retention cap (long-sequence use) also lifts the read limit.
                                 .take(count.unwrap_or(feature_max_size))
@@ -4473,9 +4573,9 @@ pub(crate) fn execute_on_shard(
                     // copied -- and then dropped. The row is read straight from the cached block's
                     // bytes and the point's value is copied only if every filter holds. The window
                     // is still `limit` points BEFORE the filters, exactly as it was.
-                    let mut reader = crate::engine::packed_blocks::FeatureRangeReader::new();
+                    let mut reader = crate::engine::packed_blocks::FeatureRangeReader::over(shard.sample_tails(&key));
                     series
-                        .range(crate::engine::timestamp_range_bounds(start_ms, end_ms))
+                        .range(crate::engine::feature_query_bounds(start_ms, end_ms))
                         .take(limit)
                         .filter_map(|(timestamp_ms, address)| {
                             reader
@@ -4488,14 +4588,8 @@ pub(crate) fn execute_on_shard(
                                     identity,
                                     routing_bucket,
                                     |value| {
-                                        let row = crate::engine::decode_or_count_sequence_row(
-                                            timestamp_ms,
-                                            value,
-                                        )?;
-                                        filters
-                                            .iter()
-                                            .all(|filter| sequence_filter_matches(&row, filter))
-                                            .then(|| FeaturePoint {
+                                        feature_matches(timestamp_ms, value, &filters)
+    .then(|| FeaturePoint {
                                                 timestamp_ms,
                                                 value: value.to_vec(),
                                             })
@@ -4607,7 +4701,7 @@ pub(crate) fn execute_on_shard(
                 };
                 if stale {
                     // Parse each point in place. An unreadable numeric value contributes zero.
-                    let mut reader = crate::engine::packed_blocks::FeatureRangeReader::new();
+                    let mut reader = crate::engine::packed_blocks::FeatureRangeReader::over(shard.sample_tails(&key));
                     let identity = BlockIdentity::of(shard_id, "feature", &key, None);
                     let routing_bucket = Some(block_routing_bucket(
                         &key,
@@ -4660,7 +4754,7 @@ pub(crate) fn execute_on_shard(
                 };
                 CommandResponse::Aggregate { value }
             } else {
-                let mut reader = crate::engine::packed_blocks::FeatureRangeReader::new();
+                let mut reader = crate::engine::packed_blocks::FeatureRangeReader::over(shard.sample_tails(&key));
                 let count_only = matches!(
                     crate::engine::window_aggregate::AggName::parse(&aggregator),
                     None | Some(
@@ -4741,7 +4835,7 @@ pub(crate) fn execute_on_shard(
             }
             // The same points the name-based aggregate reads, in the same order, each parsed in
             // place and dropped when it is not a number.
-            let mut reader = crate::engine::packed_blocks::FeatureRangeReader::new();
+            let mut reader = crate::engine::packed_blocks::FeatureRangeReader::over(shard.sample_tails(&key));
             let value = shard
                 .features()
                 .get(&key[..])
@@ -4805,6 +4899,7 @@ pub(crate) fn execute_on_shard(
             let points = sorted_feature_points(points);
             let mut published: Vec<ElementEntry> = Vec::new();
             let mut vacated: Vec<ElementEntry> = Vec::new();
+            let mut stored_at: Vec<u64> = Vec::new();
             if let Ok(addresses) = append_timestamped_kv_blocks(
                 cache,
                 block_store,
@@ -4827,6 +4922,7 @@ pub(crate) fn execute_on_shard(
                     }
                     series.set(timestamp_ms, address.clone());
                     published.push(address);
+                    stored_at.push(timestamp_ms);
                     mutated = true;
                 }
             }
@@ -4844,6 +4940,9 @@ pub(crate) fn execute_on_shard(
             mutated |= trimmed;
             file_series_blocks_after_write(
                 shard, shard_id, "feature", &key, published, vacated, mutated,
+            );
+            mutated |= settle_sample_tails(
+                shard, shard_id, &key, &stored_at, start_routing_bucket, end_routing_bucket,
             );
             // A sequence row is a feature point: retire cached feature answers, as the append does.
             CommandResponse::Empty
@@ -4962,6 +5061,7 @@ pub(crate) fn execute_on_shard(
                 block_store,
                 shard_id,
                 shard.features().get(&key[..]),
+                shard.sample_tails(&key),
                 &key,
                 routing_bucket,
                 &spec,
@@ -5027,6 +5127,7 @@ pub(crate) fn execute_on_shard(
                 block_store,
                 shard_id,
                 shard.features().get(&key[..]),
+                shard.sample_tails(&key),
                 &key,
                 routing_bucket,
                 &spec,
@@ -5149,8 +5250,8 @@ pub(crate) fn execute_on_shard(
             op,
             ttl_ms,
         } => {
-            mutated |= drop_if_expired(cache, shard_id, shard, &key);
             let series_key = temporal_aggregate_series_key(&key, &metric, &dimensions, bucket_width_ms);
+            mutated |= drop_if_expired(cache, shard_id, shard, &series_key);
             let bucket_start_ms = timestamp_ms - (timestamp_ms % bucket_width_ms.max(1));
             let existing = shard
                 .control_state()
@@ -5186,9 +5287,28 @@ pub(crate) fn execute_on_shard(
                 bucket_start_ms,
                 resulting,
             );
-            if let Some(ttl_ms) = ttl_ms {
-                let expires_at = resolve_now_ms().saturating_add(ttl_ms);
-                crate::engine::set_expiry(shard, series_key, expires_at);
+            // Expired fields belong to an earlier incarnation. Remove them
+            // at the replicated write time so a clock rollback after restart
+            // cannot make them visible alongside the new value.
+            let now = resolve_now_ms();
+            let (inherited, expired) = aggregate_deadline(shard, &key, now);
+            for sibling in expired {
+                mutated |= drop_if_expired(cache, shard_id, shard, &sibling);
+            }
+            if let Some(ttl_ms) = ttl_ms.filter(|ms| *ms > 0) {
+                let deadline = now.saturating_add(ttl_ms);
+                let mut members: Vec<_> = shard.control_state().keys()
+                    .filter(|name| aggregate_owner(name) == Some(key.as_str()))
+                    .cloned()
+                    .collect();
+                members.sort_unstable();
+                for member in members {
+                    set_expiry(shard, member.to_string(), deadline);
+                }
+            } else if !shard.expires_at_ms().contains_key(series_key.as_str()) {
+                if let Some(deadline) = inherited {
+                    set_expiry(shard, series_key, deadline);
+                }
             }
             CommandResponse::TemporalAggregate {
                 value: resulting,
@@ -5213,7 +5333,11 @@ pub(crate) fn execute_on_shard(
                 .get(series_key.as_str())
                 .filter(|_| !hidden)
                 .map(|series| {
-                    let mut scanned = series.range(start_ms..end_ms);
+                    // C++ Query includes the entire bucket containing the lower
+                    // bound. Stored timestamps are bucket starts, so the exclusive
+                    // upper bound already selects the correct final bucket.
+                    let first_bucket = start_ms - start_ms % bucket_width_ms.max(1);
+                    let mut scanned = series.range(first_bucket..end_ms);
                     let values: Vec<i64> = scanned
                         .by_ref()
                         .take(TEMPORAL_AGGREGATE_MAX_BUCKETS)
@@ -5224,18 +5348,21 @@ pub(crate) fn execute_on_shard(
                 })
                 .unwrap_or_default();
             match temporal_aggregate_fold(op, values.into_iter()) {
-                Some(value) => CommandResponse::TemporalAggregate {
+                Ok(Some(value)) => CommandResponse::TemporalAggregate {
                     value,
                     bucket_start_ms: 0,
                     has_value: true,
                     truncated,
                 },
-                None => CommandResponse::TemporalAggregate {
+                Ok(None) => CommandResponse::TemporalAggregate {
                     value: 0,
                     bucket_start_ms: 0,
                     has_value: false,
                     truncated,
                 },
+                // An empty window has a typed response above. Only overflow
+                // produces Empty, which the single and batch callers reject.
+                Err(_) => CommandResponse::Empty,
             }
         }
         Command::ControlStateIncrement {
@@ -8297,6 +8424,7 @@ pub(super) fn read_list_window(
     routing_bucket: u32,
 ) -> Vec<Option<Vec<u8>>> {
     let mut page_keys = crate::engine::BlockKeys::new();
+    let mut local_slab = None;
     window
         .iter()
         .map(|(seq, address)| {
@@ -8312,6 +8440,7 @@ pub(super) fn read_list_window(
                 address,
                 BlockIdentity::of(shard_id, "list", key, Some(element_name)),
                 cache_key,
+                &mut local_slab,
             )
         })
         .collect()

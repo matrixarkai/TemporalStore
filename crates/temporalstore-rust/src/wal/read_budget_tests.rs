@@ -16,6 +16,12 @@ impl Drop for RollPolicy {
     }
 }
 
+fn seed_sealed(store: &LocalWriteAheadLogStore, shard: ShardId) -> (u64, u64) {
+    let position = seed(store, shard);
+    seed(store, shard);
+    position
+}
+
 fn seed(store: &LocalWriteAheadLogStore, shard: ShardId) -> (u64, u64) {
     let blocks = (0..128).map(|object_id| StagedBlock {
         object_id, element_name: None,
@@ -23,15 +29,6 @@ fn seed(store: &LocalWriteAheadLogStore, shard: ShardId) -> (u64, u64) {
     }).collect();
     let (record, id) = store.append_batch_as_one_record_at(shard, Vec::new(), blocks, false).unwrap();
     (record.sequence, id)
-}
-
-#[cfg(unix)]
-fn seed_sealed(store: &LocalWriteAheadLogStore, shard: ShardId) -> (u64, u64) {
-    let position = seed(store, shard);
-    // Rollover precedes the next append on this shard. The point-read cache
-    // admits only sealed pieces, so the first record needs a successor.
-    seed(store, shard);
-    position
 }
 
 fn load_exact(store: &LocalWriteAheadLogStore, shard: ShardId, position: (u64, u64)) {
@@ -114,7 +111,7 @@ fn busy_peer_or_directory_is_never_waited_on_and_failed_read_releases_resources(
     let root = tempfile::tempdir().unwrap();
     let store = LocalWriteAheadLogStore::new(root.path());
     let first = seed_sealed(&store, 1);
-    let second = seed(&store, 2);
+    let second = seed_sealed(&store, 2);
     load_exact(&store, 1, first);
     let owner = store.shard_writer(1);
     let held = owner.lock_inner_raw();

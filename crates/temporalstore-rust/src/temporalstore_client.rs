@@ -2088,6 +2088,26 @@ impl TemporalStorePipeline {
         });
     }
 
+    /// Queues any command, for the operations with no named method here.
+    ///
+    /// `sync` hands the queue to `batch_execute`, which takes the whole command surface, so the
+    /// named methods above are a convenience and not the limit. Sets, sorted sets, lists,
+    /// features, sequences and control state have no named method on this type and go through
+    /// here, which is what keeps a pipeline able to carry anything a single execute can.
+    pub fn push(&mut self, command: Command) {
+        self.commands.push(command);
+    }
+
+    /// How many commands are queued, for a caller batching up to a bound of its own.
+    pub fn len(&self) -> usize {
+        self.commands.len()
+    }
+
+    /// Whether anything is queued. `sync` on an empty pipeline is a no-op that answers ok.
+    pub fn is_empty(&self) -> bool {
+        self.commands.is_empty()
+    }
+
     pub fn sync(&mut self) -> Result<BatchExecuteResponse, ClientError> {
         if self.commands.is_empty() {
             return Ok(BatchExecuteResponse {

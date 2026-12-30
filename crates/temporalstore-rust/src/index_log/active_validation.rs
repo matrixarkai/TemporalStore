@@ -146,9 +146,9 @@ struct Survivors {
 
 impl Drop for Survivors {
     fn drop(&mut self) {
-        drop(self.file.take());
+        let Some(file) = self.file.take() else { return; };
         if !self.installed {
-            if let Err(error) = storage::remove(&self.path) {
+            if let Err(error) = file.remove_index_piece(&self.path) {
                 self.cleanup_failed.store(true, AtomicOrdering::Release);
                 tracing::warn!(path = %self.path.display(), %error, "Index survivor scratch cleanup failed; further rewrite admission blocked");
             }
@@ -271,6 +271,12 @@ pub(crate) struct ActiveValidationRound {
     permit: RoundPermit,
 }
 
+impl ActiveValidationRound {
+    pub(crate) fn frames_scanned(&self) -> usize {
+        self.physical_frames
+    }
+}
+
 impl Drop for ActiveValidationRound {
     fn drop(&mut self) {
         let mut state = self.authority.active_validation.state.lock().expect("active Index scan poisoned");
@@ -364,6 +370,7 @@ impl LocalIndexLogStore {
         let stream = Arc::clone(&round.permit.0.writer);
         let mut inner = stream.lock().expect("index log lock poisoned");
         inner.check_append_fence()?;
+        inner.shared_root.owner.check(&inner.root)?;
         if let Some(cursor) = &mut round.cursor {
             if cut.wal_through < cursor.cut.wal_through
                 || cut.retain_index_from < cursor.cut.retain_index_from
@@ -435,8 +442,9 @@ impl LocalIndexLogStore {
             inner.validation_source = Arc::downgrade(&location);
             let mut space = BytePermit { used: Arc::clone(&self.streams.active_rewrite_bytes), bytes: 0 };
             if !space.extend(end) { return Ok(PreparedActiveValidation::Step(Step::Busy)); }
+            let owner = inner.shared_root.owner.clone();
             drop(inner);
-            let mut captured = match storage::open_read(&path) {
+            let mut captured = match owner.open_index_source(&path) {
                 Ok(file) => {
                     let held = CapturedPieceIdentity::of(&file.metadata()?)?;
                     identity.permits_append(&held).then_some(file)
@@ -452,7 +460,7 @@ impl LocalIndexLogStore {
                     _ => None,
                 };
                 let Some(sealed) = sealed else { return Ok(PreparedActiveValidation::Step(Step::Stale)); };
-                captured = Some(storage::open_read(&sealed)?);
+                captured = Some(owner.open_index_source(&sealed)?);
             }
             let mut file = captured.expect("captured Index source descriptor");
             let opened = CapturedPieceIdentity::of(&file.metadata()?)?;
@@ -469,7 +477,7 @@ impl LocalIndexLogStore {
                 ticket: None, bytes: 0, durable: false, installed: false, _space: space,
                 cleanup_failed: Arc::clone(&self.streams.active_rewrite_cleanup_failed),
             };
-            survivors.file = Some(storage::create(&survivors.path)?);
+            survivors.file = Some(file.create_survivor(&survivors.path)?);
             round.cursor = Some(Cursor {
                 reader: BufReader::new(file.take(end)), _permit: permit, survivors, path,
                 location, identity, end, captured_end: end, captured_last_sequence, offset: 0,
@@ -496,6 +504,7 @@ impl LocalIndexLogStore {
         let stream = Arc::clone(&round.permit.0.writer);
         let mut inner = stream.lock().expect("index log lock poisoned");
         inner.check_append_fence()?;
+        inner.shared_root.owner.check(&inner.root)?;
         if round.authority.active_validation.cancelled.load(AtomicOrdering::Acquire)
             || limit.wal_through < cursor.cut.wal_through
             || limit.retain_index_from < cursor.cut.retain_index_from
@@ -544,7 +553,7 @@ impl LocalIndexLogStore {
                 return Err(IndexLogError::Corruption("survivor recipient identity changed".into()));
             }
             inner.recovery_epoch = Arc::new(());
-            storage::rename(&cursor.survivors.path, &cursor.path)?;
+            recipient.install_survivor(&cursor.survivors.path, cursor.reader.get_ref().get_ref(), &cursor.path)?;
             cursor.survivors.installed = true;
             let shard = round.authority.shard_id;
             // The live successor, its pending queue, epoch and durability gate
@@ -635,7 +644,15 @@ impl Cursor {
         let span = IndexSegmentSpan { start: first, end, max_applied_wal: INDEX_SEGMENT_UNREFLECTED };
         // Reuse the shipped seal ordering: outgoing file sync before rename and
         // directory sync. This existing selected-writer I/O is not a latency bound.
-        let result = seal_index_log_segment_at(&inner.root, inner.shard_id, &path, span);
+        let sealed = sealed_index_log_path(&inner.root, inner.shard_id, span);
+        let result: Result<(), IndexLogError> = (|| {
+            if self.reader.get_ref().get_ref().seal_served_index_source(&path, &sealed)? {
+                sync_parent_dir(&sealed)?;
+                Ok(())
+            } else {
+                seal_index_log_segment_at(&inner.root, inner.shard_id, &path, span)
+            }
+        })();
         if result.is_ok() { inner.note_validation_seal(&path, visible.len, span); }
         inner.invalidate_active_piece();
         if let Err(error) = result {
@@ -687,6 +704,7 @@ impl Cursor {
             SourceLocation::Sealed { path, span, end } => (path, Some((span, end))),
             _ => return Ok(false),
         };
+        if !self.reader.get_ref().get_ref().belongs_to_current_root(&path) { return Ok(false); }
         let visible = CapturedPieceIdentity::of(&storage::metadata(&path)?)?;
         let held = CapturedPieceIdentity::of(&self.reader.get_ref().get_ref().metadata()?)?;
         if let Some((span, end)) = sealed {

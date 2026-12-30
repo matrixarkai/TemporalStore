@@ -1314,14 +1314,53 @@ class AdapterTest(unittest.TestCase):
         payloads = [b"a" * tensor_bytes, b"b" * tensor_bytes]
         status = pb.Status(ok=True)
         replies = [LoadReply(status, memoryview(payload), True) for payload in payloads]
-        with patch.object(backend, "_iter_responses", side_effect=[
-            iter([(0, {}, replies[0])]), iter([(0, {}, replies[1])]),
-        ]) as reads:
+
+        def iter_for(entries, **_):
+            # The two chunks now dispatch concurrently, so match the reply to
+            # its chunk by content instead of assuming call order.
+            index = 0 if entries[0][0] is keys[0] else 1
+            return iter([(0, {}, replies[index])])
+
+        with patch.object(backend, "_iter_responses", side_effect=iter_for) as reads:
             result = list(backend.load_into(list(zip(keys, targets, strict=True))))
         self.assertEqual(result, [True, True])
         self.assertEqual(outputs, payloads)
         self.assertEqual([len(call.args[0]) for call in reads.call_args_list], [1, 1])
         self.assertTrue(all(call.kwargs["borrowed_load"] for call in reads.call_args_list))
+
+    def test_load_into_overlaps_chunk_round_trips(self):
+        from threading import Barrier
+
+        from lmcache_temporalstore.grpc_kv import TableValueBackend, pb
+
+        backend = TableValueBackend("grpc://example.test", "kvcache", 5, 1, 0)
+        self.addCleanup(backend.close)
+        chunk_count = 4
+        chunk_bytes = 2 * 1024 * 1024
+        keys = [Key(f"chunk-{i}") for i in range(chunk_count)]
+        outputs = [bytearray(chunk_bytes) for _ in range(chunk_count)]
+        # Each item is exactly the direct-gRPC per-chunk byte budget, so
+        # _load_batches puts every item in its own chunk.
+        items = [(key, memoryview(output)) for key, output in zip(keys, outputs, strict=True)]
+        payload_by_key = {key: bytes([index]) * chunk_bytes for index, key in enumerate(keys)}
+        status = pb.Status(ok=True)
+        # A strictly sequential dispatch would never get chunk_count callers
+        # into this barrier at once, so it would time out and fail the test.
+        barrier = Barrier(chunk_count, timeout=5)
+
+        def iter_responses(entries, **_):
+            barrier.wait()
+            key = entries[0][0]
+            response = types.SimpleNamespace(status=status, value=payload_by_key[key])
+            return iter([(0, {}, response)])
+
+        with patch.object(backend, "_iter_responses", side_effect=iter_responses) as reads:
+            result = list(backend.load_into(items))
+
+        self.assertEqual(result, [True] * chunk_count)
+        self.assertEqual(reads.call_count, chunk_count)
+        for output, key in zip(outputs, keys, strict=True):
+            self.assertEqual(bytes(output), payload_by_key[key])
 
     def test_metaserver_selects_distributed_kv_by_default(self):
         config = adapter_module.TemporalStoreL2AdapterConfig

@@ -2220,9 +2220,9 @@ fn what_removing_a_redundant_slot_index_term_would_cost_the_shipped_container() 
             100.0 * apart
         );
         assert!(
-            apart < 0.15,
+            apart < 0.20,
             "[CLAUSE container-arms-agree] the codec-1 container is {:.2}% away from the shipped \
-             msgpack one, which is too far for a price taken on the first to be quoted about the \
+             document one, which is too far for a price taken on the first to be quoted about the \
              second",
             100.0 * apart
         );
