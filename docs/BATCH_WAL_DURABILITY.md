@@ -2,8 +2,7 @@
 
 Normal batch execution uses the same synchronous durability source as single
 execution: the WAL. It still writes the served-index delta, but no longer waits
-for an additional index-log barrier in the default WAL-recovery mode. The
-legacy recovery mode retains its synchronous index-log barrier. Raft application
+for an additional index-log barrier. Raft application
 continues using its existing durability source. Checkpoint/catalog barriers,
 segment sealing and retention fences are unchanged.
 
@@ -20,13 +19,12 @@ temporary data were removed. That is one blocking-path sample, not proof that
 all timeouts or the earlier nine-second add tail share this cause. Timings after
 debugger attachment are not performance results.
 
-Three subprocess recovery scenarios and their child fixture cover:
+Two subprocess recovery scenarios and their child fixture cover:
 
 - Loss of block files, cache, base index and index log after acknowledged mixed
   mutations and packed hash batches, retaining the WAL.
 - Loss of the index log and real post-checkpoint block tails, retaining the
   checkpoint's block prefix and WAL.
-- Legacy recovery with its required index-log barriers retained.
 
 The writer checks actual barrier counters and exits without Rust destructors.
 The parent then removes the deferred state and starts a fresh recovery process.

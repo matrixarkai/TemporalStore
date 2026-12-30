@@ -29,7 +29,6 @@ fn invoke(root: &Path, case: &str, phase: &str) {
         .env("TS_FALLBACK_BATCH_CLAIM_CASE", case)
         .env("TS_FALLBACK_BATCH_CLAIM_PHASE", phase)
         .env("TS_WAL_DATA_ONLY", "0")
-        .env("TS_WAL_LEGACY_RECOVERY", "0")
         .env("MATRIXARK_BULK_INGEST", if case == "bulk" && phase == "write" { "1" } else { "0" })
         .env_remove("RUST_TEST_NOCAPTURE")
         .env_remove("TS_TEST_STORE")
@@ -61,6 +60,16 @@ fn load_request() -> crate::control::LoadShardRequest {
 fn open(root: &Path, indexes: &str) -> TemporalEngine {
     TemporalEngine::with_local_dirs(16 << 20,
         root.join("cache"), root.join("blocks"), root.join(indexes))
+}
+
+fn reopen_wal_only(root: &Path) -> TemporalEngine {
+    // A new block namespace has no physical bindings to recover from the
+    // original Index. The accepted WAL is the only shared storage.
+    let mut engine = open(&root.join("wal-only"), "indexes");
+    engine.wal_store = LocalWriteAheadLogStore::new(root.join("indexes/wals"));
+    let response = engine.load_shard_with(load_request());
+    assert!(response.status.ok, "WAL-only reopen failed: {:?}", response.status);
+    engine
 }
 
 fn peer_key(engine: &TemporalEngine) -> String {
@@ -108,6 +117,85 @@ fn declined_and_invalid_commands_cannot_qualify_fallback_claims() {
     run("declined-async");
 }
 
+#[test]
+fn async_insert_replays_with_data_only_and_command_wal() {
+    let mut stored = vec![0x35; 1024 * 1024];
+    stored[0] = 7;
+    for force_commands in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open(dir.path(), "indexes");
+        assert!(engine.load_shard_with(load_request()).status.ok);
+        assert!(engine.set_config(crate::control::SetConfigRequest {
+            shard_id: 1,
+            config: crate::control::Config { version: 2, async_storage: true, ..Default::default() },
+        }).ok);
+        let unrelated = "unrelated-expiring-string";
+        assert!(engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSetConditional {
+                key: unrelated.into(),
+                value: vec![8],
+                ttl_ms: Some(3_600_000),
+                condition: StringSetCondition::Always,
+                return_old: false,
+                keep_ttl: false,
+            },
+        }).status.ok);
+
+        let insert = |key: &str, value| Command::StringSetConditional {
+            key: key.into(),
+            value,
+            ttl_ms: Some(3_600_000),
+            condition: StringSetCondition::IfNotExists,
+            return_old: false,
+            keep_ttl: false,
+        };
+        let second_key = "fallback-clone-second";
+        let second_value = vec![0x2d; stored.len()];
+        DEFERRED_STRING_WAL_PAYLOADS.with(|count| count.set(0));
+        DEFER_STRING_WAL_FOR_TEST.with(|defer| defer.set(true));
+        let response = FORCE_STRING_COMMAND_WAL.with(|force| {
+            force.set(force_commands);
+            let response = engine.batch_execute(BatchExecuteRequest {
+                shard_id: 1,
+                commands: vec![
+                    insert(KEY, stored.clone()),
+                    insert(second_key, second_value.clone()),
+                    insert(KEY, vec![0x76; stored.len()]),
+                ],
+            });
+            force.set(false);
+            response
+        });
+        DEFER_STRING_WAL_FOR_TEST.with(|defer| defer.set(false));
+        assert!(response.status.ok);
+        assert!(response.responses.iter().all(|item| item.status.ok));
+        assert_eq!(DEFERRED_STRING_WAL_PAYLOADS.with(std::cell::Cell::get), 2);
+        let records = engine.wal_store.scan(1, 0, u64::MAX, u64::MAX).unwrap();
+        let mut commands = 0;
+        for (_, raw) in records {
+            let record = crate::wal::decode_wal_line(&raw).unwrap();
+            if let Some(Command::StringSetConditional {
+                key, value, ttl_ms, condition, ..
+            }) = record.command {
+                if key == KEY || key == second_key {
+                    let expected = if key == KEY { &stored } else { &second_value };
+                    assert_eq!(&value, expected);
+                    assert_eq!(ttl_ms, Some(3_600_000));
+                    assert_eq!(condition, StringSetCondition::IfNotExists);
+                    commands += 1;
+                }
+            }
+        }
+        assert_eq!(commands, 2 * usize::from(force_commands));
+        drop(engine);
+
+        let reopened = reopen_wal_only(dir.path());
+        assert_eq!(read(&reopened, KEY), Some(stored.clone()));
+        assert_eq!(read(&reopened, second_key), Some(second_value));
+    }
+}
+
 fn other_bucket_key(engine: &TemporalEngine) -> String {
     let bucket = engine.routing_bucket_for_key(1, KEY);
     (0..1024).map(|n| format!("other-bucket-{n}"))
@@ -136,14 +224,37 @@ fn qualification_case(root: &Path, case: &str, phase: &str) {
     assert!(!bulk_ingest_mode());
     let declined = case == "declined-async";
     let readonly = case == "readonly-async";
-    let mut engine = open(root, if phase == "reopen" { "wal-only-indexes" } else { "indexes" });
-    if phase == "reopen" {
-        engine.wal_store = LocalWriteAheadLogStore::new(root.join("indexes/wals"));
-    }
-    assert!(engine.load_shard_with(load_request()).status.ok);
+    let mut engine = if phase == "reopen" {
+        reopen_wal_only(root)
+    } else {
+        let mut engine = open(root, "indexes");
+        assert!(engine.load_shard_with(load_request()).status.ok);
+        engine
+    };
     let peer = other_bucket_key(&engine);
     if phase == "reopen" {
-        assert_eq!(if declined { hash_value(&engine) } else { read(&engine, KEY) }, Some(vec![7; 128]));
+        let seed_value = if declined { hash_value(&engine) } else { read(&engine, KEY) };
+        let expected_seed = Some(vec![7; 128]);
+        if !declined && seed_value != expected_seed {
+            let addresses = engine.shards.with_state(1, |state| {
+                let shard = state.expect("reopened shard");
+                (shard.string_address(KEY), shard.string_address(&peer))
+            });
+            let (records, _) = engine.wal_store.scan_decoded(1, 0, u64::MAX, u64::MAX).unwrap();
+            let seed_outcomes: Vec<_> = records.iter().flat_map(|(_, record)| {
+                record.outcomes.iter().filter(|item| item.object_key == KEY).map(move |item| {
+                    let carried = record.staged_blocks.iter()
+                        .find(|block| block.object_id == item.object_id)
+                        .map(|block| (block.bytes.len(), block.bytes.first().copied()));
+                    (record.sequence, item.resolved_address(), carried)
+                })
+            }).collect();
+            panic!(
+                "seed replay mismatch: expected first byte 7, got {:?}; recovered seed and peer addresses: {addresses:?}; seed WAL (sequence, address, carried length and first byte): {seed_outcomes:?}",
+                seed_value.as_ref().and_then(|value| value.first()),
+            );
+        }
+        assert_eq!(seed_value, expected_seed);
         assert_eq!(read(&engine, &peer), (!readonly).then(|| vec![47; 128]));
         return;
     }
@@ -254,9 +365,7 @@ fn fallback_batch_claim_child() {
     if phase == "reopen" {
         assert!(!bulk_ingest_mode());
         // No base or delta image is copied into this directory: only real WAL records can recover it.
-        let mut engine = open(&root, "wal-only-indexes");
-        engine.wal_store = LocalWriteAheadLogStore::new(root.join("indexes/wals"));
-        assert!(engine.load_shard_with(load_request()).status.ok);
+        let engine = reopen_wal_only(&root);
         let peer = peer_key(&engine);
         assert_eq!(read(&engine, KEY), (!failed).then(|| vec![31; 128]));
         assert_eq!(read(&engine, &peer), (!failed).then(|| vec![47; 128]));

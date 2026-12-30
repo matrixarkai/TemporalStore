@@ -71,8 +71,9 @@ fn families() -> Vec<(&'static str, &'static str, Writer)> {
             key: "fam-counter".to_string(), timestamp_ms: 1_000 + r, amount: 1,
         })),
         fam("change-add", "fam-change", |e, r| run(e, "change-add", Command::ControlStateChangeAdd {
+            values: Vec::new(), dont_upgrade: None,
             key: "fam-change".to_string(), timestamp_ms: 1_000 + r, value: format!("c{r}").into_bytes(),
-            precision_ms: None, ttl_ms: None,
+            precision_ms: None, ttl_ms: None, uuid: None,
         })),
     ]
 }

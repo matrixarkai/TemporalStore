@@ -90,7 +90,7 @@ impl BlockStore {
         crate::snapshot_probe::note_store_wide_barrier();
         self.check_legacy_writer_callback()?;
         let owned_writers = self.owned_directory.snapshot()?;
-        self.sync_durable_writers(owned_writers, true)
+        self.sync_durable_writers(owned_writers, true, false)
     }
 
     /// THE BARRIER ONE SHARD'S DUMP NEEDS: that shard's writer and the shared legacy writer, and no
@@ -108,7 +108,41 @@ impl BlockStore {
         }
         self.check_legacy_writer_callback()?;
         let writer = self.owned_directory.existing(shard_id)?;
-        self.sync_durable_writers(writer, true)
+        self.sync_durable_writers(writer, true, false)
+    }
+
+    pub(crate) fn sync_shard_for_index_cut(
+        &self, shard_id: u64,
+    ) -> Result<Option<crate::index_log::DurableSlabCut>, BlockStoreError> {
+        self.check_legacy_writer_callback()?;
+        let root = &self.read_view.root;
+        let mut cut = None;
+        if let Some(writer) = self.owned_directory.existing(shard_id)? {
+            let staged = {
+                let mut locked = self.owned_directory.lock_writer(&writer);
+                let staged = locked.stage_index_cut(root)?;
+                self.confirm_owned_cursor_if_pending(&mut locked)?;
+                staged
+            };
+            match staged {
+                owned_writer::StagedIndexCut::Clean => {}
+                owned_writer::StagedIndexCut::Durable(durable_cut) => cut = Some(durable_cut),
+                owned_writer::StagedIndexCut::Sync(staged) => {
+                    staged.file.sync_data()?;
+                    let mut locked = self.owned_directory.lock_writer(&writer);
+                    cut = locked.finish_index_cut(root, staged)?;
+                    self.confirm_owned_cursor_if_pending(&mut locked)?;
+                }
+            }
+        }
+        self.sync_durable_writers(None, true, false)?;
+        Ok(cut)
+    }
+
+    pub(crate) fn sync_durable_shard_for_dump(&self, shard_id: u64) -> Result<(), BlockStoreError> {
+        self.check_legacy_writer_callback()?;
+        let writer = self.owned_directory.existing(shard_id)?;
+        self.sync_durable_writers(writer, true, true)
     }
 
     /// Commit locally relocated destinations without waiting for unrelated writers.
@@ -145,13 +179,14 @@ impl BlockStore {
         } else {
             None
         };
-        self.sync_durable_writers(writer, false)
+        self.sync_durable_writers(writer, false, false)
     }
 
     fn sync_durable_writers(
         &self,
         writers: impl IntoIterator<Item = Arc<owned_writer::OwnedWriterEntry>>,
         include_legacy: bool,
+        overlap_cursor: bool,
     ) -> Result<(), BlockStoreError> {
         // THE DATA FSYNC RUNS OUTSIDE THE WRITER LOCK. The lock is taken to stage the barrier (the
         // directory sync and truncation it owes, a second handle, the offset written) and again to
@@ -166,11 +201,15 @@ impl BlockStore {
                 self.confirm_owned_cursor_if_pending(&mut locked)?;
                 continue;
             }
-            let staged = self.owned_directory.lock_writer(&writer).stage_sync(&self.read_view.root)?;
-            if let Some(staged) = staged.as_ref() {
+            let mut staged = self.owned_directory.lock_writer(&writer).stage_sync(&self.read_view.root)?;
+            if let Some(staged) = staged.as_mut() {
                 #[cfg(test)]
                 run_during_barrier_fsync();
-                staged.file.sync_data()?;
+                if overlap_cursor {
+                    staged.sync_with_cursor(&self.read_view.root)?;
+                } else {
+                    staged.file.sync_data()?;
+                }
             }
             let mut locked = self.owned_directory.lock_writer(&writer);
             locked.finish_sync(&self.read_view.root, staged)?;
@@ -303,22 +342,15 @@ impl BlockStore {
             // framing count. So the address is built AFTER the append, from what it answered.
             let slab = inner.block_slab_id;
             let record_len = record.bytes.len() as u64;
-            let defer_data_sync = bulk_relaxed_durability() || block_wal_single_barrier();
+            // The per-write data-block sync is deferred to the dump: recovery replays the WAL tail.
             let (id, length) = inner.unlocked(|| {
                 let id = backend.append(slab, &record.bytes)?;
-                if !defer_data_sync {
-                    backend.sync(slab)?;
-                }
                 Ok((id, backend.len(slab)?))
             })?;
             let address = ElementEntry::try_from_parts(slab, id, record_len, Some(block_id), object_id)?;
             inner.write_offset = length;
             upsert_slab_after_append(&mut inner.slabs, slab, length, record.logical_len as u64, block_id);
-            if defer_data_sync {
-                inner.relaxed_dirty = true;
-            } else {
-                inner.persist_slab_manifest_counted()?;
-            }
+            inner.relaxed_dirty = true;
             let compressed = record.compression == BlockRecordCompression::Zstd;
             self.write_accounting.add(1, address.length(), record.logical_len as u64,
                 u64::from(compressed), if compressed { record.logical_len.saturating_sub(record.stored_len) as u64 } else { 0 });
@@ -350,11 +382,8 @@ impl BlockStore {
         //    fsync + rename EVERY record -- barriers 5/6) to sync_durable()/slab-seal. SAFE
         //    even with blocks kept durable: the manifest is slab/GC metadata reconstructed
         //    by reconcile-on-open from the durable block records, never a read dependency.
-        let defer_data_sync = bulk_relaxed_durability() || block_wal_single_barrier();
-        let defer_manifest = defer_data_sync;
         let result = inner.unlocked(|| {
             file.write_all(&record.bytes)?;
-            if !defer_data_sync { file.sync_data()?; }
             Ok(())
         });
         inner.active_append_file = Some(file);
@@ -369,11 +398,7 @@ impl BlockStore {
             record.logical_len as u64,
             block_id,
         );
-        if defer_manifest {
-            inner.relaxed_dirty = true;
-        } else {
-            inner.persist_slab_manifest_counted()?;
-        }
+        inner.relaxed_dirty = true;
         let compressed = record.compression == BlockRecordCompression::Zstd;
         self.write_accounting.add(1, address.length(), record.logical_len as u64,
             u64::from(compressed), if compressed { record.logical_len.saturating_sub(record.stored_len) as u64 } else { 0 });
@@ -473,23 +498,15 @@ impl BlockStore {
         // sync_data for the whole batch). Under the single-barrier default both the data-block
         // fdatasync and the extent-manifest persist are deferred (the manifest is reconciled on
         // open); base-only recovery re-derives every post-dump block by WAL replay, so a
-        // never-fsync'd block is rebuilt, never left dangling. Under the TS_WAL_LEGACY_RECOVERY
-        // escape hatch both barriers stay synchronous on the live path (delta-fold recovery).
-        let defer_data_sync = bulk_relaxed_durability() || block_wal_single_barrier();
-        let defer_manifest = defer_data_sync;
+        // never-fsync'd block is rebuilt, never left dangling.
         if let Some(mut current) = file {
             inner.unlocked(|| {
                 current.flush()?;
-                if !defer_data_sync { current.sync_data()?; }
                 drop(current);
                 Ok(())
             })?;
         }
-        if defer_manifest {
-            inner.relaxed_dirty = true;
-        } else {
-            inner.persist_slab_manifest_counted()?;
-        }
+        inner.relaxed_dirty = true;
         self.write_accounting.add_batch(writes, bytes_written, logical_bytes_written,
             compressed_records_written, compression_bytes_saved);
         Ok(addresses)

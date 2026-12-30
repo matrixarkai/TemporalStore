@@ -9,7 +9,6 @@
 //! appears, so a new runtime toggle cannot silently stop working.
 
 const CACHED: &[&str] = &[
-    "TS_WAL_LEGACY_RECOVERY",
     "TS_WAL_GROUP_WRITE",
     "TS_WAL_GROUP_FLUSH_BYTES",
     "TS_WAL_SEGMENT_BYTES",

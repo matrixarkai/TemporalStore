@@ -46,15 +46,24 @@ fn named_rows<V: Clone>(
 
 impl SelectedWalRows {
     /// Restrict only this private proof input, never the serving index or a full image.
-    pub(super) fn restrict_to_recorded_strings(
+    pub(super) fn restrict_to_recorded_strings<K>(
         &mut self,
-        records: &[crate::index_log::BucketDump],
+        records: &[crate::index_log::BucketDump<K>],
     ) -> Result<(), SelectedWalRowsUnavailable> {
+        // Every key this call was asked to retain, BEFORE the tier/model filter below --
+        // not just the ones that happen to qualify. Comparing the filtered set against this
+        // one, rather than against itself, is what lets a non-qualifying item (for example a
+        // key `push_object_dirty_onto_its_existing_blocks` left dirty on a cold-tier block)
+        // refuse the whole capture instead of being silently absent from both sides.
+        let intended: BTreeSet<Arc<str>> = records.iter().flat_map(|record| record.items.iter())
+            .map(|item| Arc::clone(&item.object_key)).collect();
         let keys: BTreeSet<Arc<str>> = records.iter().flat_map(|record| record.items.iter())
             .filter(|item| item.model_id == "string" && item.entry.as_ref()
                 .is_some_and(|entry| entry.block_slab_id() == super::super::HOT_BLOCK_SLAB_ID))
             .map(|item| Arc::clone(&item.object_key)).collect();
-        if keys.is_empty() { return Err(SelectedWalRowsUnavailable::RecordedStringProjection); }
+        if keys.is_empty() || keys != intended {
+            return Err(SelectedWalRowsUnavailable::RecordedStringProjection);
+        }
         self.entries.retain(|entry| keys.contains(&entry.object_key));
         let captured: BTreeSet<_> = self.entries.iter().map(|entry| Arc::clone(&entry.object_key)).collect();
         if captured != keys { return Err(SelectedWalRowsUnavailable::RecordedStringProjection); }
@@ -67,12 +76,19 @@ impl SelectedWalRows {
             [block_in_wal::wal_resident_key(object, None),
                 block_in_wal::wal_resident_address_key(object, live_block_key(&entry.address))]
         }).collect();
-        // These cloned block maps have no serving observer. Retention accounting below
-        // belongs solely to the default, detached proof fragment.
+        // Keep shared nodes when every block is retained. A changed node detaches
+        // through BucketMap before the proof fragment prunes it.
         let index = &mut self.rows.bucket_index;
         let (buckets, live) = (&mut index.bucket_map, &mut index.block_slab_live);
         let bucket_ids: Vec<_> = buckets.keys().copied().collect();
         for bucket in bucket_ids {
+            if buckets.get(&bucket).is_some_and(|node| {
+                node.block_index.values().all(|block| {
+                    addresses.contains(&(bucket, live_block_key(&block.address)))
+                })
+            }) {
+                continue;
+            }
             let Some(mut node) = buckets.get_mut(&bucket) else { continue; };
             node.block_index.retain(live, super::super::state::StaleCause::Removed,
                 |_, block| addresses.contains(&(bucket, live_block_key(&block.address))));
@@ -124,10 +140,32 @@ impl SelectedWalRows {
             .block_index.values().next().map(|block| block as *const _ as usize)
     }
 
-    pub(super) fn only_retained_strings(&self) -> bool {
-        if self.entries.is_empty() || self.entries.iter().any(|entry| entry.deleted
-            || entry.kind.as_str() != "string"
-            || entry.address.block_slab_id() != super::super::HOT_BLOCK_SLAB_ID)
+    pub(super) fn selected_slab_ids(&self) -> Vec<u64> {
+        self.entries.iter().map(|entry| entry.address.block_slab_id())
+            .collect::<BTreeSet<_>>().into_iter().collect()
+    }
+
+    pub(super) fn supports_retained_string_dump(&self, source: &ShardState) -> bool {
+        if !self.entries.iter().any(|entry| entry.address.block_slab_id() == super::super::HOT_BLOCK_SLAB_ID)
+            || self.entries.iter().any(|entry| {
+                if entry.deleted || entry.kind.as_str() != "string" {
+                    return true;
+                }
+                let slab = entry.address.block_slab_id();
+                if slab == super::super::HOT_BLOCK_SLAB_ID {
+                    return false;
+                }
+                if entry.dirty || crate::wal_record::is_wal_resident(slab) {
+                    return true;
+                }
+                // A clean physical string with a captured placement may still
+                // need retirement. Keep that case on the full path.
+                let id = expected_live_block_object_id(self.shard, entry);
+                source.wal_resident_blocks.contains_key(&block_in_wal::wal_resident_key(id, None))
+                    || source.wal_resident_blocks.contains_key(&block_in_wal::wal_resident_address_key(
+                        id, live_block_key(&entry.address),
+                    ))
+            })
         {
             return false;
         }
@@ -146,7 +184,9 @@ impl SelectedWalRows {
             && node.object_index.iter().all(|object| retained.contains(object))
             && node.block_index.values().all(|block| !block.deleted()
                 && block.model_id().as_str() == "string"
-                && block.address.block_slab_id() == super::super::HOT_BLOCK_SLAB_ID))
+                && (block.address.block_slab_id() == super::super::HOT_BLOCK_SLAB_ID
+                    || (!block.dirty()
+                        && !crate::wal_record::is_wal_resident(block.address.block_slab_id())))))
     }
 
     /// The caller holds the captured serving owner. No frame or file is read here.
@@ -155,9 +195,11 @@ impl SelectedWalRows {
         source: &ShardState,
         selected: &BTreeSet<u32>,
         anchor: u64,
-        nodes: Vec<(u32, BucketNode)>,
+        nodes: Vec<(u32, Arc<BucketNode>)>,
     ) -> Result<(Self, super::super::storage_reporting::BucketSummaryMetadata), SelectedWalRowsUnavailable> {
-        let listing = super::super::storage_reporting::capture_live_listing_for(source, selected);
+        let listing = super::super::storage_reporting::capture_live_listing_from_nodes(
+            source, selected, nodes.iter().map(|(bucket, node)| (bucket, node.as_ref())),
+        );
         let (entries, metadata) = listing.into_parts();
         let mut keys: BTreeSet<Arc<str>> = entries.iter().map(|entry| entry.object_key.clone()).collect();
         if let Some(strings) = source.bucket_index.objects.get(&super::super::storage_bucket_internals::StoredModelKind::String) {
@@ -168,7 +210,7 @@ impl SelectedWalRows {
             }
         }
         for bucket in selected {
-            keys.extend(source.dirty_objects.keys_in_bucket(*bucket).into_iter().map(Arc::from));
+            source.dirty_objects.extend_bucket_keys(*bucket, &mut keys);
         }
         let mut rows = ShardState::default();
         rows.routing_range_start = source.routing_range_start;
@@ -177,7 +219,7 @@ impl SelectedWalRows {
         rows.index_format_version = source.index_format_version;
         rows.applied_wal_sequence = Some(anchor);
         rows.source_owner_range = source.source_owner_range;
-        for (bucket, node) in nodes { rows.bucket_index.bucket_map.insert(bucket, node); }
+        rows.bucket_index.bucket_map = super::super::state::BucketMap::captured_nodes(nodes);
         rows.bucket_index.objects = source.bucket_index.objects.iter().filter_map(|(kind, table)| {
             let captured = table.capture_for_keys(keys.iter().map(|key| key.as_ref()));
             (!captured.is_empty()).then_some((*kind, captured))
@@ -207,12 +249,19 @@ impl SelectedWalRows {
             return Err(SelectedWalRowsUnavailable::CrossBucketReference);
         }
 
-        let mut placements = BTreeSet::new();
+        let mut placements = BTreeMap::new();
+        let mut retain_placement = |key| {
+            if let std::collections::btree_map::Entry::Vacant(entry) = placements.entry(key) {
+                if let Some(placement) = source.wal_resident_blocks.get(&key) {
+                    entry.insert(placement.clone());
+                }
+            }
+        };
         {
             let mut remember = |kind: &str, key: &str, field: Option<&str>, address: &ElementEntry| {
                 let object = stable_block_object_id(shard, kind, key);
-                placements.insert(block_in_wal::wal_resident_key(object, field));
-                placements.insert(block_in_wal::wal_resident_address_key(object, live_block_key(address)));
+                retain_placement(block_in_wal::wal_resident_key(object, field));
+                retain_placement(block_in_wal::wal_resident_address_key(object, live_block_key(address)));
             };
             super::super::storage_bucket_internals::visit_model_live_blocks(
                 &rows, ModelWalkTally::WholeShardEntries,
@@ -250,13 +299,11 @@ impl SelectedWalRows {
         for (_, node) in &rows.bucket_index.bucket_map {
             for row in node.tombstone_elements.iter().filter(|row| crate::wal_record::is_wal_resident(row.block.0)) {
                 let object = stable_block_object_id(shard, row.model_id.as_str(), &row.object_key);
-                placements.insert(block_in_wal::wal_resident_key(object, Some(&row.element_name)));
-                placements.insert(block_in_wal::wal_resident_address_key(object, row.block));
+                retain_placement(block_in_wal::wal_resident_key(object, Some(&row.element_name)));
+                retain_placement(block_in_wal::wal_resident_address_key(object, row.block));
             }
         }
-        rows.wal_resident_blocks = placements.into_iter().filter_map(|key| {
-            source.wal_resident_blocks.get(&key).map(|placement| (key, placement.clone()))
-        }).collect();
+        rows.wal_resident_blocks = placements;
         Ok((Self { shard, anchor, rows, entries }, metadata))
     }
 
@@ -374,10 +421,10 @@ mod retained_row_tests {
                     .map(|(_, key)| Arc::clone(key)).collect();
                 let original = &fragment.rows.bucket_index.objects[&StoredModelKind::String];
                 let expected = original.capture_for_keys(kept.iter().map(|key| key.as_ref()));
-                let expected_bytes = rmp_serde::to_vec_named(&expected).unwrap();
+                let expected_bytes = crate::serde_pb::to_vec(&expected).unwrap();
                 fragment.restrict_to_recorded_strings(&[record(&kept)]).unwrap();
                 let actual = &fragment.rows.bucket_index.objects[&StoredModelKind::String];
-                assert_eq!(rmp_serde::to_vec_named(actual).unwrap(), expected_bytes);
+                assert_eq!(crate::serde_pb::to_vec(actual).unwrap(), expected_bytes);
                 assert_eq!(actual.len(), kept.len());
                 assert_eq!(fragment.entries.len(), kept.len());
                 assert_eq!(fragment.rows.bucket_index.objects.len(), 1);
@@ -390,7 +437,7 @@ mod retained_row_tests {
                     for bucket in 0..64 {
                         let selected = |table: &ObjectRows| table.selected_strings(bucket)
                             .map(|rows| rows.map(|(key, slot)| (Arc::clone(key),
-                                rmp_serde::to_vec_named(slot).unwrap())).collect::<Vec<_>>());
+                                crate::serde_pb::to_vec(slot).unwrap())).collect::<Vec<_>>());
                         assert_eq!(selected(actual), selected(&expected));
                     }
                 }
@@ -414,9 +461,76 @@ mod retained_row_tests {
     #[test]
     fn empty_record_projection_refuses_without_changing_owned_rows() {
         let (mut fragment, _) = fragment(true);
-        let before = rmp_serde::to_vec_named(&fragment.rows.bucket_index.objects).unwrap();
-        assert_eq!(fragment.restrict_to_recorded_strings(&[]),
+        let before = crate::serde_pb::to_vec(&fragment.rows.bucket_index.objects).unwrap();
+        assert_eq!(fragment.restrict_to_recorded_strings::<crate::index_log::KeyState>(&[]),
             Err(SelectedWalRowsUnavailable::RecordedStringProjection));
-        assert_eq!(rmp_serde::to_vec_named(&fragment.rows.bucket_index.objects).unwrap(), before);
+        assert_eq!(crate::serde_pb::to_vec(&fragment.rows.bucket_index.objects).unwrap(), before);
+    }
+
+    /// A non-hot address for the same shape `address()` builds, standing in for a key a
+    /// completing dump already retired to physical storage -- the state
+    /// `push_object_dirty_onto_its_existing_blocks` can mark dirty again without moving it off
+    /// that slab. Any id other than `HOT_BLOCK_SLAB_ID` demonstrates the point; this test never
+    /// reads real slab storage.
+    fn cold_address(index: usize) -> ElementEntry {
+        // A real, ordinary physical slab id -- distinct from HOT_BLOCK_SLAB_ID
+        // (u32::MAX), and well inside the valid range an address word accepts.
+        const NOT_HOT_BLOCK_SLAB_ID: u64 = 1;
+        ElementEntry::from_parts(NOT_HOT_BLOCK_SLAB_ID,
+            128 * (index as u64 + 1), 64, Some(index as u64 + 1), Some(19))
+    }
+
+    /// A fragment of 6 hot, filed string keys, the same shape `fragment(true)` builds, except one
+    /// key (`retained-row-0`) sits on a cold-tier address in both the live entry list and its
+    /// record item -- the live-index/record pairing `push_object_dirty_onto_its_existing_blocks`
+    /// produces for a key dirtied without being rewritten.
+    fn fragment_with_one_cold_key() -> (SelectedWalRows, Vec<Arc<str>>) {
+        let (mut fragment, keys) = fragment(true);
+        let cold_key = Arc::clone(&keys[0]);
+        if let Some(entry) = fragment.entries.iter_mut().find(|entry| entry.object_key == cold_key) {
+            entry.address = cold_address(0);
+        }
+        if let Some(table) = fragment.rows.bucket_index.objects.get_mut(&StoredModelKind::String) {
+            if let Some(slot) = table.get_mut(&cold_key) {
+                slot.set_address(&cold_address(0));
+            }
+        }
+        (fragment, keys)
+    }
+
+    fn record_with_one_cold_key(keys: &[Arc<str>]) -> BucketDump {
+        let mut record = record(keys);
+        record.items[0].entry = Some(cold_address(0));
+        record
+    }
+
+    /// REPRODUCES, AND REFUSES, THE DIRTY-AND-COLD SILENT-DROP THIS FUNCTION USED TO MISS.
+    ///
+    /// Before the fix, `keys` was built by filtering `records` down to hot+string items before
+    /// ANY comparison ran, so a cold key was simply absent from both `keys` and the later
+    /// `captured` set -- `captured != keys` could never see it, and the capture silently
+    /// succeeded on five rows instead of refusing on six. This asserts the refusal, and that the
+    /// owned rows are untouched by the refused attempt -- the same contract
+    /// `empty_record_projection_refuses_without_changing_owned_rows` already holds for an empty
+    /// projection.
+    #[test]
+    fn a_dirty_and_cold_key_refuses_the_capture_instead_of_being_silently_dropped() {
+        let (mut fragment, keys) = fragment_with_one_cold_key();
+        let before = crate::serde_pb::to_vec(&fragment.rows.bucket_index.objects).unwrap();
+        let before_entries = fragment.entries.len();
+        assert_eq!(fragment.restrict_to_recorded_strings(&[record_with_one_cold_key(&keys)]),
+            Err(SelectedWalRowsUnavailable::RecordedStringProjection));
+        assert_eq!(crate::serde_pb::to_vec(&fragment.rows.bucket_index.objects).unwrap(), before,
+            "a refused capture must not have mutated the owned rows on the way to refusing");
+        assert_eq!(fragment.entries.len(), before_entries,
+            "a refused capture must not have dropped the cold entry before refusing");
+    }
+
+    /// The same mixed set, but every key is hot: confirms the fix did not turn a legitimately
+    /// all-hot capture into a refusal.
+    #[test]
+    fn an_all_hot_capture_still_succeeds_after_the_fix() {
+        let (mut fragment, keys) = fragment(true);
+        assert!(fragment.restrict_to_recorded_strings(&[record(&keys)]).is_ok());
     }
 }
