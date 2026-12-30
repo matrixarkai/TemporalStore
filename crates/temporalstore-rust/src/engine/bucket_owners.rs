@@ -32,7 +32,7 @@ use std::sync::Arc;
 use super::storage_bucket_internals::StoredModelKind;
 
 /// The owners of one bucket: `kinds[i]` and `keys[i]` are one object.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct BucketList {
     kinds: Vec<StoredModelKind>,
     keys: Vec<Arc<str>>,
@@ -65,14 +65,23 @@ impl BucketList {
 
 #[derive(Debug, Default)]
 pub(super) struct BucketOwners {
-    by_bucket: BTreeMap<u32, BucketList>,
+    by_bucket: BTreeMap<u32, Arc<BucketList>>,
 }
 
 impl BucketOwners {
+    /// Share captured lists until a writer changes one of the selected buckets.
+    pub(super) fn copy_selected(&self, buckets: &std::collections::BTreeSet<u32>) -> Self {
+        let by_bucket = buckets.iter().filter_map(|bucket| {
+            let list = self.by_bucket.get(bucket)?;
+            Some((*bucket, Arc::clone(list)))
+        }).collect();
+        Self { by_bucket }
+    }
+
     /// Record that `key` of `kind` holds a ref in `routing_bucket`. The caller adds an object once
     /// per bucket, when its FIRST ref there is filed.
     pub(super) fn add(&mut self, routing_bucket: u32, kind: StoredModelKind, key: &Arc<str>) {
-        let list = self.by_bucket.entry(routing_bucket).or_default();
+        let list = Arc::make_mut(self.by_bucket.entry(routing_bucket).or_default());
         list.kinds.push(kind);
         list.keys.push(Arc::clone(key));
     }
@@ -80,6 +89,7 @@ impl BucketOwners {
     /// Forget every kind of `key` in one bucket, for an object that has left it.
     pub(super) fn forget_key(&mut self, routing_bucket: u32, key: &str) {
         if let Some(list) = self.by_bucket.get_mut(&routing_bucket) {
+            let list = Arc::make_mut(list);
             let mut index = 0;
             while index < list.keys.len() {
                 if &*list.keys[index] == key {
@@ -97,14 +107,14 @@ impl BucketOwners {
 
     /// The objects recorded as holding a ref in `routing_bucket`.
     pub(super) fn owners_of(&self, routing_bucket: u32) -> Option<&BucketList> {
-        self.by_bucket.get(&routing_bucket)
+        self.by_bucket.get(&routing_bucket).map(Arc::as_ref)
     }
 
     /// The first bucket after `after` that has owners (the first bucket for `None`).
     pub(super) fn next_after(&self, after: Option<u32>) -> Option<(u32, &BucketList)> {
         use std::ops::Bound::{Excluded, Unbounded};
         let from = after.map_or(Unbounded, Excluded);
-        self.by_bucket.range((from, Unbounded)).next().map(|(bucket, list)| (*bucket, list))
+        self.by_bucket.range((from, Unbounded)).next().map(|(bucket, list)| (*bucket, list.as_ref()))
     }
 
     pub(super) fn forget_bucket(&mut self, routing_bucket: u32) {
@@ -113,6 +123,7 @@ impl BucketOwners {
 
     pub(super) fn reset_bucket(&mut self, routing_bucket: u32) {
         if let Some(list) = self.by_bucket.get_mut(&routing_bucket) {
+            let list = Arc::make_mut(list);
             list.kinds.clear();
             list.keys.clear();
         }
@@ -121,14 +132,14 @@ impl BucketOwners {
     /// Release the growth slack, for a set that was just built.
     pub(super) fn shrink(&mut self) {
         for list in self.by_bucket.values_mut() {
-            list.shrink();
+            Arc::make_mut(list).shrink();
         }
     }
 
     /// Every bucket and its owners, for the test-only validator.
     #[cfg(test)]
     pub(super) fn iter(&self) -> impl Iterator<Item = (&u32, &BucketList)> {
-        self.by_bucket.iter()
+        self.by_bucket.iter().map(|(bucket, list)| (bucket, list.as_ref()))
     }
 
     /// How many (bucket, object) entries are held.
@@ -182,6 +193,33 @@ impl OwnersCell {
 #[cfg(test)]
 mod ordered_directory_tests {
     use super::*;
+
+    #[test]
+    fn selected_owner_lists_remain_stable_through_live_mutations() {
+        let kind = StoredModelKind::ALL[0];
+        let first = Arc::<str>::from("first");
+        let second = Arc::<str>::from("second");
+        let mut live = BucketOwners::default();
+        for bucket in [3, 7, 11, 13] {
+            live.add(bucket, kind, &first);
+        }
+        let mut captured = live.copy_selected(&std::collections::BTreeSet::from([3, 7, 11]));
+        assert!(Arc::ptr_eq(&captured.by_bucket[&3], &live.by_bucket[&3]));
+        live.add(3, kind, &second);
+        live.forget_key(7, "first");
+        live.reset_bucket(11);
+        for bucket in [3, 7, 11] {
+            let list = captured.owners_of(bucket).unwrap();
+            assert_eq!(list.len(), 1);
+            assert!(list.contains(kind, "first"));
+        }
+        assert!(captured.owners_of(13).is_none());
+        assert_eq!(live.owners_of(3).unwrap().len(), 2);
+        captured.add(3, kind, &Arc::from("captured only"));
+        assert!(!live.owners_of(3).unwrap().contains(kind, "captured only"));
+        assert!(live.owners_of(7).is_none());
+        assert_eq!(live.owners_of(11).unwrap().len(), 0);
+    }
 
     #[test]
     fn growth_retains_every_bucket_and_shared_key() {

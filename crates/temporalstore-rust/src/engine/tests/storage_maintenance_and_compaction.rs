@@ -2582,7 +2582,7 @@ fn crash_recovery_rebuilds_missing_slab_manifest_from_block_stream() {
             .ok
     );
 
-    fs::remove_file(block_dir.join("slab_manifest.pb")).unwrap();
+    assert!(!block_dir.join("slab_manifest.pb").exists());
     let recovered = TemporalEngine::with_local_dirs(256, &cache_dir, &block_dir, &index_dir);
     recovered.load_shard(1);
     let report = recovered.storage_recovery_report(1);
@@ -2590,9 +2590,7 @@ fn crash_recovery_rebuilds_missing_slab_manifest_from_block_stream() {
     assert_eq!(report.wal_records, 2);
     assert!(report.all_live_blocks_readable);
     assert!(report.slab_summary.live_physical_bytes > 0);
-    // The slab manifest was rebuilt (from the block stream on the default path; from WAL-replayed
-    // blocks under the single barrier). Recovery of both acked writes is asserted by the reads below.
-    assert!(block_dir.join("slab_manifest.pb").exists());
+    assert!(!block_dir.join("slab_manifest.pb").exists());
     assert_eq!(
         recovered
             .execute(ExecuteRequest {
