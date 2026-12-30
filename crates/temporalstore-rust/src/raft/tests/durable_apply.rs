@@ -312,6 +312,49 @@ fn recovery_requires_contiguous_committed_entries_even_with_a_legacy_fence() {
 }
 
 #[test]
+fn quorum_commit_between_timeout_and_cleanup_keeps_the_exact_receipt() {
+    let cluster = RaftCluster::new_single_shard(SHARD, [1, 2, 3]);
+    let term = cluster.hard_state(1).unwrap().current_term;
+    let proposal = (term, 1);
+    let other = (term + 1, 1);
+    {
+        let mut inner = cluster.inner.write().unwrap();
+        let leader = inner.nodes.get_mut(&1).unwrap();
+        append_entry(leader, RaftLogEntry {
+            term,
+            index: 1,
+            shard_id: SHARD,
+            leader_time_ms: 1,
+            command: Command::StringSet {
+                key: "receipt-race".to_owned(),
+                value: vec![42],
+            },
+        });
+        inner.response_waiters.extend([proposal, other]);
+    }
+    // Stop at the same boundary as a timed-out caller, then let the
+    // follower sender advance the quorum before the caller can clean up.
+    let observed = cluster.wait_for_quorum_commit(1, std::time::Duration::ZERO);
+    assert!(!observed);
+    cluster.inner.write().unwrap().nodes.get_mut(&2).unwrap().pipeline_state.match_index = 1;
+    cluster.advance_quorum_commit();
+    let mut inner = cluster.inner.write().unwrap();
+    assert_eq!(inner.nodes[&1].applied_index, 1);
+    let expected = inner.pending_responses[&proposal].clone();
+    assert!(matches!(
+        inner.finish_pipeline_proposal(other, observed),
+        Err(RaftError::NoMajority { .. })
+    ));
+    assert_eq!(inner.finish_pipeline_proposal(proposal, observed).unwrap(), expected);
+    assert!(inner.response_waiters.is_empty());
+    assert!(inner.pending_responses.is_empty());
+    assert!(matches!(
+        inner.finish_pipeline_proposal(proposal, true),
+        Err(RaftError::Wal(_))
+    ));
+}
+
+#[test]
 fn commit_wal_failure_withholds_only_new_receipts() {
     let dir = tempfile::tempdir().unwrap();
     let blocked = dir.path().join("not-a-directory");

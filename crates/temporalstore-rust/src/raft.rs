@@ -5368,17 +5368,7 @@ impl RaftCluster {
 
         let outcome = {
             let mut inner = self.inner.write().expect("raft cluster lock poisoned");
-            inner.response_waiters.remove(&proposal);
-            if !committed {
-                inner.pending_responses.remove(&proposal);
-                let (live, required) = inner.replication_quorum_progress(proposal.1);
-                // The entry stays in the log and may commit later; the caller only learns that
-                // it did not commit within the deadline, which is all a replication deadline
-                // ever meant.
-                Err(RaftError::NoMajority { live, required })
-            } else {
-                take_durable_response(&mut inner.pending_responses, proposal)
-            }
+            inner.finish_pipeline_proposal(proposal, committed)
         };
 
         match (outcome, flushed) {
@@ -5504,15 +5494,7 @@ impl RaftCluster {
             self.wait_for_quorum_commit(proposal.1, Duration::from_millis(deadline_ms));
 
         let mut inner = self.inner.write().expect("raft cluster lock poisoned");
-        inner.response_waiters.remove(&proposal);
-        if !committed {
-            inner.pending_responses.remove(&proposal);
-            let (live, required) = inner.replication_quorum_progress(proposal.1);
-            // The entry stays in the log and may commit later; the caller only learns that it
-            // did not commit within the deadline, which is all a replication deadline ever meant.
-            return Err(RaftError::NoMajority { live, required });
-        }
-        let response = take_durable_response(&mut inner.pending_responses, proposal)?;
+        let response = inner.finish_pipeline_proposal(proposal, committed)?;
         // No persist here: the commit advance already persisted the record that carries the new
         // commit index, and the outer deferral flushes what this propose itself owes. A persist
         // here charged every proposer a duplicate barrier.
@@ -6720,6 +6702,27 @@ fn durable_apply_prefix(
         node.applied.remove(index);
     }
     prefix
+}
+
+impl RaftClusterInner {
+    /// The sender can commit after the last deadline check but before this
+    /// proposer acquires the write lock. Resolve the waiter and its receipt
+    /// together so a timeout cannot discard an already applied result.
+    /// The caller still has to check the entry WAL barrier before replying.
+    fn finish_pipeline_proposal(
+        &mut self,
+        proposal: (u64, u64),
+        observed_commit: bool,
+    ) -> Result<CommandResponse, RaftError> {
+        self.response_waiters.remove(&proposal);
+        if observed_commit || self.pending_responses.contains_key(&proposal) {
+            return take_durable_response(&mut self.pending_responses, proposal);
+        }
+        // A timeout without a receipt remains ambiguous. Never infer success
+        // from a later match count or another term occupying this index.
+        let (live, required) = self.replication_quorum_progress(proposal.1);
+        Err(RaftError::NoMajority { live, required })
+    }
 }
 
 // A committed index alone is insufficient. A new term may have reused
