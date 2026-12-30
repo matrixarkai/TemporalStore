@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import struct
 import subprocess
 import time
@@ -61,13 +62,40 @@ def capacity(root):
     return stats
 
 
+def run_monitored(argv, *, cwd, env, stdout, stderr):
+    """Stop this segment's process group if other workloads consume the reserve."""
+    with subprocess.Popen(
+        argv, cwd=cwd, env=env, stdout=stdout, stderr=stderr, start_new_session=True
+    ) as child:
+        try:
+            while True:
+                try:
+                    status = child.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    stats = capacity(cwd)
+                    if stats["disk"] < 4 * GIB:
+                        raise RuntimeError(("disk reserve breached during segment", stats))
+                    continue
+                if status:
+                    raise subprocess.CalledProcessError(status, argv)
+                return
+        finally:
+            # On cancellation the launcher cannot run its Rust Drop handler.
+            # Its new session contains only this workload and its replicas.
+            if child.poll() is None:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+
 def validate(directory, args, offset):
     summary = json.loads((directory / "summary.json").read_text())
     check = (
         summary["shards"] == 2
         and summary["restarted"]
         and summary["replication_factor"] == 3
-        and summary["workload"] == "window_rank"
+        and summary["workload"] == ("temporal_aggregate_cpp" if args.oracle_dir else "window_rank")
         and summary["key_offset"] == offset
         and summary["applied_by_shard"] == [True, True]
         and summary["threads_per_shard"] == 20
@@ -116,7 +144,17 @@ def main():
     parser.add_argument("--qps", type=int, default=10000)
     parser.add_argument("--compress-wal", action="store_true",
                         help="gzip validated segment WALs. Decompress before replay.")
+    parser.add_argument("--oracle-dir", type=Path, help="One verified 4096-row C++ fixture per segment")
     args = parser.parse_args()
+    fixtures = {}
+    if args.oracle_dir:
+        if args.offset % 4 or args.per_worker % 4 or 10 * args.per_worker > 4096:
+            parser.error("aggregate offsets and lengths must align to four, with no case reuse")
+        for i in range(args.segments):
+            path = (args.oracle_dir / f"oracle-{i:03d}.tsv").resolve(strict=True)
+            fixtures[path] = digest(path)
+        if len(set(fixtures.values())) != args.segments:
+            parser.error("duplicate oracle sets")
     if (
         min(args.segments, args.per_worker, args.qps) <= 0
         or args.offset < 0
@@ -132,6 +170,9 @@ def main():
     )
     env = dict(os.environ, TS_WINDOW_RESTART="1")
     env.pop("TS_AGG_ORACLE", None)
+    env.pop("TS_REPLAY_CAPTURE", None)
+    if fixtures:
+        (root / "fixtures.json").write_text(json.dumps({p.name: h for p,h in fixtures.items()}, indent=2))
     gates_pass = True
     for segment in range(args.segments):
         d = root / f"segment-{segment:03d}"
@@ -149,11 +190,18 @@ def main():
         for name, expected in pins.items():
             if digest(binary.with_name(name)) != expected:
                 raise RuntimeError("binary changed")
+        if fixtures:
+            source = (args.oracle_dir / f"oracle-{segment:03d}.tsv").resolve(strict=True)
+            snapshot = d / "oracle.tsv"
+            shutil.copyfile(source, snapshot)
+            if digest(snapshot) != fixtures[source]:
+                raise ValueError("oracle changed")
+            env["TS_AGG_ORACLE"] = str(snapshot)
         offset = args.offset + segment * args.per_worker
         print("starting segment", segment, "key offset", offset, flush=True)
         start = time.monotonic()
         with (d / "summary.json").open("w") as out, (d / "run.log").open("w") as err:
-            subprocess.run(
+            run_monitored(
                 [
                     binary,
                     "--shards",
@@ -173,7 +221,6 @@ def main():
                 env=env,
                 stdout=out,
                 stderr=err,
-                check=True,
             )
         gates = validate(d, args, offset)
         if args.compress_wal:
