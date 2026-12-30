@@ -236,6 +236,7 @@ def _projected_response_builder(
     previous_stamp = None
     previous_timestamp = null_timestamp
     previous_status = present_status
+    timestamp_cache = {}
     binary_rows = stream_columns or type(rows) is _BinaryProjectionRows
     projection_width = len(positions)
     max_position = max(positions)
@@ -314,7 +315,7 @@ def _projected_response_builder(
                     )
                 else:
                     timestamp = previous_timestamp
-                status = previous_status
+                    status = previous_status
             exists = stamp or (
                 any(values[position] for position in positions) if use_wire_positions or stream_uses_positions else any(values)
             )
