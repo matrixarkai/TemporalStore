@@ -40,6 +40,10 @@ __all__ = [
 
 _MASK64 = (1 << 64) - 1
 _HTTP_BODY_CHUNK_BYTES = 256 * 1024
+_SET_VALUE_TAG = b"\x12"
+_TIMESTAMP_VALUE_TAG = b"\x22"
+_SET_VALUE_HEADERS = tuple(_SET_VALUE_TAG + bytes((size,)) for size in range(128))
+_TIMESTAMP_VALUE_HEADERS = tuple(_TIMESTAMP_VALUE_TAG + bytes((size,)) for size in range(128))
 
 
 class ChunkedProtobufBody:
@@ -140,9 +144,21 @@ def _get_text_field(tag: int, value: str) -> bytes:
     return bytes((tag,)) + _varint(length) + encoded
 
 
+def _encode_row_values(values: Sequence[bytes], headers: Tuple[bytes, ...], tag: bytes) -> bytes:
+    parts = []
+    for value in values:
+        value = bytes(value)
+        length = len(value)
+        if length < len(headers):
+            parts.append(headers[length] + value)
+        else:
+            parts.append(tag + _varint(length) + value)
+    return b"".join(parts)
+
+
 def encode_set_row(key: str, values: Sequence[bytes]) -> bytes:
     """One ``HashBatchSetRow``, already wrapped as element 3 of the request."""
-    body = _optional_text(1, key) + b"".join(_bytes_field(2, bytes(v)) for v in values)
+    body = _optional_text(1, key) + _encode_row_values(values, _SET_VALUE_HEADERS, _SET_VALUE_TAG)
     return _bytes_field(3, body)
 
 
@@ -207,7 +223,7 @@ def encode_timestamp_row(
         _optional_text(1, key)
         + _optional_varint(2, seconds)
         + _optional_varint(3, nanos)
-        + b"".join(_bytes_field(4, bytes(v)) for v in values)
+        + _encode_row_values(values, _TIMESTAMP_VALUE_HEADERS, _TIMESTAMP_VALUE_TAG)
     )
     return _bytes_field(5, body)
 
