@@ -22,7 +22,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Kinds an outcome names that have no wire code: they travel as their name, and are held as a
 /// borrow all the same. The list only decides what allocates; a kind missing from it is correct.
-pub(crate) const UNCODED_KINDS: &[&str] = &["record", "page", "cell_retry"];
+pub(crate) const UNCODED_KINDS: &[&str] = &["record", "page", "cell_retry", "sample_tail"];
 
 /// The roster entry for `kind`, if it is a known one.
 fn known(kind: &str) -> Option<&'static str> {

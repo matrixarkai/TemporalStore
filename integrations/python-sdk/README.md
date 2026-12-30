@@ -45,3 +45,11 @@ on one bidirectional RPC. The datanode revalidates missing values at commit
 time and requests any needed payload on that same RPC. Batches below the
 threshold use the existing chunked upload. An older datanode that reports the
 negotiated RPC as unimplemented also uses the chunked upload.
+
+### Optional native KV cache routing
+
+When `TEMPORALSTORE_NATIVE_CACHE_READER` points to a current native read
+bridge, multi-shard routing uses its Rust implementation of the SDK's CRC-64
+bucket calculation. The topology resolves this option when it is created.
+Single-shard routing skips the checksum. Older bridges and installations
+without a native bridge use the SDK's Python calculation.

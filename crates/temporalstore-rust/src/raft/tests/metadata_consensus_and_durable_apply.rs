@@ -4754,3 +4754,240 @@ fn metaserver_raft_detects_reboot_after_metadata_failover_without_shard_reports(
     assert!(meta.server_heartbeat(heartbeat).status.ok);
     assert!(meta.list_servers().servers[0].reboot_detected);
 }
+
+/// THE NETWORKED METADATA STORE COMES BACK FROM ITS OWN FILES.
+///
+/// Nothing started the networked store in a test before this: the metaserver binary was the only
+/// caller. The test writes through it, takes a snapshot, writes again (so the reopen has both a
+/// snapshot to restore and a log tail to replay), drops the whole runtime, checks that what was
+/// left on disk is protobuf and not JSON, reopens the same directory, and reads everything back.
+#[test]
+fn the_networked_metadata_store_reopens_from_its_snapshot_and_log_tail() {
+    use crate::raft::metadata_consensus_log::MetaConsensusLog;
+    use crate::raft::metadata_consensus_wire as wire;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = meta_runtime_options_for_snapshot_wiring(1000, 18030);
+    options.nodes.truncate(1);
+    let node = options.nodes[0].clone();
+    let token = "metadata-peer-token-0123456789".to_string();
+    let table = |name: &str, first_shard_id: u64| AddTableRequest {
+        namespace: "feature".to_owned(),
+        table_name: name.to_owned(),
+        first_shard_id,
+        shard_count: 1,
+        replica_count: 1,
+        partition_version: 0,
+        serving_options: Default::default(),
+    };
+    let open = || {
+        // The first life's database lock is released when its runtime drops, which is not
+        // instantaneous, so a reopen retries briefly rather than racing it.
+        let mut last = None;
+        for _ in 0..100 {
+            match ProductionMetaRaftRuntime::start_networked(
+                options.clone(),
+                dir.path(),
+                token.clone(),
+            ) {
+                Ok(runtime) => {
+                    for _ in 0..200 {
+                        if runtime.leader_endpoint().map(|(id, _)| id) == Some(node.node_id) {
+                            return runtime;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    panic!("the single metadata node never became leader");
+                }
+                Err(error) => {
+                    last = Some(error);
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+        }
+        panic!("the metadata store would not open: {last:?}");
+    };
+
+    let mut assignment = InitialShardAssignment {
+        shard_id: 100,
+        table_id: None,
+        nodes: vec![node.clone()],
+    };
+    {
+        let runtime = open();
+        let meta = runtime.cluster();
+        assert!(meta.add_table(table("before", 100)).status.ok);
+        let table_id = meta.list_tables().tables[0].table_id;
+        assignment.table_id = Some(table_id);
+        assert!(runtime
+            .reserve_initial_shard_assignment(assignment.clone())
+            .unwrap()
+            .ok);
+        let report = meta.maybe_trigger_snapshot().unwrap();
+        assert!(report.triggered, "a snapshot must exist before the reopen: {report:?}");
+        // Written after the snapshot, so it is in the log tail and not in the snapshot.
+        assert!(meta.add_table(table("after", 200)).status.ok);
+    }
+    assignment.normalize().unwrap();
+
+    // What the first life left behind is protobuf, record by record.
+    {
+        let log = MetaConsensusLog::open(dir.path()).unwrap();
+        let get = |key: &[u8]| log.0.get(key).unwrap().expect("the record is present");
+        let vote = get(b"v");
+        wire::decode_vote(&vote).unwrap();
+        let header = get(b"snapshot-meta");
+        wire::decode_snapshot_meta(&header).unwrap();
+        let data = get(b"snapshot-data");
+        wire::decode_snapshot_state(&data).unwrap();
+        for (what, bytes) in [("vote", &vote), ("snapshot header", &header), ("snapshot data", &data)] {
+            assert!(
+                serde_json::from_slice::<serde_json::Value>(bytes).is_err(),
+                "the {what} must not be JSON"
+            );
+        }
+        let mut entries = 0;
+        for record in log.0.iterator(rocksdb::IteratorMode::From(b"l", rocksdb::Direction::Forward)) {
+            let (key, value) = record.unwrap();
+            if key.first() != Some(&b'l') {
+                break;
+            }
+            wire::decode_entry(&value).unwrap();
+            entries += 1;
+        }
+        assert!(entries > 0, "the log tail must hold entries to replay");
+    }
+
+    let runtime = open();
+    let meta = runtime.cluster();
+    let mut names: Vec<_> = meta
+        .list_tables()
+        .tables
+        .iter()
+        .map(|table| table.table_name.clone())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["after", "before"], "the snapshot and the log tail both come back");
+    assert_eq!(
+        runtime.initial_shard_assignments().unwrap()[&100],
+        assignment,
+        "the reservation made before the snapshot comes back from it"
+    );
+}
+
+/// THREE METADATA NODES, OVER REAL SOCKETS, SPEAKING THE PEER RPC.
+///
+/// Elections use the vote call, replication uses the append call, and the hand-over uses the
+/// transfer call. Each node serves its peer routes on a real listener and talks to the others over
+/// HTTP, so a body that failed to decode on either side would stop the cluster from electing,
+/// replicating or handing over leadership. The handlers also count the calls they received per
+/// route, so the test cannot pass on a cluster that never used the routes.
+#[test]
+fn three_metadata_nodes_elect_replicate_and_hand_over_leadership_over_protobuf() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let listeners: Vec<_> = (0..3)
+        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let nodes: Vec<ProductionRaftNode> = listeners
+        .iter()
+        .enumerate()
+        .map(|(index, listener)| ProductionRaftNode {
+            node_id: 10 + index as u64,
+            addr: listener.local_addr().unwrap().to_string(),
+        })
+        .collect();
+    let token = "metadata-peer-token-0123456789".to_string();
+    let calls: Arc<Mutex<BTreeMap<String, usize>>> = Arc::default();
+    let mut runtimes = Vec::new();
+    for (index, listener) in listeners.into_iter().enumerate() {
+        let mut options = meta_runtime_options_for_snapshot_wiring(0, 18040);
+        options.nodes = nodes.clone();
+        options.local_node_id = 10 + index as u64;
+        options.heartbeat_interval_ms = 50;
+        options.election_tick_ms = 150;
+        let runtime =
+            ProductionMetaRaftRuntime::start_networked(options, dirs[index].path(), token.clone())
+                .unwrap();
+        let served = runtime.clone();
+        let counted = Arc::clone(&calls);
+        std::thread::spawn(move || {
+            let _ = crate::http::serve_listener(listener, move |request| {
+                *counted.lock().unwrap().entry(request.path.clone()).or_default() += 1;
+                served
+                    .receive_peer(&request)
+                    .unwrap_or_else(|| (404, Vec::new()))
+            });
+        });
+        runtimes.push(runtime);
+    }
+
+    let wait = |what: &str, ready: &dyn Fn() -> bool| {
+        for _ in 0..400 {
+            if ready() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("timed out waiting for: {what}; calls so far: {:?}", calls.lock().unwrap());
+    };
+    let leaders = || -> BTreeSet<u64> {
+        runtimes
+            .iter()
+            .filter_map(|runtime| runtime.leader_endpoint().map(|(id, _)| id))
+            .collect()
+    };
+    wait("one leader that every node agrees on", &|| {
+        leaders().len() == 1
+            && runtimes
+                .iter()
+                .all(|runtime| runtime.leader_endpoint().is_some())
+    });
+    let leader_id = *leaders().iter().next().unwrap();
+    let leader = &runtimes[(leader_id - 10) as usize];
+
+    assert!(leader
+        .cluster()
+        .add_table(AddTableRequest {
+            namespace: "feature".to_owned(),
+            table_name: "replicated".to_owned(),
+            first_shard_id: 300,
+            shard_count: 1,
+            replica_count: 1,
+            partition_version: 0,
+            serving_options: Default::default(),
+        })
+        .status
+        .ok);
+    wait("every node applies the table", &|| {
+        runtimes.iter().all(|runtime| {
+            runtime
+                .cluster()
+                .list_tables()
+                .tables
+                .iter()
+                .any(|table| table.table_name == "replicated")
+        })
+    });
+
+    let successor = if leader_id == 10 { 11 } else { 10 };
+    // The runtime routes this to the consensus library when it is networked; the cluster handle
+    // beside it only knows the local node.
+    leader.transfer_leader(successor).unwrap();
+    wait("leadership moves to the successor on every node", &|| {
+        runtimes
+            .iter()
+            .all(|runtime| runtime.leader_endpoint().map(|(id, _)| id) == Some(successor))
+    });
+
+    let calls = calls.lock().unwrap().clone();
+    for path in ["/internal/meta-raft/append", "/internal/meta-raft/vote"] {
+        assert!(
+            calls.get(path).copied().unwrap_or(0) > 0,
+            "the cluster never used {path}: {calls:?}"
+        );
+    }
+}
