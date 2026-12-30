@@ -1747,6 +1747,7 @@ fn the_routing_range_decision_covers_its_four_cases_in_the_right_order() {
             start_routing_bucket: 0,
             end_routing_bucket: 1023,
             write_stamp: true,
+            index_bound: false,
         },
         decide_routing_range(&index_dir, 1, 0, 1023),
         "a new store was not given the range it asked for"
@@ -1851,6 +1852,7 @@ fn the_routing_range_decision_covers_its_four_cases_in_the_right_order() {
             start_routing_bucket: 0,
             end_routing_bucket: 1023,
             write_stamp: false,
+            index_bound: false,
         },
         decide_routing_range(&index_dir, 1, 0, 1023),
         "an agreeing stamp did not load cleanly"

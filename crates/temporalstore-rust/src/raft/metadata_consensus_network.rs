@@ -13,10 +13,10 @@ use openraft_legacy::network_v1::{
     Adapter, AppendEntriesResponse, InstallSnapshotError, InstallSnapshotRequest,
     InstallSnapshotResponse, RaftNetwork,
 };
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use super::metadata_consensus_log::MetaConsensusTypes;
-use crate::http::{post_json_with_options_and_headers, HttpRequestOptions};
+use super::metadata_consensus_peer_wire as peer;
+use crate::http::{post_protobuf_with_headers, HttpRequestOptions};
 
 pub(super) const APPEND_PATH: &str = "/internal/meta-raft/append";
 pub(super) const VOTE_PATH: &str = "/internal/meta-raft/vote";
@@ -25,12 +25,6 @@ pub(super) const TRANSFER_PATH: &str = "/internal/meta-raft/transfer";
 
 type PeerError<E> = RPCError<MetaConsensusTypes, E>;
 type PeerRaftError = RaftError<MetaConsensusTypes>;
-
-#[derive(Serialize, Deserialize)]
-pub(super) struct PeerRequest<T> {
-    pub(super) target_id: u64,
-    pub(super) request: T,
-}
 
 #[derive(Clone)]
 pub(super) struct MetaConsensusNetwork {
@@ -62,57 +56,51 @@ impl RaftNetworkFactory<MetaConsensusTypes> for MetaConsensusNetwork {
     }
 }
 
-impl PeerClient {
-    async fn send<Request, Response, Error>(
-        &self,
-        path: &'static str,
-        request: Request,
-        option: RPCOption,
-    ) -> Result<Response, PeerError<Error>>
-    where
-        Request: Serialize + Send + 'static,
-        Response: DeserializeOwned + Send + 'static,
-        Error: std::error::Error + DeserializeOwned + Send + 'static,
-    {
-        let response: Result<Response, Error> = self.post(path, request, option).await?;
-        response.map_err(|error| {
-            RPCError::RemoteError(RemoteError::new_with_node(
-                self.target,
-                self.node.clone(),
-                error,
-            ))
-        })
-    }
+fn unreachable<E: std::error::Error>(error: impl std::fmt::Display) -> PeerError<E> {
+    RPCError::Unreachable(Unreachable::new(&std::io::Error::other(error.to_string())))
+}
 
-    async fn post<Request, Response, Error>(
+impl PeerClient {
+    /// One POST: the request message out, the reply message back. A body that does not decode as a
+    /// reply is an unreachable peer, the same as a refused connection, because nothing it said can
+    /// be acted on.
+    async fn post<E: std::error::Error>(
         &self,
         path: &'static str,
-        request: Request,
+        body: Vec<u8>,
         option: RPCOption,
-    ) -> Result<Response, PeerError<Error>>
-    where
-        Request: Serialize + Send + 'static,
-        Response: DeserializeOwned + Send + 'static,
-        Error: std::error::Error,
-    {
+    ) -> Result<Vec<u8>, PeerError<E>> {
         let deadline_ms = option.hard_ttl().as_millis().clamp(1, u64::MAX as u128) as u64;
         let options = HttpRequestOptions {
             connect_timeout_ms: deadline_ms,
             io_timeout_ms: deadline_ms,
             max_retries: 0,
         };
-        let envelope = PeerRequest {
-            target_id: self.target,
-            request,
-        };
         let headers = format!("Authorization: Bearer {}\r\n", self.token);
         let address = self.node.addr.clone();
         tokio::task::spawn_blocking(move || {
-            post_json_with_options_and_headers(&address, path, &envelope, &headers, options)
+            post_protobuf_with_headers(&address, path, &body, &headers, options)
         })
         .await
-        .map_err(|error| RPCError::Unreachable(Unreachable::new(&error)))?
-        .map_err(|error| RPCError::Unreachable(Unreachable::new(&error)))
+        .map_err(unreachable)?
+        .map_err(unreachable)
+    }
+
+    /// The error a peer's failure becomes: a fatal error the peer reported, or an unreachable peer
+    /// when it refused the request before reaching its consensus library.
+    fn failed<E: std::error::Error>(
+        &self,
+        failure: peer::PeerFailure,
+        wrap: impl FnOnce(openraft::errors::Fatal<MetaConsensusTypes>) -> E,
+    ) -> PeerError<E> {
+        match failure.into_fatal() {
+            Ok(fatal) => RPCError::RemoteError(RemoteError::new_with_node(
+                self.target,
+                self.node.clone(),
+                wrap(fatal),
+            )),
+            Err(reason) => unreachable(reason),
+        }
     }
 }
 
@@ -122,7 +110,13 @@ impl RaftNetwork<MetaConsensusTypes> for PeerClient {
         request: AppendEntriesRequest<MetaConsensusTypes>,
         option: RPCOption,
     ) -> Result<AppendEntriesResponse<MetaConsensusTypes>, PeerError<PeerRaftError>> {
-        self.send(APPEND_PATH, request, option).await
+        let bytes = self
+            .post(APPEND_PATH, peer::encode_append_request(self.target, &request), option)
+            .await?;
+        match peer::decode_append_reply(&bytes).map_err(unreachable)? {
+            Ok(response) => Ok(response),
+            Err(failure) => Err(self.failed(failure, RaftError::Fatal)),
+        }
     }
 
     async fn vote(
@@ -130,7 +124,13 @@ impl RaftNetwork<MetaConsensusTypes> for PeerClient {
         request: VoteRequest<MetaConsensusTypes>,
         option: RPCOption,
     ) -> Result<VoteResponse<MetaConsensusTypes>, PeerError<PeerRaftError>> {
-        self.send(VOTE_PATH, request, option).await
+        let bytes = self
+            .post(VOTE_PATH, peer::encode_vote_request(self.target, &request), option)
+            .await?;
+        match peer::decode_vote_reply(&bytes).map_err(unreachable)? {
+            Ok(response) => Ok(response),
+            Err(failure) => Err(self.failed(failure, RaftError::Fatal)),
+        }
     }
 
     async fn install_snapshot(
@@ -141,7 +141,18 @@ impl RaftNetwork<MetaConsensusTypes> for PeerClient {
         InstallSnapshotResponse<MetaConsensusTypes>,
         PeerError<RaftError<MetaConsensusTypes, InstallSnapshotError>>,
     > {
-        self.send(SNAPSHOT_PATH, request, option).await
+        let bytes = self
+            .post(SNAPSHOT_PATH, peer::encode_snapshot_request(self.target, &request), option)
+            .await?;
+        match peer::decode_snapshot_reply(&bytes).map_err(unreachable)? {
+            Ok(Ok(response)) => Ok(response),
+            Ok(Err(mismatch)) => Err(RPCError::RemoteError(RemoteError::new_with_node(
+                self.target,
+                self.node.clone(),
+                RaftError::APIError(InstallSnapshotError::SnapshotMismatch(mismatch)),
+            ))),
+            Err(failure) => Err(self.failed(failure, RaftError::Fatal)),
+        }
     }
 
     async fn transfer_leader(
@@ -149,6 +160,15 @@ impl RaftNetwork<MetaConsensusTypes> for PeerClient {
         request: TransferLeaderRequest<MetaConsensusTypes>,
         option: RPCOption,
     ) -> Result<TransferLeaderResponse<MetaConsensusTypes>, RPCError<MetaConsensusTypes>> {
-        self.post(TRANSFER_PATH, request, option).await
+        let bytes = self
+            .post(TRANSFER_PATH, peer::encode_transfer_request(self.target, &request), option)
+            .await?;
+        match peer::decode_transfer_reply(&bytes).map_err(unreachable)? {
+            Ok(response) => Ok(response),
+            Err(failure) => Err(unreachable(match failure {
+                peer::PeerFailure::Rejected(reason) => reason,
+                other => format!("{other:?}"),
+            })),
+        }
     }
 }

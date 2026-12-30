@@ -455,13 +455,72 @@ fn temporal_raft_data_node_backend_rejects_corrupt_storage_apply_fence_on_restar
     backend.propose(encoded).unwrap();
     backend.trigger_snapshot().unwrap();
 
-    let path = dir.path().join("temporalraft-7-1.json");
+    let path = dir.path().join("temporalraft-7-1.pb");
     let bytes = std::fs::read(&path).unwrap();
-    let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    value["storage_apply_fence"]["checksum"] = serde_json::Value::String("corrupt".to_string());
-    std::fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+    let mut state = <crate::sdk::v1::RaftDurableState as prost::Message>::decode(bytes.as_slice())
+        .unwrap();
+    state.storage_apply_fence.as_mut().unwrap().checksum = "corrupt".to_string();
+    std::fs::write(&path, prost::Message::encode_to_vec(&state)).unwrap();
 
     let _ = TemporalRaftConsensusBackend::new_data_node(options, engine);
+}
+
+#[cfg(feature = "temporal-raft-engine")]
+#[test]
+fn temporal_raft_durable_state_is_a_protobuf_message_that_reloads_whole() {
+    use super::temporal_raft_integration::TemporalRaftConsensusBackend;
+    use prost::Message as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = TemporalEngine::default();
+    engine.load_shard(7);
+    let options = DataRaftConsensusOptions {
+        shard_id: 7,
+        replica_id: 1,
+        group_id: 77,
+        wal_dir: Some(dir.path().to_path_buf()),
+        ..DataRaftConsensusOptions::default()
+    };
+    let mut backend = TemporalRaftConsensusBackend::new_data_node(options.clone(), engine.clone());
+    backend.start().unwrap();
+    let propose = |backend: &mut TemporalRaftConsensusBackend, name: &str| {
+        let encoded = serialize_data_raft_log(&DataRaftLogCodecEntry {
+            shard_id: 7,
+            raft_index: 1,
+            log_id: 1,
+            log_size: 0,
+            wal_sequence: 1,
+            command: Command::StringSet {
+                key: name.to_string(),
+                value: b"value".to_vec(),
+            },
+        })
+        .unwrap();
+        backend.propose(encoded).unwrap();
+    };
+    propose(&mut backend, "durable-0");
+    propose(&mut backend, "durable-1");
+    backend.trigger_snapshot().unwrap();
+    propose(&mut backend, "durable-2");
+
+    let bytes = std::fs::read(dir.path().join("temporalraft-7-1.pb")).unwrap();
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).is_err(),
+        "the durable state is a protobuf message, not a document"
+    );
+    let state = crate::sdk::v1::RaftDurableState::decode(bytes.as_slice()).unwrap();
+    assert_eq!(state.log.len(), 1);
+    assert!(state.log[0].command.is_some());
+    assert!(!state.log[0].checksum.is_empty());
+    let snapshot = state.snapshot.expect("the snapshot is kept");
+    let carried = crate::sdk::v1::RaftDurableLog::decode(snapshot.payload_bytes.as_slice()).unwrap();
+    assert_eq!(carried.records.len(), 2, "the snapshot carries the log it compacted");
+
+    let restored = TemporalRaftConsensusBackend::new_data_node(options, engine);
+    let report = restored.report();
+    assert_eq!(report.durable_log_records, 1);
+    assert!(report.snapshot_installed);
+    assert!(report.storage_apply_fence_valid);
 }
 
 #[cfg(feature = "temporal-raft-engine")]

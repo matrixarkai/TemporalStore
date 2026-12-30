@@ -814,7 +814,7 @@ fn whether_rekeying_a_hashed_map_in_place_moves_its_bytes() {
     }
 
     let before_order: Vec<String> = map.keys().map(|k| k.to_string()).collect();
-    let before_bytes = rmp_serde::to_vec(&map).expect("the map encodes");
+    let before_bytes = crate::serde_pb::to_vec(&map).expect("the map encodes");
 
     // What an adoption pass would do: swap each key for a shared handle holding the same
     // characters. One entry at a time, in place -- NOT a rebuild into a fresh map.
@@ -836,7 +836,7 @@ fn whether_rekeying_a_hashed_map_in_place_moves_its_bytes() {
     }
 
     let after_order: Vec<String> = map.keys().map(|k| k.to_string()).collect();
-    let after_bytes = rmp_serde::to_vec(&map).expect("the map encodes");
+    let after_bytes = crate::serde_pb::to_vec(&map).expect("the map encodes");
 
     println!();
     println!("  {KEYS} keys, {rekeyed} re-keyed in place");
