@@ -240,7 +240,7 @@ for t in \
   engine::tests::a_block_reading_read_takes_the_shared_lock::the_fast_reads_answer_what_the_ordinary_arms_answered \
   engine::tests::a_block_reading_read_takes_the_shared_lock::a_list_range_keeps_its_snapshot_when_its_elements_are_overwritten_after_the_plan \
   engine::tests::the_side_table_codec_resolves_shape_from_spelling::every_side_table_domain_round_trips_as_its_own_shape \
-  engine::tests::the_side_table_codec_resolves_shape_from_spelling::the_seven_spellings_are_distinct_and_the_six_old_ones_are_unchanged \
+  engine::tests::the_side_table_codec_resolves_shape_from_spelling::the_spellings_are_distinct_and_the_old_ones_are_unchanged \
   engine::tests::the_side_table_codec_resolves_shape_from_spelling::the_stored_image_carries_the_spellings_without_a_variant_tag \
   engine::tests::what_each_maintenance_bound_costs_per_round::a_cycle_request_that_names_no_bound_still_arrives_bounded \
   engine::tests::part4::every_maintenance_round_is_bounded_by_default \
@@ -381,10 +381,9 @@ for t in \
   shared_store::tests::a_foreign_first_byte_is_refused_and_never_read_as_json \
   shared_store::tests::no_shared_store_object_codec_reaches_for_json \
   engine::tests::recorded_map_invariant::the_four_kind_encodings_are_byte_for_byte_what_they_were \
-  block_store::tests::a_written_manifest_is_the_binary_shape_and_reopens \
+  block_store::tests::the_slab_index_replays_without_a_manifest \
   block_store::tests::reopen_reconciles_manifest_missing_existing_stream_slab \
   block_store::tests::a_stored_slab_id_that_disagrees_with_its_descriptor_is_normalised_on_load \
-  block_store::shorter_struct_against_an_existing_row::a_shorter_positional_row_is_refused_rather_than_defaulting_its_generation \
   wal_record::tests::the_synthetic_slab_sentinels_are_not_the_top_of_the_u64_range \
   wal_record::tests::is_wal_resident_covers_both_sentinels_and_refuses_a_real_slab \
   wal_record::tests::the_hot_block_sentinel_is_declared_in_exactly_one_file \

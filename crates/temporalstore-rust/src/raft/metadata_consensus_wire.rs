@@ -40,7 +40,7 @@ fn decode_message<M: prost::Message + Default>(what: &str, bytes: &[u8]) -> io::
     M::decode(bytes).map_err(|error| invalid(format!("{what} does not decode: {error}")))
 }
 
-fn log_id_to_wire(id: &LogIdOf<MetaConsensusTypes>) -> v1::ConsensusLogId {
+pub(super) fn log_id_to_wire(id: &LogIdOf<MetaConsensusTypes>) -> v1::ConsensusLogId {
     v1::ConsensusLogId {
         term: id.leader_id.term,
         node_id: id.leader_id.node_id,
@@ -48,7 +48,7 @@ fn log_id_to_wire(id: &LogIdOf<MetaConsensusTypes>) -> v1::ConsensusLogId {
     }
 }
 
-fn log_id_from_wire(wire: &v1::ConsensusLogId) -> LogIdOf<MetaConsensusTypes> {
+pub(super) fn log_id_from_wire(wire: &v1::ConsensusLogId) -> LogIdOf<MetaConsensusTypes> {
     LogId {
         leader_id: Leader {
             term: wire.term,
@@ -98,22 +98,29 @@ fn membership_from_wire(wire: v1::ConsensusMembership) -> io::Result<NodeMembers
     Membership::new(configs, nodes).map_err(|error| invalid(format!("{error:?}")))
 }
 
-pub(super) fn encode_vote(vote: &VoteOf<MetaConsensusTypes>) -> Vec<u8> {
+pub(super) fn vote_to_wire(vote: &VoteOf<MetaConsensusTypes>) -> v1::ConsensusVote {
     v1::ConsensusVote {
         term: vote.leader_id.term,
         node_id: vote.leader_id.node_id,
         committed: vote.committed,
     }
-    .encode_to_vec()
+}
+
+pub(super) fn vote_from_wire(wire: &v1::ConsensusVote) -> VoteOf<MetaConsensusTypes> {
+    if wire.committed {
+        openraft::impls::Vote::new_committed(wire.term, wire.node_id)
+    } else {
+        openraft::impls::Vote::new(wire.term, wire.node_id)
+    }
+}
+
+pub(super) fn encode_vote(vote: &VoteOf<MetaConsensusTypes>) -> Vec<u8> {
+    vote_to_wire(vote).encode_to_vec()
 }
 
 pub(super) fn decode_vote(bytes: &[u8]) -> io::Result<VoteOf<MetaConsensusTypes>> {
     let wire: v1::ConsensusVote = decode_message("the vote", bytes)?;
-    Ok(if wire.committed {
-        openraft::impls::Vote::new_committed(wire.term, wire.node_id)
-    } else {
-        openraft::impls::Vote::new(wire.term, wire.node_id)
-    })
+    Ok(vote_from_wire(&wire))
 }
 
 pub(super) fn encode_log_id(id: &LogIdOf<MetaConsensusTypes>) -> Vec<u8> {
@@ -125,7 +132,7 @@ pub(super) fn decode_log_id(bytes: &[u8]) -> io::Result<LogIdOf<MetaConsensusTyp
     Ok(log_id_from_wire(&wire))
 }
 
-pub(super) fn encode_entry(entry: &EntryOf<MetaConsensusTypes>) -> Vec<u8> {
+pub(super) fn entry_message(entry: &EntryOf<MetaConsensusTypes>) -> v1::ConsensusEntry {
     use v1::consensus_entry::Payload;
     let payload = match &entry.payload {
         EntryPayload::Blank => Payload::Blank(v1::ConsensusEntryBlank {}),
@@ -139,12 +146,12 @@ pub(super) fn encode_entry(entry: &EntryOf<MetaConsensusTypes>) -> Vec<u8> {
         log_id: Some(log_id_to_wire(&entry.log_id)),
         payload: Some(payload),
     }
-    .encode_to_vec()
 }
 
-pub(super) fn decode_entry(bytes: &[u8]) -> io::Result<EntryOf<MetaConsensusTypes>> {
+pub(super) fn entry_from_message(
+    wire: v1::ConsensusEntry,
+) -> io::Result<EntryOf<MetaConsensusTypes>> {
     use v1::consensus_entry::Payload;
-    let wire: v1::ConsensusEntry = decode_message("the log entry", bytes)?;
     let log_id = wire
         .log_id
         .as_ref()
@@ -169,29 +176,51 @@ pub(super) fn decode_entry(bytes: &[u8]) -> io::Result<EntryOf<MetaConsensusType
     Ok(Entry { log_id, payload })
 }
 
+pub(super) fn encode_entry(entry: &EntryOf<MetaConsensusTypes>) -> Vec<u8> {
+    entry_message(entry).encode_to_vec()
+}
+
+pub(super) fn decode_entry(bytes: &[u8]) -> io::Result<EntryOf<MetaConsensusTypes>> {
+    entry_from_message(decode_message("the log entry", bytes)?)
+}
+
+pub(super) fn stored_membership_to_wire(
+    stored: &StoredMembershipOf<MetaConsensusTypes>,
+) -> v1::ConsensusStoredMembership {
+    v1::ConsensusStoredMembership {
+        log_id: stored.log_id().as_ref().map(log_id_to_wire),
+        membership: Some(membership_to_wire(stored.membership())),
+    }
+}
+
+pub(super) fn stored_membership_from_wire(
+    stored: v1::ConsensusStoredMembership,
+) -> io::Result<StoredMembershipOf<MetaConsensusTypes>> {
+    let membership = membership_from_wire(
+        stored
+            .membership
+            .ok_or_else(|| invalid("the stored membership carries no membership body"))?,
+    )?;
+    Ok(StoredMembership::new(
+        stored.log_id.as_ref().map(log_id_from_wire),
+        membership,
+    ))
+}
+
 pub(super) fn encode_snapshot_meta(meta: &SnapshotMetaOf<MetaConsensusTypes>) -> Vec<u8> {
     v1::ConsensusSnapshotMeta {
         last_log_id: meta.last_log_id.as_ref().map(log_id_to_wire),
-        last_membership: Some(v1::ConsensusStoredMembership {
-            log_id: meta.last_membership.log_id().as_ref().map(log_id_to_wire),
-            membership: Some(membership_to_wire(meta.last_membership.membership())),
-        }),
+        last_membership: Some(stored_membership_to_wire(&meta.last_membership)),
     }
     .encode_to_vec()
 }
 
 pub(super) fn decode_snapshot_meta(bytes: &[u8]) -> io::Result<SnapshotMetaOf<MetaConsensusTypes>> {
     let wire: v1::ConsensusSnapshotMeta = decode_message("the snapshot header", bytes)?;
-    let stored = wire
-        .last_membership
-        .ok_or_else(|| invalid("the snapshot header carries no membership"))?;
-    let membership = membership_from_wire(
-        stored
-            .membership
-            .ok_or_else(|| invalid("the snapshot header carries no membership body"))?,
+    let last_membership = stored_membership_from_wire(
+        wire.last_membership
+            .ok_or_else(|| invalid("the snapshot header carries no membership"))?,
     )?;
-    let last_membership: StoredMembershipOf<MetaConsensusTypes> =
-        StoredMembership::new(stored.log_id.as_ref().map(log_id_from_wire), membership);
     Ok(SnapshotMetaOf::<MetaConsensusTypes> {
         last_log_id: wire.last_log_id.as_ref().map(log_id_from_wire),
         last_membership,

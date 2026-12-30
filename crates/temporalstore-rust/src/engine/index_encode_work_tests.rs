@@ -51,10 +51,7 @@ fn seed(engine: &TemporalEngine, count: usize) {
 }
 
 fn uncompressed(shard: &ShardState) -> Vec<u8> {
-    let mut raw = Vec::new();
-    let mut serializer = rmp_serde::Serializer::new(&mut raw).with_struct_map();
-    serde::Serialize::serialize(shard, &mut serializer).unwrap();
-    raw
+    crate::serde_pb::to_vec(shard).unwrap()
 }
 
 fn materialized(shard: &ShardState, level: i32) -> Vec<u8> {
@@ -62,7 +59,7 @@ fn materialized(shard: &ShardState, level: i32) -> Vec<u8> {
     let payload = zstd::stream::encode_all(raw.as_slice(), level).unwrap();
     let mut out = Vec::with_capacity(payload.len() + 11);
     out.extend_from_slice(INDEX_CONTAINER_MAGIC);
-    out.push(INDEX_CODEC_ZSTD_MSGPACK);
+    out.push(INDEX_CODEC_ZSTD_DOCUMENT);
     out.extend_from_slice(&SHARD_INDEX_FORMAT_VERSION.to_be_bytes());
     out.extend_from_slice(&payload);
     out
@@ -196,4 +193,49 @@ fn buffered_index_avoids_the_full_raw_buffer_and_payload_copy_allocations() {
             "encoding should avoid at least one full raw index worth of Rust allocation requests"
         );
     })
+}
+
+/// WHAT THE IMAGE COSTS TO WRITE AND TO READ, at the sizes a dump meets.
+///
+/// Prints the document's raw size, the container's size, and the best of three encodes and
+/// decodes. Ignored: it seeds tens of thousands of keys, and the figures only mean anything
+/// from a release build, run alone. `TS_IMAGE_COST_KEYS=<n>` adds one larger size.
+///
+/// rust-internal: measures this crate's own index codec, no product behaviour
+#[test]
+#[ignore = "measurement; run alone from a release build"]
+fn what_the_document_image_costs_at_scale() {
+    // The largest size is opt-in: a debug build holds the whole seeded store several times over
+    // while it encodes, and a hundred thousand keys took the box past 20 GB.
+    let mut counts = vec![1_500usize, 20_000];
+    if let Some(extra) = std::env::var("TS_IMAGE_COST_KEYS").ok().and_then(|v| v.parse().ok()) {
+        counts.push(extra);
+    }
+    for count in counts {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open(dir.path(), false);
+        seed(&engine, count);
+        engine.shards.with_state(1, |shard_state| {
+            let shard = shard_state.unwrap();
+            let raw = uncompressed(shard).len();
+            let mut encoded = Vec::new();
+            let mut encode_ms = f64::MAX;
+            for _ in 0..3 {
+                let started = std::time::Instant::now();
+                encoded = encode_index_bytes(shard);
+                encode_ms = encode_ms.min(started.elapsed().as_secs_f64() * 1000.0);
+            }
+            let mut decode_ms = f64::MAX;
+            for _ in 0..3 {
+                let started = std::time::Instant::now();
+                let decoded = decode_index_bytes(&encoded).unwrap();
+                decode_ms = decode_ms.min(started.elapsed().as_secs_f64() * 1000.0);
+                drop(decoded);
+            }
+            println!(
+                "DOCUMENT {count:>7} keys: raw {raw:>11} B, container {:>10} B, encode {encode_ms:>9.1} ms, decode {decode_ms:>9.1} ms",
+                encoded.len()
+            );
+        });
+    }
 }

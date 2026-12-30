@@ -15,6 +15,7 @@ use crate::storage_config::effective_block_slab_target_bytes;
 #[path = "block_store/block_store_paths.rs"]
 mod paths;
 mod slab_manifest;
+mod slab_index;
 mod slab_manifest_wire;
 mod slab_reports;
 mod owned_writer;
@@ -26,6 +27,8 @@ use slab_record::{SlabCatalog, SlabView, SlabWriterLease, AppendAccounting, Owne
 mod catalog_publication;
 mod slab_operations;
 mod durable_namespace;
+#[cfg(test)]
+pub(crate) use durable_namespace::with_slab_token_sequence;
 mod durable_namespace_wire;
 #[cfg(any(test, all(feature = "navy-recovery", target_os = "linux")))]
 mod durable_navy_key;
@@ -2050,6 +2053,7 @@ impl SlabMetaSink {
 pub struct BlockStore {
     /// Shared by every clone, so the latest engine built on this store is the one recorded to.
     slab_meta_sink: SlabMetaSink,
+    physical_index: Arc<slab_index::PhysicalIndex>,
     inner: Arc<BlockStoreCatalog>,
     owned_directory: Arc<owned_writer::OwnedWriterDirectory>,
     write_accounting: Arc<AppendAccounting>,
@@ -2558,6 +2562,26 @@ impl BlockStore {
 
     pub fn with_options(root: impl Into<PathBuf>, options: BlockStoreOptions) -> Self {
         let root = root.into();
+        let log = crate::index_log::LocalIndexLogStore::new(root.join("indexlogs"));
+        Self::open_with_log(root, options, slab_index::PhysicalIndex::new(log, true))
+    }
+
+    /// Engine stores open the same Index writer before physical recovery.
+    pub fn with_index_dir(root: impl Into<PathBuf>, options: BlockStoreOptions, index_dir: &std::path::Path) -> Self {
+        let log = crate::index_log::LocalIndexLogStore::new(index_dir.join("indexlogs"));
+        Self::open_with_log(root.into(), options, slab_index::PhysicalIndex::new(log, false))
+    }
+
+    pub(crate) fn index_log_for_engine(&self, path: Option<PathBuf>) -> crate::index_log::LocalIndexLogStore {
+        match path {
+            Some(path) if !self.physical_index.log.has_root(&path) => {
+                crate::index_log::LocalIndexLogStore::new(path)
+            }
+            _ => self.physical_index.attach_engine(),
+        }
+    }
+
+    fn open_with_log(root: PathBuf, options: BlockStoreOptions, physical_index: slab_index::PhysicalIndex) -> Self {
         let root_created = std::fs::create_dir_all(&root).is_ok();
         let stored_export_admission = if stored_export_namespace::needs_census(&root) {
             read_retention::StoredExportAdmission::AwaitingCensus
@@ -2576,7 +2600,7 @@ impl BlockStore {
         // error that refuses every later write after the path is fixed.
         let root_is_dir = root.is_dir();
         let (mut slabs, namespace, mut manifest_rebuilt, namespace_error) = match root_is_dir
-            .then(|| durable_namespace::open(&root, &mut open_tally, &mut stats, awaiting_export_census))
+            .then(|| durable_namespace::open(&root, &physical_index, &mut open_tally, &mut stats, awaiting_export_census))
         {
             None => (BTreeMap::new(), durable_namespace::Catalog::default(), false, None),
             Some(Ok((slabs, namespace, rebuilt))) => (slabs, namespace, rebuilt, None),
@@ -2761,7 +2785,7 @@ impl BlockStore {
             }
         };
         if manifest_rebuilt && owned_recovery_error.is_none() {
-            if let Err(error) = slab_manifest::persist_slab_manifest_with_identity(&root, &slabs.snapshot(), &namespace, &mut stats) {
+            if let Err(error) = physical_index.publish(&slabs.snapshot(), &namespace, &mut stats) {
                 owned_recovery_error = Some(error.to_string());
             }
         }
@@ -2806,6 +2830,7 @@ impl BlockStore {
         write_accounting.attach_directory(&owned_directory);
         Self {
             slab_meta_sink: SlabMetaSink::default(),
+            physical_index: Arc::new(physical_index),
             identity: identity.0,
             read_view,
             owned_directory: owned_directory.clone(),
@@ -5244,14 +5269,17 @@ mod tests {
         for block_id in [None, Some(0), Some(17), Some(u16::MAX as u64)] {
             let entry = super::ElementEntry::from_parts(7, 23, 4096, block_id, None);
             let compact = serde_json::to_value(entry.compact_carried_row()).unwrap();
-            let encoded = rmp_serde::to_vec(&entry).unwrap();
-            let wire: serde_json::Value = rmp_serde::from_slice(&encoded).unwrap();
-            assert_eq!(compact, wire);
+            // The compact row is the ordered form; the document writes a struct as a named map,
+            // so the two are different spellings of one address and the contract is the round
+            // trip below.
+            let encoded = crate::serde_pb::to_vec(&entry).unwrap();
+            let named: super::ElementEntry = crate::serde_pb::from_slice(&encoded).unwrap();
+            assert_eq!(named, entry);
             let restored: super::ElementEntry = serde_json::from_value(compact.clone()).unwrap();
             assert_eq!(restored, entry);
             assert_eq!(restored.generation(), entry.generation());
-            assert!(rmp_serde::to_vec(&compact).unwrap().len()
-                < rmp_serde::to_vec(&serde_json::to_value(&entry).unwrap()).unwrap().len());
+            assert!(crate::serde_pb::to_vec(&compact).unwrap().len()
+                < crate::serde_pb::to_vec(&serde_json::to_value(&entry).unwrap()).unwrap().len());
         }
     }
 
@@ -6176,7 +6204,7 @@ const RETIRED_NAMES: &[&str] = &[
             store.append(format!("record-{index}").as_bytes()).unwrap();
         }
         store.sync_durable().unwrap();
-        let manifest = slab_manifest_path(dir.path());
+        let manifest = slab_index::active_path(dir.path());
         assert!(manifest.exists(), "expected the manifest to exist after a durable sync");
         let before = std::fs::metadata(&manifest).unwrap().modified().unwrap();
 
@@ -6212,10 +6240,10 @@ const RETIRED_NAMES: &[&str] = &[
         // byte-identical across a burst of appends, then changing exactly once at sync_durable.
         let dir = tempfile::tempdir().unwrap();
         let store = BlockStore::new(dir.path());
-        let manifest = slab_manifest_path(dir.path());
         // Land one append so the manifest exists at a known state, then snapshot it.
         store.append(b"seed").unwrap();
         store.sync_durable().unwrap();
+        let manifest = slab_index::active_path(dir.path());
         let after_seed = std::fs::read(&manifest).unwrap();
         // A burst of appends: NONE of them may rewrite the manifest (deferred off the write path).
         for i in 0..200u32 {
@@ -6512,22 +6540,16 @@ const RETIRED_NAMES: &[&str] = &[
     /// which the compiler could not see. It works on the TYPE now, so a renamed field is a compile
     /// error here instead of a test that quietly stops matching.
     fn read_manifest_for_test(path: &std::path::Path) -> BlockStoreSlabManifest {
-        let raw = fs::read(path).expect("the manifest must be on disk");
-        super::slab_manifest_wire::decode_slab_manifest(&raw).expect("the manifest must decode")
+        slab_index::snapshot(path.parent().unwrap()).0
     }
 
-    /// Put a manifest back on disk in the shape the store itself writes.
+    // Feed modified rows through the legacy upgrade path.
     fn write_manifest_for_test(path: &std::path::Path, manifest: &BlockStoreSlabManifest) {
-        let (_, identity) = super::slab_manifest_wire::decode_slab_manifest_with_identity(&fs::read(path).unwrap()).unwrap();
-        let bytes = match identity {
-            Some(identity) => super::slab_manifest_wire::encode_slab_manifest_with_identity(&manifest.slabs, &identity).unwrap(),
-            None => super::slab_manifest_wire::encode_slab_manifest(manifest.version, &manifest.slabs),
-        };
-        fs::write(
-            path,
-            bytes,
-        )
-        .unwrap();
+        let root = path.parent().unwrap();
+        let identity = slab_index::snapshot(root).1;
+        let bytes = slab_manifest_wire::encode_slab_manifest_with_identity(&manifest.slabs, &identity).unwrap();
+        fs::write(path, bytes).unwrap();
+        slab_index::legacy(root);
     }
 
     fn legacy_slab_fixture(source: &std::path::Path) -> tempfile::TempDir {
@@ -6989,16 +7011,8 @@ const RETIRED_NAMES: &[&str] = &[
         }
     }
 
-    /// THE FILE THE STORE WRITES IS THE BINARY SHAPE, AND THE STORE CAN READ WHAT IT WROTE.
-    ///
-    /// The manifest used to be JSON, and this guard asserted which key spellings reached disk,
-    /// because serde writes one name per field and a renamed Rust field changed the bytes with
-    /// nothing at the type level to notice. A protobuf file has no names to drift: what reaches
-    /// disk is a field number, and `the_stored_field_numbers_do_not_move` pins those against a
-    /// byte fixture. What is left for this test to say is that the writer really does write the
-    /// binary shape and that a store reopens from it.
     #[test]
-    fn a_written_manifest_is_the_binary_shape_and_reopens() {
+    fn the_slab_index_replays_without_a_manifest() {
         let dir = tempfile::tempdir().unwrap();
         let store = BlockStore::new(dir.path());
         store.append(b"first").unwrap();
@@ -7007,19 +7021,8 @@ const RETIRED_NAMES: &[&str] = &[
         store.sync_durable().unwrap();
         drop(store);
 
-        let raw = fs::read(slab_manifest_path(dir.path())).expect("the manifest must be on disk");
-
-        // It is not a JSON document: the JSON writer is gone, and a file that parsed as JSON would
-        // mean a second writer had come back. The decode below is the positive half.
-        assert!(
-            serde_json::from_slice::<serde_json::Value>(&raw).is_err(),
-            "the manifest must not be a JSON document: {:?}",
-            &raw[..raw.len().min(16)]
-        );
-
-        // DENOMINATOR: it holds descriptors, so the round trip below is about something.
-        let manifest = super::slab_manifest_wire::decode_slab_manifest(&raw)
-            .expect("what the store wrote must decode");
+        assert!(!slab_manifest_path(dir.path()).exists());
+        let manifest = slab_index::snapshot(dir.path()).0;
         assert!(
             manifest.slabs.len() >= 2,
             "this guard needs descriptors to look at, and found {}: {manifest:?}",
@@ -7071,7 +7074,8 @@ const RETIRED_NAMES: &[&str] = &[
         assert_eq!(slabs[1].last_block_id, second.block_id());
         assert!(slabs[1].created_unix_ms.is_some());
         assert!(slabs[1].updated_unix_ms.is_some());
-        assert!(slab_manifest_path(dir.path()).exists());
+        assert!(!slab_manifest_path(dir.path()).exists());
+        assert!(slab_index::current(dir.path()).unwrap().is_some());
         let initial_summary = store.slab_summary();
         assert_eq!(initial_summary.sealed_slabs, 1);
         assert_eq!(initial_summary.active_slabs, 1);
@@ -7257,7 +7261,8 @@ const RETIRED_NAMES: &[&str] = &[
         assert_eq!(slabs[1].last_block_id, second.block_id());
         assert!(slabs[1].created_unix_ms.is_some());
         assert!(slabs[1].updated_unix_ms.is_some());
-        assert!(slab_manifest_path(dir.path()).exists());
+        assert!(!slab_manifest_path(dir.path()).exists());
+        assert!(slab_index::current(dir.path()).unwrap().is_some());
 
         let report = rebuilt.stream_backed_slab_runtime_report().unwrap();
         assert!(report.runtime_ready, "{report:?}");
@@ -7324,7 +7329,8 @@ const RETIRED_NAMES: &[&str] = &[
             .as_deref()
             .unwrap_or_default()
             .contains("mixed raw bytes"));
-        assert!(slab_manifest_path(dir.path()).exists());
+        assert!(!slab_manifest_path(dir.path()).exists());
+        assert!(slab_index::current(dir.path()).unwrap().is_some());
 
         let report = rebuilt.stream_backed_slab_runtime_report().unwrap();
         assert!(!report.runtime_ready, "{report:?}");
@@ -8805,12 +8811,7 @@ const RETIRED_NAMES: &[&str] = &[
              {large_quarantined} cost {large_fsyncs}; a count that tracks the slab count is the \
              per-slab fsync back again"
         );
-        // Two for the round's renames, one for the manifest that records them.
-        assert_eq!(
-            small_fsyncs, 4,
-            "a quarantine round syncs the store root and the trash directory once each, and the \
-             manifest write syncs the root once more"
-        );
+        assert_eq!(small_fsyncs, 2, "one sync each for root and trash");
         assert!(
             small_fsyncs >= 2,
             "and it must still sync BOTH directories -- a round that syncs nothing would satisfy \
@@ -8846,7 +8847,7 @@ const RETIRED_NAMES: &[&str] = &[
             }
             store.sync_durable().unwrap();
             quarantine_fixture(&store, dir.path(), 16);
-            let manifest = slab_manifest_path(dir.path());
+            let manifest = slab_index::active_path(dir.path());
             assert!(manifest.exists(), "the fixture needs a manifest to leave alone");
             let mtime_before = std::fs::metadata(&manifest).unwrap().modified().unwrap();
             let fsyncs_before = super::paths::directory_fsyncs();
@@ -8893,9 +8894,8 @@ const RETIRED_NAMES: &[&str] = &[
             "the control round must really have destroyed the fifteen purgeable slabs: {busy:?}"
         );
         assert!(
-            busy_fsyncs >= 3,
-            "a round that unlinked sixteen slabs must still sync both directories and the \
-             manifest rename, but issued {busy_fsyncs}"
+            busy_fsyncs >= 2,
+            "a round that unlinked sixteen slabs must still sync both directories, but issued {busy_fsyncs}"
         );
 
         // THE OTHER HALF OF THE CONDITION, ON ITS OWN. A round can do work without destroying
@@ -8917,9 +8917,9 @@ const RETIRED_NAMES: &[&str] = &[
             "and destroyed none, which is the whole point of this arm: {restore:?}"
         );
         assert!(
-            restore_fsyncs >= 3,
+            restore_fsyncs >= 2,
             "a round that renamed eight slabs back into the store must still sync both \
-             directories and the manifest rename, but issued {restore_fsyncs}"
+             directories, but issued {restore_fsyncs}"
         );
     }
 
@@ -8974,7 +8974,7 @@ const RETIRED_NAMES: &[&str] = &[
         assert_eq!(no_restores, 0);
         assert_eq!(many_restores, 48);
         assert_eq!(
-            (no_restore_fsyncs, many_restore_fsyncs), (4, 5),
+            (no_restore_fsyncs, many_restore_fsyncs), (2, 3),
             "restoring any positive number adds one root-directory barrier, never one per slab"
         );
         assert!(
@@ -10037,88 +10037,6 @@ const RETIRED_NAMES: &[&str] = &[
         );
     }
 
-    /// THE POSITIONAL ENCODING REFUSES THE OLD RECORD TOO, AND FOR A DIFFERENT REASON.
-    ///
-    /// The index log packs an address as an ARRAY: a field is a position, not a name, so there
-    /// are no unknown keys to notice and the JSON refusal above says nothing about it. What
-    /// protects it is the array LENGTH -- an address written before the merge is THREE elements
-    /// longer than this struct has fields, and the three have separate causes:
-    ///
-    ///   * ONE because the slab id and the offset became a single word.
-    ///   * TWO because `rs` and `h` were retired from the wire struct. That is why this number
-    ///     moved: it was ONE while those slots were still written as nil.
-    ///
-    /// The distinction matters because only the first was a REINTERPRETATION risk -- an old `ps`
-    /// read as the new `a` is a well-formed address for a different block. The other two are a
-    /// shorter array meeting a longer one, which `shorter_struct_against_an_existing_row` shows is
-    /// refused by length rather than reinterpreted.
-    ///
-    /// This builds the old array by hand and requires the decode to fail. Without it the merge
-    /// would rest on an assumption about `rmp_serde`'s tolerance for a length mismatch, and a
-    /// tolerant decoder would read the old `ps` as the new `a` -- exactly the silent
-    /// mis-parse the whole migration exists to prevent.
-    #[test]
-    fn a_positionally_packed_split_address_does_not_decode_as_a_merged_one() {
-        let address = ElementEntry::from_parts(3, 4096, 128, Some(1), Some(2));
-        let mut merged = Vec::new();
-        address
-            .serialize(&mut rmp_serde::Serializer::new(&mut merged))
-            .expect("the merged address packs positionally");
-        let round_tripped: ElementEntry =
-            rmp_serde::from_slice(&merged).expect("and unpacks again");
-        assert_eq!(round_tripped, address);
-
-        // The old shape: the same values with the slab id and the offset as two elements, AND the
-        // two retired slots still present -- eight elements against this struct's five.
-        let mut split = Vec::new();
-        (
-            3u64,
-            4096u64,
-            128u64,
-            Some(1u64),
-            Some(2u64),
-            Some(7u32),
-            Some(1u64),
-            None::<String>,
-        )
-            .serialize(&mut rmp_serde::Serializer::new(&mut split))
-            .expect("the split address packs positionally");
-        // The msgpack fixarray header is `0x90 | n`, so the element COUNT is readable straight
-        // off the first byte -- which is the property the refusal rests on, and comparing byte
-        // lengths would not have shown it (the halves carry the same numbers either way).
-        assert_eq!(merged[0] & 0xF0, 0x90, "the merged form is a fixarray");
-        assert_eq!(split[0] & 0xF0, 0x90, "and so is the split one");
-        // BOTH COUNTS ARE STATED, not just their difference: a relationship that holds can hold
-        // at the wrong pair of numbers, and these two moved for different reasons.
-        assert_eq!(
-            5,
-            (merged[0] & 0x0F) as usize,
-            "the merged address packs FIVE elements -- `a`, `l`, `pi`, `oi`, `g`. It was seven \
-             until `rs` and `h` were retired; if this is not five, the struct changed and the \
-             split fixture below no longer describes what it is being compared against"
-        );
-        assert_eq!(
-            8,
-            (split[0] & 0x0F) as usize,
-            "the pre-merge shape packs EIGHT elements: slab, offset, length, page_id, object_id, \
-             routing_slot, generation, sha256"
-        );
-        assert_eq!(
-            (split[0] & 0x0F) as usize,
-            (merged[0] & 0x0F) as usize + 3,
-            "the old shape must be exactly three elements longer than the new one -- one because \
-             two u64 fields became one word, two because `rs` and `h` left the struct; if the \
-             counts matched, the length is not what separates them"
-        );
-        assert!(
-            rmp_serde::from_slice::<ElementEntry>(&split).is_err(),
-            "a positionally packed SPLIT address decoded as a merged one; it would have read \
-             slab {} as the whole address word",
-            3
-        );
-    }
-
-    /// `make` and `extract` are inverses across the corners, including the ones a store reaches.
     #[test]
     fn the_address_word_packs_and_unpacks_at_every_corner() {
         let corners = [
@@ -10319,7 +10237,7 @@ const RETIRED_NAMES: &[&str] = &[
             "and every slab must really carry a descriptor in the manifest"
         );
 
-        let manifest_path = slab_manifest_path(dir.path());
+        let manifest_path = slab_index::active_path(dir.path());
         let manifest_bytes_before = fs::metadata(&manifest_path).unwrap().len();
         assert!(
             manifest_bytes_before > 0,
@@ -10446,10 +10364,10 @@ const RETIRED_NAMES: &[&str] = &[
 
         // And the other half of the shape, asserted rather than left implied: the manifest the
         // roll rewrote IS larger on the larger store, so the two rolls were not doing equal work.
-        let small_manifest = fs::metadata(slab_manifest_path(small_dir.path()))
+        let small_manifest = fs::metadata(slab_index::active_path(small_dir.path()))
             .unwrap()
             .len();
-        let large_manifest = fs::metadata(slab_manifest_path(large_dir.path()))
+        let large_manifest = fs::metadata(slab_index::active_path(large_dir.path()))
             .unwrap()
             .len();
         assert!(
@@ -10636,7 +10554,7 @@ const RETIRED_NAMES: &[&str] = &[
         // both be 1 because the manifest is trivially small, and the guard would pin nothing. Four
         // hundred descriptors at roughly fifty bytes each is about 20,000 bytes; the floor sits well
         // under that so it fails on an empty file and not on a field being added or removed.
-        let large_manifest_bytes = fs::metadata(slab_manifest_path(large_dir.path()))
+        let large_manifest_bytes = fs::metadata(slab_index::active_path(large_dir.path()))
             .unwrap()
             .len();
         assert!(
@@ -10654,226 +10572,6 @@ const RETIRED_NAMES: &[&str] = &[
         assert!(
             large_writes <= 4,
             "one persist must cost a handful of syscalls, not {large_writes}"
-        );
-    }
-}
-
-/// WHAT A SHORTER WIRE STRUCT DOES TO AN ALREADY-WRITTEN ROW, driven rather than reasoned about.
-///
-/// `BlockAddressWire` used to carry three slots the in-memory address does not hold -- `rs` (the
-/// routing bucket), `g` (the generation) and `h` (the digest) -- and the stated reason for keeping
-/// them was that the index log packs this struct POSITIONALLY, so deleting a field shortens the
-/// array and shifts every field after it.
-///
-/// THAT COMMENT WAS RIGHT ABOUT THE CASE IT DESCRIBED, and it is quoted here rather than
-/// contradicted, because the obvious reading of its departure is that it was wrong and the nil
-/// slot should come back. Deleting `rs` ALONE does shift `g` and `h` down one, and an
-/// already-written row would then hand its bucket to the generation check and its generation to
-/// the digest parser -- failing while describing the wrong thing. What it did not say is what a
-/// reader does when the row is simply LONGER than the struct, which is the case that actually
-/// arises, and which is measured below.
-///
-/// The four arms are the two encodings this tree uses crossed with the two removals:
-///
-///   * SEVEN -> FIVE is what this change did: `rs` and `h` retired, `g` kept.
-///   * SEVEN -> FOUR is what retiring `g` as well would do, and is measured here so the follow-up
-///     that needs the version stamp can point at the reason rather than restate it.
-#[cfg(test)]
-mod shorter_struct_against_an_existing_row {
-    use serde::{Deserialize, Serialize};
-
-    /// The seven-field shape as it stood, in declaration order.
-    #[derive(Serialize, Deserialize, Debug, PartialEq)]
-    struct SevenSlots {
-        a: Option<u64>,
-        l: u64,
-        pi: Option<u64>,
-        oi: Option<u64>,
-        rs: Option<u32>,
-        g: Option<u64>,
-        h: Option<u64>,
-    }
-
-    /// THIS CHANGE: `rs` and `h` gone, `g` kept. Note this is NOT a suffix removal -- `g` moves
-    /// from position five to position four -- so the positional path is safe here because of the
-    /// LENGTH check, not because nothing moved.
-    #[derive(Serialize, Deserialize, Debug, PartialEq)]
-    struct FiveSlots {
-        a: Option<u64>,
-        l: u64,
-        pi: Option<u64>,
-        oi: Option<u64>,
-        g: Option<u64>,
-    }
-
-    /// THE FOLLOW-UP: all three gone. This one IS a suffix removal, because `rs`, `g` and `h` are
-    /// the last three in declaration order.
-    #[derive(Serialize, Deserialize, Debug, PartialEq)]
-    struct FourSlots {
-        a: Option<u64>,
-        l: u64,
-        pi: Option<u64>,
-        oi: Option<u64>,
-    }
-
-    const GENERATION: u64 = 11;
-
-    fn seven() -> SevenSlots {
-        SevenSlots {
-            a: Some(0x0000_0007_0000_002A),
-            l: 4096,
-            pi: Some(GENERATION),
-            oi: Some(0xFEED_FACE_CAFE_BEEF),
-            rs: Some(513),
-            g: Some(GENERATION),
-            h: None,
-        }
-    }
-
-    fn pack_positional<T: Serialize>(value: &T) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut ser = rmp_serde::Serializer::new(&mut out);
-        value.serialize(&mut ser).expect("positional encode");
-        out
-    }
-
-    fn pack_named<T: Serialize>(value: &T) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut ser = rmp_serde::Serializer::new(&mut out).with_struct_map();
-        value.serialize(&mut ser).expect("named encode");
-        out
-    }
-
-    /// THE POSITIONAL PATH -- the index log -- refuses a row longer than the struct, for BOTH
-    /// removals. This is what makes retiring a slot a break that announces itself rather than a
-    /// silent reinterpretation, and it is the arm that would have blocked the change had it
-    /// failed.
-    #[test]
-    fn a_longer_positional_row_is_refused_by_length_for_either_removal() {
-        let packed = pack_positional(&seven());
-        let control: SevenSlots =
-            rmp_serde::from_slice(&packed).expect("its own shape round-trips");
-        assert_eq!(control, seven(), "the control: seven fields still read as seven");
-
-        let five: Result<FiveSlots, _> = rmp_serde::from_slice(&packed);
-        match five {
-            Ok(value) => panic!(
-                "a seven-element positional row decoded SILENTLY into the five-field struct as \
-                 {value:?}, so retiring `rs` and `h` would be a reinterpretation rather than a \
-                 break and the slots must come back"
-            ),
-            Err(error) => println!("  positional, 7 -> 5 (this change): REFUSED with {error}"),
-        }
-
-        let four: Result<FourSlots, _> = rmp_serde::from_slice(&packed);
-        match four {
-            Ok(value) => panic!(
-                "a seven-element positional row decoded SILENTLY into the four-field struct as \
-                 {value:?}"
-            ),
-            Err(error) => println!("  positional, 7 -> 4 (follow-up): REFUSED with {error}"),
-        }
-    }
-
-    /// THE CASE THIS MODULE NEVER DROVE: A ROW **SHORT AT ITS TAIL**.
-    ///
-    /// Every arm above asks what a LONGER row does to a shorter struct, and the answer is a loud
-    /// refusal. Nothing here asked the other direction, and `BlockAddressWire`'s own
-    /// documentation says why it matters: `generation`'s PRESENCE is `ADDRESS_HAS_GENERATION`, so
-    /// a four-slot row that defaults it to `None` is not a smaller address -- it is an address
-    /// that has LOST one. Measured here rather than assumed: the decoded entry comes back with
-    /// `present: 1`, so the generation bit (`1 << 3`) is CLEAR and the row reads as carrying no
-    /// generation at all. `block_index_written_key` renders the ref key from it, so a dropped
-    /// generation moves the key the block is filed under -- an omitted ref key "restores to a
-    /// different handle entirely", which is the consequence recorded against index version 6.
-    ///
-    /// AND THE INDEX LOG HAS NO VERSION OF ITS OWN -- its container byte holds a codec and a
-    /// record SHAPE, not a version, as `BlockAddressWire` states. So `SHARD_INDEX_FORMAT_VERSION`
-    /// cannot refuse a short address array there; it guards the NAMED served index. The arity is
-    /// the only thing that can, which is exactly why `IndexItemRow` checks one one struct up. The
-    /// documented follow-up that retires `g` would write four slots, and this is what refuses
-    /// them to a reader that still expects five.
-    ///
-    /// `index_log`'s `IndexItemRow` closes exactly this hole one struct up, where the same
-    /// defaulting turned a stored TOMBSTONE into a LIVE row and brought back a deleted object
-    /// with no error anywhere. This is that defect one struct down.
-    #[test]
-    fn a_shorter_positional_row_is_refused_rather_than_defaulting_its_generation() {
-        let four = FourSlots {
-            a: Some(0x0000_0007_0000_002A),
-            l: 4096,
-            pi: Some(GENERATION),
-            oi: Some(0xFEED_FACE_CAFE_BEEF),
-        };
-        let packed = pack_positional(&four);
-
-        // THE CONTROL, so a refusal below cannot come from an instrument that refuses everything:
-        // the full five-slot row MUST still load, and load with its generation PRESENT.
-        let full = FiveSlots {
-            a: Some(0x0000_0007_0000_002A),
-            l: 4096,
-            pi: Some(GENERATION),
-            oi: Some(0xFEED_FACE_CAFE_BEEF),
-            g: Some(GENERATION),
-        };
-        let full_packed = pack_positional(&full);
-        let loaded: super::ElementEntry = rmp_serde::from_slice(&full_packed)
-            .expect("the control: a complete five-slot address still loads");
-        assert_eq!(
-            loaded.generation(),
-            Some(GENERATION),
-            "the control must load its generation PRESENT, or this test proves nothing about the short row below"
-        );
-
-        let short: Result<super::ElementEntry, _> = rmp_serde::from_slice(&packed);
-        match short {
-            Ok(value) => panic!(
-                "a FOUR-slot positional address decoded SILENTLY as {value:?}: `generation` came back ABSENT although the row never said so, and a generation that goes missing MOVES the ref key the block is filed under, so the block is restored under a different handle entirely"
-            ),
-            Err(error) => println!("  positional, 4 slots against 5: REFUSED with {error}"),
-        }
-    }
-
-    /// THE NAMED PATH KEEPS `g` BY NAME, WHICH IS WHY THIS CHANGE NEEDS NO VERSION STAMP.
-    ///
-    /// The served index is a map, so retiring `rs` and `h` drops two keys nothing read. `g` is
-    /// found by its own name wherever it sits, so an already-written index still loads with its
-    /// generation PRESENT -- and presence is the whole meaning, since it becomes
-    /// `ADDRESS_HAS_GENERATION`. Nothing moves, so nothing needs refusing.
-    #[test]
-    fn a_named_row_keeps_g_by_name_which_is_why_this_change_needs_no_stamp() {
-        let packed = pack_named(&seven());
-        let five: FiveSlots = rmp_serde::from_slice(&packed)
-            .expect("a named row tolerates keys the struct stopped declaring");
-        println!("  named, 7 keys -> 5 fields (this change): {five:?}");
-        assert_eq!(
-            five.g,
-            Some(GENERATION),
-            "`g` must survive by NAME -- if it did not, every address from an existing index \
-             would load with no generation and every block handle would move"
-        );
-        assert_eq!(five.a, seven().a, "and the fields that remain keep their values");
-        assert_eq!(five.oi, seven().oi, "including the object id");
-    }
-
-    /// AND WHY RETIRING `g` TOO IS A DIFFERENT CHANGE: the named path drops it in SILENCE.
-    ///
-    /// This is the measurement the follow-up rests on. An index written before that removal would
-    /// load with no generation on any address -- not an error, not a nil to notice, simply absent
-    /// -- and `BlockAddress::generation` would answer `None` for every block, moving every handle
-    /// it resolves through. `engine::SHARD_INDEX_FORMAT_VERSION` is what converts that silent
-    /// misread into a refusal the caller answers by replaying the WAL.
-    #[test]
-    fn a_named_row_drops_g_in_silence_which_is_why_retiring_it_needs_the_stamp() {
-        let packed = pack_named(&seven());
-        let four: FourSlots = rmp_serde::from_slice(&packed)
-            .expect("a named row tolerates keys the struct stopped declaring");
-        println!("  named, 7 keys -> 4 fields (follow-up): {four:?} -- `g` is simply gone");
-        assert_eq!(
-            four.oi,
-            seven().oi,
-            "the remaining values are intact, which is exactly what makes the loss quiet: \
-             nothing about this row looks wrong"
         );
     }
 }

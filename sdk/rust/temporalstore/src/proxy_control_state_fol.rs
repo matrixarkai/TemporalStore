@@ -2,7 +2,7 @@
 // Copyright 2026 MatrixArkAI
 
 use crate::proxy_client::ProxyClient;
-use crate::proxy_helpers::{json_byte_array_to_string, json_error, take_member};
+use crate::proxy_helpers::{json_error, ValuePayload};
 use crate::{ControlStateFolType, Result};
 
 #[cfg(feature = "proxy")]
@@ -17,7 +17,7 @@ impl ProxyClient {
     ) -> Result<()> {
         let body = self.proxy_service_body(
             key,
-            &[
+            [
                 ("value", serde_json::json!(value)),
                 ("value_bytes", serde_json::json!(value.as_bytes())),
                 ("occur_time", serde_json::json!(occur_time_ms / 1000)),
@@ -31,16 +31,13 @@ impl ProxyClient {
                 ),
             ],
         );
-        self.proxy_service_execute("/ProxyService/ControlStateFolSet", body)
-            .map(|_| ())
+        self.proxy_service_execute_ignoring_answer("/ProxyService/ControlStateFolSet", body)
     }
 
     pub fn control_state_fol_query(&self, key: &str) -> Result<Option<String>> {
-        let body = self.proxy_service_body(key, &[]);
-        let mut response =
-            self.proxy_service_execute("/ProxyService/ControlStateFolQuery", body)?;
-        Ok(take_member(&mut response, "value")
-            .filter(|value| !value.is_null())
-            .map(json_byte_array_to_string))
+        let body = self.proxy_service_body(key, []);
+        let payload: ValuePayload =
+            self.proxy_service_execute_as("/ProxyService/ControlStateFolQuery", body)?;
+        Ok(payload.into_text())
     }
 }

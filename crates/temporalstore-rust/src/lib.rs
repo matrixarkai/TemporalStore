@@ -54,6 +54,8 @@ pub mod client;
 pub mod context_workflow;
 pub mod control;
 pub mod data_node;
+pub mod bootstrap_files;
+pub mod bootstrap_files_proto;
 pub mod metaserver_files;
 pub mod metaserver_files_proto;
 pub mod e2e;
@@ -74,6 +76,7 @@ pub mod ceph_store;
 pub(crate) mod served_storage;
 pub use served_storage::{served_storage_counters, ServedStorageCounters};
 pub(crate) mod log_framing;
+pub(crate) mod serde_pb;
 pub mod matrixobject_direct;
 #[cfg(test)]
 pub(crate) mod matrixobject_test_plane;

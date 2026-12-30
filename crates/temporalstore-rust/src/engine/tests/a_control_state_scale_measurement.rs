@@ -25,34 +25,21 @@
 //! * L: `WRX_POINTS=9800`  (near the shipped cap of 10,000; most writes land past the point the
 //!   series starts trimming its oldest point on every write).
 //!
-//! # What this compares, and the one place a real C++ counterpart exists
+//! # What the cases show
 //!
-//! `TemporalStore-cpp/src/extension/control_state/` is a named "control_state" extension with the
-//! same three families this module ports 1:1 (`HSET`/`HQUERY` = Counter, `CPCSET`/`CPCQUERY` =
-//! Distinct, `FOLSET`/`FOLQUERY` = Selection, read `interface.proto`). Its Counter storage
-//! (`ControlStateHashModel`, an `OrSetModel` over `PersistentMap`, the same B-tree backing already
-//! confirmed for the hash/set container models) does a per-field `Find`/`Put` on every write: O(log
-//! n) regardless of how many points the series already holds, and a `LowerBound` range scan for a
-//! window query, O(k) in the points the window touches.
-//!
-//! Rust's Counter write does NOT rewrite its whole series on every increment -- that was true once
-//! (see the history recorded in `control_state_block.rs` and the measurement quoted in
-//! `control_state_block_is_due`'s doc comment) and is no longer: the resident series lives in a
-//! `BTreeMap<u64, i64>` per key (`ShardState::control_state`), so the increment itself is O(log
-//! len). What is NOT amortized is the durable block: `persist_control_state_block` re-encodes the
-//! WHOLE series (bounded by `feature_max_size`, 10,000 points by default) into one protobuf blob,
-//! and that full rewrite fires on the first write to a key and then a deterministic ~1-in-(len/16)
-//! sample of the rest (`control_state_block_is_due`) -- so MOST increments are cheap and a FEW pay
-//! the full O(len) encode+append. A query reads the resident `BTreeMap` directly
-//! (`shard.control_state().get(key).range(..)`), which is also O(log len + k); it does not decode a
-//! block. The growth curve and the counter phase below exist to show that shape directly: p50 should
-//! stay close to flat as `WRX_POINTS` grows, while p99/max should grow with it, because only the
-//! sampled writes pay for the series length. C++'s B-tree point write has no such tail: every write
-//! is O(log n), there is no sampled "catch-up" rewrite to spike on.
-//!
-//! No C++ number is in this file. The box this was authored on was busy with other sessions' release
-//! builds and near its memory/disk limits; getting a real C++ timing needs its own quieter window and
-//! is tracked separately, not chased here.
+//! The three families are Counter, Distinct and Selection. A Counter write does not rewrite its whole
+//! series on every increment (it once did; see the history recorded in `control_state_block.rs` and
+//! the measurement quoted in `control_state_block_is_due`'s doc comment): the resident series lives in
+//! a `BTreeMap<u64, i64>` per key (`ShardState::control_state`), so the increment itself is
+//! O(log len). What is not amortized is the durable block: `persist_control_state_block` re-encodes
+//! the WHOLE series (bounded by `feature_max_size`, 10,000 points by default) into one protobuf blob,
+//! and that full rewrite fires on the first write to a key and then on a deterministic
+//! ~1-in-(len/16) sample of the rest (`control_state_block_is_due`) -- so MOST increments are cheap
+//! and a FEW pay the full O(len) encode and append. A query reads the resident `BTreeMap` directly
+//! (`shard.control_state().get(key).range(..)`), which is O(log len + k) in the points the window
+//! touches; it does not decode a block. The growth curve and the counter phase below exist to show
+//! that shape directly: p50 should stay close to flat as `WRX_POINTS` grows, while p99 and max should
+//! grow with it, because only the sampled writes pay for the series length.
 //!
 //! rust-internal: measures this crate's own request paths, no product behaviour
 
@@ -340,9 +327,8 @@ fn distinct_phase(dir: &std::path::Path) {
     });
 }
 
-/// `ControlStateSelectionSet`/`Query` (FOL) at tier M or L. Already known to match the C++ FOL model
-/// exactly (first-or-last, same semantics); measured here for a number on this surface rather than
-/// a carried-over one.
+/// `ControlStateSelectionSet`/`Query` (FOL) at tier M or L: first-or-last selection, measured here
+/// for a number on this surface.
 fn selection_phase(dir: &std::path::Path) {
     let tier = Tier::from_env();
     let engine = open_with_cap(dir, tier.cap);
