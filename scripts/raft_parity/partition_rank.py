@@ -9,6 +9,7 @@ import threading
 import time
 
 import live
+from isolated_restart import assert_ranking
 from window_batch import command
 from window_lost_reply import submit
 
@@ -73,12 +74,12 @@ def run(root, children, addrs, leader, start):
     def status(n):
         return live.rpc(addrs[n], "/raft/status")
 
-    def read(n, route):
-        data = dict(command=command(1, True))
+    def read(n, route, key=1):
+        data = dict(command=command(key, True))
         if route == "/raft/read":
             data["node_id"] = n
         elif route == "/batch_execute":
-            data = dict(shard_id=1, commands=[command(1, True)])
+            data = dict(shard_id=1, commands=[command(key, True)])
         else:
             data["shard_id"] = 1
         r = live.rpc(addrs[n], route, data)
@@ -90,6 +91,10 @@ def run(root, children, addrs, leader, start):
     while any(status(n)["commit_index"] < 1 for n in survivors):
         assert time.monotonic() < deadline
         time.sleep(.01)
+    routes = ["/execute", "/batch_execute", "/raft/read"]
+    for route in routes:
+        assert_ranking(read(old, route, 0), 0)
+    refusals = []
     begin = time.monotonic()
     for pair, link in links.links.items():
         if old in pair:
@@ -105,18 +110,20 @@ def run(root, children, addrs, leader, start):
             except AssertionError as exc:
                 if "not enough live replicas" not in str(exc):
                     raise
+                refusals.append(time.monotonic()-begin)
         assert time.monotonic()-begin < 12, states
         time.sleep(.01)
     elapsed = time.monotonic()-begin
-    routes = ["/execute", "/batch_execute", "/raft/read"]
     replies = {route: read(old, route) for route in routes}
     (root/"isolated.json").write_text(json.dumps(replies))
     state = status(old)
     (root/"isolated-state.json").write_text(json.dumps(state))
-    print(json.dumps(dict(old=old, new=new, ack_s=elapsed, isolated_leader=state["leader_id"],
+    print(json.dumps(dict(old=old, new=new, ack_s=elapsed, retry_s=refusals, isolated_leader=state["leader_id"],
                           codes={r: v["status"]["code"] for r,v in replies.items()})), flush=True)
-    expected = read(new, "/execute")["response"]["ranked"]
-    assert expected["samples"] == 2 and len(expected["rows"]) == 2
+    for route in routes:
+        for key in (0, 1):
+            assert_ranking(read(new, route, key), key)
+    healing = time.monotonic()
     for link in links.links.values():
         link.cut.clear()
         link.healed.set()
@@ -126,12 +133,21 @@ def run(root, children, addrs, leader, start):
         while True:
             r = read(node, "/raft/read")
             if r["status"]["ok"]:
-                assert r["response"]["ranked"] == expected, r
+                assert_ranking(r, 1)
+                assert_ranking(read(node, "/raft/read", 0), 0)
                 break
             assert time.monotonic()<limit, r
             time.sleep(.02)
-    print("healed", recovered, flush=True)
-    assert not any(r["status"]["ok"] for r in replies.values()), replies
+    for route in routes:
+        for key in (0, 1):
+            assert_ranking(read(recovered, route, key), key)
+    print("healed", recovered, "seconds", time.monotonic()-healing, flush=True)
+    for reply in replies.values():
+        assert not reply["status"]["ok"], reply
+        assert reply["status"]["code"] in ("raft_error", "raft_not_leader"), reply
+        if reply["status"]["code"] == "raft_error":
+            assert reply["status"]["message"] == "leader is not available", reply
+    assert elapsed <= 1, ("successor acknowledgement exceeded one second", elapsed)
 
 
 if __name__ == "__main__":

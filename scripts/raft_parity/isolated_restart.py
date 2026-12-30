@@ -9,6 +9,15 @@ from window_batch import command
 from window_lost_reply import submit
 
 
+def assert_ranking(reply, i):
+    assert reply["status"]["ok"], reply
+    rank = reply["response"]["ranked"]
+    assert rank["samples"] == 2 and len(rank["rows"]) == 2 and not rank["refused"], rank
+    for row, member, clicks in zip(rank["rows"], [5001+i, 1+i], [2, 3*(i+2)]):
+        assert row["member"] == {"u64": member}, rank
+        assert row["lanes"] == [200, clicks] and row["score"] == 200 // clicks, rank
+        assert row["last_ms"] == 101, rank
+
 def verify(root, children, addrs, leader, start):
     def stop(n):
         children[n].kill()
@@ -26,15 +35,6 @@ def verify(root, children, addrs, leader, start):
         else:
             data["shard_id"] = 1
         return live.rpc(addrs[n], route, data)
-
-    def assert_ranking(reply, i):
-        assert reply["status"]["ok"], reply
-        rank = reply["response"]["ranked"]
-        assert rank["samples"] == 2 and len(rank["rows"]) == 2 and not rank["refused"], rank
-        for row, member, clicks in zip(rank["rows"], [5001+i, 1+i], [2, 3*(i+2)]):
-            assert row["member"] == {"u64": member}, rank
-            assert row["lanes"] == [200, clicks] and row["score"] == 200 // clicks, rank
-            assert row["last_ms"] == 101, rank
 
     old = leader()
     assert submit(addrs[old], 0, False)["cells_created"] == 6
