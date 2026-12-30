@@ -5452,6 +5452,16 @@ jobs:
         run: |
           cargo test --release -p temporalstore-rust --lib --tests --no-fail-fast -- --test-threads=1
 
+      - name: Manifest-free recovery after process abort and physical slab damage
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          log="$RUNNER_TEMP/storage-crash-harness.log"
+          cargo test --locked --release -p temporalstore-rust --test storage_crash_harness -- --test-threads=1 2>&1 | tee "$log"
+          grep -q '^test result: ok\. 2 passed; 0 failed; 0 ignored;' "$log"
+
       # Keep dedicated guards with explicit test-count checks. When sender
       # attribution broke, the three-node chaos
       # harness went on claiming it had cut a node off while the leader kept
