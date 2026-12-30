@@ -125,18 +125,26 @@ fn quarantine_a_live_and_a_dead_slab_then_purge(grace_ms: u64) -> EngineRound {
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());
     set_all(&engine, "overwritten", 1);
-    engine.block_store().roll_slab().unwrap();
+    engine.block_store().roll_slab_for_shard(1).unwrap();
     set_all(&engine, "kept", 7);
-    engine.block_store().roll_slab().unwrap();
+    engine.block_store().roll_slab_for_shard(1).unwrap();
     set_all(&engine, "overwritten", 2);
-    engine.block_store().roll_slab().unwrap();
+    engine.block_store().roll_slab_for_shard(1).unwrap();
     assert!(engine.dump_index_catalog(1), "the dump did not publish");
     let live_now: BTreeSet<u64> = engine.live_block_slab_ids_all_shards().into_iter().collect();
-    let retain_from = engine.block_store().current_block_slab_id();
+    let retain_from = engine.block_store().writer_slab_for_shard(1).unwrap().unwrap();
+    // Simulate an old quarantine made before live-byte accounting was
+    // available. Restore both sources before the purge makes its decision.
+    let store = engine.block_store();
+    let live_stats = store.slab_live_stats();
+    live_stats.set_withheld_for_test(true);
+    let published = store.catalog().live_block_bytes.take();
     engine
         .block_store()
         .gc_slabs_before_with_live_refs_delayed_destroy(retain_from, std::iter::empty())
         .unwrap();
+    store.catalog().live_block_bytes = published;
+    live_stats.set_withheld_for_test(false);
     let quarantined: BTreeSet<u64> = engine.block_store().delayed_destroy_slab_ids().unwrap().into_iter().collect();
     let live: BTreeSet<u64> = quarantined.intersection(&live_now).copied().collect();
     let dead: BTreeSet<u64> = quarantined.difference(&live_now).copied().collect();

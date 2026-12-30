@@ -114,10 +114,10 @@ fn fixture(plant: bool) -> Fixture {
     });
     assert!(!claims.is_empty(), "PRECONDITION: the rewritten half must still be dirty");
     assert!(
-        claims.values().all(|&(wal, index)| wal > fill_end && index == 0),
+        claims.values().all(|&(wal, index, _)| wal > fill_end && index == 0),
         "PRECONDITION: value-once buckets claim the WAL after the fill and no index record: {claims:?}"
     );
-    let min_dirty_wal_claim = claims.values().map(|&(wal, _)| wal).min().expect("non-empty");
+    let min_dirty_wal_claim = claims.values().map(|&(wal, _, _)| wal).min().expect("non-empty");
     Fixture { _dir: dir, dir_path, engine, fill_end, min_dirty_wal_claim, latest }
 }
 
@@ -171,7 +171,7 @@ fn with_no_recorded_frontier_value_once_buckets_still_refuse() {
         crate::engine::storage_reporting::dirty_bucket_claims(state.expect("loaded"))
     });
     assert!(
-        !claims.is_empty() && claims.values().all(|&(_, index)| index == 0),
+        !claims.is_empty() && claims.values().all(|&(_, index, _)| index == 0),
         "PRECONDITION: value-once buckets are dirty with an index claim of 0: {claims:?}"
     );
     let plan = engine.storage_wal_reclaim_plan_for_round(SHARD, Vec::new(), Vec::new());

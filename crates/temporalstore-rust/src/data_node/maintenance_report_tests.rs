@@ -8,6 +8,71 @@ fn seeded(dir: &std::path::Path) -> DataNodeRuntime {
     seeded_keys(dir, 32)
 }
 
+/// Like `seeded_keys`, but the shard's routing range is constrained to `end_routing_bucket`
+/// buckets instead of the unbounded 0..u32::MAX default -- so average bucket occupancy actually
+/// grows with key count, the way a fixed-size production shard's does, instead of staying near 1
+/// regardless of scale (which is what `seeded_keys`'s unbounded range gives every isolated dump
+/// test in this file, and why none of them can exercise a density-sensitive cap).
+fn seeded_keys_with_bucket_range(
+    dir: &std::path::Path, keys: usize, end_routing_bucket: u32,
+) -> DataNodeRuntime {
+    let engine = TemporalEngine::with_local_dirs(
+        16 * 1024 * 1024,
+        dir.join("cache"),
+        dir.join("blocks"),
+        dir.join("indexes"),
+    );
+    engine.load_shard_with(crate::control::LoadShardRequest {
+        shard_id: 1,
+        load_version: 0,
+        local_node_id: None,
+        shard_uri: String::new(),
+        start_routing_bucket: 0,
+        end_routing_bucket,
+        readonly: false,
+        table_name: String::new(),
+    });
+    for i in 0..keys {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet {
+                key: format!("key-{i}"),
+                value: vec![i as u8; 96],
+            },
+        });
+        assert!(response.status.ok);
+    }
+    DataNodeRuntime::new_without_workers_with_options(
+        engine,
+        DataNodeRuntimeOptions {
+            worker_threads: 0,
+            max_queue_depth: 64,
+            max_background_queue_depth: 8,
+        },
+    )
+}
+
+/// Like `settled_with`, but on a density-constrained shard -- see
+/// `seeded_keys_with_bucket_range`.
+fn settled_with_bucket_range(
+    dir: &std::path::Path, keys: usize, end_routing_bucket: u32,
+) -> DataNodeRuntime {
+    let runtime = seeded_keys_with_bucket_range(dir, keys, end_routing_bucket);
+    let settle_options = StorageManagerOptions {
+        min_undumped_wal_records: 0,
+        max_dump_buckets_per_round: 0,
+        max_dump_objects_per_round: 0,
+        ..StorageManagerOptions::default()
+    };
+    for _ in 0..12 {
+        let report = runtime.run_storage_manager_once_with_report_details(
+            1, settle_options.clone(), false,
+        );
+        assert!(report.status.ok, "{:?}", report.status);
+    }
+    runtime
+}
+
 fn seeded_keys(dir: &std::path::Path, keys: usize) -> DataNodeRuntime {
     let engine = TemporalEngine::with_local_dirs(
         16 * 1024 * 1024,
@@ -1240,6 +1305,246 @@ fn one_capped_dump_round_isolated_at_300k() {
             break;
         }
     }
+}
+
+
+/// THE DUMP ROUND WITH ITS OBJECT CAP EXPLICITLY ENABLED, AT 100k KEYS: same shape as
+/// `one_capped_dump_round_isolated_at_100k`, but with `max_dump_objects_per_round` set
+/// non-zero (500, matching compaction's own COMPACTION_ROUND_OBJECTS) instead of left at its
+/// shipped default of 0 (unbounded). Measures what the cap actually does once a caller opts in.
+#[test]
+#[ignore = "a measurement, not a guard: run with --ignored --nocapture"]
+fn capped_dump_round_with_object_cap_enabled_at_100k() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = settled_with(dir.path(), 100_000);
+    let pre = runtime.storage_manager_pressure_snapshot_with_phase_details(
+        1, &StorageManagerOptions::default(), false, false,
+    ).0;
+    println!(
+        "OBJECT CAP ROUND: before dirtying, dirty_bucket_count={} undumped_wal_records={}",
+        pre.dirty_bucket_count, pre.undumped_wal_records
+    );
+    for i in 0..2000 {
+        let response = runtime.engine().execute(crate::types::ExecuteRequest {
+            shard_id: 1,
+            command: crate::types::Command::StringSet {
+                key: format!("key-{i}"),
+                value: vec![(i % 256) as u8; 96],
+            },
+        });
+        assert!(response.status.ok);
+    }
+    let gate_open_options = StorageManagerOptions {
+        min_undumped_wal_records: 1,
+        min_undumped_wal_bytes: 1,
+        max_dump_objects_per_round: 500,
+        ..StorageManagerOptions::default()
+    };
+    for round_num in 0..30 {
+        let before_timing: std::collections::HashMap<_, _> = runtime
+            .stats()
+            .storage_manager_stage_timing
+            .iter()
+            .map(|(name, timing)| (name.clone(), (timing.total_us, timing.rounds_executed)))
+            .collect();
+        let started = std::time::Instant::now();
+        let report = runtime.run_storage_manager_once_with_report_details(
+            1, gate_open_options.clone(), false,
+        );
+        let elapsed = started.elapsed();
+        assert!(report.status.ok, "{:?}", report.status);
+        let dump_fired = runtime
+            .stats()
+            .storage_manager_stage_timing
+            .get("reclaim_wal")
+            .map(|t| t.rounds_executed)
+            .unwrap_or(0)
+            > before_timing.get("reclaim_wal").map(|(_, r)| *r).unwrap_or(0);
+        println!(
+            "OBJECT CAP ROUND: round {round_num} wall time {:.3} ms, dump_fired={dump_fired}",
+            elapsed.as_secs_f64() * 1000.0
+        );
+        if dump_fired {
+            for (name, timing) in &runtime.stats().storage_manager_stage_timing {
+                let (before_us, before_rounds) = before_timing.get(name).copied().unwrap_or((0, 0));
+                let delta_us = timing.total_us.saturating_sub(before_us);
+                let delta_rounds = timing.rounds_executed.saturating_sub(before_rounds);
+                if delta_rounds > 0 {
+                    println!(
+                        "OBJECT CAP ROUND: round {round_num} stage {name} delta {delta_us} us over {delta_rounds} round(s)"
+                    );
+                }
+            }
+            let post = runtime.storage_manager_pressure_snapshot_with_phase_details(
+                1, &StorageManagerOptions::default(), false, false,
+            ).0;
+            println!(
+                "OBJECT CAP ROUND: after dump round {round_num}, dirty_bucket_count={} undumped_wal_records={}",
+                post.dirty_bucket_count, post.undumped_wal_records
+            );
+            break;
+        }
+    }
+}
+
+/// THE DUMP ROUND WITH ITS OBJECT CAP EXPLICITLY ENABLED, AT 300k KEYS: same shape as
+/// `one_capped_dump_round_isolated_at_300k`, but with `max_dump_objects_per_round` set
+/// non-zero (500, matching compaction's own COMPACTION_ROUND_OBJECTS) instead of left at its
+/// shipped default of 0 (unbounded). Measures what the cap actually does once a caller opts in.
+#[test]
+#[ignore = "a measurement, not a guard: run with --ignored --nocapture"]
+fn capped_dump_round_with_object_cap_enabled_at_300k() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = settled_with(dir.path(), 300_000);
+    let pre = runtime.storage_manager_pressure_snapshot_with_phase_details(
+        1, &StorageManagerOptions::default(), false, false,
+    ).0;
+    println!(
+        "OBJECT CAP ROUND: before dirtying, dirty_bucket_count={} undumped_wal_records={}",
+        pre.dirty_bucket_count, pre.undumped_wal_records
+    );
+    for i in 0..2000 {
+        let response = runtime.engine().execute(crate::types::ExecuteRequest {
+            shard_id: 1,
+            command: crate::types::Command::StringSet {
+                key: format!("key-{i}"),
+                value: vec![(i % 256) as u8; 96],
+            },
+        });
+        assert!(response.status.ok);
+    }
+    let gate_open_options = StorageManagerOptions {
+        min_undumped_wal_records: 1,
+        min_undumped_wal_bytes: 1,
+        max_dump_objects_per_round: 500,
+        ..StorageManagerOptions::default()
+    };
+    for round_num in 0..30 {
+        let before_timing: std::collections::HashMap<_, _> = runtime
+            .stats()
+            .storage_manager_stage_timing
+            .iter()
+            .map(|(name, timing)| (name.clone(), (timing.total_us, timing.rounds_executed)))
+            .collect();
+        let started = std::time::Instant::now();
+        let report = runtime.run_storage_manager_once_with_report_details(
+            1, gate_open_options.clone(), false,
+        );
+        let elapsed = started.elapsed();
+        assert!(report.status.ok, "{:?}", report.status);
+        let dump_fired = runtime
+            .stats()
+            .storage_manager_stage_timing
+            .get("reclaim_wal")
+            .map(|t| t.rounds_executed)
+            .unwrap_or(0)
+            > before_timing.get("reclaim_wal").map(|(_, r)| *r).unwrap_or(0);
+        println!(
+            "OBJECT CAP ROUND: round {round_num} wall time {:.3} ms, dump_fired={dump_fired}",
+            elapsed.as_secs_f64() * 1000.0
+        );
+        if dump_fired {
+            for (name, timing) in &runtime.stats().storage_manager_stage_timing {
+                let (before_us, before_rounds) = before_timing.get(name).copied().unwrap_or((0, 0));
+                let delta_us = timing.total_us.saturating_sub(before_us);
+                let delta_rounds = timing.rounds_executed.saturating_sub(before_rounds);
+                if delta_rounds > 0 {
+                    println!(
+                        "OBJECT CAP ROUND: round {round_num} stage {name} delta {delta_us} us over {delta_rounds} round(s)"
+                    );
+                }
+            }
+            let post = runtime.storage_manager_pressure_snapshot_with_phase_details(
+                1, &StorageManagerOptions::default(), false, false,
+            ).0;
+            println!(
+                "OBJECT CAP ROUND: after dump round {round_num}, dirty_bucket_count={} undumped_wal_records={}",
+                post.dirty_bucket_count, post.undumped_wal_records
+            );
+            break;
+        }
+    }
+}
+
+
+/// THE OBJECT CAP'S EFFECT ON A DENSITY-REALISTIC SHARD: 100,000 keys constrained to 2,000
+/// routing buckets (average ~50 objects/bucket), instead of the unbounded 0..u32::MAX range
+/// every other isolated dump test in this file uses (which keeps occupancy near 1 regardless of
+/// scale and so can never show this cap doing anything). Runs the same capped round twice on two
+/// freshly-settled runtimes at the same density -- once with max_dump_objects_per_round left at
+/// its shipped default (0, unbounded), once with it set to 500 -- and prints both so the delta is
+/// visible directly, not inferred from two separate test files.
+#[test]
+#[ignore = "a measurement, not a guard: run with --ignored --nocapture"]
+fn object_cap_effect_at_realistic_bucket_density() {
+    const END_ROUTING_BUCKET: u32 = 2_000;
+
+    fn one_round(label: &str, object_cap: u64) {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = settled_with_bucket_range(dir.path(), 100_000, END_ROUTING_BUCKET);
+        for i in 0..2000 {
+            let response = runtime.engine().execute(crate::types::ExecuteRequest {
+                shard_id: 1,
+                command: crate::types::Command::StringSet {
+                    key: format!("key-{i}"),
+                    value: vec![(i % 256) as u8; 96],
+                },
+            });
+            assert!(response.status.ok);
+        }
+        let gate_open_options = StorageManagerOptions {
+            min_undumped_wal_records: 1,
+            min_undumped_wal_bytes: 1,
+            max_dump_objects_per_round: object_cap,
+            ..StorageManagerOptions::default()
+        };
+        for round_num in 0..30 {
+            let before_timing: std::collections::HashMap<_, _> = runtime
+                .stats()
+                .storage_manager_stage_timing
+                .iter()
+                .map(|(name, timing)| (name.clone(), (timing.total_us, timing.rounds_executed)))
+                .collect();
+            let started = std::time::Instant::now();
+            let report = runtime.run_storage_manager_once_with_report_details(
+                1, gate_open_options.clone(), false,
+            );
+            let elapsed = started.elapsed();
+            assert!(report.status.ok, "{:?}", report.status);
+            let dump_fired = runtime
+                .stats()
+                .storage_manager_stage_timing
+                .get("reclaim_wal")
+                .map(|t| t.rounds_executed)
+                .unwrap_or(0)
+                > before_timing.get("reclaim_wal").map(|(_, r)| *r).unwrap_or(0);
+            if dump_fired {
+                let delta_us = runtime
+                    .stats()
+                    .storage_manager_stage_timing
+                    .get("reclaim_wal")
+                    .map(|t| t.total_us)
+                    .unwrap_or(0)
+                    .saturating_sub(before_timing.get("reclaim_wal").map(|(us, _)| *us).unwrap_or(0));
+                println!(
+                    "DENSITY TEST ({label}, object_cap={object_cap}): round {round_num} wall time {:.3} ms, reclaim_wal delta {} us",
+                    elapsed.as_secs_f64() * 1000.0, delta_us
+                );
+                let post = runtime.storage_manager_pressure_snapshot_with_phase_details(
+                    1, &StorageManagerOptions::default(), false, false,
+                ).0;
+                println!(
+                    "DENSITY TEST ({label}): after dump round {round_num}, dirty_bucket_count={} undumped_wal_records={}",
+                    post.dirty_bucket_count, post.undumped_wal_records
+                );
+                return;
+            }
+        }
+        panic!("{label}: dump never fired within 30 rounds");
+    }
+
+    one_round("unbounded (shipped default)", 0);
+    one_round("capped at 500", 500);
 }
 
 /// THE PRODUCTION-CAPPED reclaim_index ROUND, ISOLATED, AT 100,000 KEYS: same shape as the dump

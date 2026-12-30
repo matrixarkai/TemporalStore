@@ -13,6 +13,7 @@ import grpc
 from temporalstore.v1 import temporalstore_pb2 as pb
 
 from .client import command_channel
+from .native_cache_read import native_routing_path, routing_bucket
 
 
 def _crc_entry(byte: int) -> int:
@@ -70,8 +71,11 @@ class TableTopology:
     shards: tuple[Shard, ...]
     table_id: Optional[int] = None
     _encoded_groups: bool = field(init=False, repr=False, compare=False)
+    _native_routing_path: str | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self):
+        if self.shard_count > 1:
+            object.__setattr__(self, "_native_routing_path", native_routing_path())
         first = self.shards[0].shard_id if self.shards else 0
         object.__setattr__(self, "_encoded_groups", (
             self.table_id is not None and self.table_id > 0 and first >> 40 == self.table_id
@@ -83,7 +87,11 @@ class TableTopology:
     def shard_for_key(self, key: str) -> Shard:
         if self.shard_count <= 0:
             raise MetadataError("invalid_topology", "table has no shards")
-        position = 0 if self.shard_count == 1 else _bucket_for_key(key) % self.shard_count
+        position = 0
+        if self.shard_count != 1:
+            native = routing_bucket(self._native_routing_path, key) if self._native_routing_path else None
+            bucket = _bucket_for_key(key) if native is None else native
+            position = bucket % self.shard_count
         if self._encoded_groups:
             return self.shards[position]
         shard_id = self.first_shard_id + position
