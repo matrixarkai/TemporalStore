@@ -525,3 +525,41 @@ fn new_leader_cannot_read_before_resolving_inherited_suffix() {
     assert!(cluster.read_from_replica(2, get()).is_err());
     assert!(cluster.read_batch_from_replica(2, vec![get()]).is_err());
 }
+
+#[test]
+fn sender_respects_reorder_and_apply_byte_limits() {
+    let command = Command::StringSet { key: "key".into(), value: vec![1; 256] };
+    let bytes = command_size_bytes(&command);
+    for (enabled, window, max_bytes, expected) in [
+        (true, 2, bytes * 5, 2),
+        (false, 2, bytes * 5, 5),
+        (true, 5, bytes * 3 - 1, 2),
+        (true, 5, bytes * 3, 3),
+    ] {
+        let config = RaftConfig {
+            max_inflights_replicate: 8,
+            max_inflights_apply_task: 8,
+            max_apply_batch_bytes: max_bytes,
+            enable_reorder_queue: enabled,
+            reorder_window_size: window,
+            ..RaftConfig::default()
+        };
+        let cluster = RaftCluster::new_single_shard_with_config(SHARD, [1, 2, 3], config.clone()).unwrap();
+        let follower = RaftCluster::new_single_shard_with_config(SHARD, [1, 2, 3], config).unwrap();
+        cluster.set_local_node_id(1);
+        follower.set_local_node_id(2);
+        {
+            let mut inner = cluster.inner.write().unwrap();
+            let leader = inner.nodes.get_mut(&1).unwrap();
+            let term = leader.current_term;
+            for index in 1..=5 {
+                append_entry(leader, RaftLogEntry {
+                    term, index, shard_id: SHARD, leader_time_ms: 1, command: command.clone(),
+                });
+            }
+        }
+        let request = cluster.build_append_entries_request(2).unwrap();
+        assert_eq!(request.entries.len(), expected);
+        assert!(follower.receive_append_entries(request).unwrap().success);
+    }
+}
