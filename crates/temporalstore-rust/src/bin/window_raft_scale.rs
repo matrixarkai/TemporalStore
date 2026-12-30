@@ -165,7 +165,12 @@ fn main() {
             .lines()
             .map(AggregateCase::parse)
             .collect();
-        assert_eq!(rows.len(), 4096);
+        let required = (options.shards as usize)
+            .checked_mul(options.threads_per_shard)
+            .and_then(|lanes| lanes.checked_mul(options.ops_per_thread / 4))
+            .expect("aggregate fixture size overflow");
+        assert!(!rows.is_empty() && rows.len() % 4096 == 0);
+        assert!(rows.len() >= required, "aggregate fixture would reuse cases");
         options.oracle = Some(Arc::new(rows));
     }
     assert!(options.shards > 0 && options.ops_per_thread > 0 && options.threads_per_shard > 0);
@@ -418,7 +423,7 @@ fn run_worker(
         let x = 1 + (id % 97) as i64;
         let (command, expected) = if let Some(rows) = &options.oracle {
             let lane = shard * options.threads_per_shard + thread_idx;
-            let index = (lane * (options.ops_per_thread / 4) + op / 4) % rows.len();
+            let index = lane * (options.ops_per_thread / 4) + op / 4;
             let fixture = &rows[index];
             let case = &fixture.outcomes;
             let step = op % 4;

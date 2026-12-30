@@ -148,7 +148,7 @@ def main():
     parser.add_argument("--qps", type=int, default=10000)
     parser.add_argument("--compress-wal", action="store_true",
                         help="gzip validated segment WALs. Decompress before replay.")
-    parser.add_argument("--oracle-dir", type=Path, help="One verified 4096-row C++ fixture per segment")
+    parser.add_argument("--oracle-dir", type=Path, help="One or more concatenated 4096-row C++ sets per segment")
     args = parser.parse_args()
     if args.shards < 1 or args.base_port < 1 or args.base_port + 10 * args.shards + 3 > 65535:
         parser.error("invalid shard count or port range")
@@ -157,10 +157,14 @@ def main():
     writes = args.shards * args.workers * args.per_worker
     fixtures = {}
     if args.oracle_dir:
-        if args.offset % 4 or args.per_worker % 4 or writes > 4 * 4096:
+        if args.offset % 4 or args.per_worker % 4:
             parser.error("aggregate offsets and lengths must align to four, with no case reuse")
         for i in range(args.segments):
             path = (args.oracle_dir / f"oracle-{i:03d}.tsv").resolve(strict=True)
+            with path.open("rb") as source:
+                rows = sum(1 for _ in source)
+            if not rows or rows % 4096 or writes > 4 * rows:
+                parser.error("need complete 4096-row oracle sets with one row per four writes")
             fixtures[path] = digest(path)
         if len(set(fixtures.values())) != args.segments:
             parser.error("duplicate oracle sets")
