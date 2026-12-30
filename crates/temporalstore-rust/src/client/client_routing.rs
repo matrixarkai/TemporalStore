@@ -68,7 +68,14 @@ impl TemporalStoreClient {
                         let _ = self.resolve_route(request.shard_id, true, None);
                         return Err(ClientError::WriteOutcomeUnknown(err.to_string()));
                     }
-                    let refreshed = self.resolve_route(request.shard_id, true, None)?;
+                    let refreshed = self.resolve_route_after_refusal(
+                        request.shard_id,
+                        true,
+                        None,
+                        ReplicaReadPolicy::PinPrimary,
+                        None,
+                        err.request_never_reached_the_server().then_some(server_addr.as_str()),
+                    )?;
                     Ok(post_batch_json(
                         &refreshed,
                         "/batch_execute",
@@ -243,12 +250,13 @@ impl TemporalStoreClient {
                         );
                         return Err(ClientError::WriteOutcomeUnknown(err.to_string()));
                     }
-                    let refreshed = self.resolve_route_with_policy(
+                    let refreshed = self.resolve_route_after_refusal(
                         request.shard_id,
                         true,
                         continuous_failed_time_ms,
                         policy,
                         preferred_location,
+                        err.request_never_reached_the_server().then_some(server_addr.as_str()),
                     )?;
                     let refreshed_load_version =
                         self.fencing_token_for(request.shard_id, &refreshed);
@@ -344,12 +352,13 @@ impl TemporalStoreClient {
                         );
                         return Err(ClientError::WriteOutcomeUnknown(err.to_string()));
                     }
-                    let refreshed = self.resolve_route_with_policy(
+                    let refreshed = self.resolve_route_after_refusal(
                         request.shard_id,
                         true,
                         continuous_failed_time_ms,
                         replica_read_policy,
                         preferred_location,
+                        err.request_never_reached_the_server().then_some(server_addr.as_str()),
                     )?;
                     let response = post_batch_json(
                         &refreshed,
@@ -399,6 +408,21 @@ impl TemporalStoreClient {
         replica_read_policy: ReplicaReadPolicy,
         preferred_location: Option<&str>,
     ) -> Result<String, ClientError> {
+        self.resolve_route_after_refusal(
+            shard_id, force_refresh, continuous_failed_time_ms, replica_read_policy,
+            preferred_location, None,
+        )
+    }
+
+    fn resolve_route_after_refusal(
+        &self,
+        shard_id: ShardId,
+        force_refresh: bool,
+        continuous_failed_time_ms: Option<u64>,
+        replica_read_policy: ReplicaReadPolicy,
+        preferred_location: Option<&str>,
+        refused: Option<&str>,
+    ) -> Result<String, ClientError> {
         let ttl = Duration::from_millis(self.inner.options.route_cache_ttl_ms);
         if !force_refresh {
             let route_cache = self
@@ -438,7 +462,7 @@ impl TemporalStoreClient {
         let path = format!("/shards/{shard_id}");
         let options = self.inner.options.http_options();
         let lookup: crate::meta::ShardRouteResponse = match &self.inner.options.meta_addr {
-            Some(addr) => lookup_shard_via_metadata(addr, &path, options)?,
+            Some(addr) => lookup_shard_via_metadata(addr, &path, options, refused)?,
             None => get_json_with_options(&self.inner.options.proxy_addr, &path, options)?,
         };
         let response = lookup.registration;
@@ -727,35 +751,55 @@ fn lookup_shard_via_metadata(
     addr: &str,
     path: &str,
     options: HttpRequestOptions,
+    refused: Option<&str>,
 ) -> Result<crate::meta::ShardRouteResponse, HttpError> {
     let started = std::time::Instant::now();
-    let error = match get_meta_json(addr, path, options) {
-        Err(err @ HttpError::Io(_)) => err,
-        other => return other,
-    };
-    let Some(config) = std::env::var("TS_META_HTTP_ENDPOINTS").ok() else {
-        return Err(error);
-    };
+    let mut result = get_meta_json::<crate::meta::ShardRouteResponse>(addr, path, options);
+    if !shard_route_pending(&result, refused) {
+        return result;
+    }
+    let config = std::env::var("TS_META_HTTP_ENDPOINTS").unwrap_or_default();
+    let peers = configured_metadata_peers(addr, &config);
+    if peers.is_empty() {
+        return result;
+    }
+    // Only poll read-only metadata before dispatch. Never replay a client mutation.
     let remaining = || {
         let elapsed = started.elapsed().as_millis() as u64;
-        let left = options.io_timeout_ms.saturating_sub(elapsed);
+        let left = options.io_timeout_ms.min(900).saturating_sub(elapsed);
         (left > 0).then_some(HttpRequestOptions {
             connect_timeout_ms: options.connect_timeout_ms.min(left),
             io_timeout_ms: left,
             max_retries: 0,
         })
     };
-    for peer in configured_metadata_peers(addr, &config) {
-        let Some(probe) = remaining() else { break };
-        let Ok(leader) = get_meta_json::<crate::meta::MetaRaftLeaderResponse>(
-            peer, "/meta/raft/leader", probe,
-        ) else { continue };
-        if leader.status.ok && leader.is_local && leader.addr == peer {
-            let Some(budget) = remaining() else { break };
-            return get_meta_json(peer, path, budget);
+    let mut endpoint = addr;
+    let mut delay = 10;
+    let mut first = true;
+    while shard_route_pending(&result, refused) {
+        if result.is_err() {
+            for &peer in &peers {
+                let Some(probe) = remaining() else { return result };
+                let Ok(leader) = get_meta_json::<crate::meta::MetaRaftLeaderResponse>(
+                    peer, "/meta/raft/leader", probe,
+                ) else { continue };
+                if leader.status.ok && leader.is_local && leader.addr == peer {
+                    endpoint = peer;
+                    break;
+                }
+            }
         }
+        if result.is_ok() || endpoint == addr || !first {
+            let Some(budget) = remaining() else { break };
+            if budget.io_timeout_ms <= delay { break; }
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+            delay = (delay * 2).min(50);
+        }
+        let Some(budget) = remaining() else { break };
+        first = false;
+        result = get_meta_json(endpoint, path, budget);
     }
-    Err(error)
+    result
 }
 
 fn configured_metadata_peers<'a>(addr: &str, config: &'a str) -> Vec<&'a str> {
@@ -779,4 +823,52 @@ fn metadata_peers_are_scoped_to_configured_group() {
     assert!(configured_metadata_peers("other", "a,b,c").is_empty());
     assert!(configured_metadata_peers("a", "a,a,").is_empty());
     assert_eq!(configured_metadata_peers("b", " a, ,b,a,c "), vec!["a", "c"]);
+}
+
+fn shard_route_pending(
+    result: &Result<crate::meta::ShardRouteResponse, HttpError>,
+    refused: Option<&str>,
+) -> bool {
+    match result {
+        Ok(reply) => reply.registration.status.ok && reply.registration.location.as_ref()
+            .is_some_and(|owner| {
+                // Before heartbeats repopulate a replacement metadata leader,
+                // only the registration may be present. Check the address that
+                // route resolution would actually select in either case.
+                let endpoint = match &reply.raft_route {
+                    Some(route) => route.endpoint.as_ref().map(|e| e.server_addr.as_str()),
+                    None => Some(owner.server_addr.as_str()),
+                };
+                endpoint.is_none() || endpoint == refused
+            }),
+        Err(HttpError::Io(_)) => true,
+        _ => false,
+    }
+}
+
+#[test]
+fn route_wait_tracks_the_effective_address_and_stops_on_errors() {
+    use crate::meta::{DataRaftRoute, ServerEndpoint, ShardRouteResponse};
+    let mut reply: ShardRouteResponse = serde_json::from_value(serde_json::json!({
+        "status": {"ok": true, "code": "ok", "message": ""},
+        "location": {"shard_id": 14, "server_addr": "old"}
+    })).unwrap();
+    let waiting = |r: &ShardRouteResponse, addr| shard_route_pending(&Ok(r.clone()), addr);
+    assert!(!waiting(&reply, None));
+    assert!(waiting(&reply, Some("old")));
+    assert!(!waiting(&reply, Some("other")));
+    reply.raft_route = Some(DataRaftRoute { endpoint: None, load_version: 7 });
+    assert!(waiting(&reply, None));
+    reply.raft_route.as_mut().unwrap().endpoint = Some(ServerEndpoint {
+        server_addr: "new".into(),
+        grpc_addr: None,
+        location: String::new(),
+    });
+    assert!(!waiting(&reply, Some("old")));
+    assert!(waiting(&reply, Some("new")));
+    reply.registration.status.ok = false;
+    assert!(!waiting(&reply, Some("new")));
+    reply.registration.status.ok = true;
+    reply.registration.location = None;
+    assert!(!waiting(&reply, Some("new")));
 }
