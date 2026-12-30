@@ -45,6 +45,7 @@ mod membership;
 mod readiness;
 mod cluster_snapshot;
 mod production_runtime;
+mod vote_round;
 mod leadership_wake;
 pub use leadership_wake::{local_election_generation, wait_for_local_election};
 mod metadata_consensus_log;

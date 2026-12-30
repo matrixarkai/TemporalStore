@@ -17,7 +17,7 @@ def rpc(addr,path,body=None):
     try:
         with urllib.request.urlopen(r,timeout=5) as f:return json.load(f)
     except urllib.error.HTTPError as e:raise RuntimeError((e.code,e.read()[:500]))
-def cluster(run,n=3,seed_wal=None,extra_flags=None):
+def cluster(run,n=3,seed_wal=None,extra_flags=None,peer_map=None):
     root=Path(tempfile.mkdtemp(dir=base,prefix=f'rf{n}.'))
     print(root,flush=True)
     if seed_wal is not None:
@@ -37,6 +37,8 @@ def cluster(run,n=3,seed_wal=None,extra_flags=None):
         if os.getenv('TEST_NATIVE_FEATURE_RANGE') == '1':
             flags['FEATURE_QUERY_INCLUSIVE_END'] = 1
         flags.update(extra_flags or {})
+        if peer_map is not None:
+            flags["RAFT_NODES"] = peer_map(i, addrs)
         env.update({'TS_'+k:str(v) for k,v in flags.items()})
         with open(d/'server.log','ab') as log:children[i]=subprocess.Popen([binary],cwd=d,env=env,stdout=log,stderr=subprocess.STDOUT)
     def leader():
