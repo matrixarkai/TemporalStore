@@ -184,7 +184,11 @@ class FeastPublicApiConformanceTest(unittest.TestCase):
         )
 
     def test_get_online_features_async_over_grpc(self):
-        self._assert_async_online_read("grpc", self._online_store)
+        if not self._creator._grpc_addr:
+            self.skipTest("the conformance node has no gRPC address")
+        host, _, port = self._creator._grpc_addr.rpartition(":")
+        config = {**self._online_store, "transport": "grpc", "host": host, "port": int(port)}
+        self._assert_async_online_read("grpc", config)
 
     def test_get_online_features_async_over_http(self):
         host, _, port = self._creator._addr.rpartition(":")
