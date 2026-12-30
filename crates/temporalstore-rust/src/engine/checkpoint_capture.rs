@@ -210,6 +210,7 @@ impl ShardState {
             buckets,
             object_block_layouts,
             control_state_changes,
+            control_state_distinct_dont_upgrade,
             control_state_selection,
             rollups,
             control_coalesce_persist,

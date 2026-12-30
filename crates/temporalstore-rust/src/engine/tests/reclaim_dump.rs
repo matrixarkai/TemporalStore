@@ -663,6 +663,8 @@ fn checkpoint_retirement_corpus(deleted: usize, batched: bool) {
     }).status.ok);
     let before = engine.registration_count_for_test(RECLAIM_DUMP_SHARD);
     let old_manifest = engine.create_bucket_dump_manifest(RECLAIM_DUMP_SHARD, []).unwrap();
+    // Capture alone does not store a manifest. Retain the old image for the prune control.
+    engine.store_bucket_dump_manifest(&old_manifest).unwrap();
     let deletes = keys.iter().map(|key| Command::StringDelete { key: key.clone() })
         .chain([Command::CommonDelete { key: "deleted-hash".into() },
             Command::CommonDelete { key: "deleted-set".into() }]).collect::<Vec<_>>();
@@ -685,9 +687,42 @@ fn checkpoint_retirement_corpus(deleted: usize, batched: bool) {
     assert_eq!(engine.wal_resident_block_count(RECLAIM_DUMP_SHARD), before - unreferenced);
     let snapshot = decode_index_bytes(&manifest.index_bytes).unwrap();
     assert_eq!(snapshot.wal_resident_blocks.len(), before - unreferenced);
-    assert_eq!(engine.block_store.stats().bytes_written, slab_bytes);
+    engine.store_bucket_dump_manifest(&manifest).unwrap();
+    assert_eq!(engine.block_store.stats().bytes_written, slab_bytes,
+        "capturing and storing an export must not materialize its WAL-backed values");
+    let completed = dump_and_record(&engine);
+    assert!(completed.index_bytes.is_empty(), "a completing dump emits bucket records");
+    let completed_blocks = engine.shards.with_state(RECLAIM_DUMP_SHARD, |state| {
+        crate::engine::storage_bucket_internals::collect_live_block_entries(
+            state.expect("the dumped shard is still loaded"),
+        )
+    });
+    assert!(bucket_record_count(&engine) > 0, "the fixture did not publish bucket records");
+    assert!(recorded_frontier(&engine) > 0, "the fixture did not record a reclaimable WAL frontier");
     let slab_delta = engine.block_store.stats().bytes_written - slab_bytes;
-    engine.clear_dumped_bucket_dirty_state(RECLAIM_DUMP_SHARD, &manifest);
+    let physical_span = |address: &ElementEntry| {
+        (address.block_slab_id(), address.offset(), address.length())
+    };
+    let existing_spans: std::collections::BTreeSet<_> =
+        crate::engine::storage_bucket_internals::collect_live_block_entries(&snapshot)
+            .into_iter()
+            .filter(|entry| !crate::wal_record::is_wal_resident(entry.address.block_slab_id()))
+            .map(|entry| physical_span(&entry.address))
+            .collect();
+    assert!(completed_blocks.iter().any(|entry| entry.object_key.as_ref() == "live-string"
+        && crate::wal_record::is_wal_resident(entry.address.block_slab_id())));
+    let moved_spans: std::collections::BTreeSet<_> = completed_blocks.iter().filter_map(|entry| {
+        let span = physical_span(&entry.address);
+        if crate::wal_record::is_wal_resident(span.0) || existing_spans.contains(&span) {
+            return None;
+        }
+        assert!(matches!(entry.object_key.as_ref(), "live-hash" | "removed-member"),
+            "the completing dump wrote an unexpected slab frame for {}", entry.object_key);
+        Some(span)
+    }).collect();
+    assert!(!moved_spans.is_empty(), "the completing dump must materialize its live container");
+    assert_eq!(slab_delta, moved_spans.iter().map(|span| span.2).sum::<u64>(),
+        "slab writes must account only for container frames the completed image names");
     let plan = engine.storage_wal_reclaim_plan(RECLAIM_DUMP_SHARD, [], []);
     assert!(plan.safe_to_reclaim, "{:?}", plan.blocker_reasons);
     let guarded = engine.apply_storage_wal_reclaim(plan);
@@ -904,7 +939,6 @@ fn dump_registration_retirement_keeps_frames_in_released_buckets() {
 }
 
 #[test]
-#[ignore = "FINDING: a completing dump retires the deleted key's registration BEFORE it appends its bucket records (finish_checkpoint_wal_retirements runs ahead of the record append in create_bucket_dump_manifest_with_completion), so a failed append leaves the retirement applied and the two counts read 0 after the failure. Run by hand with --ignored. Follow-up: retire-registrations-after-the-dump-records-are-durable"]
 fn failed_dump_publication_keeps_registration_retirements_pending() {
     let dir = tempfile::tempdir().unwrap();
     let engine = reclaim_dump_engine(dir.path(), "retire-failure");
@@ -927,7 +961,7 @@ fn failed_dump_publication_keeps_registration_retirements_pending() {
     assert!(failed.is_err(), "CONTROL: the injected append failure did not fail the dump");
     assert_eq!(bucket_record_count(&engine), 0, "a failed dump left a bucket record");
     assert_eq!(recorded_frontier(&engine), 0, "a failed dump recorded a frontier");
-    // FINDING: these two read 0 after the failure, because the retirement ran before the append.
+    // Neither registration map is allowed to retire before publication succeeds.
     assert_eq!(engine.registration_count_for_test(RECLAIM_DUMP_SHARD), 1);
     assert_eq!(engine.wal_resident_block_count(RECLAIM_DUMP_SHARD), 1);
     // The retry publishes, and only then is the retirement due.
@@ -935,6 +969,16 @@ fn failed_dump_publication_keeps_registration_retirements_pending() {
     assert!(bucket_record_count(&engine) > 0, "the retry wrote no bucket record");
     assert_eq!(engine.registration_count_for_test(RECLAIM_DUMP_SHARD), 0);
     assert_eq!(engine.wal_resident_block_count(RECLAIM_DUMP_SHARD), 0);
+    drop(engine);
+
+    let reopened = reclaim_dump_engine(dir.path(), "retire-failure");
+    reopened.load_shard(RECLAIM_DUMP_SHARD);
+    reopened.cache().invalidate_shard(RECLAIM_DUMP_SHARD).unwrap();
+    let deleted = reopened.execute(ExecuteRequest {
+        shard_id: RECLAIM_DUMP_SHARD, command: Command::StringGet { key: "gone".into() },
+    });
+    assert!(deleted.status.ok, "{deleted:?}");
+    assert_eq!(deleted.response, CommandResponse::Bytes { value: None });
 }
 
 #[test]

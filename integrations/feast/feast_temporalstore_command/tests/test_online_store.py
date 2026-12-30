@@ -18,6 +18,7 @@ not notice.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import http.client
 import json
@@ -1349,6 +1350,28 @@ class OnlineStoreTest(unittest.TestCase):
         closed.assert_called_once_with()
         client.close()
 
+    def test_async_batch_command_limit_keeps_sync_grouping_and_rebuilds_the_client(self):
+        self.config.online_store.max_batch_commands = 4
+        original = self._install()
+        self.config.online_store.max_async_read_batch_commands = 2
+        with mock.patch.object(original, "close") as closed:
+            client = self.store._get_client(self.config)
+        closed.assert_called_once_with()
+        keys = ["a", "b", "c", "d", "e"]
+
+        async def read(group):
+            return [request.key for request in group]
+
+        try:
+            self.assertFalse(self.store._projection_spans_batches(client, keys[:4], ["value"]))
+            self.assertTrue(self.store._projection_spans_batches(client, keys[:4], ["value"], async_read=True))
+            self.assertEqual([len(group) for group in client._projection_groups(keys, ["value"])], [4, 1])
+            with mock.patch.object(client, "_read_projection_async", side_effect=read) as read_group:
+                self.assertEqual(asyncio.run(client.batch_hash_multi_get_async(keys, ["value"])), keys)
+            self.assertEqual([len(call.args[0]) for call in read_group.call_args_list], [2, 2, 1])
+        finally:
+            client.close()
+
     def _timestamp_client(self):
         from google.protobuf.timestamp_pb2 import Timestamp
 
@@ -2380,6 +2403,41 @@ class OnlineStoreTest(unittest.TestCase):
         self.assertEqual(names, ["trips"])
         self.assertEqual(indexes, [0, 0, 1, 0, 0])
 
+    def test_direct_read_restores_order_after_late_duplicate(self):
+        from feast.protos.feast.types.Value_pb2 import Value as ValueProto
+
+        entities = [self._entity_key(index) for index in range(300)]
+        requested = [*entities, self._entity_key(0), self._entity_key(300), entities[-1]]
+        keys, _, _, indexes = self.store._prepare_online_read(
+            self.config, self.view, requested, ["trips"]
+        )
+        self.assertEqual(len(keys), 301)
+        rows = [(None, {"trips": ValueProto(int64_val=index)}) for index in range(len(keys))]
+        restored = self.store._restore_online_row_order(rows, indexes)
+        self.assertEqual(
+            [result["trips"].int64_val for _, result in restored],
+            [*range(300), 0, 300, 299],
+        )
+        self.assertIsNot(restored[0][1]["trips"], restored[300][1]["trips"])
+
+    def test_grouped_projection_cache_leaves_keys_and_mutable_layouts_with_each_request(self):
+        refs = [(self.view, ["trips", "trips"]), (self.view, ["other", "trips"])]
+        with mock.patch.object(self.store, "_read_entity_plan", side_effect=[
+            (["first"], [[0, 1]], 2), (["second"], [[0]], 1),
+        ]):
+            first, = self.store._grouped_read_plans(self.config, refs, {}, {})
+            first[1].clear()
+            first[3][0][1].clear()
+            with mock.patch("feast_temporalstore_command.online_store._group_projection",
+                            side_effect=AssertionError("expected layout cache hit")):
+                second, = self.store._grouped_read_plans(self.config, refs, {}, {})
+
+        keys, fields, specs, layouts = second
+        self.assertEqual(keys, ["second"])
+        self.assertEqual(fields, ["stats:trips", "_ts:stats", "stats:other"])
+        self.assertEqual(layouts, [(["trips", "trips"], [0, 0, 1]), (["other", "trips"], [2, 0, 1])])
+        self.assertEqual([(spec[2], spec[3]) for spec in specs], [([[0]], 1), ([[0]], 1)])
+
     def test_int64_read_plan_matches_feast_keys_and_duplicate_order(self):
         from types import SimpleNamespace
         from feast import utils
@@ -2856,6 +2914,24 @@ class OnlineStoreTest(unittest.TestCase):
         self.assertEqual([cmd["aggregator"] for cmd in client.sent[0][1]["commands"]],
                          ["sum", "avg", "count"])
 
+    def test_late_duplicate_aggregate_windows_keep_request_order(self):
+        self.config.online_store.write_feature_history = True
+        key = self._entity_key(1)
+        windows = [(key, "trips", index, index + 1, "sum", None) for index in range(300)]
+
+        class RecordingClient:
+            def batch_feature_aggregate_windows(self, requests):
+                self.requests = list(requests)
+                return [request[2] for request in requests]
+
+        client = RecordingClient()
+        with mock.patch.object(self.store, "_get_client", return_value=client):
+            values = self.store.query_feature_aggregates(
+                self.config, self.view, [*windows, windows[7], windows[-1], windows[0]],
+            )
+        self.assertEqual([request[2] for request in client.requests], list(range(300)))
+        self.assertEqual(values, [*range(300), 7, 299, 0])
+
     def test_list_history_keeps_original_value_without_numeric_projection(self):
         from feast.protos.feast.types.Value_pb2 import Value as ValueProto
 
@@ -3199,6 +3275,40 @@ class OnlineStoreTest(unittest.TestCase):
                                 self.assertEqual(actual.SerializeToString(deterministic=True),
                                                  expected.SerializeToString(deterministic=True))
 
+    def test_packed_projection_columns_preserve_values_and_roll_back(self):
+        from types import SimpleNamespace
+        from google.protobuf.message import DecodeError
+        from google.protobuf.timestamp_pb2 import Timestamp
+        from feast.protos.feast.serving.ServingService_pb2 import GetOnlineFeaturesResponse
+        from feast.protos.feast.types.Value_pb2 import Value
+        from feast_temporalstore_command import projected_response
+
+        table = SimpleNamespace(name="stats", projection=SimpleNamespace(
+            name="stats", name_alias=None, name_to_use=lambda: "stats",
+        ))
+        stamp = Timestamp(seconds=1720000000).SerializeToString()
+        little = Value(int64_val=-7).SerializeToString() + b"\xa0\x06\x01"
+        long = Value(bytes_val=b"x" * 512).SerializeToString()
+        rows = [[little, stamp], [long, stamp], [None, stamp]]
+        indexes = [list(range(1, 128, 2)), [0], list(range(2, 128, 2))]
+        module = projected_response
+
+        def build(rows, response):
+            module.populate_projected_response(rows, [0, 1], ["f"], indexes, response, True, table, 128)
+
+        actual = GetOnlineFeaturesResponse()
+        build(rows, actual)
+        expected = GetOnlineFeaturesResponse()
+        append_values = module._append_projected_values
+        with mock.patch.object(module, "_append_projected_values",
+                               side_effect=lambda v, s, p, **_: append_values(v, s, p, pack_small=False)):
+            build(rows, expected)
+        wire = actual.SerializeToString(deterministic=True)
+        self.assertEqual(wire, expected.SerializeToString(deterministic=True))
+        with self.assertRaises(DecodeError):
+            build([[b"\xff", stamp], *rows[1:]], actual)
+        self.assertEqual(actual.SerializeToString(deterministic=True), wire)
+
     def test_projected_response_matches_feast_ttl_statuses(self):
         from datetime import datetime, timedelta, timezone
         from types import SimpleNamespace
@@ -3244,9 +3354,22 @@ class OnlineStoreTest(unittest.TestCase):
         table = SimpleNamespace(name="stats", current_version_number=1, projection=SimpleNamespace(
             name="stats", name_alias=None, name_to_use=lambda: "stats"))
         good = Value(int64_val=7).SerializeToString()
+        valid = [Timestamp(seconds=-62_135_596_800, nanos=999),
+                 Timestamp(seconds=253_402_300_799, nanos=999_999_999)]
+        rows = [[good, stamp.SerializeToString() + b"\x18\x01"] for stamp in valid]
+        for stream_columns in (False, True):
+            response = GetOnlineFeaturesResponse()
+            populate_projected_response(rows, [0, 1], ["f"], [[0], [1]], response, False, table, 2,
+                                        stream_columns=stream_columns)
+            self.assertEqual(list(response.results[0].event_timestamps),
+                             [Timestamp(seconds=stamp.seconds, nanos=stamp.nanos // 1000 * 1000)
+                              for stamp in valid])
         for existing in (False, True):
             for rows, error in (([[good, b""], [b"\xff", b""]], DecodeError),
                                 ([[good, b"\xff"]], DecodeError),
+                                ([[good, Timestamp(seconds=-62_135_596_801).SerializeToString()]], ValueError),
+                                ([[good, Timestamp(seconds=253_402_300_800).SerializeToString()]], ValueError),
+                                ([[good, Timestamp(nanos=-1).SerializeToString()]], ValueError),
                                 ([[good, Timestamp(nanos=1000000001).SerializeToString()]], ValueError)):
                 response = GetOnlineFeaturesResponse()
                 if existing:

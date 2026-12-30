@@ -436,6 +436,18 @@ impl KeyStateBlob for crate::index_log::KeyState {
     }
 }
 
+impl KeyStateBlob for crate::index_log::DumpKeyState {
+    fn to_blob(&self) -> Result<Vec<u8>, String> {
+        match self {
+            Self::Full(state) => state.to_blob(),
+            Self::KeyOnly(key) => Ok(ProtoKeyState {
+                key: key.clone(),
+                ..ProtoKeyState::default()
+            }.encode_to_vec()),
+        }
+    }
+}
+
 /// `features_override` is a series the caller already holds as a message; `object` then carries no
 /// `features` of its own.
 fn encode_object(
@@ -666,4 +678,17 @@ pub fn key_state_blobs_refused() -> u64 {
 /// Forget the count, so a test measures its own reads rather than the suite before it.
 pub fn reset_key_state_blobs_refused() {
     BLOBS_REFUSED.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+
+#[cfg(test)]
+#[test]
+fn key_only_state_matches_legacy_json_and_binary_encoding() {
+    use crate::index_log::KeyState;
+    for key in ["", "ordinary", "quoted\"\\\n", "東京"] {
+        let legacy = KeyState::Json(serde_json::json!({ "key": key }));
+        let compact = crate::index_log::DumpKeyState::KeyOnly(key.to_owned());
+        assert_eq!(serde_json::to_vec(&compact).unwrap(), serde_json::to_vec(&legacy).unwrap());
+        assert_eq!(compact.to_blob().unwrap(), legacy.to_blob().unwrap());
+    }
 }

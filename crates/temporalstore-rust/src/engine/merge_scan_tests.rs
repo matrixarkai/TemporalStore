@@ -160,6 +160,67 @@ fn seed_catalog(engine: &TemporalEngine) {
     engine.block_store.roll_slab_for_shard(1).unwrap();
 }
 
+#[test]
+fn merge_scan_zero_preserves_cursor_and_both_paths_pick_the_same_blocks() {
+    let _physical = crate::engine::value_once_in_test(false);
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    seed_catalog(&engine);
+    engine.create_bucket_dump_manifest_and_clear(1, Vec::<u32>::new(), true).unwrap();
+    check_merge_scan_paths(&engine);
+}
+
+#[test]
+fn matrixobject_merge_scan_reads_the_same_tier_without_directory_publication() {
+    use crate::served_roots::{serve_shared_roots, stop_shared_roots, SharedRoots};
+    struct Mount(SharedRoots);
+    impl Drop for Mount {
+        fn drop(&mut self) { stop_shared_roots(&self.0); }
+    }
+    let _physical = crate::engine::value_once_in_test(false);
+    let dir = tempfile::tempdir().unwrap();
+    let roots = SharedRoots::under(&dir.path().join("indexes"), &dir.path().join("blocks"));
+    serve_shared_roots(&roots, crate::served_storage::tests::matrixobject(), "tier-scan/").unwrap();
+    let mount = Mount(roots);
+    let engine = open(dir.path());
+    seed_catalog(&engine);
+    engine.create_bucket_dump_manifest_and_clear(1, Vec::<u32>::new(), true).unwrap();
+    let swaps = || mount.0.named().map(|(_, path)| {
+        crate::served_storage::served_storage_root_counters(path).unwrap().directory_swaps
+    });
+    let before = swaps();
+    check_merge_scan_paths(&engine);
+    assert_eq!(swaps(), before);
+}
+
+fn check_merge_scan_paths(engine: &TemporalEngine) {
+    assert!(engine.shards.with_state(1, |shard| shard.unwrap().bucket_index.bucket_owners.get().is_some()));
+    let scan_path = |fallback| {
+        let mut cursor = MergeScanCursor { bucket: Some(u32::MAX), next_owner: 7 };
+        let saved = cursor.clone();
+        let (idle, scan) = super::compaction_slices::MERGE_SCAN_WALKS_BUCKETS_FOR_PLANT.with(|walk| {
+            let previous = walk.replace(fallback);
+            let idle = engine.merge_scan_step(1, &mut cursor, 0);
+            let scan = engine.merge_scan_step(1, &mut MergeScanCursor::default(), MERGE_SCAN_OBJECTS_PER_STEP);
+            walk.set(previous);
+            (idle, scan)
+        });
+        assert_eq!(cursor, saved);
+        assert!(!idle.wrapped && idle.candidates.is_empty());
+        assert_eq!((idle.examined_buckets, idle.examined_objects), (0, 0));
+        assert!(scan.examined_buckets > 0);
+        assert_eq!(scan.candidates.len(), 1);
+        let candidate = &scan.candidates[0];
+        assert_eq!(&*candidate.object_key, "catalog");
+        let addresses: Vec<_> = candidate.blocks.iter()
+            .map(|entry| (entry.block_slab_id(), entry.offset())).collect();
+        assert!(addresses.len() >= 3);
+        assert!(addresses.windows(2).all(|pair| pair[0] < pair[1]));
+        (addresses, candidate.remove_tombstone)
+    };
+    assert_eq!(scan_path(false), scan_path(true));
+}
+
 /// Whether one full pass of the scan, from the first bucket to its wrap, offers the hash.
 fn scan_offers_the_catalog(engine: &TemporalEngine) -> bool {
     let mut cursor = MergeScanCursor::default();
@@ -407,4 +468,134 @@ fn with_the_merge_records_planted_away_a_dumped_hash_reopens_on_its_old_blocks()
     assert!(outcome.after < outcome.before, "CONTROL: the planted merge did not fold the hash in memory");
     assert_ne!(outcome.reopened_blocks, outcome.after,
         "with no records appended the reopen still found the merged blocks, so the reopen check proves nothing");
+}
+
+#[test]
+fn matrixobject_merge_rechecks_recipients_after_copy_before_install() {
+    use crate::served_roots::{serve_shared_roots, stop_shared_roots, SharedRoots};
+    use crate::served_storage::{create_dir_all, serve_root_from_object_store_batched, stop_serving_root, ServedRootOwnershipLost};
+
+    struct Mounted(SharedRoots, std::path::PathBuf);
+    impl Drop for Mounted {
+        fn drop(&mut self) {
+            crate::engine::set_slice_copied_for_test(None);
+            TemporalEngine::before_relocation_index_for_test(None);
+            stop_shared_roots(&self.0);
+            stop_serving_root(&self.1);
+        }
+    }
+    fn addresses(engine: &TemporalEngine) -> std::collections::BTreeSet<(u64, u64)> {
+        engine.shards.with_state(1, |shard| {
+            collect_live_block_entries(shard.unwrap()).into_iter()
+                .filter(|entry| &*entry.object_key == "catalog")
+                .map(|entry| (entry.address.block_slab_id(), entry.address.offset()))
+                .collect()
+        })
+    }
+    let _physical = crate::engine::value_once_in_test(false);
+    #[derive(Clone, Copy)]
+    enum Fault { Takeover, Remount, Layout, InFlight, None }
+    for (fault, late) in [
+        (Fault::Takeover, false), (Fault::Layout, false), (Fault::None, false),
+        (Fault::Takeover, true), (Fault::Layout, true), (Fault::Remount, true), (Fault::InFlight, true),
+    ] {
+        let plane = std::sync::Arc::new(std::sync::Mutex::new(crate::matrixobject_test_plane::Shared::default()));
+        let backend = crate::served_storage::tests::matrixobject_over(&plane);
+        let mount = |path: &std::path::Path| {
+            let roots = SharedRoots::under(&path.join("indexes"), &path.join("blocks"));
+            serve_shared_roots(&roots, backend.clone(), "merge/").unwrap();
+            Mounted(roots, path.join("next"))
+        };
+        let expected = {
+            let dir = tempfile::tempdir().unwrap();
+            let mounted = mount(dir.path());
+            let engine = open(dir.path());
+            seed_catalog(&engine);
+            engine.create_bucket_dump_manifest_and_clear(1, Vec::<u32>::new(), true).unwrap();
+            let before = addresses(&engine);
+            let mark = engine.index_log_store().last_sequence_unflushed(1);
+            let mut cursor = MergeScanCursor::default();
+            let candidate = (0..1000).find_map(|_| {
+                engine.merge_scan_step(1, &mut cursor, MERGE_SCAN_OBJECTS_PER_STEP)
+                    .candidates.into_iter().find(|item| &*item.object_key == "catalog")
+            }).expect("missing merge candidate");
+            let runtime = crate::data_node::DataNodeRuntime::new_without_workers_with_options(
+                engine.clone(),
+                crate::data_node::DataNodeRuntimeOptions {
+                    worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2,
+                },
+            );
+            let old = mounted.0.slab.clone();
+            let next = mounted.1.clone();
+            let store = backend.clone();
+            let inject = move |engine: &TemporalEngine| {
+                if matches!(fault, Fault::Remount) {
+                    serve_root_from_object_store_batched(&old, store.clone(), "merge/slab/").unwrap();
+                    assert!(engine.maintenance_roots().lost_owner());
+                } else if matches!(fault, Fault::Takeover) {
+                    serve_root_from_object_store_batched(&next, store.clone(), "merge/slab/").unwrap();
+                    let err = create_dir_all(old.join("stale")).unwrap_err();
+                    assert!(err.get_ref().is_some_and(|e| e.is::<ServedRootOwnershipLost>()));
+                } else {
+                    let roots = engine.maintenance_roots();
+                    roots.fence_layout_for_test(0);
+                    assert!(roots.layout_fenced());
+                    assert!(!roots.lost_owner());
+                }
+            };
+            let observed = std::sync::Arc::new(std::sync::Mutex::new(None));
+            if matches!(fault, Fault::InFlight) {
+                let seen = observed.clone();
+                let slab = mounted.0.slab.clone();
+                crate::engine::set_slice_copied_for_test(Some(Box::new(move |_| {
+                    let slab = slab.clone();
+                    let seen = seen.clone();
+                    plane.lock().unwrap().after_append = Some(Box::new(move |key| {
+                        *seen.lock().unwrap() = Some(key.to_owned());
+                        let roots = crate::served_storage::MaintenanceRoots::capture([slab.as_path(); 3]);
+                        roots.fence_layout_for_test(2);
+                    }));
+                })));
+            } else if late {
+                TemporalEngine::before_relocation_index_for_test(Some(Box::new(inject)));
+            } else if !matches!(fault, Fault::None) {
+                crate::engine::set_slice_copied_for_test(Some(Box::new(inject)));
+            }
+            let (report, stopped) = runtime.run_pending_merge_tick_for_test(1, candidate, matches!(fault, Fault::None));
+            crate::engine::set_slice_copied_for_test(None);
+            let after = addresses(&engine);
+            if !matches!(fault, Fault::None) {
+                if matches!(fault, Fault::InFlight) {
+                    let key = observed.lock().unwrap().take().expect("missing slab append");
+                    assert!(key.contains("merge/slab/object-"), "unexpected append {key}");
+                }
+                let code = if matches!(fault, Fault::Layout | Fault::InFlight) { "compaction_layout_fenced" } else { "compaction_owner_lost" };
+                assert_eq!(report.status.code, code);
+                assert!(stopped);
+                assert!(report.metrics_reap.is_none());
+                assert!(report.executed_stages.is_empty());
+                assert_eq!(report.skipped_stages, ["compact_pages_failed"]);
+                if late {
+                    assert!(after.len() < before.len());
+                    let pins = engine.unpublished_compaction_slabs.read().unwrap();
+                    assert!(before.iter().all(|(id, _)| pins[&1].contains(id)));
+                } else {
+                    assert_eq!(after, before);
+                }
+                assert_eq!(engine.index_log_store().last_sequence_unflushed(1), mark);
+            } else {
+                assert!(report.status.ok);
+                assert!(!stopped);
+                assert!(report.metrics_reap.is_some());
+                assert_eq!(report.executed_stages, ["compact_pages"]);
+                assert!(after.len() < before.len());
+            }
+            if late { before } else { after }
+        };
+        let fresh = tempfile::tempdir().unwrap();
+        let _mounted = mount(fresh.path());
+        let reopened = open(fresh.path());
+        assert_eq!(addresses(&reopened), expected);
+        assert!(wrong_catalog_fields(&reopened).is_empty());
+    }
 }

@@ -12,7 +12,7 @@ mod tests;
 
 #[cfg(test)]
 thread_local! {
-    static FAIL_APPEND_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    pub(super) static FAIL_APPEND_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     pub(crate) static MAINTENANCE_DELETION_LEAVES_ITS_BUCKETS_UNCLAIMED_FOR_PLANT: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 }

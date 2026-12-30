@@ -69,14 +69,14 @@ impl Capture {
         #[cfg(test)]
         probe::DIR_LISTINGS.fetch_add(1, AtomicOrdering::Relaxed);
         let mut facts = Vec::new();
-        let listing = match storage::list(&inner.root) {
+        let listing = match storage::index_candidates(&inner.root, inner.shard_id) {
             Ok(entries) => Some(entries),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };
         if let Some(entries) = listing {
             for entry in entries {
-                let path = entry?.path();
+                let path = entry?.into_path();
                 let Some(span) = sealed_index_log_span(&path, inner.shard_id) else { continue; };
                 if span.start >= span.end {
                     return Err(IndexLogError::Corruption("invalid recovered sealed Index file".into()));
@@ -199,6 +199,9 @@ impl Publication {
         let mut meta = handle.meta.lock().expect("index meta lock poisoned");
         let mut inner = handle.writer.lock().expect("index log lock poisoned");
         let shard = inner.shard_id;
+        if inner.shared_root.owner.check(&self.capture.active_path).is_err() {
+            return false;
+        }
         if !Arc::ptr_eq(&inner.recovery_epoch, &self.capture.epoch)
             || !Arc::ptr_eq(&inner.active_piece_epoch, &self.capture.active_epoch)
             || inner.recovery_mutations.load(AtomicOrdering::Acquire) != 0

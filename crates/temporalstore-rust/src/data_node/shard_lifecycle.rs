@@ -25,6 +25,15 @@ pub(super) fn load_shard_with_shared_tail_inner(
     request: LoadShardRequest,
     replay_tail: impl FnOnce() -> Result<(), Status>,
 ) -> LoadShardResponse {
+    load_shard_with_shared_install_inner(inner, request, || Ok(()), |()| replay_tail())
+}
+
+pub(super) fn load_shard_with_shared_install_inner<T>(
+    inner: &DataNodeRuntimeInner,
+    request: LoadShardRequest,
+    install: impl FnOnce() -> Result<T, Status>,
+    replay_tail: impl FnOnce(T) -> Result<(), Status>,
+) -> LoadShardResponse {
     let _generation = inner.shard_generation_lock(request.shard_id)
         .write()
         .expect("shard generation lock poisoned");
@@ -49,7 +58,7 @@ pub(super) fn load_shard_with_shared_tail_inner(
         request.load_version,
         None,
     );
-    let response = inner.engine.load_shard_with_shared_tail(request.clone(), replay_tail);
+    let response = inner.engine.load_shard_with_shared_install(request.clone(), install, replay_tail);
     record_lifecycle_state_inner(
         inner,
         request.shard_id,
@@ -64,6 +73,16 @@ pub(super) fn load_shard_with_shared_tail_inner(
 pub(super) fn reload_shard_with_inner(
     inner: &DataNodeRuntimeInner,
     request: LoadShardRequest,
+) -> LoadShardResponse {
+    reload_shard_with_shared_install_inner(inner, request, || Ok(()), |()| Ok(()), || Ok(()))
+}
+
+pub(super) fn reload_shard_with_shared_install_inner<T>(
+    inner: &DataNodeRuntimeInner,
+    request: LoadShardRequest,
+    install: impl FnOnce() -> Result<T, Status>,
+    replay_tail: impl FnOnce(T) -> Result<(), Status>,
+    validate_loaded: impl FnOnce() -> Result<(), Status>,
 ) -> LoadShardResponse {
     let _generation = inner.shard_generation_lock(request.shard_id)
         .write()
@@ -89,7 +108,9 @@ pub(super) fn reload_shard_with_inner(
         request.load_version,
         None,
     );
-    let response = inner.engine.reload_shard_with(request.clone());
+    let response = inner.engine.reload_shard_with_shared_install(
+        request.clone(), install, replay_tail, validate_loaded,
+    );
     record_lifecycle_state_inner(
         inner,
         request.shard_id,
