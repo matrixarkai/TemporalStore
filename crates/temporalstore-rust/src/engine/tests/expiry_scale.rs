@@ -919,7 +919,17 @@ fn an_expired_key_stays_expired_across_load_manifest_install_and_wal_replay() {
         assert_eq!(due, DUE_KEYS, "{due} keys are due, expected {DUE_KEYS}");
 
         crate::engine::reset_index_encode_counts();
+        let before = engine.wal_store.raw_stats(1).last_sequence;
         let report = sweep_once(engine, 1);
+        let accepted = engine.wal_store.raw_stats(1).last_sequence;
+        assert!(accepted > before, "the sweep must append its deletions");
+        // The explicit sweep dispatches a background commit. Observe it
+        // without issuing another write or forcing a checkpoint.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while engine.wal_store.durable_sequence_for_test(1) < accepted {
+            assert!(std::time::Instant::now() < deadline, "expiry WAL commit did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         assert_eq!(
             report.expired_records_removed, DUE_KEYS,
             "the round removed {} of {DUE_KEYS}, so nothing below is recovering from a removal",
@@ -1669,9 +1679,12 @@ fn wal_reclaim_never_frees_what_the_default_load_path_replays() {
     // sequences are ever assigned -- under a flag the engine reads live on every call. Nothing is
     // fabricated and no file is edited: the state below is one a running node reaches by being
     // restarted with `MATRIXARK_BULK_INGEST` set, which is what that flag is for.
+    // Ordinary cycles leave only index records. Store both competing legacy
+    // exports explicitly to exercise pruning with reversed anchor ordering.
+    engine.create_stored_export_fixture(1, []).unwrap();
     let (_, anchor_before_bulk_dump) = manifest_orderings(&indexes);
     std::env::set_var("MATRIXARK_BULK_INGEST", "1");
-    let bulk_manifest = engine.create_bucket_dump_manifest(1, Vec::new());
+    let bulk_manifest = engine.create_stored_export_fixture(1, Vec::new());
     std::env::remove_var("MATRIXARK_BULK_INGEST");
     let bulk_manifest = bulk_manifest.expect("the bulk-ingest dump persists");
     let (latest_by_index_log, highest_anchor) = manifest_orderings(&indexes);

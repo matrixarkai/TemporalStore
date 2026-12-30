@@ -2276,7 +2276,7 @@ fn compaction_does_not_rebuild_the_image_for_a_log_that_is_already_small() {
     .unwrap();
     cluster.set_local_node_id(1);
     let transport = cluster.clone();
-    for i in 0..150u32 {
+    for i in 0..512u32 {
         cluster
             .propose_distributed(
                 Command::StringSet {

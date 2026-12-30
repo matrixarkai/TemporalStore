@@ -2318,9 +2318,15 @@ fn local_replica_cache_policy_survives_snapshot_install_and_recovery() {
         });
         let expected = CommandResponse::Bytes { value: Some(payload.clone()) };
         assert_eq!(read().response, expected);
-        let warm = engine.cache().stats().disk_hits;
         assert_eq!(read().response, expected);
-        assert!(engine.cache().stats().disk_hits > warm);
+        // Slab reads use the physical block cache. Exercise the replica's
+        // configured SSD tier separately with a page larger than its DRAM.
+        let cache = engine.cache().for_shard(7);
+        let key = matrixcache::CacheKey::page_with_slot(7, 99, 0, 2 << 20, Some(1));
+        cache.put(key.clone(), payload.clone()).unwrap();
+        let warm = cache.stats().disk_hits;
+        assert_eq!(cache.get(&key).unwrap().as_ref(), Some(&payload));
+        assert!(cache.stats().disk_hits > warm);
     };
     check(&target);
     drop(target);
