@@ -469,3 +469,59 @@ fn deployed_follower_waits_for_reported_commit_even_after_short_probe() {
     assert_eq!(cluster.read_index(2).unwrap().read_index, 6);
     assert!(cluster.read_from_replica(2, get()).is_ok());
 }
+
+#[test]
+fn old_term_suffix_cannot_be_read_as_an_empty_committed_prefix() {
+    let cluster = RaftCluster::new_single_shard(SHARD, [1, 2, 3]);
+    cluster.set_local_node_id(2);
+    let old = RaftLogEntry {
+        index: 1, term: 1, shard_id: SHARD, leader_time_ms: 1,
+        command: Command::StringSet { key: "prior".into(), value: vec![9] },
+    };
+    let mut request = AppendEntriesRequest {
+        rpc: None, shard_id: SHARD, term: 2, leader_id: 1, target_id: 2,
+        prev_log_index: 0, prev_log_term: 0, entries: vec![old], leader_commit: 0,
+    };
+    let get = || Command::StringGet { key: "prior".into() };
+    assert!(cluster.receive_append_entries(request.clone()).unwrap().success);
+    assert!(cluster.read_index(2).is_err());
+    assert!(cluster.read_from_replica(2, get()).is_err());
+    request.prev_log_index = 1;
+    request.prev_log_term = 1;
+    request.entries = vec![RaftLogEntry {
+        index: 2, term: 2, shard_id: SHARD, leader_time_ms: 2,
+        command: Command::LeaderEstablish,
+    }];
+    assert!(cluster.receive_append_entries(request.clone()).unwrap().success);
+    assert!(cluster.read_batch_from_replica(2, vec![get()]).is_err());
+    request.prev_log_index = 2;
+    request.prev_log_term = 2;
+    request.entries.clear();
+    request.leader_commit = 2;
+    assert!(cluster.receive_append_entries(request).unwrap().success);
+    assert_eq!(cluster.read_index(2).unwrap().read_index, 2);
+    assert!(cluster.read_from_replica(2, get()).is_ok());
+}
+
+#[test]
+fn new_leader_cannot_read_before_resolving_inherited_suffix() {
+    let cluster = RaftCluster::new_single_shard(SHARD, [1, 2, 3]);
+    cluster.set_local_node_id(2);
+    let request = AppendEntriesRequest {
+        rpc: None, shard_id: SHARD, term: 2, leader_id: 1, target_id: 2,
+        prev_log_index: 0, prev_log_term: 0, leader_commit: 0,
+        entries: vec![RaftLogEntry {
+            index: 1, term: 2, shard_id: SHARD, leader_time_ms: 1,
+            command: Command::StringSet { key: "inherited".into(), value: vec![4] },
+        }],
+    };
+    assert!(cluster.receive_append_entries(request).unwrap().success);
+    let vote = cluster.prepare_campaign(2).unwrap();
+    assert!(cluster.conclude_campaign(2, vote.term, 2).unwrap());
+    assert!(cluster.is_local_leader(2));
+    let get = || Command::StringGet { key: "inherited".into() };
+    assert!(cluster.read_index(2).is_err());
+    assert!(cluster.try_read_point_from_ready_leader(2, get()).is_err());
+    assert!(cluster.read_from_replica(2, get()).is_err());
+    assert!(cluster.read_batch_from_replica(2, vec![get()]).is_err());
+}

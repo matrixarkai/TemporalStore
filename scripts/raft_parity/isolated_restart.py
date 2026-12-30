@@ -15,6 +15,11 @@ def verify(root, children, addrs, leader, start):
         children[n].wait(timeout=10)
 
     def read(n, i, route):
+        if route == "/batch_execute":
+            result = live.rpc(addrs[n], route, dict(shard_id=1, commands=[command(i, True)]))
+            if result["status"]["ok"]:
+                result, = result["responses"]
+            return result
         data = dict(command=command(i, True))
         if route == "/raft/read":
             data["node_id"] = n
@@ -22,16 +27,20 @@ def verify(root, children, addrs, leader, start):
             data["shard_id"] = 1
         return live.rpc(addrs[n], route, data)
 
-    def assert_ranking(reply):
+    def assert_ranking(reply, i):
         assert reply["status"]["ok"], reply
         rank = reply["response"]["ranked"]
-        assert rank["samples"] == 2 and len(rank["rows"]) == 2, rank
+        assert rank["samples"] == 2 and len(rank["rows"]) == 2 and not rank["refused"], rank
+        for row, member, clicks in zip(rank["rows"], [5001+i, 1+i], [2, 3*(i+2)]):
+            assert row["member"] == {"u64": member}, rank
+            assert row["lanes"] == [200, clicks] and row["score"] == 200 // clicks, rank
+            assert row["last_ms"] == 101, rank
 
     old = leader()
     assert submit(addrs[old], 0, False)["cells_created"] == 6
-    routes = ["/raft/read", "/execute"]
+    routes = ["/raft/read", "/execute", "/batch_execute"]
     for route in routes:
-        assert_ranking(read(old, 0, route))
+        assert_ranking(read(old, 0, route), 0)
     stop(old)
     new = leader()
     assert new != old
@@ -51,7 +60,7 @@ def verify(root, children, addrs, leader, start):
         assert reply["cells_created"] == 6, reply
         break
     for route in routes:
-        assert_ranking(read(new, 1, route))
+        assert_ranking(read(new, 1, route), 1)
     print("acknowledged on successor", new, "old leader", old, flush=True)
     for n in addrs:
         if n != old:
@@ -80,7 +89,10 @@ def verify(root, children, addrs, leader, start):
     recovered = leader()
     for route in routes:
         for i in (0, 1):
-            assert_ranking(read(recovered, i, route))
+            reply = read(recovered, i, route)
+            print("recovered", recovered, route, i, reply["status"],
+                  reply.get("response", {}).get("ranked", {}).get("samples"), flush=True)
+            assert_ranking(reply, i)
     print("healthy quorum verified both keys", flush=True)
     assert not stale, stale
 
@@ -89,4 +101,5 @@ if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("requires assertions")
     live.binary = Path(sys.argv[1]).resolve(strict=True)
-    live.cluster(verify)
+    # All three peers are launched from the same marker-capable binary.
+    live.cluster(verify, extra_flags={"RAFT_ELECTION_MARKER": 1})

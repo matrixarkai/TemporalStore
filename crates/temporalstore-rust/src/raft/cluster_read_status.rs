@@ -225,9 +225,10 @@ impl RaftCluster {
         // its own term. A leader freshly elected (or one that has just superseded a partitioned
         // predecessor) has not established its commit point until it commits in-term, so serving
         // now risks returning stale linearizable state.
-        if inner.leader_ready_barrier
-            && node_id == inner.leader_id
-            && !inner.leader_has_committed_current_term()
+        if inner.has_unresolved_prior_term(node_id)
+            || (inner.leader_ready_barrier
+                && node_id == inner.leader_id
+                && !inner.leader_has_committed_current_term())
         {
             inner.read_safety_state.read_index_rejected = inner
                 .read_safety_state
@@ -787,7 +788,9 @@ fn readable_replica(inner: &RaftClusterInner, node_id: RaftNodeId) -> Result<&Ra
     let leader = inner.nodes.get(&inner.leader_id).ok_or(RaftError::LeaderUnavailable)?;
     // Direct point and batch paths can bypass read_index. An isolated
     // restored replica must not use its own persisted frontier as proof.
-    if inner.local_node_id.is_some() && leader.role != RaftRole::Leader {
+    if inner.local_node_id.is_some()
+        && (leader.role != RaftRole::Leader || inner.has_unresolved_prior_term(node_id))
+    {
         return Err(RaftError::LeaderUnavailable);
     }
     let leader_commit_index = inner.required_read_index(node_id, leader.commit_index);
@@ -823,6 +826,23 @@ fn readable_replica(inner: &RaftClusterInner, node_id: RaftNodeId) -> Result<&Ra
 }
 
 impl RaftClusterInner {
+    // An acknowledged entry may have reached a quorum before the next
+    // heartbeat carried the updated commit index. A new election alone
+    // cannot establish that the shorter committed prefix is current.
+    fn has_unresolved_prior_term(&self, node_id: RaftNodeId) -> bool {
+        if self.local_node_id != Some(node_id) {
+            return false;
+        }
+        let Some(node) = self.nodes.get(&node_id) else {
+            return false;
+        };
+        if node.log.last().is_none_or(|last| last.index <= node.commit_index) {
+            return false;
+        }
+        let first = node.log.partition_point(|entry| entry.index <= node.commit_index);
+        node.log.get(first).is_some_and(|entry| entry.term < node.current_term)
+    }
+
     fn required_read_index(&self, node_id: RaftNodeId, verified: u64) -> u64 {
         // A deployed follower's shadow leader row only tracks the matched
         // prefix. Never serve that prefix while a larger commit is known.
