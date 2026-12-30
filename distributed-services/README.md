@@ -68,6 +68,23 @@ A route with `emit` puts an event in its record's outbox. A link delivers that e
 
 Add links on the console's Service graph page or with `POST /admin/connect`. An event stays in its tenant. Delivery is at least once; the target applies it once while its receipt is retained (`dedup` of the target service). A rate-limited delivery is retried after 1 second, doubling to 60, and each link advances on its own, so a blocked one does not hold back the others. Links cannot form a cycle, and a deployment or rollback that would break a link counts as breaking. A record keeps at most 100 undelivered events; a link that stays blocked past that loses the oldest.
 
+## Deploy a graph
+
+The Rust server can review several services and their links as one plan and apply all of it or none of it. The Python server cannot.
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8787/manage/v1/deployment
+```
+
+This returns the live `revision`, `services` and `links`. Send `{"base_revision", "services", "links"}` to `POST /manage/v1/deployment/plan`, then `{"plan_id"}` to `POST /manage/v1/deployment/apply`.
+
+- `services` lists definitions to add or change. Services left out stay as they are.
+- `links` is required and complete: a link left out is removed, which is breaking and needs `"allow_breaking": true`.
+- A link with the same source, event, target and route keeps its ID, so its undelivered events are not lost.
+- Any change since the revision, including through `deploy` or `connect`, makes the plan stale.
+
+Removing a service and rolling a whole graph back are not built.
+
 ## Tenant controls
 
 A tenant has a rate limit, a stored key quota and a status; suspending it refuses its keys and holds its events. A key can be limited to some services and can expire: `POST /admin/keys {"tenant": "acme", "services": ["tally"], "ttl_seconds": 3600}`. With its key a tenant can read `GET /v1/_catalog` and `GET /v1/_usage`. All tenants share one shard and one process, so this is logical isolation, not resource isolation.
@@ -166,4 +183,4 @@ See the [implementation and extraction plan](docs/architecture.md).
 cargo run --release -p tsstudio-server -- serve --template inventory
 ```
 
-The HTTP tests run against it when `TSSTUDIO_SERVER` names the built binary. The MCP server and command line are still Python; they talk to either server over HTTP.
+The HTTP tests run against it when `TSSTUDIO_SERVER` names the built binary; `test_graph_deploy` runs only then. The MCP server and command line are still Python; they talk to either server over HTTP.

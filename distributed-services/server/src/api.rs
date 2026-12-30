@@ -259,6 +259,7 @@ impl Api {
             }
             "platform-graph" => platform_graph(&store.services()?, &store.links(None)?),
             "deliveries" => json!({"rows": store.deliveries()?}),
+            "graph-document" => store.graph_document()?,
             "usage" => json!({"rows": store.usage(None)?}),
             "templates" => {
                 let all: Vec<Value> = TEMPLATES.iter().filter_map(|t| serde_json::from_str(t).ok()).collect();
@@ -290,6 +291,8 @@ impl Api {
         let text = |field: &str| body[field].as_str().unwrap_or_default();
         Ok(match action {
             "plan" => platform.plan_deploy(&body["definition"])?,
+            "graph-plan" => store.plan_graph(body)?,
+            "graph-apply" => json!({"revision": platform.apply_graph(&body["plan_id"], allow)?}),
             "apply" => json!({"version": platform.apply_plan(&body["plan_id"], allow)?}),
             "deploy" => json!({"version": store.deploy(&body["definition"], allow, None)?}),
             "rollback" => {
@@ -389,6 +392,12 @@ impl Api {
             Ok(definition)
         };
         Ok(match (method, template) {
+            ("GET", "deployment") => store.graph_document()?,
+            ("POST", "deployment/plan") => store.plan_graph(body)?,
+            ("POST", "deployment/apply") => {
+                let allow = body["allow_breaking"] == true;
+                json!({"revision": platform.apply_graph(&body["plan_id"], allow)?})
+            }
             ("GET", "services") => json!({"services": store.services()?}),
             ("GET", "services/{}") => service()?,
             ("PUT", "services/{}") => {
@@ -455,7 +464,10 @@ impl Api {
 }
 
 /// (method, path with `{}` for an identifier, least role, summary, success status)
-const MANAGEMENT: [(&str, &str, &str, &str, u16); 26] = [
+const MANAGEMENT: [(&str, &str, &str, &str, u16); 29] = [
+    ("GET", "deployment", "viewer", "Live services and links, with their revision", 200),
+    ("POST", "deployment/plan", "viewer", "Review a whole graph: {base_revision, services?, links}", 200),
+    ("POST", "deployment/apply", "operator", "Apply a graph plan: {plan_id, allow_breaking?}", 200),
     ("GET", "services", "viewer", "List services", 200),
     ("GET", "services/{}", "viewer", "Get the active definition", 200),
     ("PUT", "services/{}", "operator", "Deploy a definition: {definition, allow_breaking?}", 200),

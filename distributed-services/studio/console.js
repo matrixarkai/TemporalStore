@@ -183,6 +183,300 @@ function drawGraph(graph) {
   return el('div', { class: 'scroll' }, svg('svg', { class: 'graph', width, height, viewBox: `0 0 ${width} ${height}` }, wires, blocks));
 }
 
+// The canvas edits a draft of the graph document. Nothing changes until a plan is applied.
+let board = null;
+
+// The rest of the pool, by kind. None of these can run in Studio yet.
+const LATER = {
+  'TemporalStore data': ['fields', 'leaderboard', 'sequence and set', 'expiry and sessions', 'agent memory']
+    .map((name) => [name, 'engine has it, no block yet']),
+  'TemporalStore infrastructure': [['MatrixCache', 'needs a service adapter'], ['MatrixObject', 'needs auth and TLS'],
+    ['proxy', 'needs authentication'], ['MatrixRaft', 'library under data nodes']],
+  'Flow': ['webhook in', 'webhook out', 'schedule', 'saga', 'approval'].map((name) => [name, 'designed']),
+  'Compute': ['function (Wasm)', 'HTTP action', 'saved group'].map((name) => [name, 'designed']),
+  'AI and model serving': ['vLLM', 'SGLang', 'Ray Serve app', 'LMCache', 'vector database']
+    .map((name) => [name, 'open source: adapter and license check']),
+  'Data and events': ['Postgres change feed', 'Kafka', 'ClickHouse', 'Ceph', 'CacheLib', 'Feast']
+    .map((name) => [name, 'open source: adapter and license check']),
+  'Observability': ['OpenTelemetry Collector', 'Prometheus', 'Grafana', 'Loki']
+    .map((name) => [name, 'open source: adapter and license check']),
+};
+
+// Positions are a viewing preference. They stay in this browser and never reach the server.
+function storedLayout() {
+  try { return JSON.parse(localStorage.getItem('tsstudio-layout')) || {}; } catch { return {}; }
+}
+function keepLayout(places) {
+  try { localStorage.setItem('tsstudio-layout', JSON.stringify(places)); } catch { /* private window */ }
+}
+
+const sameEnds = (a, b) => ['source', 'event', 'target', 'route'].every((end) => a[end] === b[end]);
+
+function canvasView(live, templates) {
+  const fresh = () => ({ revision: live.revision, services: structuredClone(live.services),
+    links: live.links.map(({ source, event, target, route, mapping }) => ({ source, event, target, route, mapping })),
+    places: storedLayout(), selected: null, plan: null, allow: false, dirty: false });
+  if (!board || !board.dirty) board = { ...fresh(), selected: board?.selected ?? null };
+  const stale = board.revision !== live.revision;
+  const deployed = new Set(live.services.map((s) => s.name));
+  const byName = () => Object.fromEntries(board.services.map((s) => [s.name, s]));
+  const events = (d) => [...new Set((d.routes ?? []).map((r) => r.emit).filter(Boolean))];
+  const inputs = (d) => (d.kind === 'ranking' ? ['/observe', '/rank'] : d.routes.map((r) => r.path));
+  const size = (d) => BLOCK.head + BLOCK.row * (inputs(d).length + events(d).length) + 8;
+
+  const automatic = layout({ blocks: board.services.map((d) => ({ id: d.name, routes: inputs(d), events: events(d) })), links: board.links });
+  // Columns by wire direction; with no wires yet, two columns so the first wire has room.
+  board.services.forEach((d, i) => {
+    board.places[d.name] ??= board.links.length ? [automatic.places[d.name].x, automatic.places[d.name].y]
+      : [20 + (i % 2) * 320, 20 + Math.floor(i / 2) * 170];
+  });
+  const place = (name) => board.places[name] ?? [20, 20];
+  const inPort = (d, path) => { const [x, y] = place(d.name); return [x, y + BLOCK.head + BLOCK.row * inputs(d).indexOf(path) + 11]; };
+  const outPort = (d, event) => { const [x, y] = place(d.name);
+    return [x + BLOCK.width, y + BLOCK.head + BLOCK.row * (inputs(d).length + events(d).indexOf(event)) + 11]; };
+  const curve = ([x1, y1], [x2, y2]) => {
+    const bend = Math.max(50, Math.abs(x2 - x1) / 2);
+    return `M${x1} ${y1} C${x1 + bend} ${y1} ${x2 - bend} ${y2} ${x2} ${y2}`;
+  };
+
+  const reaches = (from, to, seen = new Set()) => from === to
+    || (seen.add(from), board.links.some((l) => l.source === from && !seen.has(l.target) && reaches(l.target, to, seen)));
+  function problem(link) {
+    const source = byName()[link.source];
+    const target = byName()[link.target];
+    if (!source || !target || source.kind === 'ranking' || target.kind === 'ranking') return 'only record blocks can be linked';
+    if (board.links.some((l) => sameEnds(l, link))) return 'already connected this way';
+    if (reaches(link.target, link.source)) return 'this link would let events travel in a circle';
+    return null;
+  }
+
+  const graph = svg('svg', { class: 'graph canvas', role: 'group', 'aria-label': 'Service graph canvas' });
+  const side = el('div', {});
+  let drag = null;
+  const edit = () => { board.dirty = true; board.plan = null; board.allow = false; };
+
+  function connect(source, event, target, route) {
+    const link = { source, event, target, route };
+    const why = problem(link);
+    if (why) return notice('Refused: ' + why + '.');
+    const found = byName()[target].routes.find((r) => r.path === route);
+    link.mapping = { [found.key]: '$key' };
+    for (const [name, rule] of Object.entries(found.args)) if (rule.default === undefined) link.mapping[name] = rule.min;
+    edit();
+    board.links.push(link);
+    board.selected = { link: board.links.length - 1 };
+    notice('');
+    paint();
+  }
+
+  function add(template, at) {
+    const taken = byName();
+    let name = template.name;
+    for (let n = 2; taken[name]; n++) name = template.name + '-' + n;
+    edit();
+    board.services.push({ ...structuredClone(template), name });
+    const i = board.services.length - 1;
+    board.places[name] = at ?? [20 + (i % 2) * 320, 20 + Math.floor(i / 2) * 170];
+    board.selected = { block: name };
+    paint();
+  }
+
+  function paint() {
+    const blocks = byName();
+    const wires = board.links.flatMap((link, index) => {
+      const source = blocks[link.source];
+      const target = blocks[link.target];
+      if (!source || !target) return [];
+      const d = curve(outPort(source, link.event), inPort(target, link.route));
+      const chosen = board.selected?.link === index;
+      return [svg('path', { class: 'wire' + (chosen ? ' chosen' : ''), d }),
+        svg('path', { class: 'grab', d, 'data-link': index })];
+    });
+    const drawn = board.services.map((d) => {
+      const [x, y] = place(d.name);
+      const group = svg('g', {
+        class: 'block' + (board.selected?.block === d.name ? ' chosen' : ''), 'data-block': d.name, tabindex: '0',
+        role: 'group', 'aria-label': d.name + ' block. Arrow keys move it, Enter selects it.',
+      },
+      svg('rect', { x, y, width: BLOCK.width, height: size(d), rx: 9 }),
+      svg('text', { class: 'name', x: x + 12, y: y + 20 }, d.name),
+      svg('text', { class: 'kind', x: x + 12, y: y + 36 }, d.kind + ' block' + (deployed.has(d.name) ? '' : ' · new')));
+      for (const path of inputs(d)) {
+        const [px, py] = inPort(d, path);
+        const fits = drag?.wire ? (problem({ source: drag.source, event: drag.event, target: d.name, route: path }) ? ' no' : ' ok') : '';
+        group.append(svg('text', { x: px + 12, y: py + 4 }, 'POST ' + path),
+          svg('circle', { class: 'port' + fits, cx: px, cy: py, r: 6, 'data-in': path, 'data-owner': d.name }));
+      }
+      for (const event of events(d)) {
+        const [px, py] = outPort(d, event);
+        group.append(svg('text', { class: 'event', x: px - 12, y: py + 4, 'text-anchor': 'end' }, event),
+          svg('circle', { class: 'port', cx: px, cy: py, r: 6, 'data-out': event, 'data-owner': d.name }));
+      }
+      return group;
+    });
+    const width = Math.max(520,...board.services.map((d) => place(d.name)[0] + BLOCK.width + 40));
+    const height = Math.max(380, ...board.services.map((d) => place(d.name)[1] + size(d) + 40));
+    graph.setAttribute('width', width);
+    graph.setAttribute('height', height);
+    graph.replaceChildren(...wires,
+      ...(drag?.wire ? [svg('path', { class: 'wire loose', d: curve(outPort(blocks[drag.source], drag.event), drag.at) })] : []),
+      ...drawn);
+    if (!drag) paintSide();
+  }
+
+  function paintSide() {
+    const blocks = byName();
+    const chosenBlock = blocks[board.selected?.block];
+    const chosenLink = board.links[board.selected?.link];
+    let detail = el('p', { class: 'muted' }, 'Drag from the dot beside an event to the dot beside a route. Select a block or wire to see it.');
+    if (chosenBlock) {
+      const added = !deployed.has(chosenBlock.name);
+      detail = el('div', {}, el('strong', {}, chosenBlock.name),
+        el('ul', {}, chosenBlock.kind === 'ranking'
+          ? el('li', {}, 'Window ranking: observe and rank')
+          : chosenBlock.routes.map((r) => el('li', {}, `${r.path} by ${r.key}: ${r.ops.map((op) => op.op).join(', ')}`
+            + (r.emit ? ', emits ' + r.emit : '')))),
+        el('div', { class: 'row' },
+          added ? el('button', { onclick: () => {
+            edit();
+            board.services = board.services.filter((s) => s !== chosenBlock);
+            board.links = board.links.filter((l) => l.source !== chosenBlock.name && l.target !== chosenBlock.name);
+            board.selected = null;
+            paint();
+          } }, 'Remove from draft')
+            : el('button', { onclick: () => { selected = chosenBlock.name; draft = null; response = null; go('playground'); } }, 'Try in playground')));
+    } else if (chosenLink) {
+      const mapping = el('textarea', { 'aria-label': 'Request body of the wire', spellcheck: 'false', value: JSON.stringify(chosenLink.mapping) });
+      mapping.style.minHeight = '70px';
+      mapping.addEventListener('change', () => {
+        try { chosenLink.mapping = JSON.parse(mapping.value); } catch (error) { return notice('Not valid JSON: ' + error.message); }
+        edit();
+        paintSide();
+      });
+      detail = el('div', {}, el('strong', {}, `${chosenLink.source} · ${chosenLink.event} → ${chosenLink.target} · ${chosenLink.route}`),
+        el('p', { class: 'muted' }, 'Body sent. "$key" is the source record\'s key.'), mapping,
+        el('div', { class: 'row' }, el('button', { onclick: () => {
+          edit();
+          board.links = board.links.filter((l) => l !== chosenLink);
+          board.selected = null;
+          paint();
+        } }, 'Remove wire')));
+    }
+
+    const from = board.services.flatMap((d) => events(d).map((e) => [d.name, e]));
+    const to = board.services.filter((d) => d.kind !== 'ranking').flatMap((d) => inputs(d).map((p) => [d.name, p]));
+    const source = el('select', { id: 'wire-from' }, from.map(([n, e], i) => el('option', { value: i }, n + ' · ' + e)));
+    const target = el('select', { id: 'wire-to' }, to.map(([n, p], i) => el('option', { value: i }, n + ' · POST ' + p)));
+    const join = el('button', { disabled: !from.length || !to.length,
+      onclick: () => connect(...from[Number(source.value)], ...to[Number(target.value)]) }, 'Connect');
+
+    const plan = board.plan;
+    const review = el('div', {},
+      stale && el('p', { class: 'bad' }, 'The live graph changed. Discard the draft to continue.'),
+      plan && (plan.changes.length
+        ? el('ul', {}, plan.changes.map((c) => el('li', { class: c.level === 'compatible' ? 'ok' : 'bad' }, c.level + ': ' + c.text)))
+        : el('p', {}, 'No changes.')),
+      plan?.verdict === 'breaking' && el('label', { class: 'inline' },
+        el('input', { type: 'checkbox', checked: board.allow, onchange: (e) => { board.allow = e.target.checked; paintSide(); } }),
+        ' Allow breaking changes'),
+      el('div', { class: 'row' },
+        el('button', { class: 'primary', disabled: stale || !board.dirty, onclick: () => act(async () => {
+          board.plan = await api('graph-plan', { base_revision: board.revision, services: board.services, links: board.links });
+        }) }, 'Plan'),
+        el('button', { class: 'primary',
+          disabled: stale || !plan || plan.verdict === 'refused' || (plan.verdict === 'breaking' && !board.allow),
+          onclick: () => act(async () => {
+            await api('graph-apply', { plan_id: board.plan.plan_id, allow_breaking: board.allow });
+            keepLayout(board.places);
+            board = null;
+          }, 'Graph applied.') }, 'Apply'),
+        el('button', { disabled: !board.dirty, onclick: () => { board = null; notice(''); refresh(); } }, 'Discard draft')));
+
+    side.replaceChildren(
+      panel(board.dirty ? 'Review (draft not applied)' : 'Review', review),
+      panel('Selected', detail),
+      panel('Connect without dragging', el('div', {}, el('label', { for: 'wire-from' }, 'When'), source,
+        el('label', { for: 'wire-to' }, 'Call'), target, el('p', {}, join))));
+  }
+
+  const point = (event) => { const box = graph.getBoundingClientRect(); return [event.clientX - box.left, event.clientY - box.top]; };
+  graph.addEventListener('pointerdown', (event) => {
+    const hit = event.target;
+    if (hit.dataset.out) drag = { wire: true, source: hit.dataset.owner, event: hit.dataset.out, at: point(event) };
+    else if (hit.dataset.link !== undefined) board.selected = { link: Number(hit.dataset.link) };
+    else {
+      const group = hit.closest('[data-block]');
+      board.selected = group ? { block: group.dataset.block } : null;
+      if (group) {
+        const [x, y] = point(event);
+        const [bx, by] = place(group.dataset.block);
+        drag = { name: group.dataset.block, dx: x - bx, dy: y - by };
+      }
+    }
+    event.preventDefault();
+    if (drag) graph.setPointerCapture(event.pointerId);
+    paint();
+  });
+  graph.addEventListener('pointermove', (event) => {
+    if (!drag) return;
+    const [x, y] = point(event);
+    if (drag.wire) drag.at = [x, y];
+    else board.places[drag.name] = [Math.max(0, Math.round(x - drag.dx)), Math.max(0, Math.round(y - drag.dy))];
+    paint();
+  });
+  graph.addEventListener('pointerup', (event) => {
+    if (!drag) return;
+    const was = drag;
+    drag = null;
+    // Capture sends the event to the canvas, so look up what is under the pointer.
+    const under = document.elementFromPoint(event.clientX, event.clientY);
+    if (was.wire && under?.dataset.in) connect(was.source, was.event, under.dataset.owner, under.dataset.in);
+    else if (!was.wire) keepLayout(board.places);
+    paint();
+  });
+  graph.addEventListener('keydown', (event) => {
+    const group = event.target.closest('[data-block]');
+    if (!group) return;
+    const name = group.dataset.block;
+    const step = { ArrowLeft: [-20, 0], ArrowRight: [20, 0], ArrowUp: [0, -20], ArrowDown: [0, 20] }[event.key];
+    if (step) {
+      const [x, y] = place(name);
+      board.places[name] = [Math.max(0, x + step[0]), Math.max(0, y + step[1])];
+      keepLayout(board.places);
+    } else if (event.key !== 'Enter') return;
+    event.preventDefault();
+    board.selected = { block: name };
+    paint();
+    graph.querySelector(`[data-block="${name}"]`).focus();
+  });
+
+  const lego = (template) => {
+    const button = el('button', { class: 'lego', draggable: 'true', onclick: () => add(template) }, template.name,
+      el('small', {}, template.kind + ' block'));
+    button.addEventListener('dragstart', (event) => event.dataTransfer.setData('text/plain', template.name));
+    return button;
+  };
+  const pool = el('div', {}, templates.map(lego),
+    el('button', { class: 'lego', onclick: () => go('builder') }, 'Custom block…'),
+    Object.entries(LATER).map(([kind, list]) => el('details', {}, el('summary', {}, `${kind} (${list.length})`),
+      list.map(([name, why]) => el('button', { class: 'lego', disabled: true }, name, el('small', {}, why))))));
+  const scroller = el('div', { class: 'scroll' }, graph);
+  scroller.addEventListener('dragover', (event) => event.preventDefault());
+  scroller.addEventListener('drop', (event) => {
+    event.preventDefault();
+    const template = templates.find((t) => t.name === event.dataTransfer.getData('text/plain'));
+    if (!template) return;
+    const [x, y] = point(event);
+    add(template, [Math.max(0, Math.round(x - BLOCK.width / 2)), Math.max(0, Math.round(y - 20))]);
+  });
+  paint();
+  return el('div', { class: 'builder' },
+    panel('Blocks', pool),
+    el('div', {}, el('div', { class: 'panel' }, el('div', { class: 'bar' }, el('h2', {}, 'Canvas'),
+      el('button', { onclick: () => refresh() }, 'Reload')), scroller)),
+    side);
+}
+
 // One measure per chart and one axis. Each bar carries its numbers as a hover title,
 // and the same numbers are in the table below the charts.
 function bars(title, series, parts, unit) {
@@ -250,7 +544,20 @@ const views = {
         'No requests for this trace.', el('button', { onclick: () => { form.trace = null; refresh(); } }, 'Close')));
   },
 
+  // The canvas needs graph plan and apply, which only the Rust server has.
   async graph() {
+    let live;
+    try {
+      live = await api('graph-document');
+    } catch (error) {
+      if (error.message !== 'not found') throw error;
+      return views.formGraph();
+    }
+    const { templates } = await api('templates');
+    return canvasView(live, templates);
+  },
+
+  async formGraph() {
     const graph = await api('platform-graph');
     const { templates } = await api('templates');
     const { rows } = await api('deliveries');

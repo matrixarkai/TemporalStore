@@ -13,6 +13,8 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
+mod deployment;
+
 const LOG_LIMIT: i64 = 10_000;
 const RANKING_RECEIPT_SECONDS: f64 = 86_400.0;
 const SCHEMA: &str = include_str!("schema.sql");

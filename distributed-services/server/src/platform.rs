@@ -442,6 +442,12 @@ impl Platform {
         self.store.deploy(&definition, allow_breaking, Some(base))
     }
 
+    /// Apply a graph plan between delivery passes, so no pass sees links half changed.
+    pub fn apply_graph(&self, id: &Value, allow_breaking: bool) -> Result<String, Fail> {
+        let _between_passes = locked(&self.delivery);
+        self.store.apply_graph(id, allow_breaking)
+    }
+
     // Observability
 
     /// `ok`, or `degraded` when something needs a person even though requests may work.
