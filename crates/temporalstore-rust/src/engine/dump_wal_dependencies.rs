@@ -578,12 +578,12 @@ impl TemporalEngine {
                 if matches!(kind, "hash" | "set" | "zset" | "list" | "feature") {
                     if let Some(names) = selectors.remove(&(kind, key, locator)) {
                         for name in names {
-                            models.push((owner, kind, key, Some(name), locator));
+                            models.push((owner, entry, Some(name), locator));
                         }
                     }
                     return;
                 }
-                models.push((owner, kind, key, field.map(|name| Cow::Owned(name.to_owned())), locator));
+                models.push((owner, entry, field.map(|name| Cow::Owned(name.to_owned())), locator));
             },
         );
         if unfiled_model {
@@ -596,7 +596,8 @@ impl TemporalEngine {
         let mut expected_placements = BTreeSet::new();
         let mut requirements = std::collections::BTreeMap::<u64, Vec<DumpWalRequirement>>::new();
         let mut floor = u64::MAX;
-        for (owner, kind, key, field, locator) in models {
+        for (owner, entry, field, locator) in models {
+            let (kind, key) = (entry.kind.as_str(), entry.object_key.as_ref());
             let object = stable_block_object_id(shard_id, kind, key);
             let registration = if kind == "feature" { None } else { field.as_deref() };
             let folded = block_in_wal::wal_resident_key(object, registration);
@@ -622,11 +623,9 @@ impl TemporalEngine {
             found.insert((kind, key, locator));
             floor = floor.min(placement.sequence);
             if scope.is_none_or(|scope| scope.contains(&owner)) {
-                let (_, index) = filed.get(&(kind, key, locator))
-                    .ok_or_else(|| bad("resident model has no captured key"))?;
                 requirements.entry(placement.log_id).or_default().push(
                     (placement.sequence, owner, object, kind,
-                        std::sync::Arc::clone(&entries[*index].object_key), field.map(Cow::into_owned), locator, false));
+                        std::sync::Arc::clone(&entry.object_key), field.map(Cow::into_owned), locator, false));
             }
         }
         for (owner, kind, row, locator) in tombstone_blocks {

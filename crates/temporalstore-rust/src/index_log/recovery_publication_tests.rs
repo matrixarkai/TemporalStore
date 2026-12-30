@@ -27,6 +27,43 @@ fn seed(root: &Path) -> u64 {
 }
 
 #[test]
+fn matrixobject_roll_rejects_a_replaced_mount_even_with_a_cached_span() {
+    use crate::served_storage::{serve_root_from_object_store, stop_serving_root};
+    struct Mounted(PathBuf);
+    impl Drop for Mounted {
+        fn drop(&mut self) { stop_serving_root(&self.0); }
+    }
+    let _reset = Reset::new();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let backend = crate::served_storage::tests::matrixobject();
+    serve_root_from_object_store(root, backend.clone(), "rotate/").unwrap();
+    let _mount = Mounted(root.to_path_buf());
+    seed(root);
+    let old = storage::MaintenanceOwner::capture(root);
+    let (path, length) = active_index_log(root, 7);
+    let span = index_log_segment_span_of(&path).unwrap().unwrap();
+    let bytes = crate::served_storage::read(&path).unwrap();
+    let sealed = sealed_index_log_path(root, 7, span);
+    set_index_log_segment_bytes_for_test(Some(1));
+    serve_root_from_object_store(root, backend, "rotate/").unwrap();
+    let current = storage::MaintenanceOwner::capture(root);
+    for cached in [None, Some(span)] {
+        let result = roll_index_log_segment_at(&old, root, 7, &path, length, cached, false);
+        assert!(matches!(result, Err(IndexLogError::Io(ref error)) if error.kind() == std::io::ErrorKind::WouldBlock));
+        assert!(roll_index_log_segment_at(&current, root, 7, &path, length + 1, cached, false).is_err());
+        assert_eq!(crate::served_storage::read(&path).unwrap(), bytes);
+        assert!(!storage::exists(&sealed));
+    }
+    set_index_log_segment_bytes_for_test(Some(length + 1));
+    assert!(roll_index_log_segment_at(&current, root, 7, &path, length, Some(span), false).unwrap().is_none());
+    assert!(roll_index_log_segment_at(&old, root, 7, &path, length, Some(span), true).is_err());
+    assert!(roll_index_log_segment_at(&current, root, 7, &path, length, None, true).unwrap().is_some());
+    assert_eq!(crate::served_storage::read(&sealed).unwrap(), bytes);
+    assert!(!storage::exists(&path));
+}
+
+#[test]
 fn a_real_recovery_pass_seeds_the_next_metadata_queries_without_another_scan() {
     let _reset = Reset::new();
     let root = tempfile::tempdir().unwrap();
@@ -318,4 +355,149 @@ fn a_real_append_before_absent_recovery_adoption_keeps_the_successor_metadata() 
     reopened.recover_delta_records(7, |record| recovered.push((record.sequence, record.applied_wal_sequence))).unwrap();
     assert_eq!(recovered, vec![(1, Some(23))]);
     assert_eq!(std::fs::read(&path).unwrap(), raw);
+}
+
+#[test]
+fn matrixobject_remount_before_adoption_rejects_the_previous_index_stream() {
+    use crate::served_storage::{serve_root_from_object_store, stop_serving_root};
+    struct Mounted(PathBuf);
+    impl Drop for Mounted {
+        fn drop(&mut self) { stop_serving_root(&self.0); }
+    }
+    let _reset = Reset::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let backend = crate::served_storage::tests::matrixobject();
+    serve_root_from_object_store(&path, backend.clone(), "adoption/").unwrap();
+    let _mount = Mounted(path.clone());
+    let last = seed(&path);
+    let old = LocalIndexLogStore::new(&path);
+    let target = path.clone();
+    BEFORE_RECOVERY_METADATA_ADOPTION.with(|slot| *slot.borrow_mut() = Some(Box::new(move || {
+        // Same persisted bytes, timestamps and file number, different writer.
+        serve_root_from_object_store(&target, backend, "adoption/").unwrap();
+    })));
+    let mut seen = Vec::new();
+    let result = old.recover_delta_records(7, |record| seen.push(record.sequence));
+    assert!(BEFORE_RECOVERY_METADATA_ADOPTION.with(|slot| slot.borrow().is_none()));
+    assert_eq!(seen, (1..=last).collect::<Vec<_>>());
+    assert!(matches!(result, Err(IndexLogError::Io(ref error)) if error.kind() == std::io::ErrorKind::WouldBlock));
+    assert_eq!(take_recovery_metadata_adoptions_for_test(), 0);
+    assert!(!old.recovery_metadata_ready_for_test(7));
+    assert!(old.refresh_meta(7).is_err());
+    assert!(old.commit_queued(7).is_err());
+    let active = index_log_path(&path, 7);
+    assert!(matches!(old.root.owner.open_index_source(&active),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
+    let current = LocalIndexLogStore::new(&path);
+    assert!(current.root.owner.open_index_source(&active).is_ok());
+    current.recover_delta_records(7, |_| {}).unwrap();
+    assert_eq!(take_recovery_metadata_adoptions_for_test(), 1);
+    assert_eq!(current.dumped_wal_sequence(7).unwrap(), Some((16, 16)));
+    assert_eq!(current.refresh_meta(7).unwrap(), last + 1);
+    current.commit_queued(7).unwrap();
+    let reopened = LocalIndexLogStore::new(&path);
+    let mut actual = Vec::new();
+    reopened.recover_delta_records(7, |record| actual.push(record.sequence)).unwrap();
+    assert_eq!(actual, (1..=last + 1).collect::<Vec<_>>());
+    assert_eq!(reopened.dumped_wal_sequence(7).unwrap(), Some((16, 16)));
+}
+
+#[test]
+fn matrixobject_prepare_queue_cannot_flush_into_a_replacement_mount() {
+    use crate::served_storage::{serve_root_from_object_store, stop_serving_root};
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+    struct Mounted(PathBuf);
+    impl Drop for Mounted {
+        fn drop(&mut self) { stop_serving_root(&self.0); }
+    }
+    let _reset = Reset::new();
+    let _group = group_write_in_test(true);
+    let _flusher = flusher_in_test(false);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let backend = crate::served_storage::tests::matrixobject();
+    serve_root_from_object_store(path, backend.clone(), "queued/").unwrap();
+    let _mount = Mounted(path.to_path_buf());
+    let last = seed(path);
+    let old = LocalIndexLogStore::new(path);
+    old.recover_delta_records(7, |_| {}).unwrap();
+    assert_eq!(old.refresh_meta(7).unwrap(), last + 1);
+    assert_eq!(old.handle(7).writer.lock().unwrap().queued.len(), 1);
+    std::thread::scope(|scope| {
+        let (arrived, ready) = channel();
+        let (resume, release) = channel();
+        let stream = old.clone();
+        let worker = scope.spawn(move || {
+            BEFORE_INDEX_BATCH_WRITE.with(|slot| *slot.borrow_mut() = Some((arrived, release)));
+            stream.commit_queued(7)
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        serve_root_from_object_store(path, backend, "queued/").unwrap();
+        resume.send(()).unwrap();
+        assert!(worker.join().unwrap().is_err());
+    });
+    assert_eq!(old.handle(7).writer.lock().unwrap().stuck.len(), 1);
+    drop(old);
+    let current = LocalIndexLogStore::new(path);
+    let mut seen = Vec::new();
+    current.recover_delta_records(7, |record| seen.push(record.sequence)).unwrap();
+    assert_eq!(seen, (1..=last).collect::<Vec<_>>());
+    assert_eq!(current.refresh_meta(7).unwrap(), last + 1);
+    current.commit_queued(7).unwrap();
+}
+
+#[test]
+fn matrixobject_page_commit_reuse_requires_the_unchanged_writer_and_cut() {
+    use crate::served_storage::{serve_root_from_object_store, stop_serving_root};
+    struct Mounted(PathBuf);
+    impl Drop for Mounted {
+        fn drop(&mut self) { stop_serving_root(&self.0); }
+    }
+    let _reset = Reset::new();
+    let _flusher = flusher_in_test(false);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let backend = crate::served_storage::tests::matrixobject();
+    serve_root_from_object_store(&path, backend.clone(), "commit/").unwrap();
+    let _mount = Mounted(path.clone());
+    seed(&path);
+    let log = LocalIndexLogStore::new(&path);
+    log.recover_delta_records(7, |_| {}).unwrap();
+    let mut proof = None;
+    assert!(!log.commit_page_index(7, &mut proof).unwrap());
+    assert!(log.commit_page_index(7, &mut proof).unwrap());
+    assert!(proof.is_none());
+    assert!(!log.commit_page_index(7, &mut proof).unwrap());
+    let _queue = group_write_in_test(true);
+    log.refresh_meta(7).unwrap();
+    fail_next_pending_index_write_for_test();
+    assert!(log.commit_page_index(7, &mut proof).is_err());
+    assert!(proof.is_none());
+    assert_eq!(log.retry_frames_for_test(7), 1);
+    assert!(!log.commit_page_index(7, &mut proof).unwrap());
+    assert_eq!(log.retry_frames_for_test(7), 0);
+    assert!(proof.is_some());
+    log.stream(7).lock().unwrap().invalidate_active_piece();
+    assert!(!log.commit_page_index(7, &mut proof).unwrap());
+    assert!(proof.is_some());
+    // Replacing the active name with the same contents does not advance
+    // the sequence, but the old handle's sync cannot vouch for the new file.
+    let active = proof.as_ref().unwrap().path.clone();
+    let bytes = crate::served_storage::read(&active).unwrap();
+    let replacement = path.join("replacement");
+    let mut file = storage::create(&replacement).unwrap();
+    file.write_all(&bytes).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    storage::rename(&replacement, &active).unwrap();
+    assert!(matches!(log.commit_page_index(7, &mut proof),
+        Err(IndexLogError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock));
+    assert!(proof.is_none());
+    assert!(!log.commit_page_index(7, &mut proof).unwrap());
+    assert!(proof.is_some());
+    serve_root_from_object_store(&path, backend, "commit/").unwrap();
+    assert!(log.commit_page_index(7, &mut proof).is_err());
+    assert!(proof.is_none());
 }

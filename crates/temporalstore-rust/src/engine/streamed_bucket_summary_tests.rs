@@ -51,6 +51,19 @@ fn assert_same(shard: &ShardState, end: u32) {
         actual.iter().map(|row| row.physical_bytes).sum::<u64>(),
         entries.iter().map(|row| row.address.length()).sum::<u64>()
     );
+    let mut slabs_by_bucket = std::collections::BTreeMap::<u32, std::collections::BTreeSet<u64>>::new();
+    for entry in &entries {
+        let bucket = entry.filed_bucket().unwrap_or_else(|| {
+            super::hashing::block_routing_bucket(&entry.object_key, 0, end)
+        });
+        slabs_by_bucket.entry(bucket).or_default().insert(entry.address.block_slab_id());
+    }
+    for summary in &actual {
+        let expected: Vec<_> = slabs_by_bucket.remove(&summary.routing_bucket)
+            .unwrap_or_default().into_iter().collect();
+        assert_eq!(summary.block_slab_ids, expected);
+    }
+    assert!(slabs_by_bucket.is_empty());
     let (with_digests, digests) = bucket_summaries_and_digests(1, shard, 0, end, true);
     assert_eq!(actual, with_digests);
     assert!(!digests.is_empty());

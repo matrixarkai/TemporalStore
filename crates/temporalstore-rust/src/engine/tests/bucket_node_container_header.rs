@@ -395,6 +395,7 @@ fn every_byte_of_the_node_sums_over_an_instance_and_not_a_table() {
     // entry for the node that holds them. That is the guard this module's own header says it is
     // for, firing on exactly the case it was written against.
     let BucketNode {
+        wal_address_absence,
         routing_bucket,
         layout,
         flags,
@@ -409,7 +410,8 @@ fn every_byte_of_the_node_sums_over_an_instance_and_not_a_table() {
     } = &node;
 
     // Each field's width AND alignment read off the binding. No type is named twice.
-    let fields: [(&str, usize, usize); 11] = [
+    let fields: [(&str, usize, usize); 12] = [
+        ("wal_address_absence", size_of_val(wal_address_absence), align_of_val(wal_address_absence)),
         ("routing_bucket", size_of_val(routing_bucket), align_of_val(routing_bucket)),
         ("layout", size_of_val(layout), align_of_val(layout)),
         ("flags", size_of_val(flags), align_of_val(flags)),
@@ -459,18 +461,11 @@ fn every_byte_of_the_node_sums_over_an_instance_and_not_a_table() {
         size_of::<BucketNode>()
     );
 
-    // NINETY-FOUR IN NINETY-SIX, WHICH IS MAIN'S 86-IN-88 PLUS THE TOMBSTONE WORD. The
-    // eight-aligned group takes the whole of it -- `TombstoneElements` is one word and 8-aligned --
-    // so the tail and the slack are untouched at 6 and 2. All four numbers are asserted separately
-    // because a sum that moved with its width would hide a field that changed shape.
-    assert_eq!(
-        94, sum,
-        "the fields sum to {sum} B and not 94; a field has been added, removed or retyped and \
-         every figure in this module is about the previous declaration"
-    );
-    assert_eq!(88, eight_aligned, "the eight-aligned group is {eight_aligned} B and not 88");
-    assert_eq!(6, tail, "the small-field tail is {tail} B and not 6");
-    assert_eq!(2, slack, "the aligner's slack is {slack} B and not 2");
+    // The runtime cache uses one byte of the existing tail padding.
+    assert_eq!(95, sum);
+    assert_eq!(88, eight_aligned);
+    assert_eq!(7, tail);
+    assert_eq!(1, slack);
     assert_eq!(
         size_of::<BucketNode>(),
         eight_aligned + tail.div_ceil(align_of::<BucketNode>()) * align_of::<BucketNode>(),
