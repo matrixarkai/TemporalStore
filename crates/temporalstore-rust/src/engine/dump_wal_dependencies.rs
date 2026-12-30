@@ -357,6 +357,48 @@ type DumpWalRequirement = (
     u64, u32, u64, &'static str, std::sync::Arc<str>, Option<String>, LiveBlockKey, bool,
 );
 
+struct FrameRequirement {
+    log_id: u64,
+    ordinal: usize,
+    binding: DumpWalRequirement,
+}
+
+/// Sorted by frame position and then by original model-walk order.
+struct DumpFramePlan(Vec<FrameRequirement>);
+
+impl DumpFramePlan {
+    fn with_capacity(capacity: usize) -> Self {
+        Self(Vec::with_capacity(capacity))
+    }
+
+    fn push(&mut self, log_id: u64, binding: DumpWalRequirement) {
+        self.0.push(FrameRequirement { log_id, ordinal: self.0.len(), binding });
+    }
+
+    fn finish(&mut self) {
+        self.0.sort_unstable_by_key(|row| (row.log_id, row.ordinal));
+    }
+
+    fn groups(&self) -> impl Iterator<Item = (u64, &[FrameRequirement])> {
+        self.0.chunk_by(|a, b| a.log_id == b.log_id).map(|group| (group[0].log_id, group))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn flat_frame_plan_preserves_log_order_and_binding_order() {
+    let mut plan = DumpFramePlan::with_capacity(4);
+    for (log_id, sequence) in [(8, 1), (3, 2), (8, 3), (3, 4)] {
+        plan.push(log_id, (sequence, 0, 0, "string", "name".into(), None, (1, 2, 3), false));
+    }
+    plan.finish();
+    let groups: Vec<_> = plan.groups().map(|(id, rows)| {
+        (id, rows.iter().map(|row| row.binding.0).collect::<Vec<_>>())
+    }).collect();
+    assert_eq!(groups, [(3, vec![2, 4]), (8, vec![1, 3])]);
+}
+
+
 type DumpSelectors<'a> = BTreeMap<
     (&'static str, &'a str, LiveBlockKey), Vec<std::borrow::Cow<'a, str>>,
 >;
@@ -386,7 +428,7 @@ enum PreparedDumpWalState<'a> {
         anchor: u64,
         floor: u64,
         leases: Vec<crate::wal::WriteAheadLogReadLease>,
-        requirements: BTreeMap<u64, Vec<DumpWalRequirement>>,
+        requirements: DumpFramePlan,
         zset_scores: BTreeMap<(u64, LiveBlockKey, String), [u8; 8]>,
         expected_placements: BTreeSet<u64>,
         committed_frames: Option<&'a BTreeMap<u64, String>>,
@@ -594,7 +636,14 @@ impl TemporalEngine {
         }
         let mut found = BTreeSet::new();
         let mut expected_placements = BTreeSet::new();
-        let mut requirements = std::collections::BTreeMap::<u64, Vec<DumpWalRequirement>>::new();
+        let in_scope = |owner| scope.is_none_or(|scope| scope.contains(&owner));
+        let capacity = if scope.is_none() {
+            models.len() + tombstone_blocks.len()
+        } else {
+            models.iter().filter(|(owner, _, _, _)| in_scope(*owner)).count()
+                + tombstone_blocks.iter().filter(|(owner, _, _, _)| in_scope(*owner)).count()
+        };
+        let mut requirements = DumpFramePlan::with_capacity(capacity);
         let mut floor = u64::MAX;
         for (owner, entry, field, locator) in models {
             let (kind, key) = (entry.kind.as_str(), entry.object_key.as_ref());
@@ -623,7 +672,7 @@ impl TemporalEngine {
             found.insert((kind, key, locator));
             floor = floor.min(placement.sequence);
             if scope.is_none_or(|scope| scope.contains(&owner)) {
-                requirements.entry(placement.log_id).or_default().push(
+                requirements.push(placement.log_id,
                     (placement.sequence, owner, object, kind,
                         std::sync::Arc::clone(&entry.object_key), field.map(Cow::into_owned), locator, false));
             }
@@ -653,7 +702,7 @@ impl TemporalEngine {
             }
             floor = floor.min(placement.sequence);
             if scope.is_none_or(|scope| scope.contains(&owner)) {
-                requirements.entry(placement.log_id).or_default().push((
+                requirements.push(placement.log_id, (
                     placement.sequence, owner, object, kind, std::sync::Arc::clone(&row.object_key),
                     Some(field.to_owned()), locator, true,
                 ));
@@ -677,11 +726,12 @@ impl TemporalEngine {
                 depends: false,
             })) });
         }
+        requirements.finish();
         // A sealed-segment GC already in flight planned its unlinks before this new lease.
         let lease = self.wal_store.try_retain_unprotected_read_sequence(shard_id, floor)
             .ok_or_else(|| Status::error("slot_dump_wal_gc_busy", "retry validation after WAL collection"))?;
         {
-            let needed: BTreeSet<_> = requirements.values().flatten()
+            let needed: BTreeSet<_> = requirements.0.iter().map(|row| &row.binding)
                 .filter_map(|(_, _, object, kind, _, field, locator, deleted)| {
                     (*kind == "zset" && !*deleted).then(|| field.as_deref()
                         .map(|name| (*object, *locator, name))).flatten()
@@ -690,15 +740,15 @@ impl TemporalEngine {
                 needed.contains(&(*object, *locator, name.as_str()))
             });
         }
-        let originals: Vec<_> = requirements.iter().filter_map(|(log_id, wants)| {
-            let [(sequence, owner, object, kind, key, field, locator, deleted)] = wants.as_slice()
-                else { return None; };
+        let originals: Vec<_> = requirements.groups().filter_map(|(log_id, wants)| {
+            let [only] = wants else { return None; };
+            let (sequence, owner, object, kind, key, field, locator, deleted) = &only.binding;
             if *kind != "string" || field.is_some() || *deleted { return None; }
             let (_, index) = filed.get(&(*kind, key.as_ref(), *locator))?;
             let original = block_in_wal::original_string_append(
                 &self.block_store, shard_id, *object, &entries[*index].address)?;
-            original.matches(&self.wal_store, shard_id, *log_id, *sequence, *owner, *object,
-                key.as_ref(), &entries[*index].address).then_some((*log_id, original))
+            original.matches(&self.wal_store, shard_id, log_id, *sequence, *owner, *object,
+                key.as_ref(), &entries[*index].address).then_some((log_id, original))
         }).collect();
         let originals = (!originals.is_empty()).then_some(originals);
         Ok(PreparedDumpWal { state: PreparedDumpWalState::Frames {
@@ -761,7 +811,7 @@ impl PreparedDumpWal<'_> {
                 if !originals.is_empty() && store.verify_original_string_appends(shard_id, &originals, source)
                     .map_err(|error| Status::error("slot_dump_invalid_wal_binding", error.to_string()))?
                 {
-                    if originals.len() == requirements.len() {
+                    if originals.len() == requirements.groups().count() {
                         return Ok(Some(VerifiedDumpDependencies {
                             verified_frames: originals.len(),
                             proof: VerifiedDumpWal {
@@ -780,11 +830,11 @@ impl PreparedDumpWal<'_> {
         let mut commitments: std::collections::BTreeMap<u64, Option<String>> =
             original_verified.iter().map(|&id| (id, None)).collect();
         let original_source = leases.pop().ok_or_else(|| bad("resident source lease is missing"))?;
-        let ids: Vec<_> = requirements.keys().filter(|id| !original_verified.contains(*id)).copied().collect();
-        let mut requested = requirements.iter().filter(|(id, _)| !original_verified.contains(*id));
+        let ids: Vec<_> = requirements.groups().map(|(id, _)| id).filter(|id| !original_verified.contains(id)).collect();
+        let mut requested = requirements.groups().filter(|(id, _)| !original_verified.contains(id));
         let complete = store.visit_dump_frame_inputs(shard_id, &ids, &original_source, !hash_frames, |log_id, captured, frame_end| {
                 let (id, wants) = requested.next().ok_or_else(|| bad("unexpected resident frame"))?;
-                if *id != log_id { return Err(bad("resident frame is missing")); }
+                if id != log_id { return Err(bad("resident frame is missing")); }
                 let frame = captured.decode()
                     .map_err(|_| bad("resident frame does not decode"))?;
                 let record = &frame.record;
@@ -794,7 +844,7 @@ impl PreparedDumpWal<'_> {
                 let batch = record.metadata.as_ref()
                     .map(|metadata| (metadata.batch_id, metadata.batch_size, metadata.batch_index));
                 if matches!(batch, None | Some((None, None, None))) {
-                    commitments.insert(*id, hash_frames.then(|| frame_sha256(&frame.original_bytes())));
+                    commitments.insert(id, hash_frames.then(|| frame_sha256(&frame.original_bytes())));
                 } else {
                     let Some((Some(_), Some(size), Some(index))) = batch else {
                         return Err(bad("resident frame has incomplete atomic metadata"));
@@ -812,7 +862,7 @@ impl PreparedDumpWal<'_> {
                     }
                     let original = frame.original_bytes();
                     let (start, group) = verify_dump_atomic_group_with_mode(
-                        &store, shard_id, anchor, *id, frame_end, &original, record,
+                        &store, shard_id, anchor, id, frame_end, &original, record,
                         after_previous_group, hash_frames,
                     )?;
                     after_previous_group = Some(frame_end);
@@ -833,7 +883,8 @@ impl PreparedDumpWal<'_> {
                 let names = block_in_wal::ManifestElementNames::new(&record.outcomes);
                 let mut packed_hashes = std::collections::BTreeMap::new();
                 let mut feature_points = std::collections::BTreeMap::new();
-                for (sequence, owner, object, kind, key, field, locator, deleted) in wants {
+                for row in wants {
+                    let (sequence, owner, object, kind, key, field, locator, deleted) = &row.binding;
                     let key = &key.as_ref();
                     if record.sequence != *sequence {
                         return Err(bad("dump contains an unsupported or inconsistent resident binding"));
@@ -2400,8 +2451,8 @@ mod tests {
         let PreparedDumpWalState::Frames { requirements, zset_scores, .. } = &plan.state else {
             panic!("selected resident rank must prepare a frame read");
         };
-        assert_eq!(requirements.values().map(Vec::len).sum::<usize>(), 1);
-        let requirement = requirements.values().next().unwrap().first().unwrap();
+        assert_eq!(requirements.0.len(), 1);
+        let requirement = &requirements.0.first().unwrap().binding;
         assert!(std::sync::Arc::ptr_eq(&requirement.4, selected_key));
         assert_eq!(zset_scores.len(), 1);
         assert!(zset_scores.keys().all(|(object, _, _)| *object == selected_object));
@@ -2443,8 +2494,8 @@ mod tests {
         let PreparedDumpWalState::Frames { requirements, .. } = &plan.state else {
             panic!("selected Hash must keep its frame requirement");
         };
-        assert_eq!(requirements.values().map(Vec::len).sum::<usize>(), 1);
-        let requirement = requirements.values().next().unwrap().first().unwrap();
+        assert_eq!(requirements.0.len(), 1);
+        let requirement = &requirements.0.first().unwrap().binding;
         assert!(std::sync::Arc::ptr_eq(&requirement.4, selected));
         assert_eq!(requirement.5.as_deref(), Some(field.as_str()));
         drop(entries);
@@ -2501,7 +2552,7 @@ mod tests {
         let PreparedDumpWalState::Frames { requirements, .. } = &plan.state else {
             panic!("unselected rows must still carry the whole-image floor");
         };
-        assert!(requirements.is_empty());
+        assert!(requirements.0.is_empty());
         drop(entries);
         drop(state);
         let proof = plan.verify().unwrap().unwrap();
