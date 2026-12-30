@@ -2048,7 +2048,7 @@ enum GcCaptureCut {
 }
 
 /// Proof of a purge sync, consumed by the same round's WAL trim.
-pub(crate) struct PageIndexCommit {
+pub(crate) struct BlockIndexCommit {
     path: PathBuf,
     metadata: StorageMetadata,
     stream: std::sync::Weak<Mutex<IndexLogInner>>,
@@ -2057,7 +2057,7 @@ pub(crate) struct PageIndexCommit {
     sequence: u64,
 }
 
-impl PageIndexCommit {
+impl BlockIndexCommit {
     fn matches(&self, stream: &Arc<Mutex<IndexLogInner>>, inner: &IndexLogInner) -> bool {
         self.stream.ptr_eq(&Arc::downgrade(stream))
             && Arc::ptr_eq(&self.recovery, &inner.recovery_epoch)
@@ -2935,13 +2935,13 @@ impl LocalIndexLogStore {
     /// Return true if an earlier sync satisfied this call. Take the proof
     /// before any fallible work so an error never leaves it reusable.
     pub(crate) fn commit_page_index(
-        &self, shard_id: ShardId, proof: &mut Option<PageIndexCommit>,
+        &self, shard_id: ShardId, proof: &mut Option<BlockIndexCommit>,
     ) -> Result<bool, IndexLogError> {
         self.commit_index_inner(shard_id, Some(proof))
     }
 
     fn commit_index_inner(
-        &self, shard_id: ShardId, mut proof: Option<&mut Option<PageIndexCommit>>,
+        &self, shard_id: ShardId, mut proof: Option<&mut Option<BlockIndexCommit>>,
     ) -> Result<bool, IndexLogError> {
         let prior = proof.as_deref_mut().and_then(Option::take);
         self.root.owner.check(&self.root.path)?;
@@ -2965,7 +2965,7 @@ impl LocalIndexLogStore {
             file.sync_data().map_err(IndexLogError::Io)?;
             inner.active_durability(&active).sync_directory().map_err(IndexLogError::Io)?;
             if let (Some(proof), Some(&sequence)) = (proof, inner.last_sequence_by_shard.get(&shard_id)) {
-                let mark = PageIndexCommit {
+                let mark = BlockIndexCommit {
                     metadata: file.metadata()?,
                     path: active.to_path_buf(),
                     stream: Arc::downgrade(&stream),

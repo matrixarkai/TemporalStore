@@ -665,7 +665,7 @@ impl DataNodeRuntime {
         options: &StorageManagerOptions,
         pressure: &StorageManagerPressureSnapshot,
         roots: &crate::served_storage::MaintenanceRoots,
-        mut page_commit: Option<crate::index_log::PageIndexCommit>,
+        mut page_commit: Option<crate::index_log::BlockIndexCommit>,
         allowance: usize,
     ) -> Result<Option<crate::engine::reports::StorageWalReclaimReport>, Status> {
         if self.inner.engine.storage_dump_wal_sequence(shard_id).unwrap_or(0) == 0 {
