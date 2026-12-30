@@ -757,7 +757,12 @@ fn committed_data_raft_applier_forces_durable_storage_when_async_storage_enabled
     );
     assert_eq!(engine.block_store().stats().writes, 1);
     assert_eq!(engine.write_ahead_log_store().stats(7).writes, 1);
-    assert_eq!(engine.index_log_store().stats(7).writes, 1);
+    let log = engine.index_log_store();
+    let records = log.read_delta_records(7, 0).unwrap();
+    assert_eq!(records.len() as u64, log.stats(7).writes);
+    assert_eq!(records.iter().filter(|record| record.meta.is_none()).count(), 1);
+    assert!(log.latest_slab_catalog(7).unwrap().unwrap().slabs.iter()
+        .any(|slab| slab.owner_shard_id == Some(7)));
     assert_eq!(
         engine
             .execute(ExecuteRequest {
