@@ -375,7 +375,22 @@ fn loaded_manifest_checked_suffix_refusal_keeps_serving_closed_and_reopens_exact
     assert!(engine.shard_is_recovering(1));
     assert!(!engine.execute(get("base")).status.ok);
     assert!(!engine.execute(get("tail")).status.ok);
-    let before_reload = engine.shards.with_state(1, |state| serialize_index(state.unwrap()));
+    // The planted orphan makes this state unencodable. Compare the refused
+    // suffix and bucket claims directly without asking for a valid checkpoint.
+    let refused_state = || engine.shards.with_state(1, |state| {
+        let state = state.unwrap();
+        let mut claims = pending(state);
+        claims.sort_unstable();
+        let mut blocks = Vec::new();
+        for (bucket, node) in state.bucket_index.bucket_map.iter() {
+            for (id, block) in node.block_index.iter() {
+                blocks.push((*bucket, *id, block.address.clone(), block.dirty(), block.deleted()));
+            }
+        }
+        blocks.sort_by_key(|entry| (entry.0, entry.1));
+        (state.applied_wal_sequence, state.string_address("base"), state.string_address("tail"), claims, blocks)
+    });
+    let before_reload = refused_state();
     let info = engine.get_info(1).info.unwrap();
     let reloaded = engine.reload_shard_with(LoadShardRequest {
         shard_id: 1,
@@ -391,7 +406,7 @@ fn loaded_manifest_checked_suffix_refusal_keeps_serving_closed_and_reopens_exact
     assert!(engine.shard_is_recovering(1), "metadata reload must not certify the refused suffix");
     assert!(!engine.execute(get("base")).status.ok);
     assert!(!engine.execute(get("tail")).status.ok);
-    assert_eq!(engine.shards.with_state(1, |state| serialize_index(state.unwrap())), before_reload);
+    assert_eq!(refused_state(), before_reload);
     let durable = decode_index_bytes(&std::fs::read(engine.index_path(1)).unwrap()).unwrap();
     assert_eq!(durable.applied_wal_sequence, Some(manifest.wal_sequence));
     assert!(durable.string_address("base").is_some());

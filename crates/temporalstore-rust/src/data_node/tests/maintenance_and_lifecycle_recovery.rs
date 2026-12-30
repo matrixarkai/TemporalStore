@@ -6238,6 +6238,7 @@ fn what_the_maintained_slab_tally_removes_and_costs() {
 /// prints the answer; the assertion under it is that the figure discriminates.
 #[test]
 fn can_the_block_gc_garbage_floor_bind() {
+    let _physical = crate::engine::value_once_in_test(false);
     const BATCH: usize = 400;
     const ROUNDS: usize = 6;
     const KEYSPACE: usize = 100;
@@ -6252,7 +6253,8 @@ fn can_the_block_gc_garbage_floor_bind() {
             max_background_queue_depth: 2,
         },
     );
-    let options = StorageManagerOptions::default();
+    // Leave the dead slabs available to the policy probe below.
+    let options = StorageManagerOptions { enable_block_gc: false, ..StorageManagerOptions::default() };
     let mut written = 0usize;
     for _ in 0..ROUNDS {
         let engine = runtime.engine();
@@ -6266,6 +6268,7 @@ fn can_the_block_gc_garbage_floor_bind() {
             });
         }
         written += BATCH;
+        engine.block_store().roll_slab_for_shard(1).expect("seal the overwritten batch");
         runtime.run_storage_manager_once(1, options.clone());
     }
 
@@ -6891,6 +6894,7 @@ fn a_gc_request_with_no_owner_fields_still_honours_a_registered_reader() {
 /// old enough.
 #[test]
 fn the_loop_destroys_a_quarantined_slab_with_the_index_stage_off() {
+    let _physical = crate::engine::value_once_in_test(false);
     let run_arm = |index_gc: bool| {
         let engine = TemporalEngine::default();
         engine.load_shard(1);
@@ -6919,6 +6923,7 @@ fn the_loop_destroys_a_quarantined_slab_with_the_index_stage_off() {
                 });
             }
             written += 400;
+            engine.block_store().roll_slab_for_shard(1).expect("seal the overwritten batch");
             runtime.run_storage_manager_once(1, options.clone());
         }
         let quarantined = |runtime: &DataNodeRuntime| {
@@ -6960,6 +6965,7 @@ fn the_loop_destroys_a_quarantined_slab_with_the_index_stage_off() {
 /// first arm (block stage alone) is the control that something was destroyable at all.
 #[test]
 fn only_the_block_stage_destroys_an_aged_quarantine() {
+    let _physical = crate::engine::value_once_in_test(false);
     let run_arm = |block_gc: bool| {
         let engine = TemporalEngine::default();
         engine.load_shard(1);
@@ -6985,6 +6991,7 @@ fn only_the_block_stage_destroys_an_aged_quarantine() {
                 });
             }
             written += 400;
+            engine.block_store().roll_slab_for_shard(1).expect("seal the overwritten batch");
             runtime.run_storage_manager_once(1, seed_options.clone());
         }
         let quarantined = |runtime: &DataNodeRuntime| {
@@ -7035,6 +7042,7 @@ fn only_the_block_stage_destroys_an_aged_quarantine() {
 /// keeps the first half from passing because no slab ever went stale.
 #[test]
 fn a_registered_reader_holds_its_slabs_against_the_periodic_loop_until_it_is_dropped() {
+    let _physical = crate::engine::value_once_in_test(false);
     let engine = TemporalEngine::default();
     engine.load_shard(1);
     let runtime = DataNodeRuntime::new_without_workers_with_options(
@@ -7078,6 +7086,7 @@ fn a_registered_reader_holds_its_slabs_against_the_periodic_loop_until_it_is_dro
             });
         }
         written += 400;
+        engine.block_store().roll_slab_for_shard(1).expect("seal the overwritten batch");
         runtime.run_storage_manager_once(1, no_purge.clone());
     }
     assert!(
@@ -7196,6 +7205,7 @@ fn the_maintenance_round_runs_its_stages_in_order() {
 /// invalidate nothing. Measured, whole-shard drops 200-400 entries on such a round.
 #[test]
 fn a_block_gc_round_invalidates_only_what_it_reclaimed() {
+    let _resident = crate::engine::value_once_in_test(true);
     const BATCH: usize = 300;
     const ROUNDS: usize = 6;
     const KEYSPACE: usize = 100;
@@ -7944,6 +7954,7 @@ fn a_bucket_that_went_quiet_does_not_pin_the_reclaim_floor() {
 /// That invalidation stage is gone: expire then evict is the whole of the round's memory relief.
 #[test]
 fn eviction_opens_its_gate_when_the_cache_is_still_there() {
+    let _resident = crate::engine::value_once_in_test(true);
     const KEYS: usize = 1_000;
 
     let engine = TemporalEngine::default();
@@ -8409,6 +8420,7 @@ fn does_compaction_retrigger_itself() {
 /// that stopped the loop and hide every victim taken before it.
 #[test]
 fn the_evict_stage_keeps_going_while_batches_still_help() {
+    let _resident = crate::engine::value_once_in_test(true);
     const KEYS: usize = 3_000;
 
     let engine = TemporalEngine::default();
@@ -12671,7 +12683,8 @@ fn reclaim_is_refused_while_the_shard_is_recovering() {
         });
         assert!(response.status.ok, "write {index} failed: {response:?}");
     }
-    let wal_writes = engine.write_ahead_log_store().stats(1).writes;
+    engine.write_ahead_log_store().flush(1).expect("persist the async tail");
+    let wal_writes = engine.write_ahead_log_store().stats(1).last_sequence;
     let block_writes = engine.block_store().stats().writes;
     assert_eq!(
         block_writes, 0,
