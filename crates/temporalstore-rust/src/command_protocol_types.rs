@@ -5505,7 +5505,7 @@ mod scaled_vector_tests {
 }
 
 /// How many commands there are, so the per-command counter array cannot drift from the enum.
-pub const COMMAND_VARIANT_COUNT: usize = 136;
+pub const COMMAND_VARIANT_COUNT: usize = 137;
 
 /// The wire name of every command, indexed by [`command_index`]. These are the spellings
 /// `#[serde(rename_all = "snake_case")]` already produces, so a label and a serialised
@@ -5647,6 +5647,7 @@ pub const COMMAND_NAMES: [&str; COMMAND_VARIANT_COUNT] = [
     "context_query_compression_events",
     "context_compress_events",
     "context_query_node_context",
+    "string_set_conditional_batch",
 ];
 
 /// Which slot in [`COMMAND_NAMES`] a command occupies.
@@ -5791,6 +5792,7 @@ pub fn command_index(command: &Command) -> usize {
         Command::ContextQueryCompressionEvents { .. } => 133,
         Command::ContextCompressEvents { .. } => 134,
         Command::ContextQueryNodeContext { .. } => 135,
+        Command::StringSetConditionalBatch { .. } => 136,
     }
 }
 
