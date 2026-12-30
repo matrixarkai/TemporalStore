@@ -49,6 +49,11 @@ pub struct FlushGate {
 }
 
 impl FlushGate {
+    /// Check coverage without waiting for an in-flight barrier.
+    pub(crate) fn covers(&self, ticket: FlushTicket) -> bool {
+        self.state.lock().expect("wal flush gate poisoned").durable >= ticket.0
+    }
+
     /// Claim a barrier for bytes that have ALREADY been written to the file.
     ///
     /// Call this after `write_all` returns and never before: a ticket a barrier can see must

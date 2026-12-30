@@ -958,7 +958,7 @@ impl RaftClusterInner {
                 )
             });
             if let Some(fingerprint) = fingerprint {
-                if self.last_durable_fingerprint.get(&local) == Some(&fingerprint) {
+                if self.last_durable_fingerprint.get(&local).is_some_and(|last| last.covers(fingerprint)) {
                     return Ok(Vec::new());
                 }
             }
@@ -968,7 +968,7 @@ impl RaftClusterInner {
                 .stage_node_segmented_with_log(shard_id, local, &metadata, entries, &self.config)
                 .map_err(|err| RaftError::Wal(err.to_string()))?;
             if let Some(fingerprint) = fingerprint {
-                self.last_durable_fingerprint.insert(local, fingerprint);
+                self.last_durable_fingerprint.insert(local, append.fingerprint(fingerprint));
             }
             return Ok(vec![append]);
         }
@@ -981,21 +981,19 @@ impl RaftClusterInner {
             // has changed, so it can never drop a committed entry or an un-fsynced hard-state.
             if coalesce {
                 let fingerprint = raft_durable_fingerprint(&record);
-                if self.last_durable_fingerprint.get(&node_id) == Some(&fingerprint) {
+                if self.last_durable_fingerprint.get(&node_id).is_some_and(|last| last.covers(fingerprint)) {
                     continue;
                 }
-                staged.push(
-                    wal.stage_node_segmented_with_sync(
-                        shard_id,
-                        node_id,
-                        &record,
-                        max_segment_bytes,
-                        min_keep_segment_num,
-                        self.config.wal_sync,
-                    )
-                    .map_err(|err| RaftError::Wal(err.to_string()))?,
-                );
-                self.last_durable_fingerprint.insert(node_id, fingerprint);
+                let append = wal.stage_node_segmented_with_sync(
+                    shard_id,
+                    node_id,
+                    &record,
+                    max_segment_bytes,
+                    min_keep_segment_num,
+                    self.config.wal_sync,
+                ).map_err(|err| RaftError::Wal(err.to_string()))?;
+                self.last_durable_fingerprint.insert(node_id, append.fingerprint(fingerprint));
+                staged.push(append);
             } else {
                 staged.push(
                     wal.stage_node_segmented_with_sync(

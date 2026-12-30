@@ -525,3 +525,29 @@ fn new_leader_cannot_read_before_resolving_inherited_suffix() {
     assert!(cluster.read_from_replica(2, get()).is_err());
     assert!(cluster.read_batch_from_replica(2, vec![get()]).is_err());
 }
+
+#[test]
+fn raft_wal_coalesce_requires_a_completed_barrier() {
+    for deployed in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let cluster = RaftCluster::new_single_shard_with_wal(
+            dir.path(), SHARD, [1, 2, 3], RaftConfig::default(),
+        ).unwrap();
+        if deployed {
+            cluster.set_local_node_id(1);
+        }
+        let mut inner = cluster.inner.write().unwrap();
+        inner.last_durable_fingerprint.clear();
+        let expected = if deployed { 1 } else { 3 };
+        let first = inner.stage_configured_wal().unwrap();
+        assert_eq!(first.len(), expected);
+        // Simulate the gap between staging and finishing outside the cluster lock.
+        let retry = inner.stage_configured_wal().unwrap();
+        assert_eq!(retry.len(), expected, "unflushed bytes cannot satisfy a retry");
+        // A flush for the first ticket can cover both writes on the same file.
+        inner.finish_staged_wal(first).unwrap();
+        assert!(inner.stage_configured_wal().unwrap().is_empty());
+        inner.finish_staged_wal(retry).unwrap();
+        assert!(inner.stage_configured_wal().unwrap().is_empty());
+    }
+}

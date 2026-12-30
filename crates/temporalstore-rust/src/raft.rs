@@ -4467,9 +4467,9 @@ struct RaftClusterInner {
     pending_snapshots: BTreeMap<(RaftNodeId, String), PendingSnapshotChunks>,
     read_safety_state: RaftReadSafetyRuntimeState,
     membership_evidence: RaftMembershipRuntimeEvidence,
-    /// P1: last durable fingerprint persisted per node (see `raft_durable_fingerprint`). Only
-    /// consulted while `wal_coalesce` is on; otherwise left untouched.
-    last_durable_fingerprint: BTreeMap<RaftNodeId, u64>,
+    /// The latest staged fingerprint per node. Only its own file gate can
+    /// establish that a completed barrier covers the corresponding ticket.
+    last_durable_fingerprint: BTreeMap<RaftNodeId, local_wal::WalFingerprint>,
     /// Whether a node whose durability-relevant state is unchanged skips its fdatasync.
     ///
     /// True everywhere but a test measuring what the skip saves.
