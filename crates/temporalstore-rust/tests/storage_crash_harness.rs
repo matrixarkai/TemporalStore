@@ -89,10 +89,16 @@ fn storage_crash_harness_recovers_after_abrupt_process_abort() {
     assert_eq!(summary.recovery.readable_block_refs, 2);
     assert!(summary.recovery.all_live_blocks_readable);
     for id in &summary.recovery.live_block_slab_ids {
-        assert!(summary.recovery.slab_descriptors.iter().any(|s| s.block_slab_id == *id));
-        assert!(summary.recovery.block_slab_reports.iter().any(|s| {
-            s.block_slab_id == *id && s.owner_shard_id == Some(1)
-        }));
+        assert!(summary
+            .recovery
+            .slab_descriptors
+            .iter()
+            .any(|s| s.block_slab_id == *id));
+        assert!(summary
+            .recovery
+            .block_slab_reports
+            .iter()
+            .any(|s| { s.block_slab_id == *id && s.owner_shard_id == Some(1) }));
     }
     assert!(summary
         .recovery
@@ -163,63 +169,29 @@ fn storage_crash_harness_reports_corrupt_block_after_process_abort() {
     assert_index_only(dir.path());
     let summary: CrashHarnessSummary =
         serde_json::from_slice(&recovered.stdout).expect("recover output should be JSON");
-    // WHAT THIS TEST IS FOR, which is what its name says: the corrupt block is REPORTED. That is
-    // the block of assertions below, and none of it is about what a read answers.
-    //
-    // This line used to read `assert_eq!(summary.before_value, None)` -- "a corrupt block is a
-    // read miss". That was true when a load went to the block store for its answers. It is not
-    // the design any more: reconstruction on the default path is the durable base plus a replay
-    // of the WAL tail past its anchor (see the header of `delta_index_log_gc.rs`), and the WAL
-    // here still holds both records, so `before` comes back from the replay while its block stays
-    // corrupt and unreadable. The engine is not hiding the damage -- it reports it below -- it is
-    // answering from the log, which is the authority the block only materialises.
-    //
-    // The old form was also satisfied by ANY absent answer: a shard that failed to load, a
-    // harness whose recover mode did nothing, a key that was never written. A test that passes
-    // when its own setup dies is the shape that hid a rename for six days in #1639, so assert the
-    // value that must be there and say loudly what a miss would and would not prove.
-    assert!(
-        summary.recovery.wal_records >= 2,
-        "the WAL must still hold both records for the replay to serve `before` past its corrupt \
-         block -- the report says {} record(s), so this is no longer a test about corruption, it \
-         is a test about a truncated WAL",
-        summary.recovery.wal_records
-    );
-    assert_eq!(
-        summary.before_value.as_deref(),
-        Some("before-value"),
-        "`before` must come back from the WAL replay even though the block holding it is corrupt. \
-         Getting nothing here would NOT prove the corruption was detected -- it is equally what a \
-         shard that never loaded answers. Detection is proved by the unreadable-block-ref \
-         assertions below, and those are this test's subject."
-    );
+    // Replay repairs the live references. The physical scan must still report
+    // the checksum failure on the original slab.
+    let report = &summary.recovery;
+    assert!(report.wal_records >= 2);
+    assert_eq!(summary.before_value.as_deref(), Some("before-value"));
     assert_eq!(summary.after_value.as_deref(), Some("after-value"));
-    assert_eq!(summary.recovery.total_block_refs, 2);
-    assert_eq!(summary.recovery.live_block_slab_ids.len(), 2);
-    assert_eq!(summary.recovery.readable_block_refs, 1);
-    assert!(!summary.recovery.all_live_blocks_readable);
-    assert_eq!(summary.recovery.unreadable_block_refs.len(), 1);
-    assert_eq!(
-        summary.recovery.unreadable_block_refs[0].block_slab_id,
-        summary.recovery.live_block_slab_ids[0]
-    );
-    for id in &summary.recovery.live_block_slab_ids {
-        assert!(summary.recovery.slab_descriptors.iter().any(|s| s.block_slab_id == *id));
-        assert!(summary.recovery.block_slab_reports.iter().any(|s| {
-            s.block_slab_id == *id && s.owner_shard_id == Some(1)
-        }));
-    }
-    assert!(summary
-        .recovery
+    assert_eq!(report.total_block_refs, 2);
+    assert_eq!(report.readable_block_refs, 2);
+    assert!(report.all_live_blocks_readable);
+    assert!(report.unreadable_block_refs.is_empty());
+    let mut owned: Vec<_> = report
         .block_slab_reports
         .iter()
-        .any(|report| report.first_error.is_some()));
+        .filter(|s| s.owner_shard_id == Some(1))
+        .collect();
+    owned.sort_by_key(|s| s.block_slab_id);
+    assert_eq!(owned.len(), 2);
+    let error = owned[0].first_error.as_deref().expect("damaged slab");
     assert!(
-        summary.recovery.unreadable_block_refs[0]
-            .error
-            .contains("checksum")
-            || summary.recovery.unreadable_block_refs[0]
-                .error
-                .contains("corrupt page envelope")
+        error.contains("checksum") || error.contains("corrupt page envelope"),
+        "{error}"
     );
+    assert!(owned[0].has_corruption);
+    assert!(owned[1].first_error.is_none());
+    assert_eq!(report.live_block_slab_ids, vec![owned[1].block_slab_id]);
 }
