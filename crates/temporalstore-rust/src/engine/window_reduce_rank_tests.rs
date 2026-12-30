@@ -722,3 +722,80 @@ mod probe {
         assert!(wide <= large + 2 * 90 + 10, "k = 100 spent {wide}, k = 10 spent {large}");
     }
 }
+
+// ------------------------------------------------------------------------------------------
+// The weighted score at large sums
+// ------------------------------------------------------------------------------------------
+
+/// `shown` + `clicked`, each weight 1, over the samples given.
+fn weighted_shown_clicked(snaps: &Samples) -> RankedCells {
+    let score = WindowReduceScore::Weighted {
+        lanes: vec!["shown".to_string(), "clicked".to_string()],
+        weights: vec![1.0, 1.0],
+    };
+    run_on(&spec(ALL, score, 10), snaps, 100).expect("the query is valid")
+}
+
+#[test]
+fn a_weighted_sum_is_exact_up_to_two_to_the_53_and_members_tie_above_it() {
+    // The score is a float sum of `lane * weight`. A float holds every whole number up to 2^53 =
+    // 9,007,199,254,740,992 and every EVEN number from there to 2^54, so:
+    //   m1  2^53 + 1  is not a float; it rounds to the even neighbour 2^53   -> 9007199254740992
+    //   m2  2^53 + 0                                                          -> 9007199254740992
+    //   m5  2^52 + 1  is below 2^53 and exact                                 -> 4503599627370497
+    //   m6  2^52 + 0                                                          -> 4503599627370496
+    // m1 and m2 therefore TIE and the smaller member leads; m5 and m6 do not tie. An exact integer
+    // sum would put m1 one above m2.
+    let two_53: i64 = 1 << 53;
+    let two_52: i64 = 1 << 52;
+    let snaps: Samples = vec![(
+        100,
+        vec![
+            cell(1, 1, [two_53, 1, 0, 0]),
+            cell(2, 1, [two_53, 0, 0, 0]),
+            cell(5, 1, [two_52, 1, 0, 0]),
+            cell(6, 1, [two_52, 0, 0, 0]),
+        ],
+    )];
+    let ranked = weighted_shown_clicked(&snaps);
+    assert_eq!(order(&ranked), vec![1, 2, 5, 6]);
+    let by_member: Vec<f64> = ranked.rows.iter().map(|r| r.score).collect();
+    assert_eq!(by_member[0], 9_007_199_254_740_992.0, "2^53 + 1 rounds to 2^53");
+    assert_eq!(by_member[0], by_member[1], "m1 and m2 tie above 2^53");
+    assert_eq!(by_member[2], 4_503_599_627_370_497.0, "2^52 + 1 is exact");
+    assert_eq!(by_member[3], 4_503_599_627_370_496.0);
+    assert!(by_member[2] > by_member[3], "below 2^53 a difference of 1 still orders");
+    assert_eq!(ranked.unscored, 0);
+}
+
+#[test]
+fn a_weighted_sum_past_the_largest_i64_does_not_wrap_or_saturate() {
+    // i64::MAX as a float is 2^63 (it rounds up). Two of them sum to 2^64 = 18446744073709551616,
+    // which is past i64::MAX: the score is the float, so it neither wraps negative nor stops at
+    // i64::MAX, and it outranks a member that holds one of them (2^63).
+    let snaps: Samples = vec![(
+        100,
+        vec![cell(1, 1, [i64::MAX, i64::MAX, 0, 0]), cell(2, 1, [i64::MAX, 0, 0, 0])],
+    )];
+    let ranked = weighted_shown_clicked(&snaps);
+    assert_eq!(order(&ranked), vec![1, 2]);
+    assert_eq!(ranked.rows[0].score, 18_446_744_073_709_551_616.0, "2^64, not a wrapped or capped value");
+    assert_eq!(ranked.rows[1].score, 9_223_372_036_854_775_808.0, "2^63");
+    assert_eq!(ranked.unscored, 0);
+}
+
+#[test]
+fn a_weighted_sum_that_leaves_the_finite_numbers_is_left_out_and_counted() {
+    // 2^63 (i64::MAX as a float) times f64::MAX is past f64::MAX, so the sum is infinite and the
+    // member cannot be scored: it is not ranked and `unscored` counts it. m2 holds 1 * f64::MAX, which
+    // is finite, and is ranked.
+    let score = WindowReduceScore::Weighted {
+        lanes: vec!["shown".to_string(), "clicked".to_string()],
+        weights: vec![f64::MAX, 0.0],
+    };
+    let snaps: Samples = vec![(100, vec![cell(1, 1, [i64::MAX, 0, 0, 0]), cell(2, 1, [1, 0, 0, 0])])];
+    let ranked = run_on(&spec(ALL, score, 10), &snaps, 100).expect("the query is valid");
+    assert_eq!(order(&ranked), vec![2]);
+    assert_eq!(ranked.rows[0].score, f64::MAX);
+    assert_eq!(ranked.unscored, 1);
+}

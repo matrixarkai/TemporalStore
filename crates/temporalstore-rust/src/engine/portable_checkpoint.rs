@@ -267,6 +267,16 @@ impl TemporalEngine {
         Ok((snapshot, publication, retained))
     }
 
+    /// Called before the startup writer and maintenance workers are installed.
+    pub(crate) fn startup_physical_slabs(&self, shard_id: ShardId) -> std::io::Result<BTreeSet<u64>> {
+        let mut snapshot = self.shards.with_state(shard_id, |shard| shard.cloned())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::WouldBlock, "startup shard unavailable"))?;
+        storage_bucket_internals::restore_released_buckets_in_checkpoint(&mut snapshot, shard_id);
+        let (mut ids, _) = portable_dependencies(&snapshot)?;
+        ids.retain(|id| !crate::wal_record::is_wal_resident(*id));
+        Ok(ids)
+    }
+
     fn capture_portable_source(
         &self, shard_id: ShardId, stamp_local_frontier: bool,
     ) -> Result<CapturedPortableSource, std::io::Error> {
@@ -388,11 +398,6 @@ impl TemporalEngine {
         loop {
             let CapturedPortableSource { mut snapshot, retained_slabs, block_slab_ids, pending, anchor } =
                 self.capture_portable_source(shard_id, stamp_local_frontier)?;
-            // This cursor belongs to the receiver's previous local image and is
-            // never a statement about the producer's new checkpoint stream.
-            let file_restore_origin = snapshot.file_restore_frontier.take();
-            let index_bytes = serialize_index(&snapshot);
-            let (start_routing_bucket, end_routing_bucket) = snapshot.routing_range();
             if pending.is_empty() || !drain {
                 // THE SENTINEL SLAB HAS NO BYTES TO SHIP: the records carry what it stands for.
                 let (block_slab_ids, log_tail) = if ship_log_tail {
@@ -409,6 +414,13 @@ impl TemporalEngine {
                 } else {
                     (block_slab_ids, Vec::new())
                 };
+                // A relocation retry discards its snapshot. Serialize only
+                // the image that will actually leave this loop.
+                // This cursor belongs to the receiver's previous local image and is
+                // never a statement about the producer's new checkpoint stream.
+                let file_restore_origin = snapshot.file_restore_frontier.take();
+                let index_bytes = serialize_index(&snapshot);
+                let (start_routing_bucket, end_routing_bucket) = snapshot.routing_range();
                 return Ok(PortableCheckpointImage {
                     index_bytes,
                     local_wal_frontier: snapshot.applied_wal_sequence,

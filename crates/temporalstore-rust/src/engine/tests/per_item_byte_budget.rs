@@ -1893,6 +1893,7 @@ fn what_each_declined_shape_of_the_bucket_node_would_cost() {
 /// A bucket node with every field set to something distinguishable, for the wire tests.
 fn wire_fixture(ttl_ms: Option<u64>) -> BucketNode {
     BucketNode {
+        wal_address_absence: Default::default(),
         routing_bucket: 7,
         layout: BucketLayoutState::SingleBlockObject,
         flags: BucketFlags::default().with(BucketFlags::DIRTY, false).with(BucketFlags::DELETED, false).with(BucketFlags::META_LOADED, true).with(BucketFlags::LOADING, false).with(BucketFlags::IN_MEMORY, true),
@@ -3807,6 +3808,7 @@ fn the_stored_spelling_of_the_object_side_moved_in_exactly_the_live_object_list(
 
     for (name, live, dead, captured) in &fixtures {
         let node = BucketNode {
+            wal_address_absence: Default::default(),
             routing_bucket: 7,
             layout: BucketLayoutState::MultiObject,
             flags: BucketFlags::default().with(BucketFlags::DIRTY, true).with(BucketFlags::DELETED, false).with(BucketFlags::META_LOADED, true).with(BucketFlags::LOADING, false).with(BucketFlags::IN_MEMORY, true),

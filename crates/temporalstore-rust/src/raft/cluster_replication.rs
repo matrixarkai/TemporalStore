@@ -216,6 +216,11 @@ impl RaftCluster {
         } else {
             node_last_log_or_snapshot_index(target).min(leader_last_index)
         };
+        // A compacted suffix cannot be appended to an empty or older log.
+        // Probe the snapshot boundary first. A peer missing it must reject
+        // this request and receive the state image before any newer entries.
+        let prev_log_index = leader.installed_snapshot.as_ref()
+            .map_or(prev_log_index, |image| prev_log_index.max(image.last_included_index));
         let prev_log_term =
             node_term_at_log_or_snapshot_index(leader, prev_log_index).unwrap_or_default();
         let mut entries = Vec::new();
@@ -372,7 +377,11 @@ impl RaftCluster {
             // Retreat only when the peer is telling us the logs disagree. A peer that refused
             // because the request was too big to apply at once has the prefix we sent; going
             // further back would only make the next request bigger and refused again.
-            if Self::rejection_means_logs_disagree(response.reject_reason.as_deref()) {
+            if response.reject_reason.as_deref() == Some("prefix_compacted") {
+                // A hint changes only the next probe. Never count it as an
+                // acknowledgement or advance quorum progress on rejection.
+                target.pipeline_state.next_index = response.match_index.saturating_add(1);
+            } else if Self::rejection_means_logs_disagree(response.reject_reason.as_deref()) {
                 target.pipeline_state.next_index =
                     target.pipeline_state.next_index.saturating_sub(1).max(1);
             }
@@ -450,7 +459,14 @@ impl RaftCluster {
         {
             let logical_now = inner.logical_time_ms;
             if let Some(node) = inner.nodes.get_mut(&target_id) {
-                node.pipeline_state.leader_reported_commit_index = leader_commit;
+                // A delayed probe cannot undo knowledge of a committed prefix.
+                // Ignore obsolete terms even when they claim a larger frontier.
+                if term >= node.current_term && leader_id != target_id {
+                    node.pipeline_state.leader_reported_commit_index = node
+                        .pipeline_state
+                        .leader_reported_commit_index
+                        .max(leader_commit);
+                }
                 if node.pipeline_state.last_accepted_append_ms == 0 {
                     // Never accepted anything yet: start the clock here rather than at zero, so a
                     // node that just joined does not report the age of the process as a stall.
@@ -528,6 +544,40 @@ impl RaftCluster {
                 node.current_term = term;
                 node.voted_for = None;
                 node.role = RaftRole::Follower;
+            }
+            // Also guard against older senders that send only the retained
+            // suffix with prev_log_index=0, or a hole within the batch.
+            if entries.iter().enumerate().any(|(offset, entry)| {
+                request.prev_log_index.checked_add(offset as u64 + 1) != Some(entry.index)
+            }) {
+                node.pipeline_state.append_rejected = node.pipeline_state.append_rejected.saturating_add(1);
+                let response = AppendEntriesResponse {
+                    term: node.current_term,
+                    success: false,
+                    match_index: node_last_log_or_snapshot_index(node),
+                    reject_reason: Some("noncontiguous_log".to_string()),
+                };
+                inner.persist_configured_wal()?;
+                return Ok(response);
+            }
+            // A short batch starting at zero used to be accepted even
+            // though append_entry skips everything below the snapshot.
+            // The next probe then walked back to zero, forever. Ask the
+            // leader to prove the boundary term before sending the suffix.
+            if let Some(snapshot) = node.installed_snapshot.as_ref() {
+                let boundary = snapshot.last_included_index;
+                if request.prev_log_index < boundary {
+                    let response = AppendEntriesResponse {
+                        term: node.current_term,
+                        success: false,
+                        match_index: boundary,
+                        reject_reason: Some("prefix_compacted".to_string()),
+                    };
+                    if adopted_new_term {
+                        inner.persist_configured_wal()?;
+                    }
+                    return Ok(response);
+                }
             }
             if request.prev_log_index > 0 {
                 let prev_term = node_term_at_log_or_snapshot_index(node, request.prev_log_index);

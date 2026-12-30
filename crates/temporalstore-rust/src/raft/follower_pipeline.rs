@@ -339,11 +339,16 @@ impl RaftCluster {
         }
         let advanced = {
             let mut inner = self.inner.write().expect("raft cluster lock poisoned");
+            let previous = inner.nodes.get(&inner.leader_id)
+                .map_or(0, |leader| leader.commit_index);
             let advanced = inner.maybe_advance_quorum_commit();
-            if advanced {
-                // Commit-index durability keeps the old path's cadence: persisted with the
-                // record that carries it. It is recoverable state either way.
-                let _ = inner.persist_configured_wal();
+            if advanced && inner.persist_configured_wal().is_err() {
+                // Quorum has committed this range: never roll back the log
+                // or reapply it. Refuse the affected receipts before any
+                // waiter can observe the new cursor, and force a later WAL
+                // write even when the durable fingerprint is unchanged.
+                inner.pending_responses.retain(|&(_, index), _| index <= previous);
+                inner.last_durable_fingerprint.clear();
             }
             advanced
         };
@@ -471,6 +476,9 @@ where
         Ok(request) => request,
         Err(_) => return PipelineStep::Backoff,
     };
+    // Credit only the commit carried by this RPC. The response handler fences
+    // stale terms and caps credit at the index the peer actually matched.
+    let sent_commit = (request.term, request.leader_commit);
     match transport.append_entries(request) {
         Ok(response) => {
             health
@@ -479,7 +487,7 @@ where
             health.consecutive_failures.store(0, Ordering::Relaxed);
             let success = response.success;
             let peer_term = response.term;
-            let _ = cluster.record_append_entries_response(peer, &response);
+            let _ = cluster.record_append_response_with_commit(peer, &response, Some(sent_commit));
             let _ = cluster.set_alive(peer, true);
             if success {
                 *consecutive_rejections = 0;
@@ -537,11 +545,32 @@ where
         Ok(request) => request,
         Err(_) => return PipelineStep::Backoff,
     };
-    match transport.install_snapshot(request) {
-        Ok(response) if response.success => {
-            let _ = cluster.catch_up(peer);
-            PipelineStep::Sent
+    let term = request.term;
+    let leader = request.leader_id;
+    let boundary = request.snapshot.last_included_index;
+    let reply = transport.install_snapshot(request);
+    let success = reply.as_ref().is_ok_and(|r| {
+        r.success && r.term == term && r.last_included_index == boundary
+    });
+    let _ = cluster.finish_snapshot_send(peer, success);
+    if let Ok(r) = &reply {
+        if r.term > term {
+            let _ = cluster.observe_higher_term(leader, r.term);
         }
-        _ => PipelineStep::Backoff,
+    }
+    if !success {
+        return PipelineStep::Backoff;
+    }
+    // The leader may have appended during the transfer. Only the installed
+    // boundary is known to be durable on this peer. Send the suffix normally.
+    let confirmed = AppendEntriesResponse {
+        term,
+        success: true,
+        match_index: boundary,
+        reject_reason: None,
+    };
+    match cluster.record_append_response_with_commit(peer, &confirmed, Some((term, boundary))) {
+        Ok(()) => PipelineStep::Sent,
+        Err(_) => PipelineStep::Backoff,
     }
 }

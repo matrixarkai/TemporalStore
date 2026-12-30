@@ -33,6 +33,15 @@ pub struct ProxyClient {
     pub(crate) endpoint: String,
     pub(crate) options: ProxyOptions,
     pub(crate) transport: ureq::Agent,
+    /// `http://host:port` plus any base path, built once. Every request used to re-parse the
+    /// endpoint into a fresh host and base-path `String` and then format this prefix again.
+    ///
+    /// The parse error is CARRIED rather than raised here: `connect` does not return a `Result`,
+    /// and a malformed endpoint has always surfaced on the first request, with these messages.
+    pub(crate) uri_prefix: std::result::Result<String, String>,
+    /// The whole `Authorization` value, built once instead of per request. `None` when no key
+    /// is configured, which is how the header was omitted before.
+    pub(crate) authorization: Option<String>,
 }
 
 #[cfg(feature = "proxy")]
@@ -45,7 +54,21 @@ impl ProxyClient {
             .http_status_as_error(false)
             .build()
             .new_agent();
-        Self { endpoint, options, transport }
+        let uri_prefix = crate::proxy_helpers::parse_http_endpoint(&endpoint)
+            .map(|(host, port, base_path)| format!("http://{host}:{port}{base_path}"))
+            .map_err(|error| error.message);
+        let authorization = if options.api_key.is_empty() {
+            None
+        } else {
+            Some(format!("Bearer {}", options.api_key))
+        };
+        Self {
+            endpoint,
+            options,
+            transport,
+            uri_prefix,
+            authorization,
+        }
     }
 
     pub fn open_table(&self) -> Result<serde_json::Value> {
@@ -139,5 +162,4 @@ impl ProxyClient {
     pub fn get_string(&self, key: &str) -> Result<String> {
         self.get(key).map(|value| value.unwrap_or_default())
     }
-
 }

@@ -754,17 +754,25 @@ fn start_heartbeat_loop(
     if interval_ms == 0 {
         return;
     }
-    std::thread::spawn(move || loop {
-        let _ = send_heartbeat(
-            &engine,
-            &runtime,
-            raft_groups.as_deref(),
-            &meta_control,
-            &server_addr,
-            &binary_version,
-            boot_time_ms,
-        );
-        std::thread::sleep(std::time::Duration::from_millis(interval_ms));
+    std::thread::spawn(move || {
+        let interval = std::time::Duration::from_millis(interval_ms);
+        let mut generation = temporalstore_rust::raft::local_election_generation();
+        loop {
+            let _ = send_heartbeat(
+                &engine,
+                &runtime,
+                raft_groups.as_deref(),
+                &meta_control,
+                &server_addr,
+                &binary_version,
+                boot_time_ms,
+            );
+            if raft_groups.is_some() {
+                generation = temporalstore_rust::raft::wait_for_local_election(generation, interval);
+            } else {
+                std::thread::sleep(interval);
+            }
+        }
     });
 }
 

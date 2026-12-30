@@ -56,7 +56,15 @@ def main():
     parser.add_argument("--retire-secondary-leader", action="store_true", help="replace the leader of the second group")
     parser.add_argument("--mixed-secondary-handoff", action="store_true",
                         help="hand off from a single-group peer to a multi-group peer")
+    parser.add_argument("--window-proxy", type=Path,
+                        help="verify ranked windows across a data leader kill using two service proxies")
     args = parser.parse_args()
+    if args.window_proxy:
+        if not args.metaserver or args.secondary_move_only:
+            parser.error("--window-proxy requires the metaserver rebalance scenario")
+        if not __debug__:
+            parser.error("assertions must be enabled")
+        args.window_proxy = args.window_proxy.resolve(strict=True)
     if (args.fail_meta or args.mute_meta) and args.metaserver is None:
         parser.error("--fail-meta and --mute-meta require --metaserver")
     if args.secondary_move_only and not args.extra_raft_shard:
@@ -96,6 +104,8 @@ def main():
                       TS_RAFT_INITIAL_LEARNERS="4", TS_RAFT_WAL_DIR=str(data / "raft"),
                       TS_SERVER_BIND_ADDR=addresses[node], TS_SERVER_ADDR=addresses[node],
                       TS_META_ADMIN_TOKEN=admin_token, TS_RAFT_AUTH_TOKEN=admin_token)
+        if args.window_proxy:
+            config.update(TS_META_ADDR=control, TS_STANDALONE="0", TS_SERVER_ADVERTISE_ADDR=addresses[node])
         config.pop("TS_SERVER_GRPC_BIND_ADDR", None)
         config["TS_RAFT_ADDITIONAL_SHARD_IDS"] = str(extra_shard) if args.extra_raft_shard else ""
         if args.extra_raft_shard:
@@ -255,6 +265,10 @@ def main():
         return extra_voters
 
     try:
+        if args.window_proxy:
+            for node in meta_addresses:
+                start_meta(node)
+            control = wait_for("metadata leader before starting data nodes", meta_leader)
         for node in addresses:
             start(node)
         if args.extra_raft_shard:
@@ -360,8 +374,9 @@ def main():
 
         wait_for("write before rebalance", write_initial_value)
         if metaserver:
-            for node in meta_addresses:
-                start_meta(node)
+            if not args.window_proxy:
+                for node in meta_addresses:
+                    start_meta(node)
             for node, addr in addresses.items():
                 mutate_meta("/servers/register", dict(server_addr=addr, node_id=node))
             for shard, owner in enumerate([1] * 3 + [2] * 3 + [3] * 8, start=1):
@@ -420,6 +435,212 @@ def main():
                 print(f"Shard {extra_shard} kept voters {extra_old_voters} and its independent value.")
                 replace_extra_voter()
                 assert observe(new_voters), "second group replacement affected the first group"
+            if args.window_proxy:
+                import base64
+
+                rows = json.loads(Path(__file__).with_name("window_failover.json").read_text())
+
+                def command(i, read):
+                    key, samples = rows[i]
+                    if not read:
+                        points = [
+                            dict(timestamp_ms=t, value=list(base64.b64decode(v)))
+                            for t, v in zip([100, 99, 101], samples)
+                        ]
+                        return dict(
+                            kind="feature_append_with_policy",
+                            key=key,
+                            points=points,
+                            policy="merge_reduce",
+                            retry_token=None,
+                        )
+                    spec = dict(
+                        window={"between": dict(start_ms=100, end_ms=101)},
+                        score={"ratio": dict(numerator="impressions", denominator="clicks")},
+                        top_k=10,
+                        filters=[],
+                        project=[],
+                    )
+                    return dict(kind="window_reduce_rank", key=key, spec=spec)
+
+                import contextlib
+
+                with contextlib.ExitStack() as stack:
+                    proxies = []
+                    for slot in range(2):
+                        with socket.socket() as listener:
+                            listener.bind(("127.0.0.1", 0))
+                            addr = f"127.0.0.1:{listener.getsockname()[1]}"
+                        folder = root / f"proxy-{slot}"
+                        folder.mkdir()
+                        log = stack.enter_context(open(folder / "server.log", "wb"))
+                        config = dict(
+                            os.environ,
+                            TS_PROXY_BIND_ADDR=addr,
+                            TS_META_ADDR=meta_leader(),
+                            TS_PROXY_NAMESPACE="rebalance",
+                            TS_META_ADMIN_TOKEN=admin_token,
+                            TS_RAFT_AUTH_TOKEN=admin_token,
+                        )
+                        proc = subprocess.Popen(
+                            [args.window_proxy], cwd=folder, env=config, stdout=log, stderr=subprocess.STDOUT
+                        )
+                        stack.callback(proc.wait)
+                        stack.callback(proc.kill)
+                        proxies.append(addr)
+
+                        def ready():
+                            try:
+                                with socket.create_connection(
+                                    ("127.0.0.1", int(addr.split(":")[1])), timeout=0.2
+                                ):
+                                    return True
+                            except OSError:
+                                return False
+
+                        wait_for("proxy started", ready)
+
+                    def operation(i, read, copies=1):
+                        body = dict(shard_id=shard_id, command=command(i, read))
+                        t = time.monotonic()
+                        # Cross the single-command and batch paths in both directions.
+                        proxy = proxies[(i + int(read)) % 2]
+                        if (i + int(read)) % 2:
+                            batch = request(proxy, "/batch_execute", dict(
+                                shard_id=shard_id, commands=[body["command"]]
+                            ))
+                            if batch["status"]["ok"]:
+                                assert len(batch["responses"]) == 1, batch
+                                r = batch["responses"][0]
+                            else:
+                                r = batch
+                        else:
+                            r = request(proxy, "/execute", body)
+                        print(
+                            "proxy",
+                            i,
+                            read,
+                            round(1000 * (time.monotonic() - t), 2),
+                            r["status"]["code"],
+                            flush=True,
+                        )
+                        if not r["status"]["ok"] and not read:
+                            time.sleep(0.5)
+                            # The published route may still name the killed leader.
+                            # Keep the original failure and probe each voter independently.
+                            for voter in new_voters:
+                                if processes[voter].poll() is not None:
+                                    continue
+                                try:
+                                    check = request(addresses[voter], "/raft/read", dict(
+                                        node_id=voter, command=command(i, True)))
+                                except (OSError, ValueError) as error:
+                                    check = repr(error)
+                                print("read-back after failed write", i, voter, check, flush=True)
+                        assert r["status"]["ok"], r
+                        out = r["response"]
+                        if read:
+                            rank = out["ranked"]
+                            assert (
+                                rank["samples"] == 2 and len(rank["rows"]) == 2 and not rank.get("refused")
+                            ), rank
+                            for row, mid, total in zip(
+                                rank["rows"], [i + 5001, i + 1], [2, 3 * ((i + 1) % 39 + 1)]
+                            ):
+                                assert (
+                                    row["lanes"] == [200 * copies, total * copies]
+                                    and row["member"] == {"u64": mid}
+                                    and row["score"] == 200 // total
+                                    and row["last_ms"] == 101
+                                ), row
+                        else:
+                            assert (
+                                out["samples_written"] == 3
+                                and out["cells_created"] == 6
+                                and out["cells_merged"] == 0
+                            ), out
+                        return out
+
+                    expected = {}
+                    for i in range(12):
+                        operation(i, False)
+                        expected[i] = operation(i, True)
+                    leader, term = wait_for(
+                        "leader before kill", lambda: observe(new_voters, voters_only=True)
+                    )
+                    stream = None
+                    if os.getenv("TEST_WINDOW_CONTINUITY") == "1":
+                        from window_continuity import Continuity
+                        stream = Continuity(stack, request, proxies, shard_id, command, expected[0])
+                    print("killing data leader", leader, term, "route voter", serving_voter, flush=True)
+                    began = time.monotonic()
+                    processes[leader].kill()
+                    processes[leader].wait(timeout=10)
+                    killed = time.monotonic()
+                    if stream:
+                        stream.leader_stopped.set()
+
+                    def successor():
+                        result = observe(new_voters, excluded=leader, voters_only=True)
+                        return result if result and result[0] != leader and result[1] > term else None
+
+                    elected, _ = wait_for("new majority", successor, 0.05)
+                    print("election", elected, round(time.monotonic() - began, 3), flush=True)
+                    for i, want in expected.items():
+                        reply = request(
+                            addresses[elected], "/raft/read", dict(node_id=elected, command=command(i, True))
+                        )
+                        assert reply["status"]["ok"] and reply["response"] == want, reply
+                    print("successor verified 12 acknowledged keys", flush=True)
+                    errors = {}
+
+                    def recovered():
+                        r = request(proxies[0], "/execute", dict(shard_id=shard_id, command=command(0, True)))
+                        if not r["status"]["ok"]:
+                            code = r["status"]["code"]
+                            errors[code] = errors.get(code, 0) + 1
+                            if errors[code] in (1, 10, 50, 100, 250):
+                                print(
+                                    "proxy unavailable",
+                                    r["status"],
+                                    errors,
+                                    request(meta_leader(), f"/shards/{shard_id}"),
+                                    flush=True,
+                                )
+                            return False
+                        assert r["response"] == expected[0], r
+                        return True
+
+                    wait_for("proxy continuity", recovered, 0.05)
+                    print(
+                        "first proxy recovery seconds", round(time.monotonic() - began, 3), errors, flush=True
+                    )
+                    copies = stream.finish(began, killed) if stream else 1
+                    if stream:
+                        expected[23] = operation(23, True, copies)
+                    for i in range(12, 23 if stream else 24):
+                        operation(i, False)
+                        expected[i] = operation(i, True)
+                    start(leader)
+                    wait_for("rejoin", lambda: observe(new_voters, voters_only=True))
+                    for i, want in expected.items():
+                        assert operation(i, True, copies if i == 23 else 1) == want
+
+                        def caught_up():
+                            r = request(
+                                addresses[leader],
+                                "/raft/read",
+                                dict(node_id=leader, command=command(i, True)),
+                            )
+                            return r["status"]["ok"] and r["response"] == want
+
+                        wait_for("restarted replica catchup", caught_up)
+                    if stream:
+                        print("verified stream after restart", json.dumps(dict(
+                            key=23, first_token=100000, last_token=99999 + copies,
+                            copies=copies, rows=expected[23]["ranked"]["rows"])), flush=True)
+                    print("PASS 24 cross-proxy rankings, leader kill and restart")
+
             print(f"Metaserver moved shard {shard_id}, published route {route}, and unloaded peer 3.")
             return
         wait_for("commit joint configuration", lambda: attempt(old_voters, None, False))
@@ -450,10 +671,29 @@ def main():
                  lambda: verifies_value(leader, updated_value))
         print(f"Committed {old_voters} to {new_voters}, restarted peer 3, and elected peer {elected} after stopping peer {leader}.")
     except Exception:
+        if metaserver:
+            for node, addr in meta_addresses.items():
+                process = processes.get(node)
+                if process is not None and process.poll() is None:
+                    try:
+                        leader = request(addr, "/meta/raft/leader")
+                        location = request(addr, f"/shards/{shard_id}")
+                        owner = (location.get("location") or {}).get("server_addr")
+                        print(f"metadata peer {node}: leader={leader.get('is_local')}, "
+                              f"shard={shard_id}, owner={owner}, "
+                              f"status={(location.get('status') or {}).get('code')}", flush=True)
+                    except (OSError, ValueError) as error:
+                        print(f"metadata peer {node}: {error}", flush=True)
         for node, process in processes.items():
             if node in addresses and process.poll() is None:
                 try:
                     print(node, request(addresses[node], "/raft/status"), flush=True)
+                    print(node, request(addresses[node], "/raft/rebalance/membership"), flush=True)
+                    info_reply = request(addresses[node], f"/get_info/{shard_id}")
+                    info = info_reply.get("info") or {}
+                    fields = ("loaded", "recovering", "local_node_id", "shard_id")
+                    readiness = {field: info.get(field) for field in fields}
+                    print(f"datanode {node}: shard admission fields {readiness}", flush=True)
                     if args.extra_raft_shard:
                         print(node, request(addresses[node],
                                            f"/raft/shards/{extra_shard}/rebalance/membership"), flush=True)
