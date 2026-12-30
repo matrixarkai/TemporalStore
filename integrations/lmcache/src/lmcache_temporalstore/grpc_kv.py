@@ -5,9 +5,12 @@ from __future__ import annotations
 
 import json
 import os
+from collections import deque
 from collections.abc import Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from ctypes import addressof, c_char
 from hashlib import sha256
+from itertools import islice
 from threading import Lock
 from time import monotonic, sleep
 from typing import TYPE_CHECKING
@@ -18,6 +21,7 @@ from temporalstore_sdk import (
     MetadataClient, MetadataError, ProxyCommandClient, ProxyTableClient,
     RaftPrimaryUnavailable, TableClient, commands as pb,
 )
+from temporalstore_sdk.cache_load_wire import nonoverlapping_destinations
 from temporalstore_sdk.cache_wire import CacheInsert
 
 from .kv import ValueBackend
@@ -39,6 +43,9 @@ _LOOKUP_TEMPORARILY_UNAVAILABLE = {
     "raft_not_leader", "load_version_mismatch", "no_grpc_primary", "read_unavailable",
     "read_peer_cooldown",
 }
+# Matches TableClient's own _MAX_INFLIGHT_READ_SHARDS windowing: overlap a bounded
+# number of chunk round trips instead of serializing every one of them.
+_MAX_INFLIGHT_LOAD_CHUNKS = 8
 
 
 def _table_for_key(key: ObjectKey) -> str:
@@ -309,21 +316,8 @@ class TableValueBackend(ValueBackend):
             ordered[index] = {"value": value}
         return ordered
 
-    @staticmethod
-    def _nonoverlapping_load_destinations(batch):
-        ranges = []
-        try:
-            for _, destination in batch:
-                if destination.nbytes:
-                    start = addressof(c_char.from_buffer(destination))
-                    ranges.append((start, start + destination.nbytes))
-        except (TypeError, BufferError):
-            return False
-        ranges.sort()
-        return all(end <= following for (_, end), (following, _) in zip(ranges, ranges[1:]))
-
     def _load_duplicate_chunks(self, batch, entries, client):
-        if not self._nonoverlapping_load_destinations(batch):
+        if not nonoverlapping_destinations(destination for _, destination in batch):
             return None
         commands = [_command(document) for _, document in entries]
         destinations_by_key = {key: [] for key, _ in entries}
@@ -341,39 +335,40 @@ class TableValueBackend(ValueBackend):
             ordered[index] = found
         return ordered
 
-    def load_into(self, items: list[tuple[ObjectKey, memoryview]]) -> Iterator[bool]:
-        direct_grpc = self._proxy is None
-        streamed = direct_grpc and os.getenv("TEMPORALSTORE_STREAM_CACHE_LOADS") == "1"
-        coalesce = not streamed or len({key for key, _ in items}) != len(items)
-        options = {"borrowed_load": True} if direct_grpc else {}
-        for batch, entries in self._load_batches(
-            items, direct_grpc=direct_grpc, streamed=streamed, coalesce=coalesce,
-        ):
-            duplicates = len(entries) != len(batch)
-            if streamed and sum(destination.nbytes for _, destination in batch) >= 8 * 1024 * 1024:
-                name = _table_for_key(entries[0][0])
-                if all(_table_for_key(key) == name for key, _ in entries):
-                    client = self._table(name)
-                    if duplicates:
-                        hits = self._load_duplicate_chunks(batch, entries, client)
-                    else:
-                        hits = client.read_string_chunks_into(
-                            [_command(document) for _, document in entries],
-                            [destination for _, destination in batch],
-                        )
-                    if hits is not None:
-                        yield from hits
-                        continue
-            responses = [None] * len(entries)
-            for index, _, response in self._iter_responses(entries, lookup=False, **options):
-                if not response.status.ok:
-                    raise MetadataError(response.status.code, response.status.message)
-                responses[index] = response
-            if any(response is None for response in responses):
-                raise MetadataError("invalid_batch", "datanode returned incomplete load responses")
-            if duplicates:
-                response_index = {key: index for index, (key, _) in enumerate(entries)}
-                last_destination = {key: index for index, (key, _) in enumerate(batch)}
+    def _fetch_chunk(self, batch, entries, streamed, options) -> Iterator[bool]:
+        """Run one chunk's round trip and return an iterator of its found flags.
+
+        The round trip (the part worth overlapping with other chunks) runs
+        eagerly, before this returns. Copying payloads into destinations, and
+        releasing each response, is left to the returned iterator so a caller
+        that consumes results one at a time still releases them one at a time.
+        """
+        duplicates = len(entries) != len(batch)
+        if streamed and sum(destination.nbytes for _, destination in batch) >= 8 * 1024 * 1024:
+            name = _table_for_key(entries[0][0])
+            if all(_table_for_key(key) == name for key, _ in entries):
+                client = self._table(name)
+                if duplicates:
+                    hits = self._load_duplicate_chunks(batch, entries, client)
+                else:
+                    hits = client.read_string_chunks_into(
+                        [_command(document) for _, document in entries],
+                        [destination for _, destination in batch],
+                    )
+                if hits is not None:
+                    return iter(list(hits))
+        responses = [None] * len(entries)
+        for index, _, response in self._iter_responses(entries, lookup=False, **options):
+            if not response.status.ok:
+                raise MetadataError(response.status.code, response.status.message)
+            responses[index] = response
+        if any(response is None for response in responses):
+            raise MetadataError("invalid_batch", "datanode returned incomplete load responses")
+        if duplicates:
+            response_index = {key: index for index, (key, _) in enumerate(entries)}
+            last_destination = {key: index for index, (key, _) in enumerate(batch)}
+
+        def drain():
             # Large gRPC replies expose slices of one immutable response buffer.
             for index, (key, destination) in enumerate(batch):
                 slot = response_index[key] if duplicates else index
@@ -386,7 +381,43 @@ class TableValueBackend(ValueBackend):
                     destination[:] = payload
                 del payload, response
                 yield found
-            del responses
+
+        return drain()
+
+    def load_into(self, items: list[tuple[ObjectKey, memoryview]]) -> Iterator[bool]:
+        direct_grpc = self._proxy is None
+        streamed = direct_grpc and os.getenv("TEMPORALSTORE_STREAM_CACHE_LOADS") == "1"
+        coalesce = not streamed or len({key for key, _ in items}) != len(items)
+        options = {"borrowed_load": True} if direct_grpc else {}
+        chunks = iter(self._load_batches(
+            items, direct_grpc=direct_grpc, streamed=streamed, coalesce=coalesce,
+        ))
+        if streamed or not direct_grpc:
+            for batch, entries in chunks:
+                yield from self._fetch_chunk(batch, entries, streamed, options)
+            return
+
+        initial = list(islice(chunks, _MAX_INFLIGHT_LOAD_CHUNKS))
+        if len(initial) < 2:
+            for batch, entries in initial:
+                yield from self._fetch_chunk(batch, entries, streamed, options)
+            return
+
+        # Overlap a bounded window of chunk round trips instead of waiting for
+        # each one to finish before starting the next. Unary workers only fetch
+        # replies. The iterator copies into destinations in request order.
+        with ThreadPoolExecutor(
+            max_workers=_MAX_INFLIGHT_LOAD_CHUNKS, thread_name_prefix="ts-load-into",
+        ) as pool:
+            inflight = deque(
+                pool.submit(self._fetch_chunk, batch, entries, streamed, options)
+                for batch, entries in initial
+            )
+            for batch, entries in chunks:
+                yield from inflight.popleft().result()
+                inflight.append(pool.submit(self._fetch_chunk, batch, entries, streamed, options))
+            while inflight:
+                yield from inflight.popleft().result()
 
     @property
     def stores_confirmed_by_read(self) -> int:

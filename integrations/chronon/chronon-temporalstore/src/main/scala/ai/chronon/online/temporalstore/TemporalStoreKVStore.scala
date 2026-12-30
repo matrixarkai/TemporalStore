@@ -183,8 +183,10 @@ class TemporalStoreKVStore(
       val kind = DatasetRouting.kindOf(dataset)
       val tiled = kind == DatasetKind.Streaming && config.tiledDatasets.contains(dataset)
       val chunks = chunkWrites(indexed)
-      chunks.foldLeft(Future.successful(())) { (previous, chunk) =>
-        previous.flatMap { _ =>
+      def writeNext(): Future[Unit] = {
+        if (!chunks.hasNext) Future.successful(())
+        else {
+          val chunk = chunks.next()
           val commands = chunk.map { case (p, _) => writeCommand(table, p, kind, tiled, stamp) }
           executeCreatingTable(table, commands).map { responses =>
             chunk.zip(responses).foreach { case ((_, i), response) =>
@@ -193,9 +195,10 @@ class TemporalStoreKVStore(
           }.recover { case e: Throwable =>
             logger.warn(s"multiPut of ${chunk.size} rows to $dataset failed: ${e.getMessage}")
             chunk.foreach { case (_, i) => outcome(i) = false }
-          }
+          }.flatMap(_ => writeNext())
         }
       }
+      Future.successful(()).flatMap(_ => writeNext())
     }
     Future.sequence(perDataset).map(_ => outcome.toSeq)
   }
@@ -298,22 +301,29 @@ class TemporalStoreKVStore(
   }
 
   /** Split by command count and by payload bytes, so one call never exceeds the proxy's message limit. */
-  private def chunkWrites(indexed: Seq[(PutRequest, Int)]): Seq[Seq[(PutRequest, Int)]] = {
-    val chunks = ArrayBuffer.empty[Seq[(PutRequest, Int)]]
-    var current = ArrayBuffer.empty[(PutRequest, Int)]
-    var bytes = 0L
-    indexed.foreach { item =>
-      val size = item._1.keyBytes.length.toLong + item._1.valueBytes.length + 64
-      if (current.nonEmpty && (current.size >= config.maxBatchCommands || bytes + size > config.maxBatchBytes)) {
-        chunks += current.toList
-        current = ArrayBuffer.empty
-        bytes = 0L
+  private def chunkWrites(indexed: Seq[(PutRequest, Int)]): Iterator[Seq[(PutRequest, Int)]] = {
+    val pending = indexed.iterator.buffered
+    new Iterator[Seq[(PutRequest, Int)]] {
+      override def hasNext: Boolean = pending.hasNext
+
+      override def next(): Seq[(PutRequest, Int)] = {
+        if (!hasNext) throw new NoSuchElementException("no write batches remain")
+        val current = ArrayBuffer.empty[(PutRequest, Int)]
+        var bytes = 0L
+        var full = false
+        while (current.size < config.maxBatchCommands && pending.hasNext && !full) {
+          val item = pending.head
+          val size = item._1.keyBytes.length.toLong + item._1.valueBytes.length + 64
+          if (current.nonEmpty && bytes + size > config.maxBatchBytes)
+            full = true
+          else {
+            current += pending.next()
+            bytes += size
+          }
+        }
+        current.toVector
       }
-      current += item
-      bytes += size
     }
-    if (current.nonEmpty) chunks += current.toList
-    chunks.toList
   }
 
   private def decodeRead(request: GetRequest, response: CommandResponse, kind: DatasetKind): Try[Seq[TimedValue]] = {

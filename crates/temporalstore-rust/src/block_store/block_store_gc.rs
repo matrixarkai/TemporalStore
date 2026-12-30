@@ -153,17 +153,19 @@ impl BlockStore {
         let inner = self.inner.lock().expect("block store lock poisoned");
         let tally = self.live_tally(&inner);
         let (mut live, mut logical) = (0_u64, 0_u64);
-        for (id, slab) in inner.slabs.iter() {
+        // Copy IDs first. Never wait for a descriptor under the owner index lock.
+        for id in inner.slabs.unowned_sealed_ids() {
+            let Some(slab) = inner.slabs.get(&id) else { continue };
             if slab.owner_shard_id.is_some()
                 || slab.state != BlockStoreSlabState::Sealed
-                || inner.protects_writer_slab(*id)
+                || inner.protects_writer_slab(id)
             {
                 continue;
             }
             let bytes = stored_record_bytes(&slab);
             logical = logical.saturating_add(bytes);
             live = live.saturating_add(
-                tally.as_ref().and_then(|tally| tally.get(*id)).map_or(0, |live| live.live_bytes).min(bytes),
+                tally.as_ref().and_then(|tally| tally.get(id)).map_or(0, |live| live.live_bytes).min(bytes),
             );
         }
         let unowned = evaluate_reclaim_gate(live, logical, tally.is_some(), threshold_basis_points);
@@ -179,12 +181,20 @@ impl BlockStore {
     /// gate is not due there is no pick. O(the shard's slabs), one catalog lock, no file opened and
     /// no shard guard: every input is a figure kept on the write path.
     pub fn pick_reclaim_victim(&self, shard_id: u64, threshold_basis_points: u64) -> ReclaimPick {
+        self.pick_reclaim_with_utility(shard_id, threshold_basis_points).0
+    }
+
+    // Keep the unrounded utility through the comparison with the log front.
+    // Basis points are only the public report format.
+    pub(crate) fn pick_reclaim_with_utility(
+        &self, shard_id: u64, threshold_basis_points: u64,
+    ) -> (ReclaimPick, Option<f64>) {
         let inner = self.inner.lock().expect("block store lock poisoned");
         let tally = self.live_tally(&inner);
         let mut live_total = 0_u64;
         let mut logical_total = 0_u64;
-        // (utility in basis points, slab id): the lowest utility wins, the lower id on a tie.
-        let mut lowest: Option<(u128, u64)> = None;
+        // The first ID wins an exact tie.
+        let mut lowest: Option<(f64, u64, u64, u64)> = None;
         for id in inner.slabs.owned_slab_ids(shard_id) {
             if inner.protects_writer_slab(id) {
                 continue;
@@ -202,17 +212,21 @@ impl BlockStore {
                 .min(logical);
             live_total = live_total.saturating_add(live);
             logical_total = logical_total.saturating_add(logical);
-            let utility = if logical == 0 { 0 } else { u128::from(live) * 10_000 / u128::from(logical) };
-            if lowest.is_none_or(|(best, _)| utility < best) {
-                lowest = Some((utility, id));
+            let utility = if logical == 0 { 0.0 } else { live as f64 / logical as f64 };
+            if lowest.is_none_or(|(best, ..)| utility < best) {
+                lowest = Some((utility, id, live, logical));
             }
         }
         let gate = evaluate_reclaim_gate(live_total, logical_total, tally.is_some(), threshold_basis_points);
-        ReclaimPick {
-            victim: if gate.due { lowest.map(|(_, id)| id) } else { None },
-            lowest: lowest.map(|(utility, id)| (id, utility as u64)),
+        let pick = ReclaimPick {
+            victim: if gate.due { lowest.map(|(_, id, ..)| id) } else { None },
+            lowest: lowest.map(|(_, id, live, bytes)| {
+                let points = u128::from(live) * 10_000 / u128::from(bytes.max(1));
+                (id, points as u64)
+            }),
             gate,
-        }
+        };
+        (pick, lowest.map(|(utility, ..)| utility))
     }
 
     /// THE QUARANTINED SLABS ONE SHARD'S PURGE MAY ACT ON: the slabs set aside that this shard owns,
@@ -221,24 +235,12 @@ impl BlockStore {
     /// it waits for its owner's purge.
     pub(crate) fn quarantined_slab_ids_for_owner(&self, shard_id: u64) -> Vec<u64> {
         let inner = self.inner.lock().expect("block store lock poisoned");
-        inner
-            .slabs
-            .iter()
-            .filter(|(_, slab)| {
-                slab.state == BlockStoreSlabState::DelayedDestroy
-                    && slab.owner_shard_id.is_none_or(|owner| owner == shard_id)
-            })
-            .map(|(id, _)| *id)
-            .collect()
+        inner.slabs.quarantine_ids(shard_id)
     }
 
     pub(crate) fn has_quarantined_slab_for_owner(&self, shard_id: u64) -> bool {
         let inner = self.inner.lock().expect("block store lock poisoned");
-        let has_quarantined_slab = inner.slabs.values().any(|slab| {
-            slab.state == BlockStoreSlabState::DelayedDestroy
-                && slab.owner_shard_id.is_none_or(|owner| owner == shard_id)
-        });
-        has_quarantined_slab
+        inner.slabs.has_quarantine(shard_id)
     }
 
     /// Record that `shard_id`'s purge checked these slabs of its own slice against the live set.
@@ -273,22 +275,15 @@ impl BlockStore {
             return false;
         };
         let now = now_unix_ms();
-        let waits = inner
-            .slabs
-            .iter()
-            .filter(|(_, slab)| {
-                slab.state == BlockStoreSlabState::DelayedDestroy
-                    && slab.owner_shard_id.is_none_or(|owner| owner == shard_id)
-            })
-            .all(|(id, _)| {
-                checked.contains(id)
-                    && match inner.namespace.current.get(id) {
-                        Some(durable_namespace::Binding::Quarantine { arrived_ms, .. }) => {
-                            now.saturating_sub(*arrived_ms) < min_age_ms
-                        }
-                        _ => false,
+        let waits = inner.slabs.quarantine_ids(shard_id).iter().all(|id| {
+            checked.contains(id)
+                && match inner.namespace.current.get(id) {
+                    Some(durable_namespace::Binding::Quarantine { arrived_ms, .. }) => {
+                        now.saturating_sub(*arrived_ms) < min_age_ms
                     }
-            });
+                    _ => false,
+                }
+        });
         waits
     }
 
