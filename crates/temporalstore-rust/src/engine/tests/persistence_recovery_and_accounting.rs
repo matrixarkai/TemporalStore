@@ -3707,11 +3707,8 @@ fn corrupt_index_log_delta_refuses_load_rather_than_silently_skipping() {
         readonly: false,
         table_name: String::new(),
     });
-    // The default load still parses this same index-log delta stream: it folds every bucket-dump
-    // record above the base (`fold_bucket_dump_records`), walking the log sequentially via
-    // `for_each_bucket_dump_record`. A corrupt interior record breaks that walk before it reaches
-    // any dump record the walk needed, so the default load refuses it exactly as the removed
-    // delta-fold path did -- it just never reaches the per-write delta fold that is gone.
+    // Without a base, the catalog cannot be reconstructed from a partial scan.
+    assert_eq!(response.status.code, "index_log_delta_corruption", "{:?}", response.status);
     assert!(
         !response.status.ok,
         "a corrupt interior index-log delta must refuse the load, not be silently skipped: {:?}",
@@ -11559,8 +11556,12 @@ fn a_secondary_serves_reads_for_every_kind_it_caught_up_on() {
         );
     }
 
-    // The secondary shares the ORIGIN'S block store -- which is what a shared-storage secondary
-    // has. It has its own cache and its own index, and knows nothing about the shard.
+    // Physical anchors are validated when the store opens. Supply the matching
+    // index log before opening, without copying the base or WAL into the replica.
+    copy_dir_recursive(
+        &dir.path().join("origin-indexes/indexlogs"),
+        &dir.path().join("second-indexes/indexlogs"),
+    );
     let secondary = TemporalEngine::with_local_dirs(
         1024 * 1024,
         dir.path().join("second-cache"),
@@ -11568,6 +11569,8 @@ fn a_secondary_serves_reads_for_every_kind_it_caught_up_on() {
         dir.path().join("second-indexes"),
     );
     secondary.load_shard(1);
+    assert_eq!(secondary.write_ahead_log_store().stats(1).last_sequence, 0);
+    assert!(secondary.shards.with_state(1, |state| state.unwrap().string_address("sv-string").is_none()));
     let published = origin
         .write_ahead_log_store()
         .scan(1, 0, u64::MAX, u64::MAX)
@@ -11576,6 +11579,7 @@ fn a_secondary_serves_reads_for_every_kind_it_caught_up_on() {
         .filter_map(|(_, line)| crate::wal::decode_wal_line(line).ok())
         .filter(|record| !record.outcomes.is_empty())
         .collect::<Vec<_>>();
+    assert_eq!(published.len(), 6);
     for record in &published {
         assert!(
             secondary.install_shared_outcomes(1, &record.outcomes),
