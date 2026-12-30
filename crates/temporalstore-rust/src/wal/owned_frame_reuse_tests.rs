@@ -104,6 +104,25 @@ fn consecutive_packed_frames_reuse_one_bounded_buffer_without_reusing_content() 
 }
 
 #[test]
+fn unpacking_for_sequence_lookup_reuses_the_logical_record_buffer() {
+    let first = physical(&record(37));
+    let second = physical(&record(41));
+    let decoded = unpack_reusing(&mut Cursor::new(&first), Vec::new()).unwrap().unwrap();
+    assert_eq!(decoded.physical_bytes, first.len() as u64);
+    assert_eq!(super::super::decode_wal_sequence(&decoded.bytes).unwrap(), 37);
+    let address = decoded.bytes.as_ptr();
+    let reused = unpack_reusing(&mut Cursor::new(&second), decoded.bytes).unwrap().unwrap();
+    assert_eq!(reused.bytes.as_ptr(), address);
+    assert_eq!(reused.physical_bytes, second.len() as u64);
+    assert_eq!(super::super::decode_wal_sequence(&reused.bytes).unwrap(), 41);
+
+    let mut corrupted = second;
+    corrupted[HEADER_BYTES + 200] ^= 1;
+    let invalid = unpack_reusing(&mut Cursor::new(corrupted), reused.bytes).unwrap().unwrap();
+    assert!(super::super::decode_wal_sequence(&invalid.bytes).is_err());
+}
+
+#[test]
 fn a_corrupt_second_frame_is_refused_after_the_first_allocation_is_recycled() {
     let first = decode_owned_dump_wal_frame(physical(&record(23)), true).unwrap();
     let mut buffer = first.into_reusable_buffer();
