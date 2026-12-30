@@ -265,7 +265,7 @@ async function sendOrders(count) {
 function canvasView(live, templates, health, catalog, useCases) {
   const fresh = () => ({ revision: live.revision, services: structuredClone(live.services),
     links: live.links.map(({ source, event, target, route, mapping }) => ({ source, event, target, route, mapping })),
-    nodes: structuredClone(live.infrastructure ?? []),
+    nodes: structuredClone(live.infrastructure ?? []), hosts: structuredClone(live.hosts ?? []),
     places: storedLayout(), selected: null, plan: null, allow: false, dirty: false });
   if (!board || !board.dirty) {
     const files = board?.revision === live.revision ? board.files : undefined;
@@ -621,6 +621,61 @@ function canvasView(live, templates, health, catalog, useCases) {
     if (!drag) paintSide();
   }
 
+  // Left unticked, a block may run on any host and Studio spreads its copies.
+  function runsOn(node) {
+    return el('fieldset', {}, el('legend', {}, 'Only on'), board.hosts.map((host) => el('label', { class: 'inline' },
+      el('input', { type: 'checkbox', checked: node.hosts?.includes(host.name), onchange: (e) => {
+        edit();
+        const named = (node.hosts ?? []).filter((n) => n !== host.name);
+        if (e.target.checked) named.push(host.name);
+        if (named.length) node.hosts = named.sort(); else delete node.hosts;
+        paint();
+      } }), ' ' + host.name)));
+  }
+
+  function dropHost(name) {
+    edit();
+    board.hosts = board.hosts.filter((h) => h.name !== name);
+    for (const node of board.nodes) {
+      const left = (node.hosts ?? []).filter((n) => n !== name);
+      if (left.length) node.hosts = left; else delete node.hosts;
+    }
+    paint();
+  }
+
+  // Hosts by zone, with what the last plan or the applied graph puts on each.
+  function topology() {
+    const shown = board.plan ?? (board.dirty ? null : live.running);
+    const on = (host) => (shown?.placement ?? []).filter((c) => c.host === host).map((c) => c.name);
+    const zones = [...new Set(board.hosts.map((h) => h.zone ?? ''))].sort();
+    const [name, address, zone] = ['name, e.g. a', 'private address', 'zone (optional)']
+      .map((hint) => el('input', { placeholder: hint, 'aria-label': 'Host ' + hint }));
+    return el('div', {},
+      !board.hosts.length && el('p', { class: 'muted' }, 'Everything runs on this machine. Add hosts to spread copies across them.'),
+      zones.map((z) => el('div', {}, z && el('strong', {}, 'zone ' + z),
+        el('ul', {}, board.hosts.filter((h) => (h.zone ?? '') === z).map((h) => el('li', {},
+          `${h.name} · ${h.address}` + (on(h.name).length ? ': ' + on(h.name).join(', ') : '') + ' ',
+          el('button', { 'aria-label': 'Remove host ' + h.name, onclick: () => dropHost(h.name) }, 'Remove')))))),
+      (shown?.findings ?? []).map((text) => el('p', { class: 'bad' }, text)),
+      el('details', {}, el('summary', {}, 'Add a host'), name, address, zone,
+        el('div', { class: 'row' },
+          el('button', { onclick: () => {
+            if (!name.value.trim() || !address.value.trim()) return notice('A host needs a name and an address.');
+            edit();
+            const host = { name: name.value.trim(), address: address.value.trim() };
+            if (zone.value.trim()) host.zone = zone.value.trim();
+            board.hosts.push(host);
+            notice('');
+            paint();
+          } }, 'Add'),
+          !board.hosts.length && el('button', { onclick: () => {
+            edit();
+            // Loopback addresses, so the three scripts can all be tried on one Linux machine.
+            board.hosts = ['a', 'b', 'c'].map((n, i) => ({ name: n, address: `127.0.0.${i + 2}`, zone: `z${i + 1}` }));
+            paint();
+          } }, 'Three zones on this machine'))));
+  }
+
   // One control per setting: a list where there are choices, a text box otherwise.
   function control(node, setting) {
     const given = node.settings?.[setting.name];
@@ -703,6 +758,7 @@ function canvasView(live, templates, health, catalog, useCases) {
             if (copies > 1) chosenNode.count = copies; else delete chosenNode.count;
             paint();
           } })),
+        manifest.kind !== 'option' && board.hosts.length > 0 && runsOn(chosenNode),
         (manifest.settings ?? []).filter((s) => !s.advanced).map((s) => control(chosenNode, s)),
         (manifest.settings ?? []).some((s) => s.advanced) && el('details', {}, el('summary', {}, 'Advanced'),
           manifest.settings.filter((s) => s.advanced).map((s) => control(chosenNode, s))),
@@ -738,7 +794,7 @@ function canvasView(live, templates, health, catalog, useCases) {
         ' Allow breaking changes'),
       el('div', { class: 'row' },
         el('button', { class: 'primary', disabled: stale || !board.dirty, onclick: () => act(async () => {
-          board.plan = await api('graph-plan', { base_revision: board.revision, services: board.services, links: board.links, infrastructure: board.nodes });
+          board.plan = await api('graph-plan', { base_revision: board.revision, services: board.services, links: board.links, infrastructure: board.nodes, hosts: board.hosts });
         }) }, 'Plan'),
         el('button', { class: 'primary',
           disabled: stale || !plan || plan.verdict === 'refused' || (plan.verdict === 'breaking' && !board.allow),
@@ -757,6 +813,7 @@ function canvasView(live, templates, health, catalog, useCases) {
     side.replaceChildren(
       panel(board.dirty ? 'Review (draft not applied)' : 'Review', review),
       panel('Selected', detail),
+      panel('Hosts and zones', topology()),
       panel('Connect without dragging', el('div', {}, el('label', { for: 'wire-from' }, 'When'), source,
         el('label', { for: 'wire-to' }, 'Call'), target, el('p', {}, join))));
   }
@@ -1024,6 +1081,8 @@ const views = {
     const { templates } = await api('templates');
     const { links } = await api('observe');
     const { blocks, use_cases: useCases } = await api('blocks');
+    // Where the applied graph's copies run, for the topology panel.
+    if (live.hosts) live.running = await api('graph-files');
     return canvasView(live, templates, links, blocks, useCases ?? []);
   },
 

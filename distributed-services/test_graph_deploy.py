@@ -315,6 +315,56 @@ class GraphSettingsTest(unittest.TestCase):
             self.plan([dict(node("store", "redis"), settings={"password": "hunter2"})])
         self.assertIn("name of an environment variable", str(caught.exception))
 
+    HOSTS = [{"name": name, "address": f"10.0.0.{at}", "zone": f"z{at}"} for at, name in enumerate("abc", 1)]
+    CLUSTER = [node("meta", "metaserver"), node("raft", "matrixraft"),
+               dict(node("data", "datanode", "meta", "raft"), count=3)]
+
+    def plan_on(self, hosts, infrastructure):
+        live = self.app.admin("graph-document")
+        return self.app.admin("graph-plan", {"base_revision": live["revision"], "links": [],
+                                             "hosts": hosts, "infrastructure": infrastructure})
+
+    def test_copies_spread_across_zones_and_each_host_gets_a_script(self):
+        plan = self.plan_on(self.HOSTS, self.CLUSTER)
+        placed = {row["name"]: row["zone"] for row in plan["placement"] if row["node"] == "data"}
+        self.assertEqual(sorted(placed.values()), ["z1", "z2", "z3"])
+        self.assertEqual(plan["findings"], [])
+        self.app.admin("graph-apply", {"plan_id": plan["plan_id"]})
+        self.assertEqual(self.app.admin("graph-document")["hosts"], self.HOSTS)
+        files = self.app.admin("graph-files")["files"]
+        self.assertNotIn("launch.sh", files)
+        script = files["launch-b.sh"]
+        self.assertIn("HOST=10.0.0.2", script)
+        self.assertIn("set the same RAFT_TOKEN on every host", script)
+        self.assertIn("need meta 10.0.0.1 ", script)  # started elsewhere, waited for here
+        self.assertEqual(len([line for line in script.splitlines() if line.startswith("start data-")]), 1)
+        self.assertIn("1=10.0.0.", script)  # members are told each other's host
+        self.assertIn("zone: z2", files["prometheus.yml"])
+
+    def test_a_group_that_one_zone_would_stop_is_reported(self):
+        crowded = [dict(self.HOSTS[0]), dict(self.HOSTS[1], zone="z1"), self.HOSTS[2]]
+        plan = self.plan_on(crowded, self.CLUSTER)
+        self.assertEqual(plan["findings"], ["raft: losing zone z1 takes 2 of 3 members, so writes stop"])
+
+    def test_moving_a_copy_must_be_allowed(self):
+        self.app.admin("graph-apply", {"plan_id": self.plan_on(self.HOSTS, self.CLUSTER)["plan_id"]})
+        pinned = [dict(self.CLUSTER[0], hosts=["c"])] + self.CLUSTER[1:]
+        plan = self.plan_on(self.HOSTS, pinned)
+        self.assertEqual(plan["verdict"], "breaking")
+        self.assertIn("meta moves from a to c; its files do not move with it",
+                      [change["text"] for change in plan["changes"]])
+        with self.assertRaises(Exception):
+            self.app.admin("graph-apply", {"plan_id": plan["plan_id"]})
+
+    def test_hosts_that_cannot_be_used_are_refused(self):
+        for hosts, nodes, word in (
+                ([{"name": "a", "address": "8.8.8.8"}], self.CLUSTER, "private"),
+                (self.HOSTS, [dict(self.CLUSTER[0], hosts=["d"])], "no host d"),
+                (self.HOSTS, self.CLUSTER[:1] + [dict(self.CLUSTER[1], hosts=["a"])] + self.CLUSTER[2:], "option")):
+            with self.assertRaises(Exception) as caught:
+                self.plan_on(hosts, nodes)
+            self.assertIn(word, str(caught.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

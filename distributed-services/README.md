@@ -119,6 +119,16 @@ TS_BIN=target/debug bash launch.sh
 
 Redis and Kafka can be drawn too; `launch.sh` starts them as Docker containers on loopback and waits for the port to open. No TemporalStore block reads from them yet.
 
+### Hosts and zones
+
+**Hosts and zones** on the canvas says where the graph runs. Give each host a private address and, if it has one, a zone. Copies of a replicated group are spread across zones, the plan names any zone or host whose loss would stop writes, and there is one `launch-<host>.sh` for each host. Run each on its host, with the same `RAFT_TOKEN`:
+
+```bash
+RAFT_TOKEN=... TS_BIN=target/debug bash launch-a.sh
+```
+
+**Three zones on this machine** fills in loopback addresses to try it on one Linux machine. See [the design](docs/config-design.md#topology).
+
 ### Add a block
 
 Every block is a manifest: the built-in ones are in `server/src/blocks.json`. To add one, put a `.json` file in a directory and start the server with `TSSTUDIO_BLOCKS` set to it.
@@ -137,6 +147,7 @@ Every block is a manifest: the built-in ones are in `server/src/blocks.json`. To
 | `gives` | Variables added to each block that uses this one |
 | `health`, `metrics` | A path, or `tcp` for health; without `metrics` there is no scrape job |
 | `min_members`, `max_instances` | Limits on the graph |
+| `quorum` | Its members need a majority, so they are spread across zones |
 | `args` | Arguments for the binary or image |
 | `binds` | The variables this block wants a provider's `{host}` and `{port}` in |
 | `settings` | What a graph may change: variable or argument, with units, choices and secrets |
@@ -144,7 +155,7 @@ Every block is a manifest: the built-in ones are in `server/src/blocks.json`. To
 
 Values may use `{port}`, `{grpc_port}`, `{index}`, `{dir}`, `{secret}`, and in `gives` also `{member}` and `{peers}`. The server refuses to start on an unknown field or on text a shell would interpret. A manifest decides what `launch.sh` runs, so add only ones you trust.
 
-The Studio services still run on Studio's own single shard, not on this cluster. These engine services have no tenant isolation: run them on one trusted machine.
+The Studio services still run on Studio's own single shard, not on this cluster. These engine services have no tenant isolation: run them only on trusted machines on a private network.
 
 A block can also say what it offers to the blocks around it. These fields are shown on the canvas.
 Studio checks their shape and does not enforce them.

@@ -41,11 +41,13 @@ in the places where blocks differ.
 | Passwords and keys | `secret` | the graph names a variable; the value is never stored |
 | A long form kept short | `advanced`, `deprecated` | folded away, or marked |
 | The author's own data | `x-...`, `labels`, `version` | kept, never acted on |
+| Members that need a majority | `quorum` | `true` on MatrixRaft |
 
 `binds` is what lets one provider serve software that expects different names. The provider says
 what it is; the user of it says how it wants to be told. Inside the launch file `{host}` and
-`{port}` become `127.0.0.1` and the provider's port, or, between two containers, the provider's
-container name and inner port on a shared network. A container cannot reach a process that listens
+`{port}` become the provider's address (`127.0.0.1` when the graph has no hosts) and port, or,
+between two containers on one host, the provider's container name and inner port on a shared
+network. A container cannot reach a process that listens
 on the machine's loopback address, and the plan says so.
 
 Text that reaches the launch file is limited to letters, digits and `_.:/=,+-`, plus the listed
@@ -55,6 +57,47 @@ placeholders, so a manifest or a graph cannot run a command.
 
 `schema` 2 only adds to 1, so every manifest written for 1 still loads. New fields are optional.
 Removing or changing a field takes a new number and a time when both are read.
+
+## Topology
+
+A graph says what runs and what uses what. `hosts` says where. It is optional: without it
+everything runs on one machine and the files are as before.
+
+```json
+{"hosts": [{"name": "a", "address": "10.0.0.11", "zone": "z1"},
+           {"name": "b", "address": "10.0.0.12", "zone": "z2"},
+           {"name": "c", "address": "10.0.0.13", "zone": "z3"}],
+ "infrastructure": [
+   {"name": "meta", "block": "metaserver", "uses": [], "hosts": ["a"]},
+   {"name": "raft", "block": "matrixraft", "uses": []},
+   {"name": "data", "block": "datanode", "uses": ["meta", "raft"], "count": 3}]}
+```
+
+The topology is kept apart from the wiring, so the same graph moves between a laptop and three
+zones by changing `hosts` only. Its rules:
+
+- **Placement is derived, not listed.** Copies of a replication group go to the zone with the
+  fewest of them, then the host with the fewest, then the least loaded host. The same input gives
+  the same answer. A node's `hosts` only narrows the choice.
+- **A block reaches the nearest copy**: one on its own host if there is one.
+- **The plan reports risk.** For every group with `quorum`, it names each zone or host whose loss
+  would leave less than a majority. It warns and does not refuse, since a laptop is a fair place
+  to run three members.
+- **Moving a copy is breaking.** Its files stay where they were, so a change of hosts that moves
+  one must be allowed explicitly.
+- **One launch file for each host.** A file starts that host's blocks, waits for what they use on
+  other hosts, and needs the same `RAFT_TOKEN` everywhere. Studio still starts nothing itself.
+- **Private addresses only.** These services have no tenant isolation, so a host address must be
+  a private or loopback IPv4 address.
+
+Tried with three loopback addresses as three zones on one Linux machine: the three files started
+the cluster, and after the leader's copy was killed a member in another zone accepted writes. Not
+tried on separate machines. Two engine limits show there and on a single host alike: a write sent
+to a member that is not the leader is refused, so the Redis front often fails, and followers
+accept the log but do not serve reads from it.
+
+Still open: moving a copy with its data, several shards with a group for each, and hosts that
+report their own zone instead of being typed in.
 
 ## What this takes from other projects
 
@@ -73,6 +116,8 @@ Removing or changing a field takes a new number and a time when both are read.
 | [Nomad](https://developer.hashicorp.com/nomad/docs/job-specification/group) | `count` instead of repeated entries; typed variables | Autoscaling |
 | [Docker Compose startup order](https://docs.docker.com/compose/how-tos/startup-order) | Start order follows the wires and waits for health | Restarting users of a failed block |
 | [Airbnb](https://airbnb.tech/?p=649) and [Uber](https://www.uber.com/ie/en/blog/how-we-unified-configuration-distribution-across-systems-at-uber/) on configuration rollout | Versioned, reviewed, validated changes: plan, then apply | Staged rollout and automatic rollback |
+| [Kubernetes topology spread](https://kubernetes.io/docs/concepts/scheduling-eviction/topology-spread-constraints/) and [Nomad spread](https://developer.hashicorp.com/nomad/docs/job-specification/spread) | Spread copies evenly over a named level | A chosen skew, weights |
+| [TiDB topology labels](https://docs.pingcap.com/tidb/stable/schedule-replicas-by-topology-labels) and [CockroachDB locality](https://docs.cockroachlabs.com/docs/stable/cockroach-start) | Hosts declare where they are; replicas go to the most different places | Deeper levels such as region and rack |
 
 ## Worth doing next
 

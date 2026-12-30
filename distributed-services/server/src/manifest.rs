@@ -12,7 +12,7 @@ static CATALOG: OnceLock<Vec<Value>> = OnceLock::new();
 const FIELDS: &[&str] = &["block", "title", "kind", "provides", "requires", "accepts", "runnable", "note",
     "license", "binary", "image", "port", "container_port", "health", "metrics", "env", "gives",
     "min_members", "max_instances", "protocol", "routes", "events", "tenancy", "guarantees",
-    "schema", "settings", "version", "labels", "args", "binds"];
+    "schema", "settings", "version", "labels", "args", "binds", "quorum"];
 /// Filled in when the launch script is written. {member} and {peers} only make sense in `gives`.
 pub const PLACEHOLDERS: &[&str] = &["{port}", "{grpc_port}", "{index}", "{member}", "{peers}", "{dir}", "{secret}",
     "{host}"];
@@ -126,6 +126,7 @@ pub fn check(manifest: &Value) -> Result<(), String> {
         require(fields.get(key).is_none_or(|v| v.as_u64().is_some_and(|n| (1..=32).contains(&n))), key)?;
     }
     check_contract(fields)?;
+    require(fields.get("quorum").is_none_or(Value::is_boolean), "quorum")?;
     require(fields.get("schema").is_none_or(|v| matches!(v.as_u64(), Some(1 | 2))), "schema")?;
     check_settings(fields)?;
     if manifest["runnable"] == true && text("kind") != "option" {
