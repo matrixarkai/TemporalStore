@@ -1,0 +1,266 @@
+# TemporalStore Distributed Services
+
+Build tenant-aware services over TemporalStore. This directory is the home of the general service platform inside TemporalStore and currently builds against the engine in this workspace.
+
+## Run the local platform
+
+Use Python 3.10+ and the repository Rust build prerequisites on Linux or WSL (a C++ compiler, CMake, libclang and protobuf). Run these from this directory.
+
+```sh
+cargo build --release --locked -p temporal-service-local
+python3 -m tsstudio dev --template inventory --template quota --template ranking
+```
+
+The server prints a Studio link that carries the admin token. It listens on 127.0.0.1:8787 and keeps its data in `~/.tsstudio` (`--home` or `TSSTUDIO_HOME` to change it). A release binary in the workspace `target` is preferred over a debug one; set `TEMPORAL_SERVICE_BIN` to use another.
+
+In another terminal, create a key and call a route:
+
+```sh
+python3 -m tsstudio key acme
+export TSSTUDIO_KEY=tsk_...
+python3 -m tsstudio call inventory/reserve '{"sku": "sku-42", "request_id": "order-1", "quantity": 2}'
+python3 -m tsstudio call inventory/reserve '{"sku": "sku-42", "request_id": "order-1", "quantity": 2}'
+python3 -m tsstudio logs
+```
+
+The second call replays the first receipt. The same request ID with a different body is refused.
+
+Studio has an overview, a service builder with versions and rollback, a playground, a state explorer, request logs, tenants and keys, an API reference and an audit log.
+
+## Define a service
+
+A service is data. Write it as JSON (`python3 -m tsstudio init inventory`) or in Python, and deploy either with `python3 -m tsstudio deploy <file>`.
+
+```python
+from temporalstore import Service
+
+app = Service("shop", initial=10)
+
+@app.post("/reserve")
+def reserve(ctx, sku, request_id, quantity=1):
+    with ctx.atomic(key=sku, dedup=request_id) as tx:
+        tx.limit(1, max=5, window_seconds=60)
+        tx.reserve(quantity)
+        tx.emit("reserved")
+        return tx.receipt()
+```
+
+The handler runs once, at deployment, with placeholders for the request values. The platform runs the compiled definition, never the Python. Code that branches or computes on a request value is rejected.
+
+Operations are `reserve`, `increment`, `put` and `limit` on one key. `kind: ranking` gives a windowed ranking service.
+
+## Review a change
+
+```sh
+python3 -m tsstudio plan shop.py
+python3 -m tsstudio deploy shop.py --allow-breaking
+```
+
+`plan` grades a change as compatible, a behavior change, breaking or refused. A breaking change, such as removing a route, deploys only with `--allow-breaking`. Changing a key name or a service's kind is refused; deploy it under a new name. `GET /admin/graph?service=NAME` returns the service as nodes and edges.
+
+## Connect blocks
+
+A route with `emit` puts an event in its record's outbox. A link delivers that event to another service's route:
+
+```json
+{"source": "inventory", "event": "reserved", "target": "tally", "route": "/add", "mapping": {"name": "$key"}}
+```
+
+Add links on the console's Service graph page or with `POST /admin/connect`. An event stays in its tenant. Delivery is at least once; the target applies it once while its receipt is retained (`dedup` of the target service). A rate-limited delivery is retried after 1 second, doubling to 60, and each link advances on its own, so a blocked one does not hold back the others. Links cannot form a cycle, and a deployment or rollback that would break a link counts as breaking. A record keeps at most 100 undelivered events; a link that stays blocked past that loses the oldest.
+
+## Deploy a graph
+
+The Rust server can review several services and their links as one plan and apply all of it or none of it. The Python server cannot.
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8787/manage/v1/deployment
+```
+
+This returns the live `revision`, `services` and `links`. Send `{"base_revision", "services", "links"}` to `POST /manage/v1/deployment/plan`, then `{"plan_id"}` to `POST /manage/v1/deployment/apply`.
+
+- `services` lists definitions to add or change. Services left out stay as they are.
+- `links` is required and complete: a link left out is removed, which is breaking and needs `"allow_breaking": true`.
+- A link with the same source, event, target and route keeps its ID, so its undelivered events are not lost.
+- Any change since the revision, including through `deploy` or `connect`, makes the plan stale.
+
+Removing a service and rolling a whole graph back are not built.
+
+## Canvas demo
+
+From the repository root, on a fresh data directory:
+
+```bash
+cargo run --release -p tsstudio-server -- serve --home /tmp/studio-demo
+```
+
+Open the printed link, choose **Service graph**, then:
+
+1. **Load example graph** drafts `inventory` with two wires to two counters.
+2. **Plan**, then **Apply**.
+3. **Send 5 test orders** sends real requests as a tenant called `demo`; the wires show what was delivered.
+4. Drag another block in, wire it, and plan again. Removing a wire asks you to allow a breaking change.
+
+Everything runs in one process on one shard.
+
+## Infrastructure blocks
+
+The canvas also takes engine modules: metaserver, data node, proxy, MatrixRaft and MatrixCache. CacheLib, MatrixObject and Ceph can be drawn but are not started. **Load example cluster** wires three replicated data nodes behind a proxy.
+
+Drag a block from the list onto the canvas, or click it to add it in the first free spot. On a touch screen, drag from the grip at the right of the block in the list, or press and hold the block first; swiping elsewhere scrolls, and swiping empty canvas moves the view. Drop a block onto another to wire the two. A requirement with only one provider on the canvas is wired for you. A wire can be drawn from either end and let go anywhere on the other block. **Delete** removes the selected block or wire, and **Tidy** lines the blocks up.
+
+**Use cases** place a whole set at once: a KV cache for Redis clients, a replicated store, context management, window reducer ranking and a rate limit. The replicated store has a known gap: a write sent to a node that is not the leader is refused.
+
+After **Apply**, **Launch and dashboard files** gives the files that start and observe it; Studio starts nothing itself.
+
+```bash
+cargo build -p temporalstore-rust --bin matrixark_rust_metaserver --bin matrixark_rust_datanode --bin matrixark_rust_service_proxy
+TS_BIN=target/debug bash launch.sh
+```
+
+Redis and Kafka can be drawn too; `launch.sh` starts them as Docker containers on loopback and waits for the port to open. No TemporalStore block reads from them yet.
+
+### Add a block
+
+Every block is a manifest: the built-in ones are in `server/src/blocks.json`. To add one, put a `.json` file in a directory and start the server with `TSSTUDIO_BLOCKS` set to it.
+
+```json
+{"block": "valkey", "title": "Valkey", "kind": "external", "provides": "redis",
+ "image": "valkey/valkey:8-alpine", "port": 6379, "container_port": 6379,
+ "health": "tcp", "license": "BSD-3-Clause", "runnable": true}
+```
+
+| Field | Meaning |
+|---|---|
+| `kind` | `external` is a container, `process` a binary under `TS_BIN`, `option` only settings |
+| `provides`, `requires`, `accepts` | Port types; a wire joins a block to one that provides what it requires or accepts |
+| `env` | Variables of the block itself |
+| `gives` | Variables added to each block that uses this one |
+| `health`, `metrics` | A path, or `tcp` for health; without `metrics` there is no scrape job |
+| `min_members`, `max_instances` | Limits on the graph |
+| `args` | Arguments for the binary or image |
+| `binds` | The variables this block wants a provider's `{host}` and `{port}` in |
+| `settings` | What a graph may change: variable or argument, with units, choices and secrets |
+| `x-...`, `labels`, `version` | Your own data; Studio never acts on it |
+
+Values may use `{port}`, `{grpc_port}`, `{index}`, `{dir}`, `{secret}`, and in `gives` also `{member}` and `{peers}`. The server refuses to start on an unknown field or on text a shell would interpret. A manifest decides what `launch.sh` runs, so add only ones you trust.
+
+The Studio services still run on Studio's own single shard, not on this cluster. These engine services have no tenant isolation: run them on one trusted machine.
+
+A block can also say what it offers to the blocks around it. These fields are shown on the canvas.
+Studio checks their shape and does not enforce them.
+
+| Field | Says |
+|---|---|
+| `protocol` | `http`, `grpc`, `resp`, `kafka` or `tcp` |
+| `routes` | Calls it answers: `name`, `method`, `path`, optional `about` |
+| `events` | Events it emits: `name`, optional `about` |
+| `tenancy` | `none`, `namespace` or `tenant` |
+| `guarantees` | `durability`: `none`, `disk`, `replicated`. `ordering`: `none`, `per-key`, `per-partition` |
+
+A manifest may declare `settings` that a graph node changes, and a node may set `count`; see
+[how blocks and graphs are configured](docs/config-design.md).
+
+[block.schema.json](block.schema.json) is the full schema, for editors and other tools. A `process`
+block's binary must be in `$TS_BIN` when `launch.sh` runs, so a container (`external`) is the usual
+way to add your own service. A container reaches nothing else on the host's loopback address.
+
+
+## Tenant controls
+
+A tenant has a rate limit, a stored key quota and a status; suspending it refuses its keys and holds its events. A key can be limited to some services and can expire: `POST /admin/keys {"tenant": "acme", "services": ["tally"], "ttl_seconds": 3600}`. With its key a tenant can read `GET /v1/_catalog` and `GET /v1/_usage`. All tenants share one shard and one process, so this is logical isolation, not resource isolation.
+
+## Observe it
+
+- **Traces.** Every tenant call returns `X-Trace-Id`; send a W3C `traceparent` header to choose it. Deliveries over links stay in the caller's trace. `GET /admin/trace?id=` and the console's Observability page show the chain.
+- **Metrics.** `GET /admin/metrics` with the admin token is Prometheus text: requests by service, route, status and source, a latency histogram, refusals, runtime calls and restarts, and link backlog. Counters restart with the process.
+- **Health.** `GET /healthz` answers 200 `ok` or 503 `degraded` without a token. `degraded` means the runtime or delivery thread is down, or a delivery has been blocked for 60 seconds. `GET /admin/health` says which.
+- **Charts and failures** on the Observability page come from the retained request log (10,000 rows), so busy periods shorten the window.
+
+Not built: OpenTelemetry export, alerting, spans inside the runtime, and long-term storage.
+
+## Manage it from your own tools
+
+`/manage/v1/` is the versioned management API: services, versions, plans and rollback; tenants and API keys; links; graph, health, metrics, traces and audit. `GET /manage/v1/openapi.json` lists every path and the role it needs.
+
+```sh
+python3 -m tsstudio management-token ci --role operator
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8787/manage/v1/services
+```
+
+A `viewer` reads, with customer keys and request IDs in traces masked. An `operator` also changes things. Only the admin token issues or revokes management tokens. Changes are audited with the token's name. Like the rest of this server it is plain HTTP on loopback; `/admin/` remains the console's private interface.
+
+## Use it from a coding agent
+
+`python3 -m tsstudio mcp` is an MCP server over stdio for the running platform. It reads definitions, graphs, metrics and masked logs, and plans deployments. Add `--allow-write` to also offer deploy, rollback and route calls; deploy accepts only a `plan_id`. Configure it in your client with the working directory set to this folder:
+
+```json
+{"mcpServers": {"tsstudio": {"command": "python3", "args": ["-m", "tsstudio", "mcp"]}}}
+```
+
+For an agent that should act as one tenant, add `--tenant` and put that tenant's API key in `TSSTUDIO_KEY`. It gets the tenant's rights only and never reads the admin token.
+
+It implements the `initialize` handshake, not the stateless 2026-07-28 revision, and has not been tried with a real client.
+
+## What it guarantees today
+
+- The tenant comes from the API key. A request body cannot name one.
+- Each mutation of one key is atomic: value, limit windows, receipts and outbox are one engine write.
+- A retry with the same `request_id` returns the original receipt while the receipt is kept (`dedup.max` and `dedup.ttl_seconds`). A `429` is not remembered.
+- State, keys, versions and receipts survive a restart of the server or the runtime.
+
+## Limits
+
+This is a single-node development platform. One process writes one shard. There is no replication, failover, TLS or remote access. Outbox events are recorded and not delivered. Do not put real data in it.
+
+## Tests
+
+```sh
+python3 -m unittest -v test_platform test_developer test_tenancy test_runtime test_window
+cargo test --locked -p temporal-service-local
+```
+
+## Library use
+
+[inventory.py](inventory.py) runs the same decorator syntax in-process without the gateway, on temporary storage.
+
+## Offline previews
+
+[studio/index.html](studio/index.html) and [studio/cells.html](studio/cells.html) are browser simulations of graph configuration, worker forecasts, Kubernetes YAML export and ranking. They contact no server. The local platform serves them at `/preview` and `/cells.html` in a sandbox. The generated TemporalService resource is a proposal and needs an operator that has yet to be built.
+
+## Cell Window Reducer example
+
+```sh
+python3 cell_window.py
+python3 -m unittest -v test_window
+python3 export_cells.py
+```
+
+Open the generated cell-ranking.html. It holds native rankings for two tenants, three windows and two scores. Its placement diagram is illustrative. No cluster is contacted.
+
+The [Python example](cell_window.py) follows the [engine walkthrough](../docs/WINDOW_REDUCE_WORKED_EXAMPLE.md). For user 42 on channel 3 of kind 2, each item has two summed lanes, impressions and clicks. The service, tenant, user, channel and kind form a single logical key. Both writes for item 2 use the exact same millisecond, so the engine merges 60 + 40 impressions and 50 + 30 clicks. Appends made through the library are additive and do not deduplicate retries; the platform's ranking service does, by `request_id`.
+
+- At 25 seconds only item 3 remains.
+- At 60 seconds the engine integer ratio ranks item 1 first. Fractional ratios truncate to zero and tie by member ID. Wilson rewards the larger sample and ranks item 2 first.
+- At 900 seconds another 1,000 impressions without a click enter item 1's denominator.
+
+### From local to distributed
+
+The working path uses a single owner and shard 1. In a cluster, route the entire key through the proxy and current metadata, write through its Raft leader and read a single authoritative ranking. Never sum replicas. Add shard capacity for more independent keys. Splitting a single hot key needs a separate aggregation design that merges counters before ranking, since combining top-K scores can lose candidates.
+
+## Ownership
+
+- This directory owns Studio, the service definition, the runtime, the future deployment controller and service examples.
+- TemporalStore owns consensus, shard placement, replication, shared storage and the core KV APIs.
+- Keep platform-specific code here. The runtime Cargo manifest is the only path dependency on the parent engine. Replace it with a versioned dependency before extraction.
+
+See the [implementation and extraction plan](docs/architecture.md).
+
+## Rust server
+
+`server/` is a Rust port of the gateway, links, metrics and management API, with the engine in the same process. It serves the same console and HTTP API. From the repository root:
+
+```bash
+cargo run --release -p tsstudio-server -- serve --template inventory
+```
+
+The HTTP tests run against it when `TSSTUDIO_SERVER` names the built binary; `test_graph_deploy` runs only then. The MCP server and command line are still Python; they talk to either server over HTTP.

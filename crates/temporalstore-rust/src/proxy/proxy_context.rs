@@ -413,9 +413,34 @@ impl ProxyService {
         )
     }
 
+    /// Connect floor (ms) for forwarding a `/context/*` request, applied over
+    /// `ProxyOptions::connect_timeout_ms`.
+    ///
+    /// Five times the shipped default, and written as a bare `.max(1_000)` with no comment saying
+    /// what made 200 ms insufficient here, so the reason is not recoverable from the tree. What can
+    /// be said is that the tree asserts both: either this floor is unnecessary, or the default it
+    /// overrides is too tight for a data-node hop. `default_backend_connect_timeout_ms` carries the
+    /// other half of that.
+    ///
+    /// The neighbouring IO budget diverges for a RECORDED reason -- extraction and embedding run
+    /// inline on the data node, so `context_io_timeout_ms` is 30,000. That reason is about response
+    /// time and does not explain a CONNECT floor, so it cannot be borrowed for this one.
+    const CONTEXT_CONNECT_FLOOR_MS: u64 = 1_000;
+
+    /// The connect budget a `/context/*` forward actually travels with.
+    ///
+    /// Separated from `context_http_options` so the floor can be exercised without standing up a
+    /// `ProxyService`. The test named for this invariant in `proxy.rs`,
+    /// `the_context_path_floors_the_connect_timeout_well_above_the_default`, asserts the IO
+    /// timeouts instead -- its body compares `context_io_timeout_ms` against `io_timeout_ms` -- so
+    /// nothing covered the connect floor its name describes.
+    fn context_connect_timeout_ms(configured_ms: u64) -> u64 {
+        configured_ms.max(Self::CONTEXT_CONNECT_FLOOR_MS)
+    }
+
     fn context_http_options(&self) -> HttpRequestOptions {
         self.with_options(|options| HttpRequestOptions {
-            connect_timeout_ms: options.connect_timeout_ms.max(1_000),
+            connect_timeout_ms: Self::context_connect_timeout_ms(options.connect_timeout_ms),
             io_timeout_ms: options.context_io_timeout_ms,
             max_retries: options.max_retries,
         })
@@ -1186,5 +1211,35 @@ mod ingest_key_tests {
         let mut wide = String::new();
         push_fixed_width(&mut wide, u64::MAX, 3);
         assert_eq!(wide, u64::MAX.to_string(), "a wide value must keep every digit");
+    }
+}
+
+#[cfg(test)]
+mod context_connect_floor_tests {
+    use super::*;
+
+    #[test]
+    fn the_context_connect_budget_is_floored_above_the_shipped_default() {
+        let shipped = crate::proxy::ProxyOptions::default();
+        let floored = ProxyService::context_connect_timeout_ms(shipped.connect_timeout_ms);
+        assert!(
+            floored > shipped.connect_timeout_ms,
+            "the context path is supposed to raise the connect budget: shipped {}, floored {}",
+            shipped.connect_timeout_ms,
+            floored
+        );
+        assert_eq!(
+            floored,
+            ProxyService::CONTEXT_CONNECT_FLOOR_MS,
+            "a shipped default below the floor must come up to exactly the floor"
+        );
+    }
+
+    #[test]
+    fn a_configured_value_above_the_floor_is_left_alone() {
+        // The floor raises; it does not clamp. An operator asking for a longer connect budget on a
+        // slow link has to keep it.
+        let generous = ProxyService::CONTEXT_CONNECT_FLOOR_MS * 4;
+        assert_eq!(ProxyService::context_connect_timeout_ms(generous), generous);
     }
 }

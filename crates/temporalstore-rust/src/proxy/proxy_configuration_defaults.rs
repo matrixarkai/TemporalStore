@@ -43,6 +43,46 @@ pub(super) fn default_context_io_timeout_ms() -> u64 {
     30_000
 }
 
+/// Connect budget (ms) for a backend data-node hop, and for control-plane calls to the
+/// metaserver, which share it (`ProxyOptions::control_http_options`).
+///
+/// WHERE THIS CAME FROM, since it was a bare literal in `Default` until now and read as unchosen:
+/// `heartbeat_timeout_ms` describes it, in the doc explaining why IT departs from it -- the command
+/// timeouts are "sized for a data-path hop". That is the whole of the recorded reasoning, and it was
+/// attached to the field that differs rather than to the fields it describes.
+///
+/// WHAT IT ASSUMES, unverified: that a data node accepts a connection well inside 200 ms at the
+/// shapes this proxy targets. Nobody has measured proxy-to-data-node connect latency against it.
+///
+/// AND IT IS CONTRADICTED on the one path where someone looked. `proxy_context.rs` floors this
+/// same value at `.max(1_000)` for context forwarding -- five times this default -- with no comment
+/// saying what made 200 insufficient there. Either the floor is unnecessary or this default is too
+/// tight; the tree currently asserts both. Raising it is a tuning decision with a real cost (an
+/// unreachable data node would take up to the new value to be declared unreachable, delaying route
+/// refresh by that much), so it is not made here.
+pub(super) fn default_backend_connect_timeout_ms() -> u64 {
+    200
+}
+
+/// Read budget (ms) for a backend data-node request, for proxy-mediated table operations.
+///
+/// Same provenance as the connect budget above: "sized for a data-path hop", recorded only in
+/// `heartbeat_timeout_ms`'s explanation of why a control-plane call must not use it.
+///
+/// WHAT IT BUYS AN OPERATOR, so the number can be reasoned about: with `max_read_retries` 1,
+/// `max_write_retries` 0 and `retry_backoff_ms` 2, a read gets two attempts and a write one, so the
+/// proxy gives up on a data node after about 402 ms for a read and 200 ms for a write. Note that
+/// those retry counts come from the metaserver's table serving options, NOT from `ProxyOptions`,
+/// which exposes only the transport-level `max_retries`.
+///
+/// WHAT IT ASSUMES, unverified: that a data node's p99 for a table operation is well under 200 ms.
+/// The proxy's own tests all override this upward, to 3,000 or 30,000 -- but a test picks a value
+/// that will not flake under a loaded CI runner, which is not evidence about production. Settling
+/// it needs the backend latency distribution under load, which nobody has recorded.
+pub(super) fn default_backend_io_timeout_ms() -> u64 {
+    200
+}
+
 pub(super) fn default_topology_check_interval_ms() -> u64 {
     50
 }

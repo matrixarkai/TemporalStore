@@ -702,11 +702,11 @@ impl TemporalEngine {
     /// which reads as "no on-disk state", the harmless order. The reverse leaves an index with no
     /// stamp, which is refused.
     ///
-    /// REFUSES A SHARD THAT STILL HOLDS AN INDEX LOG, and changes nothing when it does. A load folds
+    /// REFUSES A SHARD THAT STILL HOLDS REPLAY STATE, and changes nothing when it does. A load folds
     /// every bucket record in the log that is stamped above the base's anchor and starts its replay
     /// at the log's recorded frontier, so a base installed over a log that belongs to an earlier life
     /// of the shard is overlaid with that life's records and replays from the wrong place. The
-    /// install is for a shard with no index log; the check runs before the stamp or the base is
+    /// install permits only physical staging records; the check runs before the stamp or the base is
     /// written.
     pub fn install_index_bytes(
         &self,
@@ -738,23 +738,21 @@ impl TemporalEngine {
         })
     }
 
-    /// Asked the way a load asks whether a shard is a fresh source: the index log's last sequence is
-    /// zero. Every install entry point asks it before it writes or appends anything.
+    /// Staging physical files may have used this same log before base installation.
     pub(crate) fn refuse_an_install_over_an_index_log(&self, shard_id: ShardId) -> Result<(), std::io::Error> {
         #[cfg(test)]
         if INSTALL_SKIPS_THE_INDEX_LOG_CHECK_FOR_PLANT.with(std::cell::Cell::get) {
             return Ok(());
         }
         let last_record = self.index_log_store.stats(shard_id).last_sequence;
-        if last_record != 0 {
+        if last_record != 0 && !self.index_log_store.only_physical_staging(shard_id, last_record)
+            .map_err(std::io::Error::other)? {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
                 format!(
                     "shard {shard_id} still holds an index log (its last record is number {last_record}) in {logs}; \
                      a load folds every record of a leftover log over an installed base, so a log left by an \
-                     earlier life of the shard would overwrite what is installed. Stop the node, remove the \
-                     files named shard-{shard_id}.indexlog.* and shard-{shard_id}.indexmark from {logs}, \
-                     and install again",
+                     earlier life of the shard would overwrite what is installed. Use a fresh destination with matching block and index roots",
                     logs = self.index_dir.join("indexlogs").display(),
                 ),
             ));
@@ -1342,6 +1340,13 @@ impl TemporalEngine {
                 );
                 owner_mismatch_block_refs = ownership.mismatches;
                 missing_owner_block_refs = ownership.missing_owner_block_refs;
+                // The live entries come from the same bucket-index walk when the map
+                // is populated. With an empty map they come directly from the model maps,
+                // so the layout report still needs its own bucket-index fallback.
+                let indexed_entries = (!shard.bucket_index.bucket_map.is_empty())
+                    .then_some(live_entries.as_slice());
+                feature_block_layout =
+                    storage_feature_block_layout_report(&self.block_store, shard, indexed_entries);
                 // `storage_object_lifecycle_report` is this call with an empty bucket selection and a
                 // routing function it never reaches -- see `storage_object_lifecycle_report_for_buckets`.
                 object_lifecycle = object_lifecycle_report_from_entries(
@@ -1353,7 +1358,6 @@ impl TemporalEngine {
                 );
                 object_lifecycle.owner_mismatch_block_refs = owner_mismatch_block_refs.len() as u64;
                 object_lifecycle.missing_owner_block_refs = missing_owner_block_refs as u64;
-                feature_block_layout = storage_feature_block_layout_report(&self.block_store, shard);
             }
             let block_slab_live_reports = block_slab_live_reports
                 .into_values()
@@ -2338,7 +2342,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
                 // waited for it, not how much of it there was.
                 //
                 // The index log already carries the record shape this wants: a DELTA naming the keys
-                // a write touched, which `fold_index_log_deltas` folds onto the base on load. The
+                // a write touched, which no load folds any more. The
                 // ordinary delete path has written exactly this shape for every `CommonDelete` it
                 // applies; expiry IS a logged delete, so it writes the same one. Each expired key
                 // contributes one key-state blob carrying NO map fields, which the fold reads as "this
@@ -2355,14 +2359,11 @@ fn expiry_scan_budget(limit: usize) -> usize {
                 // (`load_durable_index_with_catalog`), so no reader would use the record. The
                 // deletions reach the index through the next dump, which serializes the buckets
                 // the deletions dirtied, and WAL reclaim already treats those buckets as holding an
-                // unknown claim bounded by the dumped frontier. Under legacy recovery the load DOES
-                // fold deltas, and an ordinary write's anchor is already past these tombstones, so
-                // the record is still written there, under this guard, as before.
+                // unknown claim bounded by the dumped frontier.
                 let whole = self
                     .expiry_index_flush_whole
                     .load(std::sync::atomic::Ordering::Relaxed);
                 let writes_index_record = whole
-                    || !super::wal_single_barrier()
                     || self.expiry_index_delta_forced.load(std::sync::atomic::Ordering::Relaxed);
                 pending_index_flush = shard.checkpoint_wal_sequence().filter(|_| writes_index_record).map(|_| {
                     if whole {
@@ -2466,7 +2467,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
                 // ordinary write path's delta uses. Deferring it is sound here for the reason
                 // stated at the call site: the WAL tombstones are already appended, so a lost
                 // delta tail leaves the anchor behind them and replay re-derives the deletions.
-                let durable = !super::raft_applying() && !super::wal_single_barrier();
+                let durable = false;
                 // A deletion delta replaces each covered key with the captured state.
                 // Expiry while replaying may have no logged deletion to bind.
                 if let Some(cut) = delta.applied_wal_sequence.filter(|_| !replaying_wal()) {
@@ -3484,8 +3485,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
                 CompactionIndexRefresh::Complete,
             );
             // Durability barrier BEFORE publishing the base index that names the relocated blocks.
-            // Under deferred-fsync modes (bulk / block_wal_single_barrier -> append.rs
-            // defer_data_sync) compaction relocates blocks fsync-deferred, so the moved
+            // The block store defers its data fsync (block_store_append.rs), so compaction relocates blocks fsync-deferred, so the moved
             // bytes may still be in the page cache. Persisting a base index that references them
             // and crashing before the next barrier would leave dangling references at an un-synced
             // slab (compaction does not advance applied_wal_sequence, so WAL replay does not

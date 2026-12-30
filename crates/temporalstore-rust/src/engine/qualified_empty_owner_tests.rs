@@ -27,6 +27,12 @@ fn open(root: &Path) -> TemporalEngine {
     engine
 }
 
+pub(super) fn assert_completing_report(manifest: &BucketDumpManifest) {
+    assert!(manifest.index_bytes.is_empty(), "ordinary Dump must not encode a full image");
+    assert!(!manifest.dump_generation_id.is_empty());
+    assert_eq!(bucket_dump_manifest_checksum(manifest).unwrap(), manifest.checksum);
+}
+
 fn actual_index_receipt(engine: &TemporalEngine, _key: &str, before: u64, wal: u64) -> u64 {
     let sequence = engine.index_log_store.stats(1).last_sequence;
     assert!(sequence > before);
@@ -34,7 +40,7 @@ fn actual_index_receipt(engine: &TemporalEngine, _key: &str, before: u64, wal: u
     let receipt = records.iter().find(|record| record.sequence == sequence)
         .expect("the stats coordinate must name an actual emitted IndexLog record");
     assert_eq!(receipt.applied_wal_sequence, Some(wal));
-    // A default-mode write's record carries no items (`command_index_record_is_foldable`); the
+    // A default-mode write's record carries no items (the empty per-write record); the
     // receipt's anchor is what names the write.
     sequence
 }
@@ -73,7 +79,7 @@ fn seed(root: &Path) -> (TemporalEngine, u32, String) {
     let prime = engine.create_bucket_dump_manifest_and_clear(
         1, vec![engine.routing_bucket_for_key(1, "qualified-predecessor")], true,
     ).unwrap();
-    engine.validate_bucket_dump_manifest(&prime).unwrap();
+    assert!(prime.index_bytes.is_empty(), "a completing dump returns a local report");
     assert!(prime.wal_sequence > 0 && prime.index_log_sequence > 0);
     assert_eq!(prime.index_log_sequence, predecessor_index);
     let bucket = engine.routing_bucket_for_key(1, DEAD);
@@ -160,16 +166,21 @@ fn real_expiry_equal_anchor_base_reopens_without_retired_owner_or_lost_survivor(
     let base = decode_index_bytes(&base_bytes).unwrap();
     assert_eq!(base.source_owner_range, Some((0, u32::MAX)));
     assert!(base.bucket_index.bucket_map.contains_key(&bucket));
+    let captured_survivor = survivor.clone();
+    OBSERVE_NORMALIZED_DUMP_CAPTURE.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |normalized| {
+            assert!(!normalized.bucket_index.bucket_map.contains_key(&bucket));
+            assert!(normalized.strings().contains_key(captured_survivor.as_str()));
+        }));
+    });
     let manifest = engine.create_bucket_dump_manifest_and_clear(1, vec![bucket], true).unwrap();
+    assert!(OBSERVE_NORMALIZED_DUMP_CAPTURE.with(|slot| slot.borrow().is_none()));
     assert_eq!(manifest.wal_sequence, anchor, "must exercise equal-anchor recovery, not a newer image");
     assert_eq!(manifest.bucket_ids, vec![bucket], "empty selected coverage must not expand to ALL");
     assert_eq!(manifest.live_block_refs, 0);
     assert_eq!(manifest.bucket_summaries.len(), 1);
     assert_eq!(manifest.bucket_summaries[0].object_count, 0);
-    engine.validate_bucket_dump_manifest(&manifest).unwrap();
-    let normalized = decode_index_bytes(&manifest.index_bytes).unwrap();
-    assert!(!normalized.bucket_index.bucket_map.contains_key(&bucket));
-    assert!(normalized.strings().contains_key(survivor.as_str()));
+    assert!(manifest.index_bytes.is_empty(), "the local report carries no installable image");
     absent_owner(&engine, bucket);
     assert_eq!(fs::read(engine.index_path(1)).unwrap(), base_bytes,
         "cleanup must not be hidden by another base-image write");
@@ -228,14 +239,18 @@ fn chosen_prefix_cleanup_does_not_clear_a_readded_wal_suffix_owner() {
     let published = cycle.lifecycle_report.as_ref().and_then(|stage| stage.dump_manifest.as_ref())
         .expect("replayed pending work must publish actual durable coverage");
     assert_eq!(published.wal_sequence, tail);
-    reopened.validate_bucket_dump_manifest(published).unwrap();
-    let persisted = reopened.list_bucket_dump_manifests(1).into_iter()
-        .find(|manifest| manifest.manifest_id == published.manifest_id)
-        .expect("the actual published checkpoint must be readable from durable metadata");
-    assert_eq!(persisted.checksum, published.checksum);
-    assert_eq!(persisted.index_sha256, published.index_sha256);
-    assert_eq!(decode_index_bytes(installable_image(&persisted).unwrap()).unwrap().applied_wal_sequence, Some(tail));
-    let reclaimed = cycle.wal_reclaim_report.as_ref().expect("normal cycle must report reclaim");
+    assert!(published.index_bytes.is_empty(), "the local report carries no installable image");
+    let mut recorded_suffix = false;
+    reopened.index_log_store.for_each_bucket_dump_record(1, |record| {
+        if record.routing_bucket == bucket && record.dumped_wal_sequence == tail {
+            recorded_suffix |= record.key_states.iter().any(|state| state["key"].as_str() == Some(DEAD));
+        }
+    }).unwrap();
+    assert!(recorded_suffix, "durable bucket coverage must include the replayed suffix");
+    // Local dumps publish bucket records. Exercise the reclaim planner directly
+    // after checking those records rather than using the page collector's gate.
+    let plan = reopened.storage_wal_reclaim_plan(1, [], []);
+    let reclaimed = reopened.apply_storage_wal_reclaim(plan);
     assert!(reclaimed.applied, "a refusal is not a passing reclaim control: {reclaimed:?}");
     assert!(reclaimed.wal_records_removed > 0 || reclaimed.wal_segments_dropped > 0,
         "the physical synchronous prefix provides genuinely superseded WAL work: {reclaimed:?}");
@@ -294,7 +309,7 @@ fn post_rename_publication_failure_preserves_exact_live_authority_for_retry() {
     assert_eq!(authority(&engine, bucket), before);
     exact(&engine, &survivor, Some(b"survivor"));
     let retried = engine.create_bucket_dump_manifest_and_clear(1, vec![bucket], true).unwrap();
-    engine.validate_bucket_dump_manifest(&retried).unwrap();
+    assert!(retried.index_bytes.is_empty(), "the retry returns a local dump report");
     absent_owner(&engine, bucket);
 }
 
@@ -348,9 +363,9 @@ fn legacy32_header_cannot_mint_authority_from_an_added_payload_field() {
     let image = engine.capture_shard_checkpoint(1).unwrap().0;
     let mut bytes = serialize_index(&image);
     let offset = INDEX_CONTAINER_MAGIC.len() + 1;
-    // Deliberately forged extra-field negative control, NOT the original-v32 migration proof.
+    // The control carries real source authority under the current header.
+    assert_eq!(decode_index_bytes(&bytes).unwrap().source_owner_range, Some((0, u32::MAX)));
     bytes[offset..offset + 4].copy_from_slice(&32_u32.to_be_bytes());
-    let decoded = decode_index_bytes(&bytes).unwrap();
-    assert_eq!(decoded.source_owner_range, None);
-    assert_eq!(decoded.index_format_version, SHARD_INDEX_FORMAT_VERSION);
+    let error = decode_index_bytes(&bytes).expect_err("a forged legacy header must refuse the current wire payload");
+    assert!(error.to_string().contains("struct version 32"), "{error}");
 }

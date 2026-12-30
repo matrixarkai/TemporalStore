@@ -211,6 +211,12 @@ pub(crate) fn encode_wal_line(
 
 #[path = "wal/packed_frames.rs"]
 mod packed_frames;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[path = "wal/early_writeback.rs"]
+mod early_writeback;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[path = "wal/tail_prefetch.rs"]
+mod tail_prefetch;
 mod point_readers;
 #[path = "wal/point_reads.rs"]
 mod point_reads;
@@ -356,6 +362,13 @@ fn decode_wal_payload<T>(
     } else {
         line
     };
+    decode_logical_wal_payload(line, decode)
+}
+
+fn decode_logical_wal_payload<T>(
+    line: &[u8],
+    decode: impl FnOnce(&[u8]) -> Result<T, String>,
+) -> Result<T, WriteAheadLogError> {
     let payload = crate::log_framing::decode_line(line)?;
     // Which protobuf shape a payload is in is a property of the payload, never of configuration: a
     // log written across a flag change still reads end to end. A payload that names none of them is
@@ -5026,8 +5039,8 @@ impl LocalWriteAheadLogStore {
                     file.seek(SeekFrom::Start(physical)).map_err(&read_error)?;
                     #[cfg(test)]
                     let file = FramePayloadReadCounter { file, position: physical };
-                    // Keep one block buffer for this captured file. Adjacent records
-                    // reuse it; a gap discards prefetched bytes and seeks directly.
+                    // Reuse bytes already prefetched from this captured extent. A gap
+                    // beyond the buffer still seeks directly without scanning its bytes.
                     let mut reader = BufReader::with_capacity(WAL_BLOCK_BYTES as usize,
                         std::io::Read::take(file, holds - (log_id - base)));
                     loop {
@@ -5064,6 +5077,13 @@ impl LocalWriteAheadLogStore {
                         }
                         if next != record_end {
                             let buffered = reader.buffer().len();
+                            if let Some(gap) = next.checked_sub(record_end)
+                                .and_then(|gap| usize::try_from(gap).ok())
+                                .filter(|&gap| gap <= buffered)
+                            {
+                                reader.consume(gap);
+                                continue;
+                            }
                             reader.consume(buffered);
                             let bounded = reader.get_mut();
                             bounded.get_mut().seek(SeekFrom::Start(header + (next - base)))
@@ -5987,9 +6007,10 @@ impl LocalWriteAheadLogStore {
             inner.root.clone()
         };
         let pieces = wal_segments(&root, shard_id);
+        let mut scratch = Vec::new();
         let firsts = pieces
             .iter()
-            .map(|piece| first_wal_sequence_in(&piece.path).ok().flatten())
+            .map(|piece| first_wal_sequence_in_reusing(&piece.path, &mut scratch).ok().flatten())
             .collect::<Vec<_>>();
         let mut sealed = Vec::new();
         for (index, piece) in pieces.iter().enumerate() {
@@ -6013,6 +6034,46 @@ impl LocalWriteAheadLogStore {
             sealed.push(SealedWalPiece { base, first_sequence, last_sequence, bytes: metadata.len() });
         }
         sealed
+    }
+
+    /// Find the sealed piece that contains a sequence without reading later pieces.
+    pub(crate) fn sealed_wal_piece_containing(
+        &self,
+        shard_id: ShardId,
+        sequence: u64,
+    ) -> Option<SealedWalPiece> {
+        let root = {
+            let writer = self.shard_writer(shard_id);
+            let inner = writer.lock_inner_raw();
+            inner.root.clone()
+        };
+        let mut scratch = Vec::new();
+        let mut pieces = wal_segments(&root, shard_id)
+            .into_iter()
+            .map(|piece| {
+                let first = first_wal_sequence_in_reusing(&piece.path, &mut scratch).ok().flatten();
+                (piece, first)
+            })
+            .peekable();
+        while let Some((piece, first)) = pieces.next() {
+            let Some(base) = piece.starts_at else { break };
+            let Some(first_sequence) = first else { continue };
+            if first_sequence > sequence {
+                break;
+            }
+            let last_sequence = match pieces.peek().and_then(|(_, first)| *first) {
+                Some(next) if next > first_sequence => next - 1,
+                _ => match last_wal_sequence_in(&piece.path) {
+                    Ok((last, _)) if last >= first_sequence => last,
+                    _ => continue,
+                },
+            };
+            if sequence <= last_sequence {
+                let bytes = crate::served_storage::metadata(&piece.path).ok()?.len();
+                return Some(SealedWalPiece { base, first_sequence, last_sequence, bytes });
+            }
+        }
+        None
     }
 
     /// Every sealed piece of a shard's log, oldest first, with how many live values are still
@@ -7905,10 +7966,6 @@ pub fn adaptive_group_commit_hold() -> std::time::Duration {
 
 /// The redundant per-append WAL parent-dir fsync is always skipped -- it is safe once the file
 /// exists, and group commit is unconditional.
-///
-/// This read `!TS_WAL_LEGACY_RECOVERY || group_commit_enabled()`. With group commit always on the
-/// disjunction was already always true, so the legacy-recovery hatch had no effect here even
-/// before the gate was removed.
 fn wal_relaxed_dir_sync() -> bool {
     true
 }
@@ -8652,22 +8709,45 @@ fn append_record_locked_observed_on(
     let mut bytes = std::mem::take(&mut inner.encode_scratch);
     #[cfg(test)]
     shard_writer_phase("encode", record.shard_id);
+    let binary = crate::log_framing::binary_frame_enabled();
+    let borrowed = if cfg!(target_os = "linux") && binary && !sync && observation.is_none()
+        && !crate::served_storage::is_served(path.as_path())
+    {
+        crate::wal_proto::borrow_raw_binary_frame(record)
+            .map_err(|err| WriteAheadLogError::Corruption(format!("engine wal record encode failed: {err}")))?
+    } else {
+        None
+    };
     // Binary frames can reuse their output even when compression determines the final length.
     // Line frames still require escaped payload bytes and retain their existing encoder.
-    if crate::log_framing::binary_frame_enabled() {
-        if let Err(err) = crate::wal_proto::encode_binary_frame_into(record, &mut bytes) {
-            recycle_encode_scratch(inner, bytes);
-            return Err(WriteAheadLogError::Corruption(format!(
-                "engine wal record encode failed: {err}"
-            )));
+    let mut frame_start = 0;
+    let mut packed_values = false;
+    if borrowed.is_none() {
+        if binary {
+            static STREAM_LARGE_RECORDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let stream_large_records = !sync && observation.is_none() && *STREAM_LARGE_RECORDS
+                .get_or_init(|| crate::env_flag::env_bool("TS_WAL_STREAM_LARGE_RECORDS", false));
+            let frame = match crate::wal_proto::encode_binary_frame_with_streaming(
+                record, &mut bytes, stream_large_records,
+            ) {
+                Ok(frame) => frame,
+                Err(err) => {
+                    recycle_encode_scratch(inner, bytes);
+                    return Err(WriteAheadLogError::Corruption(format!("engine wal record encode failed: {err}")));
+                }
+            };
+            frame_start = frame.start;
+            packed_values = frame.packed_values;
+        } else {
+            let payload = encode_wal_payload(record)?;
+            crate::log_framing::encode_record_into(&payload, &mut bytes);
         }
-    } else {
-        let payload = encode_wal_payload(record)?;
-        crate::log_framing::encode_record_into(&payload, &mut bytes);
     }
+    let logical_len = borrowed.as_ref().map_or(bytes.len() - frame_start, |frame| frame.len());
     // Binary frames can span footer slots. Only a short remainder that cannot hold the
     // packed header is padded; delimited and already occupied layouts retain their old path.
     let mut close_block_and_advance: Option<(u64, Vec<u8>)> = None;
+    let mut pack_header_len = None;
     if shard_uses_blocks(inner, record.shard_id, &path)? {
         let (_, header_len) = cached_wal_base(inner, record.shard_id)?;
         if offset >= header_len {
@@ -8684,11 +8764,12 @@ fn append_record_locked_observed_on(
             // When the slot is already occupied the block simply does not get a footer. Readers
             // fall back to walking it, which is correct and only unoptimised.
             let slot_is_free = relative <= data_end;
-            if relative + bytes.len() as u64 > data_end && slot_is_free {
-                let packable = bytes.first() == Some(&crate::log_framing::FRAME_MAGIC_V3)
-                    && u32::try_from(bytes.len()).is_ok();
+            if relative + logical_len as u64 > data_end && slot_is_free {
+                let packable = (borrowed.is_some()
+                    || bytes.get(frame_start) == Some(&crate::log_framing::FRAME_MAGIC_V3))
+                    && u32::try_from(logical_len).is_ok();
                 if packable && data_end - relative > packed_frames::HEADER_BYTES as u64 {
-                    bytes = packed_frames::pack(&bytes, offset, header_len, record.sequence);
+                    pack_header_len = Some(header_len);
                 } else {
                     // Close after the last complete record before moving past a short tail.
                     let (last_offset, last_sequence) = inner
@@ -8705,8 +8786,8 @@ fn append_record_locked_observed_on(
                     );
                     close_block_and_advance = Some((header_len + block_footer_at(index), slot));
                     offset = header_len + (index + 1) * WAL_BLOCK_BYTES;
-                    if packable && bytes.len() as u64 > WAL_BLOCK_BYTES - WAL_BLOCK_FOOTER_BYTES {
-                        bytes = packed_frames::pack(&bytes, offset, header_len, record.sequence);
+                    if packable && logical_len as u64 > WAL_BLOCK_BYTES - WAL_BLOCK_FOOTER_BYTES {
+                        pack_header_len = Some(header_len);
                     }
                 }
             }
@@ -8740,9 +8821,51 @@ fn append_record_locked_observed_on(
             &mut opened
         }
     };
+    let vectored = pack_header_len
+        .map(|header_len| packed_frames::WriteLayout::new(offset, header_len, logical_len))
+        .filter(|layout| {
+            !sync && observation.is_none() && layout.supports_vectored(packed_values)
+                && file.local_file_mut().is_some()
+        });
+    let size = if let Some(layout) = vectored {
+        layout.physical_len() as u64
+    } else {
+        if let Some(frame) = borrowed.as_ref() {
+            bytes.clear();
+            bytes.reserve(logical_len);
+            for part in frame.parts() {
+                bytes.extend_from_slice(part);
+            }
+        }
+        if let Some(header_len) = pack_header_len {
+            if frame_start > 0 {
+                bytes.copy_within(frame_start.., 0);
+                bytes.truncate(logical_len);
+                frame_start = 0;
+            }
+            packed_frames::pack_in_place(&mut bytes, offset, header_len, record.sequence);
+        }
+        (bytes.len() - frame_start) as u64
+    };
+    let write_frame = |file: &mut StorageFile| match vectored {
+        Some(layout) => {
+            let local = file.local_file_mut().expect("vectored writes use a local WAL");
+            if let Some(frame) = borrowed.as_ref() {
+                layout.write_parts(local, frame.parts(), record.sequence)?;
+                crate::durability_metrics::record_scan("wal_borrowed_frame_write", 1);
+            } else {
+                layout.write_vectored(local, &bytes[frame_start..], record.sequence)?;
+                if frame_start > 0 {
+                    crate::durability_metrics::record_scan("wal_stream_headroom_write", 1);
+                }
+            }
+            Ok(())
+        }
+        None => file.write_all(&bytes[frame_start..]),
+    };
     let mut original_proof = None;
     if prealloc {
-        let needed = offset.saturating_add(bytes.len() as u64);
+        let needed = offset.saturating_add(size);
         // The batch carries the length it already knows. Nothing else can change it while the
         // append lock and the `inner` lock are both held, and the batch updates its copy below
         // whenever it grows the file -- so asking the filesystem again would be a syscall to
@@ -8783,7 +8906,11 @@ fn append_record_locked_observed_on(
             file.write_all(slot)?;
         }
         file.seek(SeekFrom::Start(offset))?;
-        file.write_all(&bytes)?;
+        write_frame(file)?;
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        if !sync && observation.is_none() && size >= 4 * 1024 * 1024 && file.local_file_mut().is_some() {
+            tail_prefetch::schedule(&path, needed, physical);
+        }
     } else {
         if let Some((at, slot)) = close_block_and_advance.as_ref() {
             // The remaining data bytes must exist even on append-only storage.
@@ -8793,9 +8920,15 @@ fn append_record_locked_observed_on(
         }
         if observation.is_some() {
             original_proof = file.write_all_at_with_proof(&bytes, offset)?;
-            file.seek(SeekFrom::Start(offset + bytes.len() as u64))?;
+            file.seek(SeekFrom::Start(offset + size))?;
         } else {
-            file.write_all(&bytes)?;
+            write_frame(file)?;
+        }
+    }
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    if !sync && observation.is_none() && size >= 8 * 1024 * 1024 {
+        if let Some(local) = file.local_file_mut() {
+            early_writeback::schedule(local, offset, offset + size);
         }
     }
     if inner
@@ -8835,7 +8968,7 @@ fn append_record_locked_observed_on(
     // preallocation the file's length is the reservation, not the records, so the record end is
     // where this write stopped.
     let persistent_bytes = if prealloc {
-        offset.saturating_add(bytes.len() as u64)
+        offset.saturating_add(size)
     } else {
         file.metadata()?.len()
     };
@@ -8845,7 +8978,7 @@ fn append_record_locked_observed_on(
         .verified_len_by_shard
         .insert(record.shard_id, persistent_bytes);
     inner.stats.writes += 1;
-    inner.stats.bytes_written += bytes.len() as u64;
+    inner.stats.bytes_written += size;
     inner.stats.persistent_bytes = persistent_bytes;
     if sync {
         // EVERY path that makes a record durable records it per shard, not just flush() and the
@@ -8858,7 +8991,6 @@ fn append_record_locked_observed_on(
             .or_default();
         *durable_sequence = (*durable_sequence).max(record.sequence);
     }
-    let size = bytes.len() as u64;
     if let Some(observation) = observation {
         *observation = original_proof;
     }
@@ -9367,6 +9499,13 @@ fn skip_block_footer_if_due<R: std::io::BufRead + std::io::Seek>(
 /// None on anything unusual -- no header, no first record, a head that will not decode -- because
 /// every caller treats None as "cannot tell, go and look properly". It must never guess.
 fn first_wal_sequence_in(path: &Path) -> Result<Option<u64>, WriteAheadLogError> {
+    first_wal_sequence_in_reusing(path, &mut Vec::new())
+}
+
+fn first_wal_sequence_in_reusing(
+    path: &Path,
+    scratch: &mut Vec<u8>,
+) -> Result<Option<u64>, WriteAheadLogError> {
     if !crate::served_storage::exists(path) {
         return Ok(None);
     }
@@ -9383,13 +9522,24 @@ fn first_wal_sequence_in(path: &Path) -> Result<Option<u64>, WriteAheadLogError>
     if record_end >= len {
         return Ok(None);
     }
-    let Some(packed_frames::ReadRecord { bytes: raw, .. }) = read_raw_record(&mut reader)? else {
+    // Only the logical record is needed here. Validate continuation slots while
+    // reading instead of retaining a physical frame and unpacking it a second time.
+    let spare = std::mem::take(scratch);
+    let Some(packed_frames::ReadRecord { bytes: mut raw, .. }) =
+        packed_frames::unpack_reusing(&mut reader, spare)?
+    else {
         return Ok(None);
     };
-    if raw.is_empty() || raw.iter().all(|byte| byte.is_ascii_whitespace()) {
-        return Ok(None);
+    let sequence = if raw.is_empty() || raw.iter().all(|byte| byte.is_ascii_whitespace()) {
+        None
+    } else {
+        decode_logical_wal_payload(&raw, crate::wal_proto::decode_sequence).ok()
+    };
+    if raw.capacity() <= packed_frames::MAX_REUSABLE_RECORD_BYTES {
+        raw.clear();
+        *scratch = raw;
     }
-    Ok(decode_wal_sequence(&raw).ok())
+    Ok(sequence)
 }
 
 fn last_wal_sequence_forward(path: &Path) -> Result<(u64, u64), WriteAheadLogError> {
@@ -9523,7 +9673,6 @@ fn encode_block_footer(
     last_record_sequence: u64,
     block_crc: u32,
 ) -> Vec<u8> {
-    use prost::Message;
     let footer = crate::storage_descriptor::BlockFooter {
         magic: WAL_BLOCK_FOOTER_MAGIC,
         version: 2,
@@ -9543,8 +9692,13 @@ fn encode_block_footer(
 
 // Version two authenticates continuation metadata and stores a backward distance rather
 // than a file offset, so prefix reclaim can copy a packed record without changing it.
-fn encode_partial_block_footer(index: u64, back: u64, left: u32, sequence: u64) -> Vec<u8> {
-    encode_block_footer_message(&crate::storage_descriptor::BlockFooter {
+fn encode_partial_block_footer(
+    index: u64,
+    back: u64,
+    left: u32,
+    sequence: u64,
+) -> [u8; WAL_BLOCK_FOOTER_BYTES as usize] {
+    encode_block_footer_slot(&crate::storage_descriptor::BlockFooter {
         magic: WAL_BLOCK_FOOTER_MAGIC,
         version: 2,
         timestamp_ms: current_time_ms(),
@@ -9558,27 +9712,29 @@ fn encode_partial_block_footer(index: u64, back: u64, left: u32, sequence: u64) 
 }
 
 fn encode_block_footer_message(footer: &crate::storage_descriptor::BlockFooter) -> Vec<u8> {
+    encode_block_footer_slot(footer).to_vec()
+}
+
+fn encode_block_footer_slot(
+    footer: &crate::storage_descriptor::BlockFooter,
+) -> [u8; WAL_BLOCK_FOOTER_BYTES as usize] {
     use prost::Message;
-    let message = footer.encode_to_vec();
+    let message_len = footer.encoded_len();
+    let mut slot = [0; WAL_BLOCK_FOOTER_BYTES as usize];
+    let checksum_at = slot.len() - 4;
     assert!(
-        message.len() as u64 + 2 + 4 <= WAL_BLOCK_FOOTER_BYTES,
-        "a block footer must fit its slot: {} + 6 > {}",
-        message.len(),
-        WAL_BLOCK_FOOTER_BYTES
+        message_len + 2 <= checksum_at,
+        "a block footer must fit its slot: {message_len} + 6 > {}",
+        slot.len()
     );
-    // The slot says how long the message is, because the slot is a FIXED size and the message is
-    // not. Padding the message out to the slot and handing the whole thing to a decoder does not
-    // work: a trailing zero byte reads as field number 0, which is not a legal field, so every
-    // padded footer fails to decode and reads as absent. That failure is silent and total -- the
-    // footers were being written correctly and nothing could see any of them.
-    let mut slot = Vec::with_capacity(WAL_BLOCK_FOOTER_BYTES as usize);
-    slot.extend_from_slice(&(message.len() as u16).to_le_bytes());
-    slot.extend_from_slice(&message);
-    slot.resize(WAL_BLOCK_FOOTER_BYTES as usize, 0);
+    // The length prefix keeps the zero padding outside the protobuf message.
+    slot[..2].copy_from_slice(&(message_len as u16).to_le_bytes());
+    footer
+        .encode(&mut &mut slot[2..2 + message_len])
+        .expect("the footer's encoded length was checked");
     if footer.version == 2 {
-        let crc = crate::checksum::crc32c(&slot[..slot.len() - 4]);
-        let end = slot.len();
-        slot[end - 4..].copy_from_slice(&crc.to_le_bytes());
+        let crc = crate::checksum::crc32c(&slot[..checksum_at]);
+        slot[checksum_at..].copy_from_slice(&crc.to_le_bytes());
     }
     slot
 }
@@ -16231,13 +16387,13 @@ mod tests {
                 )
                 .unwrap();
             written += 1;
-            let active = write_ahead_log_path(dir.path(), 1);
-            let (_, header_len) = read_wal_base(&active).unwrap();
-            let active_len = active.metadata().map(|meta| meta.len()).unwrap_or(0);
-            if active_len == header_len && written >= 100 {
-                break;
+            if written >= 100 {
+                let writer = store.shard_writer(1);
+                if roll_before_append(&mut writer.lock_inner_raw(), 1).unwrap() {
+                    break;
+                }
             }
-            assert!(written < 5_000, "never caught the log just after a roll");
+            assert!(written < 5_000, "the fixture never filled a WAL piece");
         }
         assert!(
             wal_segment_paths(dir.path(), 1).len() > 1,
@@ -16435,6 +16591,47 @@ mod tests {
                 .unwrap();
             assert_eq!(6, report.sequence);
         });
+    }
+
+    #[test]
+    fn targeted_sealed_wal_lookup_matches_the_inventory_at_segment_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalWriteAheadLogStore::new(dir.path());
+        set_wal_segment_bytes_for_test(Some(4 * 1024));
+        for index in 0..300 {
+            store.append(1, Command::StringSet {
+                key: format!("piece-key-{index}"),
+                value: vec![b'v'; 128],
+            }).unwrap();
+        }
+        set_wal_segment_bytes_for_test(None);
+        store.flush(1).unwrap();
+
+        let (_, before_inventory) = wal_piece_read_counts_on_this_thread();
+        let inventory = store.sealed_wal_pieces(1);
+        let (_, after_inventory) = wal_piece_read_counts_on_this_thread();
+        assert!(inventory.len() >= 2, "the fixture must seal multiple pieces");
+
+        let first = inventory[0].first_sequence;
+        assert!(store.sealed_wal_piece_containing(1, first).is_some());
+        let (_, after_lookup) = wal_piece_read_counts_on_this_thread();
+        let inventory_reads = after_inventory - before_inventory;
+        let lookup_reads = after_lookup - after_inventory;
+        assert!(lookup_reads > 0 && lookup_reads < inventory_reads,
+            "expected fewer reads for the oldest piece: lookup={lookup_reads}, inventory={inventory_reads}");
+        eprintln!("oldest sealed WAL piece: {lookup_reads} reads; full inventory: {inventory_reads} reads");
+        for piece in &inventory {
+            for sequence in [piece.first_sequence, piece.last_sequence] {
+                let found = store.sealed_wal_piece_containing(1, sequence).expect("sealed sequence");
+                assert_eq!(
+                    (found.base, found.first_sequence, found.last_sequence, found.bytes),
+                    (piece.base, piece.first_sequence, piece.last_sequence, piece.bytes),
+                );
+            }
+        }
+        let first_active = inventory.last().unwrap().last_sequence + 1;
+        assert!(store.sealed_wal_piece_containing(1, first_active).is_none());
+        assert!(store.sealed_wal_piece_containing(1, 0).is_none());
     }
 
     #[test]
@@ -18904,9 +19101,11 @@ mod selected_flush_tests {
         set_wal_segment_bytes_for_test(Some(0));
         let flush = store.flush(1).unwrap();
         assert!(flush.synced);
-        assert_eq!(flush.last_sequence, 5);
+        // The roll failed before the fifth command reached the WAL.
+        assert_eq!(flush.last_sequence, 4);
         assert_eq!(flush.persistent_bytes, std::fs::metadata(&flush.path).unwrap().len());
         check_warm_replacement_flush(&store, root.path());
+        assert_eq!(store.append_with_sync(1, command(5), false).unwrap().sequence, 5);
         assert_eq!(store.append_with_sync(1, command(6), false).unwrap().sequence, 6);
         store.flush(1).unwrap();
         drop(store);

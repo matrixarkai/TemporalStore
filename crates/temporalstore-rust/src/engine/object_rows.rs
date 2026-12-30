@@ -111,7 +111,7 @@ impl Iterator for ObjectRowsIntoIter {
                 let (_, owner) = owners.next()?;
                 *current = Some(match owner {
                     FiledStringOwner::One(key, slot) => OwnerRowsIntoIter::One(Some((key, slot)).into_iter()),
-                    FiledStringOwner::Many(rows) => OwnerRowsIntoIter::Many(rows.into_iter()),
+                    FiledStringOwner::Many(rows) => OwnerRowsIntoIter::Many(std::sync::Arc::unwrap_or_clone(rows).into_rows().into_iter()),
                 });
             },
         }
@@ -159,6 +159,23 @@ impl Extend<(ModelKey, ObjectSlot)> for ObjectRows {
 }
 
 impl ObjectRows {
+    pub(super) fn visit_wal_string_slots(
+        &self,
+        mut emit: impl FnMut(&ModelKey, &crate::block_store::ElementEntry),
+    ) -> u64 {
+        match self {
+            Self::Flat(rows) => super::filed_string_rows::visit_wal_string_slots(rows, &mut emit).0,
+            Self::String { rows, .. } => rows.visit_wal_slots(emit),
+        }
+    }
+
+    pub(super) fn has_wal_address(&self) -> bool {
+        match self {
+            Self::Flat(rows) => rows.values().any(super::filed_string_rows::slot_has_wal_address),
+            Self::String { rows, .. } => rows.has_wal_address(),
+        }
+    }
+
     /// Capture named rows without changing their filing or verification state.
     pub(super) fn capture_for_keys<'a>(&self, keys: impl IntoIterator<Item = &'a str>) -> Self {
         match self {
@@ -184,8 +201,9 @@ impl ObjectRows {
                 for key in keys {
                     let routed = block_routing_bucket(key, bounds.0, bounds.1);
                     if captured.get_key_value(key, routed).is_some() { continue; }
-                    if let Some((canonical, slot)) = rows.get_key_value(key, routed) {
-                        captured.insert(canonical.clone(), routed, rows.filed_owner(key, routed), slot.clone());
+                    let filed = rows.filed_owner(key, routed);
+                    if let Some((canonical, slot)) = rows.get_key_value_in_owner(key, filed) {
+                        captured.insert(canonical.clone(), routed, filed, slot.clone());
                         if unverified.contains(key) { pending.insert(canonical.clone()); }
                     }
                 }
@@ -284,6 +302,20 @@ impl ObjectRows {
         if !unverified.is_empty() { return None; }
         Some(rows.capture(filed))
     }
+
+    pub(super) fn get_key_value_with_filed_hint(
+        &self, key: &str, filed: u32,
+    ) -> Option<(&ModelKey, &ObjectSlot)> {
+        if let Self::String { rows, unverified, .. } = self {
+            if unverified.is_empty() {
+                if let Some(row) = rows.get_key_value_in_owner(key, filed) {
+                    return Some(row);
+                }
+            }
+        }
+        self.get_key_value(key)
+    }
+
 
     pub(super) fn get_key_value(&self, key: &str) -> Option<(&ModelKey, &ObjectSlot)> {
         match self {
@@ -541,7 +573,7 @@ mod tests {
         assert!(rows.file_string(&key, filed));
         rows.insert(pending.clone(), slot.clone());
         rows.insert(Arc::from("not-selected"), slot.clone());
-        let original = rmp_serde::to_vec_named(&rows).unwrap();
+        let original = crate::serde_pb::to_vec(&rows).unwrap();
         let captured = rows.capture_for_keys([key.as_ref(), key.as_ref(), "missing"]);
         assert_eq!(captured.len(), 1);
         assert_eq!(captured.selected_strings(routed).unwrap().count(), 0);
@@ -552,7 +584,7 @@ mod tests {
         let captured = rows.capture_for_keys([key.as_ref(), pending.as_ref()]);
         assert_eq!(captured.len(), 2);
         assert!(captured.selected_strings(filed).is_none());
-        assert_eq!(rmp_serde::to_vec_named(&rows).unwrap(), original);
+        assert_eq!(crate::serde_pb::to_vec(&rows).unwrap(), original);
         let ObjectRows::String { unverified, .. } = captured else { panic!("String shape lost") };
         assert_eq!(unverified, BTreeSet::from([pending]));
     }
@@ -571,7 +603,7 @@ mod tests {
         assert_eq!(captured.len(), 1);
         let (canonical, slot) = captured.get_key_value(&key).unwrap();
         assert!(Arc::ptr_eq(canonical, &key));
-        assert_eq!(rmp_serde::to_vec_named(slot).unwrap(), rmp_serde::to_vec_named(rows.get(&key).unwrap()).unwrap());
+        assert_eq!(crate::serde_pb::to_vec(slot).unwrap(), crate::serde_pb::to_vec(rows.get(&key).unwrap()).unwrap());
         assert!(!captured.contains_key("absent"));
         assert!(!captured.contains_key("other"));
         assert!(rows.capture_for_keys(std::iter::empty()).is_empty());
@@ -587,14 +619,14 @@ mod tests {
         let canonical: ModelKey = Arc::from("wide-feature-write");
         for bounds in [(0, 1023), (50, 100), (0, u32::MAX)] {
             let mut rows = ObjectRows::string(bounds);
-            let before = rmp_serde::to_vec_named(&rows).unwrap();
+            let before = crate::serde_pb::to_vec(&rows).unwrap();
             reset_adoption_key_work();
             assert!(!rows.adopt_key(&canonical, &canonical));
             assert_eq!(crate::engine::hashing::routing_bucket_derivations(), (0, 0));
             assert_eq!(crate::engine::hashing::object_id_derivations(), (0, 0));
             assert!(rows.is_empty());
             assert_eq!(rows.len(), 0);
-            assert_eq!(rmp_serde::to_vec_named(&rows).unwrap(), before);
+            assert_eq!(crate::serde_pb::to_vec(&rows).unwrap(), before);
             assert_eq!(rows.selected_strings(bounds.0).unwrap().count(), 0);
         }
     }
@@ -614,7 +646,7 @@ mod tests {
         let logical_size = slot.logical_size();
         rows.insert(held.clone(), slot);
         assert!(rows.file_string(&held, filed));
-        let before = rmp_serde::to_vec_named(&rows).unwrap();
+        let before = crate::serde_pb::to_vec(&rows).unwrap();
 
         reset_adoption_key_work();
         assert!(rows.adopt_key(&held, &canonical));
@@ -630,24 +662,24 @@ mod tests {
             assert_eq!(slot.logical_size(), logical_size);
         }
         assert_eq!(rows.selected_strings(routed).unwrap().count(), 0);
-        assert_eq!(rmp_serde::to_vec_named(&rows).unwrap(), before);
+        assert_eq!(crate::serde_pb::to_vec(&rows).unwrap(), before);
 
         reset_adoption_key_work();
         assert!(!rows.adopt_key(&canonical, &canonical));
         assert_eq!(crate::engine::hashing::routing_bucket_derivations(),
             (1, held.len() as u64));
-        assert_eq!(rmp_serde::to_vec_named(&rows).unwrap(), before);
+        assert_eq!(crate::serde_pb::to_vec(&rows).unwrap(), before);
 
         let absent: ModelKey = Arc::from("absent-string");
         reset_adoption_key_work();
         assert!(!rows.adopt_key(&absent, &absent));
         assert_eq!(crate::engine::hashing::routing_bucket_derivations(),
             (1, absent.len() as u64));
-        assert_eq!(rmp_serde::to_vec_named(&rows).unwrap(), before);
+        assert_eq!(crate::serde_pb::to_vec(&rows).unwrap(), before);
     }
 
     #[test]
-    fn real_feature_batch_preserves_payload_and_the_seven_route_bound() {
+    fn real_feature_batch_preserves_payload_and_the_six_route_bound() {
         use crate::engine::TemporalEngine;
         use crate::types::{Command, CommandResponse, ExecuteRequest, FeaturePoint};
         let dir = tempfile::tempdir().unwrap();
@@ -666,8 +698,8 @@ mod tests {
         let routes = crate::engine::hashing::routing_bucket_derivations();
         let identities = crate::engine::hashing::object_id_derivations();
         assert!(stored.status.ok, "{:?}", stored.status);
-        assert_eq!(routes, (7, 7 * key.len() as u64));
-        assert_eq!(identities, (5, 5 * ("feature".len() + key.len()) as u64));
+        assert_eq!(routes, (6, 6 * key.len() as u64));
+        assert_eq!(identities, (3, 3 * ("feature".len() + key.len()) as u64));
         engine.shards.with_state(1, |shard| assert!(shard.unwrap().strings().is_empty()));
         let read = engine.execute(ExecuteRequest {
             shard_id: 1, command: Command::FeatureQuery {
@@ -702,8 +734,8 @@ mod tests {
         rows.insert(Arc::from("second"), ObjectSlot::default());
         assert!(rows.file_string("first", 7));
         assert!(rows.file_string("second", 11));
-        let bytes = rmp_serde::to_vec_named(&rows).unwrap();
-        let mut reopened: ObjectRows = rmp_serde::from_slice(&bytes).unwrap();
+        let bytes = crate::serde_pb::to_vec(&rows).unwrap();
+        let mut reopened: ObjectRows = crate::serde_pb::from_slice(&bytes).unwrap();
         assert_eq!(reopened.selected_strings(7).unwrap().count(), 1);
         assert_eq!(reopened.selected_strings(11).unwrap().count(), 1);
         reopened.enable_string_owners((50, 100));
@@ -766,8 +798,8 @@ mod tests {
         assert_eq!(shard.string_row(&key).unwrap().logical_size(), Some(92));
         assert_eq!(shard.strings().selected_strings(19).unwrap().count(), 1);
         assert_eq!(shard.strings().selected_strings(7).unwrap().count(), 0);
-        let encoded = rmp_serde::to_vec_named(&shard.bucket_index).unwrap();
-        let decoded: CoreIndex = rmp_serde::from_slice(&encoded).unwrap();
+        let encoded = crate::serde_pb::to_vec(&shard.bucket_index).unwrap();
+        let decoded: CoreIndex = crate::serde_pb::from_slice(&encoded).unwrap();
         let restored = decoded.objects.get(&StoredModelKind::String).unwrap();
         assert_eq!(restored.get(&key).unwrap().logical_size(), Some(92));
         assert_eq!(restored.selected_strings(19).unwrap().count(), 1);

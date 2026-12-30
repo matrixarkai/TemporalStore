@@ -53,6 +53,49 @@ TemporalStore places each model and parallel layout in a table and stores
 each KV chunk as one binary value. The table owns placement, expiry, and
 replication. Workers using the same model and layout reuse a shared table.
 
+Rust callers using the datanode gRPC client can call
+`temporalstore_rust::sdk::upload_cache_rows` with the shard and load version from
+the existing routing metadata. The helper sends one negotiated write RPC per
+shard and supplies missing values on that stream. Values are passed as
+`bytes::Bytes`, so slicing a value into upload fragments shares its buffer.
+
+The Rust gRPC upload path has two independent experimental settings, both off
+by default:
+
+- Set `TS_KV_CACHE_UPLOAD_WHOLE_ROW=1` on the Rust client and each datanode it
+  writes to. The client sends 1 MiB rows as whole Protobuf frames, and the
+  datanode can reuse a decoded buffer after receiving the next row. Other row
+  sizes use 512 KiB fragments.
+- Set `TS_KV_CACHE_UPLOAD_PIPELINE=1` on the datanode to overlap fragment receive
+  and copying for rows of at least 4 MiB. At most two copy workers run per
+  process. When both are busy, the datanode assembles the row inline.
+
+Both settings keep repairs on the original RPC and use the existing placement
+metadata, write path, and WAL settings.
+
+Set `TS_WAL_PREFETCH_TAIL=1` with local WAL preallocation on 64-bit Linux to warm
+reserved pages in the background after async appends of physical frames of at
+least 4 MiB. The flag defaults to off and does not change WAL durability.
+
+Set `TS_WAL_EARLY_WRITEBACK=1` on a dedicated Linux datanode to start
+writeback of completed 32 MiB ranges during large async local WAL appends.
+WAL rollover still syncs the sealed file before publishing its successor.
+
+`TS_WAL_PACKED_BF16_EXPERIMENT=1` enables experimental lossless packing for
+qualifying large async WAL writes with compression and record streaming enabled.
+The writer defaults to off. Upgrade every WAL reader and recovery tool before
+enabling it. Keep those readers deployed while any packed WAL records are retained.
+
+`TS_WAL_PACKED_BF16_FULL_BATCH=1` allows the packed encoder to accept up to
+64 KiB of decoded record headroom above the 16 MiB limit, so a 16 MiB KV payload
+can still be packed after adding its WAL metadata. It requires packed BF16
+encoding to be enabled. Upgrade every reader of the same WAL before enabling
+the setting and keep those versions deployed while the larger records are retained.
+
+`TS_WAL_PACKED_BF16_SAMPLED_RESERVE=1` uses the codec's existing samples to
+size the initial compression buffer for packed records of at least 8 MiB.
+It is off by default and preserves the WAL format.
+
 1. Install the SDK and adapter from this checkout with
    `python -m pip install ./integrations/python-sdk ./integrations/feast ./integrations/lmcache`.
 2. Create a namespace and a replicated table for the model layout. Configure
@@ -202,6 +245,12 @@ TS_FEAST_UPSTREAM=127.0.0.1:6566 TS_FEAST_GATEWAY_BIND=127.0.0.1:17103 \
   cargo run --locked --release -p temporalstore-feast-gateway
 ```
 
+For timestamp-heavy online reads, use `feast-temporalstore serve` in the Feast
+repository after installing the TemporalStore Feast integration. It runs
+Feast's standard server with a bounded per-response cache for formatted
+timestamps and faster formatting for cache misses on Feast 0.67.0. The HTTP
+routes, authentication, and JSON schemas follow the installed Feast release.
+
 Call the standard Feast paths at the gateway using the usual Feast schema.
 
 ```sh
@@ -220,9 +269,19 @@ curl http://127.0.0.1:17103/get-online-features \
 
 Use `/openapi.json` on the gateway for the complete endpoint list and schemas
 of the installed Feast version. All enabled routes retain the upstream server's
-authentication, validation, and provider capabilities. For remote access,
+authentication, validation, and provider capabilities. The Feast chat UI uses
+the gateway s `/ws/chat` WebSocket endpoint. For remote access,
 deploy the gateway behind your HTTPS ingress and keep its upstream on the private
-network. The native datanode HTTP and gRPC listeners remain available on their own ports.
+network. The native datanode listens on `127.0.0.1:17002` for HTTP and
+`127.0.0.1:17202` for gRPC by default. If you set `TS_SERVER_BIND_ADDR`
+or `TS_SERVER_ADDR`, also set `TS_SERVER_GRPC_BIND_ADDR` to keep gRPC
+available on a separate address.
+
+Feast HTTP and native Feast gRPC clients can use the same gateway address.
+By default, the gateway forwards HTTP to `127.0.0.1:6566` and gRPC to
+`127.0.0.1:6567`. Start the upstreams with `feast serve --type http --port 6566`
+and `feast serve --type grpc --port 6567`. Set `TS_FEAST_UPSTREAM` and
+`TS_FEAST_GRPC_UPSTREAM` to use different upstream addresses.
 
 A local comparison using TemporalStore for online features and Qdrant for vector
 search exercised all 12 operations in the fixture's Feast OpenAPI schema.

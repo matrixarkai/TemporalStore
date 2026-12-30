@@ -360,7 +360,40 @@ impl DataNodeRuntime {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static ITEM_AMPLIFICATION_PPM_OVERRIDE_FOR_TEST: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Test-only: override `item_amplification_full_dump_ppm_override`'s result for this thread,
+/// bypassing the process-wide, once-cached env var read -- the same reason
+/// `set_index_log_segment_bytes_for_test` exists next to `index_log_segment_bytes`.
+#[cfg(test)]
+pub(crate) fn set_item_amplification_full_dump_ppm_for_test(threshold: Option<u64>) {
+    ITEM_AMPLIFICATION_PPM_OVERRIDE_FOR_TEST.with(|value| value.set(threshold));
+}
+
 impl DataNodeRuntime {
+    /// `TS_ITEM_AMPLIFICATION_FULL_DUMP_PPM`: the item-space-amplification ratio, in parts per
+    /// million, past which an ordinary round forces a full dump of every bucket instead of only
+    /// the dirty ones (see `full_dump_forced_by_item_amplification`). Unset or unparsable reads
+    /// as 0, which keeps this off exactly as every caller already shipped it -- this only gives
+    /// an operator a way to turn it on without a code change, not a new default.
+    pub(crate) fn item_amplification_full_dump_ppm_override() -> u64 {
+        #[cfg(test)]
+        if let Some(threshold) = ITEM_AMPLIFICATION_PPM_OVERRIDE_FOR_TEST.with(|value| value.get()) {
+            return threshold;
+        }
+        static PPM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        crate::env_flag::startup_value(&PPM, || {
+            std::env::var("TS_ITEM_AMPLIFICATION_FULL_DUMP_PPM")
+                .ok()
+                .and_then(|value| value.trim().parse().ok())
+        })
+        .unwrap_or(0)
+    }
+
     /// THE LOG STAGE'S DUMP, ONE IMPLEMENTATION for the round's `reclaim_wal` block and for
     /// [`WalDumpStage`]: the dump through the lifecycle apply (its plan, capture and write), the
     /// clear, and the stage's counters and phase rows. The caller has already decided the stage is
@@ -376,7 +409,8 @@ impl DataNodeRuntime {
         options: &StorageManagerOptions,
         gate_pressure: bool,
         detailed_report: bool,
-    ) -> (StorageManagerWalReclaimRound, StorageLifecycleReport) {
+        surface_stream_abort: bool,
+    ) -> Result<(StorageManagerWalReclaimRound, StorageLifecycleReport), Status> {
         #[cfg(test)]
         WAL_STAGE_DUMP_CALLS.with(|calls| calls.set(calls.get() + 1));
         let mut wal_reclaim_round = StorageManagerWalReclaimRound::default();
@@ -403,11 +437,12 @@ impl DataNodeRuntime {
         #[cfg(not(test))]
         let takes_every_bucket = false;
         let dump_cap = if takes_every_bucket { 0 } else { options.max_dump_buckets_per_round };
-        let response = self.apply_storage_lifecycle_with_report_details(StorageLifecycleRequest {
-            item_amplification_full_dump_ppm: 0,
+        let request = StorageLifecycleRequest {
+            item_amplification_full_dump_ppm: Self::item_amplification_full_dump_ppm_override(),
             shard_id,
             selected_dump_buckets: Vec::new(),
             max_dump_buckets_per_round: dump_cap,
+            max_dump_objects_per_round: options.max_dump_objects_per_round,
             // Thresholds of zero when the gate was shut, which the plan's own gate
             // (`dump_gate_delays`) reads
             // as "never wait".
@@ -424,8 +459,15 @@ impl DataNodeRuntime {
             block_gc_raft_install_floor_slab_id: options.block_gc_raft_install_floor_slab_id,
             block_gc_delayed_destroy_grace_ms: 0,
             warm_cache: false,
-        }, detailed_report);
+        };
+        let response = if surface_stream_abort {
+            self.inner.engine.apply_storage_wal_stage_lifecycle(request, detailed_report)
+                .map(|report| self.finish_storage_lifecycle_response(report, false))
+        } else {
+            Ok(self.apply_storage_lifecycle_with_report_details(request, detailed_report))
+        };
         record_wal_stage_phase(&self.inner, "dump", dump_call_started);
+        let response = response?;
         // Inside the dump call: its plan, its capture and write, and the rest of the step.
         for (phase, key) in [
             ("dump.plan", "timing_plan_us"),
@@ -468,7 +510,7 @@ impl DataNodeRuntime {
         }
         wal_reclaim_round.dumped = response.report.dump_manifest.is_some();
         record_wal_stage_phase(&self.inner, "clear", after_dump_started);
-        (wal_reclaim_round, response.report)
+        Ok((wal_reclaim_round, response.report))
     }
 
     fn reclaim_page_log(
@@ -1158,10 +1200,11 @@ fn record_pressure_phases(
     /// round's memoised plan (`RoundPlan`) must be the same plan.
     fn pressure_plan_request(shard_id: ShardId, options: &StorageManagerOptions) -> StorageLifecycleRequest {
         StorageLifecycleRequest {
-            item_amplification_full_dump_ppm: 0,
+            item_amplification_full_dump_ppm: Self::item_amplification_full_dump_ppm_override(),
             shard_id,
             selected_dump_buckets: Vec::new(),
             max_dump_buckets_per_round: options.max_dump_buckets_per_round,
+            max_dump_objects_per_round: options.max_dump_objects_per_round,
             min_undumped_wal_records: options.min_undumped_wal_records,
             min_undumped_wal_bytes: options.min_undumped_wal_bytes,
             purge_delayed_destroy: options.enable_block_gc,
@@ -1586,7 +1629,8 @@ fn record_pressure_phases(
         let mut wal_reclaim_round = StorageManagerWalReclaimRound::default();
         if options.enable_wal_reclaim && dump_pressure {
             let (round, report) =
-                self.wal_stage_dump(shard_id, &options, gate_pressure, detailed_report);
+                self.wal_stage_dump(shard_id, &options, gate_pressure, detailed_report, false)
+                    .expect("whole maintenance rounds do not surface a stream abort");
             wal_reclaim_round = round;
             lifecycle_report = Some(report);
             executed_stages.push("reclaim_wal".to_string());
@@ -2278,6 +2322,7 @@ fn record_pressure_phases(
                 shard_id,
                 selected_dump_buckets: Vec::new(),
                 max_dump_buckets_per_round: 0,
+                max_dump_objects_per_round: 0,
                 min_undumped_wal_records: u64::MAX,
                 min_undumped_wal_bytes: 0,
                 purge_delayed_destroy: false,
@@ -2997,6 +3042,11 @@ fn record_pressure_phases(
                     stats.storage_manager_reclaim_memory_us_max.max(us);
             }
             if let Some(report) = report {
+                if slot == HeavySlot::WalReclaim && TemporalEngine::is_dump_stream_aborted(&report.status) {
+                    stop.store(true, Ordering::Relaxed);
+                    tracing::warn!(shard_id, error = %report.status.message,
+                        "storage manager stopped after losing a Dump stream");
+                }
                 ran.push((slot, report));
             }
         }
@@ -4948,15 +4998,24 @@ impl BlockGcStage<'_> {
             } else {
                 frontier
             };
-            cursor.sealed_pieces = match frontier {
-                Some(frontier) => engine
-                    .write_ahead_log_store()
-                    .sealed_wal_pieces(shard)
-                    .into_iter()
-                    .filter(|piece| piece.last_sequence <= frontier)
-                    .collect(),
-                None => Vec::new(),
-            };
+            // The durable trim frontier can be pinned by the very value this stage
+            // must relocate. Also consider the sealed piece containing that oldest value
+            // after a completing dump has covered the piece's claims. Relocation does
+            // not delete the piece or change the durable trim frontier.
+            let bootstrap = log_front.1.zip(engine.recorded_dump_frontier(shard));
+            cursor.sealed_pieces = engine
+                .write_ahead_log_store()
+                .sealed_wal_pieces(shard)
+                .into_iter()
+                .filter(|piece| {
+                    frontier.is_some_and(|limit| piece.last_sequence <= limit)
+                        || bootstrap.is_some_and(|(oldest, claims)| {
+                            piece.first_sequence <= oldest
+                                && oldest <= piece.last_sequence
+                                && piece.last_sequence <= claims
+                        })
+                })
+                .collect();
         }
         // THE FRONT IS RECORDED ONLY WHEN THE ROUND'S TRIM WAS FREE TO RUN. A round that ran while a
         // retention input held the log, or whose trim the plan refused, trimmed nothing it could
@@ -5132,6 +5191,7 @@ fn periodic_index_gc_request(shard_id: ShardId, options: &StorageManagerOptions)
         shard_id,
         selected_dump_buckets: Vec::new(),
         max_dump_buckets_per_round: 0,
+        max_dump_objects_per_round: 0,
         min_undumped_wal_records: u64::MAX,
         min_undumped_wal_bytes: 0,
         purge_delayed_destroy: false,
@@ -5236,6 +5296,25 @@ impl IndexGcStage<'_> {
         let floor = StorageManagerCycleRequest::default().index_gc_index_log_bytes_threshold;
         if !pressure_pending && floor != 0 && engine.index_log_store().log_len_bytes_unflushed(shard) < floor {
             return idle();
+        }
+        // THE SAME GARBAGE-RATIO GATE THE SIBLING BLOCK-RECLAIM STAGE ALREADY HAS, now reachable
+        // from the tick path too (#4637): a log over the byte floor but still mostly live can be
+        // left alone, matching `block_store_gc.rs`'s `garbage_allowed` check for block reclaim.
+        // OFF BY DEFAULT (the field's own `0`), so this is purely additive: every shard that
+        // never sets the new field collects exactly as it did before this gate existed.
+        if !pressure_pending && options.index_gc_usage_ratio_trigger_basis_points != 0 {
+            let log_bytes = engine.index_log_store().log_len_bytes_unflushed(shard);
+            let live_items = engine.index_shard_live_item_count(shard);
+            let share = crate::index_log::live_share(
+                engine.index_log_store().appended_item_totals(shard),
+                live_items,
+                log_bytes,
+                options.index_gc_usage_ratio_trigger_basis_points,
+                floor,
+            );
+            if !share.share_triggered {
+                return idle();
+            }
         }
         let frontier = engine.index_log_store().dumped_wal_sequence(shard).ok().flatten();
         let publication = engine.index_gc_image_marker(shard);
@@ -5372,7 +5451,7 @@ impl WalDumpStage<'_> {
         let idle = || {
             (
                 StageStep { progress: StageProgress::Idle, work_done: 0, status: Status::ok() },
-                wal_dump_step_report(shard, started, StorageManagerWalReclaimRound::default(), None),
+                wal_dump_step_report(shard, started, Status::ok(), StorageManagerWalReclaimRound::default(), None),
             )
         };
         if !options.enable_wal_reclaim {
@@ -5394,13 +5473,20 @@ impl WalDumpStage<'_> {
         if !gate_pressure {
             return idle();
         }
-        let (round, report) =
-            runtime.wal_stage_dump(shard, options, gate_pressure, false);
+        let (round, report) = match runtime.wal_stage_dump(shard, options, gate_pressure, false, true) {
+            Ok((round, report)) => (round, report),
+            Err(status) => {
+                let report = wal_dump_step_report(
+                    shard, started, status.clone(), StorageManagerWalReclaimRound::default(), None,
+                );
+                return (StageStep { progress: StageProgress::Done, work_done: 0, status }, report);
+            }
+        };
         let buckets = report.dump_manifest.as_ref().map_or(0, |manifest| manifest.bucket_ids.len() as u64);
         budget.spend(buckets);
         (
             StageStep { progress: StageProgress::Done, work_done: buckets, status: Status::ok() },
-            wal_dump_step_report(shard, started, round, Some(report)),
+            wal_dump_step_report(shard, started, Status::ok(), round, Some(report)),
         )
     }
 }
@@ -5424,11 +5510,12 @@ impl BoundedStage for WalDumpStage<'_> {
 fn wal_dump_step_report(
     shard_id: ShardId,
     started: std::time::Instant,
+    status: Status,
     round: StorageManagerWalReclaimRound,
     lifecycle: Option<StorageLifecycleReport>,
 ) -> StorageManagerLoopReport {
-    let worked = lifecycle.is_some();
-    let mut report = reclaim_step_report(shard_id, Status::ok(), started, false);
+    let worked = lifecycle.is_some() || !status.ok;
+    let mut report = reclaim_step_report(shard_id, status, started, false);
     if worked {
         report.executed_stages = vec!["reclaim_wal".to_string()];
         report.skipped_stages = Vec::new();
@@ -5462,6 +5549,85 @@ mod wal_dump_stage_tests {
                 key: format!("wal-dump-stage-{item:07}"), value: vec![b'w'; 64],
             },
         }).status.ok);
+    }
+
+    #[test]
+    fn productive_dump_stream_takeover_stops_the_tick_before_later_stages() {
+        use crate::served_storage::{create_dir_all, serve_root_from_object_store_batched,
+            stop_serving_root, ServedRootOwnershipLost};
+        use std::path::PathBuf;
+
+        struct StopRoots(Vec<PathBuf>);
+        impl Drop for StopRoots {
+            fn drop(&mut self) {
+                for root in &self.0 {
+                    stop_serving_root(root);
+                }
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let old_blocks = root.path().join("old/blocks");
+        let successor = root.path().join("new/blocks");
+        let peer_blocks = root.path().join("peer/blocks");
+        let backend = crate::served_storage::tests::matrixobject();
+        let _cleanup = StopRoots(vec![old_blocks.clone(), successor.clone(), peer_blocks.clone()]);
+        serve_root_from_object_store_batched(&old_blocks, backend.clone(), "selected/").unwrap();
+        serve_root_from_object_store_batched(&peer_blocks, backend.clone(), "peer/").unwrap();
+        let (engine, runtime) = runtime_over(&root.path().join("old"));
+        let (peer_engine, peer_runtime) = runtime_over(&root.path().join("peer"));
+        let _physical = crate::engine::value_once_in_test(false);
+        for owner in [&engine, &peer_engine] {
+            write(owner, 0);
+            assert!(owner.dirty_bucket_count(SHARD) > 0);
+            owner.block_store().append_block_of_object_for_shard(
+                SHARD, b"page recipient", None, None, 0,
+            ).unwrap();
+        }
+        let index = engine.index_log_store();
+        let before = index.dumped_wal_sequence(SHARD).unwrap();
+        let options = StorageManagerOptions {
+            enable_prepare: false,
+            enable_wal_reclaim: true,
+            min_undumped_wal_records: 1,
+            enable_expire: true,
+            enable_metrics_reap: true,
+            ..StorageManagerOptions::default()
+        };
+        let stop = AtomicBool::new(false);
+        let period = Duration::from_secs(1);
+        let overdue = std::time::Instant::now() - period * 2;
+        let mut state = ShardRoundState::new(overdue, period);
+        let parked = std::rc::Rc::new(std::cell::Cell::new(false));
+        let reached = parked.clone();
+        let reports = engine.block_store().with_during_next_sync_for_test(move || {
+            serve_root_from_object_store_batched(&successor, backend, "selected/").unwrap();
+            let first = create_dir_all(old_blocks.join("refused")).unwrap_err();
+            assert!(first.get_ref().is_some_and(|cause| cause.is::<ServedRootOwnershipLost>()));
+            reached.set(true);
+        }, || {
+            runtime.run_storage_manager_tick_until(
+                SHARD, &options, &mut state, period, &stop,
+            )
+        });
+        assert!(parked.get(), "the real Page barrier was not reached");
+        assert!(stop.load(Ordering::Relaxed));
+        let [(HeavySlot::WalReclaim, report)] = reports.as_slice() else {
+            panic!("the lost writer must stop the remaining stages: {reports:?}");
+        };
+        assert!(TemporalEngine::is_dump_stream_aborted(&report.status));
+        assert!(report.lifecycle_report.is_none());
+        assert_eq!(index.dumped_wal_sequence(SHARD).unwrap(), before);
+        {
+            let stats = runtime.inner.stats.lock().unwrap();
+            assert!(!stats.storage_manager_stage_timing.contains_key("expire"));
+            assert!(!stats.storage_manager_stage_timing.contains_key("reap_metrics"));
+        }
+        let mut peer_state = ShardRoundState::new(overdue, period);
+        let peer = peer_runtime.run_storage_manager_tick(
+            SHARD, &options, &mut peer_state, period,
+        );
+        assert!(peer.iter().any(|(slot, report)| *slot == HeavySlot::WalReclaim && report.wal_reclaim_round.dumped));
     }
 
     fn call(runtime: &DataNodeRuntime, cursor: &mut WalDumpCursor, options: &StorageManagerOptions)
@@ -5799,8 +5965,6 @@ mod index_gc_stage_tests {
         const MAX_SETUP_BYTES: u64 = 8 * 1024 * 1024;
         const MAX_INPUT_FRAMES: usize = 65_536;
         const FRAME_BUDGET: usize = 3;
-        assert!(!crate::engine::command_index_record_is_foldable(),
-            "this control must retain the default compact command-record mode");
         struct Reset;
         impl Drop for Reset {
             fn drop(&mut self) { crate::index_log::set_index_log_segment_bytes_for_test(None); }

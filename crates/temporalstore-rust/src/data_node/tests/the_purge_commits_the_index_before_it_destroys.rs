@@ -109,10 +109,11 @@ fn scenario() -> Seen {
         );
         assert!(engine.block_store().backdate_delayed_destroy_stamps_for_test(48 * 60 * 60 * 1000).unwrap() > 0);
 
-        // Index records left queued: the same keys once more, under asynchronous storage, nothing
-        // flushed.
+        // Durably acknowledge the newest WAL writes while the asynchronous index records
+        // remain queued for the purge's own commit.
         set_async_storage(&engine, true);
         write(&engine, 2);
+        engine.write_ahead_log_store().flush(1).unwrap();
         let written_before = engine.index_log_store().log_len_bytes_unflushed(1);
 
         let commits_before = crate::snapshot_probe::purge_index_commits();
@@ -136,6 +137,15 @@ fn scenario() -> Seen {
             commits_at_first_destroy: crate::snapshot_probe::take_commits_at_first_destroy(),
         };
         assert!(wrong_keys(&engine, 2).is_empty(), "a key changed across the purge");
+        // The purge observations above are taken while the writes are asynchronous.
+        // Make the WAL durable before reopening so recovery does not race the group flusher.
+        let wal = engine.write_ahead_log_store();
+        let accepted = wal.cached_last_sequence(1);
+        let flushed = wal.flush(1).unwrap();
+        assert!(
+            flushed.synced && flushed.last_sequence >= accepted,
+            "the fixture did not make its writes durable"
+        );
     }
     let reopened = open(dir.path());
     let wrong = wrong_keys(&reopened, 2);

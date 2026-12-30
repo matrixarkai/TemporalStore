@@ -203,6 +203,15 @@ impl LocalWriteAheadLogStore {
             .remove(owner, shard, sequence, expected, bytes);
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_block_registration_retention_for_test<R>(
+        &self, shard: ShardId, run: impl FnOnce() -> R,
+    ) -> R {
+        let coordinator = self.group_commit_coordinator(shard);
+        let _guard = coordinator.read_retention.lock().expect("registration records lock poisoned");
+        run()
+    }
+
     /// `(sequence, bytes)` for every sequence with a live registration in this scope, lowest
     /// first: the oracle a range sum of the same bytes is tested against.
     pub(crate) fn registered_bytes_by_sequence(&self, owner: usize, shard: ShardId) -> Vec<(u64, u64)> {

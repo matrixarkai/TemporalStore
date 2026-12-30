@@ -1206,6 +1206,13 @@ pub struct GcResponse {
 pub struct StorageManagerOptions {
     #[serde(default = "default_storage_manager_max_dump_buckets_per_round")]
     pub max_dump_buckets_per_round: usize,
+    /// How many dirty objects a dump round takes before it stops selecting more buckets, once
+    /// its bucket count has not already stopped it. A bucket is still taken whole -- this only
+    /// bounds how many MORE buckets are added after the first -- so a round over dense buckets
+    /// stops on its objects before its bucket cap runs out, the same property
+    /// gives compaction (COMPACTION_ROUND_OBJECTS). 0 means unbounded.
+    #[serde(default = "default_storage_manager_max_dump_objects_per_round")]
+    pub max_dump_objects_per_round: u64,
     /// How much log must be undumped before a dump is worth taking.
     ///
     /// A bucket is dumped, dirtied again by the next write, and dumped again -- so writing one key
@@ -1354,6 +1361,20 @@ pub struct StorageManagerOptions {
     /// makes the knob reachable.
     #[serde(default = "default_storage_manager_index_gc_max_entries_per_round")]
     pub index_gc_max_entries_per_round: usize,
+    /// The live-share a round must be AT OR UNDER before it collects, in basis points
+    /// (10,000ths). Zero disables the check (the shipped default): every round that clears the
+    /// byte floor below collects regardless of live share, the behavior this field did not
+    /// change from.
+    ///
+    /// The tick-driven index-log reclaim stage gated purely on an absolute unflushed-byte floor,
+    /// unlike its sibling block-reclaim stage (`block_gc_min_slab_garbage_basis_points`), which
+    /// also requires the garbage fraction to clear a floor before reclaiming. A ratio-aware
+    /// variant of this gate already existed (`storage_index_gc_report`), wired to a different
+    /// driver (`run_storage_manager_cycle`) than the per-shard tick. This field reaches the same
+    /// [`crate::index_log::live_share`] computation from the tick path too, for a caller that
+    /// wants it -- `0` keeps every existing fixture and deployment byte-only, exactly as before.
+    #[serde(default = "default_storage_manager_index_gc_usage_ratio_trigger_basis_points")]
+    pub index_gc_usage_ratio_trigger_basis_points: u64,
     /// How many dirty buckets the reclaim_index stage may dump in one round. 0 = unbounded.
     ///
     /// This stage dumps the WHOLE dirty set, and that is ~68% of a maintenance round: measured at
@@ -1469,6 +1490,10 @@ fn default_storage_manager_index_gc_max_entries_per_round() -> usize {
     crate::engine::reports::DEFAULT_INDEX_GC_MAX_ENTRIES_PER_ROUND
 }
 
+fn default_storage_manager_index_gc_usage_ratio_trigger_basis_points() -> u64 {
+    0
+}
+
 /// `min_undumped_wal_records` value that takes the record count out of the dump gate entirely.
 ///
 /// NOT ZERO, and that is the whole reason this constant exists rather than a bare literal. The
@@ -1554,6 +1579,7 @@ impl Default for StorageManagerOptions {
     fn default() -> Self {
         Self {
             max_dump_buckets_per_round: default_storage_manager_max_dump_buckets_per_round(),
+            max_dump_objects_per_round: default_storage_manager_max_dump_objects_per_round(),
             min_undumped_wal_records: default_storage_manager_min_undumped_wal_records(),
             min_undumped_wal_bytes: default_storage_manager_min_undumped_wal_bytes(),
             stale_block_slab_pressure: 1,
@@ -1632,6 +1658,7 @@ impl Default for StorageManagerOptions {
             expire_round_budget_micros: crate::engine::reports::DEFAULT_EXPIRE_ROUND_BUDGET_MICROS,
             index_gc_max_entries_per_round:
                 crate::engine::reports::DEFAULT_INDEX_GC_MAX_ENTRIES_PER_ROUND,
+            index_gc_usage_ratio_trigger_basis_points: 0,
             index_gc_max_dump_buckets_per_round: 0,
             // Empty, which is what every call site under this loop already passed. The change is
             // that the value is now the caller's to set rather than a literal in six places --
@@ -1692,6 +1719,10 @@ impl Default for StorageManagerOptions {
 /// floor at 0.
 fn default_storage_manager_max_dump_buckets_per_round() -> usize {
     crate::engine::reports::DEFAULT_MAX_DUMP_BUCKETS_PER_ROUND
+}
+
+fn default_storage_manager_max_dump_objects_per_round() -> u64 {
+    crate::engine::reports::DEFAULT_MAX_DUMP_OBJECTS_PER_ROUND
 }
 
 fn default_storage_manager_stage_enabled() -> bool {
@@ -2733,6 +2764,54 @@ impl RuntimeQueues {
         None
     }
 
+    /// PROTOTYPE, NOT WIRED IN: `pop_ready`, but only a shard whose id maps to `worker_index`
+    /// (`shard_id % worker_count`) is eligible. A non-matching ready shard is left in place for
+    /// its own worker, not dropped or reordered relative to other shards for ITS worker --
+    /// found by scanning for the first match rather than `pop_front`, since skipping a
+    /// non-matching entry must not remove it from the queue. Exists to let a future pass measure
+    /// whether pinning RuntimeQueues' existing workers (instead of ShardLanePool's separate
+    /// structure) is viable, without touching `pop_ready` or anything that calls it today.
+    #[cfg(test)]
+    fn pop_ready_for_worker(&mut self, worker_index: usize, worker_count: usize) -> Option<QueuedTask> {
+        if let Some(task) = self.pop_from_ready_queue_for_worker(TaskPriority::Foreground, worker_index, worker_count) {
+            return Some(task);
+        }
+        self.pop_from_ready_queue_for_worker(TaskPriority::Background, worker_index, worker_count)
+    }
+
+    #[cfg(test)]
+    fn pop_from_ready_queue_for_worker(
+        &mut self, priority: TaskPriority, worker_index: usize, worker_count: usize,
+    ) -> Option<QueuedTask> {
+        let ready = match priority {
+            TaskPriority::Foreground => &mut self.ready_shards,
+            TaskPriority::Background => &mut self.ready_background_shards,
+        };
+        let position = ready.iter().position(|shard_id| {
+            (*shard_id as usize) % worker_count.max(1) == worker_index
+                && !self.running_shards.contains(shard_id)
+        })?;
+        let shard_id = *ready.get(position)?;
+        let Some(queue) = self.by_shard.get_mut(&shard_id) else {
+            ready.remove(position);
+            return None;
+        };
+        let task = match priority {
+            TaskPriority::Foreground => queue.foreground.pop_front(),
+            TaskPriority::Background => queue.background.pop_front(),
+        };
+        let Some(task) = task else {
+            return None;
+        };
+        ready.remove(position);
+        self.queued_total = self.queued_total.saturating_sub(1);
+        if priority == TaskPriority::Background {
+            self.background_queued_total = self.background_queued_total.saturating_sub(1);
+        }
+        self.running_shards.insert(shard_id);
+        Some(task)
+    }
+
     /// Hands the shard's slot to work run off the worker pool (a scheduled maintenance round).
     /// False when a worker task or another round already holds it. `finish_shard` gives it back.
     fn try_claim_shard(&mut self, shard_id: ShardId) -> bool {
@@ -3224,6 +3303,47 @@ impl DataNodeRuntime {
             slow_requests::RequestKind::BatchExecute,
             started.elapsed(),
         );
+        response
+    }
+
+    #[doc(hidden)]
+    pub fn commit_cache_upload(
+        &self,
+        request: BatchExecuteRequest,
+        load_version: u64,
+        omitted: Vec<usize>,
+    ) -> crate::sdk::CacheUploadCommit {
+        use crate::sdk::CacheUploadCommit;
+        let started = std::time::Instant::now();
+        let result = self.with_load_version(request.shard_id, load_version, || {
+            if let Err(status) = self.validate_foreground_write_allowed(request.shard_id, &request.commands) {
+                return CacheUploadCommit::Complete(BatchExecuteResponse { status, responses: Vec::new() });
+            }
+            if self.inner.shared_wal_sink.get().is_some() {
+                return CacheUploadCommit::NeedValues { request, indexes: omitted };
+            }
+            self.inner.engine.batch_insert_cache_if_present(request, omitted)
+        });
+        slow_requests::observe_request(slow_requests::RequestKind::BatchExecute, started.elapsed());
+        result.unwrap_or_else(|status| {
+            CacheUploadCommit::Complete(BatchExecuteResponse { status, responses: Vec::new() })
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn batch_read_strings(
+        &self,
+        request: BatchExecuteRequest,
+    ) -> (BatchExecuteResponse, Vec<(usize, bytes::Bytes)>) {
+        if self.inner.shared_wal_sink.get().is_some() {
+            return (self.batch_execute(request), Vec::new());
+        }
+        let started = std::time::Instant::now();
+        let response = match validate_foreground_write_allowed_inner(&self.inner, request.shard_id, &request.commands) {
+            Ok(()) => self.inner.engine.batch_read_strings(request),
+            Err(status) => (BatchExecuteResponse { status, responses: Vec::new() }, Vec::new()),
+        };
+        slow_requests::observe_request(slow_requests::RequestKind::BatchExecute, started.elapsed());
         response
     }
 

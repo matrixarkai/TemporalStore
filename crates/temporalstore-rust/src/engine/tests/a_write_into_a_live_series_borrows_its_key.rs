@@ -163,6 +163,7 @@ fn ask(engine: &TemporalEngine) -> Answers {
             windows.push(integer(run(
                 engine,
                 Command::ControlStateQuery {
+                    with_detail: false,
                     key: key.to_string(),
                     start_ms: 1_050,
                     end_ms: 1_400,
@@ -183,6 +184,7 @@ fn ask(engine: &TemporalEngine) -> Answers {
             distinct.push(integer(run(
                 engine,
                 Command::ControlStateQuery {
+                    with_detail: false,
                     key: key.to_string(),
                     start_ms: start,
                     end_ms: end,
@@ -279,6 +281,7 @@ fn a_history_through_every_borrowing_arm_answers_what_an_oracle_answers() {
                         amount,
                         precision_ms: Some(50),
                         ttl_ms: None,
+                        uuid: None,
                     },
                 );
                 *model
@@ -338,11 +341,13 @@ fn a_history_through_every_borrowing_arm_answers_what_an_oracle_answers() {
                 run(
                     &engine,
                     Command::ControlStateChangeAdd {
+                        values: Vec::new(), dont_upgrade: None,
                         key: key.to_string(),
                         timestamp_ms: at,
                         value: value.clone(),
                         precision_ms: None,
                         ttl_ms: None,
+                        uuid: None,
                     },
                 );
                 model

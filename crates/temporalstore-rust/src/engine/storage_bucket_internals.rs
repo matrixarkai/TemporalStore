@@ -1610,6 +1610,45 @@ pub(super) fn visit_live_block_entries(shard: &ShardState, mut visit: impl FnMut
     }
 }
 
+/// The live blocks relevant to a dump round selecting selected_buckets: a bucket-scoped walk
+/// over those buckets' own nodes, supplemented -- per selected bucket that is ALSO released --
+/// from that one bucket's own tracked released objects (or a bucket-scoped model-map fallback
+/// if the per-bucket object list was not retained). Unlike visit_live_block_entries, this
+/// never walks a bucket outside selected_buckets, so its cost is bounded by the round's own
+/// cap rather than by the whole shard. Falls back to the whole-shard walk when
+/// selected_buckets is empty, matching a bulk/full dump's existing behavior exactly.
+#[track_caller]
+pub(super) fn visit_live_block_entries_for_selected_buckets(
+    shard: &ShardState,
+    selected_buckets: &std::collections::BTreeSet<u32>,
+    selected_owners: Option<&super::bucket_owners::BucketOwners>,
+    mut visit: impl FnMut(LiveBlockEntry),
+) {
+    if selected_buckets.is_empty() {
+        visit_live_block_entries(shard, visit);
+        return;
+    }
+    let selected_vec: Vec<u32> = selected_buckets.iter().copied().collect();
+    let buckets_iter = selected_vec.iter().filter_map(|bucket| {
+        shard.bucket_index.bucket_map.get(bucket).map(|node| (bucket, node))
+    });
+    visit_bucket_nodes_live_block_entries_inner(
+        shard, buckets_iter, Some(&selected_vec), selected_owners, &mut visit,
+    );
+    for &bucket in &selected_vec {
+        if !shard.bucket_index.released_buckets.contains(&bucket) {
+            continue;
+        }
+        let entries = match shard.bucket_index.released_bucket_objects.get(&bucket) {
+            Some(objects) => collect_model_live_block_entries_of(shard, bucket, objects),
+            None => collect_model_live_block_entries_in_bucket(shard, bucket),
+        };
+        for entry in entries {
+            visit(entry);
+        }
+    }
+}
+
 /// Mark one object, and its bucket, dirty.
 ///
 /// # IT IS NOT ASYNC-SPECIFIC, WHATEVER ITS OLD NAME SAID
@@ -2982,22 +3021,28 @@ fn visit_bucket_index_live_block_entries(shard: &ShardState, mut visit: impl FnM
     // wrong bucket.
     if !shard.bucket_index.released_buckets.is_empty() {
         let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
-        for mut entry in collect_model_live_block_entries(shard) {
-            let routing_bucket = block_routing_bucket(
-                &entry.object_key,
-                start_routing_bucket,
-                end_routing_bucket,
-            );
-            if shard.bucket_index.released_buckets.contains(&routing_bucket) {
-                // The filing is known exactly here too, and a supplemented entry must not read as
-                // "not filed": the five readers downstream would then fall back to a hash over the
-                // WHOLE keyspace and name a bucket a narrow shard does not hold.
-                entry.filed_routing_bucket = routing_bucket;
-                entry.filing_is_known = true;
+        let routing_bucket_for = |key: &str| {
+            block_routing_bucket(key, start_routing_bucket, end_routing_bucket)
+        };
+        visit_model_live_blocks(
+            shard,
+            ModelWalkTally::WholeShardEntries,
+            |key, _| shard.bucket_index.released_buckets.contains(&routing_bucket_for(key)),
+            |kind, key, element_name, address| {
+                // Filter before building owned entries. The shard range also determines
+                // the filing, including for a narrow shard and retained inline pages.
+                let routing_bucket = routing_bucket_for(key.as_str());
+                let mut entry = live_block_entry_filed(
+                    key.to_handle(),
+                    kind.as_str(),
+                    element_name.map(str::to_string),
+                    address.clone(),
+                    routing_bucket,
+                );
                 restore_retained_inline_page_state(shard, &mut entry);
                 visit(entry);
-            }
-        }
+            },
+        );
     }
 }
 
@@ -3011,7 +3056,7 @@ pub(super) fn visit_bucket_nodes_live_block_entries<'a>(
     buckets: impl Iterator<Item = (&'a u32, &'a BucketNode)>,
     visit: impl FnMut(LiveBlockEntry),
 ) {
-    visit_bucket_nodes_live_block_entries_inner(shard, buckets, None, visit);
+    visit_bucket_nodes_live_block_entries_inner(shard, buckets, None, None, visit);
 }
 
 pub(super) fn visit_owned_bucket_live_block_entries(
@@ -3021,7 +3066,7 @@ pub(super) fn visit_owned_bucket_live_block_entries(
     visit: impl FnMut(LiveBlockEntry),
 ) {
     visit_bucket_nodes_live_block_entries_inner(
-        shard, std::iter::once((routing_bucket, bucket)), Some(&[*routing_bucket]), visit,
+        shard, std::iter::once((routing_bucket, bucket)), Some(&[*routing_bucket]), None, visit,
     );
 }
 
@@ -3031,7 +3076,7 @@ pub(super) fn visit_selected_bucket_nodes_live_block_entries<'a>(
     selected: &[u32],
     visit: impl FnMut(LiveBlockEntry),
 ) {
-    visit_bucket_nodes_live_block_entries_inner(shard, buckets, Some(selected), visit);
+    visit_bucket_nodes_live_block_entries_inner(shard, buckets, Some(selected), None, visit);
 }
 
 #[track_caller]
@@ -3039,6 +3084,7 @@ fn visit_bucket_nodes_live_block_entries_inner<'a>(
     shard: &ShardState,
     buckets: impl Iterator<Item = (&'a u32, &'a BucketNode)>,
     scoped_bucket: Option<&[u32]>,
+    captured_owners: Option<&super::bucket_owners::BucketOwners>,
     mut visit: impl FnMut(LiveBlockEntry),
 ) {
     #[cfg(test)]
@@ -3056,7 +3102,7 @@ fn visit_bucket_nodes_live_block_entries_inner<'a>(
             &shard.bucket_index.sets,
             &shard.bucket_index.zsets,
             &shard.bucket_index.lists,
-            shard.bucket_index.bucket_owners.get(), buckets,
+            captured_owners.or_else(|| shard.bucket_index.bucket_owners.get()), buckets,
         ),
         None => shard.bucket_index.block_identities(),
     };
@@ -4030,6 +4076,7 @@ fn assert_scoped_reload_matches_the_shard(
     scoped: &[LiveBlockEntry],
 ) {
     let scoped_visits = LAST_MODEL_WALK_VISITS.with(std::cell::Cell::get);
+    let scoped_entries = bucket_scoped_model_entries();
     let project = |entries: &[LiveBlockEntry]| {
         let mut facts = entries
             .iter()
@@ -4059,6 +4106,7 @@ fn assert_scoped_reload_matches_the_shard(
         "bucket {routing_bucket}: the reload from its own objects differs from a walk of the shard"
     );
     LAST_MODEL_WALK_VISITS.with(|last| last.set(scoped_visits));
+    BUCKET_SCOPED_MODEL_ENTRIES.store(scoped_entries, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Complete an owned checkpoint before memory-only release markers leave its stored form.
@@ -5082,7 +5130,7 @@ pub(super) fn visit_model_live_blocks(
     accept: impl Fn(&str, &ElementEntry) -> bool,
     emit: impl FnMut(ModelKind, KeyRef<'_>, Option<&str>, &ElementEntry),
 ) {
-    visit_model_live_blocks_inner::<true>(shard, tally, None, accept, emit);
+    visit_model_live_blocks_inner::<true, true>(shard, tally, None, accept, emit);
 }
 
 /// [`visit_model_live_blocks`] over the named objects only: each arm looks its kind's objects up by
@@ -5096,7 +5144,7 @@ pub(super) fn visit_model_live_blocks_of(
     accept: impl Fn(&str, &ElementEntry) -> bool,
     emit: impl FnMut(ModelKind, KeyRef<'_>, Option<&str>, &ElementEntry),
 ) {
-    visit_model_live_blocks_inner::<true>(shard, tally, Some(objects), accept, emit);
+    visit_model_live_blocks_inner::<true, true>(shard, tally, Some(objects), accept, emit);
 }
 
 /// Either a whole map's rows or the named objects' rows, as one iterator type.
@@ -5160,7 +5208,7 @@ pub(super) fn visit_model_retention_blocks(
     excluded_slab: u64,
     mut emit: impl FnMut(ModelKind, KeyRef<'_>, &ElementEntry),
 ) {
-    visit_model_live_blocks_inner::<false>(
+    visit_model_live_blocks_inner::<false, true>(
         shard,
         ModelWalkTally::WholeShardEntries,
         None,
@@ -5169,8 +5217,40 @@ pub(super) fn visit_model_retention_blocks(
     );
 }
 
+pub(super) fn visit_wal_model_live_blocks(
+    shard: &ShardState,
+    mut emit: impl FnMut(ModelKind, KeyRef<'_>, &ElementEntry),
+) {
+    let visited = shard.strings().visit_wal_string_slots(|key, address| {
+        emit(ModelKind::String, KeyRef::Shared(key), address);
+    });
+    MODEL_MAP_ADDRESSES_VISITED.fetch_add(visited, std::sync::atomic::Ordering::Relaxed);
+    visit_model_live_blocks_inner::<true, false>(
+        shard,
+        ModelWalkTally::WholeShardEntries,
+        None,
+        |_, address| crate::wal_record::is_wal_resident(address.block_slab_id()),
+        |kind, key, _, address| emit(kind, key, address),
+    );
+}
+
+pub(super) fn model_rows_have_wal_address(shard: &ShardState) -> bool {
+    if shard.strings().has_wal_address() {
+        return true;
+    }
+    let mut found = false;
+    visit_model_live_blocks_inner::<false, false>(
+        shard,
+        ModelWalkTally::WholeShardEntries,
+        None,
+        |_, address| crate::wal_record::is_wal_resident(address.block_slab_id()),
+        |_, _, _, _| found = true,
+    );
+    found
+}
+
 #[track_caller]
-fn visit_model_live_blocks_inner<const DEDUP_BLOCKS: bool>(
+fn visit_model_live_blocks_inner<const DEDUP_BLOCKS: bool, const INCLUDE_STRINGS: bool>(
     shard: &ShardState,
     tally: ModelWalkTally,
     only: Option<&[crate::engine::state::ReleasedObject]>,
@@ -5306,7 +5386,7 @@ fn visit_model_live_blocks_inner<const DEDUP_BLOCKS: bool>(
         }
     }
 
-    fn arms<const DEDUP_BLOCKS: bool>(
+    fn arms<const DEDUP_BLOCKS: bool, const INCLUDE_STRINGS: bool>(
         shard: &ShardState,
         only: Option<&[crate::engine::state::ReleasedObject]>,
         accept: impl Fn(&str, &ElementEntry) -> bool,
@@ -5315,11 +5395,13 @@ fn visit_model_live_blocks_inner<const DEDUP_BLOCKS: bool>(
         // EVERY ARM READS ITS ROWS THROUGH `scoped_rows`: the whole map, or, for a walk scoped to
         // named objects, those objects' rows looked up by key. The arm bodies are the same either
         // way, so a scoped walk cannot come to disagree with the whole walk about what a row emits.
-        let strings = shard.strings();
-        for (key, slot) in scoped_rows(only, ModelKind::String, strings.iter(), |key| strings.get_key_value(key)) {
-            let address = slot.address();
-            if accept(key, &address) {
-                emit(ModelKind::String, KeyRef::Shared(key), None, &address);
+        if INCLUDE_STRINGS {
+            let strings = shard.strings();
+            for (key, slot) in scoped_rows(only, ModelKind::String, strings.iter(), |key| strings.get_key_value(key)) {
+                let address = slot.address();
+                if accept(key, &address) {
+                    emit(ModelKind::String, KeyRef::Shared(key), None, &address);
+                }
             }
         }
         // WHICH KINDS FILE A BLOCK-NAMED ENTRY, ASKED ONCE FOR THE WHOLE WALK.
@@ -5580,7 +5662,7 @@ fn visit_model_live_blocks_inner<const DEDUP_BLOCKS: bool>(
         accept(object_key, address)
     };
     let mut emitted = 0usize;
-    arms::<DEDUP_BLOCKS>(
+    arms::<DEDUP_BLOCKS, INCLUDE_STRINGS>(
         shard,
         only,
         counting_accept,
@@ -9348,8 +9430,8 @@ fn reconcile_timestamped_series_membership_with_current<K, S>(
 ///
 /// `set_index_serde` and its siblings persist these maps as part of the BASE INDEX, written at
 /// compaction or unload. The bucket index this function's derived view is built from is newer than
-/// that: `fold_index_log_deltas` has already replayed the delta suffix over it by the time the
-/// reconcile runs (`load_index_inner` folds at one statement and reconciles at the next), and
+/// that: the bucket-dump fold has already replayed the dumped suffix over it by the time the
+/// reconcile runs (`load_index_base` folds at one statement and reconciles at the next), and
 /// `fold_delta_block_items` makes the delta authoritative for every key it covers -- "every existing
 /// live block entry for a covered key is removed first ... then the delta's live items are inserted".
 ///

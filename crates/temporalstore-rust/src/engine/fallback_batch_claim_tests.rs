@@ -29,7 +29,6 @@ fn invoke(root: &Path, case: &str, phase: &str) {
         .env("TS_FALLBACK_BATCH_CLAIM_CASE", case)
         .env("TS_FALLBACK_BATCH_CLAIM_PHASE", phase)
         .env("TS_WAL_DATA_ONLY", "0")
-        .env("TS_WAL_LEGACY_RECOVERY", "0")
         .env("MATRIXARK_BULK_INGEST", if case == "bulk" && phase == "write" { "1" } else { "0" })
         .env_remove("RUST_TEST_NOCAPTURE")
         .env_remove("TS_TEST_STORE")
@@ -106,6 +105,87 @@ fn readonly_and_mixed_batches_qualify_only_retained_writes() {
 #[test]
 fn declined_and_invalid_commands_cannot_qualify_fallback_claims() {
     run("declined-async");
+}
+
+#[test]
+fn async_insert_replays_with_data_only_and_command_wal() {
+    let mut stored = vec![0x35; 1024 * 1024];
+    stored[0] = 7;
+    for force_commands in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open(dir.path(), "indexes");
+        assert!(engine.load_shard_with(load_request()).status.ok);
+        assert!(engine.set_config(crate::control::SetConfigRequest {
+            shard_id: 1,
+            config: crate::control::Config { version: 2, async_storage: true, ..Default::default() },
+        }).ok);
+        let unrelated = "unrelated-expiring-string";
+        assert!(engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSetConditional {
+                key: unrelated.into(),
+                value: vec![8],
+                ttl_ms: Some(3_600_000),
+                condition: StringSetCondition::Always,
+                return_old: false,
+                keep_ttl: false,
+            },
+        }).status.ok);
+
+        let insert = |key: &str, value| Command::StringSetConditional {
+            key: key.into(),
+            value,
+            ttl_ms: Some(3_600_000),
+            condition: StringSetCondition::IfNotExists,
+            return_old: false,
+            keep_ttl: false,
+        };
+        let second_key = "fallback-clone-second";
+        let second_value = vec![0x2d; stored.len()];
+        DEFERRED_STRING_WAL_PAYLOADS.with(|count| count.set(0));
+        DEFER_STRING_WAL_FOR_TEST.with(|defer| defer.set(true));
+        let response = FORCE_STRING_COMMAND_WAL.with(|force| {
+            force.set(force_commands);
+            let response = engine.batch_execute(BatchExecuteRequest {
+                shard_id: 1,
+                commands: vec![
+                    insert(KEY, stored.clone()),
+                    insert(second_key, second_value.clone()),
+                    insert(KEY, vec![0x76; stored.len()]),
+                ],
+            });
+            force.set(false);
+            response
+        });
+        DEFER_STRING_WAL_FOR_TEST.with(|defer| defer.set(false));
+        assert!(response.status.ok);
+        assert!(response.responses.iter().all(|item| item.status.ok));
+        assert_eq!(DEFERRED_STRING_WAL_PAYLOADS.with(std::cell::Cell::get), 2);
+        let records = engine.wal_store.scan(1, 0, u64::MAX, u64::MAX).unwrap();
+        let mut commands = 0;
+        for (_, raw) in records {
+            let record = crate::wal::decode_wal_line(&raw).unwrap();
+            if let Some(Command::StringSetConditional {
+                key, value, ttl_ms, condition, ..
+            }) = record.command {
+                if key == KEY || key == second_key {
+                    let expected = if key == KEY { &stored } else { &second_value };
+                    assert_eq!(&value, expected);
+                    assert_eq!(ttl_ms, Some(3_600_000));
+                    assert_eq!(condition, StringSetCondition::IfNotExists);
+                    commands += 1;
+                }
+            }
+        }
+        assert_eq!(commands, 2 * usize::from(force_commands));
+        drop(engine);
+
+        let mut reopened = open(dir.path(), "wal-only-indexes");
+        reopened.wal_store = LocalWriteAheadLogStore::new(dir.path().join("indexes/wals"));
+        assert!(reopened.load_shard_with(load_request()).status.ok);
+        assert_eq!(read(&reopened, KEY), Some(stored.clone()));
+        assert_eq!(read(&reopened, second_key), Some(second_value));
+    }
 }
 
 fn other_bucket_key(engine: &TemporalEngine) -> String {

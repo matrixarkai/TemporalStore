@@ -127,6 +127,7 @@ different command counts and storage costs; they are not one benchmark workload.
 |---|---|
 | Latest-value latency | Compact reads share the field projection and deduplicate compatible entity plans within a request. Request only the needed features; larger returned values still cost transport and protobuf decoding. |
 | Batch latency versus throughput | Defaults are 512 read commands, 4,096 write commands, and 4 MiB of encoded request data. Smaller batches can reduce work per request while increasing round trips and commit work. A caller batch can span several requests, not one atomic transaction. |
+| Wide latest-value writes | Direct HTTP and direct gRPC can build shared-field protobuf requests from prepared values. HTTP sends the body in bounded chunks with a fixed content length. Each gRPC batch uses a unary RPC. These paths retain the configured batch limits. |
 | Mostly stale writes | Keep `skip_dedup: false`. Eligible routes compare timestamps on the node; adaptive prefetch can skip client feature serialization for rejected rows, at the cost of an extra fresh timestamp read. Augmented and older-node fallbacks have different concurrency guarantees. |
 | History write amplification | `write_feature_history` adds raw series writes; the default integer projection adds numeric series writes too. `compact_numeric_history` avoids the numeric copy. With the shard rollup gate enabled, eligible uncapped sums use an in-memory prefix index on current nodes. |
 | Cleanup amplification | `track_keys_for_teardown` adds tracking writes. TTL or logical deletion does not establish that physical files have been reclaimed; account for maintenance and retained storage separately. |
@@ -136,6 +137,10 @@ Public Feast reads populate their final protobuf response columns directly rathe
 than retaining an intermediate feature dictionary per entity and copying a second
 set of response vectors. Duplicate destinations still own independent messages;
 timestamp normalization, missing-value statuses, and view metadata are preserved.
+Ordered streamed projections assemble small values in bounded 4 KiB column frames,
+avoiding a Python protobuf wrapper lookup and parser call for each cell. Reordered
+or repeated destinations use indexed slots when needed; large values retain their
+ordinary parser path. Frame decode failures still roll back the whole response.
 The common bounded binary request path also sizes its initial encoding arena to
 the estimated request size, capped at 256 KiB. The encoder can grow when needed,
 and the existing encoded-byte limit remains enforced. These changes reduce
@@ -485,6 +490,17 @@ records its name; reports marked `void` must not support performance claims.
 `query_feature_aggregates` sends many windows through bounded ordered batches.
 Each batch prepares the feature-type lookup and versioned view name once;
 window bounds, feature types, and aggregate names are still validated per query.
+The provider can encode a common history key or time window once per protobuf
+batch. When both keys and windows repeat, it can send each distinct key and
+window once and preserve query order with pairs of indexes. Direct gRPC and
+metadata-routed reads use `BatchFeatureAggregate`. Across shards, the client
+sends each owner its compact projection and restores the original query order.
+Direct HTTP uses
+`/batch_feature_aggregate_protobuf`. Older datanodes and batches that do not
+fit a compact form use the regular protobuf batch route.
+For successful compact batches, updated datanodes can send the ordered signed
+integer results as one packed Protobuf field. Older datanodes and batches with
+errors return the per-command responses.
 Current serving nodes evaluate `last` backward from the selected window's end,
 stopping at the first readable point. A count cap still selects the earliest
 points in the window, and a readable nonnumeric last value still returns zero.
@@ -650,7 +666,7 @@ With synchronous storage, a successful response still waits for the batch's WAL
 barrier. Under default recovery, packed frames below 8 KiB can remain WAL-backed
 under WAL retention instead of being written immediately to a block slab and a
 served-index delta. Cache eviction resolves these frames through retained WAL
-records. Larger frames use physical storage; legacy recovery and explicit
+records. Larger frames use physical storage; explicit
 physical-storage quotas keep the physical write path. No timestamp-ordering
 check or synchronous acknowledgement barrier is disabled.
 

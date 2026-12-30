@@ -411,6 +411,7 @@ fn block_keys_equal_the_constructors_keys() {
 mod probe {
     use super::*;
     use crate::alloc_probe::{owned_buffer_control_allocations, Probe};
+    use crate::engine::timestamped_series::TimestampedSeries as _;
 
     const OPS: usize = 20;
 
@@ -420,6 +421,22 @@ mod probe {
         for chunk in 0..points {
             append(&engine, "s", vec![point(1_000 + chunk as u64, b"12345678")]);
         }
+        // Synchronous writes now publish slab blocks without filling the resident
+        // cache. Seed the exact frames so this probe measures the borrowed read path.
+        let (start, end) = engine.shard_routing_range(1);
+        let bucket = crate::engine::hashing::block_routing_bucket("s", start, end);
+        let mut keys = crate::engine::BlockKeys::new();
+        engine.shards.with_state(1, |shard| {
+            let shard = shard.expect("the fixture shard is loaded");
+            let series = shard.features().get("s").expect("the fixture wrote a series");
+            assert_eq!(series.len(), points);
+            for address in series.addresses() {
+                let key = keys.key(1, address, Some(bucket));
+                let frame = engine.block_store.read(address).expect("read the fixture frame");
+                engine.cache.put_memory_only(key.clone(), frame);
+                assert!(engine.cache.get_shared(&key).expect("read the seeded cache").is_some());
+            }
+        });
         let commands: Vec<Command> = (0..OPS).map(|_| command()).collect();
         let probe = Probe::start();
         for command in commands {

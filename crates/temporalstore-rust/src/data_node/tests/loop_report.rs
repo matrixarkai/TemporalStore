@@ -934,6 +934,88 @@ fn a_round_drains_what_is_due_within_its_time_budget_and_no_further() {
 /// round, so this prices what a round pays then, stage by stage and by the call site that walked.
 #[test]
 #[ignore]
+#[test]
+fn what_a_reader_waits_during_each_stage_of_a_dumping_round() {
+    // Read-side counterpart to what_a_writer_waits_during_each_stage_of_a_dumping_round: a
+    // reader thread issues point reads against keys already present, while a dump round runs on
+    // the calling thread, tracking the same per-phase max-wait breakdown for reads instead of
+    // writes.
+    let keys = std::env::var("LOOP_KEYS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(1500usize);
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = seeded_runtime(dir.path(), keys);
+    let engine = std::sync::Arc::new(runtime.engine());
+    for index in 0..keys.min(2000) {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet {
+                key: format!("loop-{index:06}"),
+                value: vec![b'w'; 96],
+            },
+        });
+        assert!(response.status.ok, "dirtying write {index}: {:?}", response.status);
+    }
+    let dumping = StorageManagerOptions {
+        min_undumped_wal_bytes: 1,
+        ..StorageManagerOptions::default()
+    };
+    for (label, options) in [
+        ("DUMPING", dumping),
+        ("QUIET", StorageManagerOptions::default()),
+    ] {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let engine = std::sync::Arc::clone(&engine);
+            let stop = std::sync::Arc::clone(&stop);
+            let read_key_space = keys.min(2000).max(1);
+            std::thread::spawn(move || {
+                let mut reads = 0usize;
+                let mut max_wait_us = 0u128;
+                let mut by_phase: Vec<(&'static str, u128)> = Vec::new();
+                let mut sequence = 0u64;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let phase = crate::engine::writer_stall_probe::current_phase();
+                    let key_index = (sequence as usize) % read_key_space;
+                    let started = std::time::Instant::now();
+                    let response = engine.execute(ExecuteRequest {
+                        shard_id: 1,
+                        command: Command::StringGet { key: format!("loop-{key_index:06}") },
+                    });
+                    let waited = started.elapsed().as_micros();
+                    assert!(response.status.ok, "{:?}", response.status);
+                    sequence += 1;
+                    reads += 1;
+                    max_wait_us = max_wait_us.max(waited);
+                    match by_phase.iter_mut().find(|(name, _)| *name == phase) {
+                        Some((_, longest)) => *longest = (*longest).max(waited),
+                        None => by_phase.push((phase, waited)),
+                    }
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+                (reads, max_wait_us, by_phase)
+            })
+        };
+        crate::engine::writer_stall_probe::set_phase("outside the round");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let started = std::time::Instant::now();
+        let _report = harness_round(&runtime, options.clone());
+        let round_us = started.elapsed().as_micros();
+        crate::engine::writer_stall_probe::set_phase("outside the round");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (reads, max_wait_us, by_phase) = reader.join().expect("reader thread");
+        eprintln!(
+            "R {label} keys={keys}: round {round_us} us, reader saw {reads} reads, longest wait {max_wait_us} us"
+        );
+        for (phase, wait) in &by_phase {
+            eprintln!("      R {label} phase {phase:<72} max wait {wait:>10} us");
+        }
+    }
+}
+
+#[ignore]
 fn what_a_dirty_loop_round_walks_by_call_site() {
     eprintln!("H detailed_report={} (production loop and tick use false; LOOP_DETAILED=1 selects true)", harness_detailed());
     let keys = std::env::var("LOOP_KEYS")

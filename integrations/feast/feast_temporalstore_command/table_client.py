@@ -22,6 +22,21 @@ from .client import TemporalStoreClient, TemporalStoreCommandError, _BinaryProje
 
 _BATCH_COMMAND_OVERHEAD = 8
 _EXPANDED_PROJECTION_OVERHEAD = 11
+_WIDE_WRITE_PAYLOAD_BYTES = 1024 * 1024
+_WIDE_WRITE_MEAN_CELL_BYTES = 512
+
+
+def _wide_projection_payload(rows, columns):
+    if sum(map(len, rows[0][-1])) < columns * _WIDE_WRITE_MEAN_CELL_BYTES:
+        return False
+    return sum(len(value) for row in rows for value in row[-1]) >= max(
+        _WIDE_WRITE_PAYLOAD_BYTES, len(rows) * columns * _WIDE_WRITE_MEAN_CELL_BYTES,
+    )
+
+
+def _validate_projection_rows(rows, columns):
+    if any(len(row[-1]) != columns for row in rows):
+        raise ValueError("feature fields and values must have matching lengths")
 
 
 def _append_entries(entries, fields, values):
@@ -138,8 +153,10 @@ def _prepare_write(document):
 class TableFeastClient(TemporalStoreClient):
     """Use TemporalStore table placement for Feast reads and writes."""
 
-    def __init__(self, meta_url, namespace, table_name, *limits, proxy_target=None):
-        super().__init__(*limits)
+    def __init__(
+        self, meta_url, namespace, table_name, *limits, proxy_target=None, max_async_read_batch_commands=None,
+    ):
+        super().__init__(*limits, max_async_read_batch_commands=max_async_read_batch_commands)
         self._metadata = MetadataClient(
             meta_url, credential_provider=lambda: os.environ.get("TS_META_ADMIN_TOKEN"),
             require_grpc=True,
@@ -198,8 +215,8 @@ class TableFeastClient(TemporalStoreClient):
         return None
 
     def _read_aggregate_windows(self, windows):
-        def commands():
-            for key, kind, start_ms, end_ms, aggregator, count in windows:
+        def commands(group):
+            for key, kind, start_ms, end_ms, aggregator, count in group:
                 command = pb.Command()
                 query = getattr(command, kind)
                 query.key = key
@@ -210,13 +227,102 @@ class TableFeastClient(TemporalStoreClient):
                     query.count = count
                 yield command
 
-        planned = commands()
         if len(windows) == 1 and type(self._table) is _DirectGrpcCommands:
-            return [self._decode_aggregate_value(self._table.execute(next(planned)))]
-        return self._read_aggregate_commands(planned)
+            return [self._decode_aggregate_value(self._table.execute(next(commands(windows))))]
+
+        routed_read = (
+            self._table.routed_shared_feature_aggregate
+            if getattr(type(self._table), "routed_shared_feature_aggregate", None) is not None else None
+        )
+        shared_read = (
+            self._table.shared_feature_aggregate
+            if getattr(type(self._table), "shared_feature_aggregate", None) is not None else None
+        )
+        shared_request = getattr(pb, "SharedFeatureAggregateRequest", None)
+        if (
+            len(windows) > 1 and (shared_read is not None or routed_read is not None)
+            and shared_request is not None
+            and getattr(self._table, "_shared_aggregate_supported", None) is not False
+        ):
+            key, kind, start_ms, end_ms, aggregator, count = windows[0]
+            same_key = all(
+                row[0] == key and row[1] == kind and row[4] == aggregator
+                for row in windows
+            )
+            shared_options = windows[0][1:]
+            same_window = not same_key and all(row[1:] == shared_options for row in windows)
+            can_index = (
+                hasattr(shared_request, "Indexed")
+                and getattr(self._table, "_indexed_aggregate_supported", None) is not False
+                and all(row[1] == kind and row[4] == aggregator for row in windows)
+            )
+            if same_key or same_window or can_index:
+                max_rows = min(4096, self.max_batch_commands)
+                result = []
+                for start in range(0, len(windows), max_rows):
+                    group = windows[start:start + max_rows]
+                    key_chars = len(key) * len(group) if same_key else sum(len(row[0]) for row in group)
+                    # Bound expansion on the server even when a shared key is large.
+                    if 4 * key_chars + 4096 * len(group) > 32 * 1024 * 1024:
+                        result.extend(self._read_aggregate_commands(commands(group)))
+                        continue
+                    request = shared_request(
+                        shard_id=self.shard_id, aggregator=aggregator,
+                        protobuf_values=kind == "feature_proto_agg_query",
+                    )
+                    if "packed_reply" in request.DESCRIPTOR.fields_by_name:
+                        request.packed_reply = True
+                    if same_key:
+                        request.windows.key = key
+                        for _, _, start_at, end_at, _, limit in group:
+                            window = request.windows.windows.add(start_ms=start_at, end_ms=end_at)
+                            if limit is not None:
+                                window.count = limit
+                    elif same_window:
+                        request.keys.keys.extend(row[0] for row in group)
+                        request.keys.window.start_ms = start_ms
+                        request.keys.window.end_ms = end_ms
+                        if count is not None:
+                            request.keys.window.count = count
+                    else:
+                        keys = {}
+                        coordinates = {}
+                        rows = []
+                        for key_at, _, start_at, end_at, _, limit in group:
+                            rows.append(keys.setdefault(key_at, len(keys)))
+                            window = (start_at, end_at, limit)
+                            rows.append(coordinates.setdefault(window, len(coordinates)))
+                        if len(keys) + len(coordinates) >= len(group):
+                            result.extend(self._read_aggregate_commands(commands(group)))
+                            continue
+                        request.indexed.keys.extend(keys)
+                        for start_at, end_at, limit in coordinates:
+                            window = request.indexed.windows.add(start_ms=start_at, end_ms=end_at)
+                            if limit is not None:
+                                window.count = limit
+                        request.indexed.rows.extend(rows)
+                    responses = None
+                    if request.ByteSize() <= self.max_batch_request_bytes:
+                        if routed_read is not None:
+                            response = routed_read(request)
+                            if response is not None:
+                                responses = _validated_aggregate_responses(response, len(group))
+                        else:
+                            responses = shared_read(request, len(group))
+                    if responses is None:
+                        if getattr(self._table, "_shared_aggregate_supported", None) is False:
+                            result.extend(self._read_aggregate_commands(commands(windows[start:])))
+                            break
+                        result.extend(self._read_aggregate_commands(commands(group)))
+                    else:
+                        result.extend(self._decode_aggregate_value(response) for response in responses)
+                return result
+        return self._read_aggregate_commands(commands(windows))
 
     @staticmethod
     def _decode_aggregate_value(response):
+        if type(response) is int:
+            return response
         if not response.status.ok:
             raise TemporalStoreCommandError(response.status.code, response.status.message)
         if response.HasField("values_present") or response.HasField("value_present"):
@@ -293,12 +399,16 @@ class TableFeastClient(TemporalStoreClient):
             command.hash_multi_get.key = key
             yield command
 
-    def _projection_groups(self, keys, fields):
+    def _projection_groups(self, keys, fields, max_commands=None):
+        if max_commands is None:
+            max_commands = self.max_batch_commands
+        else:
+            max_commands = min(max_commands, self.max_batch_commands)
         if not keys:
             return iter(())
         hash_read = getattr(temporalstore_sdk, "HashRead", None)
-        if hash_read is None or self.max_batch_commands == 1:
-            return self._groups(self._projection(keys, fields), self.max_batch_commands)
+        if hash_read is None or max_commands == 1:
+            return self._groups(self._projection(keys, fields), max_commands)
         template = pb.HashMultiGet(fields=fields)
         shared_fields = tuple(template.fields)
         # Bound the expanded request as well, for fallback to older peers.
@@ -311,7 +421,7 @@ class TableFeastClient(TemporalStoreClient):
             hash_read(key if type(key) is str else pb.HashMultiGet(key=key).key, shared_fields)
             for key in keys
         )
-        return self._groups(commands, self.max_batch_commands, size_of)
+        return self._groups(commands, max_commands, size_of)
 
     @staticmethod
     def _projection_key_size(key):
@@ -319,9 +429,16 @@ class TableFeastClient(TemporalStoreClient):
             key = pb.HashMultiGet(key=key).key
         return len(key) if key.isascii() else len(key.encode("utf-8"))
 
-    def projection_spans_batches(self, keys, fields):
+    def async_projection_spans_batches(self, keys, fields):
+        return self.projection_spans_batches(keys, fields, self.max_async_read_batch_commands)
+
+    def projection_spans_batches(self, keys, fields, max_commands=None):
         count = len(keys)
-        if count > self.max_batch_commands:
+        if max_commands is None:
+            max_commands = self.max_batch_commands
+        else:
+            max_commands = min(max_commands, self.max_batch_commands)
+        if count > max_commands:
             return True
         if count < 2:
             return False
@@ -416,7 +533,7 @@ class TableFeastClient(TemporalStoreClient):
         )
 
     async def iter_projection_batches_async(self, keys, fields):
-        groups = self._projection_groups(keys, fields)
+        groups = self._projection_groups(keys, fields, self.max_async_read_batch_commands)
         if self.max_async_read_batches == 1:
             for group in groups:
                 yield await self._read_projection_async(group)
@@ -454,7 +571,7 @@ class TableFeastClient(TemporalStoreClient):
         return await self._read_projection_batches_async(keys, fields, read, list)
 
     async def _read_projection_batches_async(self, keys, fields, read, result_type):
-        groups = self._projection_groups(keys, fields)
+        groups = self._projection_groups(keys, fields, self.max_async_read_batch_commands)
         initial = list(islice(groups, self.max_async_read_batches))
         if not initial:
             return []
@@ -534,6 +651,16 @@ class TableFeastClient(TemporalStoreClient):
             return None
         if conditional and interleaved:
             write = self.batch_hash_timestamp_set_interleaved
+        use_wide_http = isinstance(self._table, _DirectHttpCommands) and (
+            not (conditional and interleaved)
+            or getattr(write, "__func__", None) is DirectHttpFeastClient.batch_hash_timestamp_set_interleaved
+        )
+        wide_grpc_writer = None
+        if isinstance(self._table, _DirectGrpcCommands):
+            if conditional and not interleaved:
+                wide_grpc_writer = self._table.wide_timestamp_writer
+            elif not conditional:
+                wide_grpc_writer = self._table.wide_set_writer
 
         def encode_rows():
             previous_stamp = None
@@ -557,6 +684,27 @@ class TableFeastClient(TemporalStoreClient):
 
         skipped = 0
         for group in self._groups(encode_rows(), self.max_write_batch_commands, size_of):
+            if use_wide_http:
+                counts = self._table.write_wide_projection(
+                    fields, group, ttl_ms, conditional=conditional, interleaved=interleaved,
+                )
+                self._interleaved_conditional_write_supported = self._table._interleaved_conditional_write_supported
+                if counts is not None:
+                    skipped += counts[1]
+                    continue
+            if wide_grpc_writer is not None and _wide_projection_payload(group, len(fields)):
+                counts = wide_grpc_writer(fields, group, ttl_ms)
+                if counts is None:
+                    if conditional:
+                        _, batch_skipped = self._write_timestamp_rows(
+                            fields, fields[0], group, ttl_ms, interleaved=False, compact=False,
+                        )
+                        skipped += batch_skipped
+                    else:
+                        self._write_hash_rows(fields, group, ttl_ms, shared=False)
+                else:
+                    skipped += counts[1]
+                continue
             if conditional:
                 _, batch_skipped = write(fields, fields[0], group, ttl_ms=ttl_ms)
                 skipped += batch_skipped
@@ -565,8 +713,11 @@ class TableFeastClient(TemporalStoreClient):
         return skipped
 
     def batch_hash_multi_set(self, fields, rows, request_upper_bound=None, ttl_ms=None):
+        self._write_hash_rows(fields, rows, ttl_ms)
+
+    def _write_hash_rows(self, fields, rows, ttl_ms, *, shared=True):
         hash_write = getattr(temporalstore_sdk, "HashWrite", None)
-        if (hash_write is not None and hasattr(pb, "SharedHashBatchSetRequest")
+        if (shared and hash_write is not None and hasattr(pb, "SharedHashBatchSetRequest")
                 and (len(fields) >= 4 or isinstance(self._table, _DirectHttpCommands))):
             template = pb.SharedHashBatchSetRequest(fields=fields, ttl_ms=ttl_ms)
             shared_fields = tuple(template.fields)
@@ -593,7 +744,7 @@ class TableFeastClient(TemporalStoreClient):
     ):
         return self._write_timestamp_rows(fields, timestamp_field, rows, ttl_ms, interleaved=False)
 
-    def _write_timestamp_rows(self, fields, timestamp_field, rows, ttl_ms, *, interleaved):
+    def _write_timestamp_rows(self, fields, timestamp_field, rows, ttl_ms, *, interleaved, compact=True):
         hash_write = getattr(temporalstore_sdk, "HashWrite", None)
         compact_counts = getattr(type(self._table), "batch_timestamp_counts", None)
         if (hash_write is not None and (len(fields) >= 4 or compact_counts is not None)
@@ -620,7 +771,7 @@ class TableFeastClient(TemporalStoreClient):
                 commands, self.max_write_batch_commands,
                 lambda command: command.row.ByteSize() + legacy_overhead,
             ):
-                if compact_counts is not None:
+                if compact and compact_counts is not None:
                     counts = compact_counts(self._table, group, interleaved=interleaved)
                     if counts is not None:
                         applied += counts[0]
@@ -700,6 +851,15 @@ class _ProxyGrpcCommands:
         self._table.close()
 
 
+def _validated_aggregate_responses(response, count):
+    values = getattr(response, "aggregate_values", ())
+    if values and response.status.ok:
+        if response.responses or response.HasField("acknowledged_count") or len(values) != count:
+            raise TemporalStoreCommandError("invalid_batch", "invalid packed aggregate values")
+        return values
+    return _validated_batch_responses(response, count)
+
+
 def _validated_batch_responses(response, count, *, acknowledge_only=False):
     if not response.status.ok:
         raise TemporalStoreCommandError(response.status.code, response.status.message)
@@ -734,6 +894,17 @@ class _DirectGrpcCommands:
     def batch_execute(self, commands):
         return self._run(commands, acknowledge_only=False)
 
+    def shared_feature_aggregate(self, request, count):
+        read = getattr(self._client, "shared_feature_aggregate", None)
+        response = read(request) if read is not None else None
+        if response is None:
+            if request.WhichOneof("projection") == "indexed":
+                self._indexed_aggregate_supported = False
+            else:
+                self._shared_aggregate_supported = False
+            return None
+        return _validated_aggregate_responses(response, count)
+
     async def batch_project_async(self, commands):
         project_wire = getattr(type(self._client), "batch_project_wire_async", None)
         if project_wire is not None:
@@ -747,6 +918,67 @@ class _DirectGrpcCommands:
     def batch_write_failures(self, commands):
         return (item for item in self._run(commands, acknowledge_only=True) if not item.status.ok)
 
+    def batch_timestamp_counts(self, commands, *, interleaved=False):
+        write = getattr(type(self._client), "compact_timestamp_write", None)
+        if write is None or interleaved:
+            return None
+        first = commands[0]
+        request = pb.HashBatchTimestampRequest(
+            shard_id=self._shard_id, fields=first.fields, timestamp_field=first.timestamp_field,
+            ttl_ms=first.ttl_ms, rows=[command.row for command in commands],
+        )
+        return self._timestamp_outcome(write(self._client, request), len(commands))
+
+    @property
+    def wide_timestamp_writer(self):
+        if getattr(type(self._client), "compact_timestamp_write_wire", None) is not None:
+            return self.write_wide_timestamp_rows
+        return None
+
+    @property
+    def wide_set_writer(self):
+        request = getattr(pb, "SharedHashBatchSetRequest", None)
+        if (request is not None and "acknowledge_only" in request.DESCRIPTOR.fields_by_name
+                and getattr(type(self._client), "shared_hash_write_wire", None) is not None):
+            return self.write_wide_set_rows
+        return None
+
+    def write_wide_set_rows(self, fields, rows, ttl_ms):
+        _validate_projection_rows(rows, len(fields))
+        head = pb.SharedHashBatchSetRequest(shard_id=self._shard_id, fields=fields, ttl_ms=ttl_ms)
+        body = _wire.encode_buffered_shared_set_rows_request(head.shard_id, head.fields, rows, ttl_ms=ttl_ms)
+        outcome = self._client.shared_hash_write_wire(body)
+        if outcome is None:
+            return None
+        for response in _validated_batch_responses(outcome, len(rows), acknowledge_only=True):
+            if not response.status.ok:
+                raise TemporalStoreCommandError(response.status.code, response.status.message)
+        return len(rows), 0
+
+    def write_wide_timestamp_rows(self, fields, rows, ttl_ms):
+        _validate_projection_rows(rows, len(fields))
+        head = pb.HashBatchTimestampRequest(
+            shard_id=self._shard_id, fields=fields, timestamp_field=fields[0], ttl_ms=ttl_ms,
+        )
+        body = _wire.encode_buffered_timestamp_rows_request(
+            head.shard_id, head.fields, head.timestamp_field, rows, ttl_ms=ttl_ms,
+        )
+        return self._timestamp_outcome(self._client.compact_timestamp_write_wire(body), len(rows))
+
+    @staticmethod
+    def _timestamp_outcome(outcome, count):
+        if outcome is None:
+            return None
+        if not outcome.status.ok:
+            raise TemporalStoreCommandError(outcome.status.code or "unknown", outcome.status.message)
+        if outcome.applied + outcome.skipped + len(outcome.errors) != count:
+            raise TemporalStoreCommandError("batch_length_mismatch", "invalid conditional write outcome")
+        if outcome.errors:
+            first_error = outcome.errors[0]
+            raise TemporalStoreCommandError(first_error.status.code or "unknown",
+                                            f"write {first_error.index}: {first_error.status.message}")
+        return outcome.applied, outcome.skipped
+
     def close(self):
         self._client.close()
 
@@ -754,8 +986,11 @@ class _DirectGrpcCommands:
 class DirectGrpcFeastClient(TableFeastClient):
     """Use the typed protobuf command service without a metadata server."""
 
-    def __init__(self, host, port, shard_id, timeout_seconds, *limits):
-        TemporalStoreClient.__init__(self, host, port, shard_id, timeout_seconds, *limits)
+    def __init__(self, host, port, shard_id, timeout_seconds, *limits, max_async_read_batch_commands=None):
+        TemporalStoreClient.__init__(
+            self, host, port, shard_id, timeout_seconds, *limits,
+            max_async_read_batch_commands=max_async_read_batch_commands,
+        )
         authority = f"[{host}]" if ":" in host and not host.startswith("[") else host
         self._table = _DirectGrpcCommands(f"{authority}:{port}", shard_id, timeout_seconds)
         self._interleaved_conditional_write_supported = False
@@ -765,6 +1000,32 @@ class DirectGrpcFeastClient(TableFeastClient):
 
 
 class _DirectHttpCommands(TemporalStoreClient):
+    def write_wide_projection(self, fields, rows, ttl_ms, *, conditional, interleaved):
+        count = len(rows)
+        columns = len(fields)
+        if not self._hash_batch_fits(count, columns) or not _wide_projection_payload(rows, columns):
+            return None
+        _validate_projection_rows(rows, columns)
+        if conditional:
+            if (self._conditional_shared_field_write_supported is False
+                    and (not interleaved or self._interleaved_conditional_write_supported is False)):
+                return None
+            head = pb.HashBatchTimestampRequest(
+                shard_id=self.shard_id, fields=fields, timestamp_field=fields[0], ttl_ms=ttl_ms,
+            )
+            body = _wire.encode_timestamp_rows_request(
+                head.shard_id, head.fields, head.timestamp_field, rows, ttl_ms=ttl_ms, chunked=True,
+            )
+            return self._send_timestamp_body(body, count, interleaved=interleaved)
+        if self._shared_field_write_supported is False:
+            return None
+        head = pb.HashBatchSetRequest(shard_id=self.shard_id, fields=fields, ttl_ms=ttl_ms)
+        body = _wire.encode_set_rows_request(head.shard_id, head.fields, rows, ttl_ms=ttl_ms, chunked=True)
+        return self._write_outcome(
+            "/batch_hash_multi_set_protobuf", body, pb.BatchWriteOutcome,
+            "_shared_field_write_supported", count,
+        )
+
     def _batch_body(self, commands):
         commands = [
             command if isinstance(command, (pb.Command, WrappedHashField)) else command.legacy_command()
@@ -778,6 +1039,27 @@ class _DirectHttpCommands(TemporalStoreClient):
         body = self._batch_body(commands)
         raw = self._request_encoded("/batch_execute_protobuf", body, "application/x-protobuf")
         return _validated_batch_responses(pb.BatchExecuteResponse.FromString(raw), len(commands))
+
+    def shared_feature_aggregate(self, request, count):
+        if getattr(self, "_shared_aggregate_supported", None) is False:
+            return None
+        indexed = request.WhichOneof("projection") == "indexed"
+        if indexed and getattr(self, "_indexed_aggregate_supported", None) is False:
+            return None
+        try:
+            raw = self._request_read_encoded(
+                "/batch_feature_aggregate_protobuf", request.SerializeToString(), "application/x-protobuf"
+            )
+        except TemporalStoreCommandError as error:
+            # Older nodes return a binary bad_request with this message.
+            if indexed and error.code == "http_400" and error.message.endswith("missing projection"):
+                self._indexed_aggregate_supported = False
+                return None
+            if error.code != "http_404":
+                raise
+            self._shared_aggregate_supported = False
+            return None
+        return _validated_aggregate_responses(pb.BatchExecuteResponse.FromString(raw), count)
 
     @staticmethod
     def _hash_batch_fits(count, field_count):
@@ -846,6 +1128,9 @@ class _DirectHttpCommands(TemporalStoreClient):
             shard_id=self.shard_id, fields=first.fields, timestamp_field=first.timestamp_field,
             ttl_ms=first.ttl_ms, rows=[command.row for command in commands],
         ).SerializeToString()
+        return self._send_timestamp_body(body, count, interleaved=interleaved)
+
+    def _send_timestamp_body(self, body, count, *, interleaved):
         if interleaved and self._interleaved_conditional_write_supported is not False:
             outcome = self._write_outcome(
                 "/batch_hash_timestamp_set_interleaved_protobuf", body, pb.BatchConditionalOutcome,
@@ -936,8 +1221,11 @@ class DirectHttpFeastClient(TableFeastClient):
 
     streams_large_async_projections = True
 
-    def __init__(self, host, port, shard_id, timeout_seconds, *limits):
-        TemporalStoreClient.__init__(self, host, port, shard_id, timeout_seconds, *limits)
+    def __init__(self, host, port, shard_id, timeout_seconds, *limits, max_async_read_batch_commands=None):
+        TemporalStoreClient.__init__(
+            self, host, port, shard_id, timeout_seconds, *limits,
+            max_async_read_batch_commands=max_async_read_batch_commands,
+        )
         self._table = _DirectHttpCommands(host, port, shard_id, timeout_seconds, *limits)
 
     def batch_hash_timestamp_set_interleaved(
