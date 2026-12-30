@@ -6968,6 +6968,8 @@ mod wal_dump_stage_tests {
             WAL_STAGE_MOVES_STRINGS_FOR_PLANT.with(|cell| cell.set(false));
             assert!(first.status.ok && first.wal_reclaim_round.dumped, "{first:?}");
             let moved = first.wal_reclaim_round.moved_blocks;
+            let resident = engine.wal_resident_block_count(SHARD);
+            assert_eq!(resident == 0, plant, "resident strings after first dump: {resident}");
             let floor_after_dump =
                 engine.storage_wal_reclaim_plan_for_round(SHARD, Vec::new(), Vec::new()).retain_from_wal_sequence;
             // THE LOG FREES BY PIECE RELOCATION: the collector's piece step over the fill's
@@ -6975,9 +6977,15 @@ mod wal_dump_stage_tests {
             engine.relocate_wal_piece_values(SHARD, 1, fill_end);
             assert_eq!(engine.wal_resident_block_count(SHARD), 0, "CONTROL: a fill string stayed in the log");
             let second = runtime.run_wal_reclaim_slot_for_test(SHARD, &options);
-            assert!(second.status.ok && second.wal_reclaim_round.dumped, "{second:?}");
+            // The planted mover already published every string in the first
+            // dump. With no relocation left, a second dump would be spurious.
+            assert!(second.status.ok, "{second:?}");
+            assert_eq!(second.wal_reclaim_round.dumped, !plant, "{second:?}");
             let plan = engine.storage_wal_reclaim_plan_for_round(SHARD, Vec::new(), Vec::new());
             let floor_after_relocation = plan.retain_from_wal_sequence;
+            if plant {
+                assert_eq!(floor_after_relocation, floor_after_dump);
+            }
             let trimmed = engine.apply_storage_wal_reclaim(plan);
             assert!(trimmed.wal_records_removed > 0, "DENOMINATOR: the trim removed nothing: {trimmed:?}");
             (moved, floor_after_dump, floor_after_relocation, expected)

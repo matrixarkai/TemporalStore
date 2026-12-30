@@ -134,7 +134,14 @@ fn bucket_record_count(engine: &TemporalEngine) -> usize {
     count
 }
 
-fn dump_stage_ownership_case(periodic: bool) {
+fn dump_stage_ownership_case(periodic: bool, served: bool) {
+    use crate::served_roots::{serve_shared_roots, stop_shared_roots, SharedRoots};
+    struct Mount(SharedRoots);
+    impl Drop for Mount {
+        fn drop(&mut self) {
+            stop_shared_roots(&self.0);
+        }
+    }
     struct RestoreWalRolling;
     impl Drop for RestoreWalRolling {
         fn drop(&mut self) {
@@ -144,6 +151,14 @@ fn dump_stage_ownership_case(periodic: bool) {
     crate::wal::set_wal_segment_bytes_for_test(Some(1024));
     let _rolling = RestoreWalRolling;
     let dir = tempfile::tempdir().unwrap();
+    let _mount = served.then(|| {
+        let roots = SharedRoots::under(
+            &dir.path().join("stage-owner-indexes"),
+            &dir.path().join("stage-owner-blocks"),
+        );
+        serve_shared_roots(&roots, crate::served_storage::tests::matrixobject(), "ownership/").unwrap();
+        Mount(roots)
+    });
     let engine = reclaim_dump_engine(dir.path(), "stage-owner");
     engine.load_shard(RECLAIM_DUMP_SHARD);
     assert!(engine.set_config(SetConfigRequest {
@@ -171,9 +186,15 @@ fn dump_stage_ownership_case(periodic: bool) {
             (path, (metadata.len(), metadata.modified().unwrap()))
         }).collect::<std::collections::BTreeMap<_, _>>();
     let before_records = wal_record_count(&engine);
-    let before_pieces = pieces();
+    let sealed = || engine.write_ahead_log_store().sealed_wal_pieces(RECLAIM_DUMP_SHARD);
+    let before_sealed = sealed();
+    assert!(before_sealed.len() > 1);
+    let before_pieces = (!served).then(pieces);
     assert_eq!(before_records, 128);
-    assert!(before_pieces.len() > 1);
+    if let Some(files) = &before_pieces {
+        assert!(files.len() > 1);
+    }
+    assert_eq!(engine.wal_resident_block_count(RECLAIM_DUMP_SHARD), 64);
     let runtime = crate::data_node::DataNodeRuntime::new_without_workers_with_options(
         engine.clone(), crate::data_node::DataNodeRuntimeOptions {
             worker_threads: 0, max_queue_depth: 8, max_background_queue_depth: 8,
@@ -192,6 +213,10 @@ fn dump_stage_ownership_case(periodic: bool) {
                     ..Default::default()
                 });
             assert!(report.status.ok, "{:?}", report.status);
+            if dump {
+                assert!(report.wal_reclaim_round.dumped);
+                assert_eq!(report.wal_reclaim_round.moved_blocks, 0);
+            }
             if pages && !dump {
                 assert!(report.executed_stages.iter().any(|stage| stage == "reclaim_page"));
             }
@@ -206,6 +231,9 @@ fn dump_stage_ownership_case(periodic: bool) {
             });
             assert!(report.errors.is_empty(), "{:?}", report.errors);
             let dump_stage = report.stages.iter().find(|stage| stage.stage == "reclaim_wal").unwrap();
+            if dump {
+                assert!(dump_stage.dumped_bucket_count > 0);
+            }
             assert_eq!(dump_stage.wal_records_removed, 0,
                 "dump publication must not destroy log records");
             if dump && !pages {
@@ -222,16 +250,27 @@ fn dump_stage_ownership_case(periodic: bool) {
             }
         }
     };
+    let records_before = bucket_record_count(&engine);
     round(true, false);
-    assert_eq!(engine.wal_resident_block_count(RECLAIM_DUMP_SHARD), 0);
-    assert!(!engine.list_bucket_dump_manifests(RECLAIM_DUMP_SHARD).is_empty());
+    // The periodic dump publishes the strings at their log addresses.
+    // Only the later collection pass may retire the superseded pieces.
+    assert_eq!(engine.wal_resident_block_count(RECLAIM_DUMP_SHARD), 64);
+    // Storage-manager dumps publish bucket records to the Index log.
+    engine.index_log_store().commit_queued(RECLAIM_DUMP_SHARD).unwrap();
+    assert!(bucket_record_count(&engine) > records_before);
+    let frontier = recorded_frontier(&engine);
+    assert!(frontier >= 64 && frontier <= 128, "published frontier {frontier}");
     assert_eq!(wal_record_count(&engine), before_records, "dump retired the log");
-    assert_eq!(pieces(), before_pieces, "dump rewrote or removed a log piece");
+    assert_eq!(sealed(), before_sealed);
+    if let Some(files) = before_pieces {
+        assert_eq!(pieces(), files, "dump rewrote or removed a log piece");
+    }
     let plan = engine.storage_lifecycle_plan(StorageLifecycleRequest {
         shard_id: RECLAIM_DUMP_SHARD, ..Default::default()
     });
     assert!(plan.reclaim_candidates.is_empty(), "the control must have only log garbage");
     round(false, true);
+    assert!(sealed().len() < before_sealed.len());
     assert!(wal_record_count(&engine) < before_records,
         "page collection must retire the published log prefix even with dumping disabled");
     drop(runtime);
@@ -251,12 +290,17 @@ fn dump_stage_ownership_case(periodic: bool) {
 
 #[test]
 fn dump_stage_does_not_retire_logs_in_operator_cycle() {
-    dump_stage_ownership_case(false);
+    dump_stage_ownership_case(false, false);
 }
 
 #[test]
 fn dump_stage_does_not_retire_logs_in_periodic_loop() {
-    dump_stage_ownership_case(true);
+    dump_stage_ownership_case(true, false);
+}
+
+#[test]
+fn matrixobject_periodic_dump_keeps_strings_until_page_collection() {
+    dump_stage_ownership_case(true, true);
 }
 
 #[test]
