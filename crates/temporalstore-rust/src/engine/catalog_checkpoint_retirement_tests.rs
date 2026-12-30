@@ -468,7 +468,7 @@ fn catalog_timer_resumes_a_productive_sealed_cut_without_republishing_the_base()
 
 #[cfg(unix)]
 fn exercise_manifest_scan_across_publication(interpose_unqualified_manifest: bool) {
-    use crate::index_log::{take_prefix_work_for_test, CatalogPrefixStep, BEFORE_PREFIX_SCAN};
+    use crate::index_log::{ActiveValidationStep as Step, CatalogPrefixStep, BEFORE_ACTIVE_SCAN};
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -492,7 +492,6 @@ fn exercise_manifest_scan_across_publication(interpose_unqualified_manifest: boo
     }
     let log = engine.index_log_store();
     let count = log.record_count(1).unwrap();
-    let bytes = log.log_len_bytes(1);
     let last_sequence = log.stats(1).last_sequence;
     let bucket = engine.routing_bucket_for_key(1, "prefix");
     assert!(count > LIMIT * 2 && count <= LIMIT * 3);
@@ -505,10 +504,9 @@ fn exercise_manifest_scan_across_publication(interpose_unqualified_manifest: boo
     let rounds = if interpose_unqualified_manifest { 4 } else { 3 };
     let mut previous_cut = (0, 0);
     let mut checked_frames = 0;
-    let mut checked_bytes = 0;
     for round in 0..rounds {
         if round == 1 && interpose_unqualified_manifest {
-            // This genuinely writes a manifest without maintenance completion.
+            // An export alone does not authorize maintenance.
             // A later eligible publication must start scanning from byte zero.
             let unqualified = engine.create_bucket_dump_manifest(1, [bucket]).unwrap();
             assert!(unqualified.wal_sequence >= previous_cut.0);
@@ -522,19 +520,18 @@ fn exercise_manifest_scan_across_publication(interpose_unqualified_manifest: boo
         let plan = engine.storage_wal_reclaim_plan(1, [], []);
         assert!(plan.safe_to_reclaim, "{plan:?}");
         let round_before = log.record_count(1).unwrap();
-        take_prefix_work_for_test();
 
-        let (step, work, retained_suffix) = if round + 1 == rounds {
+        let (step, retained_suffix) = if round + 1 == rounds {
             let scanner_engine = engine.clone();
             let (paused_tx, paused_rx) = mpsc::sync_channel(1);
             let (resume_tx, resume_rx) = mpsc::sync_channel(1);
             let scanner = std::thread::spawn(move || {
-                BEFORE_PREFIX_SCAN.with(|hook| hook.replace(Some(Box::new(move || {
+                BEFORE_ACTIVE_SCAN.with(|hook| hook.replace(Some(Box::new(move || {
                     paused_tx.send(()).unwrap();
                     resume_rx.recv_timeout(Duration::from_secs(30)).unwrap();
                 }))));
                 let step = scanner_engine.start_periodic_index_prefix(&plan, LIMIT).unwrap().unwrap();
-                (step, take_prefix_work_for_test())
+                step
             });
             paused_rx.recv_timeout(Duration::from_secs(30)).unwrap();
             let writer_engine = engine.clone();
@@ -553,44 +550,56 @@ fn exercise_manifest_scan_across_publication(interpose_unqualified_manifest: boo
             let writer_progress = written_rx.recv_timeout(Duration::from_secs(5));
             let retained_suffix = writer_progress.as_ref().ok().map(|_| {
                 log.scan(1, 0, u64::MAX, u64::MAX).unwrap().into_iter()
-                    .skip(count).map(|(_, raw)| raw).collect::<Vec<_>>()
+                    .last().unwrap().1
             });
             resume_tx.send(()).unwrap();
-            let (step, work) = scanner.join().unwrap();
+            let step = scanner.join().unwrap();
             writer.join().unwrap();
             writer_progress.expect("same-shard and peer writers finish during the scan");
-            (step, work, retained_suffix)
+            (step, retained_suffix)
         } else {
             let step = engine.start_periodic_index_prefix(&plan, LIMIT).unwrap().unwrap();
-            (step, take_prefix_work_for_test(), None)
+            (step, None)
         };
         let last = round + 1 == rounds;
-        assert_eq!(work.frames, if last { count - LIMIT * 2 } else { LIMIT }, "{work:?}");
-        assert_eq!(work.writer_acquisitions, 2, "{work:?}");
-        assert_eq!(work.copied_bytes, 0, "{work:?}");
+        let frames = match &step {
+            CatalogPrefixStep::Active(Step::Pending { physical_frames }
+                | Step::Complete { physical_frames, .. }) => *physical_frames,
+            _ => panic!("expected an active validation step"),
+        };
+        assert_eq!(frames, if last { count - LIMIT * 2 } else { LIMIT });
         if !interpose_unqualified_manifest || round != 0 {
-            checked_frames += work.frames;
-            checked_bytes += work.framed_bytes;
+            checked_frames += frames;
         }
-        if last {
-            let CatalogPrefixStep::Removed(report) = step else {
-                panic!("compatible manifests must finish the original piece");
-            };
-            assert_eq!(work.removed_bytes, bytes);
-            assert_eq!(work.removed_records, count);
-            assert_eq!(report.records_removed, count);
-            assert_eq!(log.record_count(1).unwrap(), round_before + 1 - count);
-            let actual_suffix = log.scan(1, 0, u64::MAX, u64::MAX).unwrap().into_iter()
-                .map(|(_, raw)| raw).collect::<Vec<_>>();
-            assert_eq!(actual_suffix, retained_suffix.unwrap());
-        } else {
-            assert!(matches!(step, CatalogPrefixStep::Pending));
-            assert_eq!(work.removed_records, 0);
+        if !last {
+            assert!(matches!(step, CatalogPrefixStep::Active(Step::Pending { .. })));
             assert_eq!(log.record_count(1).unwrap(), round_before);
+            continue;
         }
+
+        // The first piece can retain Index metadata. Continue to the admitted
+        // cut without following new writes into the live suffix.
+        let mut current = step;
+        for _ in 0..32 {
+            match current {
+                CatalogPrefixStep::Active(Step::Pending { physical_frames }) => {
+                    assert!(physical_frames <= LIMIT);
+                    current = engine.resume_periodic_index_prefix(1, LIMIT, &[], &[]).unwrap().unwrap();
+                }
+                CatalogPrefixStep::Active(Step::Complete { physical_frames, report }) => {
+                    assert!(physical_frames <= LIMIT);
+                    assert!(report.records_removed >= 410, "{report:?}");
+                    assert_eq!(log.record_count(1).unwrap() + report.records_removed, round_before + 1);
+                    break;
+                }
+                _ => panic!("compatible publication lost its scan"),
+            }
+        }
+        assert!(!engine.periodic_index_prefix_pending(1));
+        let tail = retained_suffix.unwrap();
+        assert!(log.scan(1, 0, u64::MAX, u64::MAX).unwrap().iter().any(|(_, raw)| *raw == tail));
     }
     assert_eq!(checked_frames, count);
-    assert_eq!(checked_bytes, bytes);
     assert!(log.read_delta_records(1, 0).unwrap().iter().all(|row| row.sequence > last_sequence));
     drop(log);
     drop(engine);

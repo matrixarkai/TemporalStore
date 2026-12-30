@@ -1300,7 +1300,21 @@ impl TemporalEngine {
                 // while the per-slab tallies above keep going. Routed through the counter so the
                 // measurement covers both of the engine's maintenance block readers and a claim about
                 // one of them is made against a total that includes the other.
-                match self.read_block_counted(address) {
+                // WAL addresses carry a sequence in the offset and a reserved slab ID.
+                // Verify the registered record directly, even when a cached value exists.
+                let probe = if crate::wal_record::is_wal_resident(address.block_slab_id()) {
+                    shard_write_guard::note_block_read();
+                    block_in_wal::read_block_at(
+                        &self.block_store,
+                        shard_id,
+                        expected_live_block_object_id(shard_id, live_entry),
+                        live_entry.element_name.as_deref(),
+                        address,
+                    ).ok_or_else(|| "WAL-backed block is unavailable".to_owned())
+                } else {
+                    self.read_block_counted(address).map_err(|err| err.to_string())
+                };
+                match probe {
                     Ok(bytes) => {
                         readable_block_refs += 1;
                         slab_report.readable_live_block_refs =
