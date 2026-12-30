@@ -38,6 +38,10 @@ pub(super) fn command_key(command: &Command) -> Option<&str> {
     match command {
         // Names no key: it exists to be committed, not to touch a record.
         Command::LeaderEstablish | Command::RaftVoterChange { .. } => None,
+        // Built only server-side, inside `batch_execute_sdk`, from commands the client already
+        // sent -- it holds many keys, not one, so there is no single key to name here. The client
+        // never constructs this command itself.
+        Command::StringSetConditionalBatch { .. } => None,
         Command::CommonDelete { key }
         | Command::CommonExpire { key, .. }
         | Command::CommonTtl { key }

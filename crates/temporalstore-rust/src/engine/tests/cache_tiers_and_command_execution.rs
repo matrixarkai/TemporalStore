@@ -1398,10 +1398,10 @@ fn control_state_coalesced_write_survives_restart_via_wal_replay() {
         0,
         "coalesced control-state writes must not materialize a per-write block"
     );
-    assert!(
-        engine.write_ahead_log_store().stats(1).writes >= 4,
-        "each coalesced increment must still be recorded in the WAL"
-    );
+    let wal = engine.write_ahead_log_store();
+    wal.flush(1).unwrap();
+    let (records, truncated) = wal.scan_decoded(1, 0, u64::MAX, 1 << 20).unwrap();
+    assert!(!truncated && records.len() >= 4, "each coalesced increment must still be recorded in the WAL");
     drop(engine);
 
     let restarted = TemporalEngine::with_local_dirs(
@@ -1910,15 +1910,13 @@ fn wal_replay_conditional_write_uses_leader_clock_for_lazy_expiry_like_native() 
     // it is not a barrier either -- the successor below can open the log before the last
     // record lands in it, and a replay test whose log is missing its last record fails
     // looking exactly like a recovery defect. Flush, then check there is something to replay.
-    let flushed = engine
-        .write_ahead_log_store()
-        .flush(1)
-        .expect("flush the log before the engine goes away");
-    let _ = flushed;
+    let wal = engine.write_ahead_log_store();
+    wal.flush(1).expect("flush the log before the engine goes away");
+    let (records, truncated) = wal.scan_decoded(1, 0, u64::MAX, 1 << 20).unwrap();
     assert!(
-        engine.write_ahead_log_store().stats(1).writes >= 2,
+        !truncated && records.len() >= 2,
         "premise: the log must hold the writes this test is about to replay, got {}",
-        engine.write_ahead_log_store().stats(1).writes
+        records.len()
     );
     drop(engine);
 
@@ -2046,15 +2044,13 @@ fn wal_replay_rearmed_expire_does_not_abort_recovery_like_native() {
     // it is not a barrier either -- the successor below can open the log before the last
     // record lands in it, and a replay test whose log is missing its last record fails
     // looking exactly like a recovery defect. Flush, then check there is something to replay.
-    let flushed = engine
-        .write_ahead_log_store()
-        .flush(1)
-        .expect("flush the log before the engine goes away");
-    let _ = flushed;
+    let wal = engine.write_ahead_log_store();
+    wal.flush(1).expect("flush the log before the engine goes away");
+    let (records, truncated) = wal.scan_decoded(1, 0, u64::MAX, 1 << 20).unwrap();
     assert!(
-        engine.write_ahead_log_store().stats(1).writes >= 3,
+        !truncated && records.len() >= 3,
         "premise: the log must hold the writes this test is about to replay, got {}",
-        engine.write_ahead_log_store().stats(1).writes
+        records.len()
     );
     drop(engine);
 
@@ -2452,6 +2448,7 @@ fn planning_a_maintenance_round_reads_no_blocks() {
         shard_id: 1,
         selected_dump_buckets: Vec::new(),
         max_dump_buckets_per_round: 64,
+        max_dump_objects_per_round: 0,
         min_undumped_wal_records: 0,
         min_undumped_wal_bytes: 0,
         purge_delayed_destroy: false,
@@ -2555,6 +2552,7 @@ fn what_the_plan_phase_costs() {
                 shard_id: 1,
                 selected_dump_buckets: Vec::new(),
                 max_dump_buckets_per_round: 64,
+                max_dump_objects_per_round: 0,
                 min_undumped_wal_records: 1_000,
                 min_undumped_wal_bytes: 96 * 1024 * 1024,
                 purge_delayed_destroy: false,
@@ -2682,6 +2680,7 @@ fn the_wal_byte_threshold_measures_undumped_bytes_not_the_whole_log() {
         shard_id: 1,
         selected_dump_buckets: Vec::new(),
         max_dump_buckets_per_round: 0,
+        max_dump_objects_per_round: 0,
         min_undumped_wal_records: min_records,
         min_undumped_wal_bytes: min_bytes,
         purge_delayed_destroy: false,
@@ -3151,6 +3150,7 @@ fn a_capped_dump_takes_the_oldest_undumped_bucket_first() {
         shard_id: 1,
         selected_dump_buckets: Vec::new(),
         max_dump_buckets_per_round: 1,
+        max_dump_objects_per_round: 0,
         min_undumped_wal_records: 0,
         min_undumped_wal_bytes: 0,
         purge_delayed_destroy: false,
@@ -3185,7 +3185,7 @@ fn a_capped_dump_still_reclaims() {
     const KEYS: usize = 200;
     const CAP: usize = 16;
     const ROUNDS: u64 = 4;
-    type Claims = std::collections::BTreeMap<u32, (u64, u64)>;
+    type Claims = std::collections::BTreeMap<u32, (u64, u64, u64)>;
 
     fn claims(engine: &TemporalEngine) -> Claims {
         engine.shards.with_state(1, |shard| {
@@ -3202,14 +3202,14 @@ fn a_capped_dump_still_reclaims() {
     fn capped_cycle(engine: &TemporalEngine) -> (u64, usize) {
         let before = claims(engine);
         assert!(!before.is_empty());
-        assert!(before.values().all(|&(wal, index)| wal > 0 && index > 0));
+        assert!(before.values().all(|&(wal, index, _)| wal > 0 && index > 0));
         let before_registrations = engine.wal_resident_block_count(1);
         let before_placements = engine.shards.with_state(1, |state| {
             state.unwrap().wal_resident_blocks.iter()
                 .map(|(&key, placement)| (key, (placement.log_id, placement.sequence)))
                 .collect::<std::collections::BTreeMap<_, _>>()
         });
-        let mut ranked = before.iter().map(|(&bucket, &(wal, _))| (wal, bucket))
+        let mut ranked = before.iter().map(|(&bucket, &(wal, _, _))| (wal, bucket))
             .collect::<Vec<_>>();
         ranked.sort_unstable();
         let selected = ranked.iter().take(CAP).map(|&(_, bucket)| bucket)
@@ -3271,11 +3271,11 @@ fn a_capped_dump_still_reclaims() {
         }
         assert_eq!(claims(engine), expected, "only actually dumped owners may retire claims");
         let wal = report.wal_reclaim_report.as_ref().expect("actual WAL reclaim stage");
-        let expected_wal = expected.values().map(|&(wal, _)| wal).min()
+        let expected_wal = expected.values().map(|&(wal, _, _)| wal).min()
             .unwrap_or(wal.plan.current_wal_sequence + 1);
         // The frontier describes what the dump captured. Its own bucket and metadata records
         // advance the current index tail after that capture.
-        let expected_index_frontier = expected.values().map(|&(_, index)| index - 1).min()
+        let expected_index_frontier = expected.values().map(|&(_, index, _)| index - 1).min()
             .map_or(index_tail, |frontier| frontier.min(index_tail));
         assert!(wal.plan.safe_to_reclaim && wal.applied, "{wal:?}");
         assert_eq!(wal.plan.retain_from_wal_sequence, expected_wal);
@@ -3339,9 +3339,9 @@ fn a_capped_dump_still_reclaims() {
         assert_eq!(engine.write_ahead_log_store().stats(1).last_sequence, 800);
         let pending = claims(&engine);
         assert_eq!(pending.len(), KEYS - CAP);
-        assert_eq!(pending.values().filter(|&&(wal, _)| wal <= KEYS as u64).count(),
+        assert_eq!(pending.values().filter(|&&(wal, _, _)| wal <= KEYS as u64).count(),
             KEYS - ROUNDS as usize * CAP, "never-dumped owners retain their first-burst claims");
-        assert_eq!(pending.values().filter(|&&(wal, _)| wal > KEYS as u64).count(),
+        assert_eq!(pending.values().filter(|&&(wal, _, _)| wal > KEYS as u64).count(),
             (ROUNDS as usize - 1) * CAP, "previously dumped owners were dirtied again");
         assert!(removed > 0, "partial rounds must reclaim real records");
 
@@ -3750,19 +3750,7 @@ fn manifest_fold_reload_reconstructs_catalog_with_slab_manifest_deleted() {
         .unwrap()
         .expect("catalog folded");
     drop(engine);
-    // Delete the slab-manifest file: the catalog must come back from the index-log fold, not the
-    // per-write file.
-    let manifest = block_dir.join("slab_manifest.pb");
-    // Unconditional, and it has to have been there. `if exists { remove }` skips in silence
-    // when the file is renamed out from under it, and the test would then prove the catalog
-    // comes back from the index-log fold while the per-write file it meant to delete was
-    // still on disk -- green, and testing nothing.
-    assert!(
-        manifest.exists(),
-        "the slab manifest must exist before this test deletes it: {}",
-        manifest.display()
-    );
-    std::fs::remove_file(&manifest).unwrap();
+    assert!(!block_dir.join("slab_manifest.pb").exists());
     let restarted = TemporalEngine::with_local_dirs(
         1 << 20,
         dir.path().join("cache-b"),

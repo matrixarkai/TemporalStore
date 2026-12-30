@@ -325,6 +325,10 @@ mod probe {
     fn per_read(fields: usize) -> f64 {
         let dir = tempfile::tempdir().expect("tempdir");
         let engine = engine_on(dir.path());
+        assert!(engine.set_config(crate::control::SetConfigRequest {
+            shard_id: 1,
+            config: crate::control::Config { version: 2, async_storage: true, ..Default::default() },
+        }).ok);
         for index in 0..fields {
             run(
                 &engine,
@@ -343,6 +347,11 @@ mod probe {
             CommandResponse::HashEntries { entries } => assert_eq!(fields, entries.len()),
             other => panic!("not entries: {other:?}"),
         }
+        let before = engine.cache().stats();
+        drop(run(&engine, read()));
+        let after = engine.cache().stats();
+        assert!(after.memory_hits > before.memory_hits);
+        assert_eq!(after.misses, before.misses);
         let commands: Vec<Command> = (0..OPS).map(|_| read()).collect();
         let probe = Probe::start();
         for command in commands {

@@ -26,7 +26,7 @@ pub(crate) enum RedumpOutcome {
 /// What the capture under the shard's read guard decided.
 enum Captured {
     Skip(RedumpOutcome),
-    Ready { dump: crate::index_log::BucketDump, expected_latest: Option<u64> },
+    Ready { dump: crate::index_log::CapturedBucketDump, expected_latest: Option<u64> },
 }
 
 #[cfg(test)]
@@ -338,18 +338,18 @@ impl TemporalEngine {
             #[cfg(test)]
             let appended = if REDUMP_APPENDS_WITHOUT_COMPARE_FOR_PLANT.with(std::cell::Cell::get) {
                 self.index_log_store
-                    .append_bucket_dumps(shard_id, vec![dump])
+                    .append_captured_bucket_dumps(shard_id, vec![dump])
                     .map(|sequences| sequences.last().copied())
                     .map_err(failed)?
             } else {
                 self.index_log_store
-                    .append_bucket_dump_if_latest(shard_id, dump, expected_latest)
+                    .append_captured_bucket_dump_if_latest(shard_id, dump, expected_latest)
                     .map_err(failed)?
             };
             #[cfg(not(test))]
             let appended = self
                 .index_log_store
-                .append_bucket_dump_if_latest(shard_id, dump, expected_latest)
+                .append_captured_bucket_dump_if_latest(shard_id, dump, expected_latest)
                 .map_err(failed)?;
             let Some(new_sequence) = appended else {
                 outcomes.push((routing_bucket, RedumpOutcome::SkippedSuperseded));

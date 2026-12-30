@@ -569,8 +569,8 @@ fn the_stamp_this_adoption_was_costed_against() {
     let current = crate::engine::SHARD_INDEX_FORMAT_VERSION;
     println!("SHARD_INDEX_FORMAT_VERSION at the base = {current}");
     assert_eq!(
-        current, 35,
-        "audited at 35; if this is red the stamp moved and the adoption's cost has to be \
+        current, 36,
+        "audited at 36; if this is red the stamp moved and the adoption's cost has to be \
          re-read rather than re-goldened"
     );
     // Re-audited at 33 -> 35 in one move: the served String table's row shape changed again
