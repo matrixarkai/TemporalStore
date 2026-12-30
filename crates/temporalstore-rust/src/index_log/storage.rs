@@ -24,8 +24,8 @@ use temporalstore_snapshot::object_store::ObjectStore;
 use crate::types::ShardId;
 
 pub(super) use crate::served_storage::{
-    create, create_dir_all, exists, list, metadata, open_append, open_read, open_read_write, open_write, remove, rename,
-    symlink_metadata, StorageFile, StorageMetadata,
+    create, create_dir_all, exists, list, metadata, open_read, open_read_write, open_write, remove, rename,
+    symlink_metadata, MaintenanceOwner, StorageFile, StorageMetadata,
 };
 
 /// Serve the index log rooted at `root` from `store`, under `prefix` (empty, or ending in `/`).
@@ -80,16 +80,11 @@ pub(super) fn read_truncation_mark(root: &Path, shard_id: ShardId) -> u64 {
         .unwrap_or(0)
 }
 
-/// Written by rename so a reader sees the old mark or the new one, never half of one. No barrier:
-/// a lost mark only means reading again records a dump already reflects.
-pub(super) fn write_truncation_mark(root: &Path, shard_id: ShardId, mark: u64) -> io::Result<()> {
-    let path = truncation_mark_path(root, shard_id);
-    let temp = path.with_extension("indexmark.tmp");
-    {
-        use std::io::Write as _;
-        create(&temp)?.write_all(mark.to_string().as_bytes())?;
-    }
-    rename(&temp, &path)
+/// A local rename or a served directory swap publishes one complete mark.
+pub(super) fn write_truncation_mark(
+    owner: &MaintenanceOwner, root: &Path, shard_id: ShardId, mark: u64,
+) -> io::Result<()> {
+    owner.replace_index_mark(&truncation_mark_path(root, shard_id), mark.to_string())
 }
 
 pub(super) fn logged_shards(root: &Path) -> io::Result<std::collections::BTreeSet<ShardId>> {
@@ -246,12 +241,18 @@ pub(super) fn sealed_index_log_path(root: &Path, shard_id: ShardId, span: IndexS
 /// The piece being written has no numbers in its name, so it is not one of these.
 pub(super) fn sealed_index_log_span(path: &Path, shard_id: ShardId) -> Option<IndexSegmentSpan> {
     let name = path.file_name()?.to_str()?;
-    let middle = name.strip_prefix(&format!("shard-{shard_id}.indexlog."))?;
-    // Either suffix is a piece of the log. A store part-way through the rename holds both, and
-    // reading only one of them would silently skip whichever half it did not recognise.
-    let middle = middle
-        .strip_suffix(&format!(".{INDEX_LOG_SUFFIX}"))
-        .or_else(|| middle.strip_suffix(&format!(".{LEGACY_INDEX_LOG_SUFFIX}")))?;
+    // Match the canonical shard spelling without formatting it for every
+    // directory entry. The three span fields still accept old unpadded names.
+    let (shard, piece) = name.strip_prefix("shard-")?.split_once(".indexlog.")?;
+    if shard.starts_with('+') || (shard.len() > 1 && shard.starts_with('0'))
+        || shard.parse::<ShardId>().ok()? != shard_id
+    {
+        return None;
+    }
+    let (middle, suffix) = piece.rsplit_once('.')?;
+    if suffix != INDEX_LOG_SUFFIX && suffix != LEGACY_INDEX_LOG_SUFFIX {
+        return None;
+    }
     let mut parts = middle.split('-');
     let start = parts.next()?.parse().ok()?;
     let end = parts.next()?.parse().ok()?;
@@ -266,14 +267,20 @@ pub(super) fn sealed_index_log_span(path: &Path, shard_id: ShardId) -> Option<In
     })
 }
 
+pub(super) fn index_candidates(
+    root: &Path, shard_id: ShardId,
+) -> std::io::Result<std::vec::IntoIter<std::io::Result<crate::served_storage::StorageEntry>>> {
+    crate::served_storage::list_candidates(root, &format!("shard-{shard_id}.indexlog."))
+}
+
 pub(super) fn index_log_segment_paths(root: &Path, shard_id: ShardId) -> Vec<PathBuf> {
     #[cfg(test)]
     super::probe::DIR_LISTINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut sealed = list(root)
+    let mut sealed = index_candidates(root, shard_id)
         .into_iter()
         .flatten()
         .flatten()
-        .map(|entry| entry.path())
+        .map(|entry| entry.into_path())
         .filter_map(|path| sealed_index_log_span(&path, shard_id).map(|span| (span.start, path)))
         .collect::<Vec<_>>();
     sealed.sort_by_key(|(start, _)| *start);
@@ -312,6 +319,35 @@ pub(super) fn sync_parent_dir_observed(path: &Path) -> std::io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sealed_span_parser_preserves_numeric_fields_and_rejects_shard_aliases() {
+        use super::*;
+        let root = Path::new("logs");
+        for shard in [0, 7, 70, u64::MAX] {
+            let span = IndexSegmentSpan { start: 1, end: 12, max_applied_wal: u64::MAX };
+            let canonical = sealed_index_log_path(root, shard, span);
+            assert_eq!(sealed_index_log_span(&canonical, shard), Some(span));
+            assert_eq!(sealed_index_log_span(&canonical, shard.wrapping_add(1)), None);
+            for suffix in [INDEX_LOG_SUFFIX, LEGACY_INDEX_LOG_SUFFIX] {
+                let leaf = format!("shard-{shard}.indexlog.1-12-{}.{suffix}", u64::MAX);
+                assert_eq!(sealed_index_log_span(&root.join(&leaf), shard), Some(span));
+                let padded = canonical.with_extension(suffix);
+                assert_eq!(sealed_index_log_span(&padded, shard), Some(span));
+                for invalid in [
+                    format!("shard-0{shard}.indexlog.1-12-3.{suffix}"),
+                    format!("shard-+{shard}.indexlog.1-12-3.{suffix}"),
+                    format!("shard-{shard}.indexlog.{suffix}"),
+                    format!("shard-{shard}.indexlog.1-12.{suffix}"),
+                    format!("shard-{shard}.indexlog.1-12-3-4.{suffix}"),
+                    format!("shard-{shard}.indexlog.1-12-18446744073709551616.{suffix}"),
+                    format!("{leaf}.tmp"),
+                ] {
+                    assert_eq!(sealed_index_log_span(&root.join(&invalid), shard), None, "{invalid}");
+                }
+            }
+        }
+    }
+
     /// No file outside this one opens, lists, measures, renames or removes anything on its own.
     ///
     /// Reads the production part of each index-log source (everything before its test module),

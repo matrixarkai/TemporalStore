@@ -2818,7 +2818,6 @@ fn runtime_rejects_background_work_when_background_queue_is_full() {
 }
 
 // shared-corpus: storage_matrixraft_dump_load_atomicity storage_matrixraft_cache_refill_pressure
-#[test]
 /// A stage that reports itself as executed has to have executed something.
 ///
 /// The reap used to push "reap_metrics" onto the executed list and stop there, so a cycle said

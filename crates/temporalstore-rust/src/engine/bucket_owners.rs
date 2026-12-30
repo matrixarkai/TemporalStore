@@ -110,11 +110,10 @@ impl BucketOwners {
         self.by_bucket.get(&routing_bucket).map(Arc::as_ref)
     }
 
-    /// The first bucket after `after` that has owners (the first bucket for `None`).
-    pub(super) fn next_after(&self, after: Option<u32>) -> Option<(u32, &BucketList)> {
-        use std::ops::Bound::{Excluded, Unbounded};
-        let from = after.map_or(Unbounded, Excluded);
-        self.by_bucket.range((from, Unbounded)).next().map(|(bucket, list)| (*bucket, list.as_ref()))
+    /// Include the saved bucket so an interrupted list can resume by offset.
+    pub(super) fn from_bucket(&self, start: Option<u32>) -> impl Iterator<Item = (u32, &BucketList)> {
+        self.by_bucket.range(start.unwrap_or_default()..)
+            .map(|(bucket, list)| (*bucket, list.as_ref()))
     }
 
     pub(super) fn forget_bucket(&mut self, routing_bucket: u32) {

@@ -1041,7 +1041,7 @@ pub struct BucketDumpInstallRollForwardReport {
     pub reason: String,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BucketDumpFollowerReplayCursor {
     pub follower_id: String,
     pub shard_id: ShardId,
@@ -1050,7 +1050,7 @@ pub struct BucketDumpFollowerReplayCursor {
     pub index_log_sequence: u64,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BucketDumpRaftSnapshotRef {
     pub snapshot_id: String,
     pub shard_id: ShardId,

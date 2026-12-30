@@ -43,12 +43,17 @@ impl AppendedItemTotals {
     /// The log bytes `live_items` occupy at the average size an item has taken. With nothing
     /// appended yet there is no average, and the whole log is treated as live: a log with no
     /// measured item size gives no reason to collect.
-    pub(crate) fn live_bytes(&self, live_items: u64, log_bytes: u64) -> u64 {
+    fn live_byte_parts(&self, live_items: u64, log_bytes: u64) -> (u64, u128) {
         if self.items == 0 {
-            return log_bytes;
+            return (log_bytes, 0);
         }
-        let live = live_items as u128 * self.bytes as u128 / self.items as u128;
-        live.min(log_bytes as u128) as u64
+        let numerator = u128::from(live_items) * u128::from(self.bytes);
+        let denominator = u128::from(self.items);
+        let whole = numerator / denominator;
+        if whole >= u128::from(log_bytes) {
+            return (log_bytes, 0);
+        }
+        (whole as u64, numerator % denominator)
     }
 }
 
@@ -82,7 +87,15 @@ pub(crate) fn live_share(
     trigger_basis_points: u64,
     bytes_threshold: u64,
 ) -> LiveShare {
-    let live_bytes = totals.live_bytes(live_items, log_bytes);
+    let (live_bytes, remainder) = totals.live_byte_parts(live_items, log_bytes);
+    // Divide first so scaling a product of two full-width counters cannot overflow.
+    // The threshold is integral in scaled bytes. Round the fractional part up
+    // for that comparison only, preserving whole-byte diagnostics.
+    let fraction = if remainder == 0 {
+        0
+    } else {
+        (remainder * 10_000).div_ceil(u128::from(totals.items))
+    };
     let garbage_bytes = log_bytes - live_bytes;
     let live_basis_points = if log_bytes == 0 {
         10_000
@@ -90,14 +103,15 @@ pub(crate) fn live_share(
         (live_bytes as u128 * 10_000 / log_bytes as u128) as u64
     };
     let share_triggered = log_bytes != 0
-        && live_bytes as u128 * 10_000 <= trigger_basis_points as u128 * log_bytes as u128;
+        && live_bytes as u128 * 10_000 + fraction <= trigger_basis_points as u128 * log_bytes as u128;
     LiveShare {
         log_bytes,
         live_bytes,
         garbage_bytes,
         live_basis_points,
         share_triggered,
-        bytes_triggered: bytes_threshold == 0 || garbage_bytes >= bytes_threshold,
+        bytes_triggered: garbage_bytes > bytes_threshold
+            || (garbage_bytes == bytes_threshold && remainder == 0),
     }
 }
 
@@ -106,6 +120,32 @@ mod tests {
     use super::*;
 
     const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn fractional_live_bytes_do_not_open_either_gate_early() {
+        let log = 2 * MIB;
+        let exact = AppendedItemTotals { bytes: 2 * MIB, items: 2 };
+        assert!(live_share(exact, 1, log, 5_000, MIB).triggered());
+        let over = AppendedItemTotals { bytes: 2 * MIB + 1, items: 2 };
+        let share = live_share(over, 1, log, 5_000, MIB);
+        assert_eq!(share.live_basis_points, 5_000);
+        assert!(!share.share_triggered && !share.bytes_triggered);
+        assert!(!live_share(over, 1, log, 5_001, MIB).triggered());
+        assert!(!live_share(over, 1, log, 5_000, MIB - 1).triggered());
+        assert!(live_share(over, 1, log, 5_001, MIB - 1).triggered());
+    }
+
+    #[test]
+    fn fractional_index_gate_preserves_full_width_counters() {
+        let max = u64::MAX;
+        let totals = AppendedItemTotals { bytes: max, items: max - 1 };
+        let half = (max - 1) / 2;
+        assert!(live_share(totals, half, max, 5_000, half).triggered());
+        assert!(!live_share(totals, half, max, 5_000, half + 1).bytes_triggered);
+        assert!(!live_share(totals, half + 1, max, 5_000, 0).share_triggered);
+        assert!(live_share(totals, max, max, 10_000, 0).triggered());
+        assert!(!live_share(totals, max, max, 10_000, 1).triggered());
+    }
 
     #[test]
     fn records_without_items_do_not_move_the_average() {

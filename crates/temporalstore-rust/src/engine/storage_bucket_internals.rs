@@ -3745,6 +3745,8 @@ fn keeps_state_across_release(model_id: &str) -> bool {
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static KEPT_STATE_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static RELEASE_REF_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The plant for the dirty-container release guards: the release still admits a dirty
     /// container bucket but keeps none of its blocks' state, so a reload rebuilds them clean.
     pub(super) static CONTAINER_STATE_DROPPED_AT_RELEASE_FOR_TEST: std::cell::Cell<bool> =
@@ -3766,40 +3768,9 @@ fn release_bucket_blocks_inner(
     if candidates.is_empty() {
         return outcome;
     }
-    shard.bucket_index.ensure_bucket_owners();
     let wanted: BTreeSet<u32> = candidates.iter().copied().collect();
-    // One model-map walk for the whole batch, not one per bucket. This is the set a reload would
-    // rebuild from, so comparing the resident blocks against it is the proof the release is
-    // reversible.
-    // WHAT A RELOAD WOULD REBUILD for each wanted bucket, and nothing else. Comparing the
-    // resident blocks against it is the proof the release is reversible.
-    //
-    // This walks the model maps and it has to: the maps are keyed by object, the routing bucket
-    // is a field of the ADDRESS, and no index runs the other way. What the walk no longer does is
-    // build an owned entry for every live block in the store before throwing all but the wanted
-    // ones away -- four allocations per object in the store, to release four buckets.
-    //
-    // THE REMAINING COST IS THE VISIT, AND IT IS PAID ONLY WHEN A CANDIDATE ASKS FOR IT. #1884
-    // removed what this pass ALLOCATES; the pass still runs `accept` on every live address in the
-    // shard, which is 200,000 field reads at 200,000 records to answer a question about at most
-    // `batch_limit` buckets, and no allocation table can see it because the walk is borrow-only.
-    // Every term tested below the derivation -- the five residency terms, the four per-block
-    // terms, and the lookup-locality term -- reads the CANDIDATE's own state and nothing the
-    // derivation produces, so a candidate that fails one of them never consults the derived map.
-    // At the shipped `eviction_dump_before_evict` false a freshly written bucket is dirty and
-    // every candidate is refused on `bucket_dirty`, so the whole-store pass was run and then
-    // entirely discarded, once per round, for ever.
-    //
-    // WHAT IS NOT CHANGED, and the reason this is a memoization rather than a reorder: the terms
-    // keep their order relative to one another, the derivation still covers the WHOLE candidate
-    // set in one pass, and it is still computed before any bucket is mutated -- the first
-    // candidate that reaches the comparison has not released anything yet, and a release touches
-    // only `bucket_index`, which the derivation does not read. So the map built here is the map
-    // that was built eagerly, at the same shard state, and every outcome field is identical.
-    // `refuse` is a set of counters with no ordering, and `released_buckets` is still pushed in
-    // candidate order.
+    // Defer deriving owners until a resident candidate can be released.
     let mut names_by_bucket = None;
-    let lookup_established = !shard.bucket_index.names_no_object_blocks();
     // The shard's own range, for the per-block routing term below.
     let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
     // Iterated by reference rather than consumed, because the derivation below is handed the same
@@ -3829,6 +3800,11 @@ fn release_bucket_blocks_inner(
             outcome.refuse(reason);
             continue;
         }
+        if names_by_bucket.is_none() {
+            shard.bucket_index.ensure_bucket_owners();
+        }
+        let bucket = shard.bucket_index.bucket_map.get(&routing_bucket)
+            .expect("owner derivation preserves the bucket map");
         // The per-block terms, likewise. `find_map` stops at the first block that fails, which
         // is the same set as the `all` it replaces: `all` is false exactly when `find_map` is
         // Some.
@@ -3902,18 +3878,29 @@ fn release_bucket_blocks_inner(
             outcome.refuse(reason);
             continue;
         }
-        // The lookup refs for each block must point at THIS bucket, or dropping the block's lookup
-        // entry below would also drop a ref some other bucket still owns.
-        let lookup_is_local = !lookup_established
-            || bucket.block_index.iter().all(|(handle, block)| {
-                names.get(handle).is_some_and(|beside| {
-                    shard.bucket_index.block_refs_for(block.model_id().as_str(), beside, None)
-                        .map(|refs| {
-                            refs.iter().all(|block_ref| block_ref.routing_bucket == routing_bucket)
-                        })
-                        .unwrap_or(false)
-                })
-            });
+        // Every block was named above. Each object owns one complete ref list,
+        // even when many of its fields have distinct block handles.
+        let mut objects: Vec<crate::engine::state::ReleasedObject> = Vec::new();
+        for (handle, block) in bucket.block_index.iter() {
+            let key = names.get(handle).expect("validated block name");
+            let kind = block.model_id();
+            if objects.last().is_some_and(|(prior, name)| prior.as_str() == kind.as_str() && name == key) {
+                continue;
+            }
+            objects.push((kind, Arc::clone(key)));
+        }
+        objects.sort_unstable_by(|a, b| (a.0.as_str(), &*a.1).cmp(&(b.0.as_str(), &*b.1)));
+        objects.dedup_by(|a, b| a.0.as_str() == b.0.as_str() && a.1 == b.1);
+        // Live names come from the ref inversion. A missing lookup already
+        // failed the per-block check, so no shard-wide emptiness scan is needed.
+        let lookup_is_local = objects.iter().all(|(kind, key)| {
+            shard.bucket_index.block_refs_for(kind.as_str(), key, None)
+                .is_some_and(|refs| refs.iter().all(|block_ref| {
+                    #[cfg(test)]
+                    RELEASE_REF_VISITS.with(|n| n.set(n.get() + 1));
+                    block_ref.routing_bucket == routing_bucket
+                }))
+        });
         if !lookup_is_local {
             outcome.refuse(BucketReleaseRefusal::LookupNotLocal);
             continue;
@@ -3927,13 +3914,14 @@ fn release_bucket_blocks_inner(
         // that state the same identity would collapse into one and a reload would not restore
         // both, so the resident identities must be as many as the resident blocks.
         if inline_pages {
-            let resident: BTreeSet<ReleasedBlockIdentity> = bucket
-                .block_index
-                .iter()
+            // Compare the same identity fields as released_block_identity.
+            // Element names are always absent here. Borrow the indexed keys.
+            let resident: BTreeSet<_> = bucket.block_index.iter()
                 .filter_map(|(handle, block)| {
-                    names.get(handle).map(|beside| {
-                        released_block_identity(block.model_id().as_str(), beside, None, &block.address)
-                    })
+                    let key = names.get(handle)?;
+                    let address = &block.address;
+                    Some((block.model_id().as_str(), key.as_ref(), address.block_slab_id(),
+                        address.offset(), address.length(), address.block_id(), address.generation()))
                 })
                 .collect();
             if resident.len() != bucket.block_index.len() {
@@ -3979,32 +3967,19 @@ fn release_bucket_blocks_inner(
                 }
             }
         }
+        let mut kept = kept;
+        // Dirty clearing retains a subsequence, preserving this order.
+        // Compare addresses before potentially long shared object names.
+        kept.sort_by(|left, right| retained_identity(left).cmp(&retained_identity(right)));
         if kept.is_empty() {
             shard.bucket_index.released_block_states.remove(&routing_bucket);
         } else {
             shard.bucket_index.released_block_states.insert(routing_bucket, kept);
         }
-        // THE OBJECTS THIS BUCKET'S BLOCKS BELONG TO, which is all a reload needs to look up: it
-        // rebuilds the bucket from these rows of the model maps instead of walking the shard.
-        let mut objects: Vec<crate::engine::state::ReleasedObject> = dropped
-            .iter()
-            .map(|(kind, key, _, _)| (*kind, Arc::clone(key)))
-            .collect();
-        objects.sort_by(|a, b| (a.0.as_str(), &*a.1).cmp(&(b.0.as_str(), &*b.1)));
-        objects.dedup_by(|a, b| a.0.as_str() == b.0.as_str() && a.1 == b.1);
-        shard.bucket_index.released_bucket_objects.insert(routing_bucket, objects);
-        if lookup_established {
-            for (model_id, object_key, _, _) in &dropped {
-                shard.bucket_index.remove_object_block_lookup_entry(
-                    model_id.as_str(),
-                    object_key,
-                    // `None` -- the slot the lookup filed every block of this object under. The
-                    // triple this walked used to carry `block.element_name` as its third term and the
-                    // term was `None` for every entry, so the un-filing it drives does not move.
-                    None,
-                );
-            }
+        for (kind, key) in &objects {
+            shard.bucket_index.remove_object_block_lookup_entry(kind.as_str(), key, None);
         }
+        shard.bucket_index.released_bucket_objects.insert(routing_bucket, objects);
         let mut bucket = shard
             .bucket_index
             .bucket_map
@@ -4156,25 +4131,20 @@ fn install_released_bucket_entries(
         shard.bucket_index.released_bucket_objects.remove(&routing_bucket);
         return false;
     }
-    // THE IDENTITY TRAVELS WITH THE BLOCK, in the tuple, because the model-map entry it is read
-    // off is the only place it exists on this path and the block is about to stop carrying one.
-    let mut blocks: Vec<(Arc<str>, BlockIndex, u64)> = Vec::new();
-    for entry in entries {
-        let object_id = expected_live_block_object_id(shard_id, &entry);
-        let address = entry.address;
-        blocks.push((
-            Arc::clone(&entry.object_key),
-            BlockIndex::new(entry.kind, address, entry.dirty, entry.deleted),
-            object_id,
-        ));
-    }
     let mut bucket = shard
         .bucket_index
         .bucket_map
         .get_mut(&routing_bucket)
         .expect("bucket present: checked above and the shard is locked");
-    let mut installed: Vec<(u64, Arc<str>, BlockIndex)> = Vec::with_capacity(blocks.len());
-    for (object_key, block, object_id) in blocks {
+    let mut installed = Vec::with_capacity(entries.len());
+    let mut live_object_ids = BTreeSet::new();
+    for entry in entries {
+        let object_id = expected_live_block_object_id(shard_id, &entry);
+        let object_key = entry.object_key;
+        let block = BlockIndex::new(entry.kind, entry.address, entry.dirty, entry.deleted);
+        if !block.deleted() {
+            live_object_ids.insert(object_id);
+        }
         bucket.object_index.insert(object_id);
         // NOT charged. `release_bucket_blocks` did not discharge these -- the blocks stayed live
         // the whole time it held them out of the index -- so counting them here would double
@@ -4199,21 +4169,6 @@ fn install_released_bucket_entries(
         }
         return true;
     }
-    // THE LIVE SET FROM WHAT WAS JUST INSTALLED, which is every block this bucket now holds: the
-    // release emptied the block index, so `installed` is not a subset of it but the whole of it. The
-    // identity is in hand here, and the object lookup has nothing to say yet -- the refiling in the
-    // loop below is what puts these blocks back into it.
-    let live_object_ids: BTreeSet<u64> = installed
-        .iter()
-        .filter(|(_, _, block)| !block.deleted())
-        .map(|(_, object_key, block)| {
-            crate::engine::hashing::stable_block_object_id(
-                shard_id,
-                block.model_id().as_str(),
-                object_key,
-            )
-        })
-        .collect();
     update_bucket_layout_with_live_objects(&mut bucket, &live_object_ids);
     drop(bucket);
     if let Some(owners) = shard.bucket_index.bucket_owners.get_mut() {
@@ -5834,6 +5789,28 @@ pub(super) fn collect_model_live_block_entries_of(
     entries
 }
 
+fn retained_identity(
+    state: &crate::engine::state::ReleasedBlockState,
+) -> (crate::engine::state::ReleasedBlockAddress, &'static str, &str) {
+    (state.2, state.0, state.1.as_ref())
+}
+
+pub(super) fn retained_container_flags(
+    kept: &[crate::engine::state::ReleasedBlockState],
+    address: crate::engine::state::ReleasedBlockAddress,
+    kind: &str,
+    key: &str,
+) -> Option<(bool, bool)> {
+    let wanted = (address, kind, key);
+    let first = kept.partition_point(|state| {
+        #[cfg(test)]
+        KEPT_STATE_PROBES.with(|n| n.set(n.get() + 1));
+        retained_identity(state) < wanted
+    });
+    let state = kept.get(first)?;
+    (retained_identity(state) == wanted).then_some((state.3, state.4))
+}
+
 pub(super) fn restore_retained_inline_page_state(shard: &ShardState, entry: &mut LiveBlockEntry) {
     let kind = entry.kind.as_str();
     if !keeps_state_across_release(kind) { return; }
@@ -5849,12 +5826,10 @@ pub(super) fn restore_retained_inline_page_state(shard: &ShardState, entry: &mut
     // A CONTAINER BLOCK: its state, if it had any worth keeping, is in the bucket's kept list,
     // matched by kind, key and address. Not there means it was clean and live when released.
     let address = released_block_address(&entry.address);
-    if let Some((_, _, _, dirty, deleted)) = shard.bucket_index.released_block_states.get(&bucket)
-        .and_then(|kept| kept.iter().find(|(model_id, key, at, _, _)| {
-            *model_id == kind && key.as_ref() == entry.object_key.as_ref() && *at == address
-        }))
+    if let Some(flags) = shard.bucket_index.released_block_states.get(&bucket)
+        .and_then(|kept| retained_container_flags(kept, address, kind, &entry.object_key))
     {
-        (entry.dirty, entry.deleted) = (*dirty, *deleted);
+        (entry.dirty, entry.deleted) = flags;
     }
 }
 
