@@ -124,10 +124,10 @@ impl ProductionRaftRuntime {
     ) -> Result<Self, RaftError> {
         options.validate()?;
         let mut peers = options.peer_map();
-        let peer_file = Path::new(&options.wal_dir).join("rebalance-peers.json");
+        let peer_file = Path::new(&options.wal_dir).join("rebalance-peers.pb");
         match std::fs::read(&peer_file) {
             Ok(bytes) => {
-                let registered: BTreeMap<RaftNodeId, String> = serde_json::from_slice(&bytes)
+                let registered = crate::rebalance_peer_file::decode_peers(&bytes)
                     .map_err(|error| RaftError::Wal(error.to_string()))?;
                 if !registered.is_empty()
                     && LocalRaftWal::new(PathBuf::from(&options.wal_dir))
@@ -213,14 +213,15 @@ impl ProductionRaftRuntime {
         next.insert(node_id, addr);
         let registered = next.iter()
             .filter(|(id, _)| self.options.node_addr(**id).is_none())
+            .map(|(id, addr)| (*id, addr.clone()))
             .collect::<BTreeMap<_, _>>();
         let directory = Path::new(&self.options.wal_dir);
         (|| -> std::io::Result<()> {
             let mut file = tempfile::NamedTempFile::new_in(directory)?;
-            serde_json::to_writer(&mut file, &registered).map_err(std::io::Error::other)?;
+            file.write_all(&crate::rebalance_peer_file::encode_peers(&registered))?;
             file.flush()?;
             file.as_file().sync_all()?;
-            file.persist(directory.join("rebalance-peers.json")).map_err(|error| error.error)?;
+            file.persist(directory.join("rebalance-peers.pb")).map_err(|error| error.error)?;
             #[cfg(unix)]
             std::fs::File::open(directory)?.sync_all()?;
             Ok(())

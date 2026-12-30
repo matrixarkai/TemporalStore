@@ -4985,3 +4985,11 @@ message BfProductionRaftNode {
 }
 
 // END GENERATED bootstrap-files
+
+// BEGIN GENERATED rebalance-peer-file (tools/gen_proto_converters.py: do not edit)
+
+message RpRebalancePeers {
+  map<uint64, string> peers = 1;
+}
+
+// END GENERATED rebalance-peer-file
