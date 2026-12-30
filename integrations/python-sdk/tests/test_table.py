@@ -13,6 +13,7 @@ from temporalstore.v1.temporalstore_pb2_grpc import (
 )
 
 from temporalstore_sdk import DeleteCommand, HashRead, MetadataError, Shard, TableClient, TableTopology, commands, decode_values
+from temporalstore_sdk.cache_wire import _wide_hash_write
 from temporalstore_sdk.client import CommandClient
 
 
@@ -224,6 +225,13 @@ class TableClientTest(unittest.TestCase):
             })
 
     def test_shared_hash_writes_keep_ttl_and_fall_back_only_before_dispatch(self):
+        self._check_shared_hash_write_transport()
+
+    def test_raw_shared_hash_writes_keep_ttl_and_fall_back_only_before_dispatch(self):
+        with patch("temporalstore_sdk.client._wide_hash_write", return_value=True):
+            self._check_shared_hash_write_transport()
+
+    def _check_shared_hash_write_transport(self):
         compact_calls = []
         timestamp_calls = []
         legacy_calls = []
