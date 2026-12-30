@@ -9915,6 +9915,9 @@ mod commands_total_names_the_command {
             crate::types::COMMAND_VARIANT_COUNT,
             "the name table must cover the enum"
         );
+        let batch = Command::StringSetConditionalBatch { items: Vec::new() };
+        assert!(crate::engine::is_write_command(&batch));
+        assert_eq!(crate::types::command_name(&batch), "string_set_conditional_batch");
         // The spelling a label carries must be the spelling serde writes into `kind`.
         let set = Command::StringSet {
             key: "k".to_string(),
