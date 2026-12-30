@@ -1335,20 +1335,21 @@ pub enum KeyState {
 #[derive(Debug, Clone)]
 pub(crate) enum DumpKeyState {
     KeyOnly(String),
+    SharedKeyOnly(std::sync::Arc<str>),
     Full(KeyState),
 }
 
 impl serde::Serialize for DumpKeyState {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
-        match self {
-            Self::Full(state) => state.serialize(serializer),
-            Self::KeyOnly(key) => {
-                let mut map = serializer.serialize_map(Some(1))?;
-                map.serialize_entry("key", key)?;
-                map.end()
-            }
-        }
+        let key: &str = match self {
+            Self::Full(state) => return state.serialize(serializer),
+            Self::KeyOnly(key) => key,
+            Self::SharedKeyOnly(key) => key,
+        };
+        let mut map = serializer.serialize_map(Some(1))?;
+        map.serialize_entry("key", key)?;
+        map.end()
     }
 }
 
@@ -2048,7 +2049,7 @@ enum GcCaptureCut {
 }
 
 /// Proof of a purge sync, consumed by the same round's WAL trim.
-pub(crate) struct PageIndexCommit {
+pub(crate) struct BlockIndexCommit {
     path: PathBuf,
     metadata: StorageMetadata,
     stream: std::sync::Weak<Mutex<IndexLogInner>>,
@@ -2057,7 +2058,7 @@ pub(crate) struct PageIndexCommit {
     sequence: u64,
 }
 
-impl PageIndexCommit {
+impl BlockIndexCommit {
     fn matches(&self, stream: &Arc<Mutex<IndexLogInner>>, inner: &IndexLogInner) -> bool {
         self.stream.ptr_eq(&Arc::downgrade(stream))
             && Arc::ptr_eq(&self.recovery, &inner.recovery_epoch)
@@ -2935,13 +2936,13 @@ impl LocalIndexLogStore {
     /// Return true if an earlier sync satisfied this call. Take the proof
     /// before any fallible work so an error never leaves it reusable.
     pub(crate) fn commit_page_index(
-        &self, shard_id: ShardId, proof: &mut Option<PageIndexCommit>,
+        &self, shard_id: ShardId, proof: &mut Option<BlockIndexCommit>,
     ) -> Result<bool, IndexLogError> {
         self.commit_index_inner(shard_id, Some(proof))
     }
 
     fn commit_index_inner(
-        &self, shard_id: ShardId, mut proof: Option<&mut Option<PageIndexCommit>>,
+        &self, shard_id: ShardId, mut proof: Option<&mut Option<BlockIndexCommit>>,
     ) -> Result<bool, IndexLogError> {
         let prior = proof.as_deref_mut().and_then(Option::take);
         self.root.owner.check(&self.root.path)?;
@@ -2965,7 +2966,7 @@ impl LocalIndexLogStore {
             file.sync_data().map_err(IndexLogError::Io)?;
             inner.active_durability(&active).sync_directory().map_err(IndexLogError::Io)?;
             if let (Some(proof), Some(&sequence)) = (proof, inner.last_sequence_by_shard.get(&shard_id)) {
-                let mark = PageIndexCommit {
+                let mark = BlockIndexCommit {
                     metadata: file.metadata()?,
                     path: active.to_path_buf(),
                     stream: Arc::downgrade(&stream),

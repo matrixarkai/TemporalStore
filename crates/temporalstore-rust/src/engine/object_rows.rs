@@ -318,6 +318,25 @@ impl ObjectRows {
         true
     }
 
+    /// The caller already added every selected owner's key to the unique
+    /// requested key set. Equal counts therefore prove the projection is exact.
+    pub(super) fn try_capture_complete_string_owners(
+        &self,
+        selected: &BTreeSet<u32>,
+        requested_count: usize,
+    ) -> Option<Self> {
+        let Self::String { bounds, rows, unverified } = self else { return None; };
+        if !unverified.is_empty() {
+            return None;
+        }
+        let rows = rows.capture_regular_owners(selected)?;
+        (rows.len() == requested_count).then_some(Self::String {
+            bounds: *bounds,
+            rows,
+            unverified: BTreeSet::new(),
+        })
+    }
+
     pub(super) fn selected_strings(&self, filed: u32)
         -> Option<impl Iterator<Item = (&ModelKey, &ObjectSlot)>>
     {
@@ -630,6 +649,27 @@ mod tests {
         assert!(!captured.contains_key("absent"));
         assert!(!captured.contains_key("other"));
         assert!(rows.capture_for_keys(std::iter::empty()).is_empty());
+    }
+
+    #[test]
+    fn complete_string_owner_capture_shares_slots_and_isolates_writes() {
+        let mut rows = ObjectRows::string((0, 0));
+        let first: ModelKey = Arc::from("first");
+        let second: ModelKey = Arc::from("second");
+        for key in [&first, &second] {
+            rows.insert(key.clone(), ObjectSlot::default());
+            assert!(rows.file_string(key, 0));
+        }
+        let selected = BTreeSet::from([0]);
+        assert!(rows.try_capture_complete_string_owners(&selected, 3).is_none());
+        let captured = rows.try_capture_complete_string_owners(&selected, 2).unwrap();
+        assert!(std::ptr::eq(rows.get(&first).unwrap(), captured.get(&first).unwrap()));
+        rows.get_mut(&first).unwrap().set_logical_size(40);
+        assert_eq!(captured.get(&first).unwrap().logical_size(), None);
+        assert_eq!(rows.get(&first).unwrap().logical_size(), Some(40));
+
+        assert!(rows.file_string(&second, 1));
+        assert!(rows.try_capture_complete_string_owners(&BTreeSet::from([0, 1]), 2).is_none());
     }
 
     fn reset_adoption_key_work() {

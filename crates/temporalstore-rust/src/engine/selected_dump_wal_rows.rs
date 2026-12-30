@@ -98,17 +98,20 @@ impl SelectedWalRows {
         // This fragment already owns its captured rows. Discard excluded rows
         // without copying the surviving slots into a second table.
         index.objects.retain(|_, table| {
-            table.retain(|key, _| keys.contains(key));
+            if table.iter().any(|(key, _)| !keys.contains(key)) {
+                table.retain(|key, _| keys.contains(key));
+            }
             !table.is_empty()
         });
-        index.object_block_lookup = index.object_block_lookup.capture_for_keys(&keys);
+        index.object_block_lookup.retain_captured_keys(&keys);
         self.rows.wal_resident_blocks.retain(|key, _| placements.contains(key));
-        self.rows.seen = named_rows(&self.rows.seen, &keys);
-        self.rows.buckets = named_rows(&self.rows.buckets, &keys);
-        self.rows.control_state_changes = named_rows(&self.rows.control_state_changes, &keys);
-        self.rows.control_state_selection = named_rows(&self.rows.control_state_selection, &keys);
-        self.rows.side_tables = self.rows.side_tables.iter()
-            .map(|(kind, table)| (*kind, table.capture_for_keys(&keys))).collect();
+        self.rows.seen.retain(|key, _| keys.contains(key));
+        self.rows.buckets.retain(|key, _| keys.contains(key));
+        self.rows.control_state_changes.retain(|key, _| keys.contains(key));
+        self.rows.control_state_selection.retain(|key, _| keys.contains(key));
+        for table in self.rows.side_tables.values_mut() {
+            table.retain_captured_keys(&keys);
+        }
         Ok(())
     }
 
@@ -197,9 +200,11 @@ impl SelectedWalRows {
         anchor: u64,
         nodes: Vec<(u32, Arc<BucketNode>)>,
     ) -> Result<(Self, super::super::storage_reporting::BucketSummaryMetadata), SelectedWalRowsUnavailable> {
-        let listing = super::super::storage_reporting::capture_live_listing_from_nodes(
+        let listing = super::super::storage_reporting::try_capture_single_string_live_listing(
+            source, selected, &nodes,
+        ).unwrap_or_else(|_| super::super::storage_reporting::capture_live_listing_from_nodes(
             source, selected, nodes.iter().map(|(bucket, node)| (bucket, node.as_ref())),
-        );
+        ));
         let (entries, metadata) = listing.into_parts();
         let mut keys: BTreeSet<Arc<str>> = entries.iter().map(|entry| entry.object_key.clone()).collect();
         if let Some(strings) = source.bucket_index.objects.get(&super::super::storage_bucket_internals::StoredModelKind::String) {
@@ -221,7 +226,12 @@ impl SelectedWalRows {
         rows.source_owner_range = source.source_owner_range;
         rows.bucket_index.bucket_map = super::super::state::BucketMap::captured_nodes(nodes);
         rows.bucket_index.objects = source.bucket_index.objects.iter().filter_map(|(kind, table)| {
-            let captured = table.capture_for_keys(keys.iter().map(|key| key.as_ref()));
+            let complete = (*kind == super::super::storage_bucket_internals::StoredModelKind::String)
+                .then(|| table.try_capture_complete_string_owners(selected, keys.len()))
+                .flatten();
+            let captured = complete.unwrap_or_else(|| {
+                table.capture_for_keys(keys.iter().map(|key| key.as_ref()))
+            });
             (!captured.is_empty()).then_some((*kind, captured))
         }).collect();
         rows.bucket_index.object_block_lookup = source.bucket_index.object_block_lookup.capture_for_keys(&keys);

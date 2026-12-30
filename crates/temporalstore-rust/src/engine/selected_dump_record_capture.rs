@@ -297,6 +297,37 @@ mod tests {
     }
 
     #[test]
+    fn direct_string_listing_matches_general_listing_and_rejects_mixed_buckets() {
+        use super::super::super::storage_reporting::{
+            capture_live_listing_from_nodes, try_capture_single_string_live_listing,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let (engine, keys) = source_with_wal_background(root.path(), false);
+        engine.shards.with_state(1, |state| {
+            let state = state.unwrap();
+            let selected = BTreeSet::from([19]);
+            let only = [(19, Arc::clone(state.bucket_index.bucket_map.shared_node(&19).unwrap()))];
+            let (direct, _) = try_capture_single_string_live_listing(state, &selected, &only)
+                .expect("one live string should qualify").into_parts();
+            let (general, _) = capture_live_listing_from_nodes(state, &selected,
+                only.iter().map(|(bucket, node)| (bucket, node.as_ref()))).into_parts();
+            assert_eq!(direct.len(), 1);
+            assert_eq!(general.len(), direct.len());
+            let (direct, general) = (&direct[0], &general[0]);
+            assert_eq!(direct.object_key.as_ref(), keys[2]);
+            assert_eq!(direct.object_key, general.object_key);
+            assert_eq!(direct.kind, general.kind);
+            assert_eq!(direct.address, general.address);
+            assert_eq!(direct.filed_bucket(), general.filed_bucket());
+            assert_eq!((direct.dirty, direct.deleted, direct.log_backed),
+                (general.dirty, general.deleted, general.log_backed));
+
+            let mixed = [(7, Arc::clone(state.bucket_index.bucket_map.shared_node(&7).unwrap()))];
+            assert!(try_capture_single_string_live_listing(state, &BTreeSet::from([7]), &mixed).is_err());
+        });
+    }
+
+    #[test]
     fn retained_dump_rejects_an_unrepresented_bucket_before_copying_rows() {
         let root = tempfile::tempdir().unwrap();
         let (engine, _) = source_with_wal_background(root.path(), false);

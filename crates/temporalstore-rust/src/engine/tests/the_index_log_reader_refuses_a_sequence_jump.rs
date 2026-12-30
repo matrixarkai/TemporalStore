@@ -247,14 +247,22 @@ fn a_reordered_first_pair_fails_the_load_naming_both_sequences() {
     refused(Damage::ReorderFirstTwo, 0, 1);
 }
 
+// Disabling the reader check exposes a second ordering assertion in the debug
+// fold. Release builds reach the stale read below. Restore the switch on unwind.
 fn with_the_check_off<T>(run: impl FnOnce() -> T) -> T {
-    crate::index_log::INDEX_LOG_JUMP_CHECK_OFF_FOR_PLANT.with(|cell| cell.set(true));
-    let result = run();
-    crate::index_log::INDEX_LOG_JUMP_CHECK_OFF_FOR_PLANT.with(|cell| cell.set(false));
-    result
+    use crate::index_log::INDEX_LOG_JUMP_CHECK_OFF_FOR_PLANT as CHECK_OFF;
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CHECK_OFF.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore = Restore(CHECK_OFF.with(|cell| cell.replace(true)));
+    run()
 }
 
 #[test]
+#[cfg_attr(debug_assertions, should_panic(expected = "bucket dump records must fold oldest first"))]
 fn a_planted_log_with_the_check_off_loads_a_repeated_record_without_an_error() {
     let (_, dir) = damaged(Damage::Duplicate);
     let (_engine, status) = with_the_check_off(|| load(dir.path()));
@@ -262,6 +270,7 @@ fn a_planted_log_with_the_check_off_loads_a_repeated_record_without_an_error() {
 }
 
 #[test]
+#[cfg_attr(debug_assertions, should_panic(expected = "bucket dump records must fold oldest first"))]
 fn a_planted_log_with_the_check_off_folds_a_reordered_pair_and_reads_stale_values() {
     let (_, dir) = damaged(Damage::ReorderLastTwo);
     let (engine, status) = with_the_check_off(|| load(dir.path()));

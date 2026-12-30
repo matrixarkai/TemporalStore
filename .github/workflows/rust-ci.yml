@@ -5458,6 +5458,9 @@ jobs:
         run: |
           set -euo pipefail
           ulimit -c 0
+          log="$RUNNER_TEMP/delta-index-log-gc.log"
+          cargo test --locked --release -p temporalstore-rust --test delta_index_log_gc -- --test-threads=1 2>&1 | tee "$log"
+          grep -q '^test result: ok\. 2 passed; 0 failed; 0 ignored;' "$log"
           log="$RUNNER_TEMP/storage-crash-harness.log"
           cargo test --locked --release -p temporalstore-rust --test storage_crash_harness -- --test-threads=1 2>&1 | tee "$log"
           grep -q '^test result: ok\. 2 passed; 0 failed; 0 ignored;' "$log"
