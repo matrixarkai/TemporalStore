@@ -83,10 +83,11 @@ fn index_log_dir(root: &Path) -> PathBuf {
 /// log is one file when `TS_INDEX_LOG_SEGMENT_BYTES` is 0 and a run of sealed pieces named
 /// `shard-{id}.indexlog.{start}-{end}-{anchor}.bin` otherwise, and asking the store covers both.
 ///
-/// Only stats, never opens: `piece_count` and `log_len_bytes` read metadata, so calling them
-/// against a live engine's directory cannot disturb an append in flight. (`record_count` would
-/// -- its scan trims a torn tail -- which is why the count below is of pieces and bytes.)
-fn index_log_on_disk(root: &Path) -> (usize, u64) {
+/// Drain the live writer before measuring. A fresh store has its own empty
+/// queue, so it can otherwise see only the initial slab records in both samples.
+/// Keep the independent on-disk enumeration and require its bytes to agree.
+fn index_log_on_disk(engine: &TemporalEngine, root: &Path) -> (usize, u64) {
+    let flushed = engine.index_log_store().log_len_bytes(SHARD);
     let dir = index_log_dir(root);
     let store = LocalIndexLogStore::new(&dir);
     let pieces = store.piece_count(SHARD);
@@ -111,7 +112,9 @@ fn index_log_on_disk(root: &Path) -> (usize, u64) {
             present.len()
         );
     }
-    (pieces, store.log_len_bytes(SHARD))
+    let bytes = store.log_len_bytes(SHARD);
+    assert_eq!(bytes, flushed, "writer and reopened index log disagree");
+    (pieces, bytes)
 }
 
 /// Every name in the index-log directory, for the message above. Sorted, so it reads the same
@@ -145,7 +148,7 @@ fn crash_before_any_dump_reconstructs_from_full_delta_log() {
     // the weaker of the two is satisfied by the log merely existing. Measuring after one write
     // and again after thirty makes the assertion say the later writes reached the log.
     set(&engine, "k000", "val0");
-    let (pieces_after_one, after_one) = index_log_on_disk(&root);
+    let (pieces_after_one, after_one) = index_log_on_disk(&engine, &root);
     assert!(
         after_one > 0,
         "one set must put bytes in the index-log: {pieces_after_one} piece(s) hold {after_one} \
@@ -154,7 +157,7 @@ fn crash_before_any_dump_reconstructs_from_full_delta_log() {
     for i in 1..30 {
         set(&engine, &format!("k{i:03}"), &format!("val{i}"));
     }
-    let (pieces, bytes) = index_log_on_disk(&root);
+    let (pieces, bytes) = index_log_on_disk(&engine, &root);
     assert!(
         bytes > after_one,
         "index-log must carry the deltas before any dump (always-on): the 29 writes after the \
