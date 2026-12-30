@@ -17020,6 +17020,9 @@ mod tests {
             }
             assert!(written < 5_000, "the fixture never filled a WAL piece");
         }
+        let active = write_ahead_log_path(dir.path(), 1);
+        let (_, header_len) = read_wal_base(&active).unwrap();
+        assert_eq!(active.metadata().unwrap().len(), header_len);
         assert!(
             wal_segment_paths(dir.path(), 1).len() > 1,
             "the log should be in more than one piece"
