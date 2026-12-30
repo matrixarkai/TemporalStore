@@ -11,7 +11,7 @@ static CATALOG: OnceLock<Vec<Value>> = OnceLock::new();
 
 const FIELDS: &[&str] = &["block", "title", "kind", "provides", "requires", "accepts", "runnable", "note",
     "license", "binary", "image", "port", "container_port", "health", "metrics", "env", "gives",
-    "min_members", "max_instances"];
+    "min_members", "max_instances", "protocol", "routes", "events", "tenancy", "guarantees"];
 /// Filled in when the launch script is written. {member} and {peers} only make sense in `gives`.
 pub const PLACEHOLDERS: &[&str] = &["{port}", "{grpc_port}", "{index}", "{member}", "{peers}", "{dir}", "{secret}"];
 
@@ -108,6 +108,7 @@ pub fn check(manifest: &Value) -> Result<(), String> {
     for key in ["min_members", "max_instances"] {
         require(fields.get(key).is_none_or(|v| v.as_u64().is_some_and(|n| (1..=32).contains(&n))), key)?;
     }
+    check_contract(fields)?;
     if manifest["runnable"] == true && text("kind") != "option" {
         let port = |key: &str, highest: u64| manifest[key].as_u64().is_some_and(|p| (1024..=highest).contains(&p));
         // The gRPC port is this one plus 10000.
@@ -124,6 +125,45 @@ pub fn check(manifest: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// What a block says about itself to the blocks around it. Declared by its author: Studio shows
+/// it and does not enforce it.
+fn check_contract(fields: &serde_json::Map<String, Value>) -> Result<(), String> {
+    let one_of = |value: &Value, allowed: &[&str]| value.as_str().is_some_and(|v| allowed.contains(&v));
+    if fields.get("protocol").is_some_and(|v| !one_of(v, &["http", "grpc", "resp", "kafka", "tcp"])) {
+        return Err("invalid protocol".into());
+    }
+    if fields.get("tenancy").is_some_and(|v| !one_of(v, &["none", "namespace", "tenant"])) {
+        return Err("invalid tenancy".into());
+    }
+    if let Some(found) = fields.get("guarantees") {
+        let ok = found.as_object().is_some_and(|found| found.iter().all(|(key, value)| match key.as_str() {
+            "durability" => one_of(value, &["none", "disk", "replicated"]),
+            "ordering" => one_of(value, &["none", "per-key", "per-partition"]),
+            _ => false,
+        }));
+        if !ok {
+            return Err("invalid guarantees".into());
+        }
+    }
+    for (key, allowed) in [("routes", &["name", "method", "path", "about"][..]), ("events", &["name", "about"][..])] {
+        let Some(found) = fields.get(key) else { continue };
+        let ok = found.as_array().is_some_and(|list| list.len() <= 32 && list.iter().all(|item| {
+            item.as_object().is_some_and(|item| {
+                item.keys().all(|k| allowed.contains(&k.as_str()))
+                    && item.get("name").and_then(Value::as_str).is_some_and(lower)
+                    && item.get("about").is_none_or(|v| v.as_str().is_some_and(|v| v.len() <= 120))
+                    && (key == "events"
+                        || (item.get("method").is_some_and(|v| one_of(v, &["GET", "POST", "PUT", "DELETE"]))
+                            && item.get("path").and_then(Value::as_str).is_some_and(plain_path)))
+            })
+        }));
+        if !ok {
+            return Err(format!("invalid {key}"));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,6 +173,33 @@ mod tests {
     fn built_in_manifests_pass_the_same_checks_as_added_ones() {
         for manifest in built_in() {
             check(&manifest).unwrap_or_else(|why| panic!("{}: {why}", manifest["block"]));
+        }
+    }
+
+    #[test]
+    fn the_published_schema_names_the_same_fields() {
+        let schema: Value = serde_json::from_str(include_str!("../../block.schema.json")).unwrap();
+        let mut named: Vec<&str> = schema["properties"].as_object().unwrap().keys().map(String::as_str).collect();
+        let mut known = FIELDS.to_vec();
+        named.sort_unstable();
+        known.sort_unstable();
+        assert_eq!(named, known);
+    }
+
+    #[test]
+    fn a_contract_field_outside_the_schema_is_refused() {
+        let good = json!({"block": "orders", "title": "Orders", "kind": "external", "provides": "orders",
+                          "runnable": false, "protocol": "http", "tenancy": "tenant",
+                          "guarantees": {"durability": "disk"}, "events": [{"name": "placed"}],
+                          "routes": [{"name": "place", "method": "POST", "path": "/orders"}]});
+        check(&good).unwrap();
+        for (key, value) in [("protocol", json!("smtp")), ("tenancy", json!("yes")),
+                             ("guarantees", json!({"delivery": "exactly-once"})),
+                             ("events", json!([{"name": "Placed"}])),
+                             ("routes", json!([{"name": "place", "method": "POST", "path": "orders"}]))] {
+            let mut bad = good.clone();
+            bad[key] = value.clone();
+            assert!(check(&bad).is_err(), "{key} {value} was accepted");
         }
     }
 
