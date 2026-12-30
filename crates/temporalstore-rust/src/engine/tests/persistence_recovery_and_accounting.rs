@@ -1220,6 +1220,12 @@ fn torn_manifest_does_not_hide_valid_manifests() {
     let manifest = engine
         .create_bucket_dump_manifest(1, Vec::<u32>::new())
         .unwrap();
+    // Capture alone is memory-only. Explicitly retain the export for a cold listing.
+    engine.store_bucket_dump_manifest(&manifest).unwrap();
+    drop(engine);
+    let engine = TemporalEngine::with_local_dirs(
+        1024 * 1024, dir.path().join("cache"), dir.path().join("blocks"), &index_dir,
+    );
     let manifest_dir = index_dir.join("slot-dumps").join("shard-1");
     std::fs::write(manifest_dir.join("torn-9999.manifest"), b"{ not valid json").unwrap();
     let listed = engine.list_bucket_dump_manifests(1);

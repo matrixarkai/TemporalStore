@@ -111,7 +111,7 @@ impl Iterator for ObjectRowsIntoIter {
                 let (_, owner) = owners.next()?;
                 *current = Some(match owner {
                     FiledStringOwner::One(key, slot) => OwnerRowsIntoIter::One(Some((key, slot)).into_iter()),
-                    FiledStringOwner::Many(rows) => OwnerRowsIntoIter::Many(rows.into_iter()),
+                    FiledStringOwner::Many(rows) => OwnerRowsIntoIter::Many(std::sync::Arc::unwrap_or_clone(rows).into_rows().into_iter()),
                 });
             },
         }
@@ -159,6 +159,23 @@ impl Extend<(ModelKey, ObjectSlot)> for ObjectRows {
 }
 
 impl ObjectRows {
+    pub(super) fn visit_wal_string_slots(
+        &self,
+        mut emit: impl FnMut(&ModelKey, &crate::block_store::ElementEntry),
+    ) -> u64 {
+        match self {
+            Self::Flat(rows) => super::filed_string_rows::visit_wal_string_slots(rows, &mut emit).0,
+            Self::String { rows, .. } => rows.visit_wal_slots(emit),
+        }
+    }
+
+    pub(super) fn has_wal_address(&self) -> bool {
+        match self {
+            Self::Flat(rows) => rows.values().any(super::filed_string_rows::slot_has_wal_address),
+            Self::String { rows, .. } => rows.has_wal_address(),
+        }
+    }
+
     /// Capture named rows without changing their filing or verification state.
     pub(super) fn capture_for_keys<'a>(&self, keys: impl IntoIterator<Item = &'a str>) -> Self {
         match self {
@@ -184,8 +201,9 @@ impl ObjectRows {
                 for key in keys {
                     let routed = block_routing_bucket(key, bounds.0, bounds.1);
                     if captured.get_key_value(key, routed).is_some() { continue; }
-                    if let Some((canonical, slot)) = rows.get_key_value(key, routed) {
-                        captured.insert(canonical.clone(), routed, rows.filed_owner(key, routed), slot.clone());
+                    let filed = rows.filed_owner(key, routed);
+                    if let Some((canonical, slot)) = rows.get_key_value_in_owner(key, filed) {
+                        captured.insert(canonical.clone(), routed, filed, slot.clone());
                         if unverified.contains(key) { pending.insert(canonical.clone()); }
                     }
                 }
@@ -284,6 +302,20 @@ impl ObjectRows {
         if !unverified.is_empty() { return None; }
         Some(rows.capture(filed))
     }
+
+    pub(super) fn get_key_value_with_filed_hint(
+        &self, key: &str, filed: u32,
+    ) -> Option<(&ModelKey, &ObjectSlot)> {
+        if let Self::String { rows, unverified, .. } = self {
+            if unverified.is_empty() {
+                if let Some(row) = rows.get_key_value_in_owner(key, filed) {
+                    return Some(row);
+                }
+            }
+        }
+        self.get_key_value(key)
+    }
+
 
     pub(super) fn get_key_value(&self, key: &str) -> Option<(&ModelKey, &ObjectSlot)> {
         match self {

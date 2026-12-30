@@ -381,7 +381,7 @@ for t in \
   shared_store::tests::a_foreign_first_byte_is_refused_and_never_read_as_json \
   shared_store::tests::no_shared_store_object_codec_reaches_for_json \
   engine::tests::recorded_map_invariant::the_four_kind_encodings_are_byte_for_byte_what_they_were \
-  block_store::tests::a_written_manifest_is_the_binary_shape_and_reopens \
+  block_store::tests::the_slab_index_replays_without_a_manifest \
   block_store::tests::reopen_reconciles_manifest_missing_existing_stream_slab \
   block_store::tests::a_stored_slab_id_that_disagrees_with_its_descriptor_is_normalised_on_load \
   wal_record::tests::the_synthetic_slab_sentinels_are_not_the_top_of_the_u64_range \

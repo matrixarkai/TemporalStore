@@ -30,8 +30,9 @@
 //! The budgeted path advances a prefix mark without rewriting active bytes. The reflected path
 //! can still rewrite retained payloads; all-garbage fixtures alone do not exercise that work.
 //!
-//! Rolling normally limits the active piece to `TS_INDEX_LOG_SEGMENT_BYTES`, 64 KiB by default,
-//! but oversized records and disabled rolling are exceptions. This is not an iteration or time
+//! Rolling normally limits the active piece to `TS_INDEX_LOG_SEGMENT_BYTES`,
+//! with defaults of 256 KiB on local roots and 32 KiB on shared roots. Oversized records and
+//! disabled rolling are exceptions. This is not an iteration or time
 //! bound. Sealed-path listing/unlink work is independent of the active removal cap.
 //!
 //! Counted, never timed: the box these run on carries other tenants.
@@ -194,13 +195,14 @@ fn measure_post_dump(dir: &std::path::Path, records: usize) -> SweepCost {
 /// budget does not touch it either.
 #[test]
 fn what_the_unbounded_post_dump_sweep_costs_at_two_corpus_sizes() {
-    let _rolling = roll_at(DEFAULT_INDEX_LOG_SEGMENT_BYTES);
+    // Hold the fixture's piece counts fixed when the runtime default changes.
+    let _rolling = roll_at(64 * 1024);
     let small_dir = tempfile::tempdir().unwrap();
     let large_dir = tempfile::tempdir().unwrap();
     let small = measure_post_dump(small_dir.path(), SMALL);
     let large = measure_post_dump(large_dir.path(), LARGE);
 
-    println!("post-dump sweep (no entry budget), rolling at {DEFAULT_INDEX_LOG_SEGMENT_BYTES} B:");
+    println!("post-dump sweep (no entry budget), rolling at 64 KiB:");
     show("small", &small);
     show("large", &large);
 

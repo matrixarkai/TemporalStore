@@ -642,7 +642,7 @@ impl TemporalEngine {
         let cache = open_cache(&scratch.path().join("cache"))?;
         let mut engine = Self::with_cache_block_store_and_index_dir(
             cache,
-            BlockStore::with_options(scratch.path().join("blocks"), block_store_options),
+            BlockStore::with_index_dir(scratch.path().join("blocks"), block_store_options, &scratch.path().join("indexes")),
             scratch.path().join("indexes"),
         );
         engine.index_scratch = Some(scratch);
@@ -652,7 +652,7 @@ impl TemporalEngine {
     pub fn with_cache_and_block_store(cache: MultiLayerCache, block_store: BlockStore) -> Self {
         let scratch = crate::scratch::owned_scratch_dir("indexes");
         let mut engine =
-            Self::with_cache_block_store_and_index_dir(cache, block_store, scratch.path());
+            Self::with_engine_cache_block_store_and_index_dir(EngineCache::shared(cache), block_store, scratch.path(), true);
         engine.index_scratch = Some(scratch);
         engine
     }
@@ -663,7 +663,7 @@ impl TemporalEngine {
         block_store: BlockStore,
         index_dir: impl Into<PathBuf>,
     ) -> Self {
-        Self::with_engine_cache_block_store_and_index_dir(EngineCache::shared(cache), block_store, index_dir)
+        Self::with_engine_cache_block_store_and_index_dir(EngineCache::shared(cache), block_store, index_dir, false)
     }
 
     /// ONE CACHE PER LOADED SHARD, each built by `factory` when its shard loads and dropped when it
@@ -674,17 +674,18 @@ impl TemporalEngine {
         block_store: BlockStore,
         index_dir: impl Into<PathBuf>,
     ) -> Result<Self, String> {
-        Ok(Self::with_engine_cache_block_store_and_index_dir(EngineCache::per_shard(factory)?, block_store, index_dir))
+        Ok(Self::with_engine_cache_block_store_and_index_dir(EngineCache::per_shard(factory)?, block_store, index_dir, false))
     }
 
     fn with_engine_cache_block_store_and_index_dir(
         cache: EngineCache,
         block_store: BlockStore,
         index_dir: impl Into<PathBuf>,
+        scratch_index: bool,
     ) -> Self {
         let index_dir = index_dir.into();
         let wal_store = LocalWriteAheadLogStore::new(index_dir.join("wals"));
-        let index_log_store = LocalIndexLogStore::new(index_dir.join("indexlogs"));
+        let index_log_store = block_store.index_log_for_engine((!scratch_index).then(|| index_dir.join("indexlogs")));
         {
             let log = index_log_store.clone();
             block_store.set_slab_meta_sink(move |shard_id, slabs| {
@@ -694,6 +695,10 @@ impl TemporalEngine {
         let engine = Self {
             shards: Arc::default(),
             checkpoint_publications: Arc::default(),
+            dump_block_sync_in_flight: Arc::default(),
+            index_bound_dump_shards: Arc::default(),
+            #[cfg(test)]
+            force_bound_dump_writes: Arc::default(),
             retention_registry: Arc::default(),
             cache,
             block_store,
@@ -1137,9 +1142,10 @@ impl TemporalEngine {
                 matrixcache::CacheBlockOptions::default(),
             )
         };
+        let index_dir = index_dir.into();
         Self::with_cache_block_store_and_index_dir(
             cache,
-            BlockStore::with_options(block_store_dir, block_store_options),
+            BlockStore::with_index_dir(block_store_dir, block_store_options, &index_dir),
             index_dir,
         )
     }
@@ -1241,7 +1247,9 @@ impl TemporalEngine {
                 start_routing_bucket,
                 end_routing_bucket,
                 write_stamp,
+                index_bound,
             } => {
+                self.remember_index_bound_dump_stamp(request.shard_id, index_bound);
                 // NO OVERRIDE ARM. A load either runs on the range it asked for or was refused
                 // above, so there is no range the caller has to be told it did not choose. The
                 // warning this replaces said a pre-stamp store "can only have been built on the
@@ -1279,9 +1287,10 @@ impl TemporalEngine {
         restore_phase_probe::begin();
         // Payload-backed views can only read their pages after this catalog is adopted.
         // Prepare it from the same validated fold, before reconstructing the detached state.
-        let prepare_catalog = |catalog: Option<&crate::index_log::MetaItem>| {
+        let prepare_catalog = |catalog: Option<&crate::index_log::MetaItem>,
+                               offsets: &std::collections::BTreeMap<u64, u64>| {
             let slabs = catalog.map(|meta| meta.slabs.as_slice()).unwrap_or(&[]);
-            self.block_store.adopt_shard_slabs(request.shard_id, slabs).map(|_| ()).map_err(|error| {
+            self.block_store.adopt_shard_slabs_with_index_cuts(request.shard_id, slabs, offsets).map(|_| ()).map_err(|error| {
                 Status::error("slab_catalog_refused", format!(
                     "shard {} cannot adopt the slabs its meta lists: {error}", request.shard_id,
                 ))
@@ -4432,22 +4441,25 @@ impl TemporalEngine {
             // Metadata reload cannot certify a recovery that has not completed.
             recovering: existing.recovering,
         };
-        // No refresh mutex is taken here. The owner write fences old refresh
-        // publication while metadata and its cache incarnation change together.
-        let displaced = self.shards.with_handle_state_mut(&owner, |state| {
-            state.map(|shard| {
-                if range_changed {
-                    // Metadata reload does not re-file the prior image's physical owners.
+        let replace_metadata = || {
+            let mut infos = self.infos.write().expect("info lock poisoned");
+            let scrape_cache = self.detach_scrape_bucket_summaries(&owner);
+            let previous = infos.insert(request.shard_id, replacement);
+            (previous, scrape_cache)
+        };
+        let displaced = if range_changed {
+            // Fence the old physical ownership before publishing a different range.
+            self.shards.with_handle_state_mut(&owner, |state| {
+                state.map(|shard| {
                     shard.source_owner_range = None;
-                }
-                let previous = self
-                    .infos
-                    .write()
-                    .expect("info lock poisoned")
-                    .insert(request.shard_id, replacement);
-                (previous, self.detach_scrape_bucket_summaries(&owner))
+                    replace_metadata()
+                })
             })
-        });
+        } else {
+            // The lifecycle slot pins the owner, and the unchanged range leaves its
+            // physical filing and authority intact. Invalidate any parked scrape.
+            Some(replace_metadata())
+        };
         if displaced.is_none() {
             return LoadShardResponse {
                 status: Status::error("shard_not_found", "shard owner was retired"),
@@ -4491,9 +4503,10 @@ impl TemporalEngine {
     pub(crate) fn test_publish_recovering_shard(&self, shard_id: ShardId) -> u64 {
         let slot = self.pass_slot(shard_id);
         let _lifecycle = slot.lock().expect("compaction pass lock poisoned");
-        let prepare_catalog = |catalog: Option<&crate::index_log::MetaItem>| {
+        let prepare_catalog = |catalog: Option<&crate::index_log::MetaItem>,
+                               offsets: &std::collections::BTreeMap<u64, u64>| {
             let slabs = catalog.map(|meta| meta.slabs.as_slice()).unwrap_or(&[]);
-            self.block_store.adopt_shard_slabs(shard_id, slabs).map(|_| ()).map_err(|error| {
+            self.block_store.adopt_shard_slabs_with_index_cuts(shard_id, slabs, offsets).map(|_| ()).map_err(|error| {
                 Status::error("slab_catalog_refused", format!(
                     "shard {shard_id} cannot adopt the slabs its meta lists: {error}",
                 ))
