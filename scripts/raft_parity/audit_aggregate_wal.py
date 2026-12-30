@@ -80,14 +80,17 @@ def check_inputs(entries, shard, rows, offset, per_worker, workers=20):
         assert req.key.startswith("agg-") and req.metric == "events"
         assert [(d.name, d.value) for d in req.dimensions] == [("tenant", str(shard - 1))]
         base = int(req.key[4:]) * 4
-        assert base >> 48 == shard and req.bucket_width_ms == 100
+        assert base >> 48 == shard
         worker = (base >> 32) & 65535
         index = (base & 0xffffffff) - offset
         assert worker < workers and 0 <= index < per_worker and index % 4 == 0
-        step = (200, 100, 199, 300).index(req.timestamp_ms)
+        case = rows[((shard - 1) * workers + worker) * (per_worker // 4) + index // 4]
+        assert len(case) in (13, 27)
+        width, *times = case[13:18] if len(case)==27 else [100, 200, 100, 199, 300]
+        assert req.bucket_width_ms == width and len(set(times)) == 4
+        step = times.index(req.timestamp_ms)
         assert base + step not in seen and (step == 0 or base + step - 1 in seen)
         seen.add(base + step)
-        case = rows[((shard - 1) * workers + worker) * (per_worker // 4) + index // 4]
         assert (req.op, req.value) == (case[0] + 1, case[1 + 2 * step]), (entry.index, req, case)
     assert len(seen) == per_worker * workers
 
