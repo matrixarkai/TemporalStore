@@ -1571,6 +1571,70 @@ enum StringChange {
     Append(Vec<u8>),
 }
 
+/// `StringSetConditionalBatch`: apply every item in order, EACH through the ordinary single-item
+/// `StringSetConditional` arm (so TTL handling, the old-value read, and the stored outcome are
+/// exactly what a loop of standalone commands would produce -- nothing here reimplements that
+/// logic), but as ONE call to this function. The caller above this one WAL-appends and fsyncs
+/// once per call, not once per mutation inside it, so a batch of N items costs the ONE barrier a
+/// single write already costs, not N. A repeated key resolves to its last item's write, the same
+/// as the sequential per-command loop this replaces.
+#[allow(clippy::too_many_arguments)]
+fn execute_string_set_conditional_batch(
+    cache: &MultiLayerCache,
+    block_store: &BlockStore,
+    feature_max_size: usize,
+    async_storage: bool,
+    control_rollup_enabled: bool,
+    control_coalesce_persist: bool,
+    control_state_max_size: usize,
+    control_distinct_sketch: bool,
+    trim_boundary_record: bool,
+    set_listing_from_map: bool,
+    shard_id: ShardId,
+    start_routing_bucket: u32,
+    end_routing_bucket: u32,
+    shard: &mut ShardState,
+    items: Vec<StringSetConditionalBatchItem>,
+) -> ExecuteOutcome {
+    let mut mutated = false;
+    let mut responses = Vec::with_capacity(items.len());
+    for item in items {
+        let outcome = execute_on_shard(
+            cache,
+            block_store,
+            feature_max_size,
+            async_storage,
+            control_rollup_enabled,
+            control_coalesce_persist,
+            control_state_max_size,
+            control_distinct_sketch,
+            trim_boundary_record,
+            set_listing_from_map,
+            shard_id,
+            start_routing_bucket,
+            end_routing_bucket,
+            shard,
+            Command::StringSetConditional {
+                key: item.key,
+                value: item.value,
+                ttl_ms: item.ttl_ms,
+                condition: item.condition,
+                return_old: item.return_old,
+                keep_ttl: item.keep_ttl,
+            },
+        );
+        mutated |= outcome.mutated;
+        responses.push(ExecuteResponse {
+            status: Status::ok(),
+            response: outcome.response,
+        });
+    }
+    ExecuteOutcome {
+        response: CommandResponse::StringSetConditionalBatchResult { responses },
+        mutated,
+    }
+}
+
 /// `INCRBY` and `APPEND` as ONE command: read the value, compute the new one and store it while
 /// the caller holds the shard, so two writers on a key cannot both read the old value.
 ///
@@ -1710,6 +1774,25 @@ pub(crate) fn execute_on_shard(
             )
             .0
         }
+        Command::StringSetConditionalBatch { items } => {
+            return execute_string_set_conditional_batch(
+                cache,
+                block_store,
+                feature_max_size,
+                async_storage,
+                control_rollup_enabled,
+                control_coalesce_persist,
+                control_state_max_size,
+                control_distinct_sketch,
+                trim_boundary_record,
+                set_listing_from_map,
+                shard_id,
+                start_routing_bucket,
+                end_routing_bucket,
+                shard,
+                items,
+            );
+        }
         Command::StringIncrBy { key, increment } => {
             return execute_string_read_modify_write(
                 cache,
@@ -1757,6 +1840,9 @@ pub(crate) fn execute_on_shard(
         // invalidates a cache entry.
         Command::LeaderEstablish => CommandResponse::Empty,
         Command::RaftVoterChange { .. } => unreachable!("voter changes cannot execute on a shard"),
+        Command::StringSetConditionalBatch { .. } => {
+            unreachable!("dispatched and returned by the first match above")
+        }
         // Blob commands are dispatched before the shard lock (they live beside the engine,
         // not in shard record state); reaching this arm means the early dispatch was skipped.
         Command::ContextResourceBlobBegin { .. }
