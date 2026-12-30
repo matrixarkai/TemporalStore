@@ -76,8 +76,11 @@ fn two_values_only_in_their_slab(dir: &std::path::Path) -> (ElementEntry, Elemen
 fn a_read_of_a_damaged_block_answers_block_read_failed_and_never_not_found() {
     let dir = tempfile::tempdir().unwrap();
     let (damaged, _intact) = two_values_only_in_their_slab(dir.path());
-    damage_one_block(&dir.path().join("blocks"), &damaged);
+    // Damage the page after open so the read path observes the fault.
+    // A corrupt slab at open can instead refuse the entire shard.
     let engine = open(dir.path());
+    assert_eq!(address(&engine, "damaged"), damaged);
+    damage_one_block(&dir.path().join("blocks"), &damaged);
     // PRECONDITION: the store really cannot produce the damaged block, and can produce the other.
     assert!(engine.block_store.read(&address(&engine, "damaged")).is_err(),
         "the damage did not make the block unreadable; the test would prove nothing");
@@ -147,8 +150,9 @@ fn a_live_value_whose_log_record_is_gone_answers_block_read_failed() {
 fn the_metric_names_unreadable_indexed_blocks() {
     let dir = tempfile::tempdir().unwrap();
     let (damaged, _) = two_values_only_in_their_slab(dir.path());
-    damage_one_block(&dir.path().join("blocks"), &damaged);
     let engine = open(dir.path());
+    assert_eq!(address(&engine, "damaged"), damaged);
+    damage_one_block(&dir.path().join("blocks"), &damaged);
     let _ = get(&engine, "damaged");
     let metrics = engine.prometheus_metrics();
     let line = metrics
