@@ -545,21 +545,6 @@ impl RaftCluster {
                 node.voted_for = None;
                 node.role = RaftRole::Follower;
             }
-            // Also guard against older senders that send only the retained
-            // suffix with prev_log_index=0, or a hole within the batch.
-            if entries.iter().enumerate().any(|(offset, entry)| {
-                request.prev_log_index.checked_add(offset as u64 + 1) != Some(entry.index)
-            }) {
-                node.pipeline_state.append_rejected = node.pipeline_state.append_rejected.saturating_add(1);
-                let response = AppendEntriesResponse {
-                    term: node.current_term,
-                    success: false,
-                    match_index: node_last_log_or_snapshot_index(node),
-                    reject_reason: Some("noncontiguous_log".to_string()),
-                };
-                inner.persist_configured_wal()?;
-                return Ok(response);
-            }
             // A short batch starting at zero used to be accepted even
             // though append_entry skips everything below the snapshot.
             // The next probe then walked back to zero, forever. Ask the
@@ -644,6 +629,36 @@ impl RaftCluster {
                     success: false,
                     match_index: node_last_log_or_snapshot_index(node),
                     reject_reason: Some("apply_batch_backpressure".to_string()),
+                };
+                inner.persist_configured_wal()?;
+                return Ok(response);
+            }
+            // The prefix term has been checked and the full wire payload
+            // charged to the byte limit. A sender may repeat the installed
+            // snapshot boundary. Never apply or count it as a new match.
+            if node.installed_snapshot.as_ref().is_some_and(|snapshot| {
+                request.prev_log_index > 0
+                    && request.prev_log_index == snapshot.last_included_index
+                    && request.prev_log_term == snapshot.last_included_term
+                    && entries.first().is_some_and(|entry| {
+                        entry.index == request.prev_log_index
+                            && entry.term == request.prev_log_term
+                            && entry.shard_id == request.shard_id
+                    })
+            }) {
+                entries.remove(0);
+            }
+            // Also guard against older senders that send only the retained
+            // suffix with prev_log_index=0, or a hole within the batch.
+            if entries.iter().enumerate().any(|(offset, entry)| {
+                request.prev_log_index.checked_add(offset as u64 + 1) != Some(entry.index)
+            }) {
+                node.pipeline_state.append_rejected = node.pipeline_state.append_rejected.saturating_add(1);
+                let response = AppendEntriesResponse {
+                    term: node.current_term,
+                    success: false,
+                    match_index: node_last_log_or_snapshot_index(node),
+                    reject_reason: Some("noncontiguous_log".to_string()),
                 };
                 inner.persist_configured_wal()?;
                 return Ok(response);
