@@ -1,0 +1,15 @@
+{
+  "name": "quota",
+  "kind": "record",
+  "routes": [
+    {
+      "path": "/consume",
+      "key": "subject",
+      "args": {"units": {"min": 1, "max": 1000, "default": 1}},
+      "ops": [
+        {"op": "limit", "amount": {"arg": "units"}, "max": 5, "window_seconds": 60},
+        {"op": "increment", "amount": {"arg": "units"}}
+      ]
+    }
+  ]
+}

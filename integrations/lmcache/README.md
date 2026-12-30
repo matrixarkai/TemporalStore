@@ -57,8 +57,11 @@ The first store for each tensor layout records its dtype, shape, and memory
 format in the table's shared descriptor key. All ranks and groups in the
 same table share that descriptor.
 
-Direct gRPC loads use borrowed views of reply bytes and target 2 MiB per
-ordinary batch. Chunks larger than the target still load in full.
+Direct unary gRPC loads use borrowed views of reply bytes and target 2 MiB
+per chunk. Values larger than the target still load in full. A load with
+multiple chunks can have up to eight chunk fetches in flight. The adapter
+copies into destination buffers and yields results in request order.
+A single-chunk load runs inline without starting a worker pool.
 
 ## Ordinary KV values (experimental)
 
@@ -289,7 +292,9 @@ When testing cross-shard gRPC reads, record the number of distinct datanode
 owners as well as the batch size. Seed keys on each owner and alternate ordinary
 and streamed loads over the same keys and destination sizes. Use
 `TEMPORALSTORE_STREAM_CACHE_LOADS=1` to exercise the streamed path, and verify
-exact readback across owners before comparing p50 and p95.
+exact readback across owners before comparing p50 and p95. For a before-and-after
+unary pipeline comparison, use multiple chunks in both arms, keep the server
+build fixed, and capture allocation separately from latency.
 
 ### Raft write sizing
 

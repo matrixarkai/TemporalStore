@@ -4094,8 +4094,8 @@ mod tests {
                 .collect(),
         };
 
-        let compact_bytes = rmp_serde::to_vec_named(&compact).unwrap();
-        let expanded_bytes = rmp_serde::to_vec_named(&expanded).unwrap();
+        let compact_bytes = crate::serde_pb::to_vec(&compact).unwrap();
+        let expanded_bytes = crate::serde_pb::to_vec(&expanded).unwrap();
         assert!(
             compact_bytes.len() * 20 < expanded_bytes.len(),
             "shared={} expanded={}",
@@ -4103,7 +4103,7 @@ mod tests {
             expanded_bytes.len()
         );
         assert_eq!(
-            rmp_serde::from_slice::<BatchHashMultiGetRequest>(&compact_bytes).unwrap(),
+            crate::serde_pb::from_slice::<BatchHashMultiGetRequest>(&compact_bytes).unwrap(),
             compact
         );
     }
@@ -4130,8 +4130,8 @@ mod tests {
                 .collect(),
         };
 
-        let compact_bytes = rmp_serde::to_vec_named(&compact).unwrap();
-        let expanded_bytes = rmp_serde::to_vec_named(&expanded).unwrap();
+        let compact_bytes = crate::serde_pb::to_vec(&compact).unwrap();
+        let expanded_bytes = crate::serde_pb::to_vec(&expanded).unwrap();
         assert!(
             compact_bytes.len() * 3 < expanded_bytes.len() * 2,
             "compact={} expanded={}",
@@ -4139,7 +4139,7 @@ mod tests {
             expanded_bytes.len()
         );
         assert_eq!(
-            rmp_serde::from_slice::<BatchHashMultiGetResponse>(&compact_bytes).unwrap(),
+            crate::serde_pb::from_slice::<BatchHashMultiGetResponse>(&compact_bytes).unwrap(),
             compact
         );
     }
@@ -4180,8 +4180,8 @@ mod tests {
                 .collect(),
         };
 
-        let compact_bytes = rmp_serde::to_vec_named(&compact).unwrap();
-        let expanded_bytes = rmp_serde::to_vec_named(&expanded).unwrap();
+        let compact_bytes = crate::serde_pb::to_vec(&compact).unwrap();
+        let expanded_bytes = crate::serde_pb::to_vec(&expanded).unwrap();
         assert!(
             compact_bytes.len() * 2 < expanded_bytes.len(),
             "shared={} expanded={}",
@@ -4189,7 +4189,7 @@ mod tests {
             expanded_bytes.len()
         );
         assert_eq!(
-            rmp_serde::from_slice::<BatchHashMultiSetRequest>(&compact_bytes).unwrap(),
+            crate::serde_pb::from_slice::<BatchHashMultiSetRequest>(&compact_bytes).unwrap(),
             compact
         );
     }
@@ -4235,9 +4235,9 @@ mod tests {
         let response = CommandResponse::Values {
             values: vec![Some(vec![0, 255]), None],
         };
-        let encoded = rmp_serde::to_vec_named(&response).unwrap();
+        let encoded = crate::serde_pb::to_vec(&response).unwrap();
         assert!(!encoded.windows(4).any(|window| window == b"AP8="));
-        assert_eq!(rmp_serde::from_slice::<CommandResponse>(&encoded).unwrap(), response);
+        assert_eq!(crate::serde_pb::from_slice::<CommandResponse>(&encoded).unwrap(), response);
     }
 
     /// A RECORD WRITTEN IN THE OLD SHAPE STILL REPLAYS, BYTE FOR BYTE.
