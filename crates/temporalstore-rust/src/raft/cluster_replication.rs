@@ -605,7 +605,8 @@ impl RaftCluster {
                             node.pipeline_state.reorder_queue_depth = node
                                 .pipeline_state
                                 .reorder_queue_depth
-                                .saturating_add(received_entries.max(1));
+                                .saturating_add(received_entries.max(1))
+                                .min(reorder_window_size);
                             "out_of_order_append_queued"
                         };
                         let response = AppendEntriesResponse {
@@ -667,13 +668,11 @@ impl RaftCluster {
                 inner.persist_configured_wal()?;
                 return Ok(response);
             }
-            if enable_reorder_queue
-                && received_entries > 0
-                && node
-                    .pipeline_state
-                    .reorder_queue_depth
-                    .saturating_add(received_entries)
-                    > reorder_window_size
+            // A rejected gap records pressure but retains no entry payload.
+            // Charging that depth again can permanently reject the missing
+            // prefix, even after restart with a persisted depth above the limit.
+            // The prefix, byte, and apply checks above still bound this batch.
+            if enable_reorder_queue && received_entries > reorder_window_size
             {
                 node.pipeline_state.reorder_entries_rejected = node
                     .pipeline_state
