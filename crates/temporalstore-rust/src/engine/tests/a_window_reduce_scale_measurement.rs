@@ -10,7 +10,11 @@
 //! comparison between two settings is interleaved: the settings alternate round by round.
 //!
 //! Every size comes from an environment variable so a tier is chosen without a rebuild:
-//!   WRX_PHASES   comma list of: pilot write rank batch fanin rollup conc  (default pilot)
+//!   WRX_PHASES   comma list of: pilot write rank batch fanin rollup conc tails
+//!                rollcap tiers truncate remove                         (default pilot)
+//!   WRX_CAP_CELLS, WRX_CAP_RUNS   cells per sample and runs for `rollcap` and `tiers` and `remove`
+//!                                 (default 64,256,1024 and 6)
+//!   WRX_TRUNC_SAMPLES   series lengths for `truncate`                    (default 1000,4000)
 //!   WRX_KEYS     keys in the shard                                        (default 200)
 //!   WRX_SAMPLES  samples per key                                          (default 16)
 //!   WRX_CELLS    cells per sample, at most 4096                           (default 1024)
@@ -21,6 +25,8 @@
 //!   WRX_SECS     seconds per `conc` case                                  (default 10)
 //!   WRX_ROUNDS   interleaved rounds for `conc` and `batch`                (default 3)
 //!   WRX_DIR      where the data directory goes                            (default /tmp)
+//!   WRX_TAILS    on = cell tails on for the write and conc phases          (default off)
+//!   WRX_SIZES    sample sizes for `tails`, WRX_MIX reads per write         (default 64,1024,4096 / 1,10,100)
 //!
 //!   WRX_PHASES=pilot cargo test --release --lib window_reduce_scale_measurement -- --ignored --nocapture --test-threads=1
 //!
@@ -65,7 +71,51 @@
 //!   16 keys x 16 samples x 1000 cells                                56.2 (60.5)       57.4 (62.1)
 //!   3 keys x 16 samples x 4096 cells                                 33.7 (35.9)       33.1 (35.6)
 //!
-//! Rollup of 1024 samples of 64 cells into 32 buckets, one key a run  5.2 (8.3)         5.3 (8.5)
+//! ONE rollup call on a key of 1024 samples of 64 cells in 32 buckets  5.2 (8.3)         5.3 (8.5)
+//! (a call folds the oldest unsettled bucket, 32 samples here, and no more; the cost of settling the
+//! whole key is in the next section)
+//!
+//! # Keeping a key bounded (`WRX_PHASES=rollcap,tiers,truncate,remove`)
+//!
+//! A rollup call folds ONE bucket, so a key of 1024 samples in 32 buckets is settled by 32 calls and a
+//! last call that folds none. Times are the median of 6 runs, each on a key of its own, the settings
+//! interleaved; the machine was not idle (other processes used 1 to 3 cores), so read a ratio between
+//! two settings of one group and not an absolute figure. Milliseconds, one key of 1024 samples:
+//!
+//!   settling the key, 32 calls                  64 cells/sample   256 cells/sample   1024 cells/sample
+//!   buckets only                                  136.7 (4.3/call)  391.8 (12.2/call)  502.3 (15.7/call)
+//!   cap keeping a quarter, by lane                121.7             310.2             481.2
+//!   cap by ratio / by Wilson bound                117.8 / 119.2     311.7 / 295.6     495.1 / 544.3
+//!   cap with a quarter of it protected            125.4             293.6             500.3
+//!   cap per label group (7 groups)                135.8             344.9             587.9
+//!   cap that never fires (trigger over)           143.0             358.4             550.3
+//!
+//! A cap that fires costs nothing measurable over buckets alone (it leaves less to write; the cause
+//! was not isolated); the three scores
+//! cost the same; a cap by label group is the slowest that fires. A call's cost grows far slower than
+//! the cells a sample holds (16 times the cells, 3.7 times the call).
+//!
+//!   settling with tiers                         64 cells/sample   256 cells/sample   samples left
+//!   one tier of 32 buckets                        159.2 (32 calls)  374.6 (32 calls)  32
+//!   two tiers                                     159.4 (20 calls)  339.6 (20 calls)  20
+//!   three tiers                                   152.4 (19 calls)  316.0 (19 calls)  19
+//!   three tiers and a catch-all                   135.7 (19 calls)  302.0 (19 calls)  19
+//!   one tier, cutoff as an age                    200.8 (32 calls)  374.2 (32 calls)  34
+//!
+//! Tiers take fewer, wider calls for about the same total, and leave fewer samples.
+//!
+//!   truncating (keep the newest half)           1000 samples      4000 samples
+//!   one call                                       1.3 ms            4.6 ms        (2.3 to 2.6 us per sample dropped)
+//!
+//!   removing, 1024 samples                      64 cells/sample   256 cells/sample
+//!   the whole key (no sample read)                 0.9               1.1
+//!   half the window, every member                 37.6             114.4
+//!   64 named members, whole window                96.1             330.1
+//!   every member but 64, whole window             90.9             270.1
+//!
+//! A removal that names members reads every cell of its window, so it costs the window and not what
+//! it removes: 64 members out of 65,536 cells cost more than removing half the window. The
+//! whole-key removal is one record and reports 0 cells removed.
 //!
 //! Concurrent readers beside 2 writers (one write per 5 ms each), 10 s a case, 3 rounds, the reader
 //! counts alternating order. Reads a second (read p50 ms, read p99 ms):
@@ -84,9 +134,41 @@
 //! That note gives the cost of one cell merged into a sample of 64 / 1024 / 4096 cells as 2.3 / 4.3 /
 //! 6.4 ms at the median. Measured here: 0.78 / 2.0 / 3.0 ms. The absolute figures are 2-3 times lower
 //! (a different box and build), but the cost still grows with the sample's size, 3.8 times from 64 to
-//! 4096 cells against the note's 2.8. That is what to expect: `engine/sample_tail.rs` is on main as a
-//! pure module with tests and says of itself that nothing calls into it until the engine wires it in. No
-//! write path uses tails yet, so this table is the cost without them, not with them.
+//! 4096 cells against the note's 2.8. Every table above is the cost without tails (the switch is off
+//! in the engine, and `WRX_TAILS` is off by default); the next section is the cost with them.
+//!
+//! # With sample tails (`WRX_PHASES=tails`, and `WRX_TAILS=on` for `write` and `conc`)
+//!
+//! One shard, in process, release build, three interleaved rounds, 300 timed operations a case, the
+//! box quiet (`other_cpu` at most 75%, nearly every case under 50%; a 16 GB peer job and then a peer's
+//! test servers spoiled two earlier runs and are not used here). Medians, milliseconds; "off" writes
+//! the whole sample, "on" appends a tail. The rounds agree to within a few percent.
+//!
+//! One cell merged into a stored sample              64 cells        1,024 cells     4,096 cells
+//!   write p50, off -> on                            0.77 -> 0.73    2.04 -> 0.95    2.9-3.3 -> 1.0
+//!   log bytes a write, off -> on                    783 -> 223      7,923 -> 267    30,344 -> 316
+//!
+//! A write, then m ranked reads of the key (the whole loop, p50)
+//!   m = 1,   off -> on                              0.98 -> 0.90    3.0 -> 1.96     5.1 -> 4.3
+//!   m = 10,  off -> on                              2.2 -> 2.1      10.6 -> 9.5     22.2 -> 21.7
+//!   m = 100, off -> on                              14.3 -> 14.4    82-85 -> 82-83  186-192 -> 191
+//!
+//! Concurrent, tier M, 2 writers and 200 keys, off -> on
+//!   16 readers   write p50 14.9 -> 10.3-11.1 ms, writes a second 92-94 -> 105-118,
+//!                read p50 8.2-8.4 -> 8.5-8.7 ms, reads a second 1,770-1,847 -> 1,620-1,752
+//!   1 reader     read p50 3.1 -> 3.2 ms, write p50 2.3 -> 2.2-2.5 ms (within the noise)
+//!
+//! What the numbers say. A write costs about the request's own size instead of the sample's, so the
+//! gain and the log saving grow with the sample (about 3 times and 100 times at 4,096 cells). Reads cost
+//! what they did, because a read of a tailed sample is served from a remembered fold while the tail
+//! does not change. Under 16 concurrent readers reads are 3-8% slower and writes 12-26% faster; the
+//! reader side of that was not chased (a hash of the stored sample and a copy of the tail's bytes on
+//! each read are the likely causes).
+//!
+//! The first timed run of this section read the fold afresh every time (a ranked read takes a copy of
+//! the key's tails and the copy started with no remembered fold), which made a loop of 100 reads 70-80%
+//! slower than off at 4,096 cells; copies of a tail now share the remembered fold, and this table is
+//! the run after that fix.
 //!
 //! # Observations to leave open
 //!
@@ -123,9 +205,12 @@ use crate::engine::cell_set::{
     HEADER_VERSION,
 };
 use crate::types::{
-    CellMemberFilter, CellMemberId, FeatureWritePolicy, WindowReduceQuota, WindowReduceRankBatchItem,
-    WindowReduceRankSpec, WindowReduceRollupSpec, WindowReduceScore, WindowReduceWindow,
+    CellMemberFilter, CellMemberId, FeatureWritePolicy, WindowReduceCapSpec, WindowReduceQuota,
+    WindowReduceRankBatchItem, WindowReduceRankSpec, WindowReduceRemoveSpec, WindowReduceRollupAnchor,
+    WindowReduceRollupSpec, WindowReduceRollupTier, WindowReduceScore, WindowReduceTruncateSpec,
+    WindowReduceWindow,
 };
+use crate::engine::sample_tail::set_tails_enabled_everywhere;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -403,6 +488,22 @@ fn timed(n: usize, mut op: impl FnMut(usize)) -> (Vec<f64>, Probe) {
     (micros, probe)
 }
 
+/// WRX_TAILS=on turns cell tails on for every thread for the phase that asks; the answer names it.
+fn tails_from_env() -> &'static str {
+    let on = std::env::var("WRX_TAILS").map_or(false, |v| v.trim() == "on");
+    set_tails_enabled_everywhere(on);
+    if on {
+        "on"
+    } else {
+        "off"
+    }
+}
+
+/// Bytes the shard's log holds (records end), for the bytes one write costs durably.
+fn log_bytes(engine: &TemporalEngine) -> u64 {
+    engine.wal_store.info(1).map(|info| info.persistent_length_bytes).unwrap_or(0)
+}
+
 fn engine_in(dir: &std::path::Path) -> Arc<TemporalEngine> {
     Arc::new(base::open(dir, None))
 }
@@ -458,6 +559,7 @@ fn pilot(dir: &std::path::Path) {
 fn write(dir: &std::path::Path) {
     let keys = env_usize("WRX_KEYS", 200);
     let runs = env_usize("WRX_RUNS", 30);
+    let tails = tails_from_env();
     let engine = engine_in(dir);
     for k in 0..keys as u64 {
         seed(&engine, &base::stored_key(1000 + k), 4, 64, 4096);
@@ -467,7 +569,7 @@ fn write(dir: &std::path::Path) {
             let key = base::stored_key(1000 + (i % keys) as u64);
             assert!(merge(&engine, &key, 400, value(9 + (i % 7) as u64, cells, 4096)));
         });
-        report("merge_cells_over_keys", &format!("cells={cells} keys={keys}"), us, &probe);
+        report("merge_cells_over_keys", &format!("cells={cells} keys={keys} tails={tails}"), us, &probe);
     }
     for size in [64usize, 1024, 4096] {
         let key = base::stored_key(5);
@@ -478,7 +580,71 @@ fn write(dir: &std::path::Path) {
             assert!(merge(&fresh, &key, 100, one));
             let _ = i;
         });
-        report("merge_one_cell", &format!("sample_cells={size}"), us, &probe);
+        report("merge_one_cell", &format!("sample_cells={size} tails={tails}"), us, &probe);
+    }
+}
+
+/// CELL TAILS AGAINST WHOLE WRITES, interleaved: for each sample size, each round runs the engine with
+/// tails off and with tails on (the order alternates by round), each on a fresh data directory seeded
+/// the same. The write is one cell merged into a stored sample, as in `write`; a tail folds into a new
+/// sample after at most 256 writes (sooner for small samples), so the runs are long enough to carry
+/// that fold in their mean and p99.
+///
+///   tails_write            one-cell writes in a row; the log bytes one write adds
+///   tails_mix_write        the write of a write followed by `m` ranked reads of the key
+///   tails_mix_first_read   the first read after that write (the one that folds the tail)
+///   tails_mix_iteration    the write and its `m` reads together
+fn tails_phase(dir: &std::path::Path) {
+    let sizes = env_list("WRX_SIZES", &[64, 1024, 4096]);
+    let runs = env_usize("WRX_RUNS", 300);
+    let rounds = env_usize("WRX_ROUNDS", 3);
+    let mixes = env_list("WRX_MIX", &[1, 10, 100]);
+    for round in 0..rounds {
+        for &size in &sizes {
+            let order = if round % 2 == 0 { [false, true] } else { [true, false] };
+            for on in order {
+                set_tails_enabled_everywhere(on);
+                let tails = if on { "on" } else { "off" };
+                let engine = engine_in(&dir.join(format!("t_{round}_{size}_{tails}")));
+                let key = base::stored_key(5);
+                seed(&engine, &key, 4, size, 8192);
+                let one = encode_value(&header(), &make_cells(3, 1, 8192)).unwrap();
+
+                let before = log_bytes(&engine);
+                let (us, probe) = timed(runs, |_| assert!(merge(&engine, &key, 100, one.clone())));
+                let per_write = (log_bytes(&engine) - before) as f64 / (runs + 2) as f64;
+                report("tails_write", &format!("sample_cells={size} tails={tails} log_B_per_write={per_write:.0}"), us, &probe);
+
+                for &m in &mixes {
+                    let (mut writes, mut firsts, mut totals) = (Vec::new(), Vec::new(), Vec::new());
+                    let probe = Probe::start();
+                    for i in 0..runs + 2 {
+                        let started = Instant::now();
+                        assert!(merge(&engine, &key, 100, one.clone()));
+                        let written = started.elapsed();
+                        let mut first = Duration::ZERO;
+                        for j in 0..m {
+                            let at = Instant::now();
+                            assert!(read(&engine, &key, rank(lane("impressions"), 100)));
+                            if j == 0 {
+                                first = at.elapsed();
+                            }
+                        }
+                        let total = started.elapsed();
+                        if i >= 2 {
+                            writes.push(written.as_nanos() as f64 / 1_000.0);
+                            firsts.push(first.as_nanos() as f64 / 1_000.0);
+                            totals.push(total.as_nanos() as f64 / 1_000.0);
+                        }
+                    }
+                    let params = format!("sample_cells={size} tails={tails} reads_per_write={m}");
+                    report("tails_mix_write", &params, writes, &probe);
+                    report("tails_mix_first_read", &params, firsts, &probe);
+                    report("tails_mix_iteration", &params, totals, &probe);
+                }
+                set_tails_enabled_everywhere(false);
+            }
+        }
     }
 }
 
@@ -624,6 +790,294 @@ fn rollup_phase(dir: &std::path::Path) {
     report("rollup_1024_samples", &format!("cells/sample={cells} buckets=8"), us, &probe);
 }
 
+// ------------------------------------------------------------------------------------------
+// Keeping a key bounded: the cap, the tiers, the truncation and the removal
+// ------------------------------------------------------------------------------------------
+
+/// What one rollup call answered: (cells the cap dropped, samples after, buckets folded).
+fn rollup_once(engine: &TemporalEngine, key: String, spec: WindowReduceRollupSpec) -> (u64, u64, u64) {
+    use crate::types::CommandResponse;
+    let response = exec(engine, Command::WindowReduceRollup { key, spec });
+    assert!(response.status.ok, "{:?}", response.status);
+    match response.response {
+        CommandResponse::WindowReduceRollupReceipt { cells_dropped, samples_after, buckets_folded, .. } => {
+            (cells_dropped, samples_after, buckets_folded)
+        }
+        other => panic!("a rollup answered {other:?}"),
+    }
+}
+
+/// A call folds the OLDEST UNSETTLED bucket and no more, so a key is settled by calling until a call
+/// folds none. Answers (calls that folded a bucket, cells the cap dropped in all, samples after).
+fn settle(engine: &TemporalEngine, key: &str, spec: &WindowReduceRollupSpec) -> (u64, u64, u64) {
+    let (mut calls, mut dropped) = (0u64, 0u64);
+    loop {
+        let (d, after, folded) = rollup_once(engine, key.to_string(), spec.clone());
+        dropped += d;
+        if folded == 0 {
+            return (calls, dropped, after);
+        }
+        calls += 1;
+    }
+}
+
+fn median(micros: &[f64]) -> f64 {
+    let mut sorted = micros.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    percentile(&sorted, 0.5)
+}
+
+/// Times each setting once per round, the settings in turn, so a slow stretch of the machine falls on
+/// all of them. `op(setting, run)` works on a key of its own (a rolled key is not rolled again) and
+/// answers two detail numbers for the report. Two runs per setting come first, untimed. The probe
+/// spans every setting, so `ops/s` and `other_cpu` in the lines are the whole loop's.
+fn interleaved(n: usize, settings: usize, mut op: impl FnMut(usize, usize) -> (u64, u64)) -> (Vec<Vec<f64>>, Vec<(u64, u64)>, Probe) {
+    for s in 0..settings {
+        op(s, n);
+        op(s, n + 1);
+    }
+    let probe = Probe::start();
+    let mut micros = vec![Vec::new(); settings];
+    let mut detail = vec![(0u64, 0u64); settings];
+    for i in 0..n {
+        for s in 0..settings {
+            let started = Instant::now();
+            detail[s] = op(s, i);
+            micros[s].push(started.elapsed().as_nanos() as f64 / 1_000.0);
+        }
+    }
+    (micros, detail, probe)
+}
+
+/// The key of setting `s`, run `i`: every setting has its own `n + 2` keys.
+fn setting_key(s: usize, i: usize) -> String {
+    base::stored_key((s * 100 + i) as u64 + 1)
+}
+
+fn single_tier(span: u64, buckets: u64, cap: Option<WindowReduceCapSpec>) -> WindowReduceRollupSpec {
+    WindowReduceRollupSpec {
+        older_than_ms: span,
+        bucket_ms: span / buckets,
+        cap,
+        anchor: Default::default(),
+        coarser_tiers: Vec::new(),
+        truncate: None,
+    }
+}
+
+/// A rollup of 1024 samples into 32 buckets with and without a cap, the cap's controls and scores
+/// varied. The bucket union holds about three times a sample's cells, and the cap keeps a quarter of a
+/// sample's cells, so a cap that fires cuts most of each rolled sample.
+fn rollcap_phase(dir: &std::path::Path) {
+    let n = env_usize("WRX_CAP_RUNS", 6);
+    let buckets = env_usize("WRX_ROLLUP_BUCKETS", 32) as u64;
+    let samples = 1024usize;
+    for cells in env_list("WRX_CAP_CELLS", &[64, 256, 1024]) {
+        let universe = (cells * 3).min(4000) as u64;
+        let keep = (cells / 4).max(1);
+        let cap = |score: WindowReduceScore, group_by: Option<&str>, ppm: u32, over: usize| {
+            Some(WindowReduceCapSpec {
+                group_by: group_by.map(str::to_string),
+                score,
+                keep,
+                protect_newest_ppm: ppm,
+                trigger_over: over,
+            })
+        };
+        let settings: Vec<(&str, Option<WindowReduceCapSpec>)> = vec![
+            ("bucket_only", None),
+            ("cap_lane", cap(lane("impressions"), None, 0, 0)),
+            ("cap_ratio", cap(ratio(), None, 0, 0)),
+            ("cap_wilson", cap(wilson(), None, 0, 0)),
+            ("cap_lane_protect25", cap(lane("impressions"), None, 250_000, 0)),
+            ("cap_lane_by_label", cap(lane("impressions"), Some("slot"), 0, 0)),
+            ("cap_lane_not_fired", cap(lane("impressions"), None, 0, 4096)),
+        ];
+        let sub = dir.join(format!("cells{cells}"));
+        std::fs::create_dir_all(&sub).unwrap();
+        let engine = engine_in(&sub);
+        for s in 0..settings.len() {
+            for k in 0..n + 2 {
+                seed(&engine, &setting_key(s, k), samples, cells, universe);
+            }
+        }
+        let span = 100 * (samples as u64 + 1);
+        let (micros, dropped, probe) = interleaved(n, settings.len(), |s, i| {
+            let (calls, dropped, _) =
+                settle(&engine, &setting_key(s, i.min(n + 1)), &single_tier(span, buckets, settings[s].1.clone()));
+            (dropped, calls)
+        });
+        for (s, m) in micros.into_iter().enumerate() {
+            let per_call = median(&m) / dropped[s].1.max(1) as f64;
+            report(
+                &format!("settle_{}", settings[s].0),
+                &format!("cells/sample={cells} keep={keep} calls={} per_call={per_call:.0}us dropped={}", dropped[s].1, dropped[s].0),
+                m,
+                &probe,
+            );
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&sub);
+    }
+}
+
+/// A rollup of 1024 samples under one tier, two, three, three and a catch-all, and an age instead of a
+/// stamp. The detail is the samples the key holds afterwards.
+fn tiers_phase(dir: &std::path::Path) {
+    let n = env_usize("WRX_CAP_RUNS", 6);
+    let samples = 1024usize;
+    for cells in env_list("WRX_CAP_CELLS", &[64, 256]) {
+        let universe = (cells * 3).min(4000) as u64;
+        let span = 100 * (samples as u64 + 1);
+        let fine = span / 32;
+        let tier = |older: u64, width: u64| WindowReduceRollupTier { older_than_ms: older, bucket_ms: width };
+        let with = |tiers: Vec<WindowReduceRollupTier>| WindowReduceRollupSpec {
+            coarser_tiers: tiers,
+            ..single_tier(span, 32, None)
+        };
+        let settings: Vec<(&str, WindowReduceRollupSpec)> = vec![
+            ("one_tier", single_tier(span, 32, None)),
+            ("two_tiers", with(vec![tier(span / 2, fine * 4)])),
+            ("three_tiers", with(vec![tier(span / 2, fine * 4), tier(span / 4, fine * 16)])),
+            (
+                "three_and_catch_all",
+                with(vec![tier(span / 2, fine * 4), tier(span / 4, fine * 16), tier(span / 8, u64::MAX)]),
+            ),
+            (
+                "age_anchor",
+                WindowReduceRollupSpec { anchor: WindowReduceRollupAnchor::NewestMinusAge, older_than_ms: 100, ..single_tier(span, 32, None) },
+            ),
+        ];
+        let sub = dir.join(format!("cells{cells}"));
+        std::fs::create_dir_all(&sub).unwrap();
+        let engine = engine_in(&sub);
+        for s in 0..settings.len() {
+            for k in 0..n + 2 {
+                seed(&engine, &setting_key(s, k), samples, cells, universe);
+            }
+        }
+        let (micros, after, probe) =
+            interleaved(n, settings.len(), |s, i| {
+                let (calls, _, samples_after) = settle(&engine, &setting_key(s, i.min(n + 1)), &settings[s].1);
+                (samples_after, calls)
+            });
+        for (s, m) in micros.into_iter().enumerate() {
+            let per_call = median(&m) / after[s].1.max(1) as f64;
+            report(
+                &format!("settle_tiers_{}", settings[s].0),
+                &format!("cells/sample={cells} calls={} per_call={per_call:.0}us samples_after={}", after[s].1, after[s].0),
+                m,
+                &probe,
+            );
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&sub);
+    }
+}
+
+/// Like `seed`, but answers false at the first refusal instead of failing, so a series length the
+/// engine does not accept is reported and skipped.
+fn try_seed(engine: &TemporalEngine, key: &str, samples: usize, cells: usize, universe: u64) -> bool {
+    let mut at = 0usize;
+    while at < samples {
+        let end = (at + 16).min(samples);
+        let points: Vec<FeaturePoint> = (at..end)
+            .map(|s| FeaturePoint { timestamp_ms: 100 * (s as u64 + 1), value: value(s as u64, cells, universe) })
+            .collect();
+        if !exec(engine, Command::FeatureAppend { key: key.to_string(), points }).status.ok {
+            return false;
+        }
+        at = end;
+    }
+    true
+}
+
+/// Dropping the oldest half of a series by a truncation, at several series lengths. Nothing lies
+/// below the rollup's cutoff, so the request is the truncation alone.
+fn truncate_phase(dir: &std::path::Path) {
+    let n = env_usize("WRX_CAP_RUNS", 6);
+    let cells = 64usize;
+    let universe = 192u64;
+    for samples in env_list("WRX_TRUNC_SAMPLES", &[1000, 4000]) {
+        let sub = dir.join(format!("samples{samples}"));
+        std::fs::create_dir_all(&sub).unwrap();
+        let engine = engine_in(&sub);
+        let mut seeded = true;
+        for k in 0..n + 2 {
+            seeded &= try_seed(&engine, &setting_key(0, k), samples, cells, universe);
+        }
+        if !seeded {
+            eprintln!("SCALE truncate samples={samples} the series was refused while seeding; not measured");
+            continue;
+        }
+        let keep_last = samples / 2;
+        let (micros, after, probe) = interleaved(n, 1, |_, i| {
+            let spec = WindowReduceRollupSpec {
+                older_than_ms: 0,
+                bucket_ms: 1,
+                truncate: Some(WindowReduceTruncateSpec { keep_last, trigger: None }),
+                ..single_tier(0, 1, None)
+            };
+            let (_, samples_after, _) = rollup_once(&engine, setting_key(0, i.min(n + 1)), spec);
+            (samples_after, 0)
+        });
+        for m in micros {
+            report("truncate_oldest_half", &format!("samples={samples} cells/sample={cells} samples_after={}", after[0].0), m, &probe);
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&sub);
+    }
+}
+
+/// Removing cells from a key of 1024 samples: the whole key, half the window, a set of included
+/// members, a set of excluded members. The detail is the cells removed.
+fn remove_phase(dir: &std::path::Path) {
+    use crate::types::CommandResponse;
+    let n = env_usize("WRX_CAP_RUNS", 6);
+    let samples = 1024usize;
+    for cells in env_list("WRX_CAP_CELLS", &[64, 256]) {
+        let universe = (cells * 3).min(4000) as u64;
+        let span = 100 * (samples as u64 + 1);
+        let members = |first: u64| -> Vec<CellMemberId> { (0..64u64).map(|m| CellMemberId::U64((first + m * 3) % universe)).collect() };
+        let settings: Vec<(&str, WindowReduceRemoveSpec)> = vec![
+            ("remove_key", WindowReduceRemoveSpec::default()),
+            ("remove_half_window", WindowReduceRemoveSpec { start_ms: Some(0), end_ms: Some(span / 2), ..Default::default() }),
+            (
+                "remove_64_included",
+                WindowReduceRemoveSpec { members: CellMemberFilter { include: Some(members(1)), exclude: Vec::new() }, ..Default::default() },
+            ),
+            (
+                "remove_all_but_64",
+                WindowReduceRemoveSpec { members: CellMemberFilter { include: None, exclude: members(1) }, ..Default::default() },
+            ),
+        ];
+        let sub = dir.join(format!("cells{cells}"));
+        std::fs::create_dir_all(&sub).unwrap();
+        let engine = engine_in(&sub);
+        for s in 0..settings.len() {
+            for k in 0..n + 2 {
+                seed(&engine, &setting_key(s, k), samples, cells, universe);
+            }
+        }
+        let (micros, removed, probe) = interleaved(n, settings.len(), |s, i| {
+            let response = exec(
+                &engine,
+                Command::WindowReduceRemove { key: setting_key(s, i.min(n + 1)), spec: settings[s].1.clone() },
+            );
+            assert!(response.status.ok, "{:?}", response.status);
+            match response.response {
+                CommandResponse::WindowReduceRemoveReceipt { cells_removed, .. } => (cells_removed, 0),
+                other => panic!("a removal answered {other:?}"),
+            }
+        });
+        for (s, m) in micros.into_iter().enumerate() {
+            report(settings[s].0, &format!("cells/sample={cells} cells_removed={}", removed[s].0), m, &probe);
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&sub);
+    }
+}
+
 /// Many concurrent readers beside steady writers. The reader counts alternate order round by round.
 fn conc_phase(dir: &std::path::Path) {
     let keys = env_usize("WRX_KEYS", 200);
@@ -634,6 +1088,7 @@ fn conc_phase(dir: &std::path::Path) {
     let writers = env_usize("WRX_WRITERS", 2);
     let secs = env_usize("WRX_SECS", 10) as u64;
     let rounds = env_usize("WRX_ROUNDS", 3);
+    let tails = tails_from_env();
     let engine = engine_in(dir);
     for k in 0..keys as u64 {
         seed(&engine, &base::stored_key(k + 1), samples, cells, universe);
@@ -693,8 +1148,8 @@ fn conc_phase(dir: &std::path::Path) {
                 let writes: Vec<f64> = write_handles.into_iter().flat_map(|h| h.join().unwrap()).collect();
                 (reads, writes)
             });
-            report(&format!("conc_reads_r{round}"), &format!("readers={r} writers={writers} keys={keys}"), read_us, &probe);
-            report(&format!("conc_writes_r{round}"), &format!("readers={r} writers={writers} keys={keys}"), write_us, &probe);
+            report(&format!("conc_reads_r{round}"), &format!("readers={r} writers={writers} keys={keys} tails={tails}"), read_us, &probe);
+            report(&format!("conc_writes_r{round}"), &format!("readers={r} writers={writers} keys={keys} tails={tails}"), write_us, &probe);
         }
     }
 }
@@ -716,6 +1171,11 @@ fn window_reduce_scale_measurement() {
             "fanin" => fanin_phase(dir.path()),
             "rollup" => rollup_phase(dir.path()),
             "conc" => conc_phase(dir.path()),
+            "tails" => tails_phase(dir.path()),
+            "rollcap" => rollcap_phase(dir.path()),
+            "tiers" => tiers_phase(dir.path()),
+            "truncate" => truncate_phase(dir.path()),
+            "remove" => remove_phase(dir.path()),
             other => panic!("unknown phase {other}"),
         }
     }

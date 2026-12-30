@@ -353,11 +353,20 @@ fn point_location_reads_only_candidate_headers_in_a_segmented_log() {
 
 #[test]
 fn packed_bf16_preserves_full_records_and_selected_blocks() {
+    assert_packed_bf16_roundtrip(1024 * 1024, false);
+}
+
+#[test]
+fn packed_full_batch_decodes_metadata_above_legacy_limit() {
+    assert_packed_bf16_roundtrip(MAX_REUSED_INFLATE_BYTES / 2, true);
+}
+
+fn assert_packed_bf16_roundtrip(block_bytes: usize, above_legacy_limit: bool) {
     let mut record = record(2, 0);
     let mut rng = 0x2718_2818u32;
     for block in &mut record.staged_blocks {
         block.element_name = None;
-        block.bytes = (0..(512 * 1024))
+        block.bytes = (0..block_bytes / 2)
             .flat_map(|_| {
                 rng ^= rng << 13;
                 rng ^= rng >> 17;
@@ -370,11 +379,19 @@ fn packed_bf16_preserves_full_records_and_selected_blocks() {
             .into();
     }
     let parts = record_parts(&record).unwrap();
+    assert_eq!(parts.len > MAX_REUSED_INFLATE_BYTES, above_legacy_limit);
+    assert!(parts.len <= MAX_PACKED_DECODED_BYTES);
     let mut encoded = Vec::new();
-    let start = encode_packed_values(&record, &parts, &mut encoded, vec![116; 2])
+    let reserve = parts.len + parts.len / 4;
+    let start = encode_packed_values(&record, &parts, &mut encoded, vec![116; 2], reserve)
         .unwrap()
         .unwrap();
     assert!(start > 0);
+    let mut undersized = Vec::new();
+    let fallback_start = encode_packed_values(&record, &parts, &mut undersized, vec![116; 2], 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(&undersized[fallback_start..], &encoded[start..]);
     let frame = &encoded[start..];
     let (end, payload) = crate::log_framing::next_frame(frame).unwrap().unwrap();
     assert_eq!(end, frame.len());

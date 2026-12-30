@@ -1220,6 +1220,12 @@ fn torn_manifest_does_not_hide_valid_manifests() {
     let manifest = engine
         .create_bucket_dump_manifest(1, Vec::<u32>::new())
         .unwrap();
+    // Capture alone is memory-only. Explicitly retain the export for a cold listing.
+    engine.store_bucket_dump_manifest(&manifest).unwrap();
+    drop(engine);
+    let engine = TemporalEngine::with_local_dirs(
+        1024 * 1024, dir.path().join("cache"), dir.path().join("blocks"), &index_dir,
+    );
     let manifest_dir = index_dir.join("slot-dumps").join("shard-1");
     std::fs::write(manifest_dir.join("torn-9999.manifest"), b"{ not valid json").unwrap();
     let listed = engine.list_bucket_dump_manifests(1);
@@ -5606,6 +5612,7 @@ fn what_the_lifecycle_plan_costs_alone() {
             shard_id,
             selected_dump_buckets: Vec::new(),
             max_dump_buckets_per_round: 0,
+            max_dump_objects_per_round: 0,
             min_undumped_wal_records: 0,
             min_undumped_wal_bytes: 0,
             purge_delayed_destroy: false,
@@ -5759,6 +5766,7 @@ fn where_the_index_reclaim_time_goes() {
             shard_id: 1,
             selected_dump_buckets: Vec::new(),
             max_dump_buckets_per_round: 0,
+            max_dump_objects_per_round: 0,
             min_undumped_wal_records: 0,
             min_undumped_wal_bytes: 0,
             purge_delayed_destroy: purge,

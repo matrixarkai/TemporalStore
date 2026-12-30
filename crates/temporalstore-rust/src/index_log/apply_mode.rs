@@ -78,8 +78,8 @@ mod tests {
                 serde_json::json!(upsert)
             );
             assert_eq!(
-                rmp_serde::to_vec(&mode).unwrap(),
-                rmp_serde::to_vec(&upsert).unwrap()
+                crate::serde_pb::to_vec(&mode).unwrap(),
+                crate::serde_pb::to_vec(&upsert).unwrap()
             );
             assert_eq!(
                 serde_json::from_value::<IndexDeltaApplyMode>(serde_json::json!(upsert)).unwrap(),
@@ -98,17 +98,17 @@ mod tests {
         );
         assert_eq!(mode.legacy_upsert(), None);
         let json = serde_json::to_vec(&mode).unwrap();
-        let packed = rmp_serde::to_vec(&mode).unwrap();
+        let packed = crate::serde_pb::to_vec(&mode).unwrap();
         assert_eq!(
             serde_json::from_slice::<IndexDeltaApplyMode>(&json).unwrap(),
             mode
         );
         assert_eq!(
-            rmp_serde::from_slice::<IndexDeltaApplyMode>(&packed).unwrap(),
+            crate::serde_pb::from_slice::<IndexDeltaApplyMode>(&packed).unwrap(),
             mode
         );
         assert!(serde_json::from_slice::<bool>(&json).is_err());
-        assert!(rmp_serde::from_slice::<bool>(&packed).is_err());
+        assert!(crate::serde_pb::from_slice::<bool>(&packed).is_err());
     }
 
     #[test]

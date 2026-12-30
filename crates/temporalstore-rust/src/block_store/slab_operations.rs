@@ -314,7 +314,7 @@ impl BlockStore {
         Ok(())
     }
 
-    pub(super) fn check_legacy_writer_callback(&self) -> Result<(), BlockStoreError> {
+    pub(crate) fn check_legacy_writer_callback(&self) -> Result<(), BlockStoreError> {
         let active = LAZY_CALLBACKS.with(|callbacks| {
             callbacks.borrow().iter().rev().find(|(store, _)| *store == self.store_id())
                 .map(|(_, id)| *id)
@@ -712,7 +712,7 @@ mod tests {
         let address = store.append_block_of_object_for_shard(owner, b"owned bytes", None, None, 0).unwrap();
         store.sync_durable().unwrap();
         let cursor = root.path().join(format!("slab_writer_{owner:020}"));
-        let manifest = slab_manifest_path(root.path());
+        let manifest = slab_index::active_path(root.path());
         let cursor_before = std::fs::read(&cursor).unwrap();
         let manifest_before = std::fs::read(&manifest).unwrap();
         let entry = store.owned_directory.existing(owner).unwrap().expect("seeded owner writer");
@@ -812,12 +812,7 @@ mod tests {
                 peer.sync_relocation_destinations(42, [&address]).unwrap();
                 let _ = done.send(address);
             });
-            let read_manifest = || {
-                let bytes = std::fs::read(slab_manifest_path(root.path())).unwrap();
-                let (manifest, namespace) =
-                    slab_manifest_wire::decode_slab_manifest_with_identity(&bytes).unwrap();
-                (manifest, namespace.expect("durable identity manifest"))
-            };
+            let read_manifest = || slab_index::snapshot(root.path());
             let observed = completed.recv_timeout(Duration::from_secs(5));
             let before = observed.as_ref().ok().map(|_| read_manifest());
             let _ = release.send(());
@@ -1094,7 +1089,7 @@ mod tests {
         std::fs::write(&preexisting, b"uncatalogued root bytes").unwrap();
         std::fs::write(slab_path(root.path(), id + 1), []).unwrap();
         let store = BlockStore::new(root.path());
-        assert!(durable_namespace::marker(root.path()).exists());
+        assert!(!durable_namespace::marker(root.path()).exists());
         assert!(matches!(
             store.catalog().namespace.current.get(&id),
             Some(durable_namespace::Binding::Root { .. })

@@ -84,6 +84,8 @@ mod round_stage_cost;
 mod round_backlog_cost;
 #[path = "tests/round_walk_scope.rs"]
 mod round_walk_scope;
+#[path = "tests/sparse_routing_feasibility_prototype.rs"]
+mod sparse_routing_feasibility_prototype;
 #[path = "tests/bucket_filing_range.rs"]
 mod bucket_filing_range;
 #[path = "tests/inner_range.rs"]
@@ -505,8 +507,6 @@ mod where_an_object_keys_characters_are_written;
 mod what_the_slot_index_is_made_of;
 #[path = "tests/the_key_a_block_is_filed_under_inverts_exactly.rs"]
 mod the_key_a_block_is_filed_under_inverts_exactly;
-#[path = "tests/what_the_slot_index_floor_is.rs"]
-mod what_the_slot_index_floor_is;
 #[path = "tests/what_each_maintenance_bound_costs_per_round.rs"]
 mod what_each_maintenance_bound_costs_per_round;
 #[path = "tests/what_one_hash_field_write_costs_durably.rs"]
@@ -555,6 +555,18 @@ mod a_validated_merge_plan_is_taken_by_execution;
 mod a_retried_merge_append_answers_its_first_receipt;
 #[path = "tests/a_logged_retry_token_is_installed_on_replay.rs"]
 mod a_logged_retry_token_is_installed_on_replay;
+#[path = "tests/a_sample_tails_are_forgotten_with_their_key.rs"]
+mod a_sample_tails_are_forgotten_with_their_key;
+#[path = "tests/a_reader_of_a_cell_sample_sees_its_fold.rs"]
+mod a_reader_of_a_cell_sample_sees_its_fold;
+#[path = "tests/a_merge_write_into_a_stored_sample_rides_as_a_tail.rs"]
+mod a_merge_write_into_a_stored_sample_rides_as_a_tail;
+#[path = "tests/a_tail_goes_with_the_sample_it_belongs_to.rs"]
+mod a_tail_goes_with_the_sample_it_belongs_to;
+#[path = "tests/a_tail_survives_a_crash_at_every_record_it_could_end_at.rs"]
+mod a_tail_survives_a_crash_at_every_record_it_could_end_at;
+#[path = "tests/a_random_command_order_matches_an_engine_that_writes_whole.rs"]
+mod a_random_command_order_matches_an_engine_that_writes_whole;
 #[path = "tests/a_tokened_append_is_recovered_with_its_token.rs"]
 mod a_tokened_append_is_recovered_with_its_token;
 #[path = "tests/a_newest_rows_window_reads_stored_rows.rs"]
@@ -567,6 +579,14 @@ mod a_window_reduce_ranked_read_is_a_command;
 mod a_window_reduce_rollup_is_a_command;
 #[path = "tests/a_window_reduce_removal_is_a_command.rs"]
 mod a_window_reduce_removal_is_a_command;
+#[path = "tests/a_shard_reopens_from_its_log_after_a_rollup_a_removal_or_a_delete.rs"]
+mod a_shard_reopens_from_its_log_after_a_rollup_a_removal_or_a_delete;
+#[path = "tests/a_shard_reopens_after_random_commands_and_restarts.rs"]
+mod a_shard_reopens_after_random_commands_and_restarts;
+#[path = "tests/a_tail_goes_where_its_shard_goes.rs"]
+mod a_tail_goes_where_its_shard_goes;
+#[path = "tests/a_tail_write_is_accepted_and_refused_as_a_whole_write_is.rs"]
+mod a_tail_write_is_accepted_and_refused_as_a_whole_write_is;
 #[path = "tests/a_whole_container_read_shares_its_work.rs"]
 mod a_whole_container_read_shares_its_work;
 #[path = "tests/a_worked_example_of_window_reduce.rs"]
@@ -673,12 +693,30 @@ mod a_dump_manifest_lists_the_shard_once;
 mod a_string_length_and_range_do_not_copy_the_value;
 #[path = "tests/a_latency_and_throughput_harness.rs"]
 mod a_latency_and_throughput_harness;
+#[cfg(feature = "alloc-probe")]
 #[path = "tests/a_window_reduce_scale_measurement.rs"]
 mod a_window_reduce_scale_measurement;
+// GATED, AND SO IS EVERY FILE THAT IMPORTS IT. `scale_measurement_support` hands out `timed_ops`
+// and `Probe`, which read the counting allocator, so it carries the feature that installs it. A
+// file doing `use super::scale_measurement_support::..` therefore CANNOT compile without that
+// feature unless its own `#[path]` declaration here carries the same attribute.
+//
+// That is a constraint on files which do not exist yet, and nothing announces it to whoever writes
+// the next measurement harness. `a_feature_and_temporal_aggregate_scale_measurement` was added
+// while this gate was in review: correct in itself, correct here in itself, and the combination
+// left `main` unable to build without the feature.
+#[cfg(feature = "alloc-probe")]
 #[path = "tests/scale_measurement_support.rs"]
 mod scale_measurement_support;
+#[cfg(feature = "alloc-probe")]
 #[path = "tests/a_container_scale_measurement.rs"]
 mod a_container_scale_measurement;
+#[cfg(feature = "alloc-probe")]
+#[path = "tests/a_control_state_scale_measurement.rs"]
+mod a_control_state_scale_measurement;
+#[cfg(feature = "alloc-probe")]
+#[path = "tests/a_feature_and_temporal_aggregate_scale_measurement.rs"]
+mod a_feature_and_temporal_aggregate_scale_measurement;
 #[path = "tests/a_hash_and_string_point_read_takes_the_shared_lock.rs"]
 mod a_hash_and_string_point_read_takes_the_shared_lock;
 #[path = "tests/a_feature_range_read_takes_the_shared_lock.rs"]
