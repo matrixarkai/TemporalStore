@@ -209,12 +209,15 @@ fn wal_application_physical_import_starts_a_new_local_log_domain() {
     let range = crate::engine::routing_range_stamp::RoutingRangeStamp {
         start_routing_bucket, end_routing_bucket,
     };
-    drop(source);
     let destination = TemporalEngine::with_local_dirs(
-        16 << 20, dir.path().join("dest-cache"), dir.path().join("blocks"),
+        16 << 20, dir.path().join("dest-cache"), dir.path().join("dest-blocks"),
         dir.path().join("dest-indexes"),
     );
-    destination.install_index_bytes_in_empty_wal(1, &bytes, range).unwrap();
+    destination.with_pristine_snapshot_destination(1, || {
+        source.transfer_fixture_slabs_to(&destination);
+        destination.install_index_bytes_in_empty_wal(1, &bytes, range)
+    }).unwrap();
+    drop(source);
     let base = decode_index_bytes(&std::fs::read(destination.index_path(1)).unwrap()).unwrap();
     assert_eq!(base.applied_wal_sequence, Some(0));
     assert!(base.wal_resident_blocks.is_empty());
@@ -226,7 +229,7 @@ fn wal_application_physical_import_starts_a_new_local_log_domain() {
     destination.flush_shard_index(1);
     drop(destination);
     let restored = TemporalEngine::with_local_dirs(
-        16 << 20, dir.path().join("dest-cache-two"), dir.path().join("blocks"),
+        16 << 20, dir.path().join("dest-cache-two"), dir.path().join("dest-blocks"),
         dir.path().join("dest-indexes"),
     );
     restored.load_shard(1);

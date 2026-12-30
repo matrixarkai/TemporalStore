@@ -165,7 +165,7 @@ fn a_clean_view_rebuild_reports_zero_unreadable_blocks_over_a_store_that_has_som
 
         // What a `skip_serializing` map always looks like on load: empty. So the rebuild below is the
         // only source of the series, which is what makes the fault arm in the next test a loss.
-        shard.features_mut().clear();
+        shard.evict_feature_model_view_for_test("clean");
 
         crate::engine::storage_bucket_internals::reconcile_secondary_views_from_bucket_index(
             &engine.block_store,
@@ -212,7 +212,7 @@ fn a_torn_block_is_counted_and_leaves_no_entry_rather_than_an_empty_series() {
         // ARM A -- the same store, read cleanly. This is what the fault arm is compared against, and it
         // is the SAME fixture rather than a second one that might differ for another reason.
         crate::engine::storage_bucket_internals::reset_view_rebuild_block_failure_counts();
-        shard.features_mut().clear();
+        shard.evict_feature_model_view_for_test("torn");
         crate::engine::storage_bucket_internals::reconcile_secondary_views_from_bucket_index(
             &engine.block_store,
             shard
@@ -228,7 +228,7 @@ fn a_torn_block_is_counted_and_leaves_no_entry_rather_than_an_empty_series() {
             "DENOMINATOR: {torn} block files torn, so arm B read a healthy store and is arm A again"
         );
         crate::engine::storage_bucket_internals::reset_view_rebuild_block_failure_counts();
-        shard.features_mut().clear();
+        shard.evict_feature_model_view_for_test("torn");
         crate::engine::storage_bucket_internals::reconcile_secondary_views_from_bucket_index(
             &engine.block_store,
             shard

@@ -13202,15 +13202,25 @@ impl ShardState {
     // and their bucket owners remain unchanged until the row adopts them again.
     pub(super) fn evict_string_model_view_for_test(&mut self, key: &str) -> bool {
         let Some(slot) = self.remove_string_row(key) else { return false };
+        self.preserve_evicted_refs("string", key, &slot);
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn evict_feature_model_view_for_test(&mut self, key: &str) {
+        let slot = self.features_mut().remove(key).expect("feature row");
+        self.preserve_evicted_refs("feature", key, &slot);
+    }
+
+    fn preserve_evicted_refs(&mut self, kind: &str, key: &str, slot: &super::object_record::ObjectSlot) {
         if let Some(refs) = slot.refs() {
             let index = &mut self.bucket_index;
-            let model = intern_kind(&mut index.kind_pool, "string");
+            let model = intern_kind(&mut index.kind_pool, kind);
             let object = Arc::from(key);
             for block_ref in refs.iter() {
                 index.object_block_lookup.file(&model, &object, block_ref.clone());
             }
         }
-        true
     }
 
     /// THE ADDRESS ONLY, WHICH SINCE THE FOLD MEANS THE ROW'S BLOCK REFS ARE DISCARDED.
