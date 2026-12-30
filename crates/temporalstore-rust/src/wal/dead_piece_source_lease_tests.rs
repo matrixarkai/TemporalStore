@@ -569,3 +569,53 @@ fn matrixobject_periodic_wal_passes_share_one_directory_cut() {
         assert_eq!(row.command, Some(command(n)));
     }
 }
+
+#[test]
+fn matrixobject_repeated_cut_defers_only_while_the_observed_piece_is_retained() {
+    use crate::served_storage as storage;
+    struct Reset(PathBuf);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            storage::stop_serving_root(&self.0);
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let _reset = Reset(root.to_owned());
+    let backend = storage::tests::matrixobject();
+    let mount = || storage::serve_root_from_object_store_batched(root, backend.clone(), "cut/").unwrap();
+    mount();
+    let store = LocalWriteAheadLogStore::new(root);
+    seed(&store);
+    let pieces = store.sealed_wal_pieces(HELD_SHARD);
+    let end = pieces[0].last_sequence;
+    let cut = |floor| store.gc_before_sequence_in(HELD_SHARD, floor, Some(1)).unwrap();
+    COVERAGE_TAIL_READS.with(|count| count.set(0));
+    assert_eq!(cut(end).dropped_segments, 0);
+    COVERAGE_TAIL_READS.with(|count| assert_eq!(count.get(), 1));
+    for _ in 0..4 {
+        let report = cut(end);
+        assert!(!report.skipped_raced);
+        assert_eq!(report.dropped_segments, 0);
+    }
+    COVERAGE_TAIL_READS.with(|count| assert_eq!(count.get(), 1));
+    exact(&store, 1);
+    let paths = wal_segments(root, HELD_SHARD);
+    let gate = storage::tests::piece_gate(&paths[1].path);
+    let held = gate.lock().unwrap();
+    let blocked = cut(end + 1);
+    assert!(blocked.skipped_raced);
+    assert_eq!(blocked.dropped_segments, 0);
+    drop(held);
+    exact(&store, 1);
+    mount();
+    assert!(!store.oldest_sealed_piece_is_covered(HELD_SHARD, end));
+    COVERAGE_TAIL_READS.with(|count| assert_eq!(count.get(), 2));
+    assert!(store.gc_before_sequence_in(HELD_SHARD, end + 1, Some(1)).is_err());
+    drop(store);
+    let store = LocalWriteAheadLogStore::new(root);
+    exact(&store, 1);
+    let successful = store.gc_before_sequence_in(HELD_SHARD, end + 1, Some(1)).unwrap();
+    assert_eq!((successful.dropped_segments, successful.dropped_segment_bytes), (1, pieces[0].bytes));
+    exact(&store, end + 1);
+}

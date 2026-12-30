@@ -5331,11 +5331,8 @@ impl LocalWriteAheadLogStore {
         let served = writer.served_at_open || crate::served_storage::is_served(root);
         let version = served.then(|| crate::served_storage::ServedFileVersion::capture(path)).flatten();
         if let Some(current) = &version {
-            let cached = writer.covered_tail.lock().expect("WAL coverage lock poisoned");
-            if let Some((known, last)) = cached.as_ref() {
-                if known.same_contents(current) {
-                    return *last < retain_from_sequence;
-                }
+            if let Some(last) = writer.observed_tail(current) {
+                return last < retain_from_sequence;
             }
         }
         let covered_by_next = paths.get(index + 1).is_some_and(|next| {
@@ -5349,20 +5346,10 @@ impl LocalWriteAheadLogStore {
         }
         // A pathname can survive a remount into a different stream.
         if served {
-            #[cfg(test)]
-            COVERAGE_TAIL_READS.with(|count| count.set(count.get() + 1));
-            let Ok((last, _)) = last_wal_sequence_in(path) else { return true };
-            if last == 0 {
-                return true;
-            }
-            if let Some(before) = version {
-                if crate::served_storage::ServedFileVersion::capture(path)
-                    .is_some_and(|after| before.unchanged_during_read(&after))
-                {
-                    *writer.covered_tail.lock().expect("WAL coverage lock poisoned") = Some((before, last));
-                }
-            }
-            return last < retain_from_sequence;
+            return match writer.observe_served_tail(path, version) {
+                Ok(last) => last == 0 || last < retain_from_sequence,
+                Err(_) => true,
+            };
         }
         let cached = SEALED_PIECE_LAST_SEQUENCE
             .lock()
@@ -6644,6 +6631,19 @@ fn drop_covered_wal_segments(
                 ended = true;
                 break;
             }
+            // A stable tail can stop collection. It never authorizes removal:
+            // crossing the tail still requires a fresh successor or a fresh walk.
+            let version = if index == 0 && snapshot.is_some() {
+                crate::served_storage::ServedFileVersion::capture(path)
+            } else {
+                None
+            };
+            if version.as_ref().and_then(|current| writer.observed_tail(current))
+                .is_some_and(|last| last >= retain_from_sequence)
+            {
+                ended = true;
+                break;
+            }
             // Prove it from the NEXT piece's first record when that is possible. Records ascend
             // strictly, so `last(N) < first(N+1)`, and `first(N+1) <= retain_from` therefore puts all
             // of piece N below the floor. That is one record read instead of decoding the whole file:
@@ -6660,6 +6660,7 @@ fn drop_covered_wal_segments(
                 .map(|next| next - 1);
             let last = match upper {
                 Some(bound) => bound,
+                None if version.is_some() => writer.observe_served_tail(path, version)?,
                 None => last_wal_sequence_in(path)?.0,
             };
             if last != 0 && last >= retain_from_sequence {
@@ -7763,6 +7764,29 @@ struct MaintenanceListing {
 }
 
 impl ShardWriter {
+    fn observed_tail(&self, current: &crate::served_storage::ServedFileVersion) -> Option<u64> {
+        let cached = self.covered_tail.lock().expect("WAL coverage lock poisoned");
+        cached.as_ref().filter(|(known, _)| known.same_contents(current)).map(|(_, last)| *last)
+    }
+
+    fn observe_served_tail(
+        &self,
+        path: &Path,
+        version: Option<crate::served_storage::ServedFileVersion>,
+    ) -> Result<u64, WriteAheadLogError> {
+        #[cfg(test)]
+        COVERAGE_TAIL_READS.with(|count| count.set(count.get() + 1));
+        let (last, _) = last_wal_sequence_in(path)?;
+        if let Some(before) = version {
+            if last != 0 && crate::served_storage::ServedFileVersion::capture(path)
+                .is_some_and(|after| before.unchanged_during_read(&after))
+            {
+                *self.covered_tail.lock().expect("WAL coverage lock poisoned") = Some((before, last));
+            }
+        }
+        Ok(last)
+    }
+
     // Keep one periodic batch and its successor. The slot only selects
     // where to look. A trim can change the file at every position.
     fn maintenance_head(&self, index: usize, path: &Path) -> Option<u64> {
