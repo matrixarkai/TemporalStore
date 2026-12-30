@@ -76,7 +76,18 @@ fn check_header(short: bool, corrupt: bool) {
     let requests = observed.requests.lock().unwrap();
     assert!(!requests.is_empty());
     assert!(requests.iter().all(|(_, len)| *len <= WAL_BASE_HEADER_PROBE_BYTES as u64));
-    if short { assert!(requests.len() > 1); }
+    if short {
+        let mut left = WAL_BASE_HEADER_PROBE_BYTES as u64;
+        let mut at = 0;
+        for &(offset, length) in requests.iter() {
+            assert_eq!((offset, length), (at, left));
+            let n = left.min(7);
+            at += n;
+            left -= n;
+        }
+        assert_eq!(left, 0);
+        assert!(requests.len() > 1);
+    }
     else { assert_eq!(requests.as_slice(), &[(0, WAL_BASE_HEADER_PROBE_BYTES as u64)]); }
     drop(requests);
     assert_eq!(read_wal_base(&root.join("absent.log")).unwrap(), (0, 0));

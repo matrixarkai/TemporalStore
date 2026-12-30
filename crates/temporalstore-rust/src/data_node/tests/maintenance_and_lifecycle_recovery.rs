@@ -2303,9 +2303,29 @@ fn runtime_gc_reclaims_log_tails_and_reports_counts() {
     assert_eq!(output.block_slabs_retained_live, 1);
     assert!(output.block_slabs_retained_live_physical_bytes > 0);
     assert_eq!(engine.write_ahead_log_store().stats(1).last_sequence, 3);
-    assert_eq!(engine.index_log_store().stats(1).last_sequence, index_sequence_before_gc);
-    assert_eq!(engine.index_log_store().scan(1, 0, u64::MAX, u64::MAX)
-        .expect("read the retained Index prefix"), index_records_before_gc);
+    // Retirement publishes the pending and completed physical namespace.
+    // Check the original bytes and both metadata frames independently.
+    assert_eq!(engine.index_log_store().stats(1).last_sequence, index_sequence_before_gc + 2);
+    let after = engine.index_log_store().scan(1, 0, u64::MAX, u64::MAX)
+        .expect("read the retained Index prefix");
+    assert!(after.starts_with(&index_records_before_gc));
+    let suffix = &after[index_records_before_gc.len()..];
+    assert_eq!(suffix.len(), 2);
+    let mut namespaces = Vec::new();
+    for (i, (_, raw)) in suffix.iter().enumerate() {
+        let payload = crate::log_framing::decode_line(raw).unwrap();
+        let record: crate::index_log::IndexDeltaRecord = crate::index_log::decode_index_payload(payload).unwrap();
+        assert_eq!(record.shard_id, 1);
+        assert_eq!(record.sequence, index_sequence_before_gc + 1 + i as u64);
+        assert!(record.items.is_empty() && record.key_states.is_empty()
+            && record.relocated_from.is_empty() && record.relocated_elements.is_empty());
+        assert_eq!(record.applied_wal_sequence, None);
+        let meta = record.meta.unwrap();
+        assert_eq!((meta.dumped_wal_sequence, meta.dumped_index_sequence), (0, 0));
+        assert!(!meta.physical_namespace.is_empty());
+        namespaces.push(meta.physical_namespace);
+    }
+    assert_ne!(namespaces[0], namespaces[1]);
     assert_eq!(blocks.slab_ids().unwrap(), expected_slabs);
     assert_eq!(blocks.read(&retained).unwrap(), b"new");
     assert_eq!(engine.live_block_slab_ids(1), serving_slabs);

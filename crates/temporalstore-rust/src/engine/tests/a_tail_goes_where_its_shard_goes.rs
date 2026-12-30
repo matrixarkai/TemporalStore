@@ -22,7 +22,7 @@
 //! rides on the tail the move carried.
 //!
 //! THE CONTROLS: the source held tails before the move (so a run that never formed one cannot
-//! pass); the log tail of the shipped image is not empty; and a later write is answered alike.
+//! pass); the destination has a separate slab namespace; and a later write is answered alike.
 //!
 //! rust-internal: measures this crate's own request paths, no product behaviour
 
@@ -115,8 +115,27 @@ fn into_the_samples(engine: &TemporalEngine, tails: bool, key: &str) {
     merge(engine, tails, key, NEW, &[(2, 2)]);
 }
 
-fn loaded(dir: &std::path::Path, cache: &str, indexes: &str) -> TemporalEngine {
-    TemporalEngine::with_local_dirs(16 << 20, dir.join(cache), dir.join("blocks"), dir.join(indexes))
+fn transfer(
+    root: &std::path::Path,
+    source: &TemporalEngine,
+    slabs: impl IntoIterator<Item = u64>,
+    install: impl FnOnce(&TemporalEngine),
+) -> TemporalEngine {
+    let dir = root.join("destination");
+    let destination = TemporalEngine::with_local_dirs(
+        16 << 20, dir.join("cache"), dir.join("blocks"), dir.join("indexes"),
+    );
+    // A separate Index does not inherit the source's physical bindings.
+    // Stage only the requested slabs, then install under the same owner.
+    destination.with_pristine_snapshot_destination(1, || {
+        for id in slabs {
+            let (bytes, owner) = source.block_store.read_slab_for_transfer(id).unwrap();
+            destination.block_store.install_transferred_slab(id, &bytes, owner).unwrap();
+        }
+        install(&destination);
+        Ok(())
+    }).unwrap();
+    destination
 }
 
 fn load(engine: &TemporalEngine, what: &str) {
@@ -170,9 +189,10 @@ fn index_bytes_installed_into_an_empty_shard_carry_the_tails() {
     source.block_store.sync_durable().unwrap();
     let bytes = source.export_index_bytes(1).unwrap();
     let range = range_of(&source);
+    let destination = transfer(root.path(), &source, source.block_store.slab_ids().unwrap(), |destination| {
+        destination.install_index_bytes_in_empty_wal(1, &bytes, range).unwrap();
+    });
     drop(source);
-    let destination = loaded(root.path(), "dest-cache", "dest-indexes");
-    destination.install_index_bytes_in_empty_wal(1, &bytes, range).unwrap();
     load(&destination, "index bytes");
     the_moved_shard_answers_as_the_control_does("index bytes", &destination, &control, &key, &held);
 }
@@ -191,9 +211,10 @@ fn a_portable_checkpoint_installed_into_an_empty_shard_carries_the_tails() {
     assert!(held.len() == 2, "the source should hold a tail at both stamps: {held:?}");
 
     let image = source.export_portable_checkpoint_index(1).unwrap();
+    let destination = transfer(root.path(), &source, image.block_slab_ids.iter().copied(), |destination| {
+        destination.install_index_bytes_in_empty_wal(1, &image.index_bytes, image.routing_range).unwrap();
+    });
     drop(source);
-    let destination = loaded(root.path(), "dest-cache", "dest-indexes");
-    destination.install_index_bytes_in_empty_wal(1, &image.index_bytes, image.routing_range).unwrap();
     load(&destination, "portable checkpoint");
     the_moved_shard_answers_as_the_control_does("portable checkpoint", &destination, &control, &key, &held);
 }
@@ -217,9 +238,10 @@ fn a_portable_checkpoint_shipped_with_its_log_tail_carries_tails_written_after_t
     // The image is cut at the shard's present state, so its index carries the tails; the log records shipped
     // with it are only those that hold log-resident values, and this shard holds none.
     eprintln!("log records shipped with the checkpoint: {}", image.log_tail.len());
+    let destination = transfer(root.path(), &source, image.block_slab_ids.iter().copied(), |destination| {
+        destination.install_index_bytes_with_log_tail(1, &image.index_bytes, image.routing_range, &image.log_tail).unwrap();
+    });
     drop(source);
-    let destination = loaded(root.path(), "dest-cache", "dest-indexes");
-    destination.install_index_bytes_with_log_tail(1, &image.index_bytes, image.routing_range, &image.log_tail).unwrap();
     load(&destination, "checkpoint with its log tail");
     the_moved_shard_answers_as_the_control_does("checkpoint with its log tail", &destination, &control, &key, &held);
 }

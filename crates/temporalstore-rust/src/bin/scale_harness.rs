@@ -572,6 +572,13 @@ enum ScaleObjectStore {
 
 #[async_trait]
 impl ObjectStore for ScaleObjectStore {
+    fn append_object_limits(&self) -> Option<temporalstore_snapshot::object_store::AppendObjectLimits> {
+        match self {
+            Self::File(store) => store.append_object_limits(),
+            Self::MatrixObject(store) => store.append_object_limits(),
+        }
+    }
+
     async fn object_length(&self, key: &str) -> Result<u64, ObjectStoreError> {
         match self {
             Self::File(store) => store.object_length(key).await,
