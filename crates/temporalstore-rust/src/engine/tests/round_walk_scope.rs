@@ -1073,17 +1073,9 @@ fn the_scoped_walk_equals_the_full_walk_on_every_bucket_the_dirty_set_names() {
 
 /// THE RESTART CASE, DRIVEN. WALK EVERYTHING.
 ///
-/// mx#1938 established that dump selection does not survive a restart and flagged it as the
-/// binding constraint on anyone driving more of the round from the dirty set. Driven here: after a
-/// restart the dirty set is empty, so a walk scoped to it visits NOTHING while the full walk
-/// summarises every bucket in the store. Not one bucket missed -- all of them.
-///
-/// So the answer to "walk everything after a restart, or prove it need not" is WALK EVERYTHING,
-/// and this is the measurement that says so rather than the argument.
-///
-/// rust-internal: reads the engine's own load contract, no product behaviour
+/// Replay retains dirty claims for operations not covered by an Index dump.
 #[test]
-fn a_round_immediately_after_a_restart_would_see_no_buckets_at_all() {
+fn a_round_immediately_after_a_restart_sees_every_undumped_bucket() {
     const RECORDS: usize = 1_200;
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1119,34 +1111,13 @@ fn a_round_immediately_after_a_restart_would_see_no_buckets_at_all() {
         let shard = shard_state.expect("shard 1");
         let _released = assert_no_released_bucket_is_dirty(shard);
 
-        let dirty_after = shard.dirty_objects.len();
-        assert_eq!(
-            dirty_after, 0,
-            "the clear-dirty-on-load contract says a load clears every flag, and the shard came back \
-             holding {dirty_after} dirty objects. The rest of this test measures the consequence of \
-             that contract and means nothing without it."
-        );
-
+        assert_eq!(shard.dirty_objects.len(), RECORDS);
         let full = full_live_block_summaries(shard, start, end);
         let (scoped, visits) = scoped_live_block_summaries(shard, start, end);
-        assert!(
-            !full.is_empty(),
-            "the shard came back from the restart holding no live block, so the comparison below is \
-             between two empty sets"
-        );
-        assert!(
-            scoped.is_empty() && visits == 0,
-            "a walk scoped to an empty dirty set has nothing to visit, and this one credited {} \
-             buckets over {visits} visits",
-            scoped.len()
-        );
-        println!(
-            "  after the restart: full walk {} buckets / {} blocks, scoped walk {} buckets / {visits} \
-             visits -- the ENTIRE store is in the losing direction",
-            full.len(),
-            full.values().sum::<u64>(),
-            scoped.len()
-        );
+        assert_eq!(full.len(), buckets_before);
+        assert_eq!(full.values().sum::<u64>(), blocks_before);
+        assert!(visits > 0);
+        assert_eq!(scoped, full);
     })
 }
 

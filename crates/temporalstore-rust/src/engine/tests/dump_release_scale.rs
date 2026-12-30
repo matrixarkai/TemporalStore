@@ -1579,7 +1579,18 @@ fn run_cadence_round(
     );
 
     for batch in 0..CADENCE_MAX_BATCHES {
-        seed_in_batches_of(engine, *next_key, *next_key + CADENCE_BATCH, CADENCE_BATCH);
+        // Batched writes can defer the index until a dump. Drive this
+        // Index-byte gate with individual indexed writes.
+        for cursor in *next_key..*next_key + CADENCE_BATCH {
+            let result = engine.execute(ExecuteRequest {
+                shard_id: SHARD,
+                command: Command::StringSet {
+                    key: format!("k-{cursor:08}"),
+                    value: vec![b'v'; VALUE_LEN],
+                },
+            });
+            assert!(result.status.ok, "{result:?}");
+        }
         *next_key += CADENCE_BATCH;
 
         let undumped_at_dump = store.undumped_len_since_dump(SHARD);
