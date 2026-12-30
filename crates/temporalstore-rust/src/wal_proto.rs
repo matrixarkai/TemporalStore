@@ -578,6 +578,11 @@ fn item_to_proto_with_object_id(
         }
         encoded
     });
+    // Computed once: `numeric_element_name` and `kind_code` are pure lookups over the same
+    // `(item.kind, item.element_name)` pair that several fields below need, so each ran three and
+    // two times respectively for one answer.
+    let numeric = numeric_element_name(&item.kind, item.element_name.as_deref());
+    let code = kind_code(&item.kind);
     v1::EngineWalItem {
         item_kind: 0,
         model: 0,
@@ -594,12 +599,12 @@ fn item_to_proto_with_object_id(
         block_log: false,
         // An element name that IS a number travels as one. What stays in `element_name` is what the
         // field is actually for: a hash field, a set member, a packed score.
-        element_name: match numeric_element_name(&item.kind, item.element_name.as_deref()) {
+        element_name: match numeric {
             Some(_) => None,
             None => item.element_name.clone(),
         },
-        timestamp_ms: numeric_element_name(&item.kind, item.element_name.as_deref()).map(|(key, _)| key),
-        entry_id: numeric_element_name(&item.kind, item.element_name.as_deref()).and_then(|(_, id)| id),
+        timestamp_ms: numeric.map(|(key, _)| key),
+        entry_id: numeric.and_then(|(_, id)| id),
         // A removal with no element name is the whole object, which is now said rather than implied.
         object_deleted: item.deleted && item.element_name.is_none(),
         block,
@@ -607,11 +612,11 @@ fn item_to_proto_with_object_id(
         // The engine names more kinds than the enum does, and the name is what the apply path
         // dispatches on, so it is carried literally rather than squeezed through a lossy mapping.
         // A known kind travels as a code; anything else keeps its name.
-        kind_name: match kind_code(&item.kind) {
+        kind_name: match code {
             Some(_) => None,
             None => Some(item.kind.clone().into()),
         },
-        kind_code: kind_code(&item.kind),
+        kind_code: code,
         routing_bucket: Some(item.routing_bucket),
     }
 }
@@ -686,7 +691,9 @@ fn wal_item_body_len(item: &WalOutcomeItem, derived: &DerivedItem<'_>) -> usize 
 
 /// Write an outcome item as field `tag`, its key, element name, value and kind name borrowed.
 fn put_wal_item(tag: u32, item: &WalOutcomeItem, derived: &DerivedItem<'_>, out: &mut Vec<u8>) {
-    let body = wal_item_body_len(item, derived);
+    // `record_parts` already computed this while measuring the record; written here from the
+    // same `DerivedItem` rather than recomputed, so the per-item length math runs once, not twice.
+    let body = derived.body_len;
     prost::encoding::encode_key(tag, prost::encoding::WireType::LengthDelimited, out);
     prost::encoding::encode_varint(body as u64, out);
 
@@ -722,6 +729,9 @@ struct DerivedItem<'a> {
     entry_id: Option<u64>,
     object_deleted: bool,
     block: Option<v1::WalBlockAddress>,
+    /// `wal_item_body_len(item, &self)`, computed once here instead of once per measurement and
+    /// again per write.
+    body_len: usize,
 }
 
 fn derive_item<'a>(
@@ -730,7 +740,14 @@ fn derive_item<'a>(
     implied_length: Option<u64>,
     command_key: Option<&str>,
 ) -> DerivedItem<'a> {
-    derive_item_with_object_id(item, shard_id, implied_length, command_key, None)
+    derive_item_with_object_id(
+        item,
+        shard_id,
+        implied_length,
+        command_key,
+        None,
+        kind_code(&item.kind),
+    )
 }
 
 fn derive_item_with_object_id<'a>(
@@ -739,11 +756,13 @@ fn derive_item_with_object_id<'a>(
     implied_length: Option<u64>,
     command_key: Option<&str>,
     derived_object_id: Option<u64>,
+    // Callers that already looked this up while picking `derived_object_id` pass it in, so the
+    // per-item linear scan over `KIND_CODES` runs once instead of twice.
+    code: Option<u32>,
 ) -> DerivedItem<'a> {
     // `item_to_proto` calls this three times for three fields; it is one answer.
     let numeric = numeric_element_name(&item.kind, item.element_name.as_deref());
-    let code = kind_code(&item.kind);
-    DerivedItem {
+    let mut derived = DerivedItem {
         object_key: item_object_key_to_write(item, command_key),
         object_id: derived_object_id.map_or_else(
             || item_object_id_to_write(item, shard_id),
@@ -768,7 +787,10 @@ fn derive_item_with_object_id<'a>(
             }
             encoded
         }),
-    }
+        body_len: 0,
+    };
+    derived.body_len = wal_item_body_len(item, &derived);
+    derived
 }
 
 // Presence-aware field helpers. `optional` in proto3 means Some(0) and Some("") are written; the
@@ -1063,9 +1085,8 @@ fn record_parts(record: &WriteAheadLogRecord) -> Result<RecordParts<'_>, String>
         .iter()
         .enumerate()
         .map(|(index, item)| {
-            let kind = kind_code(&item.kind)
-                .and_then(kind_from_code)
-                .unwrap_or(item.kind.as_str());
+            let code = kind_code(&item.kind);
+            let kind = code.and_then(kind_from_code).unwrap_or(item.kind.as_str());
             let derived = previous_object_id
                 .and_then(|(previous_index, previous_id)| {
                     let previous = &record.outcomes[previous_index];
@@ -1089,16 +1110,13 @@ fn record_parts(record: &WriteAheadLogRecord) -> Result<RecordParts<'_>, String>
                 implied_length,
                 command_key.as_deref(),
                 Some(derived),
+                code,
             )
         })
         .collect::<Vec<_>>();
-    let items_len = record
-        .outcomes
+    let items_len = items
         .iter()
-        .zip(items.iter())
-        .map(|(item, derived)| {
-            crate::raft::wal_proto::len_delimited_len(5, wal_item_body_len(item, derived))
-        })
+        .map(|derived| crate::raft::wal_proto::len_delimited_len(5, derived.body_len))
         .sum::<usize>();
     let len = crate::raft::wal_proto::varint_field_len(1, record.shard_id)
         + crate::raft::wal_proto::varint_field_len(2, record.sequence)

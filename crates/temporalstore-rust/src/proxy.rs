@@ -32,6 +32,7 @@ mod policy;
 mod response;
 
 use config::{
+    default_backend_connect_timeout_ms, default_backend_io_timeout_ms,
     default_context_first_shard_id, default_context_io_timeout_ms, default_context_shard_count,
     default_heartbeat_interval_ms, default_heartbeat_timeout_ms,
     default_auto_register_min_interval_ms,
@@ -81,7 +82,12 @@ pub struct ProxyOptions {
     #[serde(default)]
     pub binary_version: String,
     pub route_cache_ttl_ms: u64,
+    /// Connect budget (ms) for a backend data-node hop, shared with control-plane calls to the
+    /// metaserver. See `default_backend_connect_timeout_ms` for where 200 came from, what it
+    /// assumes, and why `proxy_context.rs` floors it at 1,000.
     pub connect_timeout_ms: u64,
+    /// Read budget (ms) for a backend data-node request. See `default_backend_io_timeout_ms` for
+    /// the retry budget this composes into and what the value assumes about data-node latency.
     pub io_timeout_ms: u64,
     pub max_retries: usize,
     pub refresh_route_on_backend_error: bool,
@@ -287,8 +293,8 @@ impl Default for ProxyOptions {
             location: String::new(),
             binary_version: String::new(),
             route_cache_ttl_ms: 1_000,
-            connect_timeout_ms: 200,
-            io_timeout_ms: 200,
+            connect_timeout_ms: default_backend_connect_timeout_ms(),
+            io_timeout_ms: default_backend_io_timeout_ms(),
             max_retries: 0,
             refresh_route_on_backend_error: true,
             backend_continuous_failed_time_ms: 10_000,

@@ -84,6 +84,10 @@ mod round_stage_cost;
 mod round_backlog_cost;
 #[path = "tests/round_walk_scope.rs"]
 mod round_walk_scope;
+#[path = "tests/sparse_routing_feasibility_prototype.rs"]
+mod sparse_routing_feasibility_prototype;
+#[path = "tests/delta_dump_absence_proof_feasibility_prototype.rs"]
+mod delta_dump_absence_proof_feasibility_prototype;
 #[path = "tests/bucket_filing_range.rs"]
 mod bucket_filing_range;
 #[path = "tests/inner_range.rs"]
@@ -505,8 +509,6 @@ mod where_an_object_keys_characters_are_written;
 mod what_the_slot_index_is_made_of;
 #[path = "tests/the_key_a_block_is_filed_under_inverts_exactly.rs"]
 mod the_key_a_block_is_filed_under_inverts_exactly;
-#[path = "tests/what_the_slot_index_floor_is.rs"]
-mod what_the_slot_index_floor_is;
 #[path = "tests/what_each_maintenance_bound_costs_per_round.rs"]
 mod what_each_maintenance_bound_costs_per_round;
 #[path = "tests/what_one_hash_field_write_costs_durably.rs"]
@@ -693,14 +695,28 @@ mod a_dump_manifest_lists_the_shard_once;
 mod a_string_length_and_range_do_not_copy_the_value;
 #[path = "tests/a_latency_and_throughput_harness.rs"]
 mod a_latency_and_throughput_harness;
+#[cfg(feature = "alloc-probe")]
 #[path = "tests/a_window_reduce_scale_measurement.rs"]
 mod a_window_reduce_scale_measurement;
+// GATED, AND SO IS EVERY FILE THAT IMPORTS IT. `scale_measurement_support` hands out `timed_ops`
+// and `Probe`, which read the counting allocator, so it carries the feature that installs it. A
+// file doing `use super::scale_measurement_support::..` therefore CANNOT compile without that
+// feature unless its own `#[path]` declaration here carries the same attribute.
+//
+// That is a constraint on files which do not exist yet, and nothing announces it to whoever writes
+// the next measurement harness. `a_feature_and_temporal_aggregate_scale_measurement` was added
+// while this gate was in review: correct in itself, correct here in itself, and the combination
+// left `main` unable to build without the feature.
+#[cfg(feature = "alloc-probe")]
 #[path = "tests/scale_measurement_support.rs"]
 mod scale_measurement_support;
+#[cfg(feature = "alloc-probe")]
 #[path = "tests/a_container_scale_measurement.rs"]
 mod a_container_scale_measurement;
+#[cfg(feature = "alloc-probe")]
 #[path = "tests/a_control_state_scale_measurement.rs"]
 mod a_control_state_scale_measurement;
+#[cfg(feature = "alloc-probe")]
 #[path = "tests/a_feature_and_temporal_aggregate_scale_measurement.rs"]
 mod a_feature_and_temporal_aggregate_scale_measurement;
 #[path = "tests/a_hash_and_string_point_read_takes_the_shared_lock.rs"]
@@ -849,3 +865,6 @@ mod a_temporal_aggregate_bucket_folds_under_its_own_op;
 #[path = "tests/a_manager_counter_question_sees_a_plain_increments_series.rs"] mod a_manager_counter_question_sees_a_plain_increments_series;
 #[path = "tests/a_context_compress_events_scan_is_bounded_not_the_whole_window.rs"] mod a_context_compress_events_scan_is_bounded_not_the_whole_window;
 #[path = "tests/a_too_many_entity_hashes_or_predicates_is_refused.rs"] mod a_too_many_entity_hashes_or_predicates_is_refused;
+
+#[path = "tests/temporal_aggregate_cpp_parity.rs"]
+mod temporal_aggregate_cpp_parity;

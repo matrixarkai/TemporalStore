@@ -2,6 +2,7 @@
 use bytes::Bytes;
 use http::{Request, Version};
 mod decoder;
+mod routing;
 use decoder::Decoder;
 
 async fn read_body(

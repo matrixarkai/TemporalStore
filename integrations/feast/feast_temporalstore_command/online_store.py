@@ -54,7 +54,7 @@ import struct
 import zlib
 from collections import defaultdict
 from calendar import timegm
-from datetime import datetime
+from datetime import datetime, timezone
 from functools import lru_cache
 from itertools import chain, islice
 from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Sequence, Tuple, Union
@@ -79,6 +79,20 @@ from .projected_response import (
 )
 
 logger = logging.getLogger(__name__)
+
+_UNIX_EPOCH_ORDINAL = datetime(1970, 1, 1).toordinal()
+
+
+def _write_timestamp_parts(timestamp: datetime) -> tuple[int, int]:
+    # Feast supplies Python datetimes. UTC and naive values need no calendar tuple.
+    if type(timestamp) is datetime and (timestamp.tzinfo is None or timestamp.tzinfo is timezone.utc):
+        seconds = (
+            (timestamp.toordinal() - _UNIX_EPOCH_ORDINAL) * 86400
+            + timestamp.hour * 3600 + timestamp.minute * 60 + timestamp.second
+        )
+        return seconds, timestamp.microsecond * 1000
+    aware = utils.make_tzaware(timestamp)
+    return timegm(aware.utctimetuple()), aware.microsecond * 1000
 
 _AggregateEntityKeyCacheEntry = Union[
     Tuple[EntityKeyProto, str],
@@ -171,6 +185,9 @@ class TemporalStoreCommandOnlineStoreConfig(FeastConfigBaseModel):
 
     max_vector_read_batch_commands: Optional[int] = Field(default=None, ge=1)
     """Optional tighter command limit for precomputed vector reads."""
+
+    max_async_read_batch_commands: Optional[int] = Field(default=None, ge=1, strict=True)
+    """Optional tighter command limit for asynchronous online reads."""
 
     max_async_read_batches: int = 1
     """Concurrent gRPC batches per async read, from 1 to 32; 1 keeps serial reads."""
@@ -375,8 +392,12 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             online_config.max_write_batch_commands,
             online_config.max_async_read_batches,
         )
+        async_limit = online_config.max_async_read_batch_commands
+        client_options = {} if async_limit is None else {"max_async_read_batch_commands": async_limit}
         routing = (online_config.meta_url, online_config.namespace, online_config.table_name)
         connection_signature = ("http",) + signature if transport == "http" else signature
+        if async_limit is not None:
+            connection_signature += (async_limit,)
         if online_config.meta_url:
             connection_signature += routing
         # Rebuild on a config change rather than handing back a client pointed
@@ -392,15 +413,15 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                     raise ValueError("table_name is required with meta_url")
                 from .table_client import TableFeastClient
 
-                client = TableFeastClient(*routing, *signature, proxy_target=online_config.proxy_target)
+                client = TableFeastClient(*routing, *signature, proxy_target=online_config.proxy_target, **client_options)
             elif transport == "http":
                 from .table_client import DirectHttpFeastClient
 
-                client = DirectHttpFeastClient(*signature)
+                client = DirectHttpFeastClient(*signature, **client_options)
             else:
                 from .table_client import DirectGrpcFeastClient
 
-                client = DirectGrpcFeastClient(*signature)
+                client = DirectGrpcFeastClient(*signature, **client_options)
             if self._client is not None:
                 self._client.close()
             self._client = client
@@ -585,9 +606,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         ):
             # Compare epoch parts before allocating a protobuf for the accepted row.
             if previous_timestamp is None or timestamp != previous_timestamp:
-                aware_timestamp = utils.make_tzaware(timestamp)
-                seconds = timegm(aware_timestamp.utctimetuple())
-                nanos = aware_timestamp.microsecond * 1000
+                seconds, nanos = _write_timestamp_parts(timestamp)
                 previous_timestamp = timestamp
                 previous_proto_ts = None
                 event_nanos = seconds * 1_000_000_000 + nanos
@@ -1525,17 +1544,21 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             del rows
 
     @staticmethod
-    def _projection_spans_batches(client, keys, fields):
+    def _projection_spans_batches(client, keys, fields, *, async_read=False):
+        if async_read:
+            plan = getattr(type(client), "async_projection_spans_batches", None)
+            if plan is not None:
+                return plan(client, keys, fields)
         plan = getattr(type(client), "projection_spans_batches", None)
         return plan(client, keys, fields) if plan is not None else len(keys) > client.max_batch_commands
 
-    def _can_stream_provider_projection(self, client, keys, fields):
+    def _can_stream_provider_projection(self, client, keys, fields, *, async_read=False):
         return (
             self._populate_grouped_response is TemporalStoreCommandOnlineStore._populate_grouped_response
             and getattr(client, "_projection_rows_type", None) is _BinaryProjectionRows
             and getattr(client.batch_hash_multi_get, "__func__", None)
             is TemporalStoreClient.batch_hash_multi_get
-            and self._projection_spans_batches(client, keys, fields)
+            and self._projection_spans_batches(client, keys, fields, async_read=async_read)
         )
 
     @staticmethod
@@ -1627,7 +1650,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         ):
             if (
                 getattr(client, "supports_async_projection_stream", False)
-                and self._can_stream_provider_projection(client, keys, fields)
+                and self._can_stream_provider_projection(client, keys, fields, async_read=True)
                 and getattr(self._populate_grouped_response_async, "__func__", None)
                 is TemporalStoreCommandOnlineStore._populate_grouped_response_async
             ):
@@ -1890,7 +1913,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         decode_batches = getattr(type(client), "decode_hash_multi_get_async", None)
         if decode_batches is not None and (
             (getattr(type(client), "streams_large_async_projections", False) and len(keys) * len(fields) > 256)
-            or self._projection_spans_batches(client, keys, fields)
+            or self._projection_spans_batches(client, keys, fields, async_read=True)
         ):
             decoded = await client.decode_hash_multi_get_async(
                 keys, fields, lambda rows: self._decode_online_batch(rows, fields, names, binary=True),

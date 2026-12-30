@@ -22,8 +22,11 @@ service TemporalStoreService {
   rpc NegotiateCacheUpload(stream CacheUploadRequest) returns (stream CacheUploadResponse);
   rpc BatchHashMultiGet(HashBatchGetRequest) returns (BatchExecuteResponse);
   rpc BatchHashMultiGetChecked(CheckedHashBatchGetRequest) returns (BatchExecuteResponse);
+  rpc BatchHashMultiGetBitmap(CheckedHashBatchGetRequest) returns (BitmapHashProjectionWire);
   rpc BatchHashMultiSet(SharedHashBatchSetRequest) returns (BatchExecuteResponse);
   rpc BatchHashTimestampSet(HashBatchTimestampRequest) returns (BatchExecuteResponse);
+  // Conditional writes for clients that need totals and row errors, not individual success replies.
+  rpc BatchHashTimestampSetCompact(HashBatchTimestampRequest) returns (BatchConditionalOutcome);
   rpc BatchDelete(CompactDeleteBatchRequest) returns (BatchExecuteResponse);
   rpc OpenTable(OpenTableRequest) returns (OpenTableResponse);
   rpc SyncTopology(SyncTopologyRequest) returns (SyncTopologyResponse);
@@ -372,6 +375,24 @@ message HashBatchGetRow {
 message BatchRowError {
   uint64 index = 1;
   Status status = 2;
+}
+
+message BitmapHashProjectionRow {
+  // Least significant bit first, one bit for each requested field.
+  bytes presence = 1;
+  // One value for each set bit, in field order. Empty values are present.
+  repeated bytes values = 2;
+}
+
+message BitmapHashProjectionResponse {
+  Status status = 1;
+  repeated BitmapHashProjectionRow rows = 2;
+  repeated BatchRowError errors = 3;
+}
+
+message BitmapHashProjectionWire {
+  // A serialized BitmapHashProjectionResponse.
+  bytes projection = 1;
 }
 
 message HashBatchGetResponse {
@@ -769,7 +790,16 @@ message Command {
     ControlStateExtremumWrite control_state_extremum_write = 151;
     ControlStateChangeCountWrite control_state_change_count_write = 152;
     TemporalAggregateQuery temporal_aggregate_query = 153;
+    StringSetConditionalBatch string_set_conditional_batch = 154;
   }
+}
+
+// Several independent StringSetConditional writes applied as one atomic unit under the shard's
+// lock: one Raft log entry, one WAL record, one durability barrier for the whole batch instead of
+// one per item. Items apply in order, exactly as a loop of individual StringSetConditional
+// commands would, so a repeated key still resolves to its last item's write.
+message StringSetConditionalBatch {
+  repeated StringSetConditional items = 1;
 }
 
 enum CommandResultKind {
@@ -2506,6 +2536,8 @@ message SharedStoreShardLease {
 }
 
 message SharedStoreReplayCursorObject {
+  // Scoped retirement records use field 4 for the retired-v1 marker.
+  reserved 4;
   uint64 shard_id = 1;
   uint64 last_wal_index = 2;
   uint64 last_replay_time_ms = 3;
@@ -4946,3 +4978,46 @@ message MetaSchedulerDurableSnapshot {
   MfTaskSchedulerSnapshot scheduler = 1;
   repeated MetaSchedulerExecutionRecord executions = 2;
 }
+
+// BEGIN GENERATED bootstrap-files (tools/gen_proto_converters.py: do not edit)
+
+message BfBootstrapAssignments {
+  map<uint64, BfLocalAssignment> assignments = 1;
+}
+
+message BfLoadShardRequest {
+  uint64 shard_id = 1;
+  uint64 load_version = 2;
+  optional uint64 local_node_id = 3;
+  string shard_uri = 4;
+  uint32 start_routing_bucket = 5;
+  uint32 end_routing_bucket = 6;
+  bool readonly = 7;
+  string table_name = 8;
+}
+
+message BfLocalAssignment {
+  BfInitialShardAssignment assignment = 1;
+  bool learner = 2;
+}
+
+message BfInitialShardAssignment {
+  uint64 shard_id = 1;
+  optional uint64 table_id = 2;
+  repeated BfProductionRaftNode nodes = 3;
+}
+
+message BfProductionRaftNode {
+  uint64 node_id = 1;
+  string addr = 2;
+}
+
+// END GENERATED bootstrap-files
+
+// BEGIN GENERATED rebalance-peer-file (tools/gen_proto_converters.py: do not edit)
+
+message RpRebalancePeers {
+  map<uint64, string> peers = 1;
+}
+
+// END GENERATED rebalance-peer-file

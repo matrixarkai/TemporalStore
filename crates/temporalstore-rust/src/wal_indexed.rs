@@ -16,6 +16,8 @@ const PACKED_INDEX_MAGIC: &[u8; 4] = b"TSI2";
 const GROUP_BYTES: usize = 4096;
 const MAX_DIRECTORY_BYTES: usize = 512 * 1024;
 const CACHE_BYTES: usize = 4 * 1024 * 1024;
+// A full 16 MiB KV upload also carries protobuf command and block metadata.
+const MAX_PACKED_DECODED_BYTES: usize = MAX_REUSED_INFLATE_BYTES + 64 * 1024;
 
 #[derive(Clone, PartialEq, Message)]
 struct Frame {
@@ -316,18 +318,49 @@ pub(super) fn encode_packed(
     parts: &RecordParts<'_>,
     out: &mut Vec<u8>,
 ) -> Result<Option<usize>, String> {
-    if parts.len > MAX_REUSED_INFLATE_BYTES || record.staged_blocks.len() < 2 {
+    static FULL_BATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let limit = if crate::env_flag::startup_value(&FULL_BATCH, || {
+        crate::env_flag::env_bool("TS_WAL_PACKED_BF16_FULL_BATCH", false)
+    }) {
+        MAX_PACKED_DECODED_BYTES
+    } else {
+        MAX_REUSED_INFLATE_BYTES
+    };
+    if parts.len > limit || record.staged_blocks.len() < 2 {
         return Ok(None);
     }
+    static SAMPLED_RESERVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let sampled_reserve = parts.len >= 8 * 1024 * 1024
+        && crate::env_flag::startup_value(&SAMPLED_RESERVE, || {
+            crate::env_flag::env_bool("TS_WAL_PACKED_BF16_SAMPLED_RESERVE", false)
+        });
+    let mut total_value_bytes = 0;
+    let mut estimated_value_bytes = 0;
+    let mut largest_row_headroom = 0;
     let Some(bases) = record.staged_blocks.iter().map(|block| {
         if block.element_name.is_some() {
             return None;
         }
-        super::bf16::sample_base(&block.bytes)
+        let (base, estimated) = super::bf16::sample_base(&block.bytes)?;
+        if sampled_reserve {
+            let bytes = block.bytes.len();
+            total_value_bytes += bytes;
+            estimated_value_bytes += estimated;
+            largest_row_headroom = largest_row_headroom.max(bytes + bytes / 4 - estimated);
+        }
+        Some(base)
     }).collect::<Option<Vec<_>>>() else {
         return Ok(None);
     };
-    encode_packed_values(record, parts, out, bases)
+    // Keep one row's worst-case slack. If samples underestimate the record,
+    // the encoder's per-row reserve still handles growth safely.
+    let reserve = if sampled_reserve {
+        parts.len - total_value_bytes + estimated_value_bytes
+            + largest_row_headroom + total_value_bytes / 64
+    } else {
+        parts.len + parts.len / 4
+    };
+    encode_packed_values(record, parts, out, bases, reserve)
 }
 
 fn encode_packed_values(
@@ -335,12 +368,23 @@ fn encode_packed_values(
     parts: &RecordParts<'_>,
     out: &mut Vec<u8>,
     bases: Vec<u8>,
+    reserve: usize,
 ) -> Result<Option<usize>, String> {
     let blocks = record.staged_blocks.len();
     // The directory protobuf has at most 25 bytes of scalar fields, plus up
     // to 25 bytes per frame and 20 per block including their message envelopes.
     let directory_headroom = 64 + blocks * 48;
     let frames_at = crate::log_framing::MAX_BINARY_HEADER_BYTES + 1 + directory_headroom;
+    // A cold buffer otherwise grows once per few blocks and can move the
+    // packed prefix each time. The worst-case packed value is five bytes
+    // per pair of words. Keep the existing per-block capacity check for
+    // the encoded header and for outliers.
+    if parts.len >= 8 * 1024 * 1024 {
+        let capacity = frames_at + reserve;
+        if out.capacity() < capacity {
+            out.reserve_exact(capacity - out.len());
+        }
+    }
     out.resize(frames_at, 0);
     let mut directory = Directory {
         version: 2,
@@ -357,15 +401,25 @@ fn encode_packed_values(
         scratch.clear();
         Ok::<_, String>(())
     })?;
+    let worst_case = parts.len + parts.len / 4;
     for (block, base) in record.staged_blocks.iter().zip(bases) {
+        let body = staged_block_body_len(block, None);
         let start = out.len();
+        if reserve < worst_case {
+            // Include the base byte, outer tag, body length and worst-case escapes.
+            let row_limit = body + prost::encoding::encoded_len_varint(body as u64)
+                + 2 + block.bytes.len() / 4;
+            if out.capacity() - start < row_limit {
+                let capacity = (frames_at + worst_case).max(start + row_limit);
+                out.reserve_exact(capacity - start);
+            }
+        }
         out.push(base);
         crate::raft::wal_proto::put_staged_block_prefix(6, block, None, out);
         let prefix = out.len() - start - 1;
         super::bf16::encode(&block.bytes, base, out);
         let encoded = out.len() - start;
         let decoded = prefix + block.bytes.len();
-        let body = staged_block_body_len(block, None);
         directory.blocks.push(Block {
             frame: directory.frames.len() as u32,
             start: (decoded - body) as u32,
@@ -431,7 +485,7 @@ pub(super) fn decode_packed_record(bytes: &[u8]) -> Option<Result<Vec<u8>, Strin
     Some((|| {
         let directory = parse(bytes).ok_or("invalid packed WAL directory")?;
         let total: u64 = directory.frames.iter().map(|frame| u64::from(frame.decoded)).sum();
-        if total > MAX_REUSED_INFLATE_BYTES as u64 {
+        if total > MAX_PACKED_DECODED_BYTES as u64 {
             return Err("packed WAL decoded size is out of bounds".into());
         }
         let size = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
@@ -702,8 +756,13 @@ pub(crate) fn read<R: Read + Seek>(
                     frame.encoded as usize,
                 );
             }
+            let decoded_limit = if directory.version == 2 {
+                MAX_PACKED_DECODED_BYTES
+            } else {
+                MAX_REUSED_INFLATE_BYTES
+            };
             if end != payload_len
-                || inflated > MAX_REUSED_INFLATE_BYTES as u64
+                || inflated > decoded_limit as u64
                 || combined != checksum
             {
                 return Err(invalid("indexed WAL checksum or length mismatch"));

@@ -117,6 +117,22 @@ pub enum StringSetCondition {
     IfNotExists,
 }
 
+/// One item of a [`Command::StringSetConditionalBatch`] -- the same fields a standalone
+/// `StringSetConditional` carries, so unpacking a batch item back into an individual command for
+/// the single-item code paths (admission sizing, the modelled proto arm's fallback) is lossless.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StringSetConditionalBatchItem {
+    pub key: String,
+    #[serde(with = "crate::bytes_serde")]
+    pub value: Vec<u8>,
+    #[serde(default)]
+    pub ttl_ms: Option<u64>,
+    pub condition: StringSetCondition,
+    pub return_old: bool,
+    #[serde(default)]
+    pub keep_ttl: bool,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum FeatureWritePolicy {
@@ -1836,7 +1852,7 @@ pub enum Command {
         #[serde(default)]
         ttl_ms: Option<u64>,
     },
-    /// Folds every bucket of one series in `[start_ms, end_ms)` under `op`, answering one value.
+    /// Folds every bucket of one series overlapping `[start_ms, end_ms)` under `op`, answering one value.
     /// Bounded at `TEMPORAL_AGGREGATE_MAX_BUCKETS` buckets scanned (oldest first): a window
     /// wider than that answers from its first `TEMPORAL_AGGREGATE_MAX_BUCKETS` buckets alone and
     /// says so in `truncated`, rather than folding a response of unbounded size.
@@ -1922,6 +1938,14 @@ pub enum Command {
         /// hand, and says so where it does.
         #[serde(default)]
         keep_ttl: bool,
+    },
+    /// Several independent `StringSetConditional` writes applied as ONE atomic unit under the
+    /// shard's lock: one Raft log entry, one WAL record, one durability barrier for the whole
+    /// batch instead of one per item. Items apply in order, exactly as a loop of individual
+    /// `StringSetConditional` commands would -- a repeated key still resolves to its LAST item's
+    /// write, and each item answers independently, in the order it was given.
+    StringSetConditionalBatch {
+        items: Vec<StringSetConditionalBatchItem>,
     },
     /// Add `increment` to the base-10 integer the string holds, as ONE step under the shard's
     /// lock, and answer the new value. A missing key counts as zero. A stored value that is not
@@ -3555,6 +3579,12 @@ pub enum CommandResponse {
     },
 
     Empty,
+    /// Per-item results of a [`Command::StringSetConditionalBatch`], in the batch's own order --
+    /// one [`ExecuteResponse`] per item, exactly the shape `BatchExecuteResponse::responses`
+    /// already uses for a batch of standalone commands.
+    StringSetConditionalBatchResult {
+        responses: Vec<ExecuteResponse>,
+    },
     Bytes {
         /// Encoded as a msgpack BYTE STRING, not an array of integers.
         ///
@@ -4094,8 +4124,8 @@ mod tests {
                 .collect(),
         };
 
-        let compact_bytes = rmp_serde::to_vec_named(&compact).unwrap();
-        let expanded_bytes = rmp_serde::to_vec_named(&expanded).unwrap();
+        let compact_bytes = crate::serde_pb::to_vec(&compact).unwrap();
+        let expanded_bytes = crate::serde_pb::to_vec(&expanded).unwrap();
         assert!(
             compact_bytes.len() * 20 < expanded_bytes.len(),
             "shared={} expanded={}",
@@ -4103,7 +4133,7 @@ mod tests {
             expanded_bytes.len()
         );
         assert_eq!(
-            rmp_serde::from_slice::<BatchHashMultiGetRequest>(&compact_bytes).unwrap(),
+            crate::serde_pb::from_slice::<BatchHashMultiGetRequest>(&compact_bytes).unwrap(),
             compact
         );
     }
@@ -4130,8 +4160,8 @@ mod tests {
                 .collect(),
         };
 
-        let compact_bytes = rmp_serde::to_vec_named(&compact).unwrap();
-        let expanded_bytes = rmp_serde::to_vec_named(&expanded).unwrap();
+        let compact_bytes = crate::serde_pb::to_vec(&compact).unwrap();
+        let expanded_bytes = crate::serde_pb::to_vec(&expanded).unwrap();
         assert!(
             compact_bytes.len() * 3 < expanded_bytes.len() * 2,
             "compact={} expanded={}",
@@ -4139,7 +4169,7 @@ mod tests {
             expanded_bytes.len()
         );
         assert_eq!(
-            rmp_serde::from_slice::<BatchHashMultiGetResponse>(&compact_bytes).unwrap(),
+            crate::serde_pb::from_slice::<BatchHashMultiGetResponse>(&compact_bytes).unwrap(),
             compact
         );
     }
@@ -4180,8 +4210,8 @@ mod tests {
                 .collect(),
         };
 
-        let compact_bytes = rmp_serde::to_vec_named(&compact).unwrap();
-        let expanded_bytes = rmp_serde::to_vec_named(&expanded).unwrap();
+        let compact_bytes = crate::serde_pb::to_vec(&compact).unwrap();
+        let expanded_bytes = crate::serde_pb::to_vec(&expanded).unwrap();
         assert!(
             compact_bytes.len() * 2 < expanded_bytes.len(),
             "shared={} expanded={}",
@@ -4189,7 +4219,7 @@ mod tests {
             expanded_bytes.len()
         );
         assert_eq!(
-            rmp_serde::from_slice::<BatchHashMultiSetRequest>(&compact_bytes).unwrap(),
+            crate::serde_pb::from_slice::<BatchHashMultiSetRequest>(&compact_bytes).unwrap(),
             compact
         );
     }
@@ -4235,9 +4265,9 @@ mod tests {
         let response = CommandResponse::Values {
             values: vec![Some(vec![0, 255]), None],
         };
-        let encoded = rmp_serde::to_vec_named(&response).unwrap();
+        let encoded = crate::serde_pb::to_vec(&response).unwrap();
         assert!(!encoded.windows(4).any(|window| window == b"AP8="));
-        assert_eq!(rmp_serde::from_slice::<CommandResponse>(&encoded).unwrap(), response);
+        assert_eq!(crate::serde_pb::from_slice::<CommandResponse>(&encoded).unwrap(), response);
     }
 
     /// A RECORD WRITTEN IN THE OLD SHAPE STILL REPLAYS, BYTE FOR BYTE.

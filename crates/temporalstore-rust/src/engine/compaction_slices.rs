@@ -108,39 +108,48 @@ pub(crate) struct MergeScan {
 /// the indexes (into `blocks`) of the chosen tier and whether it is the oldest tier. A block held
 /// only by the log, or no overflowing tier, gives `None`.
 pub(crate) fn size_tiered_merge_hint(blocks: &[(u64, bool)], pick: usize) -> Option<(Vec<usize>, bool)> {
-    if blocks.is_empty() {
-        return None;
-    }
-    let mut tiers: Vec<Vec<usize>> = vec![Vec::new()];
-    let mut tier_bytes: Vec<u64> = vec![MERGE_MIN_TIER_BYTES];
-    for index in (0..blocks.len()).rev() {
-        let (length, in_log) = blocks[index];
+    merge_tier_range(blocks, pick).map(|(range, oldest)| (range.collect(), oldest))
+}
+
+// A tier is contiguous because the scan only moves toward older blocks.
+// Keep its boundaries so the guarded scan never searches a list of picks.
+fn merge_tier_range(blocks: &[(u64, bool)], pick: usize) -> Option<(std::ops::Range<usize>, bool)> {
+    merge_tier_by(blocks, pick, |block| *block)
+}
+
+fn merge_tier_by<T>(
+    blocks: &[T], pick: usize, describe: impl Fn(&T) -> (u64, bool),
+) -> Option<(std::ops::Range<usize>, bool)> {
+    let mut end = blocks.len();
+    let mut bytes = MERGE_MIN_TIER_BYTES;
+    let mut overflowing = Vec::new();
+    for index in (0..end).rev() {
+        let (length, in_log) = describe(&blocks[index]);
         if in_log {
             return None;
         }
-        let current = *tier_bytes.last().expect("one tier at least");
-        if length > current && (index == 0 || blocks[index - 1].0 > current) {
-            tiers.push(Vec::new());
-            tier_bytes.push(current.saturating_mul(MERGE_TIER_STEP));
+        if bytes > MERGE_MAX_TIER_BYTES {
+            // Older log-resident blocks still disqualify the entire object.
+            continue;
         }
-        tiers.last_mut().expect("one tier at least").push(index);
+        if length > bytes && (index == 0 || describe(&blocks[index - 1]).0 > bytes) {
+            let start = index + 1;
+            if end - start > MERGE_MAX_BLOCKS_PER_TIER {
+                overflowing.push(start..end);
+            }
+            end = start;
+            bytes = bytes.saturating_mul(MERGE_TIER_STEP);
+        }
     }
-    let mut overflowing = Vec::new();
-    for (tier, bytes) in tier_bytes.iter().enumerate() {
-        if *bytes > MERGE_MAX_TIER_BYTES {
-            break;
-        }
-        if tiers[tier].len() > MERGE_MAX_BLOCKS_PER_TIER {
-            overflowing.push(tier);
-        }
+    if bytes <= MERGE_MAX_TIER_BYTES && end > MERGE_MAX_BLOCKS_PER_TIER {
+        overflowing.push(0..end);
     }
     if overflowing.is_empty() {
         return None;
     }
-    let tier = overflowing[pick % overflowing.len()];
-    let mut picked = tiers[tier].clone();
-    picked.sort_unstable();
-    Some((picked, tier == tiers.len() - 1))
+    let range = overflowing[pick % overflowing.len()].clone();
+    let oldest = range.start == 0;
+    Some((range, oldest))
 }
 
 /// A varying choice among overflowing tiers, so one tier is not always taken first.
@@ -455,6 +464,8 @@ thread_local! {
 
 #[cfg(test)]
 thread_local! {
+    static BEFORE_RELOCATION_INDEX: std::cell::RefCell<Option<Box<dyn FnOnce(&TemporalEngine)>>> =
+        const { std::cell::RefCell::new(None) };
     static OFF_GUARD_CAPTURED: std::cell::RefCell<Option<Box<dyn FnOnce(&TemporalEngine, &SlicedPass)>>> =
         const { std::cell::RefCell::new(None) };
     static OFF_GUARD_BEFORE_ANCHOR: std::cell::RefCell<Option<Box<dyn FnOnce(&TemporalEngine)>>> =
@@ -586,7 +597,7 @@ pub(crate) struct SlicedPass {
     target_block_slab_id: u64,
     drain_block_slab_ids: BTreeSet<u64>,
     /// Every slab the durable index may name when the pass began.
-    pre_round_slabs: BTreeSet<u64>,
+    pre_round_slabs: std::sync::Arc<BTreeSet<u64>>,
     /// Keys still to move, the next ones at the end. Used only by a pass that could not take the
     /// bucket cursor (see `by_bucket`).
     remaining_keys: Vec<crate::engine::state::ModelKey>,
@@ -1162,12 +1173,7 @@ impl TemporalEngine {
                 }
                 // The slabs the durable index may name while the merge is unpublished: the tally's
                 // live slabs and every slab the store holds, as a pass pins them.
-                let mut pre_round_slabs = shard
-                    .bucket_index
-                    .block_slab_live
-                    .live_slab_ids()
-                    .collect::<BTreeSet<u64>>();
-                pre_round_slabs.extend(self.block_store.bound_slab_ids());
+                let pre_round_slabs = shard.bucket_index.block_slab_live.compaction_pins(&self.block_store);
                 Some(SlicedPass {
                     target_block_slab_id,
                     drain_block_slab_ids: drain.clone(),
@@ -1229,6 +1235,9 @@ impl TemporalEngine {
         max_objects: usize,
     ) -> MergeScan {
         let mut scan = MergeScan::default();
+        if max_objects == 0 {
+            return scan;
+        }
         self.shards.with_state(shard_id, |shard| {
             let Some(shard) = shard else {
                 return;
@@ -1238,8 +1247,8 @@ impl TemporalEngine {
             #[cfg(not(test))]
             let walk_buckets = false;
             match shard.bucket_index.bucket_owners.get() {
-                Some(owners) if !walk_buckets => merge_scan_owners(shard, owners, cursor, max_objects.max(1), &mut scan),
-                _ => merge_scan_by_bucket_walk(shard, cursor, max_objects.max(1), &mut scan),
+                Some(owners) if !walk_buckets => merge_scan_owners(shard, owners, cursor, max_objects, &mut scan),
+                _ => merge_scan_by_bucket_walk(shard, cursor, max_objects, &mut scan),
             }
         });
         scan
@@ -1263,40 +1272,31 @@ fn merge_scan_owners(
     scan: &mut MergeScan,
 ) {
     let mut position = cursor.clone();
-    while scan.examined_objects < budget {
-        let current = position
-            .bucket
-            .and_then(|bucket| owners.owners_of(bucket).map(|list| (bucket, list)))
-            .filter(|(_, list)| position.next_owner < list.len());
-        let (routing_bucket, list) = match current {
-            Some(found) => found,
-            None => match owners.next_after(position.bucket) {
-                Some((bucket, list)) => {
-                    position = MergeScanCursor { bucket: Some(bucket), next_owner: 0 };
-                    scan.examined_buckets += 1;
-                    (bucket, list)
-                }
-                None => {
-                    position = MergeScanCursor::default();
-                    scan.wrapped = true;
-                    break;
-                }
-            },
+    let mut buckets = owners.from_bucket(position.bucket);
+    let mut offered = std::collections::HashSet::<&str>::new();
+    // Reset buckets can retain an empty owner list. Charge those visits
+    // independently so a sparse range cannot consume a whole shard in one tick.
+    while scan.examined_objects < budget && scan.examined_buckets < budget {
+        let Some((routing_bucket, list)) = buckets.next() else {
+            position = MergeScanCursor::default();
+            scan.wrapped = true;
+            break;
         };
-        let Some((kind, key)) = list.get(position.next_owner) else {
-            continue;
-        };
-        position.next_owner += 1;
-        scan.examined_objects += 1;
-        if !MERGE_KINDS.contains(&kind.as_str()) {
-            continue;
+        if position.bucket != Some(routing_bucket) {
+            position = MergeScanCursor { bucket: Some(routing_bucket), next_owner: 0 };
+            scan.examined_buckets += 1;
         }
-        // An owner listed twice in a bucket (a stale extra entry is allowed) is one candidate.
-        if scan.candidates.iter().any(|candidate| candidate.object_key == *key) {
-            continue;
-        }
-        if let Some(candidate) = merge_candidate_of(shard, routing_bucket, kind, key) {
-            scan.candidates.push(candidate);
+        while scan.examined_objects < budget && position.next_owner < list.len() {
+            let Some((kind, key)) = list.get(position.next_owner) else { break };
+            position.next_owner += 1;
+            scan.examined_objects += 1;
+            if !MERGE_KINDS.contains(&kind.as_str()) || offered.contains(key.as_ref()) {
+                continue;
+            }
+            if let Some(candidate) = merge_candidate_of(shard, routing_bucket, kind, key) {
+                offered.insert(key.as_ref());
+                scan.candidates.push(candidate);
+            }
         }
     }
     *cursor = position;
@@ -1355,8 +1355,8 @@ fn merge_candidate_of(
     // image finish) and costs the latency this check removes; `merge_whole_shard_finishes` counts those.
     // When the shard holds no registration the check is skipped.
     let registrations = merge_checks_registrations(shard);
-    // (slab, offset) -> (length, held only by the log, address), oldest first.
-    let mut blocks: Vec<((u64, u64), u64, bool, crate::block_store::ElementEntry)> = Vec::new();
+    // The shard guard covers selection. Only selected addresses escape.
+    let mut blocks = Vec::new();
     for refs in homes.into_iter().flatten() {
         for block_ref in refs.iter() {
             if block_ref.routing_bucket != routing_bucket {
@@ -1373,19 +1373,17 @@ fn merge_candidate_of(
             }
             let slab = block.address.block_slab_id();
             let in_log = block.log_backed() || crate::wal_record::is_wal_resident(slab);
-            blocks.push(((slab, block.address.offset()), block.address.length(), in_log, block.address.clone()));
+            if in_log {
+                return None;
+            }
+            blocks.push(&block.address);
         }
     }
-    blocks.sort_by_key(|block| block.0);
-    blocks.dedup_by_key(|block| block.0);
-    let ordered: Vec<(u64, bool)> = blocks.iter().map(|block| (block.1, block.2)).collect();
-    let (picked, remove_tombstone) = size_tiered_merge_hint(&ordered, next_merge_pick())?;
-    let chosen = blocks
-        .into_iter()
-        .enumerate()
-        .filter(|(index, _)| picked.contains(index))
-        .map(|(_, block)| block.3)
-        .collect();
+    blocks.sort_by_key(|entry| (entry.block_slab_id(), entry.offset()));
+    blocks.dedup_by_key(|entry| (entry.block_slab_id(), entry.offset()));
+    let (picked, remove_tombstone) =
+        merge_tier_by(&blocks, next_merge_pick(), |entry| (entry.length(), false))?;
+    let chosen = blocks[picked].iter().copied().cloned().collect();
     Some(MergeCandidate { object_key: Arc::clone(key), blocks: chosen, remove_tombstone })
 }
 
@@ -1398,9 +1396,9 @@ fn merge_scan_by_bucket_walk(
     scan: &mut MergeScan,
 ) {
     let mut after = cursor.bucket;
+    let mut remaining = shard.bucket_index.bucket_map.range_after(after);
     while scan.examined_buckets < max_buckets {
-        let Some((routing_bucket, bucket)) =
-            shard.bucket_index.bucket_map.range_after(after).next()
+        let Some((routing_bucket, bucket)) = remaining.next()
         else {
             after = None;
             scan.wrapped = true;
@@ -1408,10 +1406,9 @@ fn merge_scan_by_bucket_walk(
         };
         after = Some(*routing_bucket);
         scan.examined_buckets += 1;
-        // object -> (block (slab, offset) -> (length, held only by the log)), oldest first.
-        let mut objects: BTreeMap<Arc<str>, BTreeMap<(u64, u64), (u64, bool)>> = BTreeMap::new();
-        let mut addresses: BTreeMap<Arc<str>, BTreeMap<(u64, u64), crate::block_store::ElementEntry>> =
-            BTreeMap::new();
+        // One ordered map holds both the hint inputs and the address to install.
+        type Blocks = BTreeMap<(u64, u64), (u64, bool, crate::block_store::ElementEntry)>;
+        let mut objects: BTreeMap<Arc<str>, Blocks> = BTreeMap::new();
         // Objects with a block no dump has taken out of the log, while the shard holds a registration: not offered.
         let mut registered: BTreeSet<Arc<str>> = BTreeSet::new();
         let check_registrations = merge_checks_registrations(shard);
@@ -1429,31 +1426,26 @@ fn merge_scan_by_bucket_walk(
                 let slab = entry.address.block_slab_id();
                 let at = (slab, entry.address.offset());
                 let in_log = entry.log_backed || crate::wal_record::is_wal_resident(slab);
-                objects
-                    .entry(entry.object_key.clone())
-                    .or_default()
-                    .insert(at, (entry.address.length(), in_log));
-                addresses
-                    .entry(entry.object_key)
-                    .or_default()
-                    .entry(at)
-                    .or_insert(entry.address);
+                let length = entry.address.length();
+                objects.entry(entry.object_key).or_default().entry(at)
+                    .and_modify(|block| block.1 |= in_log)
+                    .or_insert((length, in_log, entry.address));
             },
         );
         for (object_key, blocks) in objects {
             if registered.contains(&object_key) {
                 continue;
             }
-            let ordered: Vec<(u64, bool)> = blocks.values().copied().collect();
+            let ordered: Vec<_> = blocks.values().map(|block| (block.0, block.1)).collect();
             let Some((picked, remove_tombstone)) = size_tiered_merge_hint(&ordered, next_merge_pick()) else {
                 continue;
             };
-            let block_addresses = addresses.remove(&object_key).unwrap_or_default();
-            let chosen = block_addresses
+            // The selected tier is contiguous and ordered oldest first.
+            let chosen = blocks
                 .into_values()
-                .enumerate()
-                .filter(|(index, _)| picked.contains(index))
-                .map(|(_, address)| address)
+                .skip(picked[0])
+                .take(picked.len())
+                .map(|block| block.2)
                 .collect();
             scan.candidates.push(MergeCandidate { object_key, blocks: chosen, remove_tombstone });
         }
@@ -1507,6 +1499,15 @@ impl TemporalEngine {
     ) -> Result<SliceProgress, Status> {
         let slot = self.pass_slot(shard_id);
         let mut slot = slot.lock().expect("compaction pass lock poisoned");
+        let recipients = self.maintenance_roots();
+        if recipients.lost_owner() {
+            *slot = None;
+            return Err(Status::error("compaction_owner_lost", "storage ownership lost before copy"));
+        }
+        if recipients.layout_fenced() {
+            *slot = None;
+            return Err(Status::error("compaction_layout_fenced", "storage layout uncertain before copy"));
+        }
         let (start_routing_bucket, end_routing_bucket) = self
             .infos
             .read()
@@ -1743,6 +1744,16 @@ impl TemporalEngine {
             }
         }
 
+        // Leave earlier slices pinned. The failure path for a partial move
+        // publishes an image, which a displaced owner must never attempt.
+        if !recipients.same_routes(&self.maintenance_roots()) || recipients.lost_owner() {
+            *slot = None;
+            return Err(Status::error("compaction_owner_lost", "storage ownership changed during copy"));
+        }
+        if recipients.layout_fenced() {
+            *slot = None;
+            return Err(Status::error("compaction_layout_fenced", "storage layout uncertain during copy"));
+        }
         let round_elements = (strings.len()
             + hashes.iter().map(|(_, fields)| fields.len()).sum::<usize>()
             + zsets.iter().map(|(_, members)| members.len()).sum::<usize>()
@@ -1758,6 +1769,14 @@ impl TemporalEngine {
                 return Err(Status::error("shard_not_loaded", "shard is not loaded"));
             };
             let slice_started = std::time::Instant::now();
+            if recipients.lost_owner() {
+                *slot = None;
+                return Err(Status::error("compaction_owner_lost", "storage ownership lost before install"));
+            }
+            if recipients.layout_fenced() {
+                *slot = None;
+                return Err(Status::error("compaction_layout_fenced", "storage layout uncertain before install"));
+            }
             let pass = slot.as_mut().expect("a pass is in flight");
             let moved = match keys {
                 Err(err) => Err(err),
@@ -1858,7 +1877,10 @@ impl TemporalEngine {
                 if matches!(result, Ok(SliceProgress::More)) {
                     if let Some(pass) = slot.as_mut() {
                         if !pass.pending_relocations.is_empty() {
-                            self.flush_relocation_records(shard_id, pass, true);
+                            if let Err(status) = self.flush_relocation_records(shard_id, pass, true) {
+                                *slot = None;
+                                return Err(status);
+                            }
                         }
                     }
                 }
@@ -1916,6 +1938,9 @@ impl TemporalEngine {
         let barrier_started = std::time::Instant::now();
         if let Err(barrier) = self.compaction_barrier_for_shard(shard_id) {
             self.pin_unpublished_compaction(shard_id, &pass.pre_round_slabs);
+            if let Err(status) = self.check_compaction_publication() {
+                return (pass, Err(status));
+            }
             return (pass, Err(Status::error(
                 "block_compaction_failed",
                 format!("durability barrier failed before the last relocation records: {barrier}"),
@@ -1928,7 +1953,9 @@ impl TemporalEngine {
         // The append is fsynced before it returns: THAT is the commit point of this finish, and
         // the pin may only be released after it.
         let records_started = std::time::Instant::now();
-        self.flush_relocation_records(shard_id, &mut pass, false);
+        if let Err(status) = self.flush_relocation_records(shard_id, &mut pass, false) {
+            return (pass, Err(status));
+        }
         phase_timing("finish_records", shard_id, records_started);
         if pass.records_failed == 0
             && pass.pending_relocations.is_empty()
@@ -1936,6 +1963,9 @@ impl TemporalEngine {
         {
             #[cfg(test)]
             no_image_hook(&NO_IMAGE_BEFORE_PIN_RELEASE, self);
+            if let Err(status) = self.check_compaction_publication() {
+                return (pass, Err(status));
+            }
             self.clear_unpublished_compaction(shard_id);
             self.compaction_rounds
                 .write()
@@ -2092,13 +2122,18 @@ impl TemporalEngine {
         let barrier_started = std::time::Instant::now();
         if let Err(barrier) = self.compaction_barrier_for_shard(shard_id) {
             self.pin_unpublished_compaction(shard_id, &pass.pre_round_slabs);
+            if let Err(status) = self.check_compaction_publication() {
+                return (pass, Err(status));
+            }
             return (pass, Err(Status::error(
                 "block_compaction_failed",
                 format!("durability barrier failed before publishing the compacted base index: {barrier}"),
             )));
         }
         phase_timing("finish_barrier", shard_id, barrier_started);
-        self.flush_relocation_records(shard_id, &mut pass, false);
+        if let Err(status) = self.flush_relocation_records(shard_id, &mut pass, false) {
+            return (pass, Err(status));
+        }
         let publish_started = std::time::Instant::now();
         let mut snapshot = capture.finish();
         snapshot.applied_wal_sequence = Some(anchor);
@@ -2151,6 +2186,8 @@ impl TemporalEngine {
         let index_bytes = serialize_index_stamped(&mut snapshot);
         drop(snapshot);
         let written = self.checkpoint_publications.publish(&publication, || {
+            self.check_compaction_publication()
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::WouldBlock))?;
             fs::create_dir_all(&self.index_dir)?;
             atomic_write_bytes(&self.index_path(shard_id), &index_bytes)?;
             #[cfg(test)]
@@ -2159,9 +2196,14 @@ impl TemporalEngine {
             }
             // Keep the optional history anchor in this same publication order. A newer
             // checkpoint must not publish between this base and its anchor append.
+            self.check_compaction_publication()
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::WouldBlock))?;
             let _ = self.index_log_store.append_index_bytes(shard_id, &index_bytes);
             Ok(())
         });
+        if let Err(status) = self.check_compaction_publication() {
+            return (pass, Err(status));
+        }
         match written {
             Err(err) => {
                 self.pin_unpublished_compaction(shard_id, &pass.pre_round_slabs);
@@ -2281,9 +2323,7 @@ impl TemporalEngine {
             // "Every slab the store holds" is read from the namespace in memory, not by listing the
             // store root: no directory IO runs inside this shard write hold. The bound set is a
             // superset of what a listing returns, so the pin can only grow.
-            let mut pinned = tally.live_slab_ids().collect::<BTreeSet<u64>>();
-            pinned.extend(self.block_store.bound_slab_ids());
-            (pinned, Vec::new())
+            (tally.compaction_pins(&self.block_store), Vec::new())
         } else {
             let entries = collect_live_block_entries(shard);
             let ownership = validate_bucket_ownership_index_from_entries(
@@ -2317,7 +2357,7 @@ impl TemporalEngine {
                 .collect::<Vec<_>>();
             remaining_keys.sort();
             remaining_keys.reverse();
-            (pre_round_slabs, remaining_keys)
+            (std::sync::Arc::new(pre_round_slabs), remaining_keys)
         };
         let resumed = self
             .compaction_rounds
@@ -2563,14 +2603,30 @@ impl TemporalEngine {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn before_relocation_index_for_test(hook: Option<Box<dyn FnOnce(&TemporalEngine)>>) {
+        BEFORE_RELOCATION_INDEX.with(|slot| *slot.borrow_mut() = hook);
+    }
+
+    fn check_compaction_publication(&self) -> Result<(), Status> {
+        let roots = self.maintenance_roots();
+        if roots.lost_owner() {
+            return Err(Status::error("compaction_owner_lost", "storage ownership lost during publication"));
+        }
+        if roots.layout_fenced() {
+            return Err(Status::error("compaction_layout_fenced", "storage layout uncertain during publication"));
+        }
+        Ok(())
+    }
+
     /// Make the relocation records of the blocks a pass has moved durable: the blocks they name first
     /// (`sync_block_store`), then ONE fsynced record. A record must never name bytes that are not on
     /// disk, so a failed block sync writes no record and marks the pass incomplete; a failed append
     /// marks it incomplete too. Nothing is lost either way: the base still names the old addresses and
     /// the pass's pin keeps the old slabs.
-    fn flush_relocation_records(&self, shard_id: ShardId, pass: &mut SlicedPass, sync_block_store: bool) {
+    fn flush_relocation_records(&self, shard_id: ShardId, pass: &mut SlicedPass, sync_block_store: bool) -> Result<(), Status> {
         if pass.pending_relocations.is_empty() {
-            return;
+            return self.check_compaction_publication();
         }
         let batch = std::mem::take(&mut pass.pending_relocations);
         // The block store's own sync, not `compaction_barrier`: that one carries the injected-failure
@@ -2584,7 +2640,7 @@ impl TemporalEngine {
                 batch.iter().filter_map(|(_, new, _)| new.entry.as_ref()),
             ).is_err()) {
             pass.records_failed += blocks;
-            return;
+            return self.check_compaction_publication();
         }
         let mut from = Vec::with_capacity(blocks);
         let mut to = Vec::with_capacity(blocks);
@@ -2597,17 +2653,23 @@ impl TemporalEngine {
         #[cfg(test)]
         if !sync_block_store && FAIL_FINAL_RELOCATION_APPEND.with(|fail| fail.replace(false)) {
             pass.records_failed += blocks;
-            return;
+            return self.check_compaction_publication();
         }
         #[cfg(test)]
         if pass.merge_blocks.is_some() && MERGE_RECORDS_NOT_APPENDED_FOR_PLANT.with(std::cell::Cell::get) {
             pass.records_written += blocks;
-            return;
+            return self.check_compaction_publication();
         }
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_RELOCATION_INDEX.with(|slot| slot.borrow_mut().take()) {
+            hook(self);
+        }
+        self.check_compaction_publication()?;
         match self.index_log_store.append_relocation(shard_id, from, to, elements) {
             Ok(sequence) if sequence > 0 => pass.records_written += blocks,
             _ => pass.records_failed += blocks,
         }
+        self.check_compaction_publication()
     }
 
     /// Publish the index the pass has built and release the pin. The registrations retired are the
@@ -2662,9 +2724,11 @@ impl TemporalEngine {
             })
             .cloned()
             .collect();
+        self.check_compaction_publication()?;
         let index_bytes = self.publish_compacted_container_index(
             shard_id, shard, &stats, pass.target_block_slab_id,
         )?;
+        self.check_compaction_publication()?;
         pass.image_published = true;
         phase_timing("finish_publish", shard_id, publish_started);
         self.clear_unpublished_compaction(shard_id);
@@ -2818,6 +2882,44 @@ mod off_guard_finish_tests {
 
     #[test]
     fn newer_checkpoint_wins_while_finish_is_parked() { parked_finish(true); }
+
+    #[test]
+    fn repeated_compaction_pins_union_prior_sources_per_shard() {
+        let _placement = crate::engine::value_once_in_test(false);
+        let root = tempfile::tempdir().unwrap();
+        let (engine, _) = fixture(root.path(), true);
+        let original = std::sync::Arc::new(BTreeSet::from([1, 3]));
+        engine.pin_unpublished_compaction(1, &original);
+        engine.pin_unpublished_compaction(1, &original);
+        let snapshot = engine.unpublished_compaction_slabs.read().unwrap()[&1].clone();
+        assert!(std::sync::Arc::ptr_eq(&original, &snapshot));
+        engine.pin_unpublished_compaction(2, &BTreeSet::from([9]).into());
+        engine.pin_unpublished_compaction(1, &BTreeSet::from([2, 3]).into());
+        engine.pin_unpublished_compaction(1, &BTreeSet::new().into());
+        let pins = engine.unpublished_compaction_slabs.read().unwrap();
+        assert_eq!(*pins[&1], BTreeSet::from([1, 2, 3]));
+        assert_eq!(*pins[&2], BTreeSet::from([9]));
+        assert_eq!(*snapshot, BTreeSet::from([1, 3]));
+        drop(pins);
+        let stale = std::sync::Arc::new(BTreeSet::from([1, 3, 99]));
+        assert!(!engine.replace_compaction_pins(1, &original, stale.clone()));
+        let larger = std::sync::Arc::new((1..=4096).collect::<BTreeSet<u64>>());
+        for shard in 1..=64 {
+            engine.pin_unpublished_compaction(shard, &larger);
+        }
+        engine.pin_unpublished_compaction(1, &original);
+        let shared = engine.distinct_compaction_pins();
+        assert_eq!(shared.len(), 1);
+        assert!(std::sync::Arc::ptr_eq(&shared[0], &larger));
+        engine.clear_unpublished_compaction(1);
+        assert!(!engine.replace_compaction_pins(1, &larger, stale));
+        engine.pin_unpublished_compaction(1, &BTreeSet::from([7000]).into());
+        let current = engine.distinct_compaction_pins();
+        assert_eq!(current.len(), 2);
+        assert!(current.iter().any(|ids| ids.len() == 1 && ids.contains(&7000)));
+        assert_eq!(shared[0].len(), 4096);
+        assert!(!shared[0].contains(&7000));
+    }
 
     #[test]
     fn failed_detached_barrier_keeps_sources_and_previous_base() {
@@ -3145,7 +3247,7 @@ mod relocation_barrier_tests {
         SlicedPass {
             target_block_slab_id: new.block_slab_id(),
             drain_block_slab_ids: BTreeSet::from([old.block_slab_id()]),
-            pre_round_slabs: BTreeSet::from([old.block_slab_id()]),
+            pre_round_slabs: BTreeSet::from([old.block_slab_id()]).into(),
             remaining_keys: Vec::new(), by_bucket: false, bucket_cursor: None,
             buckets_exhausted: true,
             retired_container_wal_blocks: Vec::new(), wal_placements_seen: HashMap::new(),
@@ -3173,7 +3275,7 @@ mod relocation_barrier_tests {
             let mut pass = pending(old, new.clone());
             if missing { pass.pending_relocations[0].1.entry = None; }
             let before = engine.index_log_store.record_count(0).unwrap();
-            engine.flush_relocation_records(0, &mut pass, true);
+            engine.flush_relocation_records(0, &mut pass, true).unwrap();
             let valid = owner == 0 && !missing;
             assert_eq!(pass.records_failed, usize::from(!valid));
             assert_eq!(pass.records_written, usize::from(valid));
@@ -3480,4 +3582,65 @@ mod unkeyed_delete_install_tests {
         assert_eq!(round.stats.skipped_unreadable, 1, "a block a point still names must fail the pass");
         let _ = &round.engine;
     }
+}
+
+#[test]
+fn merge_range_preserves_tier_order_tombstones_and_log_veto() {
+    let mut blocks = vec![(2048, false); 4];
+    blocks.extend([(1024, false); 3]);
+    assert_eq!(merge_tier_range(&blocks, 0), Some((4..7, false)));
+    assert_eq!(merge_tier_range(&blocks, 1), Some((0..4, true)));
+    assert_eq!(merge_tier_range(&blocks, 2), Some((4..7, false)));
+    let mut large = vec![(u64::MAX, false); 32];
+    large.extend([(64, false); 65_536]);
+    assert_eq!(merge_tier_range(&large, 0), Some((32..65_568, false)));
+    large[0].1 = true;
+    assert_eq!(merge_tier_range(&large, 0), None);
+    assert_eq!(merge_tier_range(&[(64, false); 2], 0), None);
+    assert_eq!(merge_tier_range(&[], 0), None);
+}
+
+#[test]
+fn merge_owner_budget_crosses_reset_buckets_and_resumes_the_last_list() {
+    use crate::engine::bucket_owners::BucketOwners;
+    use crate::engine::storage_bucket_internals::StoredModelKind;
+    let mut owners = BucketOwners::default();
+    let key: Arc<str> = Arc::from("unmerged");
+    let kind = StoredModelKind::ALL[0];
+    for id in 0..4096 {
+        owners.add(id, kind, &key);
+        owners.reset_bucket(id);
+    }
+    for _ in 0..5 {
+        owners.add(u32::MAX, kind, &key);
+    }
+    let shard = ShardState::default();
+    let mut cursor = MergeScanCursor::default();
+    let step = |owners: &BucketOwners, cursor: &mut MergeScanCursor, limit| {
+        let mut scan = MergeScan::default();
+        merge_scan_owners(&shard, owners, cursor, limit, &mut scan);
+        assert!(scan.examined_objects <= limit && scan.examined_buckets <= limit);
+        assert!(scan.candidates.is_empty());
+        scan
+    };
+    for page in 0..64 {
+        let scan = step(&owners, &mut cursor, 64);
+        assert_eq!((scan.examined_buckets, scan.examined_objects), (64, 0));
+        assert!(!scan.wrapped);
+        assert_eq!(cursor.bucket, Some(page * 64 + 63));
+        owners.forget_bucket(page * 64 + 63);
+    }
+    let first = step(&owners, &mut cursor, 2);
+    assert_eq!((first.examined_buckets, first.examined_objects), (1, 2));
+    assert_eq!(cursor.bucket, Some(u32::MAX));
+    assert_eq!(cursor.next_owner, 2);
+    let saved = cursor.clone();
+    assert!(!step(&owners, &mut cursor, 0).wrapped);
+    assert_eq!(cursor, saved);
+    assert_eq!(step(&owners, &mut cursor, 2).examined_objects, 2);
+    assert_eq!(cursor.next_owner, 4);
+    let last = step(&owners, &mut cursor, 2);
+    assert_eq!(last.examined_objects, 1);
+    assert!(last.wrapped);
+    assert_eq!(cursor, MergeScanCursor::default());
 }

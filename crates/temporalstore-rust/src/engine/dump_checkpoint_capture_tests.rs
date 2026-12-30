@@ -62,6 +62,8 @@ fn published_capture_reuses_exact_owner_digests_and_retention_floor() {
             .unwrap_or_default();
         let before = bucket_dump_io::bucket_dump_manifest_io_counts();
         let manifest = engine.create_bucket_dump_manifest(1, selected).unwrap();
+        let metadata = engine.persist_bucket_dump_manifest_metadata(&manifest, true)
+            .unwrap().expect("the local fixture must capture its file identity");
         let after_write = bucket_dump_io::bucket_dump_manifest_io_counts();
         assert_eq!(after_write.owned_copies - before.owned_copies, 0);
         assert_eq!(after_write.owned_copy_bytes - before.owned_copy_bytes, 0);
@@ -72,6 +74,9 @@ fn published_capture_reuses_exact_owner_digests_and_retention_floor() {
         if selected_key.is_some() { assert_eq!(expected.len(), 1); }
         let floor = super::super::storage_lifecycle_methods::wal_floor_of_index_image(&decoded);
         assert!(floor.is_some_and(|sequence| sequence > 0));
+        bucket_dump_io::remember_published_capture(
+            &engine.index_dir, &manifest, Some(&metadata), expected.clone(), floor,
+        );
         let decode_count = CHECKPOINT_DECODES.with(|count| count.get());
         let listed = bucket_dump_io::list_bucket_dump_manifests_shared_at(&engine.index_dir, 1).unwrap();
         assert_eq!(listed.len(), 1);
@@ -105,6 +110,11 @@ fn a_replacement_cannot_inherit_a_published_captures_file_identity() {
     let engine = engine_at(root.path());
     seed_catalog_wal_models(&engine);
     let manifest = engine.create_bucket_dump_manifest(1, vec![]).unwrap();
+    let metadata = engine.persist_bucket_dump_manifest_metadata(&manifest, true)
+        .unwrap().expect("the local fixture must capture its file identity");
+    bucket_dump_io::remember_published_capture(
+        &engine.index_dir, &manifest, Some(&metadata), BTreeMap::new(), None,
+    );
     let listed = bucket_dump_io::list_bucket_dump_manifests_shared_at(&engine.index_dir, 1).unwrap();
     let before = bucket_dump_io::bucket_dump_manifest_io_counts();
     let mut replacement = manifest.clone();

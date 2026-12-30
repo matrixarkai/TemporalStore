@@ -58,6 +58,25 @@ def encode_timestamp_rows(rows):
 
 
 class RequestEncodingTest(unittest.TestCase):
+    def test_canonical_projection_span_rejects_overlong_and_truncated_lengths(self):
+        for length in (0, 127, 128, 16383, 16384):
+            value = bytes(length)
+            for overlong in (False, True):
+                prefix = bytearray(_wire._varint(length))
+                if overlong:
+                    prefix[-1] |= 128
+                    prefix.append(0)
+                body = b"\x1a" + prefix + value
+                with self.subTest(length=length, overlong=overlong):
+                    if overlong:
+                        with self.assertRaises(_wire.WireError):
+                            _wire._canonical_message_span(_wire._Reader(body), 26)
+                    else:
+                        offset, end = _wire._canonical_message_span(_wire._Reader(body), 26)
+                        self.assertEqual(body[offset:end], value)
+                    with self.assertRaises(_wire.WireError):
+                        _wire._canonical_message_span(_wire._Reader(body[:-1]), 26)
+
     @unittest.skipUnless(TEMPORALSTORE_SDK_AVAILABLE, "temporalstore_sdk is not installed")
     def test_canonical_projection_decoder_preserves_values_and_falls_back(self):
         # protoc --encode=temporalstore.v1.HashBatchGetResponse, split around the
@@ -70,6 +89,13 @@ class RequestEncodingTest(unittest.TestCase):
         self.assertIsNone(_wire.decode_canonical_get_rows(raw + b"\x20\x01", 1))
         row_error = bytes.fromhex("1a0d120b1209726f775f6572726f72")
         self.assertIsNone(_wire.decode_canonical_get_rows(raw + row_error, 1))
+        pb = temporalstore_sdk.commands
+        boundary_values = [b"x" * length for length in (0, 1, 127, 128, 255, 16383, 16384)]
+        response = pb.HashBatchGetResponse(status=pb.Status(ok=True, code="ok"))
+        cells = response.rows.add().cells
+        for boundary in boundary_values:
+            cells.add(value=boundary)
+        self.assertEqual(_wire.decode_canonical_get_rows(response.SerializeToString(), 1), [boundary_values])
 
     def test_a_read_request_is_the_schemas_encoding(self):
         body = _wire.encode_get_request(7, ["a", "bb"], ["f1", "f2"])
@@ -145,6 +171,18 @@ class ResponseDecodingTest(unittest.TestCase):
         self.assertIsNone(_wire.decode_canonical_grpc_rows(wire[:-1], 1))
         acknowledged = bytes.fromhex("2001")
         self.assertIsNone(_wire.decode_canonical_grpc_rows(wire + acknowledged, 1))
+
+    @unittest.skipUnless(TEMPORALSTORE_SDK_AVAILABLE, "temporalstore_sdk is not installed")
+    def test_canonical_grpc_dense_bitmap_handles_empty_and_tail_bits(self):
+        pb = temporalstore_sdk.commands
+        status = pb.Status(ok=True, code="ok")
+        values = [b"feature"] * 31 + [b"", b"last"]
+        response = pb.BatchExecuteResponse(status=status)
+        row = response.responses.add(status=status, result_kind=5, values=values)
+        for tail in (b"\x01", b"\xff", b"\x00"):
+            row.values_present = b"\xff" * 4 + tail
+            expected = values if tail != b"\x00" else values[:-1] + [None]
+            self.assertEqual(_wire.decode_canonical_grpc_rows(response.SerializeToString(), 1), [expected])
 
     def test_a_read_response_keeps_missing_and_empty_cells_apart(self):
         decoded = _wire.decode_get_response(bytes.fromhex(GET_RESPONSE))
