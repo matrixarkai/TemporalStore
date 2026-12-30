@@ -575,3 +575,30 @@ fn leader_read_needs_recent_same_term_contact_with_a_majority() {
     assert!(cluster.read_from_replica(1, get()).is_ok());
     assert!(cluster.read_batch_from_replica(1, vec![get()]).is_ok());
 }
+
+#[test]
+fn first_read_waits_for_heartbeat_but_cannot_cross_terms() {
+    for change in [false, true] {
+        let cluster = RaftCluster::new_single_shard(SHARD, [1, 2, 3]);
+        cluster.set_local_node_id(1);
+        let term = {
+            let mut inner = cluster.inner.write().unwrap();
+            inner.read_contact_window = Some(std::time::Duration::from_secs(1));
+            inner.nodes[&1].current_term
+        };
+        let reader = cluster.clone();
+        let handle = std::thread::spawn(move || reader.read_index(1));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while cluster.read_safety_runtime_state().read_index_requests == 0 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        {
+            let mut inner = cluster.inner.write().unwrap();
+            let reply_term = term + u64::from(change);
+            inner.nodes.get_mut(&1).unwrap().current_term = reply_term;
+            inner.read_contacts.insert(2, (reply_term, std::time::Instant::now()));
+        }
+        assert_eq!(handle.join().unwrap().is_ok(), !change);
+    }
+}

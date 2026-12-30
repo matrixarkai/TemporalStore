@@ -142,7 +142,38 @@ impl RaftCluster {
                 return Err(RaftError::NotLeader { node_id });
             }
         }
+        match readable_replica(&inner, node_id) {
+            Ok(node) => return Ok((inner.shard_id, node.engine.clone())),
+            Err(RaftError::LeaderUnavailable) if inner.can_refresh_read_contact(node_id) => {}
+            Err(err) => return Err(err),
+        }
+        let term = inner.nodes[&node_id].current_term;
+        drop(inner);
+        self.await_read_contact(node_id, term);
+        let inner = self.inner.read().expect("raft cluster lock poisoned");
+        if !inner.owns_read_term(node_id, term) {
+            return Err(RaftError::NotLeader { node_id });
+        }
         Ok((inner.shard_id, readable_replica(&inner, node_id)?.engine.clone()))
+    }
+
+    // A just-elected leader can be visible before the first heartbeat reply.
+    // Solicit contact once. Never hold the state lock during network progress,
+    // retry a command, or authorize a read based on a previous term.
+    fn await_read_contact(&self, node_id: RaftNodeId, term: u64) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+        self.ring_heartbeats();
+        while std::time::Instant::now() < deadline {
+            {
+                let inner = self.inner.read().expect("raft cluster lock poisoned");
+                if !inner.owns_read_term(node_id, term)
+                    || !inner.read_index_blocked(node_id)
+                {
+                    return;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
     }
 
     pub fn leader_id(&self) -> RaftNodeId {
@@ -225,11 +256,15 @@ impl RaftCluster {
         // its own term. A leader freshly elected (or one that has just superseded a partitioned
         // predecessor) has not established its commit point until it commits in-term, so serving
         // now risks returning stale linearizable state.
-        if inner.read_term_unconfirmed(node_id)
-            || (inner.leader_ready_barrier
-                && node_id == inner.leader_id
-                && !inner.leader_has_committed_current_term())
-        {
+        let mut blocked = inner.read_index_blocked(node_id);
+        if blocked && inner.can_refresh_read_contact(node_id) {
+            let term = inner.nodes[&node_id].current_term;
+            drop(inner);
+            self.await_read_contact(node_id, term);
+            inner = self.inner.write().expect("raft cluster lock poisoned");
+            blocked = !inner.owns_read_term(node_id, term) || inner.read_index_blocked(node_id);
+        }
+        if blocked {
             inner.read_safety_state.read_index_rejected = inner
                 .read_safety_state
                 .read_index_rejected
@@ -826,6 +861,22 @@ fn readable_replica(inner: &RaftClusterInner, node_id: RaftNodeId) -> Result<&Ra
 }
 
 impl RaftClusterInner {
+    fn read_index_blocked(&self, id: RaftNodeId) -> bool {
+        self.read_term_unconfirmed(id)
+            || (self.leader_ready_barrier && self.leader_id == id
+                && !self.leader_has_committed_current_term())
+    }
+
+    fn can_refresh_read_contact(&self, id: RaftNodeId) -> bool {
+        self.read_contact_window.is_some() && self.local_node_id == Some(id)
+            && self.leader_id == id
+            && self.nodes.get(&id).is_some_and(|n| n.alive && n.role == RaftRole::Leader)
+    }
+
+    fn owns_read_term(&self, id: RaftNodeId, term: u64) -> bool {
+        self.can_refresh_read_contact(id) && self.nodes[&id].current_term == term
+    }
+
     // An acknowledged entry may have reached a quorum before the next
     // heartbeat carried the updated commit index. A new election alone
     // cannot establish that the shorter committed prefix is current.
