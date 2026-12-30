@@ -490,7 +490,7 @@ impl TemporalEngine {
         };
         let bad = |detail| Status::error("slot_dump_invalid_wal_binding", detail);
         // The on-disk bucket supplies the owner's filing. Never infer it using the target range.
-        let mut filed = std::collections::BTreeMap::<(&str, &str, LiveBlockKey), (u32, usize)>::new();
+        let mut filed = std::collections::BTreeMap::<(&str, &str, LiveBlockKey), (u32, usize, std::cell::Cell<bool>)>::new();
         let mut named_tombstones = BTreeSet::new();
         for (index, entry) in entries.iter().enumerate().filter(|(_, entry)| is_wal_resident(entry.address.block_slab_id())) {
             let Some(owner) = entry.filed_bucket() else { return Err(bad("resident block has no filed owner")); };
@@ -504,7 +504,7 @@ impl TemporalEngine {
                 }
                 continue;
             }
-            if filed.insert(identity, (owner, index)).is_some_and(|(prior, _)| prior != owner) {
+            if filed.insert(identity, (owner, index, std::cell::Cell::new(false))).is_some_and(|(prior, _, _)| prior != owner) {
                 return Err(bad("dump contains an unsupported or inconsistent resident binding"));
             }
         }
@@ -556,7 +556,7 @@ impl TemporalEngine {
             return Err(bad("resident live and deleted inventories disagree"));
         }
         let mut named: Vec<_> = filed.iter()
-            .map(|((kind, _, address), (owner, _))| (*owner, *kind, *address)).collect();
+            .map(|((kind, _, address), (owner, _, _))| (*owner, *kind, *address)).collect();
         named.sort_unstable();
         named.dedup();
         if raw != named {
@@ -619,21 +619,23 @@ impl TemporalEngine {
             |kind, key, field, address| {
                 let locator = live_block_key(address);
                 // Borrow the captured inventory's names rather than copying a key per resident row.
-                let Some(&(owner, index)) = filed.get(&(kind.as_str(), key.as_str(), locator)) else {
+                let Some((owner, index, matched)) = filed.get(&(kind.as_str(), key.as_str(), locator)) else {
                     unfiled_model = true;
                     return;
                 };
-                let entry = &entries[index];
+                let entry = &entries[*index];
                 let (kind, key) = (entry.kind.as_str(), entry.object_key.as_ref());
                 if matches!(kind, "hash" | "set" | "zset" | "list" | "feature") {
                     if let Some(names) = selectors.remove(&(kind, key, locator)) {
                         for name in names {
-                            models.push((owner, entry, Some(name), locator));
+                            matched.set(true);
+                            models.push((*owner, entry, Some(name), locator));
                         }
                     }
                     return;
                 }
-                models.push((owner, entry, field.map(|name| Cow::Owned(name.to_owned())), locator));
+                matched.set(true);
+                models.push((*owner, entry, field.map(|name| Cow::Owned(name.to_owned())), locator));
             },
         );
         if unfiled_model {
@@ -642,7 +644,6 @@ impl TemporalEngine {
         if !selectors.is_empty() {
             return Err(bad("resident model selectors are outside the block inventory"));
         }
-        let mut found = BTreeSet::new();
         let mut expected_placements = BTreeSet::new();
         let in_scope = |owner| scope.is_none_or(|scope| scope.contains(&owner));
         let capacity = if scope.is_none() {
@@ -677,7 +678,6 @@ impl TemporalEngine {
             if placement.sequence == 0 || placement.sequence > anchor {
                 return Err(bad("dump contains an unsupported or inconsistent resident binding"));
             }
-            found.insert((kind, key, locator));
             floor = floor.min(placement.sequence);
             if scope.is_none_or(|scope| scope.contains(&owner)) {
                 requirements.push(placement.log_id,
@@ -716,7 +716,7 @@ impl TemporalEngine {
                 ));
             }
         }
-        if filed.keys().ne(found.iter())
+        if filed.values().any(|(_, _, matched)| !matched.get())
             || (committed_frames.is_some()
                 && restored.wal_resident_blocks.keys().ne(expected_placements.iter()))
         {
@@ -752,7 +752,7 @@ impl TemporalEngine {
             let [only] = wants else { return None; };
             let (sequence, owner, object, kind, key, field, locator, deleted) = &only.binding;
             if *kind != "string" || field.is_some() || *deleted { return None; }
-            let (_, index) = filed.get(&(*kind, key.as_ref(), *locator))?;
+            let (_, index, _) = filed.get(&(*kind, key.as_ref(), *locator))?;
             let original = block_in_wal::original_string_append(
                 &self.block_store, shard_id, *object, &entries[*index].address)?;
             original.matches(&self.wal_store, shard_id, log_id, *sequence, *owner, *object,
