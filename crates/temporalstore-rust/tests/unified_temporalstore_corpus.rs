@@ -403,6 +403,7 @@ fn response_kind(response: &CommandResponse) -> &'static str {
         CommandResponse::Bytes { .. } => "bytes",
         CommandResponse::Integer { .. } => "integer",
         CommandResponse::Members { .. } => "members",
+        CommandResponse::DistinctDetail { .. } => "distinct_detail",
         CommandResponse::Values { .. } => "values",
         CommandResponse::HashEntries { .. } => "hash_entries",
         CommandResponse::FeaturePoints { .. } => "feature_points",
@@ -439,6 +440,7 @@ fn response_kind(response: &CommandResponse) -> &'static str {
         CommandResponse::ContextNodeContext { .. } => "context_node_context",
         CommandResponse::ContextNodes { .. } => "context_nodes",
         CommandResponse::ContextNodeVectorProjections { .. } => "context_node_vector_projections",
+        CommandResponse::TemporalAggregate { .. } => "temporal_aggregate",
     }
 }
 
@@ -3749,6 +3751,7 @@ fn verify_storage_follower_safe_gc(case: &StorageMigrationCase) {
         shard_id: case.shard_id,
         selected_dump_buckets: dirty_buckets,
         max_dump_buckets_per_round: 64,
+        max_dump_objects_per_round: 0,
         // Both thresholds at zero: this corpus drives the dump itself and must not be told to
         // wait for pressure to build, or the buckets it just dirtied stay undumped and every
         // assertion below is about the wrong state.

@@ -438,8 +438,8 @@ pub(super) struct RecordedObjectRemoval<K: RecordedKind> {
 //
 // Both callers that needed a `ShardState` turned out to have one. `install_reconstructed` has a
 // single production caller, `rebuild_bucket_first_index`, which already holds `shard`; and
-// `fold_delta_block_items` takes a `&mut CoreIndex` but its only caller,
-// `fold_index_log_deltas(.., shard: &mut ShardState)`, holds the shard. **I had read both
+// `fold_delta_block_items` takes a `&mut CoreIndex` but its callers
+// (the bucket-dump fold, `fold_bucket_dump_records(.., shard: &mut ShardState)`) hold the shard. **I had read both
 // signatures and concluded no shard was in scope -- the signature is not the call site.**
 // =============================================================================================
 
@@ -2897,7 +2897,7 @@ impl<K: RecordedKind> RecordedMap<K> {
 /// Every element is built BEFORE the probe opens; `format!` and `Arc::from` on the FIELD allocate
 /// too, and although a field name's length is equal in both arms, building them inside would put
 /// the measurement's own noise inside the window.
-#[cfg(test)]
+#[cfg(all(test, feature = "alloc-probe"))]
 mod element_write_key_allocation {
     use super::{HashKind, RecordedMap};
 

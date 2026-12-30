@@ -54,7 +54,7 @@ import struct
 import zlib
 from collections import defaultdict
 from calendar import timegm
-from datetime import datetime
+from datetime import datetime, timezone
 from functools import lru_cache
 from itertools import chain, islice
 from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Sequence, Tuple, Union
@@ -79,6 +79,20 @@ from .projected_response import (
 )
 
 logger = logging.getLogger(__name__)
+
+_UNIX_EPOCH_ORDINAL = datetime(1970, 1, 1).toordinal()
+
+
+def _write_timestamp_parts(timestamp: datetime) -> tuple[int, int]:
+    # Feast supplies Python datetimes. UTC and naive values need no calendar tuple.
+    if type(timestamp) is datetime and (timestamp.tzinfo is None or timestamp.tzinfo is timezone.utc):
+        seconds = (
+            (timestamp.toordinal() - _UNIX_EPOCH_ORDINAL) * 86400
+            + timestamp.hour * 3600 + timestamp.minute * 60 + timestamp.second
+        )
+        return seconds, timestamp.microsecond * 1000
+    aware = utils.make_tzaware(timestamp)
+    return timegm(aware.utctimetuple()), aware.microsecond * 1000
 
 _AggregateEntityKeyCacheEntry = Union[
     Tuple[EntityKeyProto, str],
@@ -171,6 +185,9 @@ class TemporalStoreCommandOnlineStoreConfig(FeastConfigBaseModel):
 
     max_vector_read_batch_commands: Optional[int] = Field(default=None, ge=1)
     """Optional tighter command limit for precomputed vector reads."""
+
+    max_async_read_batch_commands: Optional[int] = Field(default=None, ge=1, strict=True)
+    """Optional tighter command limit for asynchronous online reads."""
 
     max_async_read_batches: int = 1
     """Concurrent gRPC batches per async read, from 1 to 32; 1 keeps serial reads."""
@@ -314,6 +331,24 @@ def _view_projection(view_name: str, features: Tuple[str, ...]):
     return _cached_view_projection.__wrapped__(view_name, features)
 
 
+def _group_projection(views):
+    projection = []
+    indexes = {}
+    layouts = []
+    for view_name, features in views:
+        fields = [_feature_field(view_name, name) for name in features] + [_ts_field(view_name)]
+        positions = []
+        for field in fields:
+            position = indexes.get(field)
+            if position is None:
+                position = len(projection)
+                indexes[field] = position
+                projection.append(field)
+            positions.append(position)
+        layouts.append(positions)
+    return projection, layouts
+
+
 _INT64_ENTITY_VALUE = struct.Struct("<q")
 
 
@@ -332,6 +367,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
 
     _client: Optional[TemporalStoreClient] = None
     _client_signature: Optional[Tuple[Any, ...]] = None
+    _last_group_projection = None
 
     # -- plumbing ------------------------------------------------------------
 
@@ -356,8 +392,12 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             online_config.max_write_batch_commands,
             online_config.max_async_read_batches,
         )
+        async_limit = online_config.max_async_read_batch_commands
+        client_options = {} if async_limit is None else {"max_async_read_batch_commands": async_limit}
         routing = (online_config.meta_url, online_config.namespace, online_config.table_name)
         connection_signature = ("http",) + signature if transport == "http" else signature
+        if async_limit is not None:
+            connection_signature += (async_limit,)
         if online_config.meta_url:
             connection_signature += routing
         # Rebuild on a config change rather than handing back a client pointed
@@ -373,15 +413,15 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                     raise ValueError("table_name is required with meta_url")
                 from .table_client import TableFeastClient
 
-                client = TableFeastClient(*routing, *signature, proxy_target=online_config.proxy_target)
+                client = TableFeastClient(*routing, *signature, proxy_target=online_config.proxy_target, **client_options)
             elif transport == "http":
                 from .table_client import DirectHttpFeastClient
 
-                client = DirectHttpFeastClient(*signature)
+                client = DirectHttpFeastClient(*signature, **client_options)
             else:
                 from .table_client import DirectGrpcFeastClient
 
-                client = DirectGrpcFeastClient(*signature)
+                client = DirectGrpcFeastClient(*signature, **client_options)
             if self._client is not None:
                 self._client.close()
             self._client = client
@@ -445,9 +485,11 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         previous = None
         event_nanos = 0
         for values, key in zip(read_rows(keys, [field]), keys):
-            raw = decode_bytes(values[0]) if values else None
+            raw = values[0] if values else None
             if raw is None:
                 continue
+            if type(raw) is not bytes:
+                raw = decode_bytes(raw)
             if raw != previous:
                 stamp = Timestamp.FromString(raw)
                 event_nanos = stamp.seconds * 1_000_000_000 + stamp.nanos
@@ -482,17 +524,19 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             # recurs after a different entity.
             recent = set()
             previous = None
-            for entity, _values, _timestamp, _created in data[:256]:
+            for entity, _values, _timestamp, _created in islice(data, 256):
                 if entity is previous:
                     continue
                 identity = id(entity)
                 if identity in recent:
+                    reuse_history_keys = True
                     break
                 recent.add(identity)
                 previous = entity
             else:
-                recent.clear()
-            if recent:
+                reuse_history_keys = False
+            del recent
+            if reuse_history_keys:
                 history_entities = {}
                 entity_key_hexes = []
                 hash_keys = []
@@ -528,7 +572,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             defer_stored_dedup and online_config.adaptive_timestamp_prefetch
         )
         prefetch_timestamps = (
-            adaptive_dedup and client.timestamp_prefetch_preferred()
+            adaptive_dedup and client.timestamp_prefetch_preferred(data)
         )
         prefetch_total = 0
         stored_nanos: Dict[str, int] = {}
@@ -562,9 +606,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         ):
             # Compare epoch parts before allocating a protobuf for the accepted row.
             if previous_timestamp is None or timestamp != previous_timestamp:
-                aware_timestamp = utils.make_tzaware(timestamp)
-                seconds = timegm(aware_timestamp.utctimetuple())
-                nanos = aware_timestamp.microsecond * 1000
+                seconds, nanos = _write_timestamp_parts(timestamp)
                 previous_timestamp = timestamp
                 previous_proto_ts = None
                 event_nanos = seconds * 1_000_000_000 + nanos
@@ -945,6 +987,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         if not queries:
             return []
         response_indexes = None
+        unique_prefix = 0
         feature_types: Dict[str, Any] = {}
         for feature in table.features:
             feature_types.setdefault(feature.name, feature.dtype)
@@ -965,7 +1008,12 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                     command_indexes[identity] = command_index
                     windows.append(identity)
                 elif response_indexes is None:
-                    response_indexes = list(range(position))
+                    if position > 256:
+                        # The prefix is already in request order.
+                        unique_prefix = position
+                        response_indexes = []
+                    else:
+                        response_indexes = list(range(position))
                 if response_indexes is not None:
                     response_indexes.append(command_index)
 
@@ -998,6 +1046,8 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             if len(unique_values) == len(windows):
                 return unique_values
             response_indexes = range(len(windows))
+        elif unique_prefix:
+            response_indexes = chain(range(unique_prefix), response_indexes)
         return [unique_values[index] for index in response_indexes]
 
     def _feature_aggregate_identity(
@@ -1097,28 +1147,36 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                 yield {"kind": "set_add", "key": set_key, "member": member}
             return
 
-        members_by_shard: Dict[Union[int, str], List[bytes]] = {}
+        members_by_shard: Dict[Union[int, str], Union[bytes, List[bytes]]] = {}
         for key in unique_keys:
             member = key.encode("utf-8")
             shard = (self._teardown_shard(member) & shard_mask if use_default_sharding
                      else shard_key(config, view_name, key))
             members = members_by_shard.get(shard)
-            if members is None:
-                members_by_shard[shard] = [member]
-            else:
+            if type(members) is list:
                 members.append(member)
+            elif members is None:
+                members_by_shard[shard] = member
+            else:
+                members_by_shard[shard] = [members, member]
         for shard, members in members_by_shard.items():
             key = f"{prefix}{shard:03x}" if use_default_sharding else shard
+            if type(members) is bytes:
+                yield {"kind": "set_add", "key": key, "member": members}
+                continue
+            count = len(members)
             # Bound the combined command even when entity or view names are large.
             available = config.online_store.max_batch_request_bytes - 128 - 12 * len(key)
             member_budget = 2 * max(map(len, members)) + 8
             limit = max(1, min(_MAX_TRACKING_MEMBERS, available // member_budget))
-            for start in range(0, len(members), limit):
-                group = members[start : start + limit]
-                if len(group) == 1:
-                    yield {"kind": "set_add", "key": key, "member": group[0]}
+            if count <= limit:
+                yield {"kind": "set_add_many", "key": key, "members": members}
+                continue
+            for start in range(0, count, limit):
+                if limit == 1 or start + 1 == count:
+                    yield {"kind": "set_add", "key": key, "member": members[start]}
                 else:
-                    yield {"kind": "set_add_many", "key": key, "members": group}
+                    yield {"kind": "set_add_many", "key": key, "members": members[start : start + limit]}
 
     @staticmethod
     def _teardown_shard(member: bytes) -> int:
@@ -1150,7 +1208,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         fields: Sequence[str],
         feature_names: Sequence[str],
         binary: bool = False,
-        timestamp_cache: Optional[List[Any]] = None,
+        timestamp_cache: Optional[Dict[bytes, datetime]] = None,
     ) -> Tuple[Optional[datetime], Optional[Dict[str, ValueProto]]]:
         if not raw_values or (
             raw_values[-1] is None and raw_values.count(None) == len(raw_values)
@@ -1170,12 +1228,12 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         ts_bytes = decoded[-1]
         event_timestamp: Optional[datetime] = None
         if ts_bytes:
-            if timestamp_cache is not None and ts_bytes == timestamp_cache[0]:
-                event_timestamp = timestamp_cache[1]
-            else:
+            if timestamp_cache is not None and type(ts_bytes) is bytes:
+                event_timestamp = timestamp_cache.get(ts_bytes)
+            if event_timestamp is None:
                 event_timestamp = Timestamp.FromString(ts_bytes).ToDatetime()
                 if timestamp_cache is not None:
-                    timestamp_cache[0] = ts_bytes
+                    timestamp_cache[0] = bytes(ts_bytes)
                     timestamp_cache[1] = event_timestamp
 
         if event_timestamp is None and not any(decoded):
@@ -1213,7 +1271,8 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             and getattr(client.batch_hash_multi_get, "__func__", None)
             is TemporalStoreClient.batch_hash_multi_get
         ):
-            rows = client.iter_hash_multi_get(keys, fields)
+            project = getattr(client, "_iter_online_projection", client.iter_hash_multi_get)
+            rows = project(keys, fields)
             return self._decode_online_rows(rows, fields, names, indices, binary=True)
         return self._decode_online_rows(client.batch_hash_multi_get(keys, fields), fields, names, indices)
 
@@ -1247,6 +1306,7 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         first_key = encode(config, previous) if project is None else encode(config, project, previous)
         unique_keys = [first_key]
         response_indexes = None
+        unique_prefix = 0
         if len(entity_keys) > 1:
             index_by_key = {first_key: 0}
             index = 0
@@ -1263,10 +1323,17 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
                             response_indexes.append(index)
                         continue
                 if response_indexes is None:
-                    response_indexes = list(range(position))
+                    # Positions before the first duplicate map to themselves.
+                    if position > 256:
+                        unique_prefix = position
+                        response_indexes = []
+                    else:
+                        response_indexes = list(range(position))
                 response_indexes.append(index)
             index_by_key.clear()
 
+        if unique_prefix:
+            return unique_keys, chain(range(unique_prefix), response_indexes)
         return unique_keys, response_indexes
 
     def _decode_online_batch(self, responses, fields, feature_names, *, consume=False, binary=False):
@@ -1274,9 +1341,9 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         # unique cardinality instead of reparsing every protobuf for every repeated
         # requested position.
         binary = binary or type(responses) is _BinaryProjectionRows
-        # A materialization often gives adjacent rows the same event timestamp.
-        # Each row still parses its own mutable feature messages.
-        timestamp_cache = [None, None]
+        # Shard grouping can interleave rows from several materialization timestamps.
+        # Share immutable datetimes within this batch and keep feature messages distinct.
+        timestamp_cache: Dict[bytes, datetime] = {}
         if consume:
             # The native async client returns a fresh list. Release wire cells as rows are decoded.
             decoded_rows = []
@@ -1426,24 +1493,24 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
 
         for identity, specs in groups.items():
             hash_keys = list(identity)
-            projection: List[str] = []
-            projection_index: Dict[str, int] = {}
-            layouts: List[Tuple[List[str], List[int]]] = []
-            for table, requested_features, *_rest in specs:
-                view_name = self._view_name(table, config)
-                fields = [
-                    _feature_field(view_name, name) for name in requested_features
-                ] + [_ts_field(view_name)]
-                positions = []
-                for field in fields:
-                    position = projection_index.get(field)
-                    if position is None:
-                        position = len(projection)
-                        projection_index[field] = position
-                        projection.append(field)
-                    positions.append(position)
-                layouts.append((requested_features, positions))
-
+            views = [
+                (self._view_name(table, config), features)
+                for table, features, _, _ in specs
+            ]
+            cached = self._last_group_projection
+            signature = tuple((name, tuple(features)) for name, features in views) if len(views) <= 8 else None
+            if signature is not None and cached is not None and signature == cached[0]:
+                projection = list(cached[1])
+                positions = [list(layout) for layout in cached[2]]
+            else:
+                projection, positions = _group_projection(views)
+                # Keep only the most recent bounded layout. Keys and destinations belong
+                # to this request, and callers may mutate the returned lists.
+                if signature is not None and all(_cacheable_view_projection(*view) for view in views):
+                    self._last_group_projection = (
+                        signature, tuple(projection), tuple(map(tuple, positions)),
+                    )
+            layouts = [(spec[1], layout) for spec, layout in zip(specs, positions)]
             yield hash_keys, projection, specs, layouts
 
     @staticmethod
@@ -1463,32 +1530,43 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         if not grouped_refs:
             return
         client = self._get_client(config)
+        project = (
+            getattr(client, "_iter_online_projection", None)
+            if self._populate_grouped_response is TemporalStoreCommandOnlineStore._populate_grouped_response
+            and getattr(client.batch_hash_multi_get, "__func__", None) is TemporalStoreClient.batch_hash_multi_get
+            else None
+        )
         for keys, fields, specs, layouts in self._grouped_read_plans(
             config, grouped_refs, join_key_values, entity_name_to_join_key_map,
         ):
             if self._can_stream_provider_projection(client, keys, fields):
                 populate_streamed_projections(
-                    client.iter_hash_multi_get(keys, fields), specs, layouts,
+                    (project or client.iter_hash_multi_get)(keys, fields), specs, layouts,
                     online_features_response, full_feature_names, include_feature_view_version_metadata,
                 )
                 continue
-            rows = client.batch_hash_multi_get(keys, fields)
+            rows = (_BinaryProjectionRows(project(keys, fields)) if project is not None
+                    else client.batch_hash_multi_get(keys, fields))
             self._populate_grouped_response(rows, specs, layouts, online_features_response,
                 full_feature_names, include_feature_view_version_metadata)
             del rows
 
     @staticmethod
-    def _projection_spans_batches(client, keys, fields):
+    def _projection_spans_batches(client, keys, fields, *, async_read=False):
+        if async_read:
+            plan = getattr(type(client), "async_projection_spans_batches", None)
+            if plan is not None:
+                return plan(client, keys, fields)
         plan = getattr(type(client), "projection_spans_batches", None)
         return plan(client, keys, fields) if plan is not None else len(keys) > client.max_batch_commands
 
-    def _can_stream_provider_projection(self, client, keys, fields):
+    def _can_stream_provider_projection(self, client, keys, fields, *, async_read=False):
         return (
             self._populate_grouped_response is TemporalStoreCommandOnlineStore._populate_grouped_response
             and getattr(client, "_projection_rows_type", None) is _BinaryProjectionRows
             and getattr(client.batch_hash_multi_get, "__func__", None)
             is TemporalStoreClient.batch_hash_multi_get
-            and self._projection_spans_batches(client, keys, fields)
+            and self._projection_spans_batches(client, keys, fields, async_read=async_read)
         )
 
     @staticmethod
@@ -1580,16 +1658,30 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
         ):
             if (
                 getattr(client, "supports_async_projection_stream", False)
-                and self._can_stream_provider_projection(client, keys, fields)
+                and self._can_stream_provider_projection(client, keys, fields, async_read=True)
                 and getattr(self._populate_grouped_response_async, "__func__", None)
                 is TemporalStoreCommandOnlineStore._populate_grouped_response_async
             ):
+                project_batches = getattr(
+                    client, "_iter_online_projection_batches_async", client.iter_projection_batches_async,
+                )
                 await self._stream_provider_projection_async(
-                    client.iter_projection_batches_async(keys, fields), specs, layouts,
+                    project_batches(keys, fields), specs, layouts,
                     online_features_response, full_feature_names, include_feature_view_version_metadata,
                 )
                 continue
-            rows = await self._read_hash_rows_async(client, keys, fields)
+            project = (
+                getattr(client, "_batch_online_projection_async", None)
+                if self._populate_grouped_response is TemporalStoreCommandOnlineStore._populate_grouped_response
+                and getattr(self._populate_grouped_response_async, "__func__", None)
+                is TemporalStoreCommandOnlineStore._populate_grouped_response_async
+                and getattr(client.batch_hash_multi_get, "__func__", None)
+                is TemporalStoreClient.batch_hash_multi_get
+                and not self._projection_spans_batches(client, keys, fields)
+                else None
+            )
+            rows = await (project(keys, fields) if project is not None
+                          else self._read_hash_rows_async(client, keys, fields))
             await self._populate_grouped_response_async(rows, specs, layouts, online_features_response,
                 full_feature_names, include_feature_view_version_metadata)
             # A later projection may return another large wire reply.
@@ -1840,13 +1932,15 @@ class TemporalStoreCommandOnlineStore(OnlineStore):
             return []
         client = self._get_client(config)
         keys, fields, names, indices = self._prepare_online_read(config, table, entity_keys, requested_features)
-        decode_batches = getattr(type(client), "decode_hash_multi_get_async", None)
+        decode_batches = getattr(type(client), "_decode_online_projection_async", None)
+        if decode_batches is None:
+            decode_batches = getattr(type(client), "decode_hash_multi_get_async", None)
         if decode_batches is not None and (
             (getattr(type(client), "streams_large_async_projections", False) and len(keys) * len(fields) > 256)
-            or self._projection_spans_batches(client, keys, fields)
+            or self._projection_spans_batches(client, keys, fields, async_read=True)
         ):
-            decoded = await client.decode_hash_multi_get_async(
-                keys, fields, lambda rows: self._decode_online_batch(rows, fields, names, binary=True),
+            decoded = await decode_batches(
+                client, keys, fields, lambda rows: self._decode_online_batch(rows, fields, names, binary=True),
             )
             if decoded is not None:
                 if isinstance(indices, range) and len(indices) == len(decoded):

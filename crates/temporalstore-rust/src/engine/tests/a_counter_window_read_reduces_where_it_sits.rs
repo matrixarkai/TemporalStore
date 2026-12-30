@@ -124,6 +124,7 @@ fn a_window_read_answers_what_an_independent_reduction_answers() {
             let answered = integer(run(
                 &engine,
                 Command::ControlStateQuery {
+                    with_detail: false,
                     key: "c".to_string(),
                     start_ms,
                     end_ms,
@@ -136,6 +137,7 @@ fn a_window_read_answers_what_an_independent_reduction_answers() {
             let absent = integer(run(
                 &engine,
                 Command::ControlStateQuery {
+                    with_detail: false,
                     key: "absent".to_string(),
                     start_ms,
                     end_ms,
@@ -231,6 +233,7 @@ mod probe {
             end_ms: u64::MAX,
             aggregator: aggregator.to_string(),
             precision_ms: None,
+            with_detail: false,
         }
     }
 

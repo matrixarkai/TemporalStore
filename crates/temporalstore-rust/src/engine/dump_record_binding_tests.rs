@@ -54,6 +54,44 @@ fn a_single_outcome_does_not_build_address_indexes() {
 }
 
 #[test]
+fn a_single_carrier_binding_matches_the_full_address_inventory() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = source(dir.path());
+    let (records, _) = engine.wal_store.scan_decoded(1, 0, u64::MAX, u64::MAX).unwrap();
+    let (item, block) = records.iter().find_map(|(_, record)| {
+        let ([item], [block]) = (record.outcomes.as_slice(), record.staged_blocks.as_slice()) else {
+            return None;
+        };
+        (item.kind == "string" && item.object_key == "record-a").then_some((item, block))
+    }).expect("the real String append must carry exactly one outcome and one block");
+    let items = std::slice::from_ref(item);
+    let outcomes = OutcomesByAddress::of(items);
+    let locator = live_block_key(&item.resolved_address().unwrap());
+    assert!(crate::wal_record::is_wal_resident(locator.0));
+    let object = block.object_id;
+    let length = block.bytes.len();
+    for (block, expected) in [
+        ((object, length), Some((object, locator))),
+        ((object ^ 1, length), None),
+        ((object, length + 1), None),
+    ] {
+        let reference = block_in_wal::outcome_block_bindings_with(items, &[block], |block| *block);
+        assert_eq!(reference.len(), usize::from(expected.is_some()));
+        assert_eq!(reference.get(&(object, locator)).copied(), expected.map(|_| 0));
+        assert_eq!(single_carrier_binding(&outcomes, block.0, block.1), expected);
+    }
+    assert!(single_carrier_binding(&OutcomesByAddress::of(&[]), object, length).is_none());
+    #[cfg(feature = "alloc-probe")]
+    {
+        let probe = crate::alloc_probe::ThreadAllocationProbe::start();
+        let bound = std::hint::black_box(single_carrier_binding(&outcomes, object, length));
+        let (_, bytes) = probe.stop_with_bytes();
+        assert_eq!(bound, Some((object, locator)));
+        assert_eq!(bytes, 0, "the singleton does not allocate an address inventory");
+    }
+}
+
+#[test]
 fn record_bindings_verify_real_frames_without_export_digests() {
     let dir = tempfile::tempdir().unwrap();
     let engine = source(dir.path());

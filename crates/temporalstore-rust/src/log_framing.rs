@@ -205,6 +205,31 @@ pub(crate) fn frame_binary_body_in_place(payload_marker: u8, out: &mut Vec<u8>) 
     out[checksum_at..payload_at].copy_from_slice(&checksum.to_le_bytes());
 }
 
+pub(crate) fn frame_binary_body_with_headroom(marker: u8, out: &mut [u8], body_at: usize) -> usize {
+    out[body_at - 1] = marker;
+    let checksum = crate::checksum::crc32c(&out[body_at - 1..]);
+    frame_binary_body_with_headroom_and_checksum(marker, out, body_at, checksum)
+}
+
+/// The supplied CRC32C covers the marker followed by the complete body.
+pub(crate) fn frame_binary_body_with_headroom_and_checksum(
+    marker: u8,
+    out: &mut [u8],
+    body_at: usize,
+    checksum: u32,
+) -> usize {
+    let mut header = [0; MAX_BINARY_HEADER_BYTES];
+    header[0] = FRAME_MAGIC_V3;
+    let mut tail = &mut header[1..];
+    write_varint((out.len() - body_at + 1) as u64, &mut tail);
+    let checksum_at = MAX_BINARY_HEADER_BYTES - tail.len();
+    let start = body_at - (checksum_at + 5);
+    out[start..start + checksum_at].copy_from_slice(&header[..checksum_at]);
+    out[body_at - 1] = marker;
+    out[body_at - 5..body_at - 1].copy_from_slice(&checksum.to_le_bytes());
+    start
+}
+
 #[cfg(test)]
 #[path = "log_framing_in_place_tests.rs"]
 mod in_place_tests;
@@ -1094,6 +1119,14 @@ pub(crate) fn record_body(raw: &[u8]) -> &[u8] {
 /// Returns the bytes exactly as they sit on disk, because callers hand them to
 /// `decode_wal_line`, and the byte count is what `scan` turns into a record's log id.
 pub(crate) fn read_raw_record<R: std::io::BufRead>(reader: &mut R) -> std::io::Result<Option<Vec<u8>>> {
+    read_raw_record_reusing(reader, Vec::new())
+}
+
+pub(crate) fn read_raw_record_reusing<R: std::io::BufRead>(
+    reader: &mut R,
+    mut raw: Vec<u8>,
+) -> std::io::Result<Option<Vec<u8>>> {
+    raw.clear();
     let first = {
         let buffered = reader.fill_buf()?;
         buffered.first().copied()
@@ -1108,8 +1141,7 @@ pub(crate) fn read_raw_record<R: std::io::BufRead>(reader: &mut R) -> std::io::R
         return Ok(None);
     }
     if first != FRAME_MAGIC_V3 {
-        let mut line = Vec::new();
-        let read = reader.read_until(b'\n', &mut line)?;
+        let read = reader.read_until(b'\n', &mut raw)?;
         if read == 0 {
             return Ok(None);
         }
@@ -1117,10 +1149,10 @@ pub(crate) fn read_raw_record<R: std::io::BufRead>(reader: &mut R) -> std::io::R
         // Returning it as a record hands the caller a fragment, which fails to decode and gets
         // reported as corruption -- refusing a load that should simply cut the fragment away.
         // `next_frame` applies exactly this rule to exactly these bytes; this agrees with it.
-        if !line.ends_with(b"\n") {
+        if !raw.ends_with(b"\n") {
             return Ok(None);
         }
-        return Ok(Some(line));
+        return Ok(Some(raw));
     }
     // Binary: marker, varint length, four checksum bytes, then exactly that many payload bytes.
     //
@@ -1177,7 +1209,7 @@ pub(crate) fn read_raw_record<R: std::io::BufRead>(reader: &mut R) -> std::io::R
     // varint can say four exabytes, and reserving from it would take the process out before the
     // checksum ever got a chance to reject the record. Past the cap the vector grows as it reads,
     // exactly as it did when every record did.
-    let mut raw = Vec::with_capacity(header_len + declared_len.min(MAX_RESERVED_RECORD_BYTES));
+    raw.reserve_exact(header_len + declared_len.min(MAX_RESERVED_RECORD_BYTES));
     raw.extend_from_slice(&header[..header_len]);
     // Read straight into the record's own buffer. This used to read into a SECOND vector and
     // then copy the whole payload across, which is a full copy of every record read, thrown away

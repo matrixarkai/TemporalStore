@@ -79,6 +79,13 @@ impl DistinctBucket {
 /// distinct values, mirroring the control_state DC→LDC upgrade threshold.
 pub(crate) const DISTINCT_SKETCH_THRESHOLD: usize = 4096;
 
+/// A key pinned against the sketch conversion (`dont_upgrade`) still has a ceiling: past this
+/// many stored exact members, a write simply stops admitting new ones rather than erroring or
+/// folding into a sketch. Matches the hard-cap convention the other feature-series limits in
+/// this engine already use (refuse/stop at 100,000), not the much larger limit an unrelated
+/// store happens to use for its own permanently-exact mode -- this is a new bound, not a copy.
+pub(crate) const DISTINCT_DONT_UPGRADE_CAP: usize = 100_000;
+
 const P: u32 = 12;
 const M: usize = 1 << P; // 4096 registers
 
@@ -205,7 +212,10 @@ fn exact_members(series: &BTreeMap<u64, DistinctBucket>) -> usize {
 }
 
 pub(crate) fn record_change(shard: &mut ShardState, key: &str, bucket_ms: u64, value: Vec<u8>) {
-    let enabled = shard.control_distinct_sketch;
+    // A key pinned by `dont_upgrade` never converts, whatever the gate says, and is capped
+    // instead: see `DISTINCT_DONT_UPGRADE_CAP`.
+    let pinned = shard.control_state_distinct_dont_upgrade.get(key).copied().unwrap_or(false);
+    let enabled = shard.control_distinct_sketch && !pinned;
     // MINTS HERE AND IS ADOPTED AFTER, which is the order every other holder uses. The block
     // this write belongs to is not filed yet at this point, so there is no handle to borrow --
     // `adopt_object_key_allocations` runs once the bucket index holds one and re-keys this map
@@ -213,6 +223,11 @@ pub(crate) fn record_change(shard: &mut ShardState, key: &str, bucket_ms: u64, v
     // mechanism was wired before its source existed. A key that is ALREADY here is reached through
     // a borrow: only a new one mints.
     let series = super::product_model::slot_for_write(&mut shard.control_state_changes, key);
+    // A pinned key that is already at its cap simply does not admit the new member. The call
+    // still succeeds -- there is no error path here, only a write that landed on nothing.
+    if pinned && exact_members(series) >= DISTINCT_DONT_UPGRADE_CAP {
+        return;
+    }
     // Asked BEFORE the entry is taken, because `or_default()` cannot be asked afterwards whether
     // it created anything. A key's member total only grows structurally when a bucket appears, and
     // that is exactly the growth the per-bucket threshold below cannot see.
@@ -419,6 +434,106 @@ fn count_changes_spans(shard: &ShardState, key: &str, spans: &[ChangeSpan]) -> i
         }
     }
     merged.estimate() as i64
+}
+
+/// Distinct count AND members over `[start_ms, end_ms]` at every precision, for a `with_detail`
+/// query. The count is always answered; the members come back only when `detail_available` is
+/// true -- a sketch anywhere in the window has already folded its members away, and an HLL
+/// cannot be unmerged back into them.
+pub(crate) fn detail_changes(
+    shard: &ShardState,
+    key: &str,
+    start_ms: u64,
+    end_ms: u64,
+) -> (i64, bool, Vec<Vec<u8>>) {
+    let spans: Vec<ChangeSpan> = super::product_model::CONTROL_STATE_PRECISION_CODES
+        .iter()
+        .map(|code| (*code, start_ms, end_ms))
+        .collect();
+    detail_changes_spans(shard, key, &spans)
+}
+
+/// Distinct count AND members over `[start_ms, end_ms]` for a caller that NAMES a precision, with
+/// the same coarse-level coverage `count_changes_at_precision` uses, so a `with_detail` query
+/// named at a precision reads exactly the buckets its count-only counterpart does.
+pub(crate) fn detail_changes_at_precision(
+    shard: &ShardState,
+    key: &str,
+    precision_ms: u64,
+    start_ms: u64,
+    end_ms: u64,
+) -> (i64, bool, Vec<Vec<u8>>) {
+    if start_ms > end_ms {
+        return (0, true, Vec::new());
+    }
+    let levels = super::product_model::control_state_precision_levels(precision_ms);
+    let Some(fine_ms) = levels.first().copied() else {
+        return detail_changes(shard, key, start_ms, end_ms);
+    };
+    let code_of = |precision_ms: u64| {
+        super::product_model::control_state_precision_code(precision_ms).unwrap_or(0)
+    };
+    let fine_code = code_of(fine_ms);
+
+    let mut spans: Vec<ChangeSpan> = Vec::with_capacity(3);
+    match levels.get(1).copied() {
+        None => spans.push((fine_code, start_ms, end_ms)),
+        Some(coarse_ms) => {
+            let end_exclusive = end_ms.saturating_add(1);
+            let offset_ms = super::product_model::local_utc_offset_s((start_ms / 1_000) as i64) * 1_000;
+            let interior_lo = local_align_up(start_ms, coarse_ms, offset_ms);
+            let interior_hi = local_align_down(end_exclusive, coarse_ms, offset_ms);
+            if interior_lo < interior_hi {
+                spans.push((code_of(coarse_ms), interior_lo, interior_hi - 1));
+                if start_ms < interior_lo {
+                    spans.push((fine_code, start_ms, interior_lo - 1));
+                }
+                if interior_hi <= end_ms {
+                    spans.push((fine_code, interior_hi, end_ms));
+                }
+            } else {
+                spans.push((fine_code, start_ms, end_ms));
+            }
+        }
+    }
+    detail_changes_spans(shard, key, &spans)
+}
+
+fn detail_changes_spans(shard: &ShardState, key: &str, spans: &[ChangeSpan]) -> (i64, bool, Vec<Vec<u8>>) {
+    let Some(series) = shard.control_state_changes.get(key) else {
+        return (0, true, Vec::new());
+    };
+    let buckets = || {
+        spans.iter().flat_map(|(code, lo, hi)| {
+            series.range(super::product_model::control_state_precision_bounds(
+                *code, *lo, *hi,
+            ))
+        })
+    };
+    let any_sketch = buckets().any(|(_, bucket)| matches!(bucket, DistinctBucket::Sketch(_)));
+    if any_sketch {
+        let mut merged = Hll::new();
+        for (_, bucket) in buckets() {
+            match bucket {
+                DistinctBucket::Exact(values) => {
+                    for v in values {
+                        merged.add(v);
+                    }
+                }
+                DistinctBucket::Sketch(sketch) => merged.merge(sketch),
+            }
+        }
+        return (merged.estimate() as i64, false, Vec::new());
+    }
+    let mut unique: std::collections::HashSet<&[u8], ahash::RandomState> =
+        std::collections::HashSet::default();
+    for (_, bucket) in buckets() {
+        if let DistinctBucket::Exact(values) = bucket {
+            unique.extend(values.iter().map(Vec::as_slice));
+        }
+    }
+    let members: Vec<Vec<u8>> = unique.iter().map(|value| value.to_vec()).collect();
+    (members.len() as i64, true, members)
 }
 
 #[cfg(test)]

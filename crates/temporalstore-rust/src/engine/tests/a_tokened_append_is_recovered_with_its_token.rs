@@ -295,7 +295,7 @@ fn a_deleted_context_index_series_reloads() {
     live.flush_shard_index(1);
     let written = live.execute(ExecuteRequest {
         shard_id: 1,
-        command: Command::ContextWriteIndexRef {
+        command: Command::ContextWriteIndexRef { time_bucket_ms: 0,
             tenant_hash: 7,
             index_name: "topic".to_string(),
             index_value_hash: 11,

@@ -130,6 +130,7 @@ fn record(items: Vec<IndexItem>) -> IndexDeltaRecord {
             slab_version: 900,
             dumped_wal_sequence: 870,
             dumped_index_sequence: 33,
+            physical_namespace: Vec::new(),
         }),
         applied_wal_sequence: Some(0),
         key_states: vec![

@@ -1,0 +1,25 @@
+[
+  {"name": "kv-cache", "title": "KV cache for Redis clients", "about": "SET and GET from a Redis client, with a memory cache.",
+   "nodes": [
+     {"name": "meta", "block": "metaserver"},
+     {"name": "cache", "block": "matrixcache"},
+     {"name": "data", "block": "datanode", "uses": ["meta", "cache"]},
+     {"name": "edge", "block": "proxy", "uses": ["meta", "data"]},
+     {"name": "redis-front", "block": "redisproxy", "uses": ["edge"]}]},
+  {"name": "replicated-store", "title": "Replicated store", "about": "Three data nodes with MatrixRaft behind a proxy. Known gap: a write sent to a node that is not the leader is refused.",
+   "nodes": [
+     {"name": "meta", "block": "metaserver"},
+     {"name": "raft", "block": "matrixraft"},
+     {"name": "cache", "block": "matrixcache"},
+     {"name": "data", "block": "datanode", "count": 3, "uses": ["meta", "raft", "cache"]},
+     {"name": "edge", "block": "proxy", "uses": ["meta", "data"]}]},
+  {"name": "context", "title": "Context management", "about": "Store conversation context and find it again for a prompt.",
+   "nodes": [
+     {"name": "meta", "block": "metaserver"},
+     {"name": "cache", "block": "matrixcache"},
+     {"name": "data", "block": "datanode", "uses": ["meta", "cache"]}]},
+  {"name": "window-ranking", "title": "Window reducer ranking", "about": "Rank items by score over a sliding window.",
+   "templates": ["ranking"]},
+  {"name": "rate-limit", "title": "Rate limit", "about": "Allow each subject a number of units per window.",
+   "templates": ["quota"]}
+]

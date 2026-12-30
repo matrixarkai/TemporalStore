@@ -139,20 +139,26 @@ fn main() {
 
     // ---- 2. PAYLOAD -----------------------------------------------------------------
     let entries_carried = snapshot.entries.len();
-    let (slab_count, slab_bytes, index_bytes) = match snapshot.state_image.as_ref() {
+    let (slab_count, slab_bytes, index_bytes, log_tail_bytes) = match snapshot.state_image.as_ref() {
         Some(image) => (
             image.slabs.len(),
             image.slabs.iter().map(|slab| slab.bytes.len()).sum::<usize>(),
             image.index_bytes.len(),
+            image.log_tail.iter().map(Vec::len).sum::<usize>(),
         ),
-        None => (0, 0, 0),
+        None => (0, 0, 0, 0),
     };
-    let raw_payload_bytes = slab_bytes + index_bytes;
+    // Every byte the image actually carries, the same sum `RaftSnapshotStateImage::payload_bytes`
+    // reports -- a dump that leaves values log-resident ships them here instead of a slab, and a
+    // denominator that drops this field understates the payload by however much of the corpus
+    // never got materialized.
+    let raw_payload_bytes = slab_bytes + index_bytes + log_tail_bytes;
     println!("--- payload ---");
     println!("entries_carried  {entries_carried}");
     println!("slab_count       {slab_count}");
     println!("slab_bytes       {slab_bytes}");
     println!("index_bytes      {index_bytes}");
+    println!("log_tail_bytes   {log_tail_bytes}");
     println!("raw_payload_bytes {raw_payload_bytes}");
 
     // The encoding the external-store publish path actually serialises with.
