@@ -444,6 +444,19 @@ impl KeyStateBlob for crate::index_log::DumpKeyState {
                 key: key.clone(),
                 ..ProtoKeyState::default()
             }.encode_to_vec()),
+            Self::SharedKeyOnly(key) => {
+                use prost::encoding::{encode_key, encode_varint, encoded_len_varint, WireType};
+                if key.is_empty() {
+                    return Ok(Vec::new());
+                }
+                // ProtoKeyState.key is its only populated field in a key-only record.
+                let length = key.len() as u64;
+                let mut encoded = Vec::with_capacity(1 + encoded_len_varint(length) + key.len());
+                encode_key(1, WireType::LengthDelimited, &mut encoded);
+                encode_varint(length, &mut encoded);
+                encoded.extend_from_slice(key.as_bytes());
+                Ok(encoded)
+            }
         }
     }
 }
@@ -690,5 +703,18 @@ fn key_only_state_matches_legacy_json_and_binary_encoding() {
         let compact = crate::index_log::DumpKeyState::KeyOnly(key.to_owned());
         assert_eq!(serde_json::to_vec(&compact).unwrap(), serde_json::to_vec(&legacy).unwrap());
         assert_eq!(compact.to_blob().unwrap(), legacy.to_blob().unwrap());
+    }
+}
+
+
+#[test]
+fn shared_dump_key_serializes_like_owned_key() {
+    use crate::index_log::DumpKeyState;
+    for key in ["", "plain", "quoted\"key", "é🦀"] {
+        let owned = DumpKeyState::KeyOnly(key.to_owned());
+        let shared = DumpKeyState::SharedKeyOnly(std::sync::Arc::from(key));
+        assert_eq!(serde_json::to_vec(&shared).unwrap(), serde_json::to_vec(&owned).unwrap());
+        assert_eq!(crate::serde_pb::to_vec(&shared).unwrap(), crate::serde_pb::to_vec(&owned).unwrap());
+        assert_eq!(shared.to_blob().unwrap(), owned.to_blob().unwrap());
     }
 }
