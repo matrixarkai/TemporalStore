@@ -10,6 +10,8 @@ work=$(mktemp -d)
 git fetch origin refs/pull/4989/head
 git show 47a3b9bee19ccda86830b48e50602cbcf4739e78:scripts/window_cpp_oracle.py > "$work/oracle.py"
 (cd "$work" && python3 oracle.py "$CPP_ARCHIVE" --sets 4 --varied)
+protoc --experimental_allow_proto3_optional -Iproto --python_out="$work" proto/temporalstore/v1/temporalstore.proto
+export PYTHONPATH="$work:$PWD/scripts/raft_parity"
 TS_RAFT_ELECTION_TICK_MS=50 TS_RAFT_HEARTBEAT_INTERVAL_MS=75 TS_PROXY_IO_TIMEOUT_MS=1500 \
 python3 tools/test_rebalance_failover.py "$BIN/matrixark_rust_datanode" \
   --metaserver "$BIN/matrixark_rust_metaserver" \
@@ -18,6 +20,8 @@ python3 tools/test_rebalance_failover.py "$BIN/matrixark_rust_datanode" \
   --aggregate-oracle "$work/oracle-003.tsv" \
   --aggregate-sha256 0b1442e2e42676f4b066e2d5e627d8f421db3d086f72a8882d3a107628606129
 ```
+
+Install the Python protobuf runtime and protoc first. The harness inspects the stopped leader’s Raft WAL before restart. It verifies frame checksums, sequence continuity, the installed snapshot index and its external image file. A successful trigger alone is insufficient.
 
 The default sweep checks four writes per case and four interval queries per case at each of three stages. The first two query sweeps go through both proxies before and after leader loss. The third goes directly to the returning voter. A 256-case smoke run is available with `--aggregate-cases 256`.
 

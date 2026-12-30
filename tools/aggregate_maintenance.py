@@ -3,6 +3,7 @@
 import hashlib
 import itertools
 import json
+import struct
 import threading
 import time
 from concurrent import futures
@@ -209,8 +210,62 @@ class Sweep:
         )
 
         self.summary = summary
+        self.primary = primary
+        self.minimum_index = max(
+            report["applied_index"], report["last_snapshot_index"] + 1
+        )
+
+    def inspect_stopped_leader(self, root, leader):
+        # The trigger can return successfully even if every installation target
+        # advanced during the build. Require the WAL itself to prove installation.
+        from audit_aggregate_wal import WalEnvelope, crc32c
+
+        assert leader == self.primary
+        folder = (
+            root
+            / str(leader)
+            / "raft"
+            / f"shard-{self.shard}"
+            / f"node-{leader}.segments"
+        )
+        previous = None
+        marker = 0
+        for path in sorted(folder.glob("*.wal")):
+            with path.open("rb") as stream:
+                while header := stream.read(8):
+                    size, checksum = struct.unpack("<II", header)
+                    assert 0 < size <= 64 * 1024 * 1024
+                    data = stream.read(size)
+                    assert len(data) == size and crc32c(data) == checksum, path
+                    frame = WalEnvelope.FromString(data)
+                    assert previous is None or frame.sequence == previous + 1
+                    previous = frame.sequence
+                    record = frame.record
+                    assert record.membership.shard_id == self.shard
+                    if not frame.HasField("delta"):
+                        marker = 0
+                    if record.HasField("installed_snapshot"):
+                        snap = record.installed_snapshot
+                        assert (
+                            snap.shard_id == self.shard
+                            and snap.state_image_externalized
+                        )
+                        marker = snap.last_included_index
+                        assert marker <= record.hard_state.commit_index
+        self.marker = marker
+        self.image_present = (
+            marker > 0 and (folder / f"image-{marker:020}.bin").stat().st_size > 0
+        )
+        print(
+            "stopped leader snapshot", marker, "minimum", self.minimum_index, flush=True
+        )
 
     def check_progress(self):
+        assert self.marker >= self.minimum_index and self.image_present, (
+            "missing snapshot on stopped leader",
+            self.marker,
+            self.minimum_index,
+        )
         # Preserve the failure, but collect all three durability sweeps first.
         assert all(flow["gap_ms"] < 1000 for flow in self.summary.values()), (
             self.summary

@@ -644,6 +644,7 @@ def main():
                         expected[i] = operation(i, True)
                     if sweep is not None:
                         sweep.verify("after-kill")
+                        sweep.inspect_stopped_leader(root, leader)
                     start(leader)
                     wait_for("rejoin", lambda: observe(new_voters, voters_only=True))
                     for i, want in expected.items():
