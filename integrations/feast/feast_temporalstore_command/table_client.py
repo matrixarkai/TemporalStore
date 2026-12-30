@@ -546,6 +546,10 @@ class TableFeastClient(TemporalStoreClient):
             is TableFeastClient.batch_hash_multi_get_async
         )
 
+    def _iter_online_projection_batches_async(self, keys, fields):
+        read = self._read_online_projection_async if self.max_async_read_batches > 1 else None
+        return self.iter_projection_batches_async(keys, fields, _read_group=read)
+
     async def iter_projection_batches_async(self, keys, fields, *, _read_group=None):
         read = _read_group or self._read_projection_async
         groups = self._projection_groups(keys, fields, self.max_async_read_batch_commands)
@@ -1219,8 +1223,8 @@ class _DirectHttpCommands(TemporalStoreClient):
         body = _http_hash_write_body(
             pb.HashBatchTimestampRequest, [command.row for command in commands],
             shard_id=self.shard_id, fields=first.fields, timestamp_field=first.timestamp_field,
-            ttl_ms=first.ttl_ms, rows=[command.row for command in commands],
-        ).SerializeToString()
+            ttl_ms=first.ttl_ms,
+        )
         return self._send_timestamp_body(body, count, interleaved=interleaved)
 
     def _send_timestamp_body(self, body, count, *, interleaved):
@@ -1343,7 +1347,7 @@ class DirectHttpFeastClient(TableFeastClient):
             yield from self._iter_projection(group, borrow_large=True)
 
     def _iter_online_projection_batches_async(self, keys, fields):
-        return self.iter_projection_batches_async(keys, fields, _read_group=self._read_online_projection_async)
+        return self.iter_projection_batches_async(keys, fields)
 
     async def _read_projection_async(self, group, decode=None, *, borrow_large=False):
         raw = (await self._table.read_projection_wire_async(group, use_body_buffer=True)

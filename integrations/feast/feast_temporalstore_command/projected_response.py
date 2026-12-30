@@ -298,21 +298,28 @@ def _projected_response_builder(
                     # A cached timestamp must not pin its full response batch.
                     stamp = bytes(stamp)
                 if stamp != previous_stamp:
-                    timestamp = Timestamp.FromString(stamp)
-                    seconds, nanos = timestamp.seconds, timestamp.nanos
-                    if not (_TIMESTAMP_MIN_SECONDS <= seconds <= _TIMESTAMP_MAX_SECONDS
-                            and 0 <= nanos < 1_000_000_000):
-                        # Preserve protobuf's validation error on malformed data.
-                        timestamp.ToDatetime()
-                    timestamp.DiscardUnknownFields()
-                    remainder = nanos % 1000
-                    if remainder:
-                        timestamp.nanos = nanos - remainder
-                    previous_stamp, previous_timestamp = stamp, timestamp
-                    previous_status = (
-                        FieldStatus.OUTSIDE_MAX_AGE if cutoff is not None and timestamp.seconds < cutoff
-                        else present_status
-                    )
+                    cacheable = type(stamp) is bytes
+                    cached = timestamp_cache.get(stamp) if cacheable else None
+                    if cached is None:
+                        timestamp = Timestamp.FromString(stamp)
+                        seconds, nanos = timestamp.seconds, timestamp.nanos
+                        if not (_TIMESTAMP_MIN_SECONDS <= seconds <= _TIMESTAMP_MAX_SECONDS
+                                and 0 <= nanos < 1_000_000_000):
+                            # Preserve protobuf's validation error on malformed data.
+                            timestamp.ToDatetime()
+                        timestamp.DiscardUnknownFields()
+                        remainder = nanos % 1000
+                        if remainder:
+                            timestamp.nanos = nanos - remainder
+                        status = (
+                            FieldStatus.OUTSIDE_MAX_AGE if cutoff is not None and timestamp.seconds < cutoff
+                            else present_status
+                        )
+                        if cacheable and len(timestamp_cache) < 64:
+                            timestamp_cache[stamp] = (timestamp, status)
+                    else:
+                        timestamp, status = cached
+                    previous_stamp, previous_timestamp, previous_status = stamp, timestamp, status
                 else:
                     timestamp = previous_timestamp
                     status = previous_status
