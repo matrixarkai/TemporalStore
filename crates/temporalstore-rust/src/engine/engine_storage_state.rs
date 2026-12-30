@@ -6886,6 +6886,13 @@ fn names_the_only_slot(element_name: Option<&str>) -> bool {
 }
 
 impl ObjectBlockLookup {
+    pub(super) fn retain_captured_keys(&mut self, keys: &BTreeSet<ModelKey>) {
+        self.by_model.retain(|_, rows| {
+            rows.retain(|key, _| keys.contains(key));
+            !rows.is_empty()
+        });
+    }
+
     pub(super) fn capture_for_keys(&self, keys: &BTreeSet<ModelKey>) -> Self {
         let mut by_model = BTreeMap::new();
         for (kind, rows) in &self.by_model {
@@ -12371,6 +12378,16 @@ pub(super) enum SideTableData {
 }
 
 impl SideTableData {
+    pub(super) fn retain_captured_keys(&mut self, keys: &BTreeSet<ModelKey>) {
+        match self {
+            Self::Addresses(rows) => rows.retain(|key, _| keys.contains(key)),
+            Self::Counters(rows) => rows.retain(|key, _| keys.contains(key)),
+            Self::U64s(rows) => rows.retain(|key, _| keys.contains(key)),
+            Self::Rings(rows) => rows.retain(|key, _| keys.contains(key)),
+            Self::Tails(rows) => rows.retain(|key, _| keys.contains(key)),
+        }
+    }
+
     /// Capture exact stored keys; composite-key expansion belongs to the caller.
     pub(super) fn capture_for_keys(&self, keys: &BTreeSet<ModelKey>) -> Self {
         macro_rules! capture {

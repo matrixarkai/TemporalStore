@@ -103,14 +103,15 @@ impl SelectedWalRows {
             }
             !table.is_empty()
         });
-        index.object_block_lookup = index.object_block_lookup.capture_for_keys(&keys);
+        index.object_block_lookup.retain_captured_keys(&keys);
         self.rows.wal_resident_blocks.retain(|key, _| placements.contains(key));
-        self.rows.seen = named_rows(&self.rows.seen, &keys);
-        self.rows.buckets = named_rows(&self.rows.buckets, &keys);
-        self.rows.control_state_changes = named_rows(&self.rows.control_state_changes, &keys);
-        self.rows.control_state_selection = named_rows(&self.rows.control_state_selection, &keys);
-        self.rows.side_tables = self.rows.side_tables.iter()
-            .map(|(kind, table)| (*kind, table.capture_for_keys(&keys))).collect();
+        self.rows.seen.retain(|key, _| keys.contains(key));
+        self.rows.buckets.retain(|key, _| keys.contains(key));
+        self.rows.control_state_changes.retain(|key, _| keys.contains(key));
+        self.rows.control_state_selection.retain(|key, _| keys.contains(key));
+        for table in self.rows.side_tables.values_mut() {
+            table.retain_captured_keys(&keys);
+        }
         Ok(())
     }
 
