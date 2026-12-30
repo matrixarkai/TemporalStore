@@ -27,9 +27,15 @@ import http.client
 import json
 from itertools import chain
 import threading
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple, Union
 
 from . import _wire
+
+
+class _SizedHttpBody(Protocol):
+    def __len__(self) -> int: ...
+    def __iter__(self) -> Iterator[bytes]: ...
+
 
 _PROTOBUF = "application/x-protobuf"
 _HASH_GET_ROUTE = "/batch_hash_multi_get_protobuf"
