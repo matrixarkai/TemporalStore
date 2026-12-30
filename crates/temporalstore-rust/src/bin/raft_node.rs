@@ -627,9 +627,32 @@ fn runtime_options_from_env() -> ProductionRaftRuntimeOptions {
         wal_dir,
         config: {
             let mut config = RaftConfig::default();
+            config.max_memory_replicate_log_bytes = env_u64(
+                "TS_RAFT_MAX_MEMORY_REPLICATE_LOG_BYTES",
+                config.max_memory_replicate_log_bytes,
+            );
+            config.max_apply_batch_bytes = env_u64(
+                "TS_RAFT_MAX_APPLY_BATCH_BYTES",
+                config.max_apply_batch_bytes,
+            );
+            config.max_inflights_replicate = env_u64(
+                "TS_RAFT_MAX_INFLIGHTS_REPLICATE",
+                config.max_inflights_replicate,
+            );
             config.max_inflights_apply_task = env_u64(
                 "TS_RAFT_MAX_INFLIGHTS_APPLY_TASK",
                 config.max_inflights_apply_task,
+            );
+            // Admission also uses the replication budget as a single-command
+            // limit. Never admit a command larger than an entire apply batch.
+            assert!(
+                config.max_memory_replicate_log_bytes > 0
+                    && config.max_memory_replicate_log_bytes <= config.max_apply_batch_bytes,
+                "Raft requires 0 < TS_RAFT_MAX_MEMORY_REPLICATE_LOG_BYTES <= TS_RAFT_MAX_APPLY_BATCH_BYTES"
+            );
+            assert!(
+                config.max_inflights_replicate > 0 && config.max_inflights_apply_task > 0,
+                "Raft replication and apply limits must be positive"
             );
             config
         },
