@@ -13,16 +13,34 @@ struct CrashHarnessSummary {
     recovery: StorageRecoveryReport,
 }
 
+fn assert_index_only(dir: &std::path::Path) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        assert!(
+            !name.contains("manifest")
+                && !name.starts_with("slab-index-")
+                && name != ".block_segment_identity_v2",
+            "unexpected metadata file {path:?}"
+        );
+        if entry.file_type().unwrap().is_dir() {
+            assert_index_only(&path);
+        }
+    }
+}
+
 #[test]
 fn storage_crash_harness_recovers_after_abrupt_process_abort() {
     // Asserts an artefact of the two-copy placement (a block segment on disk, a per-write index-log
     // delta, an advancing index-log sequence). The single-copy placement has none of them by design,
     // and has its own crash tests in `engine/tests/sync_value_once.rs`.
-    std::env::set_var("TS_SYNC_VALUE_ONCE", "0");
     let bin = env!("CARGO_BIN_EXE_storage_crash_harness");
     let dir = tempfile::tempdir().unwrap();
 
     let aborted = Command::new(bin)
+        .env("TS_SYNC_VALUE_ONCE", "0")
         .args([
             "--root",
             dir.path().to_str().unwrap(),
@@ -35,8 +53,16 @@ fn storage_crash_harness_recovers_after_abrupt_process_abort() {
         !aborted.status.success(),
         "write-abort should terminate the process abruptly"
     );
+    #[cfg(unix)]
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&aborted.status),
+        Some(6),
+        "{aborted:?}"
+    );
+    assert_index_only(dir.path());
 
     let recovered = Command::new(bin)
+        .env("TS_SYNC_VALUE_ONCE", "0")
         .args(["--root", dir.path().to_str().unwrap(), "--mode", "recover"])
         .output()
         .expect("recover harness should run");
@@ -47,19 +73,27 @@ fn storage_crash_harness_recovers_after_abrupt_process_abort() {
         String::from_utf8_lossy(&recovered.stderr)
     );
 
+    assert_index_only(dir.path());
     let summary: CrashHarnessSummary =
         serde_json::from_slice(&recovered.stdout).expect("recover output should be JSON");
     assert_eq!(summary.before_value.as_deref(), Some("before-value"));
     assert_eq!(summary.after_value.as_deref(), Some("after-value"));
     assert_eq!(summary.recovery.wal_records, 2);
-    assert_eq!(summary.recovery.index_log_records, 2);
-    assert_eq!(summary.recovery.active_block_slab_ids, vec![0, 1]);
-    assert_eq!(summary.recovery.live_block_slab_ids, vec![0, 1]);
+    // Both data deltas and slab metadata are recorded in the shared index log.
+    assert!(summary.recovery.index_log_records > summary.recovery.wal_records);
+    assert_eq!(summary.recovery.live_block_slab_ids.len(), 2);
+    for id in &summary.recovery.live_block_slab_ids {
+        assert!(summary.recovery.active_block_slab_ids.contains(id));
+    }
     assert_eq!(summary.recovery.total_block_refs, 2);
     assert_eq!(summary.recovery.readable_block_refs, 2);
     assert!(summary.recovery.all_live_blocks_readable);
-    assert_eq!(summary.recovery.slab_descriptors.len(), 2);
-    assert_eq!(summary.recovery.block_slab_reports.len(), 2);
+    for id in &summary.recovery.live_block_slab_ids {
+        assert!(summary.recovery.slab_descriptors.iter().any(|s| s.block_slab_id == *id));
+        assert!(summary.recovery.block_slab_reports.iter().any(|s| {
+            s.block_slab_id == *id && s.owner_shard_id == Some(1)
+        }));
+    }
     assert!(summary
         .recovery
         .block_slab_reports
@@ -72,11 +106,11 @@ fn storage_crash_harness_reports_corrupt_block_after_process_abort() {
     // Asserts an artefact of the two-copy placement (a block segment on disk, a per-write index-log
     // delta, an advancing index-log sequence). The single-copy placement has none of them by design,
     // and has its own crash tests in `engine/tests/sync_value_once.rs`.
-    std::env::set_var("TS_SYNC_VALUE_ONCE", "0");
     let bin = env!("CARGO_BIN_EXE_storage_crash_harness");
     let dir = tempfile::tempdir().unwrap();
 
     let aborted = Command::new(bin)
+        .env("TS_SYNC_VALUE_ONCE", "0")
         .args([
             "--root",
             dir.path().to_str().unwrap(),
@@ -89,8 +123,16 @@ fn storage_crash_harness_reports_corrupt_block_after_process_abort() {
         !aborted.status.success(),
         "write-abort should terminate the process abruptly"
     );
+    #[cfg(unix)]
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&aborted.status),
+        Some(6),
+        "{aborted:?}"
+    );
+    assert_index_only(dir.path());
 
     let corrupted = Command::new(bin)
+        .env("TS_SYNC_VALUE_ONCE", "0")
         .args([
             "--root",
             dir.path().to_str().unwrap(),
@@ -107,6 +149,7 @@ fn storage_crash_harness_reports_corrupt_block_after_process_abort() {
     );
 
     let recovered = Command::new(bin)
+        .env("TS_SYNC_VALUE_ONCE", "0")
         .args(["--root", dir.path().to_str().unwrap(), "--mode", "recover"])
         .output()
         .expect("recover harness should run");
@@ -117,6 +160,7 @@ fn storage_crash_harness_reports_corrupt_block_after_process_abort() {
         String::from_utf8_lossy(&recovered.stderr)
     );
 
+    assert_index_only(dir.path());
     let summary: CrashHarnessSummary =
         serde_json::from_slice(&recovered.stdout).expect("recover output should be JSON");
     // WHAT THIS TEST IS FOR, which is what its name says: the corrupt block is REPORTED. That is
@@ -151,11 +195,20 @@ fn storage_crash_harness_reports_corrupt_block_after_process_abort() {
     );
     assert_eq!(summary.after_value.as_deref(), Some("after-value"));
     assert_eq!(summary.recovery.total_block_refs, 2);
+    assert_eq!(summary.recovery.live_block_slab_ids.len(), 2);
     assert_eq!(summary.recovery.readable_block_refs, 1);
     assert!(!summary.recovery.all_live_blocks_readable);
     assert_eq!(summary.recovery.unreadable_block_refs.len(), 1);
-    assert_eq!(summary.recovery.unreadable_block_refs[0].block_slab_id, 0);
-    assert_eq!(summary.recovery.block_slab_reports.len(), 2);
+    assert_eq!(
+        summary.recovery.unreadable_block_refs[0].block_slab_id,
+        summary.recovery.live_block_slab_ids[0]
+    );
+    for id in &summary.recovery.live_block_slab_ids {
+        assert!(summary.recovery.slab_descriptors.iter().any(|s| s.block_slab_id == *id));
+        assert!(summary.recovery.block_slab_reports.iter().any(|s| {
+            s.block_slab_id == *id && s.owner_shard_id == Some(1)
+        }));
+    }
     assert!(summary
         .recovery
         .block_slab_reports

@@ -45,7 +45,7 @@ fn write_then_abort(root: PathBuf) -> ! {
     let engine = open_engine(&root);
     engine.load_shard(1);
     write_string(&engine, "before", "before-value");
-    engine.block_store().roll_slab().expect("segment roll");
+    engine.block_store().roll_slab_for_shard(1).expect("segment roll");
     write_string(&engine, "after", "after-value");
 
     // Simulate abrupt process loss after durable appends and index/log syncs.
@@ -72,7 +72,7 @@ fn corrupt_first_block_slab(root: PathBuf) {
     // first block slab" the harness means, whatever id slabs start counting from. A literal
     // "...0000.seg" assumed slab 0 was always the first one, and silently stopped finding
     // anything the day slab ids started at 1 instead.
-    let blocks_dir = root.join("blocks");
+    let blocks_dir = root.join("blocks").join("shard-00000000000000000001");
     let slab_path = fs::read_dir(&blocks_dir)
         .expect("blocks directory should exist before corruption")
         .filter_map(|entry| entry.ok())
@@ -82,6 +82,7 @@ fn corrupt_first_block_slab(root: PathBuf) {
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| name.starts_with("block_segment_") && name.ends_with(".seg"))
         })
+        .filter(|path| path.is_file() && path.metadata().unwrap().len() > 0)
         .min()
         .expect("at least one block segment should exist before corruption");
     let mut file = fs::OpenOptions::new()

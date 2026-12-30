@@ -1590,7 +1590,8 @@ impl BlockStore {
         Ok(())
     }
 
-    pub(crate) fn roll_slab_for_shard(
+    /// Seal the current slab for this shard and open its next slab.
+    pub fn roll_slab_for_shard(
         &self,
         shard_id: u64,
     ) -> Result<BlockStoreRollReport, BlockStoreError> {
