@@ -185,8 +185,8 @@ fn log_store(root: &Path) -> temporalstore_rust::LocalWriteAheadLogStore {
 /// A SET of ids rather than a count to subtract. A count difference also moves when the setup
 /// window appends nothing and the measured one appends twice, and a number two different stories
 /// produce is not evidence.
-fn log_ids(root: &Path) -> HashSet<u64> {
-    log_store(root)
+fn log_ids(wal: &temporalstore_rust::LocalWriteAheadLogStore) -> HashSet<u64> {
+    wal
         .scan(1, 0, u64::MAX, u64::MAX)
         .expect("scan the log")
         .into_iter()
@@ -195,7 +195,7 @@ fn log_ids(root: &Path) -> HashSet<u64> {
 }
 
 #[test]
-fn async_conditional_strings_recover_from_one_copy_in_the_wal() {
+fn async_conditional_strings_recover_from_the_wal() {
     use temporalstore_rust::{types::StringSetCondition, CommandResponse};
 
     let dir = tempfile::tempdir().unwrap();
@@ -223,7 +223,7 @@ fn async_conditional_strings_recover_from_one_copy_in_the_wal() {
 
     // The independent scanner must see the buffered setup before measuring the batch.
     engine.write_ahead_log_store().flush(1).unwrap();
-    let before = log_ids(root);
+    let before = log_ids(&log_store(root));
     let keys = ["existing", "new"];
     let value = vec![42; 1024 * 1024];
     let response = engine.batch_execute(BatchExecuteRequest {
@@ -243,9 +243,14 @@ fn async_conditional_strings_recover_from_one_copy_in_the_wal() {
     });
     assert!(response.status.ok, "{response:?}");
     engine.write_ahead_log_store().flush(1).unwrap();
-    let carried = carried_since(root, &before);
-    assert_eq!(carried.records, 1);
-    assert_eq!(carried.records_with_an_operation, 0);
+    let carried = carried_since(&log_store(root), &before);
+    if temporalstore_rust::wal::wal_data_only_enabled() {
+        assert_eq!(carried.records, 1);
+        assert_eq!(carried.records_with_an_operation, 0);
+    } else {
+        assert_eq!(carried.records, keys.len());
+        assert_eq!(carried.records_with_an_operation, keys.len());
+    }
     assert_eq!(carried.blocks_in_the_record, keys.len());
     assert_eq!(carried.results_with_no_way_back, 0);
     drop(engine);
@@ -281,8 +286,8 @@ fn async_conditional_strings_recover_from_one_copy_in_the_wal() {
 }
 
 /// What the records appended since `before` carry.
-fn carried_since(root: &Path, before: &HashSet<u64>) -> Carried {
-    let records = log_store(root)
+fn carried_since(wal: &temporalstore_rust::LocalWriteAheadLogStore, before: &HashSet<u64>) -> Carried {
+    let records = wal
         .scan(1, 0, u64::MAX, u64::MAX)
         .expect("scan the log");
     let mut counts = Carried::default();
@@ -378,7 +383,7 @@ fn measure(shape: Shape) -> Carried {
 
     // The independent disk scanner cannot see the engine's buffered WAL records.
     engine.write_ahead_log_store().flush(1).unwrap();
-    let before = log_ids(root);
+    let before = log_ids(&log_store(root));
 
     let commands = if shape.upsert {
         // A key range the setup did not touch, so these are fresh writes rather than overwrites.
@@ -410,7 +415,7 @@ fn measure(shape: Shape) -> Carried {
         }
     }
     engine.write_ahead_log_store().flush(1).unwrap();
-    carried_since(root, &before)
+    carried_since(&log_store(root), &before)
 }
 
 /// Walk every cell and PRINT the table.

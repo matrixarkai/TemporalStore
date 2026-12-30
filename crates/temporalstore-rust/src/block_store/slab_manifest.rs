@@ -37,11 +37,11 @@ mod rebuild_record_tests {
             std::fs::write(delayed_destroy_path(root.path(), overlap.block_slab_id()),
                 b"older quarantined physical bytes").unwrap();
             let reports = delayed_destroy_slab_reports_at(root.path()).unwrap();
+            slab_index::legacy(root.path());
             if corrupt {
                 std::fs::write(slab_manifest_path(root.path()), b"invalid manifest frame").unwrap();
                 assert!(load_slab_manifest_at(root.path(), &mut tally).is_err());
             } else {
-                std::fs::remove_file(slab_manifest_path(root.path())).unwrap();
                 assert!(!slab_manifest_path(root.path()).exists());
             }
             let rebuilt = rebuild_slab_manifest_at(root.path(), &mut tally).unwrap();
@@ -73,19 +73,7 @@ mod rebuild_record_tests {
     }
 }
 
-/// Every `write(2)` the manifest file is handed, counted for the life of the process.
-///
-/// COUNTED RATHER THAN TIMED, for the reason `directory_fsyncs` is: how many syscalls one persist
-/// costs is the shape itself, and it reads the same number on a loaded box as on an idle one.
-///
-/// THE COUNTER SITS ON THE FILE, UNDER THE ONE `write_all`. The manifest used to be a JSON
-/// document that `serde_json` hands to its writer in fragments -- a key, a colon, a number, a
-/// comma -- and against a bare `File` that was one syscall per fragment: measured at 8,000 slabs,
-/// two persists of a 2,813,816-byte manifest cost 1,600,144 `write` calls and 97.8% of the
-/// process's syscall time, which is why a buffer and this counter went in. The manifest is one
-/// encoded frame now and goes out in a single `write_all`, so the count is one per persist. The
-/// counter stays on the file rather than above anything, so a regression back to a writer that
-/// emits the document in pieces would still read as what it is.
+/// Index record writes. Keep the historical metric name for existing consumers.
 static MANIFEST_FILE_WRITES: AtomicU64 = AtomicU64::new(0);
 
 /// `write(2)` calls the manifest file has taken so far.
@@ -96,24 +84,18 @@ pub(crate) fn manifest_file_writes() -> u64 {
     MANIFEST_FILE_WRITES.load(Ordering::Relaxed)
 }
 
-/// A writer that counts the syscalls it actually issues.
-pub(super) struct CountedFileWrites<W: Write>(pub(super) W);
-
-impl<W: Write> Write for CountedFileWrites<W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        MANIFEST_FILE_WRITES.fetch_add(1, Ordering::Relaxed);
-        self.0.write(buf)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.0.flush()
-    }
+pub(super) fn note_index_write() {
+    MANIFEST_FILE_WRITES.fetch_add(1, Ordering::Relaxed);
 }
 
+#[cfg(test)]
 pub(super) fn load_slab_manifest_at(
     root: &Path,
     tally: &mut BlockStoreReadTally,
 ) -> Result<SlabCatalog, BlockStoreError> {
+    if let Some(index) = slab_index::current(root)? {
+        return Ok(index.rows.into_iter().collect());
+    }
     let path = slab_manifest_path(root);
     if !crate::served_storage::try_exists(&path)? {
         return Ok(SlabCatalog::new());
@@ -597,78 +579,6 @@ pub(super) fn apply_slab_inspection(slab: &mut BlockStoreSlabDescriptor, file: &
     slab.first_error_offset = file.report.first_error_offset;
     slab.first_error = file.report.first_error.clone();
     slab.verified_source_mtime_unix_ms = file.updated_unix_ms;
-}
-
-/// Write the whole slab manifest out, and COUNT that it happened.
-///
-/// THE COUNTER IS A PARAMETER, NOT THE CALLER'S RESPONSIBILITY. `slab_manifest_writes` used to be
-/// bumped by hand at the call sites, and exactly ONE of the twelve did it -- the periodic write in
-/// `install_slab`. Every other route here, the slab roll included, wrote a whole manifest the
-/// counter never saw, so a rolling round reported zero manifest writes while its roll barriers
-/// fired. Taking `stats` makes counting a condition of calling at all, the way
-/// `manifest_file_writes` counts inside the writer it wraps: a new call site cannot compile
-/// without handing over somewhere to count.
-pub(super) fn persist_slab_manifest(
-    root: &Path,
-    slabs: &SlabCatalog,
-    stats: &mut BlockStoreStats,
-) -> Result<(), BlockStoreError> {
-    if crate::served_storage::try_exists(durable_namespace::marker(root))? {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "identity manifest cannot be replaced by a descriptor-only cache").into());
-    }
-    // Only the rows no shard owns: an owned row's durable home is its shard's meta.
-    let unowned = slabs.values().filter(|slab| slab.owner_shard_id.is_none());
-    let bytes = super::slab_manifest_wire::encode_slab_record_manifest(1, unowned);
-    persist_slab_manifest_bytes(root, bytes, stats, false)
-}
-
-/// Writes the store's manifest with its identity catalog. It lists only the rows no shard owns:
-/// an owned row's durable home is its shard's meta, which the shard adopts at load.
-pub(super) fn persist_slab_manifest_with_identity(
-    root: &Path, slabs: &BTreeMap<u64, BlockStoreSlabDescriptor>,
-    namespace: &durable_namespace::Catalog, stats: &mut BlockStoreStats,
-) -> Result<(), BlockStoreError> {
-    let unowned = slabs.values().filter(|row| row.owner_shard_id.is_none());
-    let bytes = super::slab_manifest_wire::encode_slab_manifest_with_identity(unowned, namespace)?;
-    persist_slab_manifest_bytes(root, bytes, stats, true)
-}
-
-fn persist_slab_manifest_bytes(root: &Path, bytes: Vec<u8>, stats: &mut BlockStoreStats, identity: bool) -> Result<(), BlockStoreError> {
-    crate::served_storage::create_dir_all(root)?;
-    let path = slab_manifest_path(root);
-    let temp_path = path.with_extension(format!(
-        "tmp.{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or_default()
-    ));
-    // ENCODED STRAIGHT FROM THE DESCRIPTORS, in one buffer, and written once. The document is a
-    // single checksummed frame, so its length and crc have to be known before the first byte goes
-    // out; holding the encoded bytes is what that costs, and cloning every descriptor into a
-    // `BlockStoreSlabManifest` first would hold them all a second time.
-    #[cfg(test)]
-    if identity { durable_namespace::note_publication(); }
-    {
-        let mut temp = CountedFileWrites(crate::served_storage::create(&temp_path)?);
-        temp.write_all(&bytes)?;
-        temp.flush()?;
-        // `sync_all` on the `File` itself. Nothing is buffered above it, so what is made durable
-        // is exactly the frame that was encoded.
-        #[cfg(test)]
-        catalog_publication::publication_error("temp_sync")?;
-        #[cfg(test)]
-        if identity { durable_namespace::note_metadata_sync(); }
-        temp.0.sync_all()?;
-    }
-    crate::served_storage::rename(&temp_path, &path)?;
-    #[cfg(test)]
-    catalog_publication::publication_error("directory_sync")?;
-    if identity { durable_namespace::sync_dir(root)?; } else { sync_parent_dir(&path)?; }
-    // Counted where the manifest LANDS. Any `?` above means the document never replaced the live
-    // one, and a count taken on entry would report a write that did not happen.
-    stats.slab_manifest_writes = stats.slab_manifest_writes.saturating_add(1);
-    Ok(())
 }
 
 /// Slab descriptors walked by `summarize_slabs`, counted for the life of the process.

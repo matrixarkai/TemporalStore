@@ -4998,15 +4998,24 @@ impl BlockGcStage<'_> {
             } else {
                 frontier
             };
-            cursor.sealed_pieces = match frontier {
-                Some(frontier) => engine
-                    .write_ahead_log_store()
-                    .sealed_wal_pieces(shard)
-                    .into_iter()
-                    .filter(|piece| piece.last_sequence <= frontier)
-                    .collect(),
-                None => Vec::new(),
-            };
+            // The durable trim frontier can be pinned by the very value this stage
+            // must relocate. Also consider the sealed piece containing that oldest value
+            // after a completing dump has covered the piece's claims. Relocation does
+            // not delete the piece or change the durable trim frontier.
+            let bootstrap = log_front.1.zip(engine.recorded_dump_frontier(shard));
+            cursor.sealed_pieces = engine
+                .write_ahead_log_store()
+                .sealed_wal_pieces(shard)
+                .into_iter()
+                .filter(|piece| {
+                    frontier.is_some_and(|limit| piece.last_sequence <= limit)
+                        || bootstrap.is_some_and(|(oldest, claims)| {
+                            piece.first_sequence <= oldest
+                                && oldest <= piece.last_sequence
+                                && piece.last_sequence <= claims
+                        })
+                })
+                .collect();
         }
         // THE FRONT IS RECORDED ONLY WHEN THE ROUND'S TRIM WAS FREE TO RUN. A round that ran while a
         // retention input held the log, or whose trim the plan refused, trimmed nothing it could

@@ -465,6 +465,7 @@ pub(crate) const INDEX_LOG_SHAPE_BUCKET_DUMP: u8 = 3;
 /// The record behind [`INDEX_LOG_SHAPE_BUCKET_DUMP`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct BucketDumpRecord<K = serde_json::Value> {
+    pub durable_slab_cut: Option<DurableSlabCut>,
     pub shard_id: ShardId,
     pub sequence: u64,
     pub routing_bucket: u32,
@@ -475,14 +476,23 @@ pub struct BucketDumpRecord<K = serde_json::Value> {
     pub key_states: Vec<K>,
 }
 
+/// A slab boundary covered by the data sync preceding an index record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DurableSlabCut {
+    pub slab_id: u64,
+    pub offset: u64,
+}
+
 /// What a dump hands [`LocalIndexLogStore::append_bucket_dumps`] for one bucket.
 #[derive(Debug, Clone)]
-pub struct BucketDump {
+pub struct BucketDump<K = KeyState> {
     pub routing_bucket: u32,
     pub dumped_wal_sequence: u64,
     pub items: Vec<IndexItem>,
-    pub key_states: Vec<KeyState>,
+    pub key_states: Vec<K>,
 }
+
+pub(crate) type CapturedBucketDump = BucketDump<DumpKeyState>;
 
 /// What an anchor says: the index it identifies, by digest and length.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -546,19 +556,20 @@ impl<K: crate::engine::key_state_wire::KeyStateBlob> IndexEncode for BucketDumpR
     }
 }
 
-struct BorrowedBucketDump<'a> {
+struct BorrowedBucketDump<'a, K> {
+    durable_slab_cut: Option<DurableSlabCut>,
     shard_id: ShardId,
     sequence: u64,
-    dump: &'a BucketDump,
+    dump: &'a BucketDump<K>,
 }
 
-impl IndexEncode for BorrowedBucketDump<'_> {
+impl<K: crate::engine::key_state_wire::KeyStateBlob> IndexEncode for BorrowedBucketDump<'_, K> {
     const SHAPE: u8 = INDEX_LOG_SHAPE_BUCKET_DUMP;
 
     fn encode_body(&self) -> Result<Vec<u8>, String> {
         crate::index_log_wire::encode_bucket_dump_fields(
             self.shard_id, self.sequence, self.dump.routing_bucket, self.dump.dumped_wal_sequence,
-            &self.dump.items, &self.dump.key_states,
+            &self.dump.items, &self.dump.key_states, self.durable_slab_cut,
         )
     }
 }
@@ -1286,6 +1297,8 @@ pub struct MetaItem {
     /// dumped state; ours also takes a record per write, and a still-dirty bucket's records must
     /// outlive the collection. 0 = no dump recorded.
     pub dumped_index_sequence: u64,
+    /// Physical slab bindings and pending namespace transitions for the shared store.
+    pub physical_namespace: Vec<u8>,
 }
 
 impl MetaItem {
@@ -1317,6 +1330,26 @@ pub enum KeyState {
         /// The series, ordered by the decimal spelling of the instant.
         features: Vec<(u64, crate::block_store::ElementEntry)>,
     },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum DumpKeyState {
+    KeyOnly(String),
+    Full(KeyState),
+}
+
+impl serde::Serialize for DumpKeyState {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        match self {
+            Self::Full(state) => state.serialize(serializer),
+            Self::KeyOnly(key) => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("key", key)?;
+                map.end()
+            }
+        }
+    }
 }
 
 impl From<serde_json::Value> for KeyState {
@@ -1987,6 +2020,8 @@ struct IndexStreams {
 
 #[derive(Debug)]
 struct IndexStreamHandle {
+    // Never reclaim the last durable physical namespace before its replacement.
+    physical_sequence: std::sync::atomic::AtomicU64,
     writer: Arc<Mutex<IndexLogInner>>,
     validation_in_flight: AtomicBool,
     counters: Arc<IndexStreamCounters>,
@@ -2601,10 +2636,10 @@ impl IndexLogInner {
     }
 
     fn roll_active_piece(
-        &mut self, path: &Path, length: u64, span: Option<IndexSegmentSpan>,
+        &mut self, path: &Path, length: u64, span: Option<IndexSegmentSpan>, roll_before_batch: bool,
     ) -> Result<Option<IndexSegmentSpan>, IndexLogError> {
         self.check_append_fence()?;
-        let result = roll_index_log_segment_at(&self.root, self.shard_id, path, length, span);
+        let result = roll_index_log_segment_at(&self.root, self.shard_id, path, length, span, roll_before_batch);
         if let Ok(Some(sealed)) = &result {
             self.note_validation_seal(path, length, *sealed);
         }
@@ -3075,6 +3110,7 @@ impl LocalIndexLogStore {
                 flight: Arc::new(std::sync::Condvar::new()),
             }));
             Arc::new(IndexStreamHandle {
+                physical_sequence: std::sync::atomic::AtomicU64::new(u64::MAX),
                 writer,
                 validation_in_flight: AtomicBool::new(false),
                 counters,
@@ -3177,6 +3213,95 @@ impl LocalIndexLogStore {
         slot.lock()
             .expect("bucket dump list poisoned")
             .retain(|(bucket, noted_sequence, _)| *bucket != routing_bucket || *noted_sequence > sequence);
+    }
+
+    pub(crate) fn has_root(&self, path: &Path) -> bool {
+        self.root.path == path
+    }
+
+    pub(crate) fn logged_shards(&self) -> Result<std::collections::BTreeSet<ShardId>, IndexLogError> {
+        Ok(storage::logged_shards(&self.root.path)?)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_path_for_test(&self, shard: ShardId) -> PathBuf {
+        index_log_path(&self.root.path, shard)
+    }
+
+    /// Snapshot staging can commit physical bindings before installing the
+    /// base. Require an uninterrupted history consisting solely of those
+    /// records. A prior shard catalog, replay frontier or model edit fences
+    /// the install, even when followed by a physical record.
+    pub(crate) fn only_physical_staging(&self, shard: ShardId, last: u64) -> Result<bool, IndexLogError> {
+        self.only_staged_slabs(shard, last, &std::collections::BTreeSet::new())
+    }
+
+    /// A checkpoint importer that checked the destination before staging can
+    /// also name the exact owned slab IDs it has just transferred.
+    pub(crate) fn only_staged_slabs(
+        &self, shard: ShardId, last: u64, staged: &std::collections::BTreeSet<u64>,
+    ) -> Result<bool, IndexLogError> {
+        let mut seen = 0u64;
+        let mut clean = true;
+        self.for_each_delta_record(shard, 0, |record| {
+            seen += 1;
+            clean &= record.sequence == seen
+                && record.shard_id == shard
+                && record.applied_wal_sequence.is_none()
+                && record.items.is_empty()
+                && record.key_states.is_empty()
+                && record.relocated_from.is_empty()
+                && record.relocated_elements.is_empty()
+                && record.upsert.legacy_upsert() == Some(false)
+                && record.meta.is_some_and(|meta| {
+                    let physical = !meta.physical_namespace.is_empty()
+                        && meta.slabs.is_empty() && meta.slab_version == 0;
+                    let transferred = !meta.slabs.is_empty() && meta.slabs.iter().all(|row|
+                        row.owner_shard_id == Some(shard) && staged.contains(&row.block_slab_id));
+                    (physical || transferred)
+                        && meta.start_wal_sequence == 0
+                        && meta.dumped_wal_sequence == 0
+                        && meta.dumped_index_sequence == 0
+                });
+        })?;
+        Ok(clean && seen == last && seen != 0)
+    }
+
+    /// Called before admitting writers. No separate physical journal or cursor.
+    pub(crate) fn physical_namespace(&self, shard: ShardId) -> Result<Option<Vec<u8>>, IndexLogError> {
+        let slot = self.meta_slot(shard);
+        let cached = slot.lock().expect("index meta lock poisoned");
+        // A metadata snapshot requires a complete prefix. Run the normal
+        // cold writer repair first, under its append lock. This trims only
+        // incomplete active tails and propagates committed frame damage.
+        let stream = self.stream(shard);
+        {
+            let mut inner = lock_stream_flushed(&stream);
+            inner.check_append_fence()?;
+            if !inner.last_sequence_by_shard.contains_key(&shard) {
+                let sequence = last_sequence_at(&inner.root, shard)?;
+                inner.last_sequence_by_shard.insert(shard, sequence);
+            }
+        }
+        let mut latest = None;
+        self.walk_delta_records(shard, 0, 0, IndexReadMode::MetadataSnapshot, |record| {
+            if let Some(meta) = record.meta {
+                if !meta.physical_namespace.is_empty() {
+                    latest = Some((record.sequence, meta.physical_namespace));
+                }
+            }
+        }, None)?;
+        drop(cached);
+        Ok(latest.map(|(seq, bytes)| {
+            self.handle(shard).physical_sequence.store(seq, AtomicOrdering::Release);
+            bytes
+        }))
+    }
+
+    pub(crate) fn set_physical_namespace(&self, shard: ShardId, bytes: Vec<u8>) -> Result<u64, IndexLogError> {
+        let (_, seq) = self.on_meta_update(shard, |meta| meta.physical_namespace = bytes)?;
+        if seq == 0 { return Err(IndexLogError::Encoding("physical metadata was not persisted".into())); }
+        Ok(seq)
     }
 
     /// The last meta record in the shard's log, whatever it carries.
@@ -3393,7 +3518,7 @@ impl LocalIndexLogStore {
         let (mut active, active_len) = active_index_log(&inner.root, shard_id);
         let cached_span = active_span_at(&inner, shard_id, &active, active_len);
         let sealed =
-            inner.roll_active_piece(&active, active_len, cached_span)?;
+            inner.roll_active_piece(&active, active_len, cached_span, false)?;
         let rolled = sealed.is_some();
         if let Some(span) = sealed {
             inner.note_sealed_piece(shard_id, span, active_len);
@@ -3460,6 +3585,12 @@ impl LocalIndexLogStore {
         shard_id: ShardId,
         dumps: Vec<BucketDump>,
     ) -> Result<Vec<u64>, IndexLogError> {
+        self.append_captured_bucket_dumps(shard_id, dumps)
+    }
+
+    pub(crate) fn append_captured_bucket_dumps<K: crate::engine::key_state_wire::KeyStateBlob>(
+        &self, shard_id: ShardId, dumps: Vec<BucketDump<K>>,
+    ) -> Result<Vec<u64>, IndexLogError> {
         if dumps.is_empty() || bulk_ingest_mode() || !indexlog_enabled() {
             return Ok(Vec::new());
         }
@@ -3485,6 +3616,12 @@ impl LocalIndexLogStore {
         dump: BucketDump,
         expected_latest: Option<u64>,
     ) -> Result<Option<u64>, IndexLogError> {
+        self.append_captured_bucket_dump_if_latest(shard_id, dump, expected_latest)
+    }
+
+    pub(crate) fn append_captured_bucket_dump_if_latest<K: crate::engine::key_state_wire::KeyStateBlob>(
+        &self, shard_id: ShardId, dump: BucketDump<K>, expected_latest: Option<u64>,
+    ) -> Result<Option<u64>, IndexLogError> {
         if bulk_ingest_mode() || !indexlog_enabled() {
             return Ok(None);
         }
@@ -3504,12 +3641,26 @@ impl LocalIndexLogStore {
         indexlog_enabled() && !bulk_ingest_mode() && !crate::served_storage::is_served(&self.root.path)
     }
 
+    #[cfg(test)]
     pub(crate) fn try_append_same_piece_dump_with_frontier(
         &self,
         shard_id: ShardId,
         dumps: &[BucketDump],
         wal: u64,
         index: u64,
+        durable_slab_cut: Option<DurableSlabCut>,
+        begin: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<Option<(u64, Option<CatalogIndexGc>)>, IndexLogError> {
+        self.try_append_captured_dump_with_frontier(shard_id, dumps, wal, index, durable_slab_cut, begin)
+    }
+
+    pub(crate) fn try_append_captured_dump_with_frontier<K: crate::engine::key_state_wire::KeyStateBlob>(
+        &self,
+        shard_id: ShardId,
+        dumps: &[BucketDump<K>],
+        wal: u64,
+        index: u64,
+        durable_slab_cut: Option<DurableSlabCut>,
         begin: impl FnOnce() -> std::io::Result<()>,
     ) -> Result<Option<(u64, Option<CatalogIndexGc>)>, IndexLogError> {
         if dumps.is_empty() || !self.supports_same_piece_dump() {
@@ -3541,11 +3692,10 @@ impl LocalIndexLogStore {
         let (active, active_len) = active_index_log(&inner.root, shard_id);
         let active_epoch = Arc::clone(&inner.active_piece_epoch);
         let threshold = index_log_segment_bytes(&inner.root);
-        // A full active piece can be sealed by the regular batch preparation.
-        // Only take this path when that piece already has a known complete span.
-        let seals_first = threshold != 0 && active_len >= threshold
+        // A batch may move to a fresh piece when the active piece has a known complete span.
+        let can_seal = threshold != 0 && active_len != 0
             && active_span_at(&inner, shard_id, &active, active_len).is_some();
-        let base_len = if seals_first { 0 } else { active_len };
+        let minimum_base_len = if can_seal { 0 } else { active_len };
         drop(inner);
         #[cfg(test)]
         if let Some((arrived, resume)) = BEFORE_PENDING_INDEX_ENCODE.with(|slot| slot.borrow_mut().take()) {
@@ -3568,7 +3718,7 @@ impl LocalIndexLogStore {
         let bucket_limit = if threshold == 0 {
             batch_bucket_limit
         } else {
-            threshold.saturating_sub(base_len).saturating_sub(1)
+            threshold.saturating_sub(minimum_base_len).saturating_sub(1)
                 .min(batch_bucket_limit as u64) as usize
         };
         if bucket_limit == 0 {
@@ -3581,7 +3731,7 @@ impl LocalIndexLogStore {
         let mut frames = Vec::with_capacity(dumps.len().min(32) + 1);
         for (offset, dump) in dumps.iter().enumerate() {
             let sequence = last + offset as u64 + 1;
-            let record = BorrowedBucketDump { shard_id, sequence, dump };
+            let record = BorrowedBucketDump { shard_id, sequence, dump, durable_slab_cut };
             encode_index_payload_into(&record, &mut payload)?;
             crate::log_framing::encode_record_into(&payload, &mut framed);
             if bytes.len().saturating_add(framed.len()) > bucket_limit {
@@ -3596,6 +3746,8 @@ impl LocalIndexLogStore {
             });
             bytes.extend_from_slice(&framed);
         }
+        let seals_first = can_seal && active_len.saturating_add(bytes.len() as u64) >= threshold;
+        let base_len = if seals_first { 0 } else { active_len };
         frames.push(FrameMeta {
             sequence: end,
             len: frontier_frame.len() as u64,
@@ -3626,7 +3778,7 @@ impl LocalIndexLogStore {
         }
         inner.check_append_fence()?;
         begin()?;
-        let target = prepare_batch_locked(&mut inner, shard_id)?;
+        let target = prepare_batch_locked_with_roll(&mut inner, shard_id, seals_first)?;
         debug_assert_eq!(target.base_len, base_len);
         let end_offset = target.base_len.saturating_add(bytes.len() as u64);
 
@@ -3666,12 +3818,12 @@ impl LocalIndexLogStore {
         drop(retired);
         Ok(Some((end, authority)))
     }
-    fn append_bucket_dumps_flushed(
+    fn append_bucket_dumps_flushed<K: crate::engine::key_state_wire::KeyStateBlob>(
         &self,
         shard_id: ShardId,
         stream: &Mutex<IndexLogInner>,
         mut inner: std::sync::MutexGuard<'_, IndexLogInner>,
-        dumps: Vec<BucketDump>,
+        dumps: Vec<BucketDump<K>>,
     ) -> Result<Vec<u64>, IndexLogError> {
         inner.ensure_root()?;
         let last_sequence = match inner.last_sequence_by_shard.get(&shard_id).copied() {
@@ -3700,6 +3852,7 @@ impl LocalIndexLogStore {
             let record_dumped_wal_sequence = dump.dumped_wal_sequence;
             let record_routing_bucket = dump.routing_bucket;
             let record = BucketDumpRecord {
+                durable_slab_cut: None,
                 shard_id,
                 sequence: next_sequence,
                 routing_bucket: dump.routing_bucket,
@@ -3861,9 +4014,16 @@ impl LocalIndexLogStore {
             // Explicit metadata appends share the same order as all other Meta
             // producers. A recovery projection must not overwrite a newer one.
             let upsert = upsert.into();
-            let proposed = meta.clone();
+            let mut meta = meta;
             let slot = meta.as_ref().map(|_| self.meta_slot(shard_id));
             let mut cached = slot.as_ref().map(|slot| slot.lock().expect("index meta lock poisoned"));
+            if let (Some(next), Some(guard)) = (&mut meta, &cached) {
+                next.physical_namespace = match guard.as_ref() {
+                    Some(previous) => previous.physical_namespace.clone(),
+                    None => self.latest_meta_in_log(shard_id, guard)?.unwrap_or_default().physical_namespace,
+                };
+            }
+            let proposed = meta.clone();
             let result = self.append_delta_inner(
                 shard_id,
                 items,
@@ -3903,6 +4063,7 @@ impl LocalIndexLogStore {
         let mut meta = meta;
         meta.dumped_wal_sequence = current.dumped_wal_sequence;
         meta.dumped_index_sequence = current.dumped_index_sequence;
+        meta.physical_namespace = current.physical_namespace;
         let anchor = meta.start_wal_sequence;
         let appended = meta.clone();
         let mut authority = None;
@@ -4003,7 +4164,9 @@ impl LocalIndexLogStore {
         expiry_wal: Option<&crate::wal::LocalWriteAheadLogStore>,
         catalog_gc: Option<(GcCaptureCut, &mut Option<CatalogIndexGc>)>,
     ) -> Result<u64, IndexLogError> {
-        if bulk_ingest_mode() || !indexlog_enabled() {
+        let physical = meta.as_ref().is_some_and(|m| !m.physical_namespace.is_empty());
+        // Even a bulk load must commit undo information before changing file names.
+        if !physical && (bulk_ingest_mode() || !indexlog_enabled()) {
             return Ok(0);
         }
         // NOT `lock_flushed`: this is the writer, and what is already queued stays queued.
@@ -4062,7 +4225,7 @@ impl LocalIndexLogStore {
         let (mut active, active_len) = active_index_log(&inner.root, shard_id);
         let cached_span = active_span_at(&inner, shard_id, &active, active_len);
         let sealed =
-            inner.roll_active_piece(&active, active_len, cached_span)?;
+            inner.roll_active_piece(&active, active_len, cached_span, false)?;
         let rolled = sealed.is_some();
         if let Some(span) = sealed {
             inner.note_sealed_piece(shard_id, span, active_len);
@@ -4179,6 +4342,9 @@ impl LocalIndexLogStore {
                 file.sync_data()?;
                 active.sync_directory()
             })?;
+            if physical {
+                self.handle(shard_id).physical_sequence.store(next_sequence, AtomicOrdering::Release);
+            }
             if let Some((_, output)) = catalog_gc {
                 *output = catalog_origin;
             }
@@ -5165,6 +5331,8 @@ impl LocalIndexLogStore {
         // rewritten. Whole covered sealed pieces are handled separately below.
         max_entries_per_round: usize,
     ) -> Result<IndexLogGcReport, IndexLogError> {
+        let retain_from_sequence = retain_from_sequence.min(
+            self.handle(shard_id).physical_sequence.load(AtomicOrdering::Acquire));
         #[cfg(test)]
         probe::SWEEP_ENTRIES_BUDGETED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // The append lock covers queue draining and active-file capture, then ledger/mark
@@ -6309,6 +6477,12 @@ struct BatchWriteFailure {
 /// First part of a batch write, under the stream lock: resolve the active piece and roll it once
 /// for the whole batch, as it was once per record.
 fn prepare_batch_locked(inner: &mut IndexLogInner, shard_id: ShardId) -> Result<BatchTarget, IndexLogError> {
+    prepare_batch_locked_with_roll(inner, shard_id, false)
+}
+
+fn prepare_batch_locked_with_roll(
+    inner: &mut IndexLogInner, shard_id: ShardId, roll_before_batch: bool,
+) -> Result<BatchTarget, IndexLogError> {
     #[cfg(test)]
     if FAIL_NEXT_FRAME_WRITE.with(|cell| cell.replace(false)) {
         return Err(IndexLogError::Io(std::io::Error::other(
@@ -6319,7 +6493,7 @@ fn prepare_batch_locked(inner: &mut IndexLogInner, shard_id: ShardId) -> Result<
     inner.ensure_root()?;
     let (mut active, active_len) = active_index_log(&inner.root, shard_id);
     let cached_span = active_span_at(inner, shard_id, &active, active_len);
-    let sealed = inner.roll_active_piece(&active, active_len, cached_span)?;
+    let sealed = inner.roll_active_piece(&active, active_len, cached_span, roll_before_batch)?;
     let rolled = sealed.is_some();
     if let Some(span) = sealed {
         // The seal is a piece the gate's ledger must hold, here as at the two single-record writers.
@@ -7102,7 +7276,7 @@ fn index_log_segment_span_of(path: &Path) -> Result<Option<IndexSegmentSpan>, In
 /// piece rather than growing the one just sealed.
 fn roll_index_log_segment_if_due(root: &Path, shard_id: ShardId) -> Result<bool, IndexLogError> {
     let (path, length) = active_index_log(root, shard_id);
-    roll_index_log_segment_at(root, shard_id, &path, length, None).map(|sealed| sealed.is_some())
+    roll_index_log_segment_at(root, shard_id, &path, length, None, false).map(|sealed| sealed.is_some())
 }
 
 /// The roll, given a piece the caller has ALREADY resolved and measured.
@@ -7118,12 +7292,13 @@ fn roll_index_log_segment_at(
     path: &Path,
     length: u64,
     cached_span: Option<IndexSegmentSpan>,
+    roll_before_batch: bool,
 ) -> Result<Option<IndexSegmentSpan>, IndexLogError> {
     let threshold = index_log_segment_bytes(root);
     if threshold == 0 {
         return Ok(None);
     }
-    if length < threshold {
+    if length < threshold && !roll_before_batch {
         return Ok(None);
     }
     let span = match cached_span {
@@ -7328,6 +7503,47 @@ mod served_from_matrixobject_tests;
 #[cfg(test)]
 mod tests {
     #[test]
+    fn same_segment_dump_recovers_the_cut_from_each_bucket() {
+        let _rolling = roll_at(256 * 1024);
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalIndexLogStore::new(dir.path());
+        store.set_dumped_frontier_for_gc(5, 10, 1).unwrap();
+        let dumps = [7, 8].map(|routing_bucket| BucketDump {
+            routing_bucket,
+            dumped_wal_sequence: 20,
+            items: vec![block_item(routing_bucket, "slab-cut", false)],
+            key_states: Vec::new(),
+        });
+        let cut = DurableSlabCut { slab_id: 42, offset: 4096 };
+        FAIL_INDEX_APPEND_BARRIER.with(|flag| flag.set(true));
+        let failed = store.try_append_same_piece_dump_with_frontier(
+            5, &dumps, 20, 1, Some(cut), || Ok(()),
+        );
+        assert!(failed.is_err(), "the injected sync failure must abort publication");
+        drop(store);
+
+        let store = LocalIndexLogStore::new(dir.path());
+        let mut recovered_failed_cut = false;
+        store.for_each_bucket_dump_record(5, |_| recovered_failed_cut = true).unwrap();
+        assert!(!recovered_failed_cut);
+        assert_eq!(store.dumped_wal_sequence(5).unwrap(), Some((10, 1)));
+
+        let (sequence, _) = store.try_append_same_piece_dump_with_frontier(
+            5, &dumps, 20, 1, Some(cut), || Ok(()),
+        ).unwrap().expect("small combined batch");
+        assert_eq!(sequence, 4);
+        drop(store);
+
+        let store = LocalIndexLogStore::new(dir.path());
+        let mut recovered = Vec::new();
+        store.for_each_bucket_dump_record(5, |record| {
+            recovered.push((record.routing_bucket, record.durable_slab_cut));
+        }).unwrap();
+        assert_eq!(recovered, [(7, Some(cut)), (8, Some(cut))]);
+        assert_eq!(store.dumped_wal_sequence(5).unwrap(), Some((20, 1)));
+    }
+
+    #[test]
     fn same_segment_frontier_sync_failure_preserves_previous_authority() {
         let _rolling = roll_at(256 * 1024);
         let dir = tempfile::tempdir().unwrap();
@@ -7341,7 +7557,7 @@ mod tests {
         }];
         FAIL_INDEX_APPEND_BARRIER.with(|flag| flag.set(true));
         let began = std::cell::Cell::new(false);
-        let failed = store.try_append_same_piece_dump_with_frontier(5, &dumps, 20, 2, || {
+        let failed = store.try_append_same_piece_dump_with_frontier(5, &dumps, 20, 2, None, || {
             began.set(true);
             Ok(())
         });
@@ -7358,7 +7574,7 @@ mod tests {
         assert!(seen.is_empty());
         drop(reopened);
 
-        let (sequence, authority) = store.try_append_same_piece_dump_with_frontier(5, &dumps, 20, 2, || Ok(()))
+        let (sequence, authority) = store.try_append_same_piece_dump_with_frontier(5, &dumps, 20, 2, None, || Ok(()))
             .unwrap().expect("retry fits the active piece");
         assert!(authority.is_some());
         assert_eq!(store.latest_noted_bucket_record(5, 7), Some(sequence - 1));
@@ -7378,7 +7594,7 @@ mod tests {
         }
         let (_, active_len) = active_index_log(dir.path(), 5);
         assert!(active_len >= 1024, "the new segment must fit the combined batch");
-        let _rolling = roll_at(active_len);
+        let _rolling = roll_at(active_len + 1);
         let dumps = [BucketDump {
             routing_bucket: 7,
             dumped_wal_sequence: 65,
@@ -7387,7 +7603,7 @@ mod tests {
         }];
         FAIL_INDEX_APPEND_BARRIER.with(|flag| flag.set(true));
         let began = std::cell::Cell::new(false);
-        let failed = store.try_append_same_piece_dump_with_frontier(5, &dumps, 65, 64, || {
+        let failed = store.try_append_same_piece_dump_with_frontier(5, &dumps, 65, 64, None, || {
             began.set(true);
             Ok(())
         });
@@ -7407,7 +7623,7 @@ mod tests {
         assert!(seen.is_empty());
         drop(reopened);
 
-        let (sequence, authority) = store.try_append_same_piece_dump_with_frontier(5, &dumps, 65, 64, || Ok(()))
+        let (sequence, authority) = store.try_append_same_piece_dump_with_frontier(5, &dumps, 65, 64, None, || Ok(()))
             .unwrap().expect("retry fits the active piece");
         assert!(authority.is_some());
         assert_eq!(store.latest_noted_bucket_record(5, 7), Some(sequence - 1));
@@ -7451,7 +7667,7 @@ mod tests {
             key_states: Vec::new(),
         }];
         let (sequence, _) = store.try_append_same_piece_dump_with_frontier(
-            5, &dumps, 20, 1, || Ok(()),
+            5, &dumps, 20, 1, None, || Ok(()),
         ).unwrap().expect("small combined batch");
         assert_eq!(sequence, 3);
         assert_eq!(store.refresh_meta(5).unwrap(), 4);
@@ -7471,7 +7687,7 @@ mod tests {
     }
 
     #[test]
-    fn same_segment_preflight_that_fills_mid_batch_leaves_the_log_untouched() {
+    fn same_segment_preflight_that_cannot_fit_on_a_fresh_piece_leaves_the_log_untouched() {
         let _no_roll = roll_at(0);
         let dir = tempfile::tempdir().unwrap();
         let store = LocalIndexLogStore::new(dir.path());
@@ -7483,11 +7699,11 @@ mod tests {
             key_states: Vec::new(),
         }).collect();
         let first_frame = crate::log_framing::encode_record(&encode_index_payload(
-            &BorrowedBucketDump { shard_id: 5, sequence: 2, dump: &dumps[0] },
+            &BorrowedBucketDump { shard_id: 5, sequence: 2, dump: &dumps[0], durable_slab_cut: None },
         ).unwrap());
         let before = active_index_log(dir.path(), 5);
-        let _roll = roll_at(before.1 + first_frame.len() as u64 + 1);
-        let declined = store.try_append_same_piece_dump_with_frontier(5, &dumps, 20, 1, || {
+        let _roll = roll_at(first_frame.len() as u64 + 1);
+        let declined = store.try_append_same_piece_dump_with_frontier(5, &dumps, 20, 1, None, || {
             panic!("an incomplete batch cannot begin publication");
         }).unwrap();
         assert!(declined.is_none());
@@ -7514,13 +7730,13 @@ mod tests {
             key_states: Vec::new(),
         }];
         let frame = crate::log_framing::encode_record(&encode_index_payload(
-            &BorrowedBucketDump { shard_id: 5, sequence: 2, dump: &dumps[0] },
+            &BorrowedBucketDump { shard_id: 5, sequence: 2, dump: &dumps[0], durable_slab_cut: None },
         ).unwrap());
         let (_, active_len) = active_index_log(dir.path(), 5);
         let threshold = active_len + frame.len() as u64 + 1;
         let _rolling = roll_at(threshold);
         let mut began = false;
-        let (sequence, _) = store.try_append_same_piece_dump_with_frontier(5, &dumps, 20, 1, || {
+        let (sequence, _) = store.try_append_same_piece_dump_with_frontier(5, &dumps, 20, 1, None, || {
             began = true;
             Ok(())
         }).unwrap().expect("the ordinary writer would append both records in this piece");
@@ -7547,7 +7763,7 @@ mod tests {
         }
         let (_, active_len) = active_index_log(dir.path(), 5);
         assert!(active_len >= 1024, "the new piece must fit the combined batch");
-        let _roll_at_current_size = roll_at(active_len);
+        let _roll_before_batch = roll_at(active_len + 1);
         let dumps = [BucketDump {
             routing_bucket: 7,
             dumped_wal_sequence: 65,
@@ -7555,8 +7771,8 @@ mod tests {
             key_states: Vec::new(),
         }];
         let (sequence, authority) = store.try_append_same_piece_dump_with_frontier(
-            5, &dumps, 65, 64, || Ok(()),
-        ).unwrap().expect("known full piece can roll before appending");
+            5, &dumps, 65, 64, None, || Ok(()),
+        ).unwrap().expect("known active piece can roll before it is full");
         assert_eq!(sequence, 66);
         assert!(authority.is_some());
         let pieces = index_log_segment_paths(dir.path(), 5);
@@ -7596,7 +7812,7 @@ mod tests {
                     items: vec![block_item(7, "preflight-yields", false)],
                     key_states: Vec::new(),
                 }];
-                store.try_append_same_piece_dump_with_frontier(5, &dumps, 20, 1, || {
+                store.try_append_same_piece_dump_with_frontier(5, &dumps, 20, 1, None, || {
                     panic!("the old sequence range must not begin publication")
                 }).unwrap()
             });
@@ -8428,6 +8644,7 @@ mod tests {
             }],
             dumped_wal_sequence: 0,
             dumped_index_sequence: 0,
+            physical_namespace: Vec::new(),
         };
         // A meta that carries no slabs. An anchor looks like this whenever the fold is off.
         let slabless = MetaItem {
@@ -8438,6 +8655,7 @@ mod tests {
             slabs: Vec::new(),
             dumped_wal_sequence: 0,
             dumped_index_sequence: 0,
+            physical_namespace: Vec::new(),
         };
 
         store
@@ -10265,6 +10483,7 @@ mod tests {
             ],
             dumped_wal_sequence: 0,
             dumped_index_sequence: 0,
+            physical_namespace: Vec::new(),
         };
         store
             .append_delta(4, Vec::new(), Vec::new(), Some(5), Some(meta.clone()), false, true)
@@ -10300,6 +10519,7 @@ mod tests {
             }],
             dumped_wal_sequence: 0,
             dumped_index_sequence: 0,
+            physical_namespace: Vec::new(),
         };
         let newer = MetaItem {
             version: 2,
@@ -10319,6 +10539,7 @@ mod tests {
             }],
             dumped_wal_sequence: 0,
             dumped_index_sequence: 0,
+            physical_namespace: Vec::new(),
         };
         store
             .append_delta(6, Vec::new(), Vec::new(), Some(1), Some(older), false, true)
@@ -10344,6 +10565,7 @@ mod tests {
             }],
             dumped_wal_sequence: 0,
             dumped_index_sequence: 0,
+            physical_namespace: Vec::new(),
         }
     }
 

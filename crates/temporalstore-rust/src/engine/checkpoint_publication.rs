@@ -568,7 +568,7 @@ mod tests {
             key_states: Vec::new(),
         }];
         let append = |begin: &mut dyn FnMut() -> io::Result<()>| {
-            store.try_append_same_piece_dump_with_frontier(5, &dumps, 20, 2, begin)
+            store.try_append_same_piece_dump_with_frontier(5, &dumps, 20, 2, None, begin)
                 .map_err(io::Error::other)
         };
         set_index_log_segment_bytes_for_test(Some(1));

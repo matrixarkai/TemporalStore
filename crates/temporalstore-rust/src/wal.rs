@@ -362,6 +362,13 @@ fn decode_wal_payload<T>(
     } else {
         line
     };
+    decode_logical_wal_payload(line, decode)
+}
+
+fn decode_logical_wal_payload<T>(
+    line: &[u8],
+    decode: impl FnOnce(&[u8]) -> Result<T, String>,
+) -> Result<T, WriteAheadLogError> {
     let payload = crate::log_framing::decode_line(line)?;
     // Which protobuf shape a payload is in is a property of the payload, never of configuration: a
     // log written across a flag change still reads end to end. A payload that names none of them is
@@ -6000,9 +6007,10 @@ impl LocalWriteAheadLogStore {
             inner.root.clone()
         };
         let pieces = wal_segments(&root, shard_id);
+        let mut scratch = Vec::new();
         let firsts = pieces
             .iter()
-            .map(|piece| first_wal_sequence_in(&piece.path).ok().flatten())
+            .map(|piece| first_wal_sequence_in_reusing(&piece.path, &mut scratch).ok().flatten())
             .collect::<Vec<_>>();
         let mut sealed = Vec::new();
         for (index, piece) in pieces.iter().enumerate() {
@@ -6026,6 +6034,46 @@ impl LocalWriteAheadLogStore {
             sealed.push(SealedWalPiece { base, first_sequence, last_sequence, bytes: metadata.len() });
         }
         sealed
+    }
+
+    /// Find the sealed piece that contains a sequence without reading later pieces.
+    pub(crate) fn sealed_wal_piece_containing(
+        &self,
+        shard_id: ShardId,
+        sequence: u64,
+    ) -> Option<SealedWalPiece> {
+        let root = {
+            let writer = self.shard_writer(shard_id);
+            let inner = writer.lock_inner_raw();
+            inner.root.clone()
+        };
+        let mut scratch = Vec::new();
+        let mut pieces = wal_segments(&root, shard_id)
+            .into_iter()
+            .map(|piece| {
+                let first = first_wal_sequence_in_reusing(&piece.path, &mut scratch).ok().flatten();
+                (piece, first)
+            })
+            .peekable();
+        while let Some((piece, first)) = pieces.next() {
+            let Some(base) = piece.starts_at else { break };
+            let Some(first_sequence) = first else { continue };
+            if first_sequence > sequence {
+                break;
+            }
+            let last_sequence = match pieces.peek().and_then(|(_, first)| *first) {
+                Some(next) if next > first_sequence => next - 1,
+                _ => match last_wal_sequence_in(&piece.path) {
+                    Ok((last, _)) if last >= first_sequence => last,
+                    _ => continue,
+                },
+            };
+            if sequence <= last_sequence {
+                let bytes = crate::served_storage::metadata(&piece.path).ok()?.len();
+                return Some(SealedWalPiece { base, first_sequence, last_sequence, bytes });
+            }
+        }
+        None
     }
 
     /// Every sealed piece of a shard's log, oldest first, with how many live values are still
@@ -9451,6 +9499,13 @@ fn skip_block_footer_if_due<R: std::io::BufRead + std::io::Seek>(
 /// None on anything unusual -- no header, no first record, a head that will not decode -- because
 /// every caller treats None as "cannot tell, go and look properly". It must never guess.
 fn first_wal_sequence_in(path: &Path) -> Result<Option<u64>, WriteAheadLogError> {
+    first_wal_sequence_in_reusing(path, &mut Vec::new())
+}
+
+fn first_wal_sequence_in_reusing(
+    path: &Path,
+    scratch: &mut Vec<u8>,
+) -> Result<Option<u64>, WriteAheadLogError> {
     if !crate::served_storage::exists(path) {
         return Ok(None);
     }
@@ -9467,13 +9522,24 @@ fn first_wal_sequence_in(path: &Path) -> Result<Option<u64>, WriteAheadLogError>
     if record_end >= len {
         return Ok(None);
     }
-    let Some(packed_frames::ReadRecord { bytes: raw, .. }) = read_raw_record(&mut reader)? else {
+    // Only the logical record is needed here. Validate continuation slots while
+    // reading instead of retaining a physical frame and unpacking it a second time.
+    let spare = std::mem::take(scratch);
+    let Some(packed_frames::ReadRecord { bytes: mut raw, .. }) =
+        packed_frames::unpack_reusing(&mut reader, spare)?
+    else {
         return Ok(None);
     };
-    if raw.is_empty() || raw.iter().all(|byte| byte.is_ascii_whitespace()) {
-        return Ok(None);
+    let sequence = if raw.is_empty() || raw.iter().all(|byte| byte.is_ascii_whitespace()) {
+        None
+    } else {
+        decode_logical_wal_payload(&raw, crate::wal_proto::decode_sequence).ok()
+    };
+    if raw.capacity() <= packed_frames::MAX_REUSABLE_RECORD_BYTES {
+        raw.clear();
+        *scratch = raw;
     }
-    Ok(decode_wal_sequence(&raw).ok())
+    Ok(sequence)
 }
 
 fn last_wal_sequence_forward(path: &Path) -> Result<(u64, u64), WriteAheadLogError> {
@@ -16321,13 +16387,13 @@ mod tests {
                 )
                 .unwrap();
             written += 1;
-            let active = write_ahead_log_path(dir.path(), 1);
-            let (_, header_len) = read_wal_base(&active).unwrap();
-            let active_len = active.metadata().map(|meta| meta.len()).unwrap_or(0);
-            if active_len == header_len && written >= 100 {
-                break;
+            if written >= 100 {
+                let writer = store.shard_writer(1);
+                if roll_before_append(&mut writer.lock_inner_raw(), 1).unwrap() {
+                    break;
+                }
             }
-            assert!(written < 5_000, "never caught the log just after a roll");
+            assert!(written < 5_000, "the fixture never filled a WAL piece");
         }
         assert!(
             wal_segment_paths(dir.path(), 1).len() > 1,
@@ -16525,6 +16591,47 @@ mod tests {
                 .unwrap();
             assert_eq!(6, report.sequence);
         });
+    }
+
+    #[test]
+    fn targeted_sealed_wal_lookup_matches_the_inventory_at_segment_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalWriteAheadLogStore::new(dir.path());
+        set_wal_segment_bytes_for_test(Some(4 * 1024));
+        for index in 0..300 {
+            store.append(1, Command::StringSet {
+                key: format!("piece-key-{index}"),
+                value: vec![b'v'; 128],
+            }).unwrap();
+        }
+        set_wal_segment_bytes_for_test(None);
+        store.flush(1).unwrap();
+
+        let (_, before_inventory) = wal_piece_read_counts_on_this_thread();
+        let inventory = store.sealed_wal_pieces(1);
+        let (_, after_inventory) = wal_piece_read_counts_on_this_thread();
+        assert!(inventory.len() >= 2, "the fixture must seal multiple pieces");
+
+        let first = inventory[0].first_sequence;
+        assert!(store.sealed_wal_piece_containing(1, first).is_some());
+        let (_, after_lookup) = wal_piece_read_counts_on_this_thread();
+        let inventory_reads = after_inventory - before_inventory;
+        let lookup_reads = after_lookup - after_inventory;
+        assert!(lookup_reads > 0 && lookup_reads < inventory_reads,
+            "expected fewer reads for the oldest piece: lookup={lookup_reads}, inventory={inventory_reads}");
+        eprintln!("oldest sealed WAL piece: {lookup_reads} reads; full inventory: {inventory_reads} reads");
+        for piece in &inventory {
+            for sequence in [piece.first_sequence, piece.last_sequence] {
+                let found = store.sealed_wal_piece_containing(1, sequence).expect("sealed sequence");
+                assert_eq!(
+                    (found.base, found.first_sequence, found.last_sequence, found.bytes),
+                    (piece.base, piece.first_sequence, piece.last_sequence, piece.bytes),
+                );
+            }
+        }
+        let first_active = inventory.last().unwrap().last_sequence + 1;
+        assert!(store.sealed_wal_piece_containing(1, first_active).is_none());
+        assert!(store.sealed_wal_piece_containing(1, 0).is_none());
     }
 
     #[test]
@@ -18994,9 +19101,11 @@ mod selected_flush_tests {
         set_wal_segment_bytes_for_test(Some(0));
         let flush = store.flush(1).unwrap();
         assert!(flush.synced);
-        assert_eq!(flush.last_sequence, 5);
+        // The roll failed before the fifth command reached the WAL.
+        assert_eq!(flush.last_sequence, 4);
         assert_eq!(flush.persistent_bytes, std::fs::metadata(&flush.path).unwrap().len());
         check_warm_replacement_flush(&store, root.path());
+        assert_eq!(store.append_with_sync(1, command(5), false).unwrap().sequence, 5);
         assert_eq!(store.append_with_sync(1, command(6), false).unwrap().sequence, 6);
         store.flush(1).unwrap();
         drop(store);

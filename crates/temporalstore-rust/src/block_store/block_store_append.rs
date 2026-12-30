@@ -111,6 +111,34 @@ impl BlockStore {
         self.sync_durable_writers(writer, true, false)
     }
 
+    pub(crate) fn sync_shard_for_index_cut(
+        &self, shard_id: u64,
+    ) -> Result<Option<crate::index_log::DurableSlabCut>, BlockStoreError> {
+        self.check_legacy_writer_callback()?;
+        let root = &self.read_view.root;
+        let mut cut = None;
+        if let Some(writer) = self.owned_directory.existing(shard_id)? {
+            let staged = {
+                let mut locked = self.owned_directory.lock_writer(&writer);
+                let staged = locked.stage_index_cut(root)?;
+                self.confirm_owned_cursor_if_pending(&mut locked)?;
+                staged
+            };
+            match staged {
+                owned_writer::StagedIndexCut::Clean => {}
+                owned_writer::StagedIndexCut::Durable(durable_cut) => cut = Some(durable_cut),
+                owned_writer::StagedIndexCut::Sync(staged) => {
+                    staged.file.sync_data()?;
+                    let mut locked = self.owned_directory.lock_writer(&writer);
+                    cut = locked.finish_index_cut(root, staged)?;
+                    self.confirm_owned_cursor_if_pending(&mut locked)?;
+                }
+            }
+        }
+        self.sync_durable_writers(None, true, false)?;
+        Ok(cut)
+    }
+
     pub(crate) fn sync_durable_shard_for_dump(&self, shard_id: u64) -> Result<(), BlockStoreError> {
         self.check_legacy_writer_callback()?;
         let writer = self.owned_directory.existing(shard_id)?;

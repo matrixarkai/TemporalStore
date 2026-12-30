@@ -150,6 +150,7 @@ pub(super) fn selected_buckets_without_logical_authority(
     for key in snapshot.seen.keys() { visit!(walk.key(key)); }
     for key in snapshot.buckets.keys() { visit!(walk.key(key)); }
     for key in snapshot.control_state_changes.keys() { visit!(walk.key(key)); }
+    for key in snapshot.control_state_distinct_dont_upgrade.keys() { visit!(walk.key(key)); }
     for key in snapshot.control_state_selection.keys() { visit!(walk.key(key)); }
 
     for (domain, data) in &snapshot.side_tables {
@@ -475,6 +476,29 @@ mod tests {
             assert!(selected_buckets_without_logical_authority(&snapshot, &BTreeSet::from([owner])).is_empty(),
                 "domain {kind:?} must not disappear because it has no block ref");
         }
+    }
+
+    #[test]
+    fn distinct_retention_pin_is_owner_authority_without_a_member() {
+        let (_dir, engine) = engine();
+        let mut pin_only = capture(&engine);
+        let key = key_at("control_state:cpc:pin", 7);
+        run(&engine, Command::ControlStateChangeAdd {
+            key: key.clone(), timestamp_ms: 1, value: b"distinct".to_vec(),
+            precision_ms: None, ttl_ms: None, uuid: None, values: Vec::new(),
+            dont_upgrade: Some(true),
+        });
+        // Isolate the real policy change from the member recorded by the same command.
+        pin_only.control_state_distinct_dont_upgrade =
+            capture(&engine).control_state_distinct_dont_upgrade;
+        assert_eq!(
+            pin_only.control_state_distinct_dont_upgrade.get(key.as_str()),
+            Some(&true),
+        );
+        assert_eq!(
+            selected_buckets_without_logical_authority(&pin_only, &BTreeSet::from([7, 13])),
+            BTreeSet::from([13]),
+        );
     }
 
     #[test]
