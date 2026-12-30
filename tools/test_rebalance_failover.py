@@ -479,6 +479,7 @@ def main():
                             os.environ,
                             TS_PROXY_BIND_ADDR=addr,
                             TS_META_ADDR=meta_leader(),
+                            TS_META_HTTP_ENDPOINTS=",".join(meta_addresses.values()),
                             TS_PROXY_NAMESPACE="rebalance",
                             TS_META_ADMIN_TOKEN=admin_token,
                             TS_RAFT_AUTH_TOKEN=admin_token,
@@ -573,6 +574,13 @@ def main():
                     if os.getenv("TEST_WINDOW_CONTINUITY") == "1":
                         from window_continuity import Continuity
                         stream = Continuity(stack, request, proxies, shard_id, command, expected[0])
+                    if os.getenv("TEST_LIVE_META_LOSS") == "1":
+                        live_control = meta_leader()
+                        member = next(i for i, a in meta_addresses.items() if a == live_control)
+                        processes[member].kill()
+                        processes[member].wait(timeout=10)
+                        next_control = wait_for("replacement metadata leader", meta_leader, 0.05)
+                        print("live proxy metadata loss", member, next_control, flush=True)
                     print("killing data leader", leader, term, "route voter", serving_voter, flush=True)
                     began = time.monotonic()
                     processes[leader].kill()

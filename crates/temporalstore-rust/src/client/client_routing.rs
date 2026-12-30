@@ -438,7 +438,7 @@ impl TemporalStoreClient {
         let path = format!("/shards/{shard_id}");
         let options = self.inner.options.http_options();
         let lookup: crate::meta::ShardRouteResponse = match &self.inner.options.meta_addr {
-            Some(addr) => get_meta_json(addr, &path, options)?,
+            Some(addr) => lookup_shard_via_metadata(addr, &path, options)?,
             None => get_json_with_options(&self.inner.options.proxy_addr, &path, options)?,
         };
         let response = lookup.registration;
@@ -717,4 +717,66 @@ mod batch_routing_tests {
             (ReplicaReadPolicy::FirstReplica, None)
         );
     }
+}
+
+
+// Only replay a metadata GET. Data mutations still follow may_send_again.
+// Scope the configured peers to this client's original endpoint. Never
+// forward the admin header to an address supplied by a redirect.
+fn lookup_shard_via_metadata(
+    addr: &str,
+    path: &str,
+    options: HttpRequestOptions,
+) -> Result<crate::meta::ShardRouteResponse, HttpError> {
+    let started = std::time::Instant::now();
+    let error = match get_meta_json(addr, path, options) {
+        Err(err @ HttpError::Io(_)) => err,
+        other => return other,
+    };
+    let Some(config) = std::env::var("TS_META_HTTP_ENDPOINTS").ok() else {
+        return Err(error);
+    };
+    let remaining = || {
+        let elapsed = started.elapsed().as_millis() as u64;
+        let left = options.io_timeout_ms.saturating_sub(elapsed);
+        (left > 0).then_some(HttpRequestOptions {
+            connect_timeout_ms: options.connect_timeout_ms.min(left),
+            io_timeout_ms: left,
+            max_retries: 0,
+        })
+    };
+    for peer in configured_metadata_peers(addr, &config) {
+        let Some(probe) = remaining() else { break };
+        let Ok(leader) = get_meta_json::<crate::meta::MetaRaftLeaderResponse>(
+            peer, "/meta/raft/leader", probe,
+        ) else { continue };
+        if leader.status.ok && leader.is_local && leader.addr == peer {
+            let Some(budget) = remaining() else { break };
+            return get_meta_json(peer, path, budget);
+        }
+    }
+    Err(error)
+}
+
+fn configured_metadata_peers<'a>(addr: &str, config: &'a str) -> Vec<&'a str> {
+    let mut peers = Vec::new();
+    let mut found = false;
+    for peer in config.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        if peer == addr {
+            found = true;
+        } else if !peers.contains(&peer) {
+            peers.push(peer);
+        }
+    }
+    if !found {
+        peers.clear();
+    }
+    peers
+}
+
+#[test]
+fn metadata_peers_are_scoped_to_configured_group() {
+    assert!(configured_metadata_peers("other", "a,b,c").is_empty());
+    assert!(configured_metadata_peers("a", "a,a,").is_empty());
+    assert_eq!(configured_metadata_peers("b", " a, ,b,a,c "), vec!["a", "c"]);
 }
