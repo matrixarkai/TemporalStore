@@ -845,10 +845,10 @@ fn a_manifest_installed_on_a_narrower_shard_keeps_every_block() {
     let target = TemporalEngine::with_local_dirs(
         64 * 1024 * 1024,
         target_dir.path().join("cache"),
-        // The blocks live where the source wrote them; only the index is restored.
-        source_dir.path().join("blocks"),
+        target_dir.path().join("blocks"),
         target_dir.path().join("indexes"),
     );
+    source.transfer_fixture_slabs_to(&target);
     load_on(&target, NARROW_END);
     target
         .install_bucket_dump_manifest(&manifest)
