@@ -227,6 +227,9 @@ routes and channels are warm. Reuse the store during serving and await
 `store._get_provider().online_store.aclose()` once at application shutdown;
 applications managing loops manually must shut down async generators before
 closing those loops. Async writes retain their blocking-worker path.
+Direct async gRPC projections and metadata-routed async projections with warm
+routes use bitmap replies when the datanode supports them. The client falls
+back to the existing protobuf read on older nodes.
 See the [provider API coverage](integrations/feast/feast_temporalstore_command/README.md#what-of-feasts-onlinestore-contract-is-covered)
 for supported hooks and the separate history and aggregate extensions.
 
@@ -265,6 +268,7 @@ curl http://127.0.0.1:17103/get-online-features \
 | Feature pushes and online writes | `POST /push`, `POST /write-to-online-store` |
 | Full and incremental materialization | `POST /materialize`, `POST /materialize-incremental` |
 | Search and vector APIs, where supported by the configured provider | `POST /search` and the vector-store routes in the upstream schema |
+| Chat, when exposed by Feast | `GET /chat`, `POST /chat` |
 | Health and schema discovery | `GET /health`, `GET /openapi.json` |
 
 Use `/openapi.json` on the gateway for the complete endpoint list and schemas
@@ -272,7 +276,10 @@ of the installed Feast version. All enabled routes retain the upstream server's
 authentication, validation, and provider capabilities. The Feast chat UI uses
 the gateway s `/ws/chat` WebSocket endpoint. For remote access,
 deploy the gateway behind your HTTPS ingress and keep its upstream on the private
-network. The native datanode HTTP and gRPC listeners remain available on their own ports.
+network. The native datanode listens on `127.0.0.1:17002` for HTTP and
+`127.0.0.1:17202` for gRPC by default. If you set `TS_SERVER_BIND_ADDR`
+or `TS_SERVER_ADDR`, also set `TS_SERVER_GRPC_BIND_ADDR` to keep gRPC
+available on a separate address.
 
 Feast HTTP and native Feast gRPC clients can use the same gateway address.
 By default, the gateway forwards HTTP to `127.0.0.1:6566` and gRPC to
@@ -287,6 +294,13 @@ Python client memory matched direct Feast. Median latency through the gateway
 was 0.25 ms higher for online features and 0.15–0.44 ms higher for the two search
 routes. [HTTP benchmark runner](integrations/feast/benchmarks/bench_http_gateway.py)
 
+The Feast 0.67.0 compatibility run used a Milvus Lite fixture for the vector
+routes and a TemporalStore-backed fixture for the feature workflows. The
+gateway served all 12 advertised operations across those fixtures, including
+both chat methods, and also forwarded the legacy `POST /retrieve-online-documents`
+alias. The installed Feast release and configured provider determine which
+operations a single deployment can serve.
+
 ### Choose a Feast materialization path
 
 Use the [native provider guide](integrations/feast/feast_temporalstore_command/README.md)
@@ -298,7 +312,7 @@ to configure these independently; enabling latest-value serving does not enable 
 | Expire entity state | Set `key_ttl_seconds`; rejected stale rows do not refresh expiry on the conditional TTL route. |
 | Retain feature history | Enable `write_feature_history`; this adds writes and uses a different path from latest-only materialization. |
 | Enumerate keys during teardown | Enable `track_keys_for_teardown` before materializing; without tracking, teardown cannot enumerate existing rows. |
-| Reduce serialization for mostly stale batches | Keep `adaptive_timestamp_prefetch: true`; a per-thread routing hint can add a fresh timestamp pre-read, while eligible survivors still use server-side conditional writes. |
+| Reduce serialization for stale batches | Keep `adaptive_timestamp_prefetch: true`. The client can pre-read timestamps after a mostly stale batch or after observing at least half stale rows followed by a batch with wide values. Eligible survivors still use server-side conditional writes. |
 
 History, tracking, mixed layouts, and older-node fallbacks can use a separate
 timestamp-read and write sequence. That fallback is not an atomic conditional

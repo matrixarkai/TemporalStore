@@ -77,6 +77,9 @@ class TemporalStoreOnlineStoreCreator:
     def __init__(self, project_name: str, **kwargs: Any) -> None:
         self.project_name = project_name
         self.shard_id = int(kwargs.get("shard_id", 1))
+        self.transport = kwargs.get("transport", "grpc")
+        if self.transport not in ("grpc", "http"):
+            raise ValueError(f"unsupported test transport: {self.transport}")
         self._process: Optional[subprocess.Popen] = None
         self._tempdir: Optional[str] = None
         self._attached = False
@@ -128,7 +131,7 @@ class TemporalStoreOnlineStoreCreator:
         if attached:
             self._addr = attached
             self._grpc_addr = os.environ.get("TEMPORALSTORE_TEST_GRPC_ADDR")
-            if not self._grpc_addr:
+            if self.transport == "grpc" and not self._grpc_addr:
                 raise RuntimeError("TEMPORALSTORE_TEST_GRPC_ADDR is required when attaching to a node")
             self._attached = True
         else:
@@ -166,11 +169,13 @@ class TemporalStoreOnlineStoreCreator:
                 f"are not either, so it is refused."
             )
 
-        host, _, port_text = self._grpc_addr.rpartition(":")
+        address = self._grpc_addr if self.transport == "grpc" else self._addr
+        host, _, port_text = address.rpartition(":")
         return {
             "type": _STORE_TYPE,
             "host": host,
             "port": int(port_text),
+            "transport": self.transport,
             "shard_id": self.shard_id,
             # The suite writes small batches and expects to read them straight
             # back, so the dedup read is left ON -- it is the default and the

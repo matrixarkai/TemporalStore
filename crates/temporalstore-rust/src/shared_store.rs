@@ -322,20 +322,71 @@ pub struct SharedStoreCheckpointManifest {
 }
 
 impl SharedStoreCheckpointManifest {
+    #[cfg(test)]
     fn validate_slab_addresses(&self) -> Result<(), BlockStoreError> {
-        let mut seen = std::collections::BTreeSet::new();
-        for slab in &self.block_slabs {
-            if slab.block_slab_id > crate::block_store::MAX_ADDRESSABLE_BLOCK_SLAB_ID
-                || !seen.insert(slab.block_slab_id)
-            {
+        self.validate_slab_keys(None).map(|_| ())
+    }
+
+    // A marker with an impossible checksum cannot support recovery even
+    // when every payload name is present. Restore still checks the bytes.
+    fn has_recovery_metadata(&self) -> bool {
+        fn digest(text: &str) -> bool {
+            text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        }
+        self.routing_range.is_some_and(|range| range.start_routing_bucket <= range.end_routing_bucket)
+            && digest(&self.index_sha256)
+            && self.block_slabs.iter().all(|slab| digest(&slab.sha256))
+    }
+
+    fn canonical_slab_name(name: &str, id: u64) -> bool {
+        fn number(text: &str) -> Option<u64> {
+            if text.len() != 20 || !text.as_bytes().iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            text.parse().ok()
+        }
+        let Some(stem) = name.strip_prefix("block_segment_").and_then(|s| s.strip_suffix(".seg")) else {
+            return false;
+        };
+        match stem.split_once(".owned_") {
+            Some((digits, owner)) => number(digits) == Some(id) && number(owner).is_some(),
+            None => number(stem) == Some(id),
+        }
+    }
+
+    /// Invalid addresses are storage errors. A well-formed key outside
+    /// the requested generation reports an identity mismatch separately.
+    fn validate_slab_keys(&self, directory: Option<&str>) -> Result<bool, BlockStoreError> {
+        // Ordered inventories need only their previous ID. If order breaks,
+        // include the entire ordered prefix in duplicate detection.
+        let mut seen = None;
+        for (offset, slab) in self.block_slabs.iter().enumerate() {
+            let id = slab.block_slab_id;
+            if seen.is_none() && offset > 0 && self.block_slabs[offset - 1].block_slab_id > id {
+                seen = Some(self.block_slabs[..offset].iter().map(|item| item.block_slab_id)
+                    .collect::<std::collections::HashSet<_>>());
+            }
+            let duplicate = match seen.as_mut() {
+                Some(ids) => !ids.insert(id),
+                None => offset > 0 && self.block_slabs[offset - 1].block_slab_id == id,
+            };
+            if id > crate::block_store::MAX_ADDRESSABLE_BLOCK_SLAB_ID || duplicate {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "checkpoint contains an invalid or duplicate slab ID",
                 ).into());
             }
-            slab_owner_from_transfer_key(slab.block_slab_id, &slab.key)?;
+            if let Some(directory) = directory {
+                if slab.key.strip_prefix(directory).is_some_and(|name| Self::canonical_slab_name(name, id)) {
+                    continue;
+                }
+                // Preserve storage errors for malformed ownership metadata.
+                slab_owner_from_transfer_key(id, &slab.key)?;
+                return Ok(false);
+            }
+            slab_owner_from_transfer_key(id, &slab.key)?;
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -560,6 +611,25 @@ pub struct SharedStoreCollectionReport {
     pub abandoned_reason: String,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum CheckpointWork {
+    Idle,
+    Recheck,
+    // Exactly one unpinned rank outside the retained suffix, immediately
+    // before the suffix. A cursor in this interval protects it.
+    Single { cut: u64, next: u64 },
+}
+
+impl CheckpointWork {
+    fn needs_pass(self, cursor: Option<u64>) -> bool {
+        match self {
+            Self::Idle => false,
+            Self::Recheck => true,
+            Self::Single { cut, next } => !cursor.is_some_and(|pos| cut <= pos && pos < next),
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SharedStoreGcReport {
     pub shard_id: ShardId,
@@ -609,6 +679,7 @@ pub struct SharedStoreReplicator<O> {
     /// and have it silently not apply. Nothing outside the R2 test configures one, so nothing
     /// production does changes by the gate going: with no fence there is nothing to enforce.
     fence: Option<ShardFenceConfig>,
+    networked_scope: Option<(ShardId, u64, u64, bool)>,
     /// When a consumer cursor stops being treated as live. `None` means never, which is what a
     /// replicator does with no policy configured.
     cursor_abandon: Option<SharedStoreCursorAbandonPolicy>,
@@ -630,6 +701,9 @@ pub struct SharedStoreReplicator<O> {
 /// The decoded offset index segments of one shard.
 #[derive(Debug, Default)]
 struct CachedSegments {
+    // Polling the frontier should retain only the current tail. A replay
+    // that selects this segment takes over its normal cache lifetime.
+    frontier_only: Option<u64>,
     segments: BTreeMap<u64, CachedSegment>,
 }
 
@@ -660,13 +734,10 @@ struct CachedOffsetIndex {
 }
 
 /// Ownership token carried by a fenced replicator: the `load_version` (monotonic ownership
-/// epoch) this writer believes it holds, plus a human-readable owner tag for diagnostics.
+/// epoch) and the owner recorded in the same durable lease.
 #[derive(Debug, Clone)]
 struct ShardFenceConfig {
     load_version: u64,
-    /// Retained for diagnostics / future lease-holder attribution; the fence decision keys on
-    /// `load_version` alone.
-    #[allow(dead_code)]
     owner: String,
 }
 
@@ -707,6 +778,7 @@ impl<O> Clone for SharedStoreReplicator<O> {
             wal_frame_format: self.wal_frame_format,
             wal_batch_container: self.wal_batch_container,
             fence: self.fence.clone(),
+            networked_scope: self.networked_scope,
             cursor_abandon: self.cursor_abandon,
             // SHARED, not copied: a clone reads the same object store under the same cluster id,
             // so what one has decoded of an index is what the other would decode, and a clone
@@ -945,6 +1017,13 @@ struct SharedStoreWalOffsetMetadataProto {
 /// bytes), so a frame that does is a container frame and its length is the low 31 bits.
 const WAL_OFFSET_CONTAINER_FLAG: u32 = 0x8000_0000;
 
+// For the derived log key the entry has nine u64 fields, one u32,
+// single-byte tags and a four-byte frame length. Physical offsets
+// become known only after the log append. Reserve their widest values.
+// A packed frame for n >= 2 has at most 114 + 15*n bytes including
+// both length-delimited lists, within the same per-entry bound.
+const WAL_OFFSET_ENTRY_RESERVE: u64 = 4 + 9 * 11 + 6;
+
 /// ONE sidecar frame for a whole container.
 ///
 /// Every entry of a container addresses the same span of the same object, so N per-entry frames
@@ -982,12 +1061,26 @@ struct SharedStoreWalOffsetContainerProto {
     command_encodings: Vec<u32>,
 }
 
+struct ListedCheckpoint {
+    manifest: SharedStoreCheckpointManifest,
+    bytes: Bytes,
+}
+
+#[derive(Debug)]
+struct CheckpointVerification {
+    checkpoint_id: String,
+    marker: String,
+    object: usize,
+    offset: u64,
+    hash: Sha256,
+}
+
 #[derive(Debug)]
 pub struct SharedStoreStorageWriter<O> {
     replicator: SharedStoreReplicator<O>,
     mode: SharedStoreStorageMode,
     next_wal_index: AtomicU64,
-    pending: Mutex<VecDeque<SharedStoreWalEntry>>,
+    pending: Mutex<PendingWal>,
     /// Depth at which the async path stops deferring. See [`shared_store_max_pending`].
     max_pending: usize,
     /// How many writes have been forced to publish themselves because the queue was full.
@@ -1011,6 +1104,7 @@ pub struct SharedStoreStorageWriter<O> {
     /// Serialises the numbering and publishing of one sync write, so a failed publish is known
     /// before the next entry is numbered.
     publish_order: tokio::sync::Mutex<()>,
+    checkpoint_verification: tokio::sync::Mutex<Option<CheckpointVerification>>,
 }
 
 /// The range of WAL indexes a failed publish left open, and why.
@@ -1036,6 +1130,69 @@ struct GroupCommitBuffer {
     /// A leader is currently running (or about to run) a flush round. Only the leader clears this,
     /// and only under the lock once the queue is drained empty — so no entry is ever stranded.
     flushing: bool,
+}
+
+#[derive(Debug, Default)]
+struct PendingWal {
+    queue: VecDeque<SharedStoreWalEntry>,
+    in_flight: usize,
+}
+
+// publish_order serializes scoped drains and writers. Keep the moved entries
+// counted until completion and restore the original order before fencing a
+// canceled drain. Successful entries are freed outside the queue lock.
+struct ScopedDrain<'a, O: ObjectStore + 'static> {
+    publication: ScopedPublication<'a, O>,
+    entries: Vec<SharedStoreWalEntry>,
+    acknowledged: usize,
+}
+
+impl<O: ObjectStore + 'static> Drop for ScopedDrain<'_, O> {
+    fn drop(&mut self) {
+        let mut pending = self.publication.writer.pending.lock()
+            .expect("shared-store async queue lock poisoned");
+        pending.in_flight = 0;
+        for entry in self.entries.drain(self.acknowledged..).rev() {
+            pending.queue.push_front(entry);
+        }
+    }
+}
+
+// A scoped append may outlive its caller in the object-store adapter.
+// Treat cancellation as an unknown outcome until a checkpoint covers it.
+struct ScopedPublication<'a, O: ObjectStore + 'static> {
+    writer: &'a SharedStoreStorageWriter<O>,
+    leader: bool,
+    flight: Option<(u64, u64)>,
+}
+
+impl<O: ObjectStore + 'static> Drop for ScopedPublication<'_, O> {
+    fn drop(&mut self) {
+        if self.writer.replicator.networked_scope.is_none() {
+            return;
+        }
+        let mut range = self.flight;
+        let mut buffer = self.leader.then(|| {
+            self.writer.commit.lock().expect("group-commit buffer lock poisoned")
+        });
+        let abandoned = buffer.as_mut().map(|buffer| {
+            let queue = std::mem::take(&mut buffer.queue);
+            for waiter in &queue {
+                let index = waiter.entry.wal_index;
+                let (first, last) = range.unwrap_or((index, index));
+                range = Some((first.min(index), last.max(index)));
+            }
+            buffer.flushing = false;
+            queue
+        });
+        if let Some((first, last)) = range {
+            self.writer.record_hole(first, last, &SharedStoreReplicationError::Io(
+                std::io::Error::other("scoped WAL publication canceled"),
+            ));
+        }
+        drop(buffer);
+        drop(abandoned);
+    }
 }
 
 /// Result the flusher hands each waiter. Errors are stringified so a single failed append can
@@ -1074,29 +1231,18 @@ impl<O> SharedStoreReplicator<O>
 where
     O: ObjectStore + 'static,
 {
-    fn attach_bound_lazy_checkpoint<F>(
+    fn prepare_bound_lazy_checkpoint<F>(
         &self,
-        manifest: &SharedStoreCheckpointManifest,
+        manifest: std::borrow::Cow<'_, SharedStoreCheckpointManifest>,
         generation: String,
         bindings: crate::block_store::slab_restore_bindings::SlabRestoreBindings,
-        block_store: &BlockStore,
         make_source: F,
-    ) -> Result<(), SharedStoreReplicationError>
+    ) -> Result<(Vec<LazyCheckpointSlab>, crate::block_store::CheckpointSourceRange), SharedStoreReplicationError>
     where
         F: FnOnce(Arc<O>, BTreeMap<u64, SharedSlabAddress>) -> Arc<dyn SharedSlabSource>,
     {
         let source_ids = bindings.local_sources(&generation)?;
-        let (&first, _) = source_ids.first_key_value().ok_or_else(invalid_slab_transfer_key)?;
-        let (&last, _) = source_ids.last_key_value().ok_or_else(invalid_slab_transfer_key)?;
-        if last - first + 1 != source_ids.len() as u64 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData, "saved lazy checkpoint has a noncontiguous allocation",
-            ).into());
-        }
-        let original: Arc<dyn SharedSlabSource> = Arc::new(ImportOwnedSlabSource {
-            inner: make_source(Arc::clone(&self.object_store), checkpoint_slab_addresses(manifest)),
-            owner: manifest.shard_id,
-        });
+        let (first, last) = source_ids.bounds();
         let lazy_slabs = manifest.block_slabs.iter().map(|slab| {
             let id = bindings.translate_slab_id(&generation, slab.block_slab_id)?;
             Ok(LazyCheckpointSlab {
@@ -1110,12 +1256,17 @@ where
                 owner_shard_id: Some(manifest.shard_id),
             })
         }).collect::<Result<Vec<_>, std::io::Error>>()?;
-        block_store.install_lazy_checkpoint_slabs(&lazy_slabs)?;
-        let source = Arc::new(BoundCheckpointSlabSource {
-            original, generation: generation.clone(), bindings, source_ids,
+        let owner = manifest.shard_id;
+        let original: Arc<dyn SharedSlabSource> = Arc::new(ImportOwnedSlabSource {
+            inner: make_source(Arc::clone(&self.object_store), checkpoint_slab_addresses(manifest)),
+            owner,
         });
-        block_store.attach_checkpoint_slab_source(first, last, &generation, source)?;
-        Ok(())
+        let source = Arc::new(BoundCheckpointSlabSource {
+            original, source_ids,
+        });
+        Ok((lazy_slabs, crate::block_store::CheckpointSourceRange {
+            first, last, generation, source,
+        }))
     }
 
     fn reattach_lazy_checkpoint_sources_with<F>(
@@ -1124,7 +1275,24 @@ where
     where
         F: Fn(Arc<O>, BTreeMap<u64, SharedSlabAddress>) -> Arc<dyn SharedSlabSource>,
     {
-        for (generation, bytes) in block_store.saved_lazy_checkpoint_manifests()? {
+        self.reattach_saved_generations(block_store, block_store.saved_lazy_checkpoint_reads()?, make_source)
+    }
+
+    fn reattach_saved_generations<F>(
+        &self,
+        block_store: &BlockStore,
+        reads: impl Iterator<Item = std::io::Result<(String, Vec<u8>)>>,
+        make_source: F,
+    ) -> Result<(), SharedStoreReplicationError>
+    where
+        F: Fn(Arc<O>, BTreeMap<u64, SharedSlabAddress>) -> Arc<dyn SharedSlabSource>,
+    {
+        // Validate every saved location before exposing the first source.
+        // A matching digest ties the saved bytes only to their
+        // filename. Payloads must also belong to the declared generation.
+        let mut checked = Vec::new();
+        for read in reads {
+            let (generation, bytes) = read.map_err(BlockStoreError::from)?;
             if sha256_hex(&bytes) != generation {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData, "saved lazy checkpoint digest mismatch",
@@ -1136,12 +1304,22 @@ where
                     std::io::ErrorKind::InvalidData, "saved lazy checkpoint cluster mismatch",
                 ).into());
             }
-            manifest.validate_slab_addresses()?;
+            let key = self.checkpoint_manifest_key(manifest.shard_id, &manifest.checkpoint_id);
+            self.check_generation(manifest.shard_id, &key, &manifest)?;
             let ids = manifest.block_slabs.iter().map(|slab| slab.block_slab_id as u32)
                 .collect::<Vec<_>>();
             let bindings = block_store.bind_checkpoint_slab_ids(&generation, &ids, false)?;
-            self.attach_bound_lazy_checkpoint(&manifest, generation, bindings, block_store, &make_source)?;
+            checked.push((generation, manifest, bindings));
         }
+        if checked.is_empty() { return Ok(()); }
+        let mut sources = Vec::with_capacity(checked.len());
+        let mut slabs = Vec::new();
+        for (generation, manifest, bindings) in checked {
+            let (batch, source) = self.prepare_bound_lazy_checkpoint(std::borrow::Cow::Owned(manifest), generation, bindings, &make_source)?;
+            slabs.extend(batch);
+            sources.push(source);
+        }
+        block_store.install_checkpoint_sources(&slabs, sources)?;
         Ok(())
     }
 
@@ -1154,6 +1332,7 @@ where
             wal_frame_format: WAL_FRAME_FORMAT_DEFAULT,
             wal_batch_container: true,
             fence: None,
+            networked_scope: None,
             cursor_abandon: None,
             offset_index_cache: Arc::new(Mutex::new(BTreeMap::new())),
             wal_segment_appends: shared_store_wal_segment_appends(),
@@ -1179,6 +1358,7 @@ where
             wal_frame_format: WAL_FRAME_FORMAT_DEFAULT,
             wal_batch_container: true,
             fence: None,
+            networked_scope: None,
             cursor_abandon: None,
             offset_index_cache: Arc::new(Mutex::new(BTreeMap::new())),
             wal_segment_appends: shared_store_wal_segment_appends(),
@@ -1204,6 +1384,8 @@ where
     }
 
     /// Roll before the next encoded append would exceed the backend's object limit.
+    /// Networked placements also reserve up to 109 bytes per entry in the
+    /// separate offset object before appending any log bytes.
     pub fn with_wal_segment_max_bytes(mut self, max_bytes: u64) -> Self {
         self.wal_segment_max_bytes = Some(max_bytes.max(1));
         self
@@ -1283,7 +1465,9 @@ where
         self
     }
 
-    /// Attach a durable single-writer fence: this replicator (and every storage writer it
+    /// A configured fence requires both the stored owner and version for mutations,
+    /// including replay cursor updates. The public version probe checks only the epoch.
+    /// This replicator (and every storage writer it
     /// spawns) claims `load_version` for its shard leases, and re-validates that claim on every
     /// append and checkpoint. Combine with
     /// [`acquire_shard_lease`](Self::acquire_shard_lease) to install the lease.
@@ -1296,6 +1480,33 @@ where
             owner: owner.into(),
         });
         self
+    }
+
+    /// Bind a server writer to one placement. A reader never takes a lease.
+    /// Version zero is usable only while there is no durable lease.
+    pub async fn bind_networked_shard(
+        &self, shard: ShardId, version: u64, node: u64, readonly: bool,
+    ) -> Result<Self, SharedStoreReplicationError> {
+        if self.fence.is_some() || self.networked_scope.is_some() {
+            return Err(SharedStoreReplicationError::StoreConditionFailed {
+                detail: "networked placement requires an unbound replicator".into(),
+            });
+        }
+        let mut bound = self.clone();
+        if !readonly && version != 0 {
+            let owner = format!("node-{node}");
+            bound = bound.with_fence(version, owner.clone());
+            bound.acquire_shard_lease(shard, version, owner).await?;
+        }
+        // A different placement starts a fresh segment at its recovered cut.
+        bound.active_segments = Arc::new(Mutex::new(BTreeMap::new()));
+        // A placement must establish its own sealed offsets from storage.
+        bound.offset_index_cache = Arc::new(Mutex::new(BTreeMap::new()));
+        bound.networked_scope = Some((shard, version, node, readonly));
+        if !readonly {
+            bound.enforce_fence(shard).await?;
+        }
+        Ok(bound)
     }
 
     fn lease_key(&self, shard_id: ShardId) -> String {
@@ -1315,6 +1526,17 @@ where
         load_version: u64,
         owner: impl Into<String>,
     ) -> Result<(), SharedStoreReplicationError> {
+        if self.networked_scope.is_some() {
+            return Err(SharedStoreReplicationError::StoreConditionFailed {
+                detail: "cannot acquire through a bound placement".into(),
+            });
+        }
+        let owner = owner.into();
+        if self.fence.as_ref().is_some_and(|f| f.load_version != load_version || f.owner != owner) {
+            return Err(SharedStoreReplicationError::StoreConditionFailed {
+                detail: format!("shard {shard_id} lease request differs from the configured fence"),
+            });
+        }
         let key = self.lease_key(shard_id);
         let current_bytes = match self.object_store.get(&key).await {
             Ok(bytes) => Some(bytes),
@@ -1331,10 +1553,7 @@ where
                 });
             }
         }
-        let lease = ShardLease {
-            load_version,
-            owner: owner.into(),
-        };
+        let lease = ShardLease { load_version, owner };
         let new_bytes = Bytes::from(encode_shard_lease(&lease)?);
         match self
             .object_store
@@ -1368,6 +1587,14 @@ where
         shard_id: ShardId,
         load_version: u64,
     ) -> Result<(), SharedStoreReplicationError> {
+        self.checked_lease(shard_id, load_version).await.map(|_| ())
+    }
+
+    async fn checked_lease(
+        &self,
+        shard_id: ShardId,
+        load_version: u64,
+    ) -> Result<ShardLease, SharedStoreReplicationError> {
         let key = self.lease_key(shard_id);
         let bytes = match self.object_store.get(&key).await {
             Ok(bytes) => bytes,
@@ -1387,7 +1614,7 @@ where
                 ),
             });
         }
-        Ok(())
+        Ok(current)
     }
 
     /// Fence check invoked on every WAL append + checkpoint publish. A no-op unless a fence is
@@ -1397,16 +1624,54 @@ where
         &self,
         shard_id: ShardId,
     ) -> Result<(), SharedStoreReplicationError> {
+        if let Some((bound, version, node, readonly)) = self.networked_scope {
+            if bound != shard_id || readonly {
+                return Err(SharedStoreReplicationError::StoreConditionFailed {
+                    detail: format!("no writable placement for shard {shard_id}"),
+                });
+            }
+            if self.fence.as_ref().is_some_and(|f| f.load_version != version || f.owner != format!("node-{node}")) {
+                return Err(SharedStoreReplicationError::StoreConditionFailed {
+                    detail: format!("placement fence changed for shard {shard_id}"),
+                });
+            }
+            if self.fence.is_none() {
+                return match self.object_store.get(&self.lease_key(shard_id)).await {
+                    Err(ObjectStoreError::NotFound(_)) => Ok(()),
+                    Err(err) => Err(err.into()),
+                    Ok(_) => Err(SharedStoreReplicationError::StoreConditionFailed {
+                        detail: format!("shard {shard_id} requires a versioned placement"),
+                    }),
+                };
+            }
+        }
         let Some(fence) = &self.fence else {
             return Ok(());
         };
-        self.validate_shard_lease(shard_id, fence.load_version).await
+        let current = self.checked_lease(shard_id, fence.load_version).await?;
+        if current.owner != fence.owner {
+            return Err(SharedStoreReplicationError::StoreConditionFailed {
+                detail: format!("shard {shard_id} lease owner differs at version {}", current.load_version),
+            });
+        }
+        Ok(())
     }
 
     pub async fn publish_wal_entry(
         &self,
         entry: SharedStoreWalEntry,
     ) -> Result<Option<AppendBlobReceipt>, SharedStoreReplicationError> {
+        self.publish_wal_entry_ref(&entry).await
+    }
+
+    async fn publish_wal_entry_ref(
+        &self,
+        entry: &SharedStoreWalEntry,
+    ) -> Result<Option<AppendBlobReceipt>, SharedStoreReplicationError> {
+        if self.networked_scope.is_some() && entry.wal_index == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
+                "WAL index zero denotes an empty history").into());
+        }
         // R2 single-writer fence: re-validate ownership before appending to the shared WAL so
         // a partitioned-but-alive stale owner is rejected rather than double-appending.
         self.enforce_fence(entry.shard_id).await?;
@@ -1419,26 +1684,28 @@ where
         let key = self.wal_key(entry.shard_id, entry.wal_index);
         // The marker byte, a CRC32C, and one protobuf WAL frame. The layout is found by listing a
         // prefix and parsing the index out of the name.
-        let bytes = encode_wal_entry_object(&entry, self.wal_frame_format)?;
-        self.put_with_retry(&key, Bytes::from(bytes)).await?;
+        let bytes = encode_wal_entry_object(entry, self.wal_frame_format)?;
+        self.put_with_retry(entry.shard_id, &key, Bytes::from(bytes)).await?;
         Ok(None)
     }
 
     async fn publish_wal_entry_protobuf_blob(
         &self,
-        entry: SharedStoreWalEntry,
+        entry: &SharedStoreWalEntry,
     ) -> Result<Option<AppendBlobReceipt>, SharedStoreReplicationError> {
         let (frame, command_metadata) =
-            encode_wal_proto_frame_with_metadata(&entry, self.wal_frame_format)?;
-        let segment = self.segment_for_append(entry.shard_id, entry.wal_index, frame.len() as u64)?;
+            encode_wal_proto_frame_with_metadata(entry, self.wal_frame_format)?;
+        let segment = self.segment_for_append(entry.shard_id, entry.wal_index, frame.len() as u64,
+            self.batch_offset_reserve(std::slice::from_ref(entry), false),
+        ).await?;
         let key = self.wal_segment_log_key(entry.shard_id, segment.first_index);
         let index_key = self.wal_segment_index_key(entry.shard_id, segment.first_index);
         let receipt = self
-            .append_resolved(&key, Bytes::from(frame), segment.log_len)
+            .append_resolved(entry.shard_id, &key, Bytes::from(frame), segment.log_len)
             .await?;
         self.note_segment_append(entry.shard_id, receipt.object_length);
         self.publish_wal_offset_metadata(
-            &entry,
+            entry,
             &key,
             &index_key,
             &receipt,
@@ -1449,40 +1716,80 @@ where
         Ok(Some(receipt))
     }
 
+    fn batch_offset_reserve(&self, entries: &[SharedStoreWalEntry], packed: bool) -> u64 {
+        if self.networked_scope.is_none() || self.wal_segment_max_bytes.is_none() {
+            return 0;
+        }
+        let count = entries.len() as u64;
+        // Only consecutive indexes sharing one log span can use the
+        // packed offset frame. Its two lists use at most 15 bytes per row.
+        let bound = 114u64.saturating_add(count.saturating_mul(15));
+        if packed && count >= 2 && bound < u64::from(WAL_OFFSET_CONTAINER_FLAG)
+            && entries.windows(2).all(|pair| pair[0].wal_index.checked_add(1) == Some(pair[1].wal_index))
+        {
+            bound
+        } else {
+            WAL_OFFSET_ENTRY_RESERVE.saturating_mul(count)
+        }
+    }
+
     /// Reuse an active segment only if it can hold the complete encoded append.
-    /// A restarted writer opens a segment named by its next index, so it never
-    /// has to infer an earlier owner's append count or object length.
-    fn segment_for_append(
+    /// A replacement writer can find an unindexed log at its first position.
+    /// Read its length once so an uncertain append is resolved after those bytes.
+    async fn segment_for_append(
         &self,
         shard_id: ShardId,
         wal_index: u64,
         append_bytes: u64,
+        reserve: u64,
     ) -> Result<ActiveWalSegment, SharedStoreReplicationError> {
         let max_bytes = self.wal_segment_max_bytes.unwrap_or(u64::MAX);
+        if reserve > max_bytes {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
+                format!("WAL index requires a reservation of {reserve} bytes; the limit is {max_bytes}")).into());
+        }
         if append_bytes > max_bytes {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!("encoded WAL entry requires {append_bytes} bytes; the limit is {max_bytes}"),
             ).into());
         }
-        let mut active = self
-            .active_segments
-            .lock()
-            .expect("active WAL segment table poisoned");
-        Ok(match active.get(&shard_id).copied() {
-            Some(segment) if segment.appends < self.wal_segment_appends
-                && segment.log_len <= max_bytes - append_bytes => segment,
-            _ => {
-                let segment = ActiveWalSegment {
-                    first_index: wal_index,
-                    appends: 0,
-                    log_len: 0,
-                    index_len: 0,
-                };
-                active.insert(shard_id, segment);
-                segment
+        {
+            let active = self.active_segments.lock().expect("active WAL segment table poisoned");
+            if let Some(segment) = active.get(&shard_id).copied() {
+                if segment.appends < self.wal_segment_appends
+                    && segment.log_len <= max_bytes - append_bytes
+                    && (reserve == 0 || segment.index_len <= max_bytes - reserve)
+                {
+                    return Ok(segment);
+                }
             }
-        })
+        }
+        let mut log_len = 0;
+        if self.networked_scope.is_some() || self.fence.is_some() {
+            let log = self.wal_segment_log_key(shard_id, wal_index);
+            let index = self.wal_segment_index_key(shard_id, wal_index);
+            log_len = match self.object_store.object_length(&log).await {
+                Ok(length) => length,
+                Err(ObjectStoreError::NotFound(_)) => 0,
+                Err(err) => return Err(err.into()),
+            };
+            match self.object_store.object_length(&index).await {
+                Ok(_) => return Err(SharedStoreReplicationError::StoreConditionFailed {
+                    detail: format!("offset index already exists for shard {shard_id} at {wal_index}"),
+                }),
+                Err(ObjectStoreError::NotFound(_)) => {}
+                Err(err) => return Err(err.into()),
+            }
+            if log_len > max_bytes - append_bytes {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
+                    "unindexed WAL bytes leave insufficient space for this append").into());
+            }
+            self.enforce_fence(shard_id).await?;
+        }
+        let segment = ActiveWalSegment { first_index: wal_index, appends: 0, log_len, index_len: 0 };
+        self.active_segments.lock().expect("active WAL segment table poisoned").insert(shard_id, segment);
+        Ok(segment)
     }
 
     /// Counts an append to the log object, as soon as it has landed. Counted BEFORE the index
@@ -1522,6 +1829,29 @@ where
     /// [`SharedStorePublishRetry`].
     async fn append_resolved(
         &self,
+        shard_id: ShardId,
+        key: &str,
+        bytes: Bytes,
+        known_len: u64,
+    ) -> Result<AppendBlobReceipt, SharedStoreReplicationError> {
+        let result = self.append_at_length(shard_id, key, bytes, known_len).await;
+        if result.is_err() {
+            // Either object may have grown without a usable receipt. A checkpoint
+            // can clear the writer's hole without creating a new writer.
+            let mut segments = self.active_segments.lock().expect("active WAL segment table poisoned");
+            if segments.get(&shard_id).is_some_and(|segment| {
+                key == self.wal_segment_log_key(shard_id, segment.first_index)
+                    || key == self.wal_segment_index_key(shard_id, segment.first_index)
+            }) {
+                segments.remove(&shard_id);
+            }
+        }
+        result
+    }
+
+    async fn append_at_length(
+        &self,
+        shard_id: ShardId,
         key: &str,
         bytes: Bytes,
         known_len: u64,
@@ -1530,9 +1860,25 @@ where
         let policy = self.publish_retry;
         let mut attempt = 0;
         loop {
+            if attempt > 0 {
+                self.enforce_fence(shard_id).await?;
+            }
             attempt += 1;
             let error = match self.object_store.append_blob(key, bytes.clone()).await {
-                Ok(receipt) => return Ok(receipt),
+                Ok(receipt) => {
+                    if (self.networked_scope.is_some() || self.fence.is_some())
+                        && (receipt.key != key || receipt.start_offset != known_len
+                            || receipt.bytes_written != bytes.len() as u64
+                            || known_len.checked_add(receipt.bytes_written) != Some(receipt.end_offset)
+                            || receipt.object_length != receipt.end_offset)
+                    {
+                        return Err(SharedStoreReplicationError::AppendOutcomeUnknown {
+                            key: key.to_string(),
+                            detail: format!("unexpected append receipt at offset {known_len}"),
+                        });
+                    }
+                    return Ok(receipt);
+                }
                 Err(error) => error,
             };
             // A refused fence is not an ambiguity, and not something to repeat.
@@ -1617,8 +1963,9 @@ where
             command_encoding: command_metadata.encoding,
         };
         let frame = encode_wal_offset_metadata_frame(&metadata, wal_blob_key);
+        self.enforce_fence(entry.shard_id).await?;
         let landed = self
-            .append_resolved(index_key, Bytes::from(frame), index_len)
+            .append_resolved(entry.shard_id, index_key, Bytes::from(frame), index_len)
             .await?;
         self.note_segment_index_len(entry.shard_id, landed.object_length);
         Ok(())
@@ -1636,7 +1983,7 @@ where
     /// range-readable exactly as a one-at-a-time publish would have written it.
     ///
     /// Every entry must belong to the same shard (the caller — a per-shard storage writer —
-    /// guarantees this). The fence is re-validated ONCE for the batch. In `PerKeyObject` mode each
+    /// guarantees this). Check ownership before the log and again before its index. In `PerKeyObject` mode each
     /// index is its own object, so no single-object barrier exists; the batch degrades to per-entry
     /// publishes (still correct, just no fsync coalescing — the win is inherent to append-blob mode).
     ///
@@ -1657,6 +2004,21 @@ where
         entries: &[SharedStoreWalEntry],
         reports: &mut Vec<SharedStoreWriteReport>,
     ) -> Result<(), SharedStoreReplicationError> {
+        // Reject the entire request before the first per-key write or
+        // segment reservation. A zero tail must not publish a valid prefix.
+        if self.networked_scope.is_some() && entries.iter().any(|e| e.wal_index == 0) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
+                "WAL index zero denotes an empty history").into());
+        }
+        self.publish_wal_partition(entries, reports, false).await
+    }
+
+    async fn publish_wal_partition(
+        &self,
+        entries: &[SharedStoreWalEntry],
+        reports: &mut Vec<SharedStoreWriteReport>,
+        checked_frames: bool,
+    ) -> Result<(), SharedStoreReplicationError> {
         if entries.is_empty() {
             return Ok(());
         }
@@ -1670,21 +2032,17 @@ where
             // No single-object barrier available (PerKeyObject, or a mixed-shard batch): publish each
             // entry on its own durable barrier. Correct, just uncoalesced.
             for entry in entries {
-                let receipt = self.publish_wal_entry(entry.clone()).await?;
+                let receipt = self.publish_wal_entry_ref(entry).await?;
                 reports.push(write_report_from_receipt(entry.wal_index, receipt.as_ref()));
             }
             return Ok(());
         }
 
-        // R2 single-writer fence: re-validate ownership once before the coalesced append.
+        // Check ownership before reserving the segment for this batch.
         self.enforce_fence(shard_id).await?;
         // Concatenate every entry's length-prefixed frame into one append payload, remembering each
         // frame's length (and command metadata) so per-entry offsets can be derived from the single
         // receipt below.
-        let mut command_metadata: Vec<WalCommandMetadata> = Vec::with_capacity(entries.len());
-        for entry in entries {
-            command_metadata.push(wal_command_metadata(entry.command.as_ref())?);
-        }
 
         // ONE RECORD, OR ONE PER ENTRY.
         //
@@ -1699,50 +2057,65 @@ where
         // A batch of one keeps frames: its container header would cost more than the per-entry
         // fields it hoists.
         let container = if self.wal_batch_container && entries.len() > 1 {
-            encode_wal_batch_container(entries)?
+            encode_wal_batch_container_with_metadata(entries)?
         } else {
             None
         };
-        let (wal_payload, entry_spans): (Vec<u8>, Vec<(u64, u64)>) = match container {
-            Some(payload) => {
+        let packed = container.is_some();
+        let reserve = self.batch_offset_reserve(entries, packed);
+        // Record the sizes of the bytes actually encoded. A declined
+        // container discards its metadata before the frame path starts.
+        let (wal_payload, entry_spans, command_metadata) = match container {
+            Some((payload, metadata)) => {
                 let whole = (0u64, payload.len() as u64);
-                (payload, vec![whole; entries.len()])
+                (payload, vec![whole; entries.len()], metadata)
             }
             None => {
                 let mut payload: Vec<u8> = Vec::new();
                 let mut spans = Vec::with_capacity(entries.len());
+                let mut metadata = Vec::with_capacity(entries.len());
                 for entry in entries {
-                    let frame = encode_wal_proto_frame(entry, self.wal_frame_format)?;
+                    let (frame, command) = encode_wal_proto_frame_with_metadata(entry, self.wal_frame_format)?;
+                    metadata.push(command);
                     let from = payload.len() as u64;
                     payload.extend_from_slice(&frame);
                     spans.push((from, payload.len() as u64));
                 }
-                (payload, spans)
+                (payload, spans, metadata)
             }
         };
         if let Some(max_bytes) = self.wal_segment_max_bytes {
-            if wal_payload.len() as u64 > max_bytes && entries.len() > 1 {
-                // Reject an oversized entry before publishing any of this batch.
-                for entry in entries {
-                    let bytes = encode_wal_proto_frame(entry, self.wal_frame_format)?.len() as u64;
-                    if bytes > max_bytes {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            format!("encoded WAL entry requires {bytes} bytes; the limit is {max_bytes}"),
-                        ).into());
+            if entries.len() > 1 && (wal_payload.len() as u64 > max_bytes || reserve > max_bytes) {
+                // Validate the entire request before the first split. Individual
+                // frames already have exact lengths in the append plan.
+                if !checked_frames {
+                    for (entry, &(start, end)) in entries.iter().zip(&entry_spans) {
+                        let bytes = if packed {
+                            encode_wal_proto_frame(entry, self.wal_frame_format)?.len() as u64
+                        } else {
+                            end - start
+                        };
+                        if bytes > max_bytes {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                format!("encoded WAL entry requires {bytes} bytes; the limit is {max_bytes}"),
+                            ).into());
+                        }
                     }
                 }
-                drop(wal_payload);
+                drop((wal_payload, entry_spans, command_metadata));
                 let mid = entries.len() / 2;
-                Box::pin(self.publish_wal_entries_counted(&entries[..mid], reports)).await?;
-                return Box::pin(self.publish_wal_entries_counted(&entries[mid..], reports)).await;
+                Box::pin(self.publish_wal_partition(&entries[..mid], reports, true)).await?;
+                return Box::pin(self.publish_wal_partition(&entries[mid..], reports, true)).await;
             }
         }
-        let segment = self.segment_for_append(shard_id, entries[0].wal_index, wal_payload.len() as u64)?;
+        let segment = self.segment_for_append(
+            shard_id, entries[0].wal_index, wal_payload.len() as u64, reserve,
+        ).await?;
         let wal_blob_key = self.wal_segment_log_key(shard_id, segment.first_index);
         let wal_index_key = self.wal_segment_index_key(shard_id, segment.first_index);
         let receipt = self
-            .append_resolved(&wal_blob_key, Bytes::from(wal_payload), segment.log_len)
+            .append_resolved(shard_id, &wal_blob_key, Bytes::from(wal_payload), segment.log_len)
             .await?;
         self.note_segment_append(shard_id, receipt.object_length);
 
@@ -1786,8 +2159,9 @@ where
                 payload
             }
         };
+        self.enforce_fence(shard_id).await?;
         let landed = self
-            .append_resolved(&wal_index_key, Bytes::from(offset_payload), segment.index_len)
+            .append_resolved(shard_id, &wal_index_key, Bytes::from(offset_payload), segment.index_len)
             .await?;
         self.note_segment_index_len(shard_id, landed.object_length);
         reports.extend(offset_metadatas.into_iter().map(|metadata| SharedStoreWriteReport {
@@ -2053,6 +2427,7 @@ where
             commit: Mutex::default(),
             hole: Mutex::new(None),
             publish_order: tokio::sync::Mutex::new(()),
+            checkpoint_verification: tokio::sync::Mutex::new(None),
         }
     }
 
@@ -2065,6 +2440,7 @@ where
         shard_id: ShardId,
         engine: &TemporalEngine,
     ) -> Result<(), SharedStoreReplicationError> {
+        self.enforce_fence(shard_id).await?;
         // THE RANGE GOES FIRST. A restore reads the index and refuses without the range, so the
         // order that can be interrupted safely is range-then-index: a range with no index is
         // nothing, an index with no range is refused.
@@ -2083,6 +2459,7 @@ where
         let image = engine.export_portable_checkpoint_index(shard_id)
             .map_err(|error| Self::checkpoint_capture_error(shard_id, error))?;
         let retained_slabs = image.retained_slabs;
+        self.enforce_fence(shard_id).await?;
         self.object_store.put(&self.index_key(shard_id), Bytes::from(image.index_bytes)).await?;
         drop(retained_slabs);
         Ok(())
@@ -2093,6 +2470,7 @@ where
         shard_id: ShardId,
         block_store: &BlockStore,
     ) -> Result<Vec<u64>, SharedStoreReplicationError> {
+        self.enforce_fence(shard_id).await?;
         let ids = block_store.slab_ids()?;
         let mut retained = BlockStoreReadSnapshot::new(block_store);
         // This endpoint enumerates current physical files, not a historical index.
@@ -2110,6 +2488,7 @@ where
                 ),
                 None => self.block_slab_key(shard_id, block_slab_id),
             };
+            self.enforce_fence(shard_id).await?;
             self.object_store
                 .put(
                     &key,
@@ -2232,20 +2611,67 @@ where
         image: crate::engine::PortableCheckpointImage,
         block_store: &BlockStore,
     ) -> Result<SharedStoreCheckpointManifest, SharedStoreReplicationError> {
+        self.publish_captured_checkpoint_while(shard_id, checkpoint_wal_index, image, block_store, || true).await
+    }
+
+    // The index reserves the generation before any private slab uploads.
+    // A lost conditional reply is ambiguous. Never retry it as a plain PUT.
+    async fn create_checkpoint_object(
+        &self, key: &str, bytes: Bytes,
+    ) -> Result<(), SharedStoreReplicationError> {
+        if self.networked_scope.is_none() {
+            self.object_store.put(key, bytes).await?;
+            return Ok(());
+        }
+        match self.object_store.compare_and_swap(key, None, bytes).await {
+            Ok(()) => Ok(()),
+            Err(ObjectStoreError::ConditionFailed { detail, .. }) => {
+                Err(SharedStoreReplicationError::StoreConditionFailed { detail })
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    async fn publish_captured_checkpoint_while(
+        &self,
+        shard_id: ShardId,
+        checkpoint_wal_index: u64,
+        image: crate::engine::PortableCheckpointImage,
+        block_store: &BlockStore,
+        current: impl Fn() -> bool,
+    ) -> Result<SharedStoreCheckpointManifest, SharedStoreReplicationError> {
+        let check_owner = || {
+            if current() {
+                Ok(())
+            } else {
+                Err(SharedStoreReplicationError::StoreConditionFailed {
+                    detail: format!("checkpoint placement changed for shard {shard_id}"),
+                })
+            }
+        };
         let retained_slabs = image.retained_slabs;
         let checkpoint_id = uuid::Uuid::new_v4().to_string();
         let prefix = self.checkpoint_prefix(shard_id, &checkpoint_id);
         let index_key = format!("{prefix}index/shard.index.json");
         let index = image.index_bytes;
-        self.object_store
-            .put(&index_key, Bytes::from(index.clone()))
-            .await?;
+        let index_byte_size = index.len() as u64;
+        let index_sha256 = sha256_hex(&index);
+        self.enforce_fence(shard_id).await?;
+        check_owner()?;
+        self.create_checkpoint_object(&index_key, Bytes::from(index)).await?;
 
         // Snapshot the local slab descriptors so each uploaded slab carries its sealed-slab
         // metadata (logical bytes + block-id range) into the manifest for S3 restore-time install.
         let slab_by_slab = block_store.checkpoint_slab_descriptors(&image.block_slab_ids);
         let mut block_slabs = Vec::with_capacity(image.block_slab_ids.len());
-        for block_slab_id in image.block_slab_ids {
+        let mut pending: Option<(String, Bytes)> = None;
+        let count = image.block_slab_ids.len();
+        for (position, block_slab_id) in image.block_slab_ids.into_iter().enumerate() {
+            // Bound the number of private uploads after a placement change.
+            // The final check before publishing the manifest is still required.
+            if position % 16 == 0 {
+                self.enforce_fence(shard_id).await?;
+            }
             let (bytes, owner) = block_store.read_slab_for_transfer_retained(&retained_slabs, block_slab_id)?;
             let name = match owner {
                 Some(owner) => owned_block_slab_object_name(block_slab_id, owner),
@@ -2257,7 +2683,26 @@ where
             );
             let byte_size = bytes.len() as u64;
             let sha256 = sha256_hex(&bytes);
-            self.object_store.put(&key, Bytes::from(bytes)).await?;
+            check_owner()?;
+            let payload = Bytes::from(bytes);
+            if let Some((first_key, first_payload)) = pending.take() {
+                // The MatrixObject adapter dispatches conditional creates
+                // on blocking workers. Poll both and drain before returning.
+                let (first, second) = futures_util::future::join(
+                    self.create_checkpoint_object(&first_key, first_payload),
+                    self.create_checkpoint_object(&key, payload),
+                ).await;
+                first?;
+                second?;
+            } else if self.networked_scope.is_some() && position % 2 == 0 && position + 1 < count
+                && payload.len() <= 4 * 1024 * 1024
+            {
+                // Hold at most one small payload while reading the next slab.
+                // Even pairs cannot straddle a placement check.
+                pending = Some((key.clone(), payload));
+            } else {
+                self.create_checkpoint_object(&key, payload).await?;
+            }
             let slab = slab_by_slab.get(&block_slab_id);
             block_slabs.push(SharedStoreBlockSlab {
                 block_slab_id,
@@ -2282,17 +2727,18 @@ where
             // was built on: one function decides both where a write is filed and what this says.
             routing_range: Some(image.routing_range),
             index_key,
-            index_byte_size: index.len() as u64,
-            index_sha256: sha256_hex(&index),
+            index_byte_size,
+            index_sha256,
             block_slabs,
             next_block_id: block_store.next_block_id(),
         };
-        self.object_store
-            .put(
-                &self.checkpoint_manifest_key(shard_id, &manifest.checkpoint_id),
-                Bytes::from(encode_checkpoint_manifest(&manifest)),
-            )
-            .await?;
+        // The Index and slab uploads may span an ownership change. Only
+        // the manifest makes this generation selectable by a receiver.
+        let marker = self.checkpoint_manifest_key(shard_id, &manifest.checkpoint_id);
+        let bytes = Bytes::from(encode_checkpoint_manifest(&manifest));
+        self.enforce_fence(shard_id).await?;
+        check_owner()?;
+        self.create_checkpoint_object(&marker, bytes).await?;
         Ok(manifest)
     }
 
@@ -2344,23 +2790,297 @@ where
         &self,
         shard_id: ShardId,
     ) -> Result<Vec<SharedStoreCheckpointManifest>, SharedStoreReplicationError> {
+        self.read_checkpoint_listing(shard_id, false).await
+    }
+
+    async fn checkpoints_for_collection(
+        &self,
+        shard_id: ShardId,
+    ) -> Result<Vec<SharedStoreCheckpointManifest>, SharedStoreReplicationError> {
+        self.read_checkpoint_listing(shard_id, true).await
+    }
+
+    async fn read_checkpoint_listing(
+        &self,
+        shard_id: ShardId,
+        collecting: bool,
+    ) -> Result<Vec<SharedStoreCheckpointManifest>, SharedStoreReplicationError> {
         let mut manifests = Vec::new();
-        for key in self
-            .object_store
-            .list(&self.checkpoints_prefix(shard_id))
-            .await?
-        {
-            if !is_checkpoint_manifest_key(&key) {
+        self.visit_checkpoints(shard_id, collecting, |manifest| manifests.push(manifest)).await?;
+        manifests.sort_by(|a, b| Self::checkpoint_rank(a).cmp(&Self::checkpoint_rank(b)));
+        Ok(manifests)
+    }
+
+    fn checkpoint_rank(manifest: &SharedStoreCheckpointManifest) -> (u64, u64, &str) {
+        (manifest.checkpoint_wal_index, manifest.created_at_ms, manifest.checkpoint_id.as_str())
+    }
+
+    /// A lazy restart can still depend on a remote slab it has never read.
+    /// Verify the saved allocation and its original generation without fetching
+    /// slab contents or assigning any new destination IDs.
+    pub async fn verify_lazy_checkpoint_source(
+        &self,
+        shard: ShardId,
+        local_slab: u64,
+        cut: u64,
+        engine: &TemporalEngine,
+    ) -> Result<(), SharedStoreReplicationError> {
+        let blocks = engine.block_store();
+        let mut missing = std::collections::BTreeSet::new();
+        for id in engine.startup_physical_slabs(shard)? {
+            match blocks.capture_slab_read(id) {
+                Ok(_) => {}
+                Err(error) if error.is_absent_slab_file(id) && !blocks.has_local_slab(id)? => {
+                    missing.insert(id);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if !missing.contains(&local_slab) {
+            return Err(SharedStoreReplicationError::CheckpointSlabNotDurable {
+                shard_id: shard, block_slab_id: local_slab,
+            });
+        }
+        self.verify_lazy_bindings(shard, missing, cut, &blocks).await
+    }
+
+    async fn verify_lazy_bindings(
+        &self,
+        shard: ShardId,
+        mut missing: std::collections::BTreeSet<u64>,
+        cut: u64,
+        blocks: &BlockStore,
+    ) -> Result<(), SharedStoreReplicationError> {
+        for read in blocks.saved_lazy_checkpoint_reads()? {
+            // Preserve read errors even after the final required binding.
+            let (generation, bytes) = read.map_err(BlockStoreError::from)?;
+            if missing.is_empty() {
                 continue;
             }
-            manifests.push(decode_checkpoint_manifest(
-                &self.object_store.get(&key).await?,
-            )?);
+            if sha256_hex(&bytes) != generation {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData, "saved lazy checkpoint digest mismatch",
+                ).into());
+            }
+            let manifest = decode_checkpoint_manifest(&bytes)?;
+            if manifest.shard_id != shard || manifest.checkpoint_wal_index > cut {
+                continue;
+            }
+            let marker = self.checkpoint_manifest_key(shard, &manifest.checkpoint_id);
+            self.check_generation(shard, &marker, &manifest)?;
+            let ids = manifest.block_slabs.iter().map(|slab| slab.block_slab_id as u32)
+                .collect::<Vec<_>>();
+            let bindings = blocks.bind_checkpoint_slab_ids(&generation, &ids, false)?;
+            // This set belongs to this verification attempt. Any remote
+            // failure aborts the entire attempt before success is visible.
+            let before = missing.len();
+            for id in bindings.local_slab_ids(&generation)? {
+                missing.remove(&id);
+            }
+            if missing.len() == before {
+                continue;
+            }
+            let prefix = self.checkpoint_prefix(shard, &manifest.checkpoint_id);
+            let mut keys = self.object_store.list(&prefix).await?;
+            let mut offset = 0;
+            if !manifest.has_recovery_metadata()
+                || !Self::order_checkpoint_keys(&mut keys)
+                || keys.binary_search(&marker).is_err()
+                || !Self::listed_checkpoint_payloads(&keys, &mut offset, &manifest)
+                || self.object_store.get(&marker).await?.as_ref() != bytes.as_slice()
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData, "lazy checkpoint changed or incomplete",
+                ).into());
+            }
         }
-        manifests.sort_by_key(|manifest: &SharedStoreCheckpointManifest| {
-            (manifest.checkpoint_wal_index, manifest.created_at_ms)
-        });
-        Ok(manifests)
+        if let Some(&id) = missing.first() {
+            return Err(SharedStoreReplicationError::CheckpointSlabNotDurable {
+                shard_id: shard, block_slab_id: id,
+            });
+        }
+        Ok(())
+    }
+
+    /// Validate every manifest but keep only the latest decoded slab map.
+    pub async fn newest_checkpoint(
+        &self, shard_id: ShardId,
+    ) -> Result<Option<SharedStoreCheckpointManifest>, SharedStoreReplicationError> {
+        Ok(self.checkpoint_head(shard_id, None).await?.0)
+    }
+
+    async fn checkpoint_head(
+        &self, shard_id: ShardId, keep: Option<usize>,
+    ) -> Result<(Option<SharedStoreCheckpointManifest>, CheckpointWork), SharedStoreReplicationError> {
+        let (head, work, _) = self.checkpoint_head_until(shard_id, keep, None, || false).await?
+            .expect("uninterrupted checkpoint inventory");
+        Ok((head.map(|candidate| candidate.manifest), work))
+    }
+
+    async fn checkpoint_head_until(
+        &self, shard_id: ShardId, keep: Option<usize>, pending_id: Option<&str>,
+        stopping: impl FnMut() -> bool,
+    ) -> Result<Option<(Option<ListedCheckpoint>, CheckpointWork,
+        Option<ListedCheckpoint>)>, SharedStoreReplicationError> {
+        let mut displaced = None;
+        let mut newest: Option<ListedCheckpoint> = None;
+        let mut retained = BTreeMap::new();
+        let mut outside = None;
+        let mut candidates = 0usize;
+        let complete = self.visit_checkpoints_until(shard_id, keep.is_some(), stopping, |manifest, bytes| {
+            // One cursor can protect at most one generation. After a second
+            // candidate appears we only need to validate and select the head.
+            if let Some(limit) = keep.filter(|_| candidates < 2) {
+                let (cut, time, id) = Self::checkpoint_rank(&manifest);
+                retained.insert((cut, time, id.to_owned()), self.retains_lazy_payloads(&manifest));
+                if retained.len() > limit.max(1) {
+                    let (rank, pinned) = retained.pop_first().expect("nonempty retained suffix");
+                    candidates += usize::from(!pinned);
+                    if outside.as_ref().is_none_or(|(prior, _)| prior < &rank) {
+                        outside = Some((rank, pinned));
+                    }
+                }
+            }
+            let older = if newest.as_ref().is_none_or(|old| Self::checkpoint_rank(&old.manifest) < Self::checkpoint_rank(&manifest)) {
+                newest.replace(ListedCheckpoint { manifest, bytes })
+            } else {
+                Some(ListedCheckpoint { manifest, bytes })
+            };
+            if let Some(older) = older {
+                if pending_id == Some(older.manifest.checkpoint_id.as_str()) {
+                    displaced = Some(older);
+                }
+            }
+        }).await?;
+        if !complete {
+            return Ok(None);
+        }
+        let work = match (candidates, outside, retained.first_key_value()) {
+            (0, _, _) => CheckpointWork::Idle,
+            (1, Some(((cut, _, _), false)), Some(((next, _, _), _))) => {
+                CheckpointWork::Single { cut, next: *next }
+            }
+            _ => CheckpointWork::Recheck,
+        };
+        Ok(Some((newest, work, displaced)))
+    }
+
+    fn order_checkpoint_keys(keys: &mut [String]) -> bool {
+        for index in 1..keys.len() {
+            match keys[index - 1].cmp(&keys[index]) {
+                std::cmp::Ordering::Less => continue,
+                std::cmp::Ordering::Equal => return false,
+                std::cmp::Ordering::Greater => {
+                    keys.sort_unstable();
+                    return keys.windows(2).all(|pair| pair[0] != pair[1]);
+                }
+            }
+        }
+        true
+    }
+
+    // The publisher emits slabs in ID order, followed here by the index.
+    // Generation prefixes sort in marker order. For older unordered slab
+    // vectors, look behind the cursor without walking the prefix again.
+    fn listed_checkpoint_payloads(
+        keys: &[String], offset: &mut usize, manifest: &SharedStoreCheckpointManifest,
+    ) -> bool {
+        manifest.block_slabs.iter().map(|slab| &slab.key)
+            .chain(std::iter::once(&manifest.index_key))
+            .all(|wanted| {
+                if keys.get(*offset) == Some(wanted) {
+                    *offset += 1;
+                    return true;
+                }
+                if *offset > 0 && &keys[*offset - 1] >= wanted {
+                    return keys[..*offset].binary_search(wanted).is_ok();
+                }
+                while keys.get(*offset).is_some_and(|key| key < wanted) {
+                    *offset += 1;
+                }
+                if keys.get(*offset) != Some(wanted) {
+                    return false;
+                }
+                *offset += 1;
+                true
+            })
+    }
+
+    async fn visit_checkpoints(
+        &self, shard_id: ShardId, collecting: bool,
+        mut visit: impl FnMut(SharedStoreCheckpointManifest) + Send,
+    ) -> Result<(), SharedStoreReplicationError> {
+        self.visit_checkpoints_until(shard_id, collecting, || false, |manifest, _| visit(manifest)).await?;
+        Ok(())
+    }
+
+    async fn visit_checkpoints_until(
+        &self, shard_id: ShardId, collecting: bool, mut stopping: impl FnMut() -> bool,
+        mut visit: impl FnMut(SharedStoreCheckpointManifest, Bytes) + Send,
+    ) -> Result<bool, SharedStoreReplicationError> {
+        let prefix = self.checkpoints_prefix(shard_id);
+        let store = Arc::clone(&self.object_store);
+        let inventory = async move {
+            let mut keys = store.list(&prefix).await?;
+            if collecting && !Self::order_checkpoint_keys(&mut keys) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData, "duplicate checkpoint listing entry",
+                ).into());
+            }
+            Ok(keys)
+        };
+        let keys = if self.networked_scope.is_some() {
+            Self::networked_read(inventory).await?
+        } else {
+            inventory.await?
+        };
+        let mut offset = 0;
+        // The gateway implements get with a blocking HTTP call. Polling
+        // several such futures on one executor thread still serializes them.
+        let runtime = self.networked_scope.and_then(|_| tokio::runtime::Handle::try_current().ok());
+        let mut markers = keys.iter().filter(|key| is_checkpoint_manifest_key(key));
+        let mut batch = Vec::with_capacity(4);
+        loop {
+            batch.clear();
+            batch.extend(markers.by_ref().take(if runtime.is_some() { 4 } else { 1 }));
+            if batch.is_empty() { break; }
+            // All previously issued requests have joined. A partial
+            // inventory must never be used to authorize retention changes.
+            if stopping() {
+                return Ok(false);
+            }
+            let mut reads = Vec::with_capacity(batch.len());
+            let parallel = runtime.as_ref();
+            if let Some(handle) = parallel {
+                for &key in &batch {
+                    let key = key.to_owned();
+                    let store = Arc::clone(&self.object_store);
+                    let executor = handle.clone();
+                    reads.push(handle.spawn_blocking(move || executor.block_on(store.get(&key))));
+                }
+            }
+            // Complete every issued read before propagating any error.
+            // Ordered results keep marker validation and tie breaking stable.
+            let mut results = futures_util::future::join_all(reads).await.into_iter();
+            for &key in &batch {
+                let bytes = if parallel.is_some() {
+                    results.next().expect("one read per marker").map_err(std::io::Error::other)??
+                } else {
+                    self.object_store.get(key).await?
+                };
+                let manifest = decode_checkpoint_manifest(&bytes)?;
+                self.check_generation(shard_id, key, &manifest)?;
+                if collecting && (!manifest.has_recovery_metadata()
+                    || !Self::listed_checkpoint_payloads(&keys, &mut offset, &manifest))
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData, "incomplete checkpoint cannot authorize collection",
+                    ).into());
+                }
+                visit(manifest, bytes);
+            }
+        }
+        Ok(true)
     }
 
     pub async fn restore_checkpoint(
@@ -2369,7 +3089,8 @@ where
         engine: &TemporalEngine,
         block_store: &BlockStore,
     ) -> Result<(), SharedStoreReplicationError> {
-        manifest.validate_slab_addresses()?;
+        let key = self.checkpoint_manifest_key(manifest.shard_id, &manifest.checkpoint_id);
+        self.check_generation(manifest.shard_id, &key, manifest)?;
         let index = self.object_store.get(&manifest.index_key).await?;
         verify_checksum(
             &manifest.index_key,
@@ -2385,7 +3106,6 @@ where
         })?;
         // Check before any local writes. Staging itself appends physical
         // metadata and owned descriptors to the destination Index.
-        engine.refuse_an_install_over_an_index_log(manifest.shard_id)?;
         let mut staged = std::collections::BTreeSet::new();
         let transfer_owners = manifest.block_slabs.iter()
             .map(|slab| slab_owner_from_transfer_key(slab.block_slab_id, &slab.key))
@@ -2394,6 +3114,27 @@ where
         // Hash the entire manifest to bind retries to its exact declared bytes.
         let generation = transfer_owners.iter().any(Option::is_some)
             .then(|| sha256_hex(&encode_checkpoint_manifest(manifest)));
+        let shard = manifest.shard_id;
+        let offline = || -> Result<bool, std::io::Error> {
+            if engine.block_store().store_id() != block_store.store_id()
+                || engine.loaded_shard_ids().contains(&shard) {
+                return Ok(false);
+            }
+            let wal = engine.write_ahead_log_store().info(shard).map_err(std::io::Error::other)?;
+            Ok(wal.current_sequence == 0 && wal.length_bytes == 0)
+        };
+        if let Err(error) = engine.refuse_an_install_over_an_index_log(shard) {
+            if error.kind() != std::io::ErrorKind::AlreadyExists || generation.is_none() || !offline()? {
+                return Err(error.into());
+            }
+            staged = block_store.prior_transfer_ids()?;
+            let log = engine.index_log_store();
+            let last = log.stats(shard).last_sequence;
+            if staged.is_empty() || !log.only_staged_slabs(shard, last, &staged).map_err(std::io::Error::other)? {
+                return Err(error.into());
+            }
+        }
+        let retry = !staged.is_empty();
         let bindings = generation.as_ref().map(|generation| {
             let source_ids = manifest.block_slabs.iter().map(|slab| slab.block_slab_id as u32)
                 .collect::<Vec<_>>();
@@ -2438,6 +3179,9 @@ where
                 slab.block_slab_id, &bytes, owner, &mut retained, false,
             )?;
         }
+        if retry && !offline()? {
+            return Err(std::io::Error::other("destination became active during checkpoint retry").into());
+        }
         let log = engine.index_log_store();
         let last = log.stats(manifest.shard_id).last_sequence;
         if last != 0 && log.only_staged_slabs(manifest.shard_id, last, &staged)
@@ -2456,9 +3200,8 @@ where
         block_store: &BlockStore,
     ) -> Result<SharedStoreCheckpointManifest, SharedStoreReplicationError> {
         let manifest = self
-            .list_checkpoints(shard_id)
+            .newest_checkpoint(shard_id)
             .await?
-            .pop()
             .ok_or(SharedStoreReplicationError::CheckpointNotFound(shard_id))?;
         self.restore_checkpoint(&manifest, engine, block_store)
             .await?;
@@ -2534,9 +3277,9 @@ where
                 .replay_wal_from_offset_metadata(shard_id, after_wal_index, engine, file_restore)
                 .await;
         }
-        let wal_entries = self.load_wal_entries(shard_id).await?;
+        let wal_entries = self.load_wal_entries_after(shard_id, Some(after_wal_index)).await?;
 
-        let mut expected = after_wal_index + 1;
+        let mut expected = after_wal_index.saturating_add(1);
         let mut report = ReplayReport {
             applied: 0,
             last_wal_index: after_wal_index,
@@ -2555,7 +3298,7 @@ where
                 });
             }
             // Both command and outcome records advance the same sequence.
-            expected = wal_index + 1;
+            expected = wal_index.saturating_add(1);
             window.push((wal_index, entry));
             report.applied += 1;
             report.last_wal_index = wal_index;
@@ -2676,7 +3419,7 @@ where
             .load_wal_offset_metadata_cached(shard_id, after_wal_index)
             .await?;
 
-        let mut expected = after_wal_index + 1;
+        let mut expected = after_wal_index.saturating_add(1);
         let mut report = ReplayReport {
             applied: 0,
             last_wal_index: after_wal_index,
@@ -2709,14 +3452,14 @@ where
         // and it is what makes grouping possible at all: a run cannot be cut from a sequence
         // not yet known to be whole.
         let mut ordered: Vec<(u64, &SharedStoreWalOffsetMetadata)> = Vec::new();
-        for (wal_index, metadata) in offset_metadata.range((after_wal_index + 1)..) {
+        for (wal_index, metadata) in offset_metadata.range((std::ops::Bound::Excluded(after_wal_index), std::ops::Bound::Unbounded)) {
             if *wal_index != expected {
                 return Err(SharedStoreReplicationError::ReplayGap {
                     expected,
                     actual: *wal_index,
                 });
             }
-            expected += 1;
+            expected = expected.saturating_add(1);
             ordered.push((*wal_index, metadata));
         }
 
@@ -2785,7 +3528,20 @@ where
             .get(&self.replay_cursor_key(shard_id))
             .await
         {
-            Ok(bytes) => Ok(Some(decode_replay_cursor(&bytes)?)),
+            Ok(bytes) => {
+                let cursor = decode_replay_cursor(&bytes)?;
+                if cursor.shard_id != shard_id {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData, "replay cursor shard mismatch",
+                    ).into());
+                }
+                if cursor.last_wal_index == 0 && cursor.last_replay_time_ms == 0
+                    && &bytes[..] == retired_cursor_bytes(shard_id).as_slice()
+                {
+                    return Ok(None);
+                }
+                Ok(Some(cursor))
+            }
             Err(ObjectStoreError::NotFound(_)) => Ok(None),
             Err(err) => Err(err.into()),
         }
@@ -2809,6 +3565,7 @@ where
         &self,
         cursor: &SharedStoreReplayCursor,
     ) -> Result<(), SharedStoreReplicationError> {
+        self.enforce_fence(cursor.shard_id).await?;
         self.object_store
             .put(
                 &self.replay_cursor_key(cursor.shard_id),
@@ -2835,23 +3592,111 @@ where
         Ok(report)
     }
 
+    async fn listed_wal_entries(
+        &self, shard_id: ShardId, after: Option<u64>, before: Option<u64>,
+    ) -> Result<Vec<(u64, String)>, SharedStoreReplicationError> {
+        let prefix = self.wal_prefix(shard_id);
+        let store = Arc::clone(&self.object_store);
+        let scoped = self.networked_scope.is_some();
+        let select = async move {
+            let bounded = before.is_some() && scoped;
+            let mut oldest = BTreeMap::new();
+            let mut entries = Vec::new();
+            for key in store.list(&prefix).await? {
+                let name = key.rsplit('/').next().unwrap_or_default();
+                if scoped && (matches!(name, "wal.protobuf.blob" | "wal.offset_index.protobuf.blob")
+                    || (name.starts_with(WAL_SEGMENT_PREFIX)
+                        && (name.ends_with(WAL_SEGMENT_LOG_SUFFIX) || name.ends_with(WAL_SEGMENT_INDEX_SUFFIX))))
+                {
+                    return Err(SharedStoreReplicationError::WalLayoutUnsupported { shard_id, key });
+                }
+                let Some(digits) = name.strip_prefix("wal_")
+                    .and_then(|name| name.strip_suffix(SHARED_STORE_BINARY_OBJECT_SUFFIX))
+                else { continue };
+                let index = listed_wal_number(shard_id, &prefix, &key, digits, scoped)?;
+                if after.is_some_and(|cut| index <= cut) || before.is_some_and(|floor| index >= floor) {
+                    continue;
+                }
+                if bounded {
+                    // LIST order is arbitrary and a repeated name must consume
+                    // neither an extra deletion nor a slot in the next window.
+                    if oldest.len() == NETWORKED_WAL_DELETE_LIMIT {
+                        let (&last, _) = oldest.last_key_value().expect("full deletion window");
+                        if index >= last { continue; }
+                        if oldest.contains_key(&index) { continue; }
+                        oldest.pop_last();
+                    }
+                    oldest.insert(index, key);
+                } else {
+                    entries.push((index, key));
+                }
+            }
+            if bounded {
+                entries.extend(oldest);
+            } else if before.is_none() {
+                // Replay and frontier validation consume the same ordered,
+                // unique sequence even when the gateway repeats a name.
+                entries.sort_unstable_by_key(|(index, _)| *index);
+                entries.dedup_by_key(|(index, _)| *index);
+            }
+            Ok(entries)
+        };
+        if scoped {
+            Self::networked_read(select).await
+        } else {
+            select.await
+        }
+    }
+
+    async fn check_wal_delete(
+        &self, shard_id: ShardId, retain_from_wal_index: u64,
+    ) -> Result<(), SharedStoreReplicationError> {
+        if self.networked_scope.is_some() || self.fence.is_some() {
+            if let Some(cursor) = self.try_load_replay_cursor(shard_id).await? {
+                if retain_from_wal_index > cursor.last_wal_index.saturating_add(1) {
+                    return Err(SharedStoreReplicationError::GcBlockedByReplayCursor {
+                        cursor_wal_index: cursor.last_wal_index,
+                        retain_from_wal_index,
+                    });
+                }
+            }
+            self.enforce_fence(shard_id).await?;
+        }
+        Ok(())
+    }
+
     pub async fn gc_wal_before(
         &self,
         shard_id: ShardId,
         retain_from_wal_index: u64,
     ) -> Result<SharedStoreGcReport, SharedStoreReplicationError> {
+        self.gc_wal_before_until(shard_id, retain_from_wal_index, || false).await
+    }
+
+    async fn gc_wal_before_until(
+        &self, shard_id: ShardId, retain_from_wal_index: u64,
+        mut stopping: impl FnMut() -> bool,
+    ) -> Result<SharedStoreGcReport, SharedStoreReplicationError> {
         if matches!(
             self.wal_append_mode,
             SharedStoreWalAppendMode::ProtobufAppendBlob
         ) {
-            return self.gc_wal_segments_before(shard_id, retain_from_wal_index).await;
+            return self.gc_wal_segments_before(shard_id, retain_from_wal_index, stopping).await;
+        }
+        // Per-key numbering starts at one. A pinned consumer at zero cannot
+        // release any prefix. Segment mode still sweeps unindexed orphans.
+        if self.networked_scope.is_some() && retain_from_wal_index <= 1 {
+            self.enforce_fence(shard_id).await?;
+            return Ok(SharedStoreGcReport { shard_id, ..Default::default() });
         }
         let mut deleted_wal_objects = 0usize;
-        for key in self.object_store.list(&self.wal_prefix(shard_id)).await? {
-            let Some(wal_index) = parse_wal_index(&key) else {
-                continue;
-            };
+        let entries = self.listed_wal_entries(shard_id, None, Some(retain_from_wal_index)).await?;
+        self.enforce_fence(shard_id).await?;
+        for (wal_index, key) in entries {
             if wal_index < retain_from_wal_index {
+                if stopping() { break; }
+                self.check_wal_delete(shard_id, retain_from_wal_index).await?;
+                if stopping() { break; }
                 self.object_store.delete(&key).await?;
                 deleted_wal_objects += 1;
             }
@@ -2879,33 +3724,67 @@ where
         &self,
         shard_id: ShardId,
         retain_from_wal_index: u64,
+        mut stopping: impl FnMut() -> bool,
     ) -> Result<SharedStoreGcReport, SharedStoreReplicationError> {
-        let listing = self.list_wal_segments(shard_id).await?;
-        let indexed: Vec<u64> = listing
-            .iter()
-            .filter(|(_, objects)| objects.index)
-            .map(|(first, _)| *first)
-            .collect();
-        let live_index = indexed.last().copied();
+        let listing = if self.networked_scope.is_some() {
+            let prefix = self.wal_prefix(shard_id);
+            let store = Arc::clone(&self.object_store);
+            Self::networked_read(async move {
+                let keys = store.list(&prefix).await?;
+                Self::segment_delete_window(shard_id, &prefix, keys)
+            }).await?
+        } else {
+            self.list_wal_segments(shard_id).await?
+        };
+        self.enforce_fence(shard_id).await?;
+        // Walk the same ordered listing for candidates and their successors.
+        // Clone only the iterator state to inspect the cut before any delete.
+        let mut indexed = listing.iter()
+            .filter_map(|(first, objects)| objects.index.then_some(*first))
+            .peekable();
         let highest = listing.keys().next_back().copied();
-        let mut deleted_wal_objects = 0usize;
-        for (first, objects) in &listing {
-            if Some(*first) == live_index || Some(*first) == highest {
-                continue;
-            }
-            let deletable = if objects.index {
-                // Not the highest index segment, so a successor exists.
-                indexed
-                    .iter()
-                    .find(|next| **next > *first)
-                    .is_some_and(|next| *next <= retain_from_wal_index)
-            } else {
-                // A log nothing indexed, below one that was: no index will ever name it.
+        let mut remaining = if self.networked_scope.is_some() {
+            NETWORKED_WAL_DELETE_LIMIT
+        } else {
+            usize::MAX
+        };
+        let candidates = listing.iter()
+            .take_while(move |(first, _)| Some(**first) != highest)
+            .filter_map(move |(first, objects)| {
+                if !objects.index {
+                    return Some((first, objects, None));
+                }
+                let current = indexed.next();
+                debug_assert_eq!(current, Some(*first));
+                let next = indexed.peek().copied()?;
+                (next <= retain_from_wal_index).then_some((first, objects, Some(next)))
+            })
+            .take_while(move |(_, objects, _)| {
+                let cost = usize::from(objects.index) + usize::from(objects.log);
+                let Some(left) = remaining.checked_sub(cost) else { return false };
+                remaining = left;
                 true
-            };
-            if !deletable {
-                continue;
+            });
+        if self.networked_scope.is_some() {
+            // A name alone cannot establish a restart point. Bypass sealed
+            // offsets from previous reads and verify the first retained entry.
+            if let Some(first) = candidates.clone().filter_map(|(_, _, next)| next).last() {
+                let mut fresh = CachedSegments::default();
+                let offsets = self.read_cached_segment(shard_id, first, false, &mut fresh).await?;
+                let metadata = offsets.as_ref().and_then(|map| map.get(&first))
+                    .ok_or_else(|| SharedStoreReplicationError::StoreConditionFailed {
+                        detail: format!("missing retained WAL start {first} for shard {shard_id}"),
+                    })?;
+                self.read_wal_entry_with_offset_metadata(shard_id, first, metadata).await?;
             }
+        }
+        let mut deleted_wal_objects = 0usize;
+        for (first, objects, _) in candidates {
+            // Stop between segments. Keep the independent ownership and
+            // cursor checks before each physical deletion in the pair.
+            if stopping() { break; }
+            self.check_wal_delete(shard_id, retain_from_wal_index).await?;
+            if stopping() { break; }
             if objects.index {
                 self.object_store
                     .delete(&self.wal_segment_index_key(shard_id, *first))
@@ -2913,6 +3792,11 @@ where
                 deleted_wal_objects += 1;
             }
             if objects.log {
+                // Orphans were checked above. If we withdrew an index,
+                // revalidate ownership before finishing its log deletion.
+                if objects.index {
+                    self.check_wal_delete(shard_id, retain_from_wal_index).await?;
+                }
                 self.object_store
                     .delete(&self.wal_segment_log_key(shard_id, *first))
                     .await?;
@@ -2931,6 +3815,13 @@ where
         shard_id: ShardId,
         retain_from_wal_index: u64,
     ) -> Result<SharedStoreGcReport, SharedStoreReplicationError> {
+        self.gc_wal_before_cursor_safe_until(shard_id, retain_from_wal_index, || false).await
+    }
+
+    async fn gc_wal_before_cursor_safe_until(
+        &self, shard_id: ShardId, retain_from_wal_index: u64,
+        stopping: impl FnMut() -> bool,
+    ) -> Result<SharedStoreGcReport, SharedStoreReplicationError> {
         // PRESENCE, not position. A consumer that has read nothing still needs entry 1, so the
         // only retention point it can tolerate is 1 -- and it is the consumer with the most left
         // to lose. Reading its existence off `last_wal_index > 0` made it indistinguishable from
@@ -2945,7 +3836,7 @@ where
                 });
             }
         }
-        let mut report = self.gc_wal_before(shard_id, retain_from_wal_index).await?;
+        let mut report = self.gc_wal_before_until(shard_id, retain_from_wal_index, stopping).await?;
         report.retained_for_cursor_wal_index = cursor.map(|cursor| cursor.last_wal_index);
         Ok(report)
     }
@@ -2955,8 +3846,11 @@ where
         shard_id: ShardId,
         keep_last: usize,
     ) -> Result<SharedStoreGcReport, SharedStoreReplicationError> {
+        if self.networked_scope.is_some() {
+            return self.gc_checkpoints_cursor_safe(shard_id, keep_last).await;
+        }
         let keep_last = keep_last.max(1);
-        let manifests = self.list_checkpoints(shard_id).await?;
+        let manifests = self.checkpoints_for_collection(shard_id).await?;
         let delete_count = manifests.len().saturating_sub(keep_last);
         let retained_checkpoint_ids = manifests[delete_count..]
             .iter()
@@ -2965,7 +3859,7 @@ where
         let mut deleted_checkpoint_objects = 0usize;
         for manifest in manifests.iter().take(delete_count) {
             deleted_checkpoint_objects += self
-                .delete_prefix(&self.checkpoint_prefix(shard_id, &manifest.checkpoint_id))
+                .delete_checkpoint(manifest, None)
                 .await?;
         }
         Ok(SharedStoreGcReport {
@@ -2982,8 +3876,126 @@ where
         shard_id: ShardId,
         keep_last: usize,
     ) -> Result<SharedStoreGcReport, SharedStoreReplicationError> {
+        self.gc_checkpoints_at_anchor(shard_id, keep_last, None).await
+    }
+
+    async fn collect_networked_generations(
+        &self,
+        shard_id: ShardId,
+        keep_last: usize,
+        expected: Option<&SharedStoreCheckpointManifest>,
+        expected_marker: Option<&[u8]>,
+        through_verified: bool,
+        mut stopping: impl FnMut() -> bool,
+    ) -> Result<SharedStoreGcReport, SharedStoreReplicationError> {
+        let cursor = self.try_load_replay_cursor(shard_id).await?.map(|c| c.last_wal_index);
+        let mut anchor = None;
+        let mut suffix = std::collections::BTreeSet::new();
+        let mut oldest = BTreeMap::new();
+        let mut matched = false;
+        let mut ids = Vec::new();
+        let complete = self.visit_checkpoints_until(shard_id, true, &mut stopping, |manifest, bytes| {
+            // A newer publication cannot displace the verified checkpoint
+            // from the protected suffix. Still validate its entire inventory.
+            if through_verified && expected.is_some_and(|verified| {
+                Self::checkpoint_rank(&manifest) > Self::checkpoint_rank(verified)
+            }) {
+                return;
+            }
+            let (cut, time, id) = Self::checkpoint_rank(&manifest);
+            let rank = (cut, time, id.to_owned());
+            // Only direct GC callers request a list of surviving IDs.
+            if expected.is_none() {
+                ids.push(id.to_owned());
+            }
+            if cursor.is_some_and(|position| cut <= position)
+                && anchor.as_ref().is_none_or(|prior| prior < &rank)
+            {
+                anchor = Some(rank.clone());
+            }
+            if suffix.last().is_none_or(|prior| prior < &rank) {
+                matched = expected == Some(&manifest)
+                    && expected_marker.is_none_or(|listed| listed == bytes.as_ref());
+            }
+            suffix.insert(rank.clone());
+            if suffix.len() > keep_last {
+                suffix.pop_first();
+            }
+            // Only one older generation can be protected by the cursor.
+            // Everything in the newest suffix follows all eligible ranks.
+            if !self.retains_lazy_payloads(&manifest) {
+                oldest.insert(rank, ListedCheckpoint { manifest, bytes });
+                if oldest.len() > NETWORKED_CHECKPOINT_DELETE_LIMIT + 1 {
+                    oldest.pop_last();
+                }
+            }
+        }).await?;
+        if !complete {
+            // This inventory is partial. Never treat its suffix as the
+            // retention boundary, even if we already saw the expected head.
+            return Ok(SharedStoreGcReport { shard_id, ..Default::default() });
+        }
+        if expected.is_some() && !matched {
+            return Err(SharedStoreReplicationError::StoreConditionFailed {
+                detail: format!("checkpoint changed during collection for shard {shard_id}"),
+            });
+        }
+        if self.try_load_replay_cursor(shard_id).await?.map(|c| c.last_wal_index) != cursor {
+            return Err(SharedStoreReplicationError::StoreConditionFailed {
+                detail: format!("consumer changed during inventory for shard {shard_id}"),
+            });
+        }
+        let mut removed = std::collections::BTreeSet::new();
+        let mut deleted_checkpoint_objects = 0;
+        for (rank, ListedCheckpoint { manifest, bytes }) in oldest {
+            if suffix.contains(&rank) || anchor.as_ref() == Some(&rank) {
+                continue;
+            }
+            // Cancellation is safe between generations, never between
+            // withdrawing the marker and deleting its payloads.
+            if stopping() {
+                break;
+            }
+            let Some(count) = self.delete_checkpoint_until(
+                &manifest, Some(&cursor), Some(&bytes), &mut stopping,
+            ).await? else {
+                break;
+            };
+            deleted_checkpoint_objects += count;
+            removed.insert(manifest.checkpoint_id);
+            if removed.len() == NETWORKED_CHECKPOINT_DELETE_LIMIT {
+                break;
+            }
+        }
+        ids.retain(|id| !removed.contains(id));
+        ids.sort_unstable();
+        Ok(SharedStoreGcReport {
+            shard_id,
+            deleted_checkpoints: removed.len(),
+            deleted_checkpoint_objects,
+            retained_checkpoint_ids: ids,
+            retained_for_cursor_wal_index: cursor,
+            retained_for_cursor_checkpoint_id: anchor.map(|(_, _, id)| id),
+            ..Default::default()
+        })
+    }
+
+    async fn gc_checkpoints_at_anchor(
+        &self,
+        shard_id: ShardId,
+        keep_last: usize,
+        expected: Option<&SharedStoreCheckpointManifest>,
+    ) -> Result<SharedStoreGcReport, SharedStoreReplicationError> {
         let keep_last = keep_last.max(1);
-        let manifests = self.list_checkpoints(shard_id).await?;
+        if self.networked_scope.is_some() {
+            return self.collect_networked_generations(shard_id, keep_last, expected, None, false, || false).await;
+        }
+        let manifests = self.checkpoints_for_collection(shard_id).await?;
+        if expected.is_some() && manifests.last() != expected {
+            return Err(SharedStoreReplicationError::StoreConditionFailed {
+                detail: format!("checkpoint changed during collection for shard {shard_id}"),
+            });
+        }
         // Same presence question as the log collector. The retention SET does not move for a
         // consumer stuck at zero -- no generation sits at or below position 0, and `keep_last`
         // already holds a complete state -- but the report did, calling a present consumer absent.
@@ -3033,7 +4045,7 @@ where
                 );
             }
             deleted_checkpoint_objects += self
-                .delete_prefix(&self.checkpoint_prefix(shard_id, &manifest.checkpoint_id))
+                .delete_checkpoint(manifest, Some(&cursor_wal_index))
                 .await?;
             deleted_checkpoints += 1;
         }
@@ -3059,7 +4071,8 @@ where
     /// log grows underneath it -- a disk-exhaustion failure in the shape of a retention policy.
     /// The only honest end to it is to stop treating that consumer as live.
     ///
-    /// Abandoning it means DELETING the cursor, and that costs the consumer a resume rather than
+    /// Scoped writers conditionally replace the cursor with a retirement record.
+    /// Losing the cursor costs the consumer a resume rather than
     /// its data: the newest generation is a complete state, and restoring from it is the path a
     /// consumer already takes when it finds no cursor at all.
     ///
@@ -3075,23 +4088,48 @@ where
         shard_id: ShardId,
         now_ms: u64,
     ) -> Result<Option<SharedStoreAbandonedCursor>, SharedStoreReplicationError> {
+        self.abandon_cursor_until(shard_id, now_ms, || false).await
+    }
+
+    async fn abandon_cursor_until(
+        &self, shard_id: ShardId, now_ms: u64, mut stopping: impl FnMut() -> bool,
+    ) -> Result<Option<SharedStoreAbandonedCursor>, SharedStoreReplicationError> {
         let Some(policy) = self.cursor_abandon else {
             return Ok(None);
         };
+        if policy.max_cursor_age_ms == 0 && policy.max_cursor_lag_entries == 0 {
+            return Ok(None);
+        }
         let Some(cursor) = self.try_load_replay_cursor(shard_id).await? else {
             return Ok(None);
         };
-        let frontier = self.latest_persisted_wal_index(shard_id).await?;
-        let cursor_lag_entries = frontier.saturating_sub(cursor.last_wal_index);
         let cursor_age_ms = if cursor.last_replay_time_ms == 0 {
             0
         } else {
             now_ms.saturating_sub(cursor.last_replay_time_ms)
         };
-        let reason = if policy.max_cursor_age_ms > 0
+        let expired = policy.max_cursor_age_ms > 0
             && cursor.last_replay_time_ms > 0
-            && cursor_age_ms > policy.max_cursor_age_ms
+            && cursor_age_ms > policy.max_cursor_age_ms;
+        if !expired && policy.max_cursor_lag_entries == 0 {
+            return Ok(None);
+        }
+        if stopping() {
+            return Ok(None);
+        }
+        // A dropped cursor reports both age and lag even for an age-only rule.
+        let frontier = if self.networked_scope.is_some()
+            && matches!(self.wal_append_mode, SharedStoreWalAppendMode::PerKeyObject)
         {
+            let Some(latest) = self.per_key_frontier_until(shard_id, &mut stopping).await? else {
+                return Ok(None);
+            };
+            latest
+        } else {
+            self.latest_persisted_wal_index(shard_id).await?
+        };
+        let cursor_lag_entries = frontier.saturating_sub(cursor.last_wal_index);
+        let reason = if expired {
             "cursor_age_above_bound"
         } else if policy.max_cursor_lag_entries > 0
             && cursor_lag_entries > policy.max_cursor_lag_entries
@@ -3100,9 +4138,27 @@ where
         } else {
             return Ok(None);
         };
-        self.object_store
-            .delete(&self.replay_cursor_key(shard_id))
-            .await?;
+        if stopping() {
+            return Ok(None);
+        }
+        self.enforce_fence(shard_id).await?;
+        // Reading the frontier may have waited behind a consumer refresh.
+        if stopping() || self.try_load_replay_cursor(shard_id).await?.as_ref() != Some(&cursor)
+            || stopping()
+        {
+            return Ok(None);
+        }
+        let key = self.replay_cursor_key(shard_id);
+        if self.networked_scope.is_some() {
+            // A consumer can refresh even after the last read. Never follow
+            // this swap with a delete, which could erase a subsequent save.
+            self.object_store.compare_and_swap(
+                &key, Some(Bytes::from(encode_replay_cursor(&cursor)?)),
+                Bytes::from(retired_cursor_bytes(shard_id)),
+            ).await?;
+        } else {
+            self.object_store.delete(&key).await?;
+        }
         Ok(Some(SharedStoreAbandonedCursor {
             shard_id,
             cursor_wal_index: cursor.last_wal_index,
@@ -3139,12 +4195,168 @@ where
         shard_id: ShardId,
         keep_last_checkpoints: usize,
     ) -> Result<SharedStoreCollectionReport, SharedStoreReplicationError> {
-        // The abandon decision comes FIRST, including on the path that collects nothing: a
-        // cursor that has held the log past its bound is not made live again by this shard
-        // having no checkpoint to collect against.
-        let abandoned = self
-            .abandon_stalled_replay_cursor(shard_id, now_ms())
-            .await?;
+        self.collect_to_checkpoint_through(shard_id, keep_last_checkpoints, None, None, || false).await
+    }
+
+    // Published generation keys are immutable. Carry only a digest and
+    // position across ticks. Failed reads discard the partial verification.
+    // Both networked adapters can run SDK reads synchronously when polled.
+    // Keep the range read and hash on the same worker and join before
+    // advancing the verified offset. No extra request or speculative read.
+    async fn networked_read<T: Send + 'static>(
+        read: impl std::future::Future<Output = Result<T, SharedStoreReplicationError>> + Send + 'static,
+    ) -> Result<T, SharedStoreReplicationError> {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let executor = handle.clone();
+            handle.spawn_blocking(move || executor.block_on(read)).await
+                .map_err(std::io::Error::other)?
+        } else {
+            read.await
+        }
+    }
+
+    async fn verify_collection_head(
+        &self,
+        head: &SharedStoreCheckpointManifest,
+        listed: &[u8],
+        saved: &mut Option<CheckpointVerification>,
+        chunks: usize,
+        mut stopping: impl FnMut() -> bool,
+    ) -> Result<Option<&'static str>, SharedStoreReplicationError> {
+        const CHUNK: u64 = 4 * 1024 * 1024;
+        let marker = sha256_hex(listed);
+        let mut scan = saved.take().filter(|prior| prior.marker == marker)
+            .unwrap_or_else(|| CheckpointVerification {
+                checkpoint_id: head.checkpoint_id.clone(), marker, object: 0, offset: 0, hash: Sha256::new(),
+            });
+        for _ in 0..chunks {
+            if stopping() {
+                return Ok(Some("collector_stopping"));
+            }
+            let (key, size, digest) = if scan.object == 0 {
+                (&head.index_key, head.index_byte_size, &head.index_sha256)
+            } else {
+                let slab = &head.block_slabs[scan.object - 1];
+                (&slab.key, slab.byte_size, &slab.sha256)
+            };
+            if scan.offset == 0 && self.object_store.object_length(key).await? != size {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData, "checkpoint payload length changed",
+                ).into());
+            }
+            let length = (size - scan.offset).min(CHUNK);
+            if length != 0 {
+                let store = Arc::clone(&self.object_store);
+                let path = key.to_owned();
+                let offset = scan.offset;
+                let mut hash = std::mem::take(&mut scan.hash);
+                scan.hash = Self::networked_read(async move {
+                    let bytes = store.get_range(&path, offset, length).await?;
+                    if bytes.len() as u64 != length {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData, "short checkpoint range",
+                        ).into());
+                    }
+                    hash.update(&bytes);
+                    Ok(hash)
+                }).await?;
+                scan.offset += length;
+            }
+            if scan.offset != size { continue; }
+            // A closed range can return the original tail even after an
+            // append. Recheck the length before accepting a multi-range body.
+            if size > CHUNK && self.object_store.object_length(key).await? != size {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData, "checkpoint grew or shrank during verification",
+                ).into());
+            }
+            let actual = hex::encode(std::mem::take(&mut scan.hash).finalize());
+            if &actual != digest {
+                return Err(SharedStoreReplicationError::ChecksumMismatch {
+                    path: key.clone(), expected: digest.clone(), actual,
+                });
+            }
+            if scan.object == head.block_slabs.len() {
+                let name = self.checkpoint_manifest_key(head.shard_id, &head.checkpoint_id);
+                let store = Arc::clone(&self.object_store);
+                let current = Self::networked_read(async move { Ok(store.get(&name).await?) }).await?;
+                if current.as_ref() != listed {
+                    return Err(SharedStoreReplicationError::StoreConditionFailed {
+                        detail: format!("checkpoint changed during verification for shard {}", head.shard_id),
+                    });
+                }
+                return Ok(None);
+            }
+            scan.object += 1;
+            scan.offset = 0;
+        }
+        *saved = Some(scan);
+        Ok(Some("checkpoint_verification_pending"))
+    }
+
+    async fn collect_to_checkpoint_through(
+        &self, shard_id: ShardId, keep_last_checkpoints: usize, writer_cut: Option<u64>,
+        verification: Option<&mut Option<CheckpointVerification>>,
+        mut stopping: impl FnMut() -> bool,
+    ) -> Result<SharedStoreCollectionReport, SharedStoreReplicationError> {
+        // A failed listing cannot authorize a change to retention.
+        let pending_id = verification.as_ref().and_then(|slot| slot.as_ref())
+            .map(|scan| scan.checkpoint_id.as_str());
+        let Some((head, work, displaced)) = self.checkpoint_head_until(
+            shard_id, Some(keep_last_checkpoints), pending_id, &mut stopping,
+        ).await? else {
+            return Ok(SharedStoreCollectionReport {
+                shard_id, blocked_reason: "collector_stopping".into(), ..Default::default()
+            });
+        };
+        if let Some(cut) = writer_cut {
+            if head.as_ref().is_some_and(|m| m.manifest.checkpoint_wal_index > cut) {
+                return Err(SharedStoreReplicationError::StoreConditionFailed {
+                    detail: format!("checkpoint ahead of writer for shard {shard_id}"),
+                });
+            }
+            self.enforce_fence(shard_id).await?;
+        }
+        if stopping() {
+            return Ok(SharedStoreCollectionReport {
+                shard_id, blocked_reason: "collector_stopping".into(), ..Default::default()
+            });
+        }
+        // Until the first complete generation is visible a networked
+        // consumer has no checkpoint to resume from. Skip the WAL scan too.
+        if self.networked_scope.is_some() && head.is_none() {
+            return Ok(SharedStoreCollectionReport {
+                shard_id, blocked_reason: "no_checkpoint_to_anchor_collection".into(),
+                ..Default::default()
+            });
+        }
+        // Finish a still-listed generation even when a new one appears
+        // every tick. Only the verified cut can authorize WAL collection.
+        // Keep the cursor and every generation from this cut onward.
+        let finishing_older = displaced.is_some();
+        let head = displaced.or(head);
+        if let (Some(head), Some(saved)) = (head.as_ref(), verification) {
+            if let Some(reason) = self.verify_collection_head(&head.manifest, &head.bytes, saved, 32, &mut stopping).await? {
+                return Ok(SharedStoreCollectionReport {
+                    shard_id, blocked_reason: reason.into(), ..Default::default()
+                });
+            }
+            self.enforce_fence(shard_id).await?;
+        }
+        let mut interrupted = false;
+        let abandoned = if finishing_older {
+            None
+        } else {
+            self.abandon_cursor_until(shard_id, now_ms(), || {
+                interrupted = stopping();
+                interrupted
+            }).await?
+        };
+        if interrupted {
+            return Ok(SharedStoreCollectionReport {
+                shard_id, blocked_reason: "collector_stopping".into(), ..Default::default()
+            });
+        }
         let abandoned_cursor_wal_index = abandoned
             .as_ref()
             .map(|abandoned| abandoned.cursor_wal_index);
@@ -3152,8 +4364,7 @@ where
             .as_ref()
             .map(|abandoned| abandoned.reason.clone())
             .unwrap_or_default();
-        let manifests = self.list_checkpoints(shard_id).await?;
-        let Some(newest) = manifests.last() else {
+        let Some(ListedCheckpoint { manifest: newest, bytes: listed }) = head.as_ref() else {
             return Ok(SharedStoreCollectionReport {
                 shard_id,
                 blocked_reason: "no_checkpoint_to_anchor_collection".to_string(),
@@ -3164,6 +4375,10 @@ where
         };
         let checkpoint_wal_index = newest.checkpoint_wal_index;
         let mut retain_from_wal_index = checkpoint_wal_index.saturating_add(1);
+        // Preserve the writer's last numbered entry across a local restart.
+        if let Some(cut) = writer_cut {
+            retain_from_wal_index = retain_from_wal_index.min(cut.max(1));
+        }
         let cursor_wal_index = self
             .try_load_replay_cursor(shard_id)
             .await?
@@ -3176,16 +4391,36 @@ where
                 clamped_to_cursor = true;
             }
         }
-        // Log first, then generations. The anchor is the NEWEST generation and `keep_last` is at
-        // least one, so the generation this retention point was derived from survives the second
-        // call -- doing it the other way round would reason from a position and then collect the
-        // state that justified it.
-        let wal = self
-            .gc_wal_before_cursor_safe(shard_id, retain_from_wal_index)
-            .await?;
-        let checkpoints = self
-            .gc_checkpoints_cursor_safe(shard_id, keep_last_checkpoints)
-            .await?;
+        // Finish an admitted phase before honoring shutdown. Preserve
+        // cursor changes and any completed deletions in the report.
+        let mut stopped = stopping();
+        let wal = if stopped {
+            SharedStoreGcReport::default()
+        } else {
+            self.gc_wal_before_cursor_safe_until(shard_id, retain_from_wal_index, || {
+                stopped = stopping();
+                stopped
+            }).await?
+        };
+        stopped = stopped || stopping();
+        // A second inventory is needed only for destructive generation work.
+        // A new generation arriving during an idle pass waits until next time.
+        let checkpoints = if !stopped && (work.needs_pass(cursor_wal_index)
+            || work.needs_pass(wal.retained_for_cursor_wal_index))
+        {
+            if self.networked_scope.is_some() {
+                self.collect_networked_generations(
+                    shard_id, keep_last_checkpoints.max(1), Some(newest), Some(listed), finishing_older, || {
+                        stopped = stopping();
+                        stopped
+                    },
+                ).await?
+            } else {
+                self.gc_checkpoints_at_anchor(shard_id, keep_last_checkpoints, Some(newest)).await?
+            }
+        } else {
+            SharedStoreGcReport::default()
+        };
         Ok(SharedStoreCollectionReport {
             shard_id,
             checkpoint_wal_index,
@@ -3195,7 +4430,7 @@ where
             deleted_wal_objects: wal.deleted_wal_objects,
             deleted_checkpoints: checkpoints.deleted_checkpoints,
             deleted_checkpoint_objects: checkpoints.deleted_checkpoint_objects,
-            blocked_reason: String::new(),
+            blocked_reason: if stopped { "collector_stopping".into() } else { String::new() },
             abandoned_cursor_wal_index,
             abandoned_reason,
         })
@@ -3271,20 +4506,117 @@ where
 
     /// The segment objects the store holds for `shard_id`, in index order. A shard in the
     /// pre-segment layout is refused here rather than read as empty or sniffed around.
+    fn listed_segment(
+        shard_id: ShardId, prefix: &str, key: &str, scoped: bool,
+    ) -> Result<Option<(u64, bool)>, SharedStoreReplicationError> {
+        let name = key.rsplit('/').next().unwrap_or(key);
+        let unsupported = || SharedStoreReplicationError::WalLayoutUnsupported {
+            shard_id, key: key.to_owned(),
+        };
+        if name == "wal.protobuf.blob" || name == "wal.offset_index.protobuf.blob"
+            || (scoped && name.starts_with("wal_") && name.ends_with(SHARED_STORE_BINARY_OBJECT_SUFFIX))
+        {
+            return Err(unsupported());
+        }
+        let Some(stem) = name.strip_prefix(WAL_SEGMENT_PREFIX) else { return Ok(None) };
+        let (digits, is_index) = if let Some(digits) = stem.strip_suffix(WAL_SEGMENT_LOG_SUFFIX) {
+            (digits, false)
+        } else if let Some(digits) = stem.strip_suffix(WAL_SEGMENT_INDEX_SUFFIX) {
+            (digits, true)
+        } else {
+            return Ok(None);
+        };
+        let first = listed_wal_number(shard_id, prefix, key, digits, scoped)?;
+        Ok(Some((first, is_index)))
+    }
+
+    fn visit_segment_pairs(
+        shard: ShardId, prefix: &str, mut keys: Vec<String>,
+        mut visit: impl FnMut(u64, WalSegmentObjects, bool) -> Result<(), SharedStoreReplicationError>,
+    ) -> Result<(), SharedStoreReplicationError> {
+        // Canonical names use a common prefix and twenty decimal digits.
+        // Group either order of the two suffixes without copying the LIST.
+        if !keys.is_sorted() {
+            keys.sort_unstable();
+        }
+        let mut current: Option<(u64, WalSegmentObjects)> = None;
+        for key in keys {
+            let Some((first, index)) = Self::listed_segment(shard, prefix, &key, true)? else { continue };
+            if current.is_some_and(|(start, _)| start != first) {
+                let (start, objects) = current.take().unwrap();
+                visit(start, objects, false)?;
+            }
+            let (_, objects) = current.get_or_insert_with(|| (first, WalSegmentObjects::default()));
+            if index { objects.index = true; } else { objects.log = true; }
+        }
+        if let Some((start, objects)) = current {
+            visit(start, objects, true)?;
+        }
+        Ok(())
+    }
+
+    fn segment_delete_window(
+        shard: ShardId, prefix: &str, keys: Vec<String>,
+    ) -> Result<BTreeMap<u64, WalSegmentObjects>, SharedStoreReplicationError> {
+        let mut window = BTreeMap::new();
+        let mut pairs = NETWORKED_WAL_DELETE_LIMIT.div_ceil(2) + 1;
+        let mut orphans = NETWORKED_WAL_DELETE_LIMIT;
+        Self::visit_segment_pairs(shard, prefix, keys, |start, objects, last| {
+            if !objects.log {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
+                    format!("indexed WAL segment {start} has no log for shard {shard}")).into());
+            }
+            if last {
+                // Always protect the live tail, even if only its log is visible.
+                window.insert(start, objects);
+            } else {
+                // Round up so an unaffordable pair still stops an odd
+                // budget before a later orphan. Keep one additional indexed
+                // successor to validate the restart point. Orphans can be
+                // eligible even after a cursor has stopped pair retirement.
+                let left = if objects.index { &mut pairs } else { &mut orphans };
+                if *left > 0 {
+                    window.insert(start, objects);
+                    *left -= 1;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(window)
+    }
+
+    fn segment_replay_window(
+        shard: ShardId, prefix: &str, keys: Vec<String>, after: u64,
+    ) -> Result<(Vec<u64>, Vec<u64>), SharedStoreReplicationError> {
+        let requested = after.saturating_add(1);
+        let mut indexed = Vec::new();
+        let mut missing = Vec::new();
+        Self::visit_segment_pairs(shard, prefix, keys, |start, objects, _| {
+            if objects.index {
+                // The most recent start at or below the requested entry
+                // supersedes all earlier starts, including missing log flags.
+                if start <= requested {
+                    indexed.clear();
+                    missing.clear();
+                }
+                indexed.push(start);
+                if !objects.log {
+                    missing.push(start);
+                }
+            }
+            Ok(())
+        })?;
+        Ok((indexed, missing))
+    }
+
     async fn list_wal_segments(
         &self,
         shard_id: ShardId,
     ) -> Result<BTreeMap<u64, WalSegmentObjects>, SharedStoreReplicationError> {
         let mut segments: BTreeMap<u64, WalSegmentObjects> = BTreeMap::new();
-        for key in self.object_store.list(&self.wal_prefix(shard_id)).await? {
-            let name = key.rsplit('/').next().unwrap_or(&key);
-            if name == "wal.protobuf.blob" || name == "wal.offset_index.protobuf.blob" {
-                return Err(SharedStoreReplicationError::WalLayoutUnsupported {
-                    shard_id,
-                    key,
-                });
-            }
-            if let Some((first, is_index)) = parse_wal_segment_key(&key) {
+        let prefix = self.wal_prefix(shard_id);
+        for key in self.object_store.list(&prefix).await? {
+            if let Some((first, is_index)) = Self::listed_segment(shard_id, &prefix, &key, self.networked_scope.is_some())? {
                 let objects = segments.entry(first).or_default();
                 if is_index {
                     objects.index = true;
@@ -3294,6 +4626,44 @@ where
             }
         }
         Ok(segments)
+    }
+
+    // LIST can repeat names or return the log before its index. Keep only
+    // the maximum indexed start and check its peer in the same response.
+    async fn latest_segment_start(
+        &self, shard_id: ShardId,
+    ) -> Result<Option<u64>, SharedStoreReplicationError> {
+        let prefix = self.wal_prefix(shard_id);
+        let store = Arc::clone(&self.object_store);
+        let scoped = self.networked_scope.is_some();
+        let latest = async move {
+            let keys = store.list(&prefix).await?;
+            let mut highest = None;
+            let mut last_log = None;
+            for key in &keys {
+                if let Some((first, index)) = Self::listed_segment(shard_id, &prefix, key, scoped)? {
+                    let maximum = if index { &mut highest } else { &mut last_log };
+                    *maximum = (*maximum).max(Some(first));
+                }
+            }
+            if let Some(first) = highest {
+                // Only a later unindexed log can obscure an earlier matching pair.
+                if scoped && last_log != highest
+                    && !(last_log > highest && keys.contains(&format!("{prefix}{WAL_SEGMENT_PREFIX}{first:020}{WAL_SEGMENT_LOG_SUFFIX}")))
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("missing latest WAL log {first} for shard {shard_id}"),
+                    ).into());
+                }
+            }
+            Ok(highest)
+        };
+        if scoped {
+            Self::networked_read(latest).await
+        } else {
+            latest.await
+        }
     }
 
     /// The segments of `shard_id` as the store lists them, for tooling and reports.
@@ -3330,6 +4700,19 @@ where
                 .get(&self.wal_segment_index_key(shard_id, first))
                 .await
             {
+                Ok(bytes) if self.networked_scope.is_some() => {
+                    let mut segment = BTreeMap::new();
+                    decode_segment_frames(
+                        &bytes, &self.wal_segment_log_key(shard_id, first),
+                        &mut segment, Some((shard_id, first)),
+                    )?;
+                    if segment.is_empty() {
+                        return Err(SharedStoreReplicationError::StoreConditionFailed {
+                            detail: format!("empty listed WAL index {first} for shard {shard_id}"),
+                        });
+                    }
+                    all.extend(segment);
+                }
                 Ok(bytes) => all.extend(decode_wal_offset_metadata_blob(
                     &bytes,
                     &self.wal_segment_log_key(shard_id, first),
@@ -3356,18 +4739,26 @@ where
     /// starts over -- one full read of that segment -- whenever it cannot be sure the cache still
     /// describes the object: the object is shorter than what was consumed, the last cached frame no
     /// longer reads back byte for byte, or the tail does not decode as whole frames. Starting over
-    /// is always correct; it is only slower. A segment deleted since it was listed is skipped.
+    /// is always correct; it is only slower. A selected index lost after
+    /// listing requires another pass with a fresh inventory.
     async fn load_wal_offset_metadata_cached(
         &self,
         shard_id: ShardId,
         after_wal_index: u64,
     ) -> Result<Arc<BTreeMap<u64, SharedStoreWalOffsetMetadata>>, SharedStoreReplicationError> {
-        let listing = self.list_wal_segments(shard_id).await?;
-        let indexed: Vec<u64> = listing
-            .iter()
-            .filter(|(_, objects)| objects.index)
-            .map(|(first, _)| *first)
-            .collect();
+        let (indexed, missing) = if self.networked_scope.is_some() {
+            let prefix = self.wal_prefix(shard_id);
+            let store = Arc::clone(&self.object_store);
+            Self::networked_read(async move {
+                let keys = store.list(&prefix).await?;
+                Self::segment_replay_window(shard_id, &prefix, keys, after_wal_index)
+            }).await?
+        } else {
+            let listing = self.list_wal_segments(shard_id).await?;
+            let starts = listing.into_iter()
+                .filter_map(|(first, pair)| pair.index.then_some(first)).collect();
+            (starts, Vec::new())
+        };
         let slot = {
             let mut shards = self
                 .offset_index_cache
@@ -3376,19 +4767,45 @@ where
             shards.entry(shard_id).or_default().clone()
         };
         let mut held = slot.lock().await;
-        held.segments.retain(|first, _| indexed.contains(first));
+        // BTreeMap visits cached starts in ascending order. Advance through
+        // the listed starts once. Networked replay also retires covered
+        // cache entries and reloads them on a later rewind.
+        let mut listed = indexed.iter().copied().peekable();
+        held.segments.retain(|first, _| {
+            while listed.peek().is_some_and(|start| *start < *first) {
+                listed.next();
+            }
+            listed.peek() == Some(first)
+        });
+        // Keep the segment containing the next requested entry, including
+        // when the cut is inside a segment or beyond the live tail.
+        let start = indexed.partition_point(|first| *first <= after_wal_index.saturating_add(1))
+            .saturating_sub(1);
+        let indexed = &indexed[start..];
+        if held.frontier_only.is_some_and(|first| indexed.binary_search(&first).is_ok()) {
+            held.frontier_only = None;
+        }
+        let mut missing_logs = missing.into_iter()
+            .skip_while(|first| indexed.first().is_some_and(|start| first < start))
+            .peekable();
         let mut parts: Vec<Arc<BTreeMap<u64, SharedStoreWalOffsetMetadata>>> = Vec::new();
         for (position, first) in indexed.iter().enumerate() {
             let next = indexed.get(position + 1).copied();
-            if next.is_some_and(|next| next <= after_wal_index.saturating_add(1)) {
-                continue;
-            }
-            if let Some(entries) = self
+            let entries = self
                 .read_cached_segment(shard_id, *first, next.is_some(), &mut held)
                 .await?
+                .ok_or_else(|| SharedStoreReplicationError::StoreConditionFailed {
+                    detail: format!("WAL index {first} disappeared for shard {shard_id}"),
+                })?;
+            if missing_logs.next_if_eq(first).is_some()
+                && entries.last_key_value().is_some_and(|(last, _)| *last > after_wal_index)
             {
-                parts.push(entries);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("missing replay log {first} for shard {shard_id}"),
+                ).into());
             }
+            parts.push(entries);
         }
         Ok(match parts.len() {
             0 => Arc::new(BTreeMap::new()),
@@ -3414,7 +4831,7 @@ where
     ) -> Result<Option<Arc<BTreeMap<u64, SharedStoreWalOffsetMetadata>>>, SharedStoreReplicationError>
     {
         if let Some(segment) = held.segments.get(&first) {
-            if segment.sealed {
+            if segment.sealed && sealed_now {
                 return Ok(Some(segment.index.entries.clone()));
             }
         }
@@ -3435,7 +4852,7 @@ where
                         // finished has dropped it, so the usual case grows the map in place.
                         let entries = Arc::make_mut(&mut index.entries);
                         if let Ok(last_frame_len) =
-                            decode_wal_offset_metadata_frames(fresh, &derived, entries)
+                            decode_segment_frames(fresh, &derived, entries, self.networked_scope.map(|_| (shard_id, first)))
                         {
                             index.consumed += fresh.len() as u64;
                             index.anchor = fresh[fresh.len() - last_frame_len..].to_vec();
@@ -3465,7 +4882,12 @@ where
             Ok(bytes) => {
                 let mut entries = BTreeMap::new();
                 let last_frame_len =
-                    decode_wal_offset_metadata_frames(&bytes, &derived, &mut entries)?;
+                    decode_segment_frames(&bytes, &derived, &mut entries, self.networked_scope.map(|_| (shard_id, first)))?;
+                if entries.is_empty() {
+                    return Err(SharedStoreReplicationError::StoreConditionFailed {
+                        detail: format!("empty listed WAL index {first} for shard {shard_id}"),
+                    });
+                }
                 let entries = Arc::new(entries);
                 held.segments.insert(
                     first,
@@ -3500,6 +4922,35 @@ where
         format!("{}{checkpoint_id}/", self.checkpoints_prefix(shard_id))
     }
 
+    // A retained generation must not depend on a sibling that collection
+    // may delete. Check names before staging a receiver or retiring a cursor.
+    fn check_generation(
+        &self,
+        shard_id: ShardId,
+        key: &str,
+        manifest: &SharedStoreCheckpointManifest,
+    ) -> Result<(), SharedStoreReplicationError> {
+        let mismatch = || std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("checkpoint identity does not match {key}"),
+        );
+        let id = manifest.checkpoint_id.as_str();
+        if manifest.cluster_id != self.cluster_id || manifest.shard_id != shard_id
+            || matches!(id, "" | "." | "..") || id.contains('/') || id.contains('\\')
+            || self.checkpoint_manifest_key(shard_id, id) != key
+        {
+            return Err(mismatch().into());
+        }
+        let prefix = self.checkpoint_prefix(shard_id, id);
+        if manifest.index_key != format!("{prefix}index/shard.index.json") {
+            return Err(mismatch().into());
+        }
+        if !manifest.validate_slab_keys(Some(&format!("{prefix}block_segments/")))? {
+            return Err(mismatch().into());
+        }
+        Ok(())
+    }
+
     fn checkpoint_manifest_key(&self, shard_id: ShardId, checkpoint_id: &str) -> String {
         format!(
             "{}manifest{SHARED_STORE_BINARY_OBJECT_SUFFIX}",
@@ -3512,15 +4963,30 @@ where
         key: &str,
     ) -> Result<SharedStoreWalEntry, SharedStoreReplicationError> {
         let bytes = self.object_store.get(key).await?;
-        decode_wal_entry_object(key, &bytes)
+        self.parse_wal_entry_object(key, &bytes, None)
     }
 
     fn parse_wal_entry_object(
         &self,
         key: &str,
         bytes: &[u8],
+        listed: Option<(ShardId, u64)>,
     ) -> Result<SharedStoreWalEntry, SharedStoreReplicationError> {
-        decode_wal_entry_object(key, bytes)
+        let entry = decode_wal_entry_object(key, bytes)?;
+        // The inventory already checked the complete canonical prefix,
+        // fixed-width number and suffix. The grouped response is matched
+        // key-for-key before we accept the corresponding numeric identity.
+        let matches = match listed {
+            Some(identity) => identity == (entry.shard_id, entry.wal_index),
+            None => self.wal_key(entry.shard_id, entry.wal_index) == key,
+        };
+        if !matches {
+            return Err(SharedStoreReplicationError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("WAL object at {key} contains shard {} index {}", entry.shard_id, entry.wal_index),
+            )));
+        }
+        Ok(entry)
     }
 
     /// The highest WAL index currently persisted in shared storage for
@@ -3536,18 +5002,16 @@ where
             self.wal_append_mode,
             SharedStoreWalAppendMode::ProtobufAppendBlob
         ) {
+            if self.networked_scope.is_some() {
+                // Check every frame before using its position for retention,
+                // but release decoded values as soon as they are verified.
+                return Ok(self.per_key_frontier_until(shard_id, || false).await?
+                    .expect("uninterrupted WAL scan"));
+            }
             let entries = self.load_wal_entries(shard_id).await?;
             return Ok(entries.keys().max().copied().unwrap_or(0));
         }
-        // The last index is in the HIGHEST index segment, so only that one is read: its length is
-        // bounded by the segment size and not by the history, which is what keeps a start flat.
-        let listing = self.list_wal_segments(shard_id).await?;
-        let Some(highest) = listing
-            .iter()
-            .filter(|(_, objects)| objects.index)
-            .map(|(first, _)| *first)
-            .next_back()
-        else {
+        let Some(highest) = self.latest_segment_start(shard_id).await? else {
             return Ok(0);
         };
         let slot = {
@@ -3558,59 +5022,123 @@ where
             shards.entry(shard_id).or_default().clone()
         };
         let mut held = slot.lock().await;
+        if let Some(previous) = held.frontier_only {
+            if previous != highest {
+                held.segments.remove(&previous);
+                held.frontier_only = None;
+            }
+        }
+        if !held.segments.contains_key(&highest) {
+            held.frontier_only = Some(highest);
+        }
         let entries = self
             .read_cached_segment(shard_id, highest, false, &mut held)
             .await?;
-        Ok(entries
-            .and_then(|entries| entries.last_key_value().map(|(index, _)| *index))
-            .unwrap_or(highest.saturating_sub(1)))
+        // A listing proves a name existed. It cannot attest to the last
+        // acknowledged frame if the named index vanished or is empty.
+        entries.and_then(|entries| entries.last_key_value().map(|(index, _)| *index))
+            .ok_or_else(|| SharedStoreReplicationError::StoreConditionFailed {
+                detail: format!("missing or empty latest WAL index {highest} for shard {shard_id}"),
+            })
     }
 
     async fn load_wal_entries(
         &self,
         shard_id: ShardId,
     ) -> Result<BTreeMap<u64, SharedStoreWalEntry>, SharedStoreReplicationError> {
+        self.load_wal_entries_after(shard_id, None).await
+    }
+
+    async fn load_wal_entries_after(
+        &self,
+        shard_id: ShardId,
+        after: Option<u64>,
+    ) -> Result<BTreeMap<u64, SharedStoreWalEntry>, SharedStoreReplicationError> {
         let mut entries = BTreeMap::new();
-        let mut keys = self.object_store.list(&self.wal_prefix(shard_id)).await?;
-        keys.sort();
-        let indexed_keys = keys
-            .into_iter()
-            .filter_map(|key| parse_wal_index(&key).map(|wal_index| (wal_index, key)))
-            .collect::<Vec<_>>();
-        if !indexed_keys.is_empty() {
-            let object_keys = indexed_keys
+        self.visit_wal_entries_after(shard_id, after, || false, |index, entry| {
+            entries.insert(index, entry);
+        }).await?;
+        Ok(entries)
+    }
+
+    async fn per_key_frontier_until(
+        &self, shard_id: ShardId, stopping: impl FnMut() -> bool,
+    ) -> Result<Option<u64>, SharedStoreReplicationError> {
+        let mut latest = 0u64;
+        let complete = self.visit_wal_entries_after(shard_id, None, stopping, |index, _| {
+            latest = latest.max(index);
+        }).await?;
+        Ok(complete.then_some(latest))
+    }
+
+    async fn visit_wal_entries_after(
+        &self, shard_id: ShardId, after: Option<u64>, mut stopping: impl FnMut() -> bool,
+        mut visit: impl FnMut(u64, SharedStoreWalEntry) + Send,
+    ) -> Result<bool, SharedStoreReplicationError> {
+        let indexed_keys = self.listed_wal_entries(shard_id, after, None).await?;
+        let width = if self.networked_scope.is_some() { 4 } else { indexed_keys.len().max(1) };
+        for batch in indexed_keys.chunks(width) {
+            if stopping() {
+                return Ok(false);
+            }
+            let object_keys = batch
                 .iter()
                 .map(|(_, key)| key.clone())
                 .collect::<Vec<_>>();
-            let objects = self.object_store.get_many(&object_keys).await?;
-            if objects.len() == indexed_keys.len()
+            let objects = if self.networked_scope.is_some() {
+                let store = Arc::clone(&self.object_store);
+                Self::networked_read(async move {
+                    Ok(store.get_many(&object_keys).await?)
+                }).await?
+            } else {
+                self.object_store.get_many(&object_keys).await?
+            };
+            if objects.len() == batch.len()
                 && objects
                     .iter()
-                    .zip(&indexed_keys)
+                    .zip(batch)
                     .all(|((actual, _), (_, expected))| actual == expected)
             {
-                for ((_, bytes), (wal_index, key)) in objects.iter().zip(&indexed_keys) {
-                    entries.insert(*wal_index, self.parse_wal_entry_object(key, bytes)?);
+                for ((_, bytes), (wal_index, key)) in objects.iter().zip(batch) {
+                    visit(*wal_index, self.parse_wal_entry_object(key, bytes, Some((shard_id, *wal_index)))?);
                 }
             } else {
-                for (wal_index, key) in &indexed_keys {
+                for (wal_index, key) in batch {
                     let entry = self.read_wal_entry(key).await?;
-                    entries.insert(*wal_index, entry);
+                    visit(*wal_index, entry);
                 }
             }
         }
-        Ok(entries)
+        Ok(true)
     }
 
     async fn put_with_retry(
         &self,
+        shard_id: ShardId,
         key: &str,
         bytes: Bytes,
     ) -> Result<(), SharedStoreReplicationError> {
         let attempts = self.retry_policy.max_attempts.max(1);
         let mut last_error = None;
         for attempt in 0..attempts {
-            match self.object_store.put(key, bytes.clone()).await {
+            if attempt > 0 {
+                self.enforce_fence(shard_id).await?;
+            }
+            // A lease check cannot reserve an individual sequence. Never
+            // overwrite a numbered frame or retry an ambiguous creation.
+            let result = if self.networked_scope.is_some() {
+                self.object_store.compare_and_swap(key, None, bytes.clone()).await
+            } else {
+                self.object_store.put(key, bytes.clone()).await
+            };
+            match result {
+                Err(ObjectStoreError::ConditionFailed { detail, .. }) if self.networked_scope.is_some() => {
+                    return Err(SharedStoreReplicationError::StoreConditionFailed { detail });
+                }
+                Err(err @ ObjectStoreError::OutcomeUnknown { .. }) if self.networked_scope.is_some() => {
+                    return Err(err.into());
+                }
+                Err(err @ ObjectStoreError::ConditionFailed { .. }) => return Err(err.into()),
                 Ok(()) => return Ok(()),
                 Err(err) => {
                     last_error = Some(err);
@@ -3626,13 +5154,82 @@ where
             .into())
     }
 
-    async fn delete_prefix(&self, prefix: &str) -> Result<usize, SharedStoreReplicationError> {
-        let keys = self.object_store.list(prefix).await?;
-        let deleted = keys.len();
-        for key in keys {
-            self.object_store.delete(&key).await?;
+    fn retains_lazy_payloads(&self, manifest: &SharedStoreCheckpointManifest) -> bool {
+        self.networked_scope.is_some() && !manifest.block_slabs.is_empty()
+    }
+
+    async fn delete_checkpoint(
+        &self,
+        manifest: &SharedStoreCheckpointManifest,
+        cursor_snapshot: Option<&Option<u64>>,
+    ) -> Result<usize, SharedStoreReplicationError> {
+        Ok(self.delete_checkpoint_until(manifest, cursor_snapshot, None, || false).await?
+            .expect("uninterrupted checkpoint deletion"))
+    }
+
+    async fn delete_checkpoint_until(
+        &self,
+        manifest: &SharedStoreCheckpointManifest,
+        cursor_snapshot: Option<&Option<u64>>,
+        listed_marker: Option<&[u8]>,
+        stopping: impl FnOnce() -> bool,
+    ) -> Result<Option<usize>, SharedStoreReplicationError> {
+        let shard_id = manifest.shard_id;
+        let id = &manifest.checkpoint_id;
+        let prefix = self.checkpoint_prefix(shard_id, id);
+        let marker = self.checkpoint_manifest_key(shard_id, id);
+        let keys = self.object_store.list(&prefix).await?;
+        // Never sweep an unclaimed sibling or consume a duplicate name as
+        // proof of a complete generation. Check before withdrawing the marker.
+        let mut expected = std::collections::HashSet::from([marker.as_str(), manifest.index_key.as_str()]);
+        expected.extend(manifest.block_slabs.iter().map(|slab| slab.key.as_str()));
+        if expected.len() != manifest.block_slabs.len() + 2
+            || keys.len() != expected.len()
+            || keys.iter().any(|key| !key.starts_with(&prefix) || !expected.remove(key.as_str()))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData, "incomplete checkpoint deletion listing",
+            ).into());
         }
-        Ok(deleted)
+        let current_marker = self.object_store.get(&marker).await?;
+        let unchanged = match listed_marker {
+            Some(listed) => current_marker.as_ref() == listed,
+            None => &decode_checkpoint_manifest(&current_marker)? == manifest,
+        };
+        if !unchanged {
+            return Err(SharedStoreReplicationError::StoreConditionFailed {
+                detail: format!("checkpoint {id} changed during collection"),
+            });
+        }
+        // A cursor can appear during the prefix listing or move to another
+        // generation. Recompute its anchor on the next pass in either case.
+        if let Some(expected) = cursor_snapshot {
+            let current = self.try_load_replay_cursor(shard_id).await?.map(|c| c.last_wal_index);
+            if current != *expected {
+                return Err(SharedStoreReplicationError::StoreConditionFailed {
+                    detail: format!("consumer changed during checkpoint collection for shard {shard_id}"),
+                });
+            }
+        }
+        self.enforce_fence(shard_id).await?;
+        // Listing, marker verification, cursor and lease reads can all
+        // block. Honor a stop received during those reads before committing
+        // to withdrawal. Once withdrawn, finish the payload sequence.
+        if stopping() {
+            return Ok(None);
+        }
+        // A failed deletion may strand payloads. Never advertise a partially
+        // deleted generation to a new restore or a subsequent collection.
+        self.object_store.delete(&marker).await?;
+        let mut deleted = 1;
+        for key in keys {
+            if key != marker {
+                self.enforce_fence(shard_id).await?;
+                self.object_store.delete(&key).await?;
+                deleted += 1;
+            }
+        }
+        Ok(Some(deleted))
     }
 }
 
@@ -3668,21 +5265,19 @@ impl SharedSlabSource for ImportOwnedSlabSource {
 #[derive(Debug)]
 struct BoundCheckpointSlabSource {
     original: Arc<dyn SharedSlabSource>,
-    generation: String,
-    bindings: crate::block_store::slab_restore_bindings::SlabRestoreBindings,
-    source_ids: BTreeMap<u64, u32>,
+    source_ids: crate::block_store::slab_restore_bindings::CheckpointSlabIds,
 }
 
 impl SharedSlabSource for BoundCheckpointSlabSource {
     fn slab_owner_shard_id(&self, local_id: u64) -> Result<Option<u64>, BlockStoreError> {
-        match self.source_ids.get(&local_id) {
-            Some(&original) => self.original.slab_owner_shard_id(u64::from(original)),
+        match self.source_ids.original(local_id) {
+            Some(original) => self.original.slab_owner_shard_id(u64::from(original)),
             None => Ok(None),
         }
     }
 
     fn fetch_slab(&self, local_id: u64) -> Result<Option<Vec<u8>>, BlockStoreError> {
-        let Some(&original) = self.source_ids.get(&local_id) else {
+        let Some(original) = self.source_ids.original(local_id) else {
             return Ok(None);
         };
         // The backend verifies the transferred bytes before their ID is rewritten.
@@ -3690,14 +5285,7 @@ impl SharedSlabSource for BoundCheckpointSlabSource {
             return Ok(None);
         };
         let owner = self.original.slab_owner_shard_id(u64::from(original))?;
-        self.bindings.translate_slab(
-            &crate::block_store::slab_restore_bindings::SourceSlab {
-                lineage: self.generation.clone(),
-                slab_id: original,
-            },
-            &mut bytes,
-            owner,
-        )?;
+        self.source_ids.translate(local_id, &mut bytes, owner)?;
         Ok(Some(bytes))
     }
 }
@@ -3864,11 +5452,10 @@ where
         F: FnOnce(Arc<O>, BTreeMap<u64, SharedSlabAddress>) -> Arc<dyn SharedSlabSource>,
     {
         let manifest = self
-            .list_checkpoints(shard_id)
+            .newest_checkpoint(shard_id)
             .await?
-            .pop()
             .ok_or(SharedStoreReplicationError::CheckpointNotFound(shard_id))?;
-        manifest.validate_slab_addresses()?;
+        // newest_checkpoint already checked the generation and every slab key.
         let index = self.object_store.get(&manifest.index_key).await?;
         verify_checksum(
             &manifest.index_key,
@@ -3882,6 +5469,13 @@ where
                 what: format!("checkpoint manifest {} records none", manifest.checkpoint_id),
             }
         })?;
+        // Check before reserving any local ranges or attaching sources.
+        // The installation repeats the check after staging.
+        if rebase_local_wal {
+            engine.check_rebased_index_destination(shard_id)?;
+        } else {
+            engine.refuse_an_install_over_an_index_log(shard_id)?;
+        }
         let install_index = |bytes: &[u8]| {
             if rebase_local_wal {
                 engine.install_index_bytes_in_empty_wal(manifest.shard_id, bytes, routing_range)
@@ -3891,7 +5485,10 @@ where
         };
         let mut owned = false;
         for slab in &manifest.block_slabs {
-            owned |= slab_owner_from_transfer_key(slab.block_slab_id, &slab.key)?.is_some();
+            if slab_owner_from_transfer_key(slab.block_slab_id, &slab.key)?.is_some() {
+                owned = true;
+                break;
+            }
         }
         if owned {
             let manifest_bytes = encode_checkpoint_manifest(&manifest);
@@ -3901,11 +5498,12 @@ where
             let bindings = block_store.bind_checkpoint_slab_ids(&generation, &ids, true)?;
             let index = crate::engine::translate_portable_checkpoint_index(&index, &generation, &bindings)?;
             block_store.persist_lazy_checkpoint_manifest(&generation, &manifest_bytes)?;
-            self.attach_bound_lazy_checkpoint(&manifest, generation, bindings, block_store, make_source)?;
+            let (slabs, source) = self.prepare_bound_lazy_checkpoint(std::borrow::Cow::Borrowed(&manifest), generation, bindings, make_source)?;
+            block_store.install_checkpoint_sources(&slabs, vec![source])?;
             install_index(&index)?;
             return Ok(manifest);
         }
-        let slabs = checkpoint_slab_addresses(&manifest);
+        let slabs = checkpoint_slab_addresses(std::borrow::Cow::Borrowed(&manifest));
         let max_slab_id = slabs.last_key_value().map_or(0, |(id, _)| *id);
         // Roll local appends past the checkpoint's slab/block-id range so replayed WAL-tail
         // and new writes never overwrite a slab still served lazily from shared storage.
@@ -3941,14 +5539,22 @@ where
     }
 }
 
-fn checkpoint_slab_addresses(manifest: &SharedStoreCheckpointManifest) -> BTreeMap<u64, SharedSlabAddress> {
-    manifest.block_slabs.iter().map(|slab| {
-        (slab.block_slab_id, SharedSlabAddress {
-            key: slab.key.clone(),
-            byte_size: slab.byte_size,
-            sha256: slab.sha256.clone(),
-        })
-    }).collect()
+fn checkpoint_slab_addresses(
+    manifest: std::borrow::Cow<'_, SharedStoreCheckpointManifest>,
+) -> BTreeMap<u64, SharedSlabAddress> {
+    // Fresh restore returns the manifest. Reopen consumes the saved copy.
+    match manifest {
+        std::borrow::Cow::Owned(saved) => saved.block_slabs.into_iter().map(|slab| {
+            (slab.block_slab_id, SharedSlabAddress {
+                key: slab.key, byte_size: slab.byte_size, sha256: slab.sha256,
+            })
+        }).collect(),
+        std::borrow::Cow::Borrowed(fresh) => fresh.block_slabs.iter().map(|slab| {
+            (slab.block_slab_id, SharedSlabAddress {
+                key: slab.key.clone(), byte_size: slab.byte_size, sha256: slab.sha256.clone(),
+            })
+        }).collect(),
+    }
 }
 
 /// How many replayed entries share one durable barrier.
@@ -4363,6 +5969,18 @@ impl SharedStoreReplicator<NetworkedMatrixObject> {
         }, false)
         .await
     }
+
+    pub async fn restore_networked_index_into_empty_local_wal(
+        &self,
+        shard_id: ShardId,
+        engine: &TemporalEngine,
+        block_store: &BlockStore,
+    ) -> Result<SharedStoreCheckpointManifest, SharedStoreReplicationError> {
+        self.restore_index_and_block_addresses_with(shard_id, engine, block_store, |store, slabs| {
+            Arc::new(MatrixObjectSlabSource::new(store, slabs)) as Arc<dyn SharedSlabSource>
+        }, true)
+        .await
+    }
 }
 
 /// Build a per-entry [`SharedStoreWriteReport`] from an optional append receipt (PerKeyObject mode
@@ -4386,6 +6004,48 @@ impl<O> SharedStoreStorageWriter<O>
 where
     O: ObjectStore + 'static,
 {
+    pub fn matches_networked_placement(&self, shard: ShardId, version: u64, node: u64, readonly: bool) -> bool {
+        self.replicator.networked_scope == Some((shard, version, node, readonly))
+    }
+
+    pub async fn collect_networked_checkpoint(
+        &self, shard: ShardId, keep: usize, policy: SharedStoreCursorAbandonPolicy,
+    ) -> Result<SharedStoreCollectionReport, SharedStoreReplicationError> {
+        self.collect_networked_checkpoint_until(shard, keep, policy, || false).await
+    }
+
+    pub async fn collect_networked_checkpoint_until(
+        &self, shard: ShardId, keep: usize, policy: SharedStoreCursorAbandonPolicy,
+        stopping: impl FnMut() -> bool,
+    ) -> Result<SharedStoreCollectionReport, SharedStoreReplicationError> {
+        let owner = &self.replicator;
+        let publication = self.publish_order.try_lock();
+        if publication.is_err() || self.mode != SharedStoreStorageMode::Sync || self.group_commit
+            || !matches!(owner.networked_scope, Some((id, version, _, false)) if id == shard && version > 0)
+            || self.unresolved_hole().is_some()
+        {
+            return Ok(SharedStoreCollectionReport {
+                shard_id: shard,
+                blocked_reason: "networked_writer_unavailable".into(),
+                ..Default::default()
+            });
+        }
+        let cut = self.next_wal_index.load(Ordering::Acquire).saturating_sub(1);
+        drop(publication);
+        owner.enforce_fence(shard).await?;
+        let Ok(mut verification) = self.checkpoint_verification.try_lock() else {
+            return Ok(SharedStoreCollectionReport {
+                shard_id: shard, blocked_reason: "collector_busy".into(), ..Default::default()
+            });
+        };
+        owner.clone().with_cursor_abandon_policy(policy)
+            .collect_to_checkpoint_through(shard, keep, Some(cut), Some(&mut *verification), stopping).await
+    }
+
+    pub async fn check_networked_writer(&self, shard: ShardId) -> Result<(), SharedStoreReplicationError> {
+        self.replicator.enforce_fence(shard).await
+    }
+
     /// Enable timer-less queue-coalesced group commit on the SYNC path. `commit_delay` (default
     /// `ZERO`) optionally widens each batch under extreme load; `ZERO` keeps it purely timer-less.
     /// Override the async queue depth at which writes stop deferring. `0` is unbounded.
@@ -4409,6 +6069,48 @@ where
         self
     }
 
+    /// The caller samples under its placement and mirrored write guards.
+    /// Reject a racing write before sending the first object. The captured
+    /// slab pins protect the image while later writes proceed during upload.
+    pub async fn publish_networked_position(
+        &self, shard: ShardId, engine: &TemporalEngine,
+        current: impl Fn() -> bool,
+        mut sample: impl FnMut(u64) -> Option<u64>,
+    ) -> Result<SharedStoreCheckpointManifest, SharedStoreReplicationError> {
+        let busy = || std::io::Error::new(std::io::ErrorKind::WouldBlock,
+            "checkpoint requires a stable writable placement and published WAL position");
+        let Some((id, version, _, false)) = self.replicator.networked_scope else {
+            return Err(busy().into());
+        };
+        if id != shard || version == 0 || self.mode != SharedStoreStorageMode::Sync || self.group_commit {
+            return Err(busy().into());
+        }
+        self.replicator.enforce_fence(shard).await?;
+        let cut = sample(version).ok_or_else(busy)?;
+        if !self.matches_persisted_tail(cut) {
+            return Err(busy().into());
+        }
+        let image = engine.export_portable_checkpoint_index(shard)
+            .map_err(|err| SharedStoreReplicator::<O>::checkpoint_capture_error(shard, err))?;
+        if sample(version) != Some(cut) || !self.matches_persisted_tail(cut) {
+            return Err(busy().into());
+        }
+        let blocks = engine.block_store();
+        SharedStoreReplicator::<O>::prepare_checkpoint_slabs(shard, &image, &blocks)?;
+        self.replicator.publish_captured_checkpoint_while(shard, cut, image, &blocks, current).await
+    }
+
+    pub fn published_networked_position(&self) -> Option<u64> {
+        let _publication = self.publish_order.try_lock().ok()?;
+        let cut = self.next_wal_index.load(Ordering::Acquire).checked_sub(1)?;
+        self.unresolved_hole().is_none().then_some(cut)
+    }
+
+    pub fn matches_persisted_tail(&self, latest: u64) -> bool {
+        latest.checked_add(1) == Some(self.next_wal_index.load(Ordering::Relaxed))
+            && self.unresolved_hole().is_none()
+    }
+
     /// The WAL indexes a failed publish left open, as `(first, last)`, or `None` when the log has
     /// no hole. While there is one every write is refused: see [`Self::resolve_hole_through`].
     pub fn unresolved_hole(&self) -> Option<(u64, u64)> {
@@ -4428,10 +6130,25 @@ where
             .as_ref()
             .is_some_and(|open| checkpoint_wal_index >= open.last_index)
         {
+            if self.mode == SharedStoreStorageMode::Async && self.replicator.networked_scope.is_some() {
+                let mut pending = self.pending.lock().expect("shared-store async queue lock poisoned");
+                while pending.queue.front().is_some_and(|entry| entry.wal_index <= checkpoint_wal_index) {
+                    pending.queue.pop_front();
+                }
+            }
             *hole = None;
             return true;
         }
         false
+    }
+
+    fn reserve_wal_indexes(&self, count: u64) -> Result<u64, SharedStoreReplicationError> {
+        self.next_wal_index
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| next.checked_add(count))
+            .map_err(|_| SharedStoreReplicationError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "shared WAL index space exhausted",
+            )))
     }
 
     fn refuse_if_hole(&self) -> Result<(), SharedStoreReplicationError> {
@@ -4505,7 +6222,7 @@ where
         }
         let _order = self.publish_order.lock().await;
         self.refuse_if_hole().map_err(|error| (0, error))?;
-        let first_index = self.next_wal_index.fetch_add(commands.len() as u64, Ordering::Relaxed);
+        let first_index = self.reserve_wal_indexes(commands.len() as u64).map_err(|error| (0, error))?;
         let entries: Vec<_> = commands.into_iter().enumerate().map(|(offset, command)| SharedStoreWalEntry {
             shard_id,
             wal_index: first_index + offset as u64,
@@ -4514,7 +6231,12 @@ where
             outcomes: Vec::new(),
         }).collect();
         let mut durable = Vec::with_capacity(entries.len());
+        let mut publication = ScopedPublication {
+            writer: self, leader: false,
+            flight: entries.first().zip(entries.last()).map(|(first, last)| (first.wal_index, last.wal_index)),
+        };
         let result = self.replicator.publish_wal_entries_counted(&entries, &mut durable).await;
+        publication.flight = None;
         if let Err(error) = &result {
             self.record_hole(
                 first_index + durable.len() as u64,
@@ -4556,15 +6278,27 @@ where
         self.refuse_if_hole()?;
         // A sync write without group commit is numbered and published under one lock, so a
         // publish that fails is known, and recorded, before the next entry gets its number.
+        let mut drained_for_capacity = false;
         let _order = match self.mode {
-            SharedStoreStorageMode::Sync if !self.group_commit => {
+            SharedStoreStorageMode::Async if self.replicator.networked_scope.is_some() => {
+                let guard = self.publish_order.lock().await;
+                self.refuse_if_hole()?;
+                if self.max_pending > 0 && self.queued_len() >= self.max_pending {
+                    // Make the queued prefix durable before numbering a
+                    // capacity write. A failed drain leaves it unnumbered.
+                    self.flush_scoped_prefix(self.max_pending).await?;
+                    drained_for_capacity = true;
+                }
+                Some(guard)
+            }
+            SharedStoreStorageMode::Sync if !self.group_commit || self.replicator.networked_scope.is_some() => {
                 let guard = self.publish_order.lock().await;
                 self.refuse_if_hole()?;
                 Some(guard)
             }
             _ => None,
         };
-        let wal_index = self.next_wal_index.fetch_add(1, Ordering::Relaxed);
+        let wal_index = self.reserve_wal_indexes(1)?;
         let entry = SharedStoreWalEntry {
             shard_id,
             wal_index,
@@ -4574,16 +6308,10 @@ where
         };
         match self.mode {
             SharedStoreStorageMode::Sync if self.group_commit => {
-                self.group_commit_write(entry).await
+                self.group_commit_write(entry, _order).await
             }
             SharedStoreStorageMode::Sync => {
-                match self.replicator.publish_wal_entry(entry).await {
-                    Ok(receipt) => Ok(write_report_from_receipt(wal_index, receipt.as_ref())),
-                    Err(error) => {
-                        self.record_hole(wal_index, wal_index, &error);
-                        Err(error)
-                    }
-                }
+                self.publish_numbered_entry(entry).await
             }
             SharedStoreStorageMode::Async => {
                 // Read the depth and release the lock before any await: holding it across the
@@ -4593,26 +6321,20 @@ where
                         .pending
                         .lock()
                         .expect("shared-store async queue lock poisoned");
-                    self.max_pending > 0 && pending.len() >= self.max_pending
+                    self.max_pending > 0 && pending.queue.len() >= self.max_pending
                 };
-                if at_capacity {
+                if drained_for_capacity || at_capacity {
                     // The queue is the loss window, so it is not allowed to grow without end.
                     // This write pays for its own durability instead of adding to what a
                     // non-graceful exit would drop. The report already tells the truth about
                     // which happened -- `published`, not `queued`.
                     self.capacity_hits.fetch_add(1, Ordering::Relaxed);
-                    return match self.replicator.publish_wal_entry(entry).await {
-                        Ok(receipt) => Ok(write_report_from_receipt(wal_index, receipt.as_ref())),
-                        Err(error) => {
-                            self.record_hole(wal_index, wal_index, &error);
-                            Err(error)
-                        }
-                    };
+                    return self.publish_numbered_entry(entry).await;
                 }
                 self.pending
                     .lock()
                     .expect("shared-store async queue lock poisoned")
-                    .push_back(entry);
+                    .queue.push_back(entry);
                 Ok(SharedStoreWriteReport {
                     wal_index,
                     published: false,
@@ -4622,6 +6344,24 @@ where
                     wal_blob_bytes_written: None,
                     wal_blob_object_length: None,
                 })
+            }
+        }
+    }
+
+    async fn publish_numbered_entry(
+        &self, entry: SharedStoreWalEntry,
+    ) -> Result<SharedStoreWriteReport, SharedStoreReplicationError> {
+        let index = entry.wal_index;
+        let mut publication = ScopedPublication {
+            writer: self, leader: false, flight: Some((index, index)),
+        };
+        let result = self.replicator.publish_wal_entry(entry).await;
+        publication.flight = None;
+        match result {
+            Ok(receipt) => Ok(write_report_from_receipt(index, receipt.as_ref())),
+            Err(error) => {
+                self.record_hole(index, index, &error);
+                Err(error)
             }
         }
     }
@@ -4640,11 +6380,19 @@ where
     async fn group_commit_write(
         &self,
         entry: SharedStoreWalEntry,
+        order: Option<tokio::sync::MutexGuard<'_, ()>>,
     ) -> Result<SharedStoreWriteReport, SharedStoreReplicationError> {
         let wal_index = entry.wal_index;
         let (waker, waiter) = oneshot::channel();
         let is_leader = {
             let mut buffer = self.commit.lock().expect("group-commit buffer lock poisoned");
+            // A leader can be canceled between numbering and enrollment.
+            if self.replicator.networked_scope.is_some() {
+                if let Err(error) = self.refuse_if_hole() {
+                    self.record_hole(wal_index, wal_index, &error);
+                    return Err(error);
+                }
+            }
             buffer.queue.push_back(GroupCommitWaiter { entry, waker });
             if buffer.flushing {
                 false
@@ -4654,6 +6402,9 @@ where
             }
         };
 
+        // Preserve reservation order through enqueue, never through the
+        // leader delay or while waiting for a peer's durable barrier.
+        drop(order);
         if !is_leader {
             // Follower: block until the leader publishes our entry. A canceled channel means the
             // leader disappeared without delivering — report an error, never a false ack.
@@ -4668,6 +6419,7 @@ where
             };
         }
 
+        let mut publication = ScopedPublication { writer: self, leader: true, flight: None };
         // Leader. Optionally widen the batch window under extreme load (default ZERO = timer-less).
         if !self.commit_delay.is_zero() {
             tokio::time::sleep(self.commit_delay).await;
@@ -4677,19 +6429,23 @@ where
         loop {
             // Drain everything staged so far into this flush round. Entries that arrive DURING the
             // append below are the next round's natural group.
-            let batch: Vec<GroupCommitWaiter> = {
+            let batch = {
                 let mut buffer = self.commit.lock().expect("group-commit buffer lock poisoned");
                 if buffer.queue.is_empty() {
                     // Nothing left to flush: hand leadership back. A writer that enqueues after this
                     // (under the same lock) will see `flushing == false` and become the next leader.
+                    publication.leader = false;
                     buffer.flushing = false;
                     break;
                 }
-                buffer.queue.drain(..).collect()
+                std::mem::take(&mut buffer.queue)
             };
 
-            let entries: Vec<SharedStoreWalEntry> =
-                batch.iter().map(|waiter| waiter.entry.clone()).collect();
+            let (entries, wakers): (Vec<_>, Vec<_>) = batch.into_iter()
+                .map(|waiter| (waiter.entry, waiter.waker))
+                .unzip();
+            // Scoped enrollment is serialized in WAL order.
+            publication.flight = Some((entries[0].wal_index, entries[entries.len() - 1].wal_index));
             // Entries numbered before an earlier round failed are refused, not published: they
             // would sit after the hole that round left.
             let mut reports = Vec::with_capacity(entries.len());
@@ -4704,24 +6460,27 @@ where
                     let (first, last) = unresolved.fold((first, first), |(first, last), index| {
                         (first.min(index), last.max(index))
                     });
-                    if !matches!(error, SharedStoreReplicationError::UnresolvedWalHole { .. }) {
+                    if self.replicator.networked_scope.is_some()
+                        || !matches!(error, SharedStoreReplicationError::UnresolvedWalHole { .. })
+                    {
                         self.record_hole(first, last, error);
                     }
                 }
             }
+            publication.flight = None;
             let message = result.err().map(|error| error.to_string());
             let mut reports = reports.into_iter();
-            for waiter in batch {
+            for (entry, waker) in entries.into_iter().zip(wakers) {
                 let outcome = match reports.next() {
                     Some(report) => GroupCommitOutcome::Committed(report),
                     None => GroupCommitOutcome::Failed(
                         message.as_ref().expect("unpublished entry without an error").clone(),
                     ),
                 };
-                if waiter.entry.wal_index == wal_index {
+                if entry.wal_index == wal_index {
                     my_outcome = Some(outcome);
                 } else {
-                    let _ = waiter.waker.send(outcome);
+                    let _ = waker.send(outcome);
                 }
             }
         }
@@ -4733,10 +6492,56 @@ where
     }
 
     pub fn queued_len(&self) -> usize {
-        self.pending
-            .lock()
-            .expect("shared-store async queue lock poisoned")
-            .len()
+        let pending = self.pending.lock().expect("shared-store async queue lock poisoned");
+        pending.queue.len() + pending.in_flight
+    }
+
+    // Caller holds publish_order. Move only the requested prefix, without
+    // copying command payloads or visiting the untouched suffix.
+    async fn flush_scoped_prefix(
+        &self, limit: usize,
+    ) -> Result<SharedStoreFlushReport, SharedStoreReplicationError> {
+        self.refuse_if_hole()?;
+        let entries: Vec<_> = {
+            let mut pending = self.pending.lock().expect("shared-store async queue lock poisoned");
+            let count = limit.min(pending.queue.len());
+            pending.in_flight = count;
+            pending.queue.drain(..count).collect()
+        };
+        let mut reports = Vec::with_capacity(entries.len());
+        let mut drain = ScopedDrain {
+            publication: ScopedPublication {
+                writer: self, leader: false,
+                flight: entries.first().zip(entries.last()).map(|(first, last)| (first.wal_index, last.wal_index)),
+            },
+            entries,
+            acknowledged: 0,
+        };
+        let result = self.replicator.publish_wal_entries_counted(&drain.entries, &mut reports).await;
+        drain.publication.flight = None;
+        drain.acknowledged = reports.len();
+        let unresolved = drain.entries.get(reports.len()).map(|entry| entry.wal_index);
+        drop(drain);
+        if let Err(error) = result {
+            if matches!(&error, SharedStoreReplicationError::StoreConditionFailed { .. }
+                | SharedStoreReplicationError::AppendOutcomeUnknown { .. }
+                | SharedStoreReplicationError::ObjectStore(ObjectStoreError::OutcomeUnknown { .. }))
+            {
+                if let Some(index) = unresolved {
+                    self.record_hole(index, index, &error);
+                }
+            }
+            return Err(error);
+        }
+        let remaining = self.queued_len();
+        let last = reports.last();
+        Ok(SharedStoreFlushReport {
+            flushed: reports.len(), remaining,
+            last_wal_index: last.map_or(0, |report| report.wal_index),
+            last_wal_blob_start_offset: last.and_then(|report| report.wal_blob_start_offset),
+            last_wal_blob_end_offset: last.and_then(|report| report.wal_blob_end_offset),
+            last_wal_blob_object_length: last.and_then(|report| report.wal_blob_object_length),
+        })
     }
 
     pub async fn flush_pending(
@@ -4744,6 +6549,19 @@ where
         max_entries: usize,
     ) -> Result<SharedStoreFlushReport, SharedStoreReplicationError> {
         let limit = max_entries.max(1);
+        if self.mode == SharedStoreStorageMode::Async && self.replicator.networked_scope.is_some() {
+            // A disabled round must not join a blocked publication or
+            // implicitly flush one entry. Include any outstanding prefix.
+            if max_entries == 0 {
+                return Ok(SharedStoreFlushReport {
+                    flushed: 0, remaining: self.queued_len(), last_wal_index: 0,
+                    last_wal_blob_start_offset: None, last_wal_blob_end_offset: None,
+                    last_wal_blob_object_length: None,
+                });
+            }
+            let _order = self.publish_order.lock().await;
+            return self.flush_scoped_prefix(limit).await;
+        }
         let mut drained = Vec::new();
         {
             let mut pending = self
@@ -4751,7 +6569,7 @@ where
                 .lock()
                 .expect("shared-store async queue lock poisoned");
             for _ in 0..limit {
-                let Some(entry) = pending.pop_front() else {
+                let Some(entry) = pending.queue.pop_front() else {
                     break;
                 };
                 drained.push(entry);
@@ -4785,7 +6603,7 @@ where
                 .lock()
                 .expect("shared-store async queue lock poisoned");
             for entry in drained.into_iter().skip(reports.len()).rev() {
-                pending.push_front(entry);
+                pending.queue.push_front(entry);
             }
             return Err(error);
         }
@@ -4848,7 +6666,8 @@ pub(crate) const SHARED_STORE_BINARY_OBJECT_SUFFIX: &str = ".protobuf.blob";
 /// that is byte-for-byte what a shard with no checkpoints returns. That is why the name is decided
 /// in one place.
 fn is_checkpoint_manifest_key(key: &str) -> bool {
-    key.ends_with(&format!("/manifest{SHARED_STORE_BINARY_OBJECT_SUFFIX}"))
+    key.strip_suffix(SHARED_STORE_BINARY_OBJECT_SUFFIX)
+        .is_some_and(|stem| stem.ends_with("/manifest"))
 }
 
 /// THE FIRST BYTE OF A SHARED-STORE OBJECT: its format marker.
@@ -4905,6 +6724,21 @@ fn encode_shard_lease(lease: &ShardLease) -> Result<Vec<u8>, SharedStoreReplicat
 }
 
 // ---- the replay cursor
+
+// A retired slot still decodes as a zero-position pin for earlier readers.
+// Only recognize the exact canonical record, never an arbitrary zero cursor.
+fn retired_cursor_bytes(shard_id: ShardId) -> Vec<u8> {
+    #[derive(Clone, PartialEq, Message)]
+    struct RetiredCursor {
+        #[prost(uint64, tag = "1")]
+        shard_id: u64,
+        #[prost(string, tag = "4")]
+        state: String,
+    }
+    encode_shared_object_protobuf(&RetiredCursor {
+        shard_id, state: "retired-v1".into(),
+    })
+}
 
 fn decode_replay_cursor(
     bytes: &[u8],
@@ -5139,24 +6973,29 @@ const WAL_SEGMENT_PREFIX: &str = "seg_";
 const WAL_SEGMENT_LOG_SUFFIX: &str = ".wal.protobuf.blob";
 const WAL_SEGMENT_INDEX_SUFFIX: &str = ".index.protobuf.blob";
 
-/// `(first index, is the index object)` for a segment object's key, `None` for anything else.
-fn parse_wal_segment_key(key: &str) -> Option<(u64, bool)> {
-    let name = key.rsplit('/').next()?.strip_prefix(WAL_SEGMENT_PREFIX)?;
-    if let Some(number) = name.strip_suffix(WAL_SEGMENT_LOG_SUFFIX) {
-        return Some((number.parse().ok()?, false));
+// A reserved WAL filename with an out-of-range number must not
+// disappear from the inventory before a restart or retention decision.
+fn listed_wal_number(
+    shard_id: ShardId, prefix: &str, key: &str, digits: &str, scoped: bool,
+) -> Result<u64, SharedStoreReplicationError> {
+    if digits.len() == 20 && digits.as_bytes().iter().all(u8::is_ascii_digit)
+        && key.strip_prefix(prefix).is_some_and(|name| !name.contains('/'))
+    {
+        if let Ok(value) = digits.parse::<u64>() {
+            if !scoped || value != 0 {
+                return Ok(value);
+            }
+        }
     }
-    let number = name.strip_suffix(WAL_SEGMENT_INDEX_SUFFIX)?;
-    Some((number.parse().ok()?, true))
+    Err(SharedStoreReplicationError::WalLayoutUnsupported { shard_id, key: key.to_owned() })
 }
 
-fn parse_wal_index(key: &str) -> Option<u64> {
-    key.rsplit('/')
-        .next()?
-        .strip_prefix("wal_")?
-        .strip_suffix(SHARED_STORE_BINARY_OBJECT_SUFFIX)?
-        .parse()
-        .ok()
-}
+// Count physical deletes and leave room for both halves of a sealed segment.
+const NETWORKED_WAL_DELETE_LIMIT: usize = 64;
+
+// Networked readers pin slab generations. Each remaining generation
+// consists of one manifest and one Index object.
+const NETWORKED_CHECKPOINT_DELETE_LIMIT: usize = 8;
 
 /// Verify a CRC32C frame, optionally against a payload length the frame declared.
 ///
@@ -5398,6 +7237,7 @@ struct WalCommandMetadata {
 /// -- the gate this path is normally held to -- therefore could not see it. `cargo check
 /// --all-targets` compiles the plain lib as well and reports it as never read, which is how it
 /// was found. A field kept alive by the tests that measure it is not a field anything uses.
+#[cfg(test)]
 fn wal_command_metadata(
     command: Option<&Command>,
 ) -> Result<WalCommandMetadata, SharedStoreReplicationError> {
@@ -5551,6 +7391,51 @@ mod wal_frame_metadata_tests {
     }
 
     #[test]
+    fn offset_reservation_covers_the_widest_derived_frames() {
+        let row = SharedStoreWalOffsetMetadata {
+            shard_id: u64::MAX, wal_index: u64::MAX, wal_blob_key: "derived".into(),
+            wal_blob_start_offset: u64::MAX, wal_blob_end_offset: u64::MAX,
+            wal_blob_bytes_written: u64::MAX, wal_blob_object_length: u64::MAX,
+            wal_blob_physical_slab_count: u64::MAX, wal_blob_first_physical_offset: Some(u64::MAX),
+            command_byte_size: u64::MAX, command_encoding: u32::MAX,
+        };
+        assert_eq!(encode_wal_offset_metadata_frame(&row, "derived").len() as u64, WAL_OFFSET_ENTRY_RESERVE);
+        for count in [2usize, 127, 128, 1024] {
+            let mut entries = vec![row.clone(); count];
+            for (position, entry) in entries.iter_mut().enumerate() {
+                entry.wal_index -= (count - 1 - position) as u64;
+            }
+            let packed = encode_wal_offset_container_frame(&entries, "derived").unwrap();
+            assert!(packed.len() as u64 <= 114 + 15 * count as u64);
+            assert!(114 + 15 * count as u64 <= WAL_OFFSET_ENTRY_RESERVE * count as u64);
+        }
+    }
+
+    #[test]
+    fn batch_sidecar_sizes_follow_the_encoded_commands_and_empty_entries() {
+        for width in [0, 127, 128, 16383, 16384, 65536] {
+            let mut entries = [None, Some(Command::StringSet {
+                key: "batch".into(), value: vec![255; width],
+            }), None].map(|command| SharedStoreWalEntry {
+                shard_id: 1, wal_index: 0, command, staged_blocks: Vec::new(), outcomes: Vec::new(),
+            });
+            for (position, entry) in entries.iter_mut().enumerate() {
+                entry.wal_index = position as u64 + 1;
+            }
+            let (wire, metadata) = encode_wal_batch_container_with_metadata(&entries).unwrap().unwrap();
+            let decoded = SharedStoreWalBatchProto::decode(&wire[WAL_BATCH_CONTAINER_PREFIX_LEN..]).unwrap();
+            assert_eq!(metadata.len(), entries.len());
+            assert_eq!(decoded.entries.len(), entries.len());
+            for ((input, row), sidecar) in entries.iter().zip(&decoded.entries).zip(metadata) {
+                let expected = wal_command_metadata(input.command.as_ref()).unwrap();
+                assert_eq!(sidecar.byte_size, row.command_payload.len() as u64);
+                assert_eq!(sidecar.byte_size, expected.byte_size);
+                assert_eq!(sidecar.encoding, expected.encoding);
+            }
+        }
+    }
+
+    #[test]
     fn outcome_only_frame_metadata_is_empty() {
         let entry = SharedStoreWalEntry {
             shard_id: 1, wal_index: 1, command: None,
@@ -5641,7 +7526,7 @@ fn encode_wal_offset_container_frame(
     }
     let uniform = entries.iter().enumerate().all(|(position, entry)| {
         entry.shard_id == first.shard_id
-            && entry.wal_index == first.wal_index.wrapping_add(position as u64)
+            && first.wal_index.checked_add(position as u64) == Some(entry.wal_index)
             && entry.wal_blob_key == first.wal_blob_key
             && entry.wal_blob_start_offset == first.wal_blob_start_offset
             && entry.wal_blob_end_offset == first.wal_blob_end_offset
@@ -5902,11 +7787,20 @@ const WAL_BATCH_FRAME_LENGTH_CEILING: u64 = 0xff00_0000;
 
 /// The largest container body three length bytes can describe: 16 MiB less one byte.
 ///
-/// Enforced by [`encode_wal_batch_container`], which declines to build a container this large
+/// Enforced by [`encode_wal_batch_container_with_metadata`], which declines to build a container this large
 /// and leaves the caller to write frames instead. It was gated to tests while only a reader
 /// existed, because three length bytes cannot describe a larger body and so a reader had no
 /// reachable case to check.
 const WAL_BATCH_CONTAINER_MAX_BODY: usize = 0x00ff_ffff;
+
+#[cfg(test)]
+fn encode_wal_batch_container(
+    entries: &[SharedStoreWalEntry],
+) -> Result<Option<Vec<u8>>, SharedStoreReplicationError> {
+    Ok(encode_wal_batch_container_with_metadata(entries)?.map(|(payload, _)| payload))
+}
+
+type EncodedWalBatch = (Vec<u8>, Vec<WalCommandMetadata>);
 
 /// Pack a whole batch into ONE container record, or `None` when it will not fit in one.
 ///
@@ -5924,9 +7818,9 @@ const WAL_BATCH_CONTAINER_MAX_BODY: usize = 0x00ff_ffff;
 /// Returns `None` rather than an error when the body exceeds
 /// [`WAL_BATCH_CONTAINER_MAX_BODY`]: a batch too big for three length bytes is not a failure, it
 /// is a batch that must be written as frames, and the caller does exactly that.
-fn encode_wal_batch_container(
+fn encode_wal_batch_container_with_metadata(
     entries: &[SharedStoreWalEntry],
-) -> Result<Option<Vec<u8>>, SharedStoreReplicationError> {
+) -> Result<Option<EncodedWalBatch>, SharedStoreReplicationError> {
     let Some(first) = entries.first() else {
         return Ok(None);
     };
@@ -5934,6 +7828,7 @@ fn encode_wal_batch_container(
     let first_wal_index = first.wal_index;
 
     let mut packed: Vec<SharedStoreWalBatchEntryProto> = Vec::with_capacity(entries.len());
+    let mut metadata = Vec::with_capacity(entries.len());
     let mut declared_encoding: Option<u32> = None;
     for (position, entry) in entries.iter().enumerate() {
         let (command_payload, command_encoding) = match entry.command.as_ref() {
@@ -5941,6 +7836,10 @@ fn encode_wal_batch_container(
             None => (Vec::new(), WAL_COMMAND_ENCODING_NO_COMMAND),
             Some(command) => (wal_command_payload(command)?, WAL_COMMAND_ENCODING_SDK_PROTO),
         };
+        metadata.push(WalCommandMetadata {
+            byte_size: command_payload.len() as u64,
+            encoding: command_encoding,
+        });
         // The first entry's encoding becomes the header's; any entry that differs states its own.
         let header_encoding = *declared_encoding.get_or_insert(command_encoding);
 
@@ -5952,7 +7851,7 @@ fn encode_wal_batch_container(
         } else {
             None
         };
-        let implied_index = first_wal_index.saturating_add(position as u64);
+        let implied_index = first_wal_index.checked_add(position as u64);
 
         packed.push(SharedStoreWalBatchEntryProto {
             command_crc32c: crate::checksum::crc32c(&command_payload),
@@ -5963,10 +7862,13 @@ fn encode_wal_batch_container(
             } else {
                 command_encoding.saturating_add(1)
             },
-            wal_index_plus_one: if entry.wal_index == implied_index {
+            wal_index_plus_one: if Some(entry.wal_index) == implied_index {
                 0
+            } else if let Some(biased) = entry.wal_index.checked_add(1) {
+                biased
             } else {
-                entry.wal_index.saturating_add(1)
+                // An explicit MAX cannot be biased. Use individual frames.
+                return Ok(None);
             },
             staged_blocks: entry
                 .staged_blocks
@@ -6004,7 +7906,7 @@ fn encode_wal_batch_container(
     out.push((body.len() >> 8) as u8);
     out.push(body.len() as u8);
     out.extend_from_slice(&body);
-    Ok(Some(out))
+    Ok(Some((out, metadata)))
 }
 
 /// Does this record begin a container rather than a frame? See [`WAL_BATCH_CONTAINER_MARKER`] for
@@ -6053,6 +7955,16 @@ fn decode_wal_batch_container_header(
             ),
         )));
     }
+    // Only inspect overrides when the implied range crosses MAX.
+    let remaining = u64::MAX - container.first_wal_index;
+    if remaining < container.entries.len().saturating_sub(1) as u64
+        && container.entries[remaining as usize + 1..].iter().any(|entry| entry.wal_index_plus_one == 0)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("shared WAL batch index overflow at {source}"),
+        ).into());
+    }
     Ok(container)
 }
 
@@ -6064,7 +7976,7 @@ fn wal_batch_entry_index(
     entry: &SharedStoreWalBatchEntryProto,
 ) -> u64 {
     match entry.wal_index_plus_one {
-        0 => container.first_wal_index.saturating_add(position as u64),
+        0 => container.first_wal_index + position as u64, // Checked by the header decoder.
         biased => biased - 1,
     }
 }
@@ -6238,6 +8150,28 @@ fn decode_wal_offset_metadata_frames(
     derived_blob_key: &str,
     entries: &mut BTreeMap<u64, SharedStoreWalOffsetMetadata>,
 ) -> Result<usize, SharedStoreReplicationError> {
+    decode_segment_frames(bytes, derived_blob_key, entries, None)
+}
+
+fn decode_segment_frames(
+    bytes: &[u8],
+    derived_blob_key: &str,
+    entries: &mut BTreeMap<u64, SharedStoreWalOffsetMetadata>,
+    expected: Option<(ShardId, u64)>,
+) -> Result<usize, SharedStoreReplicationError> {
+    let validate = |shard: ShardId, index: u64, key: &str, initial: bool| -> std::io::Result<()> {
+        if let Some((owner, first)) = expected {
+            if owner != shard || index < first || (initial && index != first)
+                || (!key.is_empty() && key != derived_blob_key)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("misplaced WAL offset {index} in segment {first} for shard {owner}"),
+                ));
+            }
+        }
+        Ok(())
+    };
     let mut cursor = 0usize;
     let mut last_frame_start = 0usize;
     while cursor < bytes.len() {
@@ -6264,12 +8198,20 @@ fn decode_wal_offset_metadata_frames(
         }
         if is_container {
             let frame = SharedStoreWalOffsetContainerProto::decode(&bytes[cursor..cursor + len])?;
+            validate(frame.shard_id, frame.base_wal_index, &frame.wal_blob_key, entries.is_empty())?;
             cursor += len;
             if frame.command_byte_sizes.len() != frame.command_encodings.len() {
                 return Err(SharedStoreReplicationError::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "WAL offset container frame lists a different number of command sizes and encodings",
                 )));
+            }
+            // Validate the complete span before extending a cached index.
+            let last = frame.command_byte_sizes.len().saturating_sub(1) as u64;
+            if frame.base_wal_index.checked_add(last).is_none() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData, "shared WAL offset container index overflow",
+                ).into());
             }
             let key = if frame.wal_blob_key.is_empty() {
                 derived_blob_key.to_string()
@@ -6282,7 +8224,7 @@ fn decode_wal_offset_metadata_frames(
                 .zip(frame.command_encodings.iter())
                 .enumerate()
             {
-                let wal_index = frame.base_wal_index.wrapping_add(position as u64);
+                let wal_index = frame.base_wal_index + position as u64;
                 entries.insert(
                     wal_index,
                     SharedStoreWalOffsetMetadata {
@@ -6303,6 +8245,7 @@ fn decode_wal_offset_metadata_frames(
             continue;
         }
         let frame = SharedStoreWalOffsetMetadataProto::decode(&bytes[cursor..cursor + len])?;
+        validate(frame.shard_id, frame.wal_index, &frame.wal_blob_key, entries.is_empty())?;
         cursor += len;
         entries.insert(
             frame.wal_index,
@@ -7146,6 +9089,21 @@ pub(crate) fn command_to_sdk_proto(command: &Command) -> Option<v1::Command> {
             // this field existed were recorded with.
             keep_ttl: *keep_ttl,
         }),
+        Command::StringSetConditionalBatch { items } => {
+            v1::command::Kind::StringSetConditionalBatch(v1::StringSetConditionalBatch {
+                items: items
+                    .iter()
+                    .map(|item| v1::StringSetConditional {
+                        key: item.key.clone(),
+                        value: item.value.clone(),
+                        ttl_ms: item.ttl_ms,
+                        condition: sdk::string_set_condition_to_proto(item.condition) as i32,
+                        return_old: item.return_old,
+                        keep_ttl: item.keep_ttl,
+                    })
+                    .collect(),
+            })
+        }
         Command::StringIncrBy { key, increment } => {
             v1::command::Kind::StringIncrBy(v1::StringIncrBy {
                 key: key.clone(),
@@ -10455,11 +12413,9 @@ mod tests {
         }
     }
 
-    /// A PARTIAL LOSS: the WAL is gone and the index directory is kept. The restore is refused with
-    /// a message that names the directory and the files to clear, and after they are cleared the same
-    /// restore succeeds.
+    /// A physical Index and its block root must be replaced together.
     #[tokio::test]
-    async fn a_restore_over_a_kept_index_log_is_refused_naming_the_files_and_succeeds_once_they_are_cleared() {
+    async fn a_restore_refuses_kept_replay_history_and_succeeds_with_fresh_matching_roots() {
         let root = tempfile::tempdir().unwrap();
         let source = test_engine(root.path(), "source");
         source.load_shard(1);
@@ -10487,6 +12443,8 @@ mod tests {
         let kept = test_engine(root.path(), "kept");
         assert!(kept.index_log_store().stats(1).last_sequence > 0, "CONTROL: the kept index holds no log");
         assert_eq!(kept.write_ahead_log_store().stats_without_rescan(1).last_sequence, 0, "CONTROL: the WAL is not gone");
+        let before = kept.index_log_store().read_delta_records(1, 0).unwrap();
+        assert!(!before.is_empty());
         let error = replicator
             .restore_file_index_into_empty_local_wal(1, &kept, &kept.block_store())
             .await
@@ -10494,17 +12452,15 @@ mod tests {
         let message = error.to_string();
         let logs = index_dir.join("indexlogs");
         assert!(message.contains(&logs.display().to_string()), "the message does not name the directory: {message}");
-        assert!(message.contains("shard-1.indexlog.*") && message.contains("shard-1.indexmark"), "{message}");
+        assert!(message.contains("fresh destination with matching block and index roots"), "{message}");
+        assert_eq!(kept.index_log_store().read_delta_records(1, 0).unwrap(), before);
         drop(kept);
-
-        for entry in std::fs::read_dir(&logs).unwrap() {
-            let path = entry.unwrap().path();
-            let name = path.file_name().unwrap().to_string_lossy().to_string();
-            if name.starts_with("shard-1.indexlog.") || name == "shard-1.indexmark" {
-                std::fs::remove_file(path).unwrap();
-            }
-        }
-        let cleared = test_engine(root.path(), "kept");
+        let reopened = test_engine(root.path(), "kept");
+        // Opening may append a physical namespace record. Every prior
+        // recovery record must still be present, in order and unchanged.
+        let records = reopened.index_log_store().read_delta_records(1, 0).unwrap();
+        assert!(records.starts_with(&before));
+        let cleared = test_engine(root.path(), "fresh");
         replicator.restore_file_index_into_empty_local_wal(1, &cleared, &cleared.block_store()).await.unwrap();
         cleared.load_shard(1);
         let result = cleared.execute(ExecuteRequest {
@@ -11469,6 +13425,104 @@ mod tests {
         );
     }
 
+    #[test]
+    fn networked_placement_keeps_two_checkpoint_and_writer_positions_independent() {
+        use temporalstore_snapshot::object_store::MatrixObjectMode;
+        let (_server, uri) = spawn_matrixobject_object_server();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let store = NetworkedMatrixObject::connect(MatrixObjectMode::Gateway, &uri).unwrap();
+        let replica = SharedStoreReplicator::new(TEST_CLUSTER_ID, Arc::new(store))
+            .with_wal_append_mode(SharedStoreWalAppendMode::ProtobufAppendBlob);
+        let dir = tempfile::tempdir().unwrap();
+        let sender = test_engine(dir.path(), "sender");
+        let receiver = test_engine(dir.path(), "receiver");
+        let command = |key: &str| Command::StringSet { key: key.to_owned(), value: vec![42] };
+        let mut writers = Vec::new();
+        for (shard_id, checkpoint) in [(1, 3u64), (2, 17)] {
+            sender.load_shard(shard_id);
+            sender.execute(ExecuteRequest { shard_id, command: command("before") });
+            rt.block_on(replica.publish_checkpoint(shard_id, checkpoint, &sender, &sender.block_store())).unwrap();
+            let source = replica.storage_writer(SharedStoreStorageMode::Sync, checkpoint + 1);
+            rt.block_on(source.write(shard_id, command("after"))).unwrap();
+            let request = crate::control::LoadShardRequest {
+                shard_id, load_version: 1, local_node_id: None, shard_uri: String::new(),
+                start_routing_bucket: 0, end_routing_bucket: u32::MAX, readonly: false, table_name: String::new(),
+            };
+            let loaded = receiver.load_shard_with_shared_install(request, || {
+                let manifest = rt.block_on(replica.restore_networked_index_into_empty_local_wal(
+                    shard_id, &receiver, &receiver.block_store())).unwrap();
+                Ok(manifest.checkpoint_wal_index)
+            }, |cut| {
+                assert_eq!(cut, checkpoint);
+                let reader = rt.block_on(replica.bind_networked_shard(shard_id, 1, 7, true)).unwrap();
+                let report = rt.block_on(reader.recover_file_wal(shard_id, cut, &receiver)).unwrap();
+                assert_eq!(rt.block_on(reader.latest_persisted_wal_index(shard_id)).unwrap(), checkpoint + 1);
+                assert_eq!(report.applied, 1);
+                assert_eq!(report.last_wal_index, checkpoint + 1);
+                writers.push((shard_id, checkpoint, replica.storage_writer(
+                    SharedStoreStorageMode::Sync, report.last_wal_index + 1)));
+                Ok(())
+            });
+            assert!(loaded.status.ok, "{:?}", loaded.status);
+        }
+        for (shard, checkpoint, writer) in writers.into_iter().rev() {
+            assert!(writer.matches_persisted_tail(checkpoint + 1));
+            assert!(!writer.matches_persisted_tail(checkpoint));
+            let result = rt.block_on(writer.write(shard, command("own"))).unwrap();
+            assert_eq!(result.wal_index, checkpoint + 2);
+            assert_eq!(rt.block_on(replica.latest_persisted_wal_index(shard)).unwrap(), checkpoint + 2);
+        }
+    }
+
+    #[test]
+    fn networked_checkpoint_rejects_changed_position_before_transfer() {
+        let (_server, uri) = spawn_matrixobject_object_server();
+        let (_, base) = networked_replicator(&uri);
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let sender = test_engine(dir.path(), "position");
+        sender.load_shard(1);
+        let owner = rt.block_on(base.bind_networked_shard(1, 7, 1, false)).unwrap();
+        let writer = owner.storage_writer(SharedStoreStorageMode::Sync, 1);
+        let command = Command::StringSet { key: "position".into(), value: vec![17; 512] };
+        assert!(sender.execute(ExecuteRequest { shard_id: 1, command: command.clone() }).status.ok);
+        rt.block_on(writer.write(1, command)).unwrap();
+        let mut samples = [Some(1), None].into_iter();
+        assert!(rt.block_on(writer.publish_networked_position(1, &sender, || true, |version| {
+            assert_eq!(version, 7);
+            samples.next().unwrap()
+        })).is_err());
+        assert_eq!(samples.len(), 0);
+        assert!(rt.block_on(owner.newest_checkpoint(1)).unwrap().is_none());
+        let mut second = false;
+        assert!(rt.block_on(writer.publish_networked_position(1, &sender, || true, |_| {
+            if second {
+                let suffix = Command::StringSet { key: "position".into(), value: vec![18; 512] };
+                assert!(sender.execute(ExecuteRequest { shard_id: 1, command: suffix.clone() }).status.ok);
+                std::thread::scope(|scope| {
+                    scope.spawn(|| rt.block_on(writer.write(1, suffix)).unwrap()).join().unwrap();
+                });
+            }
+            second = true;
+            writer.published_networked_position()
+        })).is_err());
+        assert_eq!(writer.published_networked_position(), Some(2));
+        assert!(rt.block_on(owner.object_store.list(&owner.checkpoints_prefix(1))).unwrap().is_empty());
+        assert!(matches!(rt.block_on(writer.publish_networked_position(1, &sender, || false,
+            |_| writer.published_networked_position())),
+            Err(SharedStoreReplicationError::StoreConditionFailed { .. })));
+        assert!(rt.block_on(owner.object_store.list(&owner.checkpoints_prefix(1))).unwrap().is_empty());
+        let manifest = rt.block_on(writer.publish_networked_position(1, &sender, || true,
+            |_| writer.published_networked_position())).unwrap();
+        assert_eq!(manifest.checkpoint_wal_index, 2);
+        assert_eq!(rt.block_on(owner.newest_checkpoint(1)).unwrap().unwrap(), manifest);
+        let _next = rt.block_on(base.bind_networked_shard(1, 8, 2, false)).unwrap();
+        for shard in [1, 2] {
+            assert!(rt.block_on(writer.publish_networked_position(shard, &sender, || true,
+                |_| panic!("invalid owner sampled"))).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn matrixobject_networked_lazy_restore_replays_only_wal_tail() {
         // Networked WAL-tail replay is O(recent): applied == post-checkpoint records.
@@ -11654,6 +13708,110 @@ mod tests {
         assert_eq!(outcomes.len(), keys.len());
         assert!(outcomes.iter().all(|item| item.kind == "record" && item.deleted && item.meta));
         outcomes
+    }
+
+    #[test]
+    fn shared_wal_containers_preserve_terminal_indexes_without_aliasing() {
+        let entry = |wal_index| SharedStoreWalEntry {
+            shard_id: 1, wal_index,
+            command: Some(Command::StringSet { key: "end".into(), value: vec![1] }),
+            staged_blocks: Vec::new(), outcomes: Vec::new(),
+        };
+        let max = u64::MAX;
+        assert!(encode_wal_batch_container(&[entry(7), entry(max)]).unwrap().is_none());
+        for indexes in [[max - 1, max], [max, 7]] {
+            let bytes = encode_wal_batch_container(&indexes.map(entry)).unwrap().unwrap();
+            let body = &bytes[WAL_BATCH_CONTAINER_PREFIX_LEN..];
+            let decoded = decode_wal_batch_container_body(body, "limit").unwrap();
+            assert_eq!(decoded.iter().map(|e| e.wal_index).collect::<Vec<_>>(), indexes.to_vec());
+            let mut header = decode_wal_batch_container_header(body, "limit").unwrap();
+            header.first_wal_index = max;
+            header.entries[1].wal_index_plus_one = 0;
+            assert!(matches!(decode_wal_batch_container_body(&header.encode_to_vec(), "limit"),
+                Err(SharedStoreReplicationError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData));
+        }
+        let offsets = |base| {
+            let body = SharedStoreWalOffsetContainerProto {
+                shard_id: 1, base_wal_index: base,
+                command_byte_sizes: vec![1, 1], command_encodings: vec![0, 0],
+                ..Default::default()
+            }.encode_to_vec();
+            let mut bytes = ((body.len() as u32) | WAL_OFFSET_CONTAINER_FLAG).to_be_bytes().to_vec();
+            bytes.extend(body);
+            bytes
+        };
+        let mut held = decode_wal_offset_metadata_blob(&offsets(3), "kept").unwrap();
+        let before = held.clone();
+        assert!(matches!(decode_wal_offset_metadata_frames(&offsets(max), "bad", &mut held),
+            Err(SharedStoreReplicationError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData));
+        assert_eq!(held, before);
+        let valid = decode_wal_offset_metadata_blob(&offsets(max - 1), "end").unwrap();
+        assert_eq!(valid.keys().copied().collect::<Vec<_>>(), vec![max - 1, max]);
+        let mut pair: Vec<_> = valid.into_values().collect();
+        assert!(encode_wal_offset_container_frame(&pair, "end").is_some());
+        pair[0].wal_index = max;
+        pair[1].wal_index = 0;
+        assert!(encode_wal_offset_container_frame(&pair, "end").is_none());
+    }
+
+    #[tokio::test]
+    async fn matrixobject_wal_exhaustion_refuses_whole_reservations() {
+        let (_server, uri) = spawn_matrixobject_object_server();
+        let (store, replica) = networked_replicator(&uri);
+        let command = || Command::StringSet { key: "limit".to_string(), value: vec![1] };
+        let writer = replica.storage_writer(SharedStoreStorageMode::Sync, u64::MAX - 1);
+        let (published, error) = writer.write_sync_batch_counted(1, vec![command(), command()])
+            .await.unwrap_err();
+        assert_eq!(published, 0);
+        assert!(matches!(error, SharedStoreReplicationError::Io(e)
+            if e.kind() == std::io::ErrorKind::InvalidInput));
+        assert_eq!(writer.unresolved_hole(), None);
+        assert_eq!(writer.reserve_wal_indexes(1).unwrap(), u64::MAX - 1);
+        assert!(writer.write_sync_batch_counted(1, vec![]).await.is_ok());
+        for (mode, group) in [(SharedStoreStorageMode::Sync, false),
+            (SharedStoreStorageMode::Sync, true), (SharedStoreStorageMode::Async, false)] {
+            let exhausted = replica.storage_writer(mode, u64::MAX)
+                .with_group_commit(group, Duration::ZERO);
+            assert!(matches!(exhausted.write(1, command()).await,
+                Err(SharedStoreReplicationError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput));
+            assert_eq!(exhausted.queued_len(), 0);
+            assert_eq!(exhausted.unresolved_hole(), None);
+            assert_eq!(exhausted.next_wal_index.load(Ordering::Relaxed), u64::MAX);
+        }
+        assert_eq!(replica.latest_persisted_wal_index(1).await.unwrap(), 0);
+        let dir = tempfile::tempdir().unwrap();
+        let engine = test_engine(dir.path(), "exhausted");
+        engine.load_shard(1);
+        {
+            let mode = SharedStoreWalAppendMode::ProtobufAppendBlob;
+            let (_, reader) = networked_replicator(&uri);
+            let reader = reader.with_wal_append_mode(mode);
+            let report = reader.replay_wal(1, u64::MAX, &engine).await.unwrap();
+            assert_eq!(report.applied, 0);
+            assert_eq!(report.last_wal_index, u64::MAX);
+            reader.publish_wal_entry(SharedStoreWalEntry {
+                shard_id: 1, wal_index: 1, command: Some(command()),
+                staged_blocks: Vec::new(), outcomes: Vec::new(),
+            }).await.unwrap();
+            assert_eq!(reader.latest_persisted_wal_index(1).await.unwrap(), 1);
+            let key = reader.wal_segment_index_key(1, 1);
+            let saved = store.get(&key).await.unwrap();
+            let body = SharedStoreWalOffsetContainerProto {
+                shard_id: 1, base_wal_index: u64::MAX,
+                command_byte_sizes: vec![1, 1], command_encodings: vec![0, 0],
+                ..Default::default()
+            }.encode_to_vec();
+            let mut corrupt = saved.to_vec();
+            corrupt.extend_from_slice(&((body.len() as u32) | WAL_OFFSET_CONTAINER_FLAG).to_be_bytes());
+            corrupt.extend(body);
+            store.put(&key, Bytes::from(corrupt)).await.unwrap();
+            assert!(matches!(reader.latest_persisted_wal_index(1).await,
+                Err(SharedStoreReplicationError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData));
+            assert!(reader.replay_wal(1, 0, &engine).await.is_err());
+            store.put(&key, saved).await.unwrap();
+            assert_eq!(reader.latest_persisted_wal_index(1).await.unwrap(), 1);
+            assert_eq!(reader.replay_wal(1, 0, &engine).await.unwrap().applied, 1);
+        }
     }
 
     #[tokio::test]
@@ -12328,6 +14486,114 @@ mod tests {
     }
 
     #[test]
+    fn collection_checks_missing_payloads_on_both_sides_of_the_listing_cursor() {
+        let mut images = Vec::new();
+        let mut keys = Vec::new();
+        for id in ["a-1", "a", "b"] {
+            let mut image = sample_checkpoint_manifest(true,
+                [1, 3, 2, 4].into_iter().map(|n| sample_slab(n, false)).collect());
+            for slab in &mut image.block_slabs {
+                slab.key = format!("{id}/block_segments/{}", block_slab_object_name(slab.block_slab_id));
+                keys.push(slab.key.clone());
+            }
+            image.index_key = format!("{id}/index/shard.index.json");
+            keys.push(image.index_key.clone());
+            keys.push(format!("{id}/manifest.protobuf.blob"));
+            keys.push(format!("{id}/block_segments/extra"));
+            images.push(image);
+        }
+        keys.sort_unstable();
+        let order = SharedStoreReplicator::<FileObjectStore>::order_checkpoint_keys;
+        let mut unordered = keys.clone();
+        assert!(order(&mut unordered));
+        let last = unordered.len() - 1;
+        unordered.swap(last, last - 1);
+        assert!(order(&mut unordered));
+        assert_eq!(unordered, keys);
+        unordered.push(keys[0].clone());
+        assert!(!order(&mut unordered));
+        assert!(!order(&mut unordered));
+        let complete = |names: &[String]| {
+            let mut offset = 0;
+            images.iter().all(|image|
+                SharedStoreReplicator::<FileObjectStore>::listed_checkpoint_payloads(names, &mut offset, image))
+        };
+        assert!(complete(&keys));
+        for index in 0..keys.len() {
+            let mut partial = keys.clone();
+            let missing = partial.remove(index);
+            assert_eq!(complete(&partial),
+                missing.ends_with("/extra") || is_checkpoint_manifest_key(&missing));
+        }
+    }
+
+    #[test]
+    fn saved_checkpoint_addresses_reuse_keys_and_digests_in_source_order() {
+        use std::borrow::Cow;
+        let image = sample_checkpoint_manifest(true, (1..=4096).rev().map(|id| sample_slab(id, true)).collect());
+        let fresh = checkpoint_slab_addresses(Cow::Borrowed(&image));
+        let pointers = image.block_slabs.iter().map(|row| {
+            (row.block_slab_id, row.key.as_ptr(), row.sha256.as_ptr())
+        }).collect::<Vec<_>>();
+        let saved = checkpoint_slab_addresses(Cow::Owned(image));
+        assert_eq!(saved.len(), pointers.len());
+        for (id, key, digest) in pointers {
+            assert_eq!(saved[&id].key.as_ptr(), key);
+            assert_eq!(saved[&id].sha256.as_ptr(), digest);
+            assert_eq!(saved[&id].key, fresh[&id].key);
+            assert_eq!(saved[&id].sha256, fresh[&id].sha256);
+            assert_eq!(saved[&id].byte_size, fresh[&id].byte_size);
+        }
+    }
+
+    #[test]
+    fn checkpoint_inventory_checks_the_ordered_prefix_after_a_late_inversion() {
+        let directory = "generation/block_segments/";
+        let mut manifest = sample_checkpoint_manifest(true, (1u64..=4096).map(|id| {
+            let name = if id % 2 == 0 {
+                owned_block_slab_object_name(id, 42)
+            } else {
+                block_slab_object_name(id)
+            };
+            SharedStoreBlockSlab {
+                key: format!("{directory}{name}"),
+                ..sample_slab(id, false)
+            }
+        }).collect());
+        assert!(manifest.validate_slab_keys(Some(directory)).unwrap());
+        for id in [0, 1, 42, u64::MAX] {
+            let check = SharedStoreCheckpointManifest::canonical_slab_name;
+            assert!(check(&block_slab_object_name(id), id));
+            for owner in [0, 42, u64::MAX] {
+                let name = owned_block_slab_object_name(id, owner);
+                assert!(check(&name, id));
+                assert!(!check(&name, id ^ 1));
+                assert!(!check(&format!("nested/{name}"), id));
+            }
+        }
+        for bad in ["1", "+0000000000000000001", "000000000000000000001",
+                    "18446744073709551616", "0000000000000000000x"] {
+            let check = SharedStoreCheckpointManifest::canonical_slab_name;
+            assert!(!check(&format!("block_segment_{bad}.seg"), 1));
+            assert!(!check(&format!("block_segment_{:020}.owned_{bad}.seg", 1), 1));
+        }
+        manifest.block_slabs.swap(4094, 4095);
+        assert!(manifest.validate_slab_keys(Some(directory)).unwrap());
+        assert!(!manifest.validate_slab_keys(Some("other/block_segments/")).unwrap());
+        for index in [0, 4094, 4095] {
+            let repeated = manifest.block_slabs[index].clone();
+            manifest.block_slabs.push(repeated);
+            assert!(manifest.validate_slab_keys(Some(directory)).is_err());
+            manifest.block_slabs.pop();
+        }
+        assert!(is_checkpoint_manifest_key("a/manifest.protobuf.blob"));
+        for key in ["manifest.protobuf.blob", "a/premanifest.protobuf.blob",
+                    "a/manifest.protobuf.blob.tmp", "a/manifest"] {
+            assert!(!is_checkpoint_manifest_key(key));
+        }
+    }
+
+    #[test]
     fn restore_checks_slab_ids_and_declared_owners_before_staging() {
         let owned = SharedStoreBlockSlab {
             key: owned_block_slab_object_name(3, 42),
@@ -12448,6 +14714,702 @@ mod tests {
             expected,
             "the stored field numbers or wire types moved; a manifest on disk would read as something else"
         );
+    }
+
+    #[tokio::test]
+    async fn matrixobject_lazy_restart_requires_the_bound_remote_generation() {
+        let (_server, uri) = spawn_matrixobject_object_server();
+        let (store, replica) = networked_replicator(&uri);
+        let dir = tempfile::tempdir().unwrap();
+        let source = test_engine(dir.path(), "sender");
+        source.load_shard(1);
+        assert!(source.execute_durable(ExecuteRequest {
+            shard_id: 1, command: Command::StringSet { key: "cold".into(), value: vec![8; 512] },
+        }).status.ok);
+        let image = replica.publish_checkpoint(1, 9, &source, &source.block_store()).await.unwrap();
+        let slab = &image.block_slabs[0];
+        let bytes = encode_checkpoint_manifest(&image);
+        let generation = sha256_hex(&bytes);
+        for (dir_name, replace_index) in [("wrong-index", true), ("wrong-slab", false)] {
+            let receiver = test_engine(dir.path(), dir_name);
+            let blocks = receiver.block_store();
+            let mut misplaced = image.clone();
+            let sibling = replica.checkpoint_prefix(1, "sibling");
+            if replace_index {
+                misplaced.index_key = format!("{sibling}index/shard.index.json");
+            } else {
+                let leaf = slab.key.rsplit('/').next().unwrap();
+                misplaced.block_slabs[0].key = format!("{sibling}block_segments/{leaf}");
+            }
+            for saved in [&image, &misplaced] {
+                let body = encode_checkpoint_manifest(saved);
+                let digest = sha256_hex(&body);
+                let ids = saved.block_slabs.iter().map(|s| s.block_slab_id as u32).collect::<Vec<_>>();
+                blocks.bind_checkpoint_slab_ids(&digest, &ids, true).unwrap();
+                blocks.persist_lazy_checkpoint_manifest(&digest, &body).unwrap();
+            }
+            let mut saved = blocks.saved_lazy_checkpoint_reads().unwrap()
+                .collect::<std::io::Result<Vec<_>>>().unwrap();
+            assert_eq!(saved.len(), 2);
+            saved.sort_by_key(|(id, _)| id != &generation);
+            assert_eq!(saved[0].0, generation);
+            let error = replica.reattach_saved_generations(&blocks, saved.into_iter().map(Ok), |_, _| {
+                panic!("constructed a source before checking the saved generation set")
+            }).unwrap_err();
+            assert!(error.to_string().contains("checkpoint identity does not match"), "{error}");
+        }
+        let local = {
+            let follower = test_engine(dir.path(), "receiver");
+            let blocks = follower.block_store();
+            let ids = image.block_slabs.iter().map(|s| s.block_slab_id as u32).collect::<Vec<_>>();
+            let bindings = blocks.bind_checkpoint_slab_ids(&generation, &ids, true).unwrap();
+            let index = store.get(&image.index_key).await.unwrap();
+            let translated = crate::engine::translate_portable_checkpoint_index(&index, &generation, &bindings).unwrap();
+            blocks.persist_lazy_checkpoint_manifest(&generation, &bytes).unwrap();
+            follower.install_index_bytes(1, &translated, image.routing_range.unwrap()).unwrap();
+            u64::from(bindings.translate_slab_id(&generation, slab.block_slab_id).unwrap())
+        };
+        let reopened = test_engine(dir.path(), "receiver");
+        let blocks = reopened.block_store();
+        replica.reattach_lazy_checkpoint_sources(&blocks).unwrap();
+        reopened.load_shard(1);
+        assert!(!blocks.has_local_slab(local).unwrap());
+        replica.verify_lazy_checkpoint_source(1, local, 9, &reopened).await.unwrap();
+        assert!(!blocks.has_local_slab(local).unwrap());
+        assert!(matches!(replica.verify_lazy_bindings(1, [local, u64::MAX].into(), 9, &blocks).await,
+            Err(SharedStoreReplicationError::CheckpointSlabNotDurable { block_slab_id: u64::MAX, .. })));
+        assert!(!BlockStoreError::SlabReadUnavailable {
+            block_slab_id: local, reason: "physical mutation has an uncertain outcome",
+        }.is_absent_slab_file(local));
+        assert!(replica.verify_lazy_checkpoint_source(1, local, 9, &source).await.is_err());
+        for (shard, id, cut) in [(2, local, 9), (1, u64::MAX, 9), (1, local, 8)] {
+            assert!(replica.verify_lazy_bindings(shard, [id].into(), cut, &blocks).await.is_err());
+        }
+        let marker = replica.checkpoint_manifest_key(1, &image.checkpoint_id);
+        for key in [&slab.key, &image.index_key, &marker] {
+            let original = store.get(key).await.unwrap();
+            store.delete(key).await.unwrap();
+            assert!(replica.verify_lazy_bindings(1, [local].into(), 9, &blocks).await.is_err());
+            store.put(key, original).await.unwrap();
+        }
+        let mut changed = image.clone();
+        changed.checkpoint_wal_index = 8;
+        store.put(&marker, Bytes::from(encode_checkpoint_manifest(&changed))).await.unwrap();
+        assert!(replica.verify_lazy_bindings(1, [local].into(), 9, &blocks).await.is_err());
+        store.put(&marker, Bytes::from(bytes)).await.unwrap();
+        replica.verify_lazy_checkpoint_source(1, local, 9, &reopened).await.unwrap();
+        assert!(!blocks.has_local_slab(local).unwrap());
+        let read = reopened.execute(ExecuteRequest {
+            shard_id: 1, command: Command::StringGet { key: "cold".into() },
+        });
+        assert_eq!(read.response, CommandResponse::Bytes { value: Some(vec![8; 512]) });
+    }
+
+    #[tokio::test]
+    async fn matrixobject_checkpoint_ranges_bound_resume_and_reject_a_longer_body() {
+        use temporalstore_snapshot::object_store::MatrixObjectMode;
+        const CHUNK: usize = 4 * 1024 * 1024;
+        let (_server, uri) = spawn_matrixobject_object_server();
+        let (plane, direct) = crate::served_storage::tests::direct_store_with_counters();
+        let gateway = NetworkedMatrixObject::connect(MatrixObjectMode::Gateway, &uri).unwrap();
+        for store in [gateway, direct] {
+            let direct = store.mode() == MatrixObjectMode::Direct;
+            let store = Arc::new(store);
+            let replica = SharedStoreReplicator::new(TEST_CLUSTER_ID, store.clone());
+            let mut head = sample_checkpoint_manifest(true, vec![]);
+            let marker = replica.checkpoint_manifest_key(head.shard_id, &head.checkpoint_id);
+            let mut payload = vec![19u8; CHUNK + 17];
+            payload[CHUNK..].fill(23);
+            head.index_byte_size = payload.len() as u64;
+            head.index_sha256 = sha256_hex(&payload);
+            store.put(&marker, Bytes::from(encode_checkpoint_manifest(&head))).await.unwrap();
+            let mut pending = None;
+            store.put(&head.index_key, Bytes::copy_from_slice(&payload)).await.unwrap();
+            // Unknown protobuf fields survive in the object even if this
+            // version of the decoder projects both markers to the same value.
+            let listed = encode_checkpoint_manifest(&head);
+            let mut changed = listed.clone();
+            changed.extend_from_slice(&[0xf8, 0x07, 0x01]);
+            assert_eq!(decode_checkpoint_manifest(&changed).unwrap(), head);
+            assert_eq!(replica.verify_collection_head(&head, &listed, &mut pending, 1, || false)
+                .await.unwrap(), Some("checkpoint_verification_pending"));
+            store.put(&marker, Bytes::from(changed)).await.unwrap();
+            assert!(matches!(replica.verify_collection_head(&head, &listed, &mut pending, 1, || false).await,
+                Err(SharedStoreReplicationError::StoreConditionFailed { .. })));
+            assert!(pending.is_none());
+            store.put(&marker, Bytes::from(listed)).await.unwrap();
+            for grow in [true, false] {
+                store.put(&head.index_key, Bytes::copy_from_slice(&payload)).await.unwrap();
+                let reads = plane.lock().unwrap().range_reads;
+                let start = store.wire_bytes_received();
+                assert_eq!(replica.verify_collection_head(&head, &encode_checkpoint_manifest(&head), &mut pending, 1, || false).await.unwrap(),
+                    Some("checkpoint_verification_pending"));
+                assert_eq!(pending.as_ref().unwrap().offset, CHUNK as u64);
+                let received = store.wire_bytes_received() - start;
+                if direct {
+                    assert_eq!(received, 0);
+                    assert_eq!(plane.lock().unwrap().range_reads, reads + 1);
+                } else {
+                    assert!((CHUNK as u64..CHUNK as u64 + 65536).contains(&received));
+                }
+                if grow {
+                    let mut longer = payload.clone();
+                    longer.push(24);
+                    store.put(&head.index_key, Bytes::from(longer)).await.unwrap();
+                }
+                let start = store.wire_bytes_received();
+                let resumed = replica.verify_collection_head(&head, &encode_checkpoint_manifest(&head), &mut pending, 1, || false).await;
+                if grow {
+                    assert!(matches!(resumed, Err(SharedStoreReplicationError::Io(ref e))
+                        if e.kind() == std::io::ErrorKind::InvalidData));
+                } else {
+                    assert_eq!(resumed.unwrap(), None);
+                }
+                assert!(pending.is_none());
+                if direct {
+                    assert_eq!(plane.lock().unwrap().range_reads, reads + 2);
+                } else {
+                    assert!((17..65536).contains(&(store.wire_bytes_received() - start)));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn matrixobject_collection_retires_only_the_prefix_before_a_displaced_cut() {
+        let (_server, uri) = spawn_matrixobject_object_server();
+        let (store, base) = networked_replicator(&uri);
+        let owner = base.bind_networked_shard(1, 1, 7, false).await.unwrap();
+        let writer = owner.storage_writer(SharedStoreStorageMode::Sync, 1);
+        let dir = tempfile::tempdir().unwrap();
+        let sender = test_engine(dir.path(), "moving-head");
+        sender.load_shard(1);
+        let mut images = Vec::new();
+        for cut in 1..=4 {
+            let command = if cut == 1 {
+                Command::SetRemove { key: "absent".into(), member: vec![1] }
+            } else {
+                Command::StringSet { key: "k".into(), value: vec![cut as u8; 256] }
+            };
+            assert!(sender.execute(ExecuteRequest { shard_id: 1, command: command.clone() }).status.ok);
+            writer.write(1, command).await.unwrap();
+            let image = owner.publish_checkpoint(1, cut, &sender, &sender.block_store()).await.unwrap();
+            if cut == 1 {
+                assert!(image.block_slabs.is_empty());
+            }
+            if cut == 2 {
+                let mut scan = writer.checkpoint_verification.lock().await;
+                assert_eq!(owner.verify_collection_head(&image, &encode_checkpoint_manifest(&image), &mut *scan, 1, || false).await.unwrap(),
+                    Some("checkpoint_verification_pending"));
+            }
+            images.push(image);
+        }
+        let cursor = SharedStoreReplayCursor { shard_id: 1, last_wal_index: 3, last_replay_time_ms: 1 };
+        owner.save_replay_cursor(&cursor).await.unwrap();
+        let retained = store.get(&owner.wal_key(1, 3)).await.unwrap();
+        let report = writer.collect_networked_checkpoint(1, 1, SharedStoreCursorAbandonPolicy {
+            max_cursor_age_ms: 1, max_cursor_lag_entries: 0,
+        }).await.unwrap();
+        assert_eq!((report.checkpoint_wal_index, report.retain_from_wal_index), (2, 3));
+        assert_eq!((report.deleted_wal_objects, report.deleted_checkpoints), (2, 1));
+        assert_eq!(report.abandoned_cursor_wal_index, None);
+        assert_eq!(owner.try_load_replay_cursor(1).await.unwrap(), Some(cursor));
+        assert_eq!(store.get(&owner.wal_key(1, 3)).await.unwrap(), retained);
+        assert_eq!(owner.list_checkpoints(1).await.unwrap(), images[1..]);
+        assert!(writer.checkpoint_verification.lock().await.is_none());
+        let next = writer.collect_networked_checkpoint(1, 1, SharedStoreCursorAbandonPolicy::default())
+            .await.unwrap();
+        assert_eq!((next.checkpoint_wal_index, next.deleted_wal_objects), (4, 1));
+    }
+
+    #[tokio::test]
+    async fn matrixobject_collection_reads_retained_manifests_once_and_checks_the_anchor() {
+        use std::sync::atomic::AtomicUsize;
+        struct CountManifests(
+            Arc<MatrixObjectHttpStore>, AtomicUsize, AtomicUsize, AtomicUsize,
+            AtomicUsize, AtomicUsize, AtomicUsize, std::sync::Mutex<Vec<usize>>,
+            std::thread::ThreadId, AtomicUsize, AtomicUsize, AtomicUsize,
+        );
+        #[async_trait]
+        impl ObjectStore for CountManifests {
+            async fn get_range(&self, key: &str, offset: u64, length: u64) -> Result<Bytes, ObjectStoreError> {
+                assert_ne!(self.8, std::thread::current().id());
+                self.9.fetch_add(1, Ordering::SeqCst);
+                self.0.get_range(key, offset, length).await
+            }
+            async fn get_many(&self, keys: &[String]) -> Result<Vec<(String, Bytes)>, ObjectStoreError> {
+                assert_ne!(self.8, std::thread::current().id());
+                self.7.lock().unwrap().push(keys.len());
+                self.0.get_many(keys).await
+            }
+            async fn compare_and_swap(
+                &self, key: &str, expected: Option<Bytes>, new: Bytes,
+            ) -> Result<(), ObjectStoreError> {
+                if self.6.load(Ordering::SeqCst) == 3 {
+                    let advanced = SharedStoreReplayCursor {
+                        shard_id: 1, last_wal_index: 1, last_replay_time_ms: 109,
+                    };
+                    self.0.put(key, Bytes::from(encode_replay_cursor(&advanced).unwrap())).await?;
+                }
+                self.0.compare_and_swap(key, expected, new).await
+            }
+            async fn put(&self, key: &str, bytes: Bytes) -> Result<(), ObjectStoreError> {
+                self.0.put(key, bytes).await
+            }
+            async fn get(&self, key: &str) -> Result<Bytes, ObjectStoreError> {
+                if !is_checkpoint_manifest_key(key) { return self.0.get(key).await; }
+                let running = self.4.fetch_add(1, Ordering::SeqCst) + 1;
+                let index = self.1.fetch_add(1, Ordering::SeqCst);
+                self.5.fetch_max(running, Ordering::SeqCst);
+                let mode = self.6.load(Ordering::SeqCst);
+                if mode != 0 && index == 0 {
+                    let start = std::time::Instant::now();
+                    while self.5.load(Ordering::SeqCst) < 2 && start.elapsed().as_secs() < 5 {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+                let result = if mode == 2 && index == 1 {
+                    Ok(Bytes::from_static(b"corrupt marker"))
+                } else {
+                    self.0.get(key).await
+                };
+                self.4.fetch_sub(1, Ordering::SeqCst);
+                result
+            }
+            async fn list(&self, prefix: &str) -> Result<Vec<String>, ObjectStoreError> {
+                if self.8 != std::thread::current().id() {
+                    if prefix.ends_with("/checkpoints/") { self.10.fetch_add(1, Ordering::SeqCst); }
+                    if prefix.ends_with("/wal/") { self.11.fetch_add(1, Ordering::SeqCst); }
+                }
+                if prefix.ends_with("/wal/") { self.2.fetch_add(1, Ordering::Relaxed); }
+                let mut keys = self.0.list(prefix).await?;
+                if prefix.ends_with("/checkpoints/") {
+                    keys.sort_unstable_by(|a, b| b.cmp(a));
+                    if self.3.load(Ordering::Relaxed) != 0 {
+                        keys.push(keys.iter().find(|key| is_checkpoint_manifest_key(key)).unwrap().clone());
+                    }
+                }
+                Ok(keys)
+            }
+            async fn delete(&self, key: &str) -> Result<(), ObjectStoreError> {
+                self.0.delete(key).await
+            }
+            fn uri(&self, key: &str) -> String { self.0.uri(key) }
+        }
+        let (_server, uri) = spawn_matrixobject_object_server();
+        let (store, base) = networked_replicator(&uri);
+        let dir = tempfile::tempdir().unwrap();
+        let sender = test_engine(dir.path(), "sender");
+        sender.load_shard(1);
+        let counts = Arc::new(CountManifests(
+            store, AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
+            AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), std::sync::Mutex::new(Vec::new()),
+            std::thread::current().id(), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0),
+        ));
+        let replica = SharedStoreReplicator::new(TEST_CLUSTER_ID, counts.clone())
+            .with_wal_append_mode(SharedStoreWalAppendMode::PerKeyObject);
+        let scoped = replica.bind_networked_shard(1, 1, 1, false).await.unwrap();
+        let writer = scoped.storage_writer(SharedStoreStorageMode::Sync, 1);
+        let cursor = SharedStoreReplayCursor {
+            shard_id: 1, last_wal_index: 0, last_replay_time_ms: 100,
+        };
+        scoped.save_replay_cursor(&cursor).await.unwrap();
+        let mut images = Vec::new();
+        for i in 1..=16 {
+            let command = Command::StringSet { key: "hot".into(), value: vec![i as u8; 256] };
+            assert!(sender.execute(ExecuteRequest { shard_id: 1, command: command.clone() }).status.ok);
+            writer.write(1, command).await.unwrap();
+            if i == 1 {
+                let key = scoped.wal_key(1, 1);
+                let original = counts.0.get(&key).await.unwrap();
+                counts.2.store(0, Ordering::Relaxed);
+                let unanchored = writer.collect_networked_checkpoint(
+                    1, 1, SharedStoreCursorAbandonPolicy {
+                        max_cursor_age_ms: 1, max_cursor_lag_entries: 0,
+                    },
+                ).await.unwrap();
+                assert_eq!(unanchored.blocked_reason, "no_checkpoint_to_anchor_collection");
+                assert_eq!(unanchored.abandoned_cursor_wal_index, None);
+                assert_eq!((unanchored.deleted_wal_objects, unanchored.deleted_checkpoint_objects), (0, 0));
+                assert_eq!(counts.2.load(Ordering::Relaxed), 0);
+                assert_eq!(counts.0.get(&key).await.unwrap(), original);
+                assert_eq!(scoped.try_load_replay_cursor(1).await.unwrap().as_ref(), Some(&cursor));
+            }
+            let image = scoped.publish_checkpoint(1, i, &sender, &sender.block_store()).await.unwrap();
+            assert!(!image.block_slabs.is_empty());
+            images.push(image);
+            if i == 2 || i == 16 {
+                counts.1.store(0, Ordering::Relaxed);
+                counts.2.store(0, Ordering::Relaxed);
+                let pass = writer.collect_networked_checkpoint(1, 1, SharedStoreCursorAbandonPolicy::default())
+                    .await.unwrap();
+                assert!(counts.9.load(Ordering::SeqCst) > 0);
+                assert!(counts.10.load(Ordering::SeqCst) > 0);
+                assert!(pass.blocked_reason.is_empty());
+                assert_eq!(pass.checkpoint_wal_index, i);
+                assert_eq!(pass.cursor_wal_index, Some(0));
+                assert_eq!(pass.retain_from_wal_index, 1);
+                assert!(pass.clamped_to_cursor);
+                assert_eq!(pass.deleted_wal_objects, 0);
+                assert_eq!(counts.2.load(Ordering::Relaxed), 0);
+                let timed = scoped.clone().with_cursor_abandon_policy(SharedStoreCursorAbandonPolicy {
+                    max_cursor_age_ms: 10, max_cursor_lag_entries: 0,
+                });
+                assert!(timed.abandon_stalled_replay_cursor(1, 110).await.unwrap().is_none());
+                assert_eq!(counts.2.load(Ordering::Relaxed), 0);
+                assert_eq!(scoped.try_load_replay_cursor(1).await.unwrap().as_ref(), Some(&cursor));
+                assert_eq!(pass.deleted_checkpoints, 0);
+                assert_eq!(counts.1.load(Ordering::Relaxed), i as usize + 1);
+            }
+        }
+        let head = images.last().unwrap();
+        let marker = scoped.checkpoint_manifest_key(1, &head.checkpoint_id);
+        let intact = counts.0.get(&marker).await.unwrap();
+        let old = scoped.checkpoint_manifest_key(1, &images[0].checkpoint_id);
+        let prior = counts.0.get(&old).await.unwrap();
+        let first_wal = scoped.wal_key(1, 1);
+        let first_bytes = counts.0.get(&first_wal).await.unwrap();
+        for case in 0..5 {
+            let mut broken = head.clone();
+            match case {
+                0 => broken.index_sha256.clear(),
+                1 => broken.index_sha256 = "f".repeat(63),
+                2 => broken.block_slabs.last_mut().unwrap().sha256 = "A".repeat(64),
+                3 => broken.block_slabs.last_mut().unwrap().sha256 = format!("{}g", "0".repeat(63)),
+                _ => {
+                    let stamp = broken.routing_range.as_mut().unwrap();
+                    stamp.start_routing_bucket = u32::MAX;
+                    stamp.end_routing_bucket = 0;
+                }
+            }
+            counts.0.put(&marker, Bytes::from(encode_checkpoint_manifest(&broken))).await.unwrap();
+            counts.2.store(0, Ordering::Relaxed);
+            let pass = writer.collect_networked_checkpoint(1, 1, SharedStoreCursorAbandonPolicy {
+                max_cursor_age_ms: 1, max_cursor_lag_entries: 0,
+            }).await;
+            assert!(matches!(pass, Err(SharedStoreReplicationError::Io(ref e))
+                if e.kind() == std::io::ErrorKind::InvalidData));
+            assert!(scoped.gc_checkpoints(1, 1).await.is_err());
+            assert_eq!(counts.2.load(Ordering::Relaxed), 0);
+            assert_eq!(scoped.try_load_replay_cursor(1).await.unwrap().as_ref(), Some(&cursor));
+            assert_eq!(counts.0.get(&first_wal).await.unwrap(), first_bytes);
+            assert_eq!(counts.0.get(&old).await.unwrap(), prior);
+        }
+        counts.0.put(&marker, intact).await.unwrap();
+        let mut pending = None;
+        assert_eq!(scoped.verify_collection_head(head, &encode_checkpoint_manifest(head), &mut pending, 1, || false).await.unwrap(),
+            Some("checkpoint_verification_pending"));
+        assert_eq!(pending.as_ref().unwrap().object, 1);
+        let prior_head = &images[0];
+        assert_eq!(scoped.verify_collection_head(prior_head, &encode_checkpoint_manifest(prior_head), &mut pending, 1, || false).await.unwrap(),
+            Some("checkpoint_verification_pending"));
+        assert_eq!(pending.as_ref().unwrap().object, 1);
+        assert_eq!(pending.as_ref().unwrap().marker, sha256_hex(&encode_checkpoint_manifest(prior_head)));
+        assert_eq!(scoped.verify_collection_head(prior_head, &encode_checkpoint_manifest(prior_head), &mut pending, 1, || true).await.unwrap(),
+            Some("collector_stopping"));
+        assert!(pending.is_none());
+        for key in [&head.index_key, &head.block_slabs.last().unwrap().key] {
+            let good = counts.0.get(key).await.unwrap();
+            let mut broken = good.to_vec();
+            broken[0] ^= 1;
+            counts.0.put(key, Bytes::from(broken)).await.unwrap();
+            let result = writer.collect_networked_checkpoint(1, 1, SharedStoreCursorAbandonPolicy {
+                max_cursor_age_ms: 1, max_cursor_lag_entries: 0,
+            }).await;
+            assert!(matches!(result, Err(SharedStoreReplicationError::ChecksumMismatch { path, .. })
+                if path == *key));
+            assert_eq!(scoped.try_load_replay_cursor(1).await.unwrap().as_ref(), Some(&cursor));
+            assert_eq!(counts.0.get(&first_wal).await.unwrap(), first_bytes);
+            assert_eq!(counts.0.get(&old).await.unwrap(), prior);
+            counts.0.put(key, good).await.unwrap();
+        }
+        assert_eq!(counts.2.load(Ordering::Relaxed), 0);
+
+        counts.7.lock().unwrap().clear();
+        assert_eq!(scoped.latest_persisted_wal_index(1).await.unwrap(), 16);
+        assert_eq!(counts.7.lock().unwrap().as_slice(), &[4, 4, 4, 4]);
+        counts.7.lock().unwrap().clear();
+        counts.11.store(0, Ordering::SeqCst);
+        let suffix = scoped.load_wal_entries_after(1, Some(11)).await.unwrap();
+        assert_eq!(counts.11.load(Ordering::SeqCst), 1);
+        assert_eq!(suffix.keys().copied().collect::<Vec<_>>(), vec![12, 13, 14, 15, 16]);
+        assert_eq!(counts.7.lock().unwrap().as_slice(), &[4, 1]);
+        let middle = scoped.wal_key(1, 9);
+        let saved = counts.0.get(&middle).await.unwrap();
+        counts.0.put(&middle, Bytes::from_static(b"damaged")).await.unwrap();
+        counts.7.lock().unwrap().clear();
+        assert!(scoped.latest_persisted_wal_index(1).await.is_err());
+        assert_eq!(counts.7.lock().unwrap().as_slice(), &[4, 4, 4]);
+        counts.0.put(&middle, saved).await.unwrap();
+        counts.2.store(0, Ordering::Relaxed);
+        let lagged = scoped.clone().with_cursor_abandon_policy(SharedStoreCursorAbandonPolicy {
+            max_cursor_age_ms: 0, max_cursor_lag_entries: 15,
+        });
+        let halted = writer.collect_networked_checkpoint_until(
+            1, 1, SharedStoreCursorAbandonPolicy {
+                max_cursor_age_ms: 0, max_cursor_lag_entries: 15,
+            }, || counts.2.load(Ordering::Relaxed) > 0,
+        ).await.unwrap();
+        assert_eq!(halted.blocked_reason, "collector_stopping");
+        assert_eq!((halted.deleted_wal_objects, halted.deleted_checkpoint_objects), (0, 0));
+        assert_eq!(counts.2.load(Ordering::Relaxed), 1);
+        assert_eq!(scoped.try_load_replay_cursor(1).await.unwrap().as_ref(), Some(&cursor));
+        for stop_at in 1usize..=8 {
+            counts.7.lock().unwrap().clear();
+            let mut polls = 0;
+            counts.2.store(0, Ordering::Relaxed);
+            let stopped = lagged.abandon_cursor_until(1, 110, || {
+                polls += 1;
+                polls == stop_at
+            }).await.unwrap();
+            assert!(stopped.is_none());
+            assert_eq!(polls, stop_at);
+            let issued = stop_at.saturating_sub(2).min(4);
+            assert_eq!(counts.7.lock().unwrap().as_slice(), &vec![4usize; issued][..]);
+            assert_eq!(counts.2.load(Ordering::Relaxed), usize::from(stop_at > 1));
+            assert_eq!(scoped.try_load_replay_cursor(1).await.unwrap().as_ref(), Some(&cursor));
+        }
+        counts.2.store(0, Ordering::Relaxed);
+        counts.6.store(3, Ordering::SeqCst);
+        assert!(lagged.abandon_stalled_replay_cursor(1, 110).await.is_err());
+        counts.6.store(0, Ordering::SeqCst);
+        let advanced = scoped.try_load_replay_cursor(1).await.unwrap().unwrap();
+        assert_eq!((advanced.last_wal_index, advanced.last_replay_time_ms), (1, 109));
+        scoped.save_replay_cursor(&cursor).await.unwrap();
+        counts.2.store(0, Ordering::Relaxed);
+        let dropped = lagged.abandon_stalled_replay_cursor(1, 110).await.unwrap().unwrap();
+        let raw = counts.0.get(&scoped.replay_cursor_key(1)).await.unwrap();
+        let legacy = decode_replay_cursor(&raw).unwrap();
+        assert_eq!((legacy.shard_id, legacy.last_wal_index, legacy.last_replay_time_ms), (1, 0, 0));
+        assert!(base.try_load_replay_cursor(1).await.unwrap().is_none());
+        assert_eq!(dropped.cursor_lag_entries, 16);
+        assert_eq!(counts.2.load(Ordering::Relaxed), 1);
+        assert!(scoped.try_load_replay_cursor(1).await.unwrap().is_none());
+        let pass = writer.collect_networked_checkpoint(1, 1, SharedStoreCursorAbandonPolicy::default())
+            .await.unwrap();
+        assert_eq!(pass.retain_from_wal_index, 16);
+        assert_eq!(pass.deleted_wal_objects, 15);
+        assert_eq!(counts.2.load(Ordering::Relaxed), 2);
+        scoped.save_replay_cursor(&SharedStoreReplayCursor {
+            shard_id: 1, last_wal_index: 15, last_replay_time_ms: 100,
+        }).await.unwrap();
+        let timed = scoped.clone().with_cursor_abandon_policy(SharedStoreCursorAbandonPolicy {
+            max_cursor_age_ms: 10, max_cursor_lag_entries: 0,
+        });
+        let expired = timed.abandon_stalled_replay_cursor(1, 111).await.unwrap().unwrap();
+        assert_eq!((expired.cursor_age_ms, expired.cursor_lag_entries), (11, 1));
+        assert_eq!(counts.2.load(Ordering::Relaxed), 3);
+        assert_eq!(scoped.newest_checkpoint(1).await.unwrap().as_ref(), images.last());
+        assert_eq!(replica.newest_checkpoint(2).await.unwrap(), None);
+        for keep in [0, 1, 8, 15, 16, 17] {
+            let (newest, eligible) = replica.checkpoint_head(1, Some(keep)).await.unwrap();
+            assert_eq!(newest.as_ref(), images.last());
+            assert_eq!(eligible.needs_pass(None), keep < images.len());
+            if keep == 15 {
+                assert!(eligible.needs_pass(Some(0)));
+                assert!(!eligible.needs_pass(Some(1)));
+                assert!(eligible.needs_pass(Some(2)));
+            }
+            assert!(!scoped.checkpoint_head(1, Some(keep)).await.unwrap().1.needs_pass(None));
+        }
+        for mode in [1, 2] {
+            counts.1.store(0, Ordering::SeqCst);
+            counts.5.store(0, Ordering::SeqCst);
+            counts.6.store(mode, Ordering::SeqCst);
+            let result = scoped.checkpoint_head(1, Some(1)).await;
+            assert!((2..=4).contains(&counts.5.load(Ordering::SeqCst)));
+            assert_eq!(counts.4.load(Ordering::SeqCst), 0);
+            if mode == 1 {
+                assert_eq!(result.unwrap().0.as_ref(), images.last());
+                assert_eq!(counts.1.load(Ordering::SeqCst), 16);
+            } else {
+                assert!(result.is_err());
+                assert_eq!(counts.1.load(Ordering::SeqCst), 4);
+            }
+        }
+        counts.6.store(0, Ordering::SeqCst);
+        for issued in [0, 4, 8, 12] {
+            counts.1.store(0, Ordering::SeqCst);
+            let stopped = writer.collect_networked_checkpoint_until(
+                1, 1, SharedStoreCursorAbandonPolicy::default(),
+                || counts.1.load(Ordering::SeqCst) >= issued,
+            ).await.unwrap();
+            assert_eq!(stopped.blocked_reason, "collector_stopping");
+            assert_eq!(counts.1.load(Ordering::SeqCst), issued);
+            assert_eq!(counts.4.load(Ordering::SeqCst), 0);
+            assert_eq!((stopped.deleted_wal_objects, stopped.deleted_checkpoint_objects), (0, 0));
+        }
+        assert_eq!(base.list_checkpoints(1).await.unwrap(), images);
+        assert_eq!(base.latest_persisted_wal_index(1).await.unwrap(), 16);
+        counts.3.store(1, Ordering::Relaxed);
+        assert!(matches!(replica.collect_to_checkpoint(1, 1).await,
+            Err(SharedStoreReplicationError::Io(ref e)) if e.kind() == std::io::ErrorKind::InvalidData));
+        counts.3.store(0, Ordering::Relaxed);
+        assert_eq!(base.list_checkpoints(1).await.unwrap(), images);
+        assert_eq!(base.latest_persisted_wal_index(1).await.unwrap(), 16);
+        // A sole candidate immediately before the suffix is itself the
+        // consumer anchor. The first pass already proved there is no victim.
+        replica.save_replay_cursor(&SharedStoreReplayCursor {
+            shard_id: 1, last_wal_index: 1, last_replay_time_ms: 1,
+        }).await.unwrap();
+        counts.1.store(0, Ordering::SeqCst);
+        let idle = replica.collect_to_checkpoint(1, 15).await.unwrap();
+        assert_eq!(idle.deleted_checkpoints, 0);
+        assert_eq!(counts.1.load(Ordering::SeqCst), 16);
+        counts.0.delete(&replica.replay_cursor_key(1)).await.unwrap();
+        assert!(CheckpointWork::Single { cut: 1, next: 1 }.needs_pass(Some(1)));
+        let protected = scoped.gc_checkpoints(1, 1).await.unwrap();
+        assert_eq!(protected.deleted_checkpoints, 0);
+        assert_eq!(protected.retained_checkpoint_ids.len(), 16);
+        assert!(matches!(replica.gc_checkpoints_at_anchor(1, 1, Some(&images[1])).await,
+            Err(SharedStoreReplicationError::StoreConditionFailed { .. })));
+        assert_eq!(base.list_checkpoints(1).await.unwrap(), images);
+        let pass = replica.collect_to_checkpoint(1, 1).await.unwrap();
+        assert_eq!(pass.deleted_checkpoints, 15);
+        assert_eq!(base.list_checkpoints(1).await.unwrap(), vec![images.pop().unwrap()]);
+    }
+
+    #[tokio::test]
+    async fn matrixobject_incomplete_generation_preserves_cursor_wal_and_older_checkpoint() {
+        let (_server, uri) = spawn_matrixobject_object_server();
+        let (store, replica) = networked_replicator(&uri);
+        let replica = replica.with_cursor_abandon_policy(SharedStoreCursorAbandonPolicy {
+            max_cursor_age_ms: 1, max_cursor_lag_entries: 0,
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let sender = test_engine(dir.path(), "sender");
+        sender.load_shard(1);
+        let mut checkpoints = Vec::new();
+        for wal_index in 1..=2 {
+            let command = Command::StringSet { key: "k".into(), value: vec![wal_index as u8; 256] };
+            assert!(sender.execute(ExecuteRequest { shard_id: 1, command: command.clone() }).status.ok);
+            replica.publish_wal_entry(SharedStoreWalEntry {
+                shard_id: 1, wal_index, command: Some(command),
+                staged_blocks: Vec::new(), outcomes: Vec::new(),
+            }).await.unwrap();
+            checkpoints.push(replica.publish_checkpoint(1, wal_index, &sender, &sender.block_store()).await.unwrap());
+        }
+        let cursor = SharedStoreReplayCursor { shard_id: 1, last_wal_index: 0, last_replay_time_ms: 1 };
+        replica.save_replay_cursor(&cursor).await.unwrap();
+        let newest = &checkpoints[1];
+        let wal = replica.wal_key(1, 1);
+        let original = store.get(&wal).await.unwrap();
+        for key in [&newest.index_key, &newest.block_slabs[0].key, &checkpoints[0].index_key] {
+            let bytes = store.get(key).await.unwrap();
+            store.delete(key).await.unwrap();
+            assert!(matches!(replica.collect_to_checkpoint(1, 1).await,
+                Err(SharedStoreReplicationError::Io(ref e)) if e.kind() == std::io::ErrorKind::InvalidData));
+            assert!(replica.gc_checkpoints(1, 1).await.is_err());
+            assert_eq!(replica.try_load_replay_cursor(1).await.unwrap(), Some(cursor.clone()));
+            assert_eq!(store.get(&wal).await.unwrap(), original);
+            assert_eq!(replica.list_checkpoints(1).await.unwrap(), checkpoints);
+            store.put(key, bytes).await.unwrap();
+        }
+        let report = replica.collect_to_checkpoint(1, 1).await.unwrap();
+        assert_eq!(report.deleted_checkpoints, 1);
+        assert_eq!(report.deleted_wal_objects, 2);
+        assert_eq!(replica.list_checkpoints(1).await.unwrap(), vec![newest.clone()]);
+    }
+
+    #[tokio::test]
+    async fn matrixobject_rejects_misplaced_checkpoints_before_restore_or_collection() {
+        let (_server, uri) = spawn_matrixobject_object_server();
+        let (store, replicator) = networked_replicator(&uri);
+        let replicator = replicator.with_cursor_abandon_policy(SharedStoreCursorAbandonPolicy {
+            max_cursor_age_ms: 1,
+            max_cursor_lag_entries: 0,
+        });
+        let dir = tempfile::tempdir().unwrap();
+        fn index_files(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+            let mut files = Vec::new();
+            if dir.exists() {
+                for entry in std::fs::read_dir(dir).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() {
+                        files.extend(index_files(&path));
+                    } else {
+                        files.push((path.clone(), std::fs::read(path).unwrap()));
+                    }
+                }
+            }
+            files.sort();
+            files
+        }
+        let receiver = test_engine(dir.path(), "receiver");
+        let local_index = dir.path().join("receiver-index");
+        let local_before = index_files(&local_index);
+        let source = test_engine(dir.path(), "source");
+        for shard in 1..=5 {
+            source.load_shard(shard);
+            let command = Command::StringSet {
+                key: format!("sentinel-{shard}"),
+                value: vec![42; 64],
+            };
+            assert!(source.execute(ExecuteRequest { shard_id: shard, command: command.clone() }).status.ok);
+            replicator.publish_wal_entry(SharedStoreWalEntry {
+                shard_id: shard,
+                wal_index: 1,
+                command: Some(command),
+                staged_blocks: Vec::new(),
+                outcomes: Vec::new(),
+            }).await.unwrap();
+            let valid = replicator.publish_checkpoint(shard, 1, &source, &source.block_store()).await.unwrap();
+            let saved = replicator.checkpoint_manifest_key(shard, &valid.checkpoint_id);
+            let wal = replicator.wal_key(shard, 1);
+            let wal_before = store.get(&wal).await.unwrap();
+            let index_before = store.get(&valid.index_key).await.unwrap();
+            let checkpoint_before = store.get(&saved).await.unwrap();
+            let mut manifest = valid.clone();
+            manifest.checkpoint_id.push_str("-new");
+            manifest.checkpoint_wal_index = 2;
+            let key = replicator.checkpoint_manifest_key(shard, &manifest.checkpoint_id);
+            let prefix = replicator.checkpoint_prefix(shard, &manifest.checkpoint_id);
+            assert!(!manifest.block_slabs.is_empty());
+            if shard != 4 {
+                manifest.index_key = format!("{prefix}index/shard.index.json");
+                store.put(&manifest.index_key, index_before.clone()).await.unwrap();
+            }
+            if shard != 5 {
+                for slab in &mut manifest.block_slabs {
+                    let payload = store.get(&slab.key).await.unwrap();
+                    let name = slab.key.rsplit('/').next().unwrap();
+                    slab.key = format!("{prefix}block_segments/{name}");
+                    store.put(&slab.key, payload).await.unwrap();
+                }
+            }
+            match shard {
+                1 => manifest.cluster_id.push_str("-other"),
+                2 => manifest.shard_id += 10,
+                3 => manifest.checkpoint_id.push_str("-other"),
+                // Correct manifest identity but borrowed Index or slab keys.
+                _ => {}
+            }
+            let bytes = Bytes::from(encode_checkpoint_manifest(&manifest));
+            store.put(&key, bytes.clone()).await.unwrap();
+            let cursor = SharedStoreReplayCursor {
+                shard_id: shard,
+                last_wal_index: 0,
+                last_replay_time_ms: 1,
+            };
+            replicator.save_replay_cursor(&cursor).await.unwrap();
+            let restore = replicator
+                .restore_index_and_block_addresses(shard, &receiver, &receiver.block_store())
+                .await;
+            let collect = replicator.collect_to_checkpoint(shard, 1).await;
+            for error in [restore.err(), collect.err()] {
+                assert!(matches!(error, Some(SharedStoreReplicationError::Io(ref e))
+                    if e.kind() == std::io::ErrorKind::InvalidData
+                        && e.to_string().contains("checkpoint identity")));
+            }
+            assert_eq!(store.get(&key).await.unwrap(), bytes);
+            assert_eq!(replicator.try_load_replay_cursor(shard).await.unwrap(), Some(cursor));
+            assert_eq!(store.get(&wal).await.unwrap(), wal_before);
+            assert_eq!(store.get(&valid.index_key).await.unwrap(), index_before);
+            assert_eq!(store.get(&saved).await.unwrap(), checkpoint_before);
+            assert!(!receiver.block_store().has_saved_lazy_checkpoints().unwrap());
+            assert_eq!(index_files(&local_index), local_before);
+            assert!(receiver.loaded_shard_ids().is_empty());
+        }
     }
 
     /// THE WIRING, NOT JUST THE CODEC: the manifest a real publish writes carries the marker, and
@@ -14353,6 +17315,1758 @@ mod tests {
         assert!(matches!(cas_err, ObjectStoreError::ConditionFailed { .. }));
     }
 
+
+    #[tokio::test]
+    async fn matrixobject_checkpoint_gc_limits_complete_generations_and_preserves_cursor() {
+        let (_server, uri) = spawn_matrixobject_object_server();
+        let (store, base) = networked_replicator(&uri);
+        let owner = base.bind_networked_shard(1, 1, 7, false).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let source = test_engine(dir.path(), "empty");
+        source.load_shard(1);
+        let limit = NETWORKED_CHECKPOINT_DELETE_LIMIT;
+        let writer = owner.storage_writer(SharedStoreStorageMode::Sync, 1);
+        let mut images = Vec::new();
+        for cut in 1..=(limit + 4) as u64 {
+            // Advance the WAL without introducing slab-backed payloads.
+            let command = Command::SetRemove { key: "absent".into(), member: vec![1] };
+            assert!(source.execute(ExecuteRequest { shard_id: 1, command: command.clone() }).status.ok);
+            writer.write(1, command).await.unwrap();
+            let image = owner.publish_checkpoint(1, cut, &source, &source.block_store()).await.unwrap();
+            assert!(image.block_slabs.is_empty());
+            images.push(image);
+        }
+        owner.save_replay_cursor(&SharedStoreReplayCursor {
+            shard_id: 1, last_wal_index: 2, last_replay_time_ms: 1,
+        }).await.unwrap();
+        let sibling = format!("{}unclaimed", owner.checkpoint_prefix(1, &images[0].checkpoint_id));
+        store.put(&sibling, Bytes::from_static(b"keep")).await.unwrap();
+        assert!(matches!(owner.gc_checkpoints(1, 1).await,
+            Err(SharedStoreReplicationError::Io(ref error)) if error.kind() == std::io::ErrorKind::InvalidData));
+        assert_eq!(store.get(&sibling).await.unwrap(), Bytes::from_static(b"keep"));
+        assert_eq!(owner.list_checkpoints(1).await.unwrap(), images);
+        store.delete(&sibling).await.unwrap();
+
+        // Changing an unknown field preserves the decoded projection. Both
+        // the retained anchor and the victim must keep their listed bytes.
+        for index in [2usize, 0] {
+            let image = &images[index];
+            let key = owner.checkpoint_manifest_key(1, &image.checkpoint_id);
+            let listed = store.get(&key).await.unwrap();
+            let payload = store.get(&image.index_key).await.unwrap();
+            let mut changed = listed.to_vec();
+            changed.extend_from_slice(&[0xf8, 0x07, 0x01]);
+            assert_eq!(&decode_checkpoint_manifest(&changed).unwrap(), image);
+            store.put(&key, Bytes::from(changed)).await.unwrap();
+            if index == 2 {
+                assert!(matches!(owner.collect_networked_generations(
+                    1, 1, Some(image), Some(&listed), true, || false,
+                ).await, Err(SharedStoreReplicationError::StoreConditionFailed { .. })));
+            } else {
+                assert!(matches!(owner.delete_checkpoint_until(
+                    image, Some(&Some(2)), Some(&listed), || false,
+                ).await, Err(SharedStoreReplicationError::StoreConditionFailed { .. })));
+            }
+            assert_eq!(store.get(&image.index_key).await.unwrap(), payload);
+            assert_eq!(owner.list_checkpoints(1).await.unwrap(), images);
+            store.put(&key, listed).await.unwrap();
+        }
+
+        // All generations here are index-only. The first three fit the
+        // verified suffix, so no newer publication may push one out.
+        let prefix = owner.collect_networked_generations(1, 3, Some(&images[2]), None, true, || false)
+            .await.unwrap();
+        assert_eq!(prefix.deleted_checkpoints, 0);
+        let mut replaced = images[2].clone();
+        replaced.index_byte_size += 1;
+        assert!(matches!(owner.collect_networked_generations(1, 1, Some(&replaced), None, true, || false).await,
+            Err(SharedStoreReplicationError::StoreConditionFailed { .. })));
+        assert_eq!(owner.list_checkpoints(1).await.unwrap(), images);
+        let mut stale = images.last().unwrap().clone();
+        stale.index_byte_size += 1;
+        assert!(matches!(owner.gc_checkpoints_at_anchor(1, 1, Some(&stale)).await,
+            Err(SharedStoreReplicationError::StoreConditionFailed { .. })));
+        assert_eq!(owner.list_checkpoints(1).await.unwrap(), images);
+        // The cursor protects generation two, but older generations are
+        // eligible. Stop after WAL retirement and before generation cleanup.
+        let tail = store.get(&owner.wal_key(1, 3)).await.unwrap();
+        let mut checks = 0;
+        let stopped = writer.collect_networked_checkpoint_until(
+            1, 1, SharedStoreCursorAbandonPolicy::default(), || {
+                checks += 1;
+                checks == images.len().div_ceil(4) + 8
+            },
+        ).await.unwrap();
+        assert_eq!(checks, images.len().div_ceil(4) + 8);
+        assert_eq!(stopped.blocked_reason, "collector_stopping");
+        assert_eq!(stopped.deleted_wal_objects, 2);
+        assert_eq!(stopped.retain_from_wal_index, 3);
+        assert_eq!(stopped.cursor_wal_index, Some(2));
+        assert!(stopped.clamped_to_cursor);
+        assert_eq!((stopped.deleted_checkpoints, stopped.deleted_checkpoint_objects), (0, 0));
+        for index in [1, 2] {
+            assert!(matches!(store.get(&owner.wal_key(1, index)).await,
+                Err(ObjectStoreError::NotFound(_))));
+        }
+        assert_eq!(store.get(&owner.wal_key(1, 3)).await.unwrap(), tail);
+        assert_eq!(owner.list_checkpoints(1).await.unwrap(), images);
+        assert_eq!(owner.try_load_replay_cursor(1).await.unwrap().unwrap().last_wal_index, 2);
+        // Interrupt each batch of the second inventory, then the first
+        // eligible deletion. None of these stops may retire a generation.
+        let batches = images.len().div_ceil(4);
+        let first_index = store.get(&images[0].index_key).await.unwrap();
+        for boundary in (batches + 5)..=(2 * batches + 6) {
+            let mut polls = 0;
+            let interrupted = writer.collect_networked_checkpoint_until(
+                1, 1, SharedStoreCursorAbandonPolicy::default(), || {
+                    polls += 1;
+                    polls == boundary
+                },
+            ).await.unwrap();
+            assert_eq!(polls, boundary);
+            assert_eq!(interrupted.blocked_reason, "collector_stopping");
+            assert_eq!(interrupted.deleted_wal_objects, 0);
+            assert_eq!(interrupted.deleted_checkpoint_objects, 0);
+            assert_eq!(interrupted.deleted_checkpoints, 0);
+            assert_eq!(store.get(&images[0].index_key).await.unwrap(), first_index);
+            assert_eq!(owner.list_checkpoints(1).await.unwrap(), images);
+            assert_eq!(store.get(&owner.wal_key(1, 3)).await.unwrap(), tail);
+        }
+        let pass = owner.gc_checkpoints(1, 1).await.unwrap();
+        assert_eq!(pass.deleted_checkpoints, limit);
+        assert_eq!(pass.deleted_checkpoint_objects, 2 * limit);
+        assert_eq!(pass.retained_for_cursor_checkpoint_id.as_ref(), Some(&images[1].checkpoint_id));
+        let mut expected = vec![images[1].clone()];
+        expected.extend_from_slice(&images[limit + 1..]);
+        assert_eq!(owner.list_checkpoints(1).await.unwrap(), expected);
+        let mut ids: Vec<_> = expected.iter().map(|image| image.checkpoint_id.clone()).collect();
+        ids.sort();
+        assert_eq!(pass.retained_checkpoint_ids, ids);
+        let head = images.last().unwrap();
+        let next = owner.gc_checkpoints_at_anchor(1, 2, Some(head)).await.unwrap();
+        assert_eq!((next.deleted_checkpoints, next.deleted_checkpoint_objects), (1, 2));
+        assert!(next.retained_checkpoint_ids.is_empty());
+        assert_eq!(owner.list_checkpoints(1).await.unwrap(),
+            vec![images[1].clone(), images[limit + 2].clone(), head.clone()]);
+        let next = owner.gc_checkpoints_cursor_safe(1, 1).await.unwrap();
+        assert_eq!((next.deleted_checkpoints, next.deleted_checkpoint_objects), (1, 2));
+        assert_eq!(owner.list_checkpoints(1).await.unwrap(),
+            vec![images[1].clone(), images.last().unwrap().clone()]);
+        assert_eq!(owner.gc_checkpoints(1, 1).await.unwrap().deleted_checkpoints, 0);
+        let (_, work) = owner.checkpoint_head(1, Some(1)).await.unwrap();
+        assert!(work.needs_pass(None));
+        assert!(work.needs_pass(Some(1)));
+        assert!(!work.needs_pass(Some(2)));
+        assert!(!work.needs_pass(Some(head.checkpoint_wal_index - 1)));
+        assert!(work.needs_pass(Some(head.checkpoint_wal_index)));
+        assert_eq!(owner.collect_to_checkpoint(1, 1).await.unwrap().deleted_checkpoints, 0);
+        owner.save_replay_cursor(&SharedStoreReplayCursor {
+            shard_id: 1, last_wal_index: head.checkpoint_wal_index, last_replay_time_ms: 2,
+        }).await.unwrap();
+        assert_eq!(owner.collect_to_checkpoint(1, 1).await.unwrap().deleted_checkpoints, 1);
+        assert_eq!(owner.list_checkpoints(1).await.unwrap(), vec![head.clone()]);
+
+        // Pin the old head. A stop between generations must report a
+        // complete marker and Index pair and leave its successor intact.
+        let mut remaining = vec![head.clone()];
+        for offset in 1..=4 {
+            let command = Command::SetRemove { key: "absent".into(), member: vec![2] };
+            assert!(source.execute(ExecuteRequest { shard_id: 1, command: command.clone() }).status.ok);
+            writer.write(1, command).await.unwrap();
+            let image = owner.publish_checkpoint(
+                1, head.checkpoint_wal_index + offset, &source, &source.block_store(),
+            ).await.unwrap();
+            assert!(image.block_slabs.is_empty());
+            remaining.push(image);
+        }
+        let removed = remaining[1].clone();
+        let successor = remaining[2].clone();
+        let successor_bytes = store.get(&successor.index_key).await.unwrap();
+        let mut visits = 0;
+        let partial = owner.collect_networked_generations(1, 1, remaining.last(), None, false, || {
+            visits += 1;
+            visits == remaining.len().div_ceil(4) + 3
+        }).await.unwrap();
+        assert_eq!(visits, remaining.len().div_ceil(4) + 3);
+        assert_eq!((partial.deleted_checkpoints, partial.deleted_checkpoint_objects), (1, 2));
+        assert_eq!(partial.retained_for_cursor_checkpoint_id.as_ref(), Some(&head.checkpoint_id));
+        assert!(store.list(&owner.checkpoint_prefix(1, &removed.checkpoint_id)).await.unwrap().is_empty());
+        assert_eq!(store.get(&successor.index_key).await.unwrap(), successor_bytes);
+        remaining.remove(1);
+        assert_eq!(owner.list_checkpoints(1).await.unwrap(), remaining);
+        let retry = writer.collect_networked_checkpoint(1, 1, SharedStoreCursorAbandonPolicy::default())
+            .await.unwrap();
+        assert!(retry.blocked_reason.is_empty());
+        assert_eq!((retry.deleted_checkpoints, retry.deleted_checkpoint_objects), (2, 4));
+        assert_eq!(retry.cursor_wal_index, Some(head.checkpoint_wal_index));
+        assert_eq!(owner.list_checkpoints(1).await.unwrap(),
+            vec![head.clone(), remaining.last().unwrap().clone()]);
+        let idle = writer.collect_networked_checkpoint(1, 1, SharedStoreCursorAbandonPolicy::default())
+            .await.unwrap();
+        assert_eq!((idle.deleted_checkpoints, idle.deleted_checkpoint_objects), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn interrupted_matrixobject_collection_withdraws_the_manifest_before_payloads() {
+        struct FailPayloadDelete(Arc<MatrixObjectHttpStore>, String, Mutex<Option<(String, Bytes)>>);
+        #[async_trait]
+        impl ObjectStore for FailPayloadDelete {
+            async fn put(&self, key: &str, bytes: Bytes) -> Result<(), ObjectStoreError> {
+                self.0.put(key, bytes).await
+            }
+            async fn get(&self, key: &str) -> Result<Bytes, ObjectStoreError> {
+                self.0.get(key).await
+            }
+            async fn list(&self, prefix: &str) -> Result<Vec<String>, ObjectStoreError> {
+                let mut keys = self.0.list(prefix).await?;
+                if prefix == self.1 {
+                    let change = self.2.lock().unwrap().take();
+                    if let Some((name, value)) = change {
+                        self.0.put(&name, value).await?;
+                    }
+                }
+                keys.sort_by_key(|key| is_checkpoint_manifest_key(key));
+                Ok(keys)
+            }
+            async fn delete(&self, key: &str) -> Result<(), ObjectStoreError> {
+                if !is_checkpoint_manifest_key(key) {
+                    return Err(ObjectStoreError::Io(std::io::Error::other("payload delete failed")));
+                }
+                self.0.delete(key).await
+            }
+            fn uri(&self, key: &str) -> String { self.0.uri(key) }
+        }
+        let (_server, uri) = spawn_matrixobject_object_server();
+        let (store, replica) = networked_replicator(&uri);
+        let dir = tempfile::tempdir().unwrap();
+        let sender = test_engine(dir.path(), "sender");
+        sender.load_shard(1);
+        let mut generations = Vec::new();
+        for wal_index in 1..=2 {
+            assert!(sender.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringSet { key: "sentinel".into(), value: vec![wal_index as u8; 256] },
+            }).status.ok);
+            generations.push(replica.publish_checkpoint(1, wal_index, &sender, &sender.block_store()).await.unwrap());
+        }
+        let old = &generations[0];
+        let kept = &generations[1];
+        let trap = Arc::new(FailPayloadDelete(store.clone(),
+            replica.checkpoint_prefix(1, &old.checkpoint_id), Mutex::new(None)));
+        let broken = SharedStoreReplicator::new(TEST_CLUSTER_ID, trap.clone());
+        let cursor = SharedStoreReplayCursor { shard_id: 1, last_wal_index: 1, last_replay_time_ms: 7 };
+        let cursor_key = replica.replay_cursor_key(1);
+        *trap.2.lock().unwrap() = Some((cursor_key.clone(), Bytes::from(encode_replay_cursor(&cursor).unwrap())));
+        assert!(matches!(broken.gc_checkpoints_cursor_safe(1, 1).await,
+            Err(SharedStoreReplicationError::StoreConditionFailed { .. })));
+        assert_eq!(replica.list_checkpoints(1).await.unwrap(), generations);
+        let pinned = broken.gc_checkpoints_cursor_safe(1, 1).await.unwrap();
+        assert_eq!(pinned.deleted_checkpoints, 0);
+        assert_eq!(pinned.retained_for_cursor_checkpoint_id.as_ref(), Some(&old.checkpoint_id));
+        store.delete(&cursor_key).await.unwrap();
+        let marker = replica.checkpoint_manifest_key(1, &old.checkpoint_id);
+        let original = store.get(&marker).await.unwrap();
+        let replacement = store.get(&replica.checkpoint_manifest_key(1, &kept.checkpoint_id)).await.unwrap();
+        *trap.2.lock().unwrap() = Some((marker.clone(), replacement.clone()));
+        assert!(matches!(broken.gc_checkpoints_cursor_safe(1, 1).await,
+            Err(SharedStoreReplicationError::StoreConditionFailed { .. })));
+        assert_eq!(store.get(&marker).await.unwrap(), replacement);
+        store.put(&marker, original).await.unwrap();
+        assert!(matches!(broken.gc_checkpoints_cursor_safe(1, 1).await,
+            Err(SharedStoreReplicationError::ObjectStore(ObjectStoreError::Io(ref error)))
+                if error.to_string() == "payload delete failed"));
+        assert!(store.get(&old.index_key).await.is_ok());
+        assert_eq!(replica.list_checkpoints(1).await.unwrap(), vec![kept.clone()]);
+        let receiver = test_engine(dir.path(), "receiver");
+        let restored = replica.restore_index_and_block_addresses(1, &receiver, &receiver.block_store()).await.unwrap();
+        assert_eq!(&restored, kept);
+        receiver.load_shard(1);
+        let result = receiver.execute(ExecuteRequest {
+            shard_id: 1, command: Command::StringGet { key: "sentinel".into() },
+        });
+        assert!(matches!(result.response, CommandResponse::Bytes {
+            value: Some(value)
+        } if value == vec![2; 256]));
+    }
+
+    #[tokio::test]
+    async fn matrixobject_wal_gc_stops_on_cursor_or_owner_change_between_deletes() {
+        struct Interrupt {
+            store: Arc<MatrixObjectHttpStore>,
+            after: Mutex<Option<(String, Bytes)>>,
+            vanish: Mutex<Option<String>>,
+        }
+        #[async_trait]
+        impl ObjectStore for Interrupt {
+            async fn put(&self, key: &str, bytes: Bytes) -> Result<(), ObjectStoreError> {
+                self.store.put(key, bytes).await
+            }
+            async fn get(&self, key: &str) -> Result<Bytes, ObjectStoreError> {
+                self.store.get(key).await
+            }
+            async fn list(&self, prefix: &str) -> Result<Vec<String>, ObjectStoreError> {
+                let mut keys = self.store.list(prefix).await?;
+                let remove = self.vanish.lock().unwrap().take();
+                if let Some(key) = remove { self.store.delete(&key).await?; }
+                keys.sort_unstable_by(|a, b| b.cmp(a));
+                if prefix.ends_with("/wal/") && keys.len() > NETWORKED_WAL_DELETE_LIMIT {
+                    keys.push(keys[10].clone());
+                    keys.push(keys[keys.len() - 2].clone());
+                }
+                Ok(keys)
+            }
+            async fn compare_and_swap(
+                &self, key: &str, expected: Option<Bytes>, new: Bytes,
+            ) -> Result<(), ObjectStoreError> {
+                self.store.compare_and_swap(key, expected, new).await
+            }
+            async fn delete(&self, key: &str) -> Result<(), ObjectStoreError> {
+                self.store.delete(key).await?;
+                let change = self.after.lock().unwrap().take();
+                if let Some((name, bytes)) = change {
+                    self.store.put(&name, bytes).await?;
+                }
+                Ok(())
+            }
+            fn uri(&self, key: &str) -> String { self.store.uri(key) }
+        }
+        let (_server, uri) = spawn_matrixobject_object_server();
+        let (store, _) = networked_replicator(&uri);
+        let trap = Arc::new(Interrupt { store: store.clone(), after: Mutex::new(None), vanish: Mutex::new(None) });
+        let base = SharedStoreReplicator::new(TEST_CLUSTER_ID, trap.clone())
+            .with_wal_append_mode(SharedStoreWalAppendMode::PerKeyObject);
+        let owner = base.bind_networked_shard(1, 1, 7, false).await.unwrap();
+        let end = NETWORKED_WAL_DELETE_LIMIT as u64 + 5;
+        for index in 1..=end {
+            store.put(&owner.wal_key(1, index), Bytes::from_static(b"kept")).await.unwrap();
+        }
+        let nested = format!("{}other/wal_{:020}{}", owner.wal_prefix(1), 1, SHARED_STORE_BINARY_OBJECT_SUFFIX);
+        store.put(&nested, Bytes::from_static(b"foreign")).await.unwrap();
+        assert!(matches!(owner.gc_wal_before_cursor_safe(1, end).await,
+            Err(SharedStoreReplicationError::WalLayoutUnsupported { .. })));
+        assert_eq!(store.list(&owner.wal_prefix(1)).await.unwrap().len(), end as usize + 1);
+        store.delete(&nested).await.unwrap();
+        for digits in ["00000000000000000000", "1", "+0000000000000000001", "000000000000000000001",
+                       "18446744073709551616", "0000000000000000000x"] {
+            let alias = format!("{}wal_{digits}{}", owner.wal_prefix(1), SHARED_STORE_BINARY_OBJECT_SUFFIX);
+            store.put(&alias, Bytes::from_static(b"alias")).await.unwrap();
+            assert!(matches!(owner.listed_wal_entries(1, Some(end), None).await,
+                Err(SharedStoreReplicationError::WalLayoutUnsupported { .. })));
+            assert!(matches!(owner.listed_wal_entries(1, None, Some(1)).await,
+                Err(SharedStoreReplicationError::WalLayoutUnsupported { .. })));
+            store.delete(&alias).await.unwrap();
+        }
+        for floor in [1, 3, end, end + 1] {
+            let window = owner.listed_wal_entries(1, None, Some(floor)).await.unwrap();
+            let expected: Vec<_> = (1..floor).take(NETWORKED_WAL_DELETE_LIMIT).collect();
+            assert_eq!(window.iter().map(|(index, _)| *index).collect::<Vec<_>>(), expected);
+        }
+        let cursor = SharedStoreReplayCursor { shard_id: 1, last_wal_index: 1, last_replay_time_ms: 1 };
+        *trap.after.lock().unwrap() = Some((owner.replay_cursor_key(1),
+            Bytes::from(encode_replay_cursor(&cursor).unwrap())));
+        assert!(matches!(owner.gc_wal_before_cursor_safe(1, end).await,
+            Err(SharedStoreReplicationError::GcBlockedByReplayCursor { .. })));
+        assert_eq!(store.list(&owner.wal_prefix(1)).await.unwrap().len(), end as usize - 1);
+        assert!(store.get(&owner.wal_key(1, 2)).await.is_ok());
+        owner.save_replay_cursor(&SharedStoreReplayCursor { last_wal_index: end, ..cursor }).await.unwrap();
+        let first = owner.gc_wal_before_cursor_safe(1, end).await.unwrap();
+        assert_eq!(first.deleted_wal_objects, NETWORKED_WAL_DELETE_LIMIT);
+        let mut before = store.list(&owner.wal_prefix(1)).await.unwrap();
+        before.sort_unstable();
+        for boundary in [1, 2] {
+            let mut checks = 0;
+            let untouched = owner.gc_wal_before_cursor_safe_until(1, end, || {
+                checks += 1;
+                checks == boundary
+            }).await.unwrap();
+            assert_eq!(checks, boundary);
+            assert_eq!(untouched.deleted_wal_objects, 0);
+            let mut after = store.list(&owner.wal_prefix(1)).await.unwrap();
+            after.sort_unstable();
+            assert_eq!(after, before);
+        }
+        let mut polls = 0;
+        let stopped = owner.gc_wal_before_cursor_safe_until(1, end, || {
+            polls += 1;
+            polls == 3
+        }).await.unwrap();
+        assert_eq!(stopped.deleted_wal_objects, 1);
+        assert!(store.get(&owner.wal_key(1, end - 2)).await.is_ok());
+        let resumed = owner.gc_wal_before_cursor_safe(1, end).await.unwrap();
+        assert_eq!(resumed.deleted_wal_objects, 2);
+        assert_eq!(stopped.deleted_wal_objects + resumed.deleted_wal_objects, 3);
+        assert_eq!(store.list(&owner.wal_prefix(1)).await.unwrap(), vec![owner.wal_key(1, end)]);
+
+        let blob = base.with_wal_append_mode(SharedStoreWalAppendMode::ProtobufAppendBlob);
+        let reader = blob.bind_networked_shard(4, 1, 7, true).await.unwrap();
+        let marker = reader.wal_segment_index_key(4, 7);
+        store.put(&reader.wal_segment_log_key(4, 7), Bytes::from_static(b"log")).await.unwrap();
+        for replay in [false, true] {
+            store.put(&marker, Bytes::from_static(b"listed")).await.unwrap();
+            *trap.vanish.lock().unwrap() = Some(marker.clone());
+            let result = if replay {
+                reader.load_wal_offset_metadata_cached(4, 6).await.map(|_| ())
+            } else {
+                reader.latest_persisted_wal_index(4).await.map(|_| ())
+            };
+            assert!(matches!(result, Err(SharedStoreReplicationError::StoreConditionFailed { .. })));
+        }
+        store.put(&marker, Bytes::new()).await.unwrap();
+        assert!(matches!(reader.load_wal_offset_metadata_cached(4, 6).await,
+            Err(SharedStoreReplicationError::StoreConditionFailed { .. })));
+        assert!(matches!(reader.latest_persisted_wal_index(4).await,
+            Err(SharedStoreReplicationError::StoreConditionFailed { .. })));
+        let seed = SharedStoreReplicator::new(TEST_CLUSTER_ID, store.clone())
+            .with_wal_append_mode(SharedStoreWalAppendMode::ProtobufAppendBlob)
+            .with_wal_segment_appends(1);
+        for wal_index in 1..=3 {
+            seed.publish_wal_entry(SharedStoreWalEntry {
+                shard_id: 2, wal_index,
+                command: Some(Command::StringSet { key: "row".into(), value: vec![wal_index as u8] }),
+                staged_blocks: Vec::new(), outcomes: Vec::new(),
+            }).await.unwrap();
+        }
+        let old = blob.bind_networked_shard(2, 1, 7, false).await.unwrap();
+        let alias = format!("{}other/seg_{:020}{}", old.wal_prefix(2), 4, WAL_SEGMENT_INDEX_SUFFIX);
+        store.put(&alias, Bytes::from_static(b"alias")).await.unwrap();
+        assert!(matches!(old.gc_wal_before_cursor_safe(2, 4).await,
+            Err(SharedStoreReplicationError::WalLayoutUnsupported { .. })));
+        assert_eq!(store.list(&old.wal_prefix(2)).await.unwrap().len(), 7);
+        store.delete(&alias).await.unwrap();
+        *trap.after.lock().unwrap() = Some((old.lease_key(2),
+            Bytes::from(encode_shard_lease(&ShardLease { load_version: 2, owner: "node-8".into() }).unwrap())));
+        assert!(matches!(old.gc_wal_before_cursor_safe(2, 3).await,
+            Err(SharedStoreReplicationError::StoreConditionFailed { .. })));
+        assert!(matches!(store.get(&old.wal_segment_index_key(2, 1)).await, Err(ObjectStoreError::NotFound(_))));
+        assert!(store.get(&old.wal_segment_log_key(2, 1)).await.is_ok());
+        assert_eq!(store.list(&old.wal_prefix(2)).await.unwrap().len(), 5);
+        let next = blob.bind_networked_shard(2, 3, 9, false).await.unwrap();
+        assert_eq!(next.gc_wal_before_cursor_safe(2, 3).await.unwrap().deleted_wal_objects, 3);
+        assert_eq!(next.list_wal_segments(2).await.unwrap().keys().copied().collect::<Vec<_>>(), vec![3]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let sender = test_engine(dir.path(), "sender");
+        sender.load_shard(3);
+        assert!(sender.execute(ExecuteRequest {
+            shard_id: 3, command: Command::StringSet { key: "retained".into(), value: vec![3; 256] },
+        }).status.ok);
+        let fenced = blob.clone().with_fence(1, "first");
+        blob.acquire_shard_lease(3, 1, "first").await.unwrap();
+        let first = fenced.publish_checkpoint(3, 1, &sender, &sender.block_store()).await.unwrap();
+        let second = fenced.publish_checkpoint(3, 2, &sender, &sender.block_store()).await.unwrap();
+        *trap.after.lock().unwrap() = Some((blob.lease_key(3),
+            Bytes::from(encode_shard_lease(&ShardLease { load_version: 2, owner: "second".into() }).unwrap())));
+        assert!(matches!(fenced.gc_checkpoints_cursor_safe(3, 1).await,
+            Err(SharedStoreReplicationError::StoreConditionFailed { .. })));
+        assert!(store.get(&first.index_key).await.is_ok());
+        assert_eq!(blob.list_checkpoints(3).await.unwrap(), vec![second]);
+    }
+
+    #[tokio::test]
+    async fn matrixobject_segment_gc_checks_the_whole_listing_and_never_splits_a_pair_for_budget() {
+        let (_server, uri) = spawn_matrixobject_object_server();
+        let (store, base) = networked_replicator(&uri);
+        let owner = base.with_wal_append_mode(SharedStoreWalAppendMode::ProtobufAppendBlob)
+            .with_wal_segment_appends(1)
+            .bind_networked_shard(1, 1, 7, false).await.unwrap();
+        let zero = owner.wal_segment_log_key(1, 0);
+        let prefix = owner.wal_prefix(1);
+        assert!(matches!(SharedStoreReplicator::<MatrixObjectHttpStore>::segment_delete_window(
+            1, &prefix, vec![zero.clone()]),
+            Err(SharedStoreReplicationError::WalLayoutUnsupported { .. })));
+        assert!(matches!(SharedStoreReplicator::<MatrixObjectHttpStore>::segment_replay_window(
+            1, &prefix, vec![zero], 10),
+            Err(SharedStoreReplicationError::WalLayoutUnsupported { .. })));
+        let mut keys = Vec::new();
+        for first in (1..=4096).rev() {
+            keys.push(owner.wal_segment_log_key(1, first));
+            if first % 2 == 0 {
+                keys.push(owner.wal_segment_index_key(1, first));
+            }
+        }
+        keys.push(owner.wal_segment_log_key(1, 1));
+        let prefix = owner.wal_prefix(1);
+        let (starts, missing) = SharedStoreReplicator::<MatrixObjectHttpStore>::segment_replay_window(
+            1, &prefix, keys.clone(), 4093).unwrap();
+        assert_eq!(starts, vec![4094, 4096]);
+        assert!(missing.is_empty());
+        let window = SharedStoreReplicator::<MatrixObjectHttpStore>::segment_delete_window(
+            1, &prefix, keys.clone()).unwrap();
+        assert_eq!(window.len(), NETWORKED_WAL_DELETE_LIMIT * 3 / 2 + 2);
+        assert!(window[&66].index && window[&66].log);
+        assert!(!window.contains_key(&68));
+        assert!(window[&127].log && !window[&127].index);
+        assert!(window[&4096].index);
+        keys.sort_unstable();
+        let damaged = owner.wal_segment_log_key(1, 4094);
+        keys.retain(|key| key != &damaged);
+        assert!(SharedStoreReplicator::<MatrixObjectHttpStore>::segment_delete_window(
+            1, &prefix, keys).is_err());
+        let last = NETWORKED_WAL_DELETE_LIMIT as u64 / 2 + 3;
+        let bytes = Bytes::from_static(b"segment");
+        // First is a stranded log. The final log may still be publishing.
+        for first in [1, last + 1] {
+            store.put(&owner.wal_segment_log_key(1, first), bytes.clone()).await.unwrap();
+        }
+        for wal_index in 2..=last {
+            owner.publish_wal_entry(SharedStoreWalEntry {
+                shard_id: 1, wal_index,
+                command: Some(Command::StringSet { key: "row".into(), value: vec![wal_index as u8] }),
+                staged_blocks: Vec::new(), outcomes: Vec::new(),
+            }).await.unwrap();
+        }
+        // A warm sealed cache must not hide a damaged retained boundary.
+        let cut = last - 2;
+        assert!(owner.load_wal_offset_metadata_cached(1, 0).await.unwrap().contains_key(&cut));
+        for key in [owner.wal_segment_index_key(1, cut), owner.wal_segment_log_key(1, cut)] {
+            let saved = store.get(&key).await.unwrap();
+            for bad in [Bytes::new(), Bytes::from_static(b"broken")] {
+                store.put(&key, bad).await.unwrap();
+                let mut before = store.list(&owner.wal_prefix(1)).await.unwrap();
+                assert!(owner.gc_wal_before_cursor_safe(1, last).await.is_err());
+                let mut after = store.list(&owner.wal_prefix(1)).await.unwrap();
+                before.sort();
+                after.sort();
+                assert_eq!(before, after);
+            }
+            store.put(&key, saved).await.unwrap();
+        }
+        for first in [2, last - 1, last] {
+            let log = owner.wal_segment_log_key(1, first);
+            let saved = store.get(&log).await.unwrap();
+            store.delete(&log).await.unwrap();
+            let mut before = store.list(&owner.wal_prefix(1)).await.unwrap();
+            assert!(matches!(owner.gc_wal_before_cursor_safe(1, last).await,
+                Err(SharedStoreReplicationError::Io(ref error))
+                    if error.kind() == std::io::ErrorKind::InvalidData));
+            let mut after = store.list(&owner.wal_prefix(1)).await.unwrap();
+            before.sort();
+            after.sort();
+            assert_eq!(after, before);
+            store.put(&log, saved).await.unwrap();
+        }
+        let first = owner.gc_wal_before_cursor_safe(1, last).await.unwrap();
+        assert_eq!(first.deleted_wal_objects, NETWORKED_WAL_DELETE_LIMIT - 1);
+        let kept = owner.list_wal_segments(1).await.unwrap();
+        assert_eq!(kept.keys().copied().collect::<Vec<_>>(), (last - 2..=last + 1).collect::<Vec<_>>());
+        for start in last - 2..=last {
+            assert!(kept[&start].log && kept[&start].index);
+        }
+        let mut before = store.list(&owner.wal_prefix(1)).await.unwrap();
+        before.sort_unstable();
+        for boundary in [1, 2] {
+            let mut checks = 0;
+            let untouched = owner.gc_wal_before_cursor_safe_until(1, last, || {
+                checks += 1;
+                checks == boundary
+            }).await.unwrap();
+            assert_eq!(checks, boundary);
+            assert_eq!(untouched.deleted_wal_objects, 0);
+            let mut after = store.list(&owner.wal_prefix(1)).await.unwrap();
+            after.sort_unstable();
+            assert_eq!(after, before);
+        }
+        let mut polls = 0;
+        let stopped = owner.gc_wal_before_cursor_safe_until(1, last, || {
+            polls += 1;
+            polls == 3
+        }).await.unwrap();
+        assert_eq!(stopped.deleted_wal_objects, 2);
+        let after = owner.list_wal_segments(1).await.unwrap();
+        assert!(!after.contains_key(&(last - 2)));
+        assert!(after[&(last - 1)].log && after[&(last - 1)].index);
+        let resumed = owner.gc_wal_before_cursor_safe(1, last).await.unwrap();
+        assert_eq!(resumed.deleted_wal_objects, 2);
+        assert_eq!(stopped.deleted_wal_objects + resumed.deleted_wal_objects, 4);
+        assert_eq!(owner.gc_wal_before_cursor_safe(1, u64::MAX).await.unwrap().deleted_wal_objects, 0);
+        let live = owner.list_wal_segments(1).await.unwrap();
+        assert_eq!(live.len(), 2);
+        assert!(live[&last].index && live[&last].log);
+        assert!(!live[&(last + 1)].index && live[&(last + 1)].log);
+    }
+
+    #[test]
+    fn matrixobject_reserves_offset_space_before_log_publication() {
+        let (_server, uri) = spawn_matrixobject_object_server();
+        let (store, base) = networked_replicator(&uri);
+        let base = base.with_wal_append_mode(SharedStoreWalAppendMode::ProtobufAppendBlob);
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let entry = |shard_id, wal_index| SharedStoreWalEntry {
+            shard_id, wal_index, command: Some(Command::StringSet { key: "k".into(), value: vec![1] }),
+            staged_blocks: Vec::new(), outcomes: Vec::new(),
+        };
+        let limit = super::WAL_OFFSET_ENTRY_RESERVE;
+        let owner = rt.block_on(base.clone().with_wal_segment_max_bytes(limit)
+            .bind_networked_shard(1, 1, 1, false)).unwrap();
+        assert!(encode_wal_proto_frame(&entry(1, 1), WAL_FRAME_FORMAT_DEFAULT).unwrap().len() as u64 * 2 <= limit);
+        rt.block_on(owner.publish_wal_entry(entry(1, 1))).unwrap();
+        let batch = [entry(1, 2), entry(1, 3)];
+        assert_eq!(rt.block_on(owner.publish_wal_entries_batch(&batch)).unwrap().len(), 2);
+        let segments = rt.block_on(owner.list_wal_segments(1)).unwrap();
+        assert_eq!(segments.keys().copied().collect::<Vec<_>>(), vec![1, 2, 3]);
+        for start in 1..=3 {
+            for key in [owner.wal_segment_log_key(1, start), owner.wal_segment_index_key(1, start)] {
+                let bytes = rt.block_on(store.object_length(&key)).unwrap();
+                assert!((1..=limit).contains(&bytes));
+            }
+        }
+        let offsets = rt.block_on(owner.load_wal_offset_metadata_cached(1, 0)).unwrap();
+        for index in 1..=3 {
+            let (read, _) = rt.block_on(owner.read_wal_entry_with_offset_metadata(1, index, &offsets[&index])).unwrap();
+            assert_eq!(read, entry(1, index));
+        }
+        // Four contiguous rows fit a single packed index at this limit.
+        // A discontinuity or independent frames require the wider reservation.
+        let packed_limit = 114 + 15 * 4;
+        let packed = rt.block_on(base.clone().with_wal_segment_max_bytes(packed_limit)
+            .bind_networked_shard(3, 1, 1, false)).unwrap();
+        let rows = [1, 2, 3, 4].map(|i| entry(3, i));
+        assert_eq!(packed.batch_offset_reserve(&rows, true), packed_limit);
+        assert_eq!(packed.batch_offset_reserve(&rows, false), 4 * limit);
+        assert_eq!(packed.batch_offset_reserve(&[entry(3, 1), entry(3, 3)], true), 2 * limit);
+        assert_eq!(rt.block_on(packed.publish_wal_entries_batch(&rows)).unwrap().len(), 4);
+        assert_eq!(rt.block_on(packed.list_wal_segments(3)).unwrap().len(), 1);
+        let frames = rt.block_on(base.clone().with_wal_segment_max_bytes(packed_limit)
+            .with_wal_batch_container(false).bind_networked_shard(4, 1, 1, false)).unwrap();
+        let mut oversized = [1, 2, 3, 4].map(|i| entry(4, i));
+        oversized[3].command = Some(Command::StringSet { key: "large".into(), value: vec![1; 512] });
+        assert!(rt.block_on(frames.publish_wal_entries_batch(&oversized)).is_err());
+        assert!(rt.block_on(store.list(&frames.wal_prefix(4))).unwrap().is_empty());
+        oversized[3] = entry(4, 4);
+        let reports = rt.block_on(frames.publish_wal_entries_batch(&oversized)).unwrap();
+        assert_eq!(reports.iter().map(|row| row.wal_index).collect::<Vec<_>>(), vec![1, 2, 3, 4]);
+        assert_eq!(rt.block_on(frames.load_wal_offset_metadata(4)).unwrap().len(), 4);
+        let small = rt.block_on(base.with_wal_segment_max_bytes(limit - 1)
+            .bind_networked_shard(2, 1, 1, false)).unwrap();
+        assert!(rt.block_on(small.publish_wal_entry(entry(2, 1))).is_err());
+        assert!(rt.block_on(store.list(&small.wal_prefix(2))).unwrap().is_empty());
+    }
+
+    #[test]
+    fn matrixobject_batch_offsets_match_container_and_individual_frames() {
+        let (_server, uri) = spawn_matrixobject_object_server();
+        let (_, base) = networked_replicator(&uri);
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        for (shard, packed) in [(1, true), (2, false)] {
+            let owner = rt.block_on(base.clone()
+                .with_wal_append_mode(SharedStoreWalAppendMode::ProtobufAppendBlob)
+                .with_wal_batch_container(packed)
+                .bind_networked_shard(shard, 1, 1, false)).unwrap();
+            let entries = [(1, 0), (2, 127), (3, 128), (4, 4096)].map(|(wal_index, width)| {
+                SharedStoreWalEntry {
+                    shard_id: shard, wal_index,
+                    command: Some(Command::StringSet {
+                        key: format!("row-{wal_index}"), value: vec![wal_index as u8; width],
+                    }),
+                    staged_blocks: Vec::new(), outcomes: Vec::new(),
+                }
+            });
+            let reports = rt.block_on(owner.publish_wal_entries_batch(&entries)).unwrap();
+            assert_eq!(reports.len(), entries.len());
+            let rows = rt.block_on(owner.load_wal_offset_metadata(shard)).unwrap();
+            assert_eq!(rows.len(), entries.len());
+            for entry in entries {
+                let row = &rows[&entry.wal_index];
+                let expected = super::wal_command_metadata(entry.command.as_ref()).unwrap();
+                assert_eq!(row.command_byte_size, expected.byte_size);
+                assert_eq!(row.command_encoding, expected.encoding);
+                assert_eq!(row.wal_blob_start_offset == 0, packed || entry.wal_index == 1);
+                let (read, _) = rt.block_on(owner.read_wal_entry_with_offset_metadata(
+                    shard, entry.wal_index, row,
+                )).unwrap();
+                assert_eq!(read, entry);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn matrixobject_cursor_identity_protects_blob_segments_and_the_live_tail() {
+        let (_server, uri) = spawn_matrixobject_object_server();
+        let (store, replica) = networked_replicator(&uri);
+        let writer = replica.with_wal_append_mode(SharedStoreWalAppendMode::ProtobufAppendBlob)
+            .with_wal_segment_appends(2);
+        let poller = writer.bind_networked_shard(7, 1, 9, true).await.unwrap();
+        let legacy = writer.clone().with_wal_append_mode(SharedStoreWalAppendMode::PerKeyObject);
+        let per_key = legacy.bind_networked_shard(7, 1, 9, true).await.unwrap();
+        let foreign = legacy.wal_key(7, 1);
+        store.put(&foreign, Bytes::from_static(b"other layout")).await.unwrap();
+        assert_eq!(writer.latest_persisted_wal_index(7).await.unwrap(), 0);
+        assert!(matches!(poller.latest_persisted_wal_index(7).await,
+            Err(SharedStoreReplicationError::WalLayoutUnsupported { .. })));
+        assert!(matches!(poller.load_wal_offset_metadata_cached(7, 0).await,
+            Err(SharedStoreReplicationError::WalLayoutUnsupported { .. })));
+        store.delete(&foreign).await.unwrap();
+        for wal_index in 1..=9 {
+            writer.publish_wal_entry(SharedStoreWalEntry {
+                shard_id: 7, wal_index,
+                command: Some(Command::StringSet {
+                    key: format!("row-{wal_index}"), value: vec![wal_index as u8; 64],
+                }),
+                staged_blocks: Vec::new(), outcomes: Vec::new(),
+            }).await.unwrap();
+            assert_eq!(poller.latest_persisted_wal_index(7).await.unwrap(), wal_index);
+            let cache = poller.offset_index_cache.lock().unwrap().get(&7).unwrap().clone();
+            let held = cache.lock().await;
+            assert_eq!(held.segments.len(), 1);
+            assert_eq!(held.frontier_only, Some(wal_index - (wal_index + 1) % 2));
+        }
+        assert!(matches!(per_key.latest_persisted_wal_index(7).await,
+            Err(SharedStoreReplicationError::WalLayoutUnsupported { .. })));
+        assert!(matches!(per_key.load_wal_entries_after(7, Some(u64::MAX)).await,
+            Err(SharedStoreReplicationError::WalLayoutUnsupported { .. })));
+        let scoped = writer.bind_networked_shard(7, 0, 9, false).await.unwrap();
+        store.put(&foreign, Bytes::from_static(b"other layout")).await.unwrap();
+        let mut before = store.list(&writer.wal_prefix(7)).await.unwrap();
+        for view in [&scoped, &scoped.clone().with_wal_append_mode(SharedStoreWalAppendMode::PerKeyObject)] {
+            assert!(matches!(view.gc_wal_before_cursor_safe(7, 9).await,
+                Err(SharedStoreReplicationError::WalLayoutUnsupported { .. })));
+        }
+        let mut after = store.list(&writer.wal_prefix(7)).await.unwrap();
+        before.sort_unstable();
+        after.sort_unstable();
+        assert_eq!(after, before);
+        store.delete(&foreign).await.unwrap();
+        let orphan = writer.wal_segment_log_key(7, 10);
+        store.put(&orphan, Bytes::from_static(b"pending")).await.unwrap();
+        assert_eq!(poller.latest_persisted_wal_index(7).await.unwrap(), 9);
+        let prefix = writer.wal_prefix(7);
+        for (name, is_index) in [
+            (writer.wal_segment_log_key(7, u64::MAX), false),
+            (writer.wal_segment_index_key(7, u64::MAX), true),
+        ] {
+            let parse = SharedStoreReplicator::<MatrixObjectHttpStore>::listed_segment;
+            assert_eq!(parse(7, &prefix, &name, true).unwrap(), Some((u64::MAX, is_index)));
+            assert_eq!(parse(7, &prefix, &format!("{name}.rotated"), true).unwrap(), None);
+        }
+        let live = writer.wal_segment_log_key(7, 9);
+        let saved = store.get(&live).await.unwrap();
+        store.delete(&live).await.unwrap();
+        assert!(poller.latest_persisted_wal_index(7).await.is_err());
+        store.delete(&orphan).await.unwrap();
+        assert!(poller.latest_persisted_wal_index(7).await.is_err());
+        store.put(&live, saved.clone()).await.unwrap();
+        assert_eq!(poller.latest_persisted_wal_index(7).await.unwrap(), 9);
+        for suffix in [WAL_SEGMENT_LOG_SUFFIX, WAL_SEGMENT_INDEX_SUFFIX] {
+            let bad = format!("{}seg_18446744073709551616{suffix}", writer.wal_prefix(7));
+            store.put(&bad, Bytes::from_static(b"overflow")).await.unwrap();
+            assert!(matches!(poller.latest_persisted_wal_index(7).await,
+                Err(SharedStoreReplicationError::WalLayoutUnsupported { .. })));
+            let mut before = store.list(&prefix).await.unwrap();
+            assert!(matches!(writer.gc_wal_before_cursor_safe(7, 9).await,
+                Err(SharedStoreReplicationError::WalLayoutUnsupported { .. })));
+            let mut after = store.list(&prefix).await.unwrap();
+            before.sort_unstable();
+            after.sort_unstable();
+            assert_eq!(after, before);
+            assert_eq!(store.get(&live).await.unwrap(), saved);
+            store.delete(&bad).await.unwrap();
+        }
+        let alias = format!("{}other/seg_{:020}{}", writer.wal_prefix(7), 1, WAL_SEGMENT_INDEX_SUFFIX);
+        store.put(&alias, Bytes::from_static(b"alias")).await.unwrap();
+        assert!(matches!(poller.latest_persisted_wal_index(7).await,
+            Err(SharedStoreReplicationError::WalLayoutUnsupported { .. })));
+        store.delete(&alias).await.unwrap();
+        assert_eq!(poller.load_wal_offset_metadata_cached(7, 0).await.unwrap().len(), 9);
+        assert_eq!(poller.latest_persisted_wal_index(7).await.unwrap(), 9);
+        let cache = poller.offset_index_cache.lock().unwrap().get(&7).unwrap().clone();
+        {
+            let held = cache.lock().await;
+            assert_eq!(held.segments.len(), 5);
+            assert_eq!(held.frontier_only, None);
+        }
+        let starts = writer.list_wal_segments(7).await.unwrap();
+        assert_eq!(starts.keys().copied().collect::<Vec<_>>(), vec![1, 3, 5, 7, 9]);
+        assert_eq!(writer.load_wal_offset_metadata_cached(7, 0).await.unwrap().len(), 9);
+        for (cut, start) in [(1, 1), (2, 3), (3, 3), (4, 5), (8, 9), (u64::MAX, 9)] {
+            let offsets = writer.load_wal_offset_metadata_cached(7, cut).await.unwrap();
+            assert_eq!(offsets.keys().copied().collect::<Vec<_>>(), (start..=9).collect::<Vec<_>>());
+        }
+        let follower = writer.bind_networked_shard(7, 1, 8, true).await.unwrap();
+        assert!(!Arc::ptr_eq(&writer.offset_index_cache, &follower.offset_index_cache));
+        let rewind = writer.bind_networked_shard(7, 1, 9, true).await.unwrap();
+        for (cut, expected) in [
+            (0, vec![1, 3, 5, 7, 9]), (5, vec![5, 7, 9]),
+            (u64::MAX, vec![9]), (2, vec![3, 5, 7, 9]),
+        ] {
+            let rows = rewind.load_wal_offset_metadata_cached(7, cut).await.unwrap();
+            assert_eq!(rows.keys().copied().collect::<Vec<_>>(), (expected[0]..=9).collect::<Vec<_>>());
+            let slot = rewind.offset_index_cache.lock().unwrap().get(&7).unwrap().clone();
+            let cached = slot.lock().await.segments.keys().copied().collect::<Vec<_>>();
+            assert_eq!(cached, expected);
+        }
+        let original = writer.load_wal_offset_metadata(7).await.unwrap();
+        for first in [1, 9] {
+            let index = writer.wal_segment_index_key(7, first);
+            let log = writer.wal_segment_log_key(7, first);
+            let saved = store.get(&index).await.unwrap();
+            for change in 0..3 {
+                let mut forged = original[&first].clone();
+                match change {
+                    0 => forged.shard_id = 8,
+                    1 => forged.wal_index += 1,
+                    _ => forged.wal_blob_key = writer.wal_segment_log_key(8, first),
+                }
+                let frame = super::encode_wal_offset_metadata_frame(&forged, &log);
+                let mut second = forged.clone();
+                second.wal_index += 1;
+                let batch = super::encode_wal_offset_container_frame(&[forged, second], &log).unwrap();
+                for bytes in [frame, batch] {
+                    store.put(&index, Bytes::from(bytes)).await.unwrap();
+                    assert!(follower.load_wal_offset_metadata(7).await.is_err());
+                    assert!(follower.load_wal_offset_metadata_cached(7, first - 1).await.is_err());
+                    if first == 9 {
+                        assert!(follower.latest_persisted_wal_index(7).await.is_err());
+                    }
+                }
+            }
+            store.put(&index, saved).await.unwrap();
+            assert!(follower.load_wal_offset_metadata_cached(7, first - 1).await.is_ok());
+        }
+        for first in [5, 9] {
+            let key = writer.wal_segment_log_key(7, first);
+            let saved = store.get(&key).await.unwrap();
+            store.delete(&key).await.unwrap();
+            assert!(follower.load_wal_offset_metadata_cached(7, first - 1).await.is_err());
+            let covered = (first + 1).min(9);
+            assert!(follower.load_wal_offset_metadata_cached(7, covered).await.is_ok());
+            if first == 9 {
+                assert!(follower.latest_persisted_wal_index(7).await.is_err());
+            }
+            store.put(&key, saved).await.unwrap();
+            assert_eq!(follower.latest_persisted_wal_index(7).await.unwrap(), 9);
+            assert!(follower.load_wal_offset_metadata_cached(7, first - 1).await.is_ok());
+        }
+        let mut cursor = SharedStoreReplayCursor {
+            shard_id: 8, last_wal_index: 9, last_replay_time_ms: 1,
+        };
+        let key = writer.replay_cursor_key(7);
+        let misplaced = Bytes::from(encode_replay_cursor(&cursor).unwrap());
+        store.put(&key, misplaced.clone()).await.unwrap();
+        assert!(matches!(writer.gc_wal_before_cursor_safe(7, 9).await,
+            Err(SharedStoreReplicationError::Io(ref error))
+                if error.kind() == std::io::ErrorKind::InvalidData));
+        assert_eq!(store.get(&key).await.unwrap(), misplaced);
+        assert_eq!(writer.list_wal_segments(7).await.unwrap().len(), 5);
+        cursor.shard_id = 7;
+        cursor.last_wal_index = 4;
+        writer.save_replay_cursor(&cursor).await.unwrap();
+        let gc = writer.gc_wal_before_cursor_safe(7, 5).await.unwrap();
+        assert_eq!(gc.deleted_wal_objects, 4);
+        let tail = writer.load_wal_offset_metadata_cached(7, 8).await.unwrap();
+        assert_eq!(tail.keys().copied().collect::<Vec<_>>(), vec![9]);
+        let slot = writer.offset_index_cache.lock().unwrap().get(&7).unwrap().clone();
+        let cached = slot.lock().await.segments.keys().copied().collect::<Vec<_>>();
+        assert_eq!(cached, vec![5, 7, 9]);
+        let surviving = writer.load_wal_offset_metadata_cached(7, 0).await.unwrap();
+        assert_eq!(*surviving, writer.load_wal_offset_metadata(7).await.unwrap());
+        let fresh = SharedStoreReplicator::new(TEST_CLUSTER_ID, store)
+            .with_wal_append_mode(SharedStoreWalAppendMode::ProtobufAppendBlob);
+        let kept = fresh.list_wal_segments(7).await.unwrap();
+        assert_eq!(kept.keys().copied().collect::<Vec<_>>(), vec![5, 7, 9]);
+        assert!(kept.values().all(|segment| segment.index && segment.log));
+        let dir = tempfile::tempdir().unwrap();
+        let receiver = test_engine(dir.path(), "blob");
+        receiver.load_shard(7);
+        let replay = fresh.replay_wal_strict(7, 4, &receiver).await.unwrap();
+        assert_eq!((replay.applied, replay.last_wal_index), (5, 9));
+        for index in 5..=9 {
+            let result = receiver.execute(ExecuteRequest {
+                shard_id: 7, command: Command::StringGet { key: format!("row-{index}") },
+            });
+            assert!(matches!(result.response, crate::types::CommandResponse::Bytes {
+                value: Some(value)
+            } if value == vec![index as u8; 64]));
+        }
+    }
+
+    #[tokio::test]
+    async fn matrixobject_owner_collection_preserves_the_first_lazy_read() {
+        let (_server, uri) = spawn_matrixobject_object_server();
+        let (store, base) = networked_replicator(&uri);
+        let policy = SharedStoreCursorAbandonPolicy::default();
+        let unleased = base.bind_networked_shard(1, 0, 1, false).await.unwrap();
+        let reader = base.bind_networked_shard(1, 1, 2, true).await.unwrap();
+        let owner = base.bind_networked_shard(1, 1, 1, false).await.unwrap();
+        let writer = owner.storage_writer(SharedStoreStorageMode::Sync, 1);
+        let dir = tempfile::tempdir().unwrap();
+        let sender = test_engine(dir.path(), "sender");
+        let follower = test_engine(dir.path(), "follower");
+        sender.load_shard(1);
+        let mut first = None;
+        for i in 1..=2 {
+            let command = Command::StringSet { key: "retained".into(), value: vec![i as u8; 256] };
+            assert!(sender.execute(ExecuteRequest { shard_id: 1, command: command.clone() }).status.ok);
+            writer.write(1, command).await.unwrap();
+            let manifest = owner.publish_checkpoint(1, i, &sender, &sender.block_store()).await.unwrap();
+            if i == 1 {
+                assert!(!manifest.block_slabs.is_empty());
+                assert_eq!(reader.restore_index_and_block_addresses(1, &follower, &follower.block_store())
+                    .await.unwrap(), manifest);
+                first = Some(manifest);
+                follower.load_shard(1);
+            }
+        }
+        let cursor = SharedStoreReplayCursor { shard_id: 1, last_wal_index: 0, last_replay_time_ms: 1 };
+        owner.save_replay_cursor(&cursor).await.unwrap();
+        for denied in [&reader, &unleased] {
+            let blocked = denied.storage_writer(SharedStoreStorageMode::Sync, 3)
+                .collect_networked_checkpoint(1, 1, policy).await.unwrap();
+            assert!(!blocked.blocked_reason.is_empty());
+        }
+        let busy = writer.publish_order.lock().await;
+        assert!(!writer.collect_networked_checkpoint(1, 1, policy).await.unwrap().blocked_reason.is_empty());
+        drop(busy);
+        let pending = owner.storage_writer(SharedStoreStorageMode::Async, 3);
+        assert!(!pending.collect_networked_checkpoint(1, 1, policy).await.unwrap().blocked_reason.is_empty());
+        let behind = owner.storage_writer(SharedStoreStorageMode::Sync, 2);
+        assert!(behind.collect_networked_checkpoint(1, 1, policy).await.is_err());
+        let held = writer.collect_networked_checkpoint(1, 1, policy).await.unwrap();
+        assert!(held.clamped_to_cursor);
+        assert_eq!(held.deleted_wal_objects, 0);
+        owner.save_replay_cursor(&SharedStoreReplayCursor { last_wal_index: 1, ..cursor }).await.unwrap();
+        // Include each verified payload before the WAL checks.
+        let payloads = owner.newest_checkpoint(1).await.unwrap().unwrap().block_slabs.len() + 1;
+        for boundary in 1..=(5 + payloads) {
+            let mut checks = 0;
+            let stopped = writer.collect_networked_checkpoint_until(1, 1, policy, || {
+                checks += 1;
+                checks == boundary
+            }).await.unwrap();
+            assert_eq!(checks, boundary);
+            assert_eq!(stopped.blocked_reason, "collector_stopping");
+            assert_eq!(stopped.deleted_wal_objects, 0);
+            assert_eq!(stopped.deleted_checkpoint_objects, 0);
+            assert!(store.get(&owner.wal_key(1, 1)).await.is_ok());
+            assert_eq!(owner.try_load_replay_cursor(1).await.unwrap().unwrap().last_wal_index, 1);
+        }
+        let pass = writer.collect_networked_checkpoint(1, 1, policy).await.unwrap();
+        assert_eq!(pass.deleted_wal_objects, 1);
+        assert_eq!(pass.deleted_checkpoints, 0);
+        assert!(matches!(store.get(&owner.wal_key(1, 1)).await, Err(ObjectStoreError::NotFound(_))));
+        let tail = store.get(&owner.wal_key(1, 2)).await.unwrap();
+        let new_owner = base.bind_networked_shard(1, 2, 3, false).await.unwrap();
+        assert!(writer.collect_networked_checkpoint(1, 1, policy).await.is_err());
+        assert_eq!(store.get(&owner.wal_key(1, 2)).await.unwrap(), tail);
+        let replacement = new_owner.storage_writer(SharedStoreStorageMode::Sync, 3);
+        new_owner.save_replay_cursor(&SharedStoreReplayCursor {
+            shard_id: 1, last_wal_index: 2, last_replay_time_ms: 2,
+        }).await.unwrap();
+        let retained = replacement.collect_networked_checkpoint(1, 1, policy).await.unwrap();
+        assert_eq!(retained.deleted_wal_objects, 0);
+        assert_eq!(store.get(&owner.wal_key(1, 2)).await.unwrap(), tail);
+        replacement.write(1, Command::StringSet { key: "next".into(), value: vec![3] }).await.unwrap();
+        let pass = replacement.collect_networked_checkpoint(1, 1, policy).await.unwrap();
+        assert_eq!(pass.deleted_wal_objects, 1);
+        assert_eq!(new_owner.latest_persisted_wal_index(1).await.unwrap(), 3);
+        assert_eq!(pass.deleted_checkpoints, 0);
+        assert_eq!(new_owner.list_checkpoints(1).await.unwrap()[0], first.unwrap());
+        assert_eq!(follower.block_store().stats().shared_slab_fetches, 0);
+        let read = follower.execute(ExecuteRequest {
+            shard_id: 1, command: Command::StringGet { key: "retained".into() },
+        });
+        assert!(read.status.ok);
+        assert_eq!(read.response, CommandResponse::Bytes { value: Some(vec![1; 256]) });
+        assert!(follower.block_store().stats().shared_slab_fetches > 0);
+    }
+
+    #[tokio::test]
+    async fn matrixobject_per_key_wal_preserves_a_landed_frame_after_a_lost_reply() {
+        struct LoseReply {
+            store: Arc<MatrixObjectHttpStore>,
+            key: String,
+            attempts: AtomicU64,
+            pause: Option<tokio::sync::Notify>,
+        }
+        #[async_trait]
+        impl ObjectStore for LoseReply {
+            async fn put(&self, key: &str, bytes: Bytes) -> Result<(), ObjectStoreError> {
+                assert_ne!(key, self.key.as_str());
+                self.store.put(key, bytes).await
+            }
+            async fn compare_and_swap(
+                &self, key: &str, expected: Option<Bytes>, new: Bytes,
+            ) -> Result<(), ObjectStoreError> {
+                if key != self.key.as_str() {
+                    return self.store.compare_and_swap(key, expected, new).await;
+                }
+                assert!(expected.is_none());
+                self.attempts.fetch_add(1, Ordering::SeqCst);
+                if let Some(entered) = &self.pause {
+                    entered.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                self.store.compare_and_swap(key, expected, new).await?;
+                Err(ObjectStoreError::OutcomeUnknown {
+                    key: key.to_owned(), detail: "lost frame acknowledgement".into(),
+                })
+            }
+            async fn get(&self, key: &str) -> Result<Bytes, ObjectStoreError> {
+                self.store.get(key).await
+            }
+            async fn list(&self, prefix: &str) -> Result<Vec<String>, ObjectStoreError> {
+                self.store.list(prefix).await
+            }
+            async fn delete(&self, key: &str) -> Result<(), ObjectStoreError> {
+                self.store.delete(key).await
+            }
+            fn uri(&self, key: &str) -> String { self.store.uri(key) }
+        }
+        let (_server, uri) = spawn_matrixobject_object_server();
+        let (store, base) = networked_replicator(&uri);
+        let trap = Arc::new(LoseReply {
+            store: store.clone(), key: base.wal_key(1, 1), attempts: AtomicU64::new(0), pause: None,
+        });
+        let replica = SharedStoreReplicator::with_retry_policy(
+            TEST_CLUSTER_ID, trap.clone(), SharedStoreRetryPolicy { max_attempts: 3, backoff_ms: 0 },
+        ).with_wal_append_mode(SharedStoreWalAppendMode::PerKeyObject);
+        let owner = replica.bind_networked_shard(1, 1, 1, false).await.unwrap();
+        let writer = owner.storage_writer(SharedStoreStorageMode::Sync, 1);
+        let set = |value| Command::StringSet { key: "landed".into(), value: vec![value] };
+        assert!(matches!(writer.write(1, set(7)).await,
+            Err(SharedStoreReplicationError::ObjectStore(ObjectStoreError::OutcomeUnknown { .. }))));
+        assert_eq!(trap.attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(writer.unresolved_hole(), Some((1, 1)));
+        assert!(matches!(writer.write(1, set(8)).await,
+            Err(SharedStoreReplicationError::UnresolvedWalHole { .. })));
+        let original = store.get(&trap.key).await.unwrap();
+        let next = base.bind_networked_shard(1, 2, 2, false).await.unwrap();
+        let stale = next.storage_writer(SharedStoreStorageMode::Sync, 1);
+        assert!(matches!(stale.write(1, set(9)).await,
+            Err(SharedStoreReplicationError::StoreConditionFailed { .. })));
+        assert_eq!(stale.unresolved_hole(), Some((1, 1)));
+        assert_eq!(store.get(&trap.key).await.unwrap(), original);
+        assert_eq!(next.latest_persisted_wal_index(1).await.unwrap(), 1);
+        let dir = tempfile::tempdir().unwrap();
+        let follower = test_engine(dir.path(), "fresh");
+        follower.load_shard(1);
+        let replay = next.replay_wal_strict(1, 0, &follower).await.unwrap();
+        assert_eq!((replay.applied, replay.last_wal_index), (1, 1));
+        let read = follower.execute(ExecuteRequest {
+            shard_id: 1, command: Command::StringGet { key: "landed".into() },
+        });
+        assert_eq!(read.response, CommandResponse::Bytes { value: Some(vec![7]) });
+        let resumed = next.storage_writer(SharedStoreStorageMode::Sync, 2);
+        resumed.write(1, set(10)).await.unwrap();
+        assert_eq!(next.latest_persisted_wal_index(1).await.unwrap(), 2);
+        assert_eq!(store.get(&trap.key).await.unwrap(), original);
+
+        for shard in [2, 3] {
+            let loss = Arc::new(LoseReply {
+                store: store.clone(), key: base.wal_key(shard, 2), attempts: AtomicU64::new(0), pause: None,
+            });
+            let scoped = SharedStoreReplicator::new(TEST_CLUSTER_ID, loss.clone())
+                .with_wal_append_mode(SharedStoreWalAppendMode::PerKeyObject)
+                .bind_networked_shard(shard, 1, 7, false).await.unwrap();
+            if shard == 2 {
+                let queued = scoped.storage_writer(SharedStoreStorageMode::Async, 1).with_max_pending(3);
+                for value in 1..=3 {
+                    assert!(queued.write(shard, set(value)).await.unwrap().queued);
+                }
+                assert!(queued.write(shard, set(4)).await.is_err());
+                assert_eq!(queued.unresolved_hole(), Some((2, 2)));
+                assert_eq!(queued.queued_len(), 2);
+                assert_eq!(queued.next_wal_index.load(Ordering::Relaxed), 4);
+                assert!(queued.flush_pending(3).await.is_err());
+                assert!(!queued.resolve_hole_through(1));
+                let recovered = test_engine(dir.path(), "async-prefix");
+                recovered.load_shard(shard);
+                assert_eq!(scoped.replay_wal_strict(shard, 0, &recovered).await.unwrap().applied, 2);
+                let image = scoped.publish_checkpoint(shard, 2, &recovered, &recovered.block_store()).await.unwrap();
+                assert!(queued.resolve_hole_through(image.checkpoint_wal_index));
+                assert_eq!(queued.queued_len(), 1);
+                let report = queued.flush_pending(3).await.unwrap();
+                assert_eq!((report.flushed, report.last_wal_index), (1, 3));
+                assert_eq!(queued.write(shard, set(4)).await.unwrap().wal_index, 4);
+                assert_eq!(queued.flush_pending(1).await.unwrap().last_wal_index, 4);
+            } else {
+                let grouped = scoped.storage_writer(SharedStoreStorageMode::Sync, 1)
+                    .with_group_commit(true, Duration::from_millis(5));
+                let replies = futures_util::future::join_all(
+                    (1..=3).map(|value| grouped.write(shard, set(value))),
+                ).await;
+                assert_eq!(replies[0].as_ref().unwrap().wal_index, 1);
+                assert!(replies[1].is_err() && replies[2].is_err());
+                assert_eq!(grouped.unresolved_hole(), Some((2, 3)));
+                assert!(matches!(store.get(&base.wal_key(shard, 3)).await,
+                    Err(ObjectStoreError::NotFound(_))));
+            }
+            assert_eq!(loss.attempts.load(Ordering::SeqCst), 1);
+        }
+        for shard in [5, 6, 7, 8, 9] {
+            let stalled = Arc::new(LoseReply {
+                store: store.clone(), key: base.wal_key(shard, 1),
+                attempts: AtomicU64::new(0), pause: Some(tokio::sync::Notify::new()),
+            });
+            let scoped = SharedStoreReplicator::new(TEST_CLUSTER_ID, stalled.clone())
+                .with_wal_append_mode(SharedStoreWalAppendMode::PerKeyObject)
+                .bind_networked_shard(shard, 1, 7, false).await.unwrap();
+            let mode = if shard == 9 { SharedStoreStorageMode::Async } else { SharedStoreStorageMode::Sync };
+            let writer = scoped.storage_writer(mode, 1)
+                .with_group_commit(shard < 7, if shard == 5 { Duration::from_secs(60) } else { Duration::ZERO });
+            if shard == 9 {
+                for value in 1..=3 {
+                    assert!(writer.write(shard, set(value)).await.unwrap().queued);
+                }
+            }
+            let mut leader = Box::pin(async {
+                match shard {
+                    8 => writer.write_sync_batch(shard, vec![set(1), set(2)]).await,
+                    9 => writer.flush_pending(2).await.map(|_| ()),
+                    _ => writer.write(shard, set(1)).await.map(|_| ()),
+                }
+            });
+            if shard == 5 {
+                assert!(std::future::Future::poll(leader.as_mut(), &mut std::task::Context::from_waker(
+                    futures_util::task::noop_waker_ref(),
+                )).is_pending());
+                assert_eq!(writer.commit.lock().unwrap().queue.len(), 1);
+            } else {
+                tokio::select! {
+                    _ = stalled.pause.as_ref().unwrap().notified() => {},
+                    _ = &mut leader => panic!("publication exited before cancellation"),
+                    _ = tokio::time::sleep(Duration::from_secs(10)) => panic!("CAS never entered"),
+                }
+            }
+            let mut follower = Box::pin(writer.write(shard, set(2)));
+            assert!(std::future::Future::poll(follower.as_mut(), &mut std::task::Context::from_waker(
+                futures_util::task::noop_waker_ref(),
+            )).is_pending());
+            if shard == 9 {
+                let idle = tokio::time::timeout(Duration::from_secs(1), writer.flush_pending(0))
+                    .await.expect("zero budget waited for the publication lock").unwrap();
+                assert_eq!(idle, SharedStoreFlushReport {
+                    flushed: 0, remaining: 3, last_wal_index: 0,
+                    last_wal_blob_start_offset: None, last_wal_blob_end_offset: None,
+                    last_wal_blob_object_length: None,
+                });
+                assert_eq!(writer.queued_len(), 3);
+                let pending = writer.pending.try_lock().unwrap();
+                assert_eq!((pending.in_flight, pending.queue.len()), (2, 1));
+                assert_eq!(pending.queue.front().unwrap().wal_index, 3);
+            }
+            drop(leader);
+            assert_eq!(writer.unresolved_hole(), Some((1, if shard == 7 { 1 } else { 2 })));
+            assert!(tokio::time::timeout(Duration::from_secs(1), follower).await.unwrap().is_err());
+            {
+                let buffer = writer.commit.lock().unwrap();
+                assert!(!buffer.flushing && buffer.queue.is_empty());
+            }
+            assert!(writer.write(shard, set(3)).await.is_err());
+            if shard == 9 {
+                assert_eq!(writer.queued_len(), 3);
+                {
+                    let pending = writer.pending.try_lock().unwrap();
+                    assert_eq!(pending.in_flight, 0);
+                    assert_eq!(pending.queue.iter().map(|e| e.wal_index).collect::<Vec<_>>(), vec![1, 2, 3]);
+                }
+                assert!(writer.flush_pending(3).await.is_err());
+                assert_eq!(writer.queued_len(), 3);
+            }
+            assert_eq!(stalled.attempts.load(Ordering::SeqCst), if shard == 5 { 0 } else { 1 });
+        }
+        let scoped = base.bind_networked_shard(4, 1, 7, false).await.unwrap();
+        let queued = scoped.storage_writer(SharedStoreStorageMode::Async, 1).with_max_pending(2);
+        assert!(queued.write(4, set(1)).await.unwrap().queued);
+        assert!(queued.write(4, set(2)).await.unwrap().queued);
+        let idle = queued.flush_pending(0).await.unwrap();
+        assert_eq!((idle.flushed, idle.remaining, queued.queued_len()), (0, 2, 2));
+        assert!(matches!(store.get(&base.wal_key(4, 1)).await, Err(ObjectStoreError::NotFound(_))));
+        let forced = queued.write(4, set(3)).await.unwrap();
+        assert!(forced.published && !forced.queued);
+        assert_eq!((queued.queued_len(), queued.queue_capacity_hits()), (0, 1));
+        assert_eq!(scoped.load_wal_entries(4).await.unwrap().keys().copied().collect::<Vec<_>>(), vec![1, 2, 3]);
+
+    }
+
+    #[tokio::test]
+    async fn matrixobject_per_key_replay_rejects_misplaced_frames() {
+        let (_server, uri) = spawn_matrixobject_object_server();
+        let (store, base) = networked_replicator(&uri);
+        let replica = base.with_wal_append_mode(SharedStoreWalAppendMode::PerKeyObject);
+        for (shard, mode) in [(5, SharedStoreWalAppendMode::PerKeyObject),
+                              (6, SharedStoreWalAppendMode::ProtobufAppendBlob)] {
+            let scoped = replica.clone().with_wal_append_mode(mode)
+                .bind_networked_shard(shard, 1, 7, false).await.unwrap();
+            let entry = |wal_index| SharedStoreWalEntry {
+                shard_id: shard, wal_index,
+                command: Some(Command::StringSet { key: "zero".into(), value: vec![1] }),
+                staged_blocks: Vec::new(), outcomes: Vec::new(),
+            };
+            assert!(matches!(scoped.publish_wal_entry(entry(0)).await,
+                Err(SharedStoreReplicationError::Io(ref e)) if e.kind() == std::io::ErrorKind::InvalidInput));
+            assert!(matches!(scoped.publish_wal_entries_batch(&[entry(1), entry(0)]).await,
+                Err(SharedStoreReplicationError::Io(ref e)) if e.kind() == std::io::ErrorKind::InvalidInput));
+            assert!(store.list(&scoped.wal_prefix(shard)).await.unwrap().is_empty());
+            assert_eq!(scoped.storage_writer(SharedStoreStorageMode::Sync, 0)
+                .write(shard, entry(1).command.unwrap()).await.unwrap().wal_index, 1);
+        }
+        for (shard, other, index) in [(1, 2, 1), (3, 3, 2)] {
+            let dir = tempfile::tempdir().unwrap();
+            let follower = test_engine(dir.path(), "reader");
+            follower.load_shard(shard);
+            let key = replica.wal_key(shard, 1);
+            let entry = SharedStoreWalEntry {
+                shard_id: other, wal_index: index,
+                command: Some(Command::StringSet { key: "key".into(), value: vec![7] }),
+                staged_blocks: Vec::new(), outcomes: Vec::new(),
+            };
+            let bytes = encode_wal_entry_object(&entry, WAL_FRAME_FORMAT_DEFAULT).unwrap();
+            store.put(&key, Bytes::from(bytes)).await.unwrap();
+            assert!(matches!(replica.read_wal_entry(&key).await,
+                Err(SharedStoreReplicationError::Io(ref e)) if e.kind() == std::io::ErrorKind::InvalidData));
+            assert!(matches!(replica.replay_wal_strict(shard, 0, &follower).await,
+                Err(SharedStoreReplicationError::Io(ref e)) if e.kind() == std::io::ErrorKind::InvalidData));
+            let read = follower.execute(ExecuteRequest {
+                shard_id: shard, command: Command::StringGet { key: "key".into() },
+            });
+            assert_eq!(read.response, CommandResponse::Bytes { value: None });
+            // The bad object stays listed for another reader. It must not
+            // prevent replay starting from a checkpoint that covers it.
+            let tail = SharedStoreWalEntry { shard_id: shard, wal_index: 2, ..entry };
+            replica.publish_wal_entry(tail).await.unwrap();
+            let report = replica.replay_wal_strict(shard, 1, &follower).await.unwrap();
+            assert_eq!((report.applied, report.last_wal_index), (1, 2));
+            let read = follower.execute(ExecuteRequest {
+                shard_id: shard, command: Command::StringGet { key: "key".into() },
+            });
+            assert_eq!(read.response, CommandResponse::Bytes { value: Some(vec![7]) });
+            let end = replica.replay_wal_strict(shard, u64::MAX, &follower).await.unwrap();
+            assert_eq!((end.applied, end.last_wal_index), (0, u64::MAX));
+            assert!(replica.load_wal_entries(shard).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn matrixobject_replacement_resolves_lost_ack_after_unindexed_bytes() {
+        struct Fault {
+            inner: Arc<MatrixObjectHttpStore>,
+            log: String,
+            attempts: AtomicU64,
+            probes: AtomicU64,
+            case: u64,
+        }
+        #[async_trait]
+        impl ObjectStore for Fault {
+            async fn put(&self, key: &str, bytes: Bytes) -> Result<(), ObjectStoreError> {
+                self.inner.put(key, bytes).await
+            }
+            async fn get(&self, key: &str) -> Result<Bytes, ObjectStoreError> {
+                self.inner.get(key).await
+            }
+            async fn object_length(&self, key: &str) -> Result<u64, ObjectStoreError> {
+                self.probes.fetch_add(1, Ordering::Relaxed);
+                self.inner.object_length(key).await
+            }
+            async fn list(&self, prefix: &str) -> Result<Vec<String>, ObjectStoreError> {
+                self.inner.list(prefix).await
+            }
+            async fn delete(&self, key: &str) -> Result<(), ObjectStoreError> {
+                self.inner.delete(key).await
+            }
+            fn uri(&self, key: &str) -> String { self.inner.uri(key) }
+            async fn append_blob(&self, key: &str, bytes: Bytes) -> Result<AppendBlobReceipt, ObjectStoreError> {
+                if key != self.log || self.attempts.fetch_add(1, Ordering::Relaxed) != 0 {
+                    return self.inner.append_blob(key, bytes).await;
+                }
+                if self.case != 2 {
+                    let mut receipt = self.inner.append_blob(key, bytes).await?;
+                    if self.case == 3 {
+                        receipt.start_offset = 0;
+                        return Ok(receipt);
+                    }
+                }
+                Err(ObjectStoreError::Io(std::io::Error::other("missing receipt")))
+            }
+        }
+
+        let (_server, uri) = spawn_matrixobject_object_server();
+        let (store, base) = networked_replicator(&uri);
+        for shard in 1..=4 {
+            base.acquire_shard_lease(shard, 1, "owner").await.unwrap();
+            let log = base.wal_segment_log_key(shard, 1);
+            let command = |n| Command::StringSet { key: "key".into(), value: vec![n; 64] };
+            let orphan = encode_wal_proto_frame(&SharedStoreWalEntry {
+                shard_id: shard, wal_index: 1, command: Some(command(if shard == 2 { 9 } else { 1 })),
+                staged_blocks: Vec::new(), outcomes: Vec::new(),
+            }, WAL_FRAME_FORMAT_DEFAULT).unwrap();
+            let end = store.append_blob(&log, Bytes::from(orphan)).await.unwrap().end_offset;
+            let constrained = SharedStoreReplicator::new(TEST_CLUSTER_ID, store.clone())
+                .with_fence(1, "owner")
+                .with_wal_append_mode(SharedStoreWalAppendMode::ProtobufAppendBlob)
+                .with_wal_segment_max_bytes(end);
+            assert!(matches!(constrained.segment_for_append(shard, 1, 1, 0).await,
+                Err(SharedStoreReplicationError::Io(ref err)) if err.kind() == std::io::ErrorKind::InvalidData));
+            assert_eq!(store.object_length(&log).await.unwrap(), end);
+            let fault = Arc::new(Fault {
+                inner: store.clone(), log: log.clone(), attempts: AtomicU64::new(0),
+                probes: AtomicU64::new(0), case: shard,
+            });
+            let replica = SharedStoreReplicator::new(TEST_CLUSTER_ID, fault.clone())
+                .with_fence(1, "owner")
+                .with_wal_append_mode(SharedStoreWalAppendMode::ProtobufAppendBlob)
+                .with_wal_segment_appends(8)
+                .with_publish_retry(3, Duration::from_secs(30));
+            let writer = replica.storage_writer(SharedStoreStorageMode::Sync, 1);
+            if shard == 3 {
+                assert!(matches!(writer.write(shard, command(9)).await,
+                    Err(SharedStoreReplicationError::AppendOutcomeUnknown { .. })));
+                assert_eq!(writer.unresolved_hole(), Some((1, 1)));
+                assert_eq!(replica.latest_persisted_wal_index(shard).await.unwrap(), 0);
+                assert_eq!(fault.attempts.load(Ordering::Relaxed), 1);
+                let dir = tempfile::tempdir().unwrap();
+                let primary = test_engine(dir.path(), "primary");
+                primary.load_shard(shard);
+                primary.execute(ExecuteRequest { shard_id: shard, command: command(9) });
+                assert!(!writer.resolve_hole_through(0));
+                let cut = replica.publish_checkpoint(shard, 1, &primary, &primary.block_store())
+                    .await.unwrap().checkpoint_wal_index;
+                assert!(writer.resolve_hole_through(cut));
+                let old_len = store.object_length(&log).await.unwrap();
+                writer.write(shard, command(7)).await.unwrap();
+                assert_eq!(store.object_length(&log).await.unwrap(), old_len);
+                let fresh = SharedStoreReplicator::new(TEST_CLUSTER_ID, store.clone())
+                    .with_wal_append_mode(SharedStoreWalAppendMode::ProtobufAppendBlob);
+                let metadata = fresh.lookup_wal_offset_metadata(shard, 2).await.unwrap().unwrap();
+                assert_eq!(metadata.wal_blob_start_offset, 0);
+                let follower = test_engine(dir.path(), "reader");
+                follower.load_shard(shard);
+                let report = fresh.replay_wal_strict(shard, cut, &follower).await.unwrap();
+                assert_eq!(report.applied, 1);
+                let read = follower.execute(ExecuteRequest {
+                    shard_id: shard, command: Command::StringGet { key: "key".into() },
+                });
+                assert_eq!(read.response, CommandResponse::Bytes { value: Some(vec![7; 64]) });
+                continue;
+            }
+            if shard == 4 {
+                writer.write_sync_batch_counted(shard, vec![command(9), command(8)]).await.unwrap();
+            } else {
+                writer.write(shard, command(9)).await.unwrap();
+            }
+            assert_eq!(fault.attempts.load(Ordering::Relaxed), if shard == 2 { 2 } else { 1 });
+            writer.write(shard, command(7)).await.unwrap();
+            assert_eq!(fault.probes.load(Ordering::Relaxed), 2);
+            let metadata = replica.lookup_wal_offset_metadata(shard, 1).await.unwrap().unwrap();
+            assert_eq!(metadata.wal_blob_start_offset, end);
+            let fresh = SharedStoreReplicator::new(TEST_CLUSTER_ID, store.clone())
+                .with_fence(1, "owner")
+                .with_wal_append_mode(SharedStoreWalAppendMode::ProtobufAppendBlob);
+            let length = store.object_length(&log).await.unwrap();
+            assert!(matches!(fresh.storage_writer(SharedStoreStorageMode::Sync, 1).write(shard, command(0)).await,
+                Err(SharedStoreReplicationError::StoreConditionFailed { .. })));
+            assert_eq!(store.object_length(&log).await.unwrap(), length);
+            let dir = tempfile::tempdir().unwrap();
+            let follower = test_engine(dir.path(), "reader");
+            follower.load_shard(shard);
+            let report = fresh.replay_wal_strict(shard, 0, &follower).await.unwrap();
+            assert_eq!(report.applied, if shard == 4 { 3 } else { 2 });
+            let read = follower.execute(ExecuteRequest {
+                shard_id: shard, command: Command::StringGet { key: "key".into() },
+            });
+            assert_eq!(read.response, CommandResponse::Bytes { value: Some(vec![7; 64]) });
+        }
+    }
+
+    #[tokio::test]
+    async fn matrixobject_takeover_stops_offset_publication_and_wal_retries() {
+        struct Switch {
+            store: Arc<MatrixObjectHttpStore>,
+            lease: String,
+            trigger: String,
+            after_log: bool,
+            calls: AtomicU64,
+        }
+        impl Switch {
+            async fn transfer(&self) -> Result<(), ObjectStoreError> {
+                let lease = ShardLease { load_version: 2, owner: "node-2".into() };
+                self.store.put(&self.lease, Bytes::from(encode_shard_lease(&lease).unwrap())).await
+            }
+        }
+        #[async_trait]
+        impl ObjectStore for Switch {
+            async fn get(&self, key: &str) -> Result<Bytes, ObjectStoreError> {
+                self.store.get(key).await
+            }
+            async fn list(&self, prefix: &str) -> Result<Vec<String>, ObjectStoreError> {
+                self.store.list(prefix).await
+            }
+            async fn delete(&self, key: &str) -> Result<(), ObjectStoreError> {
+                self.store.delete(key).await
+            }
+            fn uri(&self, key: &str) -> String { self.store.uri(key) }
+            async fn put(&self, key: &str, bytes: Bytes) -> Result<(), ObjectStoreError> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                if key == self.trigger {
+                    self.transfer().await?;
+                    return Err(ObjectStoreError::Io(std::io::Error::other("put interrupted")));
+                }
+                self.store.put(key, bytes).await
+            }
+            async fn append_blob(&self, key: &str, bytes: Bytes) -> Result<AppendBlobReceipt, ObjectStoreError> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                if key != self.trigger {
+                    return self.store.append_blob(key, bytes).await;
+                }
+                if self.after_log {
+                    let receipt = self.store.append_blob(key, bytes).await?;
+                    self.transfer().await?;
+                    return Ok(receipt);
+                }
+                self.transfer().await?;
+                Err(ObjectStoreError::Io(std::io::Error::other("append interrupted")))
+            }
+        }
+
+        let (_server, uri) = spawn_matrixobject_object_server();
+        let (store, base) = networked_replicator(&uri);
+        for shard in 1..=5 {
+            let blob = shard != 5;
+            let mode = if blob { SharedStoreWalAppendMode::ProtobufAppendBlob }
+                else { SharedStoreWalAppendMode::PerKeyObject };
+            let log = base.wal_segment_log_key(shard, 1);
+            let index = base.wal_segment_index_key(shard, 1);
+            let trigger = match shard {
+                4 => index.clone(),
+                5 => base.wal_key(shard, 1),
+                _ => log.clone(),
+            };
+            base.acquire_shard_lease(shard, 1, "node-1").await.unwrap();
+            let switch = Arc::new(Switch {
+                store: store.clone(), lease: base.lease_key(shard), trigger,
+                after_log: shard <= 2, calls: AtomicU64::new(0),
+            });
+            let replica = SharedStoreReplicator::with_retry_policy(TEST_CLUSTER_ID, switch.clone(),
+                SharedStoreRetryPolicy { max_attempts: 3, backoff_ms: 0 })
+                .with_publish_retry(3, Duration::from_secs(30))
+                .with_wal_append_mode(mode)
+                .with_fence(1, "node-1");
+            let writer = replica.storage_writer(SharedStoreStorageMode::Sync, 1);
+            let command = |value| Command::StringSet { key: "key".into(), value: vec![value] };
+            if shard == 2 {
+                assert!(matches!(writer.write_sync_batch_counted(shard, vec![command(1), command(2)]).await,
+                    Err((0, SharedStoreReplicationError::StoreConditionFailed { .. }))));
+                assert_eq!(writer.unresolved_hole(), Some((1, 2)));
+            } else {
+                assert!(matches!(writer.write(shard, command(1)).await,
+                    Err(SharedStoreReplicationError::StoreConditionFailed { .. })));
+                assert_eq!(writer.unresolved_hole(), Some((1, 1)));
+            }
+            assert_eq!(switch.calls.load(Ordering::Relaxed), if shard == 4 { 2 } else { 1 });
+            assert!(matches!(store.get(&index).await, Err(ObjectStoreError::NotFound(_))));
+            assert!(matches!(store.get(&base.wal_key(shard, 1)).await, Err(ObjectStoreError::NotFound(_))));
+            assert_eq!(store.get(&log).await.is_ok(), matches!(shard, 1 | 2 | 4));
+            let current = base.clone().with_wal_append_mode(mode).with_fence(2, "node-2");
+            assert_eq!(current.latest_persisted_wal_index(shard).await.unwrap(), 0);
+            current.storage_writer(SharedStoreStorageMode::Sync, 1).write(shard, command(9)).await.unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let follower = test_engine(dir.path(), "reader");
+            follower.load_shard(shard);
+            let replay = current.replay_wal_strict(shard, 0, &follower).await.unwrap();
+            assert_eq!(replay.applied, 1);
+            let read = follower.execute(ExecuteRequest {
+                shard_id: shard, command: Command::StringGet { key: "key".into() },
+            });
+            assert_eq!(read.response, CommandResponse::Bytes { value: Some(vec![9]) });
+        }
+    }
+
+    #[tokio::test]
+    async fn matrixobject_networked_writer_is_scoped_to_its_placement() {
+        let (_server, uri) = spawn_matrixobject_object_server();
+        let (_, base) = networked_replicator(&uri);
+        let zero = base.bind_networked_shard(7, 0, 10, false).await.unwrap();
+        let reader = base.bind_networked_shard(7, 9, 11, true).await.unwrap();
+        let command = || Command::StringSet { key: "owner".into(), value: vec![7] };
+        let writer = zero.storage_writer(SharedStoreStorageMode::Sync, 1);
+        writer.write(7, command()).await.unwrap();
+        let leased = base.bind_networked_shard(7, 1, 12, false).await.unwrap();
+        assert!(reader.storage_writer(SharedStoreStorageMode::Sync, 2).write(7, command()).await.is_err());
+        assert!(base.bind_networked_shard(7, 1, 13, false).await.is_err());
+        assert!(base.bind_networked_shard(7, 0, 13, false).await.is_err());
+        assert!(writer.write(7, command()).await.is_err());
+        assert!(leased.storage_writer(SharedStoreStorageMode::Sync, 2).write(8, command()).await.is_err());
+        let current = leased.storage_writer(SharedStoreStorageMode::Sync, 2);
+        assert!(current.matches_networked_placement(7, 1, 12, false));
+        assert!(!current.matches_networked_placement(7, 2, 12, false));
+        assert!(!current.matches_networked_placement(7, 1, 13, false));
+        assert!(!current.matches_networked_placement(7, 1, 12, true));
+        current.write(7, command()).await.unwrap();
+        let next = base.bind_networked_shard(7, 2, 13, false).await.unwrap();
+        assert!(current.check_networked_writer(7).await.is_err());
+        assert!(current.write(7, command()).await.is_err());
+        assert_eq!(next.latest_persisted_wal_index(7).await.unwrap(), 2);
+        assert_eq!(next.latest_persisted_wal_index(8).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn matrixobject_checkpoint_moves_index_and_stops_after_takeover() {
+        struct Upload {
+            store: Arc<MatrixObjectHttpStore>,
+            address: usize,
+            lease: String,
+            switch_at: u64,
+            fault: u64,
+            uploads: AtomicU64,
+            pair: bool,
+            fail: bool,
+            completed: AtomicU64,
+        }
+        #[async_trait]
+        impl ObjectStore for Upload {
+            async fn compare_and_swap(
+                &self, key: &str, expected: Option<Bytes>, new: Bytes,
+            ) -> Result<(), ObjectStoreError> {
+                let marker = is_checkpoint_manifest_key(key);
+                let slab = key.contains("/block_segments/");
+                if !marker && !slab && !key.ends_with("/index/shard.index.json") {
+                    return self.store.compare_and_swap(key, expected, new).await;
+                }
+                assert!(expected.is_none());
+                let n = self.uploads.fetch_add(1, Ordering::SeqCst) + 1;
+                if marker {
+                    assert_eq!(self.completed.load(Ordering::SeqCst), n - 1);
+                } else if slab {
+                    if n == 2 {
+                        let start = std::time::Instant::now();
+                        while self.uploads.load(Ordering::SeqCst) < 3 {
+                            assert!(start.elapsed().as_secs() < 5, "second slab was never dispatched");
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                    if n == 3 && self.fail {
+                        return Err(ObjectStoreError::Io(std::io::Error::other("injected slab failure")));
+                    }
+                } else {
+                    assert_eq!(n, 1);
+                    assert_eq!(new.as_ptr() as usize, self.address);
+                }
+                if (self.fault == 8 && n == 1) || (self.fault == 9 && marker)
+                    || (self.fault == 11 && n == 2) || (self.fault == 12 && n == 3)
+                    || (self.fault == 13 && n == 4)
+                {
+                    self.store.put(key, Bytes::from_static(b"prior generation")).await?;
+                }
+                self.store.compare_and_swap(key, expected, new).await?;
+                self.completed.fetch_add(1, Ordering::SeqCst);
+                if self.fault == 10 && marker {
+                    return Err(ObjectStoreError::OutcomeUnknown {
+                        key: key.to_owned(), detail: "reply lost after marker creation".into(),
+                    });
+                }
+                Ok(())
+            }
+            async fn put(&self, key: &str, bytes: Bytes) -> Result<(), ObjectStoreError> {
+                let n = self.uploads.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 {
+                    assert!(key.ends_with("/index/shard.index.json"));
+                    assert_eq!(bytes.as_ptr() as usize, self.address);
+                }
+                assert!(!self.pair, "scoped checkpoint attempted an unconditional PUT");
+                self.store.put(key, bytes).await?;
+                self.completed.fetch_add(1, Ordering::SeqCst);
+                if n == self.switch_at {
+                    let next = ShardLease { load_version: 2, owner: "replacement".into() };
+                    self.store.put(&self.lease, Bytes::from(encode_shard_lease(&next).unwrap())).await?;
+                }
+                Ok(())
+            }
+            async fn get(&self, key: &str) -> Result<Bytes, ObjectStoreError> {
+                self.store.get(key).await
+            }
+            async fn list(&self, prefix: &str) -> Result<Vec<String>, ObjectStoreError> {
+                self.store.list(prefix).await
+            }
+            async fn delete(&self, key: &str) -> Result<(), ObjectStoreError> {
+                self.store.delete(key).await
+            }
+            fn uri(&self, key: &str) -> String { self.store.uri(key) }
+        }
+        let (_server, uri) = spawn_matrixobject_object_server();
+        let (store, base) = networked_replicator(&uri);
+        for shard in 1..=13 {
+            let dir = tempfile::tempdir().unwrap();
+            let source = test_engine(dir.path(), "sender");
+            source.load_shard(shard);
+            let blocks = source.block_store();
+            let image = {
+                let _placement = crate::engine::value_once_in_test(false);
+                let count = if shard == 4 { 17 } else if shard >= 5 { 3 } else { 1 };
+                for i in 0..count {
+                    if i != 0 {
+                        blocks.roll_slab_for_shard(shard).unwrap();
+                    }
+                    assert!(source.execute_durable(ExecuteRequest {
+                        shard_id: shard, command: Command::StringSet {
+                            key: format!("sentinel-{i}"), value: vec![7; 512],
+                        },
+                    }).status.ok);
+                }
+                source.export_portable_checkpoint_index(shard).unwrap()
+            };
+            SharedStoreReplicator::<MatrixObjectHttpStore>::prepare_checkpoint_slabs(shard, &image, &blocks).unwrap();
+            assert!(!image.index_bytes.is_empty());
+            let slabs = image.block_slab_ids.len() as u64;
+            assert!(slabs > 0);
+            if shard == 4 { assert!(slabs >= 17); }
+            let switch_at = match shard { 1 => 1, 2 => 1 + slabs, 4 => 2, _ => 0 };
+            let upload = Arc::new(Upload {
+                store: store.clone(), address: image.index_bytes.as_ptr() as usize,
+                lease: base.lease_key(shard), switch_at, fault: shard, uploads: AtomicU64::new(0),
+                pair: shard >= 5, fail: shard == 6, completed: AtomicU64::new(0),
+            });
+            let owner = SharedStoreReplicator::new(TEST_CLUSTER_ID, upload.clone());
+            let owner = if shard >= 5 {
+                assert!(slabs >= 3);
+                owner.bind_networked_shard(shard, 1, 1, false).await.unwrap()
+            } else {
+                base.acquire_shard_lease(shard, 1, "sender").await.unwrap();
+                owner.with_fence(1, "sender")
+            };
+            if shard == 7 {
+                // Retire locally after both the Index and every slab landed,
+                // while the remote lease still belongs to this writer.
+                let result = owner.publish_captured_checkpoint_while(shard, 1, image, &blocks,
+                    || upload.completed.load(Ordering::SeqCst) < slabs + 1).await;
+                assert!(matches!(result, Err(SharedStoreReplicationError::StoreConditionFailed { .. })));
+                assert_eq!(upload.completed.load(Ordering::SeqCst), slabs + 1);
+                assert_eq!(upload.uploads.load(Ordering::SeqCst), slabs + 1);
+                owner.enforce_fence(shard).await.unwrap();
+                assert!(base.list_checkpoints(shard).await.unwrap().is_empty());
+                continue;
+            }
+            let result = owner.publish_captured_checkpoint(shard, 1, image, &blocks).await;
+            if shard == 8 || shard == 9 {
+                assert!(matches!(result, Err(SharedStoreReplicationError::StoreConditionFailed { .. })));
+                let keys = store.list(&base.checkpoints_prefix(shard)).await.unwrap();
+                let prior = keys.iter().find(|key| if shard == 8 {
+                    key.ends_with("/index/shard.index.json")
+                } else {
+                    is_checkpoint_manifest_key(key)
+                }).unwrap();
+                assert_eq!(store.get(prior).await.unwrap(), Bytes::from_static(b"prior generation"));
+                assert_eq!(upload.uploads.load(Ordering::SeqCst), if shard == 8 { 1 } else { slabs + 2 });
+                if shard == 8 { assert_eq!(keys.len(), 1); }
+            } else if shard >= 11 {
+                assert!(matches!(result, Err(SharedStoreReplicationError::StoreConditionFailed { .. })));
+                let attempted = if shard == 13 { 1 + slabs.min(4) } else { 3 };
+                assert_eq!(upload.uploads.load(Ordering::SeqCst), attempted);
+                assert_eq!(upload.completed.load(Ordering::SeqCst), attempted - 1);
+                let keys = store.list(&base.checkpoints_prefix(shard)).await.unwrap();
+                assert_eq!(keys.len() as u64, attempted);
+                assert!(!keys.iter().any(|key| is_checkpoint_manifest_key(key)));
+                let mut preserved = 0;
+                for key in keys.iter().filter(|key| key.contains("/block_segments/")) {
+                    if store.get(key).await.unwrap() == Bytes::from_static(b"prior generation") {
+                        preserved += 1;
+                    }
+                }
+                assert_eq!(preserved, 1);
+            } else if shard == 10 {
+                assert!(matches!(result, Err(SharedStoreReplicationError::ObjectStore(
+                    ObjectStoreError::OutcomeUnknown { .. }
+                ))));
+                assert_eq!(upload.uploads.load(Ordering::SeqCst), slabs + 2);
+                assert_eq!(base.list_checkpoints(shard).await.unwrap().len(), 1);
+            } else if shard == 6 {
+                assert!(result.is_err());
+                assert_eq!(upload.uploads.load(Ordering::SeqCst), 3);
+                assert_eq!(upload.completed.load(Ordering::SeqCst), 2);
+                assert!(base.list_checkpoints(shard).await.unwrap().is_empty());
+            } else if switch_at != 0 {
+                assert!(matches!(result, Err(SharedStoreReplicationError::StoreConditionFailed { .. })));
+                assert_eq!(upload.uploads.load(Ordering::Relaxed), if shard == 4 { 17 } else { switch_at });
+                assert!(base.list_checkpoints(shard).await.unwrap().is_empty());
+            } else {
+                let manifest = result.unwrap();
+                let bytes = store.get(&manifest.index_key).await.unwrap();
+                assert_eq!(manifest.index_byte_size, bytes.len() as u64);
+                assert_eq!(manifest.index_sha256, sha256_hex(&bytes));
+                assert_eq!(upload.uploads.load(Ordering::Relaxed), slabs + 2);
+                assert_eq!(base.list_checkpoints(shard).await.unwrap(), vec![manifest]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn matrixobject_takeover_after_capture_blocks_manifest_and_collection() {
+        let (_server, uri) = spawn_matrixobject_object_server();
+        let (store, replica) = networked_replicator(&uri);
+        let a = replica.clone().with_fence(1, "A")
+            .with_cursor_abandon_policy(SharedStoreCursorAbandonPolicy {
+                max_cursor_age_ms: 1, max_cursor_lag_entries: 0,
+            });
+        a.acquire_shard_lease(7, 1, "A").await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let engine = test_engine(dir.path(), "sender");
+        engine.load_shard(7);
+        let command = Command::StringSet { key: "sentinel".into(), value: vec![8; 512] };
+        assert!(engine.execute(ExecuteRequest { shard_id: 7, command: command.clone() }).status.ok);
+        a.publish_wal_entry(SharedStoreWalEntry {
+            shard_id: 7, wal_index: 1, command: Some(command),
+            staged_blocks: Vec::new(), outcomes: Vec::new(),
+        }).await.unwrap();
+        let blocks = engine.block_store();
+        let first = a.publish_checkpoint(7, 1, &engine, &blocks).await.unwrap();
+        let cursor = SharedStoreReplayCursor { shard_id: 7, last_wal_index: 0, last_replay_time_ms: 1 };
+        a.save_replay_cursor(&cursor).await.unwrap();
+        let wal = store.get(&a.wal_key(7, 1)).await.unwrap();
+        let before = store.list(&a.checkpoints_prefix(7)).await.unwrap();
+        a.enforce_fence(7).await.unwrap();
+        let other = replica.clone().with_fence(1, "other");
+        assert!(matches!(other.acquire_shard_lease(7, 3, "other").await,
+            Err(SharedStoreReplicationError::StoreConditionFailed { .. })));
+        assert!(matches!(other.acquire_shard_lease(8, 1, "A").await,
+            Err(SharedStoreReplicationError::StoreConditionFailed { .. })));
+        assert!(matches!(store.get(&other.lease_key(8)).await, Err(ObjectStoreError::NotFound(_))));
+        other.validate_shard_lease(7, 1).await.unwrap();
+        let advanced = SharedStoreReplayCursor { shard_id: 7, last_wal_index: 1, last_replay_time_ms: 2 };
+        assert!(matches!(other.save_replay_cursor(&advanced).await,
+            Err(SharedStoreReplicationError::StoreConditionFailed { .. })));
+        assert!(matches!(other.publish_wal_entry(SharedStoreWalEntry {
+            shard_id: 7, wal_index: 2, command: Some(Command::StringSet {
+                key: "rejected".into(), value: vec![1],
+            }), staged_blocks: Vec::new(), outcomes: Vec::new(),
+        }).await, Err(SharedStoreReplicationError::StoreConditionFailed { .. })));
+        assert!(matches!(store.get(&a.wal_key(7, 2)).await, Err(ObjectStoreError::NotFound(_))));
+        assert!(other.gc_wal_before(7, 2).await.is_err());
+        assert!(other.delete_checkpoint(&first, None).await.is_err());
+        assert!(other.publish_checkpoint(7, 1, &engine, &blocks).await.is_err());
+        assert!(matches!(other.publish_index(7, &engine).await,
+            Err(SharedStoreReplicationError::StoreConditionFailed { .. })));
+        assert!(matches!(other.publish_block_slabs(7, &blocks).await,
+            Err(SharedStoreReplicationError::StoreConditionFailed { .. })));
+        let mut observed = store.list(&a.checkpoints_prefix(7)).await.unwrap();
+        let mut expected = before.clone();
+        observed.sort();
+        expected.sort();
+        assert_eq!(observed, expected);
+        assert_eq!(a.try_load_replay_cursor(7).await.unwrap(), Some(cursor.clone()));
+        assert_eq!(store.get(&a.wal_key(7, 1)).await.unwrap(), wal);
+        let image = engine.export_portable_checkpoint_index(7).unwrap();
+        SharedStoreReplicator::<MatrixObjectHttpStore>::prepare_checkpoint_slabs(7, &image, &blocks).unwrap();
+        let b = replica.with_fence(2, "B");
+        b.acquire_shard_lease(7, 2, "B").await.unwrap();
+        assert!(matches!(a.save_replay_cursor(&advanced).await,
+            Err(SharedStoreReplicationError::StoreConditionFailed { .. })));
+        assert!(matches!(a.publish_captured_checkpoint(7, 1, image, &blocks).await,
+            Err(SharedStoreReplicationError::StoreConditionFailed { .. })));
+        let after = store.list(&a.checkpoints_prefix(7)).await.unwrap();
+        let mut after = after;
+        after.sort();
+        assert_eq!(after, expected, "superseded before the first upload");
+        assert_eq!(b.list_checkpoints(7).await.unwrap(), vec![first.clone()]);
+        assert!(matches!(a.collect_to_checkpoint(7, 1).await,
+            Err(SharedStoreReplicationError::StoreConditionFailed { .. })));
+        assert!(a.gc_wal_before(7, 2).await.is_err());
+        assert!(a.delete_checkpoint(&first, None).await.is_err());
+        assert_eq!(store.get(&a.wal_key(7, 1)).await.unwrap(), wal);
+        assert_eq!(b.try_load_replay_cursor(7).await.unwrap(), Some(cursor));
+        assert_eq!(b.list_checkpoints(7).await.unwrap(), vec![first]);
+        b.publish_checkpoint(7, 1, &engine, &blocks).await.unwrap();
+        assert_eq!(b.list_checkpoints(7).await.unwrap().len(), 2);
+        b.save_replay_cursor(&advanced).await.unwrap();
+        assert_eq!(b.try_load_replay_cursor(7).await.unwrap(), Some(advanced));
+    }
     #[derive(Debug)]
     struct FlakyObjectStore {
         inner: FileObjectStore,
@@ -14976,7 +19690,7 @@ mod tests {
         let replicator = SharedStoreReplicator::new(TEST_CLUSTER_ID, ordinary.clone())
             .with_publish_retry(ATTEMPTS, Duration::from_secs(60));
         assert!(replicator
-            .append_resolved("k", Bytes::from_static(b"x"), 0)
+            .append_resolved(1, "k", Bytes::from_static(b"x"), 0)
             .await
             .is_err());
         assert_eq!(ordinary.calls.load(Ordering::SeqCst), ATTEMPTS as u64);
@@ -14991,7 +19705,7 @@ mod tests {
         let replicator = SharedStoreReplicator::new(TEST_CLUSTER_ID, unknown.clone())
             .with_publish_retry(ATTEMPTS, Duration::from_secs(60));
         let error = replicator
-            .append_resolved("k", Bytes::from_static(b"x"), 0)
+            .append_resolved(1, "k", Bytes::from_static(b"x"), 0)
             .await
             .unwrap_err();
         assert!(
@@ -17999,8 +22713,9 @@ fn no_json_encode_arm_is_left_in_the_wal_command_encoders() {
         "fn encode_wal_proto_frame(",
         "fn encode_wal_proto_frame_with_metadata(",
         "fn encode_wal_batch_container(",
+        "fn encode_wal_batch_container_with_metadata(",
     ];
-    assert_eq!(encoders.len(), 5);
+    assert_eq!(encoders.len(), 6);
     for declaration in encoders {
         let code = body(source, declaration);
         assert!(

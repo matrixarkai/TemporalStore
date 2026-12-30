@@ -2047,8 +2047,31 @@ enum GcCaptureCut {
     BucketFrontier { wal: u64, index: u64 },
 }
 
+/// Proof of a purge sync, consumed by the same round's WAL trim.
+pub(crate) struct PageIndexCommit {
+    path: PathBuf,
+    metadata: StorageMetadata,
+    stream: std::sync::Weak<Mutex<IndexLogInner>>,
+    recovery: Arc<()>,
+    active: Arc<()>,
+    sequence: u64,
+}
+
+impl PageIndexCommit {
+    fn matches(&self, stream: &Arc<Mutex<IndexLogInner>>, inner: &IndexLogInner) -> bool {
+        self.stream.ptr_eq(&Arc::downgrade(stream))
+            && Arc::ptr_eq(&self.recovery, &inner.recovery_epoch)
+            && Arc::ptr_eq(&self.active, &inner.active_piece_epoch)
+            && inner.last_sequence_by_shard.get(&inner.shard_id) == Some(&self.sequence)
+            && inner.recovery_mutations.load(std::sync::atomic::Ordering::Acquire) == 0
+            && inner.failed_append.is_none() && !inner.flushing
+            && inner.queued.is_empty() && inner.stuck.is_empty()
+    }
+}
+
 #[derive(Debug)]
 struct IndexLogRoot {
+    owner: storage::MaintenanceOwner,
     path: PathBuf,
     created: AtomicBool,
     create_lock: Mutex<()>,
@@ -2444,10 +2467,11 @@ impl IndexLogInner {
     /// The caller passes one past a record it has seen, never a floor it has not reached, so the
     /// mark can never cover a record not yet appended.
     fn truncate_before(&mut self, shard_id: ShardId, mark: u64) -> Result<bool, IndexLogError> {
+        self.shared_root.owner.check(&self.root)?;
         if mark <= self.truncated_before(shard_id) {
             return Ok(false);
         }
-        write_truncation_mark(&self.root, shard_id, mark)?;
+        write_truncation_mark(&self.shared_root.owner, &self.root, shard_id, mark)?;
         self.truncated_before_by_shard.insert(shard_id, mark);
         #[cfg(test)]
         probe::TRUNCATION_MARK_MOVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2639,7 +2663,7 @@ impl IndexLogInner {
         &mut self, path: &Path, length: u64, span: Option<IndexSegmentSpan>, roll_before_batch: bool,
     ) -> Result<Option<IndexSegmentSpan>, IndexLogError> {
         self.check_append_fence()?;
-        let result = roll_index_log_segment_at(&self.root, self.shard_id, path, length, span, roll_before_batch);
+        let result = roll_index_log_segment_at(&self.shared_root.owner, &self.root, self.shard_id, path, length, span, roll_before_batch);
         if let Ok(Some(sealed)) = &result {
             self.note_validation_seal(path, length, *sealed);
         }
@@ -2696,7 +2720,7 @@ impl IndexLogInner {
         &mut self, path: &Path, base_len: u64, bytes: &[u8], sync_inline: bool,
     ) -> Result<StorageFile, IndexLogError> {
         self.check_append_fence()?;
-        let mut file = storage::open_append(path)?;
+        let mut file = self.shared_root.owner.open_append(path)?;
         let written = (|| -> std::io::Result<()> {
             #[cfg(test)]
             if let Some(cut) = FAIL_PARTIAL_FRAME_WRITE.with(|cell| cell.take()) {
@@ -2899,15 +2923,62 @@ impl LocalIndexLogStore {
     /// sync, so a record written but not synced can still be lost with the machine. A purge takes
     /// this before it destroys anything, so no queued re-point is lost behind a slab it unlinks.
     pub(crate) fn commit_queued(&self, shard_id: ShardId) -> Result<(), IndexLogError> {
+        self.commit_index_inner(shard_id, None).map(|_| ())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retry_frames_for_test(&self, shard_id: ShardId) -> usize {
+        self.stream(shard_id).lock().expect("index log lock poisoned")
+            .stuck.iter().map(|batch| batch.frames.len()).sum()
+    }
+
+    /// Return true if an earlier sync satisfied this call. Take the proof
+    /// before any fallible work so an error never leaves it reusable.
+    pub(crate) fn commit_page_index(
+        &self, shard_id: ShardId, proof: &mut Option<PageIndexCommit>,
+    ) -> Result<bool, IndexLogError> {
+        self.commit_index_inner(shard_id, Some(proof))
+    }
+
+    fn commit_index_inner(
+        &self, shard_id: ShardId, mut proof: Option<&mut Option<PageIndexCommit>>,
+    ) -> Result<bool, IndexLogError> {
+        let prior = proof.as_deref_mut().and_then(Option::take);
+        self.root.owner.check(&self.root.path)?;
         let stream = self.stream(shard_id);
         let mut inner = stream.lock().expect("index log lock poisoned");
+        if let Some(mark) = prior.filter(|mark| mark.matches(&stream, &inner)) {
+            let current = storage::metadata(&mark.path)?;
+            self.root.owner.check(&self.root.path)?;
+            if !storage::same_piece(&current, &mark.metadata)
+                || current.len() != mark.metadata.len()
+                || current.modified()? != mark.metadata.modified()?
+            {
+                return Err(IndexLogError::Io(std::io::ErrorKind::WouldBlock.into()));
+            }
+            return Ok(true);
+        }
         inner = flush_queued_ok(&stream, inner)?;
         let (active, _) = active_index_log(&inner.root, shard_id);
         if storage::exists(&active) {
-            storage::open_append(&active)?.sync_data().map_err(IndexLogError::Io)?;
+            let file = self.root.owner.open_append(&active)?;
+            file.sync_data().map_err(IndexLogError::Io)?;
             inner.active_durability(&active).sync_directory().map_err(IndexLogError::Io)?;
+            if let (Some(proof), Some(&sequence)) = (proof, inner.last_sequence_by_shard.get(&shard_id)) {
+                let mark = PageIndexCommit {
+                    metadata: file.metadata()?,
+                    path: active.to_path_buf(),
+                    stream: Arc::downgrade(&stream),
+                    recovery: Arc::clone(&inner.recovery_epoch),
+                    active: Arc::clone(&inner.active_piece_epoch),
+                    sequence,
+                };
+                if mark.matches(&stream, &inner) {
+                    *proof = Some(mark);
+                }
+            }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// [`Self::log_len_bytes`] WITHOUT finishing the queue first: the bytes already written, not
@@ -2980,6 +3051,10 @@ fn log_len_bytes_locked(inner: &mut IndexLogInner, shard_id: ShardId) -> u64 {
 }
 
 impl LocalIndexLogStore {
+    pub(crate) fn maintenance_root(&self) -> &std::path::Path {
+        &self.root.path
+    }
+
     /// Undumped index-log length for a shard: the on-disk byte growth since the last catalog
     /// dump (`mark_catalog_dumped`). This is the native analog of this design
     /// the undumped WAL length, and is the signal compared against `index_dump_wal_gap_bytes`
@@ -3053,12 +3128,14 @@ impl LocalIndexLogStore {
     }
 
     fn with_root(path: PathBuf, scratch: Option<Arc<crate::scratch::ScratchDirGuard>>) -> Self {
+        let owner = storage::MaintenanceOwner::capture(&path);
         let created = storage::create_dir_all(&path).is_ok();
         let streams = Arc::new(IndexStreams::default());
         Self {
             background_flush: Arc::new(background_flush::BackgroundFlush::new(Arc::clone(&streams))),
             streams,
             root: Arc::new(IndexLogRoot {
+                owner,
                 path, created: AtomicBool::new(created), create_lock: Mutex::new(()),
                 _scratch: scratch,
                 pending_records: AtomicUsize::new(0),
@@ -3336,6 +3413,7 @@ impl LocalIndexLogStore {
     /// non-durable records, not synced on its own). The storage manager's prepare step calls this
     /// about once a second. No meta field changes.
     pub fn refresh_meta(&self, shard_id: ShardId) -> Result<u64, IndexLogError> {
+        self.root.owner.check(&self.root.path)?;
         let (_, sequence) = self.on_meta_update_with(shard_id, false, |_| {})?;
         Ok(sequence)
     }
@@ -3788,7 +3866,7 @@ impl LocalIndexLogStore {
         let mut flight = FlushFlag { stream: &stream, armed: true };
         let durability = inner.active_durability(&target.active);
         drop(inner);
-        let written = write_batch_io(&target.active, target.base_len, &bytes, Some(&durability));
+        let written = write_batch_io(&target, &bytes, Some(&durability));
         let mut inner = stream.lock().expect("index log lock poisoned");
         let authority = written.as_ref().ok().and_then(|file| CatalogIndexGc::recorded_frontier(
             &self.streams, shard_id, file, &target.active, &inner.active_piece_epoch,
@@ -4479,6 +4557,7 @@ impl LocalIndexLogStore {
         shard_id: ShardId,
         mut take: impl FnMut(&IndexDeltaRecord),
     ) -> Result<Option<MetaItem>, IndexLogError> {
+        self.root.owner.check(&self.root.path)?;
         let mut latest = None;
         let mut latest_meta = None;
         let mut publication = None;
@@ -4493,6 +4572,7 @@ impl LocalIndexLogStore {
             }
         }, Some(&mut publication))?;
         if let Some(publication) = publication { publication.publish(latest_meta); }
+        self.root.owner.check(&self.root.path)?;
         Ok(latest)
     }
 
@@ -6433,7 +6513,7 @@ fn flush_queued<'a>(
                     let _ = arrived.send(());
                     let _ = resume.recv_timeout(std::time::Duration::from_secs(10));
                 }
-                let written = write_batch_io(&target.active, target.base_len, &bytes, None);
+                let written = write_batch_io(&target, &bytes, None);
                 inner = match held {
                     Some(inner) => inner,
                     None => stream.lock().expect("index log lock poisoned"),
@@ -6463,6 +6543,7 @@ fn flush_queued_ok<'a>(
 
 /// Where a batch goes: the active piece, resolved (and rolled if it was full) under the stream lock.
 struct BatchTarget {
+    owner: storage::MaintenanceOwner,
     active: PathBuf,
     base_len: u64,
 }
@@ -6483,6 +6564,7 @@ fn prepare_batch_locked(inner: &mut IndexLogInner, shard_id: ShardId) -> Result<
 fn prepare_batch_locked_with_roll(
     inner: &mut IndexLogInner, shard_id: ShardId, roll_before_batch: bool,
 ) -> Result<BatchTarget, IndexLogError> {
+    inner.shared_root.owner.check(&inner.root)?;
     #[cfg(test)]
     if FAIL_NEXT_FRAME_WRITE.with(|cell| cell.replace(false)) {
         return Err(IndexLogError::Io(std::io::Error::other(
@@ -6503,7 +6585,7 @@ fn prepare_batch_locked_with_roll(
         active = active_index_log(&inner.root, shard_id).0;
     }
     let base_len = if rolled { 0 } else { active_len };
-    Ok(BatchTarget { active, base_len })
+    Ok(BatchTarget { owner: inner.shared_root.owner.clone(), active, base_len })
 }
 
 /// The file write of a batch. Touches no stream state, so it runs with or without the stream lock.
@@ -6511,9 +6593,11 @@ fn prepare_batch_locked_with_roll(
 /// A failed write cuts the piece back to where it started before returning, so the retry writes the
 /// same bytes over the same place and never leaves a torn record in front of a whole one.
 fn write_batch_io(
-    path: &Path, base_len: u64, bytes: &[u8], durability: Option<&IndexFileDurability>,
+    target: &BatchTarget, bytes: &[u8], durability: Option<&IndexFileDurability>,
 ) -> Result<StorageFile, BatchWriteFailure> {
-    let mut file = storage::open_append(path)
+    let path = target.active.as_path();
+    let base_len = target.base_len;
+    let mut file = target.owner.open_append(path)
         .map_err(|error| BatchWriteFailure { error: error.into(), unresolved: None })?;
     let written = (|| -> std::io::Result<()> {
         #[cfg(test)]
@@ -6605,7 +6689,7 @@ fn write_frames_locked(
     frames: &[FrameMeta],
 ) -> Result<(), IndexLogError> {
     let target = prepare_batch_locked(inner, shard_id)?;
-    let written = write_batch_io(&target.active, target.base_len, bytes, None);
+    let written = write_batch_io(&target, bytes, None);
     finish_batch_locked(inner, shard_id, &target, bytes, frames, written)
 }
 
@@ -6643,7 +6727,7 @@ fn write_bucket_dump_batch(
         let _ = arrived.send(());
         resume.recv_timeout(std::time::Duration::from_secs(10)).expect("bucket batch was not released");
     }
-    let written = write_batch_io(&target.active, target.base_len, bytes, durable.then_some(durability.as_ref()));
+    let written = write_batch_io(&target, bytes, durable.then_some(durability.as_ref()));
     let mut inner = match held { Some(inner) => inner, None => stream.lock().expect("index log lock poisoned") };
     finish_batch_locked(&mut inner, shard_id, target, bytes, frames, written)
 }
@@ -7226,7 +7310,11 @@ pub(crate) fn delta_record_is_reflected_by(record: &IndexDeltaRecord, base_ancho
 /// `None` when the piece holds no record at all, which is nothing to seal.
 fn index_log_segment_span_of(path: &Path) -> Result<Option<IndexSegmentSpan>, IndexLogError> {
     let mut tally = IndexLogReadTally::start();
-    let mut reader = BufReader::new(open_index_log_read(path, &mut tally)?);
+    index_log_segment_span_from(open_index_log_read(path, &mut tally)?)
+}
+
+fn index_log_segment_span_from(file: CountedIndexLogFile<'_>) -> Result<Option<IndexSegmentSpan>, IndexLogError> {
+    let mut reader = BufReader::new(file);
     let mut first = None;
     let mut last = 0_u64;
     let mut max_applied_wal = 0_u64;
@@ -7276,7 +7364,7 @@ fn index_log_segment_span_of(path: &Path) -> Result<Option<IndexSegmentSpan>, In
 /// piece rather than growing the one just sealed.
 fn roll_index_log_segment_if_due(root: &Path, shard_id: ShardId) -> Result<bool, IndexLogError> {
     let (path, length) = active_index_log(root, shard_id);
-    roll_index_log_segment_at(root, shard_id, &path, length, None, false).map(|sealed| sealed.is_some())
+    roll_index_log_segment_at(&storage::MaintenanceOwner::capture(root), root, shard_id, &path, length, None, false).map(|sealed| sealed.is_some())
 }
 
 /// The roll, given a piece the caller has ALREADY resolved and measured.
@@ -7287,6 +7375,7 @@ fn roll_index_log_segment_if_due(root: &Path, shard_id: ShardId) -> Result<bool,
 /// for both the roll decision and the open. The span is cached only while the measured length
 /// and path still match.
 fn roll_index_log_segment_at(
+    owner: &storage::MaintenanceOwner,
     root: &Path,
     shard_id: ShardId,
     path: &Path,
@@ -7301,15 +7390,33 @@ fn roll_index_log_segment_at(
     if length < threshold && !roll_before_batch {
         return Ok(None);
     }
-    let span = match cached_span {
-        Some(span) => Some(span),
-        None => index_log_segment_span_of(path)?,
+    let source = owner.served_roll_source(path)?;
+    if let Some(file) = &source {
+        if file.metadata()?.len() != length {
+            return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into());
+        }
+    }
+    let span = match (cached_span, &source) {
+        (Some(span), _) => Some(span),
+        (None, Some(file)) => {
+            let mut tally = IndexLogReadTally::start();
+            index_log_segment_span_from(CountedIndexLogFile { file: file.try_clone()?, tally: &mut tally })?
+        }
+        (None, None) => index_log_segment_span_of(path)?,
     };
     let Some(span) = span else {
         return Ok(None);
     };
 
-    seal_index_log_segment_at(root, shard_id, path, span)?;
+    if let Some(file) = source {
+        let sealed = sealed_index_log_path(root, shard_id, span);
+        if !file.seal_served_index_source(path, &sealed)? {
+            return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into());
+        }
+        sync_parent_dir(&sealed)?;
+    } else {
+        seal_index_log_segment_at(root, shard_id, path, span)?;
+    }
     Ok(Some(span))
 }
 
@@ -8976,6 +9083,127 @@ mod tests {
             .append_delta(7, vec![block_item(1, "later", false)], Vec::new(), Some(6), None, false, true)
             .unwrap();
         assert_eq!(next, meta_sequence + 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn matrixobject_cold_index_inventory_refuses_a_takeover_before_ledger_publication() {
+        use crate::served_storage as served;
+        struct Reset(std::path::PathBuf);
+        impl Drop for Reset {
+            fn drop(&mut self) { served::stop_serving_root(&self.0); }
+        }
+        for populated in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let backend = served::tests::matrixobject();
+            served::serve_root_from_object_store_batched(root, backend.clone(), "cold-owner/").unwrap();
+            let _reset = Reset(root.to_owned());
+            let log = LocalIndexLogStore::new(root);
+            let stream = log.stream(7);
+            let piece = sealed_index_log_path(root, 7, storage::IndexSegmentSpan {
+                start: 1, end: 3, max_applied_wal: 2,
+            });
+            if populated {
+                use std::io::Write as _;
+                let mut writer = served::create(&piece).unwrap();
+                writer.write_all(b"cold").unwrap();
+                let mut inner = stream.lock().unwrap();
+                inner.sealed_catalog_inventory_verified = false;
+                assert!(inner.verify_catalog_inventory().is_err());
+                assert!(!inner.sealed_catalog_inventory_verified);
+                drop(inner);
+                writer.sync_all().unwrap();
+            }
+            let path = root.to_owned();
+            served::tests::after_directory_capture(move || {
+                served::serve_root_from_object_store_batched(&path, backend, "cold-owner/").unwrap();
+            });
+            {
+                let mut inner = stream.lock().unwrap();
+                inner.sealed_catalog_inventory_verified = false;
+                inner.sealed_ledger_by_shard.remove(&7);
+                inner.verified_sealed_bytes = 99;
+                assert!(inner.verify_catalog_inventory().is_err());
+                assert!(!inner.sealed_catalog_inventory_verified);
+                assert!(!inner.sealed_ledger_by_shard.contains_key(&7));
+                assert_eq!(inner.verified_sealed_bytes, 99);
+            }
+            let next = LocalIndexLogStore::new(root);
+            let next_stream = next.stream(7);
+            let mut inner = next_stream.lock().unwrap();
+            inner.sealed_catalog_inventory_verified = false;
+            inner.verify_catalog_inventory().unwrap();
+            assert!(inner.sealed_catalog_inventory_verified);
+            assert_eq!(inner.verified_sealed_bytes, if populated { 4 } else { 0 });
+            if populated { assert_eq!(served::read(&piece).unwrap(), b"cold"); }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn matrixobject_prefix_gc_keeps_the_piece_and_mark_on_remount() {
+        use crate::served_storage as served;
+        struct Reset(std::path::PathBuf);
+        impl Drop for Reset {
+            fn drop(&mut self) { served::stop_serving_root(&self.0); }
+        }
+        for remount in [false, true] {
+            let _rolling = roll_at(1);
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let backend = served::tests::matrixobject();
+            let mount = || served::serve_root_from_object_store_batched(
+                root, backend.clone(), "prefix-adopt/",
+            ).unwrap();
+            mount();
+            let _reset = Reset(root.to_owned());
+            let log = LocalIndexLogStore::new(root);
+            let prior = log.append_delta(
+                7, vec![block_item(1, "before", false)], vec![], Some(1), None, false, true,
+            ).unwrap();
+            let (_, proof) = log.append_catalog_for_gc(7, restore_catalog(1), prior).unwrap();
+            let proof = proof.unwrap();
+            let PreparedCatalogPrefix::Scan(round) = log.prepare_catalog_prefix_gc(&proof, 1).unwrap()
+            else { panic!("sealed prefix was not offered") };
+            assert_eq!(round.frames_read, 1);
+            let sealed = storage::index_candidates(root, 7).unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| sealed_index_log_span(path, 7).is_some_and(|span| span.start == prior))
+                .expect("sealed source");
+            let bytes = served::read(&sealed).unwrap();
+            let marker = storage::truncation_mark_path(root, 7);
+            assert!(!served::exists(&marker));
+            if remount { mount(); }
+            let swaps = || served::served_storage_root_counters(root).unwrap().directory_swaps;
+            let before = swaps();
+            let result = log.adopt_catalog_prefix_gc(&proof, round);
+            if remount {
+                assert!(result.is_err());
+                assert!(log.prepare_catalog_prefix_gc(&proof, 1).is_err());
+                assert_eq!(served::read(&sealed).unwrap(), bytes);
+                assert!(!served::exists(&marker));
+                assert_eq!(swaps(), before);
+            } else {
+                assert!(matches!(result.unwrap(), CatalogPrefixStep::Removed(_)));
+                assert_eq!(swaps() - before, 2);
+                assert!(!served::exists(&sealed));
+                assert_eq!(storage::read_truncation_mark(root, 7), prior + 1);
+            }
+            drop(proof);
+            drop(log);
+            mount();
+            let reopened = LocalIndexLogStore::new(root);
+            let records = reopened.read_delta_records(7, 0).unwrap();
+            assert_eq!(records.len(), if remount { 2 } else { 1 });
+            assert_eq!(records.last().unwrap().sequence, prior + 1);
+            if remount {
+                assert_eq!(records[0].sequence, prior);
+                assert_eq!(served::read(&sealed).unwrap(), bytes);
+            } else {
+                assert_eq!(storage::read_truncation_mark(root, 7), prior + 1);
+            }
+        }
     }
 
     #[cfg(unix)]

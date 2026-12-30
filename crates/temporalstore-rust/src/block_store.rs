@@ -2058,6 +2058,7 @@ pub struct BlockStore {
     owned_directory: Arc<owned_writer::OwnedWriterDirectory>,
     write_accounting: Arc<AppendAccounting>,
     manifest_publisher: Arc<Mutex<catalog_publication::ManifestPublisher>>,
+    manifest_owner: crate::served_storage::MaintenanceOwner,
     slab_operations: Arc<slab_operations::Operations>,
     legacy_writer: Arc<Mutex<()>>,
     /// What a read needs, held OUTSIDE `inner` so a read never takes its mutex.
@@ -2119,6 +2120,13 @@ struct ReadView {
     slab_log: Option<Arc<durable_slab_backend::DurableSlabBackend>>,
 }
 
+pub(crate) struct CheckpointSourceRange {
+    pub(crate) first: u64,
+    pub(crate) last: u64,
+    pub(crate) generation: String,
+    pub(crate) source: Arc<dyn SharedSlabSource>,
+}
+
 #[derive(Debug, Default)]
 struct SharedSlabSources {
     default: Option<Arc<dyn SharedSlabSource>>,
@@ -2151,6 +2159,10 @@ impl Drop for BlockStoreIdentity {
 }
 
 impl BlockStore {
+    pub(crate) fn maintenance_root(&self) -> &std::path::Path {
+        &self.read_view.root
+    }
+
     /// Which store this is, as a value that can be compared and hashed.
     ///
     /// Clones of one store share their inner handle, so they answer the same; two engines --
@@ -2181,8 +2193,40 @@ impl BlockStore {
 }
 
 #[derive(Debug)]
+struct CompactionPinCache {
+    revision: Arc<()>,
+    roots: Arc<BTreeSet<u64>>,
+    // Only the most recent extended set is kept alive here. An unfinished
+    // pass can supply an older set if its membership is still identical.
+    // A retired union stays here until replacement so the catalog writer
+    // never pays for destroying a large tree under its lock.
+    extra: Option<(Arc<()>, Arc<BTreeSet<u64>>)>,
+    // None denotes the root set itself, without a weak handle that would
+    // prevent an exclusive in-place update between compaction passes.
+    aliases: std::collections::VecDeque<(Arc<()>, Option<std::sync::Weak<BTreeSet<u64>>>)>,
+}
+
+impl CompactionPinCache {
+    const ALIAS_LIMIT: usize = 64;
+
+    fn lookup(&self, membership: &Arc<()>) -> Option<Arc<BTreeSet<u64>>> {
+        self.aliases.iter().rev().find_map(|(token, ids)| {
+            if !Arc::ptr_eq(token, membership) {
+                return None;
+            }
+            match ids {
+                None => Some(Arc::clone(&self.roots)),
+                Some(extended) => extended.upgrade(),
+            }
+        })
+    }
+}
+
+#[derive(Debug)]
 struct BlockStoreInner {
     namespace: durable_namespace::Catalog,
+    pin_revision: Arc<()>,
+    pin_snapshot: Option<CompactionPinCache>,
     namespace_garbage: BTreeSet<(u64, String)>,
     _identity: BlockStoreIdentity,
     manifest_requested: u64,
@@ -2582,6 +2626,7 @@ impl BlockStore {
     }
 
     fn open_with_log(root: PathBuf, options: BlockStoreOptions, physical_index: slab_index::PhysicalIndex) -> Self {
+        let manifest_owner = crate::served_storage::MaintenanceOwner::capture(&root);
         let root_created = std::fs::create_dir_all(&root).is_ok();
         let stored_export_admission = if stored_export_namespace::needs_census(&root) {
             read_retention::StoredExportAdmission::AwaitingCensus
@@ -2836,6 +2881,7 @@ impl BlockStore {
             owned_directory: owned_directory.clone(),
             write_accounting: write_accounting.clone(),
             manifest_publisher: Arc::default(),
+            manifest_owner,
             slab_operations: Arc::new(slab_operations),
             legacy_writer: Arc::default(),
             inner: Arc::new(BlockStoreCatalog::new(BlockStoreInner {
@@ -2843,6 +2889,8 @@ impl BlockStore {
                 manifest_requested: 0,
                 manifest_committed: 0,
                 namespace,
+                pin_revision: Arc::default(),
+                pin_snapshot: None,
                 namespace_garbage: BTreeSet::new(),
                 quarantine_epoch: 0,
                 read_pins: BTreeMap::new(),
@@ -2894,6 +2942,7 @@ impl BlockStore {
         drop(previous);
     }
 
+    #[cfg(test)]
     pub(crate) fn attach_checkpoint_slab_source(
         &self,
         first: u64,
@@ -2901,20 +2950,9 @@ impl BlockStore {
         generation: &str,
         source: Arc<dyn SharedSlabSource>,
     ) -> Result<(), BlockStoreError> {
-        let mut sources = self.read_view.sources.write().expect("shared slab source lock poisoned");
-        if sources.ranges.get(&first).is_some_and(|(end, name, _)| *end == last && name == generation) {
-            return Ok(());
-        }
-        if first > last
-            || sources.ranges.range(..=last).next_back().is_some_and(|(_, (end, _, _))| *end >= first)
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                "lazy checkpoint slab allocations overlap",
-            ).into());
-        }
-        sources.ranges.insert(first, (last, generation.to_owned(), source));
-        Ok(())
+        self.install_checkpoint_sources(&[], vec![CheckpointSourceRange {
+            first, last, generation: generation.to_owned(), source,
+        }])
     }
 
     pub fn has_shared_slab_source(&self) -> bool {
@@ -2959,12 +2997,14 @@ impl BlockStore {
     ) -> Result<(), BlockStoreError> {
         let _legacy = self.lock_legacy_writer()?;
         self.catalog().check_owned_recovery()?;
-        slab_restore_bindings::persist_lazy_manifest(&self.read_view.root, generation, bytes)?;
+        slab_restore_bindings::persist_lazy_manifest(&self.manifest_owner, &self.read_view.root, generation, bytes)?;
         Ok(())
     }
 
-    pub(crate) fn saved_lazy_checkpoint_manifests(&self) -> Result<Vec<(String, Vec<u8>)>, BlockStoreError> {
-        Ok(slab_restore_bindings::read_lazy_manifests(&self.read_view.root)?)
+    pub(crate) fn saved_lazy_checkpoint_reads(
+        &self,
+    ) -> Result<impl Iterator<Item = std::io::Result<(String, Vec<u8>)>>, BlockStoreError> {
+        Ok(slab_restore_bindings::lazy_manifest_reads(&self.read_view.root)?)
     }
 
     /// Whether startup needs to reattach a lazy checkpoint source before loading an index.
@@ -3069,10 +3109,40 @@ impl BlockStore {
         &self,
         slabs: &[LazyCheckpointSlab],
     ) -> Result<(), BlockStoreError> {
+        self.install_checkpoint_sources(slabs, Vec::new())
+    }
+
+    pub(crate) fn install_checkpoint_sources(
+        &self,
+        slabs: &[LazyCheckpointSlab],
+        mut incoming: Vec<CheckpointSourceRange>,
+    ) -> Result<(), BlockStoreError> {
+        if !incoming.is_empty() { self.manifest_owner.check(&self.read_view.root)?; }
+        incoming.sort_unstable_by_key(|item| item.first);
         let mut retired = Vec::new();
         let ids = slabs.iter().map(|slab| slab.block_slab_id).collect::<BTreeSet<_>>();
         for &id in &ids { self.check_lazy_callback_reentry(id)?; }
         let _legacy = self.lock_legacy_writer()?;
+        // The legacy writer serializes all range additions. Check the set
+        // before preparing any descriptor, then release the read lock for IO.
+        if !incoming.is_empty() {
+            let live = self.read_view.sources.read().expect("shared slab source lock poisoned");
+            let mut previous = None;
+            for item in &incoming {
+                let same = live.ranges.get(&item.first).is_some_and(|(end, name, _)|
+                    *end == item.last && name == &item.generation);
+                if item.first > item.last || previous.is_some_and(|end| end >= item.first)
+                    || (!same && live.ranges.range(..=item.last).next_back()
+                        .is_some_and(|(_, (end, _, _))| *end >= item.first))
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "lazy checkpoint slab allocations overlap",
+                    ).into());
+                }
+                previous = Some(item.last);
+            }
+        }
         let mut tickets = ids.into_iter().map(|id| self.slab_operation(id)).collect::<Result<Vec<_>, _>>()?;
         self.recover_namespace(&tickets)?;
         let root = self.read_view.root.clone();
@@ -3152,6 +3222,17 @@ impl BlockStore {
         batch.commit(&mut inner, &tickets)?;
         drop(inner);
         batch.cleanup(self, &tickets)?;
+        if !incoming.is_empty() {
+            self.manifest_owner.check(&root)?;
+            // Readers see either the old ranges or the complete batch.
+            // Keep duplicate sources alive until all guards are released.
+            let mut live = self.read_view.sources.write().expect("shared slab source lock poisoned");
+            for item in &mut incoming {
+                live.ranges.entry(item.first).or_insert_with(|| {
+                    (item.last, std::mem::take(&mut item.generation), Arc::clone(&item.source))
+                });
+            }
+        }
         drop(tickets);
         Ok(())
     }
@@ -3375,10 +3456,89 @@ impl BlockStore {
         inner
             .namespace
             .current
-            .keys()
-            .copied()
-            .filter(|id| inner.namespace.binds_root(*id))
+            .iter()
+            .filter_map(|(&id, binding)| {
+                matches!(binding, durable_namespace::Binding::Root { .. }).then_some(id)
+            })
             .collect()
+    }
+
+    // Readers keep the captured root set across catalog changes. Build
+    // trees outside the catalog guard and publish only on a matching revision.
+    pub(crate) fn compaction_pin_snapshot(
+        &self, membership: &Arc<()>, live: impl Iterator<Item = u64>,
+    ) -> Arc<BTreeSet<u64>> {
+        let (revision, cached, previous, cold) = {
+            let inner = self.inner.lock().expect("block store lock poisoned");
+            let revision = Arc::clone(&inner.pin_revision);
+            let current = inner.pin_snapshot.as_ref().filter(|p| Arc::ptr_eq(&p.revision, &revision));
+            if let Some(hit) = current.and_then(|p| p.lookup(membership)) {
+                return hit;
+            }
+            if let Some(cache) = current {
+                let previous = cache.extra.as_ref()
+                    .filter(|(built, _)| Arc::ptr_eq(built, &revision))
+                    .map(|(_, set)| Arc::clone(set));
+                (revision, Some(Arc::clone(&cache.roots)), previous, Vec::new())
+            } else {
+                let roots = inner.namespace.current.iter().filter_map(|(&id, binding)| {
+                    matches!(binding, durable_namespace::Binding::Root { .. }).then_some(id)
+                }).collect::<Vec<_>>();
+                (revision, None, None, roots)
+            }
+        };
+        let roots = cached.unwrap_or_else(|| Arc::new(cold.into_iter().collect()));
+        let mut missing = BTreeSet::new();
+        for id in live {
+            if !roots.contains(&id) {
+                missing.insert(id);
+            }
+        }
+        // The previous union contains these exact roots by revision.
+        // Equal cardinality plus coverage rules out unrelated extra pins.
+        let mut ids = if missing.is_empty() {
+            Arc::clone(&roots)
+        } else if let Some(hit) = previous.filter(|set| {
+            set.len().checked_sub(roots.len()) == Some(missing.len())
+                && missing.iter().all(|id| set.contains(id))
+        }) {
+            hit
+        } else {
+            let mut union = (*roots).clone();
+            union.extend(missing);
+            Arc::new(union)
+        };
+        let mut retired = None;
+        let replaced;
+        {
+            let mut inner = self.inner.lock().expect("block store lock poisoned");
+            if !Arc::ptr_eq(&revision, &inner.pin_revision) {
+                return ids;
+            }
+            if inner.pin_snapshot.as_ref().is_none_or(|p| !Arc::ptr_eq(&p.revision, &revision)) {
+                retired = inner.pin_snapshot.replace(CompactionPinCache {
+                    revision, roots: Arc::clone(&roots), aliases: Default::default(), extra: None,
+                });
+            }
+            let cache = inner.pin_snapshot.as_mut().expect("initialized pin cache");
+            if let Some(hit) = cache.lookup(membership) {
+                return hit;
+            }
+            if Arc::ptr_eq(&ids, &roots) {
+                // Concurrent misses may have built equivalent root trees.
+                ids = Arc::clone(&cache.roots);
+                replaced = None;
+            } else {
+                replaced = cache.extra.replace((Arc::clone(&cache.revision), Arc::clone(&ids)));
+            }
+            if cache.aliases.len() == CompactionPinCache::ALIAS_LIMIT {
+                cache.aliases.pop_front();
+            }
+            let extended = (!Arc::ptr_eq(&ids, &cache.roots)).then(|| Arc::downgrade(&ids));
+            cache.aliases.push_back((Arc::clone(membership), extended));
+        }
+        drop((retired, replaced));
+        ids
     }
 
     pub fn slab_usage(&self) -> Vec<BlockStoreSlabUsage> {
@@ -4371,9 +4531,10 @@ impl catalog_publication::CatalogGuard<'_> {
         self.owned_highest_id = end;
         let root = self.root.clone();
         let cursor = self.block_slab_id;
+        let owner = self.store().manifest_owner.clone();
         self.unlocked(|| {
-            crate::served_storage::create_dir_all(&root)?;
-            Ok(slab_restore_bindings::persist_restore_watermark(&root, end, cursor)?)
+            owner.create_restore_root(&root)?;
+            Ok(slab_restore_bindings::persist_restore_watermark(&owner, &root, end, cursor)?)
         })?;
         Ok(highest + 1..=end)
     }

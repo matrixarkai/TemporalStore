@@ -161,6 +161,16 @@ impl TemporalEngine {
                 ..StorageManagerCycleReport::default()
             };
         }
+        let roots = self.maintenance_roots();
+        let fenced = || roots.lost_owner() || roots.layout_fenced();
+        if fenced() {
+            return StorageManagerCycleReport {
+                shard_id: request.shard_id,
+                dry_run: request.dry_run,
+                errors: vec!["maintenance_root_fenced".into()],
+                ..Default::default()
+            };
+        }
         let native_stage_order = [
             "prepare",
             "reclaim_wal",
@@ -396,6 +406,29 @@ impl TemporalEngine {
         let mut stages = Vec::new();
         let mut stage_boundary_order = Vec::with_capacity(native_stage_order.len());
         let mut errors = Vec::new();
+        // Keep the completed prefix on an ownership change. The stage rows
+        // for the middle of the cycle are assembled only after Index GC.
+        macro_rules! check_cycle {
+            ($($field:ident),*) => {{
+                let lost = fenced();
+                if lost || (roots.has_served_recipient() && !errors.is_empty()) {
+                    if lost { errors.push("maintenance_root_fenced".into()); }
+                    let elapsed = cycle_started_at.elapsed();
+                    return StorageManagerCycleReport {
+                        shard_id: request.shard_id,
+                        duration_us: elapsed.as_micros() as u64,
+                        duration_ms: elapsed.as_millis() as u64,
+                        dry_run: request.dry_run,
+                        native_stage_order, stage_boundary_order, stages, plan,
+                        pressure_snapshot: pressure_signals.clone(), pressure_signals,
+                        block_gc_dependency_plan, errors,
+                        $($field,)*
+                        ..Default::default()
+                    };
+                }
+            }};
+        }
+        check_cycle!();
         // Everything above gets its own stage, for the reason mx#1435 gave for the dump-load
         // policy report: `stage_clock` runs from the previous stage's push, and this is the FIRST
         // stage boundary in the round. So `storage_lifecycle_plan` (which surveys the shard),
@@ -429,13 +462,8 @@ impl TemporalEngine {
         // the inline roll on the write path on every slab boundary, which is the exact cost the
         // stage exists to move off it.
         //
-        // A FAILURE IS RECORDED AND DOES NOT STOP THE ROUND, matching the other driver: the
-        // inline roll in `append` is still there, so the only consequence of a failure here is
-        // that the next append pays for the roll exactly as it does today. A stronger reaction --
-        // returning before any other stage runs -- would be right if this failure invalidated the
-        // stages after it, and it does not: nothing else in this round reads the active slab's
-        // identity, so stopping the round would cost the other stages for nothing.
-        //
+        // Local append can retry a failed roll. A shared failure stops
+        // the cycle before another stage can publish through these roots.
         // A no-op while the active slab is under target, so the ordinary round pays one lock
         // and one comparison.
         let mut prepared_block_slab_id = None;
@@ -458,6 +486,14 @@ impl TemporalEngine {
                 }
             }
         }
+        if request.enable_prepare && !request.dry_run && !prepare_failed
+            && roots.has_served_recipient() && !fenced()
+        {
+            if let Err(error) = self.refresh_prepare_meta(request.shard_id) {
+                prepare_failed = true;
+                errors.push(format!("prepare_index_meta_failed: {error}"));
+            }
+        }
         let prepare_span = StageSpan::close(&mut stage_clock);
         stage_boundary_order.push("prepare".to_string());
         #[cfg(test)]
@@ -468,9 +504,12 @@ impl TemporalEngine {
             walk: prepare_span.walk,
             stage: "prepare".to_string(),
             enabled: request.enable_prepare,
-            applied: request.enable_prepare && !request.dry_run,
+            applied: request.enable_prepare && !request.dry_run
+                && !(prepare_failed && roots.has_served_recipient()),
             skipped: !request.enable_prepare,
-            reason: if prepare_failed {
+            reason: if prepare_failed && roots.has_served_recipient() {
+                "shared preparation failed".to_string()
+            } else if prepare_failed {
                 "slab preparation failed, continuing with inline roll fallback".to_string()
             } else if request.enable_prepare {
                 "prepared storage lifecycle pressure view and index/block-store metadata".to_string()
@@ -498,6 +537,7 @@ impl TemporalEngine {
             ..StorageManagerStageReport::default()
         });
 
+        check_cycle!();
         // Relocate at most one bounded slice of the sealed WAL piece whose live
         // value pins the completed dump's frontier. Capture the new addresses in
         // the dump below; the existing durable frontier still governs deletion.
@@ -518,9 +558,13 @@ impl TemporalEngine {
                         .filter(|piece| piece.last_sequence <= claims)
                 })
                 .map_or(0, |piece| {
-                    self.relocate_wal_piece_values_bounded(
+                    let (moved, _, _, status) = self.scan_wal_piece_strings(
                         shard, piece.first_sequence, piece.last_sequence, 500, 1024 * 1024,
-                    ).0
+                    );
+                    if !status.ok {
+                        errors.push(format!("wal_move: {}: {}", status.code, status.message));
+                    }
+                    moved
                 })
         } else {
             0
@@ -537,6 +581,7 @@ impl TemporalEngine {
             };
         #[cfg(test)]
         observe_owner_stage(self, request.shard_id, "after_materialize_before_lifecycle");
+        check_cycle!();
         let mut lifecycle_report = if request.dry_run {
             None
         } else {
@@ -544,13 +589,29 @@ impl TemporalEngine {
             lifecycle_request.purge_delayed_destroy = false;
             lifecycle_request.prune_bucket_dump_manifests = false;
             lifecycle_request.roll_forward_bucket_dump_installs = false;
-            Some(self.apply_storage_lifecycle(lifecycle_request))
+            if roots.has_served_recipient() {
+                match self.apply_storage_wal_stage_lifecycle(lifecycle_request, true) {
+                    Ok(report) => {
+                        if !report.plan.selected_dump_buckets.is_empty() && report.dump_manifest.is_none() {
+                            errors.push("reclaim_wal: selected dump was refused".into());
+                        }
+                        Some(report)
+                    }
+                    Err(status) => {
+                        errors.push(format!("reclaim_wal: {}: {}", status.code, status.message));
+                        None
+                    }
+                }
+            } else {
+                Some(self.apply_storage_lifecycle(lifecycle_request))
+            }
         };
         // Dump and warmup are charged to WAL reclaim; later cleanup stays in its own stage.
         let reclaim_wal_span = StageSpan::close(&mut stage_clock);
         stage_boundary_order.push("reclaim_wal".to_string());
         #[cfg(test)]
         observe_owner_stage(self, request.shard_id, "after_reclaim_wal");
+        check_cycle!(lifecycle_report);
         let mut expiry_report = None;
         if request.enable_expire && !request.dry_run {
             match self.sweep_expired_records_for_maintenance(ShardExpirySweepRequest {
@@ -568,6 +629,7 @@ impl TemporalEngine {
         stage_boundary_order.push("expire".to_string());
         #[cfg(test)]
         observe_owner_stage(self, request.shard_id, "after_expire");
+        check_cycle!(lifecycle_report, expiry_report);
 
         // apply_storage_lifecycle's warm phase brings freshly-dumped blocks into DRAM.
         // The pressure snapshot above was captured during prepare (pre-warm), so
@@ -655,6 +717,7 @@ impl TemporalEngine {
         stage_boundary_order.push("evict".to_string());
         #[cfg(test)]
         observe_owner_stage(self, request.shard_id, "after_evict");
+        check_cycle!(lifecycle_report, expiry_report, eviction_report);
         let page_log_plan_built = request.enable_block_reclaim
             && self.storage_dump_wal_sequence(request.shard_id).unwrap_or(0) > 0;
         let mut wal_reclaim_plan = if page_log_plan_built {
@@ -670,6 +733,15 @@ impl TemporalEngine {
                 ..Default::default()
             }
         };
+        check_cycle!(lifecycle_report, expiry_report, eviction_report);
+        if !request.dry_run && roots.has_served_recipient()
+            && page_log_plan_built && wal_reclaim_plan.safe_to_reclaim
+        {
+            if let Err(error) = self.index_log_store().commit_queued(request.shard_id) {
+                errors.push(format!("index_commit_before_wal_trim_failed: {error}"));
+            }
+            check_cycle!(lifecycle_report, expiry_report, eviction_report);
+        }
         let wal_reclaim_report = if request.enable_block_reclaim || request.enable_wal_reclaim {
             Some(if request.dry_run || !page_log_plan_built {
                 StorageWalReclaimReport {
@@ -683,6 +755,7 @@ impl TemporalEngine {
         } else {
             None
         };
+        check_cycle!(lifecycle_report, expiry_report, eviction_report, wal_reclaim_report);
         let page_log_work = wal_reclaim_report.as_ref()
             .is_some_and(|report| report.wal_records_removed > 0 || report.wal_segments_dropped > 0);
         // ONE PINNED SLAB NO LONGER SUPPRESSES THE REST.
@@ -812,13 +885,21 @@ impl TemporalEngine {
             }
         }
 
+        check_cycle!(lifecycle_report, expiry_report, eviction_report, wal_reclaim_report);
         if let Some(report) = lifecycle_report.as_mut() {
             let mut lifecycle_request = plan_request.clone();
             lifecycle_request.purge_delayed_destroy = lifecycle_request.purge_delayed_destroy
                 && !reclaimable_block_slab_ids.is_empty();
             lifecycle_request.purge_delayed_destroy_slab_ids =
                 Some(reclaimable_block_slab_ids.iter().copied().collect());
-            let purge = self.purge_storage_delayed_destroy(&lifecycle_request);
+            let purge = if roots.has_served_recipient() {
+                self.try_purge_storage_delayed_destroy(&lifecycle_request).unwrap_or_else(|status| {
+                    errors.push(format!("purge: {}: {}", status.code, status.message));
+                    Default::default()
+                })
+            } else {
+                self.purge_storage_delayed_destroy(&lifecycle_request)
+            };
             report.delayed_destroy_purged_slabs = purge.purged_block_slab_ids;
             report.delayed_destroy_purged_bytes = purge.purged_physical_bytes;
             report.delayed_destroy_restored_slabs = purge.restored_block_slab_ids;
@@ -830,6 +911,7 @@ impl TemporalEngine {
         stage_boundary_order.push("reclaim_page".to_string());
         #[cfg(test)]
         observe_owner_stage(self, request.shard_id, "after_reclaim_page");
+        check_cycle!(lifecycle_report, expiry_report, eviction_report, wal_reclaim_report);
         if request.enable_index_gc && !page_log_plan_built {
             wal_reclaim_plan = self.storage_wal_reclaim_plan_for_round(
                 request.shard_id,
@@ -861,11 +943,13 @@ impl TemporalEngine {
         }
         #[cfg(test)]
         observe_owner_stage(self, request.shard_id, "after_install_prune_before_catalog");
+        check_cycle!(lifecycle_report, expiry_report, eviction_report, wal_reclaim_report);
         if request.enable_index_gc && !request.dry_run {
             self.maybe_dump_index_catalog(request.shard_id);
         }
         #[cfg(test)]
         observe_owner_stage(self, request.shard_id, "after_catalog_before_index_gc_report");
+        check_cycle!(lifecycle_report, expiry_report, eviction_report, wal_reclaim_report);
         let index_gc_report = Some(self.storage_index_gc_report(
             &plan,
             &wal_reclaim_plan,
@@ -877,6 +961,7 @@ impl TemporalEngine {
         stage_boundary_order.push("index_gc".to_string());
         #[cfg(test)]
         observe_owner_stage(self, request.shard_id, "after_index_gc");
+        check_cycle!(lifecycle_report, expiry_report, eviction_report, wal_reclaim_report, index_gc_report);
         stages.push(StorageManagerStageReport {
             duration_ms: reclaim_wal_span.duration_ms,
             duration_us: reclaim_wal_span.duration_us,
@@ -1308,6 +1393,7 @@ impl TemporalEngine {
         stage_boundary_order.push("compact".to_string());
         #[cfg(test)]
         observe_owner_stage(self, request.shard_id, "after_compact");
+        check_cycle!(lifecycle_report, expiry_report, eviction_report, wal_reclaim_report, index_gc_report, compaction_report);
         stages.push(StorageManagerStageReport {
             duration_ms: compact_span.duration_ms,
             duration_us: compact_span.duration_us,
@@ -1358,6 +1444,7 @@ impl TemporalEngine {
         stage_boundary_order.push("reap_metrics".to_string());
         #[cfg(test)]
         observe_owner_stage(self, request.shard_id, "after_reap_metrics");
+        check_cycle!(lifecycle_report, expiry_report, eviction_report, wal_reclaim_report, index_gc_report, compaction_report);
         stages.push(StorageManagerStageReport {
             duration_ms: reap_metrics_span.duration_ms,
             duration_us: reap_metrics_span.duration_us,
@@ -1406,6 +1493,7 @@ are NOT MEASURED and read 0, they are not a measurement of zero"
             && stages.iter().all(|stage| stage.enabled);
         #[cfg(test)]
         observe_owner_stage(self, request.shard_id, "before_return");
+        check_cycle!(lifecycle_report, expiry_report, eviction_report, wal_reclaim_report, index_gc_report, compaction_report);
         StorageManagerCycleReport {
             shard_id: request.shard_id,
             duration_ms: round_duration_ms,
@@ -1428,5 +1516,153 @@ are NOT MEASURED and read 0, they are not a measurement of zero"
             block_gc_dependency_plan,
             errors,
         }
+    }
+}
+
+#[cfg(test)]
+mod shared_cycle_tests {
+    use super::*;
+    use crate::served_roots::{serve_shared_roots, stop_shared_roots, SharedRoots};
+
+    struct Mount(SharedRoots);
+
+    impl Drop for Mount {
+        fn drop(&mut self) {
+            stop_shared_roots(&self.0);
+        }
+    }
+
+    fn mounted(base: &std::path::Path) -> (Mount, TemporalEngine) {
+        let roots = SharedRoots::under(&base.join("indexes"), &base.join("blocks"));
+        serve_shared_roots(&roots, crate::served_storage::tests::matrixobject(), "cycle/").unwrap();
+        let mount = Mount(roots);
+        let engine = TemporalEngine::with_local_dirs(
+            64 << 20, base.join("cache"), base.join("blocks"), base.join("indexes"),
+        );
+        engine.load_shard(1);
+        (mount, engine)
+    }
+
+    #[test]
+    fn matrixobject_cycle_prepare_shares_the_owner_clock_and_skips_dry_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_mount, engine) = mounted(dir.path());
+        let _flusher = crate::index_log::flusher_in_test(false);
+        let log = engine.index_log_store();
+        let cycle = |enabled, dry_run| engine.run_storage_manager_cycle(StorageManagerCycleRequest {
+            shard_id: 1, dry_run, enable_prepare: enabled,
+            enable_wal_reclaim: false, enable_block_reclaim: false, enable_block_compaction: false,
+            enable_evict: false, enable_expire: false, enable_index_gc: false,
+            ..Default::default()
+        });
+        let base = log.last_sequence_unflushed(1);
+        assert!(cycle(true, true).completed);
+        assert!(cycle(false, false).completed);
+        assert_eq!(log.last_sequence_unflushed(1), base);
+        engine.block_store().prepare_next_slab_for_shard(
+            1, crate::storage_config::effective_block_slab_target_bytes(),
+        ).unwrap();
+        let base = log.last_sequence_unflushed(1);
+        let owner = engine.shards.handle(1).unwrap();
+        let held = owner.try_prepare_refresh().unwrap();
+        assert!(cycle(true, false).completed);
+        assert_eq!(log.last_sequence_unflushed(1), base);
+        drop(held);
+        let before = std::time::Instant::now();
+        assert!(cycle(true, false).completed);
+        assert_eq!(log.last_sequence_unflushed(1), base + 1);
+        let stamp = engine.refresh_prepare_meta_at(1, before).unwrap().unwrap();
+        assert!(stamp >= before);
+        assert_eq!(log.last_sequence_unflushed(1), base + 1);
+    }
+
+    #[test]
+    fn matrixobject_cycle_stops_at_each_observed_fence() {
+        for (boundary, count) in [
+            ("after_prepare", 1),
+            ("after_materialize_before_lifecycle", 1),
+            ("after_reclaim_wal", 2),
+            ("after_expire", 3),
+            ("after_evict", 4),
+            ("after_reclaim_page", 5),
+            ("after_install_prune_before_catalog", 5),
+            ("after_catalog_before_index_gc_report", 5),
+            ("after_index_gc", 6),
+            ("after_compact", 7),
+            ("after_reap_metrics", 8),
+            ("before_return", 8),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (_mount, engine) = mounted(dir.path());
+            let run = || engine.run_storage_manager_cycle(StorageManagerCycleRequest {
+                shard_id: 1, ..Default::default()
+            });
+            let report = with_owner_stage_observer(move |engine, _, name| {
+                if name == boundary { engine.maintenance_roots().fence_layout_for_test(1); }
+            }, run);
+            assert!(!report.completed && !report.production_parity_slice);
+            assert_eq!(report.errors, ["maintenance_root_fenced"], "{boundary}");
+            assert_eq!(report.stage_boundary_order, report.native_stage_order[..count], "{boundary}");
+            let refused = run();
+            assert_eq!(refused.errors, ["maintenance_root_fenced"]);
+            assert!(refused.stages.is_empty() && refused.stage_boundary_order.is_empty());
+        }
+    }
+
+    #[test]
+    fn matrixobject_cycle_retries_index_commit_before_retiring_wal() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) { crate::wal::set_wal_segment_bytes_for_test(None); }
+        }
+        let _reset = Reset;
+        let _flusher = crate::index_log::flusher_in_test(false);
+        crate::wal::set_wal_segment_bytes_for_test(Some(1024));
+        let dir = tempfile::tempdir().unwrap();
+        let (_mount, engine) = mounted(dir.path());
+        for _ in 0..4 {
+            for item in 0..128 {
+                let response = engine.execute(crate::types::ExecuteRequest {
+                    shard_id: 1,
+                    command: crate::types::Command::StringSet {
+                        key: format!("cycle-{item:07}"), value: vec![7; 64],
+                    },
+                });
+                assert!(response.status.ok);
+            }
+        }
+        let wal = engine.write_ahead_log_store();
+        wal.flush(1).unwrap();
+        let run = |publish| engine.run_storage_manager_cycle(StorageManagerCycleRequest {
+            shard_id: 1, enable_prepare: false, enable_evict: false, enable_expire: false,
+            enable_wal_reclaim: publish, enable_block_reclaim: !publish,
+            enable_block_compaction: false, enable_index_gc: false,
+            max_dump_buckets_per_round: 0, min_undumped_wal_records: 1,
+            ..Default::default()
+        });
+        let dump = run(true);
+        assert!(dump.completed && dump.lifecycle_report.unwrap().dump_manifest.is_some());
+        let before = wal.sealed_wal_pieces(1);
+        assert!(before.len() >= 3);
+        let log = engine.index_log_store();
+        log.commit_queued(1).unwrap();
+        let _queue = crate::index_log::group_write_in_test(true);
+        let failed = with_owner_stage_observer(|engine, shard, name| {
+            if name == "after_evict" {
+                let log = engine.index_log_store();
+                log.refresh_meta(shard).unwrap();
+                assert!(log.queued_records_for_test(shard) > 0);
+                crate::index_log::fail_next_pending_index_write_for_test();
+            }
+        }, || run(false));
+        assert!(!failed.completed && failed.wal_reclaim_report.is_none());
+        assert!(failed.errors.iter().any(|e| e.starts_with("index_commit_before_wal_trim_failed")));
+        assert_eq!(wal.sealed_wal_pieces(1), before);
+        assert!(log.retry_frames_for_test(1) > 0);
+        let retry = run(false);
+        assert!(retry.completed, "{:?}", retry.errors);
+        assert_eq!(log.retry_frames_for_test(1), 0);
+        assert!(retry.wal_reclaim_report.unwrap().applied);
+        assert!(wal.sealed_wal_pieces(1).len() < before.len());
     }
 }

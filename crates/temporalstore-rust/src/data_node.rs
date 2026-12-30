@@ -252,7 +252,7 @@ pub struct DataNodeRuntimeStats {
     /// Gauge: the resident-index bound the last round that ran the stage was held to (0 when none).
     #[serde(default)]
     pub storage_manager_evict_limit_bytes_last: u64,
-    /// Records the evict stage deleted. Relieving memory releases blocks and deletes nothing, so this stays 0.
+    /// Records deleted during eviction, including cache-budget deletes. Releasing blocks alone adds zero.
     #[serde(default)]
     pub storage_manager_evict_dropped_objects: u64,
     /// Gauge: the shard's resident bucket index bytes after the last round that ran the evict stage.
@@ -1258,7 +1258,7 @@ pub struct StorageManagerOptions {
     #[serde(default = "default_reap_metrics_max_buckets_per_round")]
     pub reap_metrics_max_buckets_per_round: usize,
     /// Enable pressure-driven eviction. With no nonzero memory limit configured, it does no work.
-    #[serde(default)]
+    #[serde(default = "default_storage_manager_stage_enabled")]
     pub enable_evict: bool,
     /// Resident-index bytes above which eviction acts. Zero disables this limit.
     ///
@@ -1285,7 +1285,7 @@ pub struct StorageManagerOptions {
     /// Dump fallback for dirty owners whose exact page state cannot be retained inline.
     /// Single-page string owners retain their address and flags without a checkpoint. Other
     /// dirty owners require a dump before release. Defaults TRUE.
-    #[serde(default)]
+    #[serde(default = "default_storage_manager_stage_enabled")]
     pub eviction_dump_before_evict: bool,
     // `eviction_delete_drop` WAS HERE, AND IT IS RETIRED RATHER THAN DEFAULTED AWAY. An operator
     // config that still sets it parses and is ignored, which is the right answer, because the
@@ -1329,19 +1329,13 @@ pub struct StorageManagerOptions {
     pub eviction_count_limit: usize,
     /// Resident bucket-index limit in bytes. Zero disables this limit.
     /// Requires `enable_evict`; the lower nonzero memory limit controls the stage.
-    #[serde(default)]
+    #[serde(default = "default_storage_manager_index_resident_limit")]
     pub index_resident_limit_bytes: u64,
-    /// How many hot buckets one expire stage may take. 0 means NO LIMIT, which is what this
-    /// loop has always passed -- so expiry walked the whole deadline map, hot and cold, on every
-    /// tick for every loaded shard. The on-demand cycle has always passed a bound (128) and
-    /// carried a cursor; this is what lets the periodic loop do the same.
-    ///
-    /// Left at 0 by default so the shipped behaviour is unchanged: with no limit the window
-    /// always reaches the end, so the cursor below stays `None` and nothing differs.
-    #[serde(default)]
+    /// Maximum in-memory buckets per expiry slice. Zero disables the hot scan.
+    #[serde(default = "default_hot_expiry_limit")]
     pub max_expire_hot_buckets_per_round: usize,
-    /// The cold half of the same bound. 0 means no limit.
-    #[serde(default)]
+    /// Maximum stored buckets per expiry slice. Zero disables the cold scan.
+    #[serde(default = "default_cold_expiry_limit")]
     pub max_expire_cold_buckets_per_round: usize,
     /// Soft time budget in microseconds for expiry in the whole-round maintenance API.
     /// Each slice retains the hot/cold bounds above, with zero disabling that class.
@@ -1571,6 +1565,18 @@ impl StorageManagerOptions {
     }
 }
 
+fn default_storage_manager_index_resident_limit() -> u64 {
+    crate::engine::reports::DEFAULT_INDEX_RESIDENT_LIMIT_BYTES
+}
+
+fn default_hot_expiry_limit() -> usize {
+    crate::engine::reports::DEFAULT_MAX_EXPIRE_HOT_BUCKETS_PER_ROUND
+}
+
+fn default_cold_expiry_limit() -> usize {
+    crate::engine::reports::DEFAULT_MAX_EXPIRE_COLD_BUCKETS_PER_ROUND
+}
+
 fn default_expire_round_budget_micros() -> u64 {
     crate::engine::reports::DEFAULT_EXPIRE_ROUND_BUDGET_MICROS
 }
@@ -1646,15 +1652,8 @@ impl Default for StorageManagerOptions {
             // shard. 64 MiB of this shard's own resident index is roughly 1.7 M keys in one shard;
             // see the field doc for the derivation and the fixtures it moved.
             index_resident_limit_bytes: crate::engine::reports::DEFAULT_INDEX_RESIDENT_LIMIT_BYTES,
-            // 0 = unbounded, the behaviour this loop has always had. See the field docs.
-            // Likewise the cycle's values. 0 meant the expire stage walked the WHOLE deadline
-            // map, hot and cold, every tick for every loaded shard, which is what #1469 measured
-            // at 201.5 ms per round at 20k objects. The cursor #1469 added is what makes a bound
-            // usable: a round takes its window and the next resumes past it.
-            max_expire_hot_buckets_per_round:
-                crate::engine::reports::DEFAULT_MAX_EXPIRE_HOT_BUCKETS_PER_ROUND,
-            max_expire_cold_buckets_per_round:
-                crate::engine::reports::DEFAULT_MAX_EXPIRE_COLD_BUCKETS_PER_ROUND,
+            max_expire_hot_buckets_per_round: default_hot_expiry_limit(),
+            max_expire_cold_buckets_per_round: default_cold_expiry_limit(),
             expire_round_budget_micros: crate::engine::reports::DEFAULT_EXPIRE_ROUND_BUDGET_MICROS,
             index_gc_max_entries_per_round:
                 crate::engine::reports::DEFAULT_INDEX_GC_MAX_ENTRIES_PER_ROUND,
@@ -2209,18 +2208,16 @@ impl Drop for ExpirySweepScheduler {
 }
 
 impl StorageLifecycleScheduler {
-    pub fn stop(mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+    pub fn stop(self) {
+        drop(self);
     }
 }
 
 impl Drop for StorageLifecycleScheduler {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         if let Some(handle) = self.handle.take() {
+            handle.thread().unpark();
             let _ = handle.join();
         }
     }
@@ -2385,6 +2382,12 @@ impl ShardLeadership {
 pub trait ShardLeadershipSource: std::fmt::Debug + Send + Sync {
     fn shard_leadership(&self, shard_id: ShardId) -> ShardLeadership;
 
+    /// A consensus-backed server routes foreground tasks to its real replica.
+    /// Return None only for a source that does not own command execution.
+    fn execute_consensus(&self, _shard_id: ShardId, _command: &Command) -> Option<ExecuteResponse> {
+        None
+    }
+
     fn shard_storage_engine(&self, _shard_id: ShardId) -> Option<TemporalEngine> {
         None
     }
@@ -2420,6 +2423,11 @@ fn execute_mirrored(
     request: ExecuteRequest,
     sink: Option<&Arc<dyn SharedWalSink>>,
 ) -> ExecuteResponse {
+    if let Some(response) = inner.shard_leadership.get()
+        .and_then(|source| source.execute_consensus(request.shard_id, &request.command))
+    {
+        return response;
+    }
     let Some(sink) = sink else {
         return inner.engine.execute(request);
     };
@@ -2439,6 +2447,18 @@ fn execute_checked_mirrored(
     inner: &DataNodeRuntimeInner,
     request: CheckedExecuteRequest,
 ) -> CheckedExecuteResponse {
+    if let Some(source) = inner.shard_leadership.get() {
+        // Both the worker and the synchronous caller hold the generation guard.
+        if let Err(status) = inner.engine.validate_load_version(request.shard_id, request.load_version) {
+            return CheckedExecuteResponse {
+                status: status.clone(),
+                response: ExecuteResponse { status, response: CommandResponse::Empty },
+            };
+        }
+        if let Some(response) = source.execute_consensus(request.shard_id, &request.command) {
+            return CheckedExecuteResponse { status: response.status.clone(), response };
+        }
+    }
     let Some(sink) = inner.shared_wal_sink.get() else {
         return inner.engine.execute_checked(request);
     };
@@ -2463,6 +2483,18 @@ struct DataNodeRuntimeInner {
     queue: Mutex<RuntimeQueues>,
     queue_signal: Condvar,
     jobs: Mutex<HashMap<u64, DataNodeTaskStatus>>,
+    /// Notified whenever ANY job is marked finished (the `jobs` insert in `worker_loop`).
+    /// Measurement-only for now: `submit_and_wait` is the only reader, and nothing on the
+    /// production `execute`/`execute_checked`/`batch_execute` path calls it.
+    job_signal: Condvar,
+    /// `runtime_queue_worker_pinning_enabled()`, read once at construction -- NOT re-checked on
+    /// every `submit()` call. The generic `submit` path is the single choke point for every
+    /// queued op (Load/Dump/Compact/Gc/StorageManager/Execute/CheckedExecute), including the hot
+    /// loops several stress/corpus integration tests drive through it; a `std::env::var` lookup
+    /// on every call there was cheap enough in isolation but measurably slowed those loops down,
+    /// tripping their own timing-sensitive assertions. `worker_loop` already reads the flag once
+    /// per worker thread the same way; this mirrors that for the push side.
+    pinned_submit: bool,
     canceled: Mutex<BTreeSet<u64>>,
     stats: Mutex<MutableRuntimeStats>,
     meta_heartbeat: Mutex<DataNodeMetaHeartbeatReport>,
@@ -2694,6 +2726,19 @@ impl TaskRequest {
     }
 }
 
+/// `TS_RUNTIME_QUEUE_WORKER_PINNING`: off by default. With this unset, `worker_loop` calls
+/// `pop_ready` exactly as before -- any worker may take any ready shard's task, and a push wakes
+/// one waiting worker (`notify_one`), since any of them can service it. Set to `1` to opt in: each
+/// worker then only ever takes shards mapping to its own index (`shard_id % worker_threads`), and
+/// a push must wake every worker (`notify_all`), since only one of them is the right one for a
+/// given shard and `notify_one` could wake a worker that has nothing for itself, leaving the task
+/// unserved until some other, unrelated push happens to wake the right worker.
+pub(crate) fn runtime_queue_worker_pinning_enabled() -> bool {
+    std::env::var("TS_RUNTIME_QUEUE_WORKER_PINNING")
+        .ok()
+        .is_some_and(|value| value.trim() == "1")
+}
+
 impl RuntimeQueues {
     fn push(&mut self, task: QueuedTask) {
         let shard_id = task.request.shard_id();
@@ -2762,6 +2807,50 @@ impl RuntimeQueues {
             return Some(task);
         }
         None
+    }
+
+    /// `pop_ready`, but only a shard whose id maps to `worker_index` (`shard_id % worker_count`)
+    /// is eligible -- the production counterpart of the validated prototype in
+    /// `feat/runtime-queues-worker-pinning-prototype`. A non-matching ready shard is left in
+    /// place for its own worker, found by scanning for the first match rather than `pop_front`,
+    /// since skipping a non-matching entry must not remove it from the queue.
+    fn pop_ready_for_worker(&mut self, worker_index: usize, worker_count: usize) -> Option<QueuedTask> {
+        if let Some(task) = self.pop_from_ready_queue_for_worker(TaskPriority::Foreground, worker_index, worker_count) {
+            return Some(task);
+        }
+        self.pop_from_ready_queue_for_worker(TaskPriority::Background, worker_index, worker_count)
+    }
+
+    fn pop_from_ready_queue_for_worker(
+        &mut self, priority: TaskPriority, worker_index: usize, worker_count: usize,
+    ) -> Option<QueuedTask> {
+        let ready = match priority {
+            TaskPriority::Foreground => &mut self.ready_shards,
+            TaskPriority::Background => &mut self.ready_background_shards,
+        };
+        let position = ready.iter().position(|shard_id| {
+            (*shard_id as usize) % worker_count.max(1) == worker_index
+                && !self.running_shards.contains(shard_id)
+        })?;
+        let shard_id = *ready.get(position)?;
+        let Some(queue) = self.by_shard.get_mut(&shard_id) else {
+            ready.remove(position);
+            return None;
+        };
+        let task = match priority {
+            TaskPriority::Foreground => queue.foreground.pop_front(),
+            TaskPriority::Background => queue.background.pop_front(),
+        };
+        let Some(task) = task else {
+            return None;
+        };
+        ready.remove(position);
+        self.queued_total = self.queued_total.saturating_sub(1);
+        if priority == TaskPriority::Background {
+            self.background_queued_total = self.background_queued_total.saturating_sub(1);
+        }
+        self.running_shards.insert(shard_id);
+        Some(task)
     }
 
     /// Hands the shard's slot to work run off the worker pool (a scheduled maintenance round).
@@ -2869,6 +2958,8 @@ impl DataNodeRuntime {
             queue: Mutex::default(),
             queue_signal: Condvar::new(),
             jobs: Mutex::default(),
+            job_signal: Condvar::new(),
+            pinned_submit: runtime_queue_worker_pinning_enabled(),
             canceled: Mutex::default(),
             stats: Mutex::default(),
             meta_heartbeat: Mutex::default(),
@@ -2889,9 +2980,10 @@ impl DataNodeRuntime {
             shard_leadership: std::sync::OnceLock::new(),
         });
         restore_lifecycle_snapshot_from_path_inner(&inner);
-        for _ in 0..inner.options.worker_threads {
+        let worker_threads = inner.options.worker_threads.max(1);
+        for worker_index in 0..worker_threads {
             let worker = Arc::clone(&inner);
-            thread::spawn(move || worker_loop(worker));
+            thread::spawn(move || worker_loop(worker, worker_index, worker_threads));
         }
         Self { inner }
     }
@@ -3027,6 +3119,8 @@ impl DataNodeRuntime {
             queue: Mutex::default(),
             queue_signal: Condvar::new(),
             jobs: Mutex::default(),
+            job_signal: Condvar::new(),
+            pinned_submit: runtime_queue_worker_pinning_enabled(),
             canceled: Mutex::default(),
             stats: Mutex::default(),
             meta_heartbeat: Mutex::default(),
@@ -3054,6 +3148,16 @@ impl DataNodeRuntime {
         load_shard_with_inner(&self.inner, request)
     }
 
+    /// Install the shared image after admission and replay its tail before serving.
+    pub fn load_shard_with_shared_install<T>(
+        &self,
+        request: LoadShardRequest,
+        install: impl FnOnce() -> Result<T, Status>,
+        replay_tail: impl FnOnce(T) -> Result<(), Status>,
+    ) -> LoadShardResponse {
+        shard_lifecycle::load_shard_with_shared_install_inner(&self.inner, request, install, replay_tail)
+    }
+
     /// Keep the shard off the serving path until its shared WAL tail is recovered.
     pub fn load_shard_with_shared_tail(
         &self,
@@ -3061,6 +3165,19 @@ impl DataNodeRuntime {
         replay_tail: impl FnOnce() -> Result<(), Status>,
     ) -> LoadShardResponse {
         shard_lifecycle::load_shard_with_shared_tail_inner(&self.inner, request, replay_tail)
+    }
+
+    /// Recover absent shards on reload and validate existing owners before replacing metadata.
+    pub fn reload_shard_with_shared_install<T>(
+        &self,
+        request: LoadShardRequest,
+        install: impl FnOnce() -> Result<T, Status>,
+        replay_tail: impl FnOnce(T) -> Result<(), Status>,
+        validate_loaded: impl FnOnce() -> Result<(), Status>,
+    ) -> LoadShardResponse {
+        shard_lifecycle::reload_shard_with_shared_install_inner(
+            &self.inner, request, install, replay_tail, validate_loaded,
+        )
     }
 
     pub fn reload_shard_with(&self, request: LoadShardRequest) -> LoadShardResponse {
@@ -3163,6 +3280,18 @@ impl DataNodeRuntime {
         )
     }
 
+    /// Sample a writer position between mirrored writes. Never wait behind
+    /// a remote append or a placement change for a checkpoint request.
+    pub fn try_shared_position<T>(
+        &self, shard: ShardId, version: u64, sample: impl FnOnce() -> Option<T>,
+    ) -> Option<T> {
+        let _generation = self.inner.shard_generation_lock(shard).try_read().ok()?;
+        let stripe = shard as usize % SHARD_GENERATION_LOCKS;
+        let _order = self.inner.shared_wal_order[stripe].try_lock().ok()?;
+        self.inner.engine.validate_load_version(shard, version).ok()?;
+        sample()
+    }
+
     /// Execute work under the same generation guard held by load, reload, and unload.
     pub fn with_load_version<T>(
         &self,
@@ -3204,7 +3333,7 @@ impl DataNodeRuntime {
             };
         }
         let shared_wal_sink = self.inner.shared_wal_sink.get();
-        if shared_wal_sink.is_none() {
+        if shared_wal_sink.is_none() && self.inner.shard_leadership.get().is_none() {
             // A successful write takes no data-node lock of its own: the engine already files
             // the written routing bucket in its claim-ordered dirty set, and that is the only
             // dirty state a dump consults.
@@ -3497,6 +3626,10 @@ impl DataNodeRuntime {
             .batch_hash_multi_get_compact_protobuf(request)
     }
 
+    pub fn batch_hash_multi_get_bitmap_protobuf(&self, request: BatchHashMultiGetRequest) -> Vec<u8> {
+        self.inner.engine.batch_hash_multi_get_bitmap_protobuf(request)
+    }
+
     /// Write one shared field projection to many hashes.
     ///
     /// The data-only path moves one shared schema through every row. Duplicate
@@ -3743,6 +3876,36 @@ impl DataNodeRuntime {
         )
     }
 
+    /// MEASUREMENT ONLY -- not called from `execute`/`execute_checked`/`batch_execute`, which
+    /// still call the engine directly as before. Submits through the SAME `RuntimeQueues` path
+    /// as `submit_execute` (so it benefits from worker pinning when
+    /// `TS_RUNTIME_QUEUE_WORKER_PINNING=1`), then blocks the calling thread until that exact job
+    /// finishes, polling nothing -- `job_signal` wakes this wait the moment `worker_loop` inserts
+    /// the finished status. Exists to measure the added latency of a queue round trip against a
+    /// direct `execute()` call, before anyone decides whether to route the real path through it.
+    pub fn submit_execute_and_wait(&self, request: ExecuteRequest, controller: RequestController) -> ExecuteResponse {
+        let submitted = self.submit_execute(request, controller);
+        if !submitted.status.ok {
+            return ExecuteResponse { status: submitted.status, response: CommandResponse::Empty };
+        }
+        let job_id = submitted.job_id;
+        let mut jobs = self.inner.jobs.lock().expect("data node jobs lock poisoned");
+        loop {
+            if let Some(status) = jobs.get(&job_id) {
+                if status.finished_at_ms.is_some() {
+                    return match status.output.clone() {
+                        Some(DataNodeTaskOutput::Execute(response)) => response,
+                        _ => ExecuteResponse {
+                            status: Status::error("internal_error", "submit_execute_and_wait job finished with no Execute output"),
+                            response: CommandResponse::Empty,
+                        },
+                    };
+                }
+            }
+            jobs = self.inner.job_signal.wait(jobs).expect("data node jobs lock poisoned");
+        }
+    }
+
     pub fn submit_checked_execute(
         &self,
         request: CheckedExecuteRequest,
@@ -3985,7 +4148,17 @@ impl DataNodeRuntime {
                 submitted_at_ms,
                 request,
             });
-            self.inner.queue_signal.notify_one();
+            // With pinning on, only one worker can take this exact shard's task: `notify_one`
+            // could wake a different, idle worker that finds nothing for itself and goes back to
+            // sleep, leaving this task unserved until an unrelated push happens to wake the right
+            // one. Unpinned, any worker can take it, so waking just one is enough. Reads the
+            // per-instance cached flag, not the env var, on every call -- this is the generic
+            // choke point for every queued op, including the hot loops some stress tests drive.
+            if self.inner.pinned_submit {
+                self.inner.queue_signal.notify_all();
+            } else {
+                self.inner.queue_signal.notify_one();
+            }
         }
 
         self.inner

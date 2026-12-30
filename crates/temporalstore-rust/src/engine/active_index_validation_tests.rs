@@ -334,6 +334,36 @@ fn closing_an_owner_drops_the_scan_off_publication_and_writer_guards() {
 }
 
 #[test]
+fn a_failed_index_scan_counts_the_bad_frame_without_charging_unused_capacity() {
+    let _roll = NoRoll::new();
+    let root = tempfile::tempdir().unwrap();
+    let engine = seed(root.path());
+    let log = engine.index_log_store();
+    let path = log.active_validation_path_for_test(1);
+    let plan = engine.storage_wal_reclaim_plan(1, [], []);
+    assert!(plan.safe_to_reclaim);
+    let count = frames(&path);
+    assert!((2..=200).contains(&count));
+    let saved = std::fs::read(&path).unwrap();
+    let mut damaged = saved.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    std::fs::write(&path, damaged).unwrap();
+    let mark = log.active_validation_mark_for_test(1);
+    assert!(matches!(engine.start_periodic_index_prefix(&plan, 1).unwrap().unwrap(), CatalogPrefixStep::Active(Step::Pending { physical_frames: 1 })));
+    let mut scanned = usize::MAX;
+    assert!(engine.resume_periodic_index_prefix_metered(1, 200, &[], &[], &mut scanned).is_err());
+    assert_eq!(scanned, count - 1);
+    assert_eq!(log.active_validation_mark_for_test(1), mark);
+    assert_eq!(log.active_validation_files_for_test(), 0);
+    assert!(engine.resume_periodic_index_prefix_metered(1, 0, &[], &[], &mut scanned).unwrap().is_none());
+    assert_eq!(scanned, 0);
+    std::fs::write(path, saved).unwrap();
+    drop(log);
+    drop(engine);
+    reopen(root.path());
+}
+
+#[test]
 fn late_corruption_or_a_torn_header_never_turns_a_partial_scan_into_a_mark() {
     for torn in [false, true] {
         let _roll = NoRoll::new();
@@ -1547,4 +1577,75 @@ fn pressure_and_survivors_share_the_actual_descriptor_cap_and_unload_releases_ca
     assert_eq!(log.active_validation_files_for_test(), 30);
     drop(root17); drop(engine);
     assert_eq!(log.active_validation_files_for_test(), 0);
+}
+
+#[test]
+fn matrixobject_index_barrier_failure_keeps_the_source_until_a_bounded_retry() {
+    use crate::served_roots::{serve_shared_roots, stop_shared_roots, SharedRoots};
+    use crate::served_storage::{is_served, list, read};
+    struct Mounted(SharedRoots);
+    impl Drop for Mounted {
+        fn drop(&mut self) { stop_shared_roots(&self.0); }
+    }
+    let store = crate::served_storage::tests::matrixobject();
+    let mount = |root: &std::path::Path| {
+        let roots = SharedRoots::under(&root.join("indexes"), &root.join("blocks"));
+        serve_shared_roots(&roots, store.clone(), "index-barrier/").unwrap();
+        Mounted(roots)
+    };
+    let _roll = NoRoll::new();
+    {
+        let root = tempfile::tempdir().unwrap();
+        let _mounted = mount(root.path());
+        let engine = seed(root.path());
+        let log = engine.index_log_store();
+        let source = log.active_validation_path_for_test(1);
+        assert!(is_served(&source) && !source.exists());
+        let original = read(&source).unwrap();
+        assert!(!original.is_empty());
+        let before = log.active_validation_mark_for_test(1);
+        log.fail_survivor_barrier_for_test();
+        assert!(matches!(start(&engine, 200), CatalogPrefixStep::Active(Step::Pending { .. })));
+        let runtime = crate::data_node::DataNodeRuntime::new_without_workers_with_options(
+            engine.clone(),
+            crate::data_node::DataNodeRuntimeOptions {
+                worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2,
+            },
+        );
+        let failed = runtime.run_storage_manager_once(1, crate::data_node::StorageManagerOptions {
+            enable_prepare: false,
+            enable_wal_reclaim: false,
+            enable_expire: false,
+            enable_evict: false,
+            index_resident_limit_bytes: 0,
+            enable_block_gc: false,
+            enable_index_gc: true,
+            index_gc_max_entries_per_round: 200,
+            enable_block_compaction: false,
+            enable_metrics_reap: false,
+            ..Default::default()
+        });
+        assert!(!failed.status.ok);
+        assert_eq!(failed.status.code, "index_gc_failed");
+        assert!(failed.status.message.contains("injected survivor barrier failure"));
+        assert_eq!(read(log.validation_source_path_for_test(1)).unwrap(), original);
+        assert_eq!(log.active_validation_mark_for_test(1), before);
+        assert_eq!(log.active_validation_files_for_test(), 0);
+        assert_eq!(log.active_rewrite_bytes_for_test(), 0);
+        assert!(list(source.parent().unwrap()).unwrap().all(|entry| {
+            !entry.unwrap().file_name().to_string_lossy().contains("survivors-")
+        }));
+        engine.flush_shard_index(1);
+        assert!(matches!(start(&engine, 1),
+            CatalogPrefixStep::Active(Step::Pending { physical_frames: 1 })));
+        let (frames, report) = finish(&engine, 2, 1);
+        assert!(frames > 2 && !report.rewrite_skipped);
+        assert!(report.records_removed > 0 && report.bytes_copied > 0);
+        assert!(log.active_validation_mark_for_test(1) > before);
+        assert_eq!(log.active_validation_files_for_test(), 0);
+        assert_eq!(log.active_rewrite_bytes_for_test(), 0);
+    }
+    let next = tempfile::tempdir().unwrap();
+    let _mounted = mount(next.path());
+    reopen(next.path());
 }

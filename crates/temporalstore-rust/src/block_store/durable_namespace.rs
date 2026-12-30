@@ -472,6 +472,7 @@ pub(super) fn adopt_legacy_fixture(store: &BlockStore) {
         ticket.advance(store);
     }
     let mut inner = store.catalog();
+    std::sync::Arc::make_mut(&mut inner.pin_revision);
     inner.namespace = catalog;
     inner.persist_slab_manifest_counted().unwrap();
     for ticket in &tickets {
@@ -1760,6 +1761,42 @@ impl Batch {
         Ok(())
     }
 
+    fn advance_pin_roots(&self, inner: &mut BlockStoreInner, rollback: bool) {
+        let cache = inner.pin_snapshot.as_mut();
+        let current = cache.filter(|cache| Arc::ptr_eq(&cache.revision, &inner.pin_revision));
+        // Fence outstanding builders even when the existing tree is private.
+        Arc::make_mut(&mut inner.pin_revision);
+        let Some(cache) = current else { return };
+        // Bound work under the catalog lock. Readers holding the root
+        // tree itself still require a new snapshot on the next miss.
+        const MAX_EDITS: usize = 64;
+        if self.plans.len() > MAX_EDITS {
+            return;
+        }
+        let Some(roots) = Arc::get_mut(&mut cache.roots) else { return };
+        // Extended sets have their own copy of the old roots. They cannot
+        // answer even a pure addition until the live IDs are checked again.
+        if cache.extra.is_some() {
+            cache.aliases.retain(|(_, extended)| extended.is_none());
+        }
+        for plan in self.plans.values() {
+            let before = matches!(&plan.before, Binding::Root { .. });
+            let after = matches!(&plan.after, Binding::Root { .. });
+            if before == after {
+                continue;
+            }
+            let present = if rollback { before } else { after };
+            if present {
+                roots.insert(plan.id);
+            } else {
+                roots.remove(&plan.id);
+                // A removed root might still occur in any shard's live set.
+                cache.aliases.clear();
+            }
+        }
+        cache.revision = Arc::clone(&inner.pin_revision);
+    }
+
     pub(super) fn commit(
         &self,
         inner: &mut catalog_publication::CatalogGuard<'_>,
@@ -1785,6 +1822,16 @@ impl Batch {
         }
         // An empty scan can start after admission but before a rename. Completion
         // must invalidate it too, not only the admission-side generation bump.
+        // Compaction pins contain IDs only. Replacing a root in place
+        // changes its read token but leaves that ID pinned. The namespace
+        // and its read memos still publish every incarnation change.
+        let roots_changed = self.plans.values().any(|plan| {
+            matches!(&plan.before, Binding::Root { .. })
+                != matches!(&plan.after, Binding::Root { .. })
+        });
+        if roots_changed {
+            self.advance_pin_roots(inner, false);
+        }
         invalidate_memos(inner, self.plans.len());
         for plan in self.plans.values() {
             let mut after = plan.after.clone();
@@ -1834,6 +1881,10 @@ impl Batch {
         }
         inner.namespace.validate().map_err(invalid)?;
         if let Err(error) = inner.persist_slab_manifest_counted() {
+            // Publication can release the catalog guard before rollback.
+            if roots_changed {
+                self.advance_pin_roots(inner, true);
+            }
             let mut retired = Vec::new();
             for plan in self.plans.values() {
                 if plan.before == Binding::Absent {

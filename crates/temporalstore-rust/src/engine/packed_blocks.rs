@@ -969,7 +969,7 @@ impl AscendingCursor {
 /// One block of a run of feature points, held between them.
 struct HeldFeatureBlock {
     address: ElementEntry,
-    bytes: std::sync::Arc<[u8]>,
+    bytes: super::BlockReadBytes,
     cursor: HeldFeatureCursor,
 }
 
@@ -1033,7 +1033,7 @@ impl FeatureRangeReader {
         if !held_here {
             let cache_key = self.keys.key(shard_id, address, routing_bucket);
             let bytes =
-                read_block_shared_keyed(cache, block_store, shard_id, address, identity, cache_key)?;
+                super::read_block_for_slice(cache, block_store, shard_id, address, identity, cache_key)?;
             self.held = Some(HeldFeatureBlock {
                 address: address.clone(),
                 bytes,
@@ -1043,19 +1043,20 @@ impl FeatureRangeReader {
         let tails = self.tails.as_ref();
         let held = self.held.as_mut()?;
         let with = |value: &[u8]| super::sample_tail::sample_value(tails, timestamp_ms, value, with);
+        let bytes = held.bytes.as_slice();
         // Log-backed points usually occupy distinct blocks. Read those once and
         // validate a cursor only when the next lookup reuses the held block.
         if held_here && matches!(held.cursor, HeldFeatureCursor::Unchecked) {
-            held.cursor = match ascending_cursor(&held.bytes) {
+            held.cursor = match ascending_cursor(bytes) {
                 Some(cursor) => HeldFeatureCursor::Ascending(cursor),
                 None => HeldFeatureCursor::PointLookup,
             };
         }
         match &mut held.cursor {
             HeldFeatureCursor::Ascending(cursor) => {
-                cursor.value_at(&held.bytes, timestamp_ms).map(with).flatten()
+                cursor.value_at(bytes, timestamp_ms).map(with).flatten()
             }
-            _ => with_feature_point_value(&held.bytes, timestamp_ms, with).flatten(),
+            _ => with_feature_point_value(bytes, timestamp_ms, with).flatten(),
         }
     }
 }

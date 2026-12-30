@@ -78,42 +78,98 @@ struct Seen {
     commits_at_first_destroy: Option<u64>,
 }
 
+fn aged_quarantine(engine: TemporalEngine) -> (DataNodeRuntime, u64) {
+    // Every key on slab A, which is sealed; every key rewritten, so A is dead.
+    write(&engine, 0);
+    let dead = engine.block_store().roll_slab_for_shard(1).unwrap().previous_block_slab_id;
+    write(&engine, 1);
+    engine.write_ahead_log_store().flush(1).unwrap();
+
+    // Collection sets A aside.
+    let runtime = DataNodeRuntime::new_without_workers_with_options(
+        engine,
+        DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2 },
+    );
+    let engine = runtime.engine();
+    engine.publish_block_slab_live_bytes();
+    let options = StorageManagerOptions { enable_block_gc: true, ..StorageManagerOptions::default() };
+    for _ in 0..4 {
+        runtime.run_storage_manager_once(1, options.clone());
+        if engine.block_store().delayed_destroy_slab_ids().unwrap().contains(&dead) {
+            break;
+        }
+    }
+    assert!(
+        engine.block_store().delayed_destroy_slab_ids().unwrap().contains(&dead),
+        "CONTROL: the dead slab {dead} was not set aside"
+    );
+    assert!(engine.block_store().backdate_delayed_destroy_stamps_for_test(48 * 60 * 60 * 1000).unwrap() > 0);
+
+    // Durably acknowledge the newest WAL writes while the asynchronous index records
+    // remain queued for the purge's own commit.
+    set_async_storage(&engine, true);
+    write(&engine, 2);
+    engine.write_ahead_log_store().flush(1).unwrap();
+    (runtime, dead)
+}
+
+#[test]
+fn matrixobject_index_takeover_prevents_page_purge_and_preserves_recovery() {
+    use crate::served_roots::{serve_shared_roots, stop_shared_roots, SharedRoots};
+    use crate::served_storage::{create_dir_all, serve_root_from_object_store, stop_serving_root, ServedRootOwnershipLost};
+
+    struct Mounted(SharedRoots, std::path::PathBuf);
+    impl Drop for Mounted {
+        fn drop(&mut self) {
+            stop_shared_roots(&self.0);
+            stop_serving_root(&self.1);
+        }
+    }
+    let backend = crate::served_storage::tests::matrixobject();
+    let mount = |base: &std::path::Path| {
+        let roots = SharedRoots::under(&base.join("indexes"), &base.join("blocks"));
+        serve_shared_roots(&roots, backend.clone(), "purge/").unwrap();
+        Mounted(roots, base.join("next-index"))
+    };
+    let _physical = crate::engine::value_once_in_test(false);
+    let request = StorageLifecycleRequest {
+        shard_id: 1,
+        purge_delayed_destroy: true,
+        block_gc_delayed_destroy_grace_ms: crate::engine::reports::DEFAULT_BLOCK_GC_DELAYED_DESTROY_GRACE_MS,
+        ..StorageLifecycleRequest::default()
+    };
+    let dead = {
+        let dir = tempfile::tempdir().unwrap();
+        let mounted = mount(dir.path());
+        let (runtime, dead) = aged_quarantine(open(dir.path()));
+        let engine = runtime.engine();
+        let before = engine.block_store().delayed_destroy_slab_ids().unwrap();
+        serve_root_from_object_store(&mounted.1, backend.clone(), "purge/indexlog/").unwrap();
+        let err = create_dir_all(mounted.0.index_log.join("stale")).unwrap_err();
+        assert!(err.get_ref().is_some_and(|e| e.is::<ServedRootOwnershipLost>()));
+        let _ = crate::snapshot_probe::take_commits_at_first_destroy();
+        let failure = engine.try_purge_storage_delayed_destroy(&request).err().expect("Index commit must fail");
+        assert_eq!(failure.code, "index_commit_before_purge_failed");
+        assert_eq!(crate::snapshot_probe::take_commits_at_first_destroy(), None);
+        assert_eq!(engine.block_store().delayed_destroy_slab_ids().unwrap(), before);
+        dead
+    };
+    let fresh = tempfile::tempdir().unwrap();
+    let _mounted = mount(fresh.path());
+    let engine = open(fresh.path());
+    assert!(wrong_keys(&engine, 2).is_empty());
+    assert!(engine.block_store().delayed_destroy_slab_ids().unwrap().contains(&dead));
+    let report = engine.try_purge_storage_delayed_destroy(&request).unwrap();
+    assert!(report.purged_block_slab_ids.contains(&dead));
+    assert!(wrong_keys(&engine, 2).is_empty());
+}
+
 fn scenario() -> Seen {
     let dir = tempfile::tempdir().unwrap();
     let seen;
     {
-        let engine = open(dir.path());
-        // Every key on slab A, which is sealed; every key rewritten, so A is dead.
-        write(&engine, 0);
-        let dead = engine.block_store().roll_slab_for_shard(1).unwrap().previous_block_slab_id;
-        write(&engine, 1);
-        engine.write_ahead_log_store().flush(1).unwrap();
-
-        // Collection sets A aside.
-        let runtime = DataNodeRuntime::new_without_workers_with_options(
-            engine,
-            DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2 },
-        );
+        let (runtime, dead) = aged_quarantine(open(dir.path()));
         let engine = runtime.engine();
-        engine.publish_block_slab_live_bytes();
-        let options = StorageManagerOptions { enable_block_gc: true, ..StorageManagerOptions::default() };
-        for _ in 0..4 {
-            runtime.run_storage_manager_once(1, options.clone());
-            if engine.block_store().delayed_destroy_slab_ids().unwrap().contains(&dead) {
-                break;
-            }
-        }
-        assert!(
-            engine.block_store().delayed_destroy_slab_ids().unwrap().contains(&dead),
-            "CONTROL: the dead slab {dead} was not set aside"
-        );
-        assert!(engine.block_store().backdate_delayed_destroy_stamps_for_test(48 * 60 * 60 * 1000).unwrap() > 0);
-
-        // Durably acknowledge the newest WAL writes while the asynchronous index records
-        // remain queued for the purge's own commit.
-        set_async_storage(&engine, true);
-        write(&engine, 2);
-        engine.write_ahead_log_store().flush(1).unwrap();
         let written_before = engine.index_log_store().log_len_bytes_unflushed(1);
 
         let commits_before = crate::snapshot_probe::purge_index_commits();

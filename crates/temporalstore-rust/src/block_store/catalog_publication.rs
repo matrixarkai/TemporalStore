@@ -87,6 +87,7 @@ impl<'a> CatalogGuard<'a> {
         let mut publisher = owner.lock().expect("slab manifest publisher poisoned");
         self.resume();
         if publisher.completed_generation >= required {
+            self.store.manifest_owner.check(&self.root)?;
             return Ok(());
         }
         // Capture only after acquiring the publisher. A delayed request cannot
@@ -98,7 +99,17 @@ impl<'a> CatalogGuard<'a> {
         #[cfg(test)]
         publication_hook("captured");
         let mut stats = BlockStoreStats::default();
-        let result = self.store.physical_index.publish(&snapshot, &namespace, &mut stats);
+        // A block root can change independently of its Index root. Never
+        // acknowledge that mount's generation on a replacement, even when
+        // the Index update itself has already completed.
+        let check = || self.store.manifest_owner.check(&self.store.read_view.root);
+        let result = check().map_err(BlockStoreError::from).and_then(|_| {
+            self.store.physical_index.publish(&snapshot, &namespace, &mut stats)?;
+            #[cfg(test)]
+            publication_hook("after_physical_index");
+            check()?;
+            Ok(())
+        });
         // Every change to a shard's owned slabs reaches that shard's index-log meta, with no
         // block store lock held.
         let recorded = if result.is_ok() {
@@ -113,6 +124,7 @@ impl<'a> CatalogGuard<'a> {
         }
         result?;
         recorded?;
+        self.store.manifest_owner.check(&self.root)?;
         // The public sync retry reads this watermark without taking the publisher lock.
         // A manifest write that failed its Index acknowledgement must still be retried.
         self.manifest_committed = self.manifest_committed.max(generation);

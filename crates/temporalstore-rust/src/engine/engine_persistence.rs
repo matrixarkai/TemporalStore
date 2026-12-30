@@ -254,6 +254,17 @@ impl TemporalEngine {
         self.block_store.publish_snapshot_slab_catalog(shard_id).map_err(std::io::Error::other)
     }
 
+    pub(crate) fn check_rebased_index_destination(&self, shard_id: ShardId) -> std::io::Result<()> {
+        if self.shards.handle(shard_id).is_some()
+            || self.wal_store.stats_without_rescan(shard_id).last_sequence != 0
+        {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
+                "a rebased index requires an unloaded shard and an empty local WAL"));
+        }
+        self.refuse_an_install_over_an_index_log(shard_id)?;
+        Ok(())
+    }
+
     /// Raft state images move materialized state into a fresh engine-WAL namespace.
     /// The source engine's sequence does not identify any record in that new log.
     pub(crate) fn install_index_bytes_in_empty_wal(
@@ -262,13 +273,7 @@ impl TemporalEngine {
         bytes: &[u8],
         routing_range: crate::engine::routing_range_stamp::RoutingRangeStamp,
     ) -> Result<(), std::io::Error> {
-        if self.shards.handle(shard_id).is_some()
-            || self.wal_store.stats_without_rescan(shard_id).last_sequence != 0
-        {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
-                "a rebased index requires an unloaded shard and an empty local WAL"));
-        }
-        self.refuse_an_install_over_an_index_log(shard_id)?;
+        self.check_rebased_index_destination(shard_id)?;
         let mut snapshot = decode_index_bytes(bytes)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
         if snapshot.bucket_index.bucket_map.values().any(|bucket| {
@@ -1490,6 +1495,19 @@ impl TemporalEngine {
         followers: &[super::reports::BucketDumpFollowerReplayCursor],
         snapshots: &[super::reports::BucketDumpRaftSnapshotRef],
     ) -> Result<Option<CatalogPrefixStep>, crate::index_log::IndexLogError> {
+        let mut scanned = 0;
+        self.resume_periodic_index_prefix_metered(shard_id, max_entries, followers, snapshots, &mut scanned)
+    }
+
+    pub(crate) fn resume_periodic_index_prefix_metered(
+        &self,
+        shard_id: ShardId,
+        max_entries: usize,
+        followers: &[super::reports::BucketDumpFollowerReplayCursor],
+        snapshots: &[super::reports::BucketDumpRaftSnapshotRef],
+        scanned: &mut usize,
+    ) -> Result<Option<CatalogPrefixStep>, crate::index_log::IndexLogError> {
+        *scanned = 0;
         if max_entries == 0 {
             return Ok(None);
         }
@@ -1504,7 +1522,7 @@ impl TemporalEngine {
             limit.wal_through = limit.wal_through.min(wal);
             limit.retain_index_from = limit.retain_index_from.min(index.saturating_add(1));
         }
-        self.run_index_prefix_step(shard_id, &pending, limit, max_entries).map(Some)
+        self.run_index_prefix_step_metered(shard_id, &pending, limit, max_entries, scanned).map(Some)
     }
 
     fn run_index_prefix_step(
@@ -1535,7 +1553,7 @@ impl TemporalEngine {
         // partially retained first sealed piece. Do not scan it once in the
         // all-or-nothing prefix walker and again in the survivor continuation.
         if pending.authority.is_periodic_root() {
-            return self.run_active_index_step(shard_id, pending, limit, max_entries);
+            return self.run_active_index_step(shard_id, pending, limit, max_entries, frames_read);
         }
         let prepared = self.index_log_store.prepare_index_prefix_gc(
             &pending.authority, limit, max_entries,
@@ -1543,7 +1561,7 @@ impl TemporalEngine {
         let round = match prepared {
             Ok(PreparedCatalogPrefix::Scan(round)) => round,
             Ok(PreparedCatalogPrefix::Ineligible) if pending.authority.is_periodic_root() => {
-                return self.run_active_index_step(shard_id, pending, limit, max_entries);
+                return self.run_active_index_step(shard_id, pending, limit, max_entries, frames_read);
             }
             Ok(other) => {
                 let step = match other {
@@ -1583,7 +1601,7 @@ impl TemporalEngine {
 
     fn run_active_index_step(
         &self, shard_id: ShardId, pending: &checkpoint_publication::PublishedCatalogPrefix,
-        limit: IndexPrefixCut, max_entries: usize,
+        limit: IndexPrefixCut, max_entries: usize, frames_read: &mut usize,
     ) -> Result<CatalogPrefixStep, crate::index_log::IndexLogError> {
         use crate::index_log::{ActiveValidationStep as Step, PreparedActiveValidation as Prepared};
         if max_entries == 0 { return Ok(CatalogPrefixStep::Active(Step::Blocked)); }
@@ -1596,7 +1614,10 @@ impl TemporalEngine {
                     || (CatalogPrefixStep::Active(step), keep)).unwrap_or(CatalogPrefixStep::Stale));
             }
         };
-        if let Err(error) = round.scan(max_entries) {
+        let result = round.scan(max_entries);
+        // Publication may lose its authority after the reads have completed.
+        *frames_read = round.frames_scanned();
+        if let Err(error) = result {
             self.checkpoint_publications.with_catalog_prefix(pending, || ((), false));
             return Err(error);
         }

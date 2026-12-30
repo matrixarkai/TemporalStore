@@ -79,6 +79,7 @@ mod window_reduce_remove_apply;
 // Merged cell sets: the key, the per-key header and the packed snapshot. The merge-reduce write
 // policy of the feature append is its caller.
 mod cell_set;
+pub mod sum_cells;
 // The cell protocol as a pure translator between wire messages and commands; its wiring into a
 // route is a separate change, so nothing calls it yet.
 #[allow(dead_code)]
@@ -265,6 +266,7 @@ pub use shard_write_guard::{
 #[path = "engine/shard_guard.rs"]
 pub mod shard_guard;
 mod shard_state_registry;
+mod shard_lane_pool;
 #[path = "engine/engine_compaction.rs"]
 mod compaction;
 // The maintenance round in `data_node` asks this before compacting; see the function's doc.
@@ -371,7 +373,7 @@ use crate::types::{
     ExecuteRequest, ExecuteResponse, FeaturePoint, FeatureWritePolicy, InternalContextIndex,
     ReplicatedBatchExecuteRequest, ReplicatedBatchExecuteResponse,
     ReplicatedExecuteRequest, ControlStateFamily, ControlStateSelectionType, SequenceFeatureRow, SequenceQuerySpec,
-    ShardId, Status, StringSetCondition,
+    ShardId, Status, StringSetCondition, StringSetConditionalBatchItem,
 };
 use crate::wal::{LocalWriteAheadLogStore, WriteAheadLogRecord};
 use context::{context_index_ref_identity, validate_context_index_lookup};
@@ -383,6 +385,17 @@ use matrixcache::{
 // scope here. Anonymous, because only the methods are wanted.
 use crate::engine::timestamped_series::TimestampedSeries as _;
 
+/// Identity of one load. Retirement removes the state from this handle.
+#[derive(Clone)]
+pub(crate) struct MaintenanceOwner(shard_guard::ShardHandle);
+
+impl MaintenanceOwner {
+    pub(crate) fn is_current(&self, engine: &TemporalEngine) -> bool {
+        engine.shards.handle(self.0.shard_id())
+            .is_some_and(|current| self.0.same_incarnation(&current))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TemporalEngine {
     shards: Arc<shard_guard::ShardsLock>,
@@ -390,6 +403,7 @@ pub struct TemporalEngine {
     block_store: BlockStore,
     wal_store: LocalWriteAheadLogStore,
     index_log_store: LocalIndexLogStore,
+    maintenance_origins: crate::served_storage::MaintenanceOrigins,
     index_dir: PathBuf,
     // Serialize ingestion read-modify-write transactions across clones of this engine.
     pub(crate) ingestion_writer: Arc<std::sync::Mutex<()>>,
@@ -460,7 +474,7 @@ pub struct TemporalEngine {
     /// from the volatile live set and would destroy them, and a restart would then load an index
     /// that dangles. These ids are held live until a round publishes. Not durable: a restart
     /// reloads the on-disk index, which names them.
-    unpublished_compaction_slabs: Arc<RwLock<HashMap<ShardId, BTreeSet<u64>>>>,
+    unpublished_compaction_slabs: Arc<RwLock<HashMap<ShardId, Arc<BTreeSet<u64>>>>>,
     /// Where the bounded readability probe should START reading on this shard's next round.
     ///
     /// The probe reads at most `RECOVERY_READABLE_PROBE_PER_ROUND` live blocks per round so its
@@ -629,6 +643,14 @@ struct RequestShardInfo {
 }
 
 impl TemporalEngine {
+    pub(crate) fn maintenance_roots(&self) -> crate::served_storage::MaintenanceRoots {
+        crate::served_storage::MaintenanceRoots::capture([
+            self.wal_store.maintenance_root(),
+            self.index_log_store.maintenance_root(),
+            self.block_store.maintenance_root(),
+        ]).verify(&self.maintenance_origins)
+    }
+
     fn request_shard_info(&self, shard_id: ShardId, copy_table_name: bool) -> RequestShardInfo {
         let infos = self.infos.read().expect("info lock poisoned");
         let Some(info) = infos.get(&shard_id) else {
@@ -1166,6 +1188,17 @@ impl TemporalEngine {
     /// Writes keep their response: a write's reads happen before it mutates, and turning its
     /// response into an error after the mutation is applied would misreport what was written. The
     /// failure is still counted for them.
+    // STAGE A: lane-routed through shard_lane_pool.rs for the ordinary (ambient-context-free)
+    // case: shard_id % N picks a worker thread, and a shard's own commands no longer contend
+    // with a different shard's. DELIBERATELY BYPASSED (runs inline on the calling thread,
+    // exactly as before this stage) whenever the caller has already set one of the ambient
+    // thread-locals that must be visible on ITS OWN thread for this call -- raft_applying,
+    // replaying_wal, a coalesced apply batch, or an ingest reconstruct window. Those are set by
+    // the caller BEFORE this call and read deep inside it; moving the call to a different
+    // (lane) thread would make them invisible there. Each is a narrower, lower-volume path than
+    // ordinary command execution, so this still routes the bulk of traffic through the lane
+    // while leaving raft apply / WAL replay / coalesced batches / ingest exactly as they were.
+    // Extending lane affinity to those paths too is tracked as Stage A-2, not done here.
     fn execute_with_storage_override(
         &self,
         request: ExecuteRequest,
@@ -1173,24 +1206,37 @@ impl TemporalEngine {
         carried_blocks: Vec<crate::wal::StagedBlock>,
         shared_wal_replay: bool,
     ) -> ExecuteResponse {
-        if matches!(request.command, Command::RaftVoterChange { .. }) {
-            return ExecuteResponse {
-                status: Status::error("invalid_argument", "voter changes are applied by Raft"),
-                response: CommandResponse::Empty,
-            };
+        let shard_id = request.shard_id;
+        let run = move |engine: &Self| -> ExecuteResponse {
+            if matches!(request.command, Command::RaftVoterChange { .. }) {
+                return ExecuteResponse {
+                    status: Status::error("invalid_argument", "voter changes are applied by Raft"),
+                    response: CommandResponse::Empty,
+                };
+            }
+            let read = !command_validation::is_write_command(&request.command);
+            block_read_failure::clear();
+            let response = engine.execute_command_unchecked(
+                request, async_storage_override, carried_blocks, shared_wal_replay,
+            );
+            match block_read_failure::take() {
+                Some(detail) if read && response.status.ok => ExecuteResponse {
+                    status: Status::error("block_read_failed", detail),
+                    response: CommandResponse::Empty,
+                },
+                _ => response,
+            }
+        };
+        if !shard_lane_pool::shard_lane_routing_enabled()
+            || raft_applying()
+            || replaying_wal()
+            || coalesced_apply_batch_active()
+            || coalescing_index_reconstruct()
+        {
+            return run(self);
         }
-        let read = !command_validation::is_write_command(&request.command);
-        block_read_failure::clear();
-        let response = self.execute_command_unchecked(
-            request, async_storage_override, carried_blocks, shared_wal_replay,
-        );
-        match block_read_failure::take() {
-            Some(detail) if read && response.status.ok => ExecuteResponse {
-                status: Status::error("block_read_failed", detail),
-                response: CommandResponse::Empty,
-            },
-            _ => response,
-        }
+        let engine = self.clone();
+        self.shards.lane_submit(shard_id, move || run(&engine))
     }
 
     fn execute_command_unchecked(
@@ -1493,6 +1539,7 @@ impl TemporalEngine {
         };
         // Preserve the writer's proof so maintenance does not file its fields twice.
         shard.feature_max_age_ms = config.feature_max_age_ms();
+        let aggregate_query = matches!(&execution_command, Command::TemporalAggregateQuery { .. });
         let (outcome, hash_index_filed) = match execution_command {
             Command::HashMultiSet { key, entries } => {
                 shard.control_coalesce_persist = config.control_coalesce_persist_enabled();
@@ -1534,6 +1581,12 @@ impl TemporalEngine {
                 None,
             ),
         };
+        if aggregate_query && matches!(outcome.response, CommandResponse::Empty) {
+            return Err(ExecuteResponse {
+                status: Status::error("out_of_range", "aggregate value overflow"),
+                response: CommandResponse::Empty,
+            });
+        }
         // LRU recency: record that this command touched its
         // bucket(s), read or write, so eviction can prefer least-recently-used buckets.
         {
@@ -2293,7 +2346,7 @@ impl TemporalEngine {
                             .map(|series| {
                                 series
                                     .range_prefix(
-                                        timestamp_range_bounds(*start_ms, *end_ms),
+                                        feature_query_bounds(*start_ms, *end_ms),
                                         count.unwrap_or(bound),
                                     )
                                     .map(|(instant, address)| (instant, address.clone()))
@@ -2329,7 +2382,7 @@ impl TemporalEngine {
                             .map(|series| {
                                 series
                                     .range_prefix(
-                                        timestamp_range_bounds(*start_ms, *end_ms),
+                                        feature_query_bounds(*start_ms, *end_ms),
                                         count.unwrap_or(bound).min(bound),
                                     )
                                     .map(|(instant, address)| (instant, address.clone()))
@@ -2835,13 +2888,8 @@ impl TemporalEngine {
                                     value: value.to_vec(),
                                 }),
                                 Some(filters) => {
-                                    let row = crate::engine::decode_or_count_sequence_row(
-                                        instant, value,
-                                    )?;
-                                    filters
-                                        .iter()
-                                        .all(|filter| sequence_filter_matches(&row, filter))
-                                        .then(|| FeaturePoint {
+                                    feature_matches(instant, value, filters)
+    .then(|| FeaturePoint {
                                             timestamp_ms: instant,
                                             value: value.to_vec(),
                                         })
@@ -3292,6 +3340,25 @@ impl TemporalEngine {
             .unwrap_or(false)
     }
 
+    /// Snapshot a writable placement without retaining a registry or info lock
+    /// during remote collection. Reload can reuse a version and a writer.
+    pub fn networked_collection_owner(
+        &self, shard: ShardId,
+    ) -> Option<(u64, u64, impl Fn() -> bool + '_)> {
+        let owner = self.shards.handle(shard)?;
+        let placement = move || self.infos.with(shard, |info| {
+            let info = info?;
+            (info.loaded && !info.readonly && !info.recovering && info.load_version != 0)
+                .then_some((info.load_version, info.local_node_id.unwrap_or(0)))
+        });
+        let (version, node) = placement()?;
+        let current = move || {
+            placement() == Some((version, node))
+                && self.shards.handle(shard).is_some_and(|live| live.same_incarnation(&owner))
+        };
+        current().then_some((version, node, current))
+    }
+
     pub fn get_info(&self, shard_id: ShardId) -> GetInfoResponse {
         let info = self
             .infos
@@ -3412,6 +3479,10 @@ impl TemporalEngine {
                 )
             })
             .collect()
+    }
+
+    pub(crate) fn maintenance_owner(&self, shard: ShardId) -> Option<MaintenanceOwner> {
+        self.shards.handle(shard).map(MaintenanceOwner)
     }
 
     pub fn loaded_shard_ids(&self) -> Vec<ShardId> {
@@ -4051,6 +4122,74 @@ impl TemporalEngine {
         })
     }
 
+}
+
+// The embedded Rust API historically includes both endpoints. Serving binaries
+// select the C++ FeatureOrSet::Query convention before starting any worker.
+// This setting must never affect ranked windows, sequences or other commands.
+// Proto3 omits zero-valued scalars. The strict sequence decoder deliberately
+// requires all four fields, so it cannot implement C++ FeaturePoint filters.
+#[derive(Clone, PartialEq, prost::Message)]
+struct FilterPoint {
+    #[prost(uint64, tag = "1")]
+    gid: u64,
+    #[prost(uint32, tag = "2")]
+    action_type: u32,
+    #[prost(uint32, tag = "3")]
+    duration: u32,
+    #[prost(uint64, tag = "4")]
+    author_id: u64,
+}
+
+fn feature_matches(instant: u64, value: &[u8], filters: &[crate::types::FeatureFilter]) -> bool {
+    use prost::Message as _;
+    if FEATURE_QUERY_EXCLUSIVE_END.get().is_none() {
+        return decode_or_count_sequence_row(instant, value)
+            .is_some_and(|row| filters.iter().all(|f| sequence_filter_matches(&row, f)));
+    }
+    if filters.is_empty() {
+        return true;
+    }
+    let Ok(row) = FilterPoint::decode(value) else {
+        return false;
+    };
+    // C++ ParseFilter stores one predicate per field. Walk backwards to
+    // implement last assignment wins without allocating a map for each row.
+    let mut seen = 0u8;
+    for f in filters.iter().rev() {
+        let (bit, lhs) = match f.field.as_str() {
+            "gid" => (1, row.gid),
+            "action_type" => (2, u64::from(row.action_type)),
+            "duration" => (4, u64::from(row.duration)),
+            "author_id" => (8, row.author_id),
+            _ => return false,
+        };
+        if seen & bit == 0 && !filter_op_holds(&f.op, lhs, f.value) {
+            return false;
+        }
+        seen |= bit;
+    }
+    true
+}
+
+static FEATURE_QUERY_EXCLUSIVE_END: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Configure plain and filtered feature reads once, before starting the server.
+pub fn configure_feature_query_end(exclusive: bool) {
+    FEATURE_QUERY_EXCLUSIVE_END.set(exclusive)
+        .expect("feature range convention already configured");
+}
+
+fn feature_query_bounds(
+    start: u64,
+    end: u64,
+) -> (std::ops::Bound<u64>, std::ops::Bound<u64>) {
+    if FEATURE_QUERY_EXCLUSIVE_END.get().copied().unwrap_or(false) {
+        // Clamp reversed bounds to an empty range, including when end is zero.
+        (std::ops::Bound::Included(start.min(end)), std::ops::Bound::Excluded(end))
+    } else {
+        timestamp_range_bounds(start, end)
+    }
 }
 
 /// Inclusive `[start, end]` timestamp bounds for `BTreeMap::range` that yield an EMPTY range
@@ -8553,11 +8692,12 @@ pub(in crate::engine) fn set_expiry(shard: &mut ShardState, key: String, expires
         .bucket_index
         .any_shared_object_key(&key);
     let shared: std::sync::Arc<str> = existing.unwrap_or_else(|| std::sync::Arc::from(key));
+    let previous = shard.insert_deadline(std::sync::Arc::clone(&shared), expires_at);
+    if previous == Some(expires_at) {
+        return;
+    }
     let bucket = expiry_bucket_of(shard, &shared);
-    if let Some(previous) = shard
-        .expires_at_ms_mut()
-        .insert(std::sync::Arc::clone(&shared), expires_at)
-    {
+    if let Some(previous) = previous {
         shard.expiry_by_bucket.remove(bucket, previous, std::sync::Arc::clone(&shared));
     }
     shard.expiry_by_bucket.insert(bucket, expires_at, shared);
@@ -8566,11 +8706,11 @@ pub(in crate::engine) fn set_expiry(shard: &mut ShardState, key: String, expires
 /// Drop any deadline for `key`. Returns whether there was one.
 pub(in crate::engine) fn clear_expiry(shard: &mut ShardState, key: &str) -> bool {
     ensure_expiry_order(shard);
-    let bucket = expiry_bucket_of(shard, key);
     // `remove_entry` HANDS BACK THE HANDLE BOTH MAPS HOLD, so the tuple that probes the mirror
     // is a move of that handle rather than a fresh allocation of the same text.
-    match shard.expires_at_ms_mut().remove_entry(key) {
+    match shard.remove_deadline(key) {
         Some((shared, previous)) => {
+            let bucket = expiry_bucket_of(shard, &shared);
             shard.expiry_by_bucket.remove(bucket, previous, shared);
             true
         }
@@ -8610,14 +8750,14 @@ pub(in crate::engine) fn ensure_expiry_order(shard: &mut ShardState) {
             ((crate::engine::hashing::block_routing_bucket(key, start, end), *expires_at, key.clone()), ())
         })
         .collect();
-    shard.expiry_by_bucket = crate::engine::state::ExpiryByBucket { range, entries };
+    shard.expiry_by_bucket = crate::engine::state::ExpiryByBucket::rebuilt(range, entries);
 }
 
 /// The keys whose deadline has passed, up to `limit` (0 = no limit) that `keep` accepts.
 ///
 /// THE EXPLICIT SWEEP'S SELECTION, and only that: the periodic expirer reads per bucket
 /// (`in_memory_expiry_scan`, `cold_expiry_scan`). The deadline view is grouped by bucket, so the
-/// due keys are not a prefix of it; this walks every timed key once. `scan_budget` is accepted
+/// due keys can occur in later buckets. Stop as soon as the selection is full. `scan_budget` is accepted
 /// for the callers' signature and does not bound the walk, because a bound in bucket order would
 /// stop short of due keys sitting in later buckets.
 pub(in crate::engine) fn due_window<F>(
@@ -8626,20 +8766,17 @@ pub(in crate::engine) fn due_window<F>(
     limit: usize,
     _scan_budget: usize,
     keep: F,
-) -> Vec<(String, u64)>
+) -> Vec<(std::sync::Arc<str>, u64)>
 where
     F: Fn(&str) -> bool,
 {
     let mut selected = Vec::new();
-    for (_bucket, expires_at, key) in shard.expiry_by_bucket.iter() {
-        if expires_at > now {
-            continue;
-        }
-        if limit > 0 && selected.len() >= limit {
-            break;
-        }
+    for (expires_at, key) in shard.expiry_by_bucket.due_across_buckets(now) {
         if keep(key) {
-            selected.push((key.to_string(), expires_at));
+            selected.push((std::sync::Arc::clone(key), expires_at));
+            if limit > 0 && selected.len() == limit {
+                break;
+            }
         }
     }
     selected
@@ -9847,7 +9984,14 @@ fn append_owned_value_of_object(
     frame_cache: execute_on_shard::PackedFrameCache,
     block_ordinal: impl FnOnce() -> u32,
 ) -> Result<ElementEntry, BlockStoreError> {
-    if let Some(offset) = (async_storage && bytes.len() < 8 * 1024)
+    // Read-through shared rows can source larger values from the WAL without
+    // retaining a second payload in the resident cache at write time.
+    let resident_limit = if frame_cache == execute_on_shard::PackedFrameCache::ReadThrough {
+        128 * 1024
+    } else {
+        8 * 1024 - 1
+    };
+    if let Some(offset) = (async_storage && bytes.len() <= resident_limit)
         .then(|| reserve_hot_block_offset(&HOT_BLOCK_OFFSET)).flatten()
     {
         return crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::SlabAppend, || {
@@ -11072,8 +11216,12 @@ fn read_string_range(
         }
         Ok(None) => {}
     }
-    let frame = read_block_frame_from_storage(block_store, shard_id, address, identity)?;
-    Some(slice(&frame))
+    shard_write_guard::note_block_read();
+    finish_physical_block_read_mapped(
+        block_store, shard_id, address, identity,
+        block_store.read_block_projected(shard_id, address, slice, &mut None),
+        |bytes| slice(&bytes),
+    )
 }
 
 fn read_block_shared(
@@ -11108,6 +11256,53 @@ fn read_block_shared_keyed(
         cache, block_store, shard_id, address, identity, cache_key,
     )?;
     select_shared_block_value(frame, identity)
+}
+
+enum BlockReadBytes {
+    Shared(Arc<[u8]>),
+    Owned(bytes::Bytes),
+}
+
+impl BlockReadBytes {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Shared(bytes) => bytes,
+            Self::Owned(bytes) => bytes,
+        }
+    }
+}
+
+fn read_block_for_slice(
+    cache: &MultiLayerCache,
+    block_store: &BlockStore,
+    shard_id: ShardId,
+    address: &ElementEntry,
+    identity: BlockIdentity<'_>,
+    cache_key: CacheKey,
+) -> Option<BlockReadBytes> {
+    let cached = crate::alloc_probe::in_class(
+        crate::alloc_probe::AllocClass::CacheRead,
+        || cache.get_shared(&cache_key),
+    );
+    if let Ok(Some(frame)) = cached {
+        return select_shared_block_value(frame, identity).map(BlockReadBytes::Shared);
+    }
+    if refills_engine_cache(address) {
+        let frame = read_block_frame_shared_after_cache_miss(
+            cache, block_store, shard_id, address, identity, cache_key,
+        )?;
+        return select_shared_block_value(frame, identity).map(BlockReadBytes::Shared);
+    }
+    shard_write_guard::note_block_read();
+    let frame = finish_physical_block_read(
+        block_store,
+        shard_id,
+        address,
+        identity,
+        block_store.read_block_slice_bytes(shard_id, address),
+    )?;
+    let value = select_block_value_slice(&frame, identity)?;
+    Some(BlockReadBytes::Owned(frame.slice_ref(value)))
 }
 
 struct SharedBlockRead<'a> {
@@ -11847,6 +12042,49 @@ fn a_durable_direct_write_does_not_wait_for_another_shards_state_owner() {
     assert!(matches!(engine.execute(ExecuteRequest {
         shard_id: 2, command: Command::StringGet { key: "independent-owner".into() },
     }).response, CommandResponse::Bytes { value: Some(bytes) } if bytes == [2, 4, 8]));
+}
+
+#[cfg(test)]
+#[test]
+fn networked_collection_rechecks_owner_after_same_version_reload() {
+    let engine = TemporalEngine::default();
+    let load = || engine.load_shard_with(LoadShardRequest {
+        shard_id: 7, load_version: 3, local_node_id: Some(9), shard_uri: String::new(),
+        start_routing_bucket: 0, end_routing_bucket: u32::MAX,
+        readonly: false, table_name: String::new(),
+    });
+    assert!(engine.networked_collection_owner(7).is_none());
+    assert!(load().status.ok);
+    let (version, node, current) = engine.networked_collection_owner(7).unwrap();
+    assert_eq!((version, node), (3, 9));
+    assert!(current());
+    {
+        let mut infos = engine.infos.write().unwrap();
+        infos.get_mut(&7).unwrap().recovering = true;
+        // Readers see only the last published snapshot until the writer drops.
+        assert!(current());
+    }
+    assert!(!current());
+    engine.infos.update(|infos| {
+        let info = infos.get_mut(&7).unwrap();
+        info.recovering = false;
+        info.readonly = true;
+    });
+    assert!(!current());
+    engine.infos.update(|infos| {
+        let info = infos.get_mut(&7).unwrap();
+        info.readonly = false;
+        info.local_node_id = Some(10);
+    });
+    assert!(!current());
+    engine.infos.update(|infos| infos.get_mut(&7).unwrap().local_node_id = Some(9));
+    assert!(current());
+    engine.unload_shard(7);
+    assert!(!current());
+    assert!(load().status.ok);
+    let (_, _, next) = engine.networked_collection_owner(7).unwrap();
+    assert!(next());
+    assert!(!current());
 }
 
 #[cfg(test)]
