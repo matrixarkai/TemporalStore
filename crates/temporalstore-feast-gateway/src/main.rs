@@ -3,6 +3,7 @@
 use std::env;
 use std::error::Error;
 use std::mem;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
@@ -19,7 +20,6 @@ use hyper_util::client::legacy::{connect::HttpConnector, Client};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::net::TcpListener;
 
-#[derive(Clone)]
 struct Gateway {
     upstream: Authority,
     grpc_upstream: Authority,
@@ -50,7 +50,7 @@ impl Gateway {
     }
 
     fn router(self) -> Router {
-        Router::new().fallback(forward).with_state(self)
+        Router::new().fallback(forward).with_state(Arc::new(self))
     }
 }
 
@@ -118,7 +118,7 @@ fn gateway_error(status: StatusCode, detail: &'static str) -> Response {
     (status, [(CONTENT_TYPE, "application/json")], detail).into_response()
 }
 
-async fn forward(State(gateway): State<Gateway>, mut request: Request) -> Response {
+async fn forward(State(gateway): State<Arc<Gateway>>, mut request: Request) -> Response {
     if request.method() == Method::CONNECT {
         return gateway_error(
             StatusCode::METHOD_NOT_ALLOWED,
@@ -145,13 +145,13 @@ async fn forward(State(gateway): State<Gateway>, mut request: Request) -> Respon
             matches!(media_type, b"application/grpc" | b"application/grpc+proto")
         });
     let (authority, client) = if grpc {
-        (gateway.grpc_upstream, &gateway.grpc_client)
+        (&gateway.grpc_upstream, &gateway.grpc_client)
     } else {
-        (gateway.upstream, &gateway.client)
+        (&gateway.upstream, &gateway.client)
     };
     let upstream = Uri::builder()
         .scheme("http")
-        .authority(authority)
+        .authority(authority.clone())
         .path_and_query(path)
         .build();
     let Ok(upstream) = upstream else {
