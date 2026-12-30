@@ -4647,14 +4647,24 @@ jobs:
           done
 
       - name: Batch WAL durability checks
+        id: batch_wal_durability
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
         timeout-minutes: 30
         run: |
-          set -o pipefail
-          cargo test --release -p temporalstore-rust --lib --features alloc-probe batch_wal_barrier \
-            -- --test-threads=1 2>&1 | tee /tmp/batch-wal-barrier-gate.log
+          set -euo pipefail
+          cargo test --locked --release -p temporalstore-rust --lib --features alloc-probe batch_wal_barrier \
+            -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/batch-wal-barrier-gate.log"
           # The legacy mode was removed. Pin the supported recovery scenarios by name.
-          grep -qE '^test .*::batch_wal_barrier_recovers_without_any_non_wal_state \.\.\. ok$' /tmp/batch-wal-barrier-gate.log
-          grep -qE '^test .*::batch_wal_barrier_recovers_lost_index_and_post_anchor_blocks \.\.\. ok$' /tmp/batch-wal-barrier-gate.log
+          grep -qE '^test .*::batch_wal_barrier_recovers_without_any_non_wal_state \.\.\. ok$' "$RUNNER_TEMP/batch-wal-barrier-gate.log"
+          grep -qE '^test .*::batch_wal_barrier_recovers_lost_index_and_post_anchor_blocks \.\.\. ok$' "$RUNNER_TEMP/batch-wal-barrier-gate.log"
+
+      - name: Archive batch WAL durability checks
+        if: ${{ !cancelled() && (steps.batch_wal_durability.outcome == 'success' || steps.batch_wal_durability.outcome == 'failure') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: batch-wal-durability
+          path: ${{ runner.temp }}/batch-wal-barrier-gate.log
+          if-no-files-found: warn
 
       - name: Follower catch-up cost checks
         timeout-minutes: 30
