@@ -1703,6 +1703,7 @@ where
         } else {
             None
         };
+        let used_container = container.is_some();
         let (wal_payload, entry_spans): (Vec<u8>, Vec<(u64, u64)>) = match container {
             Some(payload) => {
                 let whole = (0u64, payload.len() as u64);
@@ -1723,8 +1724,17 @@ where
         if let Some(max_bytes) = self.wal_segment_max_bytes {
             if wal_payload.len() as u64 > max_bytes && entries.len() > 1 {
                 // Reject an oversized entry before publishing any of this batch.
-                for entry in entries {
-                    let bytes = encode_wal_proto_frame(entry, self.wal_frame_format)?.len() as u64;
+                //
+                // A container has no per-entry frame to measure, so it must still be encoded
+                // here. Entry frames were already encoded above into `wal_payload`, and
+                // `entry_spans` records each one's exact [start, end) within it, so its length
+                // is read back instead of re-encoding the same frame a second time.
+                for (entry, span) in entries.iter().zip(entry_spans.iter()) {
+                    let bytes = if used_container {
+                        encode_wal_proto_frame(entry, self.wal_frame_format)?.len() as u64
+                    } else {
+                        span.1 - span.0
+                    };
                     if bytes > max_bytes {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidInput,
@@ -2383,6 +2393,10 @@ where
                 what: format!("checkpoint manifest {} records none", manifest.checkpoint_id),
             }
         })?;
+        // Check before any local writes. Staging itself appends physical
+        // metadata and owned descriptors to the destination Index.
+        engine.refuse_an_install_over_an_index_log(manifest.shard_id)?;
+        let mut staged = std::collections::BTreeSet::new();
         let transfer_owners = manifest.block_slabs.iter()
             .map(|slab| slab_owner_from_transfer_key(slab.block_slab_id, &slab.key))
             .collect::<Result<Vec<_>, _>>()?;
@@ -2426,13 +2440,22 @@ where
                 block_store.stage_transferred_slab(
                     u64::from(destination), bytes, owner, &mut retained, true,
                 )?;
+                staged.insert(u64::from(destination));
                 continue;
             }
+            staged.insert(slab.block_slab_id);
             block_store.stage_transferred_slab(
                 slab.block_slab_id, &bytes, owner, &mut retained, false,
             )?;
         }
-        engine.install_index_bytes(manifest.shard_id, index, routing_range)?;
+        let log = engine.index_log_store();
+        let last = log.stats(manifest.shard_id).last_sequence;
+        if last != 0 && log.only_staged_slabs(manifest.shard_id, last, &staged)
+            .map_err(std::io::Error::other)? {
+            engine.write_installed_index_bytes(manifest.shard_id, index, routing_range)?;
+        } else {
+            engine.install_index_bytes(manifest.shard_id, index, routing_range)?;
+        }
         Ok(())
     }
 
@@ -17805,7 +17828,28 @@ fn no_write_command_quietly_joins_the_json_fallback() {
             .map(|rest| rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect())
             .collect()
     };
-    let writes = named_in(&read("src/engine/command_validation.rs"), "is_write_command");
+    // `is_write_command` is an exhaustive `match` rather than a `matches!` list, so it NAMES every
+    // variant and only the `=> true` arms are writes. Reading every `Command::` in it would make
+    // every command look like a write -- which is exactly what happened when it was refactored.
+    let writes: std::collections::BTreeSet<String> = {
+        let text = read("src/engine/command_validation.rs");
+        let after = text
+            .split_once("fn is_write_command")
+            .expect("is_write_command must be in command_validation.rs")
+            .1;
+        let end = after.find("\n}").unwrap_or(after.len());
+        after[..end]
+            .lines()
+            .filter(|line| line.contains("=> true"))
+            .filter_map(|line| {
+                line.split_once("Command::").map(|(_, rest)| {
+                    rest.chars()
+                        .take_while(|c| c.is_alphanumeric() || *c == '_')
+                        .collect::<String>()
+                })
+            })
+            .collect()
+    };
     let mapped = named_in(&read("src/shared_store.rs"), "command_to_sdk_proto");
 
     // ---- DENOMINATORS FIRST. A parse that found nothing would make every claim below vacuous,

@@ -92,6 +92,27 @@ pub(super) fn write_truncation_mark(root: &Path, shard_id: ShardId, mark: u64) -
     rename(&temp, &path)
 }
 
+pub(super) fn logged_shards(root: &Path) -> io::Result<std::collections::BTreeSet<ShardId>> {
+    let mut ids = std::collections::BTreeSet::new();
+    let entries = match list(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(ids),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else { continue };
+        let Some((id, suffix)) = name.strip_prefix("shard-")
+            .and_then(|name| name.split_once(".indexlog.")) else { continue };
+        let Ok(id) = id.parse::<ShardId>() else { continue };
+        if matches!(suffix, INDEX_LOG_SUFFIX | LEGACY_INDEX_LOG_SUFFIX)
+            || sealed_index_log_span(&path, id).is_some() {
+            ids.insert(id);
+        }
+    }
+    Ok(ids)
+}
+
 pub(super) fn index_log_path(root: &Path, shard_id: ShardId) -> PathBuf {
     // Counted here as well as in `active_index_log`, and BEFORE the branches, so the probe is
     // "how many times was the active piece resolved, by any route" rather than "by the new

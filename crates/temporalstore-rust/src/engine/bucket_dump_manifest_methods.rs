@@ -75,7 +75,82 @@ impl CapturedDumpWalProof {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static USE_SAME_SEGMENT_DUMP_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static SAME_SEGMENT_DUMP_HITS_FOR_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+fn preview_same_piece_dump_frontier(
+    shard: &ShardState,
+    manifest: &BucketDumpManifest,
+    bucket_dumps: &[crate::index_log::CapturedBucketDump],
+    image_wal_anchor: Option<u64>,
+    captured_wal_floor: Option<u64>,
+) -> Option<(u64, u64)> {
+    if bucket_dumps.is_empty() || shard.bucket_index.bucket_map.is_empty() {
+        return None;
+    }
+    // Both completing capture paths emit bucket records in routing order.
+    // Decline an unexpected order before using it for membership checks.
+    if !bucket_dumps.windows(2).all(|pair| pair[0].routing_bucket < pair[1].routing_bucket) {
+        return None;
+    }
+    let mut summaries = manifest.bucket_summaries.iter().peekable();
+    let mut covered = Vec::with_capacity(bucket_dumps.len());
+    for dump in bucket_dumps {
+        let bucket = dump.routing_bucket;
+        while summaries.peek().is_some_and(|summary| summary.routing_bucket < bucket) {
+            let _ = summaries.next();
+        }
+        let Some(summary) = summaries.peek().filter(|summary| summary.routing_bucket == bucket) else {
+            continue;
+        };
+        let Some(node) = shard.bucket_index.bucket_map.get(&bucket) else { continue; };
+        // Only dirty nodes can release claims. Their generation is the same
+        // direct calculation used by dirty_generations_of during completion.
+        if node.dirty() && node.dirty_generation
+            .saturating_add(shard.dirty_objects.bucket_count(bucket)) == summary.dirty_generation
+        {
+            covered.push(bucket);
+        }
+    }
+
+    if covered.is_empty() {
+        return None;
+    }
+
+    let mut wal = image_wal_anchor?;
+    if let Some(floor) = captured_wal_floor {
+        wal = wal.min(floor.saturating_sub(1));
+    }
+    let mut index = manifest.index_log_sequence;
+    let buckets = &shard.bucket_index.bucket_map;
+    let dirty = buckets.dirty_buckets();
+    let mut cap_at_claim = |id: u32, node: &super::state::BucketNode| {
+        if covered.binary_search(&id).is_err() {
+            let claim_wal = node.first_dirty_wal_sequence;
+            if claim_wal <= 1 {
+                return None;
+            }
+            wal = wal.min(claim_wal - 1);
+            let claim_index = node.first_dirty_index_log_sequence;
+            if claim_index > 0 {
+                index = index.min(claim_index - 1);
+            }
+        }
+        Some(())
+    };
+    // Fold the same recorded claims without building an intermediate map.
+    if dirty.len() == buckets.len() {
+        buckets.iter().try_for_each(|(&id, node)| cap_at_claim(id, node))?;
+    } else {
+        dirty.iter().filter_map(|&id| buckets.get(&id).map(|node| (id, node)))
+            .try_for_each(|(id, node)| cap_at_claim(id, node))?;
+    }
+    Some((wal, index))
+}
 struct CompletingDumpCapture<'a> {
+    durable_slab_cut: Option<crate::index_log::DurableSlabCut>,
     shard_id: ShardId,
     owner: &'a shard_guard::ShardHandle,
     publication: &'a checkpoint_publication::CheckpointPublication,
@@ -84,7 +159,7 @@ struct CompletingDumpCapture<'a> {
     captured_wal_floor: Option<u64>,
     image_wal_anchor: Option<u64>,
     empty_owners: &'a qualified_empty_owners::Prepared,
-    bucket_dumps: Vec<crate::index_log::BucketDump>,
+    bucket_dumps: Vec<crate::index_log::CapturedBucketDump>,
     retirements: Vec<block_in_wal::RegistrationRetirement>,
     bulk_capture: bool,
     mark_items_dumped: bool,
@@ -97,6 +172,118 @@ thread_local! {
     static DUMP_FLOOR_IMAGE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static FORCE_FULL_COMPLETING_CAPTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SELECTED_COMPLETING_CAPTURE_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static OVERLAP_BLOCK_SYNC_FOR_TEST: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+impl TemporalEngine {
+    pub(crate) fn with_overlapping_block_sync_for_test<T>(min_objects: u64, work: impl FnOnce() -> T) -> T {
+        struct Restore(Option<u64>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                OVERLAP_BLOCK_SYNC_FOR_TEST.with(|setting| setting.set(self.0));
+            }
+        }
+        let _restore = Restore(OVERLAP_BLOCK_SYNC_FOR_TEST.with(|setting| setting.replace(Some(min_objects))));
+        work()
+    }
+}
+
+enum DumpBlockSync {
+    IndexBound,
+    Serial,
+    CursorOnly,
+    Worker(DumpBlockBarrier),
+    IndexBoundWorker(DumpBlockBarrier),
+}
+
+struct DumpBlockSyncPermit(Arc<std::sync::atomic::AtomicBool>);
+
+impl DumpBlockSyncPermit {
+    fn try_acquire(engine: &TemporalEngine) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        // The callback guard belongs to the calling thread. Keep reentry
+        // on the serial path so the existing callback error is surfaced.
+        if engine.block_store.check_legacy_writer_callback().is_err()
+            || engine.dump_block_sync_in_flight.swap(true, Ordering::AcqRel)
+        {
+            return None;
+        }
+        Some(Self(Arc::clone(&engine.dump_block_sync_in_flight)))
+    }
+}
+
+impl Drop for DumpBlockSyncPermit {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl DumpBlockSync {
+    fn for_capture(
+        engine: &TemporalEngine, shard_id: ShardId, live_objects: u64, index_bound: bool,
+    ) -> Self {
+        #[cfg(not(test))]
+        let min_objects = Some(8_192);
+        #[cfg(test)]
+        let min_objects = OVERLAP_BLOCK_SYNC_FOR_TEST.get();
+        if index_bound {
+            return if min_objects.is_some_and(|minimum| live_objects >= minimum) {
+                DumpBlockBarrier::start(engine, shard_id, true)
+                    .map_or(Self::IndexBound, Self::IndexBoundWorker)
+            } else {
+                Self::IndexBound
+            };
+        }
+        match min_objects {
+            // Small captures can overlap the two syncs without starting a
+            // second worker to overlap the rest of capture preparation.
+            Some(minimum) if live_objects < minimum => Self::CursorOnly,
+            Some(_) => DumpBlockBarrier::start(engine, shard_id, false).map_or(Self::Serial, Self::Worker),
+            None => Self::Serial,
+        }
+    }
+}
+
+type DumpBlockResult = Result<Option<crate::index_log::DurableSlabCut>, BlockStoreError>;
+
+struct DumpBlockBarrier(Option<std::thread::JoinHandle<DumpBlockResult>>);
+
+impl DumpBlockBarrier {
+    fn start(engine: &TemporalEngine, shard_id: ShardId, index_bound: bool) -> Option<Self> {
+        let slot = DumpBlockSyncPermit::try_acquire(engine)?;
+        let blocks = engine.block_store.clone();
+        std::thread::Builder::new()
+            .name("dump-block-sync".into())
+            .spawn(move || {
+                let _slot = slot;
+                if index_bound {
+                    blocks.sync_shard_for_index_cut(shard_id)
+                } else {
+                    blocks.sync_durable_shard_for_dump(shard_id).map(|()| None)
+                }
+            })
+            .ok()
+            .map(|worker| Self(Some(worker)))
+    }
+
+    fn wait(mut self) -> DumpBlockResult {
+        self.0.take().expect("block sync worker").join().unwrap_or_else(|_| {
+            Err(std::io::Error::other("block sync worker stopped unexpectedly").into())
+        })
+    }
+}
+
+impl Drop for DumpBlockBarrier {
+    fn drop(&mut self) {
+        if let Some(worker) = self.0.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 fn captured_dump_wal_floor(
@@ -234,6 +421,43 @@ mod wal_inventory_tests {
             });
             assert!(read.status.ok, "{:?}", read.status);
             assert_eq!(read.response, CommandResponse::Bytes { value: Some(vec![byte; 64]) });
+        }
+    }
+
+    #[test]
+    fn a_selected_fallback_dump_keeps_unselected_resident_wal_rows() {
+        struct ResetFull(bool);
+        impl Drop for ResetFull {
+            fn drop(&mut self) {
+                FORCE_FULL_COMPLETING_CAPTURE.with(|flag| flag.set(self.0));
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let engine = source(root.path());
+        let unselected = engine.routing_bucket_for_key(1, "resident-a");
+        let selected = engine.routing_bucket_for_key(1, "resident-b");
+        assert_ne!(selected, unselected, "the fixture needs distinct buckets");
+
+        let _reset = ResetFull(FORCE_FULL_COMPLETING_CAPTURE.with(|flag| flag.replace(true)));
+        let (dump, work) = measure_dump_wal_inventory(|| {
+            engine.create_bucket_dump_manifest_and_clear(1, [selected], true).unwrap()
+        });
+        assert_eq!(dump.bucket_ids, vec![selected]);
+        assert_eq!(work, (0, 1));
+        assert!(engine.wal_store.block_retention_floor(1).is_some());
+        drop(engine);
+
+        let reopened = TemporalEngine::with_local_dirs(
+            16 << 20, root.path().join("cache"), root.path().join("blocks"), root.path().join("indexes"),
+        );
+        reopened.load_shard(1);
+        for key in ["resident-a", "resident-b"] {
+            let read = reopened.execute(ExecuteRequest {
+                shard_id: 1, command: Command::StringGet { key: key.into() },
+            });
+            assert!(read.status.ok, "{:?}", read.status);
+            assert_eq!(read.response, CommandResponse::Bytes { value: Some(vec![7; 64]) });
         }
     }
 
@@ -404,6 +628,8 @@ mod qualified_reload_source_tests;
 thread_local! {
     pub(super) static BEFORE_DUMP_DIRTY_COMPLETION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static OBSERVE_NORMALIZED_DUMP_CAPTURE: std::cell::RefCell<Option<Box<dyn FnOnce(&ShardState)>>> =
+        const { std::cell::RefCell::new(None) };
     static BEFORE_DUMP_CHECKPOINT_CAPTURE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
     static BEFORE_DUMP_GROWTH_CREDIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -461,10 +687,10 @@ pub(super) fn build_bucket_dump(
     state: &ShardState,
     routing_bucket: u32,
     dumped_wal_sequence: u64,
-    keys: &[String],
+    keys: &[impl AsRef<str>],
     _start: u32,
     _end: u32,
-) -> crate::index_log::BucketDump {
+) -> crate::index_log::CapturedBucketDump {
     crate::index_log::BucketDump {
         routing_bucket,
         dumped_wal_sequence,
@@ -477,7 +703,10 @@ pub(super) fn build_bucket_dump(
             // do not rebuild them. A base image carried these rows, and a dump
             // writes no base, so without them a reload after the log is trimmed
             // finds the container empty.
-            let mut key_states = super::capture_key_states(state, keys);
+            let mut key_states = super::capture_key_states_with(
+                state, keys, |key| Some(crate::index_log::DumpKeyState::KeyOnly(key.to_owned())),
+                crate::index_log::DumpKeyState::Full,
+            );
             #[cfg(test)]
             let carry = !DROP_CARRIED_CONTAINER_ELEMENTS.with(std::cell::Cell::get);
             #[cfg(not(test))]
@@ -487,7 +716,7 @@ pub(super) fn build_bucket_dump(
                 key_states.extend(
                     super::capture_container_element_states(state, &elements)
                         .into_iter()
-                        .map(crate::index_log::KeyState::from),
+                        .map(|value| crate::index_log::DumpKeyState::Full(value.into())),
                 );
             }
             key_states
@@ -603,27 +832,86 @@ pub(super) fn retirement_tally_in_test() -> RetirementTally {
     TALLY_IN_TEST.with(|cell| cell.get())
 }
 
+/// Check every possible indexed WAL address against the count from the named rows.
+fn retirement_wal_coverage_matches(snapshot: &ShardState, mut remaining: usize) -> bool {
+    let buckets = &snapshot.bucket_index.bucket_map;
+    if buckets.is_empty() {
+        return false;
+    }
+    let mut visited = 0;
+    let no_excess = buckets.values().all(|bucket| {
+        if bucket.has_no_wal_addresses() {
+            return true;
+        }
+        let mut saw_wal = false;
+        for block in bucket.block_index.values() {
+            visited += 1;
+            if crate::wal_record::is_wal_resident(block.address.block_slab_id()) {
+                saw_wal = true;
+                if remaining == 0 {
+                    return false;
+                }
+                remaining -= 1;
+            }
+        }
+        if !saw_wal {
+            bucket.remember_no_wal_addresses();
+        }
+        true
+    });
+    storage_bucket_internals::note_bucket_block_visits(visited);
+    no_excess && remaining == 0
+}
+
+type RetirementOwnerIds = std::collections::HashSet<u64, ahash::RandomState>;
+
 /// Restrict work by the captured owner inventory, never by a newly computed key route.
 fn selected_retirement_objects(
     snapshot: &ShardState,
     selected: &BTreeSet<u32>,
-) -> std::collections::HashSet<u64> {
-    let mut objects = std::collections::HashSet::new();
+) -> RetirementOwnerIds {
+    let mut objects = RetirementOwnerIds::default();
     for bucket in selected {
         if let Some(node) = snapshot.bucket_index.bucket_map.get(bucket) {
             objects.extend(node.object_index.iter().copied());
             objects.extend(node.deleted_object_index.iter().copied());
         }
     }
+    if objects.is_empty() {
+        return objects;
+    }
+    // Larger selections can avoid most hash-table probes while scanning other
+    // buckets. A matching bit still goes through the exact owner-ID lookup.
+    let filter = (objects.len() >= 512).then(|| {
+        let bits = objects.len().saturating_mul(16).min(1 << 20).next_power_of_two();
+        let mut words = vec![0u64; bits / 64];
+        for &id in &objects {
+            let bit = retirement_owner_filter_bit(id, bits);
+            words[bit / 64] |= 1 << (bit % 64);
+        }
+        words
+    });
     // A shared or reused identity outside the selection cannot qualify scoped work.
     for (bucket, node) in &snapshot.bucket_index.bucket_map {
         if !selected.contains(bucket) {
             for object in node.object_index.iter().chain(node.deleted_object_index.iter()) {
-                objects.remove(object);
+                if filter.as_ref().is_none_or(|words| {
+                    let bit = retirement_owner_filter_bit(*object, words.len() * 64);
+                    words[bit / 64] & (1 << (bit % 64)) != 0
+                }) {
+                    objects.remove(object);
+                }
+            }
+            if objects.is_empty() {
+                break;
             }
         }
     }
     objects
+}
+
+fn retirement_owner_filter_bit(id: u64, bits: usize) -> usize {
+    ((id ^ (id >> 32)) as usize) & (bits - 1)
 }
 
 impl TemporalEngine {
@@ -646,9 +934,12 @@ impl TemporalEngine {
         snapshot: &mut ShardState,
         mut retained_objects: std::collections::HashSet<u64>,
         described_wal_blocks: usize,
-        selected_objects: Option<&std::collections::HashSet<u64>>,
+        selected_objects: Option<&RetirementOwnerIds>,
     ) -> Vec<block_in_wal::RegistrationRetirement> {
-        if selected_objects.is_some_and(|objects| objects.is_empty()) {
+        // Every retirement must match a placement in this captured image.
+        if snapshot.wal_resident_blocks.is_empty()
+            || selected_objects.is_some_and(|objects| objects.is_empty())
+        {
             return Vec::new();
         }
         // Logical proposals require an object absent from retained_objects. If every
@@ -684,17 +975,11 @@ impl TemporalEngine {
             // Released bucket markers are memory-only. Their serialized model maps
             // still own frames even when the decoded bucket has no block entries.
             //
-            // Only the objects that still have a block inside the log matter here, so the walk
-            // asks for exactly those. It used to materialise every live block of the dump's model
-            // maps into owned entries -- the whole store, once more per dirty round -- and then
-            // throw all but the log-resident ones away. The filter runs before the walk's own
-            // per-block dedup, and blocks the dedup merges share a slab, offset and length and so
-            // share residency, so the set of objects found is the same.
-            storage_bucket_internals::visit_model_live_blocks(
+            // Only WAL addresses can protect a proposed registration. Reuse the
+            // absence proof on unchanged string trees during the fallback walk.
+            storage_bucket_internals::visit_wal_model_live_blocks(
                 snapshot,
-                storage_bucket_internals::ModelWalkTally::WholeShardEntries,
-                |_, address| crate::wal_record::is_wal_resident(address.block_slab_id()),
-                |kind, object_key, _element_name, _address| {
+                |kind, object_key, _address| {
                     retained_objects.insert(stable_block_object_id(
                         shard_id,
                         kind.as_str(),
@@ -724,17 +1009,7 @@ impl TemporalEngine {
         }
         if !retirements.is_empty() {
             // A legacy or unnameable index is not proof that a frame is unused.
-            let mut visited = 0;
-            let indexed_wal_blocks = snapshot.bucket_index.bucket_map.values()
-                .flat_map(|bucket| bucket.block_index.values())
-                .filter(|block| {
-                    visited += 1;
-                    crate::wal_record::is_wal_resident(block.address.block_slab_id())
-                }).count();
-            storage_bucket_internals::note_bucket_block_visits(visited);
-            if snapshot.bucket_index.bucket_map.is_empty()
-                || indexed_wal_blocks != described_wal_blocks
-            {
+            if !retirement_wal_coverage_matches(snapshot, described_wal_blocks) {
                 retirements.clear();
             } else {
                 for retirement in &retirements {
@@ -1034,6 +1309,7 @@ impl TemporalEngine {
             }
         }
         let mut retained_export_slabs = None;
+        let mut selected_owners = None;
         let (mut dump_index_state, mut captured_bytes, publication, captured_growth) = if store_relocation_export {
             let (snapshot, publication, retained) = self.capture_relocation_export_source(&owner)
                 .map_err(|err| Status::error("relocation_export_unavailable", err.to_string()))?;
@@ -1050,13 +1326,28 @@ impl TemporalEngine {
             let growth = self.wal_store.capture_dump_fence(shard_id, snapshot.applied_wal_sequence.unwrap_or(0));
             (snapshot, Some(bytes), publication, growth)
         } else {
-            let (snapshot, publication, growth) = self.capture_bucket_dump_checkpoint_for_owner_with_wal_growth(&owner)
+            let scope = (completion.is_some() && !selected_buckets.is_empty()).then_some(&selected_buckets);
+            let (snapshot, publication, growth, owners) =
+                self.capture_bucket_dump_checkpoint_for_owner_with_wal_growth(&owner, scope)
                 .ok_or_else(|| Status::error("checkpoint_unavailable",
                     "shard is unloaded or its WAL application is incomplete"))?;
+            selected_owners = owners;
             (snapshot, None, publication, growth)
         };
         #[cfg(test)]
         super::dump_growth_tests::after_capture()?;
+        // The detached capture fixes the required block cut. Its remaining preparation
+        // only reads the capture and can overlap the writer's durability barrier.
+        let block_sync = if completion.is_some() && !bulk_capture && !store_relocation_export {
+            let index_bound = self.index_log_store.supports_same_piece_dump()
+                && self.enable_index_bound_dump_writes(shard_id).map_err(|error| {
+                    Self::dump_recipient_failure("slab format activation", false, error)
+                })?;
+            // The logical-size coverage counter resets on reopen. Use the loaded rows.
+            DumpBlockSync::for_capture(self, shard_id, dump_index_state.strings().len() as u64, index_bound)
+        } else {
+            DumpBlockSync::Serial
+        };
         let relocation_range = if store_relocation_export {
             let range = relocation_source_range(&dump_index_state)?;
             if range != dump_index_state.routing_range() {
@@ -1100,13 +1391,18 @@ impl TemporalEngine {
         dump_phases.enter("dump: select retirement owners");
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: select retirement owners");
-        let retirement_objects = (completion.is_some() && !bulk_capture && !selected_buckets.is_empty())
+        let retirement_objects = (completion.is_some() && !bulk_capture
+            && !selected_buckets.is_empty() && !dump_index_state.wal_resident_blocks.is_empty())
             .then(|| selected_retirement_objects(&dump_index_state, &selected_buckets));
         let (empty_owners, mut retired_keys) = if completion.is_some() && !bulk_capture {
             qualified_empty_owners::normalize_selected(&mut dump_index_state, &selected_buckets)
         } else {
             Default::default()
         };
+        #[cfg(test)]
+        if let Some(observe) = OBSERVE_NORMALIZED_DUMP_CAPTURE.with(|slot| slot.borrow_mut().take()) {
+            observe(&dump_index_state);
+        }
         if !empty_owners.ids.is_empty() {
             captured_bytes = None;
         }
@@ -1118,7 +1414,6 @@ impl TemporalEngine {
         let mut described_wal_blocks = 0usize;
         let mut lifecycle = ObjectLifecycleAccumulator::default();
         let mut legacy_deleted = ObjectLifecycleAccumulator::default();
-        let mut coverage_digests = crate::engine::storage_reporting::BucketDigestBuilder::default();
         let mut wal_inventory = DumpWalInventory::new();
         // A transient completion proves only its selected buckets. An installable
         // manifest inventories every slab and WAL frame in its whole-shard image.
@@ -1141,7 +1436,6 @@ impl TemporalEngine {
                 } else {
                     lifecycle.observe(shard_id, entry);
                 }
-                coverage_digests.observe(shard_id, entry);
             }
         };
         let (start, end) = relocation_range.unwrap_or_else(|| self
@@ -1156,14 +1450,18 @@ impl TemporalEngine {
                 let observe = |entry: LiveBlockEntry| {
                     consume(&entry);
                     observe_entry(&entry);
-                    wal_inventory.observe(entry);
+                    if completion_scope.is_none() {
+                        wal_inventory.observe(entry);
+                    }
                 };
                 if let Some(scope) = completion_scope {
-                    visit_live_block_entries_for_selected_buckets(&dump_index_state, scope, observe);
+                    visit_live_block_entries_for_selected_buckets(&dump_index_state, scope, selected_owners.as_ref(), observe);
                 } else {
                     visit_live_block_entries(&dump_index_state, observe);
                 }
         });
+        // The remaining dump phases no longer consult captured owner lists.
+        drop(selected_owners);
         let mut bucket_summaries = summaries
             .into_iter()
             .filter(|summary| {
@@ -1197,14 +1495,14 @@ impl TemporalEngine {
             )
         };
         if !retirements.is_empty() {
+            // Retirement removes placement metadata, not the live block rows inventoried above.
             captured_bytes = None;
-            wal_inventory.invalidate();
         }
         // THE PER-BUCKET DUMP RECORDS, taken from the same captured state as the image: for each
         // dumped bucket, the blocks and per-key state of the keys it held dirty, and the WAL
         // sequence the capture reflects. Written to the index log after the image is durable and
         // before the meta record (below). A completing, non-bulk dump only, like the move.
-        let bucket_dumps: Vec<crate::index_log::BucketDump> = if completion.is_some() && !bulk_capture {
+        let bucket_dumps: Vec<crate::index_log::CapturedBucketDump> = if completion.is_some() && !bulk_capture {
             let dumped_wal_sequence = image_wal_anchor.unwrap_or(0);
             bucket_summaries
                 .iter()
@@ -1239,8 +1537,8 @@ impl TemporalEngine {
         // while the barrier runs; capturing afterwards could publish data it did not cover.
         // Preparation can advance the capture beyond the early request. Queue that exact
         // final cut before waiting on pages; the durable join below remains mandatory.
-        self.join_captured_dump_recipients(
-            shard_id, image_wal_anchor, request_wal_commit, request_before_pages, &mut dump_phases,
+        let durable_slab_cut = self.join_captured_dump_recipients(
+            shard_id, image_wal_anchor, request_wal_commit, request_before_pages, block_sync, &mut dump_phases,
         )?;
         // THE BARRIER ABOVE ENDS THE "wal flush" PHASE. What follows -- the manifest id, the slab set
         // of the whole image and, when any entry lives in the log, the proof that re-reads and hashes
@@ -1300,8 +1598,16 @@ impl TemporalEngine {
                 block_slab_ids.insert(entry.address.block_slab_id());
             });
         }
+        // Scope limits frame verification, but the inventory and its retention
+        // floor still describe the complete captured image.
+        let scoped_image_has_wal = completion_scope.is_some()
+            && !dump_index_state.bucket_index.bucket_map.is_empty()
+            && !retirement_wal_coverage_matches(&dump_index_state, 0);
+        if scoped_image_has_wal {
+            block_slab_ids.insert(crate::engine::HOT_BLOCK_SLAB_ID);
+            wal_inventory.invalidate();
+        }
         let block_slab_ids = block_slab_ids.into_iter().collect::<Vec<_>>();
-
         let mut wal_proof = if block_slab_ids.iter().copied().any(crate::wal_record::is_wal_resident) {
             // A reused bulk image was decoded before capture. A new image
             // was encoded from this completed owned state.
@@ -1442,10 +1748,9 @@ impl TemporalEngine {
                 namespace.publish_new_manifest(shard_id, &manifest.manifest_id, &encode_bucket_dump_manifest(&manifest))?;
                 self.block_store.ready_local_stored_export_namespace(&self.index_dir)?
                     .ok_or_else(|| std::io::Error::other("stored export namespace lost admission"))?;
-                return Ok(None);
+                return Ok(());
             }
             // Ordinary Dump only publishes bucket records and an Index frontier.
-            let metadata: Option<std::fs::Metadata> = None;
             #[cfg(test)]
             if !empty_owners.ids.is_empty()
                 && FAIL_EMPTY_OWNER_AFTER_METADATA.with(|fail| fail.replace(false))
@@ -1457,20 +1762,15 @@ impl TemporalEngine {
                     self.wal_store.mark_dumped_through(growth);
                 }
             }
-            Ok(metadata)
+            Ok(())
         };
         let published = if completion.is_some() {
             self.checkpoint_publications.publish_dump_capture(&publication, publish_capture)
         } else {
             self.checkpoint_publications.publish(&publication, publish_capture)
         }.map_err(|err| Status::error("slot_dump_failed", err.to_string()))?;
-        let Some(metadata) = published else {
+        if published.is_none() {
             return Err(Status::error("checkpoint_superseded", "a newer checkpoint was published during capture"));
-        };
-        if !store_relocation_export {
-            bucket_dump_io::remember_published_capture(
-                &self.index_dir, &manifest, metadata.as_ref(), coverage_digests.finish(), captured_wal_floor,
-            );
         }
         drop(retained_export_slabs);
         let retirements = if completion.is_some() {
@@ -1504,7 +1804,7 @@ impl TemporalEngine {
                 shard_id, owner: &owner, publication: &publication,
                 captured_growth: &captured_growth, manifest: &manifest,
                 captured_wal_floor, image_wal_anchor, empty_owners: &empty_owners,
-                bucket_dumps, retirements, bulk_capture, mark_items_dumped,
+                bucket_dumps, retirements, bulk_capture, mark_items_dumped, durable_slab_cut,
             }, &mut dump_phases)?;
 
         }
@@ -1517,20 +1817,41 @@ impl TemporalEngine {
         image_wal_anchor: Option<u64>,
         request_wal_commit: bool,
         request_before_pages: bool,
+        block_sync: DumpBlockSync,
         dump_phases: &mut DumpPhases,
-    ) -> Result<(), Status> {
+    ) -> Result<Option<crate::index_log::DurableSlabCut>, Status> {
         if request_wal_commit && request_before_pages {
             self.wal_store.request_commit_barrier(shard_id, image_wal_anchor.unwrap_or(0));
         }
-        dump_phases.enter("dump: block store sync_durable");
+        let cursor_permit = if matches!(block_sync, DumpBlockSync::CursorOnly) {
+            DumpBlockSyncPermit::try_acquire(self)
+        } else {
+            None
+        };
+        dump_phases.enter(match &block_sync {
+            DumpBlockSync::IndexBound => "dump: slab data sync for index cut",
+            DumpBlockSync::IndexBoundWorker(_) => "dump: join slab data sync for index cut",
+            DumpBlockSync::Worker(_) => "dump: join overlapping block sync",
+            _ if cursor_permit.is_some() => "dump: cursor only overlapping sync",
+            _ => "dump: block store sync_durable",
+        });
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: block store sync_durable");
         // THIS SHARD'S WRITER ONLY: the image names blocks this shard's writer appended.
-        let pages = self.block_store.sync_durable_shard(shard_id).map_err(|err| {
+        let mut durable_slab_cut = None;
+        let pages = match block_sync {
+            DumpBlockSync::IndexBound => self.block_store.sync_shard_for_index_cut(shard_id)
+                .map(|cut| durable_slab_cut = cut),
+            DumpBlockSync::Worker(barrier) | DumpBlockSync::IndexBoundWorker(barrier) =>
+                barrier.wait().map(|cut| durable_slab_cut = cut),
+            _ if cursor_permit.is_some() => self.block_store.sync_durable_shard_for_dump(shard_id),
+            _ => self.block_store.sync_durable_shard(shard_id),
+        }.map_err(|err| {
             let ownership_lost = matches!(&err, crate::block_store::BlockStoreError::Io(error)
                 if Self::served_root_ownership_lost(error));
             Self::dump_recipient_failure("block durability", ownership_lost, err)
         });
+        drop(cursor_permit);
         dump_phases.enter("dump: wal flush");
         #[cfg(test)]
         super::writer_stall_probe::set_phase("dump: wal flush");
@@ -1568,7 +1889,8 @@ impl TemporalEngine {
             Self::dump_recipient_failure("wal", ownership_lost, err)
         });
         // An error from either recipient refuses publication, but does not skip the join.
-        Self::finish_dump_recipient_join(pages, wal)
+        Self::finish_dump_recipient_join(pages, wal)?;
+        Ok(durable_slab_cut)
     }
 
     fn served_root_ownership_lost(error: &std::io::Error) -> bool {
@@ -1597,12 +1919,139 @@ impl TemporalEngine {
         pages.and(wal)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_same_segment_dump_for_sample(enabled: bool) {
+        USE_SAME_SEGMENT_DUMP_FOR_TEST.set(Some(enabled));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn same_segment_dump_hits_for_sample() -> usize {
+        SAME_SEGMENT_DUMP_HITS_FOR_TEST.get()
+    }
+
+    fn credit_durable_dump_growth(&self, growth: &Option<crate::wal::WalDumpFence>) {
+        let Some(growth) = growth else { return; };
+        #[cfg(test)]
+        BEFORE_DUMP_GROWTH_CREDIT.with(|cell| {
+            let hook = cell.borrow_mut().take();
+            if let Some(hook) = hook { hook(); }
+        });
+        self.wal_store.mark_dumped_through(growth);
+    }
+
+    fn retire_published_dump_registrations(
+        &self,
+        shard_id: ShardId,
+        completed: &checkpoint_publication::CheckpointPublication,
+        wal_anchor: u64,
+        retirements: Vec<block_in_wal::RegistrationRetirement>,
+        dump_phases: &mut DumpPhases,
+    ) {
+        if retirements.is_empty() {
+            return;
+        }
+        dump_phases.enter("dump: retirement under the shard write lock");
+        #[cfg(test)]
+        super::writer_stall_probe::set_phase("dump: retirement under the shard write lock");
+        self.finish_checkpoint_wal_retirements(shard_id, completed, wal_anchor, retirements);
+        dump_phases.enter("after the dump (rest of the round)");
+        #[cfg(test)]
+        super::writer_stall_probe::set_phase("after the dump (rest of the round)");
+    }
+
+    fn try_finish_same_segment_dump_records(
+        &self, capture: &CompletingDumpCapture<'_>,
+    ) -> Result<Option<checkpoint_publication::CheckpointPublication>, Status> {
+        #[cfg(test)]
+        if !USE_SAME_SEGMENT_DUMP_FOR_TEST.get().unwrap_or(true)
+            || SKIP_DUMPED_FRONTIER_RECORD.get()
+            || DUMP_RECORDS_ONLY_WITH_A_FRONTIER_FOR_PLANT.get()
+            || DUMP_APPENDS_AFTER_THE_CLEAR_FOR_PLANT.get()
+            || DUMP_RECORD_APPEND_FAILS_FOR_TEST.get()
+            || DROP_THE_CAPTURED_LOG_FLOOR.get()
+            || super::storage_lifecycle_methods::INDEX_CLAIM_ZERO_IS_UNKNOWN_FOR_PLANT.get()
+        {
+            return Ok(None);
+        }
+        if capture.bulk_capture || capture.bucket_dumps.is_empty()
+            || !capture.empty_owners.ids.is_empty() || !self.index_log_store.supports_same_piece_dump()
+        {
+            return Ok(None);
+        }
+        // The captured records cover the selected buckets through the capture's
+        // replay cut. Keep earlier claims from every other dirty bucket. A write
+        // applied after the capture has a later WAL position and a new generation:
+        // neither the capped frontier nor the subsequent clear can discard it.
+        let preview = self.shards.with_handle_state(capture.owner, |state| {
+            state.and_then(|shard| preview_same_piece_dump_frontier(
+                shard, capture.manifest, &capture.bucket_dumps,
+                capture.image_wal_anchor, capture.captured_wal_floor,
+            ))
+        });
+        let Some((wal, index)) = preview else { return Ok(None); };
+
+        let published = self.checkpoint_publications.publish_dump_frontier_if_prepared(
+            capture.publication,
+            |begin| {
+                let appended = self.index_log_store.try_append_captured_dump_with_frontier(
+                    capture.shard_id, &capture.bucket_dumps, wal, index, capture.durable_slab_cut, begin,
+                ).map_err(std::io::Error::other)?;
+                if appended.is_some() {
+                    self.credit_durable_dump_growth(capture.captured_growth);
+                }
+                Ok(appended)
+            },
+        ).map_err(|error| Status::error("slot_dump_failed", format!(
+            "same-segment frontier could not be recorded in the index log: {error}"
+        )))?;
+        let Some((_, completed)) = published else { return Ok(None); };
+        tracing::debug!(
+            shard_id = capture.shard_id,
+            recorded_wal_sequence = wal,
+            recorded_index_sequence = index,
+            "dump: bucket records and frontier committed together"
+        );
+        #[cfg(test)]
+        SAME_SEGMENT_DUMP_HITS_FOR_TEST.set(SAME_SEGMENT_DUMP_HITS_FOR_TEST.get() + 1);
+
+        #[cfg(test)]
+        BEFORE_DUMP_DIRTY_COMPLETION.with(|cell| {
+            let hook = cell.borrow_mut().take();
+            if let Some(hook) = hook { hook(); }
+        });
+        self.shards.with_handle_state_mut(capture.owner, |state| {
+            let Some(shard) = state else { return; };
+            if !completed.is_completed_for_captured_owner() { return; }
+            self.clear_dumped_bucket_dirty_state_for_owner_except(
+                shard, capture.manifest, &capture.empty_owners.ids,
+            );
+            if capture.mark_items_dumped && capture.image_wal_anchor.is_some_and(|anchor| {
+                self.wal_store.stats_without_rescan(capture.shard_id).last_sequence == anchor
+            }) {
+                shard.mark_items_dumped();
+            }
+        });
+        Ok(Some(completed))
+    }
+
     fn finish_completing_dump_records(
         &self, capture: CompletingDumpCapture<'_>, dump_phases: &mut DumpPhases,
     ) -> Result<(), Status> {
+        if let Some(completed) = self.try_finish_same_segment_dump_records(&capture)? {
+            self.retire_published_dump_registrations(
+                capture.shard_id, &completed, capture.image_wal_anchor.unwrap_or(0),
+                capture.retirements, dump_phases,
+            );
+            return Ok(());
+        }
         let CompletingDumpCapture { shard_id, owner, publication, captured_growth, manifest,
             captured_wal_floor, image_wal_anchor, empty_owners, bucket_dumps,
-            retirements, bulk_capture, mark_items_dumped } = capture;
+            retirements, bulk_capture, mark_items_dumped, durable_slab_cut } = capture;
+        if durable_slab_cut.is_some() {
+            self.block_store.checkpoint_index_slab_cut(shard_id).map_err(|error| {
+                Self::dump_recipient_failure("slab cursor fallback", false, error)
+            })?;
+        }
         let wal_sequence = image_wal_anchor.unwrap_or(0);
         // THE BUCKET RECORDS FIRST, THEN THE CLEAR. They are built from the captured copy and do not
         // depend on the clear. A failed append now leaves the buckets dirty, so the dump fails and
@@ -1633,7 +2082,7 @@ impl TemporalEngine {
                     return Err(Status::error("slot_dump_failed", "bucket dump records could not be written: injected"));
                 }
                 let records_appended = bucket_dumps.len();
-                let sequences = self.index_log_store.append_bucket_dumps(shard_id, bucket_dumps).map_err(|err| {
+                let sequences = self.index_log_store.append_captured_bucket_dumps(shard_id, bucket_dumps).map_err(|err| {
                     Status::error("slot_dump_failed", format!("bucket dump records could not be written: {err}"))
                 })?;
                 bucket_records_durable = sequences.len() == records_appended
@@ -1721,7 +2170,7 @@ impl TemporalEngine {
                 if append_fails {
                     return Err(Status::error("slot_dump_failed", "bucket dump records could not be written: injected"));
                 }
-                self.index_log_store.append_bucket_dumps(shard_id, bucket_dumps).map_err(|err| {
+                self.index_log_store.append_captured_bucket_dumps(shard_id, bucket_dumps).map_err(|err| {
                     Status::error("slot_dump_failed", format!("bucket dump records could not be written: {err}"))
                 })?;
             }
@@ -1739,14 +2188,7 @@ impl TemporalEngine {
                 // Both bucket records and the frontier are durable. This callback already
                 // fences the captured owner, and runs outside the shard state guard.
                 if !bulk_capture && bucket_records_durable {
-                    if let Some(growth) = &captured_growth {
-                        #[cfg(test)]
-                        BEFORE_DUMP_GROWTH_CREDIT.with(|cell| {
-                            let hook = cell.borrow_mut().take();
-                            if let Some(hook) = hook { hook(); }
-                        });
-                        self.wal_store.mark_dumped_through(growth);
-                    }
+                    self.credit_durable_dump_growth(captured_growth);
                 }
                 Ok((sequence, root))
             }).map_err(|err| Status::error("slot_dump_failed", format!(
@@ -1755,16 +2197,10 @@ impl TemporalEngine {
             if let Some((sequence, completed)) = published {
                 // Capture alone does not install a recovery image. Only this publication's
                 // durable bucket records and frontier can release their source registrations.
-                if sequence > 0 && bucket_records_durable && !retirements.is_empty() {
-                    dump_phases.enter("dump: retirement under the shard write lock");
-                    #[cfg(test)]
-                    super::writer_stall_probe::set_phase("dump: retirement under the shard write lock");
-                    self.finish_checkpoint_wal_retirements(
-                        shard_id, &completed, image_wal_anchor.unwrap_or(0), retirements,
+                if sequence > 0 && bucket_records_durable {
+                    self.retire_published_dump_registrations(
+                        shard_id, &completed, image_wal_anchor.unwrap_or(0), retirements, dump_phases,
                     );
-                    dump_phases.enter("after the dump (rest of the round)");
-                    #[cfg(test)]
-                    super::writer_stall_probe::set_phase("after the dump (rest of the round)");
                 }
             } else {
                 // Preserve the old conservative record path after an unrelated publication;
@@ -1785,7 +2221,7 @@ impl TemporalEngine {
                     if append_fails {
                         return Err(Status::error("slot_dump_failed", "bucket dump records could not be written: injected"));
                     }
-                    self.index_log_store.append_bucket_dumps(shard_id, bucket_dumps).map_err(|err| {
+                    self.index_log_store.append_captured_bucket_dumps(shard_id, bucket_dumps).map_err(|err| {
                         Status::error("slot_dump_failed", format!("bucket dump records could not be written: {err}"))
                     })?;
                 }
@@ -3818,6 +4254,125 @@ mod selected_retirement_tests {
     }
 
     #[test]
+    fn a_dump_falls_back_to_serial_sync_when_its_worker_slot_is_occupied() {
+        use std::sync::atomic::Ordering;
+
+        let root = tempfile::tempdir().unwrap();
+        let source = engine(root.path());
+        let clone = source.clone();
+        source.dump_block_sync_in_flight.store(true, Ordering::Release);
+        TemporalEngine::with_overlapping_block_sync_for_test(0, || {
+            assert!(DumpBlockBarrier::start(&clone, 1, false).is_none());
+        });
+        assert!(source.dump_block_sync_in_flight.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_dump_in_a_lazy_provider_keeps_the_calling_threads_sync_guard() {
+        #[derive(Debug)]
+        struct Reenter(std::sync::Mutex<Option<TemporalEngine>>);
+
+        impl crate::block_store::SharedSlabSource for Reenter {
+            fn fetch_slab(&self, _: u64) -> Result<Option<Vec<u8>>, BlockStoreError> {
+                let source = self.0.lock().unwrap().take().unwrap();
+                TemporalEngine::with_overlapping_block_sync_for_test(0, || {
+                    assert!(DumpBlockBarrier::start(&source, 1, false).is_none());
+                    let error = source.block_store.sync_durable_shard(1).unwrap_err();
+                    assert!(error.to_string().contains("legacy cursor access from a lazy provider callback"));
+                });
+                Ok(None)
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let source = engine(root.path());
+        source.block_store.attach_shared_slab_source(Arc::new(Reenter(
+            std::sync::Mutex::new(Some(source.clone())),
+        )));
+        source.block_store.ensure_slab_present(20_000).unwrap();
+    }
+
+    #[test]
+    fn dropping_an_unpublished_dump_joins_its_worker_and_releases_the_slot() {
+        use std::sync::atomic::Ordering;
+
+        let root = tempfile::tempdir().unwrap();
+        let source = engine(root.path());
+        TemporalEngine::with_overlapping_block_sync_for_test(0, || {
+            drop(DumpBlockBarrier::start(&source, 1, false).unwrap());
+            assert!(!source.dump_block_sync_in_flight.load(Ordering::Acquire));
+            DumpBlockBarrier::start(&source, 1, false).unwrap().wait().unwrap();
+        });
+    }
+
+    #[test]
+    fn a_reopened_corpus_can_overlap_its_block_sync() {
+        let root = tempfile::tempdir().unwrap();
+        let source = engine(root.path());
+        let keys = [key_at(7), key_at(11), key_at(19), key_at(23)];
+        for key in &keys {
+            put(&source, key, 11);
+        }
+        source.flush_shard_index(1);
+        drop(source);
+
+        let reopened = engine(root.path());
+        put(&reopened, &keys[0], 12);
+        reopened.shards.with_state(1, |state| {
+            let state = state.unwrap();
+            assert_eq!(state.strings().len(), keys.len());
+            assert!(state.live_objects_with_logical_size < keys.len() as u64);
+        });
+        let dump = FORCE_FULL_COMPLETING_CAPTURE.with(|setting| {
+            let previous = setting.replace(true);
+            let result = TemporalEngine::with_overlapping_block_sync_for_test(keys.len() as u64, || {
+                reopened.create_bucket_dump_manifest_and_clear(1, [7], true)
+            });
+            setting.set(previous);
+            result
+        }).unwrap();
+        assert_eq!(dump.bucket_ids, vec![7]);
+        assert!(take_last_dump_phases().iter().any(|(phase, _)| phase == "join_overlapping_block_sync"));
+    }
+
+    #[test]
+    fn a_completing_dump_joins_its_block_sync_before_publication() {
+        for (min_objects, busy, expected_phase) in [
+            (0, false, "join_overlapping_block_sync"),
+            (8_192, false, "cursor_only_overlapping_sync"),
+            (8_192, true, "block_store_sync_durable"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let source = engine(root.path());
+            let existing = busy.then(|| DumpBlockSyncPermit::try_acquire(&source).unwrap());
+            let key = key_at(7);
+            put(&source, &key, 11);
+            let dump = FORCE_FULL_COMPLETING_CAPTURE.with(|setting| {
+                let previous = setting.replace(true);
+                let result = TemporalEngine::with_overlapping_block_sync_for_test(min_objects, || {
+                    source.create_bucket_dump_manifest_and_clear(1, [7], true)
+                });
+                setting.set(previous);
+                result
+            }).unwrap();
+            assert_eq!(dump.bucket_ids, vec![7]);
+            assert!(take_last_dump_phases().iter().any(|(phase, _)| phase == expected_phase));
+            assert!(source.index_log_store.latest_noted_bucket_record(1, 7).is_some());
+
+            drop(existing);
+            drop(source);
+            let reopened = engine(root.path());
+            reopened.cache().invalidate_shard(1).unwrap();
+            let read = reopened.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringGet { key },
+            });
+            assert!(read.status.ok);
+            assert_eq!(read.response, CommandResponse::Bytes { value: Some(vec![11; 64]) });
+        }
+    }
+
+    #[test]
     fn completing_one_bucket_keeps_the_other_buckets_fallback_and_floor() {
         let _placement = super::super::value_once_in_test(false);
         let dir = tempfile::tempdir().unwrap();
@@ -3865,6 +4420,75 @@ mod selected_retirement_tests {
     }
 
     #[test]
+    fn captured_owner_lists_keep_the_summary_walk_in_selected_buckets() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = engine(dir.path());
+        for bucket in [7, 19, 31, 37, 43, 53] {
+            put(&source, &key_at(bucket), bucket as u8);
+        }
+        let scope = BTreeSet::from([7, 19]);
+        let owner = source.shards.handle(1).unwrap();
+        let (snapshot, _, _, owners) = source
+            .capture_bucket_dump_checkpoint_for_owner_with_wal_growth(&owner, Some(&scope))
+            .unwrap();
+        let owners = owners.expect("fixture must have a ready owner directory");
+        let read = |directory: Option<&super::super::bucket_owners::BucketOwners>| {
+            super::super::state::measure_block_identity_visits_for_test(|| {
+                let mut rows = Vec::new();
+                visit_live_block_entries_for_selected_buckets(&snapshot, &scope, directory, |entry| {
+                    rows.push((entry.object_key, entry.filed_routing_bucket, live_block_key(&entry.address)));
+                });
+                rows
+            })
+        };
+        let (scoped, scoped_visits) = read(Some(&owners));
+        let (unscoped, unscoped_visits) = read(None);
+        assert_eq!(scoped, unscoped);
+        assert_eq!(scoped.len(), 2);
+        assert_eq!(scoped_visits, 2);
+        assert!(unscoped_visits > scoped_visits, "control must visit unrelated owners");
+        let mut incomplete = owners.copy_selected(&scope);
+        incomplete.forget_key(7, &key_at(7));
+        let (fallback, fallback_visits) = read(Some(&incomplete));
+        assert_eq!(fallback, unscoped, "a missing owner must keep its row through the fallback");
+        assert!(fallback_visits > scoped_visits, "a missing owner must trigger the full lookup");
+    }
+
+    #[test]
+    fn a_live_writer_can_add_an_owner_while_a_dump_snapshot_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = engine(dir.path());
+        let first = key_at(7);
+        let added = (0..10_000).map(|i| format!("later-owner-{i}"))
+            .find(|key| super::super::hashing::block_routing_bucket(key, 0, 63) == 7)
+            .unwrap();
+        put(&source, &first, 11);
+        let owner = source.shards.handle(1).unwrap();
+        let scope = BTreeSet::from([7]);
+        let (before, _, _, captured) = source
+            .capture_bucket_dump_checkpoint_for_owner_with_wal_growth(&owner, Some(&scope))
+            .unwrap();
+        let captured = captured.expect("fixture must have a ready owner directory");
+        let writer = source.clone();
+        std::thread::spawn(move || put(&writer, &added, 12)).join().unwrap();
+
+        let read = |snapshot: &ShardState, owners| {
+            let mut keys = BTreeSet::new();
+            visit_live_block_entries_for_selected_buckets(snapshot, &scope, owners, |entry| {
+                keys.insert(entry.object_key.to_string());
+            });
+            keys
+        };
+        let (after, _, _, current) = source
+            .capture_bucket_dump_checkpoint_for_owner_with_wal_growth(&owner, Some(&scope))
+            .unwrap();
+        assert_eq!(read(&before, Some(&captured)), BTreeSet::from([first.clone()]));
+        let current_keys = read(&after, current.as_ref());
+        assert_eq!(current_keys.len(), 2);
+        assert!(current_keys.contains(&first));
+    }
+
+    #[test]
     fn a_reused_owner_identity_outside_the_selection_is_not_retired() {
         let dir = tempfile::tempdir().unwrap();
         let source = engine(dir.path());
@@ -3877,6 +4501,24 @@ mod selected_retirement_tests {
         assert!(!selected_retirement_objects(&snapshot, &BTreeSet::from([7])).contains(&object));
         assert!(selected_retirement_objects(&snapshot, &BTreeSet::from([7, 19])).contains(&object));
         assert!(selected_retirement_objects(&snapshot, &BTreeSet::from([63])).is_empty());
+
+        let filtered_owner = 511;
+        let fingerprint_collision = filtered_owner ^ 1 ^ (1 << 32);
+        {
+            let mut selected = snapshot.bucket_index.bucket_map.get_mut(&7).unwrap();
+            for id in 0..512 {
+                selected.object_index.insert(id);
+            }
+        }
+        {
+            let mut outside = snapshot.bucket_index.bucket_map.get_mut(&19).unwrap();
+            outside.object_index.insert(fingerprint_collision);
+            outside.deleted_object_index.insert(510);
+        }
+        let owners = selected_retirement_objects(&snapshot, &BTreeSet::from([7]));
+        assert!(owners.contains(&filtered_owner), "a fingerprint collision is not a matching owner");
+        assert!(!owners.contains(&510), "a reused deleted owner must be excluded");
+        assert!(!owners.contains(&object));
     }
 
     fn retained_ids(snapshot: &ShardState) -> (std::collections::HashSet<u64>, usize) {
@@ -3948,6 +4590,50 @@ mod selected_retirement_tests {
     }
 
     #[test]
+    fn retirement_coverage_reuses_clean_nodes_and_detects_restored_wal_addresses() {
+        let _placement = super::super::value_once_in_test(true);
+        let root = tempfile::tempdir().unwrap();
+        let source = engine(root.path());
+        put(&source, &key_at(7), 42);
+        let mut snapshot = source.shards.with_state(1, |state| state.unwrap().clone_for_bucket_dump());
+        let bucket = snapshot.bucket_index.bucket_map.get(&7).expect("sample bucket");
+        let wal_count = bucket.block_index.values()
+            .filter(|block| crate::wal_record::is_wal_resident(block.address.block_slab_id()))
+            .count();
+        assert!(wal_count > 0);
+        assert!(retirement_wal_coverage_matches(&snapshot, wal_count));
+        assert!(!retirement_wal_coverage_matches(&snapshot, wal_count - 1));
+        assert!(!retirement_wal_coverage_matches(&snapshot, wal_count + 1));
+
+        let blocks = std::mem::take(&mut snapshot.bucket_index.bucket_map.get_mut(&7).unwrap().block_index);
+        assert!(retirement_wal_coverage_matches(&snapshot, 0));
+        assert!(snapshot.bucket_index.bucket_map.get(&7).unwrap().has_no_wal_addresses());
+        let cached = snapshot.clone_for_bucket_dump();
+        snapshot.bucket_index.bucket_map.get_mut(&7).unwrap().block_index = blocks;
+        assert!(!retirement_wal_coverage_matches(&snapshot, 0));
+        assert!(retirement_wal_coverage_matches(&cached, 0));
+    }
+
+    #[test]
+    fn an_image_without_wal_placements_does_not_walk_live_registrations() {
+        let _placement = super::super::value_once_in_test(true);
+        let root = tempfile::tempdir().unwrap();
+        let source = engine(root.path());
+        put(&source, &key_at(7), 42);
+        let mut snapshot = source.shards.with_state(1, |state| state.unwrap().clone_for_bucket_dump());
+        assert!(!snapshot.wal_resident_blocks.is_empty());
+        assert!(block_in_wal::has_registrations(&source.block_store, 1));
+
+        // The capture has no matching placements, even though the live registry has entries.
+        snapshot.wal_resident_blocks.clear();
+        let before = block_in_wal::registration_query_visits_for_test();
+        assert!(source.prepare_checkpoint_wal_retirements_scoped(
+            1, &mut snapshot, Default::default(), 0, None,
+        ).is_empty());
+        assert_eq!(before, block_in_wal::registration_query_visits_for_test());
+    }
+
+    #[test]
     fn a_physical_registration_keeps_the_full_retirement_pass() {
         let _placement = super::super::value_once_in_test(true);
         let root = tempfile::tempdir().unwrap();
@@ -4002,9 +4688,10 @@ mod selected_retirement_tests {
 mod filed_record_tests {
     use super::*;
 
-    fn encoded(dump: &crate::index_log::BucketDump) -> Vec<u8> {
+    fn encoded(dump: &crate::index_log::CapturedBucketDump) -> Vec<u8> {
         use crate::index_log::IndexEncode as _;
         crate::index_log::BucketDumpRecord {
+            durable_slab_cut: None,
             shard_id: 1,
             sequence: 1,
             routing_bucket: dump.routing_bucket,

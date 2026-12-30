@@ -251,12 +251,19 @@ fn a_plan_is_the_same_with_the_member_memo_and_without_it() {
     let h = header();
     let mut rng = Rng(13);
     let base = stored(&mut rng, &h, 500, 100);
+    let (base_header, _) = split_value_raw(&base).unwrap();
+    let wider = wider_header();
+    let wider_base = stored(&mut Rng(31), &wider, 500, 100);
+    let (wider_raw, _) = split_value_raw(&wider_base).unwrap();
+    assert_ne!(base_header, wider_raw);
     let mut with = SampleTails::new();
     let mut without = SampleTails::new();
     for _ in 0..8 {
         let req = request(&mut rng, &h, 500, 5);
-        let a = plan_tail_write(&base, with.tail(STAMP), &req).unwrap();
-        let b = plan_tail_write(&base, without.tail(STAMP), &req).unwrap();
+        let a = plan_tail_write_known(&base, with.tail(STAMP), &req, Some((base_header, &h))).unwrap();
+        assert_eq!(a, plan_tail_write(&base, with.tail(STAMP), &req).unwrap());
+        let b = plan_tail_write_known(&base, without.tail(STAMP), &req, Some((wider_raw, &wider))).unwrap();
+        assert_eq!(b, plan_tail_write(&base, without.tail(STAMP), &req).unwrap());
         let (TailPlan::Tail { write: wa, memo }, TailPlan::Tail { write: wb, .. }) = (a, b) else {
             panic!("both paths take a tail here")
         };

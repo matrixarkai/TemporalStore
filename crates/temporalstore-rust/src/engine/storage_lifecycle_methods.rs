@@ -5338,13 +5338,18 @@ pub(super) fn wal_floor_of_index_image(snapshot: &ShardState) -> Option<u64> {
         .bucket_map
         .values()
         .any(|bucket| {
+            if bucket.has_no_wal_addresses() {
+                return false;
+            }
+            let mut saw_wal_address = false;
             let mut portable_rows = None;
-            bucket.block_index.values().any(|block| {
+            let needs_wal = bucket.block_index.values().any(|block| {
                 visited += 1;
                 let slab = block.address.block_slab_id();
                 if !crate::wal_record::is_wal_resident(slab) {
                     return false;
                 }
+                saw_wal_address = true;
                 if !block.deleted() || slab != super::HOT_BLOCK_SLAB_ID {
                     return true;
                 }
@@ -5365,26 +5370,14 @@ pub(super) fn wal_floor_of_index_image(snapshot: &ShardState) -> Option<u64> {
                         snapshot, row, block.model_id().as_str(), &block.address,
                     )
                 })
-            })
+            });
+            if !saw_wal_address {
+                bucket.remember_no_wal_addresses();
+            }
+            needs_wal
         });
     storage_bucket_internals::note_bucket_block_visits(visited);
-    let needs_wal = indexed_wal || {
-        // The only question is whether ANY model block is log-resident, so the walk is asked for
-        // exactly those. It used to accept every block and test residency in the emit, which made
-        // an image with no log-resident block pay (and be charged for) a full second listing of
-        // its blocks on top of the one a dump manifest already takes. The filter runs before the
-        // walk's own per-block dedup, and the answer is the same: a block the dedup merges shares
-        // a slab and so shares residency.
-        let mut model_wal = false;
-        storage_bucket_internals::visit_model_live_blocks(
-            snapshot, storage_bucket_internals::ModelWalkTally::WholeShardEntries,
-            |_, address| crate::wal_record::is_wal_resident(address.block_slab_id()),
-            |_, _, _, _| {
-                model_wal = true;
-            },
-        );
-        model_wal
-    };
+    let needs_wal = indexed_wal || storage_bucket_internals::model_rows_have_wal_address(snapshot);
     // Placement metadata can outlive its frames. A legacy frame without a placement, however,
     // cannot prove a narrower retention floor.
     if needs_wal { Some(floor.unwrap_or(0)) } else { None }
@@ -5415,6 +5408,74 @@ mod capped_capture_tests {
         });
         assert!(response.status.ok, "load shard 1: {:?}", response.status);
         engine
+    }
+
+    #[test]
+    fn wal_floor_observes_a_string_after_its_shared_owner_changes() {
+        use crate::engine::filed_string_rows::FiledStringRows;
+        use std::sync::Arc;
+
+        let _on = crate::engine::value_once_in_test(true);
+        let root = tempfile::tempdir().unwrap();
+        let engine = open(root.path());
+        let key = "model-wal-address";
+        assert!(engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet { key: key.into(), value: b"value".to_vec() },
+        }).status.ok);
+        let wal_slot = engine.shards.with_state(1, |state| {
+            state.unwrap().strings().get(key).unwrap().clone()
+        });
+
+        let mut rows = FiledStringRows::default();
+        rows.insert(Arc::from("a"), 7, 7, Default::default());
+        rows.insert(Arc::from("b"), 7, 7, Default::default());
+        assert!(!rows.has_wal_address());
+        let snapshot = rows.clone();
+
+        *rows.get_mut("a", 7).unwrap() = wal_slot;
+        assert!(rows.has_wal_address());
+        assert!(!snapshot.has_wal_address());
+
+        *rows.get_mut("a", 7).unwrap() = Default::default();
+        assert!(!rows.has_wal_address());
+    }
+
+    #[test]
+    fn wal_floor_observes_an_indexed_wal_block_after_a_cached_absence() {
+        let _on = crate::engine::value_once_in_test(true);
+        let root = tempfile::tempdir().unwrap();
+        let engine = open(root.path());
+        assert!(
+            engine.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringSet {
+                    key: "only-in-the-log".into(),
+                    value: b"value".to_vec(),
+                },
+            }).status.ok
+        );
+
+        // Use only the bucket index so model refs cannot mask a stale bucket cache.
+        let mut live = super::ShardState::default();
+        live.bucket_index.bucket_map = engine.shards.with_state(1, |owner| {
+            owner.unwrap().bucket_index.bucket_map.clone()
+        });
+        let bucket = live.bucket_index.bucket_map.iter().find_map(|(id, node)| {
+            node.block_index.values()
+                .any(|block| crate::wal_record::is_wal_resident(block.address.block_slab_id()))
+                .then_some(*id)
+        }).expect("the fixture must have an indexed WAL address");
+        let mut node = live.bucket_index.bucket_map.get_mut(&bucket).unwrap();
+        let blocks = std::mem::take(&mut node.block_index);
+        drop(node);
+        assert_eq!(super::wal_floor_of_index_image(&live), None);
+        assert!(live.bucket_index.bucket_map.get(&bucket).unwrap().has_no_wal_addresses());
+        let captured = live.clone();
+
+        live.bucket_index.bucket_map.get_mut(&bucket).unwrap().block_index = blocks;
+        assert_eq!(super::wal_floor_of_index_image(&live), Some(0));
+        assert_eq!(super::wal_floor_of_index_image(&captured), None);
     }
 
     fn write(engine: &TemporalEngine, prefix: &str, count: usize) {

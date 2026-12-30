@@ -1,0 +1,21 @@
+{
+  "name": "inventory",
+  "kind": "record",
+  "initial": 10,
+  "routes": [
+    {
+      "path": "/reserve",
+      "key": "sku",
+      "args": {"quantity": {"min": 1, "max": 100, "default": 1}},
+      "ops": [{"op": "reserve", "amount": {"arg": "quantity"}}],
+      "emit": "reserved"
+    },
+    {
+      "path": "/restock",
+      "key": "sku",
+      "args": {"quantity": {"min": 1, "max": 10000}},
+      "ops": [{"op": "increment", "amount": {"arg": "quantity"}}],
+      "emit": "restocked"
+    }
+  ]
+}

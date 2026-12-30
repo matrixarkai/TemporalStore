@@ -302,12 +302,15 @@ pub enum WindowReduceWindow {
 pub enum WindowReduceScore {
     /// The member's reduced value of one lane.
     Lane { lane: String },
-    /// `numerator / denominator` of two reduced lanes; a member whose denominator is `0` is not
-    /// ranked.
+    /// `numerator / denominator` of two reduced lanes, as a whole number (the fraction is dropped,
+    /// so every ratio below 1 scores 0). A member whose denominator is `0` is ranked at 0, not
+    /// left out.
     Ratio { numerator: String, denominator: String },
-    /// The lower bound of the Wilson score interval for `successes` out of `trials` at `z`
-    /// standard deviations (1.96 is 95%). A member with no trials, a negative lane, or more
-    /// successes than trials is not ranked.
+    /// The lower bound of the Wilson score interval for the smaller of the two lanes out of the
+    /// larger, at `z` standard deviations (1.96 is 95%), times 10,000 and cut to a whole number.
+    /// Which lane holds the successes does not matter. A member whose larger lane is `0`, or whose
+    /// arithmetic leaves the finite numbers, scores 0; every member is ranked. A `z` that is not
+    /// finite or is negative is refused.
     Wilson { successes: String, trials: String, z: f64 },
     /// The member's own value (`u64` members only).
     Member,
@@ -4091,8 +4094,8 @@ mod tests {
                 .collect(),
         };
 
-        let compact_bytes = rmp_serde::to_vec_named(&compact).unwrap();
-        let expanded_bytes = rmp_serde::to_vec_named(&expanded).unwrap();
+        let compact_bytes = crate::serde_pb::to_vec(&compact).unwrap();
+        let expanded_bytes = crate::serde_pb::to_vec(&expanded).unwrap();
         assert!(
             compact_bytes.len() * 20 < expanded_bytes.len(),
             "shared={} expanded={}",
@@ -4100,7 +4103,7 @@ mod tests {
             expanded_bytes.len()
         );
         assert_eq!(
-            rmp_serde::from_slice::<BatchHashMultiGetRequest>(&compact_bytes).unwrap(),
+            crate::serde_pb::from_slice::<BatchHashMultiGetRequest>(&compact_bytes).unwrap(),
             compact
         );
     }
@@ -4127,8 +4130,8 @@ mod tests {
                 .collect(),
         };
 
-        let compact_bytes = rmp_serde::to_vec_named(&compact).unwrap();
-        let expanded_bytes = rmp_serde::to_vec_named(&expanded).unwrap();
+        let compact_bytes = crate::serde_pb::to_vec(&compact).unwrap();
+        let expanded_bytes = crate::serde_pb::to_vec(&expanded).unwrap();
         assert!(
             compact_bytes.len() * 3 < expanded_bytes.len() * 2,
             "compact={} expanded={}",
@@ -4136,7 +4139,7 @@ mod tests {
             expanded_bytes.len()
         );
         assert_eq!(
-            rmp_serde::from_slice::<BatchHashMultiGetResponse>(&compact_bytes).unwrap(),
+            crate::serde_pb::from_slice::<BatchHashMultiGetResponse>(&compact_bytes).unwrap(),
             compact
         );
     }
@@ -4177,8 +4180,8 @@ mod tests {
                 .collect(),
         };
 
-        let compact_bytes = rmp_serde::to_vec_named(&compact).unwrap();
-        let expanded_bytes = rmp_serde::to_vec_named(&expanded).unwrap();
+        let compact_bytes = crate::serde_pb::to_vec(&compact).unwrap();
+        let expanded_bytes = crate::serde_pb::to_vec(&expanded).unwrap();
         assert!(
             compact_bytes.len() * 2 < expanded_bytes.len(),
             "shared={} expanded={}",
@@ -4186,7 +4189,7 @@ mod tests {
             expanded_bytes.len()
         );
         assert_eq!(
-            rmp_serde::from_slice::<BatchHashMultiSetRequest>(&compact_bytes).unwrap(),
+            crate::serde_pb::from_slice::<BatchHashMultiSetRequest>(&compact_bytes).unwrap(),
             compact
         );
     }
@@ -4232,9 +4235,9 @@ mod tests {
         let response = CommandResponse::Values {
             values: vec![Some(vec![0, 255]), None],
         };
-        let encoded = rmp_serde::to_vec_named(&response).unwrap();
+        let encoded = crate::serde_pb::to_vec(&response).unwrap();
         assert!(!encoded.windows(4).any(|window| window == b"AP8="));
-        assert_eq!(rmp_serde::from_slice::<CommandResponse>(&encoded).unwrap(), response);
+        assert_eq!(crate::serde_pb::from_slice::<CommandResponse>(&encoded).unwrap(), response);
     }
 
     /// A RECORD WRITTEN IN THE OLD SHAPE STILL REPLAYS, BYTE FOR BYTE.
