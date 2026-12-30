@@ -257,10 +257,6 @@ fn rust_client_executes_temporalstore_corpus() {
 // shared-corpus: storage_wal_index_gc_generation_retention storage_gc_dependency_retention_matrix
 #[test]
 fn rust_executes_storage_raft_gc_cases() {
-    // Asserts an artefact of the two-copy placement (a block segment on disk, a per-write index-log
-    // delta, an advancing index-log sequence). The single-copy placement has none of them by design,
-    // and has its own crash tests in `engine/tests/sync_value_once.rs`.
-    std::env::set_var("TS_SYNC_VALUE_ONCE", "0");
     verify_storage_wal_index_gc_generation_retention(92);
     verify_storage_gc_dependency_retention_matrix(92);
 }
@@ -3554,7 +3550,28 @@ fn load_storage_migration_case(case_name: &str) -> StorageMigrationCase {
 /// One storage-manager round as the background loop runs it: the lifecycle dumps the dirty
 /// buckets through the completing path, which records the dumped frontier in the index log, and
 /// the log reclaim then truncates what that frontier covers.
+fn publish_dump(engine: &TemporalEngine, shard_id: u64) -> temporalstore_rust::BucketDumpManifest {
+    engine.materialize_synthetic_blocks(shard_id);
+    // Dump publishes the index frontier. Reclaim consumes that frontier.
+    let lifecycle = engine.apply_storage_lifecycle(StorageLifecycleRequest {
+        shard_id,
+        selected_dump_buckets: engine
+            .bucket_storage_summaries(shard_id)
+            .into_iter()
+            .filter(|s| s.dirty_generation > 0)
+            .map(|s| s.routing_bucket)
+            .collect(),
+        min_undumped_wal_records: 0,
+        min_undumped_wal_bytes: 0,
+        max_dump_buckets_per_round: 0,
+        ..StorageLifecycleRequest::default()
+    });
+    assert!(engine.list_bucket_dump_manifests(shard_id).is_empty());
+    lifecycle.dump_manifest.expect("publish the dump frontier")
+}
+
 fn run_dump_and_reclaim_round(engine: &TemporalEngine, shard_id: u64, case_name: &str) {
+    publish_dump(engine, shard_id);
     let cycle = engine.run_storage_manager_cycle(StorageManagerCycleRequest {
         shard_id,
         enable_prepare: false,
@@ -3685,7 +3702,7 @@ fn verify_storage_fault_matrix(case: &StorageMigrationCase) {
     // A slab the dumped index points at, so the corruption is one recovery has to find.
     engine
         .block_store()
-        .roll_slab()
+        .roll_slab_for_shard(case.shard_id)
         .expect("sealing the active slab should succeed");
     let slab_id = *engine
         .live_block_slab_ids(case.shard_id)
@@ -3698,15 +3715,12 @@ fn verify_storage_fault_matrix(case: &StorageMigrationCase) {
     *bytes
         .last_mut()
         .unwrap_or_else(|| panic!("case={} vacuous: live slab {slab_id} is empty", case.name)) ^= 0xff;
-    engine
-        .block_store()
-        .install_slab(slab_id, &bytes)
-        .unwrap_or_else(|error| {
-            panic!(
-                "case={} could not write the corrupted slab {slab_id}: {error:?}",
-                case.name
-            )
-        });
+    let file = dir.path().join("blocks")
+        .join(format!("shard-{:020}", case.shard_id))
+        .join(format!("block_segment_{slab_id:020}.seg"));
+    assert!(file.is_file(), "missing owned slab {file:?}");
+    fs::write(&file, &bytes).unwrap();
+    assert_eq!(engine.block_store().read_slab(slab_id).unwrap(), bytes);
     let block_dir = dir.path().join("blocks");
     let index_dir = dir.path().join("indexes");
     drop(engine);
@@ -3805,9 +3819,7 @@ fn verify_storage_wal_index_gc_generation_retention(shard_id: u64) {
             value: b"v1".to_vec(),
         },
     });
-    let parent = engine
-        .create_bucket_dump_manifest(shard_id, Vec::new())
-        .unwrap();
+    let parent = publish_dump(&engine, shard_id);
     engine.execute(ExecuteRequest {
         shard_id,
         command: Command::StringSet {
@@ -3815,9 +3827,7 @@ fn verify_storage_wal_index_gc_generation_retention(shard_id: u64) {
             value: b"v2".to_vec(),
         },
     });
-    let child = engine
-        .create_bucket_dump_manifest(shard_id, Vec::new())
-        .unwrap();
+    let child = publish_dump(&engine, shard_id);
     assert!(child.wal_sequence > parent.wal_sequence);
     assert!(child.index_log_sequence > parent.index_log_sequence);
 
@@ -3854,7 +3864,7 @@ fn verify_storage_wal_index_gc_generation_retention(shard_id: u64) {
     );
     assert_eq!(
         blocked.durable_bucket_generation_frontier_index_log_sequence,
-        child.index_log_sequence
+        engine.index_log_store().stats(shard_id).last_sequence
     );
     assert_eq!(
         blocked.retain_from_wal_sequence,
@@ -3879,7 +3889,7 @@ fn verify_storage_wal_index_gc_generation_retention(shard_id: u64) {
         raft_snapshot_refs: vec![lagging_snapshot],
         index_gc_index_log_bytes_threshold: 0,
         index_gc_usage_ratio_trigger_basis_points: 10_000,
-        index_gc_max_entries_per_round: 8,
+        index_gc_max_entries_per_round: 1,
         min_undumped_wal_records: 0,
         ..StorageManagerCycleRequest::default()
     });
@@ -3999,10 +4009,13 @@ fn verify_storage_gc_dependency_retention_matrix(shard_id: u64) {
             value: b"v1".to_vec(),
         },
     });
+    engine.materialize_synthetic_blocks(shard_id);
     let manifest = engine
         .create_bucket_dump_manifest(shard_id, Vec::new())
         .unwrap();
-    engine.block_store().roll_slab().unwrap();
+    let roll = engine.block_store().roll_slab_for_shard(shard_id).unwrap();
+    let old = roll.previous_block_slab_id;
+    let active = roll.new_block_slab_id;
     engine.execute(ExecuteRequest {
         shard_id,
         command: Command::StringSet {
@@ -4010,19 +4023,20 @@ fn verify_storage_gc_dependency_retention_matrix(shard_id: u64) {
             value: b"v2".to_vec(),
         },
     });
-    assert_eq!(engine.live_block_slab_ids(shard_id), vec![1]);
+    engine.materialize_synthetic_blocks(shard_id);
+    assert_eq!(engine.live_block_slab_ids(shard_id), vec![active]);
     let delayed = engine
         .block_store()
         .gc_slabs_before_with_live_refs_delayed_destroy(
-            1,
+            active,
             engine.live_block_slab_ids(shard_id),
         )
         .unwrap();
-    assert_eq!(delayed.delayed_destroy_block_slab_ids, vec![0]);
+    assert_eq!(delayed.delayed_destroy_block_slab_ids, vec![old]);
 
     let matrix = engine.storage_block_gc_dependency_plan(
         shard_id,
-        vec![0, 1],
+        vec![old, active],
         vec![StorageBlockGcReplayCursor {
             cursor_id: "unified-shared-store-follower".to_string(),
             shard_id,
@@ -4042,7 +4056,7 @@ fn verify_storage_gc_dependency_retention_matrix(shard_id: u64) {
         60_000,
     );
     assert!(!matrix.safe_to_reclaim, "{matrix:?}");
-    assert_eq!(matrix.candidate_block_slab_ids, vec![0, 1]);
+    assert_eq!(matrix.candidate_block_slab_ids, vec![old, active]);
     assert_eq!(matrix.live_ref_block_count, 1);
     assert_eq!(matrix.bucket_dump_manifest_block_count, 0, "a dump manifest holds no slab");
     assert_eq!(matrix.shared_store_cursor_block_count, 2);
@@ -4135,26 +4149,28 @@ fn verify_storage_cache_replacement_policy_soak(shard_id: u64) {
     );
 
     let target_block_key = string_block_cache_key(&engine, shard_id, "soak-target");
+    let cached_pages = engine.cache().entries_for_shard(shard_id);
     let evict_report = engine.apply_storage_eviction(shard_id, 1, 4, true);
     assert_eq!(evict_report.mode, "evict_cache");
     assert!(evict_report.pressure_gate_open, "{evict_report:?}");
+    assert!(evict_report.pressure_before > 0, "{evict_report:?}");
     assert!(
         !evict_report.selected_victims.is_empty(),
         "{evict_report:?}"
     );
     assert!(
-        !evict_report.dump_manifest_ids.is_empty(),
-        "dump-before-evict should durably dump dirty victims: {evict_report:?}"
+        evict_report.dump_manifest_ids.is_empty(),
+        "inline string eviction must not publish an unnecessary dump: {evict_report:?}"
     );
-    assert!(
-        evict_report.cache_entries_removed > 0 || evict_report.cache_disk_bytes_removed > 0,
-        "eviction should remove memory or disk-cache entries: {evict_report:?}"
-    );
+    assert!(evict_report.bucket_index_buckets_released > 0, "{evict_report:?}");
+    assert_eq!(evict_report.cache_entries_removed, 0);
+    assert_eq!(evict_report.cache_disk_bytes_removed, 0);
+    assert_eq!(engine.cache().entries_for_shard(shard_id), cached_pages);
 
     let _ = engine.cache().invalidate(&target_block_key);
     engine.cache().clear_memory_for_test();
     assert_eq!(engine.cache().get_memory(&target_block_key), None);
-    let block_reads_before = engine.block_store().stats().reads;
+    let log_reads_before = engine.write_ahead_log_store().stats(shard_id).reads;
     let disk_hits_before = engine.cache().stats().disk_hits;
     assert_eq!(
         engine
@@ -4175,8 +4191,8 @@ fn verify_storage_cache_replacement_policy_soak(shard_id: u64) {
     );
     assert!(
         engine.cache().stats().disk_hits > disk_hits_before
-            || engine.block_store().stats().reads > block_reads_before,
-        "cold read should refill from disk cache or persistent block store"
+            || engine.write_ahead_log_store().stats(shard_id).reads > log_reads_before,
+        "cold read should refill from disk cache or the WAL"
     );
 
     engine.cache().set_async_writeback_queue_limit_for_test(1);
@@ -4355,6 +4371,8 @@ fn verify_storage_cold_read_after_eviction(shard_id: u64) {
             .status
             .ok
     );
+    engine.materialize_synthetic_blocks(shard_id);
+    engine.flush_shard_index(shard_id);
     assert!(engine.clear_string_model_view_for_test(shard_id, "cold-slot-read"));
     let _ = engine
         .cache()
@@ -4443,6 +4461,7 @@ fn verify_storage_cache_refill(case: &StorageMigrationCase) {
     .unwrap();
     engine.block_store().attach_block_cache(block_cache.clone());
     execute_storage_steps(&engine, case.shard_id, &case.operations, &case.name);
+    run_dump_and_reclaim_round(&engine, case.shard_id, &case.name);
     engine.cache().invalidate_shard(case.shard_id).unwrap();
     let before = engine.storage_cache_inspection_report(case.shard_id);
     assert_eq!(before.entries.len(), 0);
@@ -4559,8 +4578,13 @@ fn verify_random_size_reopen_scan() {
         expected.push((key, value));
     }
 
+    engine.materialize_synthetic_blocks(1);
+    engine.flush_shard_index(1);
     drop(engine);
     let reopened = new_engine(dir.path(), &block_dir, &index_dir, 1);
+    let slabs = reopened.live_block_slab_ids(1);
+    assert_eq!(slabs.len(), 1);
+    let block_slab_id = slabs[0];
     for (key, value) in &expected {
         let response = reopened.execute(ExecuteRequest {
             shard_id: 1,
@@ -4578,7 +4602,7 @@ fn verify_random_size_reopen_scan() {
     let block = reopened.read_stream(StreamReadRequest {
         shard_id: 1,
         stream_kind: StreamKind::Block,
-        block_slab_id: 0,
+        block_slab_id,
         offset: 0,
         size: 1024 * 1024,
     });
@@ -4595,9 +4619,9 @@ fn verify_random_size_reopen_scan() {
     let scan = reopened.scan_stream(ScanStreamRequest {
         shard_id: 1,
         stream_kind: StreamKind::Block,
-        block_slab_id: 0,
+        block_slab_id,
         start_offset: 0,
-        end_offset: u64::MAX,
+        end_offset: block.data.len() as u64,
         max_bytes: 1024 * 1024,
     });
     assert!(scan.status.ok, "{}", scan.status.message);
@@ -4635,6 +4659,8 @@ fn verify_cross_block_large_values() {
         );
     }
 
+    engine.materialize_synthetic_blocks(1);
+    engine.flush_shard_index(1);
     drop(engine);
     let reopened = TemporalEngine::with_local_dirs(
         16 * 1024 * 1024,
@@ -4643,6 +4669,9 @@ fn verify_cross_block_large_values() {
         &index_dir,
     );
     reopened.load_shard(1);
+    let slabs = reopened.live_block_slab_ids(1);
+    assert_eq!(slabs.len(), 1);
+    let block_slab_id = slabs[0];
     for i in 0..3 {
         let response = reopened.execute(ExecuteRequest {
             shard_id: 1,
@@ -4662,7 +4691,7 @@ fn verify_cross_block_large_values() {
     let first_chunk = reopened.read_stream(StreamReadRequest {
         shard_id: 1,
         stream_kind: StreamKind::Block,
-        block_slab_id: 0,
+        block_slab_id,
         offset: 0,
         size: 256 * 1024,
     });
@@ -4672,7 +4701,7 @@ fn verify_cross_block_large_values() {
     let second_chunk = reopened.read_stream(StreamReadRequest {
         shard_id: 1,
         stream_kind: StreamKind::Block,
-        block_slab_id: 0,
+        block_slab_id,
         offset: 256 * 1024,
         size: 256 * 1024,
     });

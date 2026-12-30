@@ -1258,6 +1258,9 @@ impl TemporalEngine {
                 .collect::<BTreeMap<_, _>>();
             let mut live_object_ids = BTreeMap::<u64, BTreeSet<u64>>::new();
             let mut live_routing_buckets = BTreeMap::<u64, BTreeSet<u32>>::new();
+            // Bucket entries can omit hash field names. Resolve them by the exact
+            // live address under this guard, once per hash touched by the probe.
+            let mut hash_fields = std::collections::HashMap::new();
             for (position, live_entry) in live_entries.iter().enumerate() {
                 let address = &live_entry.address;
                 let slab_report = block_slab_live_reports
@@ -1304,11 +1307,24 @@ impl TemporalEngine {
                 // Verify the registered record directly, even when a cached value exists.
                 let probe = if crate::wal_record::is_wal_resident(address.block_slab_id()) {
                     shard_write_guard::note_block_read();
+                    let element = live_entry.element_name.as_deref().or_else(|| {
+                        if live_entry.kind != StoredModelKind::Hash {
+                            return None;
+                        }
+                        let key = live_entry.object_key.as_ref();
+                        let fields = shard?.bucket_index.hashes.get(key)?;
+                        hash_fields.entry(key).or_insert_with(|| {
+                            fields.entries()
+                                .filter(|(_, entry)| crate::wal_record::is_wal_resident(entry.block_slab_id()))
+                                .map(|(field, entry)| (live_block_key(entry), field.as_ref()))
+                                .collect::<std::collections::HashMap<_, &str>>()
+                        }).get(&live_block_key(address)).copied()
+                    });
                     block_in_wal::read_block_at(
                         &self.block_store,
                         shard_id,
                         expected_live_block_object_id(shard_id, live_entry),
-                        live_entry.element_name.as_deref(),
+                        element,
                         address,
                     ).ok_or_else(|| "WAL-backed block is unavailable".to_owned())
                 } else {

@@ -257,7 +257,8 @@
             "kind": "hash_delete"
           },
           "expect": {
-            "kind": "empty"
+            "kind": "integer",
+            "value": 1
           },
           "name": "hash_delete_field_a"
         },
@@ -6970,7 +6971,8 @@
             "kind": "hash_delete"
           },
           "expect": {
-            "kind": "empty"
+            "kind": "integer",
+            "value": 1
           },
           "name": "delete_field111"
         },
@@ -6981,7 +6983,8 @@
             "kind": "hash_delete"
           },
           "expect": {
-            "kind": "empty"
+            "kind": "integer",
+            "value": 1
           },
           "name": "delete_field222"
         },
