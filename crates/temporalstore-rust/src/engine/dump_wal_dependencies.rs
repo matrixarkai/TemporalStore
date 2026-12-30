@@ -510,7 +510,7 @@ impl TemporalEngine {
         }
         // The bucket walker can omit unnameable rows. Require coverage of every encoded resident
         // block before treating the manifest's sentinel as a WAL dependency.
-        let mut raw = BTreeSet::new();
+        let mut raw = Vec::with_capacity(filed.len());
         let mut raw_tombstones = BTreeSet::new();
         let mut tombstone_blocks = Vec::new();
         let mut dead_addresses = BTreeSet::new();
@@ -538,19 +538,27 @@ impl TemporalEngine {
                     if retain_tombstones {
                         tombstone_blocks.push((*owner, kind, row, address));
                     }
-                } else if !raw.insert((*owner, kind, address)) {
-                    return Err(bad("duplicate resident block address and owner"));
+                } else {
+                    raw.push((*owner, kind, address));
                 }
             }
             if !rows.is_empty() {
                 return Err(bad("resident tombstone metadata has no encoded deleted row"));
             }
         }
-        if raw_tombstones != named_tombstones || raw.iter().any(|(_, _, address)| dead_addresses.contains(address)) {
+        raw.sort_unstable();
+        if raw.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(bad("duplicate resident block address and owner"));
+        }
+        if raw_tombstones != named_tombstones
+            || (!dead_addresses.is_empty() && raw.iter().any(|(_, _, address)| dead_addresses.contains(address)))
+        {
             return Err(bad("resident live and deleted inventories disagree"));
         }
-        let named: BTreeSet<_> = filed.iter()
+        let mut named: Vec<_> = filed.iter()
             .map(|((kind, _, address), (owner, _))| (*owner, *kind, *address)).collect();
+        named.sort_unstable();
+        named.dedup();
         if raw != named {
             return Err(bad("resident block inventory differs from named bucket rows"));
         }
