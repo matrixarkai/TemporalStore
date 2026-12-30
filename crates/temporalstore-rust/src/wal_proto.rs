@@ -578,6 +578,11 @@ fn item_to_proto_with_object_id(
         }
         encoded
     });
+    // Computed once: `numeric_element_name` and `kind_code` are pure lookups over the same
+    // `(item.kind, item.element_name)` pair that several fields below need, so each ran three and
+    // two times respectively for one answer.
+    let numeric = numeric_element_name(&item.kind, item.element_name.as_deref());
+    let code = kind_code(&item.kind);
     v1::EngineWalItem {
         item_kind: 0,
         model: 0,
@@ -594,12 +599,12 @@ fn item_to_proto_with_object_id(
         block_log: false,
         // An element name that IS a number travels as one. What stays in `element_name` is what the
         // field is actually for: a hash field, a set member, a packed score.
-        element_name: match numeric_element_name(&item.kind, item.element_name.as_deref()) {
+        element_name: match numeric {
             Some(_) => None,
             None => item.element_name.clone(),
         },
-        timestamp_ms: numeric_element_name(&item.kind, item.element_name.as_deref()).map(|(key, _)| key),
-        entry_id: numeric_element_name(&item.kind, item.element_name.as_deref()).and_then(|(_, id)| id),
+        timestamp_ms: numeric.map(|(key, _)| key),
+        entry_id: numeric.and_then(|(_, id)| id),
         // A removal with no element name is the whole object, which is now said rather than implied.
         object_deleted: item.deleted && item.element_name.is_none(),
         block,
@@ -607,11 +612,11 @@ fn item_to_proto_with_object_id(
         // The engine names more kinds than the enum does, and the name is what the apply path
         // dispatches on, so it is carried literally rather than squeezed through a lossy mapping.
         // A known kind travels as a code; anything else keeps its name.
-        kind_name: match kind_code(&item.kind) {
+        kind_name: match code {
             Some(_) => None,
             None => Some(item.kind.clone().into()),
         },
-        kind_code: kind_code(&item.kind),
+        kind_code: code,
         routing_bucket: Some(item.routing_bucket),
     }
 }
