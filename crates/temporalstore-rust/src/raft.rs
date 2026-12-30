@@ -1459,6 +1459,8 @@ pub struct RaftWalSegmentReport {
 
 #[derive(Debug, Clone, Default)]
 struct NodeWalCursor {
+    // Only successful writes by this cursor incarnation can suppress a duplicate.
+    persisted_runtime_state: Option<RaftWalSegmentRuntimeState>,
     // Tickets may coalesce only while they name the same active file incarnation.
     active_flush_gate: Arc<crate::flush_gate::FlushGate>,
     active_unsynced_gate: Arc<crate::flush_gate::FlushGate>,
