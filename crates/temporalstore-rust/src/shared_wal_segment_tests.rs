@@ -232,9 +232,18 @@ async fn the_segment_names_the_quota_and_the_builder_floor_are_pinned() {
         r.wal_segment_index_key(7, 42),
         "cluster-seg/shards/7/shared/wal/seg_00000000000000000042.index.protobuf.blob"
     );
-    assert_eq!(parse_wal_segment_key(&r.wal_segment_log_key(7, 42)), Some((42, false)));
-    assert_eq!(parse_wal_segment_key(&r.wal_segment_index_key(7, 42)), Some((42, true)));
-    assert_eq!(parse_wal_segment_key("x/wal/wal_00000000000000000042.protobuf.blob"), None);
+    let prefix = r.wal_prefix(7);
+    let parse = |key: &str, scoped| {
+        SharedStoreReplicator::<CountingStore>::listed_segment(7, &prefix, key, scoped)
+    };
+    for scoped in [false, true] {
+        assert_eq!(parse(&r.wal_segment_log_key(7, 42), scoped).unwrap(), Some((42, false)));
+        assert_eq!(parse(&r.wal_segment_index_key(7, 42), scoped).unwrap(), Some((42, true)));
+    }
+    let other = "x/wal/wal_00000000000000000042.protobuf.blob";
+    assert_eq!(parse(other, false).unwrap(), None);
+    assert!(matches!(parse(other, true), Err(SharedStoreReplicationError::WalLayoutUnsupported { .. })));
+    assert!(parse(&r.wal_segment_index_key(8, 42), true).is_err());
     // A quota of zero is one, not "never roll".
     let floor = replicator(&store, 0);
     write(&floor, 1, 3).await;

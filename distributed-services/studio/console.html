@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TemporalStore Studio</title>
+<link rel="stylesheet" href="/console.css">
+<header>
+  <strong class="brand"><span class="mark" aria-hidden="true"></span>TemporalStore <span class="muted">Studio</span></strong>
+  <label class="inline" for="service">Service</label>
+  <select id="service"></select>
+  <span class="tag" id="status">Connecting…</span>
+</header>
+<div class="shell">
+  <nav id="nav" aria-label="Project"></nav>
+  <main>
+    <h1 id="title"></h1>
+    <p id="subtitle" class="muted"></p>
+    <p id="notice" role="status"></p>
+    <section id="view"></section>
+    <footer class="muted">Local development server. One shard, one writer, no replication or TLS.
+      <a href="/preview">Offline simulation</a> · <a href="/cells.html">Cell reducer preview</a></footer>
+  </main>
+</div>
+<script src="/console.js"></script>
+</html>

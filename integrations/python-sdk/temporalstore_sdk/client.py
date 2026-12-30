@@ -119,9 +119,12 @@ class CommandClient:
         self._retained_string_load = None
         self._retained_string_load_supported = hasattr(self._service, "BatchReadStrings")
         self._hash_projection = getattr(self._service, "BatchHashMultiGet", None)
+        self._bitmap_projection = getattr(self._service, "BatchHashMultiGetBitmap", None)
         self._checked_hash_projection = getattr(self._service, "BatchHashMultiGetChecked", None)
         self._shared_hash_write = getattr(self._service, "BatchHashMultiSet", None)
         self._shared_timestamp_write = getattr(self._service, "BatchHashTimestampSet", None)
+        self._compact_timestamp_write = getattr(self._service, "BatchHashTimestampSetCompact", None)
+        self._prepared_write_calls = {}
         self._compact_delete = getattr(self._service, "BatchDelete", None)
         self._acknowledged_write = getattr(self._service, "BatchExecuteForWrite", None)
 
@@ -405,6 +408,47 @@ class CommandClient:
         )
         return (method, call, "expanded hash write metadata is too large"), request
 
+    def compact_timestamp_write(self, request: pb.HashBatchTimestampRequest):
+        """Return compact counts, or None after a rejection that preceded all writes."""
+        return self._call_prepared_write("_compact_timestamp_write", self._compact_timestamp_write, request)
+
+    def compact_timestamp_write_wire(self, body: bytes):
+        """Send a serialized HashBatchTimestampRequest on the command channel."""
+        return self._prepared_write_wire(
+            "_compact_timestamp_write", "BatchHashTimestampSetCompact", pb.BatchConditionalOutcome, body,
+        )
+
+    def shared_hash_write_wire(self, body: bytes):
+        """Send a serialized SharedHashBatchSetRequest on the command channel."""
+        return self._prepared_write_wire("_shared_hash_write", "BatchHashMultiSet", pb.BatchExecuteResponse, body)
+
+    def _prepared_write_wire(self, capability, method, response, body):
+        if getattr(self, capability) is None:
+            return None
+        call = self._prepared_write_calls.get(method)
+        if call is None:
+            service = pb.DESCRIPTOR.services_by_name["TemporalStoreService"]
+            call = self._channel.unary_unary(
+                f"/{service.full_name}/{method}",
+                response_deserializer=response.FromString,
+            )
+            self._prepared_write_calls[method] = call
+        return self._call_prepared_write(capability, call, body)
+
+    def _call_prepared_write(self, capability, call, request):
+        if call is None:
+            return None
+        try:
+            return call(request, timeout=self._timeout)
+        except grpc.RpcError as error:
+            if error.code() == grpc.StatusCode.UNIMPLEMENTED:
+                setattr(self, capability, None)
+                return None
+            if (error.code() == grpc.StatusCode.RESOURCE_EXHAUSTED
+                    and error.details() == "expanded hash write metadata is too large"):
+                return None
+            raise
+
     def batch_execute(
         self, shard_id: int, commands: Iterable[BatchCommand], *,
         load_version: Optional[int] = None, timeout_seconds: Optional[float] = None,
@@ -508,6 +552,41 @@ class CommandClient:
             )
             self._raw_projection[request_type] = call
         return call
+
+    @property
+    def supports_bitmap_projection(self):
+        return self._bitmap_projection is not None
+
+    def bitmap_projection_request(self, shard_id, commands, *, load_version=None):
+        if not self.supports_bitmap_projection or not commands or len(commands) > 4096:
+            return None
+        first = commands[0]
+        if not isinstance(first, HashRead):
+            return None
+        fields = first.fields
+        width = len(fields)
+        if width > 4096 or len(commands) * width > 1_000_000:
+            return None
+        if not all(isinstance(row, HashRead) and row.fields == fields for row in commands):
+            return None
+        return pb.CheckedHashBatchGetRequest(
+            shard_id=shard_id, keys=[row.key for row in commands], fields=fields,
+            load_version=load_version,
+        )
+
+    async def batch_project_bitmap_async(self, request, *, timeout_seconds=None):
+        """Read a shared hash projection, or return None on older servers."""
+        call = self._bitmap_projection
+        if call is None:
+            return None
+        timeout = self._timeout if timeout_seconds is None else timeout_seconds
+        try:
+            return (await _await_rpc(call.future(request, timeout=timeout))).projection
+        except grpc.RpcError as error:
+            if error.code() != grpc.StatusCode.UNIMPLEMENTED:
+                raise
+            self._bitmap_projection = None
+            return None
 
     async def batch_project_wire_async(self, shard_id, commands, *, load_version=None, timeout_seconds=None):
         """Return large shared-projection replies as protobuf wire bytes."""

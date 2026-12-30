@@ -23,39 +23,126 @@ fn summarize_cache_buckets(entries: &[CacheEntryInfo]) -> BTreeMap<u32, StorageC
     buckets
 }
 
+#[derive(Default)]
+pub(super) struct MetricsCursor {
+    pub(super) after: Option<u32>,
+    large: std::collections::VecDeque<(std::sync::Weak<BucketNode>, BucketGauge)>,
+    #[cfg(test)]
+    scans: usize,
+}
+
+impl MetricsCursor {
+    #[cfg(test)]
+    fn large_gauge(&mut self, bucket: u32, node: &Arc<BucketNode>) -> BucketGauge {
+        self.lookup(bucket, node).unwrap_or_else(|| self.scan_gauge(bucket, node, None))
+    }
+
+    fn lookup(&self, bucket: u32, node: &Arc<BucketNode>) -> Option<BucketGauge> {
+        // The map mutates via Arc::make_mut. A write dissociates weak
+        // handles even when the map is the sole strong owner. The weak
+        // allocation prevents address reuse without keeping block lists alive.
+        self.large.iter().find(|(identity, gauge)| {
+            gauge.routing_bucket == bucket && identity.as_ptr() == Arc::as_ptr(node)
+        }).map(|(_, gauge)| gauge.clone())
+    }
+
+    fn scan_gauge(
+        &mut self,
+        bucket: u32,
+        node: &Arc<BucketNode>,
+        visited: Option<&super::shard_guard::EntriesVisited>,
+    ) -> BucketGauge {
+        #[cfg(test)]
+        { self.scans += 1; }
+        if let Some(counter) = visited {
+            counter.add(node.block_index.len() as u64);
+        }
+        let gauge = bucket_gauge(bucket, node);
+        self.large.retain(|(identity, old)| {
+            old.routing_bucket != bucket && identity.strong_count() != 0
+        });
+        // A FIFO misses every bucket on a cyclic sweep just over capacity.
+        // Retain the most expensive scans, with a stable tie break across wraps.
+        if self.large.len() == 16 {
+            let (slot, cost) = self.large.iter().enumerate()
+                .map(|(slot, (_, old))| (slot, (old.block_count, old.routing_bucket)))
+                .min_by_key(|(_, cost)| *cost)
+                .expect("full gauge cache");
+            if (gauge.block_count, bucket) <= cost {
+                return gauge;
+            }
+            self.large.swap_remove_back(slot);
+        }
+        self.large.push_back((Arc::downgrade(node), gauge.clone()));
+        gauge
+    }
+}
+
+fn bucket_gauge(routing_bucket: u32, node: &BucketNode) -> BucketGauge {
+    BucketGauge {
+        routing_bucket,
+        object_count: node.object_index.object_count() as u64,
+        block_count: node.block_index.len() as u64,
+        block_bytes: node.block_index.gauge_live_bytes(),
+    }
+}
+
 fn read_bucket_gauges(
     shard: Option<&ShardState>,
     after: Option<u32>,
     max: usize,
+    mut block_limit: usize,
+    mut cache: Option<&mut MetricsCursor>,
     visited: &super::shard_guard::EntriesVisited,
-) -> BucketGaugeSweep {
+) -> (BucketGaugeSweep, Option<(u32, Arc<BucketNode>)>) {
     let Some(shard) = shard else {
-        return BucketGaugeSweep::default();
+        return (BucketGaugeSweep::default(), None);
     };
     let buckets = &shard.bucket_index.bucket_map;
     let mut sweep = BucketGaugeSweep {
         buckets_total: buckets.len(),
         ..BucketGaugeSweep::default()
     };
-    let mut remaining = buckets.range_after(after);
+    let mut remaining = buckets.shared_nodes_after(after);
+    // Keep scan windows identical on hits and misses. Only consult
+    // the cache for buckets consuming at least 1/16 of a full window.
+    let threshold = block_limit.div_ceil(16).max(1);
+    let mut deferred = None;
     for (routing_bucket, node) in remaining.by_ref().take(max) {
-        visited.add(1 + node.block_index.len() as u64);
-        sweep.gauges.push(BucketGauge {
-            routing_bucket: *routing_bucket,
-            object_count: node.object_index.object_count() as u64,
-            block_count: node.block_index.len() as u64,
-            block_bytes: node.block_index.values()
-                .filter(|block| !block.deleted())
-                .map(|block| block.address.length())
-                .sum(),
-        });
+        let blocks = node.block_index.len();
+        visited.add(1);
+        if blocks > block_limit {
+            if let Some(last) = sweep.gauges.last() {
+                // The next sweep starts with this bucket, even at the end of the map.
+                sweep.next_after = Some(last.routing_bucket);
+                return (sweep, None);
+            }
+            // Preserve the single-bucket window on a hit without holding
+            // the node past the guard or forcing a concurrent writer to copy.
+            if let Some(gauge) = cache.as_deref().and_then(|c| c.lookup(*routing_bucket, node)) {
+                sweep.gauges.push(gauge);
+            } else {
+                deferred = Some((*routing_bucket, Arc::clone(node)));
+            }
+            break;
+        }
+        block_limit -= blocks;
+        if blocks >= threshold {
+            if let Some(cursor) = cache.as_deref_mut() {
+                let gauge = cursor.lookup(*routing_bucket, node)
+                    .unwrap_or_else(|| cursor.scan_gauge(*routing_bucket, node, Some(visited)));
+                sweep.gauges.push(gauge);
+                continue;
+            }
+        }
+        visited.add(blocks as u64);
+        sweep.gauges.push(bucket_gauge(*routing_bucket, node));
     }
-    sweep.next_after = if remaining.next().is_some() {
-        sweep.gauges.last().map(|gauge| gauge.routing_bucket)
-    } else {
-        None
-    };
-    sweep
+    if remaining.next().is_some() {
+        sweep.next_after = deferred.as_ref().map(|(bucket, _)| *bucket)
+            .or_else(|| sweep.gauges.last().map(|gauge| gauge.routing_bucket));
+    }
+    (sweep, deferred)
 }
 
 #[cfg(test)]
@@ -67,40 +154,55 @@ impl TemporalEngine {
     /// routing order. Each gauge counts all indexed blocks and sums the bytes occupied by
     /// non-deleted blocks.
     ///
-    /// Cost is the buckets read, not the shard: the sweep stops after `max` and says where to
-    /// resume, so a loop that calls it every round pays a fixed amount however large the shard is.
+    /// The caller sets a bucket count. The maintenance path also limits
+    /// the block entries examined under the shard guard.
     pub fn bucket_gauge_sweep(
         &self,
         shard_id: ShardId,
         after: Option<u32>,
         max: usize,
     ) -> BucketGaugeSweep {
-        self.shards.with_shard(shard_id, |shard, visited| read_bucket_gauges(shard, after, max, visited))
+        self.shards.with_shard(shard_id, |shard, visited| read_bucket_gauges(shard, after, max, usize::MAX, None, visited).0)
     }
 
     /// The cursor belongs to the captured owner, never a reusable shard ID. Its
     /// mutex serializes gauge scans only; commands and unrelated shards do not take it.
     pub(crate) fn bucket_gauge_sweep_for_maintenance(&self, shard_id: ShardId, max: usize) -> BucketGaugeSweep {
+        self.maintenance_gauges_with_limit(shard_id, max, 4096)
+    }
+
+    fn maintenance_gauges_with_limit(
+        &self,
+        shard_id: ShardId,
+        max: usize,
+        block_limit: usize,
+    ) -> BucketGaugeSweep {
         if max == 0 {
             return BucketGaugeSweep::default();
         }
         let Some(owner) = self.shards.handle(shard_id) else {
             return BucketGaugeSweep::default();
         };
-        let mut after = owner.lock_metrics_reap_after();
-        self.shards.with_handle_shard(&owner, |shard, visited| {
-            let sweep = read_bucket_gauges(shard, *after, max, visited);
+        let mut cursor = owner.lock_metrics_reap_after();
+        let (mut sweep, deferred) = self.shards.with_handle_shard(&owner, |shard, visited| {
+            let result = read_bucket_gauges(shard, cursor.after, max, block_limit, Some(&mut *cursor), visited);
             if shard.is_some() {
-                *after = sweep.next_after;
+                cursor.after = result.0.next_after;
             }
-            sweep
-        })
+            result
+        });
+        if let Some((bucket, node)) = deferred {
+            // The node is immutable for this sample. Release the shard guard
+            // before summing an unusually large bucket, then drop it immediately.
+            sweep.gauges.push(cursor.scan_gauge(bucket, &node, None));
+        }
+        sweep
     }
 
     #[cfg(test)]
     pub(crate) fn metrics_reap_cursor_for_test(&self, shard_id: ShardId) -> Option<u32> {
         let owner = self.shards.handle(shard_id)?;
-        let after = *owner.lock_metrics_reap_after();
+        let after = owner.lock_metrics_reap_after().after;
         after
     }
 
@@ -326,6 +428,7 @@ impl TemporalEngine {
             shard_id,
             selected_dump_buckets: Vec::new(),
             max_dump_buckets_per_round: 0,
+                max_dump_objects_per_round: 0,
             min_undumped_wal_records: 0,
             min_undumped_wal_bytes: 0,
             purge_delayed_destroy: false,

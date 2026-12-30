@@ -106,7 +106,8 @@ fn a_clean_expiry_owner_claims_its_accepted_deletion_record_and_replays_it() {
     // A distinct Index directory forces recovery from the actual local WAL, not the dump image.
     let mut wal_only = engine_at(dir.path(), "wal-only-indexes");
     wal_only.wal_store = LocalWriteAheadLogStore::new(dir.path().join("indexes/wals"));
-    assert!(wal_only.load_shard_with(claim_load_request()).status.ok);
+    let reopened = wal_only.load_shard_with(claim_load_request());
+    assert!(reopened.status.ok, "opening expiry claim from WAL: {:?}", reopened.status);
     assert_eq!(value(&wal_only, CLAIM_VICTIM), None);
     assert_eq!(value(&wal_only, &live), Some(b"keep".to_vec()));
 }
@@ -935,7 +936,8 @@ fn a_real_expiry_round_keeps_its_accepted_deletion_when_threshold_and_barrier_wr
         drop(restored);
         let mut wal_only = engine_at(dir.path(), "wal-only-indexes");
         wal_only.wal_store = LocalWriteAheadLogStore::new(dir.path().join("indexes/wals"));
-        assert!(wal_only.load_shard_with(claim_load_request()).status.ok);
+        let reopened = wal_only.load_shard_with(claim_load_request());
+        assert!(reopened.status.ok, "opening retained expiry deletion from WAL: {:?}", reopened.status);
         assert_eq!(value(&wal_only, CLAIM_VICTIM), None);
         assert_eq!(value(&wal_only, &live), Some(b"keep".to_vec()));
     });

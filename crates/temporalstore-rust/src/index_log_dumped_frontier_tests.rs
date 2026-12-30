@@ -31,6 +31,7 @@ fn catalog(version: u64) -> MetaItem {
         }],
         dumped_wal_sequence: 0,
         dumped_index_sequence: 0,
+        physical_namespace: Vec::new(),
     }
 }
 

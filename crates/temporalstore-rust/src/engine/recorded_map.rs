@@ -2897,7 +2897,7 @@ impl<K: RecordedKind> RecordedMap<K> {
 /// Every element is built BEFORE the probe opens; `format!` and `Arc::from` on the FIELD allocate
 /// too, and although a field name's length is equal in both arms, building them inside would put
 /// the measurement's own noise inside the window.
-#[cfg(test)]
+#[cfg(all(test, feature = "alloc-probe"))]
 mod element_write_key_allocation {
     use super::{HashKind, RecordedMap};
 
