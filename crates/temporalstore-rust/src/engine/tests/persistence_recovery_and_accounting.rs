@@ -1252,17 +1252,16 @@ fn dump_clears_dumped_buckets_so_they_are_not_redumped() {
         .sum();
     assert!(dirty_before > 0, "writes should leave dirty objects to dump");
 
-    engine.apply_storage_lifecycle(StorageLifecycleRequest {
+    let lifecycle = engine.apply_storage_lifecycle(StorageLifecycleRequest {
         shard_id: 1,
         selected_dump_buckets: Vec::new(),
         max_dump_buckets_per_round: 0,
         min_undumped_wal_records: 0,
         ..StorageLifecycleRequest::default()
     });
-    assert!(
-        !engine.list_bucket_dump_manifests(1).is_empty(),
-        "a dump manifest should have been produced for the dirty buckets"
-    );
+    assert!(lifecycle.dump_manifest.is_some(), "missing dump report");
+    assert!(engine.list_bucket_dump_manifests(1).is_empty());
+    assert!(engine.storage_recovery_boundary_report(1).latest_dump_wal_sequence > 0);
 
     let dirty_after: u64 = engine
         .bucket_storage_summaries(1)
@@ -1580,7 +1579,7 @@ fn storage_wal_index_gc_reclaim_requires_durable_generation_and_retention_releas
             value: b"v1".to_vec(),
         },
     });
-    let parent = engine.create_bucket_dump_manifest(1, Vec::new()).unwrap();
+    let parent = engine.create_bucket_dump_manifest_and_clear(1, [], true).unwrap();
     engine.execute(ExecuteRequest {
         shard_id: 1,
         command: Command::StringSet {
@@ -1588,7 +1587,7 @@ fn storage_wal_index_gc_reclaim_requires_durable_generation_and_retention_releas
             value: b"v2".to_vec(),
         },
     });
-    let child = engine.create_bucket_dump_manifest(1, Vec::new()).unwrap();
+    let child = engine.create_bucket_dump_manifest_and_clear(1, [], true).unwrap();
     assert!(child.wal_sequence > parent.wal_sequence);
     assert!(child.index_log_sequence > parent.index_log_sequence);
 
@@ -1624,7 +1623,7 @@ fn storage_wal_index_gc_reclaim_requires_durable_generation_and_retention_releas
     );
     assert_eq!(
         blocked.durable_bucket_generation_frontier_index_log_sequence,
-        child.index_log_sequence
+        engine.index_log_store().stats(1).last_sequence
     );
     assert_eq!(
         blocked.retain_from_wal_sequence,
@@ -1648,7 +1647,7 @@ fn storage_wal_index_gc_reclaim_requires_durable_generation_and_retention_releas
         raft_snapshot_refs: vec![lagging_snapshot],
         index_gc_index_log_bytes_threshold: 0,
         index_gc_usage_ratio_trigger_basis_points: 10_000,
-        index_gc_max_entries_per_round: 8,
+        index_gc_max_entries_per_round: 1,
         min_undumped_wal_records: 0,
         ..StorageManagerCycleRequest::default()
     });
@@ -1686,7 +1685,7 @@ fn storage_wal_index_gc_reclaim_requires_durable_generation_and_retention_releas
         blocked_cycle
             .stages
             .iter()
-            .find(|stage| stage.stage == "reclaim_wal")
+            .find(|stage| stage.stage == "reclaim_page")
             .unwrap()
             .retention_blockers
             >= 2
@@ -1721,9 +1720,13 @@ fn storage_wal_index_gc_reclaim_requires_durable_generation_and_retention_releas
         released.retain_from_wal_sequence,
         released_anchor.wal_sequence.saturating_add(1)
     );
+    let frontier = released.durable_bucket_generation_frontier_index_log_sequence;
+    assert!(frontier > 0 && frontier <= released_anchor.index_log_sequence);
+    // The first delta above the base is still needed by cold replay.
+    let first_delta = engine.first_bucket_dump_record_above_base(1).expect("unfolded dump");
     assert_eq!(
         released.retain_from_index_log_sequence,
-        released_anchor.index_log_sequence.saturating_add(1)
+        first_delta.min(frontier.saturating_add(1))
     );
 
     let threshold_blocked_cycle = engine.run_storage_manager_cycle(StorageManagerCycleRequest {
@@ -1744,6 +1747,7 @@ fn storage_wal_index_gc_reclaim_requires_durable_generation_and_retention_releas
         "index-log byte threshold not reached"
     );
 
+    engine.flush_shard_index(1);
     let final_anchor = engine.create_bucket_dump_manifest(1, Vec::new()).unwrap();
     let final_cursor = BucketDumpFollowerReplayCursor {
         follower_id: "follower-final".to_string(),
@@ -2695,7 +2699,7 @@ fn storage_log_compatibility_report_counts_jsonl_sequences_and_native_gaps() {
     assert!(report
         .compatibility_gaps
         .iter()
-        .any(|gap| gap.contains("binary/protobuf wal")));
+        .any(|gap| gap.contains("binary/protobuf index-log")));
     assert!(report
         .compatibility_gaps
         .iter()
@@ -11670,6 +11674,8 @@ fn a_read_is_answered_from_memory_before_disk_and_the_counters_say_which() {
 
     // COLD: a new engine, empty cache, same block store. Every value must be PROMOTED from disk.
     let reopened = TemporalEngine::with_local_dirs(1024 * 1024, dir.path().join("cache-b"), blocks, indexes);
+    let blocks = crate::block_store::block_cache::BlockCache::for_test(&dir.path().join("blocks-cache"));
+    assert!(reopened.block_store().attach_block_cache(blocks.clone()));
     reopened.load_shard(1);
     let cold_before = reopened.block_store().stats().reads;
     let mut served = 0usize;
@@ -11693,6 +11699,7 @@ fn a_read_is_answered_from_memory_before_disk_and_the_counters_say_which() {
     );
 
     // And once promoted, the SECOND pass should not go back to disk for the same values.
+    let hits_before = blocks.stats().hits;
     let second_before = reopened.block_store().stats().reads;
     for index in 0..KEYS {
         reopened.execute(ExecuteRequest {
@@ -11703,6 +11710,7 @@ fn a_read_is_answered_from_memory_before_disk_and_the_counters_say_which() {
         });
     }
     let second_reads = reopened.block_store().stats().reads - second_before;
+    assert!(blocks.stats().hits > hits_before);
     println!("[tier] promoted: {second_reads} block-store read(s) on the second pass");
     assert!(
         second_reads < cold_reads,

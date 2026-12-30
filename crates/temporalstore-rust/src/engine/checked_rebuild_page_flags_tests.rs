@@ -90,14 +90,15 @@ fn selected_clean_prefix_and_real_dirty_suffix_of_one_set_keep_distinct_page_fla
     assert!(engine.execute(ExecuteRequest { shard_id: 1,
         command: Command::SetAdd { key: "same-owner".into(), member: b"covered".to_vec() },
     }).status.ok);
-    let manifest = engine.create_bucket_dump_manifest(1, []).unwrap();
+    let manifest = engine.create_bucket_dump_manifest_and_clear(1, [], true).unwrap();
     assert_eq!(manifest.wal_sequence, 1);
-    let captured = decode_index_bytes(installable_image(&manifest).unwrap()).unwrap();
+    let captured = decode_index_bytes(&engine.export_index_bytes(1).unwrap()).unwrap();
     let prefix = collect_live_block_entries(&captured).into_iter().filter(|entry|
         entry.kind.as_str() == "set" && entry.object_key.as_ref() == "same-owner" && !entry.deleted)
         .collect::<Vec<_>>();
     assert_eq!(prefix.len(), 1);
     let prefix_address = prefix[0].address.clone();
+    engine.flush_shard_index(1);
     assert!(engine.execute(ExecuteRequest { shard_id: 1,
         command: Command::SetAdd { key: "same-owner".into(), member: b"suffix".to_vec() },
     }).status.ok);
@@ -117,7 +118,7 @@ fn selected_clean_prefix_and_real_dirty_suffix_of_one_set_keep_distinct_page_fla
     reopened.shards.with_state(1, |state| {
         let state = state.unwrap();
         assert_eq!(state.applied_wal_sequence, Some(2));
-        assert!(state.dirty_objects.is_empty());
+        assert_eq!(state.dirty_objects.iter().collect::<Vec<_>>(), ["same-owner"]);
         let refs = state.bucket_index.block_refs_for("set", "same-owner", None).unwrap();
         let mut clean = 0;
         let mut dirty = 0;
@@ -127,7 +128,7 @@ fn selected_clean_prefix_and_real_dirty_suffix_of_one_set_keep_distinct_page_fla
             if block.address == prefix_address { assert!(!block.dirty()); clean += 1; }
             if block.address == addresses[0] {
                 assert!(block.dirty() && node.dirty());
-                assert_eq!((node.first_dirty_wal_sequence, node.first_dirty_index_log_sequence), (0, 0));
+                assert_eq!((node.first_dirty_wal_sequence, node.first_dirty_index_log_sequence), (2, 0));
                 dirty += 1;
             }
         }

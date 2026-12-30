@@ -337,11 +337,11 @@ fn older_checkpoint_publications_do_not_replace_newer_images() {
         assert!(durable.string_address("late").is_some(), "{kind} replaced the newer image");
         drop(engine);
         let indexes = dir.path().join(format!("{kind}-indexes"));
-        for name in ["wals", "indexlogs"] {
-            let path = indexes.join(name);
-            if path.exists() {
-                std::fs::remove_dir_all(path).unwrap();
-            }
+        // Retain the index log that owns the published checkpoint. No WAL
+        // replay may repair an older image that won the publication race.
+        let wal = indexes.join("wals");
+        if wal.exists() {
+            std::fs::remove_dir_all(wal).unwrap();
         }
         let restored = TemporalEngine::with_local_dirs(
             1 << 20,
@@ -1238,6 +1238,8 @@ fn cache_eviction_does_not_create_unindexed_slab_copies() {
     check(&engine);
     let mut durable_bytes = bytes_before;
     for round in 0..2 {
+        // A dump preserves active WAL addresses. Relocation is a separate pass.
+        assert_eq!(engine.materialize_oldest_resident_blocks(RECLAIM_DUMP_SHARD, 0), if round == 0 { 32 } else { 0 });
         let report = engine.run_storage_manager_cycle(StorageManagerCycleRequest {
             shard_id: RECLAIM_DUMP_SHARD,
             max_dump_buckets_per_round: 0,
@@ -1249,7 +1251,7 @@ fn cache_eviction_does_not_create_unindexed_slab_copies() {
         assert_eq!(engine.wal_resident_block_count(RECLAIM_DUMP_SHARD), 0);
         let materialised = report.stages.iter()
             .map(|stage| stage.wal_resident_blocks_materialised).max().unwrap();
-        assert_eq!(materialised, if round == 0 { 32 } else { 0 });
+        assert_eq!(materialised, 0);
         if round == 0 {
             assert_eq!(engine.block_store.stats().bytes_written, bytes_before * 2);
             durable_bytes = engine.block_store.stats().bytes_written;
@@ -1578,6 +1580,8 @@ fn a_live_only_string_dump_materializes_before_capturing_the_index() {
         );
         assert_eq!(records_before, keys.len() / batch);
         let block_bytes_before = engine.block_store.stats().bytes_written;
+        // A dump preserves active WAL addresses. Relocation is a separate pass.
+        assert_eq!(engine.materialize_oldest_resident_blocks(RECLAIM_DUMP_SHARD, 0), keys.len());
         let report = engine.run_storage_manager_cycle(StorageManagerCycleRequest {
             shard_id: RECLAIM_DUMP_SHARD,
             max_dump_buckets_per_round: 0,
@@ -1601,7 +1605,7 @@ fn a_live_only_string_dump_materializes_before_capturing_the_index() {
                 .iter()
                 .map(|stage| stage.wal_resident_blocks_materialised)
                 .max(),
-            Some(keys.len())
+            Some(0)
         );
         assert!(engine.block_store.stats().bytes_written > block_bytes_before);
         assert_eq!(wal_record_count(&engine), records_before, "dump-only work must retain the log");
@@ -1676,6 +1680,16 @@ fn fresh_string_dump_case(periodic: bool, cap: usize, dry_run: bool) {
     );
     let before_bytes = engine.block_store.stats().bytes_written;
     let before_records = wal_record_count(&engine);
+    let expected = if dry_run {
+        0
+    } else if cap == 0 {
+        KEYS
+    } else {
+        cap.min(KEYS)
+    };
+    if !dry_run {
+        assert_eq!(engine.materialize_periodic_resident_blocks(RECLAIM_DUMP_SHARD, cap), expected);
+    }
     if periodic {
         assert!(!dry_run);
         let runtime = crate::data_node::DataNodeRuntime::new_without_workers_with_options(
@@ -1719,38 +1733,8 @@ fn fresh_string_dump_case(periodic: bool, cap: usize, dry_run: bool) {
         });
         assert!(report.errors.is_empty(), "{:?}", report.errors);
     }
-    let expected = if dry_run {
-        0
-    } else if cap == 0 {
-        KEYS
-    } else {
-        cap.min(KEYS)
-    };
-    // THE PERIODIC PASS MOVES `expected` VALUES, AND A COMPLETING DUMP MOVES ITS OWN BUCKETS' VALUES
-    // TOO, before capturing them, so the image names a block for each. So the bound is the
-    // periodic count plus the keys routed into the buckets the dump captured, and nothing else.
-    let dumped_bucket_keys = if dry_run || cap == 0 {
-        0
-    } else {
-        let newest = engine
-            .list_bucket_dump_manifests(RECLAIM_DUMP_SHARD)
-            .into_iter()
-            .max_by_key(|manifest| (manifest.wal_sequence, manifest.created_unix_ms));
-        let buckets = newest
-            .map(|manifest| manifest.bucket_ids.into_iter().collect::<std::collections::BTreeSet<_>>())
-            .unwrap_or_default();
-        (0..KEYS)
-            .filter(|index| buckets.contains(
-                &engine.routing_bucket_for_key(RECLAIM_DUMP_SHARD, &format!("fresh-{index:04}")),
-            ))
-            .count()
-    };
     let resident = engine.wal_resident_block_count(RECLAIM_DUMP_SHARD);
-    let moved = KEYS - resident;
-    assert!(
-        moved >= expected && moved <= (expected + dumped_bucket_keys).min(KEYS),
-        "moved {moved}: the periodic pass moves {expected} and the dump's buckets hold {dumped_bucket_keys}"
-    );
+    assert_eq!(KEYS - resident, expected, "a dump must not move additional live values");
     assert_eq!(engine.registration_count_for_test(RECLAIM_DUMP_SHARD), resident);
     if dry_run {
         assert_eq!(engine.block_store.stats().bytes_written, before_bytes);
@@ -1845,6 +1829,8 @@ fn an_async_string_dump_reclaims_without_losing_restore() {
             command: Command::StringSet { key: format!("string-{:04}", KEYS / 2), value },
         }).status.ok);
     }
+    // A dump preserves active WAL addresses. Relocation is a separate pass.
+    assert_eq!(engine.materialize_oldest_resident_blocks(RECLAIM_DUMP_SHARD, 0), KEYS);
     let report = engine.run_storage_manager_cycle(StorageManagerCycleRequest {
         shard_id: RECLAIM_DUMP_SHARD,
         min_undumped_wal_records: 0,
@@ -1859,7 +1845,7 @@ fn an_async_string_dump_reclaims_without_losing_restore() {
         ..StorageManagerCycleRequest::default()
     });
     assert!(report.lifecycle_report.as_ref().and_then(|stage| stage.dump_manifest.as_ref()).is_some());
-    assert!(report.stages.iter().any(|stage| stage.wal_resident_blocks_materialised > 0));
+    assert!(report.stages.iter().all(|stage| stage.wal_resident_blocks_materialised == 0));
     assert!(
         report
             .wal_reclaim_report
@@ -2262,7 +2248,6 @@ fn a_durable_manifest_reopens_clean_without_losing_models_deletions_or_ttl() {
 }
 
 #[test]
-#[ignore = "rewritten against the bucket records and the recorded frontier but not confirmed by a run: the replay claims it asserts are derived by reading (a bucket's first claim is its earliest log record above the RECORDED frontier, which the dump caps below the oldest log-resident value, so a skipped prefix record still claims its bucket), and the ten-model read-back after the reopen depends on reopen paths that carry open findings (control-state reopen tests are ignored as known open). Run by hand with --ignored. Follow-up: confirm the claims and the read-back on a box, then pin it again"]
 fn a_durable_manifest_is_cleaned_before_its_real_wal_suffix_is_replayed() {
     durable_manifest_clean_prefix_case(true);
 }
