@@ -550,7 +550,7 @@ fn exercise_manifest_scan_across_publication(interpose_unqualified_manifest: boo
             let writer_progress = written_rx.recv_timeout(Duration::from_secs(5));
             let retained_suffix = writer_progress.as_ref().ok().map(|_| {
                 log.scan(1, 0, u64::MAX, u64::MAX).unwrap().into_iter()
-                    .last().unwrap().1
+                    .skip(round_before).map(|(_, bytes)| bytes).collect::<Vec<_>>()
             });
             resume_tx.send(()).unwrap();
             let step = scanner.join().unwrap();
@@ -599,14 +599,19 @@ fn exercise_manifest_scan_across_publication(interpose_unqualified_manifest: boo
             }
         }
         assert!(!engine.periodic_index_prefix_pending(1));
-        let tail = retained_suffix.unwrap();
-        assert!(log.scan(1, 0, u64::MAX, u64::MAX).unwrap().iter().any(|(_, raw)| *raw == tail));
+        // A string can be carried by the WAL with no item in the delta.
+        // Verify every concurrent frame in order, then read both values on reopen.
+        let suffix = retained_suffix.unwrap();
+        assert!(!suffix.is_empty());
+        let after = log.scan(1, 0, u64::MAX, u64::MAX).unwrap().into_iter()
+            .map(|(_, bytes)| bytes).collect::<Vec<_>>();
+        assert!(after.windows(suffix.len()).any(|window| window == suffix.as_slice()));
     }
     assert_eq!(checked_frames, count);
     // The sealed endpoints preserve the physical sequence span. Interior
     // deltas for the original versions must be gone, even across publications.
     let remaining = log.read_delta_records(1, 0).unwrap();
-    assert!(remaining.iter().any(|row| row.sequence > last_sequence && !row.items.is_empty()));
+    assert!(log.stats(1).last_sequence > last_sequence);
     assert!(remaining.iter().all(|row| row.sequence >= last_sequence
         || row.sequence == 1 || row.meta.is_some() || row.items.is_empty()));
     drop(log);
