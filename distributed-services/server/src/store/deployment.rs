@@ -32,12 +32,20 @@ fn label(link: &Value) -> String {
 }
 
 fn stored_nodes(db: &Connection) -> Result<Vec<Value>, Fail> {
-    let found = rows(db, "SELECT name, block, uses FROM infrastructure ORDER BY name", &[])?;
+    let found = rows(db, "SELECT name, block, uses, count, settings FROM infrastructure ORDER BY name", &[])?;
     Ok(found
         .into_iter()
         .map(|row| {
             let uses: Value = serde_json::from_str(text(&row["uses"])).unwrap_or_else(|_| json!([]));
-            json!({"name": row["name"], "block": row["block"], "uses": uses})
+            let mut node = json!({"name": row["name"], "block": row["block"], "uses": uses});
+            // Present only when they differ from one copy with default settings, as in the document.
+            if let Some(count) = row["count"].as_i64().filter(|count| *count > 1) {
+                node["count"] = json!(count);
+            }
+            if let Some(settings) = row["settings"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()) {
+                node["settings"] = settings;
+            }
+            node
         })
         .collect())
 }
@@ -198,7 +206,10 @@ fn write(db: &Connection, document: &Value) -> Result<(), Fail> {
             for node in nodes {
                 let [name, block] = ["name", "block"].map(|field| text(&node[field]));
                 let uses = node["uses"].to_string();
-                run(db, "INSERT INTO infrastructure VALUES(?,?,?)", &[&name, &block, &uses])?;
+                let count = node["count"].as_i64().unwrap_or(1);
+                let settings = node.get("settings").map(Value::to_string);
+                run(db, "INSERT INTO infrastructure(name, block, uses, count, settings) VALUES(?,?,?,?,?)",
+                    &[&name, &block, &uses, &count, &settings])?;
             }
             audit(db, "infrastructure.apply", json!({"blocks": nodes.len()}))?;
         }

@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Infrastructure blocks: the engine modules a graph is deployed on. Studio does not start
 //! them; it checks how they are wired and writes the files that do.
-use crate::manifest::{catalog, PLACEHOLDERS};
+use crate::manifest::{catalog, setting_text, PLACEHOLDERS};
 use crate::util::Fail;
 use serde_json::{json, Value};
 
 const MAX_NODES: usize = 32;
+const MAX_COUNT: u64 = 16;
+const NODE_FIELDS: &[&str] = &["name", "block", "uses", "count", "settings"];
 
 fn text(value: &Value) -> &str {
     value.as_str().unwrap_or_default()
@@ -17,6 +19,55 @@ fn list(value: &Value) -> impl Iterator<Item = &str> {
 
 fn manifest<'a>(catalog: &'a [Value], node: &Value) -> Option<&'a Value> {
     catalog.iter().find(|m| m["block"] == node["block"])
+}
+
+fn count(node: &Value) -> u64 {
+    node["count"].as_u64().unwrap_or(1)
+}
+
+/// What one copy of a node is called: the node's name, numbered when there is more than one.
+fn instance_name(node: &Value, copy: u64) -> String {
+    if count(node) == 1 { text(&node["name"]).to_string() } else { format!("{}-{copy}", text(&node["name"])) }
+}
+
+/// The node as stored: known fields only, and nothing that only repeats a default.
+fn clean_node(node: &Value, own: &Value, mut uses: Vec<&str>) -> Result<Value, Fail> {
+    let name = text(&node["name"]);
+    let fail = |why: String| Fail::invalid(format!("{name}: {why}"));
+    if let Some(unknown) = node.as_object().into_iter().flatten().map(|(key, _)| key)
+        .find(|key| !NODE_FIELDS.contains(&key.as_str())) {
+        return Err(fail(format!("unknown field {unknown}")));
+    }
+    uses.sort_unstable();
+    uses.dedup();
+    let mut clean = json!({"name": name, "block": node["block"], "uses": uses});
+    if !node["count"].is_null() {
+        let copies = node["count"].as_u64().filter(|n| (1..=MAX_COUNT).contains(n))
+            .ok_or_else(|| fail(format!("count is from 1 to {MAX_COUNT}")))?;
+        if copies > 1 {
+            if own["kind"] == "option" {
+                return Err(fail("an option has no copies of its own".into()));
+            }
+            clean["count"] = json!(copies);
+        }
+    }
+    if !node["settings"].is_null() {
+        let given = node["settings"].as_object().ok_or_else(|| fail("settings is an object".into()))?;
+        for (key, value) in given {
+            let declared = own["settings"].as_array().into_iter().flatten().find(|s| s["name"] == key.as_str())
+                .ok_or_else(|| fail(format!("{} has no setting {key}", text(&node["block"]))))?;
+            setting_text(declared, value).map_err(|why| fail(format!("{key} {why}")))?;
+        }
+        if !given.is_empty() {
+            clean["settings"] = node["settings"].clone();
+        }
+    }
+    Ok(clean)
+}
+
+/// Ready-made sets of blocks the canvas offers, one per use of the engine.
+pub fn use_cases() -> Value {
+    serde_json::from_str(include_str!("usecases.json")).expect("usecases.json is valid")
 }
 
 /// Check names and wiring, and return the nodes in name order with only their known fields.
@@ -36,18 +87,24 @@ pub fn normalize(nodes: &Value) -> Result<Vec<Value>, Fail> {
         if !plain {
             return Err(Fail::invalid("a block name is up to 32 lower-case letters, digits and dashes"));
         }
-        if manifest(catalog, node).is_none() {
-            return Err(Fail::invalid(format!("{name}: unknown block {}", text(&node["block"]))));
-        }
+        let own = manifest(catalog, node)
+            .ok_or_else(|| Fail::invalid(format!("{name}: unknown block {}", text(&node["block"]))))?;
         if clean.iter().any(|other| other["name"] == name) {
             return Err(Fail::invalid(format!("{name} is listed twice")));
         }
-        let mut uses: Vec<&str> = list(&node["uses"]).collect();
-        uses.sort_unstable();
-        uses.dedup();
-        clean.push(json!({"name": name, "block": node["block"], "uses": uses}));
+        clean.push(clean_node(node, own, list(&node["uses"]).collect())?);
     }
     clean.sort_by(|a, b| text(&a["name"]).cmp(text(&b["name"])));
+    let mut running: Vec<String> = clean.iter()
+        .flat_map(|node| (1..=count(node)).map(|copy| instance_name(node, copy)))
+        .collect();
+    if running.len() > MAX_NODES {
+        return Err(Fail::invalid(format!("at most {MAX_NODES} copies of blocks in all")));
+    }
+    running.sort();
+    if let Some(twice) = running.windows(2).find(|pair| pair[0] == pair[1]) {
+        return Err(Fail::invalid(format!("{} would name two processes", twice[0])));
+    }
     for node in &clean {
         let own = manifest(catalog, node).expect("checked above");
         let mut provided: Vec<&str> = Vec::new();
@@ -69,13 +126,13 @@ pub fn normalize(nodes: &Value) -> Result<Vec<Value>, Fail> {
         let own = manifest(catalog, node).expect("checked above");
         let name = text(&node["name"]);
         if let Some(least) = own["min_members"].as_u64() {
-            let members = clean.iter().filter(|n| list(&n["uses"]).any(|u| u == name)).count();
-            if (members as u64) < least {
+            let members: u64 = clean.iter().filter(|n| list(&n["uses"]).any(|u| u == name)).map(count).sum();
+            if members < least {
                 return Err(Fail::invalid(format!("{name} needs at least {least} data nodes using it")));
             }
         }
         if let Some(most) = own["max_instances"].as_u64() {
-            if clean.iter().filter(|n| n["block"] == node["block"]).count() as u64 > most {
+            if clean.iter().filter(|n| n["block"] == node["block"]).map(count).sum::<u64>() > most {
                 return Err(Fail::invalid(format!("at most {most} of {}", text(&node["block"]))));
             }
         }
@@ -100,7 +157,14 @@ pub fn differences(before: &[Value], after: &[Value], breaking: &str) -> Vec<Val
             Some(old) if old["block"] != new["block"] => {
                 changes.push(json!({"level": breaking, "text": format!("{name} becomes a different block")}));
             }
-            Some(_) => changes.push(json!({"level": "behavior_change", "text": format!("{name}: wiring changes")})),
+            Some(old) => {
+                for (key, what) in [("uses", "wiring changes"), ("count", "number of copies changes"),
+                                    ("settings", "settings change")] {
+                    if old[key] != new[key] {
+                        changes.push(json!({"level": "behavior_change", "text": format!("{name}: {what}")}));
+                    }
+                }
+            }
             None => changes.push(json!({"level": "compatible", "text": format!("{name}: new block")})),
         }
         if let Some(found) = manifest(catalog, new).filter(|m| m["runnable"] == false) {
@@ -144,13 +208,15 @@ fn processes<'a>(nodes: &'a [Value], catalog: &'a [Value], studio_port: u16) -> 
         if manifest["kind"] == "option" || manifest["runnable"] != true {
             continue;
         }
-        let index = found.iter().filter(|p| p.manifest["block"] == manifest["block"]).count();
-        let mut port = manifest["port"].as_u64().unwrap_or(0) + 100 * index as u64;
-        while taken.contains(&port) {
-            port += 1;
+        for copy in 1..=count(node) {
+            let index = found.iter().filter(|p| p.manifest["block"] == manifest["block"]).count();
+            let mut port = manifest["port"].as_u64().unwrap_or(0) + 100 * index as u64;
+            while taken.contains(&port) {
+                port += 1;
+            }
+            taken.push(port);
+            found.push(Process { node, manifest, name: instance_name(node, copy), port, index: index + 1 });
         }
-        taken.push(port);
-        found.push(Process { node, manifest, name: text(&node["name"]).to_string(), port, index: index + 1 });
     }
     found
 }
@@ -184,13 +250,36 @@ fn environment(process: &Process, nodes: &[Value], processes: &[Process], catalo
             .map(|(i, p)| format!("{}=127.0.0.1:{}", i + 1, p.port))
             .collect();
         // A provider with a port of its own gives its address; an option has none.
-        let source = processes.iter().find(|p| p.name == used).unwrap_or(process);
+        // With several copies, the first one is the address given.
+        let source = processes.iter().find(|p| p.node["name"] == used).unwrap_or(process);
         for (name, value) in provider["gives"].as_object().into_iter().flatten() {
             env.push(assignment(name, text(value), source_or_self(source, process, text(value)),
                                 member, &peers.join(",")));
         }
+        // An option has no process, so what its node changes lands on the blocks that use it.
+        if provider["kind"] == "option" {
+            env.extend(changed(node, provider));
+        }
     }
-    env
+    env.extend(changed(process.node, process.manifest));
+    // The last word on a variable wins, so a setting replaces what a manifest wrote.
+    let named = |line: &str| line.split('=').next().unwrap_or_default().to_string();
+    let mut last: Vec<String> = Vec::new();
+    for line in env {
+        last.retain(|earlier| named(earlier) != named(&line));
+        last.push(line);
+    }
+    last
+}
+
+/// The variables for the settings this node changes. Values were checked when the graph was taken.
+fn changed(node: &Value, manifest: &Value) -> Vec<String> {
+    manifest["settings"].as_array().into_iter().flatten()
+        .filter_map(|setting| {
+            let value = node["settings"].get(text(&setting["name"]))?;
+            Some(format!("{}={}", text(&setting["env"]), setting_text(setting, value).ok()?))
+        })
+        .collect()
 }
 
 /// {port}, {grpc_port} and {index} name the provider; {dir} names the block being started.
@@ -353,4 +442,18 @@ pub fn files(document: &Value, studio_port: u16) -> Value {
              GF_SERVER_HTTP_ADDR: 127.0.0.1\n    volumes:\n      - ./grafana/provisioning:/etc/grafana/provisioning:ro\n      \
              - ./grafana/dashboards:/var/lib/grafana/dashboards:ro\n",
     }})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_use_case_is_a_graph_that_would_be_accepted() {
+        for case in use_cases().as_array().unwrap() {
+            if !case["nodes"].is_null() {
+                normalize(&case["nodes"]).unwrap_or_else(|_| panic!("{} is refused", case["name"]));
+            }
+        }
+    }
 }

@@ -11,7 +11,8 @@ static CATALOG: OnceLock<Vec<Value>> = OnceLock::new();
 
 const FIELDS: &[&str] = &["block", "title", "kind", "provides", "requires", "accepts", "runnable", "note",
     "license", "binary", "image", "port", "container_port", "health", "metrics", "env", "gives",
-    "min_members", "max_instances", "protocol", "routes", "events", "tenancy", "guarantees"];
+    "min_members", "max_instances", "protocol", "routes", "events", "tenancy", "guarantees",
+    "schema", "settings"];
 /// Filled in when the launch script is written. {member} and {peers} only make sense in `gives`.
 pub const PLACEHOLDERS: &[&str] = &["{port}", "{grpc_port}", "{index}", "{member}", "{peers}", "{dir}", "{secret}"];
 
@@ -92,8 +93,7 @@ pub fn check(manifest: &Value) -> Result<(), String> {
         let Some(vars) = fields.get(key) else { continue };
         let vars = vars.as_object().ok_or(format!("{key} is an object"))?;
         for (name, value) in vars {
-            require(name.starts_with(|c: char| c.is_ascii_uppercase())
-                && name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'), name)?;
+            require(variable(name), name)?;
             let mut rest = value.as_str().ok_or(format!("{name} is a string"))?.to_string();
             for placeholder in PLACEHOLDERS {
                 rest = rest.replace(placeholder, "");
@@ -109,6 +109,8 @@ pub fn check(manifest: &Value) -> Result<(), String> {
         require(fields.get(key).is_none_or(|v| v.as_u64().is_some_and(|n| (1..=32).contains(&n))), key)?;
     }
     check_contract(fields)?;
+    require(fields.get("schema").is_none_or(|v| v.as_u64() == Some(1)), "schema")?;
+    check_settings(fields)?;
     if manifest["runnable"] == true && text("kind") != "option" {
         let port = |key: &str, highest: u64| manifest[key].as_u64().is_some_and(|p| (1024..=highest).contains(&p));
         // The gRPC port is this one plus 10000.
@@ -121,6 +123,51 @@ pub fn check(manifest: &Value) -> Result<(), String> {
             require(image.starts_with(|c: char| c.is_ascii_alphanumeric()) && only(image, "./_:-"), "image")?;
             require(port("container_port", 65_535), "container_port")?;
         }
+    }
+    Ok(())
+}
+
+fn variable(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_uppercase())
+        && name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// The text a setting's variable takes for this value, if the value fits the declaration.
+pub fn setting_text(setting: &Value, value: &Value) -> Result<String, String> {
+    match setting["type"].as_str() {
+        Some("integer") => {
+            let n = value.as_u64().ok_or("takes a whole number")?;
+            let low = setting["min"].as_u64().unwrap_or(0);
+            let high = setting["max"].as_u64().unwrap_or(u64::MAX);
+            if n < low || n > high {
+                return Err(format!("is from {low} to {high}"));
+            }
+            Ok(n.to_string())
+        }
+        Some("boolean") => value.as_bool().map(|b| b.to_string()).ok_or_else(|| "takes true or false".into()),
+        Some("string") => value.as_str().filter(|v| v.len() <= 200 && only(v, "_.:/=,+-")).map(str::to_string)
+            .ok_or_else(|| "takes letters, digits and _.:/=,+- only".into()),
+        _ => Err("has an unknown type".into()),
+    }
+}
+
+/// Settings are what a node on the graph may change. Each has a default, so none has to be written.
+fn check_settings(fields: &serde_json::Map<String, Value>) -> Result<(), String> {
+    let Some(found) = fields.get("settings") else { return Ok(()) };
+    let list = found.as_array().filter(|list| list.len() <= 32).ok_or("invalid settings")?;
+    let mut seen = Vec::new();
+    for item in list {
+        let ok = item.as_object().is_some_and(|item| {
+            item.keys().all(|k| ["name", "env", "type", "default", "min", "max", "about"].contains(&k.as_str()))
+                && item.get("about").is_none_or(|v| v.as_str().is_some_and(|v| v.len() <= 120))
+                && ["min", "max"].iter().all(|k| item.get(*k).is_none_or(Value::is_u64))
+        });
+        let name = item["name"].as_str().unwrap_or_default();
+        if !ok || !lower(name) || seen.contains(&name) || !item["env"].as_str().is_some_and(variable) {
+            return Err("invalid settings".into());
+        }
+        seen.push(name);
+        setting_text(item, &item["default"]).map_err(|why| format!("the default of {name} {why}"))?;
     }
     Ok(())
 }
@@ -201,6 +248,17 @@ mod tests {
             bad[key] = value.clone();
             assert!(check(&bad).is_err(), "{key} {value} was accepted");
         }
+    }
+
+    #[test]
+    fn a_setting_must_fit_its_declaration() {
+        let number = json!({"name": "wait-ms", "env": "WAIT_MS", "type": "integer", "default": 5, "min": 1, "max": 9});
+        assert_eq!(setting_text(&number, &json!(9)).unwrap(), "9");
+        assert!(setting_text(&number, &json!(10)).is_err());
+        assert!(setting_text(&number, &json!("9")).is_err());
+        let word = json!({"name": "upstream", "env": "UPSTREAM", "type": "string", "default": "127.0.0.1:1"});
+        assert!(setting_text(&word, &json!("a;id")).is_err());
+        assert!(setting_text(&word, &json!("$HOME")).is_err());
     }
 
     #[test]
