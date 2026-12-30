@@ -225,7 +225,7 @@ impl RaftCluster {
         // its own term. A leader freshly elected (or one that has just superseded a partitioned
         // predecessor) has not established its commit point until it commits in-term, so serving
         // now risks returning stale linearizable state.
-        if inner.has_unresolved_prior_term(node_id)
+        if inner.read_term_unconfirmed(node_id)
             || (inner.leader_ready_barrier
                 && node_id == inner.leader_id
                 && !inner.leader_has_committed_current_term())
@@ -789,7 +789,7 @@ fn readable_replica(inner: &RaftClusterInner, node_id: RaftNodeId) -> Result<&Ra
     // Direct point and batch paths can bypass read_index. An isolated
     // restored replica must not use its own persisted frontier as proof.
     if inner.local_node_id.is_some()
-        && (leader.role != RaftRole::Leader || inner.has_unresolved_prior_term(node_id))
+        && (leader.role != RaftRole::Leader || inner.read_term_unconfirmed(node_id))
     {
         return Err(RaftError::LeaderUnavailable);
     }
@@ -829,13 +829,21 @@ impl RaftClusterInner {
     // An acknowledged entry may have reached a quorum before the next
     // heartbeat carried the updated commit index. A new election alone
     // cannot establish that the shorter committed prefix is current.
-    fn has_unresolved_prior_term(&self, node_id: RaftNodeId) -> bool {
+    fn read_term_unconfirmed(&self, node_id: RaftNodeId) -> bool {
         if self.local_node_id != Some(node_id) {
             return false;
         }
         let Some(node) = self.nodes.get(&node_id) else {
             return false;
         };
+        // A failed campaign or a delayed vote reply can advance the local
+        // term without identifying its leader. The old leader's shadow
+        // still looks live until a new AppendEntries establishes contact.
+        if self.nodes.get(&self.leader_id).is_none_or(|leader| {
+            leader.role != RaftRole::Leader || leader.current_term != node.current_term
+        }) {
+            return true;
+        }
         if node.log.last().is_none_or(|last| last.index <= node.commit_index) {
             return false;
         }
