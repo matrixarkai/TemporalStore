@@ -13,7 +13,7 @@ def assert_ranking(reply, i):
     assert reply["status"]["ok"], reply
     rank = reply["response"]["ranked"]
     assert rank["samples"] == 2 and len(rank["rows"]) == 2 and not rank["refused"], rank
-    for row, member, clicks in zip(rank["rows"], [5001+i, 1+i], [2, 3*(i+2)]):
+    for row, member, clicks in zip(rank["rows"], [5001+i, 1+i], [2, 3*((i+1) % 39 + 1)]):
         assert row["member"] == {"u64": member}, rank
         assert row["lanes"] == [200, clicks] and row["score"] == 200 // clicks, rank
         assert row["last_ms"] == 101, rank
