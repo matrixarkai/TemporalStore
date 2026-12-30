@@ -1335,20 +1335,21 @@ pub enum KeyState {
 #[derive(Debug, Clone)]
 pub(crate) enum DumpKeyState {
     KeyOnly(String),
+    SharedKeyOnly(std::sync::Arc<str>),
     Full(KeyState),
 }
 
 impl serde::Serialize for DumpKeyState {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
-        match self {
-            Self::Full(state) => state.serialize(serializer),
-            Self::KeyOnly(key) => {
-                let mut map = serializer.serialize_map(Some(1))?;
-                map.serialize_entry("key", key)?;
-                map.end()
-            }
-        }
+        let key: &str = match self {
+            Self::Full(state) => return state.serialize(serializer),
+            Self::KeyOnly(key) => key,
+            Self::SharedKeyOnly(key) => key,
+        };
+        let mut map = serializer.serialize_map(Some(1))?;
+        map.serialize_entry("key", key)?;
+        map.end()
     }
 }
 

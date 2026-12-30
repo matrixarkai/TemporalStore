@@ -711,37 +711,42 @@ pub(super) fn build_bucket_dump(
     _start: u32,
     _end: u32,
 ) -> crate::index_log::CapturedBucketDump {
-    crate::index_log::BucketDump {
-        routing_bucket,
-        dumped_wal_sequence,
-        // The record owns this captured filing, not a later key-to-range projection.
-        items: super::collect_bucket_dump_index_items(state, routing_bucket, keys),
-        key_states: {
-            // AND EVERY ELEMENT ROW OF EACH CONTAINER KEY. The fold restores a
-            // hash's fields and a set's, sorted set's or list's members from the
-            // carried rows (`fold_carried_container_elements`); the blocks alone
-            // do not rebuild them. A base image carried these rows, and a dump
-            // writes no base, so without them a reload after the log is trimmed
-            // finds the container empty.
-            let mut key_states = super::capture_key_states_with(
-                state, keys, |key| Some(crate::index_log::DumpKeyState::KeyOnly(key.to_owned())),
-                crate::index_log::DumpKeyState::Full,
+    // The record owns this captured filing, not a later key-to-range projection.
+    let items = super::collect_bucket_dump_index_items(state, routing_bucket, keys);
+    let key_states = {
+        // AND EVERY ELEMENT ROW OF EACH CONTAINER KEY. The fold restores a
+        // hash's fields and a set's, sorted set's or list's members from the
+        // carried rows (`fold_carried_container_elements`); the blocks alone
+        // do not rebuild them. A base image carried these rows, and a dump
+        // writes no base, so without them a reload after the log is trimmed
+        // finds the container empty.
+        let mut key_states = super::capture_key_states_with(
+            state, keys, |key| {
+                let captured = match items.as_slice() {
+                    [item] if item.object_key.as_ref() == key => {
+                        crate::index_log::DumpKeyState::SharedKeyOnly(Arc::clone(&item.object_key))
+                    }
+                    _ => crate::index_log::DumpKeyState::KeyOnly(key.to_owned()),
+                };
+                Some(captured)
+            },
+            crate::index_log::DumpKeyState::Full,
+        );
+        #[cfg(test)]
+        let carry = !DROP_CARRIED_CONTAINER_ELEMENTS.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let carry = true;
+        if carry {
+            let elements = super::every_container_element_of(state, keys);
+            key_states.extend(
+                super::capture_container_element_states(state, &elements)
+                    .into_iter()
+                    .map(|value| crate::index_log::DumpKeyState::Full(value.into())),
             );
-            #[cfg(test)]
-            let carry = !DROP_CARRIED_CONTAINER_ELEMENTS.with(std::cell::Cell::get);
-            #[cfg(not(test))]
-            let carry = true;
-            if carry {
-                let elements = super::every_container_element_of(state, keys);
-                key_states.extend(
-                    super::capture_container_element_states(state, &elements)
-                        .into_iter()
-                        .map(|value| crate::index_log::DumpKeyState::Full(value.into())),
-                );
-            }
-            key_states
-        },
-    }
+        }
+        key_states
+    };
+    crate::index_log::BucketDump { routing_bucket, dumped_wal_sequence, items, key_states }
 }
 
 /// Most fallback retirements a dump applies under one write hold of the shard.
