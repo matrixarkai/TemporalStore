@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 use bytes::Bytes;
-use http::{Request, Version};
+use http::{Request, Uri, Version};
 mod decoder;
 mod routing;
 use decoder::Decoder;
@@ -32,7 +32,7 @@ use std::{
 struct Reader {
     runtime: tokio::runtime::Runtime,
     client: h2::client::SendRequest<Bytes>,
-    uri: String,
+    uri: Uri,
 }
 
 #[no_mangle]
@@ -51,7 +51,7 @@ unsafe extern "C" fn native_read_open(
         authority.port_u16()?;
         let uri = format!(
             "http://{authority}/temporalstore.v1.TemporalStoreService/BatchReadStringChunks"
-        );
+        ).parse().ok()?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -152,7 +152,7 @@ unsafe extern "C" fn native_read_grouped(
         framed.extend_from_slice(source);
         let outcome = reader.runtime.block_on(async {
             tokio::time::timeout(Duration::from_millis(timeout_ms), async {
-                let request = Request::post(&reader.uri)
+                let request = Request::post(reader.uri.clone())
                     .version(Version::HTTP_2)
                     .header("content-type", "application/grpc")
                     .header("te", "trailers")
