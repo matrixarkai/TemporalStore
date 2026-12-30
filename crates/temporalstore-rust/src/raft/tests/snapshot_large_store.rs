@@ -145,6 +145,13 @@ struct Row {
 }
 
 impl Row {
+    // The byte counter includes a fixed header per slab. The exact
+    // proportionality check below compares only the record bytes.
+    fn record_bytes(&self) -> u64 {
+        self.counts.slab_read_bytes.checked_sub(stored_bytes(0, self.image_slabs))
+            .expect("a complete snapshot includes every carried slab header")
+    }
+
     fn per_record_of_store(self, quantity: u64) -> f64 {
         quantity as f64 / self.store_records.max(1) as f64
     }
@@ -412,8 +419,8 @@ fn a_snapshot_reads_the_whole_store_however_little_log_it_discards() {
         "  slab bytes per record of WORK = {whole_small_per_work:.3} -> {whole_large_per_work:.3}"
     );
     assert_eq!(
-        whole_small.counts.slab_read_bytes * whole_large.work_entries,
-        whole_large.counts.slab_read_bytes * whole_small.work_entries,
+        whole_small.record_bytes() * whole_large.work_entries,
+        whole_large.record_bytes() * whole_small.work_entries,
         "CONTROL ARM WHOLE is not flat per record of WORK: {whole_small_per_work} at store={} \
          against {whole_large_per_work} at store={}. In this regime the log discarded and the \
          store read are the same records, so this ratio is an identity; if it moves, the \
@@ -458,8 +465,8 @@ fn a_snapshot_reads_the_whole_store_however_little_log_it_discards() {
     // Per record of STORE, the subject is FLAT -- which is precisely why this cost is invisible
     // to a per-record-of-store denominator, and why it took a large store to make the point.
     assert_eq!(
-        inc_small.counts.slab_read_bytes * inc_large.store_records,
-        inc_large.counts.slab_read_bytes * inc_small.store_records,
+        inc_small.record_bytes() * inc_large.store_records,
+        inc_large.record_bytes() * inc_small.store_records,
         "per record of STORE the INCREMENT arm must be flat -- {inc_small_per_store} against \
          {inc_large_per_store}. That flatness is the finding's camouflage, not its refutation"
     );
@@ -484,8 +491,8 @@ fn a_snapshot_reads_the_whole_store_however_little_log_it_discards() {
         inc_large.store_records,
     );
     assert_eq!(
-        inc_small.counts.slab_read_bytes * inc_large.store_records,
-        inc_large.counts.slab_read_bytes * inc_small.store_records,
+        inc_small.record_bytes() * inc_large.store_records,
+        inc_large.record_bytes() * inc_small.store_records,
         "for one entry of work in both arms, slab bytes read must grow by exactly the STORE \
          ratio: {} at store={} against {} at store={}",
         inc_small.counts.slab_read_bytes,

@@ -643,7 +643,7 @@ fn the_slab_read_is_what_a_snapshot_is() {
             stored_bytes(store_records as u64, slabs as u64),
             "the read must be {SLAB_BYTES_PER_RECORD} slab bytes per record of store plus each slab header"
         );
-        rows.push((store_records as u64, read, encoded, installed, copied, total));
+        rows.push((store_records as u64, read, encoded, installed, copied, total, slabs as u64));
     }
 
     // Every term scales with the store, which is the finding: there is no second term bounded by
@@ -669,9 +669,9 @@ fn the_slab_read_is_what_a_snapshot_is() {
         );
     }
     assert_eq!(
-        small.1 * large.0,
-        large.1 * small.0,
-        "the slab read is not exactly proportional to the store: {} at {} against {} at {}",
+        (small.1 - stored_bytes(0, small.6)) * large.0,
+        (large.1 - stored_bytes(0, large.6)) * small.0,
+        "the slab payload is not exactly proportional to the store: {} at {} against {} at {}",
         small.1,
         small.0,
         large.1,
