@@ -6,7 +6,7 @@ license.workspace = true
 description = "HTTP gateway for TemporalStore-backed Feast feature servers"
 
 [dependencies]
-axum = { version = "0.7.9", default-features = false, features = ["http1", "tokio"] }
+axum = { version = "0.7.9", default-features = false, features = ["http1", "http2", "tokio"] }
 hyper = { version = "1", features = ["http1"] }
-hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
