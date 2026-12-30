@@ -26,8 +26,51 @@ use temporalstore_rust::{
 };
 
 #[derive(Debug, Clone)]
+struct AggregateCase {
+    outcomes: [i64; 13],
+    width: u64,
+    timestamps: [u64; 4],
+    starts: [u64; 4],
+    ends: [u64; 4],
+    present: u8,
+}
+
+impl AggregateCase {
+    fn parse(line: &str) -> Self {
+        let mut cells = line.split_whitespace();
+        let outcomes = std::array::from_fn(|_| cells.next().unwrap().parse::<i64>().unwrap());
+        assert!((0..4).contains(&outcomes[0]));
+        let Some(width) = cells.next() else {
+            // The original C++ corpus used one fixed geometry.
+            return Self {
+                outcomes,
+                width: 100,
+                timestamps: [200, 100, 199, 300],
+                starts: [150; 4],
+                ends: [200, 300, 400, 301],
+                present: 15,
+            };
+        };
+        let width = width.parse::<u64>().unwrap();
+        assert!(width > 0);
+        let mut times = || std::array::from_fn::<_, 4, _>(|_| {
+            cells.next().unwrap().parse::<u64>().unwrap()
+        });
+        let timestamps = times();
+        let starts = times();
+        let ends = times();
+        let present = cells.next().unwrap().parse::<u8>().unwrap();
+        assert!(present < 16 && cells.next().is_none());
+        for i in 0..4 {
+            assert!(starts[i] < ends[i] && !timestamps[..i].contains(&timestamps[i]));
+        }
+        Self { outcomes, width, timestamps, starts, ends, present }
+    }
+}
+
+#[derive(Debug, Clone)]
 struct HarnessOptions {
-    oracle: Option<Arc<Vec<[i64; 13]>>>,
+    oracle: Option<Arc<Vec<AggregateCase>>>,
     shards: u64,
     threads_per_shard: usize,
     ops_per_thread: usize,
@@ -117,16 +160,10 @@ fn main() {
     let mut options = parse_options();
     if let Some(file) = std::env::var_os("TS_AGG_ORACLE") {
         assert_eq!(options.ops_per_thread % 4, 0);
-        let rows: Vec<[i64; 13]> = fs::read_to_string(file)
+        let rows: Vec<AggregateCase> = fs::read_to_string(file)
             .unwrap()
             .lines()
-            .map(|line| {
-                line.split_whitespace()
-                    .map(|v| v.parse::<i64>().unwrap())
-                    .collect::<Vec<_>>()
-                    .try_into()
-                    .unwrap()
-            })
+            .map(AggregateCase::parse)
             .collect();
         assert_eq!(rows.len(), 4096);
         options.oracle = Some(Arc::new(rows));
@@ -382,7 +419,8 @@ fn run_worker(
         let (command, expected) = if let Some(rows) = &options.oracle {
             let lane = shard * options.threads_per_shard + thread_idx;
             let index = (lane * (options.ops_per_thread / 4) + op / 4) % rows.len();
-            let case = rows[index];
+            let fixture = &rows[index];
+            let case = &fixture.outcomes;
             let step = op % 4;
             let key = format!("agg-{}", id / 4);
             let metric = "events".to_owned();
@@ -392,7 +430,7 @@ fn run_worker(
                 .into_iter()
                 .nth(case[0] as usize)
                 .unwrap();
-            let timestamp_ms = [200, 100, 199, 300][step];
+            let timestamp_ms = fixture.timestamps[step];
             match phase {
                 Phase::Write => (
                     Command::TemporalAggregateIncr {
@@ -400,24 +438,24 @@ fn run_worker(
                         metric,
                         dimensions,
                         timestamp_ms,
-                        bucket_width_ms: 100,
+                        bucket_width_ms: fixture.width,
                         value: case[1 + 2 * step],
                         op: kind,
                         ttl_ms: None,
                     },
-                    Some((case[2 + 2 * step], timestamp_ms / 100 * 100)),
+                    Some((case[2 + 2 * step], timestamp_ms / fixture.width * fixture.width, true)),
                 ),
                 Phase::Read => (
                     Command::TemporalAggregateQuery {
                         key,
                         metric,
                         dimensions,
-                        bucket_width_ms: 100,
-                        start_ms: 150,
-                        end_ms: [200, 300, 400, 301][step],
+                        bucket_width_ms: fixture.width,
+                        start_ms: fixture.starts[step],
+                        end_ms: fixture.ends[step],
                         op: kind,
                     },
-                    Some((case[9 + step], 0)),
+                    Some((case[9 + step], 0, fixture.present & (1 << step) != 0)),
                 ),
             }
         } else {
@@ -474,8 +512,8 @@ fn run_worker(
         rpc_times.push(sent.elapsed());
         match result {
             Ok(response) if response.status.ok => {
-                let valid = if let Some((v, ts)) = expected {
-                    matches!(&response.response, CommandResponse::TemporalAggregate{value,bucket_start_ms,has_value:true,truncated:false} if *value==v && *bucket_start_ms==ts)
+                let valid = if let Some((v, ts, present)) = expected {
+                    matches!(&response.response, CommandResponse::TemporalAggregate{value,bucket_start_ms,has_value,truncated:false} if *has_value==present && *value==v && *bucket_start_ms==ts)
                 } else {
                     match phase {
                         Phase::Write => matches!(
@@ -840,3 +878,45 @@ use temporalstore_rust::types::{
     WindowReduceWindow,
 };
 use temporalstore_rust::engine::window_raft_fixture;
+
+#[cfg(test)]
+mod aggregate_cases {
+    use super::AggregateCase;
+
+    const LEGACY: &str = "1 5 5 0 0 3 3 9 9 3 8 17 17";
+
+    #[test]
+    fn old_fixtures_keep_their_fixed_buckets() {
+        let case = AggregateCase::parse(LEGACY);
+        assert_eq!(case.width, 100);
+        assert_eq!(case.timestamps, [200, 100, 199, 300]);
+        assert_eq!(case.starts, [150; 4]);
+        assert_eq!(case.ends, [200, 300, 400, 301]);
+        assert_eq!(case.present, 15);
+    }
+
+    #[test]
+    fn empty_window_is_distinct_from_a_zero_result() {
+        let case = AggregateCase::parse(
+            "1 5 5 0 0 0 0 9 9 0 5 14 0 2 2 0 1 4 1 1 2 6 2 4 5 8 7",
+        );
+        assert_eq!(case.outcomes[9], case.outcomes[12]);
+        assert_ne!(case.present & 1, 0);
+        assert_eq!(case.present & 8, 0);
+    }
+
+    #[test]
+    fn malformed_geometry_is_rejected_before_starting_voters() {
+        for suffix in [
+            "0 2 0 1 4 1 1 2 6 2 4 5 8 7",
+            "2 2 0 1 4 1 1 2 6 2 4 5 6 7",
+            "2 2 0 1 4 1 1 2 6 2 4 5 8 16",
+            "2 2 0 1 1 1 1 2 6 2 4 5 8 7",
+            "2 2 0 1 4 1 1 2 6 2 4 5 8",
+        ] {
+            assert!(std::panic::catch_unwind(|| {
+                AggregateCase::parse(&format!("{LEGACY} {suffix}"))
+            }).is_err());
+        }
+    }
+}
