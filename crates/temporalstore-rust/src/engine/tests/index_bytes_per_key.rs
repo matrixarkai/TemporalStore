@@ -774,7 +774,7 @@ fn what_a_live_key_costs_in_the_index_at_two_corpus_sizes() {
             let bucket_map_bytes = deep_heap_bytes(&shard.bucket_index.bucket_map);
             let lookup_bytes = deep_heap_bytes(&shard.bucket_index.object_block_lookup);
             let expiry_bytes =
-                deep_heap_bytes(shard.expires_at_ms()) + deep_heap_bytes(&shard.expiry_by_bucket.entries);
+                deep_heap_bytes(shard.expires_at_ms()) + deep_heap_bytes(&shard.expiry_by_bucket);
             let core_rest_bytes = deep_heap_bytes(&shard.bucket_index)
                 .saturating_sub(bucket_map_bytes)
                 .saturating_sub(lookup_bytes);
@@ -1327,7 +1327,7 @@ fn what_a_live_key_costs_on_the_shipped_routing_range() {
             let dirty_bytes = deep_heap_bytes(&shard.dirty_objects);
             let recency_bytes = deep_heap_bytes(&shard.bucket_recency);
             let expiry_bytes = deep_heap_bytes(shard.expires_at_ms())
-                + deep_heap_bytes(&shard.expiry_by_bucket.entries);
+                + deep_heap_bytes(&shard.expiry_by_bucket);
             let whole_bytes = deep_heap_bytes(shard);
             let (arc_bytes, arc_count) = arc_payload_bytes(&shard.bucket_index);
             let (dirty_arc_bytes, dirty_arc_count, _shared) = dirty_arc_payload_bytes(shard);
@@ -2351,7 +2351,7 @@ fn census_bytes(shard: &crate::engine::state::ShardState) -> Vec<(&'static str, 
         ("dirty_objects", deep_heap_bytes(&shard.dirty_objects)),
         ("bucket_recency", deep_heap_bytes(&shard.bucket_recency)),
         ("expires_at_ms", deep_heap_bytes(shard.expires_at_ms())),
-        ("expiry_by_bucket", deep_heap_bytes(&shard.expiry_by_bucket.entries)),
+        ("expiry_by_bucket", deep_heap_bytes(&shard.expiry_by_bucket)),
         ("wal_resident_blocks", deep_heap_bytes(&shard.wal_resident_blocks)),
         ("bucket-index Arc<str> payloads", arc_bytes),
         ("dirty-index Arc<str> payloads", dirty_arc_bytes),
@@ -3147,7 +3147,7 @@ fn what_the_deadline_merge_would_trade() {
         );
 
         let keyed_b = deep_heap_bytes(shard.expires_at_ms());
-        let ordered_b = deep_heap_bytes(&shard.expiry_by_bucket.entries);
+        let ordered_b = deep_heap_bytes(&shard.expiry_by_bucket);
         let keys = shard.strings().len();
 
         let recoverable_per_deadline = keyed_b as f64 / DEADLINES as f64;

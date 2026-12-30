@@ -406,6 +406,65 @@ mod tests {
     }
 
     #[test]
+    fn matrixobject_slab_index_rejects_remount_at_capture_and_after_publish() {
+        use crate::served_storage as storage;
+        use storage::{serve_root_from_object_store_batched, stop_serving_root};
+        struct Reset(std::path::PathBuf);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                catalog_publication::PUBLICATION_HOOK.with(|h| { h.borrow_mut().take(); });
+                stop_serving_root(&self.0);
+            }
+        }
+        for phase in ["captured", "after_physical_index"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let backend = storage::tests::matrixobject();
+            serve_root_from_object_store_batched(root, backend.clone(), "slab-index/").unwrap();
+            let _reset = Reset(root.to_owned());
+            let store = BlockStore::new(root);
+            store.install_slab(3, b"safe").unwrap();
+            let last = || {
+                let log = LocalIndexLogStore::new(root.join("indexlogs"));
+                let shards = log.logged_shards().unwrap();
+                assert_eq!(shards.len(), 1);
+                log.stats(*shards.first().unwrap()).last_sequence
+            };
+            let before = last();
+            assert!(before > 0);
+            let same = root.to_owned();
+            let target = backend.clone();
+            catalog_publication::PUBLICATION_HOOK.with(|h| {
+                *h.borrow_mut() = Some((phase, Box::new(move || {
+                    serve_root_from_object_store_batched(&same, target, "slab-index/").unwrap();
+                })));
+            });
+            assert!(store.catalog().persist_slab_manifest_counted().is_err(), "{phase}");
+            assert!(catalog_publication::PUBLICATION_HOOK.with(|h| h.borrow().is_none()));
+            let after = last();
+            if phase == "captured" {
+                assert_eq!(after, before);
+            } else {
+                assert!(after > before);
+            }
+            assert!(store.catalog().persist_slab_manifest_counted().is_err());
+            assert_eq!(last(), after);
+            drop(store);
+            let next = BlockStore::new(root);
+            assert_eq!(next.read_slab(3).unwrap(), b"safe");
+            next.install_slab(4, b"next").unwrap();
+            drop(next);
+            stop_serving_root(root);
+            let fresh = tempfile::tempdir().unwrap();
+            serve_root_from_object_store_batched(fresh.path(), backend, "slab-index/").unwrap();
+            let _fresh = Reset(fresh.path().to_owned());
+            let reopened = BlockStore::new(fresh.path());
+            assert_eq!(reopened.read_slab(3).unwrap(), b"safe");
+            assert_eq!(reopened.read_slab(4).unwrap(), b"next");
+        }
+    }
+
+    #[test]
     fn torn_index_tail_and_committed_damage() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();

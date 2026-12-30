@@ -1138,3 +1138,496 @@ fn explicit_sweep_zero_expiry_limits_keep_their_unbounded_meaning() {
     assert_eq!(report.hot_buckets_scanned, 1);
     assert_eq!(report.cold_buckets_scanned, 1);
 }
+
+#[test]
+fn explicit_expiry_skips_dense_future_runs_and_keeps_later_due_keys() {
+    use crate::engine::state::{ExpiryByBucket, EXPIRY_SWEEP_READS};
+    use std::sync::Arc;
+    for count in [7u64, 8, 9, 4096, 65_536] {
+        let mut ledger = ExpiryByBucket::default();
+        for bucket in [0, u32::MAX - 1, u32::MAX] {
+            for ttl in 10..10 + count {
+                ledger.insert(bucket, ttl, Arc::from("future"));
+            }
+        }
+        ledger.insert(0, 9, Arc::from("first"));
+        ledger.insert(1, 0, Arc::from(""));
+        ledger.insert(1, 9, Arc::from("same"));
+        ledger.insert(u32::MAX, 8, Arc::from("last"));
+        EXPIRY_SWEEP_READS.with(|reads| reads.set(0));
+        let rows: Vec<_> = ledger.due_across_buckets(9)
+            .map(|(ttl, key)| (ttl, key.as_ref())).collect();
+        assert_eq!(rows, [(9, "first"), (0, ""), (9, "same"), (8, "last")]);
+        assert_eq!(EXPIRY_SWEEP_READS.with(|reads| reads.get()), 4 + 3 * count.min(8) as usize);
+        assert_eq!(ledger.due_across_buckets(u64::MAX).count(), ledger.len());
+        assert_eq!(ledger.due_across_buckets(0).count(), 1);
+    }
+}
+
+#[test]
+fn full_expiry_selection_stops_before_future_rows_and_retains_key_storage() {
+    use crate::engine::state::EXPIRY_SWEEP_READS;
+    use std::sync::Arc;
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    engine.shards.with_state_mut(1, |shard| {
+        let shard = shard.unwrap();
+        let ledger = &mut shard.expiry_by_bucket;
+        let accepted: Arc<str> = Arc::from("long-key".repeat(1024));
+        ledger.insert(0, 1, Arc::from("rejected"));
+        ledger.insert(0, 2, accepted.clone());
+        for bucket in 1..=4096 {
+            ledger.insert(bucket, 100, Arc::from("future"));
+        }
+        ledger.insert(u32::MAX, 3, Arc::from("last"));
+        EXPIRY_SWEEP_READS.with(|reads| reads.set(0));
+        let rows = crate::engine::due_window(shard, 3, 1, 1, |key| key != "rejected");
+        assert_eq!(rows.len(), 1);
+        assert!(Arc::ptr_eq(&rows[0].0, &accepted));
+        assert_eq!(EXPIRY_SWEEP_READS.with(|reads| reads.get()), 2);
+        EXPIRY_SWEEP_READS.with(|reads| reads.set(0));
+        let all = crate::engine::due_window(shard, 3, 0, 1, |_| true);
+        assert_eq!(all.len(), 3);
+        assert_eq!(&*all[2].0, "last");
+        assert_eq!(EXPIRY_SWEEP_READS.with(|reads| reads.get()), 4099);
+        shard.expiry_by_bucket.clear();
+    });
+    assert!(engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::StringSet { key: "resident".into(), value: vec![1] },
+    }).status.ok);
+    engine.shards.with_state_mut(1, |shard| {
+        let shard = shard.unwrap();
+        crate::engine::set_expiry(shard, "resident".into(), 1);
+        let (_, _, key) = shard.expiry_by_bucket.iter().next().unwrap();
+        let (rows, _, _, _) = crate::engine::recovery_sweep_compact::in_memory_expiry_scan_capped(
+            shard, 1, 1, None, 1,
+        );
+        assert_eq!(rows.len(), 1);
+        assert!(Arc::ptr_eq(key, &rows[0].0));
+    });
+}
+
+#[test]
+fn cold_expiry_skips_future_suffix_and_checks_untimed_owners() {
+    use crate::engine::state::ExpiryByBucket;
+    use std::sync::Arc;
+    let mut view = ExpiryByBucket::default();
+    for ttl in 5..100_005 {
+        view.insert(u32::MAX, ttl, Arc::from(format!("key-{ttl}")));
+    }
+    use crate::engine::state::EXPIRY_RANGE_READS;
+    EXPIRY_RANGE_READS.with(|count| count.set(0));
+    assert_eq!(view.covered_deadline(u32::MAX, 100_000, 4), 0);
+    assert_eq!(view.covered_deadline(u32::MAX, 100_000, 5), 5);
+    assert_eq!(view.covered_deadline(u32::MAX, 100_001, 5), 0);
+    assert_eq!(EXPIRY_RANGE_READS.with(|count| count.get()), 2);
+    assert_eq!(view.due(u32::MAX, 5).count(), 1);
+    let rebuilt = ExpiryByBucket::rebuilt(view.range, view.entries.clone());
+    assert_eq!(view, rebuilt);
+    EXPIRY_RANGE_READS.with(|count| count.set(0));
+    for owners in 100_001..101_025 {
+        assert_eq!(rebuilt.covered_deadline(u32::MAX, owners, u64::MAX), 0);
+    }
+    assert_eq!(EXPIRY_RANGE_READS.with(|count| count.get()), 0);
+    view.insert(0, 0, Arc::from("never"));
+    view.insert(0, 1, Arc::from(""));
+    assert_eq!(view.covered_deadline(0, 2, 1), 0);
+    assert_eq!(view.due(0, 1).count(), 1);
+    assert_eq!(view.due(0, 0).count(), 0);
+    assert!(view.remove(0, 0, Arc::from("never")));
+    assert!(!view.remove(0, 0, Arc::from("never")));
+    assert_eq!(view.covered_deadline(0, 1, 1), 1);
+    view.insert(0, 1, Arc::from(""));
+    assert_eq!(view.covered_deadline(0, 2, 1), 0);
+    view.insert(0, u64::MAX, Arc::from("later"));
+    assert_eq!(view.covered_deadline(0, 2, 1), 1);
+    assert_eq!(view.due(0, u64::MAX).count(), 2);
+    view.clear();
+    assert_eq!(view, ExpiryByBucket::default());
+}
+
+#[test]
+fn matrixobject_cold_expiry_retries_an_unavailable_bucket_without_logging_a_delete() {
+    use crate::served_roots::{serve_shared_roots, stop_shared_roots, SharedRoots};
+    struct Mounted(SharedRoots);
+    impl Drop for Mounted {
+        fn drop(&mut self) { stop_shared_roots(&self.0); }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let roots = SharedRoots::under(&dir.path().join("indexes"), &dir.path().join("blocks"));
+    serve_shared_roots(&roots, crate::served_storage::tests::matrixobject(), "cold/").unwrap();
+    let _mount = Mounted(roots);
+    let engine = mixed_budget_fixture(dir.path());
+    let (_, key) = budget_keys(&engine);
+    let bucket = engine.routing_bucket_for_key(1, &key);
+    // Withhold the release marker so reload refuses this cold bucket.
+    engine.shards.with_state_mut(1, |state| {
+        assert!(state.unwrap().bucket_index.released_buckets.remove(&bucket));
+    });
+    let sweep = || engine.sweep_expired_records_for_maintenance(ShardExpirySweepRequest {
+        shard_id: 1, max_hot_buckets_per_round: 0, max_cold_buckets_per_round: 2,
+        load_cold_buckets: true,
+    }).unwrap();
+    let wal = engine.write_ahead_log_store();
+    let before = wal.stats_without_rescan(1).last_sequence;
+    let skipped = sweep();
+    assert_eq!(skipped.cold_buckets_scanned, 2);
+    assert_eq!((skipped.loaded_for_expire, skipped.expired_records_removed), (0, 0));
+    assert_eq!(wal.stats_without_rescan(1).last_sequence, before);
+    engine.shards.with_state_mut(1, |state| {
+        let shard = state.unwrap();
+        assert!(shard.expires_at_ms().contains_key(key.as_str()));
+        assert!(shard.bucket_index.released_buckets.insert(bucket));
+    });
+    assert_eq!(sweep().cold_buckets_scanned, 0);
+    let retried = sweep();
+    assert_eq!((retried.loaded_for_expire, retried.expired_records_removed), (1, 1));
+    wal.flush(1).unwrap();
+    assert!(wal.stats_without_rescan(1).last_sequence > before);
+}
+
+#[test]
+fn release_membership_handles_stale_owners_and_unsorted_batches() {
+    use crate::engine::state::requested_block_bucket;
+    for size in [1usize, 8, 9, 4096] {
+        let mut buckets: Vec<u32> = (0..size as u32).rev().collect();
+        buckets[0] = u32::MAX;
+        let mut other = None;
+        for &id in &buckets {
+            assert!(requested_block_bucket(&buckets, id, id, &mut other));
+        }
+        assert!(other.is_none());
+        for actual in [0, 7, u32::MAX - 1, u32::MAX] {
+            assert_eq!(requested_block_bucket(&buckets, u32::MAX, actual, &mut other),
+                buckets.contains(&actual));
+        }
+        assert_eq!(other.is_some(), size > 8);
+    }
+}
+
+#[test]
+fn retained_container_flags_match_first_exact_identity_with_bounded_probes() {
+    use storage_bucket_internals::{retained_container_flags, KEPT_STATE_PROBES};
+    use std::sync::Arc;
+    let at = (1, 9, 16, Some(7), Some(3));
+    let mut kept: Vec<crate::engine::state::ReleasedBlockState> = vec![
+        ("hash", Arc::from("a"), at, false, true),
+        ("hash", Arc::from("b"), at, true, false),
+        ("hash", Arc::from("b"), at, false, true),
+        ("set", Arc::from("b"), at, true, true),
+    ];
+    for offset in 10..65_546 {
+        kept.push(("hash", Arc::from("b"), (1, offset, 16, Some(7), Some(3)), true, false));
+    }
+    for (address, kind, key) in [
+        (at, "hash", "a"), (at, "hash", "b"), (at, "hash", "c"),
+        (at, "set", "b"), (at, "list", "b"), ((1, 9, 16, Some(7), None), "hash", "b"),
+        ((1, 9, 16, None, Some(3)), "hash", "b"), ((1, 9, 17, Some(7), Some(3)), "hash", "b"),
+        ((1, 65_545, 16, Some(7), Some(3)), "hash", "b"), ((2, 9, 16, Some(7), Some(3)), "hash", "b"),
+    ] {
+        let expected = kept.iter().find(|row| row.0 == kind && row.1.as_ref() == key && row.2 == address)
+            .map(|row| (row.3, row.4));
+        KEPT_STATE_PROBES.with(|n| n.set(0));
+        assert_eq!(retained_container_flags(&kept, address, kind, key), expected);
+        assert!((1..=18).contains(&KEPT_STATE_PROBES.with(|n| n.get())));
+    }
+    kept.retain(|state| state.4);
+    assert_eq!(retained_container_flags(&kept, at, "hash", "b"), Some((false, true)));
+    assert_eq!(retained_container_flags(&[], at, "set", "b"), None);
+}
+
+#[test]
+fn matrixobject_release_visits_each_hash_reference_once_before_reload() {
+    use crate::served_roots::{serve_shared_roots, stop_shared_roots, SharedRoots};
+    use storage_bucket_internals::RELEASE_REF_VISITS;
+    struct Mounted(SharedRoots);
+    impl Drop for Mounted {
+        fn drop(&mut self) { stop_shared_roots(&self.0); }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let roots = SharedRoots::under(&dir.path().join("indexes"), &dir.path().join("blocks"));
+    serve_shared_roots(&roots, crate::served_storage::tests::matrixobject(), "release/").unwrap();
+    let _mount = Mounted(roots);
+    let engine = engine_at(dir.path(), "cache-release");
+    let bucket = engine.routing_bucket_for_key(1, "multi");
+    for field in 0..128 {
+        let result = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::HashSet {
+                key: "multi".into(), field: format!("f{field}"), value: vec![7; 16],
+            },
+        });
+        assert!(result.status.ok);
+    }
+    engine.shards.with_state_mut(1, |state| {
+        let shard = state.unwrap();
+        shard.bucket_index.bucket_owners = Default::default();
+        let refused = storage_bucket_internals::release_bucket_blocks(shard, &[bucket]);
+        assert!(refused.released_buckets.is_empty());
+        assert!(shard.bucket_index.bucket_owners.get().is_none());
+        let count = shard.bucket_index.block_refs_for("hash", "multi", None).unwrap().iter().count();
+        assert!(count > 1);
+        RELEASE_REF_VISITS.with(|n| n.set(0));
+        let release = storage_bucket_internals::release_bucket_blocks_preserving_inline_pages(
+            shard, &[bucket],
+        );
+        assert_eq!(release.released_buckets, vec![bucket]);
+        assert_eq!(RELEASE_REF_VISITS.with(|n| n.get()), count);
+        assert_eq!(shard.bucket_index.released_bucket_objects[&bucket].len(), 1);
+        assert!(shard.bucket_index.block_refs_for("hash", "multi", None).is_none());
+        let kept = &shard.bucket_index.released_block_states[&bucket];
+        assert!(kept.len() > 1);
+        for row in kept {
+            assert_eq!(storage_bucket_internals::retained_container_flags(kept, row.2, row.0, &row.1),
+                Some((row.3, row.4)));
+        }
+        assert!(storage_bucket_internals::reload_released_bucket(shard, 1, bucket));
+        assert_eq!(shard.bucket_index.block_refs_for("hash", "multi", None).unwrap().iter().count(), count);
+    });
+}
+
+#[test]
+fn cold_expiry_requires_a_resident_bucket_after_successful_empty_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = mixed_budget_fixture(dir.path());
+    let (_, key) = budget_keys(&engine);
+    let bucket = engine.routing_bucket_for_key(1, &key);
+    engine.shards.with_state_mut(1, |state| {
+        // Simulate a release whose last filed block vanished before reload.
+        state.unwrap().bucket_index.released_bucket_objects.get_mut(&bucket).unwrap().clear();
+    });
+    let wal = engine.write_ahead_log_store();
+    let before = wal.stats_without_rescan(1).last_sequence;
+    let report = engine.sweep_expired_records_for_maintenance(ShardExpirySweepRequest {
+        shard_id: 1, max_hot_buckets_per_round: 0, max_cold_buckets_per_round: 2,
+        load_cold_buckets: true,
+    }).unwrap();
+    assert_eq!((report.loaded_for_expire, report.expired_records_removed), (0, 0));
+    engine.shards.with_state_mut(1, |state| {
+        let shard = state.unwrap();
+        assert!(shard.bucket_index.bucket_map.get(&bucket).is_none());
+        assert!(shard.expires_at_ms().contains_key(key.as_str()));
+    });
+    assert_eq!(wal.stats_without_rescan(1).last_sequence, before);
+}
+
+#[test]
+fn matrixobject_deadline_coverage_rebuilds_on_an_empty_node() {
+    use crate::served_roots::{serve_shared_roots, stop_shared_roots, SharedRoots};
+    struct Mount(SharedRoots);
+    impl Drop for Mount {
+        fn drop(&mut self) { stop_shared_roots(&self.0); }
+    }
+    let store = crate::served_storage::tests::matrixobject();
+    let open = |base: &std::path::Path| {
+        let roots = SharedRoots::under(&base.join("indexes"), &base.join("blocks"));
+        serve_shared_roots(&roots, store.clone(), "expiry-coverage/").unwrap();
+        (Mount(roots), engine_at(base, "cache-coverage"))
+    };
+    let first = tempfile::tempdir().unwrap();
+    let (mount, engine) = open(first.path());
+    let keys = keys_in_bucket(&engine, "coverage", 1, 4);
+    for key in &keys {
+        assert!(engine.execute_durable(ExecuteRequest { shard_id: 1,
+            command: Command::StringSetEx { key: key.clone(), value: vec![9; 32], ttl_ms: 600_000 },
+        }).status.ok);
+    }
+    let deadline = oracle_min_ttl(&engine, &keys);
+    assert_ne!(deadline, 0);
+    assert_eq!(view_min_ttl(&engine, 1), deadline);
+    engine.create_bucket_dump_manifest_and_clear(1, [], true).unwrap();
+    engine.write_ahead_log_store().flush(1).unwrap();
+    drop(engine);
+    drop(mount);
+    let second = tempfile::tempdir().unwrap();
+    let (_mounted, fresh) = open(second.path());
+    fresh.shards.with_state_mut(1, |state| {
+        let shard = state.unwrap();
+        crate::engine::ensure_expiry_order(shard);
+        assert_eq!(shard.expiry_by_bucket.bucket(1).count(), keys.len());
+    });
+    assert_eq!(oracle_min_ttl(&fresh, &keys), deadline);
+    assert_eq!(view_min_ttl(&fresh, 1), deadline);
+    let extra = keys_in_bucket(&fresh, "untimed", 1, 1).remove(0);
+    assert!(fresh.execute_durable(ExecuteRequest { shard_id: 1,
+        command: Command::StringSet { key: extra.clone(), value: vec![3; 32] },
+    }).status.ok);
+    assert_eq!(view_min_ttl(&fresh, 1), 0);
+    assert!(fresh.execute_durable(ExecuteRequest { shard_id: 1,
+        command: Command::StringDelete { key: extra },
+    }).status.ok);
+    assert_eq!(view_min_ttl(&fresh, 1), deadline);
+}
+
+#[test]
+fn matrixobject_cold_only_retry_yields_between_batches_and_rechecks_the_suffix() {
+    use crate::served_roots::{serve_shared_roots, stop_shared_roots, SharedRoots};
+    use crate::engine::maintenance_log::{FAIL_APPEND_AFTER, MAX_DELETION_ITEMS};
+    use recovery_sweep_compact::{EXPIRE_DUE_ENTRIES_PER_HOLD, pause_after_expiry_capture_for_test};
+    struct Mount(SharedRoots);
+    impl Drop for Mount {
+        fn drop(&mut self) {
+            FAIL_APPEND_AFTER.with(|slot| slot.set(None));
+            stop_shared_roots(&self.0);
+        }
+    }
+    let store = crate::served_storage::tests::matrixobject();
+    let open = |base: &std::path::Path| {
+        let roots = SharedRoots::under(&base.join("indexes"), &base.join("blocks"));
+        serve_shared_roots(&roots, store.clone(), "cold-batches/").unwrap();
+        (Mount(roots), engine_at(base, "cache"))
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (mount, engine) = open(dir.path());
+    let count = MAX_DELETION_ITEMS + EXPIRE_DUE_ENTRIES_PER_HOLD + 2;
+    let keys = keys_in_bucket(&engine, "cold-batch", 1, count);
+    for group in keys.chunks(128) {
+        let commands = group.iter().map(|key| Command::StringSetEx {
+            key: key.clone(), value: vec![5; 16], ttl_ms: 600_000,
+        }).collect();
+        assert!(engine.batch_execute(crate::types::BatchExecuteRequest { shard_id: 1, commands }).status.ok);
+    }
+    // Persist future deadlines. Only replay of the accepted tombstones
+    // can remove these records when a second node opens the same roots.
+    engine.create_bucket_dump_manifest_and_clear(1, [], true).unwrap();
+    engine.shards.with_state_mut(1, |state| {
+        let shard = state.unwrap();
+        for key in &keys {
+            crate::engine::set_expiry(shard, key.clone(), 1);
+        }
+        let released = storage_bucket_internals::release_bucket_blocks(shard, &[1]);
+        assert_eq!(released.released_buckets, vec![1]);
+    });
+    let sweep = || engine.sweep_expired_records_counted(ShardExpirySweepRequest {
+        shard_id: 1, max_hot_buckets_per_round: 0, max_cold_buckets_per_round: 1,
+        load_cold_buckets: true,
+    });
+    FAIL_APPEND_AFTER.with(|slot| slot.set(Some(1)));
+    let (applied, failure) = sweep();
+    assert_eq!(applied, MAX_DELETION_ITEMS);
+    let failure = failure.unwrap_err();
+    assert_eq!(failure.code, "maintenance_log_append_failed");
+    engine.shards.with_state(1, |state| {
+        let shard = state.unwrap();
+        assert_eq!(shard.expiry_by_bucket.loaded_for_expiry, Some(1));
+        assert_eq!(shard.expiry_by_bucket.bucket(1).count(), count - MAX_DELETION_ITEMS);
+        assert!(shard.expiry_scan_positions[1].is_none());
+    });
+    let last = keys.last().unwrap();
+    let report = std::thread::scope(|scope| {
+        let (notify, arrived) = std::sync::mpsc::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let worker = scope.spawn(move || {
+            pause_after_expiry_capture_for_test(notify, wait);
+            sweep()
+        });
+        arrived.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        engine.shards.with_state(1, |state| {
+            let shard = state.unwrap();
+            assert_eq!(shard.expiry_by_bucket.bucket(1).count(), 2);
+            assert!(shard.expiry_scan_positions[1].is_none());
+        });
+        assert!(engine.execute_durable(ExecuteRequest { shard_id: 1,
+            command: Command::StringSet { key: last.clone(), value: vec![9; 16] },
+        }).status.ok);
+        resume.send(()).unwrap();
+        let (applied, report) = worker.join().unwrap();
+        let report = report.unwrap();
+        assert_eq!(applied, report.expired_records_removed);
+        report
+    });
+    assert_eq!(report.expired_records_removed, EXPIRE_DUE_ENTRIES_PER_HOLD + 1);
+    assert_eq!((report.cold_buckets_scanned, report.loaded_for_expire), (1, 0));
+    assert_eq!(report.hot_buckets_scanned, 0);
+    engine.write_ahead_log_store().flush(1).unwrap();
+    drop(engine);
+    drop(mount);
+    let second = tempfile::tempdir().unwrap();
+    let (_reader, fresh) = open(second.path());
+    for key in &keys {
+        let get = fresh.execute(ExecuteRequest { shard_id: 1, command: Command::StringGet { key: key.clone() } });
+        assert!(get.status.ok);
+        assert_eq!(get.response, CommandResponse::Bytes { value: (key == last).then(|| vec![9; 16]) });
+    }
+}
+
+#[test]
+fn an_expiry_round_cannot_continue_into_a_replacement_shard() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = mixed_budget_fixture(dir.path());
+    let (_, cold) = budget_keys(&engine);
+    std::thread::scope(|scope| {
+        let (notify, arrived) = std::sync::mpsc::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let worker_engine = &engine;
+        let worker = scope.spawn(move || {
+            recovery_sweep_compact::pause_after_expiry_capture_for_test(notify, wait);
+            worker_engine.sweep_expired_records_for_maintenance(ShardExpirySweepRequest {
+                shard_id: 1, max_hot_buckets_per_round: 2, max_cold_buckets_per_round: 2,
+                load_cold_buckets: true,
+            })
+        });
+        arrived.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        let replacement = engine.shards.with_state(1, |state| state.unwrap().clone());
+        let positions = replacement.expiry_scan_positions.clone();
+        assert!(replacement.strings().contains_key(cold.as_str()));
+        assert!(engine.shards.install(1, replacement).is_some());
+        let before = engine.write_ahead_log_store().stats_without_rescan(1).last_sequence;
+        resume.send(()).unwrap();
+        assert_eq!(worker.join().unwrap().unwrap_err().code, "shard_not_loaded");
+        assert_eq!(engine.write_ahead_log_store().stats_without_rescan(1).last_sequence, before);
+        engine.shards.with_state(1, |state| {
+            let shard = state.unwrap();
+            assert_eq!(shard.expiry_scan_positions, positions);
+            assert!(shard.strings().contains_key(cold.as_str()));
+        });
+    });
+}
+
+#[test]
+fn budget_deadlines_stay_warm_across_ties_and_removal_of_every_minimum() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine_at(dir.path(), "deadline-budget");
+    engine.shards.with_state_mut(1, |state| {
+        let state = state.unwrap();
+        let domains = state.side_tables.len();
+        for _ in 0..1024 {
+            assert!(!crate::engine::clear_expiry(state, "absent"));
+        }
+        assert_eq!(state.side_tables.len(), domains);
+        assert!(state.budget_deadlines_for_test().is_none());
+        for n in 0..4096u64 {
+            crate::engine::set_expiry(state, format!("deadline-{n}"), n / 2 + 1);
+        }
+        assert!(state.budget_deadlines_for_test().is_none());
+        assert!(state.deadlines_after(0));
+        assert_eq!(state.budget_deadlines_for_test().unwrap().len(), 2048);
+        let snapshot = state.clone();
+        for n in 0..4096u64 {
+            crate::engine::set_expiry(state, format!("deadline-{n}"), n / 2 + 1);
+            assert!(!crate::engine::clear_expiry(state, "absent"));
+        }
+        assert_eq!(state.budget_deadlines_for_test(), snapshot.budget_deadlines_for_test());
+        assert_eq!(state.expiry_by_bucket.entries, snapshot.expiry_by_bucket.entries);
+        assert_eq!(state.expires_at_ms(), snapshot.expires_at_ms());
+        for n in 0..4096u64 {
+            let first = n / 2 + 1;
+            let counts = state.budget_deadlines_for_test().expect("a warm edit discarded the counts");
+            assert_eq!(counts.first_key_value(), Some((&first, &(2usize - n as usize % 2))));
+            assert!(!state.deadlines_after(first));
+            assert!(state.deadlines_after(first - 1));
+            assert!(crate::engine::clear_expiry(state, &format!("deadline-{n}")));
+        }
+        assert!(state.budget_deadlines_for_test().unwrap().is_empty());
+        assert!(state.deadlines_after(u64::MAX));
+        assert!(!snapshot.deadlines_after(1));
+        crate::engine::set_expiry(state, "last".into(), u64::MAX);
+        assert!(state.deadlines_after(u64::MAX - 1));
+        crate::engine::set_expiry(state, "last".into(), 0);
+        assert!(!state.deadlines_after(0));
+        state.expires_at_ms_mut().insert("last".into(), 10);
+        assert!(state.budget_deadlines_for_test().is_none());
+        assert!(state.deadlines_after(9));
+    });
+}

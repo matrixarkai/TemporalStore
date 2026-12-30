@@ -1607,6 +1607,12 @@ impl BlockStore {
         Ok(writer.id())
     }
 
+    /// Prepare the first writer for a data replica before admitting traffic.
+    /// An existing writer must not roll merely because its replica restarted.
+    pub fn prepare_initial_slab_for_shard(&self, shard_id: u64) -> Result<(), BlockStoreError> {
+        self.prepare_next_slab_for_shard(shard_id, u64::MAX).map(|_| ())
+    }
+
     pub(crate) fn prepare_next_slab_for_shard(
         &self,
         shard_id: u64,
@@ -2821,6 +2827,17 @@ mod tests {
         let first = store.prepare_next_slab_for_shard(7, u64::MAX).unwrap().unwrap();
         assert!(alias.prepare_next_slab_for_shard(7, u64::MAX).unwrap().is_none());
         assert_eq!(writers[0].0.lock().unwrap().id(), Some(first.new_block_slab_id));
+    }
+
+    #[test]
+    fn initial_prepare_is_idempotent_and_shard_local() {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        store.prepare_initial_slab_for_shard(7).unwrap();
+        let id = store.writer_slab_for_shard(7).unwrap().unwrap();
+        store.prepare_initial_slab_for_shard(7).unwrap();
+        assert_eq!(store.writer_slab_for_shard(7).unwrap(), Some(id));
+        assert_eq!(store.writer_slab_for_shard(8).unwrap(), None);
     }
 
     #[test]

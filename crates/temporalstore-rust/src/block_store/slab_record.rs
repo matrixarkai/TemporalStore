@@ -60,6 +60,8 @@ struct OwnerMaps {
     shards: BTreeMap<u64, BTreeSet<u64>>,
     /// Each owned slab's shard: what a reader holding only a slab id resolves a file through.
     owner_of: HashMap<u64, u64>,
+    unowned_sealed: BTreeSet<u64>,
+    quarantine: BTreeSet<(Option<u64>, u64)>,
 }
 
 impl OwnerIndex {
@@ -83,6 +85,25 @@ impl OwnerIndex {
     /// index's own lock, which nests inside no other, so a reader may call it with no catalog lock.
     pub(super) fn owner_of(&self, id: u64) -> Option<u64> {
         self.lock().owner_of.get(&id).copied()
+    }
+}
+
+// Only transitions that change membership take the shared index lock.
+// An owned slab becoming sealed stays in its existing shard list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Membership {
+    owner: Option<u64>,
+    unowned_sealed: bool,
+    quarantined: bool,
+}
+
+impl Membership {
+    fn of(row: &BlockStoreSlabDescriptor) -> Self {
+        Self {
+            owner: row.owner_shard_id,
+            unowned_sealed: row.owner_shard_id.is_none() && row.state == BlockStoreSlabState::Sealed,
+            quarantined: row.state == BlockStoreSlabState::DelayedDestroy,
+        }
     }
 }
 
@@ -114,7 +135,7 @@ impl std::ops::DerefMut for DescriptorWrite<'_> {
 impl Drop for DescriptorWrite<'_> {
     fn drop(&mut self) {
         // Still holding the descriptor guard, so no later writer can index an older owner.
-        self.record.index_owner(self.guard.owner_shard_id);
+        self.record.index_owner(Some(Membership::of(&self.guard)));
     }
 }
 
@@ -125,9 +146,9 @@ pub(super) struct SlabRecord {
     index_id: u64,
     index: Weak<ActiveLeaseIndex>,
     owners: Weak<OwnerIndex>,
-    // The owner this record is filed under in `owners`; written only under that lock, and read
-    // alone by the unchanged-owner fast path.
-    indexed_owner: Mutex<Option<u64>>,
+    // The membership this record is filed under in `owners`; written only under that lock, and read
+    // alone by the unchanged-membership fast path.
+    indexed_owner: Mutex<Option<Membership>>,
     // One-way namespace-incarnation fence, not a second active-state authority.
     retired: AtomicBool,
     #[cfg(test)]
@@ -186,8 +207,8 @@ impl SlabRecord {
 
     /// File this record under `owner` in the owner index, moving it from any owner it was filed
     /// under before. A retired record is never filed: its replacement, if any, files itself.
-    fn index_owner(&self, owner: Option<u64>) {
-        // Fast path, taken by almost every descriptor write: the owner did not change, so the
+    fn index_owner(&self, owner: Option<Membership>) {
+        // Fast path, taken by almost every descriptor write: membership did not change, so the
         // store-wide index lock is not touched and writes on different shards do not meet here.
         // Only this record's own slot is read; it changes only under the index lock below, and a
         // concurrent retire can only move it toward `None`, which the slow path settles.
@@ -207,12 +228,29 @@ impl SlabRecord {
         if *indexed == owner {
             return;
         }
-        if let Some(old) = indexed.take() {
-            OwnerIndex::unlink(&mut maps, old, self.index_id);
+        let previous = indexed.take();
+        let old_shard = previous.and_then(|entry| entry.owner);
+        let new_shard = owner.and_then(|entry| entry.owner);
+        if old_shard != new_shard {
+            if let Some(old) = old_shard {
+                OwnerIndex::unlink(&mut maps, old, self.index_id);
+            }
+            if let Some(new) = new_shard {
+                maps.shards.entry(new).or_default().insert(self.index_id);
+                maps.owner_of.insert(self.index_id, new);
+            }
         }
-        if let Some(new) = owner {
-            maps.shards.entry(new).or_default().insert(self.index_id);
-            maps.owner_of.insert(self.index_id, new);
+        if previous.is_some_and(|entry| entry.unowned_sealed) {
+            maps.unowned_sealed.remove(&self.index_id);
+        }
+        if previous.is_some_and(|entry| entry.quarantined) {
+            maps.quarantine.remove(&(old_shard, self.index_id));
+        }
+        if owner.is_some_and(|entry| entry.unowned_sealed) {
+            maps.unowned_sealed.insert(self.index_id);
+        }
+        if owner.is_some_and(|entry| entry.quarantined) {
+            maps.quarantine.insert((new_shard, self.index_id));
         }
         *indexed = owner;
     }
@@ -225,7 +263,7 @@ impl SlabRecord {
     /// File a newly installed record under the owner its descriptor names.
     fn index_installed(&self) {
         let descriptor = self.read();
-        self.index_owner(descriptor.owner_shard_id);
+        self.index_owner(Some(Membership::of(&descriptor)));
     }
 
     fn protected(&self) -> bool {
@@ -480,6 +518,34 @@ impl SlabCatalog {
     /// Every shard's owned slabs. A whole-map read, for recovery checks and tests.
     pub(super) fn owner_map(&self) -> BTreeMap<u64, BTreeSet<u64>> {
         self.owners.lock().shards.clone()
+    }
+
+    pub(super) fn unowned_sealed_ids(&self) -> Vec<u64> {
+        let maps = self.owners.lock();
+        #[cfg(test)]
+        self.owners.visits.fetch_add(maps.unowned_sealed.len(), Ordering::Relaxed);
+        maps.unowned_sealed.iter().copied().collect()
+    }
+
+    pub(super) fn has_quarantine(&self, shard: u64) -> bool {
+        let maps = self.owners.lock();
+        [None, Some(shard)].into_iter().any(|owner| {
+            maps.quarantine.range((owner, 0)..=(owner, u64::MAX)).next().is_some()
+        })
+    }
+
+    pub(super) fn quarantine_ids(&self, shard: u64) -> Vec<u64> {
+        let maps = self.owners.lock();
+        let mut ids = Vec::new();
+        for owner in [None, Some(shard)] {
+            ids.extend(maps.quarantine.range((owner, 0)..=(owner, u64::MAX)).map(|&(_, id)| id));
+        }
+        drop(maps);
+        #[cfg(test)]
+        self.owners.visits.fetch_add(ids.len(), Ordering::Relaxed);
+        // Preserve the catalog's global ID order across the two slices.
+        ids.sort_unstable();
+        ids
     }
 
     /// The owner index itself. The store's read view keeps this handle: the catalog is built
@@ -1236,6 +1302,29 @@ mod shard_slab_space_tests {
     }
 
     #[test]
+    fn page_victim_compares_utilities_before_rounding_for_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(dir.path());
+        {
+            let mut inner = store.catalog();
+            for id in [101, 102, 103] {
+                set_slab_state(&mut inner.slabs, id, BlockStoreSlabState::Sealed);
+                let mut row = inner.slabs.get_mut(&id).unwrap();
+                row.owner_shard_id = Some(7);
+                row.physical_bytes = 100_000 + record::OWNED_SLAB_HEADER_LEN as u64;
+            }
+        }
+        store.publish_live_block_bytes([101, 102, 103].into_iter().map(|id| {
+            let live_bytes = if id == 101 { 10_001 } else { 10_000 };
+            (id, BlockStoreSlabLive { live_block_refs: 1, live_bytes })
+        }).collect());
+        let (report, utility) = store.pick_reclaim_with_utility(7, 5000);
+        assert_eq!(report.victim, Some(102));
+        assert_eq!(report.lowest, Some((102, 1000)));
+        assert_eq!(utility, Some(0.1));
+    }
+
+    #[test]
     fn the_owner_map_rebuilds_at_open_to_the_same_map() {
         let root = tempfile::tempdir().unwrap();
         let (before, metas) = {
@@ -1258,6 +1347,89 @@ mod shard_slab_space_tests {
         let mut expected = before.clone();
         expected.get_mut(&2).unwrap().insert(rolled);
         assert_eq!(reopened.shard_slab_owners(), expected);
+    }
+
+    #[test]
+    fn reclamation_membership_tracks_replacement_and_retired_writers() {
+        use BlockStoreSlabState::{Active, DelayedDestroy, Purged, Sealed};
+        let mut rows = SlabCatalog::new();
+        let mut retired = Vec::new();
+        for id in [1, 3, 5] {
+            set_slab_state(&mut rows, id, Sealed);
+        }
+        assert_eq!(rows.unowned_sealed_ids(), [1, 3, 5]);
+        rows.get_mut(&3).unwrap().owner_shard_id = Some(7);
+        assert_eq!(rows.unowned_sealed_ids(), [1, 5]);
+        for id in [1, 3, 5] {
+            rows.get_mut(&id).unwrap().state = DelayedDestroy;
+        }
+        assert!(rows.unowned_sealed_ids().is_empty());
+        assert_eq!(rows.quarantine_ids(7), [1, 3, 5]);
+        assert_eq!(rows.quarantine_ids(8), [1, 5]);
+        rows.get_mut(&3).unwrap().owner_shard_id = Some(8);
+        rows.get_mut(&1).unwrap().state = Active;
+        rows.get_mut(&5).unwrap().state = Purged;
+        assert!(!rows.has_quarantine(7));
+        assert_eq!(rows.quarantine_ids(8), [3]);
+        let mut next = rows.get(&3).unwrap().clone();
+        next.owner_shard_id = None;
+        next.state = Sealed;
+        rows.insert(3, next, &mut retired);
+        assert!(!rows.has_quarantine(8));
+        assert_eq!(rows.unowned_sealed_ids(), [3]);
+        retired.last().unwrap().write().state = DelayedDestroy;
+        assert!(!rows.has_quarantine(8));
+        assert_eq!(rows.unowned_sealed_ids(), [3]);
+        rows.remove_descriptor(3, &mut retired);
+        assert!(rows.unowned_sealed_ids().is_empty());
+    }
+
+    #[test]
+    fn matrixobject_page_gates_skip_peer_slab_descriptors() {
+        use crate::served_storage::{serve_root_from_object_store_batched, stop_serving_root};
+        struct Reset(std::path::PathBuf);
+        impl Drop for Reset {
+            fn drop(&mut self) { stop_serving_root(&self.0); }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let backend = crate::served_storage::tests::matrixobject();
+        serve_root_from_object_store_batched(dir.path(), backend, "page-gate/").unwrap();
+        let _reset = Reset(dir.path().to_owned());
+        let store = BlockStore::new(dir.path());
+        store.install_slab(3, b"shared").unwrap();
+        store.install_slab(4, b"current").unwrap();
+        let mut first = 10;
+        let mut baseline = None;
+        for end in [10, 74, 4106] {
+            {
+                let mut inner = store.catalog();
+                for id in first..end {
+                    set_slab_state(&mut inner.slabs, id, if id % 2 == 0 {
+                        BlockStoreSlabState::Sealed
+                    } else {
+                        BlockStoreSlabState::DelayedDestroy
+                    });
+                    inner.slabs.get_mut(&id).unwrap().owner_shard_id = Some(99);
+                }
+                first = end;
+                assert_eq!(inner.slabs.unowned_sealed_ids(), [0, 3]);
+            }
+            let before = store.catalog().slabs.enumeration_counters().1;
+            let visits = store.catalog().slabs.owner_index_visits();
+            let gate = store.shard_reclaim_gate(7, 5000);
+            assert!(gate.due);
+            assert_eq!(gate.logical_bytes, b"shared".len() as u64);
+            let outcome = (gate.due, gate.logical_bytes);
+            assert_eq!(*baseline.get_or_insert(outcome), outcome);
+            assert!(!store.has_quarantined_slab_for_owner(7));
+            assert!(store.quarantined_slab_ids_for_owner(7).is_empty());
+            store.note_owned_quarantine_checked(7, &[]);
+            assert!(store.owned_quarantine_waits_for_age(7, 10));
+            assert_eq!(store.catalog().slabs.enumeration_counters().1, before);
+            assert_eq!(store.catalog().slabs.owner_index_visits() - visits, 2);
+            let expected: Vec<_> = (10..end).filter(|id| id % 2 == 1).collect();
+            assert_eq!(store.quarantined_slab_ids_for_owner(99), expected);
+        }
     }
 
     #[test]

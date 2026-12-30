@@ -50,13 +50,13 @@ except Exception:  # pragma: no cover
 FEAST_VERSION_TESTED = "0.67.0"
 
 
-def _node_or_skip():
+def _node_or_skip(transport):
     """Return an ``online_store`` block, or a reason to skip."""
     from feast_temporalstore_command.feast_online_store_creator import (
         TemporalStoreOnlineStoreCreator,
     )
 
-    creator = TemporalStoreOnlineStoreCreator("conformance")
+    creator = TemporalStoreOnlineStoreCreator("conformance", transport=transport)
     try:
         return creator.create_online_store(), creator
     except Exception as exc:
@@ -67,10 +67,12 @@ def _node_or_skip():
 class FeastPublicApiConformanceTest(unittest.TestCase):
     """The provider, exercised only through Feast's public API."""
 
+    transport = "grpc"
+
     @classmethod
     def setUpClass(cls):
         cls._creator = None
-        block, second = _node_or_skip()
+        block, second = _node_or_skip(cls.transport)
         if block is None:
             raise unittest.SkipTest(second)
         cls._online_store = block
@@ -280,6 +282,10 @@ class FeastPublicApiConformanceTest(unittest.TestCase):
         # logs that it cannot. What is asserted here is that Feast's teardown
         # completes rather than raising, which is what `feast teardown` needs.
         store.teardown()
+
+
+class FeastHttpPublicApiConformanceTest(FeastPublicApiConformanceTest):
+    transport = "http"
 
 
 def main() -> int:

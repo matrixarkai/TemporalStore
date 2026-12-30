@@ -10,6 +10,11 @@ from importlib.metadata import distribution
 
 
 _TIMESTAMP_CACHE_LIMIT = 128
+_SHARED_COLUMN_TIMESTAMP_LIMIT = 512
+
+
+class _SharedColumnTimestampCache(dict):
+    __slots__ = ("limit",)
 
 
 def _format_feast_067_timestamp(seconds, nanos):
@@ -65,12 +70,30 @@ def cached_feast_timestamps():
             formatted = (
                 _format_feast_067_timestamp(*key) if use_isoformat else format_timestamp(timestamp)
             )
-            if len(cache) < _TIMESTAMP_CACHE_LIMIT:
+            if len(cache) < _TIMESTAMP_CACHE_LIMIT or (
+                type(cache) is _SharedColumnTimestampCache and len(cache) < cache.limit
+            ):
                 cache[key] = formatted
         return formatted
 
     def cached_conversion(response):
-        token = active_cache.set({})
+        cache = {}
+        if use_isoformat and len(response.results) > 1:
+            first = response.results[0].event_timestamps
+            second = response.results[1].event_timestamps
+            count = min(len(first), len(second), _SHARED_COLUMN_TIMESTAMP_LIMIT)
+            # Sample alignment before reserving more cache entries. Lookups
+            # still compare full timestamps, so sampling only affects capacity.
+            if (
+                count > _TIMESTAMP_CACHE_LIMIT
+                and first[0] != first[count - 1]
+                and first[0] == second[0]
+                and first[count // 2] == second[count // 2]
+                and first[count - 1] == second[count - 1]
+            ):
+                cache = _SharedColumnTimestampCache()
+                cache.limit = count
+        token = active_cache.set(cache)
         try:
             return convert(response)
         finally:

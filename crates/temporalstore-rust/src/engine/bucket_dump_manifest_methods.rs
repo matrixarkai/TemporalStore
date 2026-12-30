@@ -181,6 +181,26 @@ thread_local! {
 
 #[cfg(test)]
 impl TemporalEngine {
+    pub(crate) fn selected_dump_attempts_for_test() -> u64 {
+        SELECTED_COMPLETING_CAPTURE_ATTEMPTS.with(std::cell::Cell::get) as u64
+    }
+
+    pub(crate) fn dump_live_pages_for_test(
+        &self, shard_id: ShardId, bucket: u32,
+    ) -> (bool, Vec<(u64, u64, u64)>) {
+        self.shards.with_state(shard_id, |state| {
+            let node = state.unwrap().bucket_index.bucket_map.get(&bucket).expect("captured owner");
+            let pages = node.block_index.values().filter(|block| !block.deleted())
+                .map(|block| (block.address.block_slab_id(), block.address.offset(), block.address.length()))
+                .collect();
+            (node.dirty(), pages)
+        })
+    }
+
+    pub(crate) fn take_dump_phase_names_for_test() -> Vec<String> {
+        take_last_dump_phases().into_iter().map(|(name, _)| name).collect()
+    }
+
     pub(crate) fn with_overlapping_block_sync_for_test<T>(min_objects: u64, work: impl FnOnce() -> T) -> T {
         struct Restore(Option<u64>);
         impl Drop for Restore {
@@ -1890,6 +1910,8 @@ impl TemporalEngine {
         });
         // An error from either recipient refuses publication, but does not skip the join.
         Self::finish_dump_recipient_join(pages, wal)?;
+        #[cfg(test)]
+        crate::wal::dump_commit_request_tests::after_dump_join_for_test();
         Ok(durable_slab_cut)
     }
 
@@ -2116,10 +2138,10 @@ impl TemporalEngine {
             let retired = empty_owners.retire_matching(shard);
             // A refused empty-owner proposal retains all its claims and deletion IDs.
             self.clear_dumped_bucket_dirty_state_for_owner_except(shard, &manifest, &empty_owners.ids);
+            // Do not stat the log directory for an item-accounting hint while writes wait.
+            // An unobserved tail cannot prove that this capture reached it.
             if mark_items_dumped
-                && bulk_tail.unwrap_or_else(|| {
-                    self.wal_store.stats_without_rescan(shard_id).last_sequence
-                }) == wal_sequence
+                && bulk_tail.or_else(|| self.wal_store.known_last_sequence(shard_id)) == Some(wal_sequence)
             {
                 shard.mark_items_dumped();
             }
@@ -4789,4 +4811,96 @@ mod filed_record_tests {
 /// The phases of the last dump this thread ran, in order, and clears them.
 pub(super) fn take_last_dump_phases() -> Vec<(String, u64)> {
     LAST_DUMP_PHASES.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+}
+
+#[cfg(test)]
+mod dump_completion_tail_tests {
+    use super::*;
+    use crate::types::{Command, ExecuteRequest};
+
+    struct ResetHooks;
+    impl Drop for ResetHooks {
+        fn drop(&mut self) {
+            BEFORE_DUMP_DIRTY_COMPLETION.with(|hook| drop(hook.borrow_mut().take()));
+            BEFORE_DUMP_GROWTH_CREDIT.with(|hook| drop(hook.borrow_mut().take()));
+        }
+    }
+
+    fn write(engine: &TemporalEngine, value: u8) {
+        assert!(engine.execute_durable(ExecuteRequest { shard_id: 1,
+            command: Command::StringSet { key: "warm-dump-tail".into(), value: vec![value; 32] },
+        }).status.ok);
+    }
+
+    #[test]
+    fn a_warm_nonbulk_dump_finishes_the_owner_without_reading_wal_stats() {
+        use crate::wal::stats_without_rescan_calls_for_test;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = TemporalEngine::with_local_dirs(16 << 20, dir.path().join("cache"),
+            dir.path().join("blocks"), dir.path().join("indexes"));
+        let _physical = crate::engine::value_once_in_test(false);
+        engine.load_shard(1);
+        for value in 0..3u8 {
+            write(&engine, value);
+        }
+        let anchor = engine.write_ahead_log_store().known_last_sequence(1).unwrap();
+        assert!(anchor > 0);
+        let item_counts = || engine.shards.with_state(1, |state| {
+            let state = state.expect("loaded owner");
+            (state.durable_items(), state.live_item_count())
+        });
+        let (durable_before, live_before) = item_counts();
+        assert_eq!(live_before, 1);
+        assert!(durable_before > live_before, "overwrites must make the reset observable");
+        let bucket = engine.routing_bucket_for_key(1, "warm-dump-tail");
+        let _hooks = ResetHooks;
+        let before = std::rc::Rc::new(std::cell::Cell::new(None));
+        let after = std::rc::Rc::new(std::cell::Cell::new(None));
+        let start = before.clone();
+        BEFORE_DUMP_DIRTY_COMPLETION.with(|hook| {
+            hook.replace(Some(Box::new(move || start.set(Some(stats_without_rescan_calls_for_test())))));
+        });
+        let end = after.clone();
+        BEFORE_DUMP_GROWTH_CREDIT.with(|hook| {
+            hook.replace(Some(Box::new(move || end.set(Some(stats_without_rescan_calls_for_test())))));
+        });
+        let completed = engine.create_bucket_dump_manifest_and_clear(1, [bucket], true).unwrap();
+        assert_eq!(completed.wal_sequence, anchor);
+        assert_eq!(completed.bucket_ids, vec![bucket]);
+        assert_eq!(after.get().expect("actual durable frontier"), before.get().expect("owner completion"));
+        assert_eq!(item_counts(), (live_before, live_before), "known tail still credits item accounting");
+    }
+
+    #[test]
+    fn a_late_wal_append_does_not_reset_dump_item_accounting() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = TemporalEngine::with_local_dirs(16 << 20, dir.path().join("cache"),
+            dir.path().join("blocks"), dir.path().join("indexes"));
+        let _physical = crate::engine::value_once_in_test(false);
+        engine.load_shard(1);
+        write(&engine, 0);
+        write(&engine, 1);
+        let anchor = engine.write_ahead_log_store().known_last_sequence(1).unwrap();
+        let bucket = engine.routing_bucket_for_key(1, "warm-dump-tail");
+        let _hooks = ResetHooks;
+        let accrued = std::rc::Rc::new(std::cell::Cell::new(None));
+        let observed = accrued.clone();
+        let appender = engine.clone();
+        BEFORE_DUMP_DIRTY_COMPLETION.with(|hook| {
+            hook.replace(Some(Box::new(move || {
+                write(&appender, 2);
+                assert!(appender.write_ahead_log_store().known_last_sequence(1).unwrap() > anchor);
+                observed.set(Some(appender.shards.with_state(1, |state| {
+                    let state = state.expect("loaded owner");
+                    assert!(state.durable_items() > state.live_item_count());
+                    state.durable_items()
+                })));
+            })));
+        });
+        let completed = engine.create_bucket_dump_manifest_and_clear(1, [bucket], true).unwrap();
+        assert_eq!(completed.wal_sequence, anchor);
+        assert_eq!(completed.bucket_ids, vec![bucket]);
+        let after = engine.shards.with_state(1, |state| state.expect("loaded owner").durable_items());
+        assert_eq!(after, accrued.get().expect("actual late WAL append"));
+    }
 }

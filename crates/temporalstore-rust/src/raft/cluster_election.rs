@@ -219,6 +219,8 @@ impl RaftCluster {
         }
         inner.promote_elected_leader(candidate_id, term)?;
         inner.persist_configured_wal()?;
+        drop(inner);
+        super::leadership_wake::notify_win();
         Ok(true)
     }
 

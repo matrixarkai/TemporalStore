@@ -363,25 +363,23 @@ pub(super) fn in_memory_expiry_scan(
     limit: usize,
     after: Option<u32>,
 ) -> (Vec<(String, u64)>, Option<u32>, usize) {
-    let buckets: Vec<_> = shard.bucket_index.bucket_map.range_after(after).take(limit).collect();
-    let Some((last, _)) = buckets.last() else {
-        return (Vec::new(), None, 0);
-    };
-    let next = Some(**last);
+    let mut next = None;
+    let mut walked = 0;
     let mut selected = Vec::new();
-    for (routing_bucket, bucket) in &buckets {
+    for (routing_bucket, bucket) in shard.bucket_index.bucket_map.range_after(after).take(limit) {
+        next = Some(*routing_bucket);
+        walked += 1;
         if !bucket.in_memory() {
             continue;
         }
         // Every timed object in the bucket, read from the bucket-grouped deadline view; an object
         // with no deadline is never due, exactly as a zero ttl is skipped.
         selected.extend(
-            shard.expiry_by_bucket.bucket(**routing_bucket)
-                .filter(|(deadline, _)| *deadline != 0 && *deadline <= now)
+            shard.expiry_by_bucket.due(*routing_bucket, now)
                 .map(|(deadline, key)| (key.to_string(), deadline)),
         );
     }
-    (selected, next, buckets.len())
+    (selected, next, walked)
 }
 
 /// Due entries one shard-guard hold of the periodic expire takes at most.
@@ -408,7 +406,7 @@ pub(super) fn in_memory_expiry_scan_capped(
     limit: usize,
     after: Option<u32>,
     entry_cap: usize,
-) -> (Vec<(String, u64)>, Option<u32>, usize, usize) {
+) -> (Vec<(std::sync::Arc<str>, u64)>, Option<u32>, usize, usize) {
     let mut selected = Vec::new();
     let mut cursor = after;
     let mut walked = 0usize;
@@ -417,9 +415,7 @@ pub(super) fn in_memory_expiry_scan_capped(
     for (routing_bucket, bucket) in shard.bucket_index.bucket_map.range_after(after).take(limit) {
         if bucket.in_memory() {
             let room = entry_cap.saturating_sub(selected.len());
-            let mut due = shard.expiry_by_bucket.bucket(*routing_bucket)
-                .skip_while(|(deadline, _)| *deadline == 0)
-                .take_while(|(deadline, _)| *deadline <= now);
+            let mut due = shard.expiry_by_bucket.due(*routing_bucket, now);
             let mut taken = 0usize;
             let mut unfinished = false;
             for (deadline, key) in due.by_ref() {
@@ -428,7 +424,7 @@ pub(super) fn in_memory_expiry_scan_capped(
                     unfinished = true;
                     break;
                 }
-                selected.push((key.to_string(), deadline));
+                selected.push((std::sync::Arc::clone(key), deadline));
                 taken += 1;
             }
             if unfinished {
@@ -458,53 +454,66 @@ pub(super) fn in_memory_expiry_scan_capped(
 /// keys than objects -- and otherwise the first deadline of the bucket's range in
 /// `expiry_by_bucket`. A bucket with no objects and no deadlines answers 0 as well. The cold
 /// scan loads a bucket only when this is non-zero and has passed.
+#[cfg(test)]
 pub(super) fn bucket_min_ttl(shard: &ShardState, routing_bucket: u32) -> u64 {
-    let objects = shard
-        .bucket_index
-        .bucket_map
-        .get(&routing_bucket)
+    let objects = shard.bucket_index.bucket_map.get(&routing_bucket)
         .map_or(0, |bucket| bucket.object_index.object_count());
-    let mut deadlines = shard.expiry_by_bucket.bucket(routing_bucket);
-    let Some((earliest, _)) = deadlines.next() else {
-        return 0;
-    };
-    let timed = 1 + deadlines.count();
-    if timed < objects {
-        return 0;
-    }
-    earliest
+    shard.expiry_by_bucket.covered_deadline(routing_bucket, objects, u64::MAX)
 }
 
-/// THE COLD EXPIRE SCAN: a cursor over routing buckets, `limit` buckets a round.
-///
-/// Each round takes the next `limit` buckets after `after` in bucket order. A bucket that IS in
-/// memory is passed over (the in-memory scan owns it) and still counts toward `limit`. A
-/// released bucket is selected for loading when its earliest deadline (`bucket_min_ttl`) is
-/// non-zero and has passed. As with the in-memory scan, an empty scan resets the cursor.
-///
-/// Returns the buckets to load, the cursor for the next round, and how many buckets this round
-/// scanned. The caller loads each and then expires every due object in it.
-pub(super) fn cold_expiry_scan(
-    shard: &ShardState,
+// Bound the guard even on a shard with no due entries. The outer round
+// keeps its original bucket limits and cutoff across these holds.
+const EXPIRE_BUCKETS_PER_HOLD: usize = 512;
+
+struct ExpiryRound {
+    more_hot: bool,
+    owner: Option<super::shard_guard::ShardHandle>,
     now: u64,
-    limit: usize,
+    more_cold: bool,
+    applied: usize,
+}
+
+struct ColdSelection {
+    bucket: Option<u32>,
     after: Option<u32>,
-) -> (Vec<u32>, Option<u32>, usize) {
-    let buckets: Vec<_> = shard.bucket_index.bucket_map.range_after(after).take(limit).collect();
-    let Some((last, _)) = buckets.last() else {
-        return (Vec::new(), None, 0);
+    walked: usize,
+    more: bool,
+}
+
+// Stop at one load. The bucket is charged once its captured due prefix is
+// consumed. An empty walk resets the cursor on the following round.
+fn cold_expiry_scan(shard: &ShardState, now: u64, limit: usize) -> ColdSelection {
+    let after = cold_expiry_bucket_cursor(shard);
+    let mut selection = ColdSelection { bucket: None, after, walked: 0, more: false };
+    // A failed append retains the pre-hold cursor. Finish the already
+    // loaded bucket before allowing another load to replace its retry.
+    let start = match shard.expiry_by_bucket.loaded_for_expiry {
+        Some(id) if shard.bucket_index.bucket_map.contains_key(&id) => id.checked_sub(1),
+        _ => after,
     };
-    let next = Some(**last);
-    let to_load = buckets
-        .iter()
-        .filter(|(_, bucket)| !bucket.in_memory())
-        .map(|(routing_bucket, _)| **routing_bucket)
-        .filter(|routing_bucket| {
-            let earliest = bucket_min_ttl(shard, *routing_bucket);
-            earliest != 0 && earliest <= now
-        })
-        .collect();
-    (to_load, next, buckets.len())
+    let mut buckets = shard.bucket_index.bucket_map.range_after(start).take(limit);
+    while let Some((id, bucket)) = buckets.next() {
+        let eligible = if bucket.in_memory() {
+            shard.expiry_by_bucket.loaded_for_expiry == Some(*id)
+        } else {
+            shard.expiry_by_bucket.covered_deadline(*id, bucket.object_index.object_count(), now) != 0
+        };
+        if eligible {
+            selection.bucket = Some(*id);
+            selection.more = buckets.next().is_some();
+            return selection;
+        }
+        selection.after = Some(*id);
+        selection.walked += 1;
+        if selection.walked == EXPIRE_BUCKETS_PER_HOLD {
+            selection.more = buckets.next().is_some();
+            break;
+        }
+    }
+    if selection.walked == 0 {
+        selection.after = None;
+    }
+    selection
 }
 
 /// The cold expire cursor, stored in the cold slot of `expiry_scan_positions` the same way as
@@ -1340,6 +1349,13 @@ impl TemporalEngine {
                 );
                 owner_mismatch_block_refs = ownership.mismatches;
                 missing_owner_block_refs = ownership.missing_owner_block_refs;
+                // The live entries come from the same bucket-index walk when the map
+                // is populated. With an empty map they come directly from the model maps,
+                // so the layout report still needs its own bucket-index fallback.
+                let indexed_entries = (!shard.bucket_index.bucket_map.is_empty())
+                    .then_some(live_entries.as_slice());
+                feature_block_layout =
+                    storage_feature_block_layout_report(&self.block_store, shard, indexed_entries);
                 // `storage_object_lifecycle_report` is this call with an empty bucket selection and a
                 // routing function it never reaches -- see `storage_object_lifecycle_report_for_buckets`.
                 object_lifecycle = object_lifecycle_report_from_entries(
@@ -1351,7 +1367,6 @@ impl TemporalEngine {
                 );
                 object_lifecycle.owner_mismatch_block_refs = owner_mismatch_block_refs.len() as u64;
                 object_lifecycle.missing_owner_block_refs = missing_owner_block_refs as u64;
-                feature_block_layout = storage_feature_block_layout_report(&self.block_store, shard);
             }
             let block_slab_live_reports = block_slab_live_reports
                 .into_values()
@@ -1625,26 +1640,20 @@ impl TemporalEngine {
     /// decide that nothing is collectable, where a wrong answer costs a skipped round; it must
     /// not use it to decide that something is, which the walk has to confirm.
     pub(crate) fn live_block_slab_ids_from_tally(&self) -> Option<Vec<u64>> {
+        Some(self.live_slab_tally_set()?.into_iter().collect())
+    }
+
+    fn live_slab_tally_set(&self) -> Option<BTreeSet<u64>> {
         // THE KEPT TABLE IS THE SAME UNION, read with no shard guard. It is ready exactly when every
         // loaded shard's tally is attached and derived, the condition the walk below checks shard
         // by shard, and it holds their sum.
         let kept = self.block_store.slab_live_stats();
         if kept.is_ready() {
-            let mut ids: std::collections::BTreeSet<u64> = kept
-                .snapshot()
-                .into_iter()
-                .filter(|(_, live)| live.block_refs > 0)
-                .map(|(block_slab_id, _)| block_slab_id)
-                .collect();
-            for pinned in self
-                .unpublished_compaction_slabs
-                .read()
-                .expect("unpublished compaction lock poisoned")
-                .values()
-            {
+            let mut ids = kept.referenced_slab_ids();
+            for pinned in self.distinct_compaction_pins() {
                 ids.extend(pinned.iter().copied());
             }
-            return Some(ids.into_iter().collect());
+            return Some(ids);
         }
         self.shards.with_all_states(|shards| {
             let mut ids = std::collections::BTreeSet::new();
@@ -1654,15 +1663,10 @@ impl TemporalEngine {
                 }
                 ids.extend(shard.bucket_index.block_slab_live.live_slab_ids());
             }
-            for pinned in self
-                .unpublished_compaction_slabs
-                .read()
-                .expect("unpublished compaction lock poisoned")
-                .values()
-            {
+            for pinned in self.distinct_compaction_pins() {
                 ids.extend(pinned.iter().copied());
             }
-            Some(ids.into_iter().collect())
+            Some(ids)
         })
     }
 
@@ -1684,9 +1688,9 @@ impl TemporalEngine {
             let mut ids = shard
                 .map(collect_live_block_slab_ids)
                 .unwrap_or_default();
-            if let Some(pinned) = self.unpublished_compaction_slabs
-                .read().expect("unpublished compaction lock poisoned").get(&shard_id)
-            {
+            let pinned = self.unpublished_compaction_slabs
+                .read().expect("unpublished compaction lock poisoned").get(&shard_id).cloned();
+            if let Some(pinned) = pinned {
                 ids.extend(pinned.iter().copied());
             }
             ids.into_iter().collect()
@@ -1711,9 +1715,7 @@ impl TemporalEngine {
                 .values()
                 .flat_map(|shard| collect_live_block_slab_ids(shard))
                 .collect::<std::collections::BTreeSet<_>>();
-            for pinned in self.unpublished_compaction_slabs
-                .read().expect("unpublished compaction lock poisoned").values()
-            {
+            for pinned in self.distinct_compaction_pins() {
                 ids.extend(pinned.iter().copied());
             }
             ids.into_iter().collect()
@@ -1766,10 +1768,8 @@ impl TemporalEngine {
             SLAB_DESTROY_BY_COUNTER_ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Some(ConfirmedLive { live, pending: false });
         }
-        let tally: std::collections::BTreeSet<u64> =
-            self.live_block_slab_ids_from_tally()?.into_iter().collect();
-        let candidates = candidates_of(&tally);
-        let mut live = tally;
+        let live = self.live_slab_tally_set()?;
+        let candidates = candidates_of(&live);
         if candidates.is_empty() {
             return Some(ConfirmedLive { live: live.into_iter().collect(), pending: false });
         }
@@ -1781,26 +1781,45 @@ impl TemporalEngine {
         } else {
             self.advance_slab_confirmation(purpose, &candidates, buckets_per_round)?
         };
-        let pending = match step {
+        match &step {
             ConfirmStep::Pending => {
                 SLAB_CONFIRM_PENDING_ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                live.extend(candidates.iter().copied());
-                true
             }
-            ConfirmStep::Done(confirmation) => {
-                if confirmation.referenced.is_empty() {
-                    live.extend(candidates.difference(&confirmation.dead).copied());
-                } else {
-                    SLAB_CONFIRM_DISAGREEMENTS.fetch_add(
-                        confirmation.referenced.len() as u64,
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
-                    live.extend(candidates.iter().copied());
+            ConfirmStep::Done(confirmation) if !confirmation.referenced.is_empty() => {
+                SLAB_CONFIRM_DISAGREEMENTS.fetch_add(
+                    confirmation.referenced.len() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+            ConfirmStep::Done(_) => {}
+        }
+        Some(Self::confirmed_slab_union(&live, &candidates, step))
+    }
+
+    fn confirmed_slab_union(
+        live: &BTreeSet<u64>, candidates: &BTreeSet<u64>, step: ConfirmStep,
+    ) -> ConfirmedLive {
+        // A completed pass can describe an earlier candidate set. Exclude
+        // only confirmed deaths still proposed and never override live IDs.
+        let pending = matches!(&step, ConfirmStep::Pending);
+        let ids = match step {
+            ConfirmStep::Done(result) if result.referenced.is_empty() => {
+                let mut retained = live.iter().copied().peekable();
+                let mut ids = Vec::with_capacity(live.len());
+                for &id in candidates.difference(&result.dead) {
+                    while retained.peek().is_some_and(|&next| next < id) {
+                        ids.push(retained.next().unwrap());
+                    }
+                    if retained.peek() != Some(&id) {
+                        ids.push(id);
+                    }
                 }
-                false
+                ids.extend(retained);
+                ids
             }
+            _ => live.union(candidates).copied().collect(),
         };
-        Some(ConfirmedLive { live: live.into_iter().collect(), pending })
+        ConfirmedLive { live: ids, pending }
     }
 
     /// One round of the `purpose`'s resumable confirmation pass, starting one if none is in flight.
@@ -1873,6 +1892,28 @@ impl TemporalEngine {
         }
     }
 
+    fn record_candidate_slabs(
+        candidates: &BTreeSet<u64>, referenced: &mut BTreeSet<u64>,
+        ids: impl Iterator<Item = u64>,
+    ) {
+        if referenced.len() == candidates.len() {
+            return;
+        }
+        let mut previous = None;
+        for id in ids {
+            if previous == Some(id) {
+                continue;
+            }
+            previous = Some(id);
+            if candidates.contains(&id) {
+                referenced.insert(id);
+                if referenced.len() == candidates.len() {
+                    break;
+                }
+            }
+        }
+    }
+
     /// Visit at most `bucket_budget` more buckets of `pass`, in holds of at most
     /// `buckets_per_slice`. `Some(true)` once every bucket of every shard has been visited,
     /// `Some(false)` when the budget ran out first, `None` when the pass must be abandoned.
@@ -1892,7 +1933,8 @@ impl TemporalEngine {
             let shard_id = pass.shard_ids[pass.shard_index];
             let cursor = pass.cursor;
             let candidates = &pass.candidates;
-            let (last, buckets, referenced) = self.shards.with_state(shard_id, |shard| {
+            let referenced = &mut pass.found.referenced;
+            let (last, buckets) = self.shards.with_state(shard_id, |shard| {
                 let shard = shard?;
                 let index = &shard.bucket_index;
                 if !index.block_slab_live.is_ready()
@@ -1903,28 +1945,23 @@ impl TemporalEngine {
                 }
                 let mut last = None;
                 let mut buckets = 0u64;
-                let mut referenced = Vec::new();
                 for (routing_bucket, bucket) in index.bucket_map.range_after(cursor).take(take) {
                     buckets += 1;
                     last = Some(*routing_bucket);
-                    for (_, block) in bucket.block_index.iter() {
-                        let block_slab_id = block.address.block_slab_id();
-                        if candidates.contains(&block_slab_id) {
-                            referenced.push(block_slab_id);
-                        }
-                    }
-                    for row in bucket.tombstone_elements.iter() {
-                        if candidates.contains(&row.block.0) {
-                            referenced.push(row.block.0);
-                        }
+                    // Keep counting bucket visits and validating each shard even
+                    // after every candidate has a witness.
+                    if referenced.len() < candidates.len() {
+                        let blocks = bucket.block_index.iter()
+                            .map(|(_, block)| block.address.block_slab_id());
+                        let tombstones = bucket.tombstone_elements.iter().map(|row| row.block.0);
+                        Self::record_candidate_slabs(candidates, referenced, blocks.chain(tombstones));
                     }
                 }
-                Some((last, buckets, referenced))
+                Some((last, buckets))
             })?;
             pass.found.slices += 1;
             pass.found.buckets_visited += buckets;
             pass.found.max_slice_buckets = pass.found.max_slice_buckets.max(buckets);
-            pass.found.referenced.extend(referenced);
             left = left.saturating_sub(buckets as usize);
             if (buckets as usize) < take {
                 pass.shard_index += 1;
@@ -1940,29 +1977,31 @@ impl TemporalEngine {
     /// live, or that a compaction has since pinned, is not dead.
     fn finish_slab_confirm_pass(&self, pass: SlabConfirmPass) -> Option<SlabDeathConfirmation> {
         let SlabConfirmPass { candidates, shard_ids, mut found, .. } = pass;
-        let (same_shards, live_now) = self.shards.with_all_states(|shards| {
-            let same = shards.keys().copied().eq(shard_ids.iter().copied());
-            let mut live = std::collections::BTreeSet::new();
-            for shard in shards.values() {
-                live.extend(shard.bucket_index.block_slab_live.live_slab_ids());
+        let mut dead = candidates;
+        dead.retain(|id| !found.referenced.contains(id));
+        self.shards.with_all_states(|shards| {
+            if !shards.keys().copied().eq(shard_ids.iter().copied()) {
+                return None;
             }
-            (same, live)
-        });
-        if !same_shards {
-            return None;
+            for shard in shards.values() {
+                if dead.is_empty() {
+                    break;
+                }
+                shard.bucket_index.block_slab_live.exclude_live_slabs(&mut dead);
+            }
+            Some(())
+        })?;
+        // Capture all pins at one instant after the tally check. Read the
+        // immutable sets outside the lock, including pins from other shards.
+        if !dead.is_empty() {
+            for pinned in self.distinct_compaction_pins() {
+                if dead.is_empty() {
+                    break;
+                }
+                Self::exclude_compaction_pins(&mut dead, &pinned);
+            }
         }
-        let pinned: std::collections::BTreeSet<u64> = self
-            .unpublished_compaction_slabs
-            .read()
-            .expect("unpublished compaction lock poisoned")
-            .values()
-            .flat_map(|slabs| slabs.iter().copied())
-            .collect();
-        found.dead = candidates
-            .iter()
-            .copied()
-            .filter(|id| !found.referenced.contains(id) && !live_now.contains(id) && !pinned.contains(id))
-            .collect();
+        found.dead = dead;
         SLAB_CONFIRM_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         SLAB_CONFIRM_PASSES_HERE.with(|passes| passes.set(passes.get() + 1));
         Some(found)
@@ -1985,9 +2024,7 @@ impl TemporalEngine {
                 }
                 ids.extend(tally.iter().map(|(block_slab_id, _)| block_slab_id));
             }
-            for pinned in self.unpublished_compaction_slabs
-                .read().expect("unpublished compaction lock poisoned").values()
-            {
+            for pinned in self.distinct_compaction_pins() {
                 ids.extend(pinned.iter().copied());
             }
             Some(ids.into_iter().collect())
@@ -2022,7 +2059,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
         request: ShardExpirySweepRequest,
     ) -> Result<ShardExpirySweepReport, Status> {
         let shard_id = request.shard_id;
-        let outcome = self.sweep_expired_records_with_budget_mode(request, false, None);
+        let outcome = self.sweep_expired_records_with_budget_mode(request, None);
         self.wal_store.request_background_flush(shard_id);
         outcome
     }
@@ -2032,14 +2069,29 @@ fn expiry_scan_budget(limit: usize) -> usize {
         &self,
         request: ShardExpirySweepRequest,
     ) -> Result<ShardExpirySweepReport, Status> {
+        self.sweep_expired_records_counted(request).1
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_expiry_append_after_for_test(frames: Option<usize>) {
+        super::maintenance_log::FAIL_APPEND_AFTER.with(|slot| slot.set(frames));
+    }
+
+    pub(crate) fn sweep_expired_records_counted(
+        &self,
+        request: ShardExpirySweepRequest,
+    ) -> (usize, Result<ShardExpirySweepReport, Status>) {
         let shard_id = request.shard_id;
-        let outcome = self.sweep_expired_records_in_capped_holds(request);
+        let mut round = ExpiryRound {
+            owner: self.shards.handle(shard_id), now: now_ms(), more_hot: false, more_cold: false, applied: 0,
+        };
+        let outcome = self.sweep_expired_records_in_capped_holds(request, &mut round);
         // EVERY ROUND ENDS WITH A COMMIT OF ITS LOG, and the commit does not wait. The round's
         // deletions are appended unsynced (`MaintenanceDeletion`, `sync = false`), so without this
         // they would become durable only at some later barrier. Done on every round, whether it
         // removed anything, failed, or had both limits at zero, so a quiet shard's tail is synced too.
         self.wal_store.request_background_flush(shard_id);
-        outcome
+        (round.applied, outcome)
     }
 
     /// ONE MAINTENANCE ROUND, IN AS MANY CAPPED HOLDS AS IT NEEDS.
@@ -2047,8 +2099,8 @@ fn expiry_scan_budget(limit: usize) -> usize {
     /// The round covers `max_hot_buckets_per_round` buckets of the in-memory cursor and
     /// `max_cold_buckets_per_round` of the cold one, as before. Each in-memory hold takes at most
     /// `EXPIRE_DUE_ENTRIES_PER_HOLD` due entries, so a round over buckets with many due keys takes
-    /// several holds instead of one long one; the cold buckets take one hold after them. Each hold
-    /// appends its own deletion record.
+    /// several holds. Cold holds follow with the same entry cap and at most
+    /// one reload each. Each hold appends its own deletion record.
     ///
     /// Another in-memory hold is taken only when the last one stopped on its cap. A hold that
     /// walked fewer buckets without reaching the cap reached the end of the bucket map, and the
@@ -2056,21 +2108,12 @@ fn expiry_scan_budget(limit: usize) -> usize {
     fn sweep_expired_records_in_capped_holds(
         &self,
         request: ShardExpirySweepRequest,
+        round: &mut ExpiryRound,
     ) -> Result<ShardExpirySweepReport, Status> {
-        self.sweep_expired_records_in_capped_holds_at(request, now_ms())
-    }
-
-    fn sweep_expired_records_in_capped_holds_at(
-        &self,
-        request: ShardExpirySweepRequest,
-        round_now: u64,
-    ) -> Result<ShardExpirySweepReport, Status> {
-        // Every capped hold in the round uses the same expiry cutoff.
         let hot_limit = request.max_hot_buckets_per_round;
         let cold_limit = request.max_cold_buckets_per_round;
-        if hot_limit == 0 {
-            // The cold class alone, or neither: one hold, as before.
-            return self.sweep_expired_records_with_budget_mode(request, true, Some(round_now));
+        if hot_limit == 0 && cold_limit == 0 {
+            return self.sweep_expired_records_with_budget_mode(request, Some(&mut *round));
         }
         let mut total = ShardExpirySweepReport {
             shard_id: request.shard_id,
@@ -2086,8 +2129,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
                     max_cold_buckets_per_round: 0,
                     ..request.clone()
                 },
-                true,
-                Some(round_now),
+                Some(&mut *round),
             )?;
             hot_left = hot_left.saturating_sub(slice.hot_buckets_scanned);
             total.expired_records_removed =
@@ -2095,34 +2137,52 @@ fn expiry_scan_budget(limit: usize) -> usize {
             total.hot_buckets_scanned = total.hot_buckets_scanned.saturating_add(slice.hot_buckets_scanned);
             total.scanned_records = total.scanned_records.saturating_add(slice.scanned_records);
             total.skipped_records = total.skipped_records.saturating_add(slice.skipped_records);
-            if slice.scanned_records < EXPIRE_DUE_ENTRIES_PER_HOLD {
+            if !round.more_hot {
                 break;
             }
         }
-        if cold_limit > 0 {
+        let mut cold_left = cold_limit;
+        while cold_left > 0 {
+            round.more_cold = false;
             let cold = self.sweep_expired_records_with_budget_mode(
-                ShardExpirySweepRequest { max_hot_buckets_per_round: 0, ..request },
-                true,
-                Some(round_now),
+                ShardExpirySweepRequest {
+                    max_hot_buckets_per_round: 0, max_cold_buckets_per_round: cold_left, ..request.clone()
+                },
+                Some(&mut *round),
             )?;
+            cold_left = cold_left.saturating_sub(cold.cold_buckets_scanned);
             total.expired_records_removed =
                 total.expired_records_removed.saturating_add(cold.expired_records_removed);
-            total.cold_buckets_scanned = cold.cold_buckets_scanned;
+            total.cold_buckets_scanned += cold.cold_buckets_scanned;
             total.scanned_records = total.scanned_records.saturating_add(cold.scanned_records);
             total.skipped_records = total.skipped_records.saturating_add(cold.skipped_records);
-            total.loaded_for_expire = cold.loaded_for_expire;
+            total.loaded_for_expire += cold.loaded_for_expire;
+            if !round.more_cold {
+                break;
+            }
         }
         Ok(total)
+    }
+
+    #[cfg(test)]
+    fn sweep_expired_records_in_capped_holds_at(
+        &self,
+        request: ShardExpirySweepRequest,
+        round_now: u64,
+    ) -> Result<ShardExpirySweepReport, Status> {
+        let mut round = ExpiryRound {
+            owner: self.shards.handle(request.shard_id), now: round_now, more_hot: false, more_cold: false, applied: 0,
+        };
+        self.sweep_expired_records_in_capped_holds(request, &mut round)
     }
 
     fn sweep_expired_records_with_budget_mode(
         &self,
         request: ShardExpirySweepRequest,
-        zero_disables: bool,
-        round_now: Option<u64>,
+        round: Option<&mut ExpiryRound>,
     ) -> Result<ShardExpirySweepReport, Status> {
         let shard_id = request.shard_id;
-        let outcome = self.sweep_expired_records_with_request_uncounted(request, zero_disables, round_now);
+        let outcome = self.sweep_expired_records_with_request_uncounted(request, round);
         if let Err(status) = &outcome {
             // The runtime drops this error and moves to the next shard, so without a count a
             // sweep that fails every tick is indistinguishable from one with nothing due.
@@ -2140,9 +2200,9 @@ fn expiry_scan_budget(limit: usize) -> usize {
     fn sweep_expired_records_with_request_uncounted(
         &self,
         request: ShardExpirySweepRequest,
-        zero_disables: bool,
-        round_now: Option<u64>,
+        mut round: Option<&mut ExpiryRound>,
     ) -> Result<ShardExpirySweepReport, Status> {
+        let zero_disables = round.is_some();
         if zero_disables && request.max_hot_buckets_per_round == 0
             && request.max_cold_buckets_per_round == 0
         {
@@ -2161,7 +2221,16 @@ fn expiry_scan_budget(limit: usize) -> usize {
             let Some(shard) = shard else {
                 return Err(Status::error("shard_not_loaded", "shard is not loaded"));
             };
-            let now = round_now.unwrap_or_else(now_ms);
+            let now = if let Some(round) = round.as_deref() {
+                if !self.shards.handle(request.shard_id).zip(round.owner.as_ref())
+                    .is_some_and(|(current, owner)| current.same_incarnation(owner))
+                {
+                    return Err(Status::error("shard_not_loaded", "expiry owner changed"));
+                }
+                round.now
+            } else {
+                now_ms()
+            };
             #[cfg(test)]
             expiry_round_clock_tests::observe_cutoff(now);
             let hot_limit = request.max_hot_buckets_per_round;
@@ -2189,8 +2258,17 @@ fn expiry_scan_budget(limit: usize) -> usize {
                     (Vec::new(), hot_expiry_bucket_cursor(shard), 0)
                 } else {
                     let (selected, next, walked, read) = in_memory_expiry_scan_capped(
-                        shard, now, hot_limit, hot_expiry_bucket_cursor(shard), EXPIRE_DUE_ENTRIES_PER_HOLD,
+                        shard, now, hot_limit.min(EXPIRE_BUCKETS_PER_HOLD),
+                        hot_expiry_bucket_cursor(shard), EXPIRE_DUE_ENTRIES_PER_HOLD,
                     );
+                    // Do not consume the empty wrap round when a slice
+                    // ends exactly at the final bucket.
+                    round.as_deref_mut().expect("maintenance hold").more_hot =
+                        walked < hot_limit
+                        && (walked == EXPIRE_BUCKETS_PER_HOLD || selected.len() == EXPIRE_DUE_ENTRIES_PER_HOLD)
+                        && shard.bucket_index.bucket_map.range_after(next).next().is_some();
+                    // The hold diagnostic counts deadline entries, including
+                    // the lookahead. Bucket visits are reported separately.
                     visited.add(read as u64);
                     (selected, next, walked)
                 }
@@ -2201,29 +2279,37 @@ fn expiry_scan_budget(limit: usize) -> usize {
                 (selected, None, walked)
             };
             let mut loaded_for_expire = 0usize;
+            let mut partial_cold = false;
             let (mut cold_selected, next_cold_bucket, cold_buckets_walked) = if zero_disables {
                 if cold_limit == 0 || !request.load_cold_buckets {
                     (Vec::new(), cold_expiry_bucket_cursor(shard), 0)
                 } else {
-                    let (to_load, next, walked) =
-                        cold_expiry_scan(shard, now, cold_limit, cold_expiry_bucket_cursor(shard));
+                    let mut selection = cold_expiry_scan(shard, now, cold_limit);
                     let mut due = Vec::new();
-                    for bucket in to_load {
-                        // The reload re-derives the bucket's blocks from the model maps; it reads
-                        // nothing from disk, so it stays inside this guard.
-                        if super::storage_bucket_internals::reload_released_bucket(
+                    if let Some(bucket) = selection.bucket {
+                        let resident = shard.bucket_index.bucket_map.get(&bucket)
+                            .is_some_and(|node| node.in_memory());
+                        let ready = resident || super::storage_bucket_internals::reload_released_bucket(
                             shard, request.shard_id, bucket,
-                        ) {
-                            loaded_for_expire += 1;
-                        }
-                        due.extend(
-                            shard.expiry_by_bucket.bucket(bucket)
-                                .filter(|(deadline, _)| *deadline != 0 && *deadline <= now)
-                                .map(|(deadline, key)| (key.to_string(), deadline)),
                         );
+                        // A successful reload can retire an empty bucket.
+                        if ready && shard.bucket_index.bucket_map.get(&bucket)
+                            .is_some_and(|node| node.in_memory()) {
+                            loaded_for_expire = usize::from(!resident);
+                            shard.expiry_by_bucket.loaded_for_expiry = Some(bucket);
+                            let mut entries = shard.expiry_by_bucket.due(bucket, now);
+                            due.extend(entries.by_ref().take(EXPIRE_DUE_ENTRIES_PER_HOLD)
+                                .map(|(deadline, key)| (std::sync::Arc::clone(key), deadline)));
+                            partial_cold = entries.next().is_some();
+                        }
+                        if !partial_cold {
+                            selection.after = Some(bucket);
+                            selection.walked += 1;
+                        }
                     }
-                    visited.add(walked.saturating_add(due.len()) as u64);
-                    (due, next, walked)
+                    round.as_deref_mut().expect("maintenance hold").more_cold = partial_cold || selection.more;
+                    visited.add((selection.walked + due.len() + usize::from(partial_cold)) as u64);
+                    (due, selection.after, selection.walked)
                 }
             } else {
                 let selected = explicit(cold_limit, false);
@@ -2234,8 +2320,8 @@ fn expiry_scan_budget(limit: usize) -> usize {
             // A key the in-memory scan already took is not expired twice.
             if !hot_selected.is_empty() && !cold_selected.is_empty() {
                 let taken: std::collections::HashSet<&str> =
-                    hot_selected.iter().map(|(key, _)| key.as_str()).collect();
-                cold_selected.retain(|(key, _)| !taken.contains(key.as_str()));
+                    hot_selected.iter().map(|(key, _)| key.as_ref()).collect();
+                cold_selected.retain(|(key, _)| !taken.contains::<str>(key.as_ref()));
             }
             EXPIRY_GUARD_NANOS.add_since(&EXPIRY_GUARD_NANOS.select, phase);
             let mut expired_records_removed = 0;
@@ -2308,7 +2394,13 @@ fn expiry_scan_budget(limit: usize) -> usize {
                     EXPIRY_GUARD_NANOS.wal_append.fetch_add(
                         (phase.elapsed().as_nanos() as u64).saturating_sub(result.apply_ns),
                         std::sync::atomic::Ordering::Relaxed);
-                    if let Some(error) = result.error { return Err(error); }
+                    if let Some(error) = result.error {
+                        // Earlier frames in this hold have already been applied.
+                        if let Some(round) = round.as_deref_mut() {
+                            round.applied = round.applied.saturating_add(result.removed_keys);
+                        }
+                        return Err(error);
+                    }
                     expired_records_removed = result.removed_keys;
                 } else {
                     let phase = std::time::Instant::now();
@@ -2397,11 +2489,17 @@ fn expiry_scan_budget(limit: usize) -> usize {
                 });
                 EXPIRY_GUARD_NANOS.add_since(&EXPIRY_GUARD_NANOS.checkpoint, phase);
             }
+            if let Some(round) = round.as_deref_mut() {
+                round.applied = round.applied.saturating_add(expired_records_removed);
+            }
             // An append error leaves the previous positions intact so unlogged work can retry.
             // Policy-disabled cold scans still report skipped work, without advancing cold expiry.
             if zero_disables {
                 shard.expiry_scan_positions[0] = hot_expiry_bucket_position(next_hot_bucket);
                 shard.expiry_scan_positions[1] = hot_expiry_bucket_position(next_cold_bucket);
+                if cold_limit > 0 && request.load_cold_buckets && !partial_cold {
+                    shard.expiry_by_bucket.loaded_for_expiry = None;
+                }
             }
             // Admit deltas before releasing the owner. The whole-image measurement
             // still has a guarded control and a separate detached arm.
@@ -2589,11 +2687,104 @@ fn expiry_scan_budget(limit: usize) -> usize {
         self.compact_shard_blocks_with_budgets(shard_id, budget_bytes, usize::MAX)
     }
 
+    fn exclude_compaction_pins(dead: &mut BTreeSet<u64>, pinned: &BTreeSet<u64>) {
+        let (Some(&first), Some(&last), Some(&low), Some(&high)) =
+            (dead.first(), dead.last(), pinned.first(), pinned.last())
+        else {
+            return;
+        };
+        let start = first.max(low);
+        let end = last.min(high);
+        if start > end {
+            return;
+        }
+        // Even a very large pin tree can overlap the candidates at just
+        // one endpoint. The interval bounds the number of distinct pins.
+        if pinned.len() <= dead.len() || end - start < dead.len() as u64 {
+            for id in pinned.range(start..=end) {
+                dead.remove(id);
+            }
+        } else {
+            dead.retain(|id| !pinned.contains(id));
+        }
+    }
+
+    fn pins_cover(held: &BTreeSet<u64>, wanted: &BTreeSet<u64>) -> bool {
+        if wanted.is_empty() {
+            return true;
+        }
+        if held.len() < wanted.len() {
+            return false;
+        }
+        let first = *held.first().unwrap();
+        let last = *held.last().unwrap();
+        if *wanted.first().unwrap() < first || *wanted.last().unwrap() > last {
+            return false;
+        }
+        // Distinct IDs filling the entire interval prove coverage even for
+        // a sparse request. Compare distances to avoid wrapping at u64::MAX.
+        last - first == (held.len() - 1) as u64 || wanted.is_subset(held)
+    }
+
+    fn distinct_compaction_pins(&self) -> Vec<std::sync::Arc<BTreeSet<u64>>> {
+        use std::sync::Arc;
+        let mut snapshots: Vec<_> = self.unpublished_compaction_slabs
+            .read().expect("unpublished compaction lock poisoned")
+            .values().cloned().collect();
+        // Multiple shards may hold one catalog snapshot. Keep the handles
+        // alive while comparing allocations, outside the shared lock.
+        snapshots.sort_unstable_by_key(Arc::as_ptr);
+        snapshots.dedup_by(|a, b| Arc::ptr_eq(a, b));
+        snapshots
+    }
+
+    fn replace_compaction_pins(
+        &self, shard_id: ShardId, expected: &std::sync::Arc<BTreeSet<u64>>,
+        updated: std::sync::Arc<BTreeSet<u64>>,
+    ) -> bool {
+        let mut pins = self.unpublished_compaction_slabs
+            .write().expect("unpublished compaction lock poisoned");
+        let Some(current) = pins.get_mut(&shard_id) else { return false };
+        if !std::sync::Arc::ptr_eq(current, expected) {
+            return false;
+        }
+        // The caller still owns expected, so replacement cannot free a
+        // large tree under this guard.
+        *current = updated;
+        true
+    }
+
     /// Hold the slabs the on-disk index may still name until a round publishes.
-    fn pin_unpublished_compaction(&self, shard_id: ShardId, pre_round_slabs: &BTreeSet<u64>) {
-        self.unpublished_compaction_slabs
-            .write().expect("unpublished compaction lock poisoned")
-            .entry(shard_id).or_default().extend(pre_round_slabs.iter().copied());
+    fn pin_unpublished_compaction(
+        &self, shard_id: ShardId, incoming: &std::sync::Arc<BTreeSet<u64>>,
+    ) {
+        use std::sync::Arc;
+        loop {
+            let prior = {
+                let mut pins = self.unpublished_compaction_slabs
+                    .write().expect("unpublished compaction lock poisoned");
+                let Some(held) = pins.get(&shard_id) else {
+                    pins.insert(shard_id, Arc::clone(incoming));
+                    return;
+                };
+                if Arc::ptr_eq(held, incoming) || incoming.is_empty() {
+                    return;
+                }
+                Arc::clone(held)
+            };
+            // Build against immutable inputs. A concurrent publication or
+            // clear invalidates this merge, including any retired sources.
+            let updated = if Self::pins_cover(&prior, incoming) {
+                Arc::clone(&prior)
+            } else if Self::pins_cover(incoming, &prior) {
+                Arc::clone(incoming)
+            } else {
+                Arc::new(prior.union(incoming).copied().collect())
+            };
+            if self.replace_compaction_pins(shard_id, &prior, updated) {
+                return;
+            }
+        }
     }
 
     /// The block durability barrier, with a test seam in front of it.
@@ -2624,8 +2815,9 @@ fn expiry_scan_budget(limit: usize) -> usize {
     }
 
     fn clear_unpublished_compaction(&self, shard_id: ShardId) {
-        self.unpublished_compaction_slabs
+        let retired = self.unpublished_compaction_slabs
             .write().expect("unpublished compaction lock poisoned").remove(&shard_id);
+        drop(retired);
     }
 
     // Called under the shard write guard, after the block durability barrier succeeds.
@@ -3259,6 +3451,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
                 .iter()
                 .map(|entry| entry.address.block_slab_id())
                 .collect::<BTreeSet<u64>>();
+            let pre_round_slabs = std::sync::Arc::new(pre_round_slabs);
             // WHICH OBJECTS HAVE A BLOCK ON A SLAB THIS ROUND WANTS EMPTIED. The arms below used to
             // visit every key of five models and let `should_relocate` decline each block, which is
             // O(shard) work for a round whose drain set names a handful of slabs. The entries above are
@@ -3658,6 +3851,108 @@ mod physical_empty_reclaim_ranking_tests {
     use super::*;
 
     #[test]
+    fn slab_union_preserves_new_candidates_and_live_ids_after_a_resumed_pass() {
+        let live = BTreeSet::from([0, 3, 5, u64::MAX]);
+        let candidates = BTreeSet::from([1, 2, 3, 5, 6, u64::MAX]);
+        let combine = |step| TemporalEngine::confirmed_slab_union(&live, &candidates, step);
+        let pending = combine(ConfirmStep::Pending);
+        assert!(pending.pending);
+        assert_eq!(pending.live, [0, 1, 2, 3, 5, 6, u64::MAX]);
+        let mut pass = SlabDeathConfirmation::default();
+        pass.dead = BTreeSet::from([0, 1, 4, 5, u64::MAX]);
+        let done = combine(ConfirmStep::Done(pass.clone()));
+        assert!(!done.pending);
+        assert_eq!(done.live, [0, 2, 3, 5, 6, u64::MAX]);
+        pass.referenced.insert(4);
+        let drift = combine(ConfirmStep::Done(pass));
+        assert!(!drift.pending);
+        assert_eq!(drift.live, pending.live);
+    }
+
+    #[test]
+    fn slab_confirmation_stops_at_the_last_distinct_candidate_across_slices() {
+        let candidates = BTreeSet::from([0, 9, u64::MAX]);
+        let mut seen = BTreeSet::new();
+        TemporalEngine::record_candidate_slabs(&candidates, &mut seen,
+            std::iter::repeat(9).take(65_536).chain([2, 9, 0]));
+        assert_eq!(seen, BTreeSet::from([0, 9]));
+        TemporalEngine::record_candidate_slabs(&candidates, &mut seen,
+            [7, 9, u64::MAX].into_iter().chain(std::iter::once_with(|| panic!("read suffix"))));
+        assert_eq!(seen, candidates);
+        TemporalEngine::record_candidate_slabs(&candidates, &mut seen,
+            std::iter::once_with(|| panic!("read completed slice")));
+        TemporalEngine::record_candidate_slabs(&BTreeSet::new(), &mut BTreeSet::new(),
+            std::iter::once_with(|| panic!("read with no candidates")));
+    }
+
+    #[test]
+    fn slab_confirmation_excludes_only_pins_inside_the_candidate_range() {
+        let mut dead = (0..65_536u64).collect::<BTreeSet<_>>();
+        let pinned = (65_535..=131_072u64).collect::<BTreeSet<_>>();
+        TemporalEngine::exclude_compaction_pins(&mut dead, &pinned);
+        assert_eq!(dead, (0..65_535u64).collect::<BTreeSet<_>>());
+        let sets: Vec<BTreeSet<u64>> = (0..64u32).map(|mask| {
+            [0, 1, 9, 10, u64::MAX - 1, u64::MAX].into_iter().enumerate()
+                .filter_map(|(i, id)| (mask & (1 << i) != 0).then_some(id)).collect()
+        }).collect();
+        for candidates in &sets {
+            for pins in &sets {
+                let mut result = candidates.clone();
+                TemporalEngine::exclude_compaction_pins(&mut result, pins);
+                assert_eq!(result, candidates - pins);
+            }
+        }
+    }
+
+    #[test]
+    fn compaction_pin_coverage_checks_holes_and_terminal_ids() {
+        let sets: Vec<BTreeSet<u64>> = (0..64u32).map(|bits| {
+            [0, 1, 2, u64::MAX - 2, u64::MAX - 1, u64::MAX]
+                .into_iter().enumerate()
+                .filter_map(|(i, id)| (bits & (1 << i) != 0).then_some(id)).collect()
+        }).collect();
+        for held in &sets {
+            for wanted in &sets {
+                assert_eq!(TemporalEngine::pins_cover(held, wanted), wanted.is_subset(held));
+            }
+        }
+        let mut held: BTreeSet<u64> = (0..65_536).collect();
+        let wanted: BTreeSet<u64> = (0..65_536).step_by(2).collect();
+        assert!(TemporalEngine::pins_cover(&held, &wanted));
+        held.remove(&32_768);
+        assert!(!TemporalEngine::pins_cover(&held, &wanted));
+    }
+
+    #[test]
+    fn final_confirmation_checks_late_peer_pins_and_preserves_walk_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = TemporalEngine::with_local_dirs(
+            64 << 20, dir.path().join("cache"), dir.path().join("blocks"), dir.path().join("indexes"),
+        );
+        let _placement = crate::engine::value_once_in_test(false);
+        for shard_id in [1, 2] {
+            engine.load_shard(shard_id);
+            assert!(engine.execute(ExecuteRequest {
+                shard_id,
+                command: Command::SetAdd { key: format!("pin-{shard_id}"), member: vec![7; 64] },
+            }).status.ok);
+        }
+        let live = engine.live_block_slab_ids(1)[0];
+        let peer = live + 100;
+        for count in [1_u64, 4096] {
+            let mut pass = engine.start_slab_confirm_pass(BTreeSet::from([live, peer, peer + 1, peer + 2]));
+            assert_eq!(engine.run_slab_confirm_pass(&mut pass, usize::MAX, 1), Some(true));
+            assert!(pass.found.referenced.contains(&live));
+            let pins: BTreeSet<_> = std::iter::once(peer).chain((peer + 3)..(peer + 2 + count)).collect();
+            engine.pin_unpublished_compaction(2, &pins.into());
+            let result = engine.finish_slab_confirm_pass(pass).unwrap();
+            assert_eq!(result.dead, BTreeSet::from([peer + 1, peer + 2]));
+            assert_eq!(result.referenced, BTreeSet::from([live]));
+            engine.clear_unpublished_compaction(2);
+        }
+    }
+
+    #[test]
     fn empty_physical_ranking_matches_diagnostics_with_unready_wal_only_rows() {
         for clean in [128, 4096] {
             let dir = tempfile::tempdir().unwrap();
@@ -3967,6 +4262,53 @@ mod expiry_round_clock_tests {
         );
         engine.load_shard(1);
         engine
+    }
+
+    #[test]
+    fn matrixobject_sparse_expiry_releases_the_guard_and_preserves_the_empty_wrap() {
+        use crate::served_roots::{serve_shared_roots, stop_shared_roots, SharedRoots};
+        struct Mount(SharedRoots);
+        impl Drop for Mount {
+            fn drop(&mut self) {
+                CUTOFFS.with(|slot| { slot.borrow_mut().take(); });
+                stop_shared_roots(&self.0);
+            }
+        }
+        for count in [EXPIRE_BUCKETS_PER_HOLD * 2, EXPIRE_BUCKETS_PER_HOLD * 2 + 1] {
+            let dir = tempfile::tempdir().unwrap();
+            let roots = SharedRoots::under(&dir.path().join("indexes"), &dir.path().join("blocks"));
+            serve_shared_roots(&roots, crate::served_storage::tests::matrixobject(), "sparse/").unwrap();
+            let _mount = Mount(roots);
+            let engine = engine_at(dir.path());
+            let mut seen = std::collections::BTreeSet::new();
+            let commands: Vec<_> = (0..count * 4).map(|i| format!("sparse-{i}"))
+                .filter(|key| seen.insert(engine.routing_bucket_for_key(1, key)))
+                .take(count)
+                .map(|key| Command::StringSetEx { key, value: vec![1], ttl_ms: 600_000 })
+                .collect();
+            assert_eq!(commands.len(), count);
+            for chunk in commands.chunks(500) {
+                assert!(engine.batch_execute(crate::types::BatchExecuteRequest {
+                    shard_id: 1, commands: chunk.to_vec(),
+                }).status.ok);
+            }
+            let cutoff = now_ms();
+            let run = |limit, expected, holds| {
+                assert!(CUTOFFS.with(|slot| slot.borrow_mut().replace(Vec::new())).is_none());
+                let report = engine.sweep_expired_records_in_capped_holds_at(ShardExpirySweepRequest {
+                    shard_id: 1, max_hot_buckets_per_round: limit, max_cold_buckets_per_round: limit,
+                    load_cold_buckets: true,
+                }, cutoff).unwrap();
+                let visits = CUTOFFS.with(|slot| slot.borrow_mut().take().unwrap());
+                assert_eq!(visits, vec![cutoff; holds]);
+                assert_eq!((report.hot_buckets_scanned, report.cold_buckets_scanned), (expected, expected));
+                assert_eq!((report.expired_records_removed, report.loaded_for_expire), (0, 0));
+            };
+            run(count + 1, count, 2 * count.div_ceil(EXPIRE_BUCKETS_PER_HOLD));
+            run(count + 1, 0, 2);
+            run(EXPIRE_BUCKETS_PER_HOLD + 1, EXPIRE_BUCKETS_PER_HOLD + 1, 4);
+            run(count, count - EXPIRE_BUCKETS_PER_HOLD - 1, 2);
+        }
     }
 
     #[test]

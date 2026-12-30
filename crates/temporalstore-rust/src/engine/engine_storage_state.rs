@@ -264,6 +264,19 @@ pub(super) struct ReconstructedStringRow {
 pub(super) struct ExpiryByBucket {
     pub(super) range: (u32, u32),
     pub(super) entries: BTreeMap<(u32, u64, Arc<str>), ()>,
+    // A nonempty range with no count has exactly one deadline.
+    multiple: BTreeMap<u32, usize>,
+    // Materialize only for a shard with a cache budget. Store counts so
+    // removing the earliest deadline never needs a ledger scan.
+    budget_deadlines: std::sync::OnceLock<BTreeMap<u64, usize>>,
+    // A loaded cold bucket can outlive a partial batch or a failed WAL append.
+    pub(super) loaded_for_expiry: Option<u32>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static EXPIRY_SWEEP_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static EXPIRY_RANGE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl ExpiryByBucket {
@@ -277,14 +290,61 @@ impl ExpiryByBucket {
 
     pub(super) fn clear(&mut self) {
         self.entries.clear();
+        self.multiple.clear();
+        self.budget_deadlines.take();
+        self.loaded_for_expiry = None;
+    }
+
+    pub(super) fn rebuilt(range: (u32, u32), entries: BTreeMap<(u32, u64, Arc<str>), ()>) -> Self {
+        let mut multiple = BTreeMap::new();
+        let mut keys = entries.keys().peekable();
+        while let Some((bucket, _, _)) = keys.next() {
+            let mut count = 1;
+            while keys.peek().is_some_and(|next| next.0 == *bucket) {
+                keys.next();
+                count += 1;
+            }
+            if count > 1 {
+                multiple.insert(*bucket, count);
+            }
+        }
+        Self { range, entries, multiple, budget_deadlines: Default::default(), loaded_for_expiry: None }
     }
 
     pub(super) fn insert(&mut self, bucket: u32, deadline: u64, key: Arc<str>) {
-        self.entries.insert((bucket, deadline, key), ());
+        if self.entries.insert((bucket, deadline, key), ()).is_some() {
+            return;
+        }
+        if let Some(count) = self.multiple.get_mut(&bucket) {
+            *count += 1;
+        } else if self.bucket(bucket).nth(1).is_some() {
+            self.multiple.insert(bucket, 2);
+        }
     }
 
     pub(super) fn remove(&mut self, bucket: u32, deadline: u64, key: Arc<str>) -> bool {
-        self.entries.remove(&(bucket, deadline, key)).is_some()
+        if self.entries.remove(&(bucket, deadline, key)).is_none() {
+            return false;
+        }
+        if let Some(count) = self.multiple.get_mut(&bucket) {
+            *count -= 1;
+            if *count == 1 {
+                self.multiple.remove(&bucket);
+            }
+        }
+        true
+    }
+
+    pub(super) fn covered_deadline(&self, bucket: u32, objects: usize, now: u64) -> u64 {
+        // Missing deadlines count as zero in the cold bucket minimum.
+        if objects > 1 && self.multiple.get(&bucket).copied().unwrap_or(1) < objects {
+            return 0;
+        }
+        let Some((first, _)) = self.bucket(bucket).next() else { return 0 };
+        if first == 0 || first > now {
+            return 0;
+        }
+        first
     }
 
     pub(super) fn contains(&self, bucket: u32, deadline: u64, key: &Arc<str>) -> bool {
@@ -293,14 +353,52 @@ impl ExpiryByBucket {
 
     /// Every `(deadline, key)` in `bucket`, earliest deadline first.
     pub(super) fn bucket(&self, bucket: u32) -> impl Iterator<Item = (u64, &Arc<str>)> + '_ {
-        use std::ops::Bound::{Excluded, Included};
-        let low = (bucket, 0u64, Arc::<str>::from(""));
-        let high = bucket.checked_add(1).map(|next| (next, 0u64, Arc::<str>::from("")));
-        let range = match high {
-            Some(high) => self.entries.range((Included(low), Excluded(high))),
-            None => self.entries.range((Included(low), std::ops::Bound::Unbounded)),
-        };
-        range.map(|((_, deadline, key), ())| (*deadline, key))
+        self.from_deadline(bucket, 0)
+    }
+
+    pub(super) fn due(&self, bucket: u32, now: u64) -> impl Iterator<Item = (u64, &Arc<str>)> + '_ {
+        self.from_deadline(bucket, 1).take_while(move |(deadline, _)| *deadline <= now)
+    }
+
+    fn from_deadline(&self, bucket: u32, start: u64) -> impl Iterator<Item = (u64, &Arc<str>)> + '_ {
+        thread_local! { static FIRST: Arc<str> = Arc::from(""); }
+        let low = (bucket, start, FIRST.with(Arc::clone));
+        self.entries.range(low..)
+            .take_while(move |((id, _, _), _)| *id == bucket)
+            .map(|((_, deadline, key), ())| {
+                #[cfg(test)]
+                EXPIRY_RANGE_READS.with(|count| count.set(count.get().saturating_add(1)));
+                (*deadline, key)
+            })
+    }
+
+    /// Explicit sweeps must reach later buckets even after rejected keys.
+    /// Walk sparse buckets in order. Within a dense bucket the first future
+    /// deadline proves that its entire remaining suffix is also in the future.
+    pub(super) fn due_across_buckets(&self, now: u64) -> impl Iterator<Item = (u64, &Arc<str>)> + '_ {
+        let mut rows = self.entries.range(..);
+        let mut previous = None;
+        let mut consecutive = 0usize;
+        std::iter::from_fn(move || loop {
+            let ((bucket, deadline, key), _) = rows.next()?;
+            #[cfg(test)]
+            EXPIRY_SWEEP_READS.with(|count| count.set(count.get().saturating_add(1)));
+            if *deadline <= now {
+                return Some((*deadline, key));
+            }
+            if previous != Some(*bucket) {
+                previous = Some(*bucket);
+                consecutive = 0;
+            }
+            consecutive += 1;
+            // Avoid a tree descent for every singleton. After eight future
+            // rows seek to the first possible key in the following bucket.
+            if consecutive == 8 {
+                let next = bucket.checked_add(1)?;
+                thread_local! { static FIRST: Arc<str> = Arc::from(""); }
+                rows = self.entries.range((next, 0u64, FIRST.with(Arc::clone))..);
+            }
+        }).fuse()
     }
 
     /// Every entry, in (bucket, deadline, key) order.
@@ -428,8 +526,8 @@ pub(super) struct ShardState {
     /// The expirer works per bucket. Its in-memory arm reads each scanned bucket's range, and
     /// its cold arm asks each scanned released bucket for its EARLIEST deadline
     /// (`bucket_min_ttl`), which is the first entry of that range unless some object in the
-    /// bucket carries no deadline at all. Grouping the one existing mirror by bucket answers
-    /// both with no second index, so a timed key costs exactly what it did.
+    /// bucket carries no deadline at all. A sparse count for buckets with multiple
+    /// deadlines avoids walking the future suffix to check object coverage.
     ///
     /// Derived, never persisted: rebuilt from `expires_at_ms` on first use after a load, and
     /// again whenever the shard's routing range differs from the one the buckets were computed
@@ -1913,6 +2011,23 @@ pub(super) fn measure_block_identity_builds_for_test<T>(work: impl FnOnce() -> T
     (result, BLOCK_IDENTITY_BUILDS.with(|count| count.get()))
 }
 
+// The caller is iterating the requested buckets, so a matching owner
+// already proves membership. Stale owner records can name other buckets.
+pub(super) fn requested_block_bucket(
+    buckets: &[u32],
+    owner: u32,
+    actual: u32,
+    other: &mut Option<std::collections::HashSet<u32>>,
+) -> bool {
+    if actual == owner {
+        return true;
+    }
+    if buckets.len() <= 8 {
+        return buckets.contains(&actual);
+    }
+    other.get_or_insert_with(|| buckets.iter().copied().collect()).contains(&actual)
+}
+
 impl<'a> BlockKeysByPosition<'a> {
     /// REACHABLE FROM THE SIBLING MODULE THAT DERIVES, not only from this file's encoder.
     ///
@@ -2129,9 +2244,10 @@ impl<'a> BlockKeysByPosition<'a> {
         #[cfg(test)]
         BLOCK_IDENTITY_BUILDS.with(|count| count.set(count.get() + 1));
         let mut by_position = std::collections::HashMap::new();
-        let mut file = |model_id: &'a str, object_key: &'a Arc<str>, refs: &'a BlockRefs| {
+        let mut other = None;
+        let mut file = |owner: u32, model_id: &'a str, object_key: &'a Arc<str>, refs: &'a BlockRefs| {
             for block_ref in refs.iter() {
-                if !buckets.contains(&block_ref.routing_bucket) {
+                if !requested_block_bucket(buckets, owner, block_ref.routing_bucket, &mut other) {
                     continue;
                 }
                 by_position.insert(
@@ -2153,7 +2269,7 @@ impl<'a> BlockKeysByPosition<'a> {
                     .and_then(|table| table.get_key_value_with_filed_hint(key, routing_bucket))
                 {
                     if let Some(refs) = slot.refs() {
-                        file(kind.as_str(), object_key, refs);
+                        file(routing_bucket, kind.as_str(), object_key, refs);
                     }
                 }
                 if let Some((object_key, refs)) = lookup
@@ -2161,7 +2277,7 @@ impl<'a> BlockKeysByPosition<'a> {
                     .get(kind.as_str())
                     .and_then(|table| table.get_key_value(&**key))
                 {
-                    file(kind.as_str(), object_key, refs);
+                    file(routing_bucket, kind.as_str(), object_key, refs);
                 }
                 let row = if kind.as_str() == H::KIND {
                     hashes.refs_with_key(key)
@@ -2175,7 +2291,7 @@ impl<'a> BlockKeysByPosition<'a> {
                     None
                 };
                 if let Some((object_key, refs)) = row {
-                    file(kind.as_str(), object_key, refs);
+                    file(routing_bucket, kind.as_str(), object_key, refs);
                 }
             }
         }
@@ -2931,11 +3047,18 @@ impl BucketMap {
         &self,
         after: Option<u32>,
     ) -> NodeRefs<std::collections::btree_map::Range<'_, u32, Arc<BucketNode>>> {
+        NodeRefs(self.shared_nodes_after(after))
+    }
+
+    pub(super) fn shared_nodes_after(
+        &self,
+        after: Option<u32>,
+    ) -> std::collections::btree_map::Range<'_, u32, Arc<BucketNode>> {
         use std::ops::Bound;
-        NodeRefs(match after {
+        match after {
             Some(bucket) => self.nodes.range((Bound::Excluded(bucket), Bound::Unbounded)),
             None => self.nodes.range(..),
-        })
+        }
     }
 
     pub(super) fn iter(&self) -> NodeRefs<std::collections::btree_map::Iter<'_, u32, Arc<BucketNode>>> {
@@ -4933,6 +5056,8 @@ impl SlabStaleSummary {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct BlockSlabLiveIndex {
     by_slab: BTreeMap<u64, SlabLiveTally>,
+    // Shared by identical clones until either changes its live slab membership.
+    pin_membership: std::sync::Arc<()>,
     /// WHAT LEFT, beside what is still there.
     ///
     /// LIVE AND STALE ARE PEERS, WHICH IS THE STRUCTURAL POINT. Staleness is RECORDED beside
@@ -5134,9 +5259,40 @@ impl BlockSlabLiveIndex {
     #[cfg(test)]
     pub(super) fn drop_slab_for_test(&mut self, block_slab_id: u64) {
         if let Some(before) = self.by_slab.remove(&block_slab_id) {
+            std::sync::Arc::make_mut(&mut self.pin_membership);
             self.total_block_refs = self.total_block_refs.saturating_sub(u128::from(before.block_refs));
             self.forward(block_slab_id, before, SlabLiveTally::default());
         }
+    }
+
+    pub(super) fn exclude_live_slabs(&self, dead: &mut std::collections::BTreeSet<u64>) {
+        let (Some(&first), Some(&last), Some((&low, _)), Some((&high, _))) =
+            (dead.first(), dead.last(), self.by_slab.first_key_value(), self.by_slab.last_key_value())
+        else {
+            return;
+        };
+        let start = first.max(low);
+        let end = last.min(high);
+        if start > end {
+            return;
+        }
+        // Final confirmation holds every shard guard. Restrict the walk
+        // to the shared interval or probe the smaller candidate set.
+        if self.by_slab.len() <= dead.len() || end - start < dead.len() as u64 {
+            for (id, row) in self.by_slab.range(start..=end) {
+                if row.block_refs > 0 {
+                    dead.remove(id);
+                }
+            }
+        } else {
+            dead.retain(|id| self.tally(*id).block_refs == 0);
+        }
+    }
+
+    pub(super) fn compaction_pins(
+        &self, store: &crate::block_store::BlockStore,
+    ) -> std::sync::Arc<std::collections::BTreeSet<u64>> {
+        store.compaction_pin_snapshot(&self.pin_membership, self.live_slab_ids())
     }
 
     /// The slabs this tally says hold at least one live block, in order.
@@ -5152,6 +5308,9 @@ impl BlockSlabLiveIndex {
         let block_slab_id = address.block_slab_id();
         let tally = self.by_slab.entry(block_slab_id).or_default();
         let before = *tally;
+        if before.block_refs == 0 {
+            std::sync::Arc::make_mut(&mut self.pin_membership);
+        }
         tally.block_refs = tally.block_refs.saturating_add(1);
         tally.bytes = tally.bytes.saturating_add(address.length());
         let after = *tally;
@@ -5199,6 +5358,9 @@ impl BlockSlabLiveIndex {
         let before = *tally;
         // The tally gives up at most what it holds, and the total must give up the same.
         let discharged = tally.bytes.min(address.length());
+        if before.block_refs == 1 {
+            std::sync::Arc::make_mut(&mut self.pin_membership);
+        }
         tally.block_refs = tally.block_refs.saturating_sub(1);
         tally.bytes = tally.bytes.saturating_sub(address.length());
         let after = *tally;
@@ -5429,6 +5591,7 @@ impl BlockSlabLiveIndex {
     /// figure that understates garbage under-recommends a compaction, where one that overstates it
     /// would recommend discarding bytes that are live.
     pub(super) fn clear(&mut self) {
+        std::sync::Arc::make_mut(&mut self.pin_membership);
         let cleared = std::mem::take(&mut self.by_slab);
         for (block_slab_id, before) in cleared {
             self.forward(block_slab_id, before, SlabLiveTally::default());
@@ -5457,6 +5620,7 @@ impl BlockSlabLiveIndex {
         self.total_live_bytes = tallies
             .values()
             .fold(0_u64, |sum, tally| sum.saturating_add(tally.bytes));
+        std::sync::Arc::make_mut(&mut self.pin_membership);
         let previous = std::mem::replace(&mut self.by_slab, tallies);
         if self.sink.0.is_some() {
             for (block_slab_id, before) in &previous {
@@ -5839,6 +6003,19 @@ impl BlockIndexMap {
                 BlockIndexIter::One(std::iter::once((handle, &**block)))
             }
             BlockIndexMap::Many(blocks) => BlockIndexIter::Many(blocks.iter()),
+        }
+    }
+
+    /// Select the representation once per bucket. The multi-block case
+    /// scans its flat slice directly, without looking up block handles.
+    pub(super) fn gauge_live_bytes(&self) -> u64 {
+        fn bytes(block: &BlockIndex) -> u64 {
+            if block.deleted() { 0 } else { block.address.length() }
+        }
+        match self {
+            Self::Empty => 0,
+            Self::One(_, block) => bytes(block),
+            Self::Many(blocks) => blocks.iter().map(|(_, block)| bytes(block)).sum(),
         }
     }
 
@@ -13023,7 +13200,66 @@ impl ShardState {
 
     /// The expiry instants, for writing. Creates the domain's table on first use.
     pub(super) fn expires_at_ms_mut(&mut self) -> &mut BTreeMap<ModelKey, u64> {
+        self.expiry_by_bucket.budget_deadlines.take();
         u64s_in(&mut self.side_tables, SideTable::Expiry)
+    }
+
+    pub(super) fn insert_deadline(&mut self, key: ModelKey, deadline: u64) -> Option<u64> {
+        if self.expiry_by_bucket.budget_deadlines.get().is_none() {
+            return self.expires_at_ms_mut().insert(key, deadline);
+        }
+        let prior = u64s_in(&mut self.side_tables, SideTable::Expiry).insert(key, deadline);
+        if prior != Some(deadline) {
+            self.update_budget_deadlines(prior, Some(deadline));
+        }
+        prior
+    }
+
+    pub(super) fn remove_deadline(&mut self, key: &str) -> Option<(ModelKey, u64)> {
+        // A write without a TTL often clears an absent deadline. Leave
+        // missing ledgers absent and avoid touching the budget on a miss.
+        let removed = u64s_mut(&mut self.side_tables, SideTable::Expiry)?.remove_entry(key)?;
+        self.update_budget_deadlines(Some(removed.1), None);
+        Some(removed)
+    }
+
+    fn update_budget_deadlines(&mut self, removed: Option<u64>, added: Option<u64>) {
+        let cache = &mut self.expiry_by_bucket.budget_deadlines;
+        let Some(counts) = cache.get_mut() else { return };
+        if let Some(old) = removed {
+            let Some(count) = counts.get_mut(&old) else {
+                // An inconsistent count must never authorize skipping eviction.
+                cache.take();
+                return;
+            };
+            if *count == 1 {
+                counts.remove(&old);
+            } else {
+                *count -= 1;
+            }
+        }
+        if let Some(new) = added {
+            *counts.entry(new).or_default() += 1;
+        }
+    }
+
+    pub(super) fn deadlines_after(&self, now: u64) -> bool {
+        let ledger = self.expires_at_ms();
+        if ledger.is_empty() { return true; }
+        if self.expiry_by_bucket.len() != ledger.len() { return false; }
+        let counts = self.expiry_by_bucket.budget_deadlines.get_or_init(|| {
+            let mut counts = BTreeMap::new();
+            for &deadline in ledger.values() {
+                *counts.entry(deadline).or_insert(0usize) += 1;
+            }
+            counts
+        });
+        counts.first_key_value().is_some_and(|(&first, _)| first > now)
+    }
+
+    #[cfg(test)]
+    pub(super) fn budget_deadlines_for_test(&self) -> Option<&BTreeMap<u64, usize>> {
+        self.expiry_by_bucket.budget_deadlines.get()
     }
 
     /// The retry ring of `key`, if it has used a retry token and still holds one.
@@ -14143,5 +14379,61 @@ impl ShardState {
                     .collect()
             })
             .unwrap_or_default()
+    }
+}
+
+#[test]
+fn pin_membership_tracks_only_live_slab_transitions_and_separates_clones() {
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::block_store::BlockStore::new(dir.path());
+    let entry = store.append(&[7; 64]).unwrap();
+    let mut tally = BlockSlabLiveIndex::default();
+    let empty = tally.compaction_pins(&store);
+    let empty_membership = tally.pin_membership.clone();
+    tally.add_address(&entry);
+    let first = tally.compaction_pins(&store);
+    assert!(!Arc::ptr_eq(&empty_membership, &tally.pin_membership));
+    assert!(first.contains(&entry.block_slab_id()));
+    assert_eq!(first.as_ref(), &empty.iter().copied().chain([entry.block_slab_id()]).collect::<std::collections::BTreeSet<_>>());
+    let mut copy = tally.clone();
+    copy.add_address(&entry);
+    assert!(Arc::ptr_eq(&copy.pin_membership, &tally.pin_membership));
+    assert!(Arc::ptr_eq(&first, &copy.compaction_pins(&store)));
+    copy.remove_address_unrecorded(&entry);
+    assert!(Arc::ptr_eq(&copy.pin_membership, &tally.pin_membership));
+    assert!(Arc::ptr_eq(&first, &copy.compaction_pins(&store)));
+    copy.remove_address_unrecorded(&entry);
+    assert!(!Arc::ptr_eq(&copy.pin_membership, &tally.pin_membership));
+    assert_eq!(*empty, *copy.compaction_pins(&store));
+    assert_eq!(tally.live_slab_ids().collect::<Vec<_>>(), vec![entry.block_slab_id()]);
+    copy.reset_from(std::collections::BTreeMap::from([
+        (97, SlabLiveTally { block_refs: 1, bytes: 1 }),
+    ]));
+    let old = copy.compaction_pins(&store);
+    assert!(old.contains(&97));
+    copy.clear();
+    assert!(!copy.compaction_pins(&store).contains(&97));
+    assert!(old.contains(&97));
+}
+
+#[test]
+fn final_slab_check_preserves_zero_ref_rows_and_handles_sparse_endpoints() {
+    use std::collections::BTreeSet;
+    let mut tally = BlockSlabLiveIndex::default();
+    for id in (0..65_536u64).chain([u64::MAX]) {
+        tally.by_slab.insert(id, SlabLiveTally { block_refs: id % 2, bytes: 0 });
+    }
+    let live = tally.live_slab_ids().collect::<BTreeSet<_>>();
+    for mut dead in [
+        BTreeSet::new(),
+        BTreeSet::from([0, 1, 2, u64::MAX]),
+        BTreeSet::from([u64::MAX - 1, u64::MAX]),
+        (65_534..140_000u64).collect(),
+        (0..=65_536u64).collect(),
+    ] {
+        let expected = &dead - &live;
+        tally.exclude_live_slabs(&mut dead);
+        assert_eq!(dead, expected);
     }
 }

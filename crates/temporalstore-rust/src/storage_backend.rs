@@ -328,6 +328,12 @@ pub struct StorageBackendConfig {
 }
 
 impl StorageBackendConfig {
+    /// Explicit replication and a running consensus group own their local
+    /// WAL. A standalone node in auto mode can still opt into a network target.
+    pub fn allow_networked_durability(&self, server_raft: bool) -> bool {
+        !server_raft && self.override_mode != BackendOverride::Raft
+    }
+
     /// Resolve config from process environment variables.
     pub fn from_env() -> Self {
         Self::from_getter(|name| std::env::var(name).ok())
@@ -627,6 +633,20 @@ mod tests {
                 cluster_id: DEFAULT_SHARED_STORE_CLUSTER_ID.to_string(),
             }
         );
+    }
+
+    #[test]
+    fn forced_raft_and_running_consensus_keep_the_log_local() {
+        for mode in ["raft", "raft_replication", "replication", " RAFT "] {
+            let config = StorageBackendConfig::from_parts(true, &getter(&[(TS_STORAGE_BACKEND, mode)]));
+            assert!(!config.allow_networked_durability(false));
+            assert!(!config.allow_networked_durability(true));
+        }
+        for mode in ["auto", "matrixobject"] {
+            let config = StorageBackendConfig::from_parts(true, &getter(&[(TS_STORAGE_BACKEND, mode)]));
+            assert!(config.allow_networked_durability(false));
+            assert!(!config.allow_networked_durability(true));
+        }
     }
 
     #[test]

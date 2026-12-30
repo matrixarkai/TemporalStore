@@ -1091,7 +1091,15 @@ impl TemporalEngine {
         &self,
         request: BatchHashMultiGetRequest,
     ) -> Vec<u8> {
-        use crate::hash_lane_wire::{push_get_errors, push_get_row, push_get_status};
+        self.encode_shared_hash_projection(request, false)
+    }
+
+    pub fn batch_hash_multi_get_bitmap_protobuf(&self, request: BatchHashMultiGetRequest) -> Vec<u8> {
+        self.encode_shared_hash_projection(request, true)
+    }
+
+    fn encode_shared_hash_projection(&self, request: BatchHashMultiGetRequest, bitmap: bool) -> Vec<u8> {
+        use crate::hash_lane_wire::{push_bitmap_get_row, push_get_errors, push_get_row, push_get_status};
         let field_count = request.fields.len();
         let row_count = request.keys.len();
         let capacity = row_count
@@ -1102,10 +1110,20 @@ impl TemporalEngine {
 
         let mut errors = Vec::new();
         let visited = self.visit_batch_hash_multi_get(request, |index, result| match result {
-            Ok(values) => push_get_row(&mut body, values.len(), |cell| values.value_at(cell)),
+            Ok(values) => {
+                if bitmap {
+                    push_bitmap_get_row(&mut body, values.len(), |cell| values.value_at(cell));
+                } else {
+                    push_get_row(&mut body, values.len(), |cell| values.value_at(cell));
+                }
+            }
             Err(status) => {
                 errors.push(BatchHashMultiGetError { index, status });
-                push_get_row(&mut body, field_count, |_| None);
+                if bitmap {
+                    push_bitmap_get_row(&mut body, field_count, |_| None);
+                } else {
+                    push_get_row(&mut body, field_count, |_| None);
+                }
             }
         });
         if let Err(status) = visited {
@@ -1709,6 +1727,7 @@ impl TemporalEngine {
                 };
                 let omitted_cache_value = options.omitted_cache_rows
                     .is_some_and(|(indexes, _)| indexes.binary_search(&command_index).is_ok());
+                let aggregate_query = matches!(&command, Command::TemporalAggregateQuery { .. });
                 let (outcome, returned_post_write, hash_index_filed) = match (retained_string, command) {
                     // The commit check resolved this NX at the beginning of the
                     // locked batch. An omitted value must never enter the writer.
@@ -2078,7 +2097,11 @@ impl TemporalEngine {
                 if let Some(command) = command_for_post_write.take() {
                     command_source.recycle(command, outcome.mutated);
                 }
-                results.push_success(outcome.response);
+                if aggregate_query && matches!(outcome.response, CommandResponse::Empty) {
+                    results.push_error(Status::error("out_of_range", "aggregate value overflow"));
+                } else {
+                    results.push_success(outcome.response);
+                }
             }
             // Readers cannot observe the batch until this shard write guard is released.
             for key in dirty_propagation_keys {

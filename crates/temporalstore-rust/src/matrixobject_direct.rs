@@ -29,9 +29,9 @@ use std::time::Duration;
 use matrixobjectstore_rs::cluster::{
     ApiTlsConfig, ObjectWriteOptions, RemoteMetaClient, ReplicaClientOptions,
 };
-use matrixobjectstore_rs::net::cluster_gateway::{ClusterGateway, GatewayOptions};
+use matrixobjectstore_rs::net::cluster_gateway::{ClusterGateway, GatewayOptions, MAX_OBJECT_EXTENTS};
 use matrixobjectstore_rs::net::InProcessDoor;
-use temporalstore_snapshot::object_store::{NetworkedMatrixObject, DEFAULT_HTTP_BUCKET};
+use temporalstore_snapshot::object_store::{AppendObjectLimits, NetworkedMatrixObject, DEFAULT_HTTP_BUCKET};
 
 /// How a node reaches the cluster directly.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,16 +102,28 @@ impl DirectConfig {
     /// node that starts with its metadata quorum unreachable would report ready and fail every
     /// write.
     pub fn connect(&self) -> Result<NetworkedMatrixObject, String> {
-        Ok(NetworkedMatrixObject::direct(self.connect_door()?, &self.bucket))
+        let write = ObjectWriteOptions::default();
+        let limits = AppendObjectLimits {
+            page_bytes: std::num::NonZeroUsize::new(write.page_bytes).expect("gateway page size"),
+            max_extents: MAX_OBJECT_EXTENTS,
+            max_bytes: write.max_object_bytes,
+        };
+        Ok(NetworkedMatrixObject::direct_with_append_limits(
+            self.connect_door_with_write_options(write)?, &self.bucket, limits,
+        ))
     }
 
     /// Build the normal direct door for clients that compose a transport.
     /// Metadata readiness, TLS and deadlines follow the regular connection path.
     pub fn connect_door(&self) -> Result<Arc<InProcessDoor>, String> {
+        self.connect_door_with_write_options(ObjectWriteOptions::default())
+    }
+
+    fn connect_door_with_write_options(&self, write: ObjectWriteOptions) -> Result<Arc<InProcessDoor>, String> {
         let tls = ApiTlsConfig::from_env("MATRIXOBJECT_CLIENT")
             .map_err(|error| format!("the cluster TLS configuration is invalid: {error}"))?;
         let options = GatewayOptions {
-            write: ObjectWriteOptions::default(),
+            write,
             replica: ReplicaClientOptions {
                 tls: tls.clone(),
                 connect_timeout: self.timeout,

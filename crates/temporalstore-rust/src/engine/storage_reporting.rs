@@ -1895,6 +1895,7 @@ pub(super) fn timestamped_kv_series<'a>(
 pub(super) fn storage_feature_block_layout_report(
     block_store: &BlockStore,
     shard: &ShardState,
+    indexed_entries: Option<&[LiveBlockEntry]>,
 ) -> StorageFeatureBlockLayoutReport {
     let mut report = StorageFeatureBlockLayoutReport::default();
     let mut family_reports = BTreeMap::<String, StorageTimestampedBlockFamilyReport>::new();
@@ -2026,7 +2027,15 @@ pub(super) fn storage_feature_block_layout_report(
             }
         }
     }
-    for entry in collect_bucket_index_live_block_entries(shard) {
+    let fallback;
+    let indexed_entries = match indexed_entries {
+        Some(entries) => entries,
+        None => {
+            fallback = collect_bucket_index_live_block_entries(shard);
+            &fallback
+        }
+    };
+    for entry in indexed_entries {
         if entry.deleted || inspected_addresses.contains(&entry.address) {
             continue;
         }

@@ -819,6 +819,45 @@ fn control_state_manager_summary_entries(shard: &ShardState, key: &str) -> Vec<(
     entries
 }
 
+// Match the entire object, including keys containing colons. Legacy dimensions
+// follow the unit separator and must not participate in the right split.
+pub(super) fn aggregate_owner(series: &str) -> Option<&str> {
+    if let Some(rest) = series.strip_prefix("ta2:") {
+        let (len, encoded) = rest.split_once(':')?;
+        let len = len.parse::<usize>().ok()?;
+        return encoded.get(..len).filter(|_| encoded.as_bytes().get(len) == Some(&b':'));
+    }
+    let root = series.strip_prefix("ta:")?.split('\x1f').next()?;
+    let (base, _) = root.rsplit_once(':')?;
+    Some(base.rsplit_once(':')?.0)
+}
+
+pub(super) fn aggregate_deadline(shard: &super::ShardState, key: &str, now: u64) -> (Option<u64>, Vec<String>) {
+    let mut expired = Vec::new();
+    let mut live = None;
+    let deadlines = shard.expires_at_ms();
+    if deadlines.is_empty() {
+        return (None, expired);
+    }
+    for prefix in [format!("ta:{key}:"), format!("ta2:{}:{key}:", key.len())] {
+        for (series, deadline) in deadlines.range::<str, _>((
+            std::ops::Bound::Included(prefix.as_str()), std::ops::Bound::Unbounded,
+        )) {
+            if !series.starts_with(&prefix) {
+                break;
+            }
+            if aggregate_owner(series) == Some(key) {
+                if *deadline <= now {
+                    expired.push(series.to_string());
+                } else {
+                    live.get_or_insert(*deadline);
+                }
+            }
+        }
+    }
+    (live, expired)
+}
+
 /// The series name a temporal-aggregate command addresses: `key`, `metric`, `bucket_width_ms`,
 /// and the dimensions sorted by name so that two requests naming the same dimensions in a
 /// different order land in the same series.
@@ -830,6 +869,25 @@ pub(super) fn temporal_aggregate_series_key(
 ) -> String {
     let mut sorted: Vec<&(String, String)> = dimensions.iter().collect();
     sorted.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    // Preserve unambiguous legacy names. A colon in the key is fine since
+    // width and metric can be split from the right. Escape ambiguous inputs
+    // into a disjoint namespace using C++'s byte-length framing.
+    if key.contains('\x1f')
+        || metric.contains([':', '\x1f'])
+        || dimensions.iter().any(|(name, value)| {
+            name.contains(['=', '\x1f']) || value.contains('\x1f')
+        })
+    {
+        use std::fmt::Write;
+        let mut out = format!("ta2:{}:{key}:{bucket_width_ms}:", key.len());
+        let mut part = |s: &str| write!(out, "{}:{s}", s.len()).unwrap();
+        part(metric);
+        for (name, value) in sorted {
+            part(name);
+            part(value);
+        }
+        return out;
+    }
     let mut out = format!("ta:{key}:{metric}:{bucket_width_ms}");
     for (name, value) in sorted {
         out.push('\x1f');
@@ -853,11 +911,10 @@ pub(super) fn temporal_aggregate_apply(
         })
     };
     Ok(match (op, current) {
-        (TemporalAggregateOp::Count, None) => {
-            if value == 0 { 1 } else { add(1, value)? }
-        }
-        (TemporalAggregateOp::Count, Some(existing)) => {
-            add(existing, if value == 0 { 1 } else { value })?
+        // A zero count denotes one event. Explicit deltas, including the first,
+        // must be used unchanged (C++ temporal_aggregate::Incr).
+        (TemporalAggregateOp::Count, prior) => {
+            add(prior.unwrap_or(0), if value == 0 { 1 } else { value })?
         }
         (TemporalAggregateOp::Sum, None) => value,
         (TemporalAggregateOp::Sum, Some(existing)) => add(existing, value)?,
@@ -871,15 +928,32 @@ pub(super) fn temporal_aggregate_apply(
 /// Fold a run of bucket values under `op`: the read-side counterpart of `temporal_aggregate_apply`.
 pub(super) fn temporal_aggregate_fold(
     op: TemporalAggregateOp,
-    values: impl Iterator<Item = i64>,
-) -> Option<i64> {
-    values.fold(None, |acc, value| {
-        Some(match (op, acc) {
-            (_, None) => value,
-            (TemporalAggregateOp::Count, Some(acc)) => acc + value,
-            (TemporalAggregateOp::Sum, Some(acc)) => acc + value,
-            (TemporalAggregateOp::Min, Some(acc)) => acc.min(value),
-            (TemporalAggregateOp::Max, Some(acc)) => acc.max(value),
-        })
-    })
+    mut values: impl Iterator<Item = i64>,
+) -> Result<Option<i64>, Status> {
+    let Some(first) = values.next() else { return Ok(None) };
+    // Counts here are already reduced. A zero bucket contributes zero, not an event.
+    values.try_fold(first, |acc, value| match op {
+        TemporalAggregateOp::Count | TemporalAggregateOp::Sum => acc.checked_add(value)
+            .ok_or_else(|| Status::error("out_of_range", "aggregate value overflow")),
+        TemporalAggregateOp::Min => Ok(acc.min(value)),
+        TemporalAggregateOp::Max => Ok(acc.max(value)),
+    }).map(Some)
+}
+
+
+#[cfg(test)]
+mod temporal_count_regression {
+    use super::{temporal_aggregate_apply, TemporalAggregateOp::Count};
+
+    #[test]
+    fn explicit_counts_do_not_get_an_extra_first_event() {
+        for delta in [i64::MIN, -5, 0, 1, 3559, i64::MAX] {
+            let expected = if delta == 0 { 1 } else { delta };
+            for prior in [None, Some(0)] {
+                assert_eq!(temporal_aggregate_apply(prior, delta, Count).unwrap(), expected);
+            }
+        }
+        assert_eq!(temporal_aggregate_apply(Some(7), 0, Count).unwrap(), 8);
+        assert!(temporal_aggregate_apply(Some(i64::MAX), 1, Count).is_err());
+    }
 }
