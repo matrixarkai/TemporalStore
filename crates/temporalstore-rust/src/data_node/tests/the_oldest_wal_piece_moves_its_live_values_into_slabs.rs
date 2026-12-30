@@ -189,3 +189,104 @@ fn the_oldest_wal_piece_moves_in_bounded_steps() {
         assert!(gone.is_empty(), "{} keys wrong or missing after the bounded move", gone.len());
     }
 }
+
+#[test]
+fn matrixobject_wal_piece_selection_leaves_an_overwrite_in_its_new_record() {
+    use crate::served_roots::{serve_shared_roots, stop_shared_roots, SharedRoots};
+    struct Reset(SharedRoots);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            stop_shared_roots(&self.0);
+        }
+    }
+    let _on = crate::engine::value_once_in_test(true);
+    let _size = SegmentSize;
+    crate::wal::set_wal_segment_bytes_for_test(Some(SEGMENT_BYTES));
+    let dir = tempfile::tempdir().unwrap();
+    let roots = SharedRoots::under(&dir.path().join("indexes"), &dir.path().join("blocks"));
+    serve_shared_roots(&roots, crate::served_storage::tests::matrixobject(), "piece-cut/").unwrap();
+    let _reset = Reset(roots);
+    let engine = open(dir.path());
+    let wal = engine.write_ahead_log_store();
+    let put = |item, value| {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet { key: key_at(item), value },
+        });
+        assert!(response.status.ok, "{:?}", response.status);
+    };
+    for item in 0..KEYS {
+        put(item, value_for(item));
+    }
+    wal.flush(1).unwrap();
+    let oldest = wal.sealed_wal_piece_live(1)[0];
+    assert!(oldest.values >= 2);
+    let first = oldest.piece.first_sequence;
+    let last = oldest.piece.last_sequence;
+    for (count, bytes) in [(0, u64::MAX), (usize::MAX, 0)] {
+        assert_eq!(engine.relocate_wal_piece_values_bounded(1, first, last, count, bytes), (0, false));
+    }
+    let replacement = vec![42; 112];
+    let result = engine.move_piece_after_selection(1, first, last, 1, u64::MAX, || {
+        put(0, replacement.clone());
+        wal.flush(1).unwrap();
+    });
+    assert_eq!(result, (0, false));
+    let suffix = wal.stats_without_rescan(1).last_sequence;
+    assert!(suffix > last);
+    assert_eq!(engine.relocate_wal_piece_values_bounded(1, suffix, suffix, 1, u64::MAX), (1, true));
+    engine.cache().invalidate_shard(1).unwrap();
+    let response = engine.execute(ExecuteRequest {
+        shard_id: 1, command: Command::StringGet { key: key_at(0) },
+    });
+    assert!(matches!(response.response, CommandResponse::Bytes { value: Some(bytes) } if bytes == replacement));
+}
+
+#[test]
+fn matrixobject_piece_windows_bound_rows_and_reset_after_reopen() {
+    use crate::served_roots::{serve_shared_roots, stop_shared_roots, SharedRoots};
+    struct Reset(SharedRoots);
+    impl Drop for Reset {
+        fn drop(&mut self) { stop_shared_roots(&self.0); }
+    }
+    let _on = crate::engine::value_once_in_test(true);
+    let _size = SegmentSize;
+    crate::wal::set_wal_segment_bytes_for_test(Some(SEGMENT_BYTES));
+    let dir = tempfile::tempdir().unwrap();
+    let roots = SharedRoots::under(&dir.path().join("indexes"), &dir.path().join("blocks"));
+    serve_shared_roots(&roots, crate::served_storage::tests::matrixobject(), "piece-window/").unwrap();
+    let _reset = Reset(roots);
+    let engine = open(dir.path());
+    for item in 0..KEYS {
+        let response = engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet { key: key_at(item), value: value_for(item) },
+        });
+        assert!(response.status.ok);
+    }
+    let wal = engine.write_ahead_log_store();
+    wal.flush(1).unwrap();
+    let oldest = wal.sealed_wal_piece_live(1)[0];
+    let first = oldest.piece.first_sequence;
+    let last = oldest.piece.last_sequence;
+    assert!(oldest.values > 1);
+    let (_, examined, done, status) = engine.scan_wal_piece_strings(1, first, last, 7, 1);
+    assert!(status.ok && !done);
+    assert_eq!(examined, 7);
+    drop(wal);
+    drop(engine);
+    let engine = open(dir.path());
+    let mut total = 0;
+    let mut examined_total = 0;
+    for _ in 0..KEYS {
+        let (moved, examined, done, status) = engine.scan_wal_piece_strings(1, first, last, 7, u64::MAX);
+        assert!(status.ok && examined <= 7 && moved <= examined);
+        total += moved;
+        examined_total += examined;
+        if done { break; }
+        assert!(examined > 0);
+    }
+    assert_eq!(examined_total, KEYS);
+    assert_eq!(total as u64, oldest.values);
+    assert!(missing(&engine).is_empty());
+}

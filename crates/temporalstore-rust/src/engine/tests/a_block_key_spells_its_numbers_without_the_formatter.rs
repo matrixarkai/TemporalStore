@@ -41,12 +41,18 @@ fn the_selector_is_the_formatters_spelling_at_every_digit_boundary() {
     ];
     let mut checked = 0usize;
     let mut keys = crate::engine::BlockKeys::new();
+    let mut selector = String::new();
     for &slab in &[0u64, 3, 4_000_000_000] {
         for &offset in &offsets {
             for &length in &lengths {
                 let address = crate::ElementEntry::from_parts(slab, offset, length, Some(1), None);
                 for &bucket in &buckets {
                     let key = keys.key(1, &address, bucket);
+                    let reused = keys.key_with_selector(
+                        1, &address, bucket, std::mem::take(&mut selector),
+                    );
+                    assert_eq!(reused, key);
+                    selector = reused.selector.into_owned();
                     let want = match bucket {
                         Some(bucket) => {
                             format!("slot-{bucket}:{}:{}", address.offset(), address.length())

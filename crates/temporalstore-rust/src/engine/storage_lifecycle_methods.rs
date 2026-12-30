@@ -10,6 +10,8 @@ pub(crate) const EVICTION_RELEASE_BUCKETS_PER_HOLD: usize = 16;
 
 #[cfg(test)]
 thread_local! {
+    static BEFORE_EVICTION_RELEASE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
     /// Eviction batches whose strict release pass (the one that keeps no inline values) ran. It
     /// runs inside the batch's one release write window, never under a guard of its own.
     pub(super) static EVICTION_RELEASE_RETRY_LOCKS: std::cell::Cell<usize> =
@@ -183,6 +185,76 @@ pub fn reset_eviction_sampler_buckets_scanned() {
     EVICTION_SAMPLER_BUCKETS_SCANNED.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
+fn scan_eviction_window(
+    buckets: &super::state::BucketMap,
+    cursor: Option<u32>,
+    budget: usize,
+    mut visit: impl FnMut(u32, &super::state::BucketNode) -> bool,
+) -> super::eviction_sampler::ScanResult {
+    use super::eviction_sampler::ScanResult;
+    if budget == 0 || buckets.is_empty() {
+        return ScanResult::default();
+    }
+    let start = cursor.unwrap_or(0);
+    let mut scanned = 0;
+    for wrapped in [false, true] {
+        let window = if wrapped { buckets.range(..start) } else { buckets.range(start..) };
+        for (&id, node) in window {
+            scanned += 1;
+            let more = visit(id, node);
+            if scanned == buckets.len() {
+                return ScanResult { scanned, next_cursor: None, wrapped: true };
+            }
+            if !more || scanned == budget {
+                // Resume at the inclusive lower bound, even if the successor
+                // is inserted between passes. The last routing id wraps to zero.
+                return ScanResult {
+                    scanned,
+                    next_cursor: Some(id.wrapping_add(1)),
+                    wrapped: wrapped || id == u32::MAX,
+                };
+            }
+        }
+    }
+    unreachable!("two complementary ranges cover every nonempty bucket map")
+}
+
+#[test]
+fn eviction_window_wraps_after_the_last_routing_id_and_visits_sparse_successors() {
+    use super::state::{BucketMap, BucketNode};
+    let mut buckets = BucketMap::default();
+    for routing_bucket in [0, 7, u32::MAX] {
+        buckets.insert(routing_bucket, BucketNode { routing_bucket, ..Default::default() });
+    }
+    let mut seen = Vec::new();
+    let edge = scan_eviction_window(&buckets, Some(u32::MAX), 1, |id, _| {
+        seen.push(id);
+        true
+    });
+    assert_eq!(edge.next_cursor, Some(0));
+    assert!(edge.wrapped);
+    let head = scan_eviction_window(&buckets, edge.next_cursor, 3, |id, _| {
+        seen.push(id);
+        false
+    });
+    assert_eq!(head.scanned, 1);
+    buckets.insert(2, BucketNode { routing_bucket: 2, ..Default::default() });
+    let next = scan_eviction_window(&buckets, head.next_cursor, 2, |id, _| {
+        seen.push(id);
+        true
+    });
+    assert_eq!(seen, vec![u32::MAX, 0, 2, 7]);
+    assert_eq!(next.scanned, 2);
+    assert_eq!(scan_eviction_window(&buckets, next.next_cursor, 0, |_, _| panic!()).scanned, 0);
+    seen.clear();
+    let all = scan_eviction_window(&buckets, next.next_cursor, usize::MAX, |id, _| {
+        seen.push(id);
+        true
+    });
+    assert_eq!(seen, vec![u32::MAX, 0, 2, 7]);
+    assert_eq!(all.next_cursor, None);
+}
+
 pub(crate) static EVICTION_RECENCY_ENTRIES_CLONED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
@@ -294,6 +366,7 @@ pub(crate) static PLANT_INDEX_GATE_WEIGHS_BYTES_BELOW_THE_FLOOR: std::sync::atom
 // plans its own engine built while other tests run in parallel.
 #[cfg(test)]
 thread_local! {
+    static PERIODIC_PIN_VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static DUMPED_FRONTIER_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static CLAIMS_FRONTIER_PASSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The plant for the truncation bound: truncate by the base image as the file reads now.
@@ -413,7 +486,7 @@ thread_local! {
 
 fn oldest_dirty_buckets(
     summaries: &[BucketStorageSummary],
-    claims: &BTreeMap<u32, (u64, u64)>,
+    claims: &BTreeMap<u32, (u64, u64, u64)>,
 ) -> Vec<u32> {
     rank_dirty_buckets(summaries.iter().map(|summary| {
         (summary.routing_bucket, summary.last_dump_sequence)
@@ -421,7 +494,7 @@ fn oldest_dirty_buckets(
 }
 
 fn oldest_dirty_bucket_claims(
-    claims: &BTreeMap<u32, (u64, u64)>,
+    claims: &BTreeMap<u32, (u64, u64, u64)>,
     manifest: Option<&BucketDumpManifest>,
 ) -> Vec<u32> {
     let covered = manifest.map(|manifest| {
@@ -429,7 +502,7 @@ fn oldest_dirty_bucket_claims(
     }).unwrap_or_default();
     let sequence = manifest.map_or(0, |manifest| manifest.index_log_sequence);
     let mut ranked = Vec::with_capacity(claims.len());
-    for (&bucket, &(wal, _)) in claims {
+    for (&bucket, &(wal, _, _)) in claims {
         #[cfg(test)]
         DUMP_RANK_LOOKUPS.with(|count| count.set(count.get() + 1));
         // (claim, bucket), the dirty set's own order with claim 0 moved last. The newest dump's
@@ -444,13 +517,13 @@ fn oldest_dirty_bucket_claims(
 
 fn rank_dirty_buckets(
     candidates: impl Iterator<Item = (u32, u64)>,
-    claims: &BTreeMap<u32, (u64, u64)>,
+    claims: &BTreeMap<u32, (u64, u64, u64)>,
 ) -> Vec<u32> {
     let mut ranked = Vec::with_capacity(candidates.size_hint().0.min(claims.len()));
     for (bucket, last_dump_sequence) in candidates {
         #[cfg(test)]
         DUMP_RANK_LOOKUPS.with(|count| count.set(count.get() + 1));
-        if let Some(&(wal, _)) = claims.get(&bucket) {
+        if let Some(&(wal, _, _)) = claims.get(&bucket) {
             // (claim, bucket), as `oldest_dirty_bucket_claims` ranks: see the note there.
             let _ = last_dump_sequence;
             let oldest = if wal == 0 { u64::MAX } else { wal };
@@ -547,9 +620,9 @@ impl TemporalEngine {
                     {
                         let mut live = shard.bucket_index.block_slab_live.live_slab_ids()
                             .collect::<BTreeSet<_>>();
-                        if let Some(pinned) = self.unpublished_compaction_slabs
-                            .read().expect("unpublished compaction lock poisoned").get(&shard_id)
-                        {
+                        let pins = self.unpublished_compaction_slabs
+                            .read().expect("unpublished compaction lock poisoned").get(&shard_id).cloned();
+                        if let Some(pinned) = pins {
                             live.extend(pinned.iter().copied());
                         }
                         // A positive tally may postpone collection, never authorize deletion.
@@ -993,7 +1066,7 @@ impl TemporalEngine {
         let undumped_since_stamp = current_wal_sequence.saturating_sub(latest_dump_wal_sequence);
         let undumped_since_claim = dirty_claims
             .values()
-            .map(|(wal_claim, _)| *wal_claim)
+            .map(|(wal_claim, _, _)| *wal_claim)
             .filter(|wal_claim| *wal_claim > 0)
             .min()
             .map(|oldest| current_wal_sequence.saturating_sub(oldest).saturating_add(1))
@@ -1002,7 +1075,7 @@ impl TemporalEngine {
         let undumped_since_claim = if planted_exclusive_claim_count() { 0 } else { undumped_since_claim };
         let complete_placed_claims = !dirty_claims.is_empty()
             && dirty_claims.len() == dirty_bucket_count
-            && dirty_claims.values().all(|(wal, _)| *wal > 0);
+            && dirty_claims.values().all(|(wal, _, _)| *wal > 0);
         // A retained page is not undumped merely because its manifest was pruned.
         let undumped_wal_records = if dirty_bucket_count == 0 && !shard_has_dirty_objects {
             0
@@ -1061,12 +1134,33 @@ impl TemporalEngine {
         // AND THE PER-ROUND CAP DOES NOT APPLY TO IT. Truncating a full dump would leave the
         // ratio above the threshold, so the next round would force another one, and the cap
         // would be a permanent full-dump loop that never actually resets the figure.
-        if !full_dump_forced_by_item_amplification
-            && request.max_dump_buckets_per_round > 0
-            && selected_dump_buckets.len() > request.max_dump_buckets_per_round
-        {
-            // The ranking is oldest claim first, so the cut takes the oldest.
-            selected_dump_buckets.truncate(request.max_dump_buckets_per_round);
+        if !full_dump_forced_by_item_amplification {
+            if request.max_dump_buckets_per_round > 0
+                && selected_dump_buckets.len() > request.max_dump_buckets_per_round
+            {
+                // The ranking is oldest claim first, so the cut takes the oldest.
+                selected_dump_buckets.truncate(request.max_dump_buckets_per_round);
+            }
+            // A SECOND CAP, BY OBJECT COUNT: a bucket is still taken whole, so a round can pass
+            // this cap by one bucket's own objects -- the same shape compaction already takes
+            // with COMPACTION_ROUND_OBJECTS. Without it, a round over dense buckets holds
+            // proportionally more data than one over sparse buckets for the same bucket count,
+            // which is why the round's own cost does not stay flat as the corpus grows: the
+            // bucket cap alone bounds the wrong dimension.
+            if request.max_dump_objects_per_round > 0 && selected_dump_buckets.len() > 1 {
+                let mut objects_taken = 0u64;
+                let mut stop_at = selected_dump_buckets.len();
+                for (index, bucket) in selected_dump_buckets.iter().enumerate() {
+                    if index > 0 && objects_taken >= request.max_dump_objects_per_round {
+                        stop_at = index;
+                        break;
+                    }
+                    objects_taken = objects_taken.saturating_add(
+                        dirty_claims.get(bucket).map_or(0, |&(_, _, object_count)| object_count),
+                    );
+                }
+                selected_dump_buckets.truncate(stop_at);
+            }
         }
         // THE SLAB HALF OF THE PLAN, from the one helper the maintenance loop's pressure snapshot also
         // calls, so the two cannot disagree about a slab.
@@ -1226,7 +1320,7 @@ impl TemporalEngine {
         }
         let selected_unclaimed_dump_buckets = selected_dump_buckets
             .iter()
-            .filter(|bucket| dirty_claims.get(bucket).is_some_and(|&(wal, _)| wal == 0))
+            .filter(|bucket| dirty_claims.get(bucket).is_some_and(|&(wal, _, _)| wal == 0))
             .count();
         (StorageLifecyclePlan {
             full_dump_forced_by_item_amplification,
@@ -1625,7 +1719,7 @@ impl TemporalEngine {
             shard.map(|shard| {
                 let mut oldest = u64::MAX;
                 let mut unclaimed = 0u64;
-                for &(wal_claim, _) in crate::engine::storage_reporting::dirty_bucket_claims(shard).values() {
+                for &(wal_claim, _, _) in crate::engine::storage_reporting::dirty_bucket_claims(shard).values() {
                     if wal_claim <= 1 {
                         unclaimed += 1;
                     } else {
@@ -1660,7 +1754,7 @@ impl TemporalEngine {
         let claims = crate::engine::storage_reporting::dirty_bucket_claims(shard);
         let mut wal_sequence = u64::MAX;
         let mut index_log_sequence = u64::MAX;
-        for &(wal_claim, index_log_claim) in claims.values() {
+        for &(wal_claim, index_log_claim, _) in claims.values() {
             if wal_claim <= 1 || (index_log_claim == 0 && index_claim_zero_is_unknown()) {
                 return None;
             }
@@ -1675,7 +1769,11 @@ impl TemporalEngine {
             }
         }
         if wal_sequence == u64::MAX {
-            wal_sequence = self.write_ahead_log_store().stats_without_rescan(shard_id).last_sequence;
+            // Read the current serving tail without statting the directory while the owner is
+            // held. Preserve the cold discovery path if this writer has no known tail yet.
+            let wal = self.write_ahead_log_store();
+            wal_sequence = wal.known_last_sequence(shard_id)
+                .unwrap_or_else(|| wal.stats_without_rescan(shard_id).last_sequence);
         }
         if index_log_sequence == u64::MAX {
             index_log_sequence = self.index_log_store.stats_without_rescan(shard_id).last_sequence;
@@ -1702,7 +1800,17 @@ impl TemporalEngine {
     ) -> Option<StorageWalReclaimPlan> {
         self.storage_wal_reclaim_plan_from_dumped_frontier_with_index_tail(
             shard_id, follower_replay_cursors, raft_snapshot_refs,
-            || self.index_log_store.stats_without_rescan(shard_id).last_sequence,
+            || {
+                // A served trim commits explicitly after planning. A stats read
+                // flushes pending frames and can consume the first write error
+                // before that barrier sees it. Only observe the numbered tail
+                // here. The recorded dump still sets both retirement cuts.
+                if self.maintenance_roots().has_served_recipient() {
+                    self.index_log_store.last_sequence_unflushed(shard_id)
+                } else {
+                    self.index_log_store.stats_without_rescan(shard_id).last_sequence
+                }
+            },
         )
     }
 
@@ -1800,6 +1908,16 @@ impl TemporalEngine {
         }
         let plan_us = plan_started.elapsed().as_micros() as u64;
         let capture_started = std::time::Instant::now();
+        // Load pins the floor at zero until all replay registrations exist.
+        // A selected dump inherits that pin and page GC waits for a nonzero
+        // dump frontier before trying its first trim. Resolve the initial pin
+        // here, outside the shard guard. A failed or superseded refresh leaves
+        // the conservative capture in force and can retry on the next dump.
+        if !plan.selected_dump_buckets.is_empty()
+            && self.wal_store.needs_retention_floor_refresh(request.shard_id)
+        {
+            let _ = self.refresh_wal_retention_floor(request.shard_id);
+        }
         let dump_result = (!plan.selected_dump_buckets.is_empty()).then(|| self
             .create_bucket_dump_manifest_and_clear(request.shard_id, plan.selected_dump_buckets.clone(), true));
         let capture_us = capture_started.elapsed().as_micros() as u64;
@@ -2026,6 +2144,15 @@ impl TemporalEngine {
         &self,
         request: &StorageLifecycleRequest,
     ) -> Result<crate::block_store::BlockStorePurgeDelayedDestroyReport, Status> {
+        self.purge_with_index_commit(request, None)
+    }
+
+    pub(crate) fn purge_with_index_commit(
+        &self,
+        request: &StorageLifecycleRequest,
+        mut proof: Option<&mut Option<crate::index_log::PageIndexCommit>>,
+    ) -> Result<crate::block_store::BlockStorePurgeDelayedDestroyReport, Status> {
+        if let Some(slot) = proof.as_deref_mut() { *slot = None; }
         if !request.purge_delayed_destroy {
             return Ok(Default::default());
         }
@@ -2052,7 +2179,14 @@ impl TemporalEngine {
         let skip_commit = false;
         if !skip_commit {
             for shard in self.loaded_shard_ids() {
-                self.index_log_store.commit_queued(shard).map_err(|error| {
+                let commit = match proof.as_deref_mut() {
+                    Some(slot) if shard == request.shard_id => {
+                        self.index_log_store.commit_page_index(shard, slot).map(|_| ())
+                    }
+                    _ => self.index_log_store.commit_queued(shard),
+                };
+                commit.map_err(|error| {
+                    if let Some(slot) = proof.as_deref_mut() { *slot = None; }
                     Status::error("index_commit_before_purge_failed", error.to_string())
                 })?;
                 #[cfg(test)]
@@ -2222,7 +2356,7 @@ impl TemporalEngine {
     pub(super) fn undumped_wal_bytes_from_claims(
         &self,
         shard_id: ShardId,
-        claims: &BTreeMap<u32, (u64, u64)>,
+        claims: &BTreeMap<u32, (u64, u64, u64)>,
     ) -> u64 {
         let counter = self.wal_store.undumped_len_since_dump(shard_id);
         if claims.is_empty() {
@@ -2234,7 +2368,7 @@ impl TemporalEngine {
         // below what the counter alone said.
         let placed_oldest = claims
             .values()
-            .map(|(wal_claim, _)| *wal_claim)
+            .map(|(wal_claim, _, _)| *wal_claim)
             .filter(|wal_claim| *wal_claim > 0)
             .min();
         // FROM the oldest claim, that record included: a claim names the first undumped record,
@@ -2247,7 +2381,7 @@ impl TemporalEngine {
             self.wal_store.appended_len_from_sequence(shard_id, oldest)
         });
         match from_claims {
-            Some(bytes) if claims.values().all(|(wal_claim, _)| *wal_claim > 0) => bytes,
+            Some(bytes) if claims.values().all(|(wal_claim, _, _)| *wal_claim > 0) => bytes,
             Some(bytes) => bytes.max(counter),
             None => counter,
         }
@@ -2295,12 +2429,24 @@ impl TemporalEngine {
     /// A dirty generation absent from every dump cannot release its first or unknown log claim.
     /// This only declines a periodic attempt; a possible reclaim still needs the full plan.
     pub(crate) fn periodic_wal_reclaim_is_pinned(&self, shard_id: ShardId) -> bool {
+        // A recorded cut already bounds every unknown claim. Check the
+        // cached durable value before taking the shard lock on a page tick.
+        // This only admits planning. The plan and publication still validate
+        // the actual cut, readers and retention floors.
+        if matches!(self.index_log_store.dumped_wal_sequence(shard_id), Ok(Some(_))) {
+            return false;
+        }
         let mut pins = self.shards.with_state(shard_id, |shard| {
             let Some(shard) = shard else {
                 return BTreeSet::new();
             };
+            if shard.dumped_log_frontier.is_some() {
+                return BTreeSet::new();
+            }
             let buckets = &shard.bucket_index.bucket_map;
             buckets.dirty_buckets().iter().filter_map(|id| {
+                #[cfg(test)]
+                PERIODIC_PIN_VISITS.with(|seen| seen.set(seen.get() + 1));
                 crate::engine::state::count_bucket_node_scan_visits(1);
                 let node = buckets.get(id)?;
                 (node.dirty() && (node.first_dirty_wal_sequence <= 1
@@ -2489,7 +2635,7 @@ impl TemporalEngine {
         // write sits and it holds the logs from there instead of from the beginning.
         // Dirty buckets the bounded listing could not pin down; see `dirty_bucket_plan_inputs`.
         let mut moved_while_listed = Vec::new();
-        let mut late_claims = BTreeMap::<u32, (u64, u64)>::new();
+        let mut late_claims = BTreeMap::<u32, (u64, u64, u64)>::new();
         let (bucket_summaries, current_bucket_fingerprints, dirty_claims, bucket_node_count) = match scope {
             ReclaimPlanScope::DirtyBuckets => {
                 let inputs = self.dirty_bucket_plan_inputs(shard_id);
@@ -2704,7 +2850,7 @@ impl TemporalEngine {
                 // direction EMPTY at every state a dump cycle passes through, including nine
                 // partial-dump rounds, which is the case a full dump cannot produce because
                 // `clear_dumped_bucket_dirty_state` walks `manifest.bucket_ids` and nothing else.
-                let Some(&(wal_claim, index_log_claim)) = dirty_claims.get(&summary.routing_bucket)
+                let Some(&(wal_claim, index_log_claim, _)) = dirty_claims.get(&summary.routing_bucket)
                 else {
                     covered_bucket_count = covered_bucket_count.saturating_add(1);
                     continue;
@@ -2742,7 +2888,7 @@ impl TemporalEngine {
 
         // A bucket that became dirty while the listing was taken holds its own writes: the floors
         // stay below its claim. A claim of 0 is no claim recorded, which a dump has not covered.
-        for (routing_bucket, &(wal_claim, index_log_claim)) in &late_claims {
+        for (routing_bucket, &(wal_claim, index_log_claim, _)) in &late_claims {
             if wal_claim > 0 && index_log_claim > 0 {
                 durable_wal_frontier = durable_wal_frontier.min(wal_claim.saturating_sub(1));
                 durable_index_log_frontier = durable_index_log_frontier.min(index_log_claim.saturating_sub(1));
@@ -3026,7 +3172,7 @@ impl TemporalEngine {
         // A bucket whose writes appended no index record: its WAL claim stands, and only its index
         // side needs the recorded frontier.
         let mut unclaimed_index_side = false;
-        for &(wal_claim, index_log_claim) in claims.values() {
+        for &(wal_claim, index_log_claim, _) in claims.values() {
             if wal_claim <= 1 || (index_log_claim == 0 && index_claim_zero_is_unknown()) {
                 unknown_claims = true;
                 continue;
@@ -3142,7 +3288,7 @@ impl TemporalEngine {
         &self,
         plan: StorageWalReclaimPlan,
     ) -> StorageWalReclaimReport {
-        self.apply_storage_wal_reclaim_in(plan, false)
+        self.apply_storage_wal_reclaim_in(plan, None)
     }
 
     /// [`Self::apply_storage_wal_reclaim`] that only unlinks whole sealed log pieces below the
@@ -3151,15 +3297,23 @@ impl TemporalEngine {
         &self,
         plan: StorageWalReclaimPlan,
     ) -> StorageWalReclaimReport {
-        self.apply_storage_wal_reclaim_in(plan, true)
+        self.apply_storage_wal_reclaim_in(plan, Some(usize::MAX))
+    }
+
+    pub(crate) fn apply_periodic_wal_cut(
+        &self,
+        plan: StorageWalReclaimPlan,
+        allowance: usize,
+    ) -> StorageWalReclaimReport {
+        self.apply_storage_wal_reclaim_in(plan, Some(allowance))
     }
 
     fn apply_storage_wal_reclaim_in(
         &self,
         plan: StorageWalReclaimPlan,
-        whole_sealed_pieces_only: bool,
+        periodic_limit: Option<usize>,
     ) -> StorageWalReclaimReport {
-        if !plan.safe_to_reclaim {
+        if periodic_limit == Some(0) || !plan.safe_to_reclaim {
             return StorageWalReclaimReport {
                 plan,
                 applied: false,
@@ -3171,7 +3325,7 @@ impl TemporalEngine {
         self.checkpoint_publications.with_wal_reclaim_publication(shard_id, || {
             self.apply_storage_wal_reclaim_under_publication(
                 pending.take().expect("reclaim plan consumed once"),
-                whole_sealed_pieces_only,
+                periodic_limit,
             )
         }).unwrap_or_else(|| {
             let mut plan = pending.expect("closed publication did not consume the plan");
@@ -3182,7 +3336,7 @@ impl TemporalEngine {
     }
 
     fn apply_storage_wal_reclaim_under_publication(
-        &self, mut plan: StorageWalReclaimPlan, whole_sealed_pieces_only: bool,
+        &self, mut plan: StorageWalReclaimPlan, periodic_limit: Option<usize>,
     ) -> StorageWalReclaimReport {
         let revision = self.wal_store.manifest_floor_revision(plan.shard_id);
         let manifests = match list_bucket_dump_manifests_shared_at(&self.index_dir, plan.shard_id) {
@@ -3269,9 +3423,9 @@ impl TemporalEngine {
         #[cfg(test)]
         planning_order_tests::before_wal_reclaim_truncate();
         let store = self.write_ahead_log_store();
-        let wal_gc = if whole_sealed_pieces_only {
-            store.gc_whole_sealed_pieces_before_sequence(
-                plan.shard_id, plan.retain_from_wal_sequence, &durable_index,
+        let wal_gc = if let Some(limit) = periodic_limit {
+            store.gc_whole_sealed_pieces_limited(
+                plan.shard_id, plan.retain_from_wal_sequence, &durable_index, limit,
             )
         } else {
             store.gc_before_sequence(plan.shard_id, plan.retain_from_wal_sequence, &durable_index)
@@ -3280,7 +3434,10 @@ impl TemporalEngine {
         // Whole sealed pieces with no live value, below the floor taken WITHOUT the registered-value
         // term: the dump frontier, the durable index and the retained manifests still bound it,
         // and a piece that a value is registered against stops the walk.
-        if wal_gc.is_some() {
+        let mut dead_prefix_ok = wal_gc.as_ref().is_some_and(|report| !report.skipped_raced)
+            && !store.piece_cleanup_pending(plan.shard_id);
+        let mut extra = (0usize, 0u64);
+        if let Some(report) = wal_gc.as_ref().filter(|_| dead_prefix_ok) {
             let durable_ceiling = if durable_index.shard_id() == plan.shard_id {
                 durable_index.through_sequence().saturating_add(1)
             } else {
@@ -3290,12 +3447,21 @@ impl TemporalEngine {
                 .retain_from_wal_sequence
                 .min(durable_ceiling)
                 .min(manifest_floor.unwrap_or(u64::MAX));
-            if let Err(error) = store.drop_sealed_pieces_with_no_live_value(plan.shard_id, piece_frontier) {
-                tracing::warn!(shard_id = plan.shard_id, error = %error, "dropping sealed log pieces with no live value failed");
+            match store.drop_dead_prefix_in(
+                plan.shard_id, piece_frontier, report.dropped_segments, periodic_limit,
+            ) {
+                Ok((count, bytes, raced)) => {
+                    extra = (count, bytes);
+                    dead_prefix_ok = !raced;
+                }
+                Err(error) => {
+                    dead_prefix_ok = false;
+                    tracing::warn!(shard_id = plan.shard_id, error = %error, "dropping sealed log pieces with no live value failed");
+                }
             }
         }
         StorageWalReclaimReport {
-            applied: wal_gc.is_some(),
+            applied: dead_prefix_ok && !store.piece_cleanup_pending(plan.shard_id),
             wal_records_removed: wal_gc
                 .as_ref()
                 .map(|report| report.records_removed)
@@ -3324,11 +3490,11 @@ impl TemporalEngine {
             wal_segments_dropped: wal_gc
                 .as_ref()
                 .map(|report| report.dropped_segments)
-                .unwrap_or_default(),
+                .unwrap_or_default().saturating_add(extra.0),
             wal_segment_bytes_dropped: wal_gc
                 .as_ref()
                 .map(|report| report.dropped_segment_bytes)
-                .unwrap_or_default(),
+                .unwrap_or_default().saturating_add(extra.1),
             plan,
         }
     }
@@ -3472,7 +3638,13 @@ impl TemporalEngine {
         // current state makes the old one dead; the next round's floor passes it. Bounded per round
         // (`REDUMP_BUCKETS_PER_ROUND`), oldest record first, and it does nothing while a compaction
         // pass holds the slot. See `index_redump_round`.
-        if report.threshold_triggered && report.usage_ratio_triggered && !report.applied {
+        // A pending prefix still needs this publication to finish validating. A
+        // redump can replace that authority before the continuation runs.
+        if report.threshold_triggered
+            && report.usage_ratio_triggered
+            && !report.applied
+            && !self.periodic_index_prefix_pending(shard_id)
+        {
             let _ = self.redump_pinning_buckets_if_due(shard_id);
         }
         let timing = PeriodicIndexGcTiming {
@@ -3893,50 +4065,9 @@ impl TemporalEngine {
                 budget: usize,
                 visit: &mut dyn FnMut(&BucketSample) -> bool,
             ) -> ScanResult {
-                if self.buckets.is_empty() || budget == 0 {
-                    return ScanResult::default();
-                }
-                let mut scanned = 0usize;
-                let mut wrapped = false;
-                let mut next_cursor = None;
-                let mut keep_going = true;
-
-                let start = cursor.unwrap_or(0);
-                // Two ranges rather than one, so the scan wraps past the end of the bucket space
-                // back to the beginning without materializing the map.
-                for pass in 0..2 {
-                    let iter: Box<dyn Iterator<Item = (&u32, &super::state::BucketNode)>> =
-                        if pass == 0 {
-                            Box::new(self.buckets.range(start..))
-                        } else {
-                            wrapped = true;
-                            Box::new(self.buckets.range(..start))
-                        };
-                    for (routing_bucket, bucket) in iter {
-                        if scanned >= budget || !keep_going || scanned >= self.buckets.len() {
-                            next_cursor = Some(*routing_bucket);
-                            break;
-                        }
-                        let sample = self.sample(*routing_bucket, bucket);
-                        scanned += 1;
-                        keep_going = visit(&sample);
-                        next_cursor = Some(routing_bucket.saturating_add(1));
-                    }
-                    if scanned >= budget || !keep_going || scanned >= self.buckets.len() {
-                        break;
-                    }
-                }
-
-                ScanResult {
-                    scanned,
-                    // Covering the whole store restarts from the top next pass.
-                    next_cursor: if scanned >= self.buckets.len() {
-                        None
-                    } else {
-                        next_cursor
-                    },
-                    wrapped,
-                }
+                scan_eviction_window(self.buckets, cursor, budget, |id, node| {
+                    visit(&self.sample(id, node))
+                })
             }
 
             fn lookup(&self, routing_bucket: u32) -> Option<BucketSample> {
@@ -4106,6 +4237,25 @@ impl TemporalEngine {
             .unwrap_or_default()
     }
 
+    /// Only hot addresses carry the exact payload length without a storage lookup.
+    pub(crate) fn cache_payload_within_budget(&self, shard_id: ShardId, budget: u64) -> Option<u64> {
+        let (mut total, cold) = self.shards.with_state(shard_id, |state| {
+            let state = state?;
+            if !state.deadlines_after(now_ms()) {
+                return None;
+            }
+            let super::object_rows::ObjectRows::String { rows, .. } = state.strings() else {
+                return None;
+            };
+            rows.budget_parts()
+        })?;
+        for address in cold {
+            if total > budget { return None; }
+            total = total.checked_add(self.block_store.local_block_payload_length(&address)?)?;
+        }
+        (total <= budget).then_some(total)
+    }
+
     /// Capture live string addresses under the shard lock, then resolve sizes
     /// and keep a bounded set of the least recently used keys.
     pub(crate) fn plan_cache_reclamation(
@@ -4221,6 +4371,24 @@ impl TemporalEngine {
                 dump_before_evict,
                 skipped_reason: "memory_pressure_below_threshold".to_string(),
                 ..StorageEvictionReport::default()
+            };
+        }
+        let roots = self.maintenance_roots();
+        let fenced = || roots.lost_owner() || roots.layout_fenced();
+        if fenced() {
+            return StorageEvictionReport {
+                shard_id,
+                mode: "evict_cache".to_string(),
+                pressure_before,
+                pressure_after: pressure_before,
+                bucket_index_bytes_before,
+                bucket_index_bytes_after: bucket_index_bytes_before,
+                memory_pressure_threshold,
+                pressure_gate_open: true,
+                batch_limit,
+                dump_before_evict,
+                skipped_reason: "eviction_stream_fenced".to_string(),
+                ..Default::default()
             };
         }
         // Recency does not contribute to resident index bytes. A declined gate need not fold it;
@@ -4367,7 +4535,8 @@ impl TemporalEngine {
         // that gets here runs the inline pass.
         let mut dump_manifest_ids = Vec::new();
         let mut dumped = false;
-        if dump_before_evict {
+        let mut stopped = fenced();
+        if dump_before_evict && !stopped {
             let dirty_buckets = victims
                 .iter()
                 .filter(|victim| {
@@ -4377,9 +4546,12 @@ impl TemporalEngine {
                 .map(|victim| victim.routing_bucket)
                 .collect::<Vec<_>>();
             if !dirty_buckets.is_empty() {
-                if let Ok(manifest) = self.create_bucket_dump_manifest_and_clear(shard_id, dirty_buckets, false) {
-                    dump_manifest_ids.push(manifest.manifest_id.clone());
-                    dumped = true;
+                match self.create_bucket_dump_manifest_and_clear(shard_id, dirty_buckets, false) {
+                    Ok(manifest) => {
+                        dump_manifest_ids.push(manifest.manifest_id);
+                        dumped = true;
+                    }
+                    Err(status) => stopped = Self::is_dump_stream_aborted(&status),
                 }
             }
         }
@@ -4388,7 +4560,13 @@ impl TemporalEngine {
         // bucket from becoming cold. Destructive deletion instead invalidates cached blocks above
         // and removes the records below.
         let mut release = storage_bucket_internals::BucketReleaseOutcome::default();
-        if !victims.is_empty() {
+        #[cfg(test)]
+        BEFORE_EVICTION_RELEASE.with(|slot| {
+            let hook = slot.borrow_mut().take();
+            if let Some(hook) = hook { hook(); }
+        });
+        stopped |= fenced();
+        if !stopped && !victims.is_empty() {
             let all_candidates = victims.iter().map(|victim| victim.routing_bucket).collect::<Vec<_>>();
             let mut retired = storage_bucket_internals::RetiredBucketIndexes::with_capacity(all_candidates.len());
             // ONE COUNTED, CAPPED HOLD PER `EVICTION_RELEASE_BUCKETS_PER_HOLD` CANDIDATES. At the
@@ -4400,6 +4578,12 @@ impl TemporalEngine {
                 let Some(shard) = shard else {
                     return release;
                 };
+                // Selection and Dump ran without this guard. A queued release
+                // must check the captured mounts again after acquiring it.
+                if fenced() {
+                    stopped = true;
+                    return release;
+                }
                 visited.add(candidates.len() as u64);
                 #[cfg(test)]
                 EVICTION_RELEASE_WINDOWS.with(|count| count.set(count.get() + 1));
@@ -4442,6 +4626,7 @@ impl TemporalEngine {
             release.released_blocks += chunk.released_blocks;
             release.refused_buckets += chunk.refused_buckets;
             release.refusals.add(&chunk.refusals);
+            if stopped { break; }
             }
             release.released_buckets.sort_unstable();
             // The detached block lists are dropped AFTER the windows, never under the guard.
@@ -4463,6 +4648,7 @@ impl TemporalEngine {
             dump_before_evict,
             dump_manifest_ids,
             selected_victims: victims,
+            skipped_reason: if stopped || fenced() { "eviction_stream_fenced".into() } else { String::new() },
             bucket_index_buckets_released: release.released_buckets.len(),
             bucket_index_blocks_released: release.released_blocks,
             bucket_index_release_refused: release.refused_buckets,
@@ -4839,6 +5025,61 @@ mod eviction_round_scale {
             });
         }
         (dir, engine)
+    }
+
+    #[test]
+    fn matrixobject_eviction_rechecks_ownership_before_releasing_selected_buckets() {
+        use crate::served_roots::{serve_shared_roots, stop_shared_roots, SharedRoots};
+        use crate::served_storage::{create_dir_all, serve_root_from_object_store_batched,
+            stop_serving_root, ServedRootOwnershipLost};
+        struct Mounted(SharedRoots, std::path::PathBuf);
+        impl Drop for Mounted {
+            fn drop(&mut self) {
+                super::BEFORE_EVICTION_RELEASE.with(|slot| { slot.borrow_mut().take(); });
+                stop_shared_roots(&self.0);
+                stop_serving_root(&self.1);
+            }
+        }
+        for takeover in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let roots = SharedRoots::under(&root.join("indexes"), &root.join("blocks"));
+            let store = crate::served_storage::tests::matrixobject();
+            serve_shared_roots(&roots, store.clone(), "victims/").unwrap();
+            let old = roots.slab.clone();
+            let next = root.join("replacement");
+            let _mounted = Mounted(roots, next.clone());
+            let engine = TemporalEngine::with_local_dirs(
+                1 << 20, root.join("cache"), root.join("blocks"), root.join("indexes"),
+            );
+            engine.load_shard(1);
+            for n in 0..32 {
+                fixture_command(&engine, Command::StringSet {
+                    key: format!("victim-{n}"), value: vec![7; 64],
+                });
+            }
+            let captured = engine.maintenance_roots();
+            let windows = super::EVICTION_RELEASE_WINDOWS.with(|count| count.get());
+            super::BEFORE_EVICTION_RELEASE.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    if takeover {
+                        serve_root_from_object_store_batched(&next, store, "victims/slab/").unwrap();
+                        let err = create_dir_all(old.join("old-owner")).unwrap_err();
+                        assert!(err.get_ref().is_some_and(|e| e.is::<ServedRootOwnershipLost>()));
+                    } else {
+                        captured.fence_layout_for_test(2);
+                    }
+                }));
+            });
+            let batch = engine.apply_storage_eviction(1, 1, 4, false);
+            assert!(!batch.selected_victims.is_empty());
+            assert_eq!(batch.skipped_reason, "eviction_stream_fenced");
+            assert_eq!(batch.bucket_index_buckets_released, 0);
+            assert_eq!(super::EVICTION_RELEASE_WINDOWS.with(|count| count.get()), windows);
+            let retry = engine.apply_index_resident_bound(1, 1, 4);
+            assert_eq!(retry.skipped_reason, "eviction_stream_fenced");
+            assert!(retry.selected_victims.is_empty());
+        }
     }
 
     /// THE CONTROL, and it runs first as its own test so a failure here cannot stop the claim
@@ -5311,13 +5552,18 @@ pub(super) fn wal_floor_of_index_image(snapshot: &ShardState) -> Option<u64> {
         .bucket_map
         .values()
         .any(|bucket| {
+            if bucket.has_no_wal_addresses() {
+                return false;
+            }
+            let mut saw_wal_address = false;
             let mut portable_rows = None;
-            bucket.block_index.values().any(|block| {
+            let needs_wal = bucket.block_index.values().any(|block| {
                 visited += 1;
                 let slab = block.address.block_slab_id();
                 if !crate::wal_record::is_wal_resident(slab) {
                     return false;
                 }
+                saw_wal_address = true;
                 if !block.deleted() || slab != super::HOT_BLOCK_SLAB_ID {
                     return true;
                 }
@@ -5338,26 +5584,14 @@ pub(super) fn wal_floor_of_index_image(snapshot: &ShardState) -> Option<u64> {
                         snapshot, row, block.model_id().as_str(), &block.address,
                     )
                 })
-            })
+            });
+            if !saw_wal_address {
+                bucket.remember_no_wal_addresses();
+            }
+            needs_wal
         });
     storage_bucket_internals::note_bucket_block_visits(visited);
-    let needs_wal = indexed_wal || {
-        // The only question is whether ANY model block is log-resident, so the walk is asked for
-        // exactly those. It used to accept every block and test residency in the emit, which made
-        // an image with no log-resident block pay (and be charged for) a full second listing of
-        // its blocks on top of the one a dump manifest already takes. The filter runs before the
-        // walk's own per-block dedup, and the answer is the same: a block the dedup merges shares
-        // a slab and so shares residency.
-        let mut model_wal = false;
-        storage_bucket_internals::visit_model_live_blocks(
-            snapshot, storage_bucket_internals::ModelWalkTally::WholeShardEntries,
-            |_, address| crate::wal_record::is_wal_resident(address.block_slab_id()),
-            |_, _, _, _| {
-                model_wal = true;
-            },
-        );
-        model_wal
-    };
+    let needs_wal = indexed_wal || storage_bucket_internals::model_rows_have_wal_address(snapshot);
     // Placement metadata can outlive its frames. A legacy frame without a placement, however,
     // cannot prove a narrower retention floor.
     if needs_wal { Some(floor.unwrap_or(0)) } else { None }
@@ -5368,6 +5602,72 @@ mod capped_capture_tests {
     use crate::engine::TemporalEngine;
     use crate::engine::reports::StorageLifecycleRequest;
     use crate::{Command, ExecuteRequest};
+
+    #[test]
+    fn matrixobject_cache_budget_requires_exact_coverage_and_live_deadlines() {
+        use crate::served_roots::{serve_shared_roots, stop_shared_roots, SharedRoots};
+        struct Mounted(SharedRoots);
+        impl Drop for Mounted {
+            fn drop(&mut self) { stop_shared_roots(&self.0); }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let roots = SharedRoots::under(&dir.path().join("indexes"), &dir.path().join("blocks"));
+        serve_shared_roots(&roots, crate::served_storage::tests::matrixobject(), "hot-budget/").unwrap();
+        let _mounted = Mounted(roots);
+        let engine = open(dir.path());
+        engine.shards.with_state_mut(1, |state| {
+            let shard = state.unwrap();
+            for (key, size) in [("left", 17), ("right", 65)] {
+                let address = crate::block_store::ElementEntry::from_parts(
+                    crate::engine::HOT_BLOCK_SLAB_ID, 128, size, Some(0), Some(19),
+                );
+                assert!(shard.set_string_address(key.into(), &address).is_none());
+            }
+        });
+        assert_eq!(engine.cache_payload_within_budget(1, 81), None);
+        assert_eq!(engine.cache_payload_within_budget(1, 82), Some(82));
+        assert_eq!(engine.plan_cache_reclamation(1, 1).unwrap().0, 82);
+        engine.shards.with_state_mut(1, |state| {
+            let state = state.unwrap();
+            crate::engine::set_expiry(state, "left".into(), u64::MAX);
+            crate::engine::set_expiry(state, "right".into(), u64::MAX - 1);
+            assert!(state.deadlines_after(u64::MAX - 2));
+            assert!(!state.deadlines_after(u64::MAX - 1));
+        });
+        assert_eq!(engine.cache_payload_within_budget(1, 82), Some(82));
+        engine.shards.with_state_mut(1, |state| {
+            let state = state.unwrap();
+            crate::engine::set_expiry(state, "left".into(), 1);
+            assert!(!state.deadlines_after(1));
+        });
+        assert_eq!(engine.cache_payload_within_budget(1, 82), None);
+        assert_eq!(engine.plan_cache_reclamation(1, 1).unwrap().0, 65);
+        engine.shards.with_state_mut(1, |state| {
+            assert!(crate::engine::clear_expiry(state.unwrap(), "left"));
+        });
+        assert_eq!(engine.cache_payload_within_budget(1, 82), Some(82));
+        engine.shards.with_state_mut(1, |state| {
+            let state = state.unwrap();
+            let copy = state.clone();
+            state.expires_at_ms_mut().insert("right".into(), 1);
+            assert!(copy.deadlines_after(1));
+            assert!(!state.deadlines_after(1));
+        });
+        assert_eq!(engine.cache_payload_within_budget(1, u64::MAX), None);
+        assert_eq!(engine.plan_cache_reclamation(1, 1).unwrap().0, 17);
+        engine.shards.with_state_mut(1, |state| {
+            let state = state.unwrap();
+            state.expiry_by_bucket.clear();
+            assert!(crate::engine::clear_expiry(state, "right"));
+        });
+        let physical = engine.block_store().append(&[5; 513]).unwrap();
+        engine.shards.with_state_mut(1, |state| {
+            assert!(state.unwrap().set_string_address("physical".into(), &physical).is_none());
+        });
+        assert_eq!(engine.cache_payload_within_budget(1, 594), None);
+        assert_eq!(engine.cache_payload_within_budget(1, 595), Some(595));
+        assert_eq!(engine.plan_cache_reclamation(1, 1).unwrap().0, 595);
+    }
 
     const LAST_BUCKET: u32 = 63;
     const CAP: usize = 4;
@@ -5388,6 +5688,74 @@ mod capped_capture_tests {
         });
         assert!(response.status.ok, "load shard 1: {:?}", response.status);
         engine
+    }
+
+    #[test]
+    fn wal_floor_observes_a_string_after_its_shared_owner_changes() {
+        use crate::engine::filed_string_rows::FiledStringRows;
+        use std::sync::Arc;
+
+        let _on = crate::engine::value_once_in_test(true);
+        let root = tempfile::tempdir().unwrap();
+        let engine = open(root.path());
+        let key = "model-wal-address";
+        assert!(engine.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringSet { key: key.into(), value: b"value".to_vec() },
+        }).status.ok);
+        let wal_slot = engine.shards.with_state(1, |state| {
+            state.unwrap().strings().get(key).unwrap().clone()
+        });
+
+        let mut rows = FiledStringRows::default();
+        rows.insert(Arc::from("a"), 7, 7, Default::default());
+        rows.insert(Arc::from("b"), 7, 7, Default::default());
+        assert!(!rows.has_wal_address());
+        let snapshot = rows.clone();
+
+        *rows.get_mut("a", 7).unwrap() = wal_slot;
+        assert!(rows.has_wal_address());
+        assert!(!snapshot.has_wal_address());
+
+        *rows.get_mut("a", 7).unwrap() = Default::default();
+        assert!(!rows.has_wal_address());
+    }
+
+    #[test]
+    fn wal_floor_observes_an_indexed_wal_block_after_a_cached_absence() {
+        let _on = crate::engine::value_once_in_test(true);
+        let root = tempfile::tempdir().unwrap();
+        let engine = open(root.path());
+        assert!(
+            engine.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringSet {
+                    key: "only-in-the-log".into(),
+                    value: b"value".to_vec(),
+                },
+            }).status.ok
+        );
+
+        // Use only the bucket index so model refs cannot mask a stale bucket cache.
+        let mut live = super::ShardState::default();
+        live.bucket_index.bucket_map = engine.shards.with_state(1, |owner| {
+            owner.unwrap().bucket_index.bucket_map.clone()
+        });
+        let bucket = live.bucket_index.bucket_map.iter().find_map(|(id, node)| {
+            node.block_index.values()
+                .any(|block| crate::wal_record::is_wal_resident(block.address.block_slab_id()))
+                .then_some(*id)
+        }).expect("the fixture must have an indexed WAL address");
+        let mut node = live.bucket_index.bucket_map.get_mut(&bucket).unwrap();
+        let blocks = std::mem::take(&mut node.block_index);
+        drop(node);
+        assert_eq!(super::wal_floor_of_index_image(&live), None);
+        assert!(live.bucket_index.bucket_map.get(&bucket).unwrap().has_no_wal_addresses());
+        let captured = live.clone();
+
+        live.bucket_index.bucket_map.get_mut(&bucket).unwrap().block_index = blocks;
+        assert_eq!(super::wal_floor_of_index_image(&live), Some(0));
+        assert_eq!(super::wal_floor_of_index_image(&captured), None);
     }
 
     fn write(engine: &TemporalEngine, prefix: &str, count: usize) {
@@ -5445,11 +5813,11 @@ mod capped_capture_tests {
             let (full, _) = crate::engine::storage_reporting::dirty_bucket_claims_with_summary_state(shard);
             let (capped, count, marked) = crate::engine::storage_reporting::capped_dirty_bucket_claims(shard, CAP);
             assert!(marked, "a consistent dirty set reported stale membership");
-            let oldest = |claims: &std::collections::BTreeMap<u32, (u64, u64)>| {
-                claims.values().map(|(wal, _)| *wal).filter(|wal| *wal > 0).min()
+            let oldest = |claims: &std::collections::BTreeMap<u32, (u64, u64, u64)>| {
+                claims.values().map(|(wal, _, _)| *wal).filter(|wal| *wal > 0).min()
             };
-            let any_unclaimed = |claims: &std::collections::BTreeMap<u32, (u64, u64)>| {
-                claims.values().any(|(wal, _)| *wal == 0)
+            let any_unclaimed = |claims: &std::collections::BTreeMap<u32, (u64, u64, u64)>| {
+                claims.values().any(|(wal, _, _)| *wal == 0)
             };
             assert_eq!(count, full.len(), "the dirty count");
             assert!(oldest(&full).is_some());

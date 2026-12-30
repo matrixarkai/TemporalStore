@@ -135,3 +135,105 @@ fn a_restart_after_meta_refreshes_finds_every_value() {
         }
     }
 }
+
+#[test]
+fn matrixobject_prepare_retries_a_failed_queue_before_advancing_meta() {
+    use crate::data_node::runtime_storage::tick_probe::FAIL_NEXT_PREPARE;
+    use crate::served_roots::{serve_shared_roots, stop_shared_roots, SharedRoots};
+    use std::time::Instant;
+
+    struct Mounted(SharedRoots);
+    impl Drop for Mounted {
+        fn drop(&mut self) {
+            FAIL_NEXT_PREPARE.with(|next| next.set(None));
+            stop_shared_roots(&self.0);
+        }
+    }
+    let backend = crate::served_storage::tests::matrixobject();
+    let mount = |dir: &std::path::Path| {
+        let roots = SharedRoots::under(&dir.join("indexes"), &dir.join("blocks"));
+        serve_shared_roots(&roots, backend.clone(), "prepare/").unwrap();
+        Mounted(roots)
+    };
+    let _flusher = crate::index_log::flusher_in_test(false);
+    let (base, frontier) = {
+        let dir = tempfile::tempdir().unwrap();
+        let _mounted = mount(dir.path());
+        let runtime = runtime_over(open(dir.path()));
+        let log = runtime.inner.engine.index_log_store();
+        let options = prepare_only();
+        let period = Duration::from_secs(30);
+        let mut state = ShardRoundState::new(Instant::now(), period);
+        let tick = |state: &mut ShardRoundState| {
+            runtime.run_storage_manager_tick(SHARD, &options, state, period);
+        };
+        // Provision the writer before counting refreshes. Its initial slab
+        // catalog has its own durable meta records.
+        runtime.inner.engine.block_store().prepare_next_slab_for_shard(
+            SHARD, crate::storage_config::effective_block_slab_target_bytes(),
+        ).unwrap();
+        log.commit_queued(SHARD).unwrap();
+        let base = log.last_sequence_unflushed(SHARD);
+        let frontier = log.dumped_wal_sequence(SHARD).unwrap();
+        FAIL_NEXT_PREPARE.with(|next| next.set(Some(SHARD)));
+        tick(&mut state);
+        assert!(state.last_index_meta_refresh.is_none());
+        assert_eq!(runtime.inner.stats.lock().unwrap().storage_manager_prepare_failures, 1);
+        assert_eq!(log.last_sequence_unflushed(SHARD), base);
+        let written = log.log_len_bytes_unflushed(SHARD);
+        {
+            let _queued = crate::index_log::group_write_in_test(true);
+            tick(&mut state);
+            assert!(state.last_index_meta_refresh.is_some());
+            assert_eq!(log.last_sequence_unflushed(SHARD), base + 1);
+            assert_eq!(log.log_len_bytes_unflushed(SHARD), written);
+        }
+        // Force the next refresh through the existing pending frame first.
+        let _inline = crate::index_log::group_write_in_test(false);
+        runtime.inner.engine.expire_prepare_refresh_for_test(SHARD);
+        crate::index_log::fail_next_pending_index_write_for_test();
+        tick(&mut state);
+        assert_eq!(log.log_len_bytes_unflushed(SHARD), written);
+        assert_eq!(log.last_sequence_unflushed(SHARD), base + 1);
+        assert_eq!(runtime.inner.stats.lock().unwrap().storage_manager_prepare_failures, 2);
+        // The failed attempt must not throttle the immediate retry.
+        tick(&mut state);
+        log.commit_queued(SHARD).unwrap();
+        assert_eq!(log.last_sequence_unflushed(SHARD), base + 2);
+        (base, frontier)
+    };
+    let fresh = tempfile::tempdir().unwrap();
+    let _mounted = mount(fresh.path());
+    // Inspect the recovered queue before owner adoption appends its slab catalog.
+    let log = crate::index_log::LocalIndexLogStore::new(fresh.path().join("indexes/indexlogs"));
+    let records = log.read_delta_records(SHARD, base).unwrap();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].sequence, base + 1);
+    assert_eq!(records[1].sequence, base + 2);
+    let first = records[0].meta.as_ref().unwrap();
+    let second = records[1].meta.as_ref().unwrap();
+    assert_eq!(second.version, first.version + 1);
+    assert!(first.timestamp_ms > 0 && second.timestamp_ms >= first.timestamp_ms);
+    assert_eq!(log.dumped_wal_sequence(SHARD).unwrap(), frontier);
+    drop(log);
+    let reopened = open(fresh.path());
+    assert_eq!(reopened.index_log_store().dumped_wal_sequence(SHARD).unwrap(), frontier);
+}
+
+#[test]
+fn prepare_refresh_uses_whole_milliseconds_and_a_strict_threshold() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let log = engine.index_log_store();
+    let base = log.last_sequence_unflushed(SHARD);
+    let start = std::time::Instant::now();
+    let refresh = |us| engine.refresh_prepare_meta_at(SHARD, start + Duration::from_micros(us)).unwrap();
+    assert_eq!(refresh(0), Some(start));
+    assert_eq!(refresh(1_000_000), Some(start));
+    assert_eq!(refresh(1_000_999), Some(start));
+    assert_eq!(log.last_sequence_unflushed(SHARD), base + 1);
+    let next = start + Duration::from_millis(1_001);
+    assert_eq!(refresh(1_001_000), Some(next));
+    assert_eq!(refresh(0), Some(next));
+    assert_eq!(log.last_sequence_unflushed(SHARD), base + 2);
+}

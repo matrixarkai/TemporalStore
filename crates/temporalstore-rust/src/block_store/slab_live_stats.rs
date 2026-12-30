@@ -75,13 +75,20 @@ pub struct SlabLive {
     pub bytes: u64,
 }
 
+const SIDE_STRIPES: usize = 64;
+
+#[derive(Default)]
+struct SideStripe {
+    rows: Mutex<HashMap<u64, (i64, i64)>>,
+    len: AtomicU64,
+}
+
 pub struct SlabLiveStats {
     slots: Box<[Slot]>,
     /// Slabs whose ring slot was held by another slab. Signed, because a slab can have
     /// contributions in both places when the slot frees up between two of its updates. Only the
     /// sum is meaningful.
-    side: Mutex<HashMap<u64, (i64, i64)>>,
-    side_len: AtomicU64,
+    side: [SideStripe; SIDE_STRIPES],
     /// Shard states the registry holds, against which `attached` is compared.
     loaded: AtomicI64,
     /// Shard-state tallies attached to this table.
@@ -116,8 +123,7 @@ impl Default for SlabLiveStats {
         });
         Self {
             slots: slots.into_boxed_slice(),
-            side: Mutex::new(HashMap::new()),
-            side_len: AtomicU64::new(0),
+            side: std::array::from_fn(|_| SideStripe::default()),
             loaded: AtomicI64::new(0),
             attached: AtomicI64::new(0),
             attached_unready: AtomicI64::new(0),
@@ -133,12 +139,20 @@ impl std::fmt::Debug for SlabLiveStats {
             .field("loaded", &self.loaded.load(Ordering::Relaxed))
             .field("attached", &self.attached.load(Ordering::Relaxed))
             .field("attached_unready", &self.attached_unready.load(Ordering::Relaxed))
-            .field("side_len", &self.side_len.load(Ordering::Relaxed))
+            .field("side_len", &self.side.iter().map(|part| part.len.load(Ordering::Relaxed)).sum::<u64>())
             .finish_non_exhaustive()
     }
 }
 
 impl SlabLiveStats {
+    #[inline]
+    fn stripe(&self, slab: u64) -> &SideStripe {
+        // Mix the ring lap into the slot so IDs colliding on the same
+        // slot do not all contend for the same side lock.
+        let lap = slab / SLAB_LIVE_RING_SLOTS as u64;
+        &self.side[((slab ^ lap) as usize) & (SIDE_STRIPES - 1)]
+    }
+
     #[inline]
     fn slot(&self, slab: u64) -> &Slot {
         &self.slots[(slab as usize) & (SLAB_LIVE_RING_SLOTS - 1)]
@@ -155,7 +169,7 @@ impl SlabLiveStats {
         }
         // A slab with an entry in the side table keeps using it until that entry reaches zero,
         // so its contributions do not scatter.
-        if self.side_len.load(Ordering::Acquire) > 0 && self.apply_side_if_present(slab, d_refs, d_bytes) {
+        if self.stripe(slab).len.load(Ordering::Acquire) > 0 && self.apply_side_if_present(slab, d_refs, d_bytes) {
             return;
         }
         if slab >= FREE_TAG {
@@ -228,7 +242,7 @@ impl SlabLiveStats {
     }
 
     fn apply_side_if_present(&self, slab: u64, d_refs: i64, d_bytes: i64) -> bool {
-        let mut side = self.side.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut side = self.stripe(slab).rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(entry) = side.get_mut(&slab) else {
             return false;
         };
@@ -236,13 +250,13 @@ impl SlabLiveStats {
         entry.1 += d_bytes;
         if *entry == (0, 0) {
             side.remove(&slab);
-            self.side_len.store(side.len() as u64, Ordering::Release);
+            self.stripe(slab).len.store(side.len() as u64, Ordering::Release);
         }
         true
     }
 
     fn apply_side(&self, slab: u64, d_refs: i64, d_bytes: i64) {
-        let mut side = self.side.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut side = self.stripe(slab).rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = side.entry(slab).or_insert_with(|| {
             self.side_entries_made.fetch_add(1, Ordering::Relaxed);
             (0, 0)
@@ -252,7 +266,7 @@ impl SlabLiveStats {
         if *entry == (0, 0) {
             side.remove(&slab);
         }
-        self.side_len.store(side.len() as u64, Ordering::Release);
+        self.stripe(slab).len.store(side.len() as u64, Ordering::Release);
     }
 
     /// One slab's live figure. `None` when nothing is live there.
@@ -266,8 +280,8 @@ impl SlabLiveStats {
                 bytes += slot.bytes.load(Ordering::Acquire) as i64;
             }
         }
-        if self.side_len.load(Ordering::Acquire) > 0 {
-            let side = self.side.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.stripe(slab).len.load(Ordering::Acquire) > 0 {
+            let side = self.stripe(slab).rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some((side_refs, side_bytes)) = side.get(&slab) {
                 refs += side_refs;
                 bytes += side_bytes;
@@ -280,6 +294,31 @@ impl SlabLiveStats {
     /// Every slab with a nonzero figure. Walks the whole ring; for reports and tests, not gates.
     pub fn snapshot(&self) -> BTreeMap<u64, SlabLive> {
         let mut out = BTreeMap::new();
+        self.visit_snapshot(|id, live| {
+            if let Some(row) = live {
+                out.insert(id, row);
+            } else {
+                out.remove(&id);
+            }
+        });
+        out
+    }
+
+    pub(crate) fn referenced_slab_ids(&self) -> std::collections::BTreeSet<u64> {
+        let mut ids = std::collections::BTreeSet::new();
+        self.visit_snapshot(|id, live| {
+            if live.is_some_and(|row| row.block_refs > 0) {
+                ids.insert(id);
+            } else {
+                ids.remove(&id);
+            }
+        });
+        ids
+    }
+
+    // Side entries can supersede an earlier ring sample, including by
+    // disappearing. Report the final read even when it returns no row.
+    fn visit_snapshot(&self, mut visit: impl FnMut(u64, Option<SlabLive>)) {
         for slot in self.slots.iter() {
             let head = slot.head.load(Ordering::Acquire);
             let tag = tag_of(head);
@@ -287,29 +326,27 @@ impl SlabLiveStats {
                 continue;
             }
             if let Some(live) = self.get(tag) {
-                out.insert(tag, live);
+                visit(tag, Some(live));
             }
         }
-        if self.side_len.load(Ordering::Acquire) > 0 {
-            let slabs: Vec<u64> = self
-                .side
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .keys()
-                .copied()
-                .collect();
-            for slab in slabs {
-                match self.get(slab) {
-                    Some(live) => {
-                        out.insert(slab, live);
-                    }
-                    None => {
-                        out.remove(&slab);
-                    }
-                }
+        let mut slabs = Vec::new();
+        for stripe in &self.side {
+            let count = stripe.len.load(Ordering::Acquire);
+            if count == 0 {
+                continue;
+            }
+            // Reuse the largest stripe's scratch space. The count is only a
+            // capacity hint. Capture every current key and unlock before get.
+            slabs.clear();
+            slabs.reserve(count as usize);
+            {
+                let rows = stripe.rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                slabs.extend(rows.keys().copied());
+            }
+            for &slab in &slabs {
+                visit(slab, self.get(slab));
             }
         }
-        out
     }
 
     /// Whether every loaded shard's tally is attached and derived, so the figures are the whole
@@ -357,6 +394,104 @@ impl SlabLiveStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_rechecks_removed_side_keys_and_observes_reused_stripes() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let stats = SlabLiveStats::default();
+        let lap = SLAB_LIVE_RING_SLOTS as u64;
+        let a = lap;
+        let b = lap * (1 + SIDE_STRIPES as u64);
+        let later = lap * 2;
+        for id in [0, a, b, later] {
+            stats.apply(id, 1, 10);
+        }
+        let (request, receive) = channel::<u64>();
+        let (finished, ready) = channel();
+        let mut visited = BTreeMap::new();
+        std::thread::scope(|scope| {
+            let table = &stats;
+            scope.spawn(move || {
+                let victim = receive.recv_timeout(Duration::from_secs(5)).unwrap();
+                table.apply(victim, -1, -10);
+                table.apply(later, -1, -10);
+                table.apply(later, 2, 70);
+                finished.send(()).unwrap();
+            });
+            let mut victim = None;
+            stats.visit_snapshot(|id, row| {
+                if victim.is_none() && (id == a || id == b) {
+                    let other = if id == a { b } else { a };
+                    victim = Some(other);
+                    request.send(other).unwrap();
+                    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                assert!(visited.insert(id, row).is_none());
+            });
+            assert_eq!(visited[&victim.unwrap()], None);
+        });
+        assert_eq!(visited.len(), 4);
+        assert_eq!(visited[&later], Some(SlabLive { block_refs: 2, bytes: 70 }));
+        assert_eq!(visited[&0], Some(SlabLive { block_refs: 1, bytes: 10 }));
+        let remaining = stats.referenced_slab_ids();
+        assert_eq!(remaining.len(), 3);
+        assert_ne!(remaining.contains(&a), remaining.contains(&b));
+        assert!(remaining.contains(&0) && remaining.contains(&later));
+    }
+
+    #[test]
+    fn concurrent_ring_collisions_balance_each_side_stripe() {
+        let stats = SlabLiveStats::default();
+        stats.apply(3, 1, 10);
+        let update = |delta: i64| {
+            std::thread::scope(|scope| {
+                for worker in 0..4 {
+                    let stats = &stats;
+                    scope.spawn(move || {
+                        for step in 0..SIDE_STRIPES {
+                            let lap = 1 + (step + worker) % SIDE_STRIPES;
+                            stats.apply(3 + (lap * SLAB_LIVE_RING_SLOTS) as u64, delta, delta * 10);
+                        }
+                    });
+                }
+            });
+        };
+        update(1);
+        assert!(stats.side.iter().all(|part| part.len.load(Ordering::Acquire) == 1));
+        assert_eq!(stats.referenced_slab_ids().len(), SIDE_STRIPES + 1);
+        for lap in 1..=SIDE_STRIPES {
+            assert_eq!(stats.get(3 + (lap * SLAB_LIVE_RING_SLOTS) as u64),
+                Some(SlabLive { block_refs: 4, bytes: 40 }));
+        }
+        update(-1);
+        assert!(stats.side.iter().all(|part| part.len.load(Ordering::Acquire) == 0));
+        assert_eq!(stats.snapshot().len(), 1);
+        stats.apply(3, -1, -10);
+        assert!(stats.referenced_slab_ids().is_empty());
+    }
+
+    #[test]
+    fn referenced_ids_match_positive_counts_across_slot_collisions_and_reuse() {
+        let stats = SlabLiveStats::default();
+        let check = || {
+            let expected: std::collections::BTreeSet<_> = stats.snapshot().into_iter()
+                .filter_map(|(id, row)| (row.block_refs > 0).then_some(id)).collect();
+            assert_eq!(stats.referenced_slab_ids(), expected);
+        };
+        for n in 0..256u64 {
+            stats.apply(3 + n * SLAB_LIVE_RING_SLOTS as u64, 1, 10);
+        }
+        check();
+        stats.apply(3, -1, -10);
+        stats.apply(3 + 256 * SLAB_LIVE_RING_SLOTS as u64, 1, 20);
+        check();
+        for n in 1..256u64 {
+            stats.apply(3 + n * SLAB_LIVE_RING_SLOTS as u64, -1, -10);
+        }
+        check();
+        assert_eq!(stats.referenced_slab_ids().len(), 1);
+    }
 
     #[test]
     fn a_slab_counts_up_and_back_to_nothing_and_its_slot_is_given_back() {

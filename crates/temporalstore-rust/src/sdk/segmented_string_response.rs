@@ -37,7 +37,8 @@ pub(super) fn encode(
         return None;
     }
     let mut chunks = Vec::with_capacity(response.responses.len().saturating_mul(2) + 1);
-    let mut metadata = BytesMut::with_capacity(128);
+    let payload_bytes: usize = response.responses.iter().map(|row| row.value.len()).sum();
+    let mut metadata = BytesMut::with_capacity(5 + encoded_len - payload_bytes);
     // One uncompressed gRPC message can span multiple HTTP/2 DATA frames.
     metadata.put_u8(0);
     metadata.put_u32(u32::try_from(encoded_len).ok()?);
@@ -82,31 +83,37 @@ pub(super) fn encode_chunks(
     if size < MIN_SEGMENTED_RESPONSE_BYTES || size > limit.0 {
         return None;
     }
-    fn header(part: Part) -> Bytes {
+    fn header(part: Part, wire: &mut BytesMut) -> Bytes {
         let message = StringReadChunk { part: Some(part) };
         let size = message.encoded_len();
-        let mut wire = BytesMut::with_capacity(size + 5);
         wire.put_u8(0);
         wire.put_u32(size as u32);
-        message.encode_raw(&mut wire);
-        wire.freeze()
+        message.encode_raw(wire);
+        wire.split().freeze()
     }
-    let mut frames = vec![header(Part::Status(response.status.clone().unwrap_or_default()))];
+    let payloads: usize = response.responses.iter()
+        .map(|row| row.value.len().div_ceil(payload_limit))
+        .sum();
+    let rows = response.responses.len();
+    let mut frames = Vec::with_capacity(1 + rows + 2 * payloads);
+    // Keep framing metadata in one buffer. Emitting a frame splits off its prefix,
+    // so subsequent headers use the remaining capacity while values retain their own backing.
+    let mut wire = BytesMut::with_capacity(32 + 32 * rows + 16 * payloads);
+    frames.push(header(Part::Status(response.status.clone().unwrap_or_default()), &mut wire));
     for row in &response.responses {
         frames.push(header(Part::Row(Row {
             status: row.status.clone(),
             value_present: row.value_present.unwrap_or_default(),
             value_bytes: row.value.len() as u32,
-        })));
+        }), &mut wire));
         for first in (0..row.value.len()).step_by(payload_limit) {
             let piece = row.value.slice(first..(first + payload_limit).min(row.value.len()));
             let size = 1 + encoding::encoded_len_varint(piece.len() as u64) + piece.len();
-            let mut wire = BytesMut::with_capacity(16);
             wire.put_u8(0);
             wire.put_u32(size as u32);
             encoding::encode_key(3, WireType::LengthDelimited, &mut wire);
             encoding::encode_varint(piece.len() as u64, &mut wire);
-            frames.push(wire.freeze());
+            frames.push(wire.split().freeze());
             frames.push(piece);
         }
     }

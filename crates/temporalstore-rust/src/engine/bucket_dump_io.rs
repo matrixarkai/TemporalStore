@@ -142,7 +142,7 @@ pub(super) fn bucket_dump_manifest_dir(index_dir: &std::path::Path, shard_id: Sh
     bucket_dump_root(index_dir).join(format!("shard-{shard_id}"))
 }
 
-fn bucket_dump_root(index_dir: &Path) -> PathBuf {
+pub(super) fn bucket_dump_root(index_dir: &Path) -> PathBuf {
     let index_log_root = index_dir.join("indexlogs");
     if storage::is_served(&index_log_root) {
         index_log_root.join("slot-dumps")
@@ -742,6 +742,7 @@ thread_local! {
 
 /// Retain small owner facts, not another copy of the manifest's whole-shard image.
 /// The listing must still read and checksum-verify the exact published document.
+#[cfg(test)]
 pub(super) fn remember_published_capture(
     index_dir: &Path,
     manifest: &BucketDumpManifest,
