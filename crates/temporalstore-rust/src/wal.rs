@@ -6028,6 +6028,45 @@ impl LocalWriteAheadLogStore {
         sealed
     }
 
+    /// Find the sealed piece that contains a sequence without reading later pieces.
+    pub(crate) fn sealed_wal_piece_containing(
+        &self,
+        shard_id: ShardId,
+        sequence: u64,
+    ) -> Option<SealedWalPiece> {
+        let root = {
+            let writer = self.shard_writer(shard_id);
+            let inner = writer.lock_inner_raw();
+            inner.root.clone()
+        };
+        let mut pieces = wal_segments(&root, shard_id)
+            .into_iter()
+            .map(|piece| {
+                let first = first_wal_sequence_in(&piece.path).ok().flatten();
+                (piece, first)
+            })
+            .peekable();
+        while let Some((piece, first)) = pieces.next() {
+            let Some(base) = piece.starts_at else { break };
+            let Some(first_sequence) = first else { continue };
+            if first_sequence > sequence {
+                break;
+            }
+            let last_sequence = match pieces.peek().and_then(|(_, first)| *first) {
+                Some(next) if next > first_sequence => next - 1,
+                _ => match last_wal_sequence_in(&piece.path) {
+                    Ok((last, _)) if last >= first_sequence => last,
+                    _ => continue,
+                },
+            };
+            if sequence <= last_sequence {
+                let bytes = crate::served_storage::metadata(&piece.path).ok()?.len();
+                return Some(SealedWalPiece { base, first_sequence, last_sequence, bytes });
+            }
+        }
+        None
+    }
+
     /// Every sealed piece of a shard's log, oldest first, with how many live values are still
     /// registered against its records -- the values that live only in the log and are still read
     /// from it. A piece whose count is 0 holds nothing a reader still needs from it.
@@ -16525,6 +16564,47 @@ mod tests {
                 .unwrap();
             assert_eq!(6, report.sequence);
         });
+    }
+
+    #[test]
+    fn targeted_sealed_wal_lookup_matches_the_inventory_at_segment_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalWriteAheadLogStore::new(dir.path());
+        set_wal_segment_bytes_for_test(Some(4 * 1024));
+        for index in 0..300 {
+            store.append(1, Command::StringSet {
+                key: format!("piece-key-{index}"),
+                value: vec![b'v'; 128],
+            }).unwrap();
+        }
+        set_wal_segment_bytes_for_test(None);
+        store.flush(1).unwrap();
+
+        let (_, before_inventory) = wal_piece_read_counts_on_this_thread();
+        let inventory = store.sealed_wal_pieces(1);
+        let (_, after_inventory) = wal_piece_read_counts_on_this_thread();
+        assert!(inventory.len() >= 2, "the fixture must seal multiple pieces");
+
+        let first = inventory[0].first_sequence;
+        assert!(store.sealed_wal_piece_containing(1, first).is_some());
+        let (_, after_lookup) = wal_piece_read_counts_on_this_thread();
+        let inventory_reads = after_inventory - before_inventory;
+        let lookup_reads = after_lookup - after_inventory;
+        assert!(lookup_reads > 0 && lookup_reads < inventory_reads,
+            "expected fewer reads for the oldest piece: lookup={lookup_reads}, inventory={inventory_reads}");
+        eprintln!("oldest sealed WAL piece: {lookup_reads} reads; full inventory: {inventory_reads} reads");
+        for piece in &inventory {
+            for sequence in [piece.first_sequence, piece.last_sequence] {
+                let found = store.sealed_wal_piece_containing(1, sequence).expect("sealed sequence");
+                assert_eq!(
+                    (found.base, found.first_sequence, found.last_sequence, found.bytes),
+                    (piece.base, piece.first_sequence, piece.last_sequence, piece.bytes),
+                );
+            }
+        }
+        let first_active = inventory.last().unwrap().last_sequence + 1;
+        assert!(store.sealed_wal_piece_containing(1, first_active).is_none());
+        assert!(store.sealed_wal_piece_containing(1, 0).is_none());
     }
 
     #[test]

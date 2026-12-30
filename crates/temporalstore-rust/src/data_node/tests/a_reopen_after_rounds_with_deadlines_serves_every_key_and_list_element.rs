@@ -277,10 +277,17 @@ fn reclaim_blockers(value: &serde_json::Value) -> String {
 /// Read from the log itself, so the denominator does not depend on which report a route returns.
 fn first_retained_wal_sequence(engine: &TemporalEngine) -> u64 {
     engine
-        .wal_store()
-        .scan(SHARD, 0, u64::MAX, u64::MAX)
-        .ok()
-        .and_then(|records| records.first().map(|(id, _)| *id))
+        .write_ahead_log_store()
+        .scan_decoded_window(
+            SHARD,
+            crate::wal::ReplayPosition::at_start_of_log(),
+            16 * 1024 * 1024,
+            true,
+        )
+        .expect("the retained WAL head must decode")
+        .0
+        .first()
+        .map(|(_, record)| record.sequence)
         .unwrap_or(0)
 }
 
@@ -304,7 +311,8 @@ fn highest_retain_point(value: &serde_json::Value) -> u64 {
 
 #[derive(Clone, Copy, Debug)]
 enum Route {
-    /// The scheduled maintenance tick, with the per-round dump bucket cap lifted.
+    /// `DataNodeRuntime::run_storage_manager_once`, the loop a server starts with, with the
+    /// per-round cap on blocks moved out of the log lifted so the log drains inside the rounds.
     PeriodicLoop,
     /// The same loop at its DEFAULT cap. A round moves only a few blocks out of the log, so most of
     /// what the shard wrote is still named by a retained dump when the round's own log trim runs;
@@ -362,7 +370,7 @@ fn drive_with(route: Route, variant: Variant) -> Result<(), String> {
                 }
                 Route::OnDemandCycle => {
                     let request: StorageManagerCycleRequest = serde_json::from_str(
-                        r#"{"shard_id":1,"block_gc_delayed_destroy_grace_ms":0}"#,
+                        r#"{"shard_id":1,"block_gc_delayed_destroy_grace_ms":0,"min_undumped_wal_records":1,"min_undumped_wal_bytes":1,"max_dump_buckets_per_round":0}"#,
                     )
                     .expect("the cycle request parses");
                     serde_json::to_value(&engine.run_storage_manager_cycle(request))
@@ -401,10 +409,14 @@ fn drive_with(route: Route, variant: Variant) -> Result<(), String> {
                 break;
             }
         }
-        retain_moved = moved_after_deadlines;
-        diagnostic = format!("{rounds_run} rounds; last report: {last_report}");
-        // One more round after the last writes, so the final writes are the ones reclaim sees last.
+        // Flush the final writes before the last maintenance round and inspect the
+        // retained log itself. A reported cutoff alone can leave every segment intact.
+        engine.write_ahead_log_store().flush(SHARD)
+            .map_err(|error| format!("could not flush the final test writes: {error}"))?;
         let _ = one_round(&engine);
+        let physical_first = first_retained_wal_sequence(&engine);
+        retain_moved = moved_after_deadlines && physical_first > 1;
+        diagnostic = format!("{rounds_run} rounds; oldest physically retained WAL sequence: {physical_first}; last report: {last_report}");
     }
 
     // DENOMINATOR: reclaim moved the log's retain point at least once. Without it a store that
@@ -525,22 +537,6 @@ fn a_reopen_after_default_cap_loop_rounds_with_deadlines_serves_every_key_and_li
 #[test]
 fn a_reopen_after_cycle_rounds_with_deadlines_serves_every_key_and_list_element() {
     drive(Route::OnDemandCycle);
-}
-
-/// PLANT for the cycle test above: the replay passes over a log record for every key in a bucket
-/// a folded dump record stamped, named or not. The strings no dump named, which the cycle leaves in
-/// the log, are then never rebuilt, so the same drive must report them missing. It also proves the
-/// drive reaches that case at all: a run that passed with the plant on would be a vacuous guard.
-#[test]
-fn a_reopen_planted_to_skip_whole_buckets_loses_strings_no_dump_named() {
-    crate::engine::WHOLE_BUCKET_REPLAY_SKIP_FOR_PLANT.with(|cell| cell.set(true));
-    let result = drive_with(Route::OnDemandCycle, ALL);
-    crate::engine::WHOLE_BUCKET_REPLAY_SKIP_FOR_PLANT.with(|cell| cell.set(false));
-    let failure = result.expect_err("the whole-bucket skip must lose strings no dump named");
-    assert!(
-        failure.contains("strings did not come back"),
-        "the plant lost something other than the strings: {failure}"
-    );
 }
 
 /// Which kind of write a failing run needs: the same drive with one kind removed at a time.

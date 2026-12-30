@@ -586,6 +586,50 @@ fn a_re_dump_planted_to_stamp_above_its_state_loses_the_write_after_it() {
 }
 
 #[test]
+fn an_outcome_for_an_unnamed_key_replays_despite_a_dump_stamp_in_its_bucket() {
+    const KEY: &str = "wal-only-replay-witness";
+    const VALUE: &[u8] = b"must come from WAL replay";
+
+    for plant in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let engine = open_sync(dir.path());
+            let bucket = engine.routing_bucket_for_key(SHARD, KEY);
+            let other = (0..4096)
+                .map(|n| format!("named-dump-owner-{n}"))
+                .find(|key| engine.routing_bucket_for_key(SHARD, key) == bucket)
+                .expect("a different key in the witness bucket");
+            run(&engine, Command::StringSet { key: KEY.to_owned(), value: VALUE.to_vec() });
+            let wal = engine.write_ahead_log_store();
+            wal.flush(SHARD).unwrap();
+            let (records, _, _) = wal.scan_decoded_window(
+                SHARD, crate::wal::ReplayPosition::at_start_of_log(), 1024 * 1024, true,
+            ).unwrap();
+            let witness = records.iter().find(|(_, record)| {
+                record.outcomes.iter().any(|outcome| outcome.object_key == KEY)
+            }).expect("the witness must have an outcome for the per-key replay branch");
+            engine.index_log_store.append_bucket_dumps(SHARD, vec![crate::index_log::BucketDump {
+                routing_bucket: bucket,
+                dumped_wal_sequence: witness.1.sequence,
+                items: Vec::new(),
+                key_states: vec![serde_json::json!({"key": other}).into()],
+            }]).unwrap();
+        }
+        let response = crate::engine::persistence::WHOLE_BUCKET_REPLAY_SKIP_FOR_PLANT.with(|flag| {
+            let previous = flag.replace(plant);
+            let engine = open_sync(dir.path());
+            flag.set(previous);
+            run(&engine, Command::StringGet { key: KEY.to_owned() })
+        });
+        assert_eq!(
+            response,
+            CommandResponse::Bytes { value: (!plant).then(|| VALUE.to_vec()) },
+            "the synthetic bucket stamp must affect only the planted whole-bucket skip",
+        );
+    }
+}
+
+#[test]
 fn a_compare_and_append_with_a_stale_expectation_appends_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());
