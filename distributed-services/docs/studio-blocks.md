@@ -80,7 +80,7 @@ A block moves through three states, and the canvas shows which:
 | Wireable | Port types that check | Can be drafted and planned, not applied |
 | Runnable | An adapter that passes the contract tests, and a license check | Can be applied |
 
-The contract tests cover: tenant isolation, duplicate delivery, restart, health and metrics. Manifests and adapters are not built yet.
+The contract tests cover: tenant isolation, duplicate delivery, restart, health and metrics. A first form of the manifest is built for infrastructure blocks: how a block starts, its port types and its settings (see the README). Route and event types, tenancy, guarantees, adapters and the contract tests are not built yet.
 
 ## Refactoring modules so they can be deployed from the canvas
 

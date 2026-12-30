@@ -3,6 +3,7 @@
 mod api;
 mod definition;
 mod infrastructure;
+mod manifest;
 mod observe;
 mod platform;
 mod review;
@@ -75,6 +76,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.first().map(String::as_str) != Some("serve") {
         eprintln!("usage: tsstudio-server serve [--home DIR] [--port N] [--template NAME]...");
         std::process::exit(2);
+    }
+    if let Some(directory) = std::env::var_os("TSSTUDIO_BLOCKS") {
+        manifest::load(std::path::Path::new(&directory))?;
     }
     let home = match option(&args, "--home").or_else(|| std::env::var("TSSTUDIO_HOME").ok()) {
         Some(path) => PathBuf::from(path),
