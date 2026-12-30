@@ -244,6 +244,16 @@ impl Drop for DumpBlockSyncPermit {
 }
 
 impl DumpBlockSync {
+    fn for_retained_capture() -> Self {
+        #[cfg(not(test))]
+        let enabled = true;
+        #[cfg(test)]
+        let enabled = OVERLAP_BLOCK_SYNC_FOR_TEST.get().is_some();
+        // No physical page preparation is detached on this route.
+        // Keep the normal recipient join and overlap only data/cursor synchronization.
+        if enabled { Self::CursorOnly } else { Self::Serial }
+    }
+
     fn for_capture(
         engine: &TemporalEngine, shard_id: ShardId, live_objects: u64, index_bound: bool,
     ) -> Self {

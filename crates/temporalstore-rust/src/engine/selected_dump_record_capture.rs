@@ -181,7 +181,7 @@ impl RetainedStringDumpCapture {
         // Release the detached capture before payload verification.
         drop(wal_rows);
         engine.join_captured_dump_recipients(
-            shard_id, Some(anchor), request_wal_commit, true, DumpBlockSync::Serial, dump_phases,
+            shard_id, Some(anchor), request_wal_commit, true, DumpBlockSync::for_retained_capture(), dump_phases,
         )?;
         dump_phases.enter("dump: wal dependency proof");
         #[cfg(test)]
@@ -596,8 +596,15 @@ mod tests {
     }
 
     fn dirty_string_source(root: &Path) -> (TemporalEngine, Vec<String>) {
+        dirty_string_source_with_background(root, true)
+    }
+
+    fn dirty_string_source_with_background(root: &Path, background: bool) -> (TemporalEngine, Vec<String>) {
         let engine = TemporalEngine::with_local_dirs(16 << 20,
             root.join("cache"), root.join("blocks"), root.join("indexes"));
+        if !background {
+            engine.write_ahead_log_store().disable_background_flush_for_test();
+        }
         assert!(engine.load_shard_with(crate::control::LoadShardRequest {
             shard_id: 1, table_name: "dirty-frame-scope".into(), shard_uri: "local://dirty-frame-scope/1".into(),
             start_routing_bucket: 0, end_routing_bucket: 63, readonly: false,
@@ -1204,6 +1211,260 @@ mod tests {
                     (full.dirty, full.deleted, full.log_backed, &full.element_name));
             }
         });
+    }
+
+    #[test]
+    fn retained_dump_joins_pending_physical_work_before_publishing_selected_rows() {
+        for busy in [false, true] {
+            retained_dump_joins_pending_physical_work(busy, false);
+        }
+    }
+
+    #[test]
+    fn retained_dump_cursor_failure_keeps_selected_work_for_exact_retry() {
+        retained_dump_joins_pending_physical_work(false, true);
+    }
+
+    #[test]
+    fn retained_dump_wal_failure_after_page_sync_keeps_selected_work_for_retry() {
+        let _placement = super::super::super::value_once_in_test(true);
+        let root = tempfile::tempdir().unwrap();
+        let (engine, keys) = dirty_string_source_with_background(root.path(), false);
+        let store = engine.write_ahead_log_store().clone();
+        assert!(engine.set_config(crate::control::SetConfigRequest {
+            shard_id: 1,
+            config: crate::control::Config { version: 2, async_storage: true, ..Default::default() },
+        }).ok);
+        let written = crate::wal::with_group_write_config_for_test(false, 1, || {
+            engine.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringSet { key: keys[64].clone(), value: vec![231; 64] },
+            })
+        });
+        assert!(written.status.ok, "{:?}", written.status);
+        let anchor = store.stats_without_rescan(1).last_sequence;
+        assert!(store.durable_sequence_for_test(1) < anchor);
+        let pending_growth = store.undumped_len_since_dump(1);
+        let pending_bytes = b"accepted physical prefix before selected WAL failure";
+        let pending_address = engine.block_store.append_block_of_object_for_shard(
+            1, pending_bytes, None, None, 0,
+        ).unwrap();
+        assert_eq!(super::super::super::block_in_wal::try_has_physical_registrations(&engine.block_store, 1), Some(false));
+        let old_record = engine.index_log_store.latest_noted_bucket_record(1, 7);
+        let attempts = SELECTED_COMPLETING_CAPTURE_ATTEMPTS.with(std::cell::Cell::get);
+        let parked = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let fault = parked.clone();
+        let log = store.clone();
+        let result = engine.block_store.with_after_next_sync_for_test(move || {
+            *fault.borrow_mut() = Some(crate::wal::dump_commit_request_tests::park_active_dump_wal_for_test(&log, 1));
+        }, || {
+            TemporalEngine::with_overlapping_block_sync_for_test(8_192, || {
+                engine.create_bucket_dump_manifest_and_clear(1, [7], true)
+            })
+        });
+        parked.borrow_mut().take().expect("the physical barrier did not complete").restore();
+        let failure = match result {
+            Err(status) => status,
+            Ok(_) => panic!("an unavailable WAL must prevent selected Index publication"),
+        };
+        assert_eq!(failure.code, "slot_dump_failed");
+        assert!(format!("{failure:?}").contains("wal barrier failed before dump publication"));
+        assert_eq!(SELECTED_COMPLETING_CAPTURE_ATTEMPTS.with(std::cell::Cell::get), attempts + 1);
+        assert_eq!(engine.index_log_store.latest_noted_bucket_record(1, 7), old_record);
+        assert!(engine.dirty_bucket_count(1) > 0);
+        assert!(store.durable_sequence_for_test(1) < anchor);
+        assert_eq!(store.undumped_len_since_dump(1), pending_growth);
+        let report = TemporalEngine::with_overlapping_block_sync_for_test(8_192, || {
+            engine.create_bucket_dump_manifest_and_clear(1, [7], true)
+        }).unwrap();
+        assert_eq!(report.bucket_ids, vec![7]);
+        assert!(report.index_bytes.is_empty() && report.wal_frames.is_empty());
+        assert!(store.durable_sequence_for_test(1) >= anchor);
+        assert_dirty_string_values(&engine, &keys);
+        drop(store);
+        drop(engine);
+        let reopened = reopen_dirty_strings(root.path());
+        assert_dirty_string_values(&reopened, &keys);
+        assert_eq!(reopened.block_store.read(&pending_address).unwrap(), pending_bytes);
+    }
+
+    #[test]
+    fn retained_dump_from_provider_callback_refuses_before_publication_and_retries() {
+        #[derive(Debug)]
+        struct EmptyProvider;
+        impl crate::block_store::SharedSlabSource for EmptyProvider {
+            fn fetch_slab(&self, _: u64) -> Result<Option<Vec<u8>>, crate::block_store::BlockStoreError> {
+                Ok(None)
+            }
+        }
+        struct ReentrantDump {
+            engine: TemporalEngine,
+            entered: std::sync::mpsc::Sender<()>,
+            completed: std::sync::mpsc::Sender<(Result<BucketDumpManifest, Status>, usize)>,
+        }
+        impl std::fmt::Debug for ReentrantDump {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("ReentrantDump")
+            }
+        }
+        impl crate::block_store::SharedSlabSource for ReentrantDump {
+            fn fetch_slab(&self, _: u64) -> Result<Option<Vec<u8>>, crate::block_store::BlockStoreError> {
+                self.entered.send(()).unwrap();
+                let attempts = SELECTED_COMPLETING_CAPTURE_ATTEMPTS.with(std::cell::Cell::get);
+                let result = TemporalEngine::with_overlapping_block_sync_for_test(8_192, || {
+                    self.engine.create_bucket_dump_manifest_and_clear(1, [7], true)
+                });
+                let admitted = SELECTED_COMPLETING_CAPTURE_ATTEMPTS.with(std::cell::Cell::get) - attempts;
+                self.completed.send((result, admitted)).unwrap();
+                Ok(None)
+            }
+        }
+        struct DetachProvider<'a>(&'a crate::block_store::BlockStore);
+        impl Drop for DetachProvider<'_> {
+            fn drop(&mut self) {
+                self.0.attach_shared_slab_source(Arc::new(EmptyProvider));
+            }
+        }
+        let _placement = super::super::super::value_once_in_test(true);
+        let root = tempfile::tempdir().unwrap();
+        let (engine, keys) = dirty_string_source(root.path());
+        let old_record = engine.index_log_store.latest_noted_bucket_record(1, 7);
+        let (entered, callback_entered) = std::sync::mpsc::channel();
+        let (completed, callback_completed) = std::sync::mpsc::channel();
+        engine.block_store.attach_shared_slab_source(Arc::new(ReentrantDump {
+            engine: engine.clone(), entered, completed,
+        }));
+        let detach = DetachProvider(&engine.block_store);
+        let store = engine.block_store.clone();
+        let worker = std::thread::spawn(move || store.ensure_slab_present(50_000));
+        let entered = callback_entered.recv_timeout(std::time::Duration::from_secs(5));
+        let completed = callback_completed.recv_timeout(std::time::Duration::from_secs(5));
+        // Break the provider/engine ownership cycle before any assertion or worker join.
+        drop(detach);
+        entered.expect("fixture must execute the provider callback");
+        let (result, admitted) = completed.expect("callback Dump tried to wait for its own storage path");
+        worker.join().unwrap().unwrap();
+        assert_eq!(admitted, 1);
+        let failure = match result {
+            Err(status) => status,
+            Ok(_) => panic!("provider callback must not publish a selected Dump"),
+        };
+        assert_eq!(failure.code, "slot_dump_failed");
+        assert!(format!("{failure:?}").contains("legacy cursor access from a lazy provider callback"));
+        assert_eq!(engine.index_log_store.latest_noted_bucket_record(1, 7), old_record);
+        assert!(engine.dirty_bucket_count(1) > 0);
+        let permit = super::super::DumpBlockSyncPermit::try_acquire(&engine).unwrap();
+        drop(permit);
+        let report = TemporalEngine::with_overlapping_block_sync_for_test(8_192, || {
+            engine.create_bucket_dump_manifest_and_clear(1, [7], true)
+        }).unwrap();
+        assert!(report.index_bytes.is_empty() && report.wal_frames.is_empty());
+        assert_dirty_string_values(&engine, &keys);
+        drop(engine);
+        let reopened = reopen_dirty_strings(root.path());
+        assert_dirty_string_values(&reopened, &keys);
+    }
+
+    fn retained_dump_joins_pending_physical_work(busy: bool, fail_cursor: bool) {
+        let _placement = super::super::super::value_once_in_test(true);
+        let root = tempfile::tempdir().unwrap();
+        let (engine, keys) = dirty_string_source_with_background(root.path(), !fail_cursor);
+        engine.write_ahead_log_store().flush(1).unwrap();
+        engine.refresh_wal_retention_floor(1).unwrap();
+        let pending_wal = if fail_cursor {
+            assert!(engine.set_config(crate::control::SetConfigRequest {
+                shard_id: 1,
+                config: crate::control::Config { version: 2, async_storage: true, ..Default::default() },
+            }).ok);
+            let written = crate::wal::with_group_write_config_for_test(false, 1, || {
+                engine.execute(ExecuteRequest {
+                    shard_id: 1,
+                    command: Command::StringSet { key: keys[64].clone(), value: vec![231; 64] },
+                })
+            });
+            assert!(written.status.ok, "{:?}", written.status);
+            let store = engine.write_ahead_log_store();
+            let anchor = store.stats_without_rescan(1).last_sequence;
+            assert!(!store.background_flush_started_for_test());
+            assert!(store.durable_sequence_for_test(1) < anchor);
+            Some((anchor, store.undumped_len_since_dump(1)))
+        } else {
+            None
+        };
+        // Preserve retained-only eligibility: a logical physical registration would
+        // deliberately reject this capture. The writer can still have a deferred append.
+        let pending_bytes = b"accepted physical prefix before selected dump";
+        let pending_address = engine.block_store.append_block_of_object_for_shard(
+            1, pending_bytes, None, None, 0,
+        ).unwrap();
+        assert!(!crate::wal_record::is_wal_resident(pending_address.block_slab_id()));
+        assert_eq!(super::super::super::block_in_wal::try_has_physical_registrations(&engine.block_store, 1), Some(false));
+        assert!(engine.block_store.writer_slab_for_shard(1).unwrap().is_some());
+        let old_selected_record = engine.index_log_store.latest_noted_bucket_record(1, 7);
+        let before_selected_record = old_selected_record.clone();
+        let attempts = SELECTED_COMPLETING_CAPTURE_ATTEMPTS.with(std::cell::Cell::get);
+        let existing = busy.then(|| super::super::DumpBlockSyncPermit::try_acquire(&engine).unwrap());
+        let observed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let entered = observed.clone();
+        let before_publication = engine.clone();
+        // Obstruct the actual owned cursor destination, not an unrelated metadata path.
+        let cursor = root.path().join("blocks").join(format!("slab_writer_{:020}", 1_u64));
+        let saved_cursor = root.path().join("saved-owned-cursor");
+        if fail_cursor {
+            assert!(cursor.is_file());
+            std::fs::rename(&cursor, &saved_cursor).unwrap();
+            std::fs::create_dir(&cursor).unwrap();
+        }
+        let result = engine.block_store.with_during_next_sync_for_test(move || {
+            assert_eq!(before_publication.index_log_store.latest_noted_bucket_record(1, 7),
+                before_selected_record, "the selected Index record preceded its physical barrier");
+            assert!(before_publication.dirty_bucket_count(1) > 0);
+            entered.set(true);
+        }, || {
+            TemporalEngine::with_overlapping_block_sync_for_test(8_192, || {
+                engine.create_bucket_dump_manifest_and_clear(1, [7], true)
+            })
+        });
+        assert!(observed.get(), "the physical writer must have actual pending sync work");
+        let report = if fail_cursor {
+            let failure = match result {
+                Err(status) => status,
+                Ok(_) => panic!("a failed owned cursor must prevent Index publication"),
+            };
+            assert_eq!(failure.code, "slot_dump_failed");
+            assert!(format!("{failure:?}").contains("block durability barrier failed before dump publication"));
+            assert!(super::super::take_last_dump_phases().iter()
+                .any(|(phase, _)| phase == "wal_flush"));
+            assert_eq!(engine.index_log_store.latest_noted_bucket_record(1, 7), old_selected_record);
+            assert!(engine.dirty_bucket_count(1) > 0);
+            let (anchor, growth) = pending_wal.expect("the failed page recipient must have a pending WAL cut");
+            let store = engine.write_ahead_log_store();
+            assert!(!store.background_flush_started_for_test());
+            assert!(store.durable_sequence_for_test(1) >= anchor,
+                "a failed page recipient must still join the captured WAL recipient");
+            assert_eq!(store.undumped_len_since_dump(1), growth,
+                "failed page durability must not earn Dump growth credit");
+            std::fs::remove_dir(&cursor).unwrap();
+            std::fs::rename(&saved_cursor, &cursor).unwrap();
+            TemporalEngine::with_overlapping_block_sync_for_test(8_192, || {
+                engine.create_bucket_dump_manifest_and_clear(1, [7], true)
+            }).unwrap()
+        } else {
+            result.unwrap()
+        };
+        let expected_attempts = attempts + if fail_cursor { 2 } else { 1 };
+        assert_eq!(SELECTED_COMPLETING_CAPTURE_ATTEMPTS.with(std::cell::Cell::get), expected_attempts);
+        assert_eq!(report.bucket_ids, vec![7]);
+        assert!(report.index_bytes.is_empty() && report.wal_frames.is_empty());
+        let expected_phase = if busy { "block_store_sync_durable" } else { "cursor_only_overlapping_sync" };
+        assert!(super::super::take_last_dump_phases().iter()
+            .any(|(phase, _)| phase == expected_phase));
+        assert_dirty_string_values(&engine, &keys);
+        drop(existing);
+        drop(engine);
+        let reopened = reopen_dirty_strings(root.path());
+        assert_dirty_string_values(&reopened, &keys);
+        assert_eq!(reopened.block_store.read(&pending_address).unwrap(), pending_bytes);
     }
 
     #[test]

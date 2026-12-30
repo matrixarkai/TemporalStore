@@ -1506,6 +1506,43 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Retained Dump recipient controls
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          export CARGO_TERM_COLOR=never
+          unset RUST_TEST_NOCAPTURE MATRIXARK_BULK_INGEST TS_TEST_STORE
+          mkdir -p "$RUNNER_TEMP/retained-dump-recipients"
+          count=0
+          for t in \
+            engine::bucket_dump_manifest_methods::selected_dump_record_capture::tests::retained_dump_joins_pending_physical_work_before_publishing_selected_rows \
+            engine::bucket_dump_manifest_methods::selected_dump_record_capture::tests::retained_dump_cursor_failure_keeps_selected_work_for_exact_retry \
+            engine::bucket_dump_manifest_methods::selected_dump_record_capture::tests::retained_dump_wal_failure_after_page_sync_keeps_selected_work_for_retry \
+            engine::bucket_dump_manifest_methods::selected_dump_record_capture::tests::retained_dump_from_provider_callback_refuses_before_publication_and_retries \
+            engine::bucket_dump_manifest_methods::selected_dump_record_capture::tests::completing_records_keep_frame_validation_without_export_digests
+          do
+            log="$RUNNER_TEMP/retained-dump-recipients/test-$count.log"
+            cargo test --locked --release -p temporalstore-rust --lib "$t" \
+              -- --exact --test-threads=1 --color never 2>&1 | tee "$log"
+            [ "$(grep -Ec '^running [0-9]+ tests?$' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc 'running 1 test' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test .* \.\.\. ' "$log" || true)" = 1 ]
+            [ "$(grep -Fxc "test $t ... ok" "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result:' "$log" || true)" = 1 ]
+            [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
+            count=$((count + 1))
+          done
+          [ "$count" = 5 ]
+
+      - name: Retain retained Dump recipient controls
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: retained-dump-recipients
+          path: ${{ runner.temp }}/retained-dump-recipients/
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Capped Dump preserves every unselected placement
         timeout-minutes: 15
         run: |
