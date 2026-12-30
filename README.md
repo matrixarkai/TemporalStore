@@ -272,7 +272,10 @@ of the installed Feast version. All enabled routes retain the upstream server's
 authentication, validation, and provider capabilities. The Feast chat UI uses
 the gateway s `/ws/chat` WebSocket endpoint. For remote access,
 deploy the gateway behind your HTTPS ingress and keep its upstream on the private
-network. The native datanode HTTP and gRPC listeners remain available on their own ports.
+network. The native datanode listens on `127.0.0.1:17002` for HTTP and
+`127.0.0.1:17202` for gRPC by default. If you set `TS_SERVER_BIND_ADDR`
+or `TS_SERVER_ADDR`, also set `TS_SERVER_GRPC_BIND_ADDR` to keep gRPC
+available on a separate address.
 
 Feast HTTP and native Feast gRPC clients can use the same gateway address.
 By default, the gateway forwards HTTP to `127.0.0.1:6566` and gRPC to

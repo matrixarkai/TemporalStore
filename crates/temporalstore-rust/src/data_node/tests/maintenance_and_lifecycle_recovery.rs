@@ -2716,6 +2716,43 @@ fn runtime_queues_are_shard_affine_and_parallel_across_shards() {
     assert!(queues.running_shards.is_empty());
 }
 
+/// PROTOTYPE: a worker pinned to its own residue (shard_id % worker_count) only ever takes
+/// shards matching it, and never takes, drops, or reorders a shard meant for a different
+/// worker -- that shard is still exactly where it was for whichever worker DOES match it.
+/// Planted fault: scanning with pop_front (removing whatever it looks at) instead of a
+/// position-based scan would drop shard 2's task here and turn this red.
+#[test]
+fn pop_ready_for_worker_only_takes_its_own_shards_and_leaves_others_untouched() {
+    let mut queues = RuntimeQueues::default();
+    queues.push(queued_string_set(1, 1, "a")); // shard 1 -> worker 1 % 2 == 1
+    queues.push(queued_string_set(2, 2, "b")); // shard 2 -> worker 2 % 2 == 0
+    queues.push(queued_string_set(3, 1, "c")); // shard 1 again, queued behind job 1
+
+    // Worker 0 must see only shard 2's job, never shard 1's, and must not consume or reorder
+    // shard 1's queued work while scanning past it.
+    let worker0_first = queues.pop_ready_for_worker(0, 2).expect("shard 2 belongs to worker 0");
+    assert_eq!(worker0_first.request.shard_id(), 2);
+    assert!(queues.pop_ready_for_worker(0, 2).is_none(), "worker 0 has nothing else ready");
+
+    // Worker 1 must still see shard 1's job, untouched by worker 0's scan.
+    let worker1_first = queues.pop_ready_for_worker(1, 2).expect("shard 1 belongs to worker 1");
+    assert_eq!(worker1_first.job_id, 1);
+    assert_eq!(worker1_first.request.shard_id(), 1);
+    assert!(
+        queues.pop_ready_for_worker(1, 2).is_none(),
+        "shard 1 is running: its second queued job must wait, not jump to another worker"
+    );
+
+    queues.finish_shard(1);
+    let worker1_second = queues
+        .pop_ready_for_worker(1, 2)
+        .expect("shard 1's second job runs once the first finishes");
+    assert_eq!(worker1_second.job_id, 3);
+    queues.finish_shard(1);
+    queues.finish_shard(2);
+    assert_eq!(queues.queued_total, 0);
+}
+
 #[test]
 fn runtime_scheduler_prioritizes_foreground_over_background() {
     let mut queues = RuntimeQueues::default();
