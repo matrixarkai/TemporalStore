@@ -669,7 +669,11 @@ pub(super) fn read(reader: &mut impl BufRead) -> io::Result<Option<ReadRecord>> 
 }
 
 pub(super) fn unpack(reader: &mut impl BufRead) -> io::Result<Option<ReadRecord>> {
-    read_inner(reader, false)
+    unpack_reusing(reader, Vec::new())
+}
+
+pub(super) fn unpack_reusing(reader: &mut impl BufRead, buffer: Vec<u8>) -> io::Result<Option<ReadRecord>> {
+    read_inner_reusing(reader, false, buffer, None)
 }
 
 fn output_length(length: u64, first: usize, keep_transport: bool) -> u64 {
@@ -692,6 +696,9 @@ fn reserve_chunk(bytes: &mut Vec<u8>, incoming: usize, total: u64) -> io::Result
         .ok_or_else(|| invalid("packed WAL frame exceeds its declared layout"))?;
     if needed > bytes.capacity() {
         let target = bytes.capacity().saturating_mul(2).max(needed).min(total);
+        // If only one transport data slot remains after geometric growth,
+        // leave room for it now to avoid moving the entire record again.
+        let target = if total - target <= DATA_BYTES { total } else { target };
         bytes.reserve_exact(target - bytes.len());
     }
     Ok(())

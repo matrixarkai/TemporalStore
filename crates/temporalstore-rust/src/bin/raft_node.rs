@@ -154,6 +154,9 @@ fn uri_scheme(uri: &str) -> String {
 }
 
 fn main() {
+    temporalstore_rust::engine::configure_feature_query_end(
+        !env_bool("TS_FEATURE_QUERY_INCLUSIVE_END", false),
+    );
     temporalstore_rust::telemetry::init();
     let options = runtime_options_from_env();
     let bind_addr = std::env::var("TS_RAFT_BIND_ADDR")
@@ -622,7 +625,14 @@ fn runtime_options_from_env() -> ProductionRaftRuntimeOptions {
         local_node_id,
         nodes,
         wal_dir,
-        config: RaftConfig::default(),
+        config: {
+            let mut config = RaftConfig::default();
+            config.max_inflights_apply_task = env_u64(
+                "TS_RAFT_MAX_INFLIGHTS_APPLY_TASK",
+                config.max_inflights_apply_task,
+            );
+            config
+        },
         rpc: RaftRpcRuntimeOptions {
             max_retries: env_usize("TS_RAFT_RPC_RETRIES", 2),
             deadline_ms: env_u64("TS_RAFT_RPC_DEADLINE_MS", 1_000),

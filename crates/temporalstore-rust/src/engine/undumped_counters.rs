@@ -27,6 +27,16 @@ enum Undumped {
 
 // Read by the log stage's dump gate (`reclaim_wal`), every round.
 impl TemporalEngine {
+    pub(crate) fn records_from_claim(last: u64, claim: u64) -> u64 {
+        last.checked_sub(claim).map_or(0, |delta| delta.saturating_add(1))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_claim_gauge_for_test(&self, shard_id: ShardId) {
+        self.shards.published_gauges(shard_id).unwrap()
+            .oldest_dirty_claim.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn undumped_by_gauges(&self, shard_id: ShardId) -> Undumped {
         if self.dirty_bucket_count(shard_id) == 0 {
             return Undumped::Nothing;
@@ -62,7 +72,7 @@ impl TemporalEngine {
         let last = self.wal_store.stats_without_rescan(shard_id).last_sequence;
         match self.undumped_by_gauges(shard_id) {
             Undumped::Nothing => 0,
-            Undumped::From(claim) => last.saturating_add(1).saturating_sub(claim),
+            Undumped::From(claim) => Self::records_from_claim(last, claim),
             Undumped::Unknown => last.saturating_sub(self.storage_dump_wal_sequence(shard_id).unwrap_or(0)),
         }
     }
@@ -72,6 +82,16 @@ impl TemporalEngine {
 mod tests {
     use crate::engine::TemporalEngine;
     use crate::engine::{Command, ExecuteRequest};
+
+    #[test]
+    fn inclusive_claim_count_at_the_last_sequence() {
+        let count = TemporalEngine::records_from_claim;
+        assert_eq!(count(4, 5), 0);
+        assert_eq!(count(5, 5), 1);
+        assert_eq!(count(u64::MAX, u64::MAX), 1);
+        assert_eq!(count(u64::MAX, u64::MAX - 1), 2);
+        assert_eq!(count(u64::MAX, 1), u64::MAX);
+    }
 
     fn open(dir: &std::path::Path) -> TemporalEngine {
         let engine = TemporalEngine::with_local_dirs(

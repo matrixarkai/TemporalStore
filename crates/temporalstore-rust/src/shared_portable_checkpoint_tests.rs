@@ -203,6 +203,12 @@ async fn rejected_eager_checkpoint_preserves_the_previous_served_index_on_reopen
     drop(follower);
 
     objects.put(remote, good_bytes).await.unwrap();
+    let active = engine(root.path(), "follower");
+    active.load_shard(1);
+    let refused = replicator.restore_checkpoint(&manifests[1], &active, &active.block_store()).await;
+    assert!(matches!(refused, Err(SharedStoreReplicationError::Io(ref error))
+        if error.kind() == std::io::ErrorKind::AlreadyExists));
+    drop(active);
     let follower = engine(root.path(), "follower");
     replicator.restore_checkpoint(&manifests[1], &follower, &follower.block_store()).await.unwrap();
     follower.load_shard(1);
@@ -422,6 +428,10 @@ async fn portable_checkpoint_refuses_a_partial_relocation_and_can_retry() {
     }
     let store = Arc::new(FileObjectStore::new(dir.path().join("objects")));
     let replicator = SharedStoreReplicator::new("portable-failure", store);
+    let registered = primary.registration_count_for_test(1);
+    assert_eq!(registered, points.len());
+    let addresses = primary.synthetic_address_count_for_test(1);
+    assert!(addresses > 0);
     crate::engine::fail_only_compaction_block_read_at_for_test(Some(0));
     let refused = replicator
         .publish_checkpoint(1, 16, &primary, &primary.block_store())
@@ -431,9 +441,10 @@ async fn portable_checkpoint_refuses_a_partial_relocation_and_can_retry() {
     assert!(replicator.list_checkpoints(1).await.unwrap().is_empty());
     assert_eq!(
         primary.registration_count_for_test(1),
-        1,
-        "the unreadable frame must remain registered after the partial durable rewrite"
+        registered,
+        "an unreadable frame rejects the entire round before its first write"
     );
+    assert_eq!(primary.synthetic_address_count_for_test(1), addresses);
     let manifest = replicator
         .publish_checkpoint(1, 16, &primary, &primary.block_store())
         .await

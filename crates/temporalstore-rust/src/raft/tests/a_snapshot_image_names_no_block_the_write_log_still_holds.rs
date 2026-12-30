@@ -305,11 +305,15 @@ fn a_physical_snapshot_can_retry_on_reopen_after_catalog_publication_fails() {
     assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
     assert!(peer.loaded_shard_ids().is_empty());
     assert!(read_string(&peer, "physical").is_none());
-    assert_eq!(peer.index_log_store().stats(1).last_sequence, 0);
+    let log = peer.index_log_store();
+    assert!(log.only_physical_staging(1, log.stats(1).last_sequence).unwrap());
+    drop(log);
     drop(peer);
 
     let retry = durable_peer_engine(root.path());
-    assert_eq!(retry.index_log_store().stats(1).last_sequence, 0);
+    let log = retry.index_log_store();
+    assert!(log.only_physical_staging(1, log.stats(1).last_sequence).unwrap());
+    drop(log);
     install_snapshot_image(&retry, 1, &image, || {}).unwrap();
     assert_eq!(read_string(&retry, "physical"), Some(b"snapshot value".to_vec()));
     let catalog = retry.index_log_store().latest_slab_catalog(1).unwrap().unwrap();

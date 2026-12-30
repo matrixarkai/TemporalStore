@@ -932,7 +932,6 @@ fn a_round_drains_what_is_due_within_its_time_budget_and_no_further() {
 /// Measurement harness, not a gate: `--ignored --nocapture`, one test thread, `LOOP_KEYS=<n>`,
 /// `LOOP_WRITES=<writes per round>`. A shard that takes writes between rounds is dirty at every
 /// round, so this prices what a round pays then, stage by stage and by the call site that walked.
-#[test]
 #[ignore]
 #[test]
 fn what_a_reader_waits_during_each_stage_of_a_dumping_round() {

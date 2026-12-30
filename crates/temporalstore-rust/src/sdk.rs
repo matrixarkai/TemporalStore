@@ -811,6 +811,43 @@ impl v1::temporal_store_service_server::TemporalStoreService for TemporalStoreTo
         Ok(Response::new(types_batch_response_to_sdk(response)))
     }
 
+    async fn batch_hash_timestamp_set_compact(
+        &self,
+        request: Request<v1::HashBatchTimestampRequest>,
+    ) -> Result<Response<v1::BatchConditionalOutcome>, TonicStatus> {
+        let request = request.into_inner();
+        check_shared_hash_write_shape(
+            &request.fields,
+            request.rows.len(),
+            request.rows.iter().map(|row| row.values.len()),
+            request.timestamp_field.len(),
+        )?;
+        let executor = Arc::clone(&self.executor);
+        let response = tokio::task::spawn_blocking(move || {
+            let response = executor.batch_hash_timestamp_set_sdk(request);
+            let mut outcome = v1::BatchConditionalOutcome {
+                status: Some(types_status_to_sdk(response.status)),
+                ..Default::default()
+            };
+            for (index, response) in response.responses.into_iter().enumerate() {
+                if !response.status.ok {
+                    outcome.errors.push(v1::BatchRowError {
+                        index: index as u64,
+                        status: Some(types_status_to_sdk(response.status)),
+                    });
+                } else if matches!(response.response, types::CommandResponse::Integer { value: 1 }) {
+                    outcome.applied += 1;
+                } else {
+                    outcome.skipped += 1;
+                }
+            }
+            outcome
+        })
+        .await
+        .map_err(|_| TonicStatus::internal("batch execution failed"))?;
+        Ok(Response::new(response))
+    }
+
     async fn batch_delete(
         &self,
         request: Request<v1::CompactDeleteBatchRequest>,
@@ -1700,6 +1737,24 @@ pub fn sdk_command_to_types(command: v1::Command) -> Result<types::Command, Toni
                 // existed was recorded with. Reading absent as "leave the deadline alone" would
                 // change those records' meaning on replay.
                 keep_ttl: command.keep_ttl,
+            }
+        }
+        v1::command::Kind::StringSetConditionalBatch(command) => {
+            types::Command::StringSetConditionalBatch {
+                items: command
+                    .items
+                    .into_iter()
+                    .map(|item| -> Result<_, TonicStatus> {
+                        Ok(types::StringSetConditionalBatchItem {
+                            key: item.key,
+                            value: item.value,
+                            ttl_ms: item.ttl_ms,
+                            condition: string_set_condition_from_proto(item.condition)?,
+                            return_old: item.return_old,
+                            keep_ttl: item.keep_ttl,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, TonicStatus>>()?,
             }
         }
         v1::command::Kind::StringIncrBy(command) => types::Command::StringIncrBy {

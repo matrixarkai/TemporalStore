@@ -2324,3 +2324,98 @@ fn local_replica_cache_policy_survives_snapshot_install_and_recovery() {
     assert_eq!(calls.load(Ordering::Relaxed), 4);
     check(&restored);
 }
+
+#[test]
+fn append_rejects_a_compacted_suffix_without_its_base_and_interior_holes() {
+    let cluster = RaftCluster::new_single_shard(1, [1, 2, 3]);
+    cluster.set_alive(3, false).unwrap();
+    for i in 1..=3 {
+        cluster.propose(Command::StringSet {
+            key: format!("key-{i}"),
+            value: vec![i],
+        }).unwrap();
+    }
+    cluster.set_alive(3, true).unwrap();
+    let full = cluster.build_append_entries_request(3).unwrap();
+    assert_eq!(full.entries.len(), 3);
+    for missing in [0, 1] {
+        let mut broken = full.clone();
+        broken.entries.remove(missing);
+        let response = cluster.receive_append_entries(broken).unwrap();
+        assert!(!response.success);
+        assert_eq!(response.reject_reason.as_deref(), Some("noncontiguous_log"));
+        assert_eq!(response.match_index, 0);
+    }
+    assert!(cluster.receive_append_entries(full).unwrap().success);
+    for i in 1..=3 {
+        let get = Command::StringGet { key: format!("key-{i}") };
+        assert_eq!(cluster.read_from_replica(3, get).unwrap(),
+                   CommandResponse::Bytes { value: Some(vec![i]) });
+    }
+}
+
+#[test]
+fn snapshot_rpc_does_not_erase_a_same_term_vote() {
+    let leader = RaftCluster::new_single_shard(1, [1, 2, 3]);
+    leader.propose(Command::StringSet {
+        key: "snapshot".into(),
+        value: vec![1],
+    }).unwrap();
+    let mut request = leader.build_install_snapshot_request(3).unwrap();
+    request.term = 3;
+    let follower = RaftCluster::new_single_shard(1, [1, 2, 3]);
+    let vote = VoteRequest {
+        pre_vote: false,
+        rpc: None,
+        shard_id: 1,
+        term: 3,
+        candidate_id: 1,
+        target_id: 3,
+        last_log_index: 0,
+        last_log_term: 0,
+    };
+    assert!(follower.receive_vote_request(vote).unwrap().vote_granted);
+    let result = follower.receive_install_snapshot(request).unwrap();
+    assert!(result.success, "{result:?}");
+    assert_eq!(follower.hard_state(3).unwrap().voted_for, Some(1));
+}
+
+#[test]
+fn compacted_follower_redirects_short_probe_without_claiming_a_match() {
+    let leader = RaftCluster::new_single_shard(1, [1, 2, 3]);
+    let follower = RaftCluster::new_single_shard(1, [1, 2, 3]);
+    leader.set_alive(3, false).unwrap();
+    for i in 1..=37 {
+        leader.propose(Command::StringSet {
+            key: format!("k{i}"),
+            value: vec![i],
+        }).unwrap();
+        if i == 12 {
+            let image = leader.build_install_snapshot_request(3).unwrap();
+            assert!(follower.receive_install_snapshot(image).unwrap().success);
+        }
+    }
+    leader.set_alive(3, true).unwrap();
+    let first = leader.build_capped_append_entries_request(3, 5).unwrap();
+    assert_eq!(first.prev_log_index, 0);
+    let hint = follower.receive_append_entries(first).unwrap();
+    assert!(!hint.success);
+    assert_eq!(hint.reject_reason.as_deref(), Some("prefix_compacted"));
+    assert_eq!(hint.match_index, 12);
+    leader.record_append_entries_response(3, &hint).unwrap();
+    assert_eq!(leader.commit_index(3).unwrap(), 0);
+    for prev in [12, 17, 22, 27, 32] {
+        let req = leader.build_capped_append_entries_request(3, 5).unwrap();
+        assert_eq!(req.prev_log_index, prev);
+        if prev == 12 {
+            let mut wrong = req.clone();
+            wrong.prev_log_term += 1;
+            assert!(!follower.receive_append_entries(wrong).unwrap().success);
+        }
+        let ack = follower.receive_append_entries(req).unwrap();
+        assert!(ack.success);
+        assert_eq!(ack.match_index, prev + 5);
+        leader.record_append_entries_response(3, &ack).unwrap();
+    }
+    assert_eq!(follower.commit_index(3).unwrap(), 37);
+}

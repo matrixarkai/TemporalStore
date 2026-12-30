@@ -232,7 +232,7 @@ fn swap_in_index(bytes: &[u8], from: &str, to: &str) -> Option<(Vec<u8>, usize)>
     let payload = &bytes[MAGIC.len() + 1..];
     let (header, body) = match codec {
         1 => (0usize, payload),
-        2 => (4usize, payload.get(4..)?),
+        5 => (4usize, payload.get(4..)?),
         _ => return None,
     };
     let plain = zstd::stream::decode_all(body).ok()?;
