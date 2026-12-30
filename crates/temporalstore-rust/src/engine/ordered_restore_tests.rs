@@ -32,6 +32,7 @@ fn append_catalog(engine: &TemporalEngine) -> crate::index_log::MetaItem {
         slab_version: anchor, slabs: engine.block_store.slab_catalog(anchor),
         dumped_wal_sequence: 0,
         dumped_index_sequence: 0,
+        physical_namespace: Vec::new(),
     };
     assert!(!meta.slabs.is_empty());
     engine.index_log_store.append_delta(1, vec![], vec![], Some(anchor), Some(meta.clone()), false, true).unwrap();

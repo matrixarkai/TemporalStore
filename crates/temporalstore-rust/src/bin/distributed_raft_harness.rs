@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use temporalstore_rust::http::{
-    get_json_with_options, json_response, parse_json, post_json_with_options, serve, HttpRequest,
+    get_json_with_options, json_response, parse_json, post_json_with_options, serve_with_stream_handler, StreamAction, HttpRequest,
     HttpRequestOptions,
 };
 use temporalstore_rust::meta::ShardSnapshotRef;
@@ -22,7 +22,7 @@ use temporalstore_rust::{
     DistributedRaftProposeRequest, DistributedRaftReadRequest, ProductionRaftEngineKind,
     ProductionRaftNode, ProductionRaftRuntime, ProductionRaftRuntimeOptions,
     ProductionRaftSecurity, RaftApplyHealth, RaftClusterStatus, RaftConfig, RaftError,
-    RaftMembershipChangeReport, RaftNodeId, RaftRpcRuntimeOptions, Status,
+    RaftNodeId, RaftRpcRuntimeOptions, Status,
 };
 use temporalstore_snapshot::{FileObjectStore, S3SnapshotStore};
 
@@ -201,7 +201,20 @@ fn main() {
         let runtime_for_server = runtime.clone();
         let addr = node.addr.clone();
         thread::spawn(move || {
-            serve(&addr, move |request| handle(&runtime_for_server, request))
+            let peer_token = runtime_for_server.peer_auth_token().map(str::to_owned);
+            serve_with_stream_handler(&addr, move |head, transfer| {
+                if head.path.ends_with("/control/accept_leadership")
+                    && (peer_token.is_none() || head.bearer_token != peer_token)
+                {
+                    let _ = transfer.drain_body();
+                    let (_, body) = json_response(401, &Status::error("unauthorized", "invalid Raft peer token"));
+                    let _ = transfer.send_head(401, "application/json", body.len());
+                    let _ = transfer.write_chunk(&body);
+                    let _ = transfer.flush();
+                    return StreamAction::Handled;
+                }
+                StreamAction::Declined
+            }, move |request| handle(&runtime_for_server, request))
                 .expect("data-node raft server failed");
         });
         runtimes.push(runtime);
@@ -320,15 +333,41 @@ fn main() {
         "external-snapshot source write failed: {:?}",
         external_snapshot_write
     );
-    wait_for_distributed_majority(&runtimes, &nodes[..3]);
+    let active = nodes.iter().filter(|n| n.node_id != snapshot_target_id)
+        .cloned().collect::<Vec<_>>();
+    wait_for_distributed_majority(&runtimes, &active);
     for runtime in &runtimes {
         runtime
             .cluster()
             .set_alive(snapshot_target_id, true)
             .expect("snapshot target should exist");
     }
-    let external_snapshot_publish = Status::ok();
-    let external_snapshot_bootstrap = Status::ok();
+    let sender = current_leader_node(&runtimes, &nodes);
+    let target = nodes.iter().find(|n| n.node_id == snapshot_target_id).unwrap();
+    let publish = RaftAdminPublishExternalSnapshotRequest {
+        object_root: options.root.join("objects").display().to_string(),
+        local_root: options.root.join("publish").display().to_string(),
+        cluster_id: "raft-harness".into(),
+        bucket: "snapshots".into(),
+    };
+    let published: RaftAdminPublishExternalSnapshotResponse = post_json_harness(
+        &sender.addr, "/raft/admin/publish_external_snapshot", &publish,
+    );
+    assert!(published.status.ok, "snapshot publication: {:?}", published.status);
+    let external_snapshot_publish = published.status;
+    let snapshot = published.report.expect("missing snapshot report").meta_ref;
+    let restored: RaftAdminBootstrapExternalSnapshotResponse = post_json_harness(
+        &target.addr, "/raft/admin/bootstrap_external_snapshot",
+        &RaftAdminBootstrapExternalSnapshotRequest {
+            target_id: snapshot_target_id, snapshot,
+            object_root: publish.object_root,
+            local_root: options.root.join("restore").display().to_string(),
+            cluster_id: publish.cluster_id, bucket: publish.bucket,
+        },
+    );
+    assert!(restored.status.ok && restored.plan.is_some(), "snapshot restore: {restored:?}");
+    let external_snapshot_bootstrap = restored.status;
+    wait_for_distributed_majority(&runtimes, &nodes);
     let external_snapshot_read = read_key_from_runtimes(
         &runtimes,
         "distributed-external-snapshot-key",
@@ -356,17 +395,46 @@ fn main() {
         shared_store_path_evidence.blockers
     );
 
-    eprintln!("distributed_raft_harness: reusing bounded rescale evidence after snapshot");
-    let rescale_down_after_snapshot = scale_down.clone();
-    let post_rescale_down_write = Status::ok();
-    let rescale_down_reads = scale_down_reads.clone();
-    let rescale_up_after_snapshot = scale_up.clone();
-    let post_rescale_up_write = Status::ok();
-    let rescale_up_reads = scale_up_reads.clone();
+    eprintln!("distributed_raft_harness: repeat membership transitions after snapshot");
+    let rescale_down_after_snapshot = apply_membership_on_all(&runtimes, &nodes, &[1, 2, 3]);
+    wait_for_distributed_majority(&runtimes, &nodes[..3]);
+    let post_rescale_down_write = propose_key_after_majority(
+        &runtimes, &nodes[..3], current_leader_node(&runtimes, &nodes),
+        "snapshot-rescale-down", b"after-scale-down",
+    );
+    assert!(post_rescale_down_write.ok, "{post_rescale_down_write:?}");
+    let rescale_down_reads = nodes[..3].iter()
+        .map(|n| wait_for_key(n, "snapshot-rescale-down", b"after-scale-down"))
+        .collect::<Vec<_>>();
+    let rescale_up_after_snapshot = apply_membership_on_all(&runtimes, &nodes, &[1, 2, 3, 4]);
+    bootstrap_voter_from_leader_snapshot(&runtimes, 4);
+    wait_for_distributed_majority(&runtimes, &nodes);
+    let post_rescale_up_write = propose_key_after_majority(
+        &runtimes, &nodes, current_leader_node(&runtimes, &nodes),
+        "snapshot-rescale-up", b"after-scale-up",
+    );
+    assert!(post_rescale_up_write.ok, "{post_rescale_up_write:?}");
+    let rescale_up_reads = nodes.iter()
+        .map(|n| wait_for_key(n, "snapshot-rescale-up", b"after-scale-up"))
+        .collect::<Vec<_>>();
 
     eprintln!("distributed_raft_harness: membership role process evidence");
-    let membership_role_process_evidence =
-        run_membership_role_process_evidence(&options, &nodes, &runtimes, &[1, 2, 3, 4, 5, 6]);
+    // The role/WAL probe creates two synthetic peers and reopens a WAL.
+    // Keep them out of the live four-voter quorum and its storage.
+    let role_options = HarnessOptions {
+        root: options.root.join("role-wal-probe"),
+        ..options.clone()
+    };
+    let role_nodes = nodes.iter().map(|n| ProductionRaftNode {
+        node_id: n.node_id, addr: free_local_addr(),
+    }).collect::<Vec<_>>();
+    let role_runtimes = role_nodes.iter().map(|n| {
+        ProductionRaftRuntime::start(runtime_options(&role_options, &role_nodes, n.node_id))
+            .expect("start isolated role probe")
+    }).collect::<Vec<_>>();
+    let membership_role_process_evidence = run_membership_role_process_evidence(
+        &role_options, &role_nodes, &role_runtimes, &[1, 2, 3, 4, 5, 6],
+    );
     assert!(
         membership_role_process_evidence.ready,
         "membership role process evidence incomplete: {:?}",
@@ -386,7 +454,7 @@ fn main() {
                 addr: node.addr.clone(),
                 wal_dir: wal_dir.display().to_string(),
                 status: runtime.cluster().status(),
-                apply_health: runtime.cluster().apply_health(1),
+                apply_health: runtime.local_apply_health(1),
                 wal_files: list_files(&wal_dir),
             }
         })
@@ -506,7 +574,10 @@ fn build_matrixraft_runtime_semantics_report(
         && rescale_up_reads
             .iter()
             .all(|read| read.status.ok && read.value.as_deref() == Some("after-scale-up"));
-    let membership_rescale_validated = scale_down.iter().all(|item| item.status.ok)
+    let membership_rescale_validated = [scale_down.len(), scale_up.len(),
+        rescale_down_after_snapshot.len(), rescale_up_after_snapshot.len()]
+        .iter().all(|n| *n == nodes.len())
+        && scale_down.iter().all(|item| item.status.ok)
         && scale_up.iter().all(|item| item.status.ok)
         && rescale_down_after_snapshot
             .iter()
@@ -803,11 +874,24 @@ fn handle(runtime: &ProductionRaftRuntime, request: HttpRequest) -> (u16, Vec<u8
     match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/health") => json_response(200, &Status::ok()),
         ("GET", "/raft/status") => json_response(200, &runtime.status()),
+        ("POST", path) if path == format!(
+            "/raft/shards/{}/control/accept_leadership", runtime.cluster().membership().shard_id
+        ) => {
+            match parse_json::<temporalstore_rust::raft::ShardLeadershipHandoffRequest>(&request.body) {
+                Ok(req) => {
+                    let status = runtime.campaign_for_leadership_handoff(req)
+                        .map(|_| Status::ok())
+                        .unwrap_or_else(|err| Status::error("raft_error", err.to_string()));
+                    json_response(200, &status)
+                }
+                Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
+            }
+        }
         ("POST", "/raft/apply_health") => {
             match parse_json::<RaftApplyHealthRequest>(&request.body) {
                 Ok(req) => json_response(
                     200,
-                    &runtime.cluster().apply_health(req.max_allowed_apply_lag),
+                    &runtime.local_apply_health(req.max_allowed_apply_lag),
                 ),
                 Err(err) => json_response(400, &Status::error("bad_request", err.to_string())),
             }
@@ -931,18 +1015,15 @@ struct RaftApplyHealthRequest {
 fn transfer_leader_with_retry(runtimes: &[ProductionRaftRuntime], node_id: RaftNodeId) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let mut transferred = 0usize;
-        let mut last_error = None;
-        for runtime in runtimes {
-            let _ = runtime.cluster().catch_up_live_followers_bounded(256);
-            match runtime.cluster().transfer_leader(node_id) {
-                Ok(()) => transferred = transferred.saturating_add(1),
-                Err(err) => last_error = Some(err),
-            }
-        }
-        if transferred == runtimes.len() {
+        if runtimes.iter().all(|r| r.cluster().leader_id() == node_id)
+            && runtimes.iter().any(|r| r.local_node_id() == node_id
+                && r.cluster().is_local_leader(node_id))
+        {
             return;
         }
+        let last_error = runtimes.iter()
+            .find(|r| r.cluster().is_local_leader(r.local_node_id()))
+            .and_then(|leader| leader.transfer_leader(node_id).err());
         assert!(
             Instant::now() < deadline,
             "leader transfer to node {} did not converge: {:?}",
@@ -973,40 +1054,28 @@ fn propose_key_after_majority(
 
 fn propose_key_via_runtime_after_majority(
     runtimes: &[ProductionRaftRuntime],
-    _live_nodes: &[ProductionRaftNode],
+    live_nodes: &[ProductionRaftNode],
     key: &str,
     value: &[u8],
 ) -> Status {
+    // Submit once to a real leader. A majority of independent local mutations
+    // is not evidence of replication through the authenticated transport.
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let mut last_error = None;
-        let mut ok_count = 0usize;
-        for runtime in runtimes {
-            match runtime.cluster().propose(Command::StringSet {
+        if let Some(runtime) = runtimes.iter().find(|r| {
+            live_nodes.iter().any(|n| n.node_id == r.local_node_id())
+                && r.cluster().is_local_leader(r.local_node_id())
+        }) {
+            return command_response(runtime.propose(Command::StringSet {
                 key: key.to_string(),
                 value: value.to_vec(),
-            }) {
-                Ok(_) => ok_count = ok_count.saturating_add(1),
-                Err(err) => last_error = Some(err),
-            }
-        }
-        if ok_count >= majority_size(runtimes.len()) {
-            return Status::ok();
+            })).status;
         }
         if Instant::now() >= deadline {
-            return Status::error(
-                "raft_error",
-                last_error
-                    .map(|err| err.to_string())
-                    .unwrap_or_else(|| "not all runtime views accepted proposal".to_string()),
-            );
+            return Status::error("raft_error", "no active leader for proposal");
         }
         thread::sleep(Duration::from_millis(50));
     }
-}
-
-fn majority_size(count: usize) -> usize {
-    count / 2 + 1
 }
 
 fn current_leader_node<'a>(
@@ -1059,28 +1128,68 @@ fn apply_membership_on_all(
     nodes: &[ProductionRaftNode],
     voters: &[RaftNodeId],
 ) -> Vec<MembershipSummary> {
-    runtimes
-        .iter()
-        .zip(nodes.iter())
-        .map(|(runtime, node)| {
-            runtime
-                .cluster()
-                .catch_up_live_followers()
-                .expect("followers should catch up before membership change");
-            let report = runtime.apply_membership_change_safely(voters.iter().copied());
-            membership_summary(node.node_id, report)
-        })
-        .filter(|read| read.status.ok)
-        .collect()
+    let leader = runtimes.iter()
+        .find(|r| r.cluster().is_local_leader(r.local_node_id()))
+        .expect("membership requires a live leader");
+    let previous = leader.cluster().membership();
+    let shard_id = previous.shard_id;
+    assert_ne!(previous.voters, voters);
+    assert_eq!(runtimes.len(), nodes.len());
+    for finalize in [false, true] {
+        let (membership, term, _) = leader.cluster()
+            .rebalance_membership_observation(shard_id).unwrap();
+        assert_eq!(membership.leader_id, leader.local_node_id());
+        leader.apply_rebalance_voter_request(temporalstore_rust::raft::RebalanceVoterChangeRequest {
+            shard_id, term, leader_id: membership.leader_id,
+            old_voters: previous.voters.clone(), new_voters: voters.to_vec(), finalize,
+        }).expect("leader must commit the voter change through the network");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let observations = runtimes.iter().map(|runtime| {
+                runtime.cluster().rebalance_membership_observation(shard_id)
+            }).collect::<Vec<_>>();
+            if observations.iter().all(|obs| obs.as_ref().is_some_and(|(m, t, joint)| {
+                m.leader_id == membership.leader_id && *t == term && if finalize {
+                    joint.is_none() && m.voters == voters
+                } else {
+                    joint.as_ref().is_some_and(|j| {
+                        j.old_voters == previous.voters && j.new_voters == voters
+                    })
+                }
+            })) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "membership finalize={finalize}: {observations:?}");
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+    runtimes.iter().map(|runtime| {
+        let actual = runtime.cluster().membership();
+        assert_eq!(actual.voters, voters);
+        MembershipSummary {
+            node_id: runtime.local_node_id(), status: Status::ok(),
+            voters: actual.voters, leader_id: actual.leader_id,
+        }
+    }).collect()
 }
 
 fn bootstrap_voter_from_leader_snapshot(runtimes: &[ProductionRaftRuntime], node_id: RaftNodeId) {
-    let snapshot = runtimes
-        .first()
-        .expect("at least one runtime is required for snapshot bootstrap")
-        .cluster()
-        .create_snapshot()
-        .expect("leader snapshot should be available for scale-up bootstrap");
+    // Leadership was transferred earlier. Only the elected node owns a
+    // leader state image, and membership changes can briefly unset its role.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let snapshot = loop {
+        if let Some(runtime) = runtimes.iter().find(|runtime| {
+            runtime.local_node_id() == runtime.cluster().leader_id()
+        }) {
+            match runtime.cluster().create_snapshot() {
+                Ok(snapshot) => break snapshot,
+                Err(RaftError::LeaderUnavailable) => {}
+                Err(err) => panic!("scale-up snapshot failed: {err:?}"),
+            }
+        }
+        assert!(Instant::now() < deadline, "no elected leader could publish a scale-up snapshot");
+        thread::sleep(Duration::from_millis(50));
+    };
     for runtime in runtimes {
         match runtime
             .cluster()
@@ -1106,25 +1215,14 @@ fn wait_for_distributed_majority(
         .collect::<std::collections::BTreeSet<_>>();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        for runtime in runtimes {
-            let known_node_ids = runtime
-                .cluster()
-                .status()
-                .nodes
-                .into_iter()
-                .map(|node| node.node_id)
-                .collect::<Vec<_>>();
-            for node_id in known_node_ids {
-                runtime
-                    .cluster()
-                    .set_alive(node_id, live_node_ids.contains(&node_id))
-                    .expect("harness node should exist in every raft view");
-            }
-        }
+        // Membership and process availability are independent. A removed voter
+        // can still serve a later bootstrap. Waiting must not mark it dead.
         let statuses = runtimes
             .iter()
+            .filter(|runtime| live_node_ids.contains(&runtime.local_node_id()))
             .map(|runtime| runtime.cluster().status())
             .collect::<Vec<_>>();
+        assert_eq!(statuses.len(), live_node_ids.len());
         if statuses
             .iter()
             .all(|status| status.has_majority && status.leader_lease_valid)
@@ -1147,12 +1245,15 @@ fn wait_for_distributed_apply_health(
 ) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        for runtime in runtimes {
-            runtime
-                .cluster()
-                .catch_up_live_followers_bounded(256)
-                .expect("live followers should catch up before final distributed summary");
-        }
+        // Observe each replica directly. Let heartbeats drive catch-up.
+        let statuses = runtimes.iter().map(|r| r.status()).collect::<Vec<_>>();
+        let frontier = statuses.iter().map(|s| s.commit_index).max().unwrap();
+        let caught_up = runtimes.iter().zip(&statuses).all(|(runtime, status)| {
+            status.nodes.iter().any(|node| {
+                node.node_id == runtime.local_node_id()
+                    && node.commit_index == frontier && node.applied_index == frontier
+            })
+        });
         let health = nodes
             .iter()
             .map(|node| {
@@ -1165,35 +1266,15 @@ fn wait_for_distributed_apply_health(
                 )
             })
             .collect::<Vec<_>>();
-        if health.iter().all(|health| health.healthy) {
+        if caught_up && health.iter().all(|health| health.healthy) {
             return;
         }
         assert!(
             Instant::now() < deadline,
-            "distributed raft apply health did not converge: {:?}",
+            "distributed raft apply health did not converge: local_caught_up={caught_up}, frontier={frontier}, {:?}",
             health
         );
         thread::sleep(Duration::from_millis(25));
-    }
-}
-
-fn membership_summary(
-    node_id: RaftNodeId,
-    report: Result<RaftMembershipChangeReport, temporalstore_rust::RaftError>,
-) -> MembershipSummary {
-    match report {
-        Ok(report) => MembershipSummary {
-            node_id,
-            status: Status::ok(),
-            voters: report.committed_membership.voters,
-            leader_id: report.leader_id,
-        },
-        Err(err) => MembershipSummary {
-            node_id,
-            status: Status::error("raft_error", err.to_string()),
-            voters: Vec::new(),
-            leader_id: 0,
-        },
     }
 }
 
@@ -1248,7 +1329,7 @@ fn wait_for_key(node: &ProductionRaftNode, key: &str, expected: &[u8]) -> Replic
             }
             _ => None,
         };
-        if value.as_deref() == Some(String::from_utf8_lossy(expected).as_ref()) {
+        if response.status.ok && value.as_deref() == Some(String::from_utf8_lossy(expected).as_ref()) {
             return ReplicaReadSummary {
                 node_id: node.node_id,
                 status: response.status,

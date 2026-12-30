@@ -164,6 +164,10 @@ pub(crate) struct IndexGcCursor {
 /// every candidate finds nothing and the pass restarts from the lowest slab.
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BlockGcCursor {
+    /// A published relocation needs one collection pass even if the gate closes.
+    pub(crate) collect_after_move: bool,
+    /// Keep a quiet page cursor from outliving the WAL retention recheck.
+    pub(crate) log_recheck_at: Option<std::time::Instant>,
     pub(crate) after_slab_id: Option<u64>,
     /// THE ONE SLAB OR LOG PIECE THIS STAGE IS EMPTYING, kept across ticks until its move
     /// completes. One at a time: a new victim is picked only once this one is done.

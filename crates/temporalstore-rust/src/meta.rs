@@ -259,6 +259,16 @@ pub struct GetShardResponse {
     pub location: Option<ShardLocation>,
 }
 
+/// The registered owner remains visible to administration. A present Raft
+/// route without an endpoint means no unambiguous leader is available.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShardRouteResponse {
+    #[serde(flatten)]
+    pub registration: GetShardResponse,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raft_route: Option<DataRaftRoute>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AckResponse {
     pub status: Status,
@@ -2236,8 +2246,26 @@ impl SingleNodeMeta {
 
     pub fn get(&self, shard_id: ShardId) -> GetShardResponse {
         self.counters.get_shard_total.fetch_add(1, Ordering::Relaxed);
-        // Reading one shard's location only reads, for the same reason.
         let state = self.inner.read().expect("meta lock poisoned");
+        Self::registration(&state, shard_id)
+    }
+
+    pub fn get_with_route(&self, shard_id: ShardId) -> ShardRouteResponse {
+        self.counters.get_shard_total.fetch_add(1, Ordering::Relaxed);
+        let state = self.inner.read().expect("meta lock poisoned");
+        let registration = Self::registration(&state, shard_id);
+        let raft_route = topology_helpers::table_for_shard(&state, shard_id)
+            .and_then(|record| partitioning::data_raft_route(&state, &record.info, shard_id))
+            .map(|(mut route, _)| {
+                if !registration.location.as_ref().is_some_and(|loc| loc.state == MetaEntityState::Normal) {
+                    route.endpoint = None;
+                }
+                route
+            });
+        ShardRouteResponse { registration, raft_route }
+    }
+
+    fn registration(state: &MetaState, shard_id: ShardId) -> GetShardResponse {
         let location = state.shards.get(&shard_id).cloned();
         GetShardResponse {
             status: if location.is_some() {

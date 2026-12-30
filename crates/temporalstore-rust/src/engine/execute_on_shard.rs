@@ -1571,6 +1571,70 @@ enum StringChange {
     Append(Vec<u8>),
 }
 
+/// `StringSetConditionalBatch`: apply every item in order, EACH through the ordinary single-item
+/// `StringSetConditional` arm (so TTL handling, the old-value read, and the stored outcome are
+/// exactly what a loop of standalone commands would produce -- nothing here reimplements that
+/// logic), but as ONE call to this function. The caller above this one WAL-appends and fsyncs
+/// once per call, not once per mutation inside it, so a batch of N items costs the ONE barrier a
+/// single write already costs, not N. A repeated key resolves to its last item's write, the same
+/// as the sequential per-command loop this replaces.
+#[allow(clippy::too_many_arguments)]
+fn execute_string_set_conditional_batch(
+    cache: &MultiLayerCache,
+    block_store: &BlockStore,
+    feature_max_size: usize,
+    async_storage: bool,
+    control_rollup_enabled: bool,
+    control_coalesce_persist: bool,
+    control_state_max_size: usize,
+    control_distinct_sketch: bool,
+    trim_boundary_record: bool,
+    set_listing_from_map: bool,
+    shard_id: ShardId,
+    start_routing_bucket: u32,
+    end_routing_bucket: u32,
+    shard: &mut ShardState,
+    items: Vec<StringSetConditionalBatchItem>,
+) -> ExecuteOutcome {
+    let mut mutated = false;
+    let mut responses = Vec::with_capacity(items.len());
+    for item in items {
+        let outcome = execute_on_shard(
+            cache,
+            block_store,
+            feature_max_size,
+            async_storage,
+            control_rollup_enabled,
+            control_coalesce_persist,
+            control_state_max_size,
+            control_distinct_sketch,
+            trim_boundary_record,
+            set_listing_from_map,
+            shard_id,
+            start_routing_bucket,
+            end_routing_bucket,
+            shard,
+            Command::StringSetConditional {
+                key: item.key,
+                value: item.value,
+                ttl_ms: item.ttl_ms,
+                condition: item.condition,
+                return_old: item.return_old,
+                keep_ttl: item.keep_ttl,
+            },
+        );
+        mutated |= outcome.mutated;
+        responses.push(ExecuteResponse {
+            status: Status::ok(),
+            response: outcome.response,
+        });
+    }
+    ExecuteOutcome {
+        response: CommandResponse::StringSetConditionalBatchResult { responses },
+        mutated,
+    }
+}
+
 /// `INCRBY` and `APPEND` as ONE command: read the value, compute the new one and store it while
 /// the caller holds the shard, so two writers on a key cannot both read the old value.
 ///
@@ -1710,6 +1774,25 @@ pub(crate) fn execute_on_shard(
             )
             .0
         }
+        Command::StringSetConditionalBatch { items } => {
+            return execute_string_set_conditional_batch(
+                cache,
+                block_store,
+                feature_max_size,
+                async_storage,
+                control_rollup_enabled,
+                control_coalesce_persist,
+                control_state_max_size,
+                control_distinct_sketch,
+                trim_boundary_record,
+                set_listing_from_map,
+                shard_id,
+                start_routing_bucket,
+                end_routing_bucket,
+                shard,
+                items,
+            );
+        }
         Command::StringIncrBy { key, increment } => {
             return execute_string_read_modify_write(
                 cache,
@@ -1757,6 +1840,9 @@ pub(crate) fn execute_on_shard(
         // invalidates a cache entry.
         Command::LeaderEstablish => CommandResponse::Empty,
         Command::RaftVoterChange { .. } => unreachable!("voter changes cannot execute on a shard"),
+        Command::StringSetConditionalBatch { .. } => {
+            unreachable!("dispatched and returned by the first match above")
+        }
         // Blob commands are dispatched before the shard lock (they live beside the engine,
         // not in shard record state); reaching this arm means the early dispatch was skipped.
         Command::ContextResourceBlobBegin { .. }
@@ -2183,22 +2269,10 @@ pub(crate) fn execute_on_shard(
                     mutated: false,
                 };
             }
-            // ONLY THE SLICE IS COPIED. The whole value used to be copied out of the cache and the
-            // door then copied the range out of that copy.
             CommandResponse::Bytes {
-                value: read_bucket_index_value_shared(
-                    cache,
-                    block_store,
-                    shard_id,
-                    shard,
-                    "string",
-                    &key,
-                    None,
-                )
-                .map(|bytes| {
-                    let (from, to) = crate::redis::normalize_range(start, end, bytes.len());
-                    bytes[from..to].to_vec()
-                }),
+                value: bucket_store::read_bucket_index_string_range(
+                    cache, block_store, shard_id, shard, &key, (start, end),
+                ),
             }
         }
         Command::StringDelete { key } => {
@@ -2546,6 +2620,7 @@ pub(crate) fn execute_on_shard(
             let routing_bucket =
                 block_routing_bucket(&key, start_routing_bucket, end_routing_bucket);
             let mut block_keys = crate::engine::BlockKeys::new();
+            let mut local_slab = None;
             let mut entries: Vec<(String, Vec<u8>)> =
                 Vec::with_capacity(indexed.len() + container.map_or(0, |fields| fields.len()));
             let mut read_field =
@@ -2559,6 +2634,7 @@ pub(crate) fn execute_on_shard(
                         // The element the whole-object door handed back beside this address.
                         BlockIdentity::of(shard_id, "hash", &key, Some(name)),
                         cache_key,
+                        &mut local_slab,
                     ) {
                         entries.push((name.to_string(), value));
                     }
@@ -4526,7 +4602,7 @@ pub(crate) fn execute_on_shard(
                             // The value is copied once, into the point the answer keeps.
                             let mut reader = crate::engine::packed_blocks::FeatureRangeReader::over(shard.sample_tails(&key));
                             series
-                                .range(crate::engine::timestamp_range_bounds(start_ms, end_ms))
+                                .range(crate::engine::feature_query_bounds(start_ms, end_ms))
                                 // Default read bound follows feature_max_size so raising the
                                 // retention cap (long-sequence use) also lifts the read limit.
                                 .take(count.unwrap_or(feature_max_size))
@@ -4585,7 +4661,7 @@ pub(crate) fn execute_on_shard(
                     // is still `limit` points BEFORE the filters, exactly as it was.
                     let mut reader = crate::engine::packed_blocks::FeatureRangeReader::over(shard.sample_tails(&key));
                     series
-                        .range(crate::engine::timestamp_range_bounds(start_ms, end_ms))
+                        .range(crate::engine::feature_query_bounds(start_ms, end_ms))
                         .take(limit)
                         .filter_map(|(timestamp_ms, address)| {
                             reader
@@ -4598,14 +4674,8 @@ pub(crate) fn execute_on_shard(
                                     identity,
                                     routing_bucket,
                                     |value| {
-                                        let row = crate::engine::decode_or_count_sequence_row(
-                                            timestamp_ms,
-                                            value,
-                                        )?;
-                                        filters
-                                            .iter()
-                                            .all(|filter| sequence_filter_matches(&row, filter))
-                                            .then(|| FeaturePoint {
+                                        feature_matches(timestamp_ms, value, &filters)
+    .then(|| FeaturePoint {
                                                 timestamp_ms,
                                                 value: value.to_vec(),
                                             })
@@ -5266,8 +5336,8 @@ pub(crate) fn execute_on_shard(
             op,
             ttl_ms,
         } => {
-            mutated |= drop_if_expired(cache, shard_id, shard, &key);
             let series_key = temporal_aggregate_series_key(&key, &metric, &dimensions, bucket_width_ms);
+            mutated |= drop_if_expired(cache, shard_id, shard, &series_key);
             let bucket_start_ms = timestamp_ms - (timestamp_ms % bucket_width_ms.max(1));
             let existing = shard
                 .control_state()
@@ -5303,9 +5373,28 @@ pub(crate) fn execute_on_shard(
                 bucket_start_ms,
                 resulting,
             );
-            if let Some(ttl_ms) = ttl_ms {
-                let expires_at = resolve_now_ms().saturating_add(ttl_ms);
-                crate::engine::set_expiry(shard, series_key, expires_at);
+            // Expired fields belong to an earlier incarnation. Remove them
+            // at the replicated write time so a clock rollback after restart
+            // cannot make them visible alongside the new value.
+            let now = resolve_now_ms();
+            let (inherited, expired) = aggregate_deadline(shard, &key, now);
+            for sibling in expired {
+                mutated |= drop_if_expired(cache, shard_id, shard, &sibling);
+            }
+            if let Some(ttl_ms) = ttl_ms.filter(|ms| *ms > 0) {
+                let deadline = now.saturating_add(ttl_ms);
+                let mut members: Vec<_> = shard.control_state().keys()
+                    .filter(|name| aggregate_owner(name) == Some(key.as_str()))
+                    .cloned()
+                    .collect();
+                members.sort_unstable();
+                for member in members {
+                    set_expiry(shard, member.to_string(), deadline);
+                }
+            } else if !shard.expires_at_ms().contains_key(series_key.as_str()) {
+                if let Some(deadline) = inherited {
+                    set_expiry(shard, series_key, deadline);
+                }
             }
             CommandResponse::TemporalAggregate {
                 value: resulting,
@@ -5330,7 +5419,11 @@ pub(crate) fn execute_on_shard(
                 .get(series_key.as_str())
                 .filter(|_| !hidden)
                 .map(|series| {
-                    let mut scanned = series.range(start_ms..end_ms);
+                    // C++ Query includes the entire bucket containing the lower
+                    // bound. Stored timestamps are bucket starts, so the exclusive
+                    // upper bound already selects the correct final bucket.
+                    let first_bucket = start_ms - start_ms % bucket_width_ms.max(1);
+                    let mut scanned = series.range(first_bucket..end_ms);
                     let values: Vec<i64> = scanned
                         .by_ref()
                         .take(TEMPORAL_AGGREGATE_MAX_BUCKETS)
@@ -5341,18 +5434,21 @@ pub(crate) fn execute_on_shard(
                 })
                 .unwrap_or_default();
             match temporal_aggregate_fold(op, values.into_iter()) {
-                Some(value) => CommandResponse::TemporalAggregate {
+                Ok(Some(value)) => CommandResponse::TemporalAggregate {
                     value,
                     bucket_start_ms: 0,
                     has_value: true,
                     truncated,
                 },
-                None => CommandResponse::TemporalAggregate {
+                Ok(None) => CommandResponse::TemporalAggregate {
                     value: 0,
                     bucket_start_ms: 0,
                     has_value: false,
                     truncated,
                 },
+                // An empty window has a typed response above. Only overflow
+                // produces Empty, which the single and batch callers reject.
+                Err(_) => CommandResponse::Empty,
             }
         }
         Command::ControlStateIncrement {
@@ -8414,6 +8510,7 @@ pub(super) fn read_list_window(
     routing_bucket: u32,
 ) -> Vec<Option<Vec<u8>>> {
     let mut page_keys = crate::engine::BlockKeys::new();
+    let mut local_slab = None;
     window
         .iter()
         .map(|(seq, address)| {
@@ -8429,6 +8526,7 @@ pub(super) fn read_list_window(
                 address,
                 BlockIdentity::of(shard_id, "list", key, Some(element_name)),
                 cache_key,
+                &mut local_slab,
             )
         })
         .collect()

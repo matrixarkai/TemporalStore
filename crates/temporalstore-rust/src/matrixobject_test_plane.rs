@@ -19,6 +19,8 @@ pub(crate) struct Shared {
     /// The next append is lost before it commits and reports its publication unconfirmed.
     pub(crate) lose_then_unconfirmed: bool,
     pub(crate) appends: usize,
+    /// Pause one successful publication before its reply leaves this plane.
+    pub(crate) after_append: Option<Box<dyn FnOnce(&str) + Send>>,
     pub(crate) range_reads: usize,
     /// How many unchanged publications (fences) the plane has been asked for.
     pub(crate) fences: usize,
@@ -117,6 +119,11 @@ impl ObjectPlane for MemoryPlane {
                 unconfirmed: true,
                 attempted: vec![own],
             });
+        }
+        let after = shared.after_append.take();
+        drop(shared);
+        if let Some(after) = after {
+            after(&expected.key);
         }
         Ok(published)
     }
