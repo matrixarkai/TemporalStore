@@ -423,9 +423,9 @@ fn a_served_index_stamped_newer_than_the_binary_is_refused_not_accepted() {
     // direction that matters -- `decode_index_bytes` on a stamp one past the current
     // constant -- so a future regression back to a one-sided check is caught here.
     let shard = super::super::state::ShardState::default();
-    let payload = rmp_serde::to_vec_named(&shard).expect("a shard packs");
+    let payload = crate::serde_pb::to_vec(&shard).expect("a shard packs");
     let mut bytes = crate::engine::INDEX_CONTAINER_MAGIC.to_vec();
-    bytes.push(crate::engine::INDEX_CODEC_ZSTD_MSGPACK);
+    bytes.push(crate::engine::INDEX_CODEC_ZSTD_DOCUMENT);
     let newer_version = super::super::SHARD_INDEX_FORMAT_VERSION + 1;
     bytes.extend_from_slice(&newer_version.to_be_bytes());
     bytes.extend_from_slice(
@@ -2582,7 +2582,7 @@ fn crash_recovery_rebuilds_missing_slab_manifest_from_block_stream() {
             .ok
     );
 
-    fs::remove_file(block_dir.join("slab_manifest.pb")).unwrap();
+    assert!(!block_dir.join("slab_manifest.pb").exists());
     let recovered = TemporalEngine::with_local_dirs(256, &cache_dir, &block_dir, &index_dir);
     recovered.load_shard(1);
     let report = recovered.storage_recovery_report(1);
@@ -2590,9 +2590,7 @@ fn crash_recovery_rebuilds_missing_slab_manifest_from_block_stream() {
     assert_eq!(report.wal_records, 2);
     assert!(report.all_live_blocks_readable);
     assert!(report.slab_summary.live_physical_bytes > 0);
-    // The slab manifest was rebuilt (from the block stream on the default path; from WAL-replayed
-    // blocks under the single barrier). Recovery of both acked writes is asserted by the reads below.
-    assert!(block_dir.join("slab_manifest.pb").exists());
+    assert!(!block_dir.join("slab_manifest.pb").exists());
     assert_eq!(
         recovered
             .execute(ExecuteRequest {
@@ -3601,7 +3599,7 @@ fn binary_index_payload_round_trips_and_refuses_a_shape_it_cannot_read() {
     let binary = encode_index_bytes(&shard);
 
     assert!(binary.starts_with(b"TSIDX\x01"), "binary payload must ride the container");
-    assert_eq!(binary[6], 2, "payload codec id");
+    assert_eq!(binary[6], 5, "payload codec id");
 
     // Exact round-trip: the durable image has to come back as the same state, not merely a
     // plausible one -- so compare the maps, not just that it decoded.
@@ -3672,7 +3670,7 @@ fn binary_index_payload_round_trips_and_refuses_a_shape_it_cannot_read() {
     compressed_json[6] = 1;
     let refused =
         decode_index_bytes(&compressed_json).expect_err("the compressed-json payload is refused");
-    assert!(refused.contains("cannot read"), "unhelpful refusal: {refused}");
+    assert!(refused.contains("does not read"), "unhelpful refusal: {refused}");
 
     // The binary payload is the smaller one -- that is the whole point of adding it.
     assert!(

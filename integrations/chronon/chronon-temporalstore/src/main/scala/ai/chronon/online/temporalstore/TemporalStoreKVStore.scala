@@ -125,18 +125,34 @@ class TemporalStoreKVStore(
   }
 
   override def multiGet(requests: Seq[GetRequest]): Future[Seq[GetResponse]] = {
+    if (requests.isEmpty) return Future.successful(Seq.empty)
     val results = new Array[Try[Seq[TimedValue]]](requests.size)
     // Group by dataset, remembering each request's position so the answer can be put back in order
     // and, above all, so each response carries the SAME GetRequest object it was asked with.
     val byDataset = requests.zipWithIndex.groupBy(_._1.dataset)
-    val perDataset: Seq[Future[Unit]] = byDataset.toSeq.map { case (dataset, indexed) =>
+    val batches = byDataset.iterator.flatMap { case (dataset, indexed) =>
       val table = routing.tableFor(dataset)
       val kind = DatasetRouting.kindOf(dataset)
-      val chunks = indexed.grouped(config.maxBatchCommands).toSeq
-      Future
-        .sequence(chunks.map { chunk =>
-          val commands = chunk.map { case (r, _) => readCommand(table, r, kind) }
-          client.execute(table, commands).map { responses =>
+      indexed.grouped(config.maxBatchCommands).map(chunk => (table, kind, chunk))
+    }
+    // Each worker constructs only its next batch. Dataset grouping retains the input positions,
+    // but command graphs and RPC futures are bounded across all datasets in this call.
+    def worker(): Future[Unit] = {
+      val next = batches.synchronized {
+        if (batches.hasNext) Some(batches.next()) else None
+      }
+      next match {
+        case None => Future.successful(())
+        case Some((table, kind, chunk)) =>
+          val read = kind match {
+            case DatasetKind.Streaming =>
+              client.execute(table, chunk.map { case (r, _) => readCommand(table, r, kind) })
+            case _ =>
+              val literal = kind == DatasetKind.Metadata
+              val keys = chunk.map { case (r, _) => table.keyPrefix + KeyEncoding.encodeKey(r.keyBytes, literal) }
+              client.readHashProjection(table, keys, KeyEncoding.ReadFields)
+          }
+          read.map { responses =>
             chunk.zip(responses).foreach { case ((request, i), response) =>
               results(i) = decodeRead(request, response, kind)
             }
@@ -146,12 +162,12 @@ class TemporalStoreKVStore(
               chunk.foreach { case (r, i) => results(i) = Failure(new NoSuchElementException(e.getMessage)) }
             case e: Throwable =>
               chunk.foreach { case (_, i) => results(i) = Failure(e) }
-          }
-        })
-        .map(_ => ())
+          }.flatMap(_ => worker())
+      }
     }
-    Future.sequence(perDataset).map { _ =>
-      requests.indices.map(i => GetResponse(requests(i), results(i)))
+    val workers = Seq.fill(math.min(config.maxConcurrentReadBatches, requests.size))(worker())
+    Future.sequence(workers).map { _ =>
+      requests.iterator.zip(results.iterator).map { case (request, result) => GetResponse(request, result) }.toVector
     }
   }
 
@@ -167,8 +183,10 @@ class TemporalStoreKVStore(
       val kind = DatasetRouting.kindOf(dataset)
       val tiled = kind == DatasetKind.Streaming && config.tiledDatasets.contains(dataset)
       val chunks = chunkWrites(indexed)
-      chunks.foldLeft(Future.successful(())) { (previous, chunk) =>
-        previous.flatMap { _ =>
+      def writeNext(): Future[Unit] = {
+        if (!chunks.hasNext) Future.successful(())
+        else {
+          val chunk = chunks.next()
           val commands = chunk.map { case (p, _) => writeCommand(table, p, kind, tiled, stamp) }
           executeCreatingTable(table, commands).map { responses =>
             chunk.zip(responses).foreach { case ((_, i), response) =>
@@ -177,9 +195,10 @@ class TemporalStoreKVStore(
           }.recover { case e: Throwable =>
             logger.warn(s"multiPut of ${chunk.size} rows to $dataset failed: ${e.getMessage}")
             chunk.foreach { case (_, i) => outcome(i) = false }
-          }
+          }.flatMap(_ => writeNext())
         }
       }
+      Future.successful(()).flatMap(_ => writeNext())
     }
     Future.sequence(perDataset).map(_ => outcome.toSeq)
   }
@@ -282,22 +301,29 @@ class TemporalStoreKVStore(
   }
 
   /** Split by command count and by payload bytes, so one call never exceeds the proxy's message limit. */
-  private def chunkWrites(indexed: Seq[(PutRequest, Int)]): Seq[Seq[(PutRequest, Int)]] = {
-    val chunks = ArrayBuffer.empty[Seq[(PutRequest, Int)]]
-    var current = ArrayBuffer.empty[(PutRequest, Int)]
-    var bytes = 0L
-    indexed.foreach { item =>
-      val size = item._1.keyBytes.length.toLong + item._1.valueBytes.length + 64
-      if (current.nonEmpty && (current.size >= config.maxBatchCommands || bytes + size > config.maxBatchBytes)) {
-        chunks += current.toList
-        current = ArrayBuffer.empty
-        bytes = 0L
+  private def chunkWrites(indexed: Seq[(PutRequest, Int)]): Iterator[Seq[(PutRequest, Int)]] = {
+    val pending = indexed.iterator.buffered
+    new Iterator[Seq[(PutRequest, Int)]] {
+      override def hasNext: Boolean = pending.hasNext
+
+      override def next(): Seq[(PutRequest, Int)] = {
+        if (!hasNext) throw new NoSuchElementException("no write batches remain")
+        val current = ArrayBuffer.empty[(PutRequest, Int)]
+        var bytes = 0L
+        var full = false
+        while (current.size < config.maxBatchCommands && pending.hasNext && !full) {
+          val item = pending.head
+          val size = item._1.keyBytes.length.toLong + item._1.valueBytes.length + 64
+          if (current.nonEmpty && bytes + size > config.maxBatchBytes)
+            full = true
+          else {
+            current += pending.next()
+            bytes += size
+          }
+        }
+        current.toVector
       }
-      current += item
-      bytes += size
     }
-    if (current.nonEmpty) chunks += current.toList
-    chunks.toList
   }
 
   private def decodeRead(request: GetRequest, response: CommandResponse, kind: DatasetKind): Try[Seq[TimedValue]] = {

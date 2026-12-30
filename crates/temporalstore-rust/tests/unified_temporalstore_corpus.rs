@@ -3751,6 +3751,7 @@ fn verify_storage_follower_safe_gc(case: &StorageMigrationCase) {
         shard_id: case.shard_id,
         selected_dump_buckets: dirty_buckets,
         max_dump_buckets_per_round: 64,
+        max_dump_objects_per_round: 0,
         // Both thresholds at zero: this corpus drives the dump itself and must not be told to
         // wait for pressure to build, or the buckets it just dirtied stay undumped and every
         // assertion below is about the wrong state.

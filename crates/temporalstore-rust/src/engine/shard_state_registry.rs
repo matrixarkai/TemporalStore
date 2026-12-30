@@ -25,17 +25,26 @@ pub(super) struct ShardStateRegistry<T> {
 
 // Transient recency belongs to the allocation, not the reusable shard ID or a
 // cloned payload. Retired plans retain only their own incarnation's stamps.
+#[derive(Default)]
+pub(super) struct PieceScan {
+    pub(super) piece: Option<(u64, u64)>,
+    pub(super) after: Option<(u32, Arc<str>)>,
+    pub(super) end: Option<(u32, Arc<str>)>,
+}
+
 struct ShardStateOwner<T> {
+    piece_scan: Mutex<PieceScan>,
     value: diagnostics::StateLock<Option<T>>,
     fast_read_recency: Mutex<BTreeMap<u32, u64>>,
     /// This owner's gauge iterator. Take before the state read; it guards only metrics scans.
-    metrics_reap_after: Mutex<Option<u32>>,
+    metrics_reap_after: Mutex<super::storage_reports::MetricsCursor>,
     /// Sampled-eviction resume point and candidate pool, per incarnation like the stamps above.
     /// Kept off the state so victim selection needs only a READ guard on `value`. A load or a
     /// replacement builds a new owner, so the sampler restarts from the top exactly as it did when
     /// it was a `#[serde(skip)]` field of the state. LOCK ORDER: this mutex FIRST, then `value`
     /// for read; it is never taken while `value` is held for write.
     evict_sampler: Mutex<super::eviction_sampler::EvictionSamplerState>,
+    prepare_refresh: Mutex<Option<std::time::Instant>>,
 }
 
 pub(super) struct ShardStateHandle<T> {
@@ -50,8 +59,18 @@ impl<T> Clone for ShardStateHandle<T> {
 }
 
 impl<T> ShardStateHandle<T> {
-    pub(super) fn lock_metrics_reap_after(&self) -> std::sync::MutexGuard<'_, Option<u32>> {
+    pub(super) fn lock_metrics_reap_after(&self) -> std::sync::MutexGuard<'_, super::storage_reports::MetricsCursor> {
         self.state.metrics_reap_after.lock().expect("metrics cursor lock poisoned")
+    }
+
+    pub(super) fn try_prepare_refresh(
+        &self,
+    ) -> Option<std::sync::MutexGuard<'_, Option<std::time::Instant>>> {
+        match self.state.prepare_refresh.try_lock() {
+            Ok(slot) => Some(slot),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+            Err(std::sync::TryLockError::Poisoned(_)) => panic!("prepare refresh clock poisoned"),
+        }
     }
 
     pub(super) fn note_fast_read_recency(&self, bucket: u32, stamp: u64) {
@@ -84,6 +103,14 @@ impl<T> ShardStateHandle<T> {
     pub(super) fn shard_id(&self) -> u64 {
         self.shard_id
     }
+    pub(super) fn try_piece_scan(&self) -> Option<std::sync::MutexGuard<'_, PieceScan>> {
+        match self.state.piece_scan.try_lock() {
+            Ok(scan) => Some(scan),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+            Err(std::sync::TryLockError::Poisoned(_)) => panic!("piece cursor poisoned"),
+        }
+    }
+
 
     pub(super) fn same_incarnation(&self, other: &Self) -> bool {
         self.shard_id == other.shard_id && Arc::ptr_eq(&self.state, &other.state)
@@ -181,10 +208,12 @@ impl<T> ShardStateRegistry<T> {
     // The old state is returned so its destruction occurs outside registry guards.
     pub(super) fn replace(&self, shard_id: u64, state: T) -> Option<T> {
         let replacement = Arc::new(ShardStateOwner {
+            piece_scan: Mutex::new(PieceScan::default()),
             value: diagnostics::StateLock::new(Some(state)),
             fast_read_recency: Mutex::new(BTreeMap::new()),
-            metrics_reap_after: Mutex::new(None),
+            metrics_reap_after: Mutex::default(),
             evict_sampler: Mutex::new(Default::default()),
+            prepare_refresh: Mutex::new(None),
         });
         loop {
             let Some(previous) = self.handle(shard_id) else {
@@ -576,6 +605,7 @@ mod tests {
         take: impl Fn(&std::sync::atomic::AtomicU64) -> u64,
     ) -> Vec<u64> {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        const MAX_HOLDS_PER_TRIAL: usize = 16;
         let hold = Arc::new(hold);
         let mut counts = Vec::with_capacity(trials);
         for _ in 0..trials {
@@ -586,7 +616,12 @@ mod tests {
                 let (hold, holds, inside, stop) =
                     (Arc::clone(&hold), Arc::clone(&holds), Arc::clone(&inside), Arc::clone(&stop));
                 std::thread::spawn(move || {
-                    while !stop.load(Ordering::Acquire) {
+                    // A plain lock may starve the probe writer until the looper stops.
+                    // Allow enough holds to observe a bypass without waiting indefinitely.
+                    for _ in 0..MAX_HOLDS_PER_TRIAL {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
                         hold(&holds, &inside);
                     }
                 })

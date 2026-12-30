@@ -10,11 +10,100 @@ from temporalstore.v1.temporalstore_pb2_grpc import (
     TemporalStoreServiceServicer, add_TemporalStoreServiceServicer_to_server,
 )
 from temporalstore_sdk import CommandClient, Shard, TableClient, TableTopology
-from temporalstore_sdk.cache_load_wire import LoadBatch, decode_load_batch
+from temporalstore_sdk.cache_load_wire import LoadBatch, copy_string_chunks, decode_load_batch
 from temporalstore_sdk.cache_wire import (
-    CacheInsert, WrappedHashField, encode_cache_batch, encode_proxy_wrapped_hash_write,
+    CacheInsert, WrappedHashField, encode_cache_batch, encode_cache_chunks, encode_proxy_wrapped_hash_write,
     encode_wrapped_hash_write,
 )
+
+@pytest.mark.parametrize("supported", [True, False])
+@pytest.mark.parametrize("future", [True, False])
+def test_retained_string_load_preserves_fencing_and_falls_back_once(supported, future):
+    calls = []
+    status = pb.Status(ok=True)
+
+    class Receiver(TemporalStoreServiceServicer):
+        def BatchReadStrings(self, request, context):
+            calls.append(("retained", request.shard_id, request.load_version))
+            if not supported:
+                context.abort(grpc.StatusCode.UNIMPLEMENTED, "old server")
+            return pb.RetainedStringBatchResponse(
+                status=status,
+                responses=[pb.RetainedStringResponse(
+                    status=status, value=b"", value_present=True,
+                    result_kind=pb.COMMAND_RESULT_KIND_BYTES,
+                )],
+            )
+
+        def BatchExecuteChecked(self, request, context):
+            calls.append(("legacy", request.shard_id, request.load_version))
+            return pb.BatchExecuteResponse(
+                status=status,
+                responses=[pb.CommandResponse(
+                    status=status, value=b"", value_present=True,
+                    result_kind=pb.COMMAND_RESULT_KIND_BYTES,
+                )],
+            )
+
+    with ExitStack() as stack:
+        workers = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+        server = grpc.server(workers)
+        add_TemporalStoreServiceServicer_to_server(Receiver(), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        server.start()
+        stack.callback(lambda: server.stop(0).wait())
+        client = stack.enter_context(CommandClient(f"127.0.0.1:{port}"))
+        commands = [pb.Command(string_get=pb.StringGet(key="stored-empty"))]
+        for _ in range(2):
+            if future:
+                reply = client._start_batch(3, commands, load_version=17, borrowed_load=True).result()
+            else:
+                reply = client.batch_execute(3, commands, load_version=17, borrowed_load=True)
+            assert reply.status.ok and len(reply.responses) == 1
+            assert reply.responses[0].value_present and reply.responses[0].value == b""
+    routes = ("retained", "retained") if supported else ("retained", "legacy", "legacy")
+    assert calls == [(route, 3, 17) for route in routes]
+
+
+def test_string_chunk_load_copies_only_present_values_of_the_expected_length():
+    status = pb.Status(ok=True)
+    parts = [
+        pb.StringReadChunk(status=status),
+        pb.StringReadChunk(row=pb.StringReadChunk.Row(status=status, value_present=True, value_bytes=3)),
+        pb.StringReadChunk(data=b"abc"),
+        pb.StringReadChunk(row=pb.StringReadChunk.Row(status=status, value_present=True, value_bytes=2)),
+        pb.StringReadChunk(data=b"xy"),
+        pb.StringReadChunk(row=pb.StringReadChunk.Row(status=status)),
+    ]
+    destinations = [bytearray(b"---") for _ in range(3)]
+    frames = [part.SerializeToString() for part in parts]
+    assert copy_string_chunks(iter(frames), list(map(memoryview, destinations))) == [True, False, False]
+    assert destinations == [b"abc", b"---", b"---"]
+    copies = [bytearray(b"---"), bytearray(b"--"), bytearray(b"---")]
+    grouped = [[memoryview(value) for value in copies]]
+    assert copy_string_chunks(iter(frames[:3]), grouped, grouped=True) == [True, False, True]
+    assert copies == [b"abc", b"--", b"abc"]
+    with pytest.raises(ValueError, match="trailing string read frame"):
+        copy_string_chunks(iter(frames + frames[-1:]), list(map(memoryview, destinations)))
+    with pytest.raises(ValueError, match="incomplete string read value"):
+        copy_string_chunks(iter(frames[:2]), list(map(memoryview, destinations)))
+
+
+def test_cache_chunk_boundaries_and_optional_metadata():
+    value = memoryview(b"x" * (512 * 1024) + b"end")
+    commands = [CacheInsert("key", value, 0), CacheInsert("empty", memoryview(b""), None)]
+    frames = [pb.CacheUploadFrame.FromString(wire) for wire in encode_cache_chunks(7, commands, 0)]
+    assert [frame.WhichOneof("part") for frame in frames] == [
+        "route", "insert", "data", "data", "insert",
+    ]
+    assert frames[0].route.shard_id == 7
+    assert frames[0].route.HasField("load_version") and frames[0].route.load_version == 0
+    assert frames[1].insert.key == "key" and frames[1].insert.value_bytes == len(value)
+    assert frames[1].insert.HasField("ttl_ms") and frames[1].insert.ttl_ms == 0
+    assert len(frames[2].data) == 512 * 1024 and frames[3].data == b"end"
+    assert frames[2].data + frames[3].data == value
+    assert frames[4].insert.key == "empty" and frames[4].insert.value_bytes == 0
+    assert not frames[4].insert.HasField("ttl_ms")
 
 
 def test_borrowed_insert_matches_generated_request_with_mixed_commands():

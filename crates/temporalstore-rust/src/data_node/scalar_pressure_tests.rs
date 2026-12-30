@@ -3,6 +3,34 @@
 
 use super::*;
 
+/// `TS_ITEM_AMPLIFICATION_FULL_DUMP_PPM` (#4640): confirms the override reaches a real decision
+/// site's request, through the same accessor every decision site calls, rather than asserting on
+/// the accessor in isolation.
+#[test]
+fn item_amplification_ppm_override_reaches_the_pressure_plan_request() {
+    struct ResetOverride;
+    impl Drop for ResetOverride {
+        fn drop(&mut self) {
+            set_item_amplification_full_dump_ppm_for_test(None);
+        }
+    }
+    let _reset = ResetOverride;
+
+    set_item_amplification_full_dump_ppm_for_test(None);
+    let off = DataNodeRuntime::pressure_plan_request(1, &StorageManagerOptions::default());
+    assert_eq!(
+        off.item_amplification_full_dump_ppm, 0,
+        "with no override set, the plan must still carry the shipped-everywhere 0"
+    );
+
+    set_item_amplification_full_dump_ppm_for_test(Some(2_000_000));
+    let on = DataNodeRuntime::pressure_plan_request(1, &StorageManagerOptions::default());
+    assert_eq!(
+        on.item_amplification_full_dump_ppm, 2_000_000,
+        "the override must reach the request this decision site actually builds"
+    );
+}
+
 fn assert_pressure(runtime: &DataNodeRuntime, engine: &TemporalEngine) {
     for detailed in [false, true] {
         let expected = engine.cache().stats();

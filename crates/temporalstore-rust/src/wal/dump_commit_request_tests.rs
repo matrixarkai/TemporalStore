@@ -600,3 +600,323 @@ fn a_dump_requests_its_newer_captured_cut_before_waiting_on_pages() {
         assert_eq!(read.response, CommandResponse::Bytes { value: Some(vec![7; 64]) });
     }
 }
+
+#[test]
+fn matrixobject_dump_joins_both_recipients_before_index_publication() {
+    use crate::control::{Config, SetConfigRequest};
+    use crate::served_roots::{serve_shared_roots, stop_shared_roots, SharedRoots};
+    use crate::served_storage::{
+        create_dir_all, serve_root_from_object_store_batched, stop_serving_root,
+        ServedRootOwnershipLost,
+    };
+    use crate::types::ExecuteRequest;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct Mounted(SharedRoots, std::path::PathBuf, std::path::PathBuf);
+    impl Drop for Mounted {
+        fn drop(&mut self) {
+            BEFORE_GROUP_COMMIT_SYNC.with(|slot| { slot.borrow_mut().take(); });
+            stop_shared_roots(&self.0);
+            stop_serving_root(&self.1);
+            stop_serving_root(&self.2);
+        }
+    }
+
+    let cases = [
+        (false, false, false), (false, true, false),
+        (true, false, false), (true, true, false),
+        (false, false, true), (false, true, true),
+    ];
+    for ((overlap, selected), (lose_wal, lose_pages, delay_pages)) in
+        [(false, false), (true, false), (false, true)].into_iter()
+            .flat_map(|mode| cases.map(|case| (mode, case)))
+    {
+        let _placement = crate::engine::value_once_in_test(selected);
+        let dir = tempfile::tempdir().unwrap();
+        let indexes = dir.path().join("indexes");
+        let blocks = dir.path().join("blocks");
+        let roots = SharedRoots::under(&indexes, &blocks);
+        let backend = crate::served_storage::tests::matrixobject();
+        serve_shared_roots(&roots, backend.clone(), "join/").unwrap();
+        let old_wal = roots.wal.clone();
+        let old_pages = roots.slab.clone();
+        let next_wal = dir.path().join("next-wal");
+        let next_pages = dir.path().join("next-pages");
+        let _mounted = Mounted(roots, next_wal.clone(), next_pages.clone());
+        let engine = Arc::new(crate::engine::TemporalEngine::with_local_dirs(
+            16 << 20, dir.path().join("cache"), blocks, indexes,
+        ));
+        engine.load_shard(1);
+        let store = engine.write_ahead_log_store();
+        store.disable_background_flush_for_test();
+        assert!(engine.execute_durable(ExecuteRequest { shard_id: 1, command: command("base") }).status.ok);
+        assert!(engine.set_config(SetConfigRequest {
+            shard_id: 1, config: Config { version: 2, async_storage: true, ..Config::default() },
+        }).ok);
+        assert!(engine.execute(ExecuteRequest { shard_id: 1, command: command("pending") }).status.ok);
+        engine.block_store().append_block_of_object_for_shard(
+            1, b"page barrier", None, None, 0,
+        ).unwrap();
+        let anchor = store.stats_without_rescan(1).last_sequence;
+        let durable = store.durable_sequence_for_test(1);
+        assert!(durable < anchor);
+        let before = recorded_dump_state(&engine);
+        let dirty = engine.dirty_bucket_count(1);
+        let pending = store.undumped_len_since_dump(1);
+        assert!(dirty > 0 && pending > 0);
+
+        let selected_bucket = engine.routing_bucket_for_key(1, "pending");
+        let peer = engine.routing_bucket_for_key(1, "base");
+        let attempts = crate::engine::TemporalEngine::selected_dump_attempts_for_test();
+        if selected {
+            assert_ne!(selected_bucket, peer);
+            engine.refresh_wal_retention_floor(1).unwrap();
+            assert!(engine.dump_live_pages_for_test(1, peer).0);
+            assert!(engine.dump_live_pages_for_test(1, selected_bucket).0);
+        }
+        let page_seen = Rc::new(Cell::new(false));
+        if delay_pages {
+            // The actual flusher must make the captured prefix durable while
+            // the page recipient is still inside its sync, even if pages fail.
+            assert!(!store.background_flush_started_for_test());
+            store.inner.background_flush_disabled.store(false, AtomicOrdering::Relaxed);
+        } else {
+            // A stopped flusher forces the foreground join to run WAL sync
+            // after the page attempt, including when that attempt failed.
+            let pages_entered = page_seen.clone();
+            let wal_observer = engine.clone();
+            let wal_backend = backend.clone();
+            BEFORE_GROUP_COMMIT_SYNC.with(|slot| {
+                assert!(slot.borrow().is_none());
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    assert!(pages_entered.get());
+                    assert_eq!(recorded_dump_state(&wal_observer), before);
+                    if lose_wal {
+                        serve_root_from_object_store_batched(&next_wal, wal_backend, "join/wal/").unwrap();
+                        let err = create_dir_all(old_wal.join("old-writer")).unwrap_err();
+                        assert!(err.get_ref().is_some_and(|e| e.is::<ServedRootOwnershipLost>()));
+                    }
+                }));
+            });
+        }
+        let page_observer = engine.clone();
+        let seen = page_seen.clone();
+        let trace_store = store.clone();
+        let mut result = None;
+        with_request_trace(|| {
+            result = Some(engine.block_store().with_during_next_sync_for_test(move || {
+                assert!(request_sequences(&trace_store).contains(&anchor));
+                seen.set(true);
+                if delay_pages {
+                    wait_for_durable(&trace_store, anchor);
+                } else {
+                    assert!(trace_store.durable_sequence_for_test(1) < anchor);
+                }
+                assert_eq!(recorded_dump_state(&page_observer), before);
+                if lose_pages {
+                    serve_root_from_object_store_batched(&next_pages, backend, "join/slab/").unwrap();
+                    let err = create_dir_all(old_pages.join("old-writer")).unwrap_err();
+                    assert!(err.get_ref().is_some_and(|e| e.is::<ServedRootOwnershipLost>()));
+                }
+            }, || {
+                if selected {
+                    return engine.create_bucket_dump_manifest_and_clear(1, [selected_bucket], true);
+                }
+                let dump = || engine.create_bucket_dump_manifest_and_clear(1, [], true);
+                if overlap {
+                    crate::engine::TemporalEngine::with_overlapping_block_sync_for_test(8_192, dump)
+                } else {
+                    dump()
+                }
+            }));
+        });
+        let phases = crate::engine::TemporalEngine::take_dump_phase_names_for_test();
+        assert_eq!(crate::engine::TemporalEngine::selected_dump_attempts_for_test(),
+            attempts + u64::from(selected));
+        if selected {
+            assert!(engine.dump_live_pages_for_test(1, peer).0);
+            assert_eq!(engine.dump_live_pages_for_test(1, selected_bucket).0, lose_pages || lose_wal);
+        }
+        let expected = if overlap { "cursor_only_overlapping_sync" } else { "block_store_sync_durable" };
+        let page = phases.iter().position(|name| name == expected).expect("missing page attempt");
+        assert_eq!(phases[page + 1], "wal_flush");
+        assert_eq!(phases.iter().any(|name| name == "wal_dependency_proof"), !lose_wal && !lose_pages);
+        assert!(page_seen.get());
+        assert!(BEFORE_GROUP_COMMIT_SYNC.with(|slot| slot.borrow().is_none()));
+        if lose_wal {
+            assert_eq!(store.durable_sequence_for_test(1), durable);
+        } else {
+            assert!(store.durable_sequence_for_test(1) >= anchor);
+        }
+        let result = result.unwrap();
+        if lose_wal || lose_pages {
+            let status = result.unwrap_err();
+            assert!(crate::engine::TemporalEngine::is_dump_stream_aborted(&status), "{status:?}");
+            assert_eq!(recorded_dump_state(&engine), before);
+            assert_eq!(engine.dirty_bucket_count(1), dirty);
+            assert_eq!(store.undumped_len_since_dump(1), pending);
+        } else {
+            let manifest = result.unwrap();
+            assert_eq!(manifest.wal_sequence, anchor);
+            assert_eq!(manifest.index_log_sequence, before.0);
+            if selected {
+                assert_eq!(manifest.bucket_ids, vec![selected_bucket]);
+                let mut published = Vec::new();
+                engine.index_log_store().for_each_bucket_dump_record(1, |record| {
+                    if record.sequence > before.0 {
+                        published.push((record.routing_bucket, record.dumped_wal_sequence));
+                    }
+                }).unwrap();
+                assert_eq!(published, vec![(selected_bucket, anchor)]);
+            } else {
+                assert!(manifest.index_log_sequence > 0);
+            }
+            assert_ne!(recorded_dump_state(&engine), before);
+        }
+    }
+}
+
+thread_local! {
+    static AFTER_JOIN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn after_dump_join_for_test() {
+    let hook = AFTER_JOIN.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook { hook(); }
+}
+
+#[test]
+fn matrixobject_dump_keeps_delete_and_recreation_after_the_join_on_a_fresh_mount() {
+    use crate::engine::TemporalEngine;
+    use crate::served_roots::{serve_shared_roots, stop_shared_roots, SharedRoots};
+    use crate::types::{CommandResponse, ExecuteRequest};
+
+    struct Mount(SharedRoots);
+    impl Drop for Mount {
+        fn drop(&mut self) {
+            AFTER_JOIN.with(|slot| { slot.borrow_mut().take(); });
+            stop_shared_roots(&self.0);
+        }
+    }
+
+    for (selected, (delete, recreate)) in [false, true].into_iter().flat_map(|mode| {
+        [(true, false), (true, true), (false, true)].map(|case| (mode, case))
+    }) {
+        let _placement = crate::engine::value_once_in_test(selected);
+        let dir = tempfile::tempdir().unwrap();
+        let backend = crate::served_storage::tests::matrixobject();
+        let open = |node: &str| {
+            let local = dir.path().join(node);
+            let indexes = local.join("indexes");
+            let blocks = local.join("blocks");
+            let roots = SharedRoots::under(&indexes, &blocks);
+            serve_shared_roots(&roots, backend.clone(), "cut/").unwrap();
+            let mount = Mount(roots);
+            let engine = Arc::new(TemporalEngine::with_local_dirs(
+                16 << 20, local.join("cache"), blocks, indexes,
+            ));
+            engine.load_shard(1);
+            (mount, engine)
+        };
+        let get = |engine: &TemporalEngine, key: &str| {
+            let reply = engine.execute(ExecuteRequest {
+                shard_id: 1, command: Command::StringGet { key: key.into() },
+            });
+            assert!(reply.status.ok);
+            reply.response
+        };
+        let expected = if recreate { Some(vec![9; 128]) } else { None };
+        let tail = {
+            let (_mount, engine) = open("first");
+            for key in ["control", "changed"] {
+                assert!(engine.execute_durable(ExecuteRequest {
+                    shard_id: 1, command: command(key),
+                }).status.ok);
+            }
+            let store = engine.write_ahead_log_store();
+            let cut = store.stats_without_rescan(1).last_sequence;
+            let before = recorded_dump_state(&engine);
+            if selected {
+                engine.refresh_wal_retention_floor(1).unwrap();
+            }
+            let changed = engine.routing_bucket_for_key(1, "changed");
+            let control = engine.routing_bucket_for_key(1, "control");
+            assert_ne!(changed, control);
+            let original = engine.dump_live_pages_for_test(1, changed);
+            assert!(original.0);
+            assert_eq!(original.1.len(), 1);
+            let suffix = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let observed = suffix.clone();
+            let writer = engine.clone();
+            AFTER_JOIN.with(|slot| {
+                assert!(slot.borrow().is_none());
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    assert_eq!(recorded_dump_state(&writer), before);
+                    assert!(writer.write_ahead_log_store().durable_sequence_for_test(1) >= cut);
+                    if delete {
+                        assert!(writer.execute_durable(ExecuteRequest {
+                            shard_id: 1, command: Command::StringDelete { key: "changed".into() },
+                        }).status.ok);
+                    }
+                    if recreate {
+                        assert!(writer.execute_durable(ExecuteRequest {
+                            shard_id: 1,
+                            command: Command::StringSet { key: "changed".into(), value: vec![9; 128] },
+                        }).status.ok);
+                    }
+                    let current = writer.dump_live_pages_for_test(1, changed);
+                    assert!(current.0);
+                    assert_eq!(current.1.len(), usize::from(recreate));
+                    assert_ne!(current.1, original.1);
+                    *observed.borrow_mut() = Some(current);
+                }));
+            });
+            let attempts = TemporalEngine::selected_dump_attempts_for_test();
+            let manifest = TemporalEngine::with_overlapping_block_sync_for_test(0, || {
+                if selected {
+                    engine.create_bucket_dump_manifest_and_clear(1, [changed, control], true)
+                } else {
+                    engine.create_bucket_dump_manifest_and_clear(1, [], true)
+                }
+            }).unwrap();
+            let phases = TemporalEngine::take_dump_phase_names_for_test();
+            assert_eq!(TemporalEngine::selected_dump_attempts_for_test(), attempts + u64::from(selected));
+            if !selected {
+                assert!(phases.iter().any(|name| name == "join_overlapping_block_sync"));
+            }
+            assert!(AFTER_JOIN.with(|slot| slot.borrow().is_none()));
+            assert_eq!(manifest.wal_sequence, cut);
+            // Inspect the resident index before any read or replay can repair it.
+            assert_eq!(engine.dump_live_pages_for_test(1, changed), suffix.borrow_mut().take().unwrap());
+            assert!(!engine.dump_live_pages_for_test(1, control).0);
+            assert_eq!(engine.dirty_bucket_count(1), 1);
+            let mut cuts = Vec::new();
+            engine.index_log_store().for_each_bucket_dump_record(1, |record| {
+                if record.sequence > before.0 {
+                    cuts.push((record.routing_bucket, record.dumped_wal_sequence));
+                }
+            }).unwrap();
+            cuts.sort_unstable();
+            let mut expected_cuts = vec![(control, cut), (changed, cut)];
+            expected_cuts.sort_unstable();
+            assert_eq!(cuts, expected_cuts);
+            let tail = store.stats_without_rescan(1).last_sequence;
+            assert!(tail > cut);
+            let published = recorded_dump_state(&engine);
+            assert!(published.0 > before.0);
+            if let Some((wal, index)) = published.1 {
+                assert!(wal <= cut);
+                assert!(index <= published.0);
+            }
+            assert!(engine.dirty_bucket_count(1) > 0);
+            assert_eq!(get(&engine, "changed"), CommandResponse::Bytes { value: expected.clone() });
+            tail
+        };
+        let (_mount, engine) = open("replacement");
+        assert_eq!(engine.write_ahead_log_store().stats_without_rescan(1).last_sequence, tail);
+        assert_eq!(get(&engine, "control"), CommandResponse::Bytes { value: Some(vec![7; 64]) });
+        assert_eq!(get(&engine, "changed"), CommandResponse::Bytes { value: expected });
+    }
+}

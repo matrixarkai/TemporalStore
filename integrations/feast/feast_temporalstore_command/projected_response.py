@@ -79,8 +79,77 @@ def _append_batched_values(vector, rows, position):
 
 _VALUE_FIELD = GetOnlineFeaturesResponse.FeatureVector.DESCRIPTOR.fields_by_name["values"].number
 _VALUE_TAG = (_VALUE_FIELD << 3) | 2
-_SMALL_VALUE_HEADERS = tuple(bytes((_VALUE_TAG, size)) for size in range(128))
+_SMALL_VALUE_LIMIT = 128
+_SMALL_VALUE_HEADERS = tuple(bytes((_VALUE_TAG, size)) for size in range(_SMALL_VALUE_LIMIT))
 _COLUMN_WIRE_BYTES = 4096
+# Protobuf Timestamp covers UTC years 0001 through 9999.
+_TIMESTAMP_MIN_SECONDS = -62_135_596_800
+_TIMESTAMP_MAX_SECONDS = 253_402_300_799
+
+
+class _StreamedValues:
+    __slots__ = ("values", "merge", "wire", "size", "next", "indexed")
+
+    def __init__(self, vector, size):
+        self.values = vector.values
+        self.merge = vector.MergeFromString
+        self.wire = bytearray()
+        self.size = size
+        self.next = 0
+        self.indexed = False
+
+    def flush(self):
+        if self.wire:
+            self.merge(bytes(self.wire))
+            self.wire.clear()
+
+    def make_indexed(self):
+        if not self.indexed:
+            self.finish()
+            self.indexed = True
+
+    def pad_to(self, destination):
+        # Missing rows are emitted in bounded frames when a later value needs their slots.
+        missing = destination - self.next
+        if missing <= 0:
+            return False
+        header = _SMALL_VALUE_HEADERS[0]
+        if missing == 1:
+            self.wire.extend(header)
+        else:
+            while missing:
+                room = (_COLUMN_WIRE_BYTES - len(self.wire)) // len(header)
+                count = min(missing, max(1, room))
+                self.wire.extend(header * count)
+                missing -= count
+                if len(self.wire) >= _COLUMN_WIRE_BYTES:
+                    self.flush()
+        self.next = destination
+        return True
+
+    def write(self, destination, encoded):
+        # None leaves an earlier destination untouched, but an ordered empty slot still advances.
+        if not self.indexed and (destination == self.next or self.pad_to(destination)):
+            wire = self.wire
+            length = len(encoded) if encoded else 0
+            if length < _SMALL_VALUE_LIMIT:
+                wire.extend(_SMALL_VALUE_HEADERS[length])
+                if length:
+                    wire.extend(encoded)
+                if len(wire) >= _COLUMN_WIRE_BYTES:
+                    self.flush()
+            else:
+                self.flush()
+                self.values.add().ParseFromString(encoded)
+            self.next += 1
+        elif encoded is not None:
+            self.make_indexed()
+            self.values[destination].ParseFromString(encoded)
+
+    def finish(self):
+        if not self.indexed:
+            self.pad_to(self.size)
+        self.flush()
 
 
 def _append_projected_values(vector, slots, position, *, pack_small):
@@ -92,7 +161,7 @@ def _append_projected_values(vector, slots, position, *, pack_small):
         for values in slots:
             encoded = values[position] if values is not None else None
             length = len(encoded) if encoded else 0
-            if length >= len(_SMALL_VALUE_HEADERS):
+            if length >= _SMALL_VALUE_LIMIT:
                 if wire:
                     merge(bytes(wire))
                 vector.values.add().ParseFromString(encoded)
@@ -183,20 +252,20 @@ def _projected_response_builder(
     stamp_cache = {} if batch_values else None
     try:
         if stream_columns:
-            empty_values = None if batch_values else [ValueProto()] * output_len
             columns = []
+            streamed_values = []
             active_columns = []
             reordered_columns = None if in_wire_order else []
             for index, name in enumerate(feature_names):
                 vector = response.results.add()
-                _append_empty_values(vector, output_len, empty_values)
-                destination_values = vector.values
+                # Ordered destinations append bounded frames; scatter writes use indexed slots.
+                destination_values = _StreamedValues(vector, output_len)
+                streamed_values.append(destination_values)
                 columns.append(vector)
                 if last_feature[name] == index:
                     active_columns.append((index, destination_values))
                     if reordered_columns is not None:
                         reordered_columns.append((positions[index], destination_values))
-            del empty_values
         source = iter(rows) if rows is not None else None
         while True:
             row = (yield) if source is None else next(source, _END_OF_PROJECTION)
@@ -225,22 +294,21 @@ def _projected_response_builder(
                     # A cached timestamp must not pin its full response batch.
                     stamp = bytes(stamp)
                 if stamp != previous_stamp:
-                    cached = stamp_cache.get(stamp) if stamp_cache is not None else None
-                    if cached is None:
-                        timestamp = Timestamp.FromString(stamp)
-                        # Validate protobuf bounds without constructing a datetime.
-                        timestamp.ToMicroseconds()
-                        timestamp.DiscardUnknownFields()
-                        timestamp.nanos -= timestamp.nanos % 1000
-                        status = (
-                            FieldStatus.OUTSIDE_MAX_AGE if cutoff is not None and timestamp.seconds < cutoff
-                            else present_status
-                        )
-                        if stamp_cache is not None and len(stamp_cache) < _MAX_CACHED_TIMESTAMPS:
-                            stamp_cache[stamp] = timestamp, status
-                    else:
-                        timestamp, status = cached
-                    previous_stamp, previous_timestamp, previous_status = stamp, timestamp, status
+                    timestamp = Timestamp.FromString(stamp)
+                    seconds, nanos = timestamp.seconds, timestamp.nanos
+                    if not (_TIMESTAMP_MIN_SECONDS <= seconds <= _TIMESTAMP_MAX_SECONDS
+                            and 0 <= nanos < 1_000_000_000):
+                        # Preserve protobuf's validation error on malformed data.
+                        timestamp.ToDatetime()
+                    timestamp.DiscardUnknownFields()
+                    remainder = nanos % 1000
+                    if remainder:
+                        timestamp.nanos = nanos - remainder
+                    previous_stamp, previous_timestamp = stamp, timestamp
+                    previous_status = (
+                        FieldStatus.OUTSIDE_MAX_AGE if cutoff is not None and timestamp.seconds < cutoff
+                        else present_status
+                    )
                 else:
                     timestamp = previous_timestamp
                 status = previous_status
@@ -259,17 +327,20 @@ def _projected_response_builder(
                         overwrites = value_slots[destination]
                         for position, destination_values in row_columns:
                             encoded = values[position]
-                            if encoded or overwrites:
-                                destination_values[destination].ParseFromString(encoded or b"")
+                            destination_values.write(destination, (encoded or b"") if encoded or overwrites else None)
                         value_slots[destination] = True
                     else:
                         value_slots[destination] = values
                     statuses[destination] = status
                     present_rows += 1
-                elif statuses[destination] != missing_status:
-                    statuses[destination] = status
+                else:
+                    if statuses[destination] != missing_status:
+                        statuses[destination] = status
         if next(destinations_by_row, None) is not None:
             raise IndexError("more destination groups than response rows")
+        if stream_columns:
+            for destination_values in streamed_values:
+                destination_values.finish()
 
         outside_max_age_rows = statuses.count(FieldStatus.OUTSIDE_MAX_AGE) if cutoff is not None else 0
         has_values = present_rows != 0
@@ -299,13 +370,9 @@ def _projected_response_builder(
                 else:
                     vector.CopyFrom(metadata_template)
             if not stream_columns and active and has_values:
-                value_position = value_positions[feature_index]
-                if batch_values:
-                    _append_batched_values(vector, value_slots, value_position)
-                else:
-                    _append_projected_values(
-                        vector, value_slots, value_position, pack_small=output_len >= 64,
-                    )
+                _append_projected_values(
+                    vector, value_slots, value_positions[feature_index], pack_small=output_len >= 64,
+                )
             elif not stream_columns:
                 _append_empty_values(vector, output_len, null_values)
             if template is None:

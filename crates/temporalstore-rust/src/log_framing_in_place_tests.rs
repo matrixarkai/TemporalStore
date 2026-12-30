@@ -34,3 +34,18 @@ fn in_place_binary_frames_reject_body_and_marker_corruption() {
         assert!(next_frame(&damaged).is_err());
     }
 }
+
+#[test]
+fn reserved_headroom_produces_the_same_binary_frame() {
+    let body_at = super::MAX_BINARY_HEADER_BYTES + 1;
+    for length in [0, 1, 126, 127, 16_382, 16_383, 1 << 20] {
+        let body = vec![0xad; length];
+        let mut shifted = body.clone();
+        super::frame_binary_body_in_place(2, &mut shifted);
+
+        let mut reserved = vec![0; body_at];
+        reserved.extend_from_slice(&body);
+        let start = super::frame_binary_body_with_headroom(2, &mut reserved, body_at);
+        assert_eq!(shifted.as_slice(), &reserved[start..]);
+    }
+}

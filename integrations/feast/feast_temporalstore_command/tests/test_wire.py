@@ -58,18 +58,44 @@ def encode_timestamp_rows(rows):
 
 
 class RequestEncodingTest(unittest.TestCase):
+    def test_canonical_projection_span_rejects_overlong_and_truncated_lengths(self):
+        for length in (0, 127, 128, 16383, 16384):
+            value = bytes(length)
+            for overlong in (False, True):
+                prefix = bytearray(_wire._varint(length))
+                if overlong:
+                    prefix[-1] |= 128
+                    prefix.append(0)
+                body = b"\x1a" + prefix + value
+                with self.subTest(length=length, overlong=overlong):
+                    if overlong:
+                        with self.assertRaises(_wire.WireError):
+                            _wire._canonical_message_span(_wire._Reader(body), 26)
+                    else:
+                        offset, end = _wire._canonical_message_span(_wire._Reader(body), 26)
+                        self.assertEqual(body[offset:end], value)
+                    with self.assertRaises(_wire.WireError):
+                        _wire._canonical_message_span(_wire._Reader(body[:-1]), 26)
+
     @unittest.skipUnless(TEMPORALSTORE_SDK_AVAILABLE, "temporalstore_sdk is not installed")
     def test_canonical_projection_decoder_preserves_values_and_falls_back(self):
-        values = [[None, b"", b"v" * (1024 * 1024)]]
-        raw = wire_fixtures.get_response(values)
-        self.assertEqual(_wire.decode_canonical_get_rows(raw, 1), values)
+        # protoc --encode=temporalstore.v1.HashBatchGetResponse, split around the
+        # 1 MiB value so the offline test needs neither generated code nor a huge literal.
+        value = b"v" * (1024 * 1024)
+        raw = bytes.fromhex("0a06080112026f6b128e80400a000a020a000a8480400a808040") + value
+        self.assertEqual(_wire.decode_canonical_get_rows(raw, 1), [[None, b"", value]])
         self.assertIsNone(_wire.decode_canonical_get_rows(raw, 2))
         self.assertIsNone(_wire.decode_canonical_get_rows(raw[:-1], 1))
         self.assertIsNone(_wire.decode_canonical_get_rows(raw + b"\x20\x01", 1))
-        row_error = {"index": 0, "status": {"code": "row_error"}}
-        self.assertIsNone(_wire.decode_canonical_get_rows(
-            wire_fixtures.get_response(values, [row_error]), 1,
-        ))
+        row_error = bytes.fromhex("1a0d120b1209726f775f6572726f72")
+        self.assertIsNone(_wire.decode_canonical_get_rows(raw + row_error, 1))
+        pb = temporalstore_sdk.commands
+        boundary_values = [b"x" * length for length in (0, 1, 127, 128, 255, 16383, 16384)]
+        response = pb.HashBatchGetResponse(status=pb.Status(ok=True, code="ok"))
+        cells = response.rows.add().cells
+        for boundary in boundary_values:
+            cells.add(value=boundary)
+        self.assertEqual(_wire.decode_canonical_get_rows(response.SerializeToString(), 1), [boundary_values])
 
     def test_borrowed_projection_keeps_public_values_as_bytes(self):
         expected = [[None, b"", b"s" * 511, b"l" * 512]]
@@ -139,24 +165,38 @@ class RequestEncodingTest(unittest.TestCase):
 class ResponseDecodingTest(unittest.TestCase):
     @unittest.skipUnless(TEMPORALSTORE_SDK_AVAILABLE, "temporalstore_sdk is not installed")
     def test_canonical_proxy_projection_preserves_nested_values_and_route_fallback(self):
-        values = [b"", b"ignored", b"x" * (1024 * 1024)]
-        # The nested reply doesn't carry its own topology on this route.
-        batch = wire_fixtures.command_projection_response(values, b"\x05", topology=0)
-        raw = wire_fixtures.proxy_projection_event(batch, topology=7)
-        self.assertEqual(_wire.decode_canonical_proxy_rows(raw, 1), [[b"", None, values[2]]])
+        # protoc --encode=temporalstore.v1.ProxyStreamEvent, with the same bitmap as RPC.
+        value = b"x" * (1024 * 1024)
+        prefix = bytes.fromhex("0a06080112026f6b100722aa80400a06080112026f6b129e80400a06080112026f6b1a001a0769676e6f7265641a808040")
+        raw = prefix + value + bytes.fromhex("a2010105b80105")
+        self.assertEqual(_wire.decode_canonical_proxy_rows(raw, 1), [[b"", None, value]])
         self.assertIsNone(_wire.decode_canonical_proxy_rows(raw[:-1], 1))
-        refresh = wire_fixtures.proxy_projection_event(batch, topology=7, refresh="table")
-        self.assertIsNone(_wire.decode_canonical_proxy_rows(refresh, 1))
+        route_refresh = bytes.fromhex("2a057461626c65")
+        self.assertIsNone(_wire.decode_canonical_proxy_rows(raw + route_refresh, 1))
 
     @unittest.skipUnless(TEMPORALSTORE_SDK_AVAILABLE, "temporalstore_sdk is not installed")
     def test_canonical_grpc_projection_preserves_bitmap_and_falls_back(self):
-        values = [b"", b"ignored", b"x" * (1024 * 1024)]
-        wire = wire_fixtures.command_projection_response(values, b"\x05", topology=7)
-        self.assertEqual(_wire.decode_canonical_grpc_rows(wire, 1), [[b"", None, values[2]]])
+        # protoc --encode=temporalstore.v1.BatchExecuteResponse.
+        value = b"x" * (1024 * 1024)
+        prefix = bytes.fromhex("0a06080112026f6b129e80400a06080112026f6b1a001a0769676e6f7265641a808040")
+        wire = prefix + value + bytes.fromhex("a2010105b801051807")
+        self.assertEqual(_wire.decode_canonical_grpc_rows(wire, 1), [[b"", None, value]])
         self.assertIsNone(_wire.decode_canonical_grpc_rows(wire, 2))
         self.assertIsNone(_wire.decode_canonical_grpc_rows(wire[:-1], 1))
-        acknowledged_count_one = b"\x20\x01"
-        self.assertIsNone(_wire.decode_canonical_grpc_rows(wire + acknowledged_count_one, 1))
+        acknowledged = bytes.fromhex("2001")
+        self.assertIsNone(_wire.decode_canonical_grpc_rows(wire + acknowledged, 1))
+
+    @unittest.skipUnless(TEMPORALSTORE_SDK_AVAILABLE, "temporalstore_sdk is not installed")
+    def test_canonical_grpc_dense_bitmap_handles_empty_and_tail_bits(self):
+        pb = temporalstore_sdk.commands
+        status = pb.Status(ok=True, code="ok")
+        values = [b"feature"] * 31 + [b"", b"last"]
+        response = pb.BatchExecuteResponse(status=status)
+        row = response.responses.add(status=status, result_kind=5, values=values)
+        for tail in (b"\x01", b"\xff", b"\x00"):
+            row.values_present = b"\xff" * 4 + tail
+            expected = values if tail != b"\x00" else values[:-1] + [None]
+            self.assertEqual(_wire.decode_canonical_grpc_rows(response.SerializeToString(), 1), [expected])
 
     def test_canonical_grpc_projection_borrows_only_present_large_values(self):
         values = [b"", b"x" * 1024, b"y" * (1024 * 1024), b"short"]

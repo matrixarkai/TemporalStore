@@ -22,6 +22,7 @@ const DATA_BYTES: usize = (WAL_BLOCK_BYTES - WAL_BLOCK_FOOTER_BYTES) as usize;
 const MAX_VECTORED_FOOTERS: usize = 256;
 const MAX_BORROWED_FRAME_PARTS: usize = 65;
 const VECTORED_MIN_BYTES: usize = 8 * 1024 * 1024;
+const PACKED_VALUES_VECTORED_MIN_BYTES: usize = 4 * 1024 * 1024;
 
 #[cfg(test)]
 thread_local! {
@@ -52,10 +53,17 @@ impl WriteLayout {
         HEADER_BYTES + self.logical_len + self.footer_count() * WAL_BLOCK_FOOTER_BYTES as usize
     }
 
-    pub(super) fn supports_vectored(self) -> bool {
+    pub(super) fn supports_vectored(self, packed_values: bool) -> bool {
+        // Packed values reduce an 8 MiB inline batch to about 6 MiB. Use the
+        // encoded buffer directly instead of moving its payload around the footers.
+        let min_bytes = if packed_values {
+            PACKED_VALUES_VECTORED_MIN_BYTES
+        } else {
+            VECTORED_MIN_BYTES
+        };
         // Linux supports 1024 iovecs. A frame can cross one boundary per footer.
         cfg!(target_os = "linux")
-            && self.logical_len >= VECTORED_MIN_BYTES
+            && self.logical_len >= min_bytes
             && self.footer_count() <= MAX_VECTORED_FOOTERS
     }
 
@@ -330,6 +338,19 @@ fn pack_reference(
         ));
         chunk = DATA_BYTES.min(frame.len() - used);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn packed_values_can_use_the_vectored_writer_below_the_standard_threshold() {
+    let start = 32;
+    let below = WriteLayout::new(start, start, PACKED_VALUES_VECTORED_MIN_BYTES - 1);
+    let packed = WriteLayout::new(start, start, PACKED_VALUES_VECTORED_MIN_BYTES);
+    let standard = WriteLayout::new(start, start, VECTORED_MIN_BYTES);
+    assert!(!below.supports_vectored(true));
+    assert!(!packed.supports_vectored(false));
+    assert_eq!(packed.supports_vectored(true), cfg!(target_os = "linux"));
+    assert_eq!(standard.supports_vectored(false), cfg!(target_os = "linux"));
 }
 
 #[cfg(test)]
@@ -648,7 +669,11 @@ pub(super) fn read(reader: &mut impl BufRead) -> io::Result<Option<ReadRecord>> 
 }
 
 pub(super) fn unpack(reader: &mut impl BufRead) -> io::Result<Option<ReadRecord>> {
-    read_inner(reader, false)
+    unpack_reusing(reader, Vec::new())
+}
+
+pub(super) fn unpack_reusing(reader: &mut impl BufRead, buffer: Vec<u8>) -> io::Result<Option<ReadRecord>> {
+    read_inner_reusing(reader, false, buffer, None)
 }
 
 fn output_length(length: u64, first: usize, keep_transport: bool) -> u64 {
@@ -671,6 +696,9 @@ fn reserve_chunk(bytes: &mut Vec<u8>, incoming: usize, total: u64) -> io::Result
         .ok_or_else(|| invalid("packed WAL frame exceeds its declared layout"))?;
     if needed > bytes.capacity() {
         let target = bytes.capacity().saturating_mul(2).max(needed).min(total);
+        // If only one transport data slot remains after geometric growth,
+        // leave room for it now to avoid moving the entire record again.
+        let target = if total - target <= DATA_BYTES { total } else { target };
         bytes.reserve_exact(target - bytes.len());
     }
     Ok(())
