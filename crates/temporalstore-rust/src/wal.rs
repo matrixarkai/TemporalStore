@@ -8666,20 +8666,10 @@ impl CountedWalFile<'_> {
 
     /// Read a bounded prefix without filling the sequential object read-ahead buffer.
     fn read_prefix(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let mut filled = 0usize;
-        while filled < buf.len() {
-            match self.file.read_at(&mut buf[filled..], filled as u64) {
-                Ok(read) => {
-                    self.tally.bytes += read as u64;
-                    self.tally.reads += 1;
-                    if read == 0 { break; }
-                    filled += read;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(filled)
+        read_prefix_at_zero(&self.file, buf, |read| {
+            self.tally.bytes += read as u64;
+            self.tally.reads += 1;
+        })
     }
 
     fn set_len(&self, len: u64) -> std::io::Result<()> {
@@ -9602,14 +9592,35 @@ fn read_wal_base(path: &Path) -> Result<(u64, u64), WriteAheadLogError> {
     }
 }
 
+// A sequential read can prefetch an entire served segment just to identify its base.
+// Keep the open descriptor paired with its payload across concurrent replacement.
+fn read_prefix_at_zero(
+    file: &StorageFile,
+    buf: &mut [u8],
+    mut observe: impl FnMut(usize),
+) -> std::io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match file.read_at(&mut buf[filled..], filled as u64) {
+            Ok(read) => {
+                observe(read);
+                if read == 0 { break; }
+                filled += read;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(filled)
+}
+
 /// Read the base from the same descriptor that will serve the record. A concurrent rename
 /// must not combine an old path header with the bytes of its replacement.
 fn read_wal_base_from_file(file: &mut StorageFile) -> Result<(u64, u64), WriteAheadLogError> {
     #[cfg(test)]
     WAL_SEGMENT_HEADER_READS.with(|reads| reads.set(reads.get() + 1));
-    file.seek(SeekFrom::Start(0))?;
     let mut window = [0u8; WAL_BASE_HEADER_PROBE_BYTES];
-    let read = file.read(&mut window)?;
+    let read = read_prefix_at_zero(file, &mut window, |_| {})?;
     if let Some(base) = decode_wal_base_probe(&window[..read])? { return Ok(base); }
     file.seek(SeekFrom::Start(0))?;
     let mut reader = BufReader::new(file);
