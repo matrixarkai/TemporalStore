@@ -168,8 +168,8 @@ fn productive_batches_have_constant_publications_and_syncs_and_idle_has_zero() {
         assert_eq!(gc.delayed_destroy_block_slab_ids.len(), count as usize);
         let gc_io = counts();
         assert_eq!(gc_io.publications, 2);
-        assert_eq!(gc_io.metadata_syncs, 2);
-        assert_eq!(gc_io.directory_syncs, 4); // intent, root+trash, completion
+        assert_eq!(gc_io.metadata_syncs, 2); // one Index barrier per publication
+        assert_eq!(gc_io.directory_syncs, 2); // root and trash
         assert_eq!((gc_io.links, gc_io.data_syncs), (0, 0));
         let idle = store
             .gc_slabs_before_with_live_refs_delayed_destroy(count, [count])
@@ -185,8 +185,8 @@ fn productive_batches_have_constant_publications_and_syncs_and_idle_has_zero() {
         assert_eq!(purge.purged_block_slab_ids.len(), count as usize);
         let purge_io = counts();
         assert_eq!(purge_io.publications, 2);
-        assert_eq!(purge_io.metadata_syncs, 2);
-        assert_eq!(purge_io.directory_syncs, 4); // intent, trash, completion, anchors
+        assert_eq!(purge_io.metadata_syncs, 2); // one Index barrier per publication
+        assert_eq!(purge_io.directory_syncs, 2); // trash and anchors
         assert_eq!((purge_io.links, purge_io.data_syncs), (0, 0));
         assert!(store.catalog().namespace.pending.is_empty());
         assert!(store.catalog().namespace.history.is_empty());
@@ -227,7 +227,7 @@ fn owned_reservation_cleanup_adds_only_a_fixed_number_of_batch_barriers() {
         );
         observed.push(io.directory_syncs);
     }
-    assert_eq!(observed, vec![7, 7]);
+    assert_eq!(observed, vec![5, 5]);
 }
 
 #[test]
@@ -372,7 +372,7 @@ fn legacy_unique_migrates_and_legacy_ambiguous_never_guesses() {
         }
         fs::write(slab_path(root.path(), 1), b"live").unwrap();
         let store = BlockStore::new(root.path());
-        assert!(marker(root.path()).exists());
+        assert!(!marker(root.path()).exists());
         let report = store.purge_delayed_destroy_slabs_checked(0, [0]).unwrap();
         if count == 1 {
             assert_eq!(report.restored_block_slab_ids, vec![0]);
@@ -421,8 +421,9 @@ fn missing_or_corrupt_identity_manifest_rebuilds_and_a_downgraded_one_fails_clos
         store.install_slab(0, b"exact").unwrap();
         let descriptors = store.slab_descriptors();
         drop(store);
+        slab_index::legacy(root.path());
         match corruption {
-            0 => fs::remove_file(slab_manifest_path(root.path())).unwrap(),
+            0 => assert!(!slab_manifest_path(root.path()).exists()),
             1 => fs::write(slab_manifest_path(root.path()), b"broken frame").unwrap(),
             _ => fs::write(
                 slab_manifest_path(root.path()),
@@ -459,7 +460,7 @@ fn a_rebuild_binds_only_files_proven_by_an_anchor() {
     drop(store);
     let foreign = 5;
     fs::write(slab_path(root.path(), foreign), b"not this store's").unwrap();
-    fs::remove_file(slab_manifest_path(root.path())).unwrap();
+    slab_index::legacy(root.path());
 
     let reopened = BlockStore::new(root.path());
     assert_eq!(reopened.read_slab(0).unwrap(), b"exact");
@@ -479,7 +480,7 @@ fn a_slab_file_replaced_under_its_anchor_refuses_the_rebuild() {
     let store = BlockStore::new(root.path());
     store.install_slab(0, b"exact").unwrap();
     drop(store);
-    fs::remove_file(slab_manifest_path(root.path())).unwrap();
+    slab_index::legacy(root.path());
     // A new inode under the bound name: the anchor still holds the original bytes.
     fs::remove_file(slab_path(root.path(), 0)).unwrap();
     fs::write(slab_path(root.path(), 0), b"replaced").unwrap();
@@ -779,6 +780,7 @@ fn reports_and_scans_refuse_busy_or_failed_identity_authority() {
     assert!(store.slab_block_counts().is_ok());
     let descriptors = store.slab_descriptors();
     drop(store);
+    slab_index::legacy(root.path());
     // A manifest without an identity catalog (a downgrade) still fails identity recovery; a
     // missing one is rebuilt from anchors and would leave nothing to refuse.
     fs::write(
@@ -848,4 +850,35 @@ fn count_memo_cannot_reuse_a_same_length_same_mtime_replacement() {
         super::super::SLAB_COUNT_FULL_READS.with(|cell| cell.get()),
         1
     );
+}
+
+#[test]
+fn empty_open_defers_catalog_until_first_write() {
+    let root = tempfile::tempdir().unwrap();
+    let path = slab_manifest_path(root.path());
+    drop(BlockStore::new(root.path()));
+    assert!(!durable_namespace::marker(root.path()).exists());
+    assert!(!path.exists());
+    // Interruption before the first catalog rename.
+    fs::write(path.with_extension("tmp.42"), b"torn").unwrap();
+    let store = BlockStore::new(root.path());
+    assert!(!path.exists());
+    let address = store.append(b"first record").unwrap();
+    assert!(!path.exists());
+    drop(store);
+    assert_eq!(BlockStore::new(root.path()).read(&address).unwrap(), b"first record");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn empty_managed_store_commits_catalog_before_binding() {
+    let blocks = tempfile::tempdir().unwrap();
+    let index = tempfile::tempdir().unwrap();
+    let mut store = BlockStore::new(blocks.path());
+    store.begin_stored_export_census(index.path(), true).unwrap();
+    assert!(!slab_manifest_path(blocks.path()).exists());
+    assert!(slab_index::current(blocks.path()).unwrap().is_some());
+    drop(store);
+    let mut reopened = BlockStore::new(blocks.path());
+    reopened.begin_stored_export_census(index.path(), false).unwrap();
 }

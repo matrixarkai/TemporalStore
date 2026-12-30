@@ -1350,7 +1350,7 @@ mod owned_slab_tests {
                 store.catalog().persist_slab_manifest_counted().unwrap();
                 drop(store);
                 if !keep_manifest {
-                    std::fs::remove_file(super::super::slab_manifest_path(root.path())).unwrap();
+                    super::super::slab_index::legacy(root.path());
                 }
                 let reopened = BlockStore::new(root.path());
                 let descriptor = reopened.slab_descriptors().into_iter()

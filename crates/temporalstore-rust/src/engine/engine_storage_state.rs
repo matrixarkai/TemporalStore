@@ -1990,7 +1990,7 @@ impl<'a> BlockKeysByPosition<'a> {
         sets: &'a super::recorded_map::RecordedMap<S>,
         zsets: &'a super::recorded_map::RecordedMap<Z>,
         lists: &'a super::recorded_map::RecordedMap<L>,
-        keys: impl IntoIterator<Item = &'k str>,
+        keys: impl Iterator<Item = &'k str> + Clone,
     ) -> Self
     where
         H: super::recorded_map::RecordedKind,
@@ -1998,10 +1998,8 @@ impl<'a> BlockKeysByPosition<'a> {
         Z: super::recorded_map::RecordedKind,
         L: super::recorded_map::RecordedKind,
     {
-        // Walked twice -- once by the keyed whole-index inversion, once for the rows -- so the keys
-        // are held; there are as many as the command touched and no more.
-        let keys: Vec<&'k str> = keys.into_iter().collect();
-        let mut inversion = Self::from_parts_for_keys(objects, lookup, keys.iter().copied());
+        // Each caller borrows the keys. Replay the iterator for the second pass.
+        let mut inversion = Self::from_parts_for_keys(objects, lookup, keys.clone());
         for key in keys {
             if let Some((object_key, refs)) = hashes.refs_with_key(key) {
                 inversion.file_identity(H::KIND, object_key, refs);
@@ -2152,7 +2150,7 @@ impl<'a> BlockKeysByPosition<'a> {
                 // THE SLOT HOME FIRST, then the lookup, as in the whole-shard walk.
                 if let Some((object_key, slot)) = objects
                     .get(&kind)
-                    .and_then(|table| table.get_key_value(&**key))
+                    .and_then(|table| table.get_key_value_with_filed_hint(key, routing_bucket))
                 {
                     if let Some(refs) = slot.refs() {
                         file(kind.as_str(), object_key, refs);
@@ -2900,6 +2898,15 @@ impl<'a, I: DoubleEndedIterator<Item = &'a Arc<BucketNode>>> DoubleEndedIterator
 impl<'a, I: ExactSizeIterator<Item = &'a Arc<BucketNode>>> ExactSizeIterator for NodeValues<I> {}
 
 impl BucketMap {
+    pub(super) fn shared_node(&self, bucket: &u32) -> Option<&Arc<BucketNode>> {
+        self.nodes.get(bucket)
+    }
+
+    /// A detached capture starts with empty derived caches and shared bucket nodes.
+    pub(super) fn captured_nodes(nodes: impl IntoIterator<Item = (u32, Arc<BucketNode>)>) -> Self {
+        Self { nodes: nodes.into_iter().collect(), ..Self::default() }
+    }
+
     pub(super) fn get(&self, routing_bucket: &u32) -> Option<&BucketNode> {
         self.nodes.get(routing_bucket).map(|node| &**node)
     }
@@ -7423,6 +7430,27 @@ impl DirtyObjectIndex {
             None | Some(DirtyKeySet::Empty) => Vec::new(),
             Some(DirtyKeySet::One(key)) => vec![key.to_string()],
             Some(DirtyKeySet::Many(keys)) => keys.iter().map(|key| key.to_string()).collect(),
+        }
+    }
+
+    pub(super) fn with_bucket_keys<T>(&self, routing_bucket: u32, visit: impl FnOnce(&[&str]) -> T) -> T {
+        match self.by_bucket.get(&routing_bucket) {
+            None | Some(DirtyKeySet::Empty) => visit(&[]),
+            Some(DirtyKeySet::One(key)) => visit(&[key.as_ref()]),
+            Some(DirtyKeySet::Many(keys)) => {
+                let borrowed: Vec<_> = keys.iter().map(AsRef::as_ref).collect();
+                visit(&borrowed)
+            }
+        }
+    }
+
+    pub(super) fn extend_bucket_keys(&self, routing_bucket: u32, keys: &mut BTreeSet<Arc<str>>) {
+        match self.by_bucket.get(&routing_bucket) {
+            None | Some(DirtyKeySet::Empty) => {}
+            Some(DirtyKeySet::One(key)) => {
+                keys.insert(Arc::clone(key));
+            }
+            Some(DirtyKeySet::Many(bucket_keys)) => keys.extend(bucket_keys.iter().cloned()),
         }
     }
 

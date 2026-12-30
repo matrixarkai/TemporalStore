@@ -87,3 +87,23 @@ fn growth_requires_observed_chunks_and_refuses_invalid_layouts() {
     assert_eq!(bytes.capacity(), capacity);
     assert_eq!(bytes, [1; 12]);
 }
+
+#[test]
+fn geometric_growth_can_include_the_final_slot_without_another_reserve() {
+    let capacity = 4 * DATA_BYTES;
+    for tail in [DATA_BYTES, DATA_BYTES + 1] {
+        let mut bytes = Vec::with_capacity(capacity);
+        bytes.resize(capacity, 7);
+        let total = 2 * capacity + tail;
+        reserve_chunk(&mut bytes, 1, total as u64).unwrap();
+        if tail == DATA_BYTES {
+            let address = bytes.as_ptr();
+            assert_eq!(bytes.capacity(), total);
+            bytes.resize(2 * capacity, 8);
+            reserve_chunk(&mut bytes, tail, total as u64).unwrap();
+            assert_eq!(bytes.as_ptr(), address);
+        } else {
+            assert_eq!(bytes.capacity(), 2 * capacity);
+        }
+    }
+}

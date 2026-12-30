@@ -1468,6 +1468,16 @@ impl TemporalEngine {
                 && command_source.recycles_commands()
                 && config.maxmemory_bytes.is_none();
             let hash_storage_async = config.async_storage || defer_shared_hash_materialization;
+            // Packed hash writes usually record one outcome per row. Reserve on the
+            // first actual outcome so an entirely stale batch still allocates nothing here.
+            let _outcome_capacity = (wal_data_only && hash_storage_async && command_count >= 32
+                && match command_source {
+                    BatchCommandSource::Commands(commands) => commands.as_slice().iter()
+                        .take(command_count).all(|command| matches!(command,
+                            Command::HashMultiSetIfTimestampOlder { .. })),
+                    _ => true,
+                })
+                .then(|| block_in_wal::OutcomeCapacityHint::set(command_count));
             if options.defer_barrier && !defer_shared_hash_materialization {
                 return Err(results.finish(Status::error("interleaved_write_unavailable",
                     "interleaved writes require retained data-only hash frames")));

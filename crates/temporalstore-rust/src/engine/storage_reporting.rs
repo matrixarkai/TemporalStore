@@ -94,7 +94,8 @@ pub(super) fn storage_object_lifecycle_report_for_buckets_from_model_maps(
 
 #[derive(Default)]
 pub(super) struct ObjectLifecycleAccumulator {
-    owners: BTreeMap<u64, u64>,
+    // Owner lookups do not use ordering. Conflict IDs are emitted in sorted order.
+    owners: ahash::AHashMap<u64, u64>,
     reused: BTreeSet<u64>,
     live_block_refs: u64,
 }
@@ -600,28 +601,37 @@ pub(super) fn capture_live_listing_for(
     shard: &ShardState,
     buckets: &BTreeSet<u32>,
 ) -> LiveListing {
+    let nodes = buckets.iter().filter_map(|bucket| {
+        shard.bucket_index.bucket_map.get(bucket).map(|node| (bucket, node))
+    });
+    capture_live_listing_from_nodes(shard, buckets, nodes)
+}
+
+/// List the selected nodes already captured under the current shard read guard.
+pub(super) fn capture_live_listing_from_nodes<'a>(
+    shard: &ShardState,
+    buckets: &BTreeSet<u32>,
+    nodes: impl Iterator<Item = (&'a u32, &'a super::state::BucketNode)> + Clone,
+) -> LiveListing {
     let mut entries = Vec::new();
     let selected: Vec<_> = buckets.iter().copied().collect();
     super::storage_bucket_internals::visit_selected_bucket_nodes_live_block_entries(
         shard,
-        buckets.iter().filter_map(|bucket| shard.bucket_index.bucket_map.get(bucket).map(|node| (bucket, node))),
+        nodes.clone(),
         &selected,
         |entry| entries.push(entry),
     );
     LiveListing {
         entries,
         facts: BucketNodeFacts {
-            nodes: buckets
-                .iter()
-                .filter_map(|routing_bucket| {
-                    shard.bucket_index.bucket_map.get(routing_bucket).map(|bucket| {
-                        (
-                            *routing_bucket,
-                            bucket.dirty(),
-                            bucket.object_index.object_count() as u64,
-                            bucket.dirty_generation,
-                        )
-                    })
+            nodes: nodes
+                .map(|(routing_bucket, bucket)| {
+                    (
+                        *routing_bucket,
+                        bucket.dirty(),
+                        bucket.object_index.object_count() as u64,
+                        bucket.dirty_generation,
+                    )
                 })
                 .collect(),
             dirty_object_counts: buckets
@@ -797,6 +807,47 @@ pub(super) fn take_selected_summary_work() -> (usize, usize, usize) {
     SELECTED_SUMMARY_WORK.with(|work| work.replace((0, 0, 0)))
 }
 
+#[derive(Default)]
+enum SummarySlabs {
+    #[default]
+    Empty,
+    One(u64),
+    Many(BTreeSet<u64>),
+}
+
+impl SummarySlabs {
+    fn insert(&mut self, slab: u64) {
+        match self {
+            Self::Empty => *self = Self::One(slab),
+            Self::One(first) if *first == slab => {}
+            Self::One(first) => *self = Self::Many(BTreeSet::from([*first, slab])),
+            Self::Many(slabs) => {
+                slabs.insert(slab);
+            }
+        }
+    }
+
+    fn into_vec(self) -> Vec<u64> {
+        match self {
+            Self::Empty => Vec::new(),
+            Self::One(slab) => vec![slab],
+            Self::Many(slabs) => slabs.into_iter().collect(),
+        }
+    }
+}
+
+#[test]
+fn summary_inline_slab_preserves_empty_repeated_and_sorted_sets() {
+    for values in [&[][..], &[4, 4, 4], &[4, 9, 2, 9, 0, 4]] {
+        let mut inline = SummarySlabs::Empty;
+        for &value in values {
+            inline.insert(value);
+        }
+        let expected = values.iter().copied().collect::<BTreeSet<_>>();
+        assert_eq!(inline.into_vec(), expected.into_iter().collect::<Vec<_>>());
+    }
+}
+
 fn summaries_from_visit_and_facts(
     start_routing_bucket: u32,
     end_routing_bucket: u32,
@@ -804,8 +855,11 @@ fn summaries_from_visit_and_facts(
     facts: &BucketNodeFacts,
     selected: Option<&BTreeSet<u32>>,
 ) -> Vec<BucketStorageSummary> {
-    let mut buckets = BTreeMap::<u32, BucketStorageSummary>::new();
-    let mut block_slabs_by_bucket = BTreeMap::<u32, BTreeSet<u64>>::new();
+    let mut buckets = BTreeMap::<u32, (BucketStorageSummary, SummarySlabs)>::new();
+    let empty_bucket = |routing_bucket| (
+        BucketStorageSummary { routing_bucket, ..BucketStorageSummary::default() },
+        SummarySlabs::default(),
+    );
     visit(&mut |entry| {
         // The shard's OWN routing range, which is what every other consumer of this fallback
         // uses -- `rebuild_bucket_first_index`, `refresh_pending_bucket_runtime_flags` and the
@@ -848,20 +902,14 @@ fn summaries_from_visit_and_facts(
                 work.set((entries + 1, nodes, dirty));
             });
         }
-        let summary = buckets.entry(routing_bucket).or_insert(BucketStorageSummary {
-            routing_bucket,
-            ..BucketStorageSummary::default()
-        });
+        let (summary, block_slabs) = buckets.entry(routing_bucket)
+            .or_insert_with(|| empty_bucket(routing_bucket));
         summary.block_ref_count = summary.block_ref_count.saturating_add(1);
         summary.physical_bytes = summary.physical_bytes.saturating_add(entry.address.length());
         summary.logical_bytes = summary.logical_bytes.saturating_add(entry.address.length());
         // Record which block slab backs each bucket so bucket-dump manifests carry the
         // live slab set (used by manifest validation and the dump/copy path).
-        // Without this the map stayed empty and every summary reported no slabs.
-        block_slabs_by_bucket
-            .entry(routing_bucket)
-            .or_default()
-            .insert(entry.address.block_slab_id());
+        block_slabs.insert(entry.address.block_slab_id());
         if let Some(stored_slab_id) = entry.address.slab_id() {
             summary.last_compacted_slab = Some(
                 summary
@@ -883,10 +931,8 @@ fn summaries_from_visit_and_facts(
         if !dirty && !has_live_summary {
             continue;
         }
-        let summary = buckets.entry(routing_bucket).or_insert(BucketStorageSummary {
-            routing_bucket,
-            ..BucketStorageSummary::default()
-        });
+        let (summary, _) = buckets.entry(routing_bucket)
+            .or_insert_with(|| empty_bucket(routing_bucket));
         // object_index.object_count() is the bucket's total object count, not its dirty count;
         // assigning it to dirty_object_count double-counted (the dirty_objects loop
         // below is the authoritative per-key dirty tally).
@@ -905,22 +951,17 @@ fn summaries_from_visit_and_facts(
     // scrape, so the per-key hash was paid four times a round over a set that grows with ingest.
     for &(routing_bucket, dirty_object_count) in &facts.dirty_object_counts {
         DIRTY_SUMMARY_VISITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let summary = buckets.entry(routing_bucket).or_insert(BucketStorageSummary {
-            routing_bucket,
-            ..BucketStorageSummary::default()
-        });
+        let (summary, _) = buckets.entry(routing_bucket)
+            .or_insert_with(|| empty_bucket(routing_bucket));
         summary.dirty_object_count = summary
             .dirty_object_count
             .saturating_add(dirty_object_count);
         summary.dirty_generation = summary.dirty_generation.saturating_add(dirty_object_count);
     }
-    for (routing_bucket, summary) in &mut buckets {
-        summary.block_slab_ids = block_slabs_by_bucket
-            .get(routing_bucket)
-            .map(|ids| ids.iter().copied().collect())
-            .unwrap_or_default();
-    }
-    buckets.into_values().collect()
+    buckets.into_values().map(|(mut summary, block_slabs)| {
+        summary.block_slab_ids = block_slabs.into_vec();
+        summary
+    }).collect()
 }
 
 const NATIVE_PACKED_BLOCK_INDEX_SIZE: usize = 17;
@@ -1854,6 +1895,7 @@ pub(super) fn timestamped_kv_series<'a>(
 pub(super) fn storage_feature_block_layout_report(
     block_store: &BlockStore,
     shard: &ShardState,
+    indexed_entries: Option<&[LiveBlockEntry]>,
 ) -> StorageFeatureBlockLayoutReport {
     let mut report = StorageFeatureBlockLayoutReport::default();
     let mut family_reports = BTreeMap::<String, StorageTimestampedBlockFamilyReport>::new();
@@ -1985,7 +2027,15 @@ pub(super) fn storage_feature_block_layout_report(
             }
         }
     }
-    for entry in collect_bucket_index_live_block_entries(shard) {
+    let fallback;
+    let indexed_entries = match indexed_entries {
+        Some(entries) => entries,
+        None => {
+            fallback = collect_bucket_index_live_block_entries(shard);
+            &fallback
+        }
+    };
+    for entry in indexed_entries {
         if entry.deleted || inspected_addresses.contains(&entry.address) {
             continue;
         }

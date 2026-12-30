@@ -296,6 +296,7 @@ impl OwnedWriterDirectory {
 #[cfg(test)]
 thread_local! {
     static FAIL_CURSOR_DIRECTORY_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_INDEX_CUT_DIRECTORY_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static AFTER_OWNED_RECORD_ENCODE: std::cell::RefCell<Option<(
         std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>,
     )>> = const { std::cell::RefCell::new(None) };
@@ -357,6 +358,8 @@ struct OwnedSlab {
     /// The offset the owner's cursor last published for this slab. A barrier publishes only past it,
     /// so two barriers whose fsyncs finished out of order never move the cursor back.
     published: u64,
+    /// The greatest synced boundary prepared for, or recovered from, the index log.
+    index_published: u64,
     file: StorageFile,
     dirty: bool,
     needs_truncate: bool,
@@ -584,6 +587,7 @@ impl OwnedWriter {
             owner,
             offset: initial_offset,
             published: initial_offset,
+            index_published: 0,
             file,
             dirty: false,
             needs_truncate: false,
@@ -608,13 +612,14 @@ impl OwnedWriter {
         owner: u64,
         slab: &BlockStoreSlabDescriptor,
     ) -> Result<Self, BlockStoreError> {
-        Self::recover_registered(root, owner, SlabWriterLease::standalone(slab.clone()))
+        Self::recover_registered(root, owner, SlabWriterLease::standalone(slab.clone()), 0)
     }
 
     fn recover_registered(
         root: &Path,
         owner: u64,
         lease: SlabWriterLease,
+        index_durable_offset: u64,
     ) -> Result<Self, BlockStoreError> {
         let slab = lease.snapshot();
         let id = slab.block_slab_id;
@@ -625,7 +630,7 @@ impl OwnedWriter {
         if slab_owner(&cursor, id)? != Some(owner)
             || reservation != expected_header
             || slab.owner_shard_id != Some(owner)
-            || slab.readable_prefix_physical_bytes < durable_offset
+            || slab.readable_prefix_physical_bytes < durable_offset.max(index_durable_offset)
         {
             return Err(invalid_cursor().into());
         }
@@ -660,6 +665,7 @@ impl OwnedWriter {
                 owner,
                 offset,
                 published: durable_offset,
+                index_published: index_durable_offset,
                 file,
                 dirty: false,
                 needs_truncate: false,
@@ -759,6 +765,68 @@ impl OwnedWriter {
         slab.needs_truncate = false;
         slab.offset = end;
         Ok(addresses)
+    }
+
+    pub(super) fn stage_index_cut(
+        &mut self, root: &Path,
+    ) -> Result<StagedIndexCut, BlockStoreError> {
+        self.checkpoint_pending_namespace(root)?;
+        if let Some(slab) = self.current.as_ref().filter(|slab| {
+            !self.needs_directory_sync
+                && !slab.needs_truncate
+                && slab.offset == slab.index_published
+                && slab.offset > slab.published
+        }) {
+            // A prior successful data sync already covered this exact slab and
+            // offset. Return its cut again so this publication can embed it.
+            return Ok(StagedIndexCut::Durable(crate::index_log::DurableSlabCut {
+                slab_id: slab.id,
+                offset: slab.offset,
+            }));
+        }
+        Ok(self.stage_sync(root)?.map_or(StagedIndexCut::Clean, StagedIndexCut::Sync))
+    }
+
+    fn checkpoint_pending_namespace(&mut self, root: &Path) -> Result<(), BlockStoreError> {
+        if self.namespace_confirmation_pending || self.pending_retirement.is_some() {
+            self.sync(root)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish_index_cut(
+        &mut self, root: &Path, staged: StagedSync,
+    ) -> Result<Option<crate::index_log::DurableSlabCut>, BlockStoreError> {
+        let Some(slab) = self.current.as_mut().filter(|slab| slab.id == staged.id) else {
+            self.sync(root)?;
+            return Ok(None);
+        };
+        if staged.offset <= slab.published {
+            return Ok(None);
+        }
+        // Record the synced offset before the index publication can admit compaction.
+        // Checkpointing this conservative bound is safe even if that publication fails.
+        slab.index_published = slab.index_published.max(staged.offset);
+        Ok(Some(crate::index_log::DurableSlabCut { slab_id: staged.id, offset: staged.offset }))
+    }
+
+    fn checkpoint_index_cut(&mut self, root: &Path) -> Result<(), BlockStoreError> {
+        let Some(slab) = self.current.as_mut() else { return Ok(()); };
+        if slab.index_published > slab.published {
+            publish_cursor(root, slab.owner, slab.id, slab.index_published)?;
+            #[cfg(test)]
+            if FAIL_INDEX_CUT_DIRECTORY_SYNC.with(|fail| fail.replace(false)) {
+                return Err(Error::other("injected index-cut directory sync failure").into());
+            }
+            sync_writer_directory(root)?;
+            slab.published = slab.index_published;
+            if slab.offset == slab.published && !slab.needs_truncate {
+                // The data barrier already covered the whole slab. Publishing its
+                // cursor must not leave the same bytes pending a second data sync.
+                slab.dirty = false;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn sync(&mut self, root: &Path) -> Result<(), BlockStoreError> {
@@ -866,6 +934,12 @@ impl OwnedWriter {
         self.pending_retirement.take();
         Ok(())
     }
+}
+
+pub(super) enum StagedIndexCut {
+    Clean,
+    Durable(crate::index_log::DurableSlabCut),
+    Sync(StagedSync),
 }
 
 /// What a barrier syncs outside the writer lock: a second handle to the writer's slab and the
@@ -1067,6 +1141,12 @@ impl BlockStore {
     /// and not a meta row, and the slab file itself is the record of such a slab, so the adoption
     /// builds its row from the file. A slab whose header names another shard refuses the load.
     /// A reservation whose slab is no longer bound is the allocator's mark and needs nothing.
+    pub(crate) fn checkpoint_index_slab_cut(&self, shard_id: u64) -> Result<(), BlockStoreError> {
+        let Some(writer) = self.owned_directory.existing(shard_id)? else { return Ok(()); };
+        let mut writer = self.owned_directory.lock_writer(&writer);
+        writer.checkpoint_index_cut(&self.read_view.root)
+    }
+
     pub(super) fn check_shard_reservations(
         &self,
         shard_id: u64,
@@ -1123,6 +1203,7 @@ impl BlockStore {
         &self,
         shard_id: u64,
         reserved: &[u64],
+        index_durable_offsets: &BTreeMap<u64, u64>,
     ) -> Result<bool, BlockStoreError> {
         let root = self.read_view.root.clone();
         let cursor = match crate::served_storage::read(cursor_path(&root, shard_id)) {
@@ -1137,6 +1218,13 @@ impl BlockStore {
             Some(bytes) if self.owned_directory.check_admission().is_ok() => Some(cursor_slab_id(bytes)?),
             _ => None,
         };
+        if let Some((&newest_bound, _)) = index_durable_offsets.last_key_value() {
+            // Allocations for one writer never reuse or decrease the slab ID.
+            // A missing or older cursor cannot identify that writer's current slab.
+            if writer_slab.is_none_or(|id| id < newest_bound) {
+                return Err(invalid_cursor().into());
+            }
+        }
         let inspect = {
             let inner = self.catalog();
             for id in reserved {
@@ -1179,7 +1267,9 @@ impl BlockStore {
             }
         }
         let writer = match writer_slab {
-            Some(id) => Some(self.recover_cursor(shard_id, id)?),
+            Some(id) => Some(self.recover_cursor(
+                shard_id, id, index_durable_offsets.get(&id).copied().unwrap_or(0),
+            )?),
             None => None,
         };
         self.owned_directory.install_adopted(shard_id, writer)?;
@@ -1222,7 +1312,9 @@ impl BlockStore {
     /// Resumes `shard_id`'s writer on slab `id`, which its cursor names: the slab must be bound at
     /// the root and not already leased, and the file must hold at least the cursor's durable
     /// offset. An incomplete tail past the verified prefix is truncated.
-    fn recover_cursor(&self, shard_id: u64, id: u64) -> Result<OwnedWriter, BlockStoreError> {
+    fn recover_cursor(
+        &self, shard_id: u64, id: u64, index_durable_offset: u64,
+    ) -> Result<OwnedWriter, BlockStoreError> {
         let inner = self.catalog();
         if !matches!(inner.namespace.current.get(&id), Some(durable_namespace::Binding::Root { .. })) {
             return Err(invalid_cursor().into());
@@ -1232,7 +1324,7 @@ impl BlockStore {
         }
         let lease = inner.slabs.writer_lease(id).ok_or_else(invalid_cursor)?;
         drop(inner);
-        let writer = OwnedWriter::recover_registered(&self.read_view.root, shard_id, lease)?;
+        let writer = OwnedWriter::recover_registered(&self.read_view.root, shard_id, lease, index_durable_offset)?;
         let mut inner = self.catalog();
         let mut slab = inner.slabs.get_mut(&id).ok_or_else(invalid_cursor)?;
         slab.physical_bytes = writer.offset();
@@ -1348,6 +1440,12 @@ impl BlockStore {
 
 impl BlockStore {
     #[cfg(test)]
+    pub(crate) fn durable_owned_cursor_for_test(&self, shard_id: u64) -> u64 {
+        let path = cursor_path(&self.read_view.root, shard_id);
+        durable_cursor_offset(&crate::served_storage::read(path).unwrap()).unwrap()
+    }
+
+    #[cfg(test)]
     pub(crate) fn owned_slab_position_for_test(&self, shard_id: u64) -> Option<(u64, u64)> {
         let writer = self.owned_directory.existing(shard_id).ok()??;
         let writer = self.owned_directory.lock_writer(&writer);
@@ -1376,6 +1474,7 @@ impl BlockStore {
         #[cfg(test)]
         crate::snapshot_probe::note_io_under_guard();
         writer.sync(&self.read_view.root)?;
+        writer.checkpoint_index_cut(&self.read_view.root)?;
         self.confirm_owned_cursor_if_pending(writer)?;
         let (id, lease) = {
             let mut inner = self.catalog();
@@ -2921,6 +3020,79 @@ mod tests {
     }
 
     #[test]
+    fn index_bound_cursor_checkpoint_cleans_only_the_covered_slab() {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        append_deferred(&store, 7, b"captured block");
+        let first = store.sync_shard_for_index_cut(7).unwrap().unwrap();
+        let entry = store.owned_directory.existing(7).unwrap().unwrap();
+        FAIL_INDEX_CUT_DIRECTORY_SYNC.with(|fail| fail.set(true));
+        assert!(store.checkpoint_index_slab_cut(7).is_err());
+        {
+            let writer = entry.lock().unwrap();
+            let slab = writer.current.as_ref().unwrap();
+            assert!(slab.published < first.offset);
+            assert!(slab.dirty, "the cursor update was not durable");
+        }
+        store.checkpoint_index_slab_cut(7).unwrap();
+        {
+            let mut writer = entry.lock().unwrap();
+            let slab = writer.current.as_ref().unwrap();
+            assert_eq!(slab.published, first.offset);
+            assert_eq!(slab.offset, first.offset);
+            assert!(!slab.dirty);
+            assert!(matches!(writer.stage_index_cut(root.path()).unwrap(), StagedIndexCut::Clean));
+        }
+        assert!(store.sync_shard_for_index_cut(7).unwrap().is_none());
+
+        append_deferred(&store, 7, b"next covered block");
+        let next = store.sync_shard_for_index_cut(7).unwrap().unwrap();
+        append_deferred(&store, 7, b"append beyond the captured cut");
+        store.checkpoint_index_slab_cut(7).unwrap();
+        {
+            let writer = entry.lock().unwrap();
+            let slab = writer.current.as_ref().unwrap();
+            assert_eq!(slab.published, next.offset);
+            assert!(slab.offset > slab.published);
+            assert!(slab.dirty);
+        }
+        let remaining = store.sync_shard_for_index_cut(7).unwrap().unwrap();
+        assert!(remaining.offset > next.offset);
+    }
+
+    #[test]
+    fn index_bound_cut_reuses_synced_offset_until_the_next_append() {
+        let root = tempfile::tempdir().unwrap();
+        let store = BlockStore::new(root.path());
+        append_deferred(&store, 7, b"first block");
+        let first = store.sync_shard_for_index_cut(7).unwrap().unwrap();
+        let entry = store.owned_directory.existing(7).unwrap().unwrap();
+        {
+            let mut writer = entry.lock().unwrap();
+            let StagedIndexCut::Durable(cached) = writer.stage_index_cut(root.path()).unwrap()
+            else {
+                panic!("unchanged slab should reuse the durable cut");
+            };
+            assert_eq!(cached.slab_id, first.slab_id);
+            assert_eq!(cached.offset, first.offset);
+        }
+        let repeated = store.sync_shard_for_index_cut(7).unwrap().unwrap();
+        assert_eq!(repeated.offset, first.offset);
+
+        append_deferred(&store, 7, b"second block");
+        {
+            let mut writer = entry.lock().unwrap();
+            assert!(matches!(
+                writer.stage_index_cut(root.path()).unwrap(),
+                StagedIndexCut::Sync(_)
+            ));
+        }
+        let second = store.sync_shard_for_index_cut(7).unwrap().unwrap();
+        assert_eq!(second.slab_id, first.slab_id);
+        assert!(second.offset > first.offset);
+    }
+
+    #[test]
     fn overlapping_cursor_keeps_the_published_cut_until_finish() {
         let root = tempfile::tempdir().unwrap();
         let store = BlockStore::new(root.path());
@@ -3290,7 +3462,7 @@ mod tests {
                 let meta = store.shard_slab_catalog(7);
                 drop(store);
                 if !keep_manifest {
-                    fs::remove_file(slab_manifest_path(root)).unwrap();
+                    slab_index::legacy(root);
                 }
                 let path = slab_path_of(root, Some(7), id);
                 let mut header = fs::read(&path).unwrap();
@@ -3550,9 +3722,7 @@ mod tests {
             .unwrap();
         let meta = store.shard_slab_catalog(42);
         drop(store);
-        if slab_manifest_path(root).exists() {
-            fs::remove_file(slab_manifest_path(root)).unwrap();
-        }
+        assert!(!slab_manifest_path(root).exists());
         let path = slab_path_of(root, Some(42), 17);
         header[0] ^= 1;
         fs::write(&path, header).unwrap();
@@ -3664,7 +3834,7 @@ mod tests {
         assert!(reservation_path(root, old).exists());
         let meta = store.shard_slab_catalog(7);
         drop(store);
-        fs::remove_file(slab_manifest_path(root)).unwrap();
+        slab_index::legacy(root);
 
         // The quarantined slab's row is shard 7's: the open does not rebuild it, and shard 7's
         // load brings it back with its owner from the shard's meta.
@@ -3680,6 +3850,79 @@ mod tests {
         assert!(purge.purged_block_slab_ids.contains(&old));
         assert!(!reservation_path(root, old).exists());
         assert!(reservation_path(root, current).exists());
+    }
+
+    #[test]
+    fn index_cut_is_checkpointed_in_the_independent_cursor() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let store = BlockStore::new(root);
+        let address = append_deferred(&store, 7, b"index-bound block");
+        let writer = store.owned_directory.existing(7).unwrap().unwrap();
+        let staged = store.owned_directory.lock_writer(&writer).stage_sync(root).unwrap().unwrap();
+        staged.file.sync_data().unwrap();
+        let cut = staged.offset;
+        drop(staged);
+        drop(writer);
+        let metas = store.shard_metas_for_test();
+        let (_, rows) = metas.iter().find(|(owner, _)| *owner == 7).unwrap();
+        let cuts = BTreeMap::from([(address.block_slab_id(), cut)]);
+        let cursor = cursor_path(root, 7);
+        assert!(durable_cursor_offset(&fs::read(&cursor).unwrap()).unwrap() < cut);
+        drop(store);
+
+        let store = BlockStore::new(root);
+        store.adopt_shard_slabs_with_index_cuts(7, rows, &cuts).unwrap();
+        store.checkpoint_index_slab_cut(7).unwrap();
+        assert_eq!(durable_cursor_offset(&fs::read(&cursor).unwrap()).unwrap(), cut);
+    }
+
+    #[test]
+    fn recovered_index_cut_refuses_a_missing_or_older_cursor() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let store = BlockStore::new(root);
+        let first = append_deferred(&store, 7, b"committed block");
+        store.sync_durable().unwrap();
+        let metas = store.shard_metas_for_test();
+        let (_, rows) = metas.iter().find(|(owner, _)| *owner == 7).unwrap();
+        let cursor = cursor_path(root, 7);
+        drop(store);
+
+        let store = BlockStore::new(root);
+        let newer = BTreeMap::from([(first.block_slab_id() + 1, 4096)]);
+        assert!(store.adopt_shard_slabs_with_index_cuts(7, rows, &newer).is_err());
+        drop(store);
+
+        fs::remove_file(&cursor).unwrap();
+        let store = BlockStore::new(root);
+        let cuts = BTreeMap::from([(first.block_slab_id(), 4096)]);
+        assert!(store.adopt_shard_slabs_with_index_cuts(7, rows, &cuts).is_err());
+        assert!(!cursor.exists());
+    }
+
+    #[test]
+    fn owner_reopen_preserves_a_short_tail_below_the_index_cut() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let store = BlockStore::new(root);
+        let first = store.append_block_of_object_for_shard(0, b"committed", None, None, 0).unwrap();
+        store.sync_durable().unwrap();
+        let metas = store.shard_metas_for_test();
+        let path = slab_path_of(root, Some(0), first.block_slab_id());
+        drop(store);
+
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"TB\x00").unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let before = fs::read(&path).unwrap();
+        let cuts = BTreeMap::from([(first.block_slab_id(), before.len() as u64)]);
+        let store = BlockStore::new(root);
+        let (_, rows) = metas.iter().find(|(owner, _)| *owner == 0).unwrap();
+        let result = store.adopt_shard_slabs_with_index_cuts(0, rows, &cuts);
+        assert!(result.is_err(), "a short tail below a durable index cut is not repairable");
+        assert_eq!(fs::read(&path).unwrap(), before);
     }
 
     #[test]

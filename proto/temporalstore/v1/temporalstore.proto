@@ -24,6 +24,8 @@ service TemporalStoreService {
   rpc BatchHashMultiGetChecked(CheckedHashBatchGetRequest) returns (BatchExecuteResponse);
   rpc BatchHashMultiSet(SharedHashBatchSetRequest) returns (BatchExecuteResponse);
   rpc BatchHashTimestampSet(HashBatchTimestampRequest) returns (BatchExecuteResponse);
+  // Conditional writes for clients that need totals and row errors, not individual success replies.
+  rpc BatchHashTimestampSetCompact(HashBatchTimestampRequest) returns (BatchConditionalOutcome);
   rpc BatchDelete(CompactDeleteBatchRequest) returns (BatchExecuteResponse);
   rpc OpenTable(OpenTableRequest) returns (OpenTableResponse);
   rpc SyncTopology(SyncTopologyRequest) returns (SyncTopologyResponse);

@@ -5,6 +5,16 @@
 use super::*;
 use crate::index_log::{CatalogIndexGc, CatalogPrefixStep, IndexPrefixCut, PreparedCatalogPrefix};
 
+fn record_slab_cut(
+    offsets: &mut std::collections::BTreeMap<u64, u64>,
+    cut: Option<crate::index_log::DurableSlabCut>,
+) {
+    if let Some(cut) = cut {
+        let offset = offsets.entry(cut.slab_id).or_default();
+        *offset = (*offset).max(cut.offset);
+    }
+}
+
 /// PROCESS-WIDE, as the drain plant is: an install may run on a thread other than the test's.
 #[cfg(test)]
 static INSTALL_KEEPS_SENDER_LOG_IDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -772,14 +782,16 @@ impl TemporalEngine {
         warm_cache: bool,
     ) -> Result<(Option<ShardState>, u64, Option<crate::index_log::MetaItem>,
                  Option<super::dump_wal_dependencies::VerifiedDumpWal>), Status> {
-        self.load_durable_index_with_prepared_catalog(shard_id, warm_cache, |_| Ok(()))
+        self.load_durable_index_with_prepared_catalog(shard_id, warm_cache, |_, _| Ok(()))
     }
 
     pub(super) fn load_durable_index_with_prepared_catalog(
         &self,
         shard_id: ShardId,
         warm_cache: bool,
-        prepare_catalog: impl FnOnce(Option<&crate::index_log::MetaItem>) -> Result<(), Status>,
+        prepare_catalog: impl FnOnce(
+            Option<&crate::index_log::MetaItem>, &std::collections::BTreeMap<u64, u64>,
+        ) -> Result<(), Status>,
     ) -> Result<(Option<ShardState>, u64, Option<crate::index_log::MetaItem>,
                  Option<super::dump_wal_dependencies::VerifiedDumpWal>), Status> {
         let base = self.read_index_base_with(shard_id, crate::engine::decode_index_bytes_inner)?;
@@ -790,9 +802,18 @@ impl TemporalEngine {
         let watermark = base.as_ref().and_then(|(state, _)| state.applied_wal_sequence).unwrap_or(0);
         let selected = base.map(|(state, present)| (state, present, false));
         let wal_proof = None;
+        let mut durable_offsets = std::collections::BTreeMap::<u64, u64>::new();
         let Some((mut state, present, from_manifest)) = selected else {
             let catalog = self.index_log_store.recover_delta_records(shard_id, |_| {}).ok().flatten();
-            prepare_catalog(catalog.as_ref())?;
+            if self.requires_bound_dump_recovery(shard_id) {
+                self.index_log_store.for_each_bucket_dump_record(shard_id, |record| {
+                    record_slab_cut(&mut durable_offsets, record.durable_slab_cut);
+                }).map_err(|error| Status::error(
+                    "index_log_bucket_dump_corruption",
+                    format!("cannot verify slab cuts for shard {shard_id}: {error}"),
+                ))?;
+            }
+            prepare_catalog(catalog.as_ref(), &durable_offsets)?;
             return Ok((None, watermark, catalog, None));
         };
         if present {
@@ -804,7 +825,13 @@ impl TemporalEngine {
         // cumulatively. A relocation applies only where the old address is still current, so it is
         // safe after them. What each bucket was folded through is kept for the replay, which passes
         // over a record those keys already reflect.
-        let bucket_dumped = self.fold_bucket_dump_records(shard_id, &mut state)?;
+        let bucket_dumped = self.fold_bucket_dump_records(shard_id, &mut state, &mut durable_offsets)?;
+        if !durable_offsets.is_empty() && !self.requires_bound_dump_recovery(shard_id) {
+            return Err(Status::error(
+                "index_dump_format",
+                format!("shard {shard_id} has index-bound slab records without their routing stamp"),
+            ));
+        }
         // Replay starts at the recorded dumped WAL sequence when it is above the base: every write
         // at or below it is in the base or in a bucket record folded above.
         let recorded = self
@@ -816,7 +843,7 @@ impl TemporalEngine {
         let watermark = watermark.max(recorded);
         stash_bucket_dumped_at_load(shard_id, bucket_dumped);
         let catalog = self.fold_relocations_and_catalog(shard_id, &mut state);
-        prepare_catalog(catalog.as_ref())?;
+        prepare_catalog(catalog.as_ref(), &durable_offsets)?;
         let mut loaded = if from_manifest {
             clear_durable_image_dirty_flags(&mut state);
             rebuild_unserialized_model_maps_from_bucket_index(&mut state);
@@ -854,6 +881,7 @@ impl TemporalEngine {
         &self,
         shard_id: ShardId,
         shard: &mut ShardState,
+        durable_offsets: &mut std::collections::BTreeMap<u64, u64>,
     ) -> Result<FoldedBucketDumps, Status> {
         let base_anchor = shard.applied_wal_sequence.unwrap_or(0);
         let mut dumped = FoldedBucketDumps::default();
@@ -867,6 +895,7 @@ impl TemporalEngine {
         // oldest first, which is the order the log hands them over in.
         let mut last_sequence: Option<u64> = None;
         let read = self.index_log_store.for_each_bucket_dump_record(shard_id, |record| {
+            record_slab_cut(durable_offsets, record.durable_slab_cut);
             debug_assert!(
                 last_sequence.map_or(true, |last| record.sequence > last),
                 "bucket dump records must fold oldest first: {} after {:?}",
@@ -1302,6 +1331,7 @@ impl TemporalEngine {
                 slabs,
                 dumped_wal_sequence: 0,
                 dumped_index_sequence: 0,
+                physical_namespace: Vec::new(),
             };
             let result = if let Some(cut) = reclaim_cut {
                 self.index_log_store.append_catalog_for_gc(
@@ -1496,6 +1526,11 @@ impl TemporalEngine {
         max_entries: usize,
         frames_read: &mut usize,
     ) -> Result<CatalogPrefixStep, crate::index_log::IndexLogError> {
+        // The candidate predates this checkpoint. Any cut it can remove is
+        // already durable in the independent cursor when removal is attempted.
+        if self.requires_bound_dump_recovery(shard_id) {
+            self.block_store.checkpoint_index_slab_cut(shard_id).map_err(std::io::Error::other)?;
+        }
         // Periodic roots need per-record survivor classification, including a
         // partially retained first sealed piece. Do not scan it once in the
         // all-or-nothing prefix walker and again in the survivor continuation.
@@ -1692,6 +1727,9 @@ impl TemporalEngine {
             &bounded,
             None | Some(Ok(CatalogPrefixStep::NeedsRelocationProof))
         ) || (prefix_progress.is_none() && matches!(&bounded, Some(Ok(CatalogPrefixStep::Ineligible))));
+        if legacy_sweep && self.requires_bound_dump_recovery(shard_id) {
+            self.block_store.checkpoint_index_slab_cut(shard_id).ok()?;
+        }
         let index_gc = match bounded {
             Some(Ok(CatalogPrefixStep::Ineligible)) if prefix_progress.is_some() => prefix_progress,
             Some(Ok(CatalogPrefixStep::Removed(report))) => Some(report),

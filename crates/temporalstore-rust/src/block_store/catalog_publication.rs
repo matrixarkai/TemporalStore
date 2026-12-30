@@ -92,14 +92,13 @@ impl<'a> CatalogGuard<'a> {
         // Capture only after acquiring the publisher. A delayed request cannot
         // publish a snapshot prepared before a newer publisher completed.
         let generation = self.manifest_requested;
-        let root = self.root.clone();
         let snapshot = self.slabs.snapshot();
         let namespace = self.namespace.clone();
         drop(self.guard.take());
         #[cfg(test)]
         publication_hook("captured");
         let mut stats = BlockStoreStats::default();
-        let result = slab_manifest::persist_slab_manifest_with_identity(&root, &snapshot, &namespace, &mut stats);
+        let result = self.store.physical_index.publish(&snapshot, &namespace, &mut stats);
         // Every change to a shard's owned slabs reaches that shard's index-log meta, with no
         // block store lock held.
         let recorded = if result.is_ok() {
