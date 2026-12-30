@@ -77,9 +77,30 @@ fn string_fixture() -> (tempfile::TempDir, TemporalEngine) {
 
 #[test]
 fn selected_clean_prefix_and_real_dirty_suffix_of_one_set_keep_distinct_page_flags() {
+    check_replayed_set_suffix(false);
+}
+
+#[test]
+fn matrixobject_keeps_a_clean_set_prefix_and_dirty_suffix_across_remount() {
+    check_replayed_set_suffix(true);
+}
+
+fn check_replayed_set_suffix(served: bool) {
+    use crate::served_roots::{serve_shared_roots, stop_shared_roots, SharedRoots};
+    struct Mount(SharedRoots);
+    impl Drop for Mount {
+        fn drop(&mut self) { stop_shared_roots(&self.0); }
+    }
+    let backend = served.then(crate::served_storage::tests::matrixobject);
+    let mount = |indexes: &std::path::Path, blocks: &std::path::Path| served.then(|| {
+        let roots = SharedRoots::under(indexes, blocks);
+        serve_shared_roots(&roots, backend.as_ref().unwrap().clone(), "set-suffix/").unwrap();
+        Mount(roots)
+    });
     let dir = tempfile::tempdir().unwrap();
     let blocks = dir.path().join("blocks");
     let indexes = dir.path().join("indexes");
+    let first = mount(&indexes, &blocks);
     let engine = TemporalEngine::with_local_dirs(16 * 1024 * 1024,
         dir.path().join("cache-a"), &blocks, &indexes);
     engine.load_shard(1);
@@ -111,7 +132,13 @@ fn selected_clean_prefix_and_real_dirty_suffix_of_one_set_keep_distinct_page_fla
         .map(|outcome| outcome.resolved_address().unwrap()).collect::<Vec<_>>();
     assert_eq!(addresses.len(), 1);
     assert_ne!(prefix_address, addresses[0]);
+    if served { engine.wal_store.flush(1).unwrap(); }
     drop(engine);
+    drop(first);
+    let fresh = tempfile::tempdir().unwrap();
+    let blocks = if served { fresh.path().join("blocks") } else { blocks };
+    let indexes = if served { fresh.path().join("indexes") } else { indexes };
+    let _second = mount(&indexes, &blocks);
     let reopened = TemporalEngine::with_local_dirs(16 * 1024 * 1024,
         dir.path().join("cache-b"), &blocks, &indexes);
     reopened.load_shard(1);
@@ -120,6 +147,7 @@ fn selected_clean_prefix_and_real_dirty_suffix_of_one_set_keep_distinct_page_fla
         assert_eq!(state.applied_wal_sequence, Some(2));
         assert_eq!(state.dirty_objects.iter().collect::<Vec<_>>(), ["same-owner"]);
         let refs = state.bucket_index.block_refs_for("set", "same-owner", None).unwrap();
+        assert_eq!(refs.len(), 2);
         let mut clean = 0;
         let mut dirty = 0;
         for at in refs {
