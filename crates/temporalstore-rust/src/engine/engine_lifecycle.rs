@@ -3836,7 +3836,7 @@ impl TemporalEngine {
         let mut replayed_through = watermark;
         let mut wal_resident_updates = HashMap::<u64, crate::engine::state::WalResidentBlock>::new();
         let mut replayed_any = false;
-        let mut materialized_commands = false;
+        let mut materialized_replay_blocks = false;
 
         // The log is read in BOUNDED WINDOWS rather than all at once. An unbounded scan decoded
         // every un-replayed record -- each carrying its staged block -- into one vector before
@@ -4048,10 +4048,35 @@ impl TemporalEngine {
                                 .with(|skipped| skipped.set(skipped.get() + 1));
                             continue;
                         }
-                        let selected = item.resolved_address()
-                            .and_then(|address| bindings.get(&(item.object_id, super::live_block_key(&address))))
-                            .map(|index| std::slice::from_ref(&record.staged_blocks[*index]))
+                        let address = item.resolved_address();
+                        let bound_block = address.as_ref()
+                            .and_then(|address| bindings.get(&(item.object_id, super::live_block_key(address))))
+                            .map(|index| &record.staged_blocks[*index]);
+                        let selected = bound_block.map(std::slice::from_ref)
                             .unwrap_or(&record.staged_blocks);
+                        let remapped = match (address, bound_block) {
+                            (Some(address), Some(block))
+                                if item.kind == "string"
+                                    && !crate::wal_record::is_wal_resident(address.block_slab_id())
+                                    && !self.block_store.read(&address)
+                                        .is_ok_and(|bytes| bytes.as_slice() == block.bytes.as_slice()) =>
+                            {
+                                // A later replayed command can reuse a missing physical address.
+                                // Install the carried value at an address owned by this replay.
+                                let replacement = self.block_store.append_block_of_object_for_shard(
+                                    shard_id, &block.bytes, Some(item.object_id), Some(item.routing_bucket), 0,
+                                ).map_err(|err| Status::error(
+                                    "wal_replay_materialization_failed",
+                                    format!("could not restore carried string at sequence {}: {err}", record.sequence),
+                                ))?;
+                                materialized_replay_blocks = true;
+                                let mut remapped = item.clone();
+                                remapped.address = Some(replacement);
+                                Some(remapped)
+                            }
+                            _ => None,
+                        };
+                        let item = remapped.as_ref().unwrap_or(item);
                         if !self.apply_outcome_item(shard_id, item, selected) {
                             // Say which precondition was unmet. `apply_outcome_item` answers with a
                             // bool from eighteen different places, so the caller was reporting that
@@ -4186,7 +4211,7 @@ impl TemporalEngine {
                         format!("WAL replay command at sequence {} failed", record.sequence),
                     ));
                 }
-                materialized_commands = true;
+                materialized_replay_blocks = true;
                 self.shards.with_state_mut(shard_id, |state| {
                     let shard = state.ok_or_else(|| Status::error(
                         "shard_not_loaded", "replaying shard disappeared before debt publication"))?;
@@ -4250,8 +4275,8 @@ impl TemporalEngine {
                 hook(self, shard_id);
             }
             // Physical appends can defer their data barrier. Complete it before
-            // publishing an image whose frontier skips these command-only records.
-            if materialized_commands {
+            // publishing an image whose frontier skips the records they came from.
+            if materialized_replay_blocks {
                 self.block_store.sync_durable().map_err(|err| Status::error(
                     "wal_replay_materialization_failed",
                     format!("could not commit materialized replay blocks: {err}"),
