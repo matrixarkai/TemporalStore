@@ -465,6 +465,27 @@ impl FiledStringRows {
     }
 
     /// Resolve a point lookup using the route valid for this installed key.
+    /// Share complete owner rows when no exceptional filing needs to be copied.
+    pub(super) fn capture_regular_owners(
+        &self,
+        selected: &std::collections::BTreeSet<u32>,
+    ) -> Option<Self> {
+        if !self.exceptions.is_empty() {
+            return None;
+        }
+        let mut captured = Self::default();
+        for bucket in selected {
+            if let Some(owner) = self.owners.get(bucket) {
+                captured.len += match owner {
+                    FiledStringOwner::One(..) => 1,
+                    FiledStringOwner::Many(rows) => rows.len(),
+                };
+                captured.owners.insert(*bucket, owner.clone());
+            }
+        }
+        Some(captured)
+    }
+
     pub(super) fn filed_owner(&self, key: &str, routed: u32) -> u32 {
         self.exceptions.get(key).copied().unwrap_or(routed)
     }

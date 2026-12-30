@@ -98,7 +98,9 @@ impl SelectedWalRows {
         // This fragment already owns its captured rows. Discard excluded rows
         // without copying the surviving slots into a second table.
         index.objects.retain(|_, table| {
-            table.retain(|key, _| keys.contains(key));
+            if table.iter().any(|(key, _)| !keys.contains(key)) {
+                table.retain(|key, _| keys.contains(key));
+            }
             !table.is_empty()
         });
         index.object_block_lookup = index.object_block_lookup.capture_for_keys(&keys);
@@ -221,7 +223,12 @@ impl SelectedWalRows {
         rows.source_owner_range = source.source_owner_range;
         rows.bucket_index.bucket_map = super::super::state::BucketMap::captured_nodes(nodes);
         rows.bucket_index.objects = source.bucket_index.objects.iter().filter_map(|(kind, table)| {
-            let captured = table.capture_for_keys(keys.iter().map(|key| key.as_ref()));
+            let complete = (*kind == super::super::storage_bucket_internals::StoredModelKind::String)
+                .then(|| table.try_capture_complete_string_owners(selected, keys.len()))
+                .flatten();
+            let captured = complete.unwrap_or_else(|| {
+                table.capture_for_keys(keys.iter().map(|key| key.as_ref()))
+            });
             (!captured.is_empty()).then_some((*kind, captured))
         }).collect();
         rows.bucket_index.object_block_lookup = source.bucket_index.object_block_lookup.capture_for_keys(&keys);
