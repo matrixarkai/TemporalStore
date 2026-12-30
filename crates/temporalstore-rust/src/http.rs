@@ -15,6 +15,9 @@ mod chunked;
 #[cfg(test)]
 #[path = "http_pooled_deadline_tests.rs"]
 mod pooled_deadline_tests;
+#[cfg(test)]
+#[path = "http_replay_tests.rs"]
+mod replay_tests;
 
 /// Idle read timeout for a kept-alive server connection. A persistent client
 /// connection parks here between requests; if nothing arrives for this long the
@@ -812,22 +815,9 @@ fn request_raw_with_options(
     extra_headers: &str,
     options: HttpRequestOptions,
 ) -> Result<Vec<u8>, HttpError> {
-    let mut last_error = None;
-    let mut retry_sleep_ms = 2;
-    for attempt in 0..=options.max_retries {
-        match request_raw_once(addr, method, path, body, extra_headers, options) {
-            Ok(response) => return Ok(response),
-            Err(err) => {
-                let retryable = is_retryable_request_error(&err);
-                last_error = Some(err);
-                if attempt < options.max_retries && retryable {
-                    thread::sleep(Duration::from_millis(retry_sleep_ms));
-                    retry_sleep_ms = (retry_sleep_ms * 2).min(50);
-                }
-            }
-        }
-    }
-    Err(last_error.unwrap_or_else(|| HttpError::BadResponse("request failed".to_string())))
+    with_request_retries(method, options, || {
+        request_raw_once(addr, method, path, body, extra_headers, options)
+    })
 }
 
 fn request_streaming_json_with_options<Res: DeserializeOwned>(
@@ -838,27 +828,61 @@ fn request_streaming_json_with_options<Res: DeserializeOwned>(
     extra_headers: &str,
     options: HttpRequestOptions,
 ) -> Result<Res, HttpError> {
-    let mut last_error = None;
-    let mut retry_sleep_ms = 2;
-    for attempt in 0..=options.max_retries {
-        match request_streaming_json_once(addr, method, path, body, extra_headers, options) {
-            Ok(response) => return Ok(response),
-            Err(err) => {
-                let retryable = is_retryable_request_error(&err);
-                last_error = Some(err);
-                if attempt < options.max_retries && retryable {
-                    thread::sleep(Duration::from_millis(retry_sleep_ms));
-                    retry_sleep_ms = (retry_sleep_ms * 2).min(50);
-                }
+    with_request_retries(method, options, || {
+        request_streaming_json_once(addr, method, path, body, extra_headers, options)
+    })
+}
+
+fn safe_to_repeat(method: &str) -> bool {
+    matches!(method, "GET" | "HEAD")
+}
+
+fn with_request_retries<T>(
+    method: &str,
+    options: HttpRequestOptions,
+    mut request: impl FnMut() -> Result<T, HttpError>,
+) -> Result<T, HttpError> {
+    let mut delay_ms = 2;
+    let mut remaining = options.max_retries;
+    loop {
+        match request() {
+            Err(err)
+                if remaining > 0
+                    && is_retryable_request_error(&err)
+                    && (safe_to_repeat(method) || err.request_never_reached_the_server()) =>
+            {
+                remaining -= 1;
+                thread::sleep(Duration::from_millis(delay_ms));
+                delay_ms = (delay_ms * 2).min(50);
+            }
+            result => return result,
+        }
+    }
+}
+
+// Detect a closed idle socket before sending a write. After an exchange starts,
+// even EOF or a reset can mean the server applied the command and lost its reply.
+fn pooled_for_request(
+    addr: &str,
+    method: &str,
+    options: HttpRequestOptions,
+) -> Result<Option<TcpStream>, HttpError> {
+    let socket = pool_take(addr, options)?;
+    if let Some(stream) = &socket {
+        if !safe_to_repeat(method) {
+            stream.set_nonblocking(true)?;
+            let probe = stream.peek(&mut [0u8; 1]);
+            stream.set_nonblocking(false)?;
+            // The previous response was fully consumed. Pending data, EOF or
+            // an error means this connection cannot safely carry a new request.
+            if !matches!(probe, Err(ref e) if e.kind() == ErrorKind::WouldBlock) {
+                return Ok(None);
             }
         }
     }
-    Err(last_error.unwrap_or_else(|| HttpError::BadResponse("request failed".to_string())))
+    Ok(socket)
 }
 
-/// Whether the exchange failed because the peer stopped answering, rather than because the
-/// connection was already dead. The distinction decides whether the request may be sent
-/// again: a dead socket carried nothing, a timeout may have carried everything.
 fn timed_out(err: &HttpError) -> bool {
     matches!(
         err,
@@ -1142,27 +1166,14 @@ fn request_raw_once(
     extra_headers: &str,
     options: HttpRequestOptions,
 ) -> Result<Vec<u8>, HttpError> {
-    // Fast path: reuse a pooled keep-alive socket. A pooled socket may have been
-    // reaped by the server's idle timeout, so on any failure we discard it and
-    // fall back to a fresh connection (transparent to the caller).
-    if let Some(mut stream) = pool_take(addr, options)? {
+    if let Some(mut stream) = pooled_for_request(addr, method, options)? {
         match exchange_once(&mut stream, addr, method, path, body, extra_headers, options) {
             Ok(response) => {
                 pool_put(addr, stream, options);
                 return Ok(response);
             }
-            // A pooled socket the server reaped fails immediately -- a reset, a broken pipe,
-            // or an EOF that parses as a missing response header. Nothing was served on it,
-            // so reconnecting and sending again is transparent, and that is what this
-            // fallback is for.
-            //
-            // A timeout is not that. It means the peer accepted the request and did not
-            // answer in time, so the request may well have been processed. Silently sending
-            // it again on a fresh socket would apply a write twice, which is exactly the
-            // thing the routing layer above refuses to do -- and doing it here would undo
-            // that decision from underneath.
-            Err(err) if timed_out(&err) => return Err(err),
-            Err(_) => { /* stale/broken pooled connection: drop it, reconnect */ }
+            Err(err) if !safe_to_repeat(method) || timed_out(&err) => return Err(err),
+            Err(_) => {}
         }
     }
     let mut stream = connect_fresh(addr, options)?;
@@ -1179,7 +1190,7 @@ fn request_streaming_json_once<Res: DeserializeOwned>(
     extra_headers: &str,
     options: HttpRequestOptions,
 ) -> Result<Res, HttpError> {
-    if let Some(mut stream) = pool_take(addr, options)? {
+    if let Some(mut stream) = pooled_for_request(addr, method, options)? {
         match exchange_streaming_json_once(
             &mut stream,
             addr,
@@ -1193,7 +1204,11 @@ fn request_streaming_json_once<Res: DeserializeOwned>(
                 pool_put(addr, stream, options);
                 return Ok(response);
             }
-            Err(err) if timed_out(&err) || matches!(err, HttpError::Json(_)) => return Err(err),
+            Err(err)
+                if !safe_to_repeat(method) || timed_out(&err) || matches!(err, HttpError::Json(_)) =>
+            {
+                return Err(err);
+            }
             Err(_) => {}
         }
     }
