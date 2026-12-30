@@ -4500,6 +4500,8 @@ struct RaftClusterInner {
     /// The same missing entry is what `overlap_leader_barrier` below waits on. One test turns
     /// this on, of the cluster it built, to hold the property for when the entry exists.
     leader_ready_barrier: bool,
+    read_contact_window: Option<std::time::Duration>,
+    read_contacts: std::collections::BTreeMap<RaftNodeId, (u64, std::time::Instant)>,
     /// Whether a leader takes its durability barrier alongside replication rather than after.
     ///
     /// FALSE, and only a test that runs the path sets it. It relies on the commit index being
@@ -4606,6 +4608,8 @@ impl RaftCluster {
                 follower_pipeline: true,
                 pipeline_concurrent_propose: true,
                 leader_ready_barrier: false,
+                read_contact_window: None,
+                read_contacts: Default::default(),
                 overlap_leader_barrier: false,
                 snapshot_state_image: true,
                 propose_serialize: Arc::new(Mutex::new(())),
@@ -4868,6 +4872,8 @@ impl RaftCluster {
                 follower_pipeline: true,
                 pipeline_concurrent_propose: true,
                 leader_ready_barrier: false,
+                read_contact_window: None,
+                read_contacts: Default::default(),
                 overlap_leader_barrier: false,
                 snapshot_state_image: true,
                 propose_serialize: Arc::new(Mutex::new(())),

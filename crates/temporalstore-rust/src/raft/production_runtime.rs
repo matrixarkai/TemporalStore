@@ -702,6 +702,10 @@ impl ProductionRaftRuntime {
         let local_node_id = self.options.local_node_id;
         let heartbeat_interval = Duration::from_millis(self.options.heartbeat_interval_ms);
         let election_tick = Duration::from_millis(self.options.election_tick_ms);
+        // Leave two ticks of margin before the earliest follower campaign.
+        // Check-quorum's failure window can outlive that election.
+        cluster.inner.write().expect("raft cluster lock poisoned").read_contact_window =
+            Some(election_tick.saturating_mul((RAFT_ELECTION_TIMEOUT_BASE_TICKS - 2) as u32));
         let max_catchup_entries_per_heartbeat = self.options.max_catchup_entries_per_heartbeat;
         let peers = self.peers.clone();
         let scoped_rpc_shard = self.scoped_rpc_shard;

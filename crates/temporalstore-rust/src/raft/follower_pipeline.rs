@@ -479,6 +479,7 @@ where
     // Credit only the commit carried by this RPC. The response handler fences
     // stale terms and caps credit at the index the peer actually matched.
     let sent_commit = (request.term, request.leader_commit);
+    let sent_at = Instant::now();
     match transport.append_entries(request) {
         Ok(response) => {
             health
@@ -489,6 +490,11 @@ where
             let peer_term = response.term;
             let _ = cluster.record_append_response_with_commit(peer, &response, Some(sent_commit));
             let _ = cluster.set_alive(peer, true);
+            if success && peer_term == sent_commit.0 {
+                // A delayed reply cannot extend the period beyond the request's send time.
+                let mut inner = cluster.inner.write().expect("raft cluster lock poisoned");
+                inner.read_contacts.insert(peer, (peer_term, sent_at));
+            }
             if success {
                 *consecutive_rejections = 0;
                 cluster.advance_quorum_commit();
