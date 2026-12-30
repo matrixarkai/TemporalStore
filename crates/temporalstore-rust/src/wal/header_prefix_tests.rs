@@ -116,3 +116,41 @@ fn point_reader_bounds_the_open_descriptor_probe() {
     check_probe(true, false, true);
     check_probe(true, true, true);
 }
+
+#[test]
+fn served_point_record_reads_stop_before_the_unrelated_suffix() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("records");
+    let observed = Arc::new(Observed {
+        store: crate::served_storage::tests::matrixobject(),
+        armed: AtomicBool::new(false),
+        requests: Mutex::new(Vec::new()),
+        short: true,
+    });
+    crate::served_storage::serve_root_from_object_store(&root, observed.clone(), "records/").unwrap();
+    let _served = Served(root.clone());
+    crate::served_storage::create_dir_all(&root).unwrap();
+    let path = root.join("point.log");
+    let mut writer = crate::served_storage::open_append(&path).unwrap();
+    let first = crate::log_framing::encode_frame(&[17; 143]);
+    let second = crate::log_framing::encode_frame(&[33; 413]);
+    let mut data = vec![0u8; 73];
+    data.extend_from_slice(&first);
+    data.extend_from_slice(&second);
+    data.resize(2 << 20, 0x5a);
+    writer.write_all(&data).unwrap();
+    writer.sync_all().unwrap();
+    drop(writer);
+    let mut file = crate::served_storage::open_read(&path).unwrap();
+    observed.armed.store(true, Ordering::SeqCst);
+    for (offset, expected) in [(73, &first), (73 + first.len() as u64, &second)] {
+        observed.requests.lock().unwrap().clear();
+        let record = read_point_record(&mut file, offset).unwrap().unwrap();
+        assert_eq!(&record.bytes, expected);
+        assert_eq!(record.physical_bytes, expected.len() as u64);
+        let requests = observed.requests.lock().unwrap();
+        assert_eq!(requests[0], (offset, 256));
+        let end = offset + (expected.len() as u64).div_ceil(256) * 256;
+        assert!(requests.iter().all(|&(at, len)| at >= offset && at + len <= end));
+    }
+}

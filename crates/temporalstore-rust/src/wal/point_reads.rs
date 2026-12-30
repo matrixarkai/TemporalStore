@@ -175,11 +175,7 @@ impl PreparedRead {
             if let Some(block) = selected? {
                 return Ok(Some(CarriedBlockRead::Block(block)));
             }
-            self.source
-                .file
-                .seek(SeekFrom::Start(self.source.physical))?;
-            let mut reader = BufReader::with_capacity(1024, &mut self.source.file);
-            let raw = read_raw_record(&mut reader)?;
+            let raw = read_point_record(&mut self.source.file, self.source.physical)?;
             if let Some(record) = raw.as_ref() {
                 bytes_read += record.physical_bytes;
             }

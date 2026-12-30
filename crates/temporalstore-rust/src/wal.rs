@@ -237,6 +237,38 @@ fn read_raw_record<R: std::io::BufRead>(reader: &mut R) -> std::io::Result<Optio
     packed_frames::read(reader)
 }
 
+// A point lookup may fall back to the full record decoder. Sequential object reads
+// prefetch a scan window, even for one small record at the front of a large piece.
+// Drive the same decoder from the already opened descriptor with positional reads.
+fn read_point_record(
+    file: &mut StorageFile,
+    physical: u64,
+) -> std::io::Result<Option<packed_frames::ReadRecord>> {
+    if let Some(local) = file.local_file_mut() {
+        local.seek(SeekFrom::Start(physical))?;
+        return read_raw_record(&mut BufReader::with_capacity(1024, local));
+    }
+
+    struct PointBytes<'a> {
+        file: &'a StorageFile,
+        offset: u64,
+    }
+
+    impl Read for PointBytes<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let len = buf.len().min(64 * 1024);
+            let n = self.file.read_at(&mut buf[..len], self.offset)?;
+            self.offset = self.offset.checked_add(n as u64).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "WAL point offset overflow")
+            })?;
+            Ok(n)
+        }
+    }
+
+    let bytes = PointBytes { file, offset: physical };
+    read_raw_record(&mut BufReader::with_capacity(256, bytes))
+}
+
 #[cfg(test)]
 #[path = "wal/packed_frame_tests.rs"]
 mod packed_frame_tests;
@@ -4786,9 +4818,7 @@ impl LocalWriteAheadLogStore {
         };
         #[cfg(test)]
         after_log_frames_opened();
-        file.seek(SeekFrom::Start(physical))?;
-        let mut reader = BufReader::with_capacity(1024, file);
-        let raw = read_raw_record(&mut reader)?;
+        let raw = read_point_record(&mut file, physical)?;
         if let Some(record) = raw.as_ref() {
             writer.count_log_reads(1, record.physical_bytes);
         }
