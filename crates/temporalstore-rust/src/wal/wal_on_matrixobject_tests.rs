@@ -88,7 +88,7 @@ fn every_record_on_matrixobject_reads_back_after_a_new_owner_reopens_the_log() {
     let served = Served::new(&store);
     let root = served.root.clone();
     // Small pieces, so the hundred records seal several of them.
-    set_wal_segment_bytes_for_test(Some(4 * 1024));
+    set_wal_segment_bytes_for_test(Some(1024));
 
     let mut written = Vec::new();
     {

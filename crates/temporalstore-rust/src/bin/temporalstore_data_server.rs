@@ -309,7 +309,7 @@ fn main() {
     .and_then(|options| {
         TemporalEngine::with_cache_factory(
             temporalstore_rust::engine::CacheFactory::new(options, &cache_dir),
-            temporalstore_rust::BlockStore::with_options(block_store_dir, block_store_options),
+            temporalstore_rust::BlockStore::with_index_dir(block_store_dir, block_store_options, std::path::Path::new(&index_dir)),
             index_dir,
         )
     }) {

@@ -18,8 +18,12 @@ _END_OF_PROJECTION = object()
 
 _VALUE_FIELD = GetOnlineFeaturesResponse.FeatureVector.DESCRIPTOR.fields_by_name["values"].number
 _VALUE_TAG = (_VALUE_FIELD << 3) | 2
-_SMALL_VALUE_HEADERS = tuple(bytes((_VALUE_TAG, size)) for size in range(128))
+_SMALL_VALUE_LIMIT = 128
+_SMALL_VALUE_HEADERS = tuple(bytes((_VALUE_TAG, size)) for size in range(_SMALL_VALUE_LIMIT))
 _COLUMN_WIRE_BYTES = 4096
+# Protobuf Timestamp covers UTC years 0001 through 9999.
+_TIMESTAMP_MIN_SECONDS = -62_135_596_800
+_TIMESTAMP_MAX_SECONDS = 253_402_300_799
 
 
 class _StreamedValues:
@@ -43,15 +47,35 @@ class _StreamedValues:
             self.finish()
             self.indexed = True
 
+    def pad_to(self, destination):
+        # Missing rows are emitted in bounded frames when a later value needs their slots.
+        missing = destination - self.next
+        if missing <= 0:
+            return False
+        header = _SMALL_VALUE_HEADERS[0]
+        if missing == 1:
+            self.wire.extend(header)
+        else:
+            while missing:
+                room = (_COLUMN_WIRE_BYTES - len(self.wire)) // len(header)
+                count = min(missing, max(1, room))
+                self.wire.extend(header * count)
+                missing -= count
+                if len(self.wire) >= _COLUMN_WIRE_BYTES:
+                    self.flush()
+        self.next = destination
+        return True
+
     def write(self, destination, encoded):
         # None leaves an earlier destination untouched, but an ordered empty slot still advances.
-        if not self.indexed and destination == self.next:
+        if not self.indexed and (destination == self.next or self.pad_to(destination)):
+            wire = self.wire
             length = len(encoded) if encoded else 0
-            if length < len(_SMALL_VALUE_HEADERS):
-                self.wire.extend(_SMALL_VALUE_HEADERS[length])
+            if length < _SMALL_VALUE_LIMIT:
+                wire.extend(_SMALL_VALUE_HEADERS[length])
                 if length:
-                    self.wire.extend(encoded)
-                if len(self.wire) >= _COLUMN_WIRE_BYTES:
+                    wire.extend(encoded)
+                if len(wire) >= _COLUMN_WIRE_BYTES:
                     self.flush()
             else:
                 self.flush()
@@ -60,14 +84,11 @@ class _StreamedValues:
         elif encoded is not None:
             self.make_indexed()
             self.values[destination].ParseFromString(encoded)
-        elif not self.indexed and destination >= self.next:
-            self.make_indexed()
 
     def finish(self):
+        if not self.indexed:
+            self.pad_to(self.size)
         self.flush()
-        remaining = self.size - len(self.values)
-        if remaining:
-            self.values.extend([ValueProto()] * remaining)
 
 
 def _append_projected_values(vector, slots, position, *, pack_small):
@@ -79,7 +100,7 @@ def _append_projected_values(vector, slots, position, *, pack_small):
         for values in slots:
             encoded = values[position] if values is not None else None
             length = len(encoded) if encoded else 0
-            if length >= len(_SMALL_VALUE_HEADERS):
+            if length >= _SMALL_VALUE_LIMIT:
                 if wire:
                     merge(bytes(wire))
                 vector.values.add().ParseFromString(encoded)
@@ -208,10 +229,15 @@ def _projected_response_builder(
             if stamp:
                 if stamp != previous_stamp:
                     timestamp = Timestamp.FromString(stamp)
-                    # Keep datetime validation and microsecond normalization.
-                    timestamp.ToDatetime()
+                    seconds, nanos = timestamp.seconds, timestamp.nanos
+                    if not (_TIMESTAMP_MIN_SECONDS <= seconds <= _TIMESTAMP_MAX_SECONDS
+                            and 0 <= nanos < 1_000_000_000):
+                        # Preserve protobuf's validation error on malformed data.
+                        timestamp.ToDatetime()
                     timestamp.DiscardUnknownFields()
-                    timestamp.nanos -= timestamp.nanos % 1000
+                    remainder = nanos % 1000
+                    if remainder:
+                        timestamp.nanos = nanos - remainder
                     previous_stamp, previous_timestamp = stamp, timestamp
                     previous_status = (
                         FieldStatus.OUTSIDE_MAX_AGE if cutoff is not None and timestamp.seconds < cutoff
@@ -242,9 +268,6 @@ def _projected_response_builder(
                     statuses[destination] = status
                     present_rows += 1
                 else:
-                    if stream_columns:
-                        for _, destination_values in row_columns:
-                            destination_values.write(destination, None)
                     if statuses[destination] != missing_status:
                         statuses[destination] = status
         if next(destinations_by_row, None) is not None:
