@@ -735,7 +735,14 @@ fn derive_item<'a>(
     implied_length: Option<u64>,
     command_key: Option<&str>,
 ) -> DerivedItem<'a> {
-    derive_item_with_object_id(item, shard_id, implied_length, command_key, None)
+    derive_item_with_object_id(
+        item,
+        shard_id,
+        implied_length,
+        command_key,
+        None,
+        kind_code(&item.kind),
+    )
 }
 
 fn derive_item_with_object_id<'a>(
@@ -744,10 +751,12 @@ fn derive_item_with_object_id<'a>(
     implied_length: Option<u64>,
     command_key: Option<&str>,
     derived_object_id: Option<u64>,
+    // Callers that already looked this up while picking `derived_object_id` pass it in, so the
+    // per-item linear scan over `KIND_CODES` runs once instead of twice.
+    code: Option<u32>,
 ) -> DerivedItem<'a> {
     // `item_to_proto` calls this three times for three fields; it is one answer.
     let numeric = numeric_element_name(&item.kind, item.element_name.as_deref());
-    let code = kind_code(&item.kind);
     let mut derived = DerivedItem {
         object_key: item_object_key_to_write(item, command_key),
         object_id: derived_object_id.map_or_else(
@@ -1071,9 +1080,8 @@ fn record_parts(record: &WriteAheadLogRecord) -> Result<RecordParts<'_>, String>
         .iter()
         .enumerate()
         .map(|(index, item)| {
-            let kind = kind_code(&item.kind)
-                .and_then(kind_from_code)
-                .unwrap_or(item.kind.as_str());
+            let code = kind_code(&item.kind);
+            let kind = code.and_then(kind_from_code).unwrap_or(item.kind.as_str());
             let derived = previous_object_id
                 .and_then(|(previous_index, previous_id)| {
                     let previous = &record.outcomes[previous_index];
@@ -1097,6 +1105,7 @@ fn record_parts(record: &WriteAheadLogRecord) -> Result<RecordParts<'_>, String>
                 implied_length,
                 command_key.as_deref(),
                 Some(derived),
+                code,
             )
         })
         .collect::<Vec<_>>();
