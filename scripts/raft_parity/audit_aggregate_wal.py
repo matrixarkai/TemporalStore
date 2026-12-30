@@ -59,7 +59,7 @@ def read_log(path, shard, size):
     return entries, sequence
 
 
-def check_inputs(entries, shard, rows, offset, per_worker):
+def check_inputs(entries, shard, rows, offset, per_worker, workers=20):
     seen = set()
     for entry in entries:
         cmd = Command.FromString(entry.command.sdk_command)
@@ -71,13 +71,13 @@ def check_inputs(entries, shard, rows, offset, per_worker):
         assert base >> 48 == shard and req.bucket_width_ms == 100
         worker = (base >> 32) & 65535
         index = (base & 0xffffffff) - offset
-        assert worker < 20 and 0 <= index < per_worker and index % 4 == 0
+        assert worker < workers and 0 <= index < per_worker and index % 4 == 0
         step = (200, 100, 199, 300).index(req.timestamp_ms)
         assert base + step not in seen and (step == 0 or base + step - 1 in seen)
         seen.add(base + step)
-        case = rows[((shard - 1) * 20 + worker) * (per_worker // 4) + index // 4]
+        case = rows[((shard - 1) * workers + worker) * (per_worker // 4) + index // 4]
         assert (req.op, req.value) == (case[0] + 1, case[1 + 2 * step]), (entry.index, req, case)
-    assert len(seen) == per_worker * 20
+    assert len(seen) == per_worker * workers
 
 
 def audit(root, segment):
@@ -88,7 +88,8 @@ def audit(root, segment):
     assert hashlib.sha256(source).hexdigest() == pins[f"oracle-{segment:03d}.tsv"]
     rows = [list(map(int, line.split())) for line in source.splitlines()]
     n = config["per_worker"]
-    assert len(rows) == 4096 and n % 4 == 0 and 10 * n <= len(rows)
+    workers = config.get("workers", 20)
+    assert len(rows) == 4096 and n % 4 == 0 and 2 * workers * n <= 4 * len(rows)
     offset = config["offset"] + n * segment
     frames = 0
     for shard in (1, 2):
@@ -96,14 +97,14 @@ def audit(root, segment):
         for node in (1, 2, 3):
             wal = directory / "window-raft" / f"shard-{shard}" / f"node-{node}-wal"
             path, = wal.glob(f"shard-{shard}/node-{node}.segments/*.wal*")
-            entries, count = read_log(path, shard, n * 20)
+            entries, count = read_log(path, shard, n * workers)
             frames += count
             if canonical is None:
-                check_inputs(entries, shard, rows, offset, n)
+                check_inputs(entries, shard, rows, offset, n, workers)
                 canonical = entries
             else:
                 assert entries == canonical, (path, "replica divergence")
-    return dict(segment=segment, frames=frames, replicas=6, logical_writes=40*n)
+    return dict(segment=segment, frames=frames, replicas=6, logical_writes=2*workers*n)
 
 
 if __name__ == "__main__":
