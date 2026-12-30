@@ -58,6 +58,10 @@ class StreamedColumnTest(unittest.TestCase):
         value = Value(bytes_val=b"present").SerializeToString()
         self.compare([[None, b""], [value, self.stamp], [None, b""]],
                      [[0], [1], [2]], 5, ["f"])
+        gap = _COLUMN_WIRE_BYTES + 1
+        rows = [[value, self.stamp], [None, b""], [value, self.stamp], [b"", self.stamp]]
+        self.compare(rows, [[0], [1], [gap], [0]], gap * 2, ["f"])
+        self.compare([[None, b""]], [[0]], gap, ["f"])
 
     def test_reordered_shared_projection_and_duplicate_feature_names(self):
         rows = [[Value(int64_val=i * 10 + j).SerializeToString() for j in range(3)] + [self.stamp]

@@ -5,7 +5,7 @@ use super::*;
 
 fn previous_order(
     summaries: &[BucketStorageSummary],
-    claims: &BTreeMap<u32, (u64, u64)>,
+    claims: &BTreeMap<u32, (u64, u64, u64)>,
 ) -> (Vec<u32>, usize) {
     let lookups = std::cell::Cell::new(0);
     let mut rows = summaries
@@ -31,7 +31,7 @@ fn previous_order(
     (rows.iter().map(|row| row.routing_bucket).collect(), lookups.get())
 }
 
-fn fixture(count: u32, seed: u64) -> (Vec<BucketStorageSummary>, BTreeMap<u32, (u64, u64)>) {
+fn fixture(count: u32, seed: u64) -> (Vec<BucketStorageSummary>, BTreeMap<u32, (u64, u64, u64)>) {
     let mut summaries = Vec::new();
     let mut claims = BTreeMap::new();
     let mut random = seed;
@@ -51,7 +51,7 @@ fn fixture(count: u32, seed: u64) -> (Vec<BucketStorageSummary>, BTreeMap<u32, (
             3 => u64::MAX - 1,
             _ => random % 97 + 1,
         };
-        claims.insert(routing_bucket, (wal, random));
+        claims.insert(routing_bucket, (wal, random, 0));
     }
     for index in (1..summaries.len()).rev() {
         random ^= random << 13;
@@ -238,7 +238,7 @@ fn captured_claim_summary_matches_independent_bucket_validation() {
             }
             let buckets = &shard.bucket_index.bucket_map;
             let expected: BTreeMap<_, _> = buckets.dirty_buckets().iter().filter_map(|key| {
-                buckets.get(key).map(|node| (*key, (node.first_dirty_wal_sequence, node.first_dirty_index_log_sequence)))
+                buckets.get(key).map(|node| (*key, (node.first_dirty_wal_sequence, node.first_dirty_index_log_sequence, node.object_index.object_count() as u64)))
             }).collect();
             let expected_marked = expected.keys().all(|key| buckets.get(key).unwrap().dirty());
             let (actual, marked) = storage_reporting::dirty_bucket_claims_with_summary_state(shard);

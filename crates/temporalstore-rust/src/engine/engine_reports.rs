@@ -3310,6 +3310,11 @@ pub struct StorageLifecycleRequest {
     pub selected_dump_buckets: Vec<u32>,
     #[serde(default)]
     pub max_dump_buckets_per_round: usize,
+    /// How many dirty objects a dump round takes before it stops selecting more buckets, once
+    /// its bucket count has not already stopped it. 0 means unbounded. See the field of the
+    /// same name on StorageManagerOptions for the full rationale.
+    #[serde(default)]
+    pub max_dump_objects_per_round: u64,
     #[serde(rename = "min_undumped_wal_records", default)]
     pub min_undumped_wal_records: u64,
     /// Durable write-ahead log bytes that release the dump regardless of the record count.
@@ -3389,6 +3394,11 @@ pub struct StorageManagerCycleRequest {
     pub enable_index_gc: bool,
     #[serde(default = "default_max_dump_buckets_per_round")]
     pub max_dump_buckets_per_round: usize,
+    /// How many dirty objects a dump round takes before it stops selecting more buckets, once
+    /// its bucket count has not already stopped it. 0 means unbounded. See the field of the
+    /// same name on StorageManagerOptions for the full rationale.
+    #[serde(default)]
+    pub max_dump_objects_per_round: u64,
     #[serde(rename = "min_undumped_wal_records", default)]
     pub min_undumped_wal_records: u64,
     /// Durable write-ahead log bytes that release the dump regardless of the record count.
@@ -3630,6 +3640,18 @@ pub const DEFAULT_BLOCK_GC_MAX_DESTROY_PHYSICAL_BYTES_PER_ROUND: u64 =
 /// taken by the next round because a bucket records the log sequences of its own oldest undumped
 /// write.
 pub const DEFAULT_MAX_DUMP_BUCKETS_PER_ROUND: usize = 200;
+/// How many dirty objects a dump round takes before it stops selecting more buckets, matching
+/// the object-count property compaction already gives itself (COMPACTION_ROUND_OBJECTS).
+///
+/// SHIPS AT 0 (UNBOUNDED) DELIBERATELY. Every existing caller that sets
+/// max_dump_buckets_per_round to 0 for a fully-uncapped round (settle fixtures throughout the
+/// test suite, several production call sites) only overrides THAT field and inherits this one
+/// from Default -- a nonzero default here would silently cap those callers too, discovered by a
+/// real regression where settled_with's own settle rounds got capped, leaving ~94,000 buckets
+/// still dirty after settling instead of clearing them. A caller that wants this cap active sets
+/// it explicitly, non-zero, rather than relying on a default that reaches callers never meaning
+/// to opt in.
+pub const DEFAULT_MAX_DUMP_OBJECTS_PER_ROUND: u64 = 0;
 
 /// Milliseconds a compacted slab stays on disk before the collector may destroy it.
 ///
@@ -3725,6 +3747,7 @@ impl Default for StorageManagerCycleRequest {
             enable_block_compaction: true,
             enable_index_gc: true,
             max_dump_buckets_per_round: DEFAULT_MAX_DUMP_BUCKETS_PER_ROUND,
+            max_dump_objects_per_round: DEFAULT_MAX_DUMP_OBJECTS_PER_ROUND,
             min_undumped_wal_records: 0,
             min_undumped_wal_bytes: 0,
             warm_cache: false,
