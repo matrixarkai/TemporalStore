@@ -74,7 +74,7 @@ impl TemporalStoreClient {
                         None,
                         ReplicaReadPolicy::PinPrimary,
                         None,
-                        err.request_never_reached_the_server().then_some(server_addr.as_str()),
+                        lost_backend_route(&err).then_some(server_addr.as_str()),
                     )?;
                     Ok(post_batch_json(
                         &refreshed,
@@ -256,7 +256,7 @@ impl TemporalStoreClient {
                         continuous_failed_time_ms,
                         policy,
                         preferred_location,
-                        err.request_never_reached_the_server().then_some(server_addr.as_str()),
+                        lost_backend_route(&err).then_some(server_addr.as_str()),
                     )?;
                     let refreshed_load_version =
                         self.fencing_token_for(request.shard_id, &refreshed);
@@ -358,7 +358,7 @@ impl TemporalStoreClient {
                         continuous_failed_time_ms,
                         replica_read_policy,
                         preferred_location,
-                        err.request_never_reached_the_server().then_some(server_addr.as_str()),
+                        lost_backend_route(&err).then_some(server_addr.as_str()),
                     )?;
                     let response = post_batch_json(
                         &refreshed,
@@ -743,6 +743,53 @@ mod batch_routing_tests {
     }
 }
 
+
+// Called only after may_send_again has allowed a retry. A read can lose its
+// connection during an election before the old endpoint starts refusing TCP.
+// Give metadata the same bounded publication window in either case. This is
+// never evidence that a write did not apply.
+fn lost_backend_route(err: &HttpError) -> bool {
+    use std::io::ErrorKind;
+    match err {
+        HttpError::Io(e) => matches!(
+            e.kind(),
+            ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+                | ErrorKind::UnexpectedEof
+                | ErrorKind::NotConnected
+        ),
+        HttpError::BadResponse(message) => matches!(
+            message.as_str(),
+            "missing response header" | "incomplete response body"
+        ),
+        HttpError::Json(_) => false,
+    }
+}
+
+#[test]
+fn lost_read_route_does_not_authorize_replaying_a_mutation() {
+    use std::io::ErrorKind;
+    let write = Command::StringSet {
+        key: "write".into(),
+        value: vec![1],
+    };
+    for err in [
+        HttpError::Io(ErrorKind::ConnectionReset.into()),
+        HttpError::Io(ErrorKind::BrokenPipe.into()),
+        HttpError::BadResponse("missing response header".into()),
+        HttpError::BadResponse("incomplete response body".into()),
+    ] {
+        assert!(lost_backend_route(&err));
+        assert!(!TemporalStoreClient::may_send_again(std::slice::from_ref(&write), &err));
+    }
+    let refused = HttpError::Io(ErrorKind::ConnectionRefused.into());
+    assert!(lost_backend_route(&refused));
+    assert!(TemporalStoreClient::may_send_again(&[write], &refused));
+    assert!(!lost_backend_route(&HttpError::Io(ErrorKind::TimedOut.into())));
+    assert!(!lost_backend_route(&HttpError::BadResponse("HTTP/1.1 503 Busy".into())));
+}
 
 // Only replay a metadata GET. Data mutations still follow may_send_again.
 // Scope the configured peers to this client's original endpoint. Never
