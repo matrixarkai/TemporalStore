@@ -86,6 +86,8 @@ mod round_backlog_cost;
 mod round_walk_scope;
 #[path = "tests/sparse_routing_feasibility_prototype.rs"]
 mod sparse_routing_feasibility_prototype;
+#[path = "tests/delta_dump_absence_proof_feasibility_prototype.rs"]
+mod delta_dump_absence_proof_feasibility_prototype;
 #[path = "tests/bucket_filing_range.rs"]
 mod bucket_filing_range;
 #[path = "tests/inner_range.rs"]
