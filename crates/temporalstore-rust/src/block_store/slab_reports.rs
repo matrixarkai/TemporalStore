@@ -479,7 +479,7 @@ impl BlockStore {
             return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "slab namespace recovery is pending").into());
         }
         let namespace_epoch = inner.quarantine_epoch;
-        let slabs = inner.slabs.snapshot();
+        let mut slabs = inner.slabs.snapshot();
         let root = inner.root.clone();
         let options = inner.owned_directory.options();
         let mut stats = inner.stats;
@@ -488,16 +488,6 @@ impl BlockStore {
 
         // This report consumes read counters only, not append accounting totals.
         self.read_view.counters.merge_into(&mut stats);
-        let summary = summarize_slabs(&slabs);
-        let slab_usage = compute_slab_usage(&slabs);
-        let slab_stats_ready = slab_usage.iter().all(|slab| {
-            slab.stored_slab_id == slab.block_slab_id
-                && slab.block_store_used_bytes
-                    == slab
-                        .live_block_store_used_bytes
-                        .saturating_add(slab.reclaimable_block_store_used_bytes)
-                        .saturating_add(slab.purged_block_store_used_bytes)
-        });
         let slab_reports = {
             let mut tally = BlockStoreReadTally::start();
             let mut reports = Vec::new();
@@ -526,6 +516,29 @@ impl BlockStore {
             .iter()
             .map(|report| report.block_slab_id)
             .collect::<BTreeSet<_>>();
+        // The legacy writer reserves zero before its first append. A store
+        // using only owned writers may never create that empty file.
+        if !live_slab_ids.contains(&0)
+            && slabs.values().any(|row| row.owner_shard_id.is_some())
+            && slabs.get(&0).is_some_and(|row| {
+                row.owner_shard_id.is_none() && row.state == BlockStoreSlabState::Active
+                    && row.physical_bytes == 0 && row.logical_bytes == 0
+                    && row.first_block_id.is_none() && row.last_block_id.is_none()
+                    && !row.has_corruption
+            })
+        {
+            slabs.remove(&0);
+        }
+        let summary = summarize_slabs(&slabs);
+        let slab_usage = compute_slab_usage(&slabs);
+        let slab_stats_ready = slab_usage.iter().all(|slab| {
+            slab.stored_slab_id == slab.block_slab_id
+                && slab.block_store_used_bytes
+                    == slab
+                        .live_block_store_used_bytes
+                        .saturating_add(slab.reclaimable_block_store_used_bytes)
+                        .saturating_add(slab.purged_block_store_used_bytes)
+        });
         let delayed_slab_ids = delayed_destroy_slab_reports_at(&root)?
             .into_iter()
             .map(|report| report.block_slab_id)
