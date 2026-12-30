@@ -7,6 +7,7 @@
 //! delivery cursors, and no undelivered event is lost.
 use super::{audit, definitions, links, rows, run, services, Store};
 use crate::definition::validate;
+use crate::infrastructure;
 use crate::review::{check_link, compare, has_cycle, Definitions, BREAKING, REFUSED};
 use crate::util::{now, python_json, sha256_hex, Fail};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
@@ -30,11 +31,27 @@ fn label(link: &Value) -> String {
     format!("{source}.{event} to {target}{route}")
 }
 
+fn stored_nodes(db: &Connection) -> Result<Vec<Value>, Fail> {
+    let found = rows(db, "SELECT name, block, uses FROM infrastructure ORDER BY name", &[])?;
+    Ok(found
+        .into_iter()
+        .map(|row| {
+            let uses: Value = serde_json::from_str(text(&row["uses"])).unwrap_or_else(|_| json!([]));
+            json!({"name": row["name"], "block": row["block"], "uses": uses})
+        })
+        .collect())
+}
+
 /// Changes whenever a service or link does, by whichever API made the change.
 fn revision(db: &Connection) -> Result<String, Fail> {
     let active = rows(db, "SELECT name, version FROM active ORDER BY name", &[])?;
     let active: Vec<Value> = active.into_iter().map(Value::Object).collect();
-    let state = json!([active, links(db, None)?]);
+    let mut state = vec![json!(active), json!(links(db, None)?)];
+    let nodes = stored_nodes(db)?;
+    if !nodes.is_empty() {
+        state.push(json!(nodes));
+    }
+    let state = Value::Array(state);
     Ok(format!("rev_{}", &sha256_hex(&python_json(&state, true))[..24]))
 }
 
@@ -87,7 +104,12 @@ fn normalize(db: &Connection, document: &Value) -> Result<Value, Fail> {
     if has_cycle(&clean_links) {
         return Err(Fail::invalid("these links would let events travel in a circle"));
     }
-    Ok(json!({"services": listed.into_values().collect::<Vec<_>>(), "links": clean_links}))
+    let mut clean = json!({"services": listed.into_values().collect::<Vec<_>>(), "links": clean_links});
+    // Left out, the infrastructure stays as it is; listed, it is the complete set.
+    if !document["infrastructure"].is_null() {
+        clean["infrastructure"] = json!(infrastructure::normalize(&document["infrastructure"])?);
+    }
+    Ok(clean)
 }
 
 /// What applying a normalized document would change.
@@ -120,6 +142,9 @@ fn differences(db: &Connection, document: &Value) -> Result<Value, Fail> {
             }
             Some(_) => {}
         }
+    }
+    if let Some(nodes) = document["infrastructure"].as_array() {
+        changes.extend(infrastructure::differences(&stored_nodes(db)?, nodes, BREAKING));
     }
     let has = |level: &str| changes.iter().any(|c| c["level"] == level);
     let verdict = [REFUSED, BREAKING, "behavior_change"].into_iter().find(|l| has(l)).unwrap_or("compatible");
@@ -167,6 +192,17 @@ fn write(db: &Connection, document: &Value) -> Result<(), Fail> {
             Some(_) => {}
         }
     }
+    if let Some(nodes) = document["infrastructure"].as_array() {
+        if nodes != &stored_nodes(db)? {
+            run(db, "DELETE FROM infrastructure", &[])?;
+            for node in nodes {
+                let [name, block] = ["name", "block"].map(|field| text(&node[field]));
+                let uses = node["uses"].to_string();
+                run(db, "INSERT INTO infrastructure VALUES(?,?,?)", &[&name, &block, &uses])?;
+            }
+            audit(db, "infrastructure.apply", json!({"blocks": nodes.len()}))?;
+        }
+    }
     Ok(())
 }
 
@@ -180,7 +216,8 @@ impl Store {
             .map(|l| json!({"id": l["id"], "source": l["source"], "event": l["event"], "target": l["target"],
                             "route": l["route"], "mapping": l["mapping"]}))
             .collect();
-        Ok(json!({"revision": revision(&db)?, "services": all, "links": wires}))
+        Ok(json!({"revision": revision(&db)?, "services": all, "links": wires,
+                  "infrastructure": stored_nodes(&db)?}))
     }
 
     /// Say what a document would change, and store it so exactly that can be applied.

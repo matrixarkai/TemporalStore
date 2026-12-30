@@ -2,6 +2,7 @@
 //! `tsstudio-server serve`: the local platform in one process, on loopback only.
 mod api;
 mod definition;
+mod infrastructure;
 mod observe;
 mod platform;
 mod review;

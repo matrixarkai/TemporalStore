@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Whole-graph plan and apply. Only the Rust server has it: set TSSTUDIO_SERVER."""
+import json
+import re
 import unittest
 
 from test_platform import RUST, Running
@@ -11,8 +13,68 @@ ECHO = dict(TOTALS, routes=[dict(TOTALS["routes"][0], emit="added")])
 AUDIT = dict(TOTALS, name="audit-log")
 
 
+def node(name, block, *uses):
+    return {"name": name, "block": block, "uses": list(uses)}
+
+
+META = node("meta", "metaserver")
+RAFT = node("raft", "matrixraft")
+DATA = [node(f"data-{i}", "datanode", "meta", "raft") for i in (1, 2, 3)]
+CLUSTER = [META, RAFT, *DATA, node("edge", "proxy", "meta", "data-1", "data-2", "data-3")]
+
+
 @unittest.skipUnless(RUST, "graph deploy exists only in the Rust server")
 class GraphDeployTests(Base):
+    def plan_nodes(self, nodes):
+        live = self.document()
+        return self.app.admin("graph-plan", {"base_revision": live["revision"], "links": live["links"],
+                                             "infrastructure": nodes})
+
+    def test_infrastructure_is_refused_until_its_wiring_is_complete(self):
+        for nodes, words in [([node("edge", "proxy")], "needs metadata"),
+                             ([META, node("d", "datanode", "ghost")], "there is no block ghost"),
+                             ([META, node("d", "datanode", "meta"), node("m", "metaserver", "d")], "cannot use"),
+                             ([META, RAFT, DATA[0]], "at least 3"),
+                             ([node("a b", "metaserver")], "lower-case")]:
+            self.assertIn(words, self.refused(self.plan_nodes, nodes)[1])
+
+    def test_applied_infrastructure_reads_back_and_leaving_it_out_keeps_it(self):
+        self.apply(self.plan_nodes(CLUSTER))
+        names = [n["name"] for n in self.document()["infrastructure"]]
+        self.assertEqual(names, sorted(n["name"] for n in CLUSTER))
+        self.apply(self.plan([WIRE]))
+        self.assertEqual(len(self.document()["infrastructure"]), len(CLUSTER))
+        emptied = self.plan_nodes([])
+        self.assertEqual(emptied["verdict"], "breaking")
+        self.assertIn("allow breaking", self.refused(self.apply, emptied)[1])
+
+    def test_generated_files_cover_the_applied_graph(self):
+        self.apply(self.plan([WIRE]))
+        self.apply(self.plan_nodes(CLUSTER + [node("store", "ceph")]))
+        made = self.app.admin("graph-files")
+        files = made["files"]
+        self.assertEqual([s["name"] for s in made["skipped"]], ["store"])
+        starts = [line.split()[1] for line in files["launch.sh"].splitlines() if line.startswith("start ")
+                  and not line.startswith("start()")]
+        self.assertEqual(starts, ["meta", "data-1", "data-2", "data-3", "edge"])
+        self.assertIn("TS_RAFT_NODES=1=127.0.0.1:17002,2=127.0.0.1:17102,3=127.0.0.1:17202", files["launch.sh"])
+        ports = re.findall(r"(?:BIND_ADDR=127\.0\.0\.1:)(\d+)", files["launch.sh"])
+        self.assertEqual(len(ports), len(set(ports)), "two processes would bind the same port")
+        board = json.loads(files["grafana/dashboards/studio-graph.json"])
+        titles = [p["title"] for p in board["panels"]]
+        self.assertIn("ledger: p99 latency", titles)
+        self.assertIn("wire ledger.counted to totals/add", titles)
+        self.assertIn("edge up", titles)
+        self.assertIn("job_name: data-2", files["prometheus.yml"])
+
+    def test_wire_counts_are_exported_as_metrics(self):
+        self.apply(self.plan([WIRE]))
+        self.post("ledger/count", {"item": "a", "request_id": "1"})
+        self.app.platform.deliver_pending()
+        link = self.document()["links"][0]["id"]
+        text = self.app.request("GET", "/admin/metrics", self.app.platform.admin_token)[1].decode()
+        self.assertIn(f'tsstudio_link_delivered{{link="{link}"}} 1', text)
+
     def document(self):
         return self.app.admin("graph-document")
 

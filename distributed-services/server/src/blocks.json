@@ -1,0 +1,22 @@
+[
+  {"block": "metaserver", "title": "Metaserver", "kind": "process", "binary": "matrixark_rust_metaserver",
+   "provides": "metadata", "requires": [], "accepts": [], "port": 17001, "runnable": true,
+   "note": "Namespaces, tables and shard placement."},
+  {"block": "datanode", "title": "Data node", "kind": "process", "binary": "matrixark_rust_datanode",
+   "provides": "shard", "requires": ["metadata"], "accepts": ["replication", "cache", "object"], "port": 17002,
+   "runnable": true, "note": "Stores and serves shards."},
+  {"block": "proxy", "title": "Proxy", "kind": "process", "binary": "matrixark_rust_service_proxy",
+   "provides": "request", "requires": ["metadata", "shard"], "accepts": ["cache"], "port": 17000, "runnable": true,
+   "note": "Routes requests to data nodes."},
+  {"block": "matrixraft", "title": "MatrixRaft", "kind": "option", "provides": "replication",
+   "requires": [], "accepts": [], "runnable": true,
+   "note": "Replicates a shard across the data nodes that use it. Needs at least three."},
+  {"block": "matrixcache", "title": "MatrixCache", "kind": "option", "provides": "cache",
+   "requires": [], "accepts": [], "runnable": true, "note": "Memory cache inside a data node or proxy."},
+  {"block": "cachelib", "title": "CacheLib", "kind": "option", "provides": "cache",
+   "requires": [], "accepts": [], "runnable": false, "note": "Needs a build that includes it."},
+  {"block": "matrixobject", "title": "MatrixObject", "kind": "external", "provides": "object",
+   "requires": [], "accepts": [], "runnable": false, "note": "Studio cannot start an object cluster yet."},
+  {"block": "ceph", "title": "Ceph", "kind": "external", "provides": "object",
+   "requires": [], "accepts": [], "runnable": false, "note": "Needs an S3-compatible gateway and an adapter."}
+]

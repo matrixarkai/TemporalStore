@@ -102,6 +102,17 @@ Open the printed link, choose **Service graph**, then:
 
 Everything runs in one process on one shard.
 
+## Infrastructure blocks
+
+The canvas also takes engine modules: metaserver, data node, proxy, MatrixRaft and MatrixCache. CacheLib, MatrixObject and Ceph can be drawn but are not started. **Load example cluster** wires three replicated data nodes behind a proxy. After **Apply**, **Launch and dashboard files** gives the files that start and observe it; Studio starts nothing itself.
+
+```bash
+cargo build -p temporalstore-rust --bin matrixark_rust_metaserver --bin matrixark_rust_datanode --bin matrixark_rust_service_proxy
+TS_BIN=target/debug bash launch.sh
+```
+
+The Studio services still run on Studio's own single shard, not on this cluster. These engine services have no tenant isolation: run them on one trusted machine.
+
 ## Tenant controls
 
 A tenant has a rate limit, a stored key quota and a status; suspending it refuses its keys and holds its events. A key can be limited to some services and can expire: `POST /admin/keys {"tenant": "acme", "services": ["tally"], "ttl_seconds": 3600}`. With its key a tenant can read `GET /v1/_catalog` and `GET /v1/_usage`. All tenants share one shard and one process, so this is logical isolation, not resource isolation.

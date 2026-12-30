@@ -190,8 +190,6 @@ let board = null;
 const LATER = {
   'TemporalStore data': ['fields', 'leaderboard', 'sequence and set', 'expiry and sessions', 'agent memory']
     .map((name) => [name, 'engine has it, no block yet']),
-  'TemporalStore infrastructure': [['MatrixCache', 'needs a service adapter'], ['MatrixObject', 'needs auth and TLS'],
-    ['proxy', 'needs authentication'], ['MatrixRaft', 'library under data nodes']],
   'Flow': ['webhook in', 'webhook out', 'schedule', 'saga', 'approval'].map((name) => [name, 'designed']),
   'Compute': ['function (Wasm)', 'HTTP action', 'saved group'].map((name) => [name, 'designed']),
   'AI and model serving': ['vLLM', 'SGLang', 'Ray Serve app', 'LMCache', 'vector database']
@@ -225,6 +223,30 @@ function loadExample(templates) {
   Object.assign(board, { dirty: true, plan: null, selected: null });
 }
 
+const needsOf = (manifest) => [...manifest.requires, ...manifest.accepts];
+const nodeKey = (name) => '#' + name;  // keeps a node's position apart from a service of the same name
+
+// A replicated shard behind a proxy, with a memory cache on each data node.
+function loadCluster() {
+  const data = ['data-1', 'data-2', 'data-3'];
+  const wanted = [
+    { name: 'meta', block: 'metaserver', uses: [] },
+    { name: 'raft', block: 'matrixraft', uses: [] },
+    { name: 'cache', block: 'matrixcache', uses: [] },
+    ...data.map((name) => ({ name, block: 'datanode', uses: ['cache', 'meta', 'raft'] })),
+    { name: 'edge', block: 'proxy', uses: [...data, 'meta'] },
+  ];
+  for (const node of wanted) if (!board.nodes.some((n) => n.name === node.name)) board.nodes.push(node);
+  const top = 440;
+  Object.assign(board.places, { '#meta': [20, top], '#raft': [20, top + 130], '#cache': [20, top + 250],
+    '#data-1': [320, top], '#data-2': [320, top + 170], '#data-3': [320, top + 340], '#edge': [620, top + 110] });
+  Object.assign(board, { dirty: true, plan: null, selected: null });
+}
+
+async function showFiles() {
+  board.files = await api('graph-files');
+}
+
 // Real requests through the local server, as a tenant called demo, so there is something to watch.
 async function sendOrders(count) {
   if (!overview.tenants.some((t) => t.id === 'demo')) await api('tenants', { id: 'demo', rps: 1000 });
@@ -240,11 +262,15 @@ async function sendOrders(count) {
   board.pulse = Date.now();
 }
 
-function canvasView(live, templates, health) {
+function canvasView(live, templates, health, catalog) {
   const fresh = () => ({ revision: live.revision, services: structuredClone(live.services),
     links: live.links.map(({ source, event, target, route, mapping }) => ({ source, event, target, route, mapping })),
+    nodes: structuredClone(live.infrastructure ?? []),
     places: storedLayout(), selected: null, plan: null, allow: false, dirty: false });
-  if (!board || !board.dirty) board = { ...fresh(), selected: board?.selected ?? null, pulse: board?.pulse };
+  if (!board || !board.dirty) {
+    const files = board?.revision === live.revision ? board.files : undefined;
+    board = { ...fresh(), selected: board?.selected ?? null, pulse: board?.pulse, files };
+  }
   const stale = board.revision !== live.revision;
   const deployed = new Set(live.services.map((s) => s.name));
   const byName = () => Object.fromEntries(board.services.map((s) => [s.name, s]));
@@ -259,6 +285,18 @@ function canvasView(live, templates, health) {
       : [20 + (i % 2) * 320, 20 + Math.floor(i / 2) * 170];
   });
   const place = (name) => board.places[name] ?? [20, 20];
+  const manifestOf = (node) => catalog.find((m) => m.block === node.block);
+  const nodeByName = (name) => board.nodes.find((n) => n.name === name);
+  const nodeSize = (node) => BLOCK.head + BLOCK.row * (needsOf(manifestOf(node)).length + 1) + 8;
+  board.nodes.forEach((node, i) => {
+    board.places[nodeKey(node.name)] ??= [20 + (i % 3) * 300, 440 + Math.floor(i / 3) * 150];
+  });
+  const needPort = (node, what) => { const [x, y] = place(nodeKey(node.name));
+    return [x, y + BLOCK.head + BLOCK.row * needsOf(manifestOf(node)).indexOf(what) + 11]; };
+  const givePort = (node) => { const [x, y] = place(nodeKey(node.name));
+    return [x + BLOCK.width, y + BLOCK.head + BLOCK.row * needsOf(manifestOf(node)).length + 11]; };
+  const usable = (provider, user) => provider !== user && !user.uses.includes(provider.name)
+    && needsOf(manifestOf(user)).includes(manifestOf(provider).provides);
   const inPort = (d, path) => { const [x, y] = place(d.name); return [x, y + BLOCK.head + BLOCK.row * inputs(d).indexOf(path) + 11]; };
   const outPort = (d, event) => { const [x, y] = place(d.name);
     return [x + BLOCK.width, y + BLOCK.head + BLOCK.row * (inputs(d).length + events(d).indexOf(event)) + 11]; };
@@ -294,6 +332,27 @@ function canvasView(live, templates, health) {
     board.links.push(link);
     board.selected = { link: board.links.length - 1 };
     notice('');
+    paint();
+  }
+
+  function use(provider, user) {
+    if (!usable(provider, user)) return notice(`Refused: ${user.name} cannot use ${provider.name}.`);
+    edit();
+    user.uses.push(provider.name);
+    user.uses.sort();
+    board.selected = { node: user.name };
+    notice('');
+    paint();
+  }
+
+  function addNode(manifest, at) {
+    let name = manifest.block;
+    for (let n = 2; nodeByName(name); n++) name = manifest.block + '-' + n;
+    edit();
+    board.nodes.push({ name, block: manifest.block, uses: [] });
+    const i = board.nodes.length - 1;
+    board.places[nodeKey(name)] = at ?? [20 + (i % 3) * 300, 440 + Math.floor(i / 3) * 150];
+    board.selected = { node: name };
     paint();
   }
 
@@ -361,13 +420,42 @@ function canvasView(live, templates, health) {
       }
       return group;
     });
-    const width = Math.max(520,...board.services.map((d) => place(d.name)[0] + BLOCK.width + 40));
-    const height = Math.max(380, ...board.services.map((d) => place(d.name)[1] + size(d) + 40));
+    const dependencies = board.nodes.flatMap((user) => user.uses.map(nodeByName).filter(Boolean).map((provider) =>
+      svg('path', { class: 'uses' + (board.selected?.node === user.name ? ' chosen' : ''),
+        d: curve(givePort(provider), needPort(user, manifestOf(provider).provides)) })));
+    const machines = board.nodes.map((node) => {
+      const manifest = manifestOf(node);
+      const [x, y] = place(nodeKey(node.name));
+      const group = svg('g', {
+        class: 'block infra' + (manifest.runnable ? '' : ' planned') + (board.selected?.node === node.name ? ' chosen' : ''),
+        'data-node': node.name, tabindex: '0', role: 'group',
+        'aria-label': `${node.name}, ${manifest.title}. Arrow keys move it, Enter selects it.`,
+      },
+      svg('rect', { x, y, width: BLOCK.width, height: nodeSize(node), rx: 9 }),
+      svg('text', { class: 'name', x: x + 12, y: y + 20 }, node.name),
+      svg('text', { class: 'kind', x: x + 12, y: y + 36 }, manifest.title + (manifest.runnable ? '' : ' · planned only')));
+      for (const what of needsOf(manifest)) {
+        const [px, py] = needPort(node, what);
+        const fits = drag?.gives && nodeByName(drag.gives) && manifestOf(nodeByName(drag.gives)).provides === what
+          ? (usable(nodeByName(drag.gives), node) ? ' ok' : ' no') : '';
+        group.append(svg('text', { x: px + 12, y: py + 4 }, (manifest.requires.includes(what) ? 'needs ' : 'can use ') + what),
+          svg('circle', { class: 'port' + fits, cx: px, cy: py, r: 6, 'data-need': what, 'data-owner': node.name }));
+      }
+      const [px, py] = givePort(node);
+      group.append(svg('text', { class: 'event', x: px - 12, y: py + 4, 'text-anchor': 'end' }, manifest.provides),
+        svg('circle', { class: 'port', cx: px, cy: py, r: 6, 'data-gives': node.name }));
+      return group;
+    });
+    const width = Math.max(520, ...board.services.map((d) => place(d.name)[0] + BLOCK.width + 40),
+      ...board.nodes.map((n) => place(nodeKey(n.name))[0] + BLOCK.width + 40));
+    const height = Math.max(380, ...board.services.map((d) => place(d.name)[1] + size(d) + 40),
+      ...board.nodes.map((n) => place(nodeKey(n.name))[1] + nodeSize(n) + 40));
     graph.setAttribute('width', width);
     graph.setAttribute('height', height);
-    graph.replaceChildren(...wires,
+    graph.replaceChildren(...wires, ...dependencies,
       ...(drag?.wire ? [svg('path', { class: 'wire loose', d: curve(outPort(blocks[drag.source], drag.event), drag.at) })] : []),
-      ...drawn);
+      ...(drag?.gives ? [svg('path', { class: 'wire loose', d: curve(givePort(nodeByName(drag.gives)), drag.at) })] : []),
+      ...drawn, ...machines);
     if (!drag) paintSide();
   }
 
@@ -410,6 +498,27 @@ function canvasView(live, templates, health) {
         } }, 'Remove wire')));
     }
 
+    const chosenNode = nodeByName(board.selected?.node);
+    if (chosenNode) {
+      const manifest = manifestOf(chosenNode);
+      const options = board.nodes.filter((other) => usable(other, chosenNode));
+      const pick = el('select', { 'aria-label': 'Block to use' }, options.map((n, i) => el('option', { value: i }, n.name)));
+      detail = el('div', {}, el('strong', {}, `${chosenNode.name} · ${manifest.title}`),
+        el('p', { class: 'muted' }, manifest.note),
+        el('ul', {}, chosenNode.uses.map((name) => el('li', {}, 'uses ' + name + ' ',
+          el('button', { onclick: () => { edit(); chosenNode.uses = chosenNode.uses.filter((n) => n !== name); paint(); } },
+            'Unwire')))),
+        options.length > 0 && el('div', { class: 'row' }, pick,
+          el('button', { onclick: () => use(options[Number(pick.value)], chosenNode) }, 'Use')),
+        el('div', { class: 'row' }, el('button', { onclick: () => {
+          edit();
+          board.nodes = board.nodes.filter((n) => n !== chosenNode);
+          for (const other of board.nodes) other.uses = other.uses.filter((n) => n !== chosenNode.name);
+          board.selected = null;
+          paint();
+        } }, 'Remove block')));
+    }
+
     const from = board.services.flatMap((d) => events(d).map((e) => [d.name, e]));
     const to = board.services.filter((d) => d.kind !== 'ranking').flatMap((d) => inputs(d).map((p) => [d.name, p]));
     const source = el('select', { id: 'wire-from' }, from.map(([n, e], i) => el('option', { value: i }, n + ' · ' + e)));
@@ -428,7 +537,7 @@ function canvasView(live, templates, health) {
         ' Allow breaking changes'),
       el('div', { class: 'row' },
         el('button', { class: 'primary', disabled: stale || !board.dirty, onclick: () => act(async () => {
-          board.plan = await api('graph-plan', { base_revision: board.revision, services: board.services, links: board.links });
+          board.plan = await api('graph-plan', { base_revision: board.revision, services: board.services, links: board.links, infrastructure: board.nodes });
         }) }, 'Plan'),
         el('button', { class: 'primary',
           disabled: stale || !plan || plan.verdict === 'refused' || (plan.verdict === 'breaking' && !board.allow),
@@ -451,13 +560,16 @@ function canvasView(live, templates, health) {
     const hit = event.target;
     if (hit.dataset.out) drag = { wire: true, source: hit.dataset.owner, event: hit.dataset.out, at: point(event) };
     else if (hit.dataset.link !== undefined) board.selected = { link: Number(hit.dataset.link) };
+    else if (hit.dataset.gives) drag = { gives: hit.dataset.gives, at: point(event) };
     else {
-      const group = hit.closest('[data-block]');
-      board.selected = group ? { block: group.dataset.block } : null;
+      const group = hit.closest('[data-block], [data-node]');
+      const node = group?.dataset.node;
+      board.selected = !group ? null : node ? { node } : { block: group.dataset.block };
       if (group) {
+        const key = node ? nodeKey(node) : group.dataset.block;
         const [x, y] = point(event);
-        const [bx, by] = place(group.dataset.block);
-        drag = { name: group.dataset.block, dx: x - bx, dy: y - by };
+        const [bx, by] = place(key);
+        drag = { name: key, dx: x - bx, dy: y - by };
       }
     }
     event.preventDefault();
@@ -467,7 +579,7 @@ function canvasView(live, templates, health) {
   graph.addEventListener('pointermove', (event) => {
     if (!drag) return;
     const [x, y] = point(event);
-    if (drag.wire) drag.at = [x, y];
+    if (drag.wire || drag.gives) drag.at = [x, y];
     else board.places[drag.name] = [Math.max(0, Math.round(x - drag.dx)), Math.max(0, Math.round(y - drag.dy))];
     paint();
   });
@@ -478,13 +590,15 @@ function canvasView(live, templates, health) {
     // Capture sends the event to the canvas, so look up what is under the pointer.
     const under = document.elementFromPoint(event.clientX, event.clientY);
     if (was.wire && under?.dataset.in) connect(was.source, was.event, under.dataset.owner, under.dataset.in);
-    else if (!was.wire) keepLayout(board.places);
+    else if (was.gives && under?.dataset.need) use(nodeByName(was.gives), nodeByName(under.dataset.owner));
+    else if (!was.wire && !was.gives) keepLayout(board.places);
     paint();
   });
   graph.addEventListener('keydown', (event) => {
-    const group = event.target.closest('[data-block]');
+    const group = event.target.closest('[data-block], [data-node]');
     if (!group) return;
-    const name = group.dataset.block;
+    const node = group.dataset.node;
+    const name = node ? nodeKey(node) : group.dataset.block;
     const step = { ArrowLeft: [-20, 0], ArrowRight: [20, 0], ArrowUp: [0, -20], ArrowDown: [0, 20] }[event.key];
     if (step) {
       const [x, y] = place(name);
@@ -492,9 +606,9 @@ function canvasView(live, templates, health) {
       keepLayout(board.places);
     } else if (event.key !== 'Enter') return;
     event.preventDefault();
-    board.selected = { block: name };
+    board.selected = node ? { node } : { block: name };
     paint();
-    graph.querySelector(`[data-block="${name}"]`).focus();
+    graph.querySelector(node ? `[data-node="${node}"]` : `[data-block="${name}"]`).focus();
   });
 
   const lego = (template) => {
@@ -503,18 +617,28 @@ function canvasView(live, templates, health) {
     button.addEventListener('dragstart', (event) => event.dataTransfer.setData('text/plain', template.name));
     return button;
   };
+  const machine = (manifest) => {
+    const button = el('button', { class: 'lego', draggable: 'true', onclick: () => addNode(manifest) }, manifest.title,
+      el('small', {}, manifest.runnable ? manifest.kind : 'planned only'));
+    button.addEventListener('dragstart', (event) => event.dataTransfer.setData('text/plain', nodeKey(manifest.block)));
+    return button;
+  };
   const pool = el('div', {}, templates.map(lego),
     el('button', { class: 'lego', onclick: () => go('builder') }, 'Custom block…'),
+    el('details', { open: true }, el('summary', {}, `TemporalStore modules (${catalog.length})`), catalog.map(machine)),
     Object.entries(LATER).map(([kind, list]) => el('details', {}, el('summary', {}, `${kind} (${list.length})`),
       list.map(([name, why]) => el('button', { class: 'lego', disabled: true }, name, el('small', {}, why))))));
   const scroller = el('div', { class: 'scroll' }, graph);
   scroller.addEventListener('dragover', (event) => event.preventDefault());
   scroller.addEventListener('drop', (event) => {
     event.preventDefault();
-    const template = templates.find((t) => t.name === event.dataTransfer.getData('text/plain'));
-    if (!template) return;
+    const dropped = event.dataTransfer.getData('text/plain');
+    const template = templates.find((t) => t.name === dropped);
+    const manifest = catalog.find((m) => nodeKey(m.block) === dropped);
     const [x, y] = point(event);
-    add(template, [Math.max(0, Math.round(x - BLOCK.width / 2)), Math.max(0, Math.round(y - 20))]);
+    const at = [Math.max(0, Math.round(x - BLOCK.width / 2)), Math.max(0, Math.round(y - 20))];
+    if (template) add(template, at);
+    else if (manifest) addNode(manifest, at);
   });
   paint();
   return el('div', { class: 'builder' },
@@ -523,9 +647,18 @@ function canvasView(live, templates, health) {
       el('div', { class: 'row' },
         !live.links.length && !board.dirty && el('button', { class: 'primary', onclick: () => { loadExample(templates); refresh(); } },
           'Load example graph'),
+        !live.infrastructure?.length && !board.nodes.length
+          && el('button', { onclick: () => { loadCluster(); refresh(); } }, 'Load example cluster'),
+        !board.dirty && el('button', { onclick: () => act(showFiles) }, 'Launch and dashboard files'),
         deployed.has('inventory') && el('button', { onclick: () => act(() => sendOrders(5), 'Sent 5 test orders.') },
           'Send 5 test orders'),
-        el('button', { onclick: () => refresh() }, 'Reload'))), scroller)),
+        el('button', { onclick: () => refresh() }, 'Reload'))), scroller),
+      board.files && !board.dirty && panel('Launch and dashboard files', el('div', {},
+        el('p', { class: 'muted' }, 'Written from the applied graph. Studio starts nothing itself.'),
+        board.files.skipped.map((s) => el('p', { class: 'bad' }, `${s.name} is left out. ${s.reason}`)),
+        Object.entries(board.files.files).map(([path, text]) => el('details', {}, el('summary', {}, path),
+          el('a', { download: path.split('/').pop(), href: URL.createObjectURL(new Blob([text])) }, 'Download'),
+          el('pre', {}, text)))))),
     side);
 }
 
@@ -607,7 +740,8 @@ const views = {
     }
     const { templates } = await api('templates');
     const { links } = await api('observe');
-    return canvasView(live, templates, links);
+    const { blocks } = await api('blocks');
+    return canvasView(live, templates, links, blocks);
   },
 
   async formGraph() {

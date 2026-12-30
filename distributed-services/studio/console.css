@@ -91,3 +91,7 @@ summary{cursor:pointer;color:var(--muted);margin-bottom:8px}
 footer{margin-top:20px;font-size:12px}
 a{color:var(--green)}
 @media(max-width:860px){.shell{display:block}nav{display:flex;overflow:auto;border-right:none;border-bottom:1px solid var(--line)}nav button{width:auto;white-space:nowrap}.pair{grid-template-columns:minmax(0,1fr)}main{padding:16px 12px}}
+.graph.canvas .uses{fill:none;stroke:var(--muted);stroke-width:1.2;opacity:.55;pointer-events:none}
+.graph.canvas .uses.chosen{stroke:var(--green);opacity:1;stroke-width:2}
+.graph.canvas .block.infra rect{stroke-dasharray:none;fill:var(--head)}
+.graph.canvas .block.planned rect{stroke-dasharray:4 4;stroke:var(--warn)}
