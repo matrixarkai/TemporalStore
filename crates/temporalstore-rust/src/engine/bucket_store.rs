@@ -368,26 +368,18 @@ fn released_element_name_block_addresses(
         .unwrap_or_default()
 }
 
-/// [`read_bucket_index_value`] for a caller that only inspects the bytes: the cache's shared bytes
-/// are handed back as they are, not copied into a `Vec`. Same address lookup, same identity, same
-/// miss fallbacks.
 pub(super) fn read_bucket_index_string_range(
     cache: &MultiLayerCache,
     block_store: &BlockStore,
     shard_id: ShardId,
     shard: &ShardState,
-    object_key: &str,
-    start: i64,
-    end: i64,
+    key: &str,
+    range: (i64, i64),
 ) -> Option<Vec<u8>> {
-    let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
-    let address = bucket_index_block_address(shard, "string", object_key, None)?;
-    let bucket = crate::engine::hashing::block_routing_bucket(
-        object_key, start_routing_bucket, end_routing_bucket,
-    );
-    super::read_string_range(
-        cache, block_store, shard_id, &address, object_key, bucket, (start, end),
-    )
+    let (start, end) = shard.routing_range();
+    let address = bucket_index_block_address(shard, "string", key, None)?;
+    let bucket = super::block_routing_bucket(key, start, end);
+    super::read_string_range(cache, block_store, shard_id, &address, key, bucket, range)
 }
 
 pub(super) fn read_bucket_index_string_length(

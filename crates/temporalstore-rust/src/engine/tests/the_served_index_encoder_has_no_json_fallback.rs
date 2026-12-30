@@ -70,7 +70,7 @@ fn the_served_index_encoder_does_not_fall_through_to_json_or_read_a_setting() {
     );
     assert!(encoder.len() > 80, "the scan found almost nothing");
     assert!(
-        encoder.contains("encode_index_msgpack(shard).expect("),
+        encoder.contains("encode_index_document(shard).expect("),
         "the encoder no longer returns the msgpack encode unconditionally: {encoder}"
     );
     assert!(
@@ -115,7 +115,7 @@ fn the_served_index_encoder_does_not_fall_through_to_json_or_read_a_setting() {
     );
     assert!(reader.len() > 400, "the scan found almost nothing: {reader}");
     assert!(
-        reader.contains("rmp_serde::from_slice") && !reader.contains("serde_json"),
+        reader.contains("crate::serde_pb::from_slice") && !reader.contains("serde_json"),
         "the codec arms read JSON, or no longer read the msgpack payload: {reader}"
     );
 
@@ -149,7 +149,7 @@ fn a_shard_that_was_never_stamped_is_written_as_msgpack_and_reads_back_current()
 
     let bytes = serialize_index(&shard);
     assert!(bytes.starts_with(b"TSIDX\x01"), "served index must be the container");
-    assert_eq!(bytes[6], 2, "an unstamped shard must be written as msgpack (codec 2), not JSON (codec 1)");
+    assert_eq!(bytes[6], 5, "an unstamped shard must be written as a document (codec 5), not JSON (codec 1)");
 
     let decoded = decode_index_bytes(&bytes).expect("the image decodes");
     assert!(decoded.strings().contains_key("stamp-probe"), "the content must survive");
@@ -180,4 +180,21 @@ fn the_stamp_a_reader_sees_is_the_header_and_not_the_field_inside_the_payload() 
     unsupported[7..11].copy_from_slice(&31u32.to_be_bytes());
     let refused = decode_index_bytes(&unsupported).expect_err("version 31 is refused");
     assert!(refused.contains("struct version"), "unhelpful refusal: {refused}");
+}
+
+/// The crate carries no MessagePack library: the served index was its last user, and a dependency
+/// that nothing calls is the way a second encoding finds its way back in.
+///
+/// rust-internal: reads this crate's own manifest, no external surface
+#[test]
+fn the_crate_depends_on_no_message_pack_library() {
+    let manifest = include_str!("../../../Cargo.toml");
+    // The control: this is the crate's own manifest and it declares dependencies at all.
+    assert!(manifest.lines().any(|line| line.trim_start().starts_with("serde = ")));
+    let named: Vec<&str> = manifest
+        .lines()
+        .map(str::trim_start)
+        .filter(|line| line.starts_with("rmp") || line.starts_with("msgpack"))
+        .collect();
+    assert!(named.is_empty(), "a MessagePack library is declared again: {named:?}");
 }

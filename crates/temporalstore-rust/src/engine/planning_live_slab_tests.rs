@@ -101,7 +101,7 @@ fn unpublished_compaction_slabs_remain_retained_and_retirement_rechecks_liveness
     physical(&engine);
     engine.block_store.roll_slab().unwrap();
     let pending = engine.block_store.append(&[9; 64]).unwrap().block_slab_id();
-    engine.unpublished_compaction_slabs.write().unwrap().insert(1, BTreeSet::from([pending]));
+    engine.unpublished_compaction_slabs.write().unwrap().insert(1, BTreeSet::from([pending]).into());
     let ids = engine.block_store.slab_ids().unwrap();
     crate::snapshot_probe::reset();
     assert!(engine.planning_live_block_slab_ids(1, Some(&ids), false).contains(&pending));
@@ -149,7 +149,7 @@ fn the_in_memory_slab_figures_never_call_a_slab_stale_that_the_tally_omits() {
     let ids = physical(&engine);
     engine.block_store.roll_slab().unwrap();
     let pending = engine.block_store.append(&[9; 64]).unwrap().block_slab_id();
-    engine.unpublished_compaction_slabs.write().unwrap().insert(1, BTreeSet::from([pending]));
+    engine.unpublished_compaction_slabs.write().unwrap().insert(1, BTreeSet::from([pending]).into());
     let sealed = ids[0];
     let named = engine.storage_slab_figures_in_memory(1);
     assert!(
@@ -199,7 +199,7 @@ fn the_slab_rows_decline_when_the_tally_omits_a_slab() {
     let ids = physical(&engine);
     engine.block_store.roll_slab().unwrap();
     let pending = engine.block_store.append(&[9; 64]).unwrap().block_slab_id();
-    engine.unpublished_compaction_slabs.write().unwrap().insert(1, BTreeSet::from([pending]));
+    engine.unpublished_compaction_slabs.write().unwrap().insert(1, BTreeSet::from([pending]).into());
     assert!(engine.sealed_slab_live_rows(1).is_some(), "CONTROL: every slab is named or pinned");
     engine.forget_tally_slab_for_test(1, ids[0]);
     assert!(engine.sealed_slab_live_rows(1).is_none(), "a slab the tally omits was answered for");

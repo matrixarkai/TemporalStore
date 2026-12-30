@@ -92,7 +92,7 @@ fn bytes_on_disk(root: &std::path::Path) -> (u64, u64, u64) {
             .len();
         slab_files += 1;
     }
-    let manifest = std::fs::metadata(slab_manifest_path(root))
+    let manifest = std::fs::metadata(slab_index::active_path(root))
         .map(|meta| meta.len())
         .unwrap_or(0);
     let marker = std::fs::metadata(durable_namespace::marker(root)).map_or(0, |meta| meta.len());
@@ -184,6 +184,7 @@ fn the_open_read_counter_is_the_bytes_on_disk_at_two_corpus_sizes() {
         assert_eq!(records, slabs * RECORDS_PER_SLAB);
         assert!(slab_bytes > 0 && manifest_bytes > 0, "both kinds of file must exist");
 
+        let index_before = crate::index_log::index_log_piece_read_counts_on_this_thread().0;
         let process_before = block_store_file_read_counts();
         let store = BlockStore::new(root);
         let process_after = block_store_file_read_counts();
@@ -204,17 +205,10 @@ fn the_open_read_counter_is_the_bytes_on_disk_at_two_corpus_sizes() {
             process_after.1 - process_before.1
         );
 
-        assert_eq!(
-            open_bytes,
-            slab_bytes + manifest_bytes,
-            "the open's counter must be the slabs plus the manifest, to the byte: counter \
-             {open_bytes}, slabs {slab_bytes}, manifest {manifest_bytes}"
-        );
-        assert_eq!(
-            open_reads,
-            slabs + 2,
-            "one read per slab plus one for the manifest"
-        );
+        assert_eq!(open_bytes, slab_bytes, "all slab payload bytes are charged");
+        assert_eq!(open_reads, slabs, "one read per slab");
+        let index_bytes = crate::index_log::index_log_piece_read_counts_on_this_thread().0 - index_before;
+        assert!(index_bytes >= manifest_bytes, "Index recovery must account for its own reads");
         // AND THE OLD ROW IS UNMOVED, which is the point of putting this on its own counter: an
         // open hands back no record, so the field that counts records handed back must not move.
         assert_eq!(
@@ -235,8 +229,8 @@ fn the_open_read_counter_is_the_bytes_on_disk_at_two_corpus_sizes() {
          the reading: {small_bytes} -> {large_bytes}"
     );
     assert_eq!(
-        large_reads - 2,
-        (small_reads - 2) * 4,
+        large_reads,
+        small_reads * 4,
         "one read per slab, so the slab reads must scale exactly with the slab count"
     );
 }
@@ -263,8 +257,8 @@ fn an_open_of_an_empty_store_reads_nothing_and_one_slab_reads_exactly_that_slab(
     let store = BlockStore::new(dir.path());
     assert_eq!(
         store.open_file_read_counts(),
-        (slab_bytes + manifest_bytes, 3),
-        "one slab, its manifest, and the identity-format marker"
+        (slab_bytes, 1),
+        "physical metadata is counted by Index"
     );
 }
 
@@ -281,7 +275,7 @@ fn the_open_read_counter_recovers_a_planted_slab_exactly() {
     // so the two figures would differ by the skip as well as by the plant.
     let plain = tempfile::tempdir().expect("tempdir");
     build_appended_store(plain.path(), 3);
-    let (_, plain_manifest, _) = bytes_on_disk(plain.path());
+
     let plain_open = BlockStore::new(plain.path()).open_file_read_counts();
 
     let planted_dir = tempfile::tempdir().expect("tempdir");
@@ -289,13 +283,10 @@ fn the_open_read_counter_recovers_a_planted_slab_exactly() {
     // before the one being measured.
     let planted = vec![0_u8; 100_003];
     build_appended_store_with_extra(planted_dir.path(), 3, Some((9_999, &planted)));
-    let (_, planted_manifest, _) = bytes_on_disk(planted_dir.path());
+
     let planted_open = BlockStore::new(planted_dir.path()).open_file_read_counts();
 
-    // The manifests are not the same size on both sides, so they are subtracted off rather than
-    // assumed to cancel.
-    let slab_growth =
-        (planted_open.0 - planted_manifest) - (plain_open.0 - plain_manifest);
+    let slab_growth = planted_open.0 - plain_open.0;
     assert_eq!(
         slab_growth,
         planted.len() as u64,
@@ -491,6 +482,7 @@ const MODULES: &[(&str, &str)] = &[
     ("slab_backend.rs", include_str!("slab_backend.rs")),
     ("slab_record.rs", include_str!("slab_record.rs")),
     ("slab_ids.rs", include_str!("slab_ids.rs")),
+    ("slab_index.rs", include_str!("slab_index.rs")),
     ("slab_manifest.rs", include_str!("slab_manifest.rs")),
     ("slab_manifest_wire.rs", include_str!("slab_manifest_wire.rs")),
     ("slab_reports.rs", include_str!("slab_reports.rs")),
@@ -498,6 +490,7 @@ const MODULES: &[(&str, &str)] = &[
     ("catalog_publication.rs", include_str!("catalog_publication.rs")),
     ("catalog_rows.rs", include_str!("catalog_rows.rs")),
     ("durable_namespace.rs", include_str!("durable_namespace.rs")),
+    ("durable_namespace_wire.rs", include_str!("durable_namespace_wire.rs")),
     ("quarantine_scan.rs", include_str!("quarantine_scan.rs")),
     ("read_retention.rs", include_str!("read_retention.rs")),
     ("slab_live_stats.rs", include_str!("slab_live_stats.rs")),

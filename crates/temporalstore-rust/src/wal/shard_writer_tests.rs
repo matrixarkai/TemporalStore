@@ -21,6 +21,97 @@ fn decoded_records(store: &LocalWriteAheadLogStore, shard: ShardId) -> Vec<Write
     rows.into_iter().map(|(_, record)| record).collect()
 }
 
+#[test]
+fn matrixobject_gauge_rechecks_a_roll_between_measurement_and_counter_capture() {
+    use crate::served_storage::{serve_root_from_object_store_batched, stop_serving_root};
+    struct Reset<'a>(&'a std::path::Path);
+    impl Drop for Reset<'_> {
+        fn drop(&mut self) {
+            SHARD_WRITER_PHASE.with(|slot| { slot.borrow_mut().take(); });
+            set_wal_segment_bytes_for_test(None);
+            stop_serving_root(self.0);
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let _reset = Reset(root);
+    serve_root_from_object_store_batched(root, crate::served_storage::tests::matrixobject(), "roll-gauge/").unwrap();
+    set_wal_segment_bytes_for_test(Some(1));
+    let store = LocalWriteAheadLogStore::new(root);
+    for value in 1..=3 {
+        store.append_with_sync(1, command(value), true).unwrap();
+    }
+    let before = store.sealed_wal_pieces(1).len();
+    assert!(before > 0);
+    let other = store.clone();
+    SHARD_WRITER_PHASE.with(|slot| {
+        *slot.borrow_mut() = Some(("sealed_gauge", Box::new(move || {
+            assert!(other.shard_writer(1).inner.try_lock().is_ok());
+            other.append_with_sync(1, command(4), true).unwrap();
+            SHARD_WRITER_PHASE.with(|next| {
+                *next.borrow_mut() = Some(("sealed_snapshot", Box::new(move || {
+                    assert!(other.shard_writer(1).inner.try_lock().is_ok());
+                })));
+            });
+        })));
+    });
+    let gauge = store.stats_without_rescan(1);
+    assert!(SHARD_WRITER_PHASE.with(|slot| slot.borrow().is_none()));
+    assert!(store.sealed_wal_pieces(1).len() > before);
+    let expected = store.stats(1);
+    assert_eq!(gauge.last_sequence, expected.last_sequence);
+    assert_eq!(gauge.last_flushed_sequence, expected.last_flushed_sequence);
+    assert_eq!(gauge.persistent_bytes, expected.persistent_bytes);
+    assert_eq!(store.stats_without_rescan(1).persistent_bytes, expected.persistent_bytes);
+    assert_eq!(decoded_records(&store, 1).len(), 4);
+
+    let listing = store.shard_writer(1).maintenance_pieces(root, 1);
+    for value in 1..=3 {
+        store.append_with_sync(2, command(value), true).unwrap();
+    }
+    assert!(!store.sealed_wal_pieces(2).is_empty());
+    WAL_SEGMENT_LISTING_ENTRIES.with(|n| n.set(0));
+    assert_eq!(store.stats_without_rescan(1).persistent_bytes, expected.persistent_bytes);
+    WAL_SEGMENT_LISTING_ENTRIES.with(|n| assert_eq!(n.get(), 0));
+    assert!(std::sync::Arc::ptr_eq(&listing, &store.shard_writer(1).maintenance_pieces(root, 1)));
+
+    // Two rolls before sample capture and one after it. The returned
+    // counters and dirty suffix must describe the same writer cut.
+    store.append_with_sync(1, command(5), true).unwrap();
+    let concurrent = store.clone();
+    let (tx, rx) = mpsc::channel();
+    SHARD_WRITER_PHASE.with(|slot| {
+        *slot.borrow_mut() = Some(("sealed_gauge", Box::new(move || {
+            assert!(concurrent.shard_writer(1).inner.try_lock().is_ok());
+            concurrent.append_with_sync(1, command(6), true).unwrap();
+            concurrent.append_with_sync(1, command(7), true).unwrap();
+            SHARD_WRITER_PHASE.with(|next| {
+                *next.borrow_mut() = Some(("sealed_snapshot", Box::new(move || {
+                    assert!(concurrent.shard_writer(1).inner.try_lock().is_ok());
+                    tx.send((concurrent.stats(1), concurrent.appended_len_from_sequence(1, 2).unwrap())).unwrap();
+                    concurrent.append_with_sync(1, command(8), true).unwrap();
+                })));
+            });
+        })));
+    });
+    let (gauge, bytes) = store.stats_with_claim(1, Some(2));
+    assert!(SHARD_WRITER_PHASE.with(|slot| slot.borrow().is_none()));
+    let (expected, expected_bytes) = rx.try_recv().unwrap();
+    assert_eq!(bytes, expected_bytes);
+    assert_eq!(gauge.last_sequence, 7);
+    assert_eq!(gauge.last_flushed_sequence, expected.last_flushed_sequence);
+    assert_eq!(gauge.persistent_bytes, expected.persistent_bytes);
+    let expected = store.stats(1);
+    assert_eq!(expected.last_sequence, 8);
+    let next = store.stats_without_rescan(1);
+    assert_eq!(next.last_sequence, 8);
+    assert_eq!(next.persistent_bytes, expected.persistent_bytes);
+    WAL_SEGMENT_LISTING_ENTRIES.with(|n| n.set(0));
+    assert_eq!(store.stats_without_rescan(1).persistent_bytes, expected.persistent_bytes);
+    WAL_SEGMENT_LISTING_ENTRIES.with(|n| assert_eq!(n.get(), 0));
+    assert_eq!(decoded_records(&store, 1).len(), 8);
+}
+
 fn parked_owner_allows_peer(phase: &'static str, buffered: bool) {
     let directory = tempfile::tempdir().unwrap();
     // Leave real on-disk history for the cold path to reconcile, not an empty warm cache.

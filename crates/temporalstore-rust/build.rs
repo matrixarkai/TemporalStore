@@ -12,8 +12,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build_server(true)
         .codec_path("crate::sdk::BatchResponseCodec")
         .bytes([
+            ".temporalstore.v1.BitmapHashProjectionWire.projection",
             ".temporalstore.v1.RetainedStringResponse.value",
             ".temporalstore.v1.CacheUploadFrame.data",
+            ".temporalstore.v1.CacheUploadRequest.Payload.data",
             ".temporalstore.v1.StringReadChunk.data",
         ])
         .compile_protos(&[proto, window_reduce], &["../../proto"])?;

@@ -437,17 +437,22 @@ impl TemporalStoreClient {
 
         let path = format!("/shards/{shard_id}");
         let options = self.inner.options.http_options();
-        let response: GetShardResponse = match &self.inner.options.meta_addr {
+        let lookup: crate::meta::ShardRouteResponse = match &self.inner.options.meta_addr {
             Some(addr) => get_meta_json(addr, &path, options)?,
             None => get_json_with_options(&self.inner.options.proxy_addr, &path, options)?,
         };
+        let response = lookup.registration;
         if !response.status.ok {
             return Err(ClientError::Status(response.status.message));
         }
-        let server_addr = response
-            .location
-            .ok_or_else(|| ClientError::Status("route missing".to_string()))?
-            .server_addr;
+        let owner = response.location
+            .ok_or_else(|| ClientError::Status("route missing".to_string()))?;
+        let server_addr = match lookup.raft_route {
+            Some(route) => route.endpoint
+                .ok_or_else(|| ClientError::Status("Raft leader unavailable".to_string()))?
+                .server_addr,
+            None => owner.server_addr,
+        };
         // Stamp the topology this route was resolved against. Without it the route is
         // version 0 = unknown, the staleness check treats unknown as stale, and the entry is
         // dropped on the very next request -- which is why the cache never returned a hit.

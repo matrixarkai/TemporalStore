@@ -169,6 +169,7 @@ async fn run_case(root: &Path, case: &StorageMigrationCase) -> StorageProduction
         shard_id: case.shard_id,
         selected_dump_buckets: dirty_buckets,
         max_dump_buckets_per_round: 64,
+        max_dump_objects_per_round: 0,
         // Both thresholds at zero: this harness drives the dump itself and must not be told to
         // wait for pressure to build. A delay here would leave the buckets it just dirtied
         // undumped and every assertion after this line would be about the wrong state.

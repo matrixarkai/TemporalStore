@@ -451,13 +451,12 @@ fn what_one_live_item_count_costs_at_one_hundred_thousand_keys() {
     assert!(items > 0, "the count saw no item at {KEYS} keys: the trigger would read every log as garbage");
 }
 
-/// A collection unlinks only index-log pieces wholly below the retain floor, and everything below
-/// that floor is already in the dump a reload starts from. So a store reopened after a collection
-/// must read exactly what it read before the collection, key for key -- the pieces it gave back
-/// were never needed to rebuild it.
+/// Collection can rewrite a sealed piece that straddles the retain floor. The bytes it removes
+/// must be covered by the durable checkpoint, so a reopen must read the same values, key for key.
 #[test]
 fn a_reload_after_the_index_collection_reads_what_it_read_before() {
     const KEYS: usize = 256;
+    const ENTRY_BUDGET: usize = 200;
     let dir = tempfile::tempdir().unwrap();
     let read_all = |engine: &TemporalEngine| -> Vec<String> {
         (0..KEYS)
@@ -470,8 +469,18 @@ fn a_reload_after_the_index_collection_reads_what_it_read_before() {
             })
             .collect()
     };
-    let (before, after_collection, log_after) = {
+    let (before, after_collection, collected_piece, piece_after) = {
         let engine = open(dir.path());
+        assert!(engine.set_config(crate::control::SetConfigRequest {
+            shard_id: 1,
+            config: crate::control::Config {
+                version: 2,
+                async_storage: false,
+                ..Default::default()
+            },
+        }).ok);
+        // Slab-backed durable writes allow the completed dump to publish a checkpoint frontier.
+        let _placement = crate::engine::value_once_in_test(false);
         // Rounds of overwrites, each dumped, so the index log fills sealed pieces whose records
         // newer ones supersede, and the whole log ends below the floor.
         let mut round = 0u8;
@@ -490,26 +499,67 @@ fn a_reload_after_the_index_collection_reads_what_it_read_before() {
         }
         let before = read_all(&engine);
         let log_before = engine.index_log_store.log_len_bytes(1);
+        assert!(engine.index_gc_image_marker(1).is_some(), "missing periodic Index publication");
+        let collected_piece = engine.index_log_store.validation_source_path_for_test(1);
+        let piece_before = std::fs::metadata(&collected_piece).unwrap().len();
         let request = StorageLifecycleRequest { shard_id: 1, ..Default::default() };
         let mut log_after = log_before;
-        for _ in 0..64 {
-            crate::engine::with_periodic_index_gc_bytes_threshold_for_test(0, || {
-                engine.apply_periodic_index_gc(request.clone(), None, 200)
-            });
+        let mut piece_after = piece_before;
+        let mut removed_records = 0;
+        let mut progress = Vec::new();
+        for round in 0..256 {
+            if let Some(step) = engine
+                .resume_periodic_index_prefix(1, ENTRY_BUDGET, &[], &[])
+                .unwrap()
+            {
+                use crate::index_log::{ActiveValidationStep, CatalogPrefixStep};
+                let note = match step {
+                    CatalogPrefixStep::Active(ActiveValidationStep::Complete { report, .. })
+                    | CatalogPrefixStep::Removed(report) => {
+                        removed_records += report.records_removed;
+                        format!("completed with {report:?}")
+                    }
+                    CatalogPrefixStep::Active(ActiveValidationStep::Blocked) => "active blocked".into(),
+                    CatalogPrefixStep::Active(ActiveValidationStep::Stale) => "active stale".into(),
+                    other => format!("pending={}, frames={}", other.is_pending(), other.physical_frames()),
+                };
+                if progress.last().is_none_or(|(_, previous)| *previous != note) {
+                    progress.push((round, note));
+                }
+            } else {
+                let report = crate::engine::with_periodic_index_gc_bytes_threshold_for_test(
+                    0,
+                    || engine.apply_periodic_index_gc(request.clone(), None, ENTRY_BUDGET),
+                );
+                let note = format!(
+                    "applied={}, removed={}, floor={:?}, skip={}",
+                    report.applied, report.records_removed, report.retain_from_index_log_sequence,
+                    report.skipped_reason,
+                );
+                removed_records += report.records_removed;
+                if progress.last().is_none_or(|(_, previous)| *previous != note) {
+                    progress.push((round, note));
+                }
+            }
             log_after = engine.index_log_store.log_len_bytes(1);
-            if log_after < log_before {
+            piece_after = std::fs::metadata(&collected_piece).unwrap().len();
+            if removed_records > 0 {
                 break;
             }
         }
         // CONTROL: the collection really gave pieces back, or the comparison below proves nothing.
-        assert!(log_after < log_before, "the collection removed nothing: {log_before} B before and after");
-        (before, read_all(&engine), log_after)
+        assert!(
+            piece_after < piece_before && removed_records > 0,
+            "the collection removed nothing: piece {piece_before} -> {piece_after} B, \
+             log {log_before} -> {log_after} B; progress: {progress:?}"
+        );
+        (before, read_all(&engine), collected_piece, piece_after)
     };
     assert_eq!(after_collection, before, "the collection changed what the live store reads");
     let reopened = open(dir.path());
     assert_eq!(
-        reopened.index_log_store.log_len_bytes(1),
-        log_after,
+        std::fs::metadata(collected_piece).unwrap().len(),
+        piece_after,
         "the reload did not start from the collected log"
     );
     assert_eq!(read_all(&reopened), before, "a reload after the collection reads something else");

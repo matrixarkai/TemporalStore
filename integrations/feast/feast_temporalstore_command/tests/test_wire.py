@@ -58,6 +58,25 @@ def encode_timestamp_rows(rows):
 
 
 class RequestEncodingTest(unittest.TestCase):
+    def test_canonical_projection_span_rejects_overlong_and_truncated_lengths(self):
+        for length in (0, 127, 128, 16383, 16384):
+            value = bytes(length)
+            for overlong in (False, True):
+                prefix = bytearray(_wire._varint(length))
+                if overlong:
+                    prefix[-1] |= 128
+                    prefix.append(0)
+                body = b"\x1a" + prefix + value
+                with self.subTest(length=length, overlong=overlong):
+                    if overlong:
+                        with self.assertRaises(_wire.WireError):
+                            _wire._canonical_message_span(_wire._Reader(body), 26)
+                    else:
+                        offset, end = _wire._canonical_message_span(_wire._Reader(body), 26)
+                        self.assertEqual(body[offset:end], value)
+                    with self.assertRaises(_wire.WireError):
+                        _wire._canonical_message_span(_wire._Reader(body[:-1]), 26)
+
     @unittest.skipUnless(TEMPORALSTORE_SDK_AVAILABLE, "temporalstore_sdk is not installed")
     def test_canonical_projection_decoder_preserves_values_and_falls_back(self):
         # protoc --encode=temporalstore.v1.HashBatchGetResponse, split around the
@@ -70,6 +89,27 @@ class RequestEncodingTest(unittest.TestCase):
         self.assertIsNone(_wire.decode_canonical_get_rows(raw + b"\x20\x01", 1))
         row_error = bytes.fromhex("1a0d120b1209726f775f6572726f72")
         self.assertIsNone(_wire.decode_canonical_get_rows(raw + row_error, 1))
+        pb = temporalstore_sdk.commands
+        boundary_values = [b"x" * length for length in (0, 1, 127, 128, 255, 16383, 16384)]
+        response = pb.HashBatchGetResponse(status=pb.Status(ok=True, code="ok"))
+        cells = response.rows.add().cells
+        for boundary in boundary_values:
+            cells.add(value=boundary)
+        self.assertEqual(_wire.decode_canonical_get_rows(response.SerializeToString(), 1), [boundary_values])
+
+    def test_borrowed_projection_keeps_public_values_as_bytes(self):
+        expected = [[None, b"", b"s" * 511, b"l" * 512]]
+        raw = wire_fixtures.get_response(expected)
+        copied = _wire.decode_canonical_get_rows(raw, 1)
+        borrowed = _wire.decode_canonical_get_rows(raw, 1, borrow_large=True)
+        self.assertEqual(copied, expected)
+        self.assertEqual(borrowed, expected)
+        self.assertIs(type(copied[0][3]), bytes)
+        self.assertIs(type(borrowed[0][2]), bytes)
+        self.assertIs(type(borrowed[0][3]), memoryview)
+        self.assertTrue(borrowed[0][3].readonly)
+        self.assertIs(borrowed[0][3].obj, raw)
+        self.assertIsNone(_wire.decode_canonical_get_rows(raw[:-1], 1, borrow_large=True))
 
     def test_a_read_request_is_the_schemas_encoding(self):
         body = _wire.encode_get_request(7, ["a", "bb"], ["f1", "f2"])
@@ -145,6 +185,54 @@ class ResponseDecodingTest(unittest.TestCase):
         self.assertIsNone(_wire.decode_canonical_grpc_rows(wire[:-1], 1))
         acknowledged = bytes.fromhex("2001")
         self.assertIsNone(_wire.decode_canonical_grpc_rows(wire + acknowledged, 1))
+
+    @unittest.skipUnless(TEMPORALSTORE_SDK_AVAILABLE, "temporalstore_sdk is not installed")
+    def test_canonical_grpc_dense_bitmap_handles_empty_and_tail_bits(self):
+        pb = temporalstore_sdk.commands
+        status = pb.Status(ok=True, code="ok")
+        values = [b"feature"] * 31 + [b"", b"last"]
+        response = pb.BatchExecuteResponse(status=status)
+        row = response.responses.add(status=status, result_kind=5, values=values)
+        for tail in (b"\x01", b"\xff", b"\x00"):
+            row.values_present = b"\xff" * 4 + tail
+            expected = values if tail != b"\x00" else values[:-1] + [None]
+            self.assertEqual(_wire.decode_canonical_grpc_rows(response.SerializeToString(), 1), [expected])
+
+    def test_canonical_grpc_projection_borrows_only_present_large_values(self):
+        values = [b"", b"x" * 1024, b"y" * (1024 * 1024), b"short"]
+        batch = wire_fixtures.command_projection_response(values, b"\x0d", topology=0)
+        proxy = wire_fixtures.proxy_projection_event(batch, topology=7)
+        read_batch = lambda raw, count, *bounds: _wire.decode_canonical_grpc_rows(
+            raw, count, *bounds, borrow_large=True,
+        )
+        for wire, decode in (
+            (batch, read_batch),
+            (proxy, lambda raw, count: _wire.decode_canonical_proxy_rows(raw, count, read_batch)),
+        ):
+            with self.subTest(wire_size=len(wire)):
+                row, = decode(wire, 1)
+                self.assertEqual(row, [b"", None, values[2], b"short"])
+                self.assertIs(type(row[0]), bytes)
+                self.assertIs(type(row[3]), bytes)
+                self.assertIs(type(row[2]), memoryview)
+                self.assertTrue(row[2].readonly)
+                self.assertIs(row[2].obj, wire)
+                self.assertIsNone(decode(wire[:-1], 1))
+        ordinary, = _wire.decode_canonical_grpc_rows(batch, 1)
+        self.assertIs(type(ordinary[2]), bytes)
+
+    def test_canonical_wide_grpc_projection_preserves_empty_and_missing_cells(self):
+        for width in (96, 97, 128):
+            values = [str(i).encode() for i in range(width - 1)] + [b""]
+            for last_present in (True, False):
+                with self.subTest(width=width, last_present=last_present):
+                    bitmap = bytearray(b"\xff" * ((width + 7) // 8))
+                    expected = values
+                    if not last_present:
+                        bitmap[-1] &= ~(1 << ((width - 1) % 8))
+                        expected = values[:-1] + [None]
+                    wire = wire_fixtures.command_projection_response(values, bytes(bitmap), topology=7)
+                    self.assertEqual(_wire.decode_canonical_grpc_rows(wire, 1), [expected])
 
     def test_a_read_response_keeps_missing_and_empty_cells_apart(self):
         decoded = _wire.decode_get_response(bytes.fromhex(GET_RESPONSE))

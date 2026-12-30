@@ -11,7 +11,7 @@ use super::constants::{FEATURE_BLOCK_BINARY_MAGIC, FEATURE_BLOCK_MAGIC};
 use super::state::PackedFeatureBlockDecode;
 use super::hashing::BlockIdentity;
 use super::{
-    append_value, read_block_bytes, read_block_bytes_cold, read_block_shared_keyed,
+    append_owned_value_of_object, read_block_bytes, read_block_bytes_cold, read_block_shared_keyed,
     stable_block_object_id, BlockKeys,
 };
 use crate::storage_config::context_block_target_bytes;
@@ -467,9 +467,7 @@ fn append_timestamped_kv_blocks_inner(
             encoded_blocks.push(encode_feature_block(&chunk));
             chunk_points.push(chunk);
         }
-        // Hand the store a slice of each block instead of a clone of it. The block is kept anyway,
-        // for the cache put below, so the clone was a second full copy of a JSON block -- and a
-        // block is several times its payload, because a value is written as decimal numbers.
+        // Borrow encoded blocks for the slab append, then move them into the WAL.
         let writes: Vec<crate::block_store::BlockAppendRecord<'_>> = encoded_blocks
             .iter()
             .enumerate()
@@ -482,22 +480,17 @@ fn append_timestamped_kv_blocks_inner(
                 )
             })
             .collect();
-        // Carry these blocks in this write's record, the way `append_value` does for a single
-        // block. This writer batches straight to the block store, so it never staged anything: a
-        // synchronous feature write's record named an address and carried nothing, and because it
-        // carried nothing the record kept its operation instead. After a crash that loses the
-        // un-fsynced block -- which the single barrier permits -- replay installed the outcomes,
-        // the outcomes named a block that was never written, and the read had nothing to fall back
-        // to. The whole series came back empty.
-        for packed in &encoded_blocks {
-            super::block_in_wal::stage(object_id, None, packed.as_slice());
-        }
         let addresses = block_store.append_batch_with_block_metadata_for_shard(shard_id, writes)?;
         if addresses.len() != chunk_points.len() {
             return Err(BlockStoreError::Io(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "batch block append returned fewer addresses than chunks",
             )));
+        }
+        // The WAL carries the same bytes as the slab so recovery can read a block
+        // whose slab copy was lost before its deferred sync.
+        for packed in encoded_blocks {
+            super::block_in_wal::stage_owned(object_id, None, packed);
         }
         for (chunk, address) in chunk_points.into_iter().zip(addresses)
         {
@@ -513,17 +506,16 @@ fn append_timestamped_kv_blocks_inner(
 
     for chunk in chunks {
         let packed = encode_feature_block(&chunk);
-        let address = append_value(
+        let address = append_owned_value_of_object(
             cache,
             block_store,
             shard_id,
-            &packed,
-            Some(object_id),
-            // `None`, matching `stable_block_object_id(shard_id, kind, key)` at the
-            // top of this function: a packed series block is not an ELEMENT of anything.
-            None,
-            Some(routing_bucket),
+            packed,
+            object_id,
+            routing_bucket,
             async_storage,
+            super::execute_on_shard::PackedFrameCache::Eager,
+            || 0,
         )?;
         refs.extend(
             chunk
@@ -878,11 +870,15 @@ pub(super) fn read_feature_value_with<R>(
     identity: BlockIdentity<'_>,
     routing_bucket: Option<u32>,
     keys: &mut BlockKeys,
+    tails: Option<&super::sample_tail::SampleTails>,
     with: impl FnOnce(&[u8]) -> R,
 ) -> Option<R> {
     let cache_key = keys.key(shard_id, address, routing_bucket);
     let bytes = read_block_shared_keyed(cache, block_store, shard_id, address, identity, cache_key)?;
-    with_feature_point_value(&bytes, timestamp_ms, with)
+    with_feature_point_value(&bytes, timestamp_ms, |value| {
+        super::sample_tail::sample_value(tails, timestamp_ms, value, with)
+    })
+    .flatten()
 }
 
 /// Where a run of ascending reads has got to in one sound binary block.
@@ -995,6 +991,9 @@ enum HeldFeatureCursor {
 pub(super) struct FeatureRangeReader {
     keys: BlockKeys,
     held: Option<HeldFeatureBlock>,
+    /// The tails of the key being read, copied once when the reader is made for it; `None` for the
+    /// key that holds none, which is nearly every key.
+    tails: Option<super::sample_tail::SampleTails>,
 }
 
 impl FeatureRangeReader {
@@ -1002,6 +1001,16 @@ impl FeatureRangeReader {
         Self {
             keys: BlockKeys::new(),
             held: None,
+            tails: None,
+        }
+    }
+
+    /// A reader of the key whose tails are `tails`: every value it hands out is the fold.
+    pub(super) fn over(tails: Option<&super::sample_tail::SampleTails>) -> Self {
+        Self {
+            keys: BlockKeys::new(),
+            held: None,
+            tails: tails.cloned(),
         }
     }
 
@@ -1031,7 +1040,9 @@ impl FeatureRangeReader {
                 cursor: HeldFeatureCursor::Unchecked,
             });
         }
+        let tails = self.tails.as_ref();
         let held = self.held.as_mut()?;
+        let with = |value: &[u8]| super::sample_tail::sample_value(tails, timestamp_ms, value, with);
         let bytes = held.bytes.as_slice();
         // Log-backed points usually occupy distinct blocks. Read those once and
         // validate a cursor only when the next lookup reuses the held block.
@@ -1043,9 +1054,9 @@ impl FeatureRangeReader {
         }
         match &mut held.cursor {
             HeldFeatureCursor::Ascending(cursor) => {
-                cursor.value_at(bytes, timestamp_ms).map(with)
+                cursor.value_at(bytes, timestamp_ms).map(with).flatten()
             }
-            _ => with_feature_point_value(bytes, timestamp_ms, with),
+            _ => with_feature_point_value(bytes, timestamp_ms, with).flatten(),
         }
     }
 }

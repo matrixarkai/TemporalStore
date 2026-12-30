@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Serve repeatable Feast HTTP vector-search cases with a local Qdrant store."""
+"""Serve repeatable Feast HTTP vector-search cases with a local vector store."""
 
 import argparse
 import json
@@ -22,15 +22,23 @@ class FixedEmbedding:
     async def aembed(self, texts):
         return self.embed(texts)
 
-def write_config(root: Path) -> None:
+def write_config(root: Path, backend: str) -> None:
+    if backend == "milvus":
+        # Feast's v2 searches use L2 by default when no metric is supplied.
+        backend_config = f"""  type: milvus
+  path: {root / "vectors.db"}
+  embedding_dim: 3
+  metric_type: L2"""
+    else:
+        backend_config = f"""  type: qdrant
+  path: {root / "vectors"}"""
     root.joinpath("feature_store.yaml").write_text(f"""
 project: gateway_vector
 provider: local
 registry: registry.db
 entity_key_serialization_version: 3
 online_store:
-  type: qdrant
-  path: {root / "vectors"}
+{backend_config}
   vector_enabled: true
 """)
 
@@ -38,11 +46,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="New directory for the fixture and cases.json")
     parser.add_argument("--port", type=int, default=25023)
+    parser.add_argument("--backend", choices=("qdrant", "milvus"), default="qdrant")
     args = parser.parse_args()
     root = args.directory.resolve()
     root.mkdir(parents=True, exist_ok=False)
 
-    write_config(root)
+    write_config(root, args.backend)
     data = pd.DataFrame({
         "doc_id": list(range(64)),
         "text": [f"document {i}" for i in range(64)],

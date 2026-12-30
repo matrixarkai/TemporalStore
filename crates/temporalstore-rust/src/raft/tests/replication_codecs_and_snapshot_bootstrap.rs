@@ -455,13 +455,72 @@ fn temporal_raft_data_node_backend_rejects_corrupt_storage_apply_fence_on_restar
     backend.propose(encoded).unwrap();
     backend.trigger_snapshot().unwrap();
 
-    let path = dir.path().join("temporalraft-7-1.json");
+    let path = dir.path().join("temporalraft-7-1.pb");
     let bytes = std::fs::read(&path).unwrap();
-    let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    value["storage_apply_fence"]["checksum"] = serde_json::Value::String("corrupt".to_string());
-    std::fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+    let mut state = <crate::sdk::v1::RaftDurableState as prost::Message>::decode(bytes.as_slice())
+        .unwrap();
+    state.storage_apply_fence.as_mut().unwrap().checksum = "corrupt".to_string();
+    std::fs::write(&path, prost::Message::encode_to_vec(&state)).unwrap();
 
     let _ = TemporalRaftConsensusBackend::new_data_node(options, engine);
+}
+
+#[cfg(feature = "temporal-raft-engine")]
+#[test]
+fn temporal_raft_durable_state_is_a_protobuf_message_that_reloads_whole() {
+    use super::temporal_raft_integration::TemporalRaftConsensusBackend;
+    use prost::Message as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = TemporalEngine::default();
+    engine.load_shard(7);
+    let options = DataRaftConsensusOptions {
+        shard_id: 7,
+        replica_id: 1,
+        group_id: 77,
+        wal_dir: Some(dir.path().to_path_buf()),
+        ..DataRaftConsensusOptions::default()
+    };
+    let mut backend = TemporalRaftConsensusBackend::new_data_node(options.clone(), engine.clone());
+    backend.start().unwrap();
+    let propose = |backend: &mut TemporalRaftConsensusBackend, name: &str| {
+        let encoded = serialize_data_raft_log(&DataRaftLogCodecEntry {
+            shard_id: 7,
+            raft_index: 1,
+            log_id: 1,
+            log_size: 0,
+            wal_sequence: 1,
+            command: Command::StringSet {
+                key: name.to_string(),
+                value: b"value".to_vec(),
+            },
+        })
+        .unwrap();
+        backend.propose(encoded).unwrap();
+    };
+    propose(&mut backend, "durable-0");
+    propose(&mut backend, "durable-1");
+    backend.trigger_snapshot().unwrap();
+    propose(&mut backend, "durable-2");
+
+    let bytes = std::fs::read(dir.path().join("temporalraft-7-1.pb")).unwrap();
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).is_err(),
+        "the durable state is a protobuf message, not a document"
+    );
+    let state = crate::sdk::v1::RaftDurableState::decode(bytes.as_slice()).unwrap();
+    assert_eq!(state.log.len(), 1);
+    assert!(state.log[0].command.is_some());
+    assert!(!state.log[0].checksum.is_empty());
+    let snapshot = state.snapshot.expect("the snapshot is kept");
+    let carried = crate::sdk::v1::RaftDurableLog::decode(snapshot.payload_bytes.as_slice()).unwrap();
+    assert_eq!(carried.records.len(), 2, "the snapshot carries the log it compacted");
+
+    let restored = TemporalRaftConsensusBackend::new_data_node(options, engine);
+    let report = restored.report();
+    assert_eq!(report.durable_log_records, 1);
+    assert!(report.snapshot_installed);
+    assert!(report.storage_apply_fence_valid);
 }
 
 #[cfg(feature = "temporal-raft-engine")]
@@ -2264,4 +2323,99 @@ fn local_replica_cache_policy_survives_snapshot_install_and_recovery() {
     let restored = open();
     assert_eq!(calls.load(Ordering::Relaxed), 4);
     check(&restored);
+}
+
+#[test]
+fn append_rejects_a_compacted_suffix_without_its_base_and_interior_holes() {
+    let cluster = RaftCluster::new_single_shard(1, [1, 2, 3]);
+    cluster.set_alive(3, false).unwrap();
+    for i in 1..=3 {
+        cluster.propose(Command::StringSet {
+            key: format!("key-{i}"),
+            value: vec![i],
+        }).unwrap();
+    }
+    cluster.set_alive(3, true).unwrap();
+    let full = cluster.build_append_entries_request(3).unwrap();
+    assert_eq!(full.entries.len(), 3);
+    for missing in [0, 1] {
+        let mut broken = full.clone();
+        broken.entries.remove(missing);
+        let response = cluster.receive_append_entries(broken).unwrap();
+        assert!(!response.success);
+        assert_eq!(response.reject_reason.as_deref(), Some("noncontiguous_log"));
+        assert_eq!(response.match_index, 0);
+    }
+    assert!(cluster.receive_append_entries(full).unwrap().success);
+    for i in 1..=3 {
+        let get = Command::StringGet { key: format!("key-{i}") };
+        assert_eq!(cluster.read_from_replica(3, get).unwrap(),
+                   CommandResponse::Bytes { value: Some(vec![i]) });
+    }
+}
+
+#[test]
+fn snapshot_rpc_does_not_erase_a_same_term_vote() {
+    let leader = RaftCluster::new_single_shard(1, [1, 2, 3]);
+    leader.propose(Command::StringSet {
+        key: "snapshot".into(),
+        value: vec![1],
+    }).unwrap();
+    let mut request = leader.build_install_snapshot_request(3).unwrap();
+    request.term = 3;
+    let follower = RaftCluster::new_single_shard(1, [1, 2, 3]);
+    let vote = VoteRequest {
+        pre_vote: false,
+        rpc: None,
+        shard_id: 1,
+        term: 3,
+        candidate_id: 1,
+        target_id: 3,
+        last_log_index: 0,
+        last_log_term: 0,
+    };
+    assert!(follower.receive_vote_request(vote).unwrap().vote_granted);
+    let result = follower.receive_install_snapshot(request).unwrap();
+    assert!(result.success, "{result:?}");
+    assert_eq!(follower.hard_state(3).unwrap().voted_for, Some(1));
+}
+
+#[test]
+fn compacted_follower_redirects_short_probe_without_claiming_a_match() {
+    let leader = RaftCluster::new_single_shard(1, [1, 2, 3]);
+    let follower = RaftCluster::new_single_shard(1, [1, 2, 3]);
+    leader.set_alive(3, false).unwrap();
+    for i in 1..=37 {
+        leader.propose(Command::StringSet {
+            key: format!("k{i}"),
+            value: vec![i],
+        }).unwrap();
+        if i == 12 {
+            let image = leader.build_install_snapshot_request(3).unwrap();
+            assert!(follower.receive_install_snapshot(image).unwrap().success);
+        }
+    }
+    leader.set_alive(3, true).unwrap();
+    let first = leader.build_capped_append_entries_request(3, 5).unwrap();
+    assert_eq!(first.prev_log_index, 0);
+    let hint = follower.receive_append_entries(first).unwrap();
+    assert!(!hint.success);
+    assert_eq!(hint.reject_reason.as_deref(), Some("prefix_compacted"));
+    assert_eq!(hint.match_index, 12);
+    leader.record_append_entries_response(3, &hint).unwrap();
+    assert_eq!(leader.commit_index(3).unwrap(), 0);
+    for prev in [12, 17, 22, 27, 32] {
+        let req = leader.build_capped_append_entries_request(3, 5).unwrap();
+        assert_eq!(req.prev_log_index, prev);
+        if prev == 12 {
+            let mut wrong = req.clone();
+            wrong.prev_log_term += 1;
+            assert!(!follower.receive_append_entries(wrong).unwrap().success);
+        }
+        let ack = follower.receive_append_entries(req).unwrap();
+        assert!(ack.success);
+        assert_eq!(ack.match_index, prev + 5);
+        leader.record_append_entries_response(3, &ack).unwrap();
+    }
+    assert_eq!(follower.commit_index(3).unwrap(), 37);
 }
