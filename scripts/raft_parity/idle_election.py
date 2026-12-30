@@ -9,9 +9,8 @@ import sys
 import time
 from pathlib import Path
 
-from audit_aggregate_wal import Command, WalEnvelope, crc32c
-
 import live
+from audit_aggregate_wal import Command, WalEnvelope, crc32c
 
 if not __debug__:
     raise RuntimeError("requires assertions")
