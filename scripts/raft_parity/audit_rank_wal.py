@@ -5,7 +5,7 @@ import struct
 import sys
 
 from temporalstore.v1.temporalstore_pb2 import FEATURE_WRITE_POLICY_MERGE_REDUCE
-from audit_aggregate_wal import Command, read_log, crc32c
+from audit_aggregate_wal import Command, read_segments, crc32c
 from rank_wire import HEADER, field, uint
 
 
@@ -55,14 +55,14 @@ def audit(root, segment):
         canonical = None
         for node in (1, 2, 3):
             wal = directory / f"shard-{shard}" / f"node-{node}-wal"
-            path, = wal.glob(f"shard-{shard}/node-{node}.segments/*.wal*")
-            entries, n = read_log(path, shard, None)
+            paths = sorted(wal.glob(f"shard-{shard}/node-{node}.segments/*.wal*"))
+            entries, n = read_segments(paths, shard, None)
             frames += n
             if canonical is None:
                 markers += verify(entries, shard, offset, workers, count)
                 canonical = entries
             else:
-                assert canonical == entries, path
+                assert canonical == entries, paths
     return dict(segment=segment, frames=frames, markers=markers, logical_writes=2*workers*count)
 
 

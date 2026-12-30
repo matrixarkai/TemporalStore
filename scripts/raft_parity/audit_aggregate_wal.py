@@ -1,4 +1,4 @@
-"""Audit stopped, unrotated RF3 aggregate WALs against the exact fixture inputs.
+"""Audit stopped, uncompacted RF3 aggregate WALs against the exact fixture inputs.
 
 Set PYTHONPATH to the protoc output directory for temporalstore.v1.temporalstore_pb2.
 Only completed segments listed in results.jsonl are inspected. No recovery writes.
@@ -30,32 +30,44 @@ def crc32c(data):
 
 
 def read_log(path, shard, size):
-    with gzip.open(path, "rb") if path.suffix == ".gz" else path.open("rb") as stream:
-        entries = []
-        sequence = committed = applied = 0
-        while header := stream.read(8):
-            length, crc = struct.unpack("<II", header)
-            assert 0 < length <= 64 * 1024 * 1024, length
-            data = stream.read(length)
-            assert len(data) == length and crc32c(data) == crc, (path, sequence)
-            frame = WalEnvelope.FromString(data)
-            sequence += 1
-            record = frame.record
-            assert sequence == frame.sequence and record.membership.shard_id == shard
-            start = frame.delta.from_index if frame.HasField("delta") else 0
-            assert start <= len(entries), (path, start, len(entries))
-            for i, entry in enumerate(record.entries, start):
-                assert entry.index == i + 1 and entry.shard_id == shard
-                if i < len(entries):
-                    assert entries[i] == entry, (path, i, "rewritten entry")
-                else:
-                    entries.append(entry)
-            assert start + len(record.entries) == len(entries), (path, sequence, "short prefix")
-            assert committed <= record.hard_state.commit_index <= len(entries)
-            committed = record.hard_state.commit_index
-            assert applied <= record.apply_snapshot_fence.applied_index <= committed
-            applied = record.apply_snapshot_fence.applied_index
-        assert committed == applied == len(entries) and (size is None or len(entries) == size), (path, committed, applied, len(entries))
+    return read_segments([path], shard, size)
+
+
+def read_segments(paths, shard, size):
+    # Audit the entire retained history. Rotation starts with a full base,
+    # and must preserve every earlier entry and the frame sequence.
+    entries = []
+    sequence = committed = applied = 0
+    assert paths
+    for path in paths:
+        previous = sequence
+        with gzip.open(path, "rb") if path.suffix == ".gz" else path.open("rb") as stream:
+            while header := stream.read(8):
+                length, crc = struct.unpack("<II", header)
+                assert 0 < length <= 64 * 1024 * 1024, length
+                data = stream.read(length)
+                assert len(data) == length and crc32c(data) == crc, (path, sequence)
+                frame = WalEnvelope.FromString(data)
+                if sequence == previous:
+                    assert not frame.HasField("delta"), (path, "missing base")
+                sequence += 1
+                record = frame.record
+                assert sequence == frame.sequence and record.membership.shard_id == shard
+                start = frame.delta.from_index if frame.HasField("delta") else 0
+                assert start <= len(entries), (path, start, len(entries))
+                for i, entry in enumerate(record.entries, start):
+                    assert entry.index == i + 1 and entry.shard_id == shard
+                    if i < len(entries):
+                        assert entries[i] == entry, (path, i, "rewritten entry")
+                    else:
+                        entries.append(entry)
+                assert start + len(record.entries) == len(entries), (path, sequence, "short prefix")
+                assert committed <= record.hard_state.commit_index <= len(entries)
+                committed = record.hard_state.commit_index
+                assert applied <= record.apply_snapshot_fence.applied_index <= committed
+                applied = record.apply_snapshot_fence.applied_index
+        assert sequence > previous, (path, "empty WAL segment")
+    assert committed == applied == len(entries) and (size is None or len(entries) == size), (path, committed, applied, len(entries))
     return entries, sequence
 
 
