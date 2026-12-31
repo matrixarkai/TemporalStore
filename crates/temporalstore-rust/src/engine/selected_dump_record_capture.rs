@@ -475,12 +475,10 @@ mod tests {
     }
 
     fn encoded(record: &crate::index_log::CapturedBucketDump) -> Vec<u8> {
-        crate::index_log::BucketDumpRecord {
-            durable_slab_cut: None,
-            shard_id: 1, sequence: 1, routing_bucket: record.routing_bucket,
-            dumped_wal_sequence: record.dumped_wal_sequence, applied_wal_sequence: None,
-            items: record.items.clone(), key_states: record.key_states.clone(),
-        }.encode_body().unwrap()
+        crate::index_log_wire::encode_bucket_dump_fields(
+            1, 1, record.routing_bucket, record.dumped_wal_sequence,
+            &record.items, &record.key_states, None,
+        ).unwrap()
     }
 
     #[test]

@@ -4760,17 +4760,10 @@ mod filed_record_tests {
     use super::*;
 
     fn encoded(dump: &crate::index_log::CapturedBucketDump) -> Vec<u8> {
-        use crate::index_log::IndexEncode as _;
-        crate::index_log::BucketDumpRecord {
-            durable_slab_cut: None,
-            shard_id: 1,
-            sequence: 1,
-            routing_bucket: dump.routing_bucket,
-            dumped_wal_sequence: dump.dumped_wal_sequence,
-            applied_wal_sequence: None,
-            items: dump.items.clone(),
-            key_states: dump.key_states.clone(),
-        }.encode_body().unwrap()
+        crate::index_log_wire::encode_bucket_dump_fields(
+            1, 1, dump.routing_bucket, dump.dumped_wal_sequence,
+            &dump.items, &dump.key_states, None,
+        ).unwrap()
     }
 
     fn key_at(bucket: u32, label: &str) -> String {
@@ -4797,6 +4790,48 @@ mod filed_record_tests {
             command: Command::HashSet { key: keys[1].clone(), field: "field".into(), value: vec![13; 64] },
         }).status.ok);
         (engine, keys)
+    }
+
+    #[test]
+    fn inline_and_spilled_dump_rows_match_the_existing_record_encoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, _) = source(dir.path());
+        engine.shards.with_state(1, |state| {
+            let state = state.unwrap();
+            let keys = state.dirty_objects.keys_in_bucket(7);
+            let anchor = state.checkpoint_wal_sequence().unwrap();
+            let captured = build_bucket_dump(state, 7, anchor, &keys, 0, 63);
+            assert!(captured.items.len() >= 2);
+            for count in 0..=2 {
+                let items = captured.items.iter().take(count).cloned().collect::<smallvec::SmallVec<[_; 1]>>();
+                assert_eq!(items.spilled(), count > 1);
+                let dump = crate::index_log::BucketDump {
+                    routing_bucket: captured.routing_bucket,
+                    dumped_wal_sequence: anchor,
+                    key_states: captured.key_states.clone(),
+                    items,
+                };
+                let compact = crate::index_log_wire::encode_bucket_dump_fields(
+                    1, 1, dump.routing_bucket, anchor, &dump.items, &dump.key_states, None,
+                ).unwrap();
+                let owned: Vec<_> = dump.items.iter().cloned().map(|item| crate::index_log::IndexItem {
+                    kind: item.kind,
+                    routing_bucket: item.routing_bucket,
+                    block_ref_key: item.block_ref_key.to_string(),
+                    object_key: item.object_key,
+                    model_id: item.model_id.to_owned(),
+                    object_id: item.object_id,
+                    entry: item.entry,
+                    deleted: item.deleted,
+                }).collect();
+                let normal = crate::index_log_wire::encode_bucket_dump_fields(
+                    1, 1, dump.routing_bucket, anchor, &owned, &dump.key_states, None,
+                ).unwrap();
+                assert_eq!(compact, normal);
+                let decoded = crate::index_log_wire::decode_bucket_dump(&compact).unwrap();
+                assert_eq!(decoded.items, owned);
+            }
+        });
     }
 
     #[test]

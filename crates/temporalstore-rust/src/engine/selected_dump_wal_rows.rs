@@ -3,6 +3,7 @@
 
 //! Private model rows for frame binding, never a complete or serializable checkpoint.
 use super::*;
+use crate::index_log::DumpItemList;
 use super::super::dump_wal_dependencies::{DumpWalSource, PreparedDumpWal, VerifiedDumpWal, VerifiedDumpRecordBindings};
 use super::super::storage_bucket_internals::{LiveBlockEntry, ModelWalkTally};
 
@@ -49,15 +50,15 @@ fn named_rows<V: Clone>(
 
 impl SelectedWalRows {
     /// Restrict only this private proof input, never the serving index or a full image.
-    pub(super) fn restrict_to_recorded_strings<K>(
+    pub(super) fn restrict_to_recorded_strings<K, I: DumpItemList>(
         &mut self,
-        records: &[crate::index_log::BucketDump<K>],
+        records: &[crate::index_log::BucketDump<K, I>],
     ) -> Result<(), SelectedWalRowsUnavailable> {
         if self.only_listed_strings && !records.is_empty() && records.len() == self.entries.len()
             && records.iter().zip(&self.entries).all(|(record, listed)| {
-                let [item] = record.items.as_slice() else { return false; };
+                let [item] = record.items.as_items() else { return false; };
                 listed.filed_bucket() == Some(record.routing_bucket)
-                    && item.model_id == "string" && item.object_key == listed.object_key
+                    && item.model_id.as_ref() == "string" && item.object_key == listed.object_key
                     && item.entry.as_ref().is_some_and(|entry| {
                         entry.block_slab_id() == super::super::HOT_BLOCK_SLAB_ID
                             && live_block_key(entry) == live_block_key(&listed.address)
@@ -73,10 +74,10 @@ impl SelectedWalRows {
         // one, rather than against itself, is what lets a non-qualifying item (for example a
         // key `push_object_dirty_onto_its_existing_blocks` left dirty on a cold-tier block)
         // refuse the whole capture instead of being silently absent from both sides.
-        let intended: BTreeSet<Arc<str>> = records.iter().flat_map(|record| record.items.iter())
+        let intended: BTreeSet<Arc<str>> = records.iter().flat_map(|record| record.items.as_items().iter())
             .map(|item| Arc::clone(&item.object_key)).collect();
-        let keys: BTreeSet<Arc<str>> = records.iter().flat_map(|record| record.items.iter())
-            .filter(|item| item.model_id == "string" && item.entry.as_ref()
+        let keys: BTreeSet<Arc<str>> = records.iter().flat_map(|record| record.items.as_items().iter())
+            .filter(|item| item.model_id.as_ref() == "string" && item.entry.as_ref()
                 .is_some_and(|entry| entry.block_slab_id() == super::super::HOT_BLOCK_SLAB_ID))
             .map(|item| Arc::clone(&item.object_key)).collect();
         if keys.is_empty() || keys != intended {
@@ -241,7 +242,7 @@ impl SelectedWalRows {
         let mut placements = BTreeMap::new();
         let strings = source.strings();
         for ((entry, record), (bucket, node)) in entries.iter().zip(records).zip(nodes) {
-            let [item] = record.items.as_slice() else { return Err("record item count"); };
+            let [item] = record.items.as_items() else { return Err("record item count"); };
             let address = live_block_key(&entry.address);
             if record.routing_bucket != *bucket || entry.filed_bucket() != Some(*bucket)
                 || item.model_id != "string" || item.object_key != entry.object_key
@@ -658,7 +659,7 @@ mod retained_row_tests {
     fn empty_record_projection_refuses_without_changing_owned_rows() {
         let (mut fragment, _) = fragment(true);
         let before = crate::serde_pb::to_vec(&fragment.rows.bucket_index.objects).unwrap();
-        assert_eq!(fragment.restrict_to_recorded_strings::<crate::index_log::KeyState>(&[]),
+        assert_eq!(fragment.restrict_to_recorded_strings::<crate::index_log::KeyState, Vec<crate::index_log::IndexItem>>(&[]),
             Err(SelectedWalRowsUnavailable::RecordedStringProjection));
         assert_eq!(crate::serde_pb::to_vec(&fragment.rows.bucket_index.objects).unwrap(), before);
     }

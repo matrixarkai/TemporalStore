@@ -249,20 +249,20 @@ fn kind_from_number(number: u32) -> Result<IndexItemKind, String> {
 }
 
 impl ProtoIndexItem {
-    pub fn from_item(item: &IndexItem) -> Self {
+    pub fn from_item<H: ToString, M: AsRef<str>>(item: &IndexItem<H, M>) -> Self {
         let mut wire = ProtoIndexItem {
             object_id: item.object_id as u32,
             object_id_wide: item.object_id,
             deleted: item.deleted,
             routing_bucket: item.routing_bucket,
             object_key: item.object_key.to_string(),
-            block_ref_key: item.block_ref_key.clone(),
+            block_ref_key: item.block_ref_key.to_string(),
             kind: kind_to_number(item.kind),
             ..ProtoIndexItem::default()
         };
-        match MODEL_ID_NUMBERS.iter().position(|name| *name == item.model_id) {
+        match MODEL_ID_NUMBERS.iter().position(|name| *name == item.model_id.as_ref()) {
             Some(position) => wire.model_id = position as u32 + 1,
-            None => wire.model_name = item.model_id.clone(),
+            None => wire.model_name = item.model_id.as_ref().to_owned(),
         }
         match item.entry.as_ref() {
             Some(entry) => {
@@ -571,12 +571,12 @@ pub fn encode_bucket_dump<K: crate::engine::key_state_wire::KeyStateBlob>(
     )
 }
 
-pub(crate) fn encode_bucket_dump_fields<K: crate::engine::key_state_wire::KeyStateBlob>(
+pub(crate) fn encode_bucket_dump_fields<K: crate::engine::key_state_wire::KeyStateBlob, H: ToString, M: AsRef<str>>(
     shard_id: crate::types::ShardId,
     sequence: u64,
     routing_bucket: u32,
     dumped_wal_sequence: u64,
-    items: &[crate::index_log::IndexItem],
+    items: &[crate::index_log::IndexItem<H, M>],
     states: &[K],
     durable_slab_cut: Option<crate::index_log::DurableSlabCut>,
 ) -> Result<Vec<u8>, String> {
