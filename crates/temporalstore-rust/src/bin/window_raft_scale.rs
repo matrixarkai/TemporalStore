@@ -610,19 +610,72 @@ fn propose_or_read(
     }
 }
 
+fn convergence_floor(
+    leader: RaftNodeId,
+    reference: Option<&RaftClusterStatus>,
+) -> Result<u64, &'static str> {
+    let status = reference.ok_or("status_unavailable")?;
+    if !status.has_majority {
+        return Err("no_majority");
+    }
+    if status.leader_id != leader {
+        return Err("leader_changed");
+    }
+    if status.commit_index == 0 {
+        return Err("empty_commit");
+    }
+    Ok(status.commit_index)
+}
+
+#[test]
+fn convergence_requires_a_committed_reference_from_the_expected_leader() {
+    let mut status = RaftClusterStatus {
+        leader_id: 1,
+        current_term: 2,
+        commit_index: 8192,
+        majority: 2,
+        live_voters: 3,
+        has_majority: true,
+        leader_lease_valid: true,
+        nodes: Vec::new(),
+    };
+    assert_eq!(convergence_floor(1, None), Err("status_unavailable"));
+    assert_eq!(convergence_floor(1, Some(&status)), Ok(8192));
+    assert_eq!(convergence_floor(2, Some(&status)), Err("leader_changed"));
+    status.has_majority = false;
+    assert_eq!(convergence_floor(1, Some(&status)), Err("no_majority"));
+    status.has_majority = true;
+    status.commit_index = 0;
+    assert_eq!(convergence_floor(1, Some(&status)), Err("empty_commit"));
+}
+
 impl ShardGroup {
     // Check each process locally. A leader can only estimate how far a peer has applied.
     fn verify_applied(&self, root: &std::path::Path) -> bool {
         let (leader, addr) = self.leader.read().unwrap().clone();
-        let Ok(reference) =
-            get_json_with_options::<RaftClusterStatus>(&addr, "/raft/status", request_options())
-        else {
-            return false;
+        let reference = get_json_with_options::<RaftClusterStatus>(
+            &addr, "/raft/status", request_options(),
+        ).ok();
+        let floor = match convergence_floor(leader, reference.as_ref()) {
+            Ok(floor) => floor,
+            Err(reason) => {
+                // Preserve a failed initial probe separately. No floor was
+                // established, so there is no valid replica snapshot to publish.
+                let record = serde_json::json!({
+                    "shard": self.shard_id,
+                    "expected_leader": leader,
+                    "reason": reason,
+                    "reported_leader": reference.as_ref().map(|s| s.leader_id),
+                    "term": reference.as_ref().map(|s| s.current_term),
+                    "commit": reference.as_ref().map(|s| s.commit_index),
+                    "has_majority": reference.as_ref().map(|s| s.has_majority),
+                });
+                eprintln!("convergence_failure {record}");
+                let file = root.join(format!("shard-{}-probe-failure.json", self.shard_id));
+                fs::write(file, record.to_string()).expect("save failed convergence probe");
+                return false;
+            }
         };
-        let floor = reference.commit_index;
-        if !reference.has_majority || reference.leader_id != leader || floor == 0 {
-            return false;
-        }
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let mut snapshots = Vec::new();
