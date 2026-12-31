@@ -60,6 +60,8 @@ pub struct StagedWalAppend {
     /// Whether this append wrote a base whose snapshot boundary ADVANCED -- the one kind of
     /// record that supersedes on-disk history. Its barrier makes earlier segments prunable.
     compacting_base: bool,
+    // Keep the preceding segment's image too, for recovery from a torn active base.
+    previous_image_index: Option<u64>,
 }
 
 impl LocalRaftWal {
@@ -187,20 +189,8 @@ impl LocalRaftWal {
                 file.sync_data()?;
             }
             fs::rename(&tmp, &path)?;
-            // Prune superseded images: recovery only ever reattaches the newest.
-            if let Ok(entries) = fs::read_dir(self.node_segment_dir(shard_id, node_id)) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name();
-                    let name = name.to_string_lossy();
-                    if let Some(stem) = name.strip_prefix("image-").and_then(|rest| {
-                        rest.strip_suffix(".bin")
-                    }) {
-                        if stem.parse::<u64>().map(|old| old < index).unwrap_or(false) {
-                            let _ = fs::remove_file(entry.path());
-                        }
-                    }
-                }
-            }
+            // Keep every recovery source until the WAL naming this image
+            // has passed its barrier. Even opening the next segment can fail.
         }
         let mut externalized = record.clone();
         if let Some(snapshot) = externalized.installed_snapshot.as_mut() {
@@ -208,6 +198,22 @@ impl LocalRaftWal {
             snapshot.state_image_externalized = true;
         }
         Ok(Some(externalized))
+    }
+
+    fn prune_images_before(&self, shard_id: ShardId, node_id: RaftNodeId, keep_from: u64) {
+        let Ok(files) = fs::read_dir(self.node_segment_dir(shard_id, node_id)) else {
+            return;
+        };
+        for entry in files.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let index = name.strip_prefix("image-")
+                .and_then(|tail| tail.strip_suffix(".bin"))
+                .and_then(|digits| digits.parse::<u64>().ok());
+            if index.is_some_and(|old| old < keep_from) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
     }
 
     /// Reattach an externalized image to a recovered record. A record that references a file
@@ -548,8 +554,17 @@ impl LocalRaftWal {
         // and only at a segment boundary can pruning reclaim it. Ordinary re-bases (an empty
         // log, a conflict) stay in-segment: rotating on every one turned each read-index
         // persist into file churn and erased the record trail the legacy contract promises.
+        let previous_image_index = cursor.persisted_marker_index;
         let marker_advanced =
             marker_index.is_some() && marker_index != cursor.persisted_marker_index;
+        // Order the image directory entry before any WAL frame referring to it.
+        // This also covers retry after a failed directory sync.
+        #[cfg(unix)]
+        if wal_sync && marker_advanced && record.installed_snapshot.as_ref()
+            .is_some_and(|s| s.state_image_externalized)
+        {
+            fs::File::open(&segment_dir)?.sync_all()?;
+        }
         let rotate = (active_len > 0 && active_len + encoded.len() as u64 > rotate_threshold)
             || (wrote_base && marker_advanced && active_len > 0);
         if rotate {
@@ -647,6 +662,7 @@ impl LocalRaftWal {
             slow_fsync_threshold_ms,
             wal_sync,
             compacting_base: wrote_base && marker_advanced,
+            previous_image_index,
         })
     }
 
@@ -668,6 +684,7 @@ impl LocalRaftWal {
             slow_fsync_threshold_ms,
             wal_sync,
             compacting_base,
+            previous_image_index,
         } = staged;
         if !self.cached_node_cursor_owner(shard_id, node_id)
             .is_some_and(|registered| Arc::ptr_eq(&registered, &owner))
@@ -711,6 +728,11 @@ impl LocalRaftWal {
         };
         let completed_active = cursor.segments.last()
             .is_some_and(|segment| segment.segment_id == active_segment_id);
+        // The replacement segment's name must survive before old files go away.
+        #[cfg(unix)]
+        if wal_sync && completed_active && compacting_base {
+            fs::File::open(self.node_segment_dir(shard_id, node_id))?.sync_all()?;
+        }
         if wal_sync && completed_active && cursor.segments.len() > effective_keep {
             let remove = cursor.segments.len() - effective_keep;
             let outcome: io::Result<()> = (|| {
@@ -728,6 +750,14 @@ impl LocalRaftWal {
             outcome?;
         }
 
+        // Only the current owner of a synced, active compacting base may
+        // retire images. A failed or superseded append leaves them for a later
+        // compaction. Never prune the predecessor retained for torn-tail replay.
+        if wal_sync && completed_active && compacting_base {
+            if let (Some(previous), Some(current)) = (previous_image_index, cursor.persisted_marker_index) {
+                self.prune_images_before(shard_id, node_id, previous.min(current));
+            }
+        }
         let slow_fsync_backpressure_observed = last_fsync_elapsed_ms >= slow_fsync_threshold_ms;
         cursor.released_segment_count = released_segment_count;
         cursor.last_fsync_elapsed_ms = last_fsync_elapsed_ms;
