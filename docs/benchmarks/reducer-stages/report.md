@@ -232,3 +232,73 @@ A second pass checked 688,128 exact acknowledgment IDs, reconstructed the stage 
 | proposal total | 99.99 | 93 | 11.17 |
 
 Thresholds are rounded from powers of two in nanoseconds. Each row uses all timed writes. A proposal can cross several thresholds or spend time in multiple stages. The table cannot identify which stages were slow on the same individual request.
+
+## Twenty-shard server profile on fresh fixtures
+
+Eight additional trials exercised 327,680 fresh cases with 128 workers per shard and three voters in each of 20 groups. All 1,310,720 writes and 1,310,720 post-restart reads passed. The audit verified 1,421,606 log frames, compared all replicas against their inputs and checked every ledger ID. A compiler was active at launch for each trial. This instrumented series measures behavior under contention. The build and workload differ from the two-shard profile.
+
+| Phase | Ops/s | Target hits | Median scheduled p99 ms | Median RPC p99 ms | Worst gap ms |
+|---|---:|---:|---:|---:|---:|
+| write | 9,538.54 | 0/8 | 2,815.21 | 533.49 | 546.56 |
+| read | 11,997.22 | 4/8 | 0.89 | 0.53 | 33.04 |
+
+### Local results on the same eight inputs
+
+Each local pass verified every result and presence bit against the fixtures. The local figures use the earlier single-core procedure with eight alternating pairs after warm-up. A block contains 256 operations. Transport, replication and storage are excluded. The full distributed baseline service remains unavailable.
+
+| Implementation | Operation | Median ops/s | Median p99 µs/block |
+|---|---|---:|---:|
+| baseline | write | 67,551,113.93 | 12.26 |
+| baseline | read | 73,862,420.6 | 11.93 |
+| rust | write | 93,061,844.76 | 9.01 |
+| rust | read | 87,537,076.7 | 9.96 |
+
+### Pooled server histograms
+
+Thresholds use powers of two. The last column counts samples at or above 134,217,728 ns. The read phase includes readiness checks and recovery work. Each phase reports all observed server stages. Nested timers and background work preclude adding rows.
+
+| Phase | Stage | Samples | p50 upper ns | p95 upper ns | p99 upper ns | ≥134.22 ms (%) |
+|---|---|---:|---:|---:|---:|---:|
+| write | proposal lock | 1,310,720 | 64 | 256 | 262,144 | 0 |
+| write | receipt lock | 1,310,720 | 512 | 131,072 | 2,097,152 | 0 |
+| write | leader wal stage | 1,310,720 | 32,768 | 524,288 | 8,388,608 | 0 |
+| write | leader flush wait | 1,310,720 | 67,108,864 | 134,217,728 | 134,217,728 | 0.76 |
+| write | quorum wait | 1,310,720 | 268,435,456 | 536,870,912 | 536,870,912 | 53.84 |
+| write | receipt | 1,310,720 | 4,096 | 16,384 | 65,536 | 0 |
+| write | engine apply batch | 60,176 | 16,777,216 | 67,108,864 | 67,108,864 | 0.01 |
+| write | commit and apply | 26,329 | 16,777,216 | 33,554,432 | 67,108,864 | 0 |
+| write | commit persist | 26,279 | 16,777,216 | 33,554,432 | 67,108,864 | 0.05 |
+| write | peer append rpc | 35,645 | 33,554,432 | 67,108,864 | 134,217,728 | 0.04 |
+| write | peer response | 35,645 | 33,554,432 | 134,217,728 | 134,217,728 | 0.45 |
+| write | receive append | 35,645 | 33,554,432 | 67,108,864 | 134,217,728 | 0.04 |
+| write | wal sync | 179,276 | 16,777,216 | 33,554,432 | 33,554,432 | 0 |
+| write | decode proposal | 1,310,720 | 8,192 | 32,768 | 131,072 | 0 |
+| write | proposal total | 1,310,720 | 268,435,456 | 536,870,912 | 1,073,741,824 | 95.5 |
+| write | encode response | 1,310,720 | 2,048 | 8,192 | 32,768 | 0 |
+| read | engine apply batch | 480 | 536,870,912 | 536,870,912 | 1,073,741,824 | 100 |
+| read | peer append rpc | 25,260 | 262,144 | 524,288 | 2,097,152 | 0 |
+| read | peer response | 25,260 | 8,192 | 65,536 | 65,536 | 0 |
+| read | receive append | 25,259 | 32,768 | 65,536 | 262,144 | 0 |
+| read | read index | 1,310,880 | 4,096 | 8,192 | 16,384 | 0 |
+| read | replica read | 1,310,880 | 32,768 | 65,536 | 131,072 | 0 |
+| read | wal sync | 1,278 | 8,388,608 | 33,554,432 | 67,108,864 | 0 |
+| read | decode read | 1,310,880 | 8,192 | 32,768 | 32,768 | 0 |
+| read | read total | 1,310,880 | 32,768 | 65,536 | 131,072 | 0 |
+| read | encode response | 1,310,880 | 2,048 | 4,096 | 16,384 | 0 |
+
+### Driver timings on the same runs
+
+These values are medians of per-run percentiles. Setup and ledger sync are per worker. Dispatch lag is measured from the scheduled slot.
+
+| Stage | p50 µs | p95 µs | p99 µs | Worst µs |
+|---|---:|---:|---:|---:|
+| write prepare | 1 | 3 | 17.5 | 79,903 |
+| write dispatch lag | 879,792 | 2,189,038 | 2,598,388.5 | 8,696,898 |
+| write validate | 0 | 0 | 0 | 3,496 |
+| write ledger append | 8 | 1,667.5 | 17,782.5 | 95,683 |
+| write ledger sync | 11,357.5 | 17,106.5 | 19,710.5 | 60,776 |
+| write worker setup | 84,304.5 | 271,127 | 314,315 | 917,940 |
+| read prepare | 1 | 2 | 4 | 1,604 |
+| read dispatch lag | 91.5 | 151 | 345 | 416,619 |
+| read validate | 0 | 0 | 0 | 24,453 |
+| read worker setup | 1 | 3 | 6.5 | 277 |
