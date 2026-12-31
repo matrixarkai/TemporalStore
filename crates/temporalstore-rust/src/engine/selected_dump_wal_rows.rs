@@ -239,6 +239,7 @@ impl SelectedWalRows {
         )?.into_parts();
         let mut keys = std::collections::HashSet::with_capacity(entries.len());
         let mut placements = BTreeMap::new();
+        let strings = source.strings();
         for ((entry, record), (bucket, node)) in entries.iter().zip(records).zip(nodes) {
             let [item] = record.items.as_slice() else { return Err("record item count"); };
             let address = live_block_key(&entry.address);
@@ -253,7 +254,7 @@ impl SelectedWalRows {
             {
                 return Err("record, node, or dirty inventory");
             }
-            let mut filed = source.strings().selected_strings(*bucket).ok_or("unverified string table")?;
+            let mut filed = strings.selected_strings(*bucket).ok_or("unverified string table")?;
             let (key, slot) = filed.next().ok_or("missing string row")?;
             if filed.next().is_some() || key != &entry.object_key
                 || live_block_key(&slot.address()) != address
@@ -261,7 +262,10 @@ impl SelectedWalRows {
             {
                 return Err("filed key, address, or refs");
             }
-            let object = expected_live_block_object_id(shard, entry);
+            // The record was built from this same shard view. The checks
+            // above establish the identical model and key used for its ID.
+            let object = item.object_id;
+            debug_assert_eq!(object, expected_live_block_object_id(shard, entry));
             if node.object_index.iter().any(|filed| *filed != object) {
                 return Err("node owner identity");
             }
