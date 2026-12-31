@@ -235,41 +235,92 @@ impl SelectedWalRows {
         ] {
             if !required { return Err(reason); }
         }
-        let (entries, metadata) = super::super::storage_reporting::try_capture_single_string_live_listing(
-            source, selected, nodes,
-        )?.into_parts();
-        let mut keys = std::collections::HashSet::with_capacity(entries.len());
-        let mut placements = BTreeMap::new();
+        use super::super::storage_bucket_internals::StoredModelKind;
+        let owners = index.bucket_owners.get().ok_or("unbuilt owners")?;
         let strings = source.strings();
-        for ((entry, record), (bucket, node)) in entries.iter().zip(records).zip(nodes) {
-            let [item] = record.items.as_items() else { return Err("record item count"); };
-            let address = live_block_key(&entry.address);
-            if record.routing_bucket != *bucket || entry.filed_bucket() != Some(*bucket)
-                || item.model_id != "string" || item.object_key != entry.object_key
-                || entry.address.block_slab_id() != super::super::HOT_BLOCK_SLAB_ID
-                || item.entry.as_ref().is_none_or(|recorded| live_block_key(recorded) != address)
-                || !keys.insert(entry.object_key.as_ref())
+        let mut entries = Vec::with_capacity(nodes.len());
+        let mut keys = std::collections::HashSet::with_capacity(nodes.len());
+        let mut placements = BTreeMap::new();
+        for ((bucket, node), record) in nodes.iter().zip(records) {
+            let [item] = record.items.as_slice() else { return Err("record item count"); };
+            let key = item.object_key.as_ref();
+            if record.routing_bucket != *bucket || node.routing_bucket != *bucket
+                || item.model_id != "string" || node.block_index.len() != 1
                 || node.deleted() || node.loading()
                 || !node.deleted_object_index.is_empty() || !node.tombstone_elements.is_empty()
-                || !source.dirty_objects.with_bucket_keys(*bucket, |dirty| dirty == [entry.object_key.as_ref()])
+                || !keys.insert(key)
+                || !source.dirty_objects.with_bucket_keys(*bucket, |dirty| dirty == [key])
             {
                 return Err("record, node, or dirty inventory");
             }
-            let mut filed = strings.selected_strings(*bucket).ok_or("unverified string table")?;
-            let (key, slot) = filed.next().ok_or("missing string row")?;
-            if filed.next().is_some() || key != &entry.object_key
-                || live_block_key(&slot.address()) != address
-                || slot.refs().is_none_or(|refs| refs.iter().any(|reference| reference.routing_bucket != *bucket))
-            {
-                return Err("filed key, address, or refs");
+            let bucket_owners = owners.owners_of(*bucket).ok_or("missing owner")?;
+            let (handle, block) = node.block_index.iter().next().expect("exactly one block");
+            let mut recorded_owner_found = false;
+            for (kind, owner_key) in bucket_owners.iter() {
+                if kind != StoredModelKind::String {
+                    return Err("non-string owner");
+                }
+                if owner_key.as_ref() == key {
+                    recorded_owner_found = true;
+                    continue;
+                }
+                // The derived owner list can retain stale entries. An extra
+                // owner may be ignored only if its current refs cannot name
+                // this block or refer to a different selected bucket.
+                if strings.get_key_value_with_filed_hint(owner_key, *bucket)
+                    .and_then(|(_, slot)| slot.refs())
+                    .is_some_and(|refs| refs.iter().any(|reference| {
+                        if reference.routing_bucket == *bucket {
+                            reference.block_ref_key == *handle
+                        } else {
+                            selected.contains(&reference.routing_bucket)
+                        }
+                    }))
+                {
+                    return Err("ambiguous bucket owner");
+                }
             }
-            // The record was built from this same shard view. The checks
-            // above establish the identical model and key used for its ID.
+            if !recorded_owner_found {
+                return Err("recorded bucket owner missing");
+            }
+            let address = live_block_key(&block.address);
+            if item.block_ref_key != *handle
+                || block.model_id() != StoredModelKind::String || block.deleted()
+                || block.address.block_slab_id() != super::super::HOT_BLOCK_SLAB_ID
+                || item.entry.as_ref().is_none_or(|recorded| live_block_key(recorded) != address)
+            {
+                return Err("record address differs from the filed block");
+            }
+            let mut filed = strings.selected_strings(*bucket).ok_or("unverified string table")?;
+            let (filed_key, slot) = filed.next().ok_or("missing string row")?;
+            if filed.next().is_some() || filed_key.as_ref() != key
+                || live_block_key(&slot.address()) != address
+            {
+                return Err("filed key or address");
+            }
+            let refs = slot.refs().ok_or("missing string ref")?;
+            let mut refs = refs.iter();
+            if refs.next().is_none_or(|reference| {
+                reference.routing_bucket != *bucket || reference.block_ref_key != *handle
+            }) || refs.next().is_some() {
+                return Err("string refs do not describe the single filed block");
+            }
             let object = item.object_id;
-            debug_assert_eq!(object, expected_live_block_object_id(shard, entry));
+            debug_assert_eq!(object, stable_block_object_id(shard, "string", key));
             if node.object_index.iter().any(|filed| *filed != object) {
                 return Err("node owner identity");
             }
+            entries.push(LiveBlockEntry {
+                object_key: Arc::clone(filed_key),
+                kind: StoredModelKind::String,
+                element_name: None,
+                address: block.address.clone(),
+                dirty: block.dirty(),
+                deleted: false,
+                log_backed: block.log_backed(),
+                filed_routing_bucket: *bucket,
+                filing_is_known: true,
+            });
             for placement_key in [
                 block_in_wal::wal_resident_key(object, None),
                 block_in_wal::wal_resident_address_key(object, address),
@@ -279,6 +330,9 @@ impl SelectedWalRows {
                 }
             }
         }
+        let (entries, metadata) = super::super::storage_reporting::listing_with_selected_facts(
+            source, selected, nodes.iter().map(|(bucket, node)| (bucket, node.as_ref())), entries,
+        ).into_parts();
         let mut rows = ShardState::default();
         rows.routing_range_start = source.routing_range_start;
         rows.routing_range_end = source.routing_range_end;

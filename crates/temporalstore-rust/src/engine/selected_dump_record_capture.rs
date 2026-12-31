@@ -326,6 +326,15 @@ mod tests {
             shard_id: 1, command: Command::StringSet { key: key.clone(), value: vec![7; 64] },
         }).status.ok);
 
+        engine.shards.with_state_mut(1, |state| {
+            let index = &mut state.unwrap().bucket_index;
+            index.ensure_bucket_owners();
+            index.bucket_owners.get_mut().unwrap().add(
+                19, super::super::super::storage_bucket_internals::StoredModelKind::String,
+                &Arc::from("stale-unregistered-owner"),
+            );
+        });
+
         engine.shards.with_state(1, |state| {
             let state = state.unwrap();
             let anchor = state.checkpoint_wal_sequence().unwrap();
@@ -336,6 +345,13 @@ mod tests {
                 super::super::selected_dump_wal_rows::SelectedWalRows::capture_complete_hot_strings(
                     1, state, &selected, anchor, &nodes, &records,
                 ).expect("one verified hot string qualifies for compact capture");
+            let mut wrong_handle = records.clone();
+            wrong_handle[0].items[0].block_ref_key =
+                wrong_handle[0].items[0].block_ref_key.wrapping_add(1);
+            let refused = super::super::selected_dump_wal_rows::SelectedWalRows::capture_complete_hot_strings(
+                1, state, &selected, anchor, &nodes, &wrong_handle,
+            );
+            assert!(matches!(refused, Err("record address differs from the filed block")));
             let (owned, owned_metadata) =
                 super::super::selected_dump_wal_rows::SelectedWalRows::capture(
                     1, state, &selected, anchor, nodes,
