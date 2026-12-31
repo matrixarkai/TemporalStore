@@ -10,6 +10,14 @@ def response(value, ok=True):
 
 
 class RecoveryAssertions(unittest.TestCase):
+    def test_served_node_requires_one_mount_and_the_periodic_scheduler(self):
+        mount = "the node's write-ahead log, index log and slabs are served from the shared store namespace=test/one/\n"
+        tick = "matrixark_storage_manager_scheduler tick_ms=30 phases=prepare\n"
+        self.assertEqual(oracle.served_namespace(mount + tick), "test/one/")
+        for bad in (mount, tick, mount + mount + tick, mount + tick.replace("30", "300")):
+            with self.assertRaises(ValueError):
+                oracle.served_namespace(bad)
+
     def test_missing_data_cannot_pass_as_a_recovered_value(self):
         with self.assertRaises(ValueError):
             oracle.assert_response({"kind": "string_get"}, response(oracle.byte_value(None)), oracle.byte_value("v1"))

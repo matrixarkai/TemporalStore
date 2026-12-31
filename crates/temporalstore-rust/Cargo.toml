@@ -35,7 +35,7 @@ matrixcache = { git = "https://github.com/matrixarkai/matrixcache.git", rev = "f
 rocksdb = { version = "0.25", default-features = false }
 openraft = { version = "=0.10.2", default-features = false, features = ["serde", "tokio-rt"] }
 openraft-legacy = { version = "=0.10.2", features = ["serde"] }
-matrixobjectstore-rs = { git = "https://github.com/matrixarkai/MatrixObject.git", rev = "c72137587df2be7fcd240e82ab736d6d8c31293d" }
+matrixobjectstore-rs = { git = "https://github.com/matrixarkai/MatrixObject.git", rev = "b15f67cf9198e50587d3ef67828292e719e29217" }
 temporalstore-snapshot = { path = "../temporalstore-snapshot" }
 thiserror = "1"
 tokio = { version = "1", features = ["fs", "macros", "rt-multi-thread", "sync"] }
@@ -108,7 +108,7 @@ name = "native_persistence_workflow"
 path = "src/bin/native_persistence_workflow.rs"
 
 [dev-dependencies]
-matrixobject-client = { git = "https://github.com/matrixarkai/MatrixObject.git", rev = "c72137587df2be7fcd240e82ab736d6d8c31293d" }
+matrixobject-client = { git = "https://github.com/matrixarkai/MatrixObject.git", rev = "b15f67cf9198e50587d3ef67828292e719e29217" }
 async-trait = "0.1"
 fastcdc = { version = "5.0", default-features = false }
 syn = { version = "2", features = ["full", "visit"] }

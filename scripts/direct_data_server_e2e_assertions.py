@@ -82,7 +82,17 @@ def check_harness(log, exit_code):
         raise ValueError("harness did not verify stored writes")
 
 
-def verify(work):
+def served_namespace(log):
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", log)
+    roots = re.findall(r"the node's write-ahead log, index log and slabs are served from the shared store[^\n]*namespace=(\S+)", plain)
+    if len(roots) != 1 or not roots[0].strip("/"):
+        raise ValueError("missing or ambiguous served namespace")
+    if not re.search(r"matrixark_storage_manager_scheduler tick_ms=30\s", plain):
+        raise ValueError("periodic maintenance did not start at 30 ms")
+    return roots[0]
+
+
+def verify(work, served=False):
     errors = {family: [] for family in ("string", "hash", "set", "zset", "list")}
     queries = records(work / "r.txt")
     cases = read_cases(False)
@@ -127,6 +137,13 @@ def verify(work):
         except ValueError as error:
             print("FAMILY", family, "FAIL:", error)
             failed = True
+    if served:
+        labels = ("direct-first", "gateway-after-direct", "direct-after-both")
+        roots = [served_namespace((work / label / "server.log").read_text(errors="replace")) for label in labels]
+        if len(set(roots)) != 1:
+            raise ValueError("fresh nodes used different served namespaces")
+        print("Served roots", "FAIL" if failed else "PASS", roots[0])
+        return int(failed)
     replayed = []
     for label in ("gateway-after-direct", "direct-after-both"):
         log = re.sub(r"\x1b\[[0-9;]*m", "", (work / label / "server.log").read_text(errors="replace"))
@@ -144,7 +161,9 @@ def main():
             print(family + "\t" + json.dumps(command, separators=(",", ":")))
         return 0
     try:
-        return verify(pathlib.Path(sys.argv[1]))
+        if sys.argv[2:] not in ([], ["--served-roots"]):
+            raise ValueError("unexpected arguments")
+        return verify(pathlib.Path(sys.argv[1]), served=bool(sys.argv[2:]))
     except (ValueError, KeyError, IndexError, OSError, TypeError) as error:
         print("FAIL recovery assertions:", error)
         return 1
