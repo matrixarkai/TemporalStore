@@ -179,7 +179,14 @@ impl RaftCluster {
         // Never build a batch larger than a receiver will accept in one request: a follower
         // refuses anything over its apply limit, so a bigger batch is not throughput, it is a
         // request that can only be rejected.
-        let apply_limit = inner.config.max_inflights_apply_task.max(1);
+        // The receiver also rejects an entire request above its reorder
+        // window or byte budget. Retrying the identical suffix never drains it.
+        let apply_limit = if inner.config.enable_reorder_queue {
+            inner.config.max_inflights_apply_task.min(inner.config.reorder_window_size)
+        } else {
+            inner.config.max_inflights_apply_task
+        }.max(1);
+        let batch_bytes = inner.config.max_apply_batch_bytes;
         let (available_entries, available_bytes) = if probe_only {
             // One entry regardless of the charge: the probe is what drains the window.
             (1, byte_limit)
@@ -241,7 +248,9 @@ impl RaftCluster {
                 break;
             }
             let entry_bytes = command_size_bytes(&entry.command);
-            if !entries.is_empty() && inflight_bytes.saturating_add(entry_bytes) > available_bytes {
+            if !entries.is_empty()
+                && inflight_bytes.saturating_add(entry_bytes) > available_bytes.min(batch_bytes)
+            {
                 break;
             }
             if entries.is_empty()
