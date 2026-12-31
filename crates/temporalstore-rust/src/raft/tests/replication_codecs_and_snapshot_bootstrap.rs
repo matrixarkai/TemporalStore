@@ -24,8 +24,21 @@ fn matrixraft_parity_contract_is_library_consumable_and_openraft_free() {
         .iter()
         .all(|requirement| requirement.required_for_production));
 
-    let cargo_toml = include_str!("../../../Cargo.toml").to_ascii_lowercase();
-    assert!(!cargo_toml.contains("openraft"));
+    // The contract covers the data backend. Metadata consensus separately
+    // uses OpenRaft, so check the locked library and data implementation.
+    let lock = include_str!("../../../../../Cargo.lock");
+    let library = lock.split("[[package]]")
+        .find(|entry| entry.trim_start().starts_with("name = \"matrixraft\"\n"))
+        .expect("the data consensus library must be locked");
+    assert!(library.contains("dependencies = ["));
+    assert!(!library.to_ascii_lowercase().contains("openraft"));
+    let backend = include_str!("../../raft.rs");
+    assert!(backend.contains("impl DataRaftConsensusBackend for TemporalRaftConsensusBackend"));
+    assert!(!backend.to_ascii_lowercase().contains("openraft"));
+    let runtime = include_str!("../production_runtime.rs");
+    let (data, metadata) = runtime.split_once("pub struct ProductionMetaRaftRuntimeOptions").unwrap();
+    assert!(!data.to_ascii_lowercase().contains("openraft"));
+    assert!(metadata.contains("network.raft.ensure_linearizable"));
 }
 
 // shared-corpus: raft_temporal_raft_process_rollout_evidence raft_temporal_raft_process_read_safety_and_membership_matrix

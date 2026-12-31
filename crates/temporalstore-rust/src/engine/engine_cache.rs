@@ -173,7 +173,9 @@ impl EngineCache {
     }
 
     pub fn invalidate(&self, key: &CacheKey) -> Result<(), CacheError> {
-        self.for_key(key).invalidate(key)
+        crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::CacheInvalidation, || {
+            self.for_key(key).invalidate(key)
+        })
     }
 
     pub fn get(&self, key: &CacheKey) -> Result<Option<Vec<u8>>, CacheError> {
@@ -211,7 +213,9 @@ impl EngineCache {
     // ---- a shard's methods: that shard's cache ----
 
     pub fn invalidate_shard(&self, shard_id: ShardId) -> Result<CacheGcReport, CacheError> {
-        self.for_shard(shard_id).invalidate_shard(shard_id)
+        crate::alloc_probe::in_class(crate::alloc_probe::AllocClass::CacheInvalidation, || {
+            self.for_shard(shard_id).invalidate_shard(shard_id)
+        })
     }
 
     pub fn entries_for_shard(&self, shard_id: ShardId) -> Vec<CacheEntryInfo> {

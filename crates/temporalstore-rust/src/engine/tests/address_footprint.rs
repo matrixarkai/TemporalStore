@@ -2276,6 +2276,8 @@ fn the_capacity_ceilings_each_narrowing_would_impose() {
 /// rust-internal: reads the engine's own cache keys, no product behaviour
 #[test]
 fn the_warm_block_is_found_under_the_key_the_other_side_wrote() {
+    // Exercise the page cache used by log-resident values.
+    let _wal = crate::engine::value_once_in_test(true);
     let dir = tempfile::tempdir().expect("tempdir");
     const KEYS: usize = 16;
     let keys: Vec<String> = (0..KEYS).map(|index| format!("bucket-arg-{index:03}")).collect();
@@ -2364,10 +2366,9 @@ fn the_warm_block_is_found_under_the_key_the_other_side_wrote() {
         engine.flush_shard_index(1);
     }
 
-    // ARM TWO: ACROSS A RESTART, with a FRESH cache directory so nothing survives except what the
-    // load path itself writes. The reconcile walk warms the cache from the index through
-    // `insert_timestamped_secondary_view`; a read afterwards has to find what that walk wrote, and
-    // the two build their keys in different functions with different argument lists.
+    // Restart into a fresh block cache and warm the persisted series from the index.
+    drop(_wal);
+    let _slabs = crate::engine::value_once_in_test(false);
     const POINTS: u64 = 8;
     let series: Vec<String> = (0..KEYS).map(|index| format!("bucket-arg-series-{index:03}")).collect();
     {
@@ -2396,8 +2397,14 @@ fn the_warm_block_is_found_under_the_key_the_other_side_wrote() {
         dir.path().join("blocks"),
         dir.path().join("indexes"),
     ));
+    let cache = crate::block_store::block_cache::BlockCache::for_test(&dir.path().join("block-cache"));
+    reopened.block_store().attach_block_cache(cache.clone());
     reopened.load_shard(1);
-
+    let warm = reopened.storage_cache_warmup_report(1, []);
+    assert_eq!(warm.skipped_block_refs, KEYS, "log-resident strings have no slab frames");
+    assert_eq!(warm.failed_block_refs, 0);
+    assert!(warm.warmed_block_refs >= KEYS);
+    let hits = cache.stats().hits;
     let before = reopened.block_store().stats().reads;
     let mut served = 0usize;
     for key in &series {
@@ -2425,14 +2432,8 @@ fn the_warm_block_is_found_under_the_key_the_other_side_wrote() {
         "{served} of {KEYS} series came back after the restart; a key disagreement would not lose a \
          record, so this is a different defect and the count below would be measuring it"
     );
-    assert_eq!(
-        0, cold_reads,
-        "{cold_reads} block-store read(s) for {KEYS} series read after the restart. The LOAD path's \
-         reconcile walk warmed the cache from the index under the key IT built and the read path \
-         built its own; both derive the bucket from the object key over the shard's stamped range, so \
-         a read that misses means the two derivations disagree -- silently, because the read still \
-         answers."
-    );
+    assert_eq!(0, cold_reads, "the warmed series caused extra reads after restart");
+    assert!(cache.stats().hits - hits >= KEYS as u64);
 }
 
 /// WHAT DERIVING THE BUCKET COSTS ON A READ, COUNTED, AGAINST THE ALTERNATIVE ITEM 2 PROPOSED.

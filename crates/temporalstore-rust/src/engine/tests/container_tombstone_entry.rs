@@ -533,33 +533,20 @@ fn a_removal_retains_one_entry_and_nothing_yet_collects_it() {
 
     // A COMPACTION ROUND REBUILDS THE INDEX, AND THE TOMBSTONES MUST SURVIVE IT.
     //
-    // THE HARD PART, AND IT WAS A REFUTATION BEFORE IT WAS A FIX. `compact_shard_blocks` calls
-    // `rebuild_bucket_block_ownership` directly, twice; that function does `bucket_map.clear()` and
-    // rebuilds from `collect_model_live_block_entries`, which walks the RESIDENT MODEL MAPS. Those hold
-    // only live elements -- a removed member is gone from `shard.bucket_index.sets` by construction -- so a rebuild
-    // produced one entry per live element and NONE for a removal, and every round erased the entries
-    // that kept the removals readable from the blocks. A removal was durable in the blocks only until the
-    // next round.
-    //
-    // It is fixed by CARRYING the tombstone entries across the clear rather than re-deriving them,
-    // because they cannot be re-derived: nothing outside the index knows a removal happened except the
-    // WAL, and a rebuild is not a replay. `tombstones_refiled_count` is the instrument, and it is read
-    // here rather than inferred -- "the count did not change" is also what a round that never rebuilt
-    // reports.
-    //
-    // A NOTE ON THE FIRST ATTRIBUTION, kept because it was wrong in an instructive way: it blamed
-    // `promote_model_maps_to_bucket_index_authority`, whose counters read ZERO over this round. The
-    // mechanism was right and the ENTRY POINT was not, and a fix aimed at the wrapper would have left
-    // two direct call sites doing it anyway.
-    //
-    // The source is still asserted, because it is what makes carrying them necessary rather than
-    // merely sufficient: the resident map must hold the live members and NONE of the removed ones.
+    // Compaction can update ownership incrementally. Verify that fold first,
+    // then force a full reconstruction so both paths must retain every removal.
     crate::engine::reset_container_batch_counts();
-    crate::engine::storage_bucket_internals::reset_tombstones_refiled_count();
-    engine
-        .compact_shard_blocks(1)
-        .expect("the fold round must succeed");
+    engine.compact_shard_blocks(1).expect("the fold round must succeed");
     let (batches, folded) = crate::engine::container_batch_counts();
+    assert_eq!(entry_counts(&engine, "set", key).1, REMOVED);
+    crate::engine::storage_bucket_internals::reset_tombstones_refiled_count();
+    engine.shards.with_state_mut(1, |state| {
+        let shard = state.expect("shard is loaded");
+        let (start, end) = shard.routing_range();
+        crate::engine::storage_bucket_internals::rebuild_bucket_block_ownership(
+            1, shard, start, end,
+        );
+    });
     let refiled = crate::engine::storage_bucket_internals::tombstones_refiled_count();
     let (live_folded, tombstoned_folded) = entry_counts(&engine, "set", key);
     let (resident_live, resident_holds_removed) = engine.shards.with_state(1, |shard| {

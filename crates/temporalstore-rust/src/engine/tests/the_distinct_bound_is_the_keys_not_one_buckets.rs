@@ -48,11 +48,10 @@ fn engine_with_gate(on: bool) -> TemporalEngine {
         version: 2,
         ..Config::default()
     };
-    if on {
-        config
-            .extend_config
-            .insert("control_distinct_sketch".to_string(), "on".to_string());
-    }
+    config.extend_config.insert(
+        "control_distinct_sketch".to_string(),
+        if on { "on" } else { "off" }.to_string(),
+    );
     assert!(
         engine
             .set_config(SetConfigRequest {

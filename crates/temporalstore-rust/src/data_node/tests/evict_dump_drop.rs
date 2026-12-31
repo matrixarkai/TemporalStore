@@ -529,7 +529,7 @@ fn dump_everything_and_clear(engine: &TemporalEngine) -> usize {
 }
 
 /// Dirty, clean and restated strings release without eviction checkpoint I/O. An explicit
-/// checkpoint afterward remains a positive writer control and must contain the whole index.
+/// checkpoint must advance the durable cut and recover both changed and untouched keys.
 /// Every arm checks exact cold values, fresh recovery and never-written keys.
 #[test]
 fn string_eviction_writes_no_checkpoint_for_dirty_clean_or_restated_owners() {
@@ -593,10 +593,7 @@ fn string_eviction_writes_no_checkpoint_for_dirty_clean_or_restated_owners() {
     assert!(engine_c.execute(ExecuteRequest { shard_id: 1,
         command: Command::StringSet { key: key_of(0), value: keyed_value(0) },
     }).status.ok);
-    let index_image_c = engine_c
-        .export_index_bytes(1)
-        .expect("arm C could not export its index")
-        .len() as u64;
+    let initial_cut = engine_c.index_log_store().dumped_wal_sequence(1).unwrap().unwrap();
     let _ = engine_c.cache().invalidate_shard(1);
     // Batch 0 means NO limit here, so the one changed bucket is certainly a victim.
     let before_c = bytes_under(&dir_c.path().join("indexes")) + bytes_under(&dir_c.path().join("blocks"));
@@ -664,30 +661,13 @@ fn string_eviction_writes_no_checkpoint_for_dirty_clean_or_restated_owners() {
         arm_b.dropped
     );
 
-    // An explicit checkpoint still writes a complete image, independent of eviction.
-    assert_eq!(
-        arm_c.manifests, 0,
-        "arm C created {} manifests for one changed object",
-        arm_c.manifests
-    );
-    let before_dump = bytes_under(&dir_c.path().join("indexes")) + bytes_under(&dir_c.path().join("blocks"));
-    assert!(dump_everything_and_clear(&engine_c) > 0, "the explicit checkpoint must publish");
-    let dump_bytes = (bytes_under(&dir_c.path().join("indexes")) + bytes_under(&dir_c.path().join("blocks")))
-        .saturating_sub(before_dump);
-    assert!(
-        dump_bytes >= index_image_c,
-        "the explicit checkpoint wrote {} bytes for one changed object against a {index_image_c} B whole-shard \
-         index image. A manifest carries the whole index by construction, so this is the floor, \
-         and if it is now lower the manifest has been narrowed -- which installs a shard missing \
-         every bucket it did not name",
-        dump_bytes
-    );
-    eprintln!(
-        "    => eviction costs {} B and {} manifests in arm B. The separate explicit checkpoint \
-writes {dump_bytes} B against a {index_image_c} B whole-shard image",
-        arm_b.bytes_written,
-        arm_b.manifests,
-    );
+    // A replacement index image can occupy the same space. Check the
+    // published cut and verify every key on a new engine below.
+    assert_eq!(engine_c.index_log_store().dumped_wal_sequence(1).unwrap(), Some(initial_cut));
+    assert!(dump_everything_and_clear(&engine_c) > 0);
+    let cut = engine_c.index_log_store().dumped_wal_sequence(1).unwrap().unwrap();
+    assert!(cut.0 > initial_cut.0 && cut.1 > initial_cut.1);
+    assert!(engine_c.list_bucket_dump_manifests(1).is_empty());
 
     for (label, engine, directory) in [("A", engine_a, dir_a), ("C", engine_c, dir_c)] {
         let cold = read_back_all(&engine, KEYS);
@@ -699,6 +679,10 @@ writes {dump_bytes} B against a {index_image_c} B whole-shard image",
         drop(engine);
         let reloaded = engine_at(directory.path());
         load_shard_on_shipped_range(&reloaded, 2);
+        if label == "C" {
+            assert_eq!(reloaded.index_log_store().dumped_wal_sequence(1).unwrap(), Some(cut));
+            assert!(reloaded.list_bucket_dump_manifests(1).is_empty());
+        }
         let fresh = read_back_all(&reloaded, KEYS);
         assert_eq!(fresh.verified(), KEYS, "{label}");
         assert!(fresh.missing.is_empty() && fresh.wrong.is_empty(),

@@ -236,11 +236,17 @@ fn object_manager_runtime_report_tracks_residency_layout_and_delete_markers() {
         .expect("slot dump manifest should install");
     let after_dump_load = engine.object_manager_runtime_report(1);
     assert!(after_dump_load.runtime_ready, "{after_dump_load:?}");
-    assert_eq!(after_dump_load.object_count, after_compaction.object_count);
-    assert_eq!(
-        after_dump_load.delete_marker_object_count,
-        after_compaction.delete_marker_object_count
-    );
+    // A checkpoint can retire a blockless deletion marker. The three live
+    // objects must survive, and the removed value must remain absent.
+    assert_eq!(after_dump_load.object_count, 3);
+    assert_eq!(after_dump_load.delete_marker_object_count, 0);
+    assert_eq!(after_dump_load.block_ref_count, after_compaction.block_ref_count);
+    let deleted = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::StringGet { key: "object-delete".into() },
+    });
+    assert!(deleted.status.ok);
+    assert_eq!(deleted.response, CommandResponse::Bytes { value: None });
 
     engine.unload_shard(1);
     engine.load_shard_with(LoadShardRequest {
@@ -261,10 +267,21 @@ fn object_manager_runtime_report_tracks_residency_layout_and_delete_markers() {
         reloaded.delete_marker_object_count,
         after_dump_load.delete_marker_object_count
     );
-    assert_eq!(
-        reloaded.object_block_count,
-        after_dump_load.object_block_count
-    );
+    // A multi-object bucket counts once in the layout report. Account for
+    // all three identities across layouts on the narrow routing range.
+    assert_eq!(reloaded.layout_states.iter().map(|row| row.object_count).sum::<u64>(), 3);
+    assert_eq!(reloaded.missing_owner_block_ref_count, 0);
+    assert_eq!(reloaded.owner_mismatch_block_ref_count, 0);
+    let get = |command| engine.execute(ExecuteRequest { shard_id: 1, command }).response;
+    assert_eq!(get(Command::StringGet { key: "object-a".into() }),
+        CommandResponse::Bytes { value: Some(b"a".to_vec()) });
+    assert_eq!(get(Command::HashGet { key: "hash-a".into(), field: "field-a".into() }),
+        CommandResponse::Bytes { value: Some(b"field".to_vec()) });
+    assert_eq!(get(Command::StringGet { key: "object-delete".into() }),
+        CommandResponse::Bytes { value: None });
+    assert!(matches!(get(Command::FeatureQuery {
+        key: "feature-a".into(), start_ms: 0, end_ms: 100, count: None,
+    }), CommandResponse::FeaturePoints { points } if points.len() == 1 && points[0].value == b"42"));
 }
 
 // shared-corpus: native_storage_object_page_bucket_parity_surfaces;
@@ -358,12 +375,17 @@ fn object_manager_runtime_report_tracks_residency_layout_and_delete_markers_pari
     });
     let reloaded = engine.object_manager_runtime_report(1);
     assert!(reloaded.runtime_ready, "{reloaded:?}");
-    assert_eq!(reloaded.object_count, report.object_count);
+    // A checkpoint can retire a blockless deletion marker. The three live
+    // objects must survive, and the removed value must remain absent.
+    assert_eq!(reloaded.object_count, 3);
+    assert_eq!(reloaded.delete_marker_object_count, 0);
     assert_eq!(reloaded.block_ref_count, report.block_ref_count);
-    assert_eq!(
-        reloaded.delete_marker_object_count,
-        report.delete_marker_object_count
-    );
+    let deleted = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::StringGet { key: "object-delete".into() },
+    });
+    assert!(deleted.status.ok);
+    assert_eq!(deleted.response, CommandResponse::Bytes { value: None });
     assert_eq!(
         reloaded.packed_timestamped_block_count,
         report.packed_timestamped_block_count
@@ -1843,38 +1865,45 @@ fn the_lifecycle_purge_re_checks_liveness_and_returns_a_live_slab() {
         shard_id: 1,
         command: Command::StringSet {
             key: "still-needed".to_string(),
-            value: b"payload-in-slab-zero".to_vec(),
+            value: b"payload-in-first-slab".to_vec(),
         },
     });
-    engine.block_store().roll_slab().unwrap();
+    let roll = engine.block_store().roll_slab_for_shard(1).unwrap();
+    let first = roll.previous_block_slab_id;
+    assert!(roll.new_block_slab_id > first);
     engine.execute(ExecuteRequest {
         shard_id: 1,
         command: Command::StringSet {
             key: "written-later".to_string(),
-            value: b"payload-in-slab-one".to_vec(),
+            value: b"payload-in-second-slab".to_vec(),
         },
     });
 
     // DENOMINATOR ONE: slab 0 really holds a live block.
     assert!(
-        engine.live_block_slab_ids(1).contains(&0),
-        "slab 0 must really be live for this to test anything: {:?}",
+        engine.live_block_slab_ids(1).contains(&first),
+        "slab {first} must really be live for this to test anything: {:?}",
         engine.live_block_slab_ids(1)
     );
 
     // The wrong quarantine: an empty live set, so the collector sets aside a live slab.
+    // The independent live tally also protects this slab. Withhold it
+    // only while planting the erroneous quarantine, then restore it.
+    let tally = engine.block_store().slab_live_stats();
+    tally.set_withheld_for_test(true);
     let quarantined = engine
         .block_store()
-        .gc_slabs_before_with_live_refs_delayed_destroy(1, Vec::<u64>::new())
+        .gc_slabs_before_with_live_refs_delayed_destroy(roll.new_block_slab_id, Vec::<u64>::new())
         .unwrap();
+    tally.set_withheld_for_test(false);
     // DENOMINATOR TWO: it really was quarantined, and really left the store.
     assert_eq!(
         quarantined.delayed_destroy_block_slab_ids,
-        vec![0],
+        vec![first],
         "the slab was really quarantined"
     );
     assert!(
-        !engine.block_store().slab_ids().unwrap().contains(&0),
+        !engine.block_store().slab_ids().unwrap().contains(&first),
         "and really left the store, so a reader cannot reach it by path"
     );
 
@@ -1887,7 +1916,7 @@ fn the_lifecycle_purge_re_checks_liveness_and_returns_a_live_slab() {
 
     assert_eq!(
         lifecycle.delayed_destroy_restored_slabs,
-        vec![0],
+        vec![first],
         "the round's purge re-checked liveness and put the slab back"
     );
     assert!(
@@ -1896,7 +1925,7 @@ fn the_lifecycle_purge_re_checks_liveness_and_returns_a_live_slab() {
         lifecycle.delayed_destroy_purged_slabs
     );
     assert!(
-        engine.block_store().slab_ids().unwrap().contains(&0),
+        engine.block_store().slab_ids().unwrap().contains(&first),
         "the slab is readable by path again"
     );
 
@@ -1910,7 +1939,7 @@ fn the_lifecycle_purge_re_checks_liveness_and_returns_a_live_slab() {
     assert_eq!(
         get.response,
         CommandResponse::Bytes {
-            value: Some(b"payload-in-slab-zero".to_vec())
+            value: Some(b"payload-in-first-slab".to_vec())
         },
         "the key whose block lives in the restored slab still reads back"
     );
@@ -3917,7 +3946,15 @@ fn bucket_runtime_flags_match_full_sweep() {
         })
     };
 
-    let after_targeted = capture(&engine);
+    let mut after_targeted = capture(&engine);
+    // The write path defers the TTL minimum until checkpoint. Keep all other
+    // flags from before the flush so the sweep cannot mask a missed update.
+    engine.flush_shard_index(1);
+    let flushed = capture(&engine);
+    assert!(flushed.values().any(|flags| flags.has_ttl));
+    for (bucket, flags) in &mut after_targeted {
+        flags.has_ttl = flushed[bucket].has_ttl;
+    }
     engine.shards.with_state_mut(1, |state| {
         let shard = state.expect("shard 1 loaded");
         crate::engine::storage_bucket_internals::refresh_bucket_runtime_flags(shard);
@@ -4632,13 +4669,11 @@ fn the_block_and_the_lookup_point_at_one_object_key() {
         for bucket in shard.bucket_index.bucket_map.values() {
             for (ref_key, block) in bucket.block_index.iter() {
                 let handed_out = named.at(bucket.routing_bucket, *ref_key);
-                let Some(refs) = shard
+                let owner = shard
                     .bucket_index
-                    .object_block_lookup
-                    .key_ptr(block.model_id().as_str(), handed_out.as_ref())
-                else {
-                    continue;
-                };
+                    .shared_object_key(block.model_id().as_str(), handed_out.as_ref())
+                    .expect("each live block must have an owner");
+                let refs = owner.as_ptr();
                 checked += 1;
                 if std::ptr::eq(refs, handed_out.as_ptr()) {
                     shared += 1;
@@ -4647,7 +4682,7 @@ fn the_block_and_the_lookup_point_at_one_object_key() {
         }
 
         // Anti-vacuity: with nothing checked, "all shared" is true for free.
-        assert!(checked > 0, "no block was matched to a lookup entry; nothing was measured");
+        assert_eq!(checked, 64, "all seeded blocks must participate");
         assert_eq!(
             shared, checked,
         "{shared} of {checked} blocks are handed an object key that is the lookup's own allocation; for the rest the read path made a COPY of the text, which is the duplication this change removed reappearing one level out"
@@ -19657,12 +19692,13 @@ fn the_index_gc_gate_costs_pieces_not_records() {
         skipped_reason: String,
     }
 
+    const PIECE_BYTES: u64 = 64 * 1024;
     let mut arms: Vec<Arm> = Vec::new();
     for (label, roll) in [
         ("one file", 0u64),
         (
             "64 KiB pieces",
-            crate::index_log::DEFAULT_INDEX_LOG_SEGMENT_BYTES,
+            PIECE_BYTES,
         ),
     ] {
         for records in [small, large] {
@@ -19825,7 +19861,7 @@ fn the_index_gc_gate_costs_pieces_not_records() {
     );
 
     // THE TREATMENT. What the gate decodes is the piece being written, whatever the log holds.
-    let piece = crate::index_log::DEFAULT_INDEX_LOG_SEGMENT_BYTES;
+    let piece = PIECE_BYTES;
     for arm in [pieces_small, pieces_large] {
         assert!(
             arm.bytes_decoded <= piece,

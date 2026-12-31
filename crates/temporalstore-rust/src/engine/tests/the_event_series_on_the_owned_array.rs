@@ -301,7 +301,7 @@ fn the_legacy_event_key_has_no_door_left() {
     // above cannot be satisfied by the series having gone missing altogether -- an encoder that
     // emitted nothing at all would pass the two checks above for the wrong reason.
     let objects = encoded
-        .get("objects")
+        .pointer("/slot_index/objects")
         .and_then(|value| value.as_object())
         .expect("the consolidated map is on the wire");
     assert!(

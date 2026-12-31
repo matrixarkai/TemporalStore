@@ -6860,6 +6860,21 @@ fn upsert_bucket_index_block_with_value_at_bucket_and_object_id(
     })
 }
 
+// An empty bucket retains deleted identities until a live block returns.
+// Keep the deletion evidence, but remove stale live slots before filing a
+// different owner. Surviving owners must keep their slot numbers.
+fn file_live_bucket_object(bucket: &mut BucketNode, object_id: u64) {
+    if bucket.block_index.is_empty() && !bucket.deleted_object_index.is_empty() {
+        let stale: Vec<_> = bucket.object_index.iter().copied()
+            .filter(|id| *id != object_id && bucket.deleted_object_index.contains(id))
+            .collect();
+        for id in stale {
+            bucket.object_index.remove(&id);
+        }
+    }
+    bucket.object_index.insert(object_id);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn upsert_bucket_index_block_inner(
     shard: &mut ShardState,
@@ -7259,7 +7274,7 @@ fn upsert_bucket_index_block_inner(
             bucket.dirty_generation = bucket.dirty_generation.saturating_add(1);
         }
         bucket.set_in_memory(true);
-        bucket.object_index.insert(object_id);
+        file_live_bucket_object(&mut bucket, object_id);
         // A RE-ADD CLEARS THE TOMBSTONE, and this was the one door that did not.
         //
         // Every per-element removal -- `ZSetRemove`, `SetRemove`, `ListPop`, `HashDelete` -- goes
@@ -7891,7 +7906,7 @@ fn sync_bucket_index_object_blocks_with_generation(
         bucket.set_meta_loaded(true);
         bucket.set_loading(false);
         bucket.set_in_memory(true);
-        bucket.object_index.insert(object_id);
+        file_live_bucket_object(&mut bucket, object_id);
         bucket.deleted_object_index.remove(&object_id);
         let mut block_ref_key: u64 = 0;
         // THE IDENTITY, BOUND BEFORE THE BLOCK TAKES IT, so the handle and the lookup can both

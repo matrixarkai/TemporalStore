@@ -761,7 +761,10 @@ impl TemporalEngine {
             let Some(shard) = shard else { return plan };
             for entry in collect_live_block_entries(shard) {
                 let routing_bucket = self.routing_bucket_for_key(shard_id, &entry.object_key);
-                if !selected_buckets.is_empty() && !selected_buckets.contains(&routing_bucket) {
+                // A log locator has no slab frame to admit into the block cache.
+                if crate::wal_record::is_wal_resident(entry.address.block_slab_id())
+                    || (!selected_buckets.is_empty() && !selected_buckets.contains(&routing_bucket))
+                {
                     report.skipped_block_refs = report.skipped_block_refs.saturating_add(1);
                     continue;
                 }

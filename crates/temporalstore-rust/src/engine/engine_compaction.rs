@@ -2523,8 +2523,10 @@ mod compaction_selection_tests {
         }
 
         crate::engine::recovery_sweep_compact::reset_compaction_flush_publish_observation_for_test();
+        // The guarded relocation path publishes under the write guard.
+        // The sliced path has its own relocation records and source pins.
         let report = engine
-            .compact_shard_blocks(1)
+            .compact_shard_blocks_relocating(1, u64::MAX, usize::MAX, None)
             .expect("compaction round must succeed");
 
         // DENOMINATOR. A round that published nothing, or moved nothing, says nothing about where
@@ -2549,5 +2551,30 @@ mod compaction_selection_tests {
              in NO log, so between the drop and the write a storage cycle can reclaim the slabs \
              this round vacated while the on-disk index still names them",
         );
+
+        // Also run the public sliced path and reopen without unloading.
+        engine.block_store().roll_slab_for_shard(1).unwrap();
+        assert!(engine.compact_shard_blocks(1).unwrap().rewritten_block_refs > 0);
+        assert!(engine.list_bucket_dump_manifests(1).is_empty());
+        drop(engine);
+        let reopened = crate::engine::TemporalEngine::with_local_dirs(
+            16 * 1024 * 1024,
+            dir.path().join("fresh-cache"),
+            dir.path().join("blocks"),
+            dir.path().join("indexes"),
+        );
+        reopened.load_shard(1);
+        for index in 0..RECORDS {
+            let response = reopened.execute(crate::types::ExecuteRequest {
+                shard_id: 1,
+                command: crate::types::Command::StringGet {
+                    key: format!("publish-guard-{index:05}"),
+                },
+            });
+            assert!(response.status.ok);
+            assert_eq!(response.response, crate::types::CommandResponse::Bytes {
+                value: Some(vec![b'v'; 64]),
+            });
+        }
     }
 }

@@ -779,7 +779,7 @@ fn a_container_element_whose_block_cannot_be_read_fails_the_round_rather_than_fo
     // Fail the read a few blocks in, so at least one element cannot be read.
     crate::engine::compaction::fail_compaction_block_read_after_for_test(Some(5));
     crate::engine::reset_container_batch_counts();
-    let outcome = engine.compact_shard_blocks(1);
+    let outcome = engine.compact_shard_blocks_relocating(1, u64::MAX, usize::MAX, None);
     crate::engine::compaction::fail_compaction_block_read_after_for_test(None);
     let (batches, folded) = crate::engine::container_batch_counts();
     println!(
