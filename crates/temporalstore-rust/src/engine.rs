@@ -6007,7 +6007,7 @@ fn collect_command_index_items_for(
     only: Option<(&str, Option<&str>)>,
 ) -> Vec<crate::index_log::IndexItem> {
     collect_index_items_for_filed_bucket(
-        shard, command_keys, start_routing_bucket, end_routing_bucket, only, None,
+        shard, command_keys, start_routing_bucket, end_routing_bucket, only, None, |handle| handle.to_string(), str::to_owned,
     )
 }
 
@@ -6015,18 +6015,20 @@ fn collect_bucket_dump_index_items(
     shard: &ShardState,
     routing_bucket: u32,
     keys: &[impl AsRef<str>],
-) -> Vec<crate::index_log::IndexItem> {
-    collect_index_items_for_filed_bucket(shard, keys, 0, 0, None, Some(routing_bucket))
+) -> crate::index_log::CapturedDumpItems {
+    collect_index_items_for_filed_bucket(shard, keys, 0, 0, None, Some(routing_bucket), |handle| handle, |model| model)
 }
 
-fn collect_index_items_for_filed_bucket(
+fn collect_index_items_for_filed_bucket<H, M, I: Default + Extend<crate::index_log::IndexItem<H, M>>>(
     shard: &ShardState,
     command_keys: &[impl AsRef<str>],
     start_routing_bucket: u32,
     end_routing_bucket: u32,
     only: Option<(&str, Option<&str>)>,
     filed_bucket: Option<u32>,
-) -> Vec<crate::index_log::IndexItem> {
+    capture_handle: impl Fn(u64) -> H,
+    capture_model: impl Fn(&'static str) -> M,
+) -> I {
     use std::collections::BTreeSet;
     // A REMOVAL THAT NAMES ITS ELEMENT STATES NO ROW, so nothing below can emit one. Every block of
     // the object is filtered out when a name is asked for (see the filter in the walk), and the
@@ -6035,13 +6037,13 @@ fn collect_index_items_for_filed_bucket(
     // hash maps, thrown away unread. Measured at ~307 KB and 86% of the instructions of one
     // ZSetRemove at 1,000 members.
     if command_keys.is_empty() || matches!(only, Some((_, Some(_)))) {
-        return Vec::new();
+        return I::default();
     }
     // NO SHARD, NO ITEMS. Each item states an object id derived from (shard, kind, key). A state
     // that never entered the engine has no shard to derive with and also no blocks to state, so an
     // empty list is the truthful answer rather than a list of ids belonging to shard zero.
     let Some(shard_id) = shard.shard_id() else {
-        return Vec::new();
+        return I::default();
     };
     // A selected dump commonly captures one dirty key per bucket. Keep single entries
     // inline and retain ordered, deduplicated traversal when there are multiple entries.
@@ -6081,7 +6083,7 @@ fn collect_index_items_for_filed_bucket(
         single_key.into_iter().chain(keys.iter().copied()),
         filed_bucket,
     );
-    let mut items = Vec::new();
+    let mut items = I::default();
     for routing_bucket in selected_bucket.into_iter().chain(other_buckets) {
         let Some(bucket) = shard.bucket_index.bucket_map.get(&routing_bucket) else {
             continue;
@@ -6115,14 +6117,14 @@ fn collect_index_items_for_filed_bucket(
                     continue;
                 }
             }
-            items.push(crate::index_log::IndexItem {
+            items.extend(std::iter::once(crate::index_log::IndexItem {
                 kind: crate::index_log::IndexItemKind::Block,
                 routing_bucket,
-                block_ref_key: block_ref_key.to_string(),
+                block_ref_key: capture_handle(*block_ref_key),
                 // The resident entry already holds these as shared names, so the item
                 // takes the pointer instead of copying the characters per item.
                 object_key: Arc::clone(beside.object_key),
-                model_id: block.model_id().clone().to_string(),
+                model_id: capture_model(block.model_id().as_str()),
                 // THE ROW'S SLOT 5 STAYS AND THE FIELD IS GONE. This emission was already writing
                 // a constant `None` into it, so the bytes it produces do not move: the serializer
                 // writes that same nil for every row now, and a row written by an older binary
@@ -6140,7 +6142,7 @@ fn collect_index_items_for_filed_bucket(
                 // copy of this same fact was removed from the resident entry. One derivation,
                 // two spellings, on a row. Now neither.
                 entry: Some(block.address.clone()),
-            });
+            }));
         }
     }
     items
