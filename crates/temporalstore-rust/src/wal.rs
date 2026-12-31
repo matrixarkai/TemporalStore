@@ -6290,6 +6290,17 @@ impl LocalWriteAheadLogStore {
         let root = {
             let writer = self.shard_writer(shard_id);
             let inner = writer.lock_inner_raw();
+            // A sealed piece occupies a nonempty prefix below the active base.
+            // Roll and reclaim invalidate or advance this pair under the same
+            // writer guard. A reader or a replaced owner must still list.
+            if let Some(&(0, header)) = inner.base_by_shard.get(&shard_id) {
+                if inner.verified_len_by_shard.get(&shard_id).is_some_and(|end| *end >= header)
+                    && inner.append_lock_by_shard.get(&shard_id)
+                        .is_some_and(|owner| owner.belongs_to_current_root(&inner.root))
+                {
+                    return None;
+                }
+            }
             inner.root.clone()
         };
         let mut scratch = Vec::new();
@@ -17465,9 +17476,15 @@ mod tests {
         assert!(segments[0].starts_at.is_none());
         assert_eq!(first_wal_sequence_in(&segments[0].path).unwrap(), Some(1));
 
+        let listings = || WAL_SEGMENT_LISTINGS.with(|count| count.get());
+        let listed = listings();
         let before = wal_piece_read_counts_on_this_thread();
         assert!(store.sealed_wal_piece_containing(1, 1).is_none());
         assert_eq!(wal_piece_read_counts_on_this_thread(), before);
+        assert_eq!(listings(), listed, "the writer knows this piece starts at zero");
+        let observer = LocalWriteAheadLogStore::new(dir.path());
+        assert!(observer.sealed_wal_piece_containing(1, 1).is_none());
+        assert!(listings() > listed, "an observer must inspect the current inventory");
     }
 
     #[test]
