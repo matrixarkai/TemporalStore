@@ -305,14 +305,14 @@ These values are medians of per-run percentiles. Setup and ledger sync are per w
 
 ## Storage change at 20 shards (#5078)
 
-4 complete pairs replayed the fresh inputs with a common load generator. Both builds omitted the diagnostic server timers. A compiler was active at launch. A denotes control and B denotes the runtime sample change. Each pair ran the same commands on 60 voters, then restarted and checked all values. All 1,395,739 frames passed verification. Input and ledger digests match the profiled series. The repeated runs add no distinct cases.
+8 complete pairs replayed the fresh inputs with a common load generator. Both builds omitted the diagnostic server timers. A compiler was active at launch. A denotes control and B denotes the runtime sample change. Each pair ran the same commands on 60 voters, then restarted and checked all values. All 2,774,034 frames passed verification. Input and ledger digests match the profiled series. The repeated runs add no distinct cases.
 
 | Build | Phase | Ops/s | Target hits | RPC p99 ms | Scheduled p99 ms | Worst gap ms |
 |---|---|---:|---:|---:|---:|---:|
-| A | write | 11,132.33 | 0/4 | 436.75 | 1,356.24 | 453.38 |
-| A | read | 11,983.4 | 3/4 | 0.59 | 1.08 | 36.35 |
-| B | write | 11,789.38 | 0/4 | 384.95 | 649.64 | 335.15 |
-| B | read | 11,991.07 | 2/4 | 0.55 | 2.18 | 27.8 |
+| A | write | 8,425.06 | 0/8 | 575.48 | 4,346.25 | 1,192.13 |
+| A | read | 11,970.59 | 3/8 | 1.43 | 13.7 | 36.35 |
+| B | write | 11,077.19 | 0/8 | 391.86 | 670.93 | 557.85 |
+| B | read | 11,941.15 | 2/8 | 0.9 | 5.56 | 49.92 |
 
 Rates use the sum of elapsed phase times. Latencies are medians of run percentiles. Worst gap is the longest time between successful operations observed on any shard. The table below shows paired throughput changes relative to A. The offered rate can limit apparent improvement.
 
@@ -322,5 +322,22 @@ Rates use the sum of elapsed phase times. Latencies are medians of run percentil
 | 2 | B → A | 5.72% | -0.01% | Yes |
 | 3 | A → B | 8.38% | 0% | Yes |
 | 4 | B → A | 6.06% | 0% | Yes |
+| 5 | A → B | 63.67% | -0.35% | Yes |
+| 6 | B → A | 70.46% | -2.46% | Yes |
+| 7 | A → B | 12.49% | -0.11% | Yes |
+| 8 | B → A | 81.13% | 0.75% | Yes |
 
-Median paired change was 5.89% for writes and 0% for reads. This is a shared-host comparison and does not isolate disk performance.
+Median paired change was 10.43% for writes and -0% for reads. This is a shared-host comparison and does not isolate disk performance.
+
+### Shard progress under load
+
+The primary results include every matched pair. For each shard the driver records the longest interval without a successful write, including initial startup within the phase. Intervals start at phase-relative microsecond offsets. The raw data includes each shard’s offset and duration.
+
+| Pair | Build | Shard | Gap ms | Overlapping shard maxima | Peak simultaneous maxima | Host sampling span ms |
+|---|---|---:|---:|---:|---:|---:|
+| 5 | A | 16 | 1,192.13 | 19 | 13 | 3,653 |
+| 8 | A | 8 | 1,083.12 | 18 | 16 | 2,099.5 |
+
+Only gaps of one second or longer appear above. Overlap counts include the affected shard. The simultaneous count is the maximum number of shard maxima in progress at once during that trial. Linux pressure counters describe all host tasks and the sampling window can extend beyond the gap. They cannot identify a cause. The raw pressure fields are percentages of elapsed time with tasks waiting for CPU, I/O or memory.
+
+As a sensitivity check, excluding both sides of each affected pair leaves 6 pairs. Their control and candidate rates were 9,377.83 and 11,067.9 writes/s, respectively. The median paired change was 7.22%.
