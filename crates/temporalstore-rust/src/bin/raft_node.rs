@@ -783,6 +783,25 @@ mod tests {
     #[test]
     fn raft_control_routes_list_add_remove_and_trigger_snapshot() {
         let runtime = test_runtime();
+        // A deployed runtime applies only its local node. Deliver the leader's actual
+        // append requests to separate follower engines, including a retry after a probe.
+        let peers: BTreeMap<_, _> = [2, 3, 4].into_iter()
+            .map(|id| (id, test_runtime_for_node(id))).collect();
+        let ready_replica = |id| {
+            let Some(peer) = peers.get(&id) else { return &runtime; };
+            let leader = runtime.cluster();
+            let committed = leader.commit_index(leader.leader_id()).unwrap();
+            for _ in 0..8 {
+                let request = leader.build_append_entries_request(id).unwrap();
+                let reply = peer.cluster().receive_append_entries(request).unwrap();
+                leader.record_append_entries_response(id, &reply).unwrap();
+                if reply.success && peer.cluster().commit_index(id).unwrap() >= committed {
+                    peer.cluster().wait_for_applied_index(id, committed, 1000).unwrap();
+                    return peer;
+                }
+            }
+            panic!("replica {id} did not reach commit {committed}");
+        };
         for node_id in [2, 3, 4] {
             runtime.cluster().set_alive(node_id, true).unwrap();
             runtime.cluster().catch_up(node_id).unwrap();
@@ -821,7 +840,7 @@ mod tests {
             })
             .unwrap();
         for node_id in [1, 2, 3] {
-            let read = runtime
+            let read = ready_replica(node_id)
                 .cluster()
                 .read_from_replica(
                     node_id,
@@ -860,7 +879,7 @@ mod tests {
             })
             .unwrap();
         for node_id in [1, 2, 3, 4] {
-            let read = runtime
+            let read = ready_replica(node_id)
                 .cluster()
                 .read_from_replica(
                     node_id,
