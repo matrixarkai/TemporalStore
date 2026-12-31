@@ -873,12 +873,13 @@ fn client_backend_pool_skips_cached_route_after_continuous_failure_threshold() {
         dir.path().join("indexes"),
     );
     engine.load_shard(1);
-    let server_addr = free_local_addr();
-    let meta_addr = free_local_addr();
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let server_addr = server.local_addr().unwrap().to_string();
+    let meta = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let meta_addr = meta.local_addr().unwrap().to_string();
     let engine_for_server = engine.clone();
-    let server_addr_for_listener = server_addr.clone();
     std::thread::spawn(move || {
-        serve(&server_addr_for_listener, move |request| {
+        crate::http::serve_listener(server, move |request| {
             match (request.method.as_str(), request.path.as_str()) {
                 ("POST", "/execute") => {
                     let req = parse_json::<ExecuteRequest>(&request.body).unwrap();
@@ -890,9 +891,8 @@ fn client_backend_pool_skips_cached_route_after_continuous_failure_threshold() {
         .unwrap();
     });
     let live_server = server_addr.clone();
-    let meta_addr_for_listener = meta_addr.clone();
     std::thread::spawn(move || {
-        serve(&meta_addr_for_listener, move |request| {
+        crate::http::serve_listener(meta, move |request| {
             match (request.method.as_str(), request.path.as_str()) {
                 ("GET", "/shards/1") => json_response(
                     200,
@@ -913,15 +913,12 @@ fn client_backend_pool_skips_cached_route_after_continuous_failure_threshold() {
         })
         .unwrap();
     });
-    wait_for_http(&meta_addr);
 
     let bad_server = "127.0.0.1:1".to_string();
     let client = TemporalStoreClient::with_options(ClientOptions {
         proxy_addr: bad_server.clone(),
         meta_addr: Some(meta_addr.clone()),
         route_cache_ttl_ms: 60_000,
-        connect_timeout_ms: 50,
-        io_timeout_ms: 200,
         ..ClientOptions::default()
     });
     client.inner.routes.write().unwrap().insert(
