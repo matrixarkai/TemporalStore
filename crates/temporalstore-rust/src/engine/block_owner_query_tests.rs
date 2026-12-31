@@ -161,14 +161,14 @@ fn address_first_owner_query_workload(
 }
 
 #[test]
-#[ignore = "standalone CPU instruction measurement"]
 fn block_owner_query_cpu_fixture() {
     let map: BTreeMap<_, _> = (0..4096)
         .map(|i| (key(i), address(3, i as u64 * 64, 64)))
         .collect();
-    let variant = std::env::var("MATRIXARK_OWNER_QUERY_VARIANT").unwrap();
+    let selected = std::env::var("MATRIXARK_OWNER_QUERY_VARIANT").ok();
+    for variant in selected.as_deref().map_or_else(|| vec!["key-first", "address-first"], |v| vec![v]) {
     let started = std::time::Instant::now();
-    let found = match variant.as_str() {
+    let found = match variant {
         "key-first" => key_first_owner_query_workload(&map, 512),
         "address-first" => address_first_owner_query_workload(&map, 512),
         _ => panic!("unknown variant"),
@@ -178,4 +178,5 @@ fn block_owner_query_cpu_fixture() {
         "variant={variant} members=4096 rounds=512 key_bytes=512 elapsed_us={}",
         started.elapsed().as_micros()
     );
+    }
 }

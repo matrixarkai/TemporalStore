@@ -1830,6 +1830,13 @@ impl StorageLifecycleReport {
             self.delayed_destroy_purged_bytes,
         );
 
+        // Page collection and Index cleanup refresh this same report after Dump.
+        // Keep the measurements from this invocation while rebuilding the gauges.
+        for (key, value) in &self.storage_lifecycle_metrics {
+            if key.starts_with("timing_") && key.ends_with("_us") {
+                metrics.insert(key.clone(), *value);
+            }
+        }
         self.storage_lifecycle_metrics = metrics;
         self.effective_storage_tuning = effective_storage_tuning_from_env();
         self.storage_write_contract =

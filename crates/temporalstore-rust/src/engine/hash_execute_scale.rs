@@ -34,7 +34,6 @@ fn record(index: usize) -> LlmMemoryRecord {
 }
 
 #[test]
-#[ignore = "manual Linux backend scale experiment"]
 fn single_hash_write_scale() {
     let api = std::env::var("HASH_EXECUTE_API").unwrap_or_else(|_| "execute".into());
     assert!(matches!(api.as_str(), "execute" | "batch_execute"));

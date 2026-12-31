@@ -34,7 +34,7 @@
 //!
 //! rust-internal: measures this crate's own published counters, no product behaviour
 //!
-//!   cargo test -p temporalstore-rust --lib every_published_ratio_is_rederivable -- --ignored --nocapture
+//!   cargo test -p temporalstore-rust --lib every_published_ratio_is_rederivable -- --nocapture
 
 use crate::types::{Command, ExecuteRequest};
 
@@ -52,7 +52,6 @@ fn ppm(numerator: u64, denominator: u64) -> u64 {
 }
 
 #[test]
-#[ignore = "seeds a store and reads its published status; run by name"]
 fn every_published_ratio_is_rederivable_from_published_counters() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = crate::TemporalEngine::with_local_dirs(

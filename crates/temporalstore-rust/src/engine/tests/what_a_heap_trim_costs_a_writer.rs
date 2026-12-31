@@ -11,7 +11,7 @@
 //! the trim, and the writer's p50/p99/max over a quiet second before it, so the trim's
 //! writer-visible pause can be read against the writer's ordinary tail.
 //!
-//! Timed, so ignored by default; run it alone, with `--ignored --nocapture`.
+//! For timing measurements, run it alone, with `--nocapture`.
 #![allow(clippy::all)]
 use super::*;
 
@@ -26,7 +26,6 @@ fn set(engine: &TemporalEngine, index: usize, fill: u8) {
 }
 
 #[test]
-#[ignore = "timed; seeds TRIM_PAUSE_KEYS keys (default 300,000)"]
 fn what_a_heap_trim_costs_a_writer() {
     let keys: usize = std::env::var("TRIM_PAUSE_KEYS").ok().and_then(|v| v.parse().ok()).unwrap_or(300_000);
     let dir = tempfile::tempdir().expect("tempdir");

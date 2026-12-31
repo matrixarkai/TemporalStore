@@ -73,7 +73,7 @@
 //!
 //! rust-internal: measures this crate's own counters, no product behaviour
 //!
-//!   cargo test -p temporalstore-rust --lib what_the_frame_layer_saves_under_eviction -- --ignored --nocapture
+//!   cargo test -p temporalstore-rust --lib what_the_frame_layer_saves_under_eviction -- --nocapture
 
 use crate::types::{Command, ExecuteRequest};
 
@@ -98,9 +98,9 @@ fn noisy_value(index: usize, len: usize) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "seeds a store and reads it twice under cache pressure; run by name"]
 fn what_the_frame_layer_saves_under_eviction() {
     let dir = tempfile::tempdir().expect("tempdir");
+    let _wal = crate::engine::value_once_in_test(true);
     let engine = crate::TemporalEngine::with_local_dirs(
         CACHE_BYTES,
         dir.path().join("cache"),

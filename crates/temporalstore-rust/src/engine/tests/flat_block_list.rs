@@ -225,7 +225,6 @@ fn arms(engine: &TemporalEngine) -> (usize, usize, usize) {
 ///
 /// rust-internal: measures the engine's own bucket index, no product behaviour
 #[test]
-#[ignore = "seeds four stores up to 40,000 records each; run by name"]
 fn the_block_list_length_distribution_is_reported_as_a_histogram() {
     let mut narrow_reached_many = 0usize;
     let mut widest_seen = 0usize;
@@ -1856,7 +1855,6 @@ fn the_stored_block_index_is_byte_for_byte_what_the_tree_wrote() {
 ///
 /// rust-internal: measures the engine's own read path, no product behaviour
 #[test]
-#[ignore = "seeds two stores of 4,000 records; run by name"]
 fn a_read_examines_entries_only_where_a_block_list_exists() {
     let mut charged: BTreeMap<u32, (u64, usize)> = BTreeMap::new();
     for end_routing_bucket in [WIDE_END, NARROW_END] {
@@ -1924,7 +1922,6 @@ fn a_read_examines_entries_only_where_a_block_list_exists() {
 ///
 /// rust-internal: measures the engine's own bucket index, no product behaviour
 #[test]
-#[ignore = "seeds a store of 4,000 records; run by name"]
 fn every_written_block_sits_in_exactly_one_list_and_a_planted_loss_shows_up() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = engine_on(dir.path());

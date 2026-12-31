@@ -297,13 +297,9 @@ fn the_floor_retains_the_log_for_a_string_whose_value_lives_only_in_it() {
     assert_eq!(wal_floor_of_index_image(&snapshot), owned_inventory_wal_floor(&snapshot));
 }
 
-// RETIRED PREMISE. This test persists a dump manifest and expects a reclaim plan that is safe, with
-// the manifest image's retention floor memoised. A dump now writes no manifest file and a load
-// installs none; the plan reads the frontier a completing dump records, and with the log-resident
-// strings this image names that frontier is 0 by design (the plan refuses `wal_frontier_unrecorded`).
-// FOLLOW-UP: delete this test together with the retained-manifest readers it exercises.
+// A legacy export can cache its retention floor, but cannot authorize
+// reclaim before the index log has recorded a durable frontier.
 #[test]
-#[ignore = "retired premise: a dump writes no manifest; delete with the retained-manifest readers"]
 fn generation_validation_populates_the_same_images_retention_floor() {
     let _on = crate::engine::value_once_in_test(true);
     let root = tempfile::tempdir().unwrap();
@@ -334,9 +330,14 @@ fn generation_validation_populates_the_same_images_retention_floor() {
         manifest.checksum = bucket_dump_io::bucket_dump_manifest_checksum(&manifest).unwrap();
         engine.persist_bucket_dump_manifest(&manifest).unwrap();
         let plan = engine.storage_wal_reclaim_plan(1, [], []);
-        assert!(plan.safe_to_reclaim, "{:?}", plan.blocker_reasons);
+        assert!(!plan.safe_to_reclaim);
+        assert!(plan.blocker_reasons.iter().any(|reason| reason == "wal_frontier_unrecorded"));
         let listed = list_bucket_dump_manifests_shared_at(&engine.index_dir, 1).unwrap();
         let held = listed.iter().find(|item| item.manifest_id == manifest.manifest_id).unwrap();
+        assert_eq!(bucket_dump_io::manifest_wal_floor_memoised(held, || {
+            let decoded = crate::engine::decode_index_bytes(&held.index_bytes).unwrap();
+            engine.retained_dump_wal_floor(held, &decoded)
+        }), Ok(expected_floor));
         assert_eq!(bucket_dump_io::manifest_wal_floor_memoised(held, || {
             panic!("a validated image must not be decoded again for its retention floor")
         }), Ok(expected_floor));

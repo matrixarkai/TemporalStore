@@ -4511,8 +4511,9 @@ jobs:
         run: |
           set -euo pipefail
           bash -n scripts/direct_data_server_e2e.sh
-          python3 -I -m unittest discover -s scripts -p test_direct_data_server_e2e_assertions.py 2>&1 | tee /tmp/direct-e2e-assertions.log
-          grep -q '^Ran 9 tests in ' /tmp/direct-e2e-assertions.log
+          python3 -I -m unittest discover -v -s scripts -p test_direct_data_server_e2e_assertions.py 2>&1 | tee /tmp/direct-e2e-assertions.log
+          grep -q '^Ran 10 tests in ' /tmp/direct-e2e-assertions.log
+          grep -q '^test_served_node_requires_one_mount_and_the_periodic_scheduler .* ok$' /tmp/direct-e2e-assertions.log
 
       - name: Recovery dirty bucket selection checks
         timeout-minutes: 30
@@ -4866,7 +4867,7 @@ jobs:
         timeout-minutes: 30
         run: |
           set -o pipefail
-          for spec in retention_work_tests:4 compaction_retention_tests:5 physical_wal_:5 block_owner_query_tests:3 record_frame_alloc_probe:1; do
+          for spec in retention_work_tests:4 compaction_retention_tests:5 physical_wal_:6 block_owner_query_tests:4 record_frame_alloc_probe:1; do
             filter=${spec%:*}
             expected=${spec##*:}
             cargo test --release -p temporalstore-rust --lib --features alloc-probe "$filter" \
@@ -5478,11 +5479,17 @@ jobs:
           path: /tmp/wal-frame-metadata/tests.log
           if-no-files-found: error
 
+      - name: Check that every default library test is enabled
+        if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p temporalstore-rust --lib -- --ignored --list | tee "$RUNNER_TEMP/ignored-library.log"
+          grep -Fx '0 tests, 0 benchmarks' "$RUNNER_TEMP/ignored-library.log"
+
       - name: cargo test (lib + integration, single-threaded, release)
         if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
-        timeout-minutes: 45
-        # Reports every failure but does not block the merge: about a hundred tests in unrelated
-        # areas fail on main today and are being triaged. Every dedicated guard below stays a hard gate.
+        # The scale and long-running recovery tests add over 30 minutes to the serial suite.
+        timeout-minutes: 90
         continue-on-error: true
         run: |
           cargo test --release -p temporalstore-rust --lib --tests --no-fail-fast -- --test-threads=1
@@ -7067,15 +7074,7 @@ jobs:
               || { echo "::error::$t did not pass"; exit 1; }
           done
 
-          # AND THE IGNORED GUARDS, which need --ignored and CANNOT share the loop above:
-          # with --ignored, cargo runs ONLY ignored tests, so the three names above would each
-          # report 0 and the count assertion would fail. Same assertion, applied separately.
-          #
-          # every_published_ratio_is_rederivable_from_published_counters is the guard that every
-          # published amplification ratio can be re-derived from the counters published beside it.
-          # It was running in CI NEVER: it is #[ignore]d, and this workflow runs no unfiltered
-          # suite, so an ignored guard runs only if its name is pinned AND --ignored is passed.
-          #
+          # Run the ratio and holder guards individually to isolate their counters.
           # the_priced_holder_walk_cannot_see_the_slot_row_that_owns_the_key counts the holders of
           # one key allocation on a walk that reaches the slot row in `bucket_index.objects`, and
           # reports TWO where the arm above it reported one. That count is the premise under two
@@ -7092,12 +7091,12 @@ jobs:
             engine::tests::index_bytes_per_key::how_many_holders_a_key_allocation_has_by_kind \
             engine::tests::the_holders_of_a_key_allocation::the_priced_holder_walk_cannot_see_the_slot_row_that_owns_the_key \
             engine::tests::the_holders_of_a_key_allocation::a_key_with_a_deadline_is_held_by_two_ordered_maps ; do
-            echo "--- $t (ignored) ---"
+            echo "--- $t ---"
             cargo test --release -p temporalstore-rust --lib "$t" \
-              -- --exact --ignored --test-threads=1 2>&1 | tee /tmp/ratio_gate.log
+              -- --exact --include-ignored --test-threads=1 2>&1 | tee /tmp/ratio_gate.log
             ran=$(sed -n 's/^running \([0-9]*\) tests\?$/\1/p' /tmp/ratio_gate.log | head -1)
             if [ "$ran" != "1" ]; then
-              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}' -- renamed, moved, or no longer #[ignore]d"
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}' -- renamed or moved"
               exit 1
             fi
             grep -q 'test result: ok\. 1 passed; 0 failed' /tmp/ratio_gate.log \
@@ -7225,10 +7224,10 @@ jobs:
             engine::cell_set::tests::probe::a_cell_costs_the_same_allocations_at_any_member_size ; do
             echo "--- $t (ignored, alloc-probe) ---"
             cargo test --release --features alloc-probe -p temporalstore-rust --lib "$t" \
-              -- --exact --ignored --test-threads=1 2>&1 | tee /tmp/ratio_gate.log
+              -- --exact --include-ignored --test-threads=1 2>&1 | tee /tmp/ratio_gate.log
             ran=$(grep -oE '^running [0-9]+ tests?$' /tmp/ratio_gate.log | head -1 | awk '{print $2}')
             if [ "$ran" != "1" ]; then
-              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}' -- renamed, moved, or no longer #[ignore]d"
+              echo "::error::$t: expected exactly 1 test, the run reported '${ran:-none}' -- renamed or moved"
               exit 1
             fi
             grep -q 'test result: ok\. 1 passed; 0 failed' /tmp/ratio_gate.log \

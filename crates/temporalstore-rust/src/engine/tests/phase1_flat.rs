@@ -65,10 +65,9 @@ fn assert_present_sampled(engine: &TemporalEngine, n: usize, step: usize) {
     }
 }
 
-/// DIAGNOSTIC (ignored by default): time per-1000-write cost under the gate to see whether phase-1
-/// is flat. Run with `cargo test ... phase1_flat_diag_timing -- --ignored --nocapture`.
+/// DIAGNOSTIC: time per-1000-write cost under the gate to see whether phase-1
+/// is flat. Run with `cargo test ... phase1_flat_diag_timing -- --nocapture`.
 #[test]
-#[ignore]
 fn phase1_flat_diag_timing() {
     let dir = tempfile::tempdir().unwrap();
     let engine = new_engine(dir.path());

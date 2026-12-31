@@ -133,7 +133,6 @@ fn writer_wait_during(engine: &TemporalEngine, read: impl FnOnce()) -> (f64, usi
 /// PROBE, not a guard: what a writer waits while the plan lists, before (one read of every dirty
 /// bucket) and after (bounded reads). Timing on a shared box, so it prints rather than asserts.
 #[test]
-#[ignore = "probe: prints the longest writer wait during one listing, one read against bounded reads"]
 fn a_writer_waits_for_one_bounded_slice_not_for_the_whole_listing() {
     let sizes: Vec<usize> = std::env::var("TS_PROBE_KEYS")
         .unwrap_or_else(|_| "20000,100000,300000".to_string())

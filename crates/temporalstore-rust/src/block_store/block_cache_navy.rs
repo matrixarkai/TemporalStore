@@ -1485,10 +1485,9 @@ impl Drop for NavyStore {
 
 #[cfg(test)]
 #[test]
-#[ignore = "requires the native Navy bridge"]
 fn staged_navy_batch_preserves_positions_and_shadows_native_values() {
     let dir = tempfile::tempdir().unwrap();
-    let bridge = std::env::var_os("TS_BLOCK_CACHE_CACHELIB_LIBRARY").unwrap();
+    let bridge = super::test_navy_library(dir.path());
     let mut store = NavyStore::open(&dir.path().join("navy.cache"), 128 << 20, Path::new(&bridge))
         .unwrap();
     store.stage_demotions().unwrap();

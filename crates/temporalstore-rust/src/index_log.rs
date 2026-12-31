@@ -11073,11 +11073,10 @@ mod tests {
     }
 
     /// Measurement harness, not a gate: what one index-GC gate call costs on a DEEP log, ledger against
-    /// walk. `--ignored --nocapture`, one test thread, `LOG_PIECES=<n>` (default 2000) pieces of the
+    /// walk. `--nocapture`, one test thread, `LOG_PIECES=<n>` (default 2000) pieces of the
     /// shipped 64 KiB (about 128 MiB of log). Prints microseconds per call for the ledger-backed gate,
     /// the walked gate, the ledger length and the walked length, and the directory listings each made.
     #[test]
-    #[ignore]
     fn what_the_index_gate_costs_on_a_deep_log() {
         let pieces: usize = std::env::var("LOG_PIECES")
             .ok()
@@ -11591,7 +11590,7 @@ mod tests {
     ///
     /// `#[ignore]`d: it is a measurement, not a guard, and it writes a quarter of a million
     /// records. Run it with
-    /// `cargo test -p temporalstore-rust --lib measure_reclaim_cost_shape -- --ignored --nocapture`.
+    /// `cargo test -p temporalstore-rust --lib measure_reclaim_cost_shape -- --nocapture`.
     ///
     /// Both arms run here rather than across two builds, because the rolling threshold is the
     /// only difference between them: zero is one file per shard, which is byte for byte the shape
@@ -11599,7 +11598,6 @@ mod tests {
     /// the first arm, many in the second -- so an arm that silently failed to roll cannot be read
     /// as a win.
     #[test]
-    #[ignore]
     fn measure_reclaim_cost_shape() {
         // Enough to clear the 768 KiB byte threshold that gates index GC, so the round being
         // measured is the size of round that actually happens.

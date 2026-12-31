@@ -444,7 +444,6 @@ fn hash_delete_span(engine: &TemporalEngine, deletes: usize) {
 }
 
 #[test]
-#[ignore]
 fn a_hash_delete_for_the_profiler() {
     let fields = std::env::var("HASH_E").ok().and_then(|v| v.parse().ok()).unwrap_or(1000usize);
     let deletes = std::env::var("HASH_K").ok().and_then(|v| v.parse().ok()).unwrap_or(20usize);

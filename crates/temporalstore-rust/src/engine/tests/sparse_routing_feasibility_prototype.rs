@@ -90,7 +90,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
     fn point_lookup_cost_fixed_vs_sparse_at_300k_keys() {
         const KEYS: u64 = 300_000;
         const FIXED_BUCKET_COUNT: usize = 1800; // the shipped default dump-round bucket cap's scale
@@ -129,7 +128,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
     fn bounded_round_scan_cost_fixed_vs_sparse_at_two_scales() {
         const FIXED_BUCKET_COUNT: usize = 1800;
         const ROUND_BUCKET_CAP: usize = 200; // DEFAULT_MAX_DUMP_BUCKETS_PER_ROUND, shipped value

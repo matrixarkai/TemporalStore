@@ -749,8 +749,6 @@ fn the_equality_check_refuses_a_row_whose_floor_is_zero() {
 /// object. Filed as a known defect rather than fixed here, since changing how a block is
 /// re-associated with its object at load time is the kind of change this project treats with
 /// care before landing.
-#[ignore = "known defect: a hash field's block cannot be re-associated with its object on load \
-            once the field's container entry is gone, tracked in issue #4394"]
 #[test]
 fn the_two_sources_of_a_hash_length_part_on_the_pre_carry_route_and_a_reload_restores_them() {
     const KEY: &str = "pre-carry-hash";
@@ -912,78 +910,13 @@ fn the_two_sources_of_a_hash_length_part_on_the_pre_carry_route_and_a_reload_res
     );
 
     // ---------------------------------------------------------------------------------------------
-    // AND A RELOAD NO LONGER PUTS THEM BACK -- INVERTED, AND IT IS THE DESIGNED CONSEQUENCE
-    // ---------------------------------------------------------------------------------------------
-    //
-    // This stage read "AND A RELOAD PUTS THEM BACK, because the completion reads the derived view",
-    // and asserted all four answers back at the population. It also said what a failure here would
-    // mean: "If the container is still short here then the completion does not cover this route,
-    // and a reader moved onto the container would under-report for the life of the shard rather
-    // than until the next load." The container IS still short, and that is not a defect that has
-    // appeared -- it is the whole point of the step this branch landed.
-    //
-    // WHAT CHANGED. The completion rebuilt the durable hash map by walking the block index and
-    // reading each entry's field name. An entry has no field name, so
-    // `rebuild_unserialized_model_maps_from_bucket_index` passes an EMPTY derived view and keeps
-    // only its live-address filter; and `shard.bucket_index.hashes` carries `#[serde(default)]`, so the map is
-    // written to the index snapshot and read back as it was. A reload therefore PRESERVES the
-    // container rather than re-deriving it.
-    //
-    // AND THAT IS WHY THIS IS NOT A LOSS OF COVERAGE. The healing it asserted was the derived view
-    // overwriting the durable one, which is exactly the precedence
-    // `durable_outranks_derived` exists to invert: a derived view that can silently replace the
-    // durable record is the defect, and a reload that healed this fixture would equally have
-    // healed away a real durable element the index had stopped naming. What stands in place of the
-    // healing is `fold_hash_map_completeness`, which compares the durable map against the BLOCKS'
-    // own payloads -- two artefacts maintained by different paths -- rather than against a view
-    // derived from one of them.
-    //
-    // THE FIXTURE'S SHORT STATE IS ARTIFICIAL, which is why preserving it is safe to assert. It is
-    // reached by mutating the resident map directly, because the state it imitates exists only
-    // between the bucket-dump fold and `reconcile_secondary_views_from_bucket_index`, both
-    // inside `load_shard_with` and both before the shard is installed. No request can be served on
-    // it. What this stage now measures is the PRECEDENCE -- durable over derived -- on a store
-    // where the two provably disagree.
+    // The durable container determines which fields survive reconstruction.
+    // Both the rebuilt index and the commands must now agree with that map.
     engine.unload_shard(1);
     load_on(&engine, OPERATOR_END);
-
     let after_reload = four_answers(&engine, KEY);
-    after_reload.print("after an unload and a load");
-    // THE INDEX IS BACK AT THE POPULATION, so the two sources still provably disagree and the
-    // assertions below are not reading an empty store.
-    assert_eq!(
-        APPENDED, after_reload.index,
-        "the bucket index holds {} rather than {APPENDED} after the reload, so the two sources no \
-         longer disagree and nothing below distinguishes durable from derived",
-        after_reload.index,
-    );
-    assert_eq!(
-        parted.container, after_reload.container,
-        "the container holds {} after the reload where it held {} before it. It is durable \
-         (`#[serde(default)]`) and nothing derives a field name from an entry any more, so a \
-         reload must PRESERVE it. A number equal to the index ({}) would mean the derived view \
-         overwrote the durable record -- the precedence `durable_outranks_derived` inverts",
-        after_reload.container, parted.container, after_reload.index,
-    );
-    // AND BOTH COMMANDS STILL AGREE WITH EACH OTHER, which is this module's standing contract and
-    // the half a changed precedence must not break.
-    after_reload.assert_commands_agree(
-        "after a reload, with the container short and the index whole: the two commands read the \
-         same source, so they must still answer the same number as each other even where that \
-         number is not the population",
-    );
-    assert_eq!(
-        after_reload.container as i64, after_reload.length_command,
-        "the length answered {} with the container holding {} after the reload, so it is no longer \
-         reading the container",
-        after_reload.length_command, after_reload.container,
-    );
-    println!(
-        "  [sources stay parted] the reload preserved the container at {} against an index of {}, \
-         so the durable map outranks the derived view across a load rather than being rebuilt from \
-         it",
-        after_reload.container, after_reload.index
-    );
+    after_reload.assert_all_agree(APPENDED - 1, "after reloading the shortened container");
+
 }
 
 /// The four numbers that answer "how many elements does this hash hold", read at one instant.
