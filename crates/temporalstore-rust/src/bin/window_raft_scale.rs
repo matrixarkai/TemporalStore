@@ -66,6 +66,9 @@ struct LatencySummary {
 struct PhaseSummary {
     target_qps: usize,
     start_unix_us: u128,
+    worker_launch_us: u128,
+    first_send_us_by_shard: Vec<Option<u128>>,
+    first_success_us_by_shard: Vec<Option<u128>>,
     max_gap_us_by_shard: Vec<u128>,
     max_gap_start_us_by_shard: Vec<u128>,
     rpc_latency: LatencySummary,
@@ -241,6 +244,33 @@ fn main() {
     } else {
         groups
     };
+    // Election and read readiness are separate events. Measure the gap
+    // independently, without resubmitting any operation from the corpus.
+    for group in &groups {
+        let started = Instant::now();
+        let (id, addr) = group.leader.read().unwrap().clone();
+        let mut refusals = 0;
+        loop {
+            let reply = post_json_with_options::<_, DistributedRaftCommandResponse>(
+                &addr, "/raft/read",
+                &DistributedRaftReadRequest {
+                    node_id: id,
+                    command: Command::StringGet { key: "__scale_readiness__".into() },
+                },
+                request_options(),
+            ).expect("readiness RPC failed");
+            assert!(started.elapsed() < Duration::from_secs(1), "read readiness gap exceeded one second");
+            if reply.status.ok {
+                break;
+            }
+            assert_eq!(reply.status.code, "raft_error");
+            assert_eq!(reply.status.message, "leader is not available");
+            refusals += 1;
+            thread::sleep(Duration::from_millis(2));
+        }
+        eprintln!("shard {} read ready after {} us, {} refusals",
+            group.shard_id, started.elapsed().as_micros(), refusals);
+    }
     let read_phase = run_phase(&groups, &options, Phase::Read);
 
     let failed = write_phase.failed_ops + read_phase.failed_ops;
@@ -291,8 +321,10 @@ fn run_phase(groups: &[Arc<ShardGroup>], options: &HarnessOptions, phase: Phase)
         .as_micros();
     let start = Instant::now();
     let mut handles = Vec::new();
-    for group in groups {
-        for thread_idx in 0..options.threads_per_shard {
+    // Launch one worker per shard before the next round. Keep startup and
+    // ledger creation inside the clock, including the first completion gap.
+    for thread_idx in 0..options.threads_per_shard {
+        for group in groups {
             let group = Arc::clone(group);
             let options = options.clone();
             handles.push(thread::spawn(move || {
@@ -300,14 +332,20 @@ fn run_phase(groups: &[Arc<ShardGroup>], options: &HarnessOptions, phase: Phase)
             }));
         }
     }
+    let worker_launch_us = start.elapsed().as_micros();
+    let mut first_send_us_by_shard: Vec<Option<u128>> = vec![None; groups.len()];
     let mut latencies = Vec::new();
     let mut rpc_latencies = Vec::new();
     let mut finishes = vec![vec![start]; groups.len()];
     let mut successful = 0usize;
     let mut failed = 0usize;
     for handle in handles {
-        let (ok, err, mut durations, shard, mut times, mut rpc_times) =
+        let (ok, err, mut durations, shard, mut times, mut rpc_times, first_send) =
             handle.join().expect("worker thread panicked");
+        if let Some(sent) = first_send {
+            let first = &mut first_send_us_by_shard[shard];
+            *first = Some(first.map_or(sent, |prev| prev.min(sent)));
+        }
         rpc_latencies.append(&mut rpc_times);
         finishes[shard].append(&mut times);
         successful += ok;
@@ -315,6 +353,9 @@ fn run_phase(groups: &[Arc<ShardGroup>], options: &HarnessOptions, phase: Phase)
         latencies.append(&mut durations);
     }
     let elapsed_ms = start.elapsed().as_millis();
+    let first_success_us_by_shard = finishes.iter().map(|v| {
+        v.iter().skip(1).min().map(|at| at.duration_since(start).as_micros())
+    }).collect();
     let (max_gap_us_by_shard, max_gap_start_us_by_shard) = finishes
         .into_iter()
         .map(|mut v| {
@@ -331,6 +372,9 @@ fn run_phase(groups: &[Arc<ShardGroup>], options: &HarnessOptions, phase: Phase)
     PhaseSummary {
         target_qps: options.target_qps,
         start_unix_us,
+        worker_launch_us,
+        first_send_us_by_shard,
+        first_success_us_by_shard,
         max_gap_us_by_shard,
         max_gap_start_us_by_shard,
         rpc_latency: summarize_latencies(&rpc_latencies),
@@ -353,11 +397,12 @@ fn run_worker(
     options: &HarnessOptions,
     phase: Phase,
     start: Instant,
-) -> (usize, usize, Vec<Duration>, usize, Vec<Instant>, Vec<Duration>) {
+) -> (usize, usize, Vec<Duration>, usize, Vec<Instant>, Vec<Duration>, Option<u128>) {
     let shard = group.shard_id as usize - 1;
     let mut ledger = (phase == Phase::Write).then(|| {
         fs::File::create_new(options.root.join(format!("ack-{shard}-{thread_idx}.le64"))).unwrap()
     });
+    let mut first_send = None;
     let mut rpc_times = Vec::with_capacity(options.ops_per_thread);
     let mut times = Vec::new();
     let mut ok = 0usize;
@@ -462,7 +507,7 @@ fn run_worker(
             Instant::now()
         } else {
             let slot =
-                (op * options.shards as usize + shard) * options.threads_per_shard + thread_idx;
+                (op * options.threads_per_shard + thread_idx) * options.shards as usize + shard;
             let due = start + Duration::from_secs_f64(slot as f64 / options.target_qps as f64);
             if let Some(delay) = due.checked_duration_since(Instant::now()) {
                 thread::sleep(delay);
@@ -470,6 +515,7 @@ fn run_worker(
             due
         };
         let sent = Instant::now();
+        first_send.get_or_insert_with(|| sent.duration_since(start).as_micros());
         let result = propose_or_read(group, command, phase);
         rpc_times.push(sent.elapsed());
         match result {
@@ -513,7 +559,7 @@ fn run_worker(
     if let Some(file) = ledger {
         file.sync_all().unwrap();
     }
-    (ok, err, durations, shard, times, rpc_times)
+    (ok, err, durations, shard, times, rpc_times, first_send)
 }
 
 fn propose_or_read(
