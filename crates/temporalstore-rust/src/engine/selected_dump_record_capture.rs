@@ -35,6 +35,11 @@ pub(super) enum SelectedRecordCaptureUnavailable {
     ModelRows(super::selected_dump_wal_rows::SelectedWalRowsUnavailable),
 }
 
+#[cfg(test)]
+thread_local! {
+    static FORCE_ONE_RETENTION_COLLISION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl TemporalEngine {
     /// Called after selected page preparation. No frame reads, image encoding or publication.
     /// A caller must use the complete path for inputs whose reconstruction is not joined here.
@@ -160,8 +165,16 @@ impl TemporalEngine {
                 dp.enter("dump: capture pin retention and publication");
             }
             // Pin the still-serving source before releasing the owner's read view.
-            let (retention, growth) = self.wal_store.try_capture_dump_inputs(shard_id, anchor)
-                .map_err(Unavailable::Retention)?;
+            let pin = || self.wal_store.try_capture_dump_inputs(shard_id, anchor);
+            #[cfg(test)]
+            let pinned = if FORCE_ONE_RETENTION_COLLISION.with(|forced| forced.replace(false)) {
+                self.wal_store.with_block_registration_retention_for_test(shard_id, pin)
+            } else {
+                pin()
+            };
+            #[cfg(not(test))]
+            let pinned = pin();
+            let (retention, growth) = pinned.map_err(Unavailable::Retention)?;
             // Eligibility is checked before reserving a publication identity.
             let publication = self.checkpoint_publications.capture(shard_id);
             Ok(CapturedBucketDumpRecords {
@@ -362,6 +375,19 @@ mod tests {
             assert_eq!(compact_lifecycle, owned_lifecycle);
             assert_eq!(compact.selected_slab_ids(), owned.selected_slab_ids());
         });
+    }
+
+    #[test]
+    fn completing_dump_retries_after_a_transient_retention_collision() {
+        let _placement = super::super::super::value_once_in_test(true);
+        let root = tempfile::tempdir().unwrap();
+        let (engine, _) = source_with_wal_background(root.path(), false);
+        let before = TemporalEngine::selected_dump_attempts_for_test();
+        super::FORCE_ONE_RETENTION_COLLISION.with(|forced| forced.set(true));
+        let result = engine.create_bucket_dump_manifest_and_clear(1, [19], true).unwrap();
+        assert_eq!(result.bucket_ids, [19]);
+        assert_eq!(TemporalEngine::selected_dump_attempts_for_test(), before + 1);
+        assert!(!super::FORCE_ONE_RETENTION_COLLISION.with(std::cell::Cell::get));
     }
 
     #[test]
