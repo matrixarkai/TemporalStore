@@ -115,6 +115,7 @@ fn partial_replacement_keeps_the_frame_until_its_last_field_moves() {
 
 #[test]
 fn packed_replacement_retires_each_vacated_scalar_frame() {
+    let _wal = crate::engine::value_once_in_test(true);
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());
     for field in ["a", "b"] {

@@ -75,6 +75,7 @@ fn selected_summaries_equal_the_complete_inspection_including_legacy_selectors()
 
 #[test]
 fn sampled_index_eviction_keeps_cache_and_explicit_deletion_inspects_victims() {
+    let _wal = crate::engine::value_once_in_test(true);
     for delete_drop in [false] {
         let directory = tempfile::tempdir().unwrap();
         let engine = open(directory.path());

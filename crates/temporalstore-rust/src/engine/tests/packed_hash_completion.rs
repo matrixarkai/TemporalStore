@@ -131,7 +131,7 @@ fn packed_hash_completion_timestamp_rows_keep_stale_writes_inert() {
 }
 
 #[test]
-fn packed_hash_completion_marker_excludes_empty_and_scalar_writes() {
+fn packed_hash_completion_marker_covers_scalar_writes_but_excludes_empty_updates() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());
     engine.shards.with_state_mut(1, |state| {
@@ -147,7 +147,7 @@ fn packed_hash_completion_marker_excludes_empty_and_scalar_writes() {
         let (outcome, _, filed) = execute_hash_multi_set_reusing_metadata_at_bucket(
             &engine.cache.for_shard(1), &engine.block_store, 1, bucket, object, shard, true, false,
             key.into(), vec![("a".into(), vec![1; 48])], true, None, PackedFrameCache::Eager);
-        assert!(outcome.mutated && filed.is_none());
+        assert!(outcome.mutated && filed.is_some());
         let (outcome, _, filed) = execute_hash_multi_set_reusing_metadata_at_bucket(
             &engine.cache.for_shard(1), &engine.block_store, 1, bucket, object, shard, true, true,
             key.into(), vec![("b".into(), vec![2; 48])], true, None, PackedFrameCache::Eager);
