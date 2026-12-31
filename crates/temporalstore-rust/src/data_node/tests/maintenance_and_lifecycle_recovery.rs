@@ -9477,6 +9477,7 @@ fn the_relocation_hint_agrees_with_the_plan_it_is_taken_from() {
             },
         });
     }
+    engine.block_store().roll_slab_for_shard(1).unwrap();
     for index in 0..RECORDS / 2 {
         engine.execute(ExecuteRequest {
             shard_id: 1,
@@ -9495,7 +9496,11 @@ fn the_relocation_hint_agrees_with_the_plan_it_is_taken_from() {
         },
     );
     let engine = runtime.engine();
-    let options = StorageManagerOptions::default();
+    // Exercise victim selection even when the sealed slabs are nearly full.
+    let options = StorageManagerOptions {
+        compaction_space_utility_threshold_basis_points: 10_000,
+        ..StorageManagerOptions::default()
+    };
 
     let (_pressure, plan) = runtime.storage_manager_pressure_snapshot(1, &options);
     let from_plan = crate::engine::compaction_relocatable_block_refs(&plan.reclaim_candidates);
@@ -11996,7 +12001,11 @@ fn the_periodic_round_drains_the_holed_slab_and_leaves_the_dense_ones() {
     let dir = tempfile::tempdir().unwrap();
     let (runtime, slabs_before) = drain_fixture(dir.path(), BATCHES, KEYS_PER_BATCH, HOLED_KEYS);
     let engine = runtime.engine();
-    let options = StorageManagerOptions::default();
+    // Exercise victim selection even when the sealed slabs are nearly full.
+    let options = StorageManagerOptions {
+        compaction_space_utility_threshold_basis_points: 10_000,
+        ..StorageManagerOptions::default()
+    };
     let (_pressure, plan) = runtime.storage_manager_pressure_snapshot(1, &options);
     let drain_slabs = crate::engine::compaction_drain_block_slab_ids(&plan.reclaim_candidates);
     let relocatable = crate::engine::compaction_relocatable_block_refs(&plan.reclaim_candidates);

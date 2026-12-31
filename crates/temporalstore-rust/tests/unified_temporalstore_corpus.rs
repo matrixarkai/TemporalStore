@@ -26,7 +26,7 @@ use temporalstore_rust::{
     apply_data_raft_membership_from_topology, execute_redis_command,
     metaserver_scheduler_execution_readiness_report, production_readiness_report, AddTableRequest,
     ClientOptions, Command, CommandResponse, EndToEndWorkflow, ExecuteRequest,
-    GetTableTopologyRequest, LoadFinishRequest, MetaEntityState, ProxyOptions, ProxyService,
+    GetTableTopologyRequest, LoadFinishRequest, LoadShardRequest, MetaEntityState, ProxyOptions, ProxyService,
     ProxyServingMode, ProxyTableBatchExecuteRequest, RaftCluster, RaftConfig, RaftError,
     RegisterServerRequest, RegisterShardRequest, RespValue, ScanStreamRequest, ServerEndpoint,
     ServerHeartbeatRequest, ServerRuntimeLoad, ServerShardServingState, SharedStoreReplicator,
@@ -488,12 +488,12 @@ fn run_client_case(case: &UnifiedCase) {
     let dir = tempfile::tempdir().unwrap();
     let block_dir = dir.path().join("blocks");
     let index_dir = dir.path().join("indexes");
-    let engine = Arc::new(Mutex::new(new_engine(
+    let engine = Arc::new(Mutex::new(Some(new_engine(
         dir.path(),
         &block_dir,
         &index_dir,
         case.shard_id,
-    )));
+    ))));
     let server_addr = free_local_addr();
     let server_engine = Arc::clone(&engine);
     let server_addr_for_thread = server_addr.clone();
@@ -505,6 +505,7 @@ fn run_client_case(case: &UnifiedCase) {
                     let response = server_engine
                         .lock()
                         .expect("engine lock poisoned")
+                        .as_ref().expect("server engine loaded")
                         .execute(req);
                     json_response(200, &response)
                 }
@@ -546,8 +547,10 @@ fn run_client_case(case: &UnifiedCase) {
             step.name
         );
         if step.restart_before {
-            *engine.lock().expect("engine lock poisoned") =
-                new_engine(dir.path(), &block_dir, &index_dir, case.shard_id);
+            // Close the previous writer before opening the same log directories.
+            let mut slot = engine.lock().expect("engine lock poisoned");
+            drop(slot.take());
+            *slot = Some(new_engine(dir.path(), &block_dir, &index_dir, case.shard_id));
         }
         if command_kind(&step.command) == "existing_test"
             || step
@@ -5003,7 +5006,17 @@ fn new_engine(root: &Path, block_dir: &Path, index_dir: &Path, shard_id: u64) ->
         block_dir,
         index_dir,
     );
-    engine.load_shard(shard_id);
+    let loaded = engine.load_shard_with(LoadShardRequest {
+        shard_id,
+        load_version: 0,
+        local_node_id: None,
+        shard_uri: String::new(),
+        start_routing_bucket: 0,
+        end_routing_bucket: u32::MAX,
+        readonly: false,
+        table_name: String::new(),
+    });
+    assert!(loaded.status.ok, "load shard {shard_id}: {:?}", loaded.status);
     engine
 }
 
