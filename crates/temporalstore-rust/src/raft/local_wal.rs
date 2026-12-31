@@ -566,6 +566,17 @@ impl LocalRaftWal {
             .create(true)
             .append(true)
             .open(&active_path)?;
+        // Recovery stops at a torn frame. Never append a new record past
+        // an unexpected tail, even when that later write could be synced.
+        // Check the opened file under the node cursor lock before staging.
+        let expected = if rotate { 0 } else { active_len };
+        let actual = file.metadata()?.len();
+        if actual != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Raft WAL segment {active_segment_id} length changed: expected {expected}, got {actual}"),
+            ));
+        }
         file.write_all(&encoded)?;
         // The bytes are in the file now, so claim a barrier -- but do not take it here. Taking it
         // under the cursor lock is what kept barriers-per-write pinned at 1.0 however many
@@ -1475,6 +1486,30 @@ mod node_cursor_tests {
         fn drop(&mut self) {
             if let Some(sender) = self.0.take() { let _ = sender.send(()); }
         }
+    }
+
+    #[test]
+    fn changed_segment_length_rejects_append_without_advancing_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = seeded_record(dir.path(), 414);
+        let wal = LocalRaftWal::new(dir.path());
+        let append = || wal.persist_node_segmented(414, 1, &record, u64::MAX, 64);
+        let before = append().unwrap();
+        let segment = before.segments.last().unwrap();
+        let original = fs::read(&segment.path).unwrap();
+        for len in [original.len() - 1, original.len() + 1] {
+            let mut changed = original.clone();
+            changed.resize(len, 0);
+            fs::write(&segment.path, &changed).unwrap();
+            let error = append().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(fs::read(&segment.path).unwrap(), changed);
+            assert_eq!(wal.segment_report(414, 1).unwrap().segments, before.segments);
+        }
+        fs::write(&segment.path, original).unwrap();
+        let after = append().unwrap();
+        assert_eq!(after.segments.last().unwrap().last_sequence, segment.last_sequence + 1);
+        assert_eq!(LocalRaftWal::new(dir.path()).load_node(414, 1).unwrap().unwrap(), record);
     }
 
     #[test]
