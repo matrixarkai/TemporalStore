@@ -96,6 +96,9 @@ fn busy_index_round(engine: &TemporalEngine) -> bool {
         roll_forward_bucket_dump_installs: true,
         ..Default::default()
     };
+    // Publishing an index cut alone leaves WAL strings in place. Include
+    // materialization in the busy round to exercise the address transition.
+    engine.materialize_periodic_resident_blocks(1, 200);
     let report = engine.apply_storage_lifecycle_with_report_details(request.clone(), false);
     let dumped = report.dump_manifest.is_some();
     let _ = engine.apply_periodic_index_gc(request, Some(&report), 200);
@@ -205,6 +208,11 @@ fn run(stage: Stage, plant: Plant) -> (Vec<String>, u64, u64, usize, u64) {
     for index in 0..STABLE_KEYS {
         set(&engine, stable_key(index), stable_value(index));
     }
+    // In the loss control retire the WAL fallback before readers start.
+    if plant == Plant::SourceDestroyedAtCopy {
+        engine.flush_shard_index(1);
+        engine.dump_and_reclaim_index_logs_with_min_reclaimable(1, 0).unwrap();
+    }
     // CONTROL (dump arms): the stable values really start in the log.
     if stage != Stage::SlabCompaction {
         let resident = (0..STABLE_KEYS)
@@ -254,7 +262,12 @@ fn run(stage: Stage, plant: Plant) -> (Vec<String>, u64, u64, usize, u64) {
                 // Pause point 2: the image is published, the dumped buckets' dirty state not yet
                 // cleared. The planted arm unpublishes PLANTED here and publishes it back.
                 let handle = engine.shards.handle(1).expect("shard is loaded");
-                let planted_from = (plant == Plant::AfterPublication).then(|| string_address(engine, SIBLING));
+                // A WAL locator resolves by object identity. Use a physical sibling
+                // for address swaps so the planted fault actually selects its bytes.
+                if matches!(plant, Plant::InsideResidentMove | Plant::AfterPublication) {
+                    let sibling = engine.routing_bucket_for_key(1, SIBLING);
+                    engine.materialize_resident_blocks_in_buckets(1, &std::collections::BTreeSet::from([sibling]));
+                }
                 // Pause point 3: inside the log-resident value move, after the block copy is
                 // written and before the new address is published. Held once per round (on the
                 // first key moved), and on PLANTED when that is the planted arm.
@@ -279,7 +292,10 @@ fn run(stage: Stage, plant: Plant) -> (Vec<String>, u64, u64, usize, u64) {
                 });
                 BEFORE_DUMP_DIRTY_COMPLETION.with(|cell| {
                     *cell.borrow_mut() = Some(Box::new(move || {
-                        let previous = planted_from.as_ref().map(|to| swap_string_address(&handle, PLANTED, to));
+                        let previous = (plant == Plant::AfterPublication).then(|| {
+                            let to = sibling_address(&handle);
+                            swap_string_address(&handle, PLANTED, &to)
+                        });
                         std::thread::sleep(PAUSE);
                         if let Some(previous) = previous {
                             swap_string_address(&handle, PLANTED, &previous);
@@ -301,14 +317,30 @@ fn run(stage: Stage, plant: Plant) -> (Vec<String>, u64, u64, usize, u64) {
                         return;
                     }
                     if plant == Plant::SourceDestroyedAtCopy && destroyed_here.load(AtomicOrdering::Relaxed) == 0 {
-                        let slabs = engine.block_store.slab_ids().expect("list slabs");
-                        let target = *slabs.iter().max().expect("the pass has a target slab");
-                        let _ = engine.block_store.gc_slabs_before_with_live_refs(target, [target]);
-                        let left = engine.block_store.slab_ids().expect("list slabs").len();
-                        destroyed_here.store(slabs.len().saturating_sub(left), AtomicOrdering::Relaxed);
+                        // Destroy the exact source bytes even when the reader
+                        // holds an open file descriptor across an unlink.
+                        let address = string_address(engine, PLANTED);
+                        let path = engine.block_store.slab_file(address.block_slab_id());
+                        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+                        let bytes = file.metadata().unwrap().len();
+                        file.set_len(0).unwrap();
+                        if bytes > 0 && file.metadata().unwrap().len() == 0 {
+                            destroyed_here.fetch_add(1, AtomicOrdering::Relaxed);
+                        }
                         // The shard cache still holds copies of the destroyed blocks and would
                         // answer every reader from them; drop it so a read must reach the slab.
+                        crate::engine::block_in_wal::clear_shard(&engine.block_store, 1);
                         let _ = engine.invalidate_shard_cache(1);
+                        if let Some(cache) = engine.block_store.block_cache() {
+                            for index in 0..STABLE_KEYS {
+                                let address = string_address(engine, &stable_key(index));
+                                let key = crate::block_store::block_cache::BlockCache::key(
+                                    engine.block_store.store_id(), 1, address.block_slab_id(),
+                                    address.offset() as u64, address.length() as u64,
+                                );
+                                cache.remove_corrupt(&key);
+                            }
+                        }
                     }
                     std::thread::sleep(PAUSE);
                 })));
@@ -336,6 +368,11 @@ fn run(stage: Stage, plant: Plant) -> (Vec<String>, u64, u64, usize, u64) {
                     swap_string_address(&boundary_handle, PLANTED, &previous);
                 })));
                 in_apply.store(true, AtomicOrdering::Relaxed);
+                // Select the fault bucket explicitly so a capped pass cannot omit it.
+                if plant == Plant::InsideResidentMove {
+                    let bucket = engine.routing_bucket_for_key(1, PLANTED);
+                    engine.materialize_resident_blocks_in_buckets(1, &std::collections::BTreeSet::from([bucket]));
+                }
                 let dumped = match stage {
                     Stage::ReclaimIndex => busy_index_round(engine),
                     Stage::ReclaimWal => busy_wal_round(engine),
