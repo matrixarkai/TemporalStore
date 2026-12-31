@@ -452,13 +452,7 @@ impl ShardsLock {
     }
 
     pub(crate) fn install(&self, shard_id: ShardId, state: ShardState) -> Option<ShardState> {
-        // Reset on every install, before replay can advance the applied sequence.
-        let gauges = self.gauges(shard_id);
-        gauges.relocation_coverage.store(
-            state.checkpoint_wal_sequence().unwrap_or(0),
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        gauges.publish(&state);
+        self.publish(shard_id, &state);
         self.owners.replace(shard_id, state)
     }
 
@@ -466,6 +460,12 @@ impl ShardsLock {
     /// table, and count the shard as loaded when the registry does not hold it yet. Installs are
     /// made by the engine's one install site, which calls this first.
     pub(crate) fn prepare_slab_live(&self, shard_id: ShardId, state: &mut ShardState) {
+        // Reset on every install, before replay can advance the applied sequence.
+        let gauges = self.gauges(shard_id);
+        gauges.relocation_coverage.store(
+            state.checkpoint_wal_sequence().unwrap_or(0),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         if let Some(stats) = self.slab_live.get() {
             state.bucket_index.block_slab_live.attach(stats);
             if self.owners.handle(shard_id).is_none() {
