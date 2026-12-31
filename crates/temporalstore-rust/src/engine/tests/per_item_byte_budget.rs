@@ -2151,6 +2151,8 @@ fn the_countdown_reaches_both_reports_and_an_empty_expiry_table_clears_it() {
     });
     assert!(response.status.ok, "arming must ack: {:?}", response.status);
 
+    // Bucket TTL is a reporting statistic refreshed at the index flush boundary.
+    engine.flush_shard_index(1);
     {
         engine.shards.with_state(1, |state| {
             let shard = state.expect("shard is loaded");
@@ -2194,6 +2196,18 @@ fn the_countdown_reaches_both_reports_and_an_empty_expiry_table_clears_it() {
         "the physical report published a countdown of {}",
         published[0]
     );
+    let persisted = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::CommonPersist { key: "countdown-a".to_string() },
+    });
+    assert!(persisted.status.ok);
+    engine.flush_shard_index(1);
+    engine.shards.with_state(1, |state| {
+        let report = crate::engine::bucket_store::runtime_report(state.unwrap());
+        assert_eq!(report.ttl_bucket_count, 0);
+        assert!(report.buckets.iter().all(|row| row.ttl_ms.is_none()));
+    });
+    assert!(engine.storage_physical_index_report(1).bucket_nodes.iter().all(|row| row.ttl_ms.is_none()));
 }
 
 // -------------------------------------------------------------------------------------------

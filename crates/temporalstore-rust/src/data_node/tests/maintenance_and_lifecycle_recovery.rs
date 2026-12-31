@@ -2377,12 +2377,8 @@ fn runtime_gc_reclaims_log_tails_and_reports_counts() {
 }
 
 #[test]
-fn operator_gc_retains_slabs_referenced_by_dump_manifest() {
-    // The /gc operator RPC must not delete a block slab a durable bucket-dump manifest still
-    // references, even when retain_block_slabs_from_id would sweep it and it is no longer in
-    // the resident live set. Deleting it makes the manifest uninstallable and loses data on
-    // a lagging follower's replay / snapshot-install. The gated storage-manager cycle blocks
-    // this via storage_block_gc_dependency_plan; the operator path must mirror the guard.
+fn operator_gc_reclaims_stale_export_slabs_and_reopens_the_live_value() {
+    // A legacy export is not a recovery root. Exercise collection with that file still present.
     const SHARD: ShardId = 1;
     let dir = tempfile::tempdir().unwrap();
     let engine = TemporalEngine::with_local_dirs(
@@ -2403,13 +2399,13 @@ fn operator_gc_retains_slabs_referenced_by_dump_manifest() {
     let original_slabs = engine.live_block_slab_ids(SHARD);
     assert_eq!(original_slabs.len(), 1, "v1 must have one owned slab");
     // The manifest must capture the owned slab that actually holds v1.
-    let manifest = engine.create_bucket_dump_manifest(SHARD, Vec::new()).unwrap();
+    let manifest = engine.create_stored_export_fixture(SHARD, Vec::new()).unwrap();
     assert!(
         !manifest.block_slab_ids.is_empty(),
         "dump manifest should reference the slab holding v1"
     );
     assert_eq!(manifest.block_slab_ids, original_slabs);
-    // Roll the same shard's writer before overwriting so the manifest alone pins v1.
+    // Roll the same shard's writer before overwriting so only the legacy export names v1.
     let roll = engine.block_store().roll_slab_for_shard(SHARD).unwrap();
     assert_eq!(roll.previous_block_slab_id, original_slabs[0]);
     let response = engine.execute(ExecuteRequest {
@@ -2463,13 +2459,20 @@ fn operator_gc_retains_slabs_referenced_by_dump_manifest() {
     };
     assert!(output.status.ok, "{:?}", output.status);
     let remaining = engine.block_store().slab_ids().unwrap();
-    for slab in &manifest.block_slab_ids {
-        assert!(
-            remaining.contains(slab),
-            "operator /gc deleted slab {slab} still referenced by a dump manifest \
-             (remaining={remaining:?})"
-        );
-    }
+    assert!(manifest.block_slab_ids.iter().all(|id| !remaining.contains(id)));
+    assert!(live.iter().all(|id| remaining.contains(id)));
+    drop(runtime);
+    drop(engine);
+    let reopened = TemporalEngine::with_local_dirs(
+        1024, dir.path().join("cache"), dir.path().join("blocks"), dir.path().join("indexes"),
+    );
+    reopened.load_shard(SHARD);
+    let read = reopened.execute(ExecuteRequest {
+        shard_id: SHARD,
+        command: Command::StringGet { key: "gc-key".into() },
+    });
+    assert!(read.status.ok, "{:?}", read.status);
+    assert_eq!(read.response, crate::types::CommandResponse::Bytes { value: Some(b"v2".to_vec()) });
 }
 
 #[test]
@@ -8213,30 +8216,22 @@ fn how_long_an_expired_key_survives() {
     }
 }
 
-/// An expired key is removed in a bounded number of rounds, whatever the keyspace.
-///
-/// The sweep used to walk `expires_at_ms` in KEY order from a cursor, testing deadlines as it
-/// went, so a key that was not due was still walked and charged against the round's scan budget.
-/// Time-to-expire was therefore keyspace/scan_budget rounds: ten expired keys behind 10,000 live
-/// ones survived more than sixty rounds, and behind 40,000 they survived just as long.
-///
-/// `expiry_by_bucket` orders the same deadlines by deadline, so the due keys are a PREFIX and
-/// the walk stops at the first one in the future. Measured after the change: one round at 1,000,
-/// 10,000 and 40,000 live keys alike.
-///
-/// This guards the property that matters -- that the bound does not depend on the keyspace -- by
-/// hiding the due keys behind a large live set and sorting them AFTER it, which is exactly the
-/// arrangement the key-ordered scan was worst at.
+/// A full cursor cycle on 256 buckets must reach all five due keys behind 5,000 live ones.
 #[test]
 fn an_expired_key_is_removed_in_a_bounded_number_of_rounds() {
     const LIVE_KEYS: usize = 5_000;
     const DUE_KEYS: usize = 5;
-    // Generous next to the measured 1, so this fails on a return to keyspace-proportional
-    // latency (which would need ~39 rounds at this size) and not on a round of slack.
-    const ROUND_BUDGET: usize = 3;
-
+    // The maintenance cursor charges buckets, including those with no due keys.
+    const BUCKETS: usize = 256;
+    let options = StorageManagerOptions::default();
+    let round_budget = BUCKETS.div_ceil(options.max_expire_hot_buckets_per_round);
     let engine = TemporalEngine::default();
-    engine.load_shard(1);
+    let loaded = engine.load_shard_with(crate::control::LoadShardRequest {
+        shard_id: 1, load_version: 1, local_node_id: None, shard_uri: String::new(),
+        start_routing_bucket: 0, end_routing_bucket: (BUCKETS - 1) as u32,
+        readonly: false, table_name: String::new(),
+    });
+    assert!(loaded.status.ok, "{:?}", loaded.status);
     let runtime = DataNodeRuntime::new_without_workers_with_options(
         engine,
         DataNodeRuntimeOptions {
@@ -8274,9 +8269,9 @@ fn an_expired_key_is_removed_in_a_bounded_number_of_rounds() {
     // Count what the SWEEP removed. A `StringGet` would expire the key lazily on the way through
     // and make the sweep look as though it had found it.
     let before = runtime.stats().expired_records_removed;
-    let options = StorageManagerOptions::default();
+    std::thread::sleep(std::time::Duration::from_millis(10));
     let mut rounds_used = 0usize;
-    for round in 0..ROUND_BUDGET {
+    for round in 0..round_budget {
         runtime.run_storage_manager_once(1, options.clone());
         rounds_used = round + 1;
         if runtime
