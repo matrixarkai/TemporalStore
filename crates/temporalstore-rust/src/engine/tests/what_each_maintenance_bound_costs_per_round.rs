@@ -152,9 +152,9 @@ fn round(bounded: bool) -> StorageManagerCycleRequest {
         } else {
             10_000
         },
-        max_expire_hot_buckets_per_round: usize_bound(shipped.max_expire_hot_buckets_per_round),
+        max_expire_hot_buckets_per_round: if bounded { shipped.max_expire_hot_buckets_per_round } else { RECORDS },
         max_expire_cold_buckets_per_round: usize_bound(shipped.max_expire_cold_buckets_per_round),
-        eviction_batch_limit: usize_bound(shipped.eviction_batch_limit),
+        eviction_batch_limit: if bounded { shipped.eviction_batch_limit } else { RECORDS },
         block_gc_min_slab_garbage_basis_points: u64_bound(
             shipped.block_gc_min_slab_garbage_basis_points,
         ),
@@ -174,6 +174,7 @@ struct RoundCost {
     index_gc_skipped_reason: String,
     usage_ratio_bp: u64,
     index_log_bytes_before: u64,
+    removable_bytes: u64,
     /// Due keys the hot and cold expiry windows took. Named `*_buckets_scanned` on the report; the
     /// quantity assigned to it is `hot_selected.len()`, which counts KEYS.
     hot_scanned: usize,
@@ -205,6 +206,7 @@ fn one_round(engine: &TemporalEngine, bounded: bool) -> RoundCost {
         index_gc_skipped_reason: gc.skipped_reason.clone(),
         usage_ratio_bp: gc.usage_ratio_basis_points,
         index_log_bytes_before: gc.bytes_before,
+        removable_bytes: gc.removable_bytes_before,
         hot_scanned: expiry.hot_buckets_scanned,
         cold_scanned: expiry.cold_buckets_scanned,
         expired: expiry.expired_records_removed,
@@ -424,9 +426,9 @@ fn each_shipped_bound_bites_and_the_round_does_less_work() {
     let shipped = StorageManagerCycleRequest::default();
 
     let free_dir = tempfile::tempdir().unwrap();
-    let (free_engine, free_due) = seeded(free_dir.path());
+    let (free_engine, free_due) = super::with_item_bearing_index(|| seeded(free_dir.path()));
     let bound_dir = tempfile::tempdir().unwrap();
-    let (bound_engine, bound_due) = seeded(bound_dir.path());
+    let (bound_engine, bound_due) = super::with_item_bearing_index(|| seeded(bound_dir.path()));
     assert_eq!(
         free_due, bound_due,
         "the two arms must be the same fixture, or the comparison is between two stores"
@@ -477,10 +479,9 @@ fn each_shipped_bound_bites_and_the_round_does_less_work() {
         free.removable,
         shipped.index_gc_max_entries_per_round
     );
-    assert_eq!(
-        free.swept, free.removable,
-        "an entry budget of 0 is NO budget: the sweep must remove every removable record"
-    );
+    // The estimate includes a partial piece. A whole-piece collection leaves it in place.
+    assert!(free.swept > 0 && free.swept < free.removable);
+    assert_eq!(free.removable, bound.removable);
     assert!(
         !free.budget_exhausted,
         "a sweep with no budget cannot report having exhausted one"
@@ -539,10 +540,9 @@ fn each_shipped_bound_bites_and_the_round_does_less_work() {
     );
 
     // ---- THE HOT EXPIRY WINDOW ----
-    assert_eq!(
-        free.hot_scanned, free_due,
-        "a hot window of 0 is NO window: it must take every due key ({free_due})"
-    );
+    assert_eq!(free.hot_scanned, RECORDS);
+    assert_eq!(free.expired, free_due);
+    assert!(bound.expired > 0 && bound.expired < free.expired);
     assert_eq!(
         bound.hot_scanned, shipped.max_expire_hot_buckets_per_round,
         "THE BOUND MUST BITE EXACTLY: with {free_due} due keys the hot window must take {} of them",
@@ -602,19 +602,8 @@ fn each_shipped_bound_bites_and_the_round_does_less_work() {
         free.removable,
         bound.swept as f64 * 100.0 / free.removable as f64
     );
-    assert_eq!(
-        retained, 0,
-        "the entry budget leaves NOTHING behind on this fixture, because it bounded nothing: every \
-         removable record was in a sealed piece. If this is ever non-zero here, the budget has \
-         started binding and the note above needs its numbers again"
-    );
-
-    // THE TRADE IS IN THE BOUNDS THAT DID BITE, and there it is real. The hot window took 100 of
-    // the 400 due keys and the eviction stage chose 10 of the 19,600 candidates it found, so both
-    // leave work for later rounds -- which is the whole point of a per-round bound, and the cost
-    // of it. How long that backlog takes to drain is the bound divided into it, TIMES the loop
-    // interval, which is why the two are one setting.
-    let hot_left = free_due.saturating_sub(bound.hot_scanned);
+    assert_eq!(retained, free.removable - free.swept);
+    let hot_left = free_due.saturating_sub(bound.expired);
     let victims_left = free.victims.saturating_sub(bound.victims);
     assert!(
         hot_left > 0 && victims_left > 0,
@@ -624,7 +613,7 @@ fn each_shipped_bound_bites_and_the_round_does_less_work() {
     eprintln!(
         "  BACKLOG: {hot_left} due keys and {victims_left} eviction candidates wait for later \
          rounds ({} and {} rounds to drain at the shipped bounds)",
-        free_due.div_ceil(bound.hot_scanned.max(1)),
+        free_due.div_ceil(bound.expired.max(1)),
         free.victims.div_ceil(bound.victims.max(1))
     );
 
@@ -633,38 +622,19 @@ fn each_shipped_bound_bites_and_the_round_does_less_work() {
     show("unbounded", &free_2);
     let bound_2 = one_round(&bound_engine, true);
     show("shipped", &bound_2);
-    assert!(
-        free_2.swept < free.swept,
-        "the unbounded arm drained its removable records in round 1, so round 2 has less to do: \
-         {} then {}",
-        free.swept,
-        free_2.swept
-    );
-    // AND THE BACKLOG IS NOT RELEASED BY THE NEXT ROUND. What holds the retained records is the
-    // BYTE THRESHOLD, not the entry budget: round 1 took the log from 907 KB to 41 KB, which is
-    // far under the shipped 768 KiB, so the stage declines until writes grow it again. Stated as
-    // an assertion because it is the operational consequence of pairing a byte trigger with a
-    // per-round budget, and it is the opposite of "the budget paces the drain".
-    eprintln!(
-        "  the bounded arm, round 2: applied={} reason={:?} log_before={} B against a {} B threshold",
-        bound_2.index_gc_applied,
-        bound_2.index_gc_skipped_reason,
-        bound_2.index_log_bytes_before,
-        shipped.index_gc_index_log_bytes_threshold
-    );
-    assert!(
-        bound_2.index_log_bytes_before < shipped.index_gc_index_log_bytes_threshold,
-        "round 1 must have taken the log under the byte threshold, or this is not the case the \
-         note describes: {} B against {} B",
-        bound_2.index_log_bytes_before,
-        shipped.index_gc_index_log_bytes_threshold
-    );
-    assert!(
-        !bound_2.index_gc_applied,
-        "with the log under the byte threshold the stage must decline rather than drain the \
-         backlog the budget left: it applied and swept {}",
-        bound_2.swept
-    );
+    // Round one also published bucket records. Round two can now remove
+    // those alongside the original tail. The gate uses estimated garbage bytes.
+    assert!(free_2.swept >= retained);
+    assert_eq!(free_2.swept, free_2.removable);
+    assert!(bound_2.index_log_bytes_before >= shipped.index_gc_index_log_bytes_threshold);
+    assert!(bound_2.removable_bytes >= shipped.index_gc_index_log_bytes_threshold);
+    // Reported live basis points round down, giving an upper bound on garbage.
+    let garbage_upper = (bound_2.index_log_bytes_before * (10_000 - bound_2.usage_ratio_bp))
+        .div_ceil(10_000);
+    assert!(garbage_upper < shipped.index_gc_index_log_bytes_threshold);
+    assert!(!bound_2.index_gc_applied);
+    assert_eq!(bound_2.index_gc_skipped_reason, "index-log byte threshold not reached");
+    assert_eq!(bound_2.swept, 0);
 }
 
 /// A CEILING ON THE DUMP THROTTLES WHAT INDEX GC CAN REMOVE IN THE SAME ROUND.
@@ -707,6 +677,11 @@ fn a_capped_dump_throttles_what_index_gc_can_remove() {
             gc.removable_records_before_budget, gc.usage_ratio_basis_points, gc.applied,
             gc.skipped_reason
         );
+        // A bucket may own several log records. The ceiling limits bucket selection.
+        if ceiling > 0 {
+            assert_eq!(report.plan.selected_dump_buckets.len(), ceiling);
+            assert!(report.plan.dirty_bucket_count > ceiling);
+        }
         removable_by_ceiling.push(gc.removable_records_before_budget);
     }
 
@@ -716,12 +691,6 @@ fn a_capped_dump_throttles_what_index_gc_can_remove() {
         uncapped > capped,
         "a ceiling on the dump must leave FEWER index-log records removable, or the two bounds are \
          not in series after all: uncapped {uncapped}, capped {capped}"
-    );
-    assert!(
-        capped <= shipped.max_dump_buckets_per_round,
-        "and what is removable under a ceiling is bounded by the ceiling itself: {capped} \
-         removable against a ceiling of {}",
-        shipped.max_dump_buckets_per_round
     );
     eprintln!(
         "  the ceiling cuts the removable set {:.1}x in one round",

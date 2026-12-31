@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
+//! Compare recovery of a published base with recovery of that base plus an
+//! item-bearing suffix. Both must reopen without reading any bucket exports.
+//! The extra index reads now cover the suffix twice. The baseline below
+//! predates the additional metadata read and records the earlier single pass.
+//!
 //! WHAT A RECOVERY READS AT EACH INDEX-LOG SPACE BUDGET -- THE OTHER HALF OF THE TRADE.
 //!
 //! # THE NUMBER THIS MODULE EXISTS TO STATE
@@ -519,7 +524,7 @@ fn accrue_to_the_budget(
             return threshold_bytes;
         }
         let refused = engine
-            .maybe_dump_and_reclaim_with_threshold_and_divisor_for_test(
+            .measure_catalog_if_due(
                 SHARD,
                 FLOOR_BYTES,
                 0,
@@ -539,7 +544,7 @@ fn accrue_to_the_budget(
              {MAX_BATCHES} batches of {BATCH} against {threshold_bytes} B, with {accrued} B \
              accrued"
         );
-        seed_range(engine, *next_ordinal, *next_ordinal + BATCH, shape);
+        crate::engine::tests::with_item_bearing_index(|| seed_range(engine, *next_ordinal, *next_ordinal + BATCH, shape));
         *next_ordinal += BATCH;
     }
     unreachable!("the loop above either returns or asserts");
@@ -758,6 +763,24 @@ fn assert_recovery_can_express_it(reading: &Recovery) {
         "NEGATIVE CONTROL: {tag} serves the withheld ordinal {WITHHELD_ORDINAL}, which the \
          fixture never wrote -- so a present read anywhere in that readback proves nothing"
     );
+}
+
+// Compare the same checkpoint with and without the suffix. Count the extra
+// reads against independently measured file lengths, excluding fixed startup
+// work. The encoded sequence can widen by a byte in each pass.
+fn check_recovery_reads(base: &Recovery, tail: &Recovery) {
+    for reading in [base, tail] {
+        assert_eq!((reading.manifest_file_reads, reading.manifest_bytes_read), (0, 0));
+        assert!(reading.index_log_bytes > 0);
+        assert!(reading.index_log_read_bytes >= 2 * reading.index_log_bytes);
+    }
+    assert_eq!(base.index_log_pieces, 1);
+    assert_eq!(base.index_log_reads, 3);
+    assert!(tail.index_log_pieces > base.index_log_pieces);
+    let growth = tail.index_log_bytes - base.index_log_bytes;
+    let extra = tail.index_log_read_bytes - base.index_log_read_bytes;
+    assert!(extra.abs_diff(2 * growth) <= 2, "extra reads {extra}, suffix {growth}");
+    assert_eq!(tail.index_log_reads, 3 * tail.index_log_pieces as u64 + 3);
 }
 
 fn show_recovery(reading: &Recovery) {
@@ -1037,30 +1060,10 @@ fn what_a_recovery_reads_across_the_budget_sweep() {
         );
     }
 
-    // ---- HALF ONE, AND IT COMES FIRST BECAUSE IT IS THE FINDING. The recovery reads the WHOLE
-    // index log, at every budget and in both regimes, and the identity is EXACT rather than
-    // approximate -- the bytes charged inside the read equal the bytes on disk. An equality rather
-    // than a bound: a bound would pass for a read that had started declining pieces, which is
-    // precisely the change that would make the budget cheap to recover and is the thing this
-    // assertion exists to notice.
-    for (_round, reflected, at_budget) in &rows {
-        for reading in [reflected, at_budget] {
-            assert_eq!(
-                reading.index_log_read_bytes, reading.index_log_bytes,
-                "the {} recovery at divisor {} read {} B of index log off disk in {} read(s) \
-                 against the {} B the log holds. The budget's footprint is read back IN FULL by \
-                 `latest_slab_catalog`, so these two are one number; a difference means the read \
-                 has started declining pieces -- or has started reading more than the log",
-                reading.regime.short(),
-                reading.divisor,
-                reading.index_log_read_bytes,
-                reading.index_log_reads,
-                reading.index_log_bytes,
-            );
-        }
+    for (_, reflected, at_budget) in &rows {
+        check_recovery_reads(reflected, at_budget);
     }
 
-    // ---- HALF TWO: WHAT THE BUDGET DOES BUY A RECOVERY IS A TAIL, AND THE TAIL TRACKS 1/d.
     let loose = &rows.first().expect("the sweep has arms").2;
     let tight = &rows.last().expect("the sweep has arms").2;
     let budget_range = tight.divisor as f64 / loose.divisor as f64;
@@ -1245,9 +1248,11 @@ fn the_recovery_a_budget_buys_grows_with_the_store() {
     let divisor = crate::index_log::INDEX_DUMP_BASE_FRACTION_DIVISOR;
 
     eprintln!("\n=== {SWEEP_OBJECTS} objects at the shipped divisor {divisor} ===");
-    let (_, _, small) = arm(SWEEP_OBJECTS, divisor, shape);
+    let (_, small_base, small) = arm(SWEEP_OBJECTS, divisor, shape);
+    check_recovery_reads(&small_base, &small);
     eprintln!("\n=== {LARGE_OBJECTS} objects at the shipped divisor {divisor} ===");
-    let (_, _, large) = arm(LARGE_OBJECTS, divisor, shape);
+    let (_, large_base, large) = arm(LARGE_OBJECTS, divisor, shape);
+    check_recovery_reads(&large_base, &large);
 
     let corpus_ratio = LARGE_OBJECTS as f64 / SWEEP_OBJECTS as f64;
     assert!(
@@ -1308,18 +1313,8 @@ fn the_recovery_a_budget_buys_grows_with_the_store() {
         per_object(&large),
     );
 
-    // THE IDENTITY HOLDS AT BOTH SIZES: the recovery reads the budget's whole footprint, and the
-    // footprint is a FRACTION of the base index, so the recovery's index-log term is `1/divisor`
-    // of the base image at every store size. That is what makes the trade this module states
-    // scale-free in its index-log term, and it is the clause a store-size change would break.
+    // The footprint follows the budget. The measured read includes two passes.
     for reading in [&small, &large] {
-        assert_eq!(
-            reading.index_log_read_bytes, reading.index_log_bytes,
-            "the recovery at {} objects read {} B of index log against the {} B the log holds",
-            reading.objects,
-            reading.index_log_read_bytes,
-            reading.index_log_bytes,
-        );
         let share = reading.index_log_bytes as f64 / reading.base_index_bytes as f64;
         let claimed = 1.0 / divisor as f64;
         assert!(

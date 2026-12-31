@@ -262,7 +262,13 @@ fn whether_a_bucket_can_count_its_own_dirty_objects() {
     // ---- marks a `control_state:cpc:*` record alongside the data object, control state is not
     // ---- block-backed, and that record routes to a bucket of its OWN. Without this the fixture
     // ---- holds only block-backed dirty objects and cannot see the term that decides the question.
-    for index in [2usize, 6] {
+    // Put one deletion alongside a live dirty object, independently of hash layout.
+    let target = engine.routing_bucket_for_key(1, "dirty-count-0001");
+    let collision = (0..KEYS).find(|i| {
+        ![1, 5, 6, 9].contains(i)
+            && engine.routing_bucket_for_key(1, &format!("dirty-count-{i:04}")) == target
+    }).expect("fixture needs a shared bucket");
+    for index in [collision, 6] {
         let out = engine.execute(ExecuteRequest {
             shard_id: 1,
             command: Command::CommonDelete { key: format!("dirty-count-{index:04}") },

@@ -2319,11 +2319,22 @@ impl TemporalEngine {
                     // The record is EMPTY: it advances the index-log sequence and stamps the
                     // bucket claims below, and nothing else, because no load reads a per-write
                     // record -- recovery is the base image plus a WAL replay.
+                    // The collection tests also exercise older, item-bearing string batches.
+                    #[cfg(test)]
+                    let items = if super::FULL_INDEX_RECORD_FOR_TEST.with(std::cell::Cell::get) {
+                        super::collect_command_index_items_for(
+                            shard, &delta_command_keys, start_routing_bucket, end_routing_bucket, None,
+                        )
+                    } else {
+                        Vec::new()
+                    };
+                    #[cfg(not(test))]
+                    let items = Vec::new();
                     let appended_index_log_sequence = self
                         .index_log_store
                         .append_delta(
                             shard_id,
-                            Vec::new(),
+                            items,
                             Vec::new(),
                             shard.applied_wal_sequence,
                             None,

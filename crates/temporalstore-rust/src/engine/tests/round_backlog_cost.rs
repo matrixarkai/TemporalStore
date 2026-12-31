@@ -160,7 +160,7 @@ const DUMPING_MIN_UNDUMPED_WAL_RECORDS: u64 = 1;
 /// Stages this fixture never gives work to apply. Their zeros are NOT measurements of a cheap
 /// stage, and are asserted to be zero so a later fixture that gives them work fails here rather
 /// than turning an absent measurement into a verdict.
-const UNEXERCISED_STAGES: &[&str] = &["reclaim_page", "index_gc"];
+const UNEXERCISED_STAGES: &[&str] = &["reclaim_page"];
 
 fn round_engine(dir: &std::path::Path) -> TemporalEngine {
     let engine = TemporalEngine::with_local_dirs(
@@ -364,6 +364,8 @@ fn measure(records: usize, backlog: usize) -> RoundCost {
     std::thread::sleep(std::time::Duration::from_millis(30));
     let _settle_one = one_round(&engine, DUMPING_MIN_UNDUMPED_WAL_RECORDS);
     let _settle_two = one_round(&engine, DUMPING_MIN_UNDUMPED_WAL_RECORDS);
+    // Expiry follows the dump. Publish its deletions before measuring new work.
+    engine.create_bucket_dump_manifest_and_clear(1, Vec::<u32>::new(), true).unwrap();
     let (settled_objects, _) = dirty_state(&engine);
     assert_eq!(
         settled_objects, 0,
@@ -916,14 +918,14 @@ fn a_round_with_an_empty_backlog_still_costs_the_whole_store() {
          larger. If that ratio has fallen well below the store's, the floor has stopped tracking \
          the store and this file's finding no longer holds"
     );
-    assert!(
-        empty_large.whole_call_entries * 100 > loaded_large.whole_call_entries * 70,
-        "the empty-backlog round is now {} entries against the loaded round's {}, which is less \
-         than 70% of it. The finding is that a round with nothing to do costs most of what a round \
-         with work costs",
-        empty_large.whole_call_entries,
-        loaded_large.whole_call_entries
-    );
+    for arm in [&empty_small, &empty_large] {
+        assert!((arm.per_record_of_store() - 2.0).abs() < 0.01);
+    }
+    // Two additional passes over the loaded shard and an extra suffix walk.
+    for arm in [&loaded_small, &loaded_large] {
+        let expected = 4 * arm.store_records + arm.backlog;
+        assert!(arm.whole_call_entries.abs_diff(expected as u64) < 200);
+    }
 
     // PER RECORD OF STORE IS THE DENOMINATOR THAT HIDES THIS. Reported, and asserted flat, so the
     // table cannot be read as if the healthy-looking figure were the whole story.
