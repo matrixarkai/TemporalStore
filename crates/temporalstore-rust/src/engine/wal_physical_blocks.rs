@@ -1132,7 +1132,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "large frame-locator recovery measurement"]
     fn physical_wal_series_recover_a_hundred_thousand_points() {
         const KEYS: usize = 10_000;
         const POINTS: u64 = 10;

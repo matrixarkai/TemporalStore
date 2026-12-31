@@ -115,7 +115,6 @@ fn as_x(numerator: u64, denominator: u64) -> f64 {
 }
 
 #[test]
-#[ignore = "seeds two stores and reads every key back; run by name"]
 fn the_payload_on_all_three_media() {
     let rows = [weigh(false), weigh(true)];
 

@@ -147,7 +147,6 @@ fn carried_projection_avoids_unused_outcome_restore_allocations() {
 }
 
 #[test]
-#[ignore = "release timing fixture"]
 fn carried_projection_cost() {
     for rows in [1, 128, 500] {
         let payload = payload(&message(rows, 20), COMPRESSED_RAW_PAYLOAD_MARKER);

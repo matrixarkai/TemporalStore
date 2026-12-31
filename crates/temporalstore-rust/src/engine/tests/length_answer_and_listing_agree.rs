@@ -749,8 +749,6 @@ fn the_equality_check_refuses_a_row_whose_floor_is_zero() {
 /// object. Filed as a known defect rather than fixed here, since changing how a block is
 /// re-associated with its object at load time is the kind of change this project treats with
 /// care before landing.
-#[ignore = "known defect: a hash field's block cannot be re-associated with its object on load \
-            once the field's container entry is gone, tracked in issue #4394"]
 #[test]
 fn the_two_sources_of_a_hash_length_part_on_the_pre_carry_route_and_a_reload_restores_them() {
     const KEY: &str = "pre-carry-hash";

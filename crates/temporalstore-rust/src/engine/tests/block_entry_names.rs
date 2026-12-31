@@ -286,7 +286,6 @@ pub(super) fn seed_container_keys(engine: &TemporalEngine, keys: usize, members:
 /// allocation bytes are not, at about six bytes a character -- which is why the counts carry the
 /// claim and no byte figure appears in this test.
 #[test]
-#[ignore = "seeds eight stores up to 40,000 records each; run by name"]
 fn the_three_names_in_a_block_entry_are_per_object_and_a_bucket_is_not_an_object() {
     let mut path_lengths: Vec<usize> = Vec::new();
     // (label, wide-range spread, cluster-range spread)
@@ -576,7 +575,6 @@ fn key_allocation_census(engine: &TemporalEngine) -> KeyAllocationCensus {
 /// allocation, so the assertion is made only after the census is shown to contain objects with
 /// many blocks, and the widest is asserted to reach the hundred-block case.
 #[test]
-#[ignore = "seeds four stores; run by name"]
 fn the_blocks_of_one_object_hold_one_allocation_of_its_object_key() {
     let mut path_lengths: Vec<usize> = Vec::new();
     let mut containers: Vec<KeyAllocationCensus> = Vec::new();
@@ -673,7 +671,6 @@ fn the_blocks_of_one_object_hold_one_allocation_of_its_object_key() {
 /// Run at a named revision, its output IS the golden. It asserts nothing, so it cannot pass by
 /// accident -- it exists to be read.
 #[test]
-#[ignore = "capture instrument; run by name and read its output"]
 fn capture_the_stored_spelling_of_a_block_entry() {
     use crate::block_store::ElementEntry;
     use crate::engine::state::{BucketLayoutState, BucketNode, CoreIndex};
@@ -1079,7 +1076,6 @@ fn what_a_container_store_charges_the_allocator_a_block() {
 /// ITS CAP in the same breath, so this cannot pass by the containers having quietly stopped
 /// producing element names.
 #[test]
-#[ignore = "seeds a container store; run by name"]
 fn a_container_cannot_fill_the_pool_the_kinds_are_interned_in() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = probe_engine(dir.path());

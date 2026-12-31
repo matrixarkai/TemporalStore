@@ -275,15 +275,32 @@ fn explicit_rpc_ack_counts_all_windows_and_retains_partial_failures() {
 }
 
 #[test]
-#[ignore = "requires an installed Ollama encoder; writes only an isolated temporary store"]
 fn explicit_live_ollama_encoder_needs_no_installed_chat_model() {
-    let model = std::env::var("TS_TEST_OLLAMA_EMBEDDING_MODEL")
-        .expect("set TS_TEST_OLLAMA_EMBEDDING_MODEL to an installed encoder");
+    let (model, base_url) = if let Ok(model) = std::env::var("TS_TEST_OLLAMA_EMBEDDING_MODEL") {
+        (model, std::env::var("TS_TEST_OLLAMA_BASE_URL")
+            .unwrap_or_else(|_| "http://127.0.0.1:11434".into()))
+    } else {
+        // Exercise the real provider and wire format with a local endpoint in CI.
+        use crate::http::{json_response, serve_connections, StreamAction};
+        use serde_json::json;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            serve_connections(listener.incoming().take(1), |_, _| StreamAction::Declined, |request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                assert_eq!(body["model"], "test-embedding");
+                assert_eq!(request.path, "/api/embed", "ingestion must not invoke chat");
+                let inputs = body["input"].as_array().unwrap();
+                assert!(!inputs.is_empty());
+                json_response(200, &json!({"embeddings": vec![[0.5, 0.5, 0.0, 0.0]; inputs.len()]}))
+            }).unwrap();
+        });
+        ("test-embedding".to_string(), format!("http://{addr}"))
+    };
     let provider = ContextModelProviderConfig {
         provider_name: "live-explicit-encoder".into(),
         provider_kind: ContextProviderKind::Ollama,
-        base_url: std::env::var("TS_TEST_OLLAMA_BASE_URL")
-            .unwrap_or_else(|_| "http://127.0.0.1:11434".into()),
+        base_url,
         model: "temporalstore-unused-chat-model".into(),
         embedding_model: model.clone(),
         mock_mode: false,

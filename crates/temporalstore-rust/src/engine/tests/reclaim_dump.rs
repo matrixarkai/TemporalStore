@@ -676,7 +676,6 @@ fn durable_dump_retires_deleted_objects_but_keeps_live_frames_and_tombstones() {
 }
 
 #[test]
-#[ignore = "large checkpoint retirement measurement"]
 fn durable_dump_registration_retirement_at_scale() {
     checkpoint_retirement_corpus(20_000, true);
 }
@@ -1110,7 +1109,6 @@ fn checkpoint_capture_restores_released_indexes_in_one_model_pass() {
 }
 
 #[test]
-#[ignore = "large checkpoint capture guard"]
 fn checkpoint_capture_restores_released_indexes_at_scale() {
     checkpoint_released_bucket_scan_case(100_000);
 }

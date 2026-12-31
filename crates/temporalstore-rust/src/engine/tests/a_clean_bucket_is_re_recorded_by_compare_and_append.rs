@@ -316,12 +316,16 @@ fn redump_every_bucket(engine: &TemporalEngine) -> Vec<(u32, u64, u64)> {
 
 /// What the collector does once the ledger lets it: the WAL is reclaimed, then the index log is cut
 /// to the oldest of the new records. Returns the WAL records removed.
-fn reclaim_and_collect(engine: &TemporalEngine, done: &[(u32, u64, u64)]) -> usize {
+fn persist_frontier(engine: &TemporalEngine, done: &[(u32, u64, u64)]) {
     // A queued refresh cannot release a physical namespace pin. Persist
     // the existing frontier unchanged above the records we force out.
     let (wal, index) = engine.index_log_store.dumped_wal_sequence(SHARD).unwrap().unwrap();
     let refreshed = engine.index_log_store.set_dumped_wal_sequence(SHARD, wal, index).unwrap();
     assert!(done.iter().all(|(_, _, new)| *new < refreshed));
+}
+
+fn reclaim_and_collect(engine: &TemporalEngine, done: &[(u32, u64, u64)]) -> usize {
+    persist_frontier(engine, done);
     assert!(
         engine.index_log_store.dumped_wal_sequence(SHARD).unwrap().is_some(),
         "CONTROL: the dump recorded no frontier, so nothing could be trimmed"
@@ -362,7 +366,6 @@ fn redump_collect_and_reopen(model: Model) -> usize {
 }
 
 #[test]
-#[ignore = "not yet shown to pass: the first box run of the module (30 passed, 8 failed) failed this test on its fixture or showed a plant without its loss, the fixes written since are unrun; a failing pinned test hides every CI step behind it. Run by hand with --ignored. Follow-up: a-re-record-tests-run-green-and-the-plants-show-their-loss"]
 fn a_re_dumped_string_bucket_reads_back_after_its_older_records_are_collected() {
     assert_eq!(redump_collect_and_reopen(Model::Str), 0);
 }
@@ -441,7 +444,6 @@ fn one_wide_hash(drop_rows: bool) -> (usize, usize) {
 }
 
 #[test]
-#[ignore = "not yet shown to pass: the first box run of the module (30 passed, 8 failed) failed this test on its fixture or showed a plant without its loss, the fixes written since are unrun; a failing pinned test hides every CI step behind it. Run by hand with --ignored. Follow-up: a-re-record-tests-run-green-and-the-plants-show-their-loss"]
 fn a_re_dumped_hash_carries_every_field_row_and_loses_none_on_reopen() {
     let (rows, wrong) = one_wide_hash(false);
     assert_eq!(rows, FIELDS, "the new record carries {rows} of {FIELDS} field rows");
@@ -449,7 +451,6 @@ fn a_re_dumped_hash_carries_every_field_row_and_loses_none_on_reopen() {
 }
 
 #[test]
-#[ignore = "not yet shown to pass: the first box run of the module (30 passed, 8 failed) failed this test on its fixture or showed a plant without its loss, the fixes written since are unrun; a failing pinned test hides every CI step behind it. Run by hand with --ignored. Follow-up: a-re-record-tests-run-green-and-the-plants-show-their-loss"]
 fn a_re_dump_planted_to_carry_no_element_row_loses_the_fields() {
     let (rows, wrong) = one_wide_hash(true);
     assert!(rows < FIELDS, "PLANT: the record still carried {rows} field rows");
@@ -507,7 +508,6 @@ fn relocate_redump_and_reload() -> (usize, usize, usize) {
 }
 
 #[test]
-#[ignore = "not yet shown to pass: the first box run of the module (30 passed, 8 failed) failed this test on its fixture or showed a plant without its loss, the fixes written since are unrun; a failing pinned test hides every CI step behind it. Run by hand with --ignored. Follow-up: a-re-record-tests-run-green-and-the-plants-show-their-loss"]
 fn a_re_dump_after_a_compaction_relocation_keeps_the_strings_at_the_address_compaction_gave() {
     let (moved, at_new_address, readable) = relocate_redump_and_reload();
     assert!(moved > 0, "CONTROL: the compaction moved no string, so this measures nothing");
@@ -578,7 +578,6 @@ fn a_write_after_a_re_dump_replays_exactly_once_after_a_reopen() {
 }
 
 #[test]
-#[ignore = "not yet shown to pass: the first box run of the module (30 passed, 8 failed) failed this test on its fixture or showed a plant without its loss, the fixes written since are unrun; a failing pinned test hides every CI step behind it. Run by hand with --ignored. Follow-up: a-re-record-tests-run-green-and-the-plants-show-their-loss"]
 fn a_re_dump_planted_to_stamp_above_its_state_loses_the_write_after_it() {
     let (wrong, skipped) = increment_after_the_redump(true);
     assert!(
@@ -737,7 +736,6 @@ fn a_re_dump_that_loses_the_compare_appends_nothing_and_the_newer_record_stands(
 }
 
 #[test]
-#[ignore = "not yet shown to pass: the first box run of the module (30 passed, 8 failed) failed this test on its fixture or showed a plant without its loss, the fixes written since are unrun; a failing pinned test hides every CI step behind it. Run by hand with --ignored. Follow-up: a-re-record-tests-run-green-and-the-plants-show-their-loss"]
 fn a_re_dump_planted_to_append_without_the_compare_lets_the_older_capture_win() {
     let (outcome, appended, value) = a_newer_record_lands_between_capture_and_append(true);
     assert!(matches!(outcome, RedumpOutcome::Redumped { .. }), "PLANT: the append did not happen: {outcome:?}");
@@ -828,6 +826,9 @@ fn integer(engine: &TemporalEngine, command: Command) -> Option<i64> {
 /// Writes one or more keys of each kind, dumps, deletes some, dumps again. The strings that stay
 /// in the write log are written LAST so the log before them can be reclaimed.
 fn write_every_kind(engine: &TemporalEngine) -> EveryKind {
+    // Keep the first records reclaimable. The final string cohort explicitly
+    // opts back into WAL residency and must pin its own suffix.
+    let _placement = crate::engine::value_once_in_test(false);
     let mut probes: Vec<(String, Probe)> = Vec::new();
     let mut live_keys: Vec<String> = Vec::new();
     // Plain models.
@@ -972,6 +973,7 @@ fn write_every_kind(engine: &TemporalEngine) -> EveryKind {
             })
             .count()
     });
+    assert_eq!(resident, log_resident.len());
     println!("EVERY KIND: {resident} of {} value-once strings are resident in the write log", log_resident.len());
     EveryKind { probes, live_keys }
 }
@@ -1097,7 +1099,7 @@ fn every_kind_through_a_re_record(plant: bool, by_the_plan: bool) -> EveryKindOu
             .cloned()
             .collect::<BTreeSet<String>>();
         // THE WAL IS RECLAIMED so replay cannot rescue a key the record left out.
-        engine.index_log_store.refresh_meta(SHARD).unwrap();
+        persist_frontier(&engine, &done);
         let wal_plan = engine.storage_wal_reclaim_plan_for_round(SHARD, Vec::new(), Vec::new());
         wal_removed = engine.apply_storage_wal_reclaim(wal_plan).wal_records_removed as usize;
         let mut removed = 0u64;
@@ -1158,7 +1160,6 @@ fn every_kind_through_a_re_record(plant: bool, by_the_plan: bool) -> EveryKindOu
 }
 
 #[test]
-#[ignore = "not yet shown to pass: the first box run of the module (30 passed, 8 failed) failed this test on its fixture or showed a plant without its loss, the fixes written since are unrun; a failing pinned test hides every CI step behind it. Run by hand with --ignored. Follow-up: a-re-record-tests-run-green-and-the-plants-show-their-loss"]
 fn a_bucket_holding_every_kind_of_key_state_survives_a_re_record_and_the_truncation_of_its_old_record() {
     let outcome = every_kind_through_a_re_record(false, false);
     println!(
@@ -1184,7 +1185,6 @@ fn a_bucket_holding_every_kind_of_key_state_survives_a_re_record_and_the_truncat
 /// buckets' included, reads back. The consequence is that such a bucket's older records are not
 /// released by a re-dump.
 #[test]
-#[ignore = "not yet shown to pass: the first box run of the module (30 passed, 8 failed) failed this test on its fixture or showed a plant without its loss, the fixes written since are unrun; a failing pinned test hides every CI step behind it. Run by hand with --ignored. Follow-up: a-re-record-tests-run-green-and-the-plants-show-their-loss"]
 fn a_bucket_skipped_for_holding_only_blockless_keys_keeps_its_older_record_and_loses_nothing() {
     let outcome = every_kind_through_a_re_record(false, true);
     println!(
@@ -1205,7 +1205,6 @@ fn a_bucket_skipped_for_holding_only_blockless_keys_keeps_its_older_record_and_l
 /// measures how many of those it has; with none, it asserts only that the plant names exactly the
 /// block keys.
 #[test]
-#[ignore = "not yet shown to pass: the first box run of the module (30 passed, 8 failed) failed this test on its fixture or showed a plant without its loss, the fixes written since are unrun; a failing pinned test hides every CI step behind it. Run by hand with --ignored. Follow-up: a-re-record-tests-run-green-and-the-plants-show-their-loss"]
 fn a_re_record_planted_to_use_block_keys_only_leaves_out_the_keys_no_block_names() {
     let outcome = every_kind_through_a_re_record(true, false);
     println!(
@@ -1234,7 +1233,6 @@ fn a_re_record_planted_to_use_block_keys_only_leaves_out_the_keys_no_block_names
 /// How long a re-record holds the shard's read guard with ONE bucket holding 100,000 strings and
 /// some hashes. Run by hand: `--ignored --nocapture`.
 #[test]
-#[ignore]
 fn the_read_guard_hold_of_a_re_record_at_100k_keys() {
     const STRINGS: usize = 100_000;
     const HASHES: usize = 200;
@@ -1452,7 +1450,6 @@ fn a_key_whose_ttl_has_already_passed_is_still_named_by_the_re_record_key_walk()
 /// blocks alone, so that outcome is decided by the reader and not by the record. The record is made to
 /// carry what it can; the reopen is printed.
 #[test]
-#[ignore = "not yet shown to pass: the first box run of the module (30 passed, 8 failed) failed this test on its fixture or showed a plant without its loss, the fixes written since are unrun; a failing pinned test hides every CI step behind it. Run by hand with --ignored. Follow-up: a-re-record-tests-run-green-and-the-plants-show-their-loss"]
 fn a_row_with_no_block_entry_is_named_by_the_re_record_walk_and_carried_by_its_record() {
     use crate::engine::bucket_dump_manifest_methods::build_bucket_dump;
     use crate::engine::bucket_redump_methods::every_key_routed_to_buckets;

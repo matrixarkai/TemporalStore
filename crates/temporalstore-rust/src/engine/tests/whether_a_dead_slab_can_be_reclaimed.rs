@@ -64,7 +64,6 @@ fn noisy_value(index: usize, round: usize, len: usize) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "seals several slabs then kills one; run by name"]
 fn whether_a_dead_slab_can_be_reclaimed() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = crate::TemporalEngine::with_local_dirs(

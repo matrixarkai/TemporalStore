@@ -427,7 +427,6 @@ fn the_index_gate_weighs_live_items_not_the_bytes_below_the_floor() {
 /// collection's trigger makes past its cheap exits. A printer, run by name; it asserts only that
 /// the count saw the keys, so the figure it prints is a count of something.
 #[test]
-#[ignore = "prints the cost of one live-item count at 100,000 keys; run by name"]
 fn what_one_live_item_count_costs_at_one_hundred_thousand_keys() {
     const KEYS: usize = 100_000;
     let dir = tempfile::tempdir().unwrap();
@@ -566,7 +565,6 @@ fn a_reload_after_the_index_collection_reads_what_it_read_before() {
 }
 
 #[test]
-#[ignore = "count source changed: it expects the frontier plan to visit every live block (required_visits >= count) and strings stay in the log under records-only dumps, so no slab block is visited; the property it guards (a round under the byte threshold builds neither plan, past it the plan is built at most once) does not depend on that count. Run by hand with --ignored. Follow-up: seed slab-resident values so the visit count is meaningful and keep the visits == 0, plan builds == 0 and slab scans == 0 assertions"]
 fn periodic_index_collection_does_not_build_unused_block_summaries() {
     for (count, dumped) in [(32, false), (512, false), (32, true), (512, true)] {
         let dir = tempfile::tempdir().unwrap();
@@ -605,7 +603,11 @@ fn periodic_index_collection_does_not_build_unused_block_summaries() {
             1, request.follower_replay_cursors.clone(), Vec::new(),
         );
         let required_visits = crate::engine::live_block_scan_entries();
-        assert!(required_visits >= count as u64, "the frontier control must visit live blocks");
+        if dumped {
+            assert_eq!(required_visits, 0, "clean buckets need no dirty-block scan");
+        } else {
+            assert!(required_visits >= count as u64, "dirty claims must be inspected");
+        }
         let expected = engine.storage_index_gc_report(
             &plan, &wal, None,
             &StorageManagerCycleRequest { shard_id: 1, index_gc_max_entries_per_round: 4, ..Default::default() },
@@ -675,13 +677,13 @@ fn periodic_index_collection_does_not_build_unused_block_summaries() {
 }
 
 #[test]
-#[ignore = "manifest-era: it expects the refresh selection to be derived from the newest dump manifest naming the vacated slab (buckets_whose_newest_dump_names) and a non-completing dump manifest to persist; a dump writes no manifest file and strings stay in the log so compaction vacates no slab for them. Run by hand with --ignored. Follow-up: rewrite it against a completing dump and a slab-resident value (what pins a vacated slab for the bucket records: the relocation record applied at load), as the relocation-dump refresh test"]
 fn index_collection_keeps_refresh_selection_when_live_tallies_overreport() {
+    let _physical = crate::engine::value_once_in_test(false);
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());
     seed(&engine, 32);
     let old_address = engine.shards.with_state(1, |owner| owner.unwrap().string_address("key-0").unwrap());
-    let manifest = engine.create_bucket_dump_manifest(1, Vec::new()).unwrap();
+    let manifest = engine.create_stored_export_fixture(1, Vec::new()).unwrap();
     assert!(manifest.block_slab_ids.contains(&old_address.block_slab_id()));
     engine.compact_shard_blocks(1).unwrap();
     assert!(!engine.live_block_slab_ids(1).contains(&old_address.block_slab_id()));

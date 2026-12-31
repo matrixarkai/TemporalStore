@@ -161,7 +161,6 @@ fn address_first_owner_query_workload(
 }
 
 #[test]
-#[ignore = "standalone CPU instruction measurement"]
 fn block_owner_query_cpu_fixture() {
     let map: BTreeMap<_, _> = (0..4096)
         .map(|i| (key(i), address(3, i as u64 * 64, 64)))

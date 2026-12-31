@@ -71,7 +71,6 @@ fn checkpoint_pages_round_trip_and_realign_after_an_insert() {
 }
 
 #[test]
-#[ignore = "large checkpoint encoding measurement"]
 fn checkpoint_pages_measure_round_and_update_cost() {
     let records = std::env::var("CPC_RECORDS")
         .ok()
@@ -161,7 +160,12 @@ fn checkpoint_pages_measure_round_and_update_cost() {
         });
         let manifest = report.dump_manifest.expect("a bounded dump must run");
         assert_eq!(manifest.bucket_ids.len(), 64);
-        manifests.push(manifest);
+        assert!(manifest.index_bytes.is_empty());
+        // The periodic round records index progress. Only an explicit export
+        // produces the complete in-memory image this encoding probe needs.
+        let image = engine.create_bucket_dump_manifest(1, manifest.bucket_ids.iter().copied()).unwrap();
+        assert_eq!(image.wal_sequence, manifest.wal_sequence);
+        manifests.push(image);
     }
     for average in [4096, 8192, 16384, 32768] {
         let mut durable = BTreeSet::new();

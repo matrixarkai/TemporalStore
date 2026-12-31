@@ -1037,7 +1037,6 @@ fn count_items(shard: &crate::engine::state::ShardState) -> ItemCounts {
 /// names every directory with the same number of characters, and a path length that moved between
 /// arms would move allocation counts with it.
 #[test]
-#[ignore = "seeds 8,000 then 80,000 records; run by name"]
 fn what_the_per_item_structures_cost_at_two_corpus_sizes() {
     let mut per_record: Vec<(&'static str, f64, f64)> = Vec::new();
     let mut path_lengths: Vec<usize> = Vec::new();
@@ -2277,7 +2276,6 @@ fn the_clone_instrument_recovers_a_planted_megabyte_exactly() {
 /// arrays, node headers, unfilled slots and whatever each node owns on the heap -- is reported
 /// rather than assumed away, so a change in it is visible.
 #[test]
-#[ignore = "seeds 80,000 then 240,000 records; run by name"]
 fn what_the_bucket_node_costs_at_two_large_corpus_sizes() {
     let mut path_lengths: Vec<usize> = Vec::new();
     let mut per_record: Vec<(usize, f64)> = Vec::new();
@@ -2642,7 +2640,6 @@ fn objside_seed(engine: &TemporalEngine, scale: usize, collections: bool) {
 /// character. Counts are immune to it, and these are counts -- the assertion is here so the arms
 /// stay comparable if a later reader adds an allocator reading to them.
 #[test]
-#[ignore = "seeds four corpora; run by name"]
 fn how_many_objects_a_bucket_holds_at_two_corpus_sizes_and_two_shape_mixes() {
     let mut path_lengths: Vec<usize> = Vec::new();
     // (mix, records, mean, share holding exactly one, share holding two or more, tombstone share)
@@ -3226,7 +3223,6 @@ fn what_the_object_side_of_the_bucket_node_costs() {
 /// summed, so a warm-up or a drift that favours whichever ran first cancels instead of being
 /// attributed to a representation.
 #[test]
-#[ignore = "sweeps the whole distribution four times; run by name"]
 fn the_read_path_of_each_object_index_shape_is_priced() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = budget_engine(dir.path());

@@ -1371,7 +1371,6 @@ mod tests {
     /// one reader timing lookups; with a disk tier the eviction spills, without one it does not.
     /// Printed, not asserted: a time on this box is a fact about the box.
     #[test]
-    #[ignore = "measurement: run by name"]
     fn what_a_segment_read_waits_while_a_put_spills() {
         for ssd_bytes in [0usize, 1 << 20] {
             let dir = tempfile::tempdir().unwrap();
@@ -1410,4 +1409,23 @@ mod tests {
             );
         }
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn test_navy_library(dir: &Path) -> PathBuf {
+    if let Some(library) = std::env::var_os("TS_BLOCK_CACHE_CACHELIB_LIBRARY") {
+        return library.into();
+    }
+    let library = dir.join("libnavy_fixture.so");
+    let source = dir.join("navy_fixture.rs");
+    std::fs::write(&source, include_str!("navy_test_bridge.rs")).unwrap();
+    let status = std::process::Command::new("rustc")
+        .args(["--edition=2021", "--crate-type=cdylib"])
+        .arg(source)
+        .arg("-o")
+        .arg(&library)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    library
 }

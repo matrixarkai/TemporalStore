@@ -325,7 +325,6 @@ fn large_values_hit_the_byte_cap_before_the_bucket_cap() {
 /// lets the releasing thread take it straight back lets the maintenance loop starve the writer.
 /// A measurement, not a gate: run with `--ignored --nocapture` to read the distribution.
 #[test]
-#[ignore]
 fn maintenance_holds_started_while_one_writer_waits() {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;

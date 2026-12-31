@@ -57,7 +57,6 @@ fn digest_shaped(len: usize) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "encodes a few records and compares their lengths; run by name"]
 fn what_the_durable_byte_encodings_cost() {
     const DIGEST: usize = 32;
     let bytes = digest_shaped(DIGEST);
