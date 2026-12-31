@@ -316,3 +316,52 @@ fn mixed_bulk_capture_keeps_large_original_evidence_and_checks_small_frames() {
 }
 
 include!("dump_shared_receipt_refusal_dec17.rs");
+
+#[test]
+fn one_unmapped_receipt_reads_only_its_own_frame() {
+    let f = Fixture::new(true);
+    for key in ["left", "middle", "right"] {
+        f.write(key, 7);
+        f.engine().wal_store.flush(1).unwrap();
+    }
+    for missing in [0, 1, 2] {
+        let mut plan = f.prepare();
+        let PreparedDumpWalState::Frames { originals: Some(rows), .. } = &mut plan.state else {
+            panic!("expected three original receipts");
+        };
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|(_, proof)| proof.has_written_proof()));
+        rows[missing].1 = Arc::new(rows[missing].1.with_mismatched_offset());
+        let before = f.store.verified.load(Ordering::SeqCst);
+        take_outcomes_examined();
+        let proof = plan.verify_record_bindings().unwrap().unwrap();
+        assert_eq!(proof.verified_frames(), 3);
+        assert_eq!(f.store.verified.load(Ordering::SeqCst) - before, 2);
+        assert_eq!(take_outcomes_examined(), 1);
+    }
+}
+
+#[test]
+fn an_unmapped_corrupt_frame_still_fails_with_verified_neighbors() {
+    let f = Fixture::new(true);
+    f.write("first", 3);
+    f.engine().wal_store.flush(1).unwrap();
+    let (key, start, length) = f.store.written.lock().unwrap().last().unwrap().clone();
+    f.write("last", 5);
+    let mut plan = f.prepare();
+    let PreparedDumpWalState::Frames { originals: Some(rows), .. } = &mut plan.state else {
+        panic!("expected both receipts");
+    };
+    assert_eq!(rows.len(), 2);
+    rows[0].1 = Arc::new(rows[0].1.with_mismatched_offset());
+    let path = f.store.inner.object_path(&key).unwrap();
+    let original = std::fs::read(&path).unwrap();
+    let mut changed = original.clone();
+    changed[(start + length / 2) as usize] ^= 1;
+    std::fs::write(&path, changed).unwrap();
+    let failure = plan.verify_record_bindings();
+    std::fs::write(&path, original).unwrap();
+    assert_eq!(failure.err().expect("missing rejection").code, "slot_dump_invalid_wal_binding");
+    assert_eq!(f.store.verified.load(Ordering::SeqCst), 1);
+    assert_eq!(f.prepare().verify_record_bindings().unwrap().unwrap().verified_frames(), 2);
+}

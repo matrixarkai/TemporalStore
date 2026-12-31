@@ -4968,57 +4968,62 @@ impl LocalWriteAheadLogStore {
         Ok((spans, hits.len(), floor))
     }
 
-    /// Check original same-call evidence against captured file extents. A missing
+    /// Return only log IDs verified against their captured extents. A missing
     /// capability keeps the ordinary reader; failed verification remains an error.
     pub(crate) fn verify_original_string_appends(
         &self,
         shard_id: ShardId,
         originals: &[(u64, Arc<AcceptedStringAppend>)],
         lease: &WriteAheadLogReadLease,
-    ) -> Result<bool, WriteAheadLogError> {
+    ) -> Result<Vec<u64>, WriteAheadLogError> {
         if originals.is_empty() || !originals.windows(2).all(|pair| pair[0].0 < pair[1].0)
             || !lease.same_log(self)
         {
-            return Ok(false);
+            return Ok(Vec::new());
         }
         let writer = self.shard_writer(shard_id);
         if !std::sync::Weak::ptr_eq(&lease.coordinator, &Arc::downgrade(&writer.coordinator)) {
-            return Ok(false);
+            return Ok(Vec::new());
         }
+        let mut verified = Vec::with_capacity(originals.len());
         let mut at = 0;
         while at < originals.len() {
             let chunk = &originals[at..at.saturating_add(LOG_FRAME_IDS_PER_HOLD).min(originals.len())];
             let ids: Vec<_> = chunk.iter().map(|(id, _)| *id).collect();
             let (spans, captured, floor) = self.capture_dump_frames_without_open_hold(
                 &writer, shard_id, &ids, lease, false)?;
-            if captured == 0 || captured > chunk.len() { return Ok(false); }
+            if captured == 0 || captured > chunk.len() { return Ok(Vec::new()); }
             let mut proofs = Vec::with_capacity(captured);
+            let before = verified.len();
             for (log_id, original) in &chunk[..captured] {
                 if floor.hides_log_id(*log_id) || !original.covered_by(self, shard_id, *log_id, lease) {
-                    return Ok(false);
+                    return Ok(Vec::new());
                 }
                 let after = spans.partition_point(|span| span.base <= *log_id);
                 let Some(index) = after.checked_sub(1)
                     .filter(|&index| *log_id - spans[index].base < spans[index].holds)
-                else { return Ok(false); };
+                else { return Ok(Vec::new()); };
                 let span = &spans[index];
                 let within = *log_id - span.base;
                 let physical = span.header_len + within;
                 let available = span.holds - within;
-                let Some(file) = span.file.as_ref() else { return Ok(false); };
+                let Some(file) = span.file.as_ref() else { return Ok(Vec::new()); };
                 let Some(proof) = original.prepare_source_verification(file, physical, available)? else {
-                    return Ok(false);
+                    // A missing mapping affects this frame alone. The caller reads
+                    // every omitted ID from the captured WAL under the same lease.
+                    continue;
                 };
                 proofs.push(proof);
+                verified.push(*log_id);
             }
             // The captured files and the borrowed WAL lease stay alive through
             // producer reads and extent rechecks, without the writer guard.
-            if !crate::served_storage::verify_append_ranges(proofs)? {
-                return Ok(false);
+            if !proofs.is_empty() && !crate::served_storage::verify_append_ranges(proofs)? {
+                verified.truncate(before);
             }
             at += captured;
         }
-        Ok(true)
+        Ok(verified)
     }
 
     /// Visit ordered captured frames with one payload resident at a time. An existing
