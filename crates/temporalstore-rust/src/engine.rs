@@ -2340,7 +2340,7 @@ impl TemporalEngine {
                     let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
                     let bound = self.feature_read_bound(request.shard_id);
                     FastPathRead::FeatureRange {
-                        key: key.as_str(),
+                        identity: BlockIdentity::of(request.shard_id, "feature", key, None),
                         tails: shard.sample_tails(key.as_str()).cloned(),
                         window: shard
                             .features()
@@ -2376,7 +2376,7 @@ impl TemporalEngine {
                     let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
                     let bound = self.feature_read_bound(request.shard_id);
                     FastPathRead::FeatureRange {
-                        key: key.as_str(),
+                        identity: BlockIdentity::of(request.shard_id, "feature", key, None),
                         tails: shard.sample_tails(key.as_str()).cloned(),
                         window: shard
                             .features()
@@ -2411,7 +2411,7 @@ impl TemporalEngine {
                     }
                     let (start_routing_bucket, end_routing_bucket) = shard.routing_range();
                     FastPathRead::FeatureRange {
-                        key: key.as_str(),
+                        identity: BlockIdentity::of(request.shard_id, "feature", key, None),
                         tails: shard.sample_tails(key.as_str()).cloned(),
                         window: shard
                             .features()
@@ -2821,7 +2821,7 @@ impl TemporalEngine {
                 })
             }
             FastPathRead::FeatureRange {
-                key,
+                identity,
                 window,
                 tails,
                 routing_bucket,
@@ -2834,7 +2834,6 @@ impl TemporalEngine {
                     // A SEQUENCE READ: each row is decoded where it sits in the block, and the rows
                     // every filter holds for are answered. The window is capped before the filters,
                     // as the ordinary arm does.
-                    let identity = BlockIdentity::of(request.shard_id, "feature", key, None);
                     let mut reader = crate::engine::product_model::SequenceBlockReader::new();
                     let rows = window
                         .iter()
@@ -2866,7 +2865,6 @@ impl TemporalEngine {
                 // after the guard drops could store an answer older than a write that has already
                 // invalidated the key, and nothing in the entry says so. The window is read off
                 // the blocks each time, as the ordinary path does on a miss.
-                let identity = BlockIdentity::of(request.shard_id, "feature", key, None);
                 let mut reader = crate::engine::packed_blocks::FeatureRangeReader::over(tails.as_ref());
                 let filters_accept_every_valid_row = filters.is_none_or(|filters| {
                     filters.iter().all(product_model::sequence_filter_is_unconditional)
@@ -4762,7 +4760,7 @@ enum FastPathRead<'a> {
     Value { value: Option<Vec<u8>>, routing_bucket: u32 },
     /// The addresses of a feature window, taken under the guard; the points are read after it drops.
     FeatureRange {
-        key: &'a str,
+        identity: BlockIdentity<'static>,
         window: Vec<(u64, ElementEntry)>,
         /// The key's sample tails, copied under the guard with the window, so the points are folded
         /// against what the window was taken against.
@@ -4913,9 +4911,9 @@ impl FastPathRead<'_> {
                 }
                 Some(guard)
             }
-            Self::FeatureRange { key, window, .. } => {
+            Self::FeatureRange { identity, window, .. } => {
                 let mut snapshot = None;
-                let object = stable_block_object_id(shard, "feature", key);
+                let object = identity.object_id();
                 for (_, address) in window {
                     if crate::wal_record::is_wal_resident(address.block_slab_id()) {
                         snapshot.get_or_insert_with(|| {

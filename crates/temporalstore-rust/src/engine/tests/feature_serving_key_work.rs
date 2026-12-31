@@ -64,7 +64,7 @@ fn feature_batch_write_derives_key_metadata_a_constant_number_of_times() {
         },
     });
 
-    assert_key_work(key, 5, 7);
+    assert_key_work(key, 3, 6);
 }
 
 #[test]

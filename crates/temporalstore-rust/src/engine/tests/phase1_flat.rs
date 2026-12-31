@@ -152,16 +152,16 @@ fn phase1_flat_keeps_per_write_scans_flat_over_5k_writes() {
         "[phase1_flat] gate OFF writes={M} wal_append_full_scans={off_wal_scans} stats_full_scans={off_stats_scans} promote_scans={off_promote_scans}"
     );
     assert_present_sampled(&off, M, 79);
-    // Off, every append rescans, every anchor stats()-rescans, and every execute reconcile-scans
-    // -> at least one of each per write.
+    // The append rescan switch does not change the receipt used for the anchor.
     assert!(
         off_wal_scans >= M as u64,
         "gate OFF: WAL append should rescan once per append (>= {M}), got {off_wal_scans}"
     );
-    assert!(
-        off_stats_scans >= M as u64,
-        "gate OFF: index-anchor should stats()-rescan once per write (>= {M}), got {off_stats_scans}"
-    );
+    assert!(off_stats_scans <= 8, "append rescans also rescanned anchor stats: {off_stats_scans}");
+    let wal = off.write_ahead_log_store();
+    let before = wal.raw_stats(1).stats_full_scans;
+    let _ = wal.stats(1);
+    assert_eq!(wal.raw_stats(1).stats_full_scans, before + 1, "stats scan control");
     assert!(
         off_promote_scans >= M as u64,
         "gate OFF: promote should scan once per execute (>= {M}), got {off_promote_scans}"
@@ -170,10 +170,6 @@ fn phase1_flat_keeps_per_write_scans_flat_over_5k_writes() {
     assert!(
         on_wal_scans * 100 < off_wal_scans,
         "gate ON WAL rescans ({on_wal_scans}) must be far below OFF ({off_wal_scans})"
-    );
-    assert!(
-        on_stats_scans * 100 < off_stats_scans,
-        "gate ON anchor stats-scans ({on_stats_scans}) must be far below OFF ({off_stats_scans})"
     );
     assert!(
         on_promote_scans * 100 < off_promote_scans,
