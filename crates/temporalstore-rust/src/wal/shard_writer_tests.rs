@@ -22,6 +22,50 @@ fn decoded_records(store: &LocalWriteAheadLogStore, shard: ShardId) -> Vec<Write
 }
 
 #[test]
+fn matrixobject_dump_bound_includes_replayed_growth_and_never_waits_for_a_writer() {
+    use crate::served_storage::{serve_root_from_object_store_batched, stop_serving_root};
+    struct Reset<'a>(&'a std::path::Path);
+    impl Drop for Reset<'_> {
+        fn drop(&mut self) { stop_serving_root(self.0); }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let _reset = Reset(root);
+    serve_root_from_object_store_batched(root, crate::served_storage::tests::matrixobject(), "growth/").unwrap();
+    let store = LocalWriteAheadLogStore::new(root);
+    assert!(!store.served_growth_below(1, 1));
+    for value in 1..=8 {
+        store.append_with_sync(1, command(value), true).unwrap();
+    }
+    drop(store);
+    let store = LocalWriteAheadLogStore::new(root);
+    store.seed_undumped_from_sequence(1, 0);
+    let seed = store.appended_len_from_sequence(1, 1).unwrap();
+    assert!(seed > 0);
+    assert!(!store.served_growth_below(1, seed));
+    store.append_with_sync(1, command(9), true).unwrap();
+    let live = store.appended_len_from_sequence(1, 1).unwrap();
+    assert!(live > seed);
+    let writer = store.shard_writer(1);
+    let guard = writer.lock_inner_raw();
+    let (tx, rx) = mpsc::channel();
+    let other = store.clone();
+    let job = std::thread::spawn(move || {
+        tx.send((other.served_growth_below(1, live), other.served_growth_below(1, live + 1))).unwrap();
+    });
+    let observed = rx.recv_timeout(Duration::from_secs(2));
+    drop(guard);
+    job.join().unwrap();
+    assert_eq!(observed.unwrap(), (false, true));
+    assert_eq!(decoded_records(&store, 1).len(), 9);
+    assert!(store.served_writer_open(1));
+    stop_serving_root(root);
+    serve_root_from_object_store_batched(root, crate::served_storage::tests::matrixobject(), "next/").unwrap();
+    assert!(!store.served_writer_open(1));
+    assert!(!store.served_growth_below(1, u64::MAX));
+}
+
+#[test]
 fn matrixobject_gauge_rechecks_a_roll_between_measurement_and_counter_capture() {
     use crate::served_storage::{serve_root_from_object_store_batched, stop_serving_root};
     struct Reset<'a>(&'a std::path::Path);
@@ -349,4 +393,74 @@ fn registration_observers_do_not_create_a_cold_owner_or_ready_work() {
     assert!(store.ready_ids_for_test().is_empty());
     store.remove_block_location(99, 7, 12, 1, 64);
     assert_eq!(store.registered_block_floor(99, 7), None);
+}
+
+fn with_metrics_store(run: impl FnOnce(LocalWriteAheadLogStore, WriteAheadLogRecord)) {
+    use crate::served_storage::{serve_root_from_object_store_batched, stop_serving_root};
+    struct Reset<'a>(&'a Path);
+    impl Drop for Reset<'_> {
+        fn drop(&mut self) { stop_serving_root(self.0); }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let _reset = Reset(root);
+    serve_root_from_object_store_batched(root, crate::served_storage::tests::matrixobject(), "gauges/").unwrap();
+    let store = LocalWriteAheadLogStore::new(root);
+    let record = store.append_with_sync(1, command(1), true).unwrap();
+    run(store, record);
+}
+
+#[test]
+fn batch_metrics_pair_the_claim_and_sequence_while_the_writer_is_held() {
+    with_metrics_store(|store, mut record| {
+        record.command = Some(command(2));
+        store.append_buffered_record_with_location(record).unwrap();
+        let writer = store.shard_writer(1);
+        let expected = store.stats_with_claim(1, Some(1));
+        assert_eq!(expected.0.last_sequence, 2);
+        assert_eq!(expected.0.last_flushed_sequence, 1);
+        assert!(expected.1 > 0);
+        assert_eq!(store.reap_stats(1, Some(1)), expected);
+        let inner = writer.lock_inner_raw();
+        assert!(inner.pending_total > 0);
+        let window = BatchSample::capture(&inner).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let other = store.clone();
+        let task = std::thread::spawn(move || tx.send(other.reap_stats(1, Some(1))).unwrap());
+        let seen = rx.recv_timeout(Duration::from_secs(2));
+        let slot = writer.batch_metrics.as_ref().unwrap();
+        assert_eq!(slot.lock().unwrap().request(Some(2)), None);
+        assert_eq!(slot.lock().unwrap().request(Some(1)), None);
+        drop(window);
+        drop(inner);
+        task.join().unwrap();
+        assert_eq!(seen.unwrap(), expected);
+        assert_eq!(store.reap_stats(1, None).1, 0);
+    });
+}
+
+#[test]
+fn batch_metrics_clear_on_torn_write_and_retry() {
+    with_metrics_store(|store, mut record| {
+        store.reap_stats(1, Some(1));
+        record.command = Some(command(2));
+        store.append_buffered_record_with_location(record).unwrap();
+        let writer = store.shard_writer(1);
+        let slot = writer.batch_metrics.as_ref().unwrap();
+        let mut inner = writer.lock_inner_raw();
+        let pending = inner.pending_total;
+        assert!(pending > 0);
+        set_torn_batch_write(0);
+        let failed = flush_pending_locked(&mut inner, 1);
+        set_torn_batch_write(-1);
+        assert!(failed.is_err());
+        assert_eq!(inner.pending_total, pending);
+        assert!(slot.lock().unwrap().sample.is_none());
+        flush_pending_locked(&mut inner, 1).unwrap();
+        assert_eq!(inner.pending_total, 0);
+        assert!(slot.lock().unwrap().sample.is_none());
+        drop(inner);
+        assert_eq!(store.reap_stats(1, Some(1)), store.stats_with_claim(1, Some(1)));
+        assert_eq!(decoded_records(&store, 1).len(), 2);
+    });
 }

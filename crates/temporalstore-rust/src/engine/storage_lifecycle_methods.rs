@@ -2402,6 +2402,17 @@ impl TemporalEngine {
         (frontier, self.write_ahead_log_store().lowest_registered_sequence(shard_id))
     }
 
+    /// On a served shard a moving registration can change which piece
+    /// needs relocation only after a dump has covered its claims. Never use
+    /// this scheduling hint as a trim frontier. Missing or busy owners retry
+    /// through the ordinary path.
+    pub(crate) fn served_before_first_dump(&self, shard: ShardId) -> bool {
+        self.write_ahead_log_store().served_writer_open(shard)
+            && self.shards.handle(shard)
+                .and_then(|owner| owner.try_read_loaded(|state| state.dumped_log_frontier.is_none()))
+                == Some(true)
+    }
+
     /// The frontier the last completed dump recorded in memory since this shard was loaded, under
     /// the shard's read lock. `None` on a shard that has not dumped since its load.
     pub(crate) fn recorded_dump_frontier(&self, shard_id: ShardId) -> Option<u64> {
