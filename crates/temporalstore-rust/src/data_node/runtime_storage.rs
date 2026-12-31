@@ -3946,7 +3946,7 @@ fn record_pressure_phases(
         let (durability_barriers, durability_barriers_total) = crate::durability_metrics::reap();
         let wal_store = engine.write_ahead_log_store();
         let claim = engine.oldest_dirty_claim(shard_id);
-        let (wal, wal_bytes) = wal_store.stats_with_claim(shard_id, claim);
+        let (wal, wal_bytes) = wal_store.reap_stats(shard_id, claim);
         let undumped_wal_records = claim.map_or(0, |first|
             crate::engine::TemporalEngine::records_from_claim(wal.last_sequence, first));
         StorageMetricsReapReport {
@@ -5445,7 +5445,14 @@ impl BlockGcStage<'_> {
             #[cfg(test)]
             let retention_inputs = retention_inputs || std::env::var_os("TS_PLANT_IDLE_RECLAIM_BUILDS_ROUND").is_some();
             if !retention_inputs && !recheck
-                && cursor.log_front_seen == Some(log_front)
+                // A changing registration alone cannot release a sealed
+                // piece before any dump has covered its claims.
+                // Keep the prior observation to retry after the first dump.
+                && (cursor.log_front_seen == Some(log_front)
+                    || (matches!(cursor.log_front_seen, Some((None, _)))
+                        && log_front.0.is_none()
+                        && cursor.sealed_pieces.is_empty()
+                        && engine.served_before_first_dump(shard)))
                 && (engine.owned_quarantine_waits_for_age(
                     shard,
                     crate::engine::reports::DEFAULT_BLOCK_GC_DELAYED_DESTROY_GRACE_MS,
@@ -6046,6 +6053,13 @@ impl WalDumpStage<'_> {
         }
         let engine = &runtime.inner.engine;
         let gate_pressure = if engine.dirty_bucket_count(shard) == 0 {
+            false
+        } else if options.min_undumped_wal_records == super::WAL_DUMP_RECORD_TRIGGER_OFF
+            && options.min_undumped_wal_bytes > 0
+            && engine.oldest_dirty_claim(shard).is_some()
+            && engine.write_ahead_log_store().served_growth_below(shard, options.min_undumped_wal_bytes)
+        {
+            // A writer carrying a remote append need not delay this idle tick.
             false
         } else {
             let bytes = engine.undumped_wal_bytes(shard);
@@ -6753,6 +6767,54 @@ mod wal_dump_stage_tests {
         let stats = runtime.stats();
         assert_eq!(stats.storage_manager_slowest_tick_owner, "compact_pages");
         assert_eq!(stats.storage_manager_stage_timing["compact_pages"].rounds_executed, 1);
+    }
+
+    #[test]
+    fn matrixobject_dump_bound_skips_only_a_known_subthreshold_claim() {
+        use crate::served_roots::{serve_shared_roots, stop_shared_roots, SharedRoots};
+        use crate::types::{Command, CommandResponse, ExecuteRequest};
+        struct Mounted(SharedRoots);
+        impl Drop for Mounted {
+            fn drop(&mut self) {
+                stop_shared_roots(&self.0);
+            }
+        }
+        let backend = crate::served_storage::tests::matrixobject();
+        let mount = |root: &std::path::Path| {
+            let roots = SharedRoots::under(&root.join("indexes"), &root.join("blocks"));
+            serve_shared_roots(&roots, backend.clone(), "maintenance/").unwrap();
+            Mounted(roots)
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let _mounted = mount(dir.path());
+        let (engine, runtime) = runtime_over(dir.path());
+        for item in 0..32 {
+            write(&engine, item);
+        }
+        let bytes = engine.undumped_wal_bytes(SHARD);
+        assert!(bytes > 0);
+        let wal = engine.write_ahead_log_store();
+        assert!(wal.served_growth_below(SHARD, bytes + 1));
+        assert!(!wal.served_growth_below(SHARD, bytes));
+        let mut cursor = WalDumpCursor::default();
+        let mut options = StorageManagerOptions {
+            min_undumped_wal_bytes: bytes + 1,
+            ..Default::default()
+        };
+        let before = crate::wal::stats_without_rescan_calls_for_test();
+        for _ in 0..3 {
+            let (step, report) = call(&runtime, &mut cursor, &options);
+            assert!(step == StageProgress::Idle && !report.wal_reclaim_round.dumped);
+        }
+        assert_eq!(crate::wal::stats_without_rescan_calls_for_test(), before);
+        options.min_undumped_wal_bytes = bytes;
+        let (_, exact) = call(&runtime, &mut cursor, &options);
+        assert!(exact.status.ok && exact.wal_reclaim_round.dumped, "{exact:?}");
+        write(&engine, 32);
+        options.min_undumped_wal_bytes = u64::MAX;
+        options.min_undumped_wal_records = 1;
+        let (_, record) = call(&runtime, &mut cursor, &options);
+        assert!(record.status.ok && record.wal_reclaim_round.dumped, "{record:?}");
     }
 
     #[test]
@@ -7890,6 +7952,84 @@ mod maintenance_expiry_budget_routes {
 #[cfg(test)]
 mod page_gate_is_timed {
     use super::*;
+
+    #[test]
+    fn matrixobject_page_gate_rechecks_a_moved_registration_after_the_first_dump() {
+        use crate::served_roots::{serve_shared_roots, stop_shared_roots, SharedRoots};
+        use crate::types::{Command, ExecuteRequest};
+        struct Mount(SharedRoots);
+        impl Drop for Mount {
+            fn drop(&mut self) {
+                crate::wal::set_wal_segment_bytes_for_test(None);
+                stop_shared_roots(&self.0);
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let blocks = dir.path().join("blocks");
+        let indexes = dir.path().join("indexes");
+        let roots = SharedRoots::under(&indexes, &blocks);
+        serve_shared_roots(&roots, crate::served_storage::tests::matrixobject(), "page-gate/").unwrap();
+        let _mounted = Mount(roots);
+        let engine = TemporalEngine::with_local_dirs(64 << 20, dir.path().join("cache"), blocks, indexes);
+        engine.load_shard(1);
+        assert!(engine.set_config(crate::control::SetConfigRequest {
+            shard_id: 1,
+            config: crate::control::Config { version: 2, async_storage: true, ..Default::default() },
+        }).ok);
+        let runtime = DataNodeRuntime::new_without_workers_with_options(
+            engine.clone(),
+            DataNodeRuntimeOptions { worker_threads: 0, max_queue_depth: 4, max_background_queue_depth: 2 },
+        );
+        let wal = engine.write_ahead_log_store();
+        let write = |generation| {
+            let result = engine.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringSet { key: "moving".into(), value: vec![generation; 128] },
+            });
+            assert!(result.status.ok);
+            wal.flush(1).unwrap();
+        };
+        let snapshots = || runtime.stats().storage_manager_stage_timing
+            .get("reclaim_page.round.pressure_snapshot").map_or(0, |row| row.rounds_executed);
+        let options = StorageManagerOptions::default();
+        let context = StageContext { options: &options, plan: None };
+        let call = |cursor: &mut BlockGcCursor| {
+            let mut budget = StageBudget::new(PAGE_GC_STEP_TIME, u64::MAX);
+            let (step, report) = BlockGcStage { runtime: &runtime }.run(1, cursor, &mut budget, &context);
+            assert!(report.status.ok, "{report:?}");
+            step.progress
+        };
+        let mut cursor = BlockGcCursor::default();
+        write(1);
+        engine.publish_block_slab_live_bytes();
+        call(&mut cursor);
+        assert_eq!(cursor.log_front_seen, Some((None, Some(1))));
+        let first = snapshots();
+        assert!(first > 0);
+        for version in 2..=4 {
+            write(version);
+            assert_eq!(engine.log_front_inputs(1), (None, Some(u64::from(version))));
+            assert_eq!(call(&mut cursor), StageProgress::Idle);
+            assert_eq!(snapshots(), first);
+        }
+        crate::wal::set_wal_segment_bytes_for_test(Some(1));
+        write(5);
+        assert!(!wal.sealed_wal_pieces(1).is_empty());
+        assert!(engine.served_before_first_dump(1));
+        assert_eq!(call(&mut cursor), StageProgress::Idle);
+        assert_eq!(snapshots(), first);
+        let options = StorageManagerOptions {
+            enable_wal_reclaim: true, min_undumped_wal_records: 0, min_undumped_wal_bytes: 0,
+            max_dump_buckets_per_round: 0, ..Default::default()
+        };
+        let report = runtime.run_wal_reclaim_slot_for_test(1, &options);
+        assert!(report.status.ok && report.wal_reclaim_round.dumped, "{report:?}");
+        assert!(!engine.served_before_first_dump(1));
+        let after_dump = snapshots();
+        call(&mut cursor);
+        assert!(snapshots() > after_dump);
+        assert_eq!(wal.scan_decoded(1, 0, u64::MAX, u64::MAX).unwrap().0.last().unwrap().1.sequence, 5);
+    }
 
     #[test]
     fn a_closed_slab_gate_still_purges_mature_quarantine() {

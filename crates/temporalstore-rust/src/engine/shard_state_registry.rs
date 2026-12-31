@@ -132,6 +132,11 @@ impl<T> ShardStateHandle<T> {
         }
     }
 
+    pub(super) fn try_read_loaded<R>(&self, read: impl FnOnce(&T) -> R) -> Option<R> {
+        let state = diagnostics::state_try_read(&self.state.value)?;
+        state.as_ref().map(read)
+    }
+
     pub(super) fn with_read<R>(&self, read: impl FnOnce(Option<&T>) -> R) -> R {
         let state = diagnostics::state_read(&self.state.value, OwnerAccess);
         read(state.as_ref())

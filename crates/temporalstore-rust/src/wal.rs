@@ -89,7 +89,11 @@ fn note_appended_bytes(
     let total = *total;
     let marks = inner.byte_marks_by_shard.entry(shard_id).or_default();
     push_byte_mark(marks, sequence, total, BYTE_MARK_STRIDE, BYTE_MARK_CAP);
-    *inner.undumped_bytes_by_shard.entry(shard_id).or_default() += size;
+    let pending = inner.undumped_bytes_by_shard.entry(shard_id).or_default();
+    *pending += size;
+    if let Some(bound) = &inner.served_growth_bound {
+        bound.store(total.max(*pending), std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Bytes of log above `sequence`, to the granularity of a piece: the same walk as
@@ -1791,6 +1795,8 @@ impl ReadyEnrollment {
 
 #[derive(Debug)]
 struct ShardWriter {
+    served_growth_bound: Option<Arc<std::sync::atomic::AtomicU64>>,
+    batch_metrics: Option<Arc<Mutex<BatchMetrics>>>,
     pending_piece_cleanup: Mutex<Option<crate::served_storage::PieceCleanup>>,
     maintenance_listing: Mutex<Option<MaintenanceListing>>,
     covered_tail: Mutex<Option<(crate::served_storage::ServedFileVersion, u64)>>,
@@ -1812,15 +1818,22 @@ impl ShardWriter {
         reader_budget: Arc<point_readers::Budget>,
     ) -> Self {
         let ready = ReadyEnrollment { shard_id, enrolled: Arc::default(), queue: ready_queue };
+        let served_at_open = crate::served_storage::is_served(root);
+        let batch_metrics = served_at_open.then(|| Arc::new(Mutex::new(BatchMetrics::default())));
+        let served_growth_bound = served_at_open.then(|| Arc::new(std::sync::atomic::AtomicU64::new(0)));
         Self {
+            served_growth_bound: served_growth_bound.clone(),
+            batch_metrics: batch_metrics.clone(),
             ready: ready.clone(),
             pending_piece_cleanup: Mutex::new(None),
             maintenance_listing: Mutex::new(None),
             covered_tail: Mutex::new(None),
             maintenance_heads: Mutex::new(Vec::new()),
             maintenance_owner: crate::served_storage::MaintenanceOwner::capture(root),
-            served_at_open: crate::served_storage::is_served(root),
+            served_at_open,
             inner: crate::engine::shard_guard::DiagnosticMutex::new(WriteAheadLogInner {
+                served_growth_bound,
+                batch_metrics,
                 shard_id,
                 ready,
                 root: root.to_path_buf(),
@@ -1974,6 +1987,8 @@ impl Drop for EncodingPriority<'_> {
 
 #[derive(Debug)]
 struct WriteAheadLogInner {
+    served_growth_bound: Option<Arc<std::sync::atomic::AtomicU64>>,
+    batch_metrics: Option<Arc<Mutex<BatchMetrics>>>,
     // Keyed fields retain the existing generation/rollback algorithms, but contain
     // only this shard. No mutable payload state is reachable through the directory lock.
     shard_id: ShardId,
@@ -5807,6 +5822,24 @@ impl LocalWriteAheadLogStore {
         Some(Self::bytes_from_claim(&inner, shard_id, first))
     }
 
+    pub(crate) fn served_writer_open(&self, shard: ShardId) -> bool {
+        self.existing_shard_writer(shard).is_some_and(|writer| {
+            writer.served_at_open && writer.maintenance_owner.check(&self.inner.root).is_ok()
+        })
+    }
+
+    /// A claim can count at most all appends or the seeded outstanding bytes.
+    /// A dump can only lower that maximum. A stale high value just sends the
+    /// scheduler through the exact gate. Never use this to publish or trim.
+    pub(crate) fn served_growth_below(&self, shard_id: ShardId, floor: u64) -> bool {
+        self.existing_shard_writer(shard_id).is_some_and(|writer| {
+            writer.maintenance_owner.check(&self.inner.root).is_ok()
+                && writer.served_growth_bound.as_ref().is_some_and(|bound| {
+                    bound.load(std::sync::atomic::Ordering::Acquire) < floor
+                })
+        })
+    }
+
     fn bytes_from_claim(inner: &WriteAheadLogInner, shard_id: ShardId, first: u64) -> u64 {
         let total = inner.appended_bytes_by_shard.get(&shard_id).copied().unwrap_or(0);
         let seeded = inner.undumped_bytes_by_shard.get(&shard_id).copied().unwrap_or(0);
@@ -5835,6 +5868,9 @@ impl LocalWriteAheadLogStore {
         let counter = inner.undumped_bytes_by_shard.entry(shard_id).or_default();
         if bytes > *counter {
             *counter = bytes;
+            if let Some(bound) = &inner.served_growth_bound {
+                bound.fetch_max(bytes, std::sync::atomic::Ordering::Release);
+            }
             inner.growth_seed_revision = inner.growth_seed_revision.saturating_add(1);
         }
     }
@@ -5999,6 +6035,21 @@ impl LocalWriteAheadLogStore {
         self.stats_with_claim(shard_id, None).0
     }
 
+    /// Only the periodic gauges may use the state at entry to a batch write.
+    /// A changed claim or mount must go through the ordinary sample.
+    pub(crate) fn reap_stats(&self, shard: ShardId, claim: Option<u64>) -> (WriteAheadLogStats, u64) {
+        let writer = self.shard_writer(shard);
+        if let Some(metrics) = &writer.batch_metrics {
+            let sample = metrics.lock().expect("WAL metrics poisoned").request(claim);
+            if let Some(sample) = sample {
+                if writer.maintenance_owner.check(&self.inner.root).is_ok() {
+                    return sample;
+                }
+            }
+        }
+        self.stats_with_claim(shard, claim)
+    }
+
     /// Sample the byte marks and the sequence from the same writer state.
     /// The caller supplies the oldest dirty claim from the engine gauges.
     pub(crate) fn stats_with_claim(
@@ -6035,6 +6086,17 @@ impl LocalWriteAheadLogStore {
             }
         };
         let sealed_bytes = served_sum.unwrap_or_else(|| sealed_wal_bytes_cached(&mut inner, shard_id, modified));
+        let sample = Self::sample_counters(&inner, shard_id, claim, last_sequence, sealed_bytes);
+        drop(inner);
+        #[cfg(test)]
+        shard_writer_phase("sealed_snapshot", shard_id);
+        sample
+    }
+
+    fn sample_counters(
+        inner: &WriteAheadLogInner, shard_id: ShardId, claim: Option<u64>,
+        last_sequence: u64, sealed_bytes: u64,
+    ) -> (WriteAheadLogStats, u64) {
         let durable_active = inner
             .durable_active_bytes_by_shard
             .get(&shard_id)
@@ -6045,16 +6107,13 @@ impl LocalWriteAheadLogStore {
             .get(&shard_id)
             .copied()
             .unwrap_or(0);
-        let bytes = claim.map_or(0, |first| Self::bytes_from_claim(&inner, shard_id, first));
+        let bytes = claim.map_or(0, |first| Self::bytes_from_claim(inner, shard_id, first));
         let stats = WriteAheadLogStats {
             last_sequence,
             persistent_bytes: sealed_bytes.saturating_add(durable_active),
             last_flushed_sequence: durable_sequence,
             ..inner.point_read_counts.stats(inner.stats)
         };
-        drop(inner);
-        #[cfg(test)]
-        shard_writer_phase("sealed_snapshot", shard_id);
         (stats, bytes)
     }
 
@@ -6861,7 +6920,9 @@ impl ShardWriter {
 impl LocalWriteAheadLogStore {
     pub(crate) fn periodic_cut_needs_followup(&self, shard: ShardId, dropped: usize) -> bool {
         dropped != 0 && (wal_segment_budget_reached(dropped)
-            || self.existing_shard_writer(shard).is_some_and(|writer| writer.served_at_open))
+            || self.existing_shard_writer(shard).is_some_and(|writer| {
+            writer.served_at_open && writer.maintenance_owner.check(&self.inner.root).is_ok()
+        }))
     }
 
     pub(crate) fn piece_cleanup_pending(&self, shard: ShardId) -> bool {
@@ -9056,6 +9117,49 @@ fn flush_pending_locked(
     flush_pending_locked_file(inner, shard_id).map(|_| ())
 }
 
+/// The requested claim and its counters travel together. No sample survives
+/// the physical write, including a failed write whose batch will be retried.
+#[derive(Debug, Default)]
+struct BatchMetrics {
+    requested: Option<Option<u64>>,
+    sample: Option<(WriteAheadLogStats, u64)>,
+}
+
+impl BatchMetrics {
+    fn request(&mut self, claim: Option<u64>) -> Option<(WriteAheadLogStats, u64)> {
+        if self.requested != Some(claim) {
+            self.requested = Some(claim);
+            self.sample = None;
+        }
+        self.sample
+    }
+}
+
+struct BatchSample(Arc<Mutex<BatchMetrics>>);
+
+impl BatchSample {
+    fn capture(inner: &WriteAheadLogInner) -> Option<Self> {
+        let metrics = inner.batch_metrics.as_ref()?;
+        let claim = metrics.lock().expect("WAL metrics poisoned").requested?;
+        let shard = inner.shard_id;
+        let last = *inner.last_sequence_by_shard.get(&shard)?;
+        let sealed = crate::served_storage::served_names(&inner.root)?.sealed_bytes(shard);
+        let sample = LocalWriteAheadLogStore::sample_counters(inner, shard, claim, last, sealed);
+        let mut slot = metrics.lock().expect("WAL metrics poisoned");
+        if slot.requested != Some(claim) {
+            return None;
+        }
+        slot.sample = Some(sample);
+        Some(Self(Arc::clone(metrics)))
+    }
+}
+
+impl Drop for BatchSample {
+    fn drop(&mut self) {
+        self.0.lock().expect("WAL metrics poisoned").sample = None;
+    }
+}
+
 /// [`flush_pending_locked`], handing back the handle the batch was written through (`None` when
 /// there was nothing buffered). The barrier that follows syncs THAT handle: it is the file the
 /// bytes went into, and it spares the second `open` of the same path.
@@ -9073,7 +9177,10 @@ fn flush_pending_locked_file(
     let observe = pending.observations.iter().any(|pending| pending.strong_count() != 0);
     let bytes = std::mem::take(&mut pending.bytes);
     let path = active_wal_path(inner, shard_id);
-    match write_batch_bytes(inner, shard_id, path.as_path(), start, &bytes, observe) {
+    let sample = BatchSample::capture(inner);
+    let result = write_batch_bytes(inner, shard_id, path.as_path(), start, &bytes, observe);
+    drop(sample);
+    match result {
         Ok((file, proof)) => {
             let written = proof.map(|proof| {
                 Arc::new(accepted_append::WrittenRange::new(proof, start, bytes.len() as u64))
