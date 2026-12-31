@@ -2969,6 +2969,7 @@ fn expiry_scan_budget(limit: usize) -> usize {
                 "a sliced compaction pass owns this shard; a direct compaction would take it over",
             ));
         }
+        let explicit_drain = drain_block_slab_ids.is_some();
         let drain_block_slab_ids = match drain_block_slab_ids {
             Some(drain) => drain,
             // EVERY LIVE SLAB BUT THE ONE THE SHARD'S WRITER IS FILLING. A pass appends what it moves
@@ -3005,11 +3006,21 @@ fn expiry_scan_budget(limit: usize) -> usize {
                 }
             }
         };
-        let diagnostics = self
+        let (diagnostics, off_drain) = self
             .shards
             .with_state(shard_id, |shard| {
                 shard.map(|shard| {
-                    compaction_diagnostics(&self.block_store, shard, &collect_live_block_entries(shard))
+                    let entries = collect_live_block_entries(shard);
+                    // Slices visit only the selected slabs. Count the live blocks they bypass.
+                    let off_drain = if explicit_drain {
+                        entries.iter().filter(|entry| {
+                            !entry.deleted && !entry.log_backed
+                                && !drain_block_slab_ids.contains(&entry.address.block_slab_id())
+                        }).count()
+                    } else {
+                        0
+                    };
+                    (compaction_diagnostics(&self.block_store, shard, &entries), off_drain)
                 })
             })
             .ok_or_else(|| Status::error("shard_not_loaded", "shard is not loaded"))?;
@@ -3019,8 +3030,11 @@ fn expiry_scan_budget(limit: usize) -> usize {
             drain_block_slab_ids,
             crate::engine::COMPACTION_ROUND_BUCKETS,
         );
-        let (totals, target_block_slab_id) = take_sliced_pass_totals();
+        let (mut totals, target_block_slab_id) = take_sliced_pass_totals();
         moved?;
+        if explicit_drain {
+            totals.skipped_off_drain_set = off_drain;
+        }
         self.shards
             .with_state(shard_id, |shard| {
                 shard.map(|shard| {

@@ -2645,6 +2645,11 @@ fn runtime_honors_inflight_cancellation_before_gc_side_effects() {
         });
         assert!(response.status.ok);
     }
+    let index = engine.index_log_store();
+    let before = index.scan(1, 0, u64::MAX, u64::MAX).unwrap();
+    let end = index.stats(1).last_sequence;
+    let deltas = index.read_delta_records(1, 0).unwrap();
+    assert_eq!(deltas.iter().filter(|record| record.meta.is_none()).count(), 2);
     let runtime = DataNodeRuntime::new_without_workers_for_test(engine.clone(), 8);
     assert_eq!(runtime.dirty_shards(), vec![1], "CONTROL: the writes left shard 1 clean");
     let task = QueuedTask {
@@ -2686,7 +2691,7 @@ fn runtime_honors_inflight_cancellation_before_gc_side_effects() {
     assert_eq!(response.shard_id, 1);
     assert_eq!(runtime.dirty_objects().len(), 1);
     assert_eq!(engine.write_ahead_log_store().stats(1).last_sequence, 2);
-    assert_eq!(engine.index_log_store().stats(1).last_sequence, 2);
+    assert_eq!(index.stats(1).last_sequence, end);
     assert_eq!(
         engine
             .write_ahead_log_store()
@@ -2695,14 +2700,7 @@ fn runtime_honors_inflight_cancellation_before_gc_side_effects() {
             .len(),
         2
     );
-    assert_eq!(
-        engine
-            .index_log_store()
-            .scan(1, 0, u64::MAX, u64::MAX)
-            .unwrap()
-            .len(),
-        2
-    );
+    assert_eq!(index.scan(1, 0, u64::MAX, u64::MAX).unwrap(), before);
 }
 
 #[test]
@@ -11553,6 +11551,7 @@ fn drain_fixture(
         });
         assert!(response.status.ok, "overwrite {index}: {:?}", response.status);
     }
+    engine.block_store().roll_slab_for_shard(1).unwrap();
     let runtime = DataNodeRuntime::new_without_workers_with_options(
         engine,
         DataNodeRuntimeOptions {

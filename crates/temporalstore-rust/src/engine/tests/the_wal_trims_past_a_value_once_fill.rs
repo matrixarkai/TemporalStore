@@ -69,6 +69,7 @@ struct Fixture {
 }
 
 fn fixture(plant: bool) -> Fixture {
+    crate::wal::set_wal_segment_bytes_for_test(Some(8192));
     INDEX_CLAIM_ZERO_IS_UNKNOWN_FOR_PLANT.with(|cell| cell.set(plant));
     let dir = tempfile::tempdir().expect("tempdir");
     let dir_path = dir.path().to_path_buf();
@@ -124,6 +125,7 @@ fn fixture(plant: bool) -> Fixture {
 struct PlantReset;
 impl Drop for PlantReset {
     fn drop(&mut self) {
+        crate::wal::set_wal_segment_bytes_for_test(None);
         INDEX_CLAIM_ZERO_IS_UNKNOWN_FOR_PLANT.with(|cell| cell.set(false));
     }
 }
@@ -147,8 +149,10 @@ fn the_wal_trims_past_a_fill_while_value_once_buckets_stay_dirty() {
         plan.retain_from_wal_sequence,
         fixture.min_dirty_wal_claim
     );
+    let end = plan.current_wal_sequence;
     let report = fixture.engine.apply_storage_wal_reclaim(plan);
-    assert!(report.wal_records_removed > 0, "the fill's records must go: {report:?}");
+    assert!(report.wal_segments_dropped > 0 && report.wal_segment_bytes_dropped > 0, "{report:?}");
+    assert_trimmed_tail(&fixture.engine, end);
 }
 
 /// With no dump ever recorded there is no frontier to bound an index claim of 0, so value-once
@@ -199,8 +203,10 @@ fn a_reopen_after_trimming_past_a_value_once_fill_serves_every_key() {
     let Fixture { _dir, dir_path, engine, fill_end, latest, .. } = fixture(false);
     let plan = engine.storage_wal_reclaim_plan_for_round(SHARD, Vec::new(), Vec::new());
     assert!(plan.safe_to_reclaim && plan.retain_from_wal_sequence > fill_end, "DENOMINATOR: the round must trim");
+    let end = plan.current_wal_sequence;
     let report = engine.apply_storage_wal_reclaim(plan);
-    assert!(report.wal_records_removed > 0, "DENOMINATOR: records must actually go: {report:?}");
+    assert!(report.wal_segments_dropped > 0 && report.wal_segment_bytes_dropped > 0, "{report:?}");
+    assert_trimmed_tail(&engine, end);
     drop(engine);
     let reopened = engine_over(&dir_path);
     let mut served = 0usize;
@@ -219,4 +225,12 @@ fn a_reopen_after_trimming_past_a_value_once_fill_serves_every_key() {
         }
     }
     assert_eq!(served, KEYS);
+}
+
+fn assert_trimmed_tail(engine: &TemporalEngine, end: u64) {
+    let (records, truncated) = engine.write_ahead_log_store()
+        .scan_decoded(SHARD, 0, u64::MAX, u64::MAX).unwrap();
+    assert!(!truncated);
+    assert!(records.first().unwrap().1.sequence > 1);
+    assert_eq!(records.last().unwrap().1.sequence, end);
 }
