@@ -3802,12 +3802,11 @@ fn record_pressure_phases(
         if trim.is_some_and(|limit| wal.oldest_sealed_piece_is_covered(shard_id, limit.saturating_add(1))) {
             return true;
         }
-        oldest.is_some_and(|sequence| {
-            wal.sealed_wal_piece_containing(shard_id, sequence).is_some_and(|piece| {
-                engine.wal_piece_relocation_frontier(shard_id)
-                    .is_some_and(|limit| piece.last_sequence <= limit)
+        oldest.zip(engine.wal_piece_relocation_frontier(shard_id))
+            .is_some_and(|(sequence, limit)| {
+                sequence <= limit && wal.sealed_wal_piece_containing(shard_id, sequence)
+                    .is_some_and(|piece| piece.last_sequence <= limit)
             })
-        })
     }
 
     /// Whether index collection has work, without the shard guard: a published periodic prefix

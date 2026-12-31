@@ -285,6 +285,8 @@ pub(super) struct ShardsLock {
 /// takes the guard and never waits for a writer.
 #[derive(Debug, Default)]
 pub(crate) struct ShardGauges {
+    /// Scheduling hint only. Never used to authorize trimming.
+    pub(crate) relocation_coverage: std::sync::atomic::AtomicU64,
     /// Dirty bucket nodes.
     pub(crate) dirty_buckets: std::sync::atomic::AtomicU64,
     /// Resident bytes of the bucket index: nodes plus their block lists.
@@ -296,6 +298,9 @@ pub(crate) struct ShardGauges {
 impl ShardGauges {
     fn publish(&self, state: &ShardState) {
         use std::sync::atomic::Ordering::Relaxed;
+        if let Some(frontier) = state.dumped_log_frontier {
+            self.relocation_coverage.store(frontier.wal_sequence, Relaxed);
+        }
         let buckets = &state.bucket_index.bucket_map;
         self.dirty_buckets.store(buckets.dirty_buckets().len() as u64, Relaxed);
         self.bucket_index_resident_bytes
@@ -447,7 +452,13 @@ impl ShardsLock {
     }
 
     pub(crate) fn install(&self, shard_id: ShardId, state: ShardState) -> Option<ShardState> {
-        self.publish(shard_id, &state);
+        // Reset on every install, before replay can advance the applied sequence.
+        let gauges = self.gauges(shard_id);
+        gauges.relocation_coverage.store(
+            state.checkpoint_wal_sequence().unwrap_or(0),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        gauges.publish(&state);
         self.owners.replace(shard_id, state)
     }
 
