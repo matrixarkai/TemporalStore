@@ -239,6 +239,12 @@ fn main() {
         return;
     }
     let write_phase = run_phase(&groups, &options, Phase::Write);
+    if write_phase.failed_ops != 0 {
+        // The read oracle assumes all writes succeeded. Preserve the measured
+        // phase and partial ledgers without retrying ambiguous increments.
+        eprintln!("failed_write_phase {}", serde_json::to_string(&write_phase).unwrap());
+        panic!("write phase incomplete");
+    }
     let groups = if std::env::var_os("TS_WINDOW_RESTART").is_some() {
         drop(groups);
         for shard in 0..options.shards {
@@ -508,10 +514,10 @@ fn run_worker(
             due
         };
         let sent = Instant::now();
-        let result = propose_or_read(group, command, phase);
+        let result = propose_or_read(group, command, phase, id);
         rpc_times.push(sent.elapsed());
         match result {
-            Ok(response) if response.status.ok => {
+            Ok(response) => {
                 let valid = if let Some((v, ts, present)) = expected {
                     matches!(&response.response, CommandResponse::TemporalAggregate{value,bucket_start_ms,has_value,truncated:false} if *has_value==present && *value==v && *bucket_start_ms==ts)
                 } else {
@@ -530,9 +536,6 @@ fn run_worker(
                         }
                     }
                 };
-                if !valid && err == 0 {
-                    eprintln!("unexpected {id}: {:?}", response.response);
-                }
                 if valid {
                     if let Some(file) = &mut ledger {
                         file.write_all(&id.to_le_bytes()).unwrap();
@@ -541,10 +544,11 @@ fn run_worker(
                     ok += 1;
                     durations.push(op_start.elapsed());
                 } else {
+                    record_failure(id, phase, "response_mismatch");
                     err += 1;
                 }
             }
-            _ => err += 1,
+            Err(()) => err += 1,
         }
     }
     assert!(replay.is_empty());
@@ -554,10 +558,22 @@ fn run_worker(
     (ok, err, durations, shard, times, rpc_times)
 }
 
+fn record_failure(id: u64, phase: Phase, reason: &str) {
+    // Preserve all 64 bits for consumers with floating-point JSON numbers.
+    let record = serde_json::json!({
+        "id": id.to_string(),
+        "shard": id >> 48,
+        "phase": match phase { Phase::Write => "write", Phase::Read => "read" },
+        "reason": reason,
+    });
+    eprintln!("operation_failure {record}");
+}
+
 fn propose_or_read(
     group: &ShardGroup,
     command: Command,
     phase: Phase,
+    id: u64,
 ) -> Result<DistributedRaftCommandResponse, ()> {
     let (leader_id, leader_addr) = group.leader.read().expect("leader lock poisoned").clone();
     let result = match phase {
@@ -582,7 +598,8 @@ fn propose_or_read(
     match result {
         Ok(response) if response.status.ok => return Ok(response),
         failure => {
-            eprintln!("RPC failure {failure:?}");
+            let reason = if failure.is_err() { "rpc_error" } else { "status_error" };
+            record_failure(id, phase, reason);
             // Retain the failure. A timed-out merge may have committed, so
             // never resubmit it here. Refresh routing for later proposals.
             if phase == Phase::Write && group.leader.read().unwrap().0 == leader_id {
