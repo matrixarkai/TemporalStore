@@ -760,6 +760,8 @@ fn a_repeated_absent_key_is_still_not_cached_on_the_second_ask() {
 /// second.
 #[test]
 fn a_repeated_present_key_is_cached_on_the_first_ask_and_served_from_memory_on_the_second() {
+    // Exercise the page cache used by log-resident values.
+    let _wal = crate::engine::value_once_in_test(true);
     let (_dir, engine) = fixture(500, NARROW_START, NARROW_END);
     let held = present_key(0);
 
@@ -773,6 +775,8 @@ fn a_repeated_present_key_is_cached_on_the_first_ask_and_served_from_memory_on_t
         "the present probe key is not in the resident map, so it is not present"
     );
 
+    // The write can populate the cache. Start the admission probe cold.
+    engine.cache().invalidate_shard(SHARD).unwrap();
     let before = Work::take(&engine);
     assert_eq!(
         Some(seeded_value(0)),

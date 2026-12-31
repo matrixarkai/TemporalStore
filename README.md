@@ -557,6 +557,14 @@ Conditions, controls, and reproduction commands:
 [context results](https://github.com/matrixarkai/TemporalStore/blob/main/docs/benchmarks/local_context_token_quality/multiturn_3arm_multiturn_qwen7b.json),
 [benchmark methodology](https://github.com/matrixarkai/TemporalStore/blob/main/docs/benchmarks/README.md).
 
+### String index capacity
+
+On a 64-bit build, each string table bucket uses 65 bytes for the key handle,
+object slot and control byte. At 1,792 keys the table occupies 133,136 bytes
+(74.3 B/key). At 1,800 keys it has doubled to 266,256 bytes (147.9 B/key).
+That 1.99x change in bytes per key reflects spare capacity after growth.
+These figures exclude key contents, values and other index structures.
+
 ## Quick start
 
 Prerequisites: Git, Docker, and Docker Compose.

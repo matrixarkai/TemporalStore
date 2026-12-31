@@ -521,6 +521,7 @@ fn a_warm_read_stamps_the_recency_of_the_bucket_its_key_belongs_to() {
          bucket could not be told from a stamp under the right one"
     );
 
+    engine.fold_fast_read_recency_for_shard(1);
     // Clear what the WRITES stamped, so what is asserted below was put there by a READ.
     {
         engine.shards.with_state_mut(1, |state| {
@@ -544,6 +545,8 @@ fn a_warm_read_stamps_the_recency_of_the_bucket_its_key_belongs_to() {
         }
     }
 
+    // Fast reads defer stamps until eviction ranks the buckets.
+    engine.fold_fast_read_recency_for_shard(1);
     engine.shards.with_state(1, |state| {
         let shard = state.expect("loaded shard");
         let mut stamped: Vec<u32> = shard.bucket_recency.keys().copied().collect();
@@ -555,10 +558,7 @@ fn a_warm_read_stamps_the_recency_of_the_bucket_its_key_belongs_to() {
         );
         assert_eq!(
             stamped, expected,
-            "the buckets a read stamped are not the buckets its keys belong to. Reads stamp recency \
-             through the touched-key visitor, and nothing on the serving path reads this map back, so \
-             this is the only place a read that stopped stamping -- or stamped the wrong bucket -- \
-             is visible"
+            "eviction must observe exactly the buckets touched by the warm reads"
         );
     })
 }

@@ -37,6 +37,8 @@ use crate::types::{Command, CommandResponse, ExecuteRequest};
 
 #[test]
 fn the_payload_is_cached_under_one_key() {
+    // Exercise the page cache used by log-resident values.
+    let _wal = crate::engine::value_once_in_test(true);
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = crate::TemporalEngine::with_local_dirs(
         64 * 1024 * 1024,

@@ -64,6 +64,10 @@ fn load_on(engine: &TemporalEngine) {
         local_node_id: Some(1),
     });
     assert!(response.status.ok, "load failed: {:?}", response.status);
+    use_block_listing(engine);
+}
+
+pub(super) fn use_block_listing(engine: &TemporalEngine) {
     // THE GATE IS OFF FOR THIS FIXTURE, AND THAT IS THE SUBJECT RATHER THAN A DETAIL. The
     // durable member map is the preferred answer now, so a listing driven with the gate on
     // never reaches the fold -- and every assertion in this file is about what the fold does.
