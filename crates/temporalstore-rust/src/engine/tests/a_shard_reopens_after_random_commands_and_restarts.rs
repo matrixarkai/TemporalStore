@@ -193,11 +193,9 @@ fn control_without_rollup_removal_or_delete_every_reload_loads() {
     assert!(refused.is_empty(), "{} of 24 seeds refused a reload:\n{}", refused.len(), refused.join("\n"));
 }
 
-/// Fails today: 15 of the 24 seeds refuse a reload (issue 4768). Ignored so it documents the refusal
-/// without turning the suite red; run it with `--ignored` to see the refused seeds, and drop the
-/// attribute when the refusal is fixed.
+/// Include final-point removals, whole-key deletes and range replacements
+/// in both bounded and unbounded series across flushes and cold restarts.
 #[test]
-#[ignore = "known refusal, issue 4768"]
 fn every_reload_loads_with_every_kind_of_command() {
     let refused = every_seed(&[]);
     println!("{} of 24 seeds refused a reload", refused.len());
