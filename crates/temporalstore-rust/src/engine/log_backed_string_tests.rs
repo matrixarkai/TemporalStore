@@ -210,6 +210,14 @@ fn large_async_strings_keep_log_placement_until_portable_export() {
 
 #[test]
 fn overwrites_replace_locators_and_dump_retires_deleted_objects() {
+    struct ResetWalRoll;
+    impl Drop for ResetWalRoll {
+        fn drop(&mut self) {
+            crate::wal::set_wal_segment_bytes_for_test(None);
+        }
+    }
+    let _reset = ResetWalRoll;
+    crate::wal::set_wal_segment_bytes_for_test(Some(16 * 1024));
     const KEYS: usize = 64;
     const WRITES: usize = 8_192;
     let dir = tempfile::tempdir().unwrap();
@@ -239,7 +247,8 @@ fn overwrites_replace_locators_and_dump_retires_deleted_objects() {
                 .ok
         );
     }
-    engine.create_bucket_dump_manifest(1, []).unwrap();
+    engine.create_bucket_dump_manifest_and_clear(1, [], true).unwrap();
+    assert!(engine.list_bucket_dump_manifests(1).is_empty());
     assert_eq!(engine.registration_count_for_test(1), 1);
     assert_eq!(engine.wal_resident_block_count(1), 1);
     let reclaim = engine.apply_storage_wal_reclaim(engine.storage_wal_reclaim_plan(1, [], []));
@@ -250,6 +259,17 @@ fn overwrites_replace_locators_and_dump_retires_deleted_objects() {
     engine.cache.invalidate_shard(1).unwrap();
     get(&engine, 0, WRITES - KEYS);
     assert_eq!(engine.block_store.stats().bytes_written, 0);
+    drop(engine);
+    let recovered = engine_at(dir.path(), "restart-cache");
+    get(&recovered, 0, WRITES - KEYS);
+    for key in 1..KEYS {
+        let read = recovered.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringGet { key: format!("key-{key:05}") },
+        });
+        assert!(read.status.ok);
+        assert_eq!(read.response, CommandResponse::Bytes { value: None });
+    }
 }
 
 #[test]

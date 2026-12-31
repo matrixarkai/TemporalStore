@@ -182,7 +182,7 @@ fn a_gated_removal_leaves_a_tombstone_block_the_index_can_reach() {
 
     let (_, live_before, tombstoned_before) = addresses_the_index_names(&engine);
     let victim = member_bytes(7);
-    let victim_element_name = hex::encode(&victim);
+    let victim_element_name = crate::engine::container_blocks::member_element_name(&victim);
 
     // 1. REMOVE THROUGH THE REAL SURFACE, not by reaching into the index.
     write(
