@@ -5949,6 +5949,9 @@ fn context_object_keys_keep_their_exact_bytes() {
 ///   cargo test -p temporalstore-rust --lib how_much_resident_memory_is_the_allocator_holding -- --nocapture --test-threads=1
 #[test]
 fn how_much_resident_memory_is_the_allocator_holding() {
+    if super::address_footprint::measured_in_child(
+        module_path!(), "how_much_resident_memory_is_the_allocator_holding",
+    ) { return; }
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     extern "C" {
         /// glibc: release free heap above `pad` back to the OS. Returns non-zero if it freed any.
