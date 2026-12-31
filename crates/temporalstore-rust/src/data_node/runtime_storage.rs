@@ -3797,10 +3797,16 @@ fn record_pressure_phases(
         if quarantine_due {
             return true;
         }
-        engine.storage_dump_wal_sequence(shard_id).is_some_and(|dumped| {
-            engine
-                .write_ahead_log_store()
-                .oldest_sealed_piece_is_covered(shard_id, dumped.saturating_add(1))
+        let wal = engine.write_ahead_log_store();
+        let (trim, oldest) = engine.log_front_inputs(shard_id);
+        if trim.is_some_and(|limit| wal.oldest_sealed_piece_is_covered(shard_id, limit.saturating_add(1))) {
+            return true;
+        }
+        oldest.is_some_and(|sequence| {
+            wal.sealed_wal_piece_containing(shard_id, sequence).is_some_and(|piece| {
+                engine.wal_piece_relocation_frontier(shard_id)
+                    .is_some_and(|limit| piece.last_sequence <= limit)
+            })
         })
     }
 
@@ -5556,7 +5562,13 @@ impl BlockGcStage<'_> {
             // must relocate. Also consider the sealed piece containing that oldest value
             // after a completing dump has covered the piece's claims. Relocation does
             // not delete the piece or change the durable trim frontier.
-            let bootstrap = log_front.1.zip(engine.recorded_dump_frontier(shard));
+            let bootstrap = log_front.1.and_then(|oldest| {
+                #[cfg(test)]
+                if std::env::var_os("TS_PLANT_PIECES_BELOW_THE_SINCE_LOAD_FRONTIER").is_some() {
+                    return None;
+                }
+                engine.wal_piece_relocation_frontier(shard).map(|claims| (oldest, claims))
+            });
             // A pinned value can only belong to a piece starting at or before
             // that value. Keep the full end-of-piece coverage check below.
             let last_start = frontier.unwrap_or(0).max(
@@ -8820,7 +8832,6 @@ mod page_gate_is_timed {
     /// the listing reads only the since-load frontier, nothing is listed, and the piece is never
     /// picked.
     #[test]
-    #[ignore = "re-derive under records-only dumps: a dump records its frontier in the index log and leaves strings in the log, so the test's premise (a durable frontier of 0 that does not cover the oldest piece) no longer holds; follow-up: rebuild the fixture with a completing dump and a recorded frontier"]
     fn a_restarted_shard_picks_a_mostly_dead_log_piece_before_it_dumps_again() {
         struct SegmentSize;
         impl Drop for SegmentSize {
@@ -8869,15 +8880,18 @@ mod page_gate_is_timed {
             }
         };
         let dump = |runtime: &DataNodeRuntime| {
+            // Run the dump slot alone so page collection cannot relocate
+            // the victim before the restart we are exercising.
             let options = StorageManagerOptions {
-                min_undumped_wal_bytes: 1,
-                max_dump_buckets_per_round: 64,
+                enable_wal_reclaim: true,
+                min_undumped_wal_records: 0,
+                min_undumped_wal_bytes: 0,
+                max_dump_buckets_per_round: 0,
                 ..StorageManagerOptions::default()
             };
-            for _ in 0..3 {
-                runtime.run_storage_manager_once(1, options.clone());
-                runtime.inner.engine.flush_shard_index(1);
-            }
+            let report = runtime.run_wal_reclaim_slot_for_test(1, &options);
+            assert!(report.status.ok && report.wal_reclaim_round.dumped, "{report:?}");
+            runtime.inner.engine.flush_shard_index(1);
         };
         {
             let runtime = DataNodeRuntime::new_without_workers_with_options(
@@ -8906,7 +8920,8 @@ mod page_gate_is_timed {
         assert!(engine.recorded_dump_frontier(1).is_none(), "CONTROL: the reopened shard already recorded a frontier");
         let oldest = engine.write_ahead_log_store().sealed_wal_piece_live(1)[0];
         assert!(oldest.values > 0, "CONTROL: the oldest piece holds no live string after the reopen: {oldest:?}");
-        let durable = engine.storage_dump_wal_sequence(1).unwrap_or(0);
+        let durable = engine.wal_piece_relocation_frontier(1).unwrap_or(0);
+        assert!(runtime.slab_listing_inputs(1, &StorageManagerOptions::default()));
         assert!(
             oldest.piece.last_sequence <= durable,
             "CONTROL: the durable frontier {durable} does not cover the oldest piece {oldest:?}"
@@ -9439,7 +9454,6 @@ mod page_gate_is_timed {
     /// own cursor, the stage must list the pieces below the frontier in a round, pick that piece,
     /// and empty it; after a further dump and a reopen every key reads its latest value.
     #[test]
-    #[ignore = "re-derive under records-only dumps: strings are never moved by a dump, so no piece is left below a since-load frontier by the dump this test takes; follow-up: take the dump with a completing call and assert the stage lists and empties the piece"]
     fn a_string_a_dump_left_in_the_log_is_moved_by_this_stage_and_every_key_reopens() {
         struct SegmentSize;
         impl Drop for SegmentSize {

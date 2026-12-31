@@ -171,7 +171,7 @@ impl ShardState {
                 // records one, and a copy left at `None` falls back to the claims if it is ever
                 // read.
                 let Self { wal_resident_blocks, bucket_index, dirty_objects,
-                    expiry_by_bucket, expiry_scan_positions, bucket_recency, dumped_log_frontier: _,
+                    expiry_by_bucket, expiry_scan_positions, bucket_recency, dumped_log_frontier: _, loaded_checkpoint_wal_sequence: _,
                     $($field),* } = self;
                 let (core, buckets, lookup) = capture_core(bucket_index);
                 ShardCheckpointCapture {
@@ -189,7 +189,7 @@ impl ShardState {
                         bucket_recency: if include_expiry_scheduler {
                             bucket_recency.clone()
                         } else { HashMap::new() },
-                        dumped_log_frontier: None,
+                        dumped_log_frontier: None, loaded_checkpoint_wal_sequence: 0,
                         $($field: $field.clone()),*
                     },
                     wal: DeferredTree::capture(wal_resident_blocks),
