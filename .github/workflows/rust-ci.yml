@@ -5489,8 +5489,8 @@ jobs:
 
       - name: cargo test (lib + integration, single-threaded, release)
         if: ${{ !cancelled() && steps.stream_test_build.outcome == 'success' }}
-        # The scale and long-running recovery tests add over 30 minutes to the serial suite.
-        timeout-minutes: 90
+        # The expanded serial suite exceeded 90 minutes on hosted runners.
+        timeout-minutes: 180
         continue-on-error: true
         run: |
           cargo test --release -p temporalstore-rust --lib --tests --no-fail-fast -- --test-threads=1
