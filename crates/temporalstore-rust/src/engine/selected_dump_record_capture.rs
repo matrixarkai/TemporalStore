@@ -297,6 +297,22 @@ mod tests {
     }
 
     #[test]
+    fn complete_retained_string_inventory_verifies_the_same_frames_as_the_full_walk() {
+        let _placement = super::super::super::value_once_in_test(true);
+        let root = tempfile::tempdir().unwrap();
+        let (engine, _) = source_with_wal_background(root.path(), false);
+        let owner = engine.shards.handle(1).unwrap();
+        let mut phases = super::bucket_dump_manifest_methods::DumpPhases::start();
+        let RetainedStringDumpCapture(mut capture, _, _) =
+            engine.capture_retained_string_dump_records_for_owner(
+                &owner, &BTreeSet::from([19]), &mut phases,
+            ).unwrap();
+        capture.wal_rows.check_complete_projection_against_full_walk(
+            &engine, Arc::clone(&capture.retention),
+        );
+    }
+
+    #[test]
     fn direct_string_listing_matches_general_listing_and_rejects_mixed_buckets() {
         use super::super::super::storage_reporting::{
             capture_live_listing_from_nodes, try_capture_single_string_live_listing,

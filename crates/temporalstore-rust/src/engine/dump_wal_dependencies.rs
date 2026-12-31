@@ -480,6 +480,36 @@ impl TemporalEngine {
         source: DumpWalSource<'a>,
         scope: Option<&BTreeSet<u32>>,
     ) -> Result<PreparedDumpWal<'a>, Status> {
+        self.prepare_local_dump_wal_dependencies(
+            shard_id, anchor, restored, entries, source, scope, false,
+        )
+    }
+
+    /// Only the complete hot-string projection of a retained local record
+    /// capture can supply the inventory this way. Imported images and
+    /// partial captures always derive and check each inventory independently.
+    pub(super) fn prepare_captured_hot_string_dependencies(
+        &self,
+        shard_id: ShardId,
+        anchor: u64,
+        restored: &ShardState,
+        entries: &[LiveBlockEntry],
+    ) -> Result<PreparedDumpWal<'static>, Status> {
+        self.prepare_local_dump_wal_dependencies(
+            shard_id, anchor, restored, entries, DumpWalSource::RecoveryCapture, None, true,
+        )
+    }
+
+    fn prepare_local_dump_wal_dependencies<'a>(
+        &self,
+        shard_id: ShardId,
+        anchor: u64,
+        restored: &ShardState,
+        entries: &[LiveBlockEntry],
+        source: DumpWalSource<'a>,
+        scope: Option<&BTreeSet<u32>>,
+        complete_hot_string_projection: bool,
+    ) -> Result<PreparedDumpWal<'a>, Status> {
         use crate::engine::{live_block_key, storage_bucket_internals::ModelWalkTally};
         use crate::wal_record::is_wal_resident;
 
@@ -504,145 +534,155 @@ impl TemporalEngine {
                 }
                 continue;
             }
-            if filed.insert(identity, (owner, index, std::cell::Cell::new(false))).is_some_and(|(prior, _, _)| prior != owner) {
+            if filed.insert(identity, (owner, index, std::cell::Cell::new(complete_hot_string_projection))).is_some_and(|(prior, _, _)| prior != owner) {
                 return Err(bad("dump contains an unsupported or inconsistent resident binding"));
             }
         }
-        // The bucket walker can omit unnameable rows. Require coverage of every encoded resident
-        // block before treating the manifest's sentinel as a WAL dependency.
-        let mut raw = Vec::with_capacity(filed.len());
+        use std::borrow::Cow;
+
         let mut raw_tombstones = BTreeSet::new();
         let mut tombstone_blocks = Vec::new();
-        let mut dead_addresses = BTreeSet::new();
-        for (owner, node) in &restored.bucket_index.bucket_map {
-            let mut rows = std::collections::BTreeMap::new();
-            for row in node.tombstone_elements.iter().filter(|row| is_wal_resident(row.block.0)) {
-                if rows.insert(row.block, row).is_some() {
-                    return Err(bad("duplicate resident tombstone metadata"));
-                }
-            }
-            for block in node.block_index.values().filter(|entry| is_wal_resident(entry.address.block_slab_id())) {
-                let address = live_block_key(&block.address);
-                let kind = block.model_id().as_str();
-                if block.address.block_slab_id() != crate::engine::HOT_BLOCK_SLAB_ID {
-                    return Err(bad("unsupported direct WAL locator"));
-                }
-                if block.deleted() {
-                    let row = rows.remove(&address).ok_or_else(|| bad("resident tombstone metadata is missing"))?;
-                    if !verify_hot_tombstone(restored, row, kind, &block.address)
-                        || !dead_addresses.insert(address)
-                    {
-                        return Err(bad("resident tombstone disagrees with its model, address or deletion state"));
-                    }
-                    raw_tombstones.insert((*owner, (kind, row.object_key.as_ref(), address)));
-                    if retain_tombstones {
-                        tombstone_blocks.push((*owner, kind, row, address));
-                    }
-                } else {
-                    raw.push((*owner, kind, address));
-                }
-            }
-            if !rows.is_empty() {
-                return Err(bad("resident tombstone metadata has no encoded deleted row"));
-            }
-        }
-        raw.sort_unstable();
-        if raw.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(bad("duplicate resident block address and owner"));
-        }
-        if raw_tombstones != named_tombstones
-            || (!dead_addresses.is_empty() && raw.iter().any(|(_, _, address)| dead_addresses.contains(address)))
-        {
-            return Err(bad("resident live and deleted inventories disagree"));
-        }
-        let mut named: Vec<_> = filed.iter()
-            .map(|((kind, _, address), (owner, _, _))| (*owner, *kind, *address)).collect();
-        named.sort_unstable();
-        named.dedup();
-        if raw != named {
-            return Err(bad("resident block inventory differs from named bucket rows"));
-        }
-
-        use super::timestamped_series::TimestampedSeries;
-        use std::borrow::Cow;
-        let mut selectors = DumpSelectors::new();
-        for (key, fields) in &restored.bucket_index.hashes {
-            for (field, address) in fields.iter() {
-                if is_wal_resident(address.block_slab_id()) {
-                    add_dump_selector(&mut selectors, "hash", key, Cow::Borrowed(field.as_ref()), address);
-                }
-            }
-        }
-        for (key, members) in &restored.bucket_index.sets {
-            for (member, address) in members.iter() {
-                if is_wal_resident(address.block_slab_id()) {
-                    add_dump_selector(&mut selectors, "set", key,
-                        Cow::Owned(super::execute_on_shard::set_element_name(member)), address);
-                }
-            }
-        }
         let mut zset_scores = std::collections::BTreeMap::new();
-        for (key, members) in &restored.bucket_index.zsets {
-            for (member, (score, address)) in members.iter() {
-                if is_wal_resident(address.block_slab_id()) {
-                    let name = super::execute_on_shard::zset_element_name(member);
-                    let identity = (stable_block_object_id(shard_id, "zset", key),
-                                    live_block_key(address), name.clone());
-                    if zset_scores.insert(identity, score.to_be_bytes()).is_some() {
-                        return Err(bad("ambiguous resident Zset member score"));
-                    }
-                    add_dump_selector(&mut selectors, "zset", key, Cow::Owned(name), address);
-                }
-            }
-        }
-        for (key, elements) in &restored.bucket_index.lists {
-            for (sequence, address) in elements.iter() {
-                if is_wal_resident(address.block_slab_id()) {
-                    let sequence = (*sequence as u64).wrapping_sub(i64::MIN as u64);
-                    add_dump_selector(&mut selectors, "list", key, Cow::Owned(format!("{sequence:016x}")), address);
-                }
-            }
-        }
-        for (key, series) in restored.features() {
-            for (timestamp, address) in series.points() {
-                if is_wal_resident(address.block_slab_id()) {
-                    add_dump_selector(&mut selectors, "feature", key,
-                        Cow::Owned(super::packed_blocks::timestamped_element_name(timestamp, None)), address);
-                }
-            }
-        }
         let mut models = Vec::new();
-        let mut unfiled_model = false;
-        crate::engine::storage_bucket_internals::visit_model_live_blocks(
-            restored, ModelWalkTally::WholeShardEntries,
-            |_, address| is_wal_resident(address.block_slab_id()),
-            |kind, key, field, address| {
-                let locator = live_block_key(address);
-                // Borrow the captured inventory's names rather than copying a key per resident row.
-                let Some((owner, index, matched)) = filed.get(&(kind.as_str(), key.as_str(), locator)) else {
-                    unfiled_model = true;
-                    return;
-                };
-                let entry = &entries[*index];
-                let (kind, key) = (entry.kind.as_str(), entry.object_key.as_ref());
-                if matches!(kind, "hash" | "set" | "zset" | "list" | "feature") {
-                    if let Some(names) = selectors.remove(&(kind, key, locator)) {
-                        for name in names {
-                            matched.set(true);
-                            models.push((*owner, entry, Some(name), locator));
-                        }
+        if complete_hot_string_projection {
+            // The serving-view capture matched each listed address to its
+            // only filed block and model slot. The record projection checked
+            // the same one-to-one inventory before releasing the capture.
+            models.extend(filed.iter().map(|((_, _, locator), (owner, index, _))| {
+                (*owner, &entries[*index], None, *locator)
+            }));
+        } else {
+            // The bucket walker can omit unnameable rows. Require coverage of every encoded resident
+            // block before treating the manifest's sentinel as a WAL dependency.
+            let mut raw = Vec::with_capacity(filed.len());
+            let mut dead_addresses = BTreeSet::new();
+            for (owner, node) in &restored.bucket_index.bucket_map {
+                let mut rows = std::collections::BTreeMap::new();
+                for row in node.tombstone_elements.iter().filter(|row| is_wal_resident(row.block.0)) {
+                    if rows.insert(row.block, row).is_some() {
+                        return Err(bad("duplicate resident tombstone metadata"));
                     }
-                    return;
                 }
-                matched.set(true);
-                models.push((*owner, entry, field.map(|name| Cow::Owned(name.to_owned())), locator));
-            },
-        );
-        if unfiled_model {
-            return Err(bad("dump contains an unsupported or inconsistent resident binding"));
-        }
-        if !selectors.is_empty() {
-            return Err(bad("resident model selectors are outside the block inventory"));
+                for block in node.block_index.values().filter(|entry| is_wal_resident(entry.address.block_slab_id())) {
+                    let address = live_block_key(&block.address);
+                    let kind = block.model_id().as_str();
+                    if block.address.block_slab_id() != crate::engine::HOT_BLOCK_SLAB_ID {
+                        return Err(bad("unsupported direct WAL locator"));
+                    }
+                    if block.deleted() {
+                        let row = rows.remove(&address).ok_or_else(|| bad("resident tombstone metadata is missing"))?;
+                        if !verify_hot_tombstone(restored, row, kind, &block.address)
+                            || !dead_addresses.insert(address)
+                        {
+                            return Err(bad("resident tombstone disagrees with its model, address or deletion state"));
+                        }
+                        raw_tombstones.insert((*owner, (kind, row.object_key.as_ref(), address)));
+                        if retain_tombstones {
+                            tombstone_blocks.push((*owner, kind, row, address));
+                        }
+                    } else {
+                        raw.push((*owner, kind, address));
+                    }
+                }
+                if !rows.is_empty() {
+                    return Err(bad("resident tombstone metadata has no encoded deleted row"));
+                }
+            }
+            raw.sort_unstable();
+            if raw.windows(2).any(|pair| pair[0] == pair[1]) {
+                return Err(bad("duplicate resident block address and owner"));
+            }
+            if raw_tombstones != named_tombstones
+                || (!dead_addresses.is_empty() && raw.iter().any(|(_, _, address)| dead_addresses.contains(address)))
+            {
+                return Err(bad("resident live and deleted inventories disagree"));
+            }
+            let mut named: Vec<_> = filed.iter()
+                .map(|((kind, _, address), (owner, _, _))| (*owner, *kind, *address)).collect();
+            named.sort_unstable();
+            named.dedup();
+            if raw != named {
+                return Err(bad("resident block inventory differs from named bucket rows"));
+            }
+
+            use super::timestamped_series::TimestampedSeries;
+            let mut selectors = DumpSelectors::new();
+            for (key, fields) in &restored.bucket_index.hashes {
+                for (field, address) in fields.iter() {
+                    if is_wal_resident(address.block_slab_id()) {
+                        add_dump_selector(&mut selectors, "hash", key, Cow::Borrowed(field.as_ref()), address);
+                    }
+                }
+            }
+            for (key, members) in &restored.bucket_index.sets {
+                for (member, address) in members.iter() {
+                    if is_wal_resident(address.block_slab_id()) {
+                        add_dump_selector(&mut selectors, "set", key,
+                            Cow::Owned(super::execute_on_shard::set_element_name(member)), address);
+                    }
+                }
+            }
+            for (key, members) in &restored.bucket_index.zsets {
+                for (member, (score, address)) in members.iter() {
+                    if is_wal_resident(address.block_slab_id()) {
+                        let name = super::execute_on_shard::zset_element_name(member);
+                        let identity = (stable_block_object_id(shard_id, "zset", key),
+                                        live_block_key(address), name.clone());
+                        if zset_scores.insert(identity, score.to_be_bytes()).is_some() {
+                            return Err(bad("ambiguous resident Zset member score"));
+                        }
+                        add_dump_selector(&mut selectors, "zset", key, Cow::Owned(name), address);
+                    }
+                }
+            }
+            for (key, elements) in &restored.bucket_index.lists {
+                for (sequence, address) in elements.iter() {
+                    if is_wal_resident(address.block_slab_id()) {
+                        let sequence = (*sequence as u64).wrapping_sub(i64::MIN as u64);
+                        add_dump_selector(&mut selectors, "list", key, Cow::Owned(format!("{sequence:016x}")), address);
+                    }
+                }
+            }
+            for (key, series) in restored.features() {
+                for (timestamp, address) in series.points() {
+                    if is_wal_resident(address.block_slab_id()) {
+                        add_dump_selector(&mut selectors, "feature", key,
+                            Cow::Owned(super::packed_blocks::timestamped_element_name(timestamp, None)), address);
+                    }
+                }
+            }
+            let mut unfiled_model = false;
+            crate::engine::storage_bucket_internals::visit_model_live_blocks(
+                restored, ModelWalkTally::WholeShardEntries,
+                |_, address| is_wal_resident(address.block_slab_id()),
+                |kind, key, field, address| {
+                    let locator = live_block_key(address);
+                    // Borrow the captured inventory's names rather than copying a key per resident row.
+                    let Some((owner, index, matched)) = filed.get(&(kind.as_str(), key.as_str(), locator)) else {
+                        unfiled_model = true;
+                        return;
+                    };
+                    let entry = &entries[*index];
+                    let (kind, key) = (entry.kind.as_str(), entry.object_key.as_ref());
+                    if matches!(kind, "hash" | "set" | "zset" | "list" | "feature") {
+                        if let Some(names) = selectors.remove(&(kind, key, locator)) {
+                            for name in names {
+                                matched.set(true);
+                                models.push((*owner, entry, Some(name), locator));
+                            }
+                        }
+                        return;
+                    }
+                    matched.set(true);
+                    models.push((*owner, entry, field.map(|name| Cow::Owned(name.to_owned())), locator));
+                },
+            );
+            if unfiled_model {
+                return Err(bad("dump contains an unsupported or inconsistent resident binding"));
+            }
+            if !selectors.is_empty() {
+                return Err(bad("resident model selectors are outside the block inventory"));
+            }
         }
         let mut expected_placements = BTreeSet::new();
         let in_scope = |owner| scope.is_none_or(|scope| scope.contains(&owner));
