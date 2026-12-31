@@ -1610,6 +1610,41 @@ mod shared_cycle_tests {
     }
 
     #[test]
+    fn matrixobject_cycle_keeps_dump_timings_when_cleanup_refreshes_gauges() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_mount, engine) = mounted(dir.path());
+        let write = engine.execute(crate::types::ExecuteRequest {
+            shard_id: 1,
+            command: crate::types::Command::StringSet {
+                key: "measured".to_owned(),
+                value: vec![7; 64],
+            },
+        });
+        assert!(write.status.ok);
+        let cycle = engine.run_storage_manager_cycle(StorageManagerCycleRequest {
+            shard_id: 1,
+            min_undumped_wal_records: 1,
+            enable_wal_reclaim: true,
+            enable_block_reclaim: true,
+            enable_index_gc: true,
+            ..Default::default()
+        });
+        assert!(cycle.completed, "{:?}", cycle.errors);
+        let mut report = cycle.lifecycle_report.unwrap();
+        assert!(report.dump_manifest.is_some());
+        for key in ["timing_plan_us", "timing_dump_us", "timing_after_dump_us",
+                    "timing_dump_phase_wal_dependency_proof_us"] {
+            assert!(report.storage_lifecycle_metrics.contains_key(key), "{key}");
+        }
+        report.storage_lifecycle_metrics.insert("timing_dump_us".into(), 123);
+        report.storage_lifecycle_metrics.insert("physical_reclaimed_bytes".into(), u64::MAX);
+        report.refresh_public_lifecycle_metrics();
+        assert_eq!(report.storage_lifecycle_metrics["timing_dump_us"], 123);
+        assert_eq!(report.storage_lifecycle_metrics["physical_reclaimed_bytes"],
+                   report.delayed_destroy_purged_bytes);
+    }
+
+    #[test]
     fn matrixobject_cycle_retries_index_commit_before_retiring_wal() {
         struct Reset;
         impl Drop for Reset {
