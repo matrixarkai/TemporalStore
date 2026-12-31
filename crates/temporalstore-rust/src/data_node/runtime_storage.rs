@@ -2639,6 +2639,11 @@ fn record_pressure_phases(
         let index_gc_has_no_work = index_gc_idle_apart_from_quarantine;
         boundary!(eviction, page_log_reclaim, false);
         if resumed_index_prefix || index_gc_has_no_work {
+            // The prefix continuation and idle fast path both bypass the lifecycle plan.
+            #[cfg(test)]
+            if !detailed_report {
+                INDEX_STAGE_PLANLESS_ROUNDS.with(|cell| cell.set(cell.get() + 1));
+            }
             self.inner
                 .stats
                 .lock()
@@ -4555,7 +4560,7 @@ mod periodic_index_prefix_tests {
         let prefix_records = log.record_count(1).unwrap();
         let prefix_bytes = log.log_len_bytes(1);
         let second_piece_records = prefix_records - first_piece_records;
-        let second_piece_bytes = prefix_bytes - first_piece_bytes;
+        assert!(prefix_bytes > first_piece_bytes);
         let prefix_last = log.stats_without_rescan(1).last_sequence;
         assert!(second_piece_records > 200 && second_piece_records <= 400);
         assert!(prefix_bytes >= DEFAULT_INDEX_GC_INDEX_LOG_BYTES_THRESHOLD);
@@ -4565,7 +4570,10 @@ mod periodic_index_prefix_tests {
         crate::index_log::set_index_log_segment_bytes_for_test(Some(0));
         assert_eq!(log.piece_count(1), 3);
         let options = StorageManagerOptions {
-            enable_prepare: false, enable_wal_reclaim: false,
+            // Only the WAL stage publishes a bucket cut. Ask it to publish
+            // on the initial tick, then isolate the index continuation.
+            enable_prepare: false, enable_wal_reclaim: true,
+            min_undumped_wal_records: 1, min_undumped_wal_bytes: 0,
             enable_expire: false, enable_block_gc: false, enable_block_compaction: false,
             enable_evict: false, enable_metrics_reap: false,
             ..Default::default()
@@ -4574,15 +4582,15 @@ mod periodic_index_prefix_tests {
         assert_eq!(options.index_gc_max_entries_per_round, 200);
         crate::index_log::take_prefix_work_for_test();
         let first = runtime.run_storage_manager_once_with_report_details(1, options.clone(), false);
-        let admitted_work = crate::index_log::take_prefix_work_for_test();
+        let options = StorageManagerOptions { enable_wal_reclaim: false, ..options };
         assert!(first.status.ok, "{first:?}");
-        assert_eq!(admitted_work.frames, 200, "{admitted_work:?}");
-        assert_eq!(admitted_work.removed_records, 0);
-        assert_eq!(admitted_work.writer_acquisitions, 2);
-        assert_eq!(admitted_work.cold_inventory_pieces, 2);
-        assert!(admitted_work.cold_directory_entries >= 2);
-        let first_manifest = first.lifecycle_report.as_ref().unwrap().dump_manifest.as_ref().unwrap();
-        let manifest_wal = first_manifest.wal_sequence;
+        let admitted = take_index_collection_result_for_test().expect("index stage admitted");
+        assert_eq!(admitted.active_validation_frames, 200, "{admitted:?}");
+        assert_eq!(admitted.records_removed, 0);
+        assert!(engine.periodic_index_prefix_pending(1));
+        let initial_wal = engine.storage_dump_wal_sequence(1).expect("published Index frontier");
+        assert!(initial_wal > 0);
+        assert!(engine.list_bucket_dump_manifests(1).is_empty());
         let counts_before = log.record_count(1).unwrap();
         assert!(counts_before > prefix_records);
         assert!(log.read_delta_records(1, 0).unwrap().iter().any(|row| row.sequence <= prefix_last));
@@ -4607,6 +4615,16 @@ mod periodic_index_prefix_tests {
         assert_eq!(log.record_count(1).unwrap(), counts_before);
         assert_eq!(crate::index_log::take_prefix_work_for_test().frames, 0);
 
+        // A lower cut can invalidate a saved cursor. Publish a fresh cut after
+        // release and require a productive, bounded admission before parking it.
+        if !engine.periodic_index_prefix_pending(1) {
+            engine.create_bucket_dump_manifest_and_clear(1, [], true).unwrap();
+            let fresh = runtime.run_storage_manager_once_with_report_details(1, options.clone(), false);
+            assert!(fresh.status.ok);
+            assert_eq!(take_index_collection_result_for_test().unwrap().active_validation_frames, 200);
+        }
+        let published_wal = engine.storage_dump_wal_sequence(1).unwrap();
+        assert!(published_wal >= initial_wal);
         // Pause real scanner decode with no Index writer held. A peer can
         // complete an ordinary write before the productive resume returns.
         let (parked_tx, parked_rx) = mpsc::sync_channel(1);
@@ -4614,7 +4632,7 @@ mod periodic_index_prefix_tests {
         let running = runtime.clone();
         let resumed_options = options.clone();
         let collector = std::thread::spawn(move || {
-            crate::index_log::BEFORE_PREFIX_SCAN.with(|slot| {
+            crate::index_log::BEFORE_ACTIVE_SCAN.with(|slot| {
                 slot.replace(Some(Box::new(move || {
                     parked_tx.send(()).unwrap();
                     release_rx.recv_timeout(Duration::from_secs(30)).unwrap();
@@ -4637,52 +4655,56 @@ mod periodic_index_prefix_tests {
             done_tx.send((same_ns, started.elapsed().as_nanos())).unwrap();
         });
         let writer_progress = done_rx.recv_timeout(Duration::from_secs(5));
-        let retained_frames = writer_progress.as_ref().ok().map(|_| {
-            log.scan(1, 0, u64::MAX, u64::MAX).unwrap().into_iter()
-                .skip(prefix_records).map(|(_, raw)| raw).collect::<Vec<_>>()
-        });
+        let frames = || {
+            let mut by_sequence = std::collections::BTreeMap::new();
+            for (_, raw) in log.scan(1, 0, u64::MAX, u64::MAX).unwrap() {
+                let payload = crate::log_framing::decode_line(&raw).unwrap();
+                let head: crate::index_log::IndexRecordHead =
+                    crate::index_log::decode_index_payload(payload).unwrap();
+                assert_eq!(head.shard_id, 1);
+                assert!(by_sequence.last_key_value().is_none_or(|(&seq, _)| seq < head.sequence));
+                by_sequence.insert(head.sequence, raw);
+            }
+            by_sequence
+        };
+        // A foreground write may also append catalog metadata. Capture what
+        // actually reached the log while validation is parked.
+        let before = frames();
         release_tx.send(()).unwrap();
         let (continued, removed_first) = collector.join().unwrap();
         writer.join().unwrap();
         let writer_progress = writer_progress.expect("both writers finish while decode is parked");
         assert!(continued.status.ok);
         assert!(continued.lifecycle_report.as_ref().and_then(|report| report.dump_manifest.as_ref()).is_none());
-        assert_eq!(engine.storage_dump_wal_sequence(1), Some(manifest_wal));
-        assert_eq!(removed_first.frames, first_piece_records - 200);
-        assert_eq!(removed_first.removed_records, first_piece_records);
-        assert_eq!(removed_first.removed_bytes, first_piece_bytes);
-        assert_eq!(admitted_work.framed_bytes + removed_first.framed_bytes, first_piece_bytes);
-        assert_eq!(log.record_count(1).unwrap(), counts_before + 1 - first_piece_records);
-
-        let partial = runtime.run_storage_manager_once_with_report_details(1, options.clone(), false);
-        let partial_work = crate::index_log::take_prefix_work_for_test();
-        assert!(partial.status.ok);
-        assert!(partial.lifecycle_report.as_ref().and_then(|report| report.dump_manifest.as_ref()).is_none());
-        assert_eq!(partial_work.frames, 200);
-        assert_eq!(partial_work.removed_records, 0);
-        let drained = runtime.run_storage_manager_once_with_report_details(1, options, false);
-        let removed_second = crate::index_log::take_prefix_work_for_test();
-        assert!(drained.status.ok);
-        assert!(drained.lifecycle_report.as_ref().and_then(|report| report.dump_manifest.as_ref()).is_none());
-        assert_eq!(removed_second.frames, second_piece_records - 200);
-        assert_eq!(removed_second.removed_records, second_piece_records);
-        assert_eq!(removed_second.removed_bytes, second_piece_bytes);
-        assert_eq!(partial_work.framed_bytes + removed_second.framed_bytes, second_piece_bytes);
-        assert_eq!(engine.storage_dump_wal_sequence(1), Some(manifest_wal));
-        for work in [removed_first, partial_work, removed_second] {
-            assert_eq!(work.writer_acquisitions, 2, "{work:?}");
-            assert_eq!(work.cold_inventory_pieces, 0, "{work:?}");
-            assert_eq!(work.cold_directory_entries, 0, "{work:?}");
-            assert!(work.file_read_bytes >= work.framed_bytes, "{work:?}");
-            assert_eq!(work.copied_bytes, 0, "{work:?}");
+        assert_eq!(engine.storage_dump_wal_sequence(1), Some(published_wal));
+        assert_eq!(removed_first.frames, 0, "active validation must not use the legacy scanner");
+        // Each sealed file needs a validation pass and a survivor pass. Observe
+        // both removals and compare every retained frame with the pre-cut bytes.
+        let mut scanned_total = 0;
+        let first_last = *before.keys().nth(first_piece_records - 1).unwrap();
+        assert_eq!(before.range(..=prefix_last).count(), prefix_records);
+        let mut after = frames();
+        for _ in 0..(2 * (first_piece_records.div_ceil(200) + second_piece_records.div_ceil(200)) + 2) {
+            let mut scanned = 0;
+            let step = engine.resume_periodic_index_prefix_metered(1, 200, &[], &[], &mut scanned).unwrap();
+            assert!(step.is_some(), "validation lost the prefix before both rewrites");
+            assert!(scanned <= 200);
+            scanned_total += scanned;
+            after = frames();
+            if after.range((first_last + 1)..=prefix_last).count() < second_piece_records { break; }
         }
-        assert_eq!(admitted_work.copied_bytes, 0);
-        eprintln!("Index GC frames and bytes {admitted_work:?} {removed_first:?} {partial_work:?} {removed_second:?}, parked writer completion ns {writer_progress:?}");
-        assert_eq!(log.record_count(1).unwrap(), counts_before + 1 - prefix_records);
-        let remaining = log.scan(1, 0, u64::MAX, u64::MAX).unwrap().into_iter()
-            .map(|(_, raw)| raw).collect::<Vec<_>>();
-        assert_eq!(remaining, retained_frames.unwrap());
-        assert!(log.read_delta_records(1, 0).unwrap().iter().all(|row| row.sequence > prefix_last));
+        // The survivor writer keeps boundary and catalog carriers. Check the
+        // obsolete interior of each piece and the exact bytes of all survivors.
+        assert!(scanned_total >= prefix_records);
+        assert!(after.range(..=first_last).count() < first_piece_records);
+        assert!(after.range((first_last + 1)..=prefix_last).count() < second_piece_records);
+        for (seq, raw) in &after {
+            assert_eq!(before.get(seq), Some(raw), "changed survivor {seq}");
+        }
+        assert!(before.range((prefix_last + 1)..).eq(after.range((prefix_last + 1)..)));
+        assert!(engine.list_bucket_dump_manifests(1).is_empty());
+        assert_eq!(engine.storage_dump_wal_sequence(1), Some(published_wal));
+        eprintln!("parked writer completion ns {writer_progress:?}");
         drop(log);
         drop(runtime);
         drop(engine);

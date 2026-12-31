@@ -733,7 +733,18 @@ fn timer_manager_compacts_without_a_partial_response_while_explicit_calls_keep_d
 #[test]
 fn a_loop_round_index_stage_builds_no_lifecycle_plan_and_still_collects() {
     fn grown(dir: &std::path::Path) -> (DataNodeRuntime, usize) {
-        let runtime = seeded_keys(dir, 0);
+        // Exercise collection of superseded items. Empty claim records alone
+        // cannot satisfy the live-item density gate.
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::engine::FULL_INDEX_RECORD_FOR_TEST.with(|cell| cell.set(self.0));
+                crate::index_log::set_index_log_segment_bytes_for_test(None);
+            }
+        }
+        let _reset = Reset(crate::engine::FULL_INDEX_RECORD_FOR_TEST.with(|cell| cell.replace(true)));
+        crate::index_log::set_index_log_segment_bytes_for_test(Some(128 * 1024));
+        let runtime = seeded_keys_with_bucket_range(dir, 0, 127);
         let floor = crate::engine::reports::StorageManagerCycleRequest::default()
             .index_gc_index_log_bytes_threshold;
         let engine = runtime.engine();
@@ -743,16 +754,16 @@ fn a_loop_round_index_stage_builds_no_lifecycle_plan_and_still_collects() {
             for i in written..written + 1_000 {
                 let response = engine.execute(ExecuteRequest {
                     shard_id: 1,
-                    command: Command::StringSet { key: format!("planless-{i:07}"), value: vec![b'p'; 48] },
+                    command: Command::StringSet { key: format!("planless-{:07}", i % 500), value: vec![i as u8; 48] },
                 });
                 assert!(response.status.ok, "{:?}", response.status);
             }
             written += 1_000;
         }
-        let records = engine.index_log_store().scan(1, 0, u64::MAX, u64::MAX).map(|r| r.len()).unwrap_or(0);
+        let records = engine.index_log_store().scan(1, 0, u64::MAX, u64::MAX).expect("scan the index").len();
         (runtime, records)
     }
-    let loop_options = || StorageManagerOptions { enable_block_compaction: false, ..StorageManagerOptions::default() };
+    let loop_options = || StorageManagerOptions { min_undumped_wal_records: 1, min_undumped_wal_bytes: 0, enable_block_compaction: false, ..StorageManagerOptions::default() };
 
     let dir = tempfile::tempdir().unwrap();
     let (runtime, before) = grown(dir.path());
@@ -761,7 +772,7 @@ fn a_loop_round_index_stage_builds_no_lifecycle_plan_and_still_collects() {
     // The forced dump is capped per round, so the durable frontier can take several rounds to pass
     // the oldest records; stop at the first round that shrinks the log.
     let count = |runtime: &DataNodeRuntime| {
-        runtime.engine().index_log_store().scan(1, 0, u64::MAX, u64::MAX).map(|r| r.len()).unwrap_or(0)
+        runtime.engine().index_log_store().scan(1, 0, u64::MAX, u64::MAX).expect("scan the index").len()
     };
     let mut index_rounds = 0u64;
     let mut after = before;
@@ -790,8 +801,8 @@ fn a_loop_round_index_stage_builds_no_lifecycle_plan_and_still_collects() {
     assert_eq!(INDEX_STAGE_PLANLESS_ROUNDS.with(std::cell::Cell::get), before_detailed,
         "a detailed round took the plan-free branch");
     assert!(
-        report.lifecycle_report.as_ref().and_then(|r| r.manifest_prune_report.as_ref()).is_some(),
-        "a detailed round must still report its manifest prune"
+        report.lifecycle_report.as_ref().and_then(|r| r.dump_manifest.as_ref()).is_some(),
+        "a detailed round must still report its bucket publication"
     );
 }
 
