@@ -5102,11 +5102,19 @@ impl LocalWriteAheadLogStore {
                     let Some(file) = span.file.as_mut() else { break; };
                     let physical = header + (log_id - base);
                     file.seek(SeekFrom::Start(physical)).map_err(&read_error)?;
-                    #[cfg(test)]
-                    let file = FramePayloadReadCounter { file, position: physical };
+                    let point = project && writer.served_at_open;
+                    let file = DumpFrameReader { file, position: physical, point };
                     // Reuse bytes already prefetched from this captured extent. A gap
                     // beyond the buffer still seeks directly without scanning its bytes.
-                    let mut reader = BufReader::with_capacity(WAL_BLOCK_BYTES as usize,
+                    // A sparse served read can span many independent appends in one
+                    // block. Bound speculative reads while allowing the decoder to
+                    // fetch the full frame, including frames crossing a block.
+                    let capacity = if point {
+                        256
+                    } else {
+                        WAL_BLOCK_BYTES as usize
+                    };
+                    let mut reader = BufReader::with_capacity(capacity,
                         std::io::Read::take(file, holds - (log_id - base)));
                     loop {
                         let log_id = log_ids[at];
@@ -8033,17 +8041,26 @@ fn take_frame_payload_reads_for_test() -> (u64, u64, u64) {
     FRAME_PAYLOAD_READS.with(|counts| counts.replace((0, 0, 0)))
 }
 
-#[cfg(test)]
-struct FramePayloadReadCounter<'a> {
+// A sequential object handle prefetches a scan window even for small reads.
+// Use the captured descriptor directly for projected records on served roots.
+struct DumpFrameReader<'a> {
     file: &'a mut StorageFile,
     position: u64,
+    point: bool,
 }
 
-#[cfg(test)]
-impl std::io::Read for FramePayloadReadCounter<'_> {
+impl Read for DumpFrameReader<'_> {
     fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
-        let read = self.file.read(bytes)?;
-        self.position += read as u64;
+        let read = if self.point {
+            let len = bytes.len().min(64 * 1024);
+            self.file.read_at(&mut bytes[..len], self.position)?
+        } else {
+            self.file.read(bytes)?
+        };
+        self.position = self.position.checked_add(read as u64).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "WAL frame offset overflow")
+        })?;
+        #[cfg(test)]
         FRAME_PAYLOAD_READS.with(|counts| {
             let (calls, bytes, end) = counts.get();
             counts.set((calls + 1, bytes + read as u64, end.max(self.position)));
@@ -8052,8 +8069,7 @@ impl std::io::Read for FramePayloadReadCounter<'_> {
     }
 }
 
-#[cfg(test)]
-impl std::io::Seek for FramePayloadReadCounter<'_> {
+impl DumpFrameReader<'_> {
     fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
         self.position = self.file.seek(from)?;
         Ok(self.position)

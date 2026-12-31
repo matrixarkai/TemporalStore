@@ -1181,6 +1181,11 @@ pub(crate) fn sync_dir(path: impl AsRef<Path>) -> io::Result<()> {
 /// How much a reader fetches per request; callers read files through small buffers.
 const OBJECT_READ_AHEAD: u64 = 1 << 20;
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static REQUESTED_RANGE_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Each owner numbers its objects and files from its epoch shifted up by this much, so an owner
 /// fenced while it was creating an object can never write a key the next owner will use.
 const OBJECT_EPOCH_SHIFT: u32 = 40;
@@ -2585,6 +2590,8 @@ impl ServedRoot {
         let mut remaining = count;
         loop {
             let key = self.object_key(object);
+            #[cfg(test)]
+            REQUESTED_RANGE_BYTES.with(|bytes| bytes.set(bytes.get() + remaining));
             let bytes = self.call(move |store| async move { store.get_range(&key, at, remaining).await })?;
             let got = bytes.len() as u64;
             if got == 0 || got > remaining {
