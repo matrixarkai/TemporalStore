@@ -624,7 +624,7 @@ pub(super) fn capture_live_listing_from_nodes<'a>(
     listing_with_selected_facts(shard, buckets, nodes, entries)
 }
 
-fn listing_with_selected_facts<'a>(
+pub(super) fn listing_with_selected_facts<'a>(
     shard: &ShardState,
     buckets: &BTreeSet<u32>,
     nodes: impl Iterator<Item = (&'a u32, &'a super::state::BucketNode)>,
