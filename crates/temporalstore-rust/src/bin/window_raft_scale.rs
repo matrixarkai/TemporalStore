@@ -239,6 +239,12 @@ fn main() {
         return;
     }
     let write_phase = run_phase(&groups, &options, Phase::Write);
+    if write_phase.failed_ops != 0 {
+        // The read oracle assumes all writes succeeded. Preserve the measured
+        // phase and partial ledgers without retrying ambiguous increments.
+        eprintln!("failed_write_phase {}", serde_json::to_string(&write_phase).unwrap());
+        panic!("write phase incomplete");
+    }
     let groups = if std::env::var_os("TS_WINDOW_RESTART").is_some() {
         drop(groups);
         for shard in 0..options.shards {
@@ -508,10 +514,10 @@ fn run_worker(
             due
         };
         let sent = Instant::now();
-        let result = propose_or_read(group, command, phase);
+        let result = propose_or_read(group, command, phase, id);
         rpc_times.push(sent.elapsed());
         match result {
-            Ok(response) if response.status.ok => {
+            Ok(response) => {
                 let valid = if let Some((v, ts, present)) = expected {
                     matches!(&response.response, CommandResponse::TemporalAggregate{value,bucket_start_ms,has_value,truncated:false} if *has_value==present && *value==v && *bucket_start_ms==ts)
                 } else {
@@ -530,9 +536,6 @@ fn run_worker(
                         }
                     }
                 };
-                if !valid && err == 0 {
-                    eprintln!("unexpected {id}: {:?}", response.response);
-                }
                 if valid {
                     if let Some(file) = &mut ledger {
                         file.write_all(&id.to_le_bytes()).unwrap();
@@ -541,10 +544,11 @@ fn run_worker(
                     ok += 1;
                     durations.push(op_start.elapsed());
                 } else {
+                    record_failure(id, phase, "response_mismatch");
                     err += 1;
                 }
             }
-            _ => err += 1,
+            Err(()) => err += 1,
         }
     }
     assert!(replay.is_empty());
@@ -554,10 +558,22 @@ fn run_worker(
     (ok, err, durations, shard, times, rpc_times)
 }
 
+fn record_failure(id: u64, phase: Phase, reason: &str) {
+    // Preserve all 64 bits for consumers with floating-point JSON numbers.
+    let record = serde_json::json!({
+        "id": id.to_string(),
+        "shard": id >> 48,
+        "phase": match phase { Phase::Write => "write", Phase::Read => "read" },
+        "reason": reason,
+    });
+    eprintln!("operation_failure {record}");
+}
+
 fn propose_or_read(
     group: &ShardGroup,
     command: Command,
     phase: Phase,
+    id: u64,
 ) -> Result<DistributedRaftCommandResponse, ()> {
     let (leader_id, leader_addr) = group.leader.read().expect("leader lock poisoned").clone();
     let result = match phase {
@@ -582,7 +598,8 @@ fn propose_or_read(
     match result {
         Ok(response) if response.status.ok => return Ok(response),
         failure => {
-            eprintln!("RPC failure {failure:?}");
+            let reason = if failure.is_err() { "rpc_error" } else { "status_error" };
+            record_failure(id, phase, reason);
             // Retain the failure. A timed-out merge may have committed, so
             // never resubmit it here. Refresh routing for later proposals.
             if phase == Phase::Write && group.leader.read().unwrap().0 == leader_id {
@@ -593,19 +610,72 @@ fn propose_or_read(
     }
 }
 
+fn convergence_floor(
+    leader: RaftNodeId,
+    reference: Option<&RaftClusterStatus>,
+) -> Result<u64, &'static str> {
+    let status = reference.ok_or("status_unavailable")?;
+    if !status.has_majority {
+        return Err("no_majority");
+    }
+    if status.leader_id != leader {
+        return Err("leader_changed");
+    }
+    if status.commit_index == 0 {
+        return Err("empty_commit");
+    }
+    Ok(status.commit_index)
+}
+
+#[test]
+fn convergence_requires_a_committed_reference_from_the_expected_leader() {
+    let mut status = RaftClusterStatus {
+        leader_id: 1,
+        current_term: 2,
+        commit_index: 8192,
+        majority: 2,
+        live_voters: 3,
+        has_majority: true,
+        leader_lease_valid: true,
+        nodes: Vec::new(),
+    };
+    assert_eq!(convergence_floor(1, None), Err("status_unavailable"));
+    assert_eq!(convergence_floor(1, Some(&status)), Ok(8192));
+    assert_eq!(convergence_floor(2, Some(&status)), Err("leader_changed"));
+    status.has_majority = false;
+    assert_eq!(convergence_floor(1, Some(&status)), Err("no_majority"));
+    status.has_majority = true;
+    status.commit_index = 0;
+    assert_eq!(convergence_floor(1, Some(&status)), Err("empty_commit"));
+}
+
 impl ShardGroup {
     // Check each process locally. A leader can only estimate how far a peer has applied.
     fn verify_applied(&self, root: &std::path::Path) -> bool {
         let (leader, addr) = self.leader.read().unwrap().clone();
-        let Ok(reference) =
-            get_json_with_options::<RaftClusterStatus>(&addr, "/raft/status", request_options())
-        else {
-            return false;
+        let reference = get_json_with_options::<RaftClusterStatus>(
+            &addr, "/raft/status", request_options(),
+        ).ok();
+        let floor = match convergence_floor(leader, reference.as_ref()) {
+            Ok(floor) => floor,
+            Err(reason) => {
+                // Preserve a failed initial probe separately. No floor was
+                // established, so there is no valid replica snapshot to publish.
+                let record = serde_json::json!({
+                    "shard": self.shard_id,
+                    "expected_leader": leader,
+                    "reason": reason,
+                    "reported_leader": reference.as_ref().map(|s| s.leader_id),
+                    "term": reference.as_ref().map(|s| s.current_term),
+                    "commit": reference.as_ref().map(|s| s.commit_index),
+                    "has_majority": reference.as_ref().map(|s| s.has_majority),
+                });
+                eprintln!("convergence_failure {record}");
+                let file = root.join(format!("shard-{}-probe-failure.json", self.shard_id));
+                fs::write(file, record.to_string()).expect("save failed convergence probe");
+                return false;
+            }
         };
-        let floor = reference.commit_index;
-        if !reference.has_majority || reference.leader_id != leader || floor == 0 {
-            return false;
-        }
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let mut snapshots = Vec::new();
