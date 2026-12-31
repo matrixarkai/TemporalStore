@@ -28,41 +28,54 @@ Each block covers 256 operations. The table reports medians of the per-pass bloc
 
 ## Instrumented restart runs
 
-Separate diagnostic workload with two three-voter groups, 32 workers per shard and 256 operations per worker. Runs shared a host with other builds and some overlapped another load test. Treat these as contention diagnostics. Each worker waits for its outstanding request before dispatching the next slot. Once the offered load exceeds capacity, lateness accumulates. The ledger append measures client-side recording and does not measure server durability. These are repeated inputs and do not increase corpus coverage. Completed segments: 8. Each direction covers 131,072 operations. The service is called directly. Metadata and proxy routing, server queueing, leader persistence, follower replication, quorum commit and application have no separate spans here. Server work is included in RPC time.
+Separate diagnostic workload with two three-voter groups, 32 workers per shard and 256 operations per worker. Runs shared a host with other builds and some overlapped another load test. Treat these as contention diagnostics. Each worker waits for its outstanding request before dispatching the next slot. Once the offered load exceeds capacity, lateness accumulates. The ledger append measures client-side recording and does not measure server durability. These are repeated inputs and do not increase corpus coverage. Completed segments: 10. Each direction covers 163,840 operations. The service is called directly. Metadata and proxy routing, server queueing, leader persistence, follower replication, quorum commit and application have no separate spans here. Server work is included in RPC time.
 
-- write throughput was 677.35 operations/s at 12,000 offered.
-- read throughput was 11,877.84 operations/s at 12,000 offered.
+- write throughput was 620.08 operations/s at 12,000 offered.
+- read throughput was 11,825.33 operations/s at 12,000 offered.
 
 | Stage | p50 µs | p95 µs | p99 µs | Maximum µs |
 |---|---:|---:|---:|---:|
 | write prepare | 1 | 5 | 12 | 13,460 |
-| write dispatch lag | 9,938,315 | 18,179,247 | 19,127,013 | 39,242,384 |
-| write validate | 0 | 0 | 0 | 66 |
+| write dispatch lag | 11,525,994.5 | 20,726,287.5 | 21,535,050.5 | 40,170,953 |
+| write validate | 0 | 0 | 0 | 83 |
 | write ledger append | 8 | 35 | 1,329.5 | 53,379 |
-| write ledger sync | 11,765.5 | 16,527.5 | 16,853.5 | 21,514 |
-| write worker setup | 6,923.5 | 21,187.5 | 29,590.5 | 43,988 |
-| read prepare | 1 | 2 | 4 | 1,665 |
-| read dispatch lag | 102 | 409.5 | 2,220 | 59,542 |
+| write ledger sync | 11,824.5 | 17,523.5 | 17,808 | 157,590 |
+| write worker setup | 8,506.5 | 20,629.5 | 27,367 | 43,988 |
+| read prepare | 1 | 2 | 4.5 | 7,252 |
+| read dispatch lag | 106.5 | 619.5 | 3,502.5 | 66,277 |
 | read validate | 0 | 0 | 0 | 371 |
 | read worker setup | 1 | 2.5 | 3.5 | 3,478 |
-| write rpc | 77,579 | 116,153.5 | 173,996 | 538,153 |
-| write scheduled | 10,004,802 | 18,257,554 | 19,194,035 | 39,282,165 |
-| read rpc | 149.5 | 386 | 1,629.5 | 34,204 |
-| read scheduled | 260 | 947 | 3,538 | 60,486 |
+| write rpc | 81,320.5 | 148,121 | 227,213 | 1,017,203 |
+| write scheduled | 11,603,438 | 20,794,395 | 21,607,318 | 40,281,486 |
+| read rpc | 166 | 522 | 2,313 | 42,193 |
+| read scheduled | 282 | 1,360 | 5,166.5 | 71,609 |
 
 Worker setup and ledger sync are per worker. Other timings are per operation. Dispatch lag measures lateness relative to schedule. Preparation can overlap the wait for a slot. Percentiles are per-segment medians and cannot be summed. Zero indicates sub-microsecond resolution.
 
 | Lifecycle stage | Median ms | Worst ms |
 |---|---:|---:|
 | spawn | 3.51 | 33.52 |
-| election | 750.08 | 1,536.03 |
-| writes | 21,008.99 | 40,663.21 |
-| stop | 11.9 | 16.95 |
+| election | 750.08 | 3,959.65 |
+| writes | 23,328.25 | 41,681.02 |
+| stop | 12.94 | 29.18 |
 | ledger check | 0.49 | 11.35 |
-| respawn | 1.61 | 3.01 |
-| reelect | 5,626.95 | 7,590.97 |
+| respawn | 1.85 | 11.22 |
+| reelect | 6,141.35 | 7,669.56 |
 | readiness | 0.61 | 4.63 |
-| reads | 1,377.63 | 1,432.63 |
-| convergence | 1.51 | 2.62 |
+| reads | 1,383.03 | 1,453.16 |
+| convergence | 1.51 | 4.16 |
 
 Election includes HTTP readiness and sequential leader discovery. The ledger check includes log archival. Readiness probes are distinct from timed reads. Lifecycle timings include driver overhead. Raw pass durations, stage distributions, sample counts, hashes and clock offsets are in measurements.json. No claim of production capacity or uninterrupted failover follows from these tests.
+
+## Runtime sample persistence (#5078)
+
+Four matched pairs replayed the first four diagnostic inputs in ABBAABBA order. A used the integrated control and B reused storage for advisory samples. Each run restarted six voters after 16,384 acknowledged writes and checked 16,384 reads. A compiler shared the host. Compare within this series only.
+
+| Arm | Phase | Ops/s | RPC p99 ms | Scheduled p99 ms | Worst shard gap ms | Storage KiB/op |
+|---|---|---:|---:|---:|---:|---:|
+| A | write | 1,011.69 | 118.54 | 14,658.51 | 228.41 | 5.83 |
+| A | read | 11,887.54 | 4.13 | 8.48 | 13.26 | 0 |
+| B | write | 1,315.17 | 88.25 | 10,804.91 | 123.81 | 2.37 |
+| B | read | 11,866.01 | 5.58 | 11.07 | 8.13 | 0 |
+
+Rates use total phase duration. Tail values are medians of run percentiles. Storage totals use Linux write accounting across all voter processes, which can include background work. Write throughput improved 30% and attributed write volume fell 59.3%. Read RPC p99 rose and write throughput remained far below 12,000 ops/s. These runs cannot isolate the effect of host contention.

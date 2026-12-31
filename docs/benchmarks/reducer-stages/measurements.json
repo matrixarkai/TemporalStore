@@ -1,4 +1,590 @@
 {
+  "storage": [
+    {
+      "arm": "A",
+      "fixture": "57f8a52dff9b35d08039e5d5790785cbf26a3357679843161906999b519d100b",
+      "ledger": "c98ba33854ae3f458f1cc584a2ef77283fd934bd852a8a825199532a25580abe",
+      "audit": {
+        "segment": 0,
+        "frames": 19335,
+        "replicas": 6,
+        "logical_writes": 16384
+      },
+      "write": {
+        "ms": 16261,
+        "rpc": {
+          "samples": 16384,
+          "p50_us": 60907,
+          "p95_us": 94071,
+          "p99_us": 120851,
+          "p999_us": 149799,
+          "max_us": 154687
+        },
+        "scheduled": {
+          "samples": 16384,
+          "p50_us": 7187286,
+          "p95_us": 14083084,
+          "p99_us": 14599220,
+          "p999_us": 14824525,
+          "max_us": 14877961
+        },
+        "gaps": [
+          104309,
+          102850
+        ],
+        "storage_B": [
+          33067008,
+          7917568,
+          7925760,
+          33853440,
+          7999488,
+          7962624
+        ]
+      },
+      "read": {
+        "ms": 1374,
+        "rpc": {
+          "samples": 16384,
+          "p50_us": 316,
+          "p95_us": 1925,
+          "p99_us": 5767,
+          "p999_us": 13289,
+          "max_us": 30082
+        },
+        "scheduled": {
+          "samples": 16384,
+          "p50_us": 510,
+          "p95_us": 4153,
+          "p99_us": 12363,
+          "p999_us": 23663,
+          "max_us": 32892
+        },
+        "gaps": [
+          5419,
+          4999
+        ],
+        "storage_B": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      }
+    },
+    {
+      "arm": "B",
+      "fixture": "57f8a52dff9b35d08039e5d5790785cbf26a3357679843161906999b519d100b",
+      "ledger": "c98ba33854ae3f458f1cc584a2ef77283fd934bd852a8a825199532a25580abe",
+      "audit": {
+        "segment": 0,
+        "frames": 19118,
+        "replicas": 6,
+        "logical_writes": 16384
+      },
+      "write": {
+        "ms": 12358,
+        "rpc": {
+          "samples": 16384,
+          "p50_us": 46305,
+          "p95_us": 68056,
+          "p99_us": 85208,
+          "p999_us": 100602,
+          "max_us": 132595
+        },
+        "scheduled": {
+          "samples": 16384,
+          "p50_us": 5417449,
+          "p95_us": 10442955,
+          "p99_us": 10863342,
+          "p999_us": 10954728,
+          "max_us": 10983193
+        },
+        "gaps": [
+          84012,
+          87105
+        ],
+        "storage_B": [
+          8568832,
+          5791744,
+          5820416,
+          8404992,
+          5734400,
+          5767168
+        ]
+      },
+      "read": {
+        "ms": 1375,
+        "rpc": {
+          "samples": 16384,
+          "p50_us": 326,
+          "p95_us": 1810,
+          "p99_us": 4797,
+          "p999_us": 9608,
+          "max_us": 17891
+        },
+        "scheduled": {
+          "samples": 16384,
+          "p50_us": 513,
+          "p95_us": 3093,
+          "p99_us": 7229,
+          "p999_us": 15615,
+          "max_us": 18064
+        },
+        "gaps": [
+          7299,
+          2515
+        ],
+        "storage_B": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      }
+    },
+    {
+      "arm": "B",
+      "fixture": "6075efc1ddb5835ed29d085401aa1dc136164bc6e41b2248ee37c1e811dca3e1",
+      "ledger": "cfb78b75ab2ca3dc2c1b90fda0e1b13fbae1674488d8a9f2fdecb8cc0716519e",
+      "audit": {
+        "segment": 0,
+        "frames": 19073,
+        "replicas": 6,
+        "logical_writes": 16384
+      },
+      "write": {
+        "ms": 12347,
+        "rpc": {
+          "samples": 16384,
+          "p50_us": 44102,
+          "p95_us": 71157,
+          "p99_us": 96362,
+          "p999_us": 129711,
+          "max_us": 135859
+        },
+        "scheduled": {
+          "samples": 16384,
+          "p50_us": 5192483,
+          "p95_us": 10321520,
+          "p99_us": 10746471,
+          "p999_us": 10924290,
+          "max_us": 10976924
+        },
+        "gaps": [
+          118087,
+          123809
+        ],
+        "storage_B": [
+          8118272,
+          5812224,
+          5836800,
+          7602176,
+          5636096,
+          5582848
+        ]
+      },
+      "read": {
+        "ms": 1388,
+        "rpc": {
+          "samples": 16384,
+          "p50_us": 324,
+          "p95_us": 2031,
+          "p99_us": 5118,
+          "p999_us": 9748,
+          "max_us": 14917
+        },
+        "scheduled": {
+          "samples": 16384,
+          "p50_us": 526,
+          "p95_us": 4162,
+          "p99_us": 13518,
+          "p999_us": 35831,
+          "max_us": 48998
+        },
+        "gaps": [
+          2834,
+          5867
+        ],
+        "storage_B": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      }
+    },
+    {
+      "arm": "A",
+      "fixture": "6075efc1ddb5835ed29d085401aa1dc136164bc6e41b2248ee37c1e811dca3e1",
+      "ledger": "cfb78b75ab2ca3dc2c1b90fda0e1b13fbae1674488d8a9f2fdecb8cc0716519e",
+      "audit": {
+        "segment": 0,
+        "frames": 19275,
+        "replicas": 6,
+        "logical_writes": 16384
+      },
+      "write": {
+        "ms": 16512,
+        "rpc": {
+          "samples": 16384,
+          "p50_us": 59977,
+          "p95_us": 100770,
+          "p99_us": 170792,
+          "p999_us": 239626,
+          "max_us": 260212
+        },
+        "scheduled": {
+          "samples": 16384,
+          "p50_us": 7316494,
+          "p95_us": 14220276,
+          "p99_us": 14852928,
+          "p999_us": 15066312,
+          "max_us": 15134776
+        },
+        "gaps": [
+          228405,
+          205966
+        ],
+        "storage_B": [
+          33128448,
+          7892992,
+          7782400,
+          33030144,
+          7974912,
+          7950336
+        ]
+      },
+      "read": {
+        "ms": 1391,
+        "rpc": {
+          "samples": 16384,
+          "p50_us": 289,
+          "p95_us": 665,
+          "p99_us": 1671,
+          "p999_us": 4512,
+          "max_us": 12516
+        },
+        "scheduled": {
+          "samples": 16384,
+          "p50_us": 443,
+          "p95_us": 1087,
+          "p99_us": 4596,
+          "p999_us": 23535,
+          "max_us": 31450
+        },
+        "gaps": [
+          4044,
+          1947
+        ],
+        "storage_B": [
+          0,
+          0,
+          4096,
+          0,
+          0,
+          4096
+        ]
+      }
+    },
+    {
+      "arm": "A",
+      "fixture": "f6567f474362cec0a384955ef69f8cc8bc752cfc1408e82e64629e65e3a357a7",
+      "ledger": "8d73136713df8fcbe88e664ac72cb3a3db44b83160d1aebf3e87b81d7f04a738",
+      "audit": {
+        "segment": 0,
+        "frames": 19288,
+        "replicas": 6,
+        "logical_writes": 16384
+      },
+      "write": {
+        "ms": 15674,
+        "rpc": {
+          "samples": 16384,
+          "p50_us": 58648,
+          "p95_us": 84491,
+          "p99_us": 114927,
+          "p999_us": 156791,
+          "max_us": 207920
+        },
+        "scheduled": {
+          "samples": 16384,
+          "p50_us": 6851591,
+          "p95_us": 13207258,
+          "p99_us": 14087120,
+          "p999_us": 14246905,
+          "max_us": 14299849
+        },
+        "gaps": [
+          106726,
+          96971
+        ],
+        "storage_B": [
+          32776192,
+          7708672,
+          7696384,
+          33599488,
+          7901184,
+          7933952
+        ]
+      },
+      "read": {
+        "ms": 1371,
+        "rpc": {
+          "samples": 16384,
+          "p50_us": 309,
+          "p95_us": 954,
+          "p99_us": 2487,
+          "p999_us": 7319,
+          "max_us": 8895
+        },
+        "scheduled": {
+          "samples": 16384,
+          "p50_us": 476,
+          "p95_us": 1647,
+          "p99_us": 3798,
+          "p999_us": 8181,
+          "max_us": 9824
+        },
+        "gaps": [
+          2122,
+          1831
+        ],
+        "storage_B": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      }
+    },
+    {
+      "arm": "B",
+      "fixture": "f6567f474362cec0a384955ef69f8cc8bc752cfc1408e82e64629e65e3a357a7",
+      "ledger": "8d73136713df8fcbe88e664ac72cb3a3db44b83160d1aebf3e87b81d7f04a738",
+      "audit": {
+        "segment": 0,
+        "frames": 19169,
+        "replicas": 6,
+        "logical_writes": 16384
+      },
+      "write": {
+        "ms": 13124,
+        "rpc": {
+          "samples": 16384,
+          "p50_us": 47646,
+          "p95_us": 74455,
+          "p99_us": 91293,
+          "p999_us": 101676,
+          "max_us": 120421
+        },
+        "scheduled": {
+          "samples": 16384,
+          "p50_us": 5317492,
+          "p95_us": 10933251,
+          "p99_us": 11504355,
+          "p999_us": 11687659,
+          "max_us": 11752977
+        },
+        "gaps": [
+          78074,
+          90094
+        ],
+        "storage_B": [
+          8536064,
+          5746688,
+          5861376,
+          9228288,
+          5914624,
+          6033408
+        ]
+      },
+      "read": {
+        "ms": 1381,
+        "rpc": {
+          "samples": 16384,
+          "p50_us": 367,
+          "p95_us": 2529,
+          "p99_us": 6047,
+          "p999_us": 10841,
+          "max_us": 16590
+        },
+        "scheduled": {
+          "samples": 16384,
+          "p50_us": 655,
+          "p95_us": 4671,
+          "p99_us": 8618,
+          "p999_us": 13216,
+          "max_us": 18814
+        },
+        "gaps": [
+          5859,
+          3830
+        ],
+        "storage_B": [
+          4096,
+          4096,
+          4096,
+          4096,
+          4096,
+          4096
+        ]
+      }
+    },
+    {
+      "arm": "B",
+      "fixture": "af9831a06aa889252f4ae0ff9cf860cd1de91dc4034c3965e925f482250eeb4b",
+      "ledger": "97e1259fb13f69b01c4e111e40f82edd830132a7eb5cb55d079ec72d7328fd35",
+      "audit": {
+        "segment": 0,
+        "frames": 19095,
+        "replicas": 6,
+        "logical_writes": 16384
+      },
+      "write": {
+        "ms": 12002,
+        "rpc": {
+          "samples": 16384,
+          "p50_us": 44363,
+          "p95_us": 65228,
+          "p99_us": 82117,
+          "p999_us": 103718,
+          "max_us": 119014
+        },
+        "scheduled": {
+          "samples": 16384,
+          "p50_us": 5381970,
+          "p95_us": 10058773,
+          "p99_us": 10437389,
+          "p999_us": 10578450,
+          "max_us": 10632750
+        },
+        "gaps": [
+          77843,
+          96472
+        ],
+        "storage_B": [
+          8142848,
+          5644288,
+          5681152,
+          8384512,
+          5652480,
+          5677056
+        ]
+      },
+      "read": {
+        "ms": 1379,
+        "rpc": {
+          "samples": 16384,
+          "p50_us": 346,
+          "p95_us": 3971,
+          "p99_us": 10235,
+          "p999_us": 20612,
+          "max_us": 42637
+        },
+        "scheduled": {
+          "samples": 16384,
+          "p50_us": 714,
+          "p95_us": 10477,
+          "p99_us": 29545,
+          "p999_us": 62032,
+          "max_us": 74262
+        },
+        "gaps": [
+          8126,
+          7445
+        ],
+        "storage_B": [
+          4096,
+          4096,
+          4096,
+          4096,
+          4096,
+          4096
+        ]
+      }
+    },
+    {
+      "arm": "A",
+      "fixture": "af9831a06aa889252f4ae0ff9cf860cd1de91dc4034c3965e925f482250eeb4b",
+      "ledger": "97e1259fb13f69b01c4e111e40f82edd830132a7eb5cb55d079ec72d7328fd35",
+      "audit": {
+        "segment": 0,
+        "frames": 19276,
+        "replicas": 6,
+        "logical_writes": 16384
+      },
+      "write": {
+        "ms": 16332,
+        "rpc": {
+          "samples": 16384,
+          "p50_us": 61662,
+          "p95_us": 97480,
+          "p99_us": 116229,
+          "p999_us": 136749,
+          "max_us": 152122
+        },
+        "scheduled": {
+          "samples": 16384,
+          "p50_us": 7457633,
+          "p95_us": 14194976,
+          "p99_us": 14717798,
+          "p999_us": 14890814,
+          "max_us": 14959701
+        },
+        "gaps": [
+          83776,
+          80706
+        ],
+        "storage_B": [
+          33120256,
+          7806976,
+          7938048,
+          32886784,
+          7712768,
+          7741440
+        ]
+      },
+      "read": {
+        "ms": 1377,
+        "rpc": {
+          "samples": 16384,
+          "p50_us": 352,
+          "p95_us": 4225,
+          "p99_us": 10665,
+          "p999_us": 26631,
+          "max_us": 39111
+        },
+        "scheduled": {
+          "samples": 16384,
+          "p50_us": 737,
+          "p95_us": 9847,
+          "p99_us": 19947,
+          "p999_us": 33629,
+          "max_us": 44901
+        },
+        "gaps": [
+          7886,
+          13256
+        ],
+        "storage_B": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      }
+    }
+  ],
   "local": [
     {
       "round": 0,
@@ -2439,6 +3025,284 @@
       },
       "write_ms": 33593,
       "read_ms": 1385
+    },
+    {
+      "index": 8,
+      "fixture": "4e2011624f88135d0721bf3c73e01538f85d191904b746854f0d6d038c8c7e21",
+      "clocks_us": {
+        "spawn": 2949,
+        "election": 4748,
+        "writes": 630514,
+        "stop": 42311532,
+        "ledger_check": 42331332,
+        "respawn": 42331685,
+        "reelect": 42342903,
+        "readiness": 50012460,
+        "reads": 50012809,
+        "convergence": 51465965,
+        "done": 51467090
+      },
+      "audit": {
+        "segment": 0,
+        "frames": 19308,
+        "replicas": 6,
+        "logical_writes": 16384
+      },
+      "stages": {
+        "write_prepare": {
+          "samples": 16384,
+          "p50_us": 1,
+          "p95_us": 4,
+          "p99_us": 11,
+          "p999_us": 86,
+          "max_us": 8205
+        },
+        "write_dispatch_lag": {
+          "samples": 16384,
+          "p50_us": 12924482,
+          "p95_us": 33727117,
+          "p99_us": 38416999,
+          "p999_us": 39584800,
+          "max_us": 40170953
+        },
+        "write_validate": {
+          "samples": 16384,
+          "p50_us": 0,
+          "p95_us": 0,
+          "p99_us": 0,
+          "p999_us": 1,
+          "max_us": 83
+        },
+        "write_ledger_append": {
+          "samples": 16384,
+          "p50_us": 8,
+          "p95_us": 28,
+          "p99_us": 1798,
+          "p999_us": 6457,
+          "max_us": 15145
+        },
+        "write_ledger_sync": {
+          "samples": 64,
+          "p50_us": 29328,
+          "p95_us": 45091,
+          "p99_us": 77577,
+          "p999_us": 77577,
+          "max_us": 105719
+        },
+        "write_worker_setup": {
+          "samples": 64,
+          "p50_us": 10501,
+          "p95_us": 12945,
+          "p99_us": 31019,
+          "p999_us": 31019,
+          "max_us": 31629
+        },
+        "read_prepare": {
+          "samples": 16384,
+          "p50_us": 1,
+          "p95_us": 2,
+          "p99_us": 9,
+          "p999_us": 78,
+          "max_us": 2452
+        },
+        "read_dispatch_lag": {
+          "samples": 16384,
+          "p50_us": 118,
+          "p95_us": 7525,
+          "p99_us": 20065,
+          "p999_us": 40475,
+          "max_us": 66277
+        },
+        "read_validate": {
+          "samples": 16384,
+          "p50_us": 0,
+          "p95_us": 0,
+          "p99_us": 0,
+          "p999_us": 1,
+          "max_us": 183
+        },
+        "read_worker_setup": {
+          "samples": 64,
+          "p50_us": 1,
+          "p95_us": 2,
+          "p99_us": 3,
+          "p999_us": 3,
+          "max_us": 18
+        },
+        "write_rpc": {
+          "samples": 16384,
+          "p50_us": 98740,
+          "p95_us": 331639,
+          "p99_us": 563702,
+          "p999_us": 998805,
+          "max_us": 1017203
+        },
+        "write_scheduled": {
+          "samples": 16384,
+          "p50_us": 13003462,
+          "p95_us": 33954926,
+          "p99_us": 38732199,
+          "p999_us": 39769019,
+          "max_us": 40281486
+        },
+        "read_rpc": {
+          "samples": 16384,
+          "p50_us": 174,
+          "p95_us": 4362,
+          "p99_us": 12931,
+          "p999_us": 25446,
+          "max_us": 42193
+        },
+        "read_scheduled": {
+          "samples": 16384,
+          "p50_us": 373,
+          "p95_us": 10838,
+          "p99_us": 25398,
+          "p999_us": 45808,
+          "max_us": 71609
+        }
+      },
+      "write_ms": 41671,
+      "read_ms": 1438
+    },
+    {
+      "index": 9,
+      "fixture": "06e02453ef4e0cd6d8bb37b7e29351bb2a3012bb63514cbfd36fd268abb15c3c",
+      "clocks_us": {
+        "spawn": 243205,
+        "election": 269224,
+        "writes": 4228872,
+        "stop": 33291661,
+        "ledger_check": 33320839,
+        "respawn": 33322122,
+        "reelect": 33329202,
+        "readiness": 40075592,
+        "reads": 40076443,
+        "convergence": 41470275,
+        "done": 41474431
+      },
+      "audit": {
+        "segment": 0,
+        "frames": 19324,
+        "replicas": 6,
+        "logical_writes": 16384
+      },
+      "stages": {
+        "write_prepare": {
+          "samples": 16384,
+          "p50_us": 1,
+          "p95_us": 5,
+          "p99_us": 29,
+          "p999_us": 193,
+          "max_us": 2734
+        },
+        "write_dispatch_lag": {
+          "samples": 16384,
+          "p50_us": 15939449,
+          "p95_us": 26173293,
+          "p99_us": 26940148,
+          "p999_us": 27307360,
+          "max_us": 27627558
+        },
+        "write_validate": {
+          "samples": 16384,
+          "p50_us": 0,
+          "p95_us": 0,
+          "p99_us": 0,
+          "p999_us": 1,
+          "max_us": 29
+        },
+        "write_ledger_append": {
+          "samples": 16384,
+          "p50_us": 10,
+          "p95_us": 42,
+          "p99_us": 1180,
+          "p999_us": 4765,
+          "max_us": 15129
+        },
+        "write_ledger_sync": {
+          "samples": 64,
+          "p50_us": 13455,
+          "p95_us": 59379,
+          "p99_us": 157446,
+          "p999_us": 157446,
+          "max_us": 157590
+        },
+        "write_worker_setup": {
+          "samples": 64,
+          "p50_us": 7846,
+          "p95_us": 20154,
+          "p99_us": 21470,
+          "p999_us": 21470,
+          "max_us": 23401
+        },
+        "read_prepare": {
+          "samples": 16384,
+          "p50_us": 2,
+          "p95_us": 3,
+          "p99_us": 6,
+          "p999_us": 176,
+          "max_us": 7252
+        },
+        "read_dispatch_lag": {
+          "samples": 16384,
+          "p50_us": 308,
+          "p95_us": 8185,
+          "p99_us": 18025,
+          "p999_us": 33290,
+          "max_us": 49921
+        },
+        "read_validate": {
+          "samples": 16384,
+          "p50_us": 0,
+          "p95_us": 0,
+          "p99_us": 0,
+          "p999_us": 1,
+          "max_us": 133
+        },
+        "read_worker_setup": {
+          "samples": 64,
+          "p50_us": 3,
+          "p95_us": 4,
+          "p99_us": 5,
+          "p999_us": 5,
+          "max_us": 9
+        },
+        "write_rpc": {
+          "samples": 16384,
+          "p50_us": 90141,
+          "p95_us": 218042,
+          "p99_us": 448386,
+          "p999_us": 874208,
+          "max_us": 880870
+        },
+        "write_scheduled": {
+          "samples": 16384,
+          "p50_us": 16031566,
+          "p95_us": 26243003,
+          "p99_us": 27025797,
+          "p999_us": 27386208,
+          "max_us": 27659690
+        },
+        "read_rpc": {
+          "samples": 16384,
+          "p50_us": 385,
+          "p95_us": 5877,
+          "p99_us": 12870,
+          "p999_us": 24936,
+          "max_us": 31501
+        },
+        "read_scheduled": {
+          "samples": 16384,
+          "p50_us": 1078,
+          "p95_us": 11967,
+          "p99_us": 23133,
+          "p999_us": 38620,
+          "max_us": 55252
+        }
+      },
+      "write_ms": 29047,
+      "read_ms": 1382
     }
   ]
 }
