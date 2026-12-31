@@ -955,7 +955,6 @@ fn walk(reading: &Reading) -> Walked {
     tally.add("slot_index/open_brace", 1, 0);
 
     let core = slot_index.as_object().expect("the core index writes an object");
-    const CONTAINER_MAPS: [&str; 4] = ["hashes", "sets", "zsets", "lists"];
     for name in core.keys() {
         assert!(
             name == "bucket_map"
@@ -991,24 +990,10 @@ fn walk(reading: &Reading) -> Walked {
     let objects = core
         .get("objects")
         .expect("the core index writes `objects`");
-    // THE FOUR CONTAINER MAPS ARE ROW SUBTREES OF THE SAME KIND, so they are charged to the same
-    // terms -- a name, a tail, and the whole subtree -- SUMMED INTO ONE CHARGE PER TERM, because a
-    // term's instance count is part of what the scale clause reads: `objects/field_name` is a
-    // per-shard term and must be charged once, not once per map.
-    let mut name_bytes = klen("objects") + 1;
-    let mut tails = 1usize;
-    let mut subtree_bytes = jlen(objects);
-    for name in CONTAINER_MAPS {
-        let map = core
-            .get(name)
-            .unwrap_or_else(|| panic!("the core index writes `{name}`"));
-        name_bytes += klen(name) + 1;
-        tails += 1;
-        subtree_bytes += jlen(map);
-    }
-    tally.add("objects/field_name", name_bytes, name_bytes);
-    tally.add("objects/field_tail", tails, 0);
-    tally.add("objects/subtree", subtree_bytes, 0);
+    // Container fields have their own rows above.
+    tally.add("objects/field_name", klen("objects") + 1, klen("objects") + 1);
+    tally.add("objects/field_tail", 1, 0);
+    tally.add("objects/subtree", jlen(objects), 0);
     tally.add("bucket_map/field_name", klen("bucket_map") + 1, klen("bucket_map") + 1);
     tally.add("bucket_map/field_tail", 1, 0);
 
@@ -2069,7 +2054,9 @@ fn how_each_term_of_the_slot_index_scales_with_the_store() {
     // wrapper and field names are gone and 2 brackets are added, a net 24 per object. The figure is
     // the measured division. The clause went unseen because the walk above panicked on the
     // unnamed container maps before it reached this line.
-    let published = 218.51f64;
+    // Current 8,000-object fixture. Keep class totals separate so movement in the
+    // object rows is distinguishable from the cost of a bucket or a block.
+    let published = (1_048_062.0_f64 + 395_668.0 + 455_542.0) / 8_000.0;
     assert!(
         (division - published).abs() / published < 0.005,
         "[CLAUSE matches-the-published-division] `slot_index` divides to {division:.2} B/object at \

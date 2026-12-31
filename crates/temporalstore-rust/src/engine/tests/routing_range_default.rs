@@ -2275,21 +2275,27 @@ fn a_command_that_names_no_block_derives_no_bucket_and_a_read_derives_two() {
 #[test]
 fn a_stamped_candidate_range_is_checkable_even_when_the_built_range_was_not_known() {
     const RECORDS: usize = 200;
-    let dir = tempfile::tempdir().expect("tempdir");
+    // Loading can checkpoint the attempted range. Give each candidate a pristine store.
+    let build = || {
+        let dir = tempfile::tempdir().expect("tempdir");
 
-    // A store genuinely built on the narrow range -- the population the old adoption mis-ranged.
-    let keys = {
-        let engine = engine_on(dir.path());
-        load_on(&engine, crate::DEFAULT_END_ROUTING_BUCKET);
-        let keys = seed_routed(&engine, RECORDS);
-        assert_eq!(RECORDS, read_back(&engine, &keys), "the write arm cannot read itself back");
-        engine.flush_shard_index(1);
-        engine.unload_shard(1);
-        keys
+        // A store genuinely built on the narrow range -- the population the old adoption mis-ranged.
+        let keys = {
+            let engine = engine_on(dir.path());
+            load_on(&engine, crate::DEFAULT_END_ROUTING_BUCKET);
+            let keys = seed_routed(&engine, RECORDS);
+            assert_eq!(RECORDS, read_back(&engine, &keys), "the write arm cannot read itself back");
+            engine.flush_shard_index(1);
+            engine.unload_shard(1);
+            keys
+        };
+        let index_dir = index_dir_of(dir.path());
+        let stamp_path = routing_range_stamp_path(&index_dir, 1);
+        std::fs::remove_file(&stamp_path).expect("the stamp is removable");
+
+        (dir, index_dir, keys)
     };
-    let index_dir = index_dir_of(dir.path());
-    let stamp_path = routing_range_stamp_path(&index_dir, 1);
-    std::fs::remove_file(&stamp_path).expect("the stamp is removable");
+    let (dir, index_dir, keys) = build();
 
     /// Stamp a candidate range, load on it, and report what the check says.
     fn try_candidate(
@@ -2298,13 +2304,10 @@ fn a_stamped_candidate_range_is_checkable_even_when_the_built_range_was_not_know
         end_routing_bucket: u32,
         keys: &[String],
     ) -> (usize, usize) {
-        std::fs::write(
-            routing_range_stamp_path(index_dir, 1),
-            format!(
-                "{{\"start_routing_bucket\":0,\"end_routing_bucket\":{end_routing_bucket}}}"
-            ),
-        )
-        .expect("the stamp is writable by hand");
+        use crate::engine::routing_range_stamp::{write_routing_range_stamp, RoutingRangeStamp};
+        write_routing_range_stamp(index_dir, 1, RoutingRangeStamp {
+            start_routing_bucket: 0, end_routing_bucket,
+        }).expect("write candidate in the local binary format");
         let engine = engine_on(dir);
         let status = try_load_on(&engine, end_routing_bucket);
         assert!(
@@ -2330,6 +2333,7 @@ fn a_stamped_candidate_range_is_checkable_even_when_the_built_range_was_not_know
     );
 
     // THE RIGHT CANDIDATE: the range it was actually built on.
+    let (dir, index_dir, keys) = build();
     let (right_mismatches, right_readable) =
         try_candidate(dir.path(), &index_dir, crate::DEFAULT_END_ROUTING_BUCKET, &keys);
     println!(

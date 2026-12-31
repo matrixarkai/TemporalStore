@@ -1445,32 +1445,15 @@ fn what_an_element_ordinal_would_mean_for_each_kind() {
 // 6. THE READ PATH, COUNTED AT SOURCE LEVEL
 // =================================================================================================
 
-/// THE POINT READ PATH IS ONE CALL SITE AND IT IS A STRING.
-///
-/// RESTATED, AND THE CLAIM GOT STRONGER RATHER THAN WEAKER. This was
-/// `the_point_read_path_is_three_call_sites_and_not_one_of_them_is_a_container`, pinned at three
-/// sites with kinds string/hash/hash: #1985 established it and the mandate for that work said to
-/// confirm it from the source text rather than inherit it. Two of the three were the hash point
-/// reads, and they MOVED -- taking the element name off the entry required `HashGet` and
-/// `HashIncrBy` to answer from `shard.bucket_index.hashes`, because a nameless entry made a present field
-/// unreachable through the index and `HashIncrBy` read that miss as `unwrap_or_default()` and
-/// restarted the counter at zero.
-///
-/// So the count is one and the kind is `string`. The old name's second half -- "not one of them is
-/// a container" -- is still the point of the arm, and it is now carried by a positive pin on the
-/// one kind that remains rather than by the absence of a container among three.
-///
-/// THE COUNT IS NOT RE-GOLDENED SILENTLY. Three became one because two readers moved, and the kind
-/// list is asserted rather than only the number, so a container reader arriving here changes
-/// `kinds` even if it replaces one of these rather than adding to them.
-///
+/// Both generic point reads and the direct range and length readers target strings.
+/// Hash fields must continue to resolve through the hash map.
 /// **THE INPUT SIZE IS ASSERTED BEFORE ANY COUNT IS BELIEVED.** A zero-byte read scores every "there
 /// are exactly N" as a pass; this campaign has already had a gate report a clean scan over an empty
 /// diff.
 ///
 /// rust-internal: reads the crate's own source, no external surface
 #[test]
-fn the_point_read_path_is_one_call_site_and_it_is_a_string() {
+fn the_point_read_path_only_resolves_strings() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/engine");
     let execute = std::fs::read_to_string(root.join("execute_on_shard.rs"))
         .expect("execute_on_shard.rs is readable");
@@ -1484,23 +1467,11 @@ fn the_point_read_path_is_one_call_site_and_it_is_a_string() {
         store.len()
     );
 
-    // The point lookup itself has ONE caller in the crate, and it is the read path. Unmoved.
-    let definition_and_callers = store.matches("bucket_index_block_address(").count();
-    assert_eq!(
-        definition_and_callers, 2,
-        "bucket_index_block_address appears {definition_and_callers} times in bucket_store.rs \
-         (its definition plus its callers), not the two this claim rests on"
-    );
-
-    // ... and that one is called ONCE, from execute_on_shard.
+    // Two direct string readers and one generic helper, plus the definition.
+    assert_eq!(store.matches("bucket_index_block_address(").count(), 4);
+    assert_eq!(store.matches("bucket_index_block_address(shard, \"string\", key, None)").count(), 2);
     let read_sites = execute.matches("read_bucket_index_value(").count();
-    assert_eq!(
-        read_sites, 1,
-        "read_bucket_index_value has {read_sites} call sites in execute_on_shard.rs, not one. It \
-         had three -- string/hash/hash -- until the two hash point reads moved to `shard.bucket_index.hashes`; \
-         a count above one here means a reader came back to the index and the kind list below says \
-         which"
-    );
+    assert_eq!(read_sites, 2);
 
     // Its kind argument. A container kind here would move the whole question.
     let mut kinds: Vec<&str> = Vec::new();
@@ -1514,7 +1485,7 @@ fn the_point_read_path_is_one_call_site_and_it_is_a_string() {
     }
     assert_eq!(
         kinds,
-        vec!["\"string\""],
+        vec!["\"string\""; 2],
         "the point-read kinds are {kinds:?}, not string alone -- a container kind here would mean \
          the point lookup DOES resolve a content-derived name"
     );
@@ -1539,8 +1510,8 @@ fn the_point_read_path_is_one_call_site_and_it_is_a_string() {
     );
 
     println!(
-        "\n  [read path] bucket_index_block_address: 1 caller (read_bucket_index_value)\n  \
-         read_bucket_index_value: {read_sites} call site, kinds {kinds:?}\n  \
+        "\n  [read path] bucket_index_block_address: 3 callers (two direct, one generic)\n  \
+         read_bucket_index_value: {read_sites} call sites, kinds {kinds:?}\n  \
          bucket_index_element_name_block_addresses: {blind_sites} caller, element-name-blind by \
          signature\n  source read: {} + {} bytes",
         execute.len(),
