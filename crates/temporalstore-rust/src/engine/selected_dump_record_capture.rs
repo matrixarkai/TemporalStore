@@ -130,16 +130,27 @@ impl TemporalEngine {
             if let Some(dp) = dump_phases.as_deref_mut() {
                 dp.enter("dump: capture selected wal rows");
             }
-            let (wal_rows, summary_metadata) = super::selected_dump_wal_rows::SelectedWalRows::capture(
-                shard_id, state, selected, anchor, nodes,
-            ).map_err(Unavailable::ModelRows)?;
-            if retained_strings_only && (wal_rows.node_count() != selected.len() || records.len() != selected.len()
-                || !wal_rows.supports_retained_string_dump(state)
-                || records.iter().flat_map(|record| &record.items).any(|item| {
-                    item.entry.as_ref().is_some_and(|entry|
-                        entry.block_slab_id() != super::super::HOT_BLOCK_SLAB_ID)
-                })
-                || block_in_wal::try_has_physical_registrations(&self.block_store, shard_id) != Some(false))
+            let compact = retained_strings_only.then(|| {
+                let capture = super::selected_dump_wal_rows::SelectedWalRows::capture_complete_hot_strings(
+                    shard_id, state, selected, anchor, &nodes, &records,
+                );
+                capture.ok()
+            }).flatten();
+            let used_compact = compact.is_some();
+            let (wal_rows, summary_metadata) = match compact {
+                Some(capture) => capture,
+                None => super::selected_dump_wal_rows::SelectedWalRows::capture(
+                    shard_id, state, selected, anchor, nodes,
+                ).map_err(Unavailable::ModelRows)?,
+            };
+            if retained_strings_only
+                && ((!used_compact && (wal_rows.node_count() != selected.len() || records.len() != selected.len()
+                    || !wal_rows.supports_retained_string_dump(state)
+                    || records.iter().flat_map(|record| &record.items).any(|item| {
+                        item.entry.as_ref().is_some_and(|entry|
+                            entry.block_slab_id() != super::super::HOT_BLOCK_SLAB_ID)
+                    })))
+                    || block_in_wal::try_has_physical_registrations(&self.block_store, shard_id) != Some(false))
             {
                 return Err(Unavailable::RequiresFullCapture);
             }
@@ -294,6 +305,45 @@ mod tests {
         // Production load leaves this unknown until its real reclaim refresh validates roots.
         engine.refresh_wal_retention_floor(1).expect("real persisted/live-root initialization");
         (engine, keys)
+    }
+
+    #[test]
+    fn compact_hot_string_capture_matches_owned_rows_for_one_filed_record() {
+        let _placement = super::super::super::value_once_in_test(true);
+        let root = tempfile::tempdir().unwrap();
+        let engine = TemporalEngine::with_local_dirs(
+            16 << 20, root.path().join("cache"), root.path().join("blocks"), root.path().join("indexes"),
+        );
+        assert!(engine.load_shard_with(crate::control::LoadShardRequest {
+            shard_id: 1, table_name: "compact-string".into(), shard_uri: "local://compact-string/1".into(),
+            start_routing_bucket: 0, end_routing_bucket: 63, readonly: false,
+            load_version: 1, local_node_id: Some(1),
+        }).status.ok);
+        let key = key_at(19, "compact");
+        assert!(engine.execute_durable(ExecuteRequest {
+            shard_id: 1, command: Command::StringSet { key: key.clone(), value: vec![7; 64] },
+        }).status.ok);
+
+        engine.shards.with_state(1, |state| {
+            let state = state.unwrap();
+            let anchor = state.checkpoint_wal_sequence().unwrap();
+            let selected = BTreeSet::from([19]);
+            let nodes = vec![(19, Arc::clone(state.bucket_index.bucket_map.shared_node(&19).unwrap()))];
+            let records = [build_bucket_dump(state, 19, anchor, &[key.as_str()], 0, 63)];
+            let (compact, compact_metadata) =
+                super::super::selected_dump_wal_rows::SelectedWalRows::capture_complete_hot_strings(
+                    1, state, &selected, anchor, &nodes, &records,
+                ).expect("one verified hot string qualifies for compact capture");
+            let (owned, owned_metadata) =
+                super::super::selected_dump_wal_rows::SelectedWalRows::capture(
+                    1, state, &selected, anchor, nodes,
+                ).unwrap();
+            let (compact_summaries, compact_lifecycle) = compact.completing_report_parts(compact_metadata, &selected);
+            let (owned_summaries, owned_lifecycle) = owned.completing_report_parts(owned_metadata, &selected);
+            assert_eq!(compact_summaries, owned_summaries);
+            assert_eq!(compact_lifecycle, owned_lifecycle);
+            assert_eq!(compact.selected_slab_ids(), owned.selected_slab_ids());
+        });
     }
 
     #[test]
