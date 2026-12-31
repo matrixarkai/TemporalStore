@@ -920,3 +920,39 @@ fn matrixobject_dump_keeps_delete_and_recreation_after_the_join_on_a_fresh_mount
         assert_eq!(get(&engine, "changed"), CommandResponse::Bytes { value: expected });
     }
 }
+
+pub(crate) struct ParkedDumpWalForTest {
+    path: std::path::PathBuf,
+    parked: std::path::PathBuf,
+}
+
+impl ParkedDumpWalForTest {
+    pub(crate) fn restore(self) {
+        std::fs::remove_dir(&self.path).unwrap();
+        std::fs::rename(&self.parked, &self.path).unwrap();
+    }
+}
+
+impl Drop for ParkedDumpWalForTest {
+    fn drop(&mut self) {
+        if self.parked.exists() {
+            let _ = std::fs::remove_dir(&self.path);
+            let _ = std::fs::rename(&self.parked, &self.path);
+        }
+    }
+}
+
+pub(crate) fn park_active_dump_wal_for_test(
+    store: &LocalWriteAheadLogStore,
+    shard: ShardId,
+) -> ParkedDumpWalForTest {
+    let writer = store.existing_shard_writer(shard).unwrap();
+    let path = active_wal_path(&mut writer.lock_inner_raw(), shard).as_ref().clone();
+    assert!(path.is_file());
+    let parked = path.with_extension("selected-dispatch-held");
+    assert!(!parked.exists());
+    let guard = ParkedDumpWalForTest { path, parked };
+    std::fs::rename(&guard.path, &guard.parked).unwrap();
+    std::fs::create_dir(&guard.path).unwrap();
+    guard
+}
