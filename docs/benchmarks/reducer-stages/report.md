@@ -79,3 +79,24 @@ Four matched pairs replayed the first four diagnostic inputs in ABBAABBA order. 
 | B | read | 11,866.01 | 5.58 | 11.07 | 8.13 | 0 |
 
 Rates use total phase duration. Tail values are medians of run percentiles. Storage totals use Linux write accounting across all voter processes, which can include background work. Write throughput improved 30% and attributed write volume fell 59.3%. Read RPC p99 rose and write throughput remained far below 12,000 ops/s. These runs cannot isolate the effect of host contention.
+
+## Metadata and proxy interruption tests
+
+Each run replaced a voter, interrupted metadata leadership during joint consensus, live proxy traffic or both, and then stopped the data leader. Two proxies exercised single and batch routes. Each scenario ran once during compilation. Times are observations, including polling delays. They do not isolate metadata service time.
+
+| Metadata interruption | Election ms | Probe ms | First read / write ms | Max read / write gap ms | Failed read / write attempts | Confirmed stream writes |
+|---|---:|---:|---:|---:|---:|---:|
+| live | 768 | 833 | 762.93 / 778.85 | 1089.42 / 1122.83 | 76 / 76 | 38 |
+| joint | 551 | 581 | 570.2 / 592.65 | 570.6 / 592.88 | 37 / 37 | 21 |
+| both | 498 | 589 | 528.12 / 527.92 | 529.76 / 701.28 | 47 / 46 | 46 |
+
+Election, the independent recovery probe and first successful stream calls are timed from stopping the data leader. Stream gaps and errors cover the entire run. Two write attempts returned an unknown outcome. Both tokens were subsequently confirmed. All 24 rankings per run matched after rejoin, including on the restarted voter. Recovery checks passed, but progress was interrupted.
+
+| Foreground route | Calls | Median ms | p95 ms | Max ms |
+|---|---:|---:|---:|---:|
+| single write | 36 | 20.36 | 31 | 31.21 |
+| batch of one write | 33 | 20.18 | 26.53 | 30.99 |
+| single read | 72 | 3.01 | 5.49 | 10.24 |
+| batch of one read | 72 | 3.09 | 5.77 | 10.39 |
+
+These 213 synchronous checks were separate from the continuous stream. Each call records key index, read flag and elapsed milliseconds. The six hashes identify the metadata server, data node, proxy, scenario, stream driver and fixture in order.
