@@ -320,6 +320,7 @@ fn the_recorded_map_exposes_no_way_to_mutate_any_kind_without_a_record() {
         // on the exception list below with a reason, not here.
         "refs",
         // A READ: the row's own key allocation beside its refs, for the keyed inversion.
+        "has_recorded_rows", // Read-only presence check, including vacant rows with retained refs.
         "refs_with_key",
         "set_refs",
         // THE FILER'S DOOR ONTO A ROW, same ground: it answers `None` when there is no row rather
