@@ -8254,17 +8254,30 @@ mod page_gate_is_timed {
             shard_id: 1,
             config: crate::control::Config { version: 2, async_storage: true, ..Default::default() },
         }).ok);
-        for version in 0..2 {
-            for index in 0..64u8 {
-                let response = engine.execute(ExecuteRequest {
-                    shard_id: 1,
-                    command: Command::StringSet {
-                        key: format!("owner-{index:04}"),
-                        value: vec![if version == 0 { 0 } else { index + 1 }; 64],
-                    },
-                });
-                assert!(response.status.ok, "{:?}", response.status);
+        let write = |index: u8, value: u8| {
+            let response = engine.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringSet {
+                    key: format!("owner-{index:04}"),
+                    value: vec![value; 64],
+                },
+            });
+            assert!(response.status.ok, "{:?}", response.status);
+        };
+        for index in 0..64u8 {
+            write(index, 0);
+        }
+        // Sequence 65 pins the first retained piece. Leave obsolete records
+        // behind it so even a roll exactly at 64 produces a sparse victim.
+        write(0, 1);
+        if relocate {
+            for index in 1..64u8 {
+                write(index, 255);
             }
+            engine.write_ahead_log_store().flush(1).unwrap();
+        }
+        for index in 1..64u8 {
+            write(index, index + 1);
         }
         let wal = engine.write_ahead_log_store();
         wal.flush(1).unwrap();
@@ -8346,8 +8359,16 @@ mod page_gate_is_timed {
         assert!(reclaimed.applied && reclaimed.wal_segments_dropped > 0, "{reclaimed:?}");
         assert_eq!(progress.work_done, reclaimed.wal_segments_dropped as u64);
         if relocate {
+            let piece = cursor.sealed_pieces.first().expect("a retained piece covers the oldest value");
+            let range = (piece.first_sequence, piece.last_sequence);
+            assert!(range.0 <= 65 && range.1 >= 65);
+            let live = wal.registered_in_ranges(1, &[range]);
+            assert_eq!(live[0].0, 1, "{piece:?}");
+            assert!(live[0].1 > 0 && live[0].1 * 10_000 < piece.bytes * options.compaction_space_utility_threshold_basis_points);
             assert!(matches!(progress.progress, StageProgress::More), "{cursor:?}");
-            assert!(matches!(cursor.victim, Some(ReclaimVictim::LogPiece { .. })), "{cursor:?}");
+            assert_eq!(cursor.victim, Some(ReclaimVictim::LogPiece {
+                first_sequence: range.0, last_sequence: range.1,
+            }));
         } else {
             assert_eq!(progress.progress, StageProgress::Done);
             assert!(cursor.victim.is_none());
