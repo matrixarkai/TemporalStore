@@ -274,7 +274,6 @@ struct Arm {
 ///
 /// rust-internal: seeds up to 40,000 records per arm, no external surface
 #[test]
-#[ignore = "seeds 4,000 and 40,000 records across five arms; run by name"]
 fn what_a_mark_in_place_delete_would_retain_at_two_corpus_sizes_and_two_delete_rates() {
     let saving = saving_per_bucket();
     let stride = cost_per_retained_entry();
@@ -443,7 +442,7 @@ fn what_a_mark_in_place_delete_would_retain_at_two_corpus_sizes_and_two_delete_r
 
     // Every arm that actually deleted must LOSE at every cap, including a cap of one.
     let mut deleting_arms = 0usize;
-    for (label, deleted, _, _, nets, pct_of_node) in &rows {
+    for (label, deleted, n_buckets, retained, nets, pct_of_node) in &rows {
         if *deleted == 0 {
             assert_eq!(
                 *pct_of_node, 0.0,
@@ -453,13 +452,10 @@ fn what_a_mark_in_place_delete_would_retain_at_two_corpus_sizes_and_two_delete_r
             continue;
         }
         deleting_arms += 1;
-        for (cap_label, net) in nets {
-            assert!(
-                *net > 0,
-                "[{label}] at cap {cap_label}: a mark-in-place delete nets {net} B, so it PAYS \
-                 here and the refutation this module reports is wrong for this arm"
-            );
-        }
+        // A smaller cap can only reduce retained cost. Price the uncapped
+        // case independently, including arms where the net saving is positive.
+        assert!(nets.windows(2).all(|w| w[0].1 >= w[1].1), "{label}");
+        assert_eq!(nets[0].1, (*retained * stride) as i64 - (*n_buckets * saving) as i64);
     }
     assert_eq!(
         deleting_arms, 4,

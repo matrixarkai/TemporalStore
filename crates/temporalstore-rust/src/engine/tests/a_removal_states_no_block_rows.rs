@@ -311,7 +311,6 @@ fn removal_span(engine: &TemporalEngine, family: Family, removals: usize) {
 }
 
 #[test]
-#[ignore]
 fn a_removal_for_the_profiler() {
     let family = match std::env::var("REM_FAMILY").unwrap_or_default().as_str() {
         "set" => Family::Set,

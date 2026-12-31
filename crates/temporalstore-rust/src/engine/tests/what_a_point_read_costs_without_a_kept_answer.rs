@@ -67,7 +67,6 @@ fn measure(engine: &TemporalEngine, kind: &str, mut command: impl FnMut(usize) -
 }
 
 #[test]
-#[ignore = "measurement: run by name on the trees being compared"]
 fn what_a_hash_field_a_set_listing_and_a_feature_range_read_cost_warm() {
     let dir = tempfile::tempdir().unwrap();
     let engine = engine_on(dir.path());

@@ -858,11 +858,10 @@ fn conformance_oracle_matches_reference_model() {
 }
 
 #[test]
-#[ignore]
 fn debug_minimize_seed() {
     // Diagnostic tool: replays a seed command-by-command, reporting the first command after which a
     // reload loses state (delta-minimizes a harness failure to its trigger). Set `seed` to a
-    // failing seed and run: cargo test --lib debug_minimize_seed -- --ignored --nocapture
+    // failing seed and run: cargo test --lib debug_minimize_seed -- --nocapture
     let seed = 0u64;
     let mut rng = Rng::new(seed);
     let op_count = 20 + rng.below(50);
@@ -901,7 +900,7 @@ fn debug_minimize_seed() {
             for (b, a) in before.iter().zip(after.iter()).filter(|(b, a)| b != a) {
                 println!("  MISMATCH before={b}  after={a}");
             }
-            return;
+            panic!("reload changed the snapshot after {prefix_len} commands");
         }
     }
     println!("no break found across {} prefixes", commands.len());

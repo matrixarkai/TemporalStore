@@ -34,7 +34,7 @@
 //!
 //! rust-internal: measures this crate's own published counters, no product behaviour
 //!
-//!   cargo test -p temporalstore-rust --lib the_published_stale_record_accounts_for_itself -- --ignored --nocapture
+//!   cargo test -p temporalstore-rust --lib the_published_stale_record_accounts_for_itself -- --nocapture
 
 use crate::types::{Command, ExecuteRequest};
 
@@ -65,7 +65,6 @@ fn ppm(numerator: u64, denominator: u64) -> u64 {
 }
 
 #[test]
-#[ignore = "rewrites 1,000 keys three times; run by name"]
 fn the_published_stale_record_accounts_for_itself() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = crate::TemporalEngine::with_local_dirs(

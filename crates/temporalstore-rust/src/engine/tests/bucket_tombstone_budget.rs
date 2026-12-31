@@ -411,7 +411,6 @@ fn tomb_load(engine: &TemporalEngine, end_routing_bucket: u32) {
 /// exactly one. The control is the same report on the same shard BEFORE the edit: without it a
 /// count that was already wrong for an unrelated reason would read as this edit's doing.
 #[test]
-#[ignore = "seeds 4,000 records and deletes a quarter of them; run by name"]
 fn a_tombstone_outlives_every_block_that_could_have_carried_it() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = tomb_engine(dir.path());
@@ -526,10 +525,8 @@ fn a_tombstone_outlives_every_block_that_could_have_carried_it() {
             // so the proxy excluded the entire population it was meant to select. The empty-block
             // case is the stronger one anyway -- there is no block at all for a per-block bit to sit
             // in -- and `deleted()` is false on it regardless, which is the clause that matters.
-            if target.is_none() && !bucket.deleted() {
-                if let Some(id) = held {
-                    target = Some((*routing_bucket, id));
-                }
+            if target.is_none() && !bucket.deleted() && !bucket.block_index.is_empty() {
+                target = Some((*routing_bucket, orphaned[0]));
             }
         }
         (
@@ -589,13 +586,16 @@ fn a_tombstone_outlives_every_block_that_could_have_carried_it() {
          unread, and the refutation this module states would be unproven"
     );
 
-    let (routing_bucket, object_id) = target.expect(
-        "no bucket holds a tombstoned id in `object_index` while not itself being marked deleted; \
-         without that bucket, whole-bucket `deleted()` could be what answers and the perturbation \
-         below would not be discriminating",
-    );
+    let (routing_bucket, object_id) = target.expect("a tombstone beside live siblings");
+    // Recreate the stale object index independently. Reconciliation removes
+    // orphaned names from live buckets, so a normal delete cannot plant it.
+    engine.shards.with_state_mut(TOMB_SHARD, |state| {
+        let shard = state.unwrap();
+        let mut bucket = shard.bucket_index.bucket_map.get_mut(&routing_bucket).unwrap();
+        assert!(!bucket.object_index.contains(&object_id));
+        bucket.object_index.insert(object_id);
+    });
 
-    // --- The state, asserted element by element on the chosen bucket. ---
     engine.shards.with_state(TOMB_SHARD, |state| {
         let shard = state.expect("shard is loaded");
         let named = super::BlockObjects::of(&shard.bucket_index);

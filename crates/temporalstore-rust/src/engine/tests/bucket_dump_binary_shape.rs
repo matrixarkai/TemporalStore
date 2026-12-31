@@ -286,7 +286,6 @@ fn recovery_checkpoint_selection_copies_only_the_winning_image() {
 }
 
 #[test]
-#[ignore = "selection-only diagnostic timing; not end-to-end restore latency"]
 fn recovery_checkpoint_selection_timing_profile() {
     let real = recovery_selection_fixture();
     let expected = durable_recovery_bucket_dump_manifest_at(&real.engine.index_dir, SHARD).unwrap();

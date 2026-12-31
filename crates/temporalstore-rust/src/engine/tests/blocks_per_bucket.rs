@@ -311,7 +311,6 @@ fn seed_container_keys(engine: &TemporalEngine, keys: usize, members: usize) {
 /// directory with the same number of characters, and allocation bytes move at about six bytes a
 /// character. Bucket and block COUNTS are immune to it, which is why the counts carry the claim.
 #[test]
-#[ignore = "seeds six stores up to 40,000 records each; run by name"]
 fn the_blocks_a_bucket_holds_are_two_populations_and_not_one_mean() {
     let mut path_lengths: Vec<usize> = Vec::new();
     let mut routed: Vec<BlocksPerBucket> = Vec::new();
@@ -1721,7 +1720,6 @@ fn boxing_the_single_block_arm_costs_an_allocation_for_every_bucket_that_holds_o
 /// both immune to load; the timing is reported as supporting and its own spread is printed so a
 /// reader can see whether it separated at all.
 #[test]
-#[ignore = "times four million lookups; run by name"]
 fn reading_a_block_out_of_line_costs_a_dependent_load_an_inline_entry_did_not() {
     const BUCKETS: usize = 20_000;
     const ROUNDS: usize = 50;
@@ -2446,7 +2444,6 @@ fn the_inline_and_mapped_arms_write_the_same_bytes_for_the_same_block_set() {
 /// the entry from the group widths instead, so a group named with the wrong type fails here rather
 /// than printing a number nobody checks.
 #[test]
-#[ignore = "seeds two stores; run by name"]
 fn the_block_entry_and_not_the_bucket_node_is_the_next_dominant_term() {
     let mut rows: Vec<(&'static str, usize, usize, usize, usize)> = Vec::new();
     let mut path_lengths = Vec::new();

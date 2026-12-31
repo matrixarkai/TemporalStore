@@ -859,7 +859,7 @@ fn an_idle_round_fits_inside_the_loop_interval() {
 ///
 /// Run it when either bound is being changed:
 ///
-///   cargo test -p temporalstore-rust --lib what_the_unexercised_bounds_would_need -- --ignored --nocapture
+///   cargo test -p temporalstore-rust --lib what_the_unexercised_bounds_would_need -- --nocapture
 ///
 /// `max_expire_cold_buckets_per_round` selects on `!record_exists`, so it needs a key whose
 /// deadline outlived its record in memory -- which this fixture, where everything stays resident,
@@ -869,7 +869,6 @@ fn an_idle_round_fits_inside_the_loop_interval() {
 /// is 10,000 basis points of garbage, which clears any threshold below it. Neither is asserted to
 /// bite above, because neither can here, and an assertion that cannot fail is worse than none.
 #[test]
-#[ignore]
 fn what_the_unexercised_bounds_would_need() {
     let shipped = StorageManagerCycleRequest::default();
     let dir = tempfile::tempdir().unwrap();

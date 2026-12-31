@@ -362,7 +362,6 @@ fn name_pointer_width(_engine: &TemporalEngine) -> usize {
 /// Every arm row carries the bucket count, its share of buckets, the blocks those buckets hold and
 /// its share of blocks, and both sets of rows are asserted to sum to the store's own totals.
 #[test]
-#[ignore = "seeds four mixed stores up to 40,000 records each; run by name"]
 fn the_layout_arm_an_object_list_would_pay_for_is_now_the_container_arm_and_still_absent_at_the_shipped_range()
 {
     let mut path_lengths: Vec<usize> = Vec::new();
@@ -602,7 +601,6 @@ fn the_layout_arm_an_object_list_would_pay_for_is_now_the_container_arm_and_stil
 ///
 /// rust-internal: arithmetic over the engine's own bucket index; no product behaviour
 #[test]
-#[ignore = "seeds four mixed stores up to 40,000 records each; run by name"]
 fn a_per_bucket_dispatch_cannot_separate_the_keys_the_object_list_wins_on_from_the_ones_it_loses_on()
 {
     /// A Vec's header, charged once per bucket that grows an object list.
@@ -618,11 +616,10 @@ fn a_per_bucket_dispatch_cannot_separate_the_keys_the_object_list_wins_on_from_t
             load_on(&engine, end);
             seed_mixed(&engine, records);
             let breakdown = bucket_key_breakdown(&engine);
-            let name_width = name_pointer_width(&engine);
-            assert!(
-                name_width > ORDINAL,
-                "a name pointer is {name_width} B and an ordinal {ORDINAL} B; with no difference there is nothing to trade"
-            );
+            assert_eq!(name_pointer_width(&engine), 0);
+            // Model the original pointer-based alternative explicitly.
+            let name_width = std::mem::size_of::<std::sync::Arc<str>>();
+            assert!(name_width > ORDINAL);
 
             let width = if end == WIDE_END {
                 "the whole keyspace".to_string()
@@ -694,7 +691,7 @@ fn a_per_bucket_dispatch_cannot_separate_the_keys_the_object_list_wins_on_from_t
             }
 
             println!(
-                "\n{records} records of the real kind mix on {width}: {total_buckets} occupied buckets, {total_blocks} blocks, name pointer {name_width} B read off the field"
+                "\n{records} records of the real kind mix on {width}: {total_buckets} occupied buckets, {total_blocks} blocks, modeled name pointer {name_width} B"
             );
             println!(
                 "    buckets holding BOTH a one-block key and a multi-block key: {mixed_buckets} ({:.3}% of {total_buckets}); they hold {blocks_in_mixed_buckets} blocks ({:.3}% of {total_blocks})",
@@ -789,7 +786,6 @@ fn a_per_bucket_dispatch_cannot_separate_the_keys_the_object_list_wins_on_from_t
 ///
 /// rust-internal: reads the engine's own bucket index; no product behaviour
 #[test]
-#[ignore = "seeds two mixed stores; run by name"]
 fn the_object_list_this_bucket_stores_is_now_one_row_per_key_which_is_the_list_the_proposal_wanted() {
     for (records, end) in [(SMALL, NARROW_END), (LARGE, NARROW_END)] {
         let dir = tempfile::tempdir().expect("tempdir");

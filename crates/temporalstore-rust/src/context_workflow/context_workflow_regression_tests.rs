@@ -3978,7 +3978,7 @@ fn omitting_inline_payload_still_means_the_payload_is_held_inline() {
 /// This reports the first and last thirty adds separately and their ratio, which is the shape
 /// that distinguishes them; a single average would hide it.
 ///
-///   cargo test -p temporalstore-rust --lib what_one_add_costs_end_to_end -- --ignored --nocapture
+///   cargo test -p temporalstore-rust --lib what_one_add_costs_end_to_end -- --nocapture
 /// What would a scoring-only projection of the node fetch actually save?
 ///
 /// Since the summary vector moved onto the node, the node fetch is nearly all of what a retrieve
@@ -4756,9 +4756,8 @@ fn what_a_retrieve_allocates() {
 /// Reports bytes on real ingested nodes, not constructed ones, because the summary text is
 /// produced by the extract and its length is the whole question.
 ///
-///   cargo test -p temporalstore-rust --lib what_a_retrieve_decodes_per_candidate -- --ignored --nocapture
+///   cargo test -p temporalstore-rust --lib what_a_retrieve_decodes_per_candidate -- --nocapture
 #[test]
-#[ignore]
 fn what_a_retrieve_decodes_per_candidate() {
     // Scoped to this test: the encoded length is what a fetch actually pays to decode, and the
     // wire codec lives behind a trait.
@@ -4864,7 +4863,6 @@ fn what_a_retrieve_decodes_per_candidate() {
 }
 
 #[test]
-#[ignore]
 fn what_one_add_costs_end_to_end() {
     fn run(adds: usize) -> (f64, f64, f64, (u64, u64, u64, u64)) {
         let dir = tempfile::tempdir().unwrap();

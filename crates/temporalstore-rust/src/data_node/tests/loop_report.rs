@@ -261,9 +261,8 @@ fn state(runtime: &DataNodeRuntime, options: &StorageManagerOptions) -> String {
     )
 }
 
-/// Measurement harness, not a gate: `--ignored --nocapture`, one test thread, `LOOP_KEYS=<n>`.
+/// Measurement harness, not a gate: `--nocapture`, one test thread, `LOOP_KEYS=<n>`.
 #[test]
-#[ignore]
 fn what_a_quiet_loop_round_pays_stage_by_stage() {
     let keys = std::env::var("LOOP_KEYS")
         .ok()
@@ -622,7 +621,6 @@ fn drained_runtime(dir: &std::path::Path, keys: usize) -> DataNodeRuntime {
 /// Profiler driver, not a gate: `LOOP_KEYS=<n>`, run under
 /// `valgrind --tool=callgrind --toggle-collect='*quiet_round_span*'`.
 #[test]
-#[ignore]
 fn a_quiet_round_for_the_profiler() {
     let keys = std::env::var("LOOP_KEYS")
         .ok()
@@ -929,10 +927,9 @@ fn a_round_drains_what_is_due_within_its_time_budget_and_no_further() {
     );
 }
 
-/// Measurement harness, not a gate: `--ignored --nocapture`, one test thread, `LOOP_KEYS=<n>`,
+/// Measurement harness, not a gate: `--nocapture`, one test thread, `LOOP_KEYS=<n>`,
 /// `LOOP_WRITES=<writes per round>`. A shard that takes writes between rounds is dirty at every
 /// round, so this prices what a round pays then, stage by stage and by the call site that walked.
-#[ignore]
 #[test]
 fn what_a_reader_waits_during_each_stage_of_a_dumping_round() {
     // Read-side counterpart to what_a_writer_waits_during_each_stage_of_a_dumping_round: a
@@ -1212,13 +1209,12 @@ fn what_a_dirty_loop_round_walks_by_call_site() {
 }
 
 /// Measurement harness, not a gate: what a writer waits inside each stage window of one round, at
-/// `LOOP_KEYS` keys. `--ignored --nocapture`, one test thread. Two rounds are measured on a fresh
+/// `LOOP_KEYS` keys. `--nocapture`, one test thread. Two rounds are measured on a fresh
 /// shard: a DUMPING round (the byte gate crossed, so the index stage
 /// dumps the whole dirty set) and then a QUIET round on the shipped options. For each, one line per
 /// stage window with the writes that began in it and their p50, p99 and longest wait, so the stall
 /// a stage causes is read from the stage's own window and not from the round's total.
 #[test]
-#[ignore]
 fn what_a_writer_waits_during_each_stage_of_a_dumping_round() {
     eprintln!("H detailed_report={} (production loop and tick use false; LOOP_DETAILED=1 selects true)", harness_detailed());
     let keys = std::env::var("LOOP_KEYS")
@@ -1308,7 +1304,6 @@ fn what_a_writer_waits_during_each_stage_of_a_dumping_round() {
 /// moved and how many WAL records it removed; a memo that ends a round as `reclaimable=true` is the
 /// loop's own statement that all three were zero.
 #[test]
-#[ignore]
 fn how_many_rounds_a_written_shard_takes_to_go_quiet() {
     eprintln!("H detailed_report={} (production loop and tick use false; LOOP_DETAILED=1 selects true)", harness_detailed());
     let keys = std::env::var("LOOP_KEYS")
@@ -2006,10 +2001,9 @@ fn a_stage_that_moved_nothing_is_called_again_on_every_tick() {
 }
 
 /// Per-stage latency of the unattended loop's quiet round: `LOOP_KEYS=<n>`, `LOOP_ROUNDS=<n>`
-/// (default 200), `--ignored --nocapture --test-threads=1`, release. Counts are the claim; the
+/// (default 200), `--nocapture --test-threads=1`, release. Counts are the claim; the
 /// microseconds are how long this box took.
 #[test]
-#[ignore]
 fn a_quiet_round_by_stage_p50_and_p99() {
     let keys = std::env::var("LOOP_KEYS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000usize);
     let rounds = std::env::var("LOOP_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(200usize);
@@ -2052,12 +2046,11 @@ fn a_quiet_round_by_stage_p50_and_p99() {
     }
 }
 
-/// Measurement harness, not a gate: `--ignored --nocapture`, `LOOP_KEYS=<n>` (default 100000).
+/// Measurement harness, not a gate: `--nocapture`, `LOOP_KEYS=<n>` (default 100000).
 /// Which call sites hold the shard table guard, and for how long, during tick-loop cycles of a
 /// shard taking writes. A cycle is the five heavy slots once each; the hold probe is on only while
 /// the cycle runs, so the seed writes and the test's own writes are not in the table.
 #[test]
-#[ignore]
 fn which_sites_hold_the_shard_guard_during_tick_cycles() {
     use crate::data_node::round_budget::ShardRoundState;
     use crate::engine::shard_guard;
@@ -2129,7 +2122,6 @@ fn which_sites_hold_the_shard_guard_during_tick_cycles() {
 /// Lines: `S <kind> run=<n> keys=<k> site=<file:line> <R|W> count p50 p99 max entries_max`, longest
 /// max hold first; p50/p99 are the upper bound of the power-of-two bucket the hold fell in.
 #[test]
-#[ignore]
 fn how_long_each_call_site_holds_the_shard_lock_during_a_round() {
     use crate::engine::shard_guard;
     eprintln!("H detailed_report={} (production loop and tick use false; LOOP_DETAILED=1 selects true)", harness_detailed());
@@ -2495,10 +2487,9 @@ fn a_ready_kept_table_makes_the_tick_tally_check_walk_no_shard() {
 }
 
 /// What an idle tick costs, and what one republish of the slab tally costs, at `TICK_KEYS` keys
-/// (default 300,000). Prints, asserts nothing. `--ignored --nocapture --test-threads=1`; run it
+/// (default 300,000). Prints, asserts nothing. `--nocapture --test-threads=1`; run it
 /// under `strace -c -f` to count the syscalls an idle tick makes.
 #[test]
-#[ignore]
 fn idle_tick_and_tally_publish_cost() {
     use crate::data_node::round_budget::ShardRoundState;
     use crate::engine::shard_guard;
@@ -2634,7 +2625,7 @@ fn every_tick_is_counted_and_timed_as_a_whole() {
 }
 
 /// Measurement harness, not a gate: what a writer waits while the storage tick loop runs beside it
-/// and while it does not, on the same seeded shard shape. `--ignored --nocapture`, one test thread.
+/// and while it does not, on the same seeded shard shape. `--nocapture`, one test thread.
 ///
 /// `LOOP_KEYS` seeds the shard (default 20000), `WL_SECONDS` is each phase's length (default 10) and
 /// `WL_TICK_MS` is the loop's tick (default 30, the shipped value). Three phases, each on a freshly
@@ -2645,7 +2636,6 @@ fn every_tick_is_counted_and_timed_as_a_whole() {
 /// `P <phase> writes p50 p99 p999 max` (microseconds per write, a write is charged to the moment it
 /// began), then the loop's own whole-tick figures for the `on` phase.
 #[test]
-#[ignore]
 fn what_a_writer_waits_with_the_tick_loop_running_and_not() {
     let env = |name: &str, default: usize| {
         std::env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(default)
