@@ -1029,7 +1029,6 @@ fn zset_and_hash_reads_bypass_the_block_walk_used_by_the_index_control() {
 ///
 /// rust-internal: reads the engine's own bucket index and type layout, no product behaviour
 #[test]
-#[ignore = "seeds two stores of 4,000 container members; run by name"]
 fn what_one_block_per_member_costs_a_zset_container_at_both_routing_ranges() {
     use std::mem::size_of;
 

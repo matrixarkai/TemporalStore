@@ -11059,7 +11059,6 @@ mod tests {
     ///
     ///   cargo test -p temporalstore-rust --lib what_the_log_holds_in_memory -- --ignored --nocapture
     #[test]
-    #[ignore]
     fn what_the_log_holds_in_memory() {
         // Some(0) is "never roll"; None takes the default, which rolls.
         set_wal_segment_bytes_for_test(Some(0));
@@ -11138,7 +11137,6 @@ mod tests {
     ///
     ///   cargo test -p temporalstore-rust --lib what_a_byte_of_value_costs -- --ignored --nocapture
     #[test]
-    #[ignore]
     fn what_a_byte_of_value_costs() {
         // Some(0) is "never roll"; None takes the default, which rolls and would split the bytes
         // this measures across pieces it does not stat.
@@ -13285,7 +13283,6 @@ mod tests {
     /// That is a different question from "would boxing a few of them collapse the enum", which is
     /// what this answers.
     #[test]
-    #[ignore]
     fn every_command_variant_payload_size() {
         // Glob so every field type resolves without guessing which need qualifying.
         #[allow(unused_imports)]
@@ -13428,7 +13425,6 @@ mod tests {
     ///
     /// It also reports the computed record size with the command field replaced by the flat item.
     #[test]
-    #[ignore]
     fn what_their_item_shape_would_cost() {
         use std::mem::size_of;
         let wal_item = size_of::<crate::wal_record::WalItem>();
@@ -13727,7 +13723,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
     fn how_often_an_append_asks_for_the_path() {
         let dir = tempfile::tempdir().unwrap();
         let store = LocalWriteAheadLogStore::new(dir.path());
@@ -13768,7 +13763,6 @@ mod tests {
     /// This separates the two by writing the same value under keys of two lengths. What moves
     /// with the key is per-item; what stays is the fixed, shareable remainder.
     #[test]
-    #[ignore]
     fn how_much_of_the_envelope_can_amortise() {
         let value_len = 64usize;
         let measure = |key_len: usize| -> f64 {
@@ -13868,7 +13862,6 @@ mod tests {
     ///
     ///   cargo test -p temporalstore-rust --lib sweep_segment_sizes -- --ignored --nocapture
     #[test]
-    #[ignore]
     fn sweep_segment_sizes() {
         // Preallocation is ON by default and grows a file 256 KiB at a time, so a piece smaller
         // than that still costs a full chunk on disk. That sets the floor for the candidates.
@@ -14049,7 +14042,6 @@ mod tests {
     /// own, which is what `incompressible_seeded` is for.
     /// This measures both, so the amortisation is a number rather than an argument.
     #[test]
-    #[ignore]
     fn what_a_batch_costs_each_way() {
         for items in [1usize, 8, 64] {
             let value_len = 64usize;
@@ -14123,7 +14115,6 @@ mod tests {
     ///
     /// This prices the difference, because it is paid once per record on every recovery.
     #[test]
-    #[ignore]
     fn what_the_scan_time_check_costs() {
         let record = WriteAheadLogRecord {
             shard_id: 1,
@@ -14229,7 +14220,6 @@ mod tests {
     ///
     ///   cargo test -p temporalstore-rust --lib what_each_frame_costs_in_time -- --ignored --nocapture
     #[test]
-    #[ignore]
     fn what_each_frame_costs_in_time() {
         fn run(binary: bool, records: usize) -> (std::time::Duration, u64) {
             let previous = std::env::var("TS_WAL_BINARY_FRAME").ok();
@@ -17534,7 +17524,6 @@ mod tests {
     /// Not an assertion, a measurement -- run by hand with and without TS_WAL_PREALLOCATE:
     ///   cargo test --lib -- --ignored --exact wal::tests::measure_barrier_cost --nocapture
     #[test]
-    #[ignore]
     fn measure_barrier_cost() {
         let dir = tempfile::tempdir().unwrap();
         let store = LocalWriteAheadLogStore::new(dir.path());
@@ -17874,7 +17863,6 @@ mod tests {
     /// Not an assertion, a measurement -- how long one reclaim pass holds the log's lock.
     ///   cargo test --lib -- --ignored --exact wal::tests::measure_reclaim_pass --nocapture
     #[test]
-    #[ignore]
     fn measure_reclaim_pass() {
         set_wal_segment_bytes_for_test(Some(2 * 1024));
         let dir = tempfile::tempdir().unwrap();
@@ -18459,7 +18447,6 @@ mod tests {
     ///
     ///   cargo test -p temporalstore-rust --lib wal::tests::what_the_commit_window_buys_in_fsyncs_per_write -- --exact --ignored --nocapture --test-threads=1
     #[test]
-    #[ignore = "drives concurrent durable barriers and sleeps; run by name"]
     fn what_the_commit_window_buys_in_fsyncs_per_write() {
         use std::time::{Duration, Instant};
         const THREADS: usize = 8;
@@ -18619,7 +18606,6 @@ mod tests {
     /// Compression is deliberately left at the store default for both arms. An earlier probe in
     /// this area reported compression as batching, so the two must not move together here.
     #[test]
-    #[ignore]
     fn what_per_command_records_cost() {
         fn commands(count: usize, value_len: usize) -> Vec<Command> {
             (0..count)

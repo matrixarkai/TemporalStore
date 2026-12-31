@@ -361,7 +361,6 @@ fn feature_only_compaction_moves_a_slice_instead_of_the_whole_shard() {
 }
 
 #[test]
-#[ignore = "large feature compaction and reload measurement"]
 fn feature_compaction_slices_at_scale() {
     feature_slice_case(100_000, true, 1023);
 }
@@ -929,7 +928,6 @@ fn a_crash_after_the_last_relocation_records_folds_them_and_reads_every_key() {
 /// With `TS_COMPACTION_PHASE_TIMING=1` the finish phases print too: `finish_guarded` is the part of
 /// the finish that runs under the shard guard.
 #[test]
-#[ignore = "measurement"]
 fn what_the_finish_holds_with_and_without_the_image() {
     use super::compaction_slices::{FINISH_WITHOUT_IMAGE, PASS_SUMMARY};
     let keys: usize = std::env::var("SLICE_FIXTURE_KEYS").ok()
@@ -1256,7 +1254,6 @@ fn a_pass_reads_the_buckets_it_reaches_and_not_the_shard() {
 /// now, and prints for each the pass time and the longest write wait of a concurrent writer; with the
 /// timing switch it also prints the duration of the setup, every slice and the finish.
 #[test]
-#[ignore]
 fn repro_cursor_pass_at_scale() {
     let keys: usize = std::env::var("SCALE_KEYS").ok().and_then(|v| v.parse().ok()).unwrap_or(100_000);
     for sliced in [false, true] {

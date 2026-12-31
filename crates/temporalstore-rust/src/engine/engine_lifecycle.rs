@@ -186,6 +186,7 @@ fn timestamped_instants_through(
 }
 
 fn apply_timestamped_point(
+    shard_id: ShardId,
     shard: &mut super::state::ShardState,
     kind: &str,
     object_key: &str,
@@ -193,6 +194,28 @@ fn apply_timestamped_point(
     address: Option<crate::block_store::ElementEntry>,
 ) -> Option<Vec<crate::block_store::ElementEntry>> {
     use super::timestamped_series::set_point_for_owned_key as apply;
+    // A point deletion can remove the row that owns the bucket references.
+    // Retire its blocks while the row can still identify them. A range trim
+    // also comes through here, one instant at a time.
+    if address.is_none() {
+        use super::timestamped_series::TimestampedSeries;
+        let rows = match kind {
+            "feature" => shard.features(),
+            "context_index" => shard.context_indexes(),
+            "context_audit" => shard.context_audits(),
+            "context_child" => shard.context_children(),
+            "context_summary" => shard.context_summaries(),
+            "context_compression" => shard.context_compressions(),
+            _ => return None,
+        };
+        if rows.get(object_key).is_some_and(|row| {
+            TimestampedSeries::len(row) == 1 && TimestampedSeries::get(row, at).is_some()
+        }) {
+            super::sync_bucket_index_object_blocks(
+                shard, shard_id, kind, object_key, Vec::new(), true,
+            );
+        }
+    }
     Some(match kind {
         "feature" => apply(shard.features_mut(), object_key, at, address),
         "context_index" => apply(shard.context_indexes_mut(), object_key, at, address),
@@ -1376,6 +1399,8 @@ impl TemporalEngine {
             && self.wal_store.stats_without_rescan(request.shard_id).last_sequence == 0
             && self.index_log_store.stats(request.shard_id).last_sequence == 0;
         let mut state = loaded.unwrap_or_default();
+        // Keep this separate from the applied sequence, which advances during replay.
+        state.loaded_checkpoint_wal_sequence = state.checkpoint_wal_sequence().unwrap_or(0);
         if fresh_source {
             state.source_owner_range = Some((request.start_routing_bucket, request.end_routing_bucket));
         }
@@ -2652,6 +2677,7 @@ impl TemporalEngine {
                             let mut live_addresses = None;
                             for stored_key in instants {
                                 live_addresses = apply_timestamped_point(
+                                    shard_id,
                                     shard,
                                     &item.kind,
                                     &item.object_key,
@@ -2709,7 +2735,7 @@ impl TemporalEngine {
                         }
                     }
                     let Some(live_addresses) =
-                        apply_timestamped_point(shard, &item.kind, &item.object_key, stored_key, point)
+                        apply_timestamped_point(shard_id, shard, &item.kind, &item.object_key, stored_key, point)
                     else {
                         return false;
                     };

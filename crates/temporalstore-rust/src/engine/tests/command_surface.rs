@@ -834,7 +834,6 @@ fn an_absolute_deadline_is_stored_no_earlier_than_it_was_named() {
 /// threshold would be asserting the machine. Run it to get the figure:
 /// `cargo test -p temporalstore-rust --lib -- --ignored expireat_drift --nocapture`.
 #[test]
-#[ignore]
 fn expireat_drift_measured() {
     let engine = TemporalEngine::default();
     engine.load_shard(1);

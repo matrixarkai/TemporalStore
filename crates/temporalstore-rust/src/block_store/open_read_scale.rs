@@ -365,7 +365,6 @@ fn the_second_open_skips_sealed_slabs_and_only_the_byte_count_shows_it() {
 /// ```
 // rust-internal: a two-size cost table read from an internal counter and the kernel
 #[test]
-#[ignore = "takes its third instrument from a process-wide kernel counter; run by name"]
 fn what_a_cold_open_reads_at_two_corpus_sizes() {
     let parallelism = available_parallelism_rchar();
     println!("  available_parallelism costs {parallelism} rchar per call on this box");
@@ -425,7 +424,6 @@ fn what_a_cold_open_reads_at_two_corpus_sizes() {
 /// and the store's own counter not to move by a byte.
 // rust-internal: residual control over an internal counter against the kernel
 #[test]
-#[ignore = "reads a process-wide kernel counter; run by name"]
 fn the_residual_a_cold_open_leaves_is_zero_and_a_planted_read_proves_it_is_a_reading() {
     let parallelism = available_parallelism_rchar();
     let dir = tempfile::tempdir().expect("tempdir");

@@ -11865,7 +11865,6 @@ fn removing_the_refcount_header_without_an_arena_costs_more_than_it_saves() {
 ///
 ///   cargo test --features alloc-probe -p temporalstore-rust --lib how_many_holders_a_key_allocation_has_by_kind -- --ignored --nocapture --test-threads=1
 #[test]
-#[ignore = "seeds a string and a container corpus and dumps both; run by name"]
 fn how_many_holders_a_key_allocation_has_by_kind() {
     use crate::types::{Command, ExecuteRequest};
     use std::collections::BTreeMap as Report;
@@ -12013,7 +12012,6 @@ fn how_many_holders_a_key_allocation_has_by_kind() {
 ///
 ///   cargo test --features alloc-probe -p temporalstore-rust --lib every_resident_key_allocation_has_exactly_the_holders_the_header_is_priced_for -- --ignored --nocapture --test-threads=1
 #[test]
-#[ignore = "seeds a corpus and dumps it through the production lifecycle; run by name"]
 fn every_resident_key_allocation_has_exactly_the_holders_the_header_is_priced_for() {
     use crate::types::{Command, ExecuteRequest};
     use std::collections::HashMap as Counter;

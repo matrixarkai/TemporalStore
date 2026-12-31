@@ -235,7 +235,6 @@ fn measure(
 }
 
 #[test]
-#[ignore = "release measurement with optional TS_BLOCK_CACHE_CACHELIB_LIBRARY"]
 fn block_cache_backend_throughput() {
     let library = std::env::var_os("TS_BLOCK_CACHE_CACHELIB_LIBRARY").map(PathBuf::from);
     measure("off", BlockCache::open, 0, 0, false, || {}, || None);
@@ -266,20 +265,20 @@ fn block_cache_backend_throughput() {
 
 #[test]
 #[cfg(target_os = "linux")]
-#[ignore = "release Navy slab-read measurement with a native batch bridge"]
 fn navy_fill_slab_read_throughput() {
-    let library = std::env::var_os("TS_BLOCK_CACHE_CACHELIB_LIBRARY")
-        .map(PathBuf::from)
-        .expect("TS_BLOCK_CACHE_CACHELIB_LIBRARY points to the native batch bridge");
+    let dir = tempfile::tempdir().unwrap();
+    let native = std::env::var_os("TS_BLOCK_CACHE_CACHELIB_LIBRARY").is_some();
+    let library = super::test_navy_library(dir.path());
     for (name, batch_size, admission) in [
         ("matrixcache Navy synchronous", 0, NavyAdmission::WriteThrough),
         ("matrixcache Navy batch 32", 32, NavyAdmission::WriteThrough),
         ("matrixcache Navy eviction admission", 0, NavyAdmission::Eviction),
         ("matrixcache Navy staged eviction", 0, NavyAdmission::StagedEviction),
     ] {
+        let label = if native { name.to_owned() } else { format!("{name} (ABI fixture)") };
         let store = std::cell::OnceCell::new();
         measure(
-            name,
+            &label,
             |config| BlockCache::open_matrixcache_navy_observed(
                 config, &library, batch_size, admission, |opened| {
                     store.set(Arc::downgrade(opened)).unwrap();
@@ -292,13 +291,15 @@ fn navy_fill_slab_read_throughput() {
             || store.get()?.upgrade()?.device_bytes(),
         );
     }
-    measure(
-        "cachelib Navy",
-        |config| BlockCache::open_cachelib(config, &library),
-        16 << 20,
-        128 << 20,
-        true,
-        || {},
-        || None,
-    );
+    if native {
+        measure(
+            "cachelib Navy",
+            |config| BlockCache::open_cachelib(config, &library),
+            16 << 20,
+            128 << 20,
+            true,
+            || {},
+            || None,
+        );
+    }
 }

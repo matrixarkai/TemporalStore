@@ -71,7 +71,6 @@ fn latency(engine: &TemporalEngine, name: &str, param: &str, ops: Vec<Command>) 
 }
 
 #[test]
-#[ignore = "measurement: run with --release --ignored --nocapture"]
 fn latency_table_by_size() {
     let n = 200usize;
     // STRING by value size
@@ -150,7 +149,6 @@ fn throughput(name: &str, threads: usize, make: impl Fn(&TemporalEngine, usize, 
 }
 
 #[test]
-#[ignore = "measurement: run with --release --ignored --nocapture"]
 fn throughput_table_by_thread_count() {
     for threads in [1usize, 4, 16] {
         let dir = tempfile::tempdir().unwrap();
@@ -245,7 +243,6 @@ fn latency_and_throughput_row(name: &str, params: &str, threads: usize, qps: f64
 ///   cargo test --release --lib latency_and_throughput_table_by_corpus_and_thread_count \
 ///     -- --ignored --nocapture --test-threads=1
 #[test]
-#[ignore = "measurement: run with --release --ignored --nocapture"]
 fn latency_and_throughput_table_by_corpus_and_thread_count() {
     const SECONDS: f64 = 2.0;
     for corpus in [1_000usize, 100_000] {
@@ -299,7 +296,6 @@ fn latency_and_throughput_table_by_corpus_and_thread_count() {
 ///
 ///   cargo test --release --lib raft_write_latency_by_thread_count -- --ignored --nocapture --test-threads=1
 #[test]
-#[ignore = "measurement: run with --release --ignored --nocapture"]
 fn raft_write_latency_by_thread_count() {
     use crate::raft::{RaftCluster, RaftConfig};
     const WRITES: u64 = 4_000;

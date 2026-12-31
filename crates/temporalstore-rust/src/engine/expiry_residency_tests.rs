@@ -324,13 +324,11 @@ fn mixed_hot_and_cold_expiry_keeps_due_work_independent_of_live_population() {
 }
 
 #[test]
-#[ignore = "release-scale maintenance validation"]
 fn mixed_hot_and_cold_expiry_at_a_hundred_thousand_live_objects() {
     mixed_expiry_scale(&[0, 100_000], 64 * 1024);
 }
 
 #[test]
-#[ignore = "large resident-cache expiry measurement"]
 fn mixed_hot_and_cold_expiry_with_a_large_resident_cache() {
     mixed_expiry_scale(&[0, 100_000], 128 * 1024 * 1024);
 }

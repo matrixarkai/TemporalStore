@@ -27,15 +27,47 @@ fn entity_text(summary: &ContextExtractSummaries) -> String {
 }
 
 #[test]
-#[ignore = "requires an installed local Ollama chat model; no stored memories are written"]
 fn live_ollama_summary_keeps_durable_facts_in_entities() {
-    let model = std::env::var("TS_TEST_OLLAMA_CHAT_MODEL")
-        .expect("set TS_TEST_OLLAMA_CHAT_MODEL to an installed model");
+    let (model, base_url) = if let Ok(model) = std::env::var("TS_TEST_OLLAMA_CHAT_MODEL") {
+        (model, std::env::var("TS_TEST_OLLAMA_BASE_URL")
+            .unwrap_or_else(|_| "http://127.0.0.1:11434".into()))
+    } else {
+        // Exercise the real provider and wire format with a local endpoint in CI.
+        use crate::http::{json_response, serve_connections, StreamAction};
+        use serde_json::json;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            serve_connections(listener.incoming().take(3), |_, _| StreamAction::Declined, |request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                assert_eq!(body["model"], "test-chat");
+                assert_eq!(request.path, "/api/chat");
+                let prompt = body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+                let preference = json!({"source_index":1,"l0":"Cedar uses Rust","l1":"The user prefers Rust for Cedar services.",
+                    "entities":[{"kind":"preference","name":"Cedar language","value":"Rust"}]});
+                let reply = if prompt.contains("Friday") {
+                    assert!(prompt.contains("prefer Rust"));
+                    json!({"items":[{"source_index":0,"l0":"Cedar deployment",
+                        "l1":"Cedar deploys Friday using TemporalStore.",
+                        "entities":[{"kind":"decision","name":"Deployment","value":"Friday using TemporalStore"}]},preference]})
+                } else if prompt.contains("Ubuntu") {
+                    json!({"l0":"Repository policy","l1":"Use TemporalStore and Ubuntu with CPU and memory constraints.",
+                        "entities":[{"kind":"constraint","name":"Resources","value":"TemporalStore on Ubuntu; optimize CPU and memory"}]})
+                } else {
+                    assert!(prompt.contains("prefer Rust"));
+                    let mut single = preference;
+                    single.as_object_mut().unwrap().remove("source_index");
+                    single
+                };
+                json_response(200, &json!({"message":{"content":reply.to_string()}}))
+            }).unwrap();
+        });
+        ("test-chat".to_string(), format!("http://{addr}"))
+    };
     let provider = ContextModelProviderConfig {
         provider_name: "live-local-model".into(),
         provider_kind: ContextProviderKind::Ollama,
-        base_url: std::env::var("TS_TEST_OLLAMA_BASE_URL")
-            .unwrap_or_else(|_| "http://127.0.0.1:11434".into()),
+        base_url,
         model,
         timeout_ms: 30_000,
         max_retries: 0,

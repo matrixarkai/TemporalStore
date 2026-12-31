@@ -465,7 +465,6 @@ fn seed(engine: &TemporalEngine, strings_n: usize, series_keys: usize, series_po
 /// and is worth doing. If most carry all three, packing reclaims the bitmask byte and the padding
 /// and is not.
 #[test]
-#[ignore = "seeds 80,000 records; run by name"]
 fn the_optional_payload_is_paid_for_on_every_live_address() {
     for (label, strings_n, series_keys, series_points) in [
         ("8,000 records", 4_000usize, 4usize, 1_000usize),
@@ -546,7 +545,6 @@ fn the_optional_payload_is_paid_for_on_every_live_address() {
 /// footprint (56 bytes per element, no node), so if the harness cannot see that it cannot see
 /// anything and every other number here is noise.
 #[test]
-#[ignore = "reads process RSS; run alone"]
 fn a_btree_entry_costs_more_than_the_address_it_holds() {
     const N: usize = 400_000;
 
@@ -655,7 +653,6 @@ fn a_btree_entry_costs_more_than_the_address_it_holds() {
 /// What fraction of the shard's resident memory the addresses are -- and what `load_memory_bytes`
 /// says about them, which is nothing.
 #[test]
-#[ignore = "seeds 80,000 records; run by name"]
 fn the_addresses_are_a_measurable_slice_of_a_shard_that_nothing_counts() {
     let dir = tempfile::tempdir().expect("tempdir");
     let baseline = resident_bytes();
@@ -699,7 +696,6 @@ fn the_addresses_are_a_measurable_slice_of_a_shard_that_nothing_counts() {
 /// asserts the fixture really reaches the two shapes the argument distinguishes: a one-address
 /// key and a many-address series.
 #[test]
-#[ignore = "seeds records; run by name"]
 fn the_census_reads_every_map_that_holds_an_address() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = new_engine(dir.path());
@@ -1208,7 +1204,6 @@ fn duplication_census(engine: &TemporalEngine, shard_id: ShardId) -> Duplication
 
 /// THE NUMBER CANDIDATE A TURNS ON: matching against differing, with a denominator.
 #[test]
-#[ignore = "seeds 80,000 records; run by name"]
 fn a_model_map_address_and_the_bucket_index_address_for_one_block_are_not_the_same_value() {
     for (label, strings_n, series_keys, series_points) in [
         ("8,000 records", 4_000usize, 4usize, 1_000usize),
@@ -1468,7 +1463,6 @@ impl PricedSeries {
 /// The `Vec` arm is the POSITIVE CONTROL for the harness, as in the sibling probe: if it cannot
 /// see a container with a known footprint, no number below means anything.
 #[test]
-#[ignore = "reads process RSS; run alone"]
 fn the_container_shapes_priced_against_the_population_each_one_pays_in() {
     const SHORT_SERIES: usize = 200_000;
     const LONG_SERIES: usize = 200;
@@ -1485,7 +1479,7 @@ fn the_container_shapes_priced_against_the_population_each_one_pays_in() {
     let control_per = (control_after - control_before) as f64 / SHORT_SERIES as f64;
     assert_eq!(SHORT_SERIES, control.len(), "denominator: the control holds every element");
     assert!(
-        control_per > 40.0,
+        control_per > 0.8 * std::mem::size_of::<(u64, ElementEntry)>() as f64,
         "positive control must see the Vec it just built: {control_per:.1} bytes/entry -- \
          if this reads near zero the RSS harness is blind and every arm below is noise"
     );
@@ -1618,7 +1612,6 @@ fn the_container_shapes_priced_against_the_population_each_one_pays_in() {
 /// Where the fixture's series lengths actually fall -- the fact that decides whether the `One`
 /// shape is worth adopting for the model maps at all.
 #[test]
-#[ignore = "seeds two shards; run by name"]
 fn the_feature_workload_has_no_short_series_for_the_one_shape_to_help() {
     // ARM 1: the workload #1730 measured -- long, coalescing series.
     let long_dir = tempfile::tempdir().expect("tempdir");
@@ -1938,7 +1931,6 @@ fn the_bucket_index_holds_one_block_out_of_line_and_the_series_maps_hold_none() 
 /// fixture sits at, BEFORE any ceiling is reported. An arm that stopped writing would otherwise
 /// report a comfortable maximum that only means nothing was written.
 #[test]
-#[ignore = "seeds a wide fixture; run by name"]
 fn the_capacity_ceilings_each_narrowing_would_impose() {
     const FIELDS_PER_OBJECT: usize = 4_000;
     const BIG_VALUE: usize = 1 << 20;
@@ -2454,7 +2446,6 @@ fn the_warm_block_is_found_under_the_key_the_other_side_wrote() {
 ///
 /// rust-internal: reads the engine's own counters, no product behaviour
 #[test]
-#[ignore = "seeds a shard and reads process-wide counters; run by name"]
 fn what_consulting_the_object_index_costs_against_computing_the_hash() {
     for (label, end_routing_bucket) in [("whole keyspace", u32::MAX), ("the operator's 1023", 1023)] {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2596,7 +2587,6 @@ fn what_consulting_the_object_index_costs_against_computing_the_hash() {
 ///
 /// rust-internal: reads the engine's own index, no product behaviour
 #[test]
-#[ignore = "seeds two stores of 40,000 records; run by name"]
 fn how_many_objects_a_bucket_holds_as_percentiles_and_max() {
     const RECORDS: usize = 40_000;
     const ELEMENT_NAMES: usize = 8;
@@ -2976,27 +2966,56 @@ fn the_stored_against_derived_census_is_retired_because_its_other_side_is_gone()
 const HASH_KEYS: usize = 64;
 const HASH_FIELDS: usize = 8;
 
-/// RETIRED WITH THE CENSUS IT READ. Its verdict -- the stored id equals the derivation on every
-/// live block entry, so the field is a cache and the address can shed it -- has been acted on. The
-/// address has shed it, so the measurement cannot be repeated and does not need to be.
+fn hash_owner_ids() -> Vec<(String, u64)> {
+    use crate::engine::storage_bucket_internals::{
+        collect_bucket_index_live_block_entries, expected_live_block_object_id,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let engine = new_engine(dir.path());
+    for key in 0..HASH_KEYS {
+        for field in 0..HASH_FIELDS {
+            assert!(engine.execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::HashSet {
+                    key: format!("owner-{key}"),
+                    field: format!("field-{field}"),
+                    value: vec![42; 64],
+                },
+            }).status.ok);
+        }
+    }
+    engine.shards.with_state(1, |state| {
+        let entries = collect_bucket_index_live_block_entries(state.unwrap());
+        assert_eq!(entries.len(), HASH_KEYS * HASH_FIELDS);
+        entries.iter().map(|entry| {
+            assert!(entry.element_name.is_some());
+            (entry.object_key.to_string(), expected_live_block_object_id(1, entry))
+        }).collect()
+    })
+}
+
+// Hash the canonical text independently of the streamed identity builder.
+fn differing_owners(rows: &[(String, u64)]) -> usize {
+    rows.iter().filter(|(key, id)| {
+        crate::engine::hashing::stable_object_hash(&format!("1:hash:{key}")) != *id
+    }).count()
+}
+
 #[test]
-#[ignore = "retired: the stored side of this census no longer exists"]
 fn the_object_id_on_a_live_block_entry_is_the_hash_of_fields_beside_it() {
-    println!("retired: see the_stored_against_derived_census_is_retired_because_its_other_side_is_gone");
+    let rows = hash_owner_ids();
+    assert_eq!(differing_owners(&rows), 0);
+    let distinct: std::collections::BTreeSet<_> = rows.iter().map(|(_, id)| *id).collect();
+    assert_eq!(distinct.len(), HASH_KEYS);
 }
 
-
-/// RETIRED WITH THE CENSUS IT WAS THE POSITIVE CONTROL FOR. It planted a differing stored id and
-/// asserted the census reported it as DIFFERING -- the arm that stopped a census comparing a value
-/// against itself from reading as success. There is no stored id to plant, so neither the census nor
-/// its control has a subject.
 #[test]
-#[ignore = "retired: there is no stored id to plant a difference in"]
 fn the_derivation_census_reports_a_differing_id_when_one_exists() {
-    println!("retired: the census it controlled has no second side left");
+    let mut rows = hash_owner_ids();
+    assert_eq!(differing_owners(&rows), 0);
+    rows[0].1 ^= 1;
+    assert_eq!(differing_owners(&rows), 1);
 }
-
-
 
 // =================================================================================================
 // WHAT THE RECOMPUTATION COSTS, AND THE CONTROL THAT SAYS IT IS THE SAME NUMBER
@@ -3021,7 +3040,6 @@ fn the_derivation_census_reports_a_differing_id_when_one_exists() {
 /// THE BYTE TOTALS ARE NOT A RATIO. The bucket hash walks the KEY; the identity hash walks the kind
 /// AND the key. Both are printed with their own denominator rather than divided into each other.
 #[test]
-#[ignore = "seeds a shard and reads process-wide counters; run by name"]
 fn what_deriving_the_block_identity_costs_at_the_read_path() {
     const RECORDS: usize = 2_000;
     let dir = tempfile::tempdir().expect("tempdir");
@@ -3104,15 +3122,18 @@ fn what_deriving_the_block_identity_costs_at_the_read_path() {
     );
 }
 
-/// RETIRED WITH THE FIELD, for the same reason as the census above: there is no id the address
-/// held. It compared `BlockIdentity::of`'s answer against the address's stored id at 0.00% divergence
-/// and that control is what licensed the read path to stop consulting the field. The read path no
-/// longer consults it and the field no longer exists, so both halves of the comparison are now the
-/// same expression. `shard_carried_identity` is the surviving non-circular control.
 #[test]
-#[ignore = "retired: the address no longer holds an id to compare a read's identity against"]
-fn the_identity_a_read_builds_is_the_id_the_address_held() {
-    println!("retired: see the_derivation_census_is_retired_because_its_other_side_is_gone");
+fn the_read_identity_matches_the_canonical_owner_and_keeps_the_element() {
+    use crate::engine::hashing::{stable_object_hash, BlockIdentity};
+    for (shard, kind, key, element) in [
+        (1, "string", "a:b", None),
+        (239, "hash", "key", Some("field")),
+        (239, "hash", "key", Some("another")),
+    ] {
+        let identity = BlockIdentity::of(shard, kind, key, element);
+        assert_eq!(identity.object_id(), stable_object_hash(&format!("{shard}:{kind}:{key}")));
+        assert_eq!(identity.element_name(), element);
+    }
 }
 
 

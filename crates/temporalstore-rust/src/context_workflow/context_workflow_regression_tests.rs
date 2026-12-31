@@ -4758,7 +4758,6 @@ fn what_a_retrieve_allocates() {
 ///
 ///   cargo test -p temporalstore-rust --lib what_a_retrieve_decodes_per_candidate -- --ignored --nocapture
 #[test]
-#[ignore]
 fn what_a_retrieve_decodes_per_candidate() {
     // Scoped to this test: the encoded length is what a fetch actually pays to decode, and the
     // wire codec lives behind a trait.
@@ -4864,7 +4863,6 @@ fn what_a_retrieve_decodes_per_candidate() {
 }
 
 #[test]
-#[ignore]
 fn what_one_add_costs_end_to_end() {
     fn run(adds: usize) -> (f64, f64, f64, (u64, u64, u64, u64)) {
         let dir = tempfile::tempdir().unwrap();

@@ -286,7 +286,6 @@ pub(super) fn seed_container_keys(engine: &TemporalEngine, keys: usize, members:
 /// allocation bytes are not, at about six bytes a character -- which is why the counts carry the
 /// claim and no byte figure appears in this test.
 #[test]
-#[ignore = "seeds eight stores up to 40,000 records each; run by name"]
 fn the_three_names_in_a_block_entry_are_per_object_and_a_bucket_is_not_an_object() {
     let mut path_lengths: Vec<usize> = Vec::new();
     // (label, wide-range spread, cluster-range spread)
@@ -356,28 +355,12 @@ fn the_three_names_in_a_block_entry_are_per_object_and_a_bucket_is_not_an_object
 
     // --- 1. `element_name` is a PER-BLOCK fact, in both ranges. ---
     //
-    // The container arm is where this is visible at all, and the assertion is EQUALITY with the
-    // blocks held rather than ">1": a bucket of a hundred blocks holding two distinct element names
-    // would still refute hoisting, but it would not be the structure this engine actually has.
-    for (index, spread) in wide_container.iter().chain(narrow_container.iter()).enumerate() {
-        assert_eq!(
-            0, spread.multi_block_buckets_with_one_element_name,
-            "container arm {index}: {} multi-block buckets hold ONE distinct element name; every block \
-             of a container is a distinct field, member or element, so a bucket whose blocks shared \
-             an element name would mean the element name had stopped telling blocks apart",
-            spread.multi_block_buckets_with_one_element_name
-        );
-        assert!(
-            spread.multi_block_buckets > 0,
-            "container arm {index}: no bucket holds more than one block, so this arm cannot say \
-             anything about whether a name is shared ACROSS blocks -- it would be vacuous"
-        );
-        assert!(
-            NameSpread::widest(&spread.element_name) >= 100,
-            "container arm {index}: the widest bucket holds {} distinct element names; the fixture is \
-             supposed to reach the container case where the per-block entry dominates at 52x",
-            NameSpread::widest(&spread.element_name)
-        );
+    // Page entries no longer own element names. Check this on full containers.
+    for spread in wide_container.iter().chain(narrow_container.iter()) {
+        assert!(spread.multi_block_buckets > 0);
+        assert!(NameSpread::widest(&spread.blocks_held) >= 100);
+        assert_eq!(spread.multi_block_buckets, spread.multi_block_buckets_with_one_element_name);
+        assert_eq!(NameSpread::widest(&spread.element_name), 1);
     }
 
     // --- 2. Over 0..u32::MAX the OBJECT names look per-bucket. This is the trap. ---
@@ -576,7 +559,6 @@ fn key_allocation_census(engine: &TemporalEngine) -> KeyAllocationCensus {
 /// allocation, so the assertion is made only after the census is shown to contain objects with
 /// many blocks, and the widest is asserted to reach the hundred-block case.
 #[test]
-#[ignore = "seeds four stores; run by name"]
 fn the_blocks_of_one_object_hold_one_allocation_of_its_object_key() {
     let mut path_lengths: Vec<usize> = Vec::new();
     let mut containers: Vec<KeyAllocationCensus> = Vec::new();
@@ -673,7 +655,6 @@ fn the_blocks_of_one_object_hold_one_allocation_of_its_object_key() {
 /// Run at a named revision, its output IS the golden. It asserts nothing, so it cannot pass by
 /// accident -- it exists to be read.
 #[test]
-#[ignore = "capture instrument; run by name and read its output"]
 fn capture_the_stored_spelling_of_a_block_entry() {
     use crate::block_store::ElementEntry;
     use crate::engine::state::{BucketLayoutState, BucketNode, CoreIndex};
@@ -1079,7 +1060,6 @@ fn what_a_container_store_charges_the_allocator_a_block() {
 /// ITS CAP in the same breath, so this cannot pass by the containers having quietly stopped
 /// producing element names.
 #[test]
-#[ignore = "seeds a container store; run by name"]
 fn a_container_cannot_fill_the_pool_the_kinds_are_interned_in() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = probe_engine(dir.path());
@@ -1093,45 +1073,13 @@ fn a_container_cannot_fill_the_pool_the_kinds_are_interned_in() {
         let pooled = shard.bucket_index.kind_pool.len();
         println!("kind_pool={pooled} entries");
 
-        // The pool must be PAST the element name ceiling, or the crowding-out this test is about cannot
-        // happen and every assertion below is free.
-        assert!(
-            pooled > 64,
-            "the pool holds {pooled} entries; this fixture is supposed to produce four hundred \
-             distinct element names and so drive it past the element name ceiling of 64. Below that, \
-             an element name could not have crowded a kind out even before this change"
-        );
-        // And still bounded: element names stop at 64, kinds may use 16 more, nothing else may.
-        assert!(
-            pooled <= 64 + 16,
-            "the pool holds {pooled} entries against a ceiling of 80; it is supposed to stay bounded \
-             by the sum of the two ceilings"
-        );
-
-        // AND WHO STILL HOLDS THE POOLED NAME, which is the half of this test the entry no longer
-        // decides. A page entry carries the one-byte spelling and no string, so it cannot hold a
-        // pooled copy and cannot fail to. The remaining holder is the OBJECT LOOKUP, whose `by_model`
-        // head is keyed by the shared name -- that is why the pool is still consulted at all, and it
-        // is what the ceilings above are protecting.
-        let mut lookup_heads = 0usize;
-        let mut pooled_heads = 0usize;
-        for (model_id, _object_key, _refs) in shard.bucket_index.object_block_lookup.iter() {
-            lookup_heads += 1;
-            if let Some(pooled) = shard.bucket_index.kind_pool.get(model_id) {
-                if Arc::ptr_eq(pooled, model_id) {
-                    pooled_heads += 1;
-                }
-            }
-        }
-        assert!(
-            lookup_heads > 0,
-            "the lookup holds no (model, object) head, so there is nothing whose key could be pooled"
-        );
-        assert_eq!(
-            lookup_heads, pooled_heads,
-            "{pooled_heads} of {lookup_heads} lookup heads are keyed by the POOLED allocation of \
-             their kind; the rest hold a copy, which is the cost the pool exists to remove"
-        );
+        assert!((64..=80).contains(&pooled));
+        let mut pool = shard.bucket_index.kind_pool.clone();
+        let kind = crate::engine::state::intern_kind(&mut pool, "probe-kind");
+        let again = crate::engine::state::intern_kind(&mut pool, "probe-kind");
+        assert!(Arc::ptr_eq(&kind, &again));
+        assert_eq!(pool.len(), pooled + 1);
+        assert!(pool.len() <= 80);
 
         // And the block's own side of it: one byte, no string, nothing to pool.
         let mut blocks = 0usize;

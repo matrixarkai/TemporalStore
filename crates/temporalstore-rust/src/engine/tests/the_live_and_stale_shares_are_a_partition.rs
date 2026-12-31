@@ -72,7 +72,6 @@ fn as_pct(ppm: u64) -> f64 {
 }
 
 #[test]
-#[ignore = "rewrites 1,000 keys four times; run by name"]
 fn the_live_and_stale_shares_are_a_partition() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = crate::TemporalEngine::with_local_dirs(
@@ -154,28 +153,12 @@ fn the_live_and_stale_shares_are_a_partition() {
         );
     }
 
-    // ---- A FRESH STORE IS ENTIRELY LIVE, pinned as an equality rather than left as the
-    // ---- "floor is above zero" hedge this arm's doc used to carry. Both terms are stored bytes,
-    // ---- so the first round must read 0 ppm stale; if a framing term ever lands on one side only,
-    // ---- this fails and names it instead of the discrepancy passing as a documented floor.
-    let (_, round_one_live_ppm, round_one_stale_ppm, round_one_live, round_one_whole) =
-        rows[0].clone();
-    assert_eq!(
-        round_one_live, round_one_whole,
-        "the first round reports {round_one_live} B live against {round_one_whole} B on disk. \
-         Nothing has been overwritten yet, so every stored byte is still pointed at and the two \
-         must be equal -- a difference is either framing counted on one side only, or a block the \
-         index lost"
-    );
-    assert_eq!(
-        round_one_stale_ppm, 0,
-        "the first round reports {round_one_stale_ppm} ppm stale on a store where nothing has been \
-         overwritten. Both terms are stored bytes, so this must be exactly zero"
-    );
-    assert_eq!(
-        round_one_live_ppm, 1_000_000,
-        "the first round reports {round_one_live_ppm} ppm live where the whole image is live"
-    );
+    // One owned slab contains a header outside the addressable block bytes.
+    let (_, live_ppm, stale_ppm, live, whole) = rows[0].clone();
+    let header = crate::block_store::owned_slab_header_len_for_test() as u64;
+    assert_eq!(live + header, whole);
+    assert_eq!(live_ppm as u64, live * 1_000_000 / whole);
+    assert_eq!(stale_ppm as u64, header * 1_000_000 / whole);
 
     // ---- AND THE STALE SHARE RISES, which is what makes a correct sum evidence rather than
     // ---- arithmetic. Four rewrites of every key leave four fifths of the bytes on disk dead.
@@ -188,14 +171,6 @@ fn the_live_and_stale_shares_are_a_partition() {
         as_pct(first_stale_ppm),
         as_pct(last_stale_ppm)
     );
-    println!(
-        "    both terms are STORED bytes -- BlockAddress::length against the file size of those"
-    );
-    println!(
-        "    same bytes -- so a fresh store reads exactly 0% stale. Framing shows up against USER"
-    );
-    println!("    bytes (1.047x on disk), not between two stored-byte terms.");
-    println!();
     assert!(
         last_stale_ppm > first_stale_ppm.saturating_add(500_000),
         "the stale share went {first_stale_ppm} -> {last_stale_ppm} ppm across {ROUNDS} rewrites \

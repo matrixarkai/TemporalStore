@@ -10,16 +10,14 @@
 //! first segment: measured on a 100k-key server, 455 MB of log behind a segment from the run's first
 //! minute, 75 minutes later.
 //!
-//! A dump now moves the log-resident values of exactly the buckets it captures, before capturing
-//! them. Here most keys are written once and a small set is rewritten every round, so the dumps
-//! advance while the untouched values sit in the first segment. After the rounds, that segment must be gone,
-//! the retention floor must be past it, and every key must read back before and after a restart.
+//! The dump establishes coverage. Page collection relocates the live values,
+//! a later dump captures the new addresses, and only then may the log advance.
+//! Drive the scheduler so both stages run, including the page cursor.
 #![allow(clippy::all)]
 use super::*;
 
 const KEYS: usize = 600;
-// A narrow routing range, so each bucket holds ~9 keys: a dump that moves its buckets' values moves
-// many more values per round than the periodic pass's fixed count, which is what this test separates.
+// Keep routing dense enough for a bounded dump to cover multiple keys per bucket.
 const LAST_BUCKET: u32 = 63;
 const CAP: usize = 8;
 const CHURN: usize = 3;
@@ -89,9 +87,6 @@ fn missing(engine: &TemporalEngine, latest: &[usize]) -> Vec<usize> {
 }
 
 #[test]
-#[ignore = "the values leave the log, but a dump retained as the only cover of write-once buckets still \
-            names their old records in its whole-shard image, so the floor stays put; the retention change \
-            that prunes it follows this change and turns this test on"]
 fn a_segment_of_untouched_values_is_unlinked_once_a_dump_covers_it() {
     let _on = crate::engine::value_once_in_test(true);
     crate::wal::set_wal_segment_bytes_for_test(Some(SEGMENT_BYTES));
@@ -109,10 +104,16 @@ fn a_segment_of_untouched_values_is_unlinked_once_a_dump_covers_it() {
             assert!(response.status.ok, "write {item}: {:?}", response.status);
         }
     };
-    // The bucket cap scaled to the fixture: the periodic pass moves this many values a round, the
-    // dump this many buckets.
+    let period = std::time::Duration::from_millis(30);
+    let mut state = crate::data_node::round_budget::ShardRoundState::new(
+        std::time::Instant::now(), period,
+    );
     let options = StorageManagerOptions {
         min_undumped_wal_bytes: 1,
+        min_undumped_wal_records: 1,
+        enable_block_gc: true,
+        enable_block_compaction: true,
+        compaction_space_utility_threshold_basis_points: 10_000,
         max_dump_buckets_per_round: CAP,
         ..StorageManagerOptions::default()
     };
@@ -129,7 +130,10 @@ fn a_segment_of_untouched_values_is_unlinked_once_a_dump_covers_it() {
         for item in 0..CHURN {
             latest[item] = round;
         }
-        runtime.run_storage_manager_once(1, options.clone());
+        let reports = runtime.run_storage_manager_tick(1, &options, &mut state, period);
+        for (_, report) in reports {
+            assert!(report.status.ok, "{:?}", report.status);
+        }
         runtime.inner.engine.flush_shard_index(1);
         println!(
             "round {round}: resident {} floor {:?} dump {:?} segments {}",
@@ -139,8 +143,7 @@ fn a_segment_of_untouched_values_is_unlinked_once_a_dump_covers_it() {
             sealed_segments(dir.path()).len(),
         );
     }
-    // NON-VACUITY: the untouched keys outnumber what the periodic pass's fixed count moves in these
-    // rounds, so only the dump moving its buckets' values can have cleared the first segment.
+    // Most values were never overwritten and exceed the aggregate bucket budget.
     assert!(KEYS - CHURN > ROUNDS * CAP);
     let after = sealed_segments(dir.path());
     assert!(

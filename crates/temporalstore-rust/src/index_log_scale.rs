@@ -786,7 +786,6 @@ fn what_the_undumped_length_probe_enumerates() {
 ///
 /// run under: strace -f -c -o <file> <the test binary> ...
 #[test]
-#[ignore = "syscall-count harness; run one arm at a time under strace -c"]
 fn syscalls_for_one_thousand_appends() {
     let _rolling = roll_at(DEFAULT_INDEX_LOG_SEGMENT_BYTES);
     let dir = tempfile::tempdir().unwrap();
@@ -796,7 +795,6 @@ fn syscalls_for_one_thousand_appends() {
 
 /// SYSCALL HARNESS, large arm. See [`syscalls_for_one_thousand_appends`].
 #[test]
-#[ignore = "syscall-count harness; run one arm at a time under strace -c"]
 fn syscalls_for_ten_thousand_appends() {
     let _rolling = roll_at(DEFAULT_INDEX_LOG_SEGMENT_BYTES);
     let dir = tempfile::tempdir().unwrap();

@@ -400,7 +400,6 @@ fn assert_every_claimed_arm_has_samples(claimed: &[&str], reached: &ArmHistogram
 /// rust-internal: reads the engine's own bucket index and its own classifier, no product
 /// behaviour
 #[test]
-#[ignore = "seeds six stores up to 40,000 records each; run by name"]
 fn the_arm_a_bucket_node_lands_in_is_decided_by_the_routing_range_not_by_the_workload() {
     let mut path_lengths: Vec<usize> = Vec::new();
     let mut routed: BTreeMap<(usize, u32), ArmHistogram> = BTreeMap::new();
@@ -1539,7 +1538,6 @@ fn lines_touched(node_address: usize, address_address: usize) -> usize {
 ///
 /// rust-internal: measures the engine's own bucket map, no product behaviour
 #[test]
-#[ignore = "seeds two stores of 4,000 records; run by name"]
 fn a_tagged_simple_arm_adds_a_line_to_every_block_read_and_the_general_arm_shows_it_does_not() {
     // --- THE INSTRUMENT'S OWN CONTROLS, BEFORE IT IS USED FOR ANYTHING. ---
     //

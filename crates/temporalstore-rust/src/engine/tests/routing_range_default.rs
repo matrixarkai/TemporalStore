@@ -348,7 +348,6 @@ fn store_path_length(dir: &std::path::Path) -> usize {
 ///
 /// rust-internal: reads the engine's own bucket index, no product behaviour
 #[test]
-#[ignore = "seeds ten stores up to 40,000 records each; run by name"]
 fn the_blocks_a_bucket_holds_at_every_candidate_range_as_percentiles_and_max() {
     let mut observed: BTreeMap<(usize, u32), BlocksPerBucket> = BTreeMap::new();
     let mut path_lengths: BTreeSet<usize> = BTreeSet::new();
@@ -474,7 +473,6 @@ fn the_blocks_a_bucket_holds_at_every_candidate_range_as_percentiles_and_max() {
 ///
 /// rust-internal: reads the engine's own bucket index, no product behaviour
 #[test]
-#[ignore = "seeds eight stores up to 40,000 records each; run by name"]
 fn the_fill_a_candidate_range_produces_moves_with_the_corpus_not_only_with_the_range() {
     let mut fills: BTreeMap<(usize, u32), (f64, usize)> = BTreeMap::new();
 
@@ -604,7 +602,6 @@ fn the_fill_a_candidate_range_produces_moves_with_the_corpus_not_only_with_the_r
 ///
 /// rust-internal: reads the engine's own lookup counter, no product behaviour
 #[test]
-#[ignore = "seeds ten stores up to 40,000 records each; run by name"]
 fn the_read_path_entries_examined_a_lookup_grow_with_the_fill_a_candidate_produces() {
     let mut observed: BTreeMap<(usize, u32), (f64, usize, usize)> = BTreeMap::new();
 
@@ -1006,7 +1003,6 @@ fn both_byte_columns_and_the_allocations_a_record_at_every_candidate_range() {
 ///
 /// rust-internal: reads the engine's own dirty index and release pass, no product behaviour
 #[test]
-#[ignore = "seeds ten stores of 40,000 records each; run by name"]
 fn the_dump_drain_and_the_release_unit_coarsen_by_the_blocks_a_bucket_holds() {
     let mut observed: BTreeMap<u32, (usize, usize, usize, usize)> = BTreeMap::new();
 
@@ -1197,7 +1193,6 @@ fn the_dump_drain_and_the_release_unit_coarsen_by_the_blocks_a_bucket_holds() {
 ///
 /// rust-internal: reads the engine's own placement functions, no product behaviour
 #[test]
-#[ignore = "seeds five container stores; run by name"]
 fn narrowing_the_range_changes_nothing_for_a_store_whose_blocks_share_one_object_key() {
     const MEMBERS: usize = 2_000;
     let mut observed: BTreeMap<u32, (usize, usize, usize)> = BTreeMap::new();
@@ -2133,7 +2128,6 @@ fn what_the_narrower_address_is_worth_a_record_at_both_ranges_and_in_both_column
 ///
 /// rust-internal: reads the engine's own counters, no product behaviour
 #[test]
-#[ignore = "reads process-wide counters; run by name"]
 fn a_command_that_names_no_block_derives_no_bucket_and_a_read_derives_two() {
     const RECORDS: usize = 500;
 

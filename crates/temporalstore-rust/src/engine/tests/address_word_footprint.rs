@@ -167,7 +167,6 @@ fn report_histogram(label: &str, samples: &[usize]) {
 /// counting allocator is not installed and the run says so instead of printing zeros as though
 /// they were readings.
 #[test]
-#[ignore = "seeds 4,000 then 40,000 records at two routing ranges; run by name"]
 fn what_a_block_address_costs_per_record_at_two_ranges_and_two_corpus_sizes() {
     let width = size_of::<ElementEntry>();
     println!("\n=== size_of::<ElementEntry>() = {width} bytes ===");
