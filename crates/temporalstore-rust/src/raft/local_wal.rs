@@ -62,6 +62,23 @@ pub struct StagedWalAppend {
     compacting_base: bool,
 }
 
+// Only for the advisory runtime sample, never for a WAL record or snapshot.
+// The cursor owner serializes changes. Avoid discarding and reallocating the
+// same filesystem block for each changed sample. A protobuf may shrink when
+// a field returns to its default, so remove any old suffix before overwriting.
+fn write_segment_sample(path: &std::path::Path, payload: &[u8]) -> io::Result<()> {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(path)?;
+    let len = payload.len() as u64;
+    if file.metadata()?.len() > len {
+        file.set_len(len)?;
+    }
+    file.write_all(payload)
+}
+
 impl LocalRaftWal {
     fn node_cursor_owner(&self, shard_id: ShardId, node_id: RaftNodeId) -> Arc<Mutex<NodeWalOwner>> {
         self.cursors.lock().expect("raft wal cursor registry poisoned")
@@ -1145,12 +1162,12 @@ impl LocalRaftWal {
         if persisted.as_ref() == Some(&state) {
             return Ok(false);
         }
-        // fs::write can truncate before failing. Invalidate even the old value
+        // A partial overwrite can fail. Invalidate even the old value
         // so that the next completion repairs the file if the sample reverts.
         *persisted = None;
-        fs::write(
-            self.node_segment_runtime_state_path(shard_id, node_id),
-            encode_segment_runtime_state(&state),
+        write_segment_sample(
+            &self.node_segment_runtime_state_path(shard_id, node_id),
+            &encode_segment_runtime_state(&state),
         )?;
         *persisted = Some(state);
         Ok(true)
@@ -1875,6 +1892,27 @@ mod node_cursor_tests {
 #[cfg(test)]
 mod segment_runtime_state_tests {
     use super::*;
+
+    #[test]
+    fn changing_runtime_samples_replace_the_full_payload_and_remove_old_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = LocalRaftWal::new(dir.path());
+        let mut report = LocalRaftWal::segment_report_from_segments(&[]);
+        let mut saved = None;
+        let path = wal.node_segment_runtime_state_path(1, 1);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, [0xff; 128]).unwrap();
+        for value in [u64::MAX, 128, 127, 1, 2, 0, 16384, 0] {
+            report.last_fsync_elapsed_ms = value;
+            report.released_segment_count = value / 2;
+            report.slow_fsync_backpressure_observed = value > 127;
+            assert!(wal.persist_segment_runtime_state(1, 1, &report, &mut saved).unwrap());
+            let state = saved.as_ref().unwrap();
+            assert_eq!(fs::read(&path).unwrap(), encode_segment_runtime_state(state));
+            assert_eq!(&wal.read_segment_runtime_state(1, 1), state);
+            assert!(!wal.persist_segment_runtime_state(1, 1, &report, &mut saved).unwrap());
+        }
+    }
 
     #[test]
     fn duplicate_telemetry_skips_only_after_success() {
