@@ -370,3 +370,20 @@ Local reducer rates on the eight new fixture sets use the same alternating, sing
 |---|---:|---:|
 | baseline | 77,862,856.14 | 85,303,542.17 |
 | rust | 117,252,904.27 | 99,616,621.99 |
+
+### Interpreting the read tail
+
+Each phase starts its clock before spawning 2,560 workers. At 15,000 ops/s all initial worker slots fall within 170.67 ms. Startup overlaps service, so subtracting launch time from the phase would overstate throughput. Late dispatch, validation and RPC time all contribute to scheduled latency.
+
+| Trial | Write worker launch ms | Read worker launch ms | Read RPC p99 ms | Read RPC max ms | Scheduled read p99 ms |
+|---|---:|---:|---:|---:|---:|
+| 1 | 326.6 | 298.83 | 1.17 | 42.64 | 20.89 |
+| 2 | 287.88 | 305.83 | 3.85 | 37.49 | 38.89 |
+| 3 | 964.76 | 1,757.43 | 4.82 | 45.93 | 1,010.31 |
+| 4 | 221.66 | 590.27 | 3.99 | 87.59 | 187.14 |
+| 5 | 781.72 | 466.27 | 2.62 | 34.68 | 35.38 |
+| 6 | 439.75 | 238.86 | 1.44 | 69.79 | 23 |
+| 7 | 455.55 | 321.11 | 2.48 | 60.68 | 74.12 |
+| 8 | 724.85 | 609.97 | 2.27 | 47.03 | 107.5 |
+
+In trial 3 the scheduled read p99 was 1,010.31 ms while no read RPC exceeded 45.93 ms. At least 964 ms of the scheduled tail fell outside the RPC. Launching all read workers took 1,757.43 ms. These measurements cannot separate launch delay from later client scheduling delays.
