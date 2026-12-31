@@ -12455,6 +12455,16 @@ pub(super) enum SideTableData {
 }
 
 impl SideTableData {
+    pub(super) fn is_empty(&self) -> bool {
+        match self {
+            Self::Addresses(rows) => rows.is_empty(),
+            Self::Counters(rows) => rows.is_empty(),
+            Self::U64s(rows) => rows.is_empty(),
+            Self::Rings(rows) => rows.is_empty(),
+            Self::Tails(rows) => rows.is_empty(),
+        }
+    }
+
     pub(super) fn retain_captured_keys(&mut self, keys: &BTreeSet<ModelKey>) {
         match self {
             Self::Addresses(rows) => rows.retain(|key, _| keys.contains(key)),

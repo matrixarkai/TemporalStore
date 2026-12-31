@@ -279,19 +279,19 @@ fn budget() -> Vec<Budgeted> {
             align: align_of::<SlabCatalogEntry>(),
             fields: 4 * size_of::<u64>()
                 + size_of::<crate::index_log::SlabCatalogState>()
-                + 4 * opt_u64,
+                + 5 * opt_u64,
             per_item: false,
         },
         Budgeted {
             name: "BlockStoreSlabDescriptor",
             size: size_of::<BlockStoreSlabDescriptor>(),
             align: align_of::<BlockStoreSlabDescriptor>(),
-            // Two slab ids, two byte counts and the readable prefix; the lifecycle state; six
-            // optional u64s (created, updated, first/last block id, verified mtime, first error
+            // Two slab ids, two byte counts and the readable prefix; the lifecycle state; seven
+            // optional u64s (owner, created, updated, first/last block id, verified mtime, first error
             // offset); the corruption flag; and the first error text.
             fields: 5 * size_of::<u64>()
                 + size_of::<crate::block_store::BlockStoreSlabState>()
-                + 6 * opt_u64
+                + 7 * opt_u64
                 + size_of::<bool>()
                 + size_of::<Option<String>>(),
             per_item: false,
@@ -415,9 +415,10 @@ fn every_per_item_structure_states_its_width_and_its_padding() {
     // dominated by the equality below and unreachable for an 8-aligned type besides -- the same
     // reason the note on the three 40s above gives for not keeping one.
     assert_eq!(104, size_of::<IndexItem>(), "IndexItem width moved");
-    assert_eq!(104, size_of::<SlabCatalogEntry>(), "SlabCatalogEntry width moved");
+    // The owner shard is a fifth optional u64, counted once per slab.
+    assert_eq!(120, size_of::<SlabCatalogEntry>(), "SlabCatalogEntry width moved");
     assert_eq!(
-        168,
+        184,
         size_of::<BlockStoreSlabDescriptor>(),
         "BlockStoreSlabDescriptor width moved"
     );
@@ -667,11 +668,11 @@ fn only_the_structures_that_hold_an_address_moved() {
         ("DeletedObjectIndex", size_of::<DeletedObjectIndex>(), 8, 0),
         ("DirtyKeySet", size_of::<DirtyKeySet>(), 24, 0),
         ("WalResidentBlock", size_of::<WalResidentBlock>(), 16, 0),
-        ("SlabCatalogEntry", size_of::<SlabCatalogEntry>(), 104, 0),
+        ("SlabCatalogEntry", size_of::<SlabCatalogEntry>(), 120, 0),
         (
             "BlockStoreSlabDescriptor",
             size_of::<BlockStoreSlabDescriptor>(),
-            168,
+            184,
             0,
         ),
         // THREE CONTROL ROWS ADDED TO REPLACE THE THREE THE ELEMENT NAME COLLAPSE DELETED, AND THE
@@ -1025,7 +1026,7 @@ fn count_items(shard: &crate::engine::state::ShardState) -> ItemCounts {
 /// THE MEASUREMENT. `size_of` x count, at two corpus sizes ten times apart.
 ///
 /// Ranked by the product, which is the only ranking that answers the question this module asks.
-/// `BlockStoreSlabDescriptor` is the reason: it is 168 bytes against `BlockLookupRef`'s 16, and a
+/// `BlockStoreSlabDescriptor` is the reason: it is 184 bytes against `BlockLookupRef`'s 16, and a
 /// store holding a gigabyte of blocks has ONE of it and eighty thousand of the other.
 ///
 /// A per-item figure that is FLAT across the two corpus sizes is what makes the total multiply
@@ -2150,6 +2151,8 @@ fn the_countdown_reaches_both_reports_and_an_empty_expiry_table_clears_it() {
     });
     assert!(response.status.ok, "arming must ack: {:?}", response.status);
 
+    // Bucket TTL is a reporting statistic refreshed at the index flush boundary.
+    engine.flush_shard_index(1);
     {
         engine.shards.with_state(1, |state| {
             let shard = state.expect("shard is loaded");
@@ -2193,6 +2196,18 @@ fn the_countdown_reaches_both_reports_and_an_empty_expiry_table_clears_it() {
         "the physical report published a countdown of {}",
         published[0]
     );
+    let persisted = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::CommonPersist { key: "countdown-a".to_string() },
+    });
+    assert!(persisted.status.ok);
+    engine.flush_shard_index(1);
+    engine.shards.with_state(1, |state| {
+        let report = crate::engine::bucket_store::runtime_report(state.unwrap());
+        assert_eq!(report.ttl_bucket_count, 0);
+        assert!(report.buckets.iter().all(|row| row.ttl_ms.is_none()));
+    });
+    assert!(engine.storage_physical_index_report(1).bucket_nodes.iter().all(|row| row.ttl_ms.is_none()));
 }
 
 // -------------------------------------------------------------------------------------------

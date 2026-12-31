@@ -451,7 +451,14 @@ fn durable_shared_rows_recover_mixed_large_and_wal_resident_frames() {
     });
     assert!(response.status.ok, "{:?}", response.status);
     assert_eq!(response.applied, 2);
-    assert_eq!(engine.block_store.stats().writes, 1);
+    // Shared rows defer both frame sizes until compaction when no quota is configured.
+    assert_eq!(engine.block_store.stats().writes, 0);
+    engine.shards.with_state(1, |state| {
+        for key in ["large", "small"] {
+            let address = state.unwrap().bucket_index.hashes.get(key).unwrap().get("payload").unwrap();
+            assert!(crate::wal_record::is_wal_resident(address.block_slab_id()));
+        }
+    });
     engine.cache.invalidate_shard(1).unwrap();
     drop(engine);
     let check_values = |engine: &TemporalEngine| {
