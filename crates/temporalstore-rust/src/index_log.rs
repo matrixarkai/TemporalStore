@@ -5385,6 +5385,17 @@ impl LocalIndexLogStore {
         summary
     }
 
+    /// Scheduling hint only. The collector still validates the publication and prefix.
+    /// Use the ledger already loaded by periodic pressure measurement without flushing.
+    pub(crate) fn first_sealed_piece_below(&self, shard: ShardId, floor: u64) -> bool {
+        let handle = self.handle(shard);
+        let inner = handle.writer.lock().expect("Index writer poisoned");
+        inner.sealed_ledger_by_shard.get(&shard)
+            .and_then(|ledger| ledger.facts.front())
+            .and_then(|fact| fact.span)
+            .is_some_and(|span| span.end <= floor)
+    }
+
     /// How many files this shard's log is in, the one being written included.
     pub fn piece_count(&self, shard_id: ShardId) -> usize {
         let stream = self.stream(shard_id);

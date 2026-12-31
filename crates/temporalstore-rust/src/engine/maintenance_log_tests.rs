@@ -247,7 +247,8 @@ fn expiry_keeps_independently_live_records_in_memory_and_wal_recovery() {
             });
             if cold {
                 let bucket = engine.routing_bucket_for_key(1, due);
-                assert_ne!(bucket, engine.routing_bucket_for_key(1, live));
+                // Family records share a routing bucket but retain independent deadlines.
+                assert_eq!(bucket, engine.routing_bucket_for_key(1, live));
                 engine.shards.with_state_mut(1, |shard_state| {
                     let released = storage_bucket_internals::release_bucket_blocks_preserving_inline_pages(
                         shard_state.unwrap(), &[bucket]);
@@ -346,6 +347,32 @@ fn expiry_keeps_independently_live_records_in_memory_and_wal_recovery() {
 }
 
 #[test]
+fn maintenance_expiry_charges_one_bucket_for_two_due_family_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine_at(dir.path(), "indexes");
+    engine.load_shard(1);
+    let base = "aaa-budget";
+    let family = control_state_family_key(ControlStateFamily::Counter, base);
+    write(&engine, base, b"base");
+    write(&engine, &family, b"family");
+    assert!(engine.execute(ExecuteRequest { shard_id: 1,
+        command: Command::CommonExpire { key: base.into(), ttl_ms: 1 },
+    }).status.ok);
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    assert_eq!(engine.routing_bucket_for_key(1, base), engine.routing_bucket_for_key(1, &family));
+    let report = engine.sweep_expired_records_for_maintenance(ShardExpirySweepRequest {
+        shard_id: 1, max_hot_buckets_per_round: 1, ..Default::default()
+    }).unwrap();
+    assert_eq!(report.hot_buckets_scanned, 1);
+    assert_eq!(report.expired_records_removed, 2);
+    engine.shards.with_state(1, |state| {
+        let strings = state.unwrap().strings();
+        assert!(!strings.contains_key(base));
+        assert!(!strings.contains_key(family.as_str()));
+    });
+}
+
+#[test]
 fn expiry_budget_counts_each_due_record_without_expanding_its_family() {
     let dir = tempfile::tempdir().unwrap();
     let engine = engine_at(dir.path(), "indexes");
@@ -359,7 +386,7 @@ fn expiry_budget_counts_each_due_record_without_expanding_its_family() {
     }).status.ok);
     std::thread::sleep(std::time::Duration::from_millis(10));
     for (first, retained) in [(true, family.as_str()), (false, "")] {
-        let report = engine.sweep_expired_records_for_maintenance(ShardExpirySweepRequest {
+        let report = engine.sweep_expired_records_with_request(ShardExpirySweepRequest {
             shard_id: 1, max_hot_buckets_per_round: 1, load_cold_buckets: true,
             ..Default::default()
         }).unwrap();
