@@ -103,7 +103,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
     fn what_the_checksum_instruction_is_worth() {
         let bytes: Vec<_> = (0..131072u32).map(|i| (i * 31 + i / 7) as u8).collect();
         let started = std::time::Instant::now();

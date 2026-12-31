@@ -1007,12 +1007,11 @@ fn count_items(shard: &crate::engine::state::ShardState) -> ItemCounts {
         .values()
         .map(|bucket| bucket.block_index.len())
         .sum();
-    counts.object_block_refs = shard.bucket_index.object_block_lookup.len();
+    counts.object_block_refs = shard.bucket_index.every_object_with_refs().count();
     counts.block_lookup_refs = shard
         .bucket_index
-        .object_block_lookup
-        .values()
-        .map(|entry| entry.len())
+        .every_object_with_refs()
+        .map(|(_, _, entry)| entry.len())
         .sum();
     // One `DirtyKeySet` per dirty BUCKET, and the measured distribution is one key per bucket at
     // both corpus sizes -- `every_dirty_bucket_holds_its_one_key_inline` walks the shard and
@@ -1037,7 +1036,6 @@ fn count_items(shard: &crate::engine::state::ShardState) -> ItemCounts {
 /// names every directory with the same number of characters, and a path length that moved between
 /// arms would move allocation counts with it.
 #[test]
-#[ignore = "seeds 8,000 then 80,000 records; run by name"]
 fn what_the_per_item_structures_cost_at_two_corpus_sizes() {
     let mut per_record: Vec<(&'static str, f64, f64)> = Vec::new();
     let mut path_lengths: Vec<usize> = Vec::new();
@@ -2277,7 +2275,6 @@ fn the_clone_instrument_recovers_a_planted_megabyte_exactly() {
 /// arrays, node headers, unfilled slots and whatever each node owns on the heap -- is reported
 /// rather than assumed away, so a change in it is visible.
 #[test]
-#[ignore = "seeds 80,000 then 240,000 records; run by name"]
 fn what_the_bucket_node_costs_at_two_large_corpus_sizes() {
     let mut path_lengths: Vec<usize> = Vec::new();
     let mut per_record: Vec<(usize, f64)> = Vec::new();
@@ -2642,7 +2639,6 @@ fn objside_seed(engine: &TemporalEngine, scale: usize, collections: bool) {
 /// character. Counts are immune to it, and these are counts -- the assertion is here so the arms
 /// stay comparable if a later reader adds an allocator reading to them.
 #[test]
-#[ignore = "seeds four corpora; run by name"]
 fn how_many_objects_a_bucket_holds_at_two_corpus_sizes_and_two_shape_mixes() {
     let mut path_lengths: Vec<usize> = Vec::new();
     // (mix, records, mean, share holding exactly one, share holding two or more, tombstone share)
@@ -2652,7 +2648,14 @@ fn how_many_objects_a_bucket_holds_at_two_corpus_sizes_and_two_shape_mixes() {
         for (size, scale) in [("small corpus", 2_000usize), ("large corpus", 20_000usize)] {
             let dir = tempfile::tempdir().expect("tempdir");
             path_lengths.push(dir.path().as_os_str().len());
-            let engine = budget_engine(dir.path());
+            let engine = TemporalEngine::with_local_dirs(
+                64 * 1024 * 1024, dir.path().join("cache"), dir.path().join("blocks"), dir.path().join("indexes"),
+            );
+            let end_routing_bucket = if collections { (scale * 8 - 1) as u32 } else { u32::MAX };
+            assert!(engine.load_shard_with(crate::control::LoadShardRequest {
+                shard_id: 1, load_version: 0, local_node_id: None, shard_uri: String::new(),
+                start_routing_bucket: 0, end_routing_bucket, readonly: false, table_name: String::new(),
+            }).status.ok);
             objside_seed(&engine, scale, collections);
 
             engine.shards.with_state(1, |state| {
@@ -3226,10 +3229,15 @@ fn what_the_object_side_of_the_bucket_node_costs() {
 /// summed, so a warm-up or a drift that favours whichever ran first cancels instead of being
 /// attributed to a representation.
 #[test]
-#[ignore = "sweeps the whole distribution four times; run by name"]
 fn the_read_path_of_each_object_index_shape_is_priced() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let engine = budget_engine(dir.path());
+    let engine = TemporalEngine::with_local_dirs(
+        64 * 1024 * 1024, dir.path().join("cache"), dir.path().join("blocks"), dir.path().join("indexes"),
+    );
+    engine.load_shard_with(crate::control::LoadShardRequest {
+        shard_id: 1, load_version: 0, local_node_id: None, shard_uri: String::new(),
+        start_routing_bucket: 0, end_routing_bucket: 1023, readonly: false, table_name: String::new(),
+    });
     objside_seed(&engine, 2_000, true);
 
     let live_rows = {

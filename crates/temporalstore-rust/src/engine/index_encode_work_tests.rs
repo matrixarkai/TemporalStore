@@ -203,7 +203,6 @@ fn buffered_index_avoids_the_full_raw_buffer_and_payload_copy_allocations() {
 ///
 /// rust-internal: measures this crate's own index codec, no product behaviour
 #[test]
-#[ignore = "measurement; run alone from a release build"]
 fn what_the_document_image_costs_at_scale() {
     // The largest size is opt-in: a debug build holds the whole seeded store several times over
     // while it encodes, and a hundred thousand keys took the box past 20 GB.

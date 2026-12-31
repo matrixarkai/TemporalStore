@@ -26,7 +26,6 @@ fn set(engine: &TemporalEngine, index: usize, fill: u8) {
 }
 
 #[test]
-#[ignore = "timed; seeds TRIM_PAUSE_KEYS keys (default 300,000)"]
 fn what_a_heap_trim_costs_a_writer() {
     let keys: usize = std::env::var("TRIM_PAUSE_KEYS").ok().and_then(|v| v.parse().ok()).unwrap_or(300_000);
     let dir = tempfile::tempdir().expect("tempdir");

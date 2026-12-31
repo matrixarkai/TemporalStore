@@ -431,7 +431,6 @@ fn live_bytes(engine: &crate::TemporalEngine) -> u64 {
 }
 
 #[test]
-#[ignore = "writes 2,000 keys five times over and runs a reclaim cycle; run by name"]
 fn the_space_figure_moves_at_the_overwrite() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = crate::TemporalEngine::with_local_dirs(

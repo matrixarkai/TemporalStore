@@ -159,7 +159,6 @@ fn derived_block_bytes_per_point(points: u64) -> f64 {
 }
 
 #[test]
-#[ignore = "print-only measurement"]
 fn what_a_feature_point_costs_durably_against_the_captured_oplog() {
     let (captured_many, many_points, many_records) = captured_oplog_bytes_per_point("feature_many_oplog");
     let (captured_one, one_points, one_records) = captured_oplog_bytes_per_point("feature_oplog");

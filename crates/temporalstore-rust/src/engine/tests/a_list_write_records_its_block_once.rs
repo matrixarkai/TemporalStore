@@ -138,7 +138,6 @@ fn newest_list_record_len(engine: &TemporalEngine) -> usize {
 /// The bytes of the log record one list write leaves, for the numbers in the change's description.
 /// Run by name; it prints and asserts nothing.
 #[test]
-#[ignore]
 fn the_log_record_bytes_of_a_list_write() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());

@@ -205,7 +205,6 @@ fn the_owners_record_every_object_that_holds_a_ref() {
 /// The footprint of the owners, per object, on a shard of 20,000 string keys. Run by hand:
 /// `cargo test --release --lib the_owners_footprint -- --ignored --nocapture`.
 #[test]
-#[ignore = "a measurement, not a guard"]
 fn the_owners_footprint_per_object() {
     let dir = tempfile::tempdir().unwrap();
     let engine = engine_on(dir.path(), 40);

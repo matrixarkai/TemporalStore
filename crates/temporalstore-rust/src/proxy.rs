@@ -2509,7 +2509,6 @@ mod tests {
     /// path uses, measured the same way, so a fix aims at the one that dominates instead of
     /// the one that looks expensive.
     #[test]
-    #[ignore]
     fn bench_proxy_admission_primitives() {
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::sync::{Arc, Barrier, RwLock};
@@ -2647,7 +2646,6 @@ mod tests {
     /// Admission cost for a batch, under contention. `cargo test --lib bench_proxy_admission
     /// -- --ignored --nocapture`
     #[test]
-    #[ignore]
     fn bench_proxy_admission_path() {
         let threads: usize = std::env::var("BENCH_THREADS")
             .ok()
@@ -3112,7 +3110,6 @@ mod tests {
     ///
     /// Run with `--ignored --nocapture`.
     #[test]
-    #[ignore]
     fn bench_proxy_cached_route_lookup() {
         let threads: usize = std::env::var("BENCH_THREADS")
             .ok()
@@ -3196,7 +3193,6 @@ mod tests {
     ///
     /// Measured under threads because the mutex is shared; run with `--ignored --nocapture`.
     #[test]
-    #[ignore]
     fn bench_proxy_cached_table_lookup() {
         let threads: usize = std::env::var("BENCH_THREADS")
             .ok()
@@ -3458,7 +3454,6 @@ mod tests {
     /// `client()` is an RwLock read plus a clone of the handle, both atomic read-modify-writes,
     /// and the request path takes it two or three times. Run with `--ignored --nocapture`.
     #[test]
-    #[ignore]
     fn bench_proxy_route_lookup_split() {
         let threads: usize = std::env::var("BENCH_THREADS")
             .ok()
@@ -3511,7 +3506,6 @@ mod tests {
     /// `admit_context` makes the same four decisions as `admit` and is reached by every
     /// `/context/*` request. Run with `--ignored --nocapture`.
     #[test]
-    #[ignore]
     fn bench_proxy_context_admission() {
         let threads: usize = std::env::var("BENCH_THREADS")
             .ok()
@@ -3564,7 +3558,6 @@ mod tests {
     /// its new shard count. That read is per COMMAND, not per request -- a batch pays it once per
     /// command in the batch. Run with `--ignored --nocapture`.
     #[test]
-    #[ignore]
     fn bench_proxy_shard_id_for_key() {
         let threads: usize = std::env::var("BENCH_THREADS")
             .ok()
@@ -4391,7 +4384,6 @@ mod tests {
     ///
     /// Run with `--ignored --nocapture`.
     #[test]
-    #[ignore]
     fn bench_proxy_per_request_bookkeeping() {
         let threads: usize = std::env::var("BENCH_THREADS")
             .ok()

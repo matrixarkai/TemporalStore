@@ -184,6 +184,22 @@ mod lifecycle_accumulator_tests {
     }
 
     #[test]
+    fn recovery_reports_reused_object_id_conflicts() {
+        // Inject the collision at the accumulator boundary, across two reports.
+        // Addresses no longer carry an independently mutable owner ID.
+        for (other, expected) in [("first", vec![]), ("second", vec![42])] {
+            let mut left = ObjectLifecycleAccumulator::default();
+            let mut right = ObjectLifecycleAccumulator::default();
+            left.observe_identity(42, lifecycle_owner_term("string", "first"));
+            right.observe_identity(42, lifecycle_owner_term("string", other));
+            left.merge(right);
+            let report = left.finish(&ShardState::default(), &BTreeSet::new(), |_| 0);
+            assert_eq!(report.live_block_refs, 2);
+            assert_eq!(report.reused_object_ids, expected);
+        }
+    }
+
+    #[test]
     fn compact_owner_terms_preserve_repeated_owners_collisions_and_order() {
         let terms = [(9, 1), (3, 4), (9, 1), (3, 5), (9, 2), (4, 1), (3, 4)];
         let mut old = BTreeMap::<u64, BTreeSet<u64>>::new();

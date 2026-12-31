@@ -322,14 +322,14 @@ fn the_draining_stage_always_runs_the_sliced_pass() {
 /// it with every key still readable. A step that ignored its budget would finish the pass in one
 /// call and report `Done` the first time.
 #[test]
-#[ignore = "seeds strings, and under value-once a string's value stays in the log, so no sealed slab holds a live block to drain and the step is Idle; re-seed with a container the dump moves into blocks"]
 fn a_compaction_step_returns_when_its_budget_is_spent_and_the_pass_resumes() {
     use super::compaction_stage::{CompactionCursor, CompactionStage};
     use super::round_budget::{BoundedStage, StageBudget, StageContext, StageProgress};
 
+    let _physical = crate::engine::value_once_in_test(false);
     let dir = tempfile::tempdir().unwrap();
     let runtime = seeded(dir.path());
-    runtime.engine().block_store().roll_slab().unwrap();
+    runtime.engine().block_store().roll_slab_for_shard(1).unwrap();
     for i in 0..16 {
         assert!(
             runtime
@@ -363,7 +363,7 @@ fn a_compaction_step_returns_when_its_budget_is_spent_and_the_pass_resumes() {
     let mut budget = StageBudget::new(std::time::Duration::from_secs(60), 1);
     let first = stage.step(1, &mut cursor, &mut budget, &context);
     assert_eq!(first.progress, StageProgress::More, "the step ran past its budget");
-    assert_eq!(first.work_done, 2, "a step with room for one slice moved more or less than one");
+    assert_eq!(first.work_done, 1, "the remaining work budget must cap the two-block slice");
     assert!(first.status.ok, "{:?}", first.status);
     assert!(
         runtime.engine().compaction_pass_in_flight(1),
@@ -1045,7 +1045,6 @@ fn a_loop_tick_reads_its_slab_figures_from_memory() {
 /// `--ignored --nocapture`. A counter that moves on every quiet round is a walk the round makes
 /// for nothing.
 #[test]
-#[ignore = "a measurement, not a guard: run with --ignored --nocapture"]
 fn quiet_round_cost_probe() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = settled(dir.path());
@@ -1080,7 +1079,6 @@ fn quiet_round_cost_probe() {
 /// (which stay at zero scans per `quiet_round_cost_probe`) or elsewhere. Fewer rounds, because one
 /// round at this size is not free.
 #[test]
-#[ignore = "a measurement, not a guard: run with --ignored --nocapture"]
 fn quiet_round_cost_probe_100k() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = settled_with(dir.path(), 100_000);
@@ -1149,7 +1147,6 @@ fn quiet_round_cost_probe_100k() {
 /// prints the DELTA in per-stage timing across that one round only -- not a cumulative figure
 /// that could include the uncapped settling rounds.
 #[test]
-#[ignore = "a measurement, not a guard: run with --ignored --nocapture"]
 fn one_capped_dump_round_isolated_at_100k() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = settled_with(dir.path(), 100_000);
@@ -1234,7 +1231,6 @@ fn one_capped_dump_round_isolated_at_100k() {
 }
 
 #[test]
-#[ignore = "a measurement, not a guard: run with --ignored --nocapture"]
 fn one_capped_dump_round_isolated_at_300k() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = settled_with(dir.path(), 300_000);
@@ -1324,7 +1320,6 @@ fn one_capped_dump_round_isolated_at_300k() {
 /// non-zero (500, matching compaction's own COMPACTION_ROUND_OBJECTS) instead of left at its
 /// shipped default of 0 (unbounded). Measures what the cap actually does once a caller opts in.
 #[test]
-#[ignore = "a measurement, not a guard: run with --ignored --nocapture"]
 fn capped_dump_round_with_object_cap_enabled_at_100k() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = settled_with(dir.path(), 100_000);
@@ -1403,7 +1398,6 @@ fn capped_dump_round_with_object_cap_enabled_at_100k() {
 /// non-zero (500, matching compaction's own COMPACTION_ROUND_OBJECTS) instead of left at its
 /// shipped default of 0 (unbounded). Measures what the cap actually does once a caller opts in.
 #[test]
-#[ignore = "a measurement, not a guard: run with --ignored --nocapture"]
 fn capped_dump_round_with_object_cap_enabled_at_300k() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = settled_with(dir.path(), 300_000);
@@ -1486,7 +1480,6 @@ fn capped_dump_round_with_object_cap_enabled_at_300k() {
 /// its shipped default (0, unbounded), once with it set to 500 -- and prints both so the delta is
 /// visible directly, not inferred from two separate test files.
 #[test]
-#[ignore = "a measurement, not a guard: run with --ignored --nocapture"]
 fn object_cap_effect_at_realistic_bucket_density() {
     const END_ROUTING_BUCKET: u32 = 2_000;
 
@@ -1562,7 +1555,6 @@ fn object_cap_effect_at_realistic_bucket_density() {
 /// probe above -- settle, dirty keys, run production-default rounds until index_gc actually
 /// fires, and print that one round's delta only.
 #[test]
-#[ignore = "a measurement, not a guard: run with --ignored --nocapture"]
 fn one_capped_index_gc_round_isolated_at_100k() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = settled_with(dir.path(), 100_000);
@@ -1617,7 +1609,6 @@ fn one_capped_index_gc_round_isolated_at_100k() {
 }
 
 #[test]
-#[ignore = "a measurement, not a guard: run with --ignored --nocapture"]
 fn one_capped_index_gc_round_isolated_at_300k() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = settled_with(dir.path(), 300_000);
@@ -1677,7 +1668,6 @@ fn one_capped_index_gc_round_isolated_at_300k() {
 /// forces the space-utility gate always-due (threshold=0) while leaving the round-size cap at
 /// its own default, and loops production-default rounds until compact_pages actually fires.
 #[test]
-#[ignore = "a measurement, not a guard: run with --ignored --nocapture"]
 fn one_capped_compact_round_isolated_at_100k() {
     let dir = tempfile::tempdir().unwrap();
     let runtime = settled_with(dir.path(), 100_000);

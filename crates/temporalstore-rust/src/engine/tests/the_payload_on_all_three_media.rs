@@ -67,6 +67,7 @@ fn noisy_value(index: usize, len: usize) -> Vec<u8> {
 /// (label, logical, on disk, in memory)
 fn weigh(compressible: bool) -> (&'static str, u64, u64, u64) {
     let dir = tempfile::tempdir().expect("tempdir");
+    let _wal = crate::engine::value_once_in_test(true);
     let engine = crate::TemporalEngine::with_local_dirs(
         64 * 1024 * 1024,
         dir.path().join("cache"),
@@ -115,7 +116,6 @@ fn as_x(numerator: u64, denominator: u64) -> f64 {
 }
 
 #[test]
-#[ignore = "seeds two stores and reads every key back; run by name"]
 fn the_payload_on_all_three_media() {
     let rows = [weigh(false), weigh(true)];
 

@@ -3754,7 +3754,6 @@ fn submit_execute_and_wait_returns_the_real_command_result() {
 /// path through the queue: how much does one more hop cost. Run manually with
 /// `--ignored --nocapture`; not part of the default suite.
 #[test]
-#[ignore]
 fn queue_round_trip_latency_against_direct_execute() {
     let engine = TemporalEngine::default();
     engine.load_shard(1);
@@ -3870,7 +3869,6 @@ fn the_slot_index_metric_counts_resident_buckets_not_the_routing_range() {
 /// Compaction was already measured directly at seconds per round
 /// (`what_a_whole_shard_compaction_costs`); this is the rest of them, which had no number at all.
 #[test]
-#[ignore]
 fn what_each_maintenance_stage_costs() {
     fn build(objects: usize) -> (tempfile::TempDir, DataNodeRuntime) {
         let dir = tempfile::tempdir().unwrap();
@@ -4278,7 +4276,6 @@ fn the_periodic_expire_stage_takes_a_bounded_window_each_round() {
 /// on-demand cycle as a POSITIVE CONTROL so "nothing moved" cannot be mistaken for "the fixture
 /// had nothing to reclaim".
 #[test]
-#[ignore]
 fn what_the_periodic_loop_reclaims() {
     fn first_record_offset(engine: &TemporalEngine, shard_id: crate::types::ShardId) -> u64 {
         engine
@@ -5023,7 +5020,6 @@ fn the_periodic_loop_actually_reclaims_the_index_log() {
 ///
 ///   cargo test -p temporalstore-rust --lib what_the_index_gc_gate_says -- --ignored --nocapture
 #[test]
-#[ignore]
 fn what_the_index_gc_gate_says() {
     for records in [16_000usize, 20_000, 24_000, 32_000] {
         let engine = TemporalEngine::default();
@@ -5091,7 +5087,6 @@ fn what_the_index_gc_gate_says() {
 /// checks the first, which is a file length. So every round below the byte threshold pays a full
 /// scan to learn it was never eligible.
 #[test]
-#[ignore]
 fn what_the_index_gc_gate_costs() {
     for records in [4_000usize, 8_000, 16_000] {
         let engine = TemporalEngine::default();
@@ -5177,7 +5172,6 @@ fn what_the_index_gc_gate_costs() {
 /// is slow" but "the round walks the whole shard N times, and N is a property of how the stages
 /// are wired rather than of how much work the round was asked to do".
 #[test]
-#[ignore]
 fn how_many_times_a_round_walks_every_live_block() {
     for records in [2_000usize, 8_000] {
         let engine = TemporalEngine::default();
@@ -5249,7 +5243,6 @@ materialized {scanned:>8} live-block entries = {:>5.1}x the shard, stages {:?}",
 /// total, the walking is SHARED, and hoisting one materialization helps more than removing any
 /// single stage would.
 #[test]
-#[ignore]
 fn which_stages_walk_every_live_block() {
     fn build(objects: usize) -> (tempfile::TempDir, DataNodeRuntime) {
         let dir = tempfile::tempdir().unwrap();
@@ -5385,8 +5378,8 @@ time(s) and the WAL reclaim plan {wal_builds} time(s); each walks the shard"
 ///   manifests             dump             -- retained manifests; the prune policy should bound
 ///   dirty                 store manager    -- dirty buckets; should fall to 0 with no writer
 #[test]
-#[ignore]
 fn the_footprint_cadence_over_many_rounds() {
+    let _physical = crate::engine::value_once_in_test(false);
     const RECORDS: usize = 8_000;
     const ROUNDS: usize = 12;
 
@@ -5404,6 +5397,7 @@ fn the_footprint_cadence_over_many_rounds() {
     }
     // Overwrite a third, so there is genuine garbage for the collectors to reclaim. Without this
     // every collector correctly does nothing and a flat column proves only that nothing happened.
+    engine.block_store().roll_slab_for_shard(1).unwrap();
     for index in 0..RECORDS / 3 {
         engine.execute(ExecuteRequest {
             shard_id: 1,
@@ -5437,7 +5431,9 @@ climbing below is growth with no writer"
     let mut first = None;
     let mut last = None;
     for round in 0..ROUNDS {
-        let report = runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+        let report = runtime.run_storage_manager_once(1, StorageManagerOptions { compaction_space_utility_threshold_basis_points: 7000, ..Default::default() });
+        assert!(report.status.ok);
+        if round == 0 { assert!(report.compaction_report.is_some(), "{report:?}"); }
 
         let wal = engine.write_ahead_log_store().stats(1);
         let idx_bytes = engine.index_log_store().log_len_bytes(1);
@@ -5516,6 +5512,7 @@ round with no writer is the one to open a thread on."
             },
         });
     }
+    quiet.block_store().roll_slab_for_shard(1).unwrap();
     for index in 0..RECORDS / 3 {
         quiet.execute(ExecuteRequest {
             shard_id: 1,
@@ -5561,10 +5558,9 @@ compaction OFF {} bytes",
 
     // Denominator: if the compaction-on arm did not grow either, this comparison is measuring
     // nothing and the attribution below would be read off two zeros.
-    assert!(
-        with_compaction_growth > 0,
-        "the index log did not grow even with compaction on, so this arm attributes nothing",
-    );
+    // Once relocation finishes, either arm may collect records but neither should append forever.
+    assert_eq!(with_compaction_growth, 0);
+    assert_eq!(without_compaction_growth, 0);
 }
 
 #[test]
@@ -5660,7 +5656,6 @@ fn the_dump_cap_bounds_a_stage_but_not_a_round() {
 /// question is how much duplicated work happens, which is a count. #1496's timings were taken on
 /// a quiet box; these do not need one.
 #[test]
-#[ignore]
 fn what_one_round_rebuilds() {
     for keys in [2_000usize, 8_000] {
         let engine = TemporalEngine::default();
@@ -5725,7 +5720,6 @@ fn what_one_round_rebuilds() {
 ///
 /// Two arms, identical except for the deletes, so the gate is the only difference between them.
 #[test]
-#[ignore]
 fn what_gates_the_periodic_truncation() {
     fn wal_records(engine: &TemporalEngine, shard_id: crate::types::ShardId) -> usize {
         engine
@@ -5839,7 +5833,6 @@ fn what_gates_the_periodic_truncation() {
 /// lock. A test that writes everything first cannot see a reclaim that is always one round behind
 /// its own ingest.
 #[test]
-#[ignore]
 fn do_both_logs_stay_bounded_under_ingestion() {
     let engine = TemporalEngine::default();
     engine.load_shard(1);
@@ -5955,7 +5948,6 @@ fn do_both_logs_stay_bounded_under_ingestion() {
 /// knob. What it does establish is that this knob is not the lever on that shape of load, and a
 /// future round of tuning should re-run the sweep rather than assume the cap was left too low.
 #[test]
-#[ignore]
 fn what_index_gc_cap_keeps_up() {
     const BATCH: usize = 2_000;
     const ROUNDS: usize = 8;
@@ -6045,8 +6037,8 @@ fn what_index_gc_cap_keeps_up() {
 /// not the cap. Here records genuinely become garbage; there, 16,000 distinct keys meant almost
 /// every record was the live version of a key and there was little to reclaim.
 #[test]
-#[ignore]
 fn what_the_stage_order_buys() {
+    let _physical = crate::engine::value_once_in_test(false);
     const BATCH: usize = 2_000;
     const ROUNDS: usize = 8;
     // Smaller than BATCH, so every round rewrites keys earlier rounds wrote and the blocks
@@ -6078,6 +6070,7 @@ fn what_the_stage_order_buys() {
                 },
             });
         }
+        engine.block_store().roll_slab_for_shard(1).unwrap();
         written += BATCH;
         let report = runtime.run_storage_manager_once(1, options.clone());
         if report
@@ -7350,7 +7343,6 @@ fn a_block_gc_round_invalidates_only_what_it_reclaimed() {
 /// This prints the walk width and the wall time of the call as slabs accumulate, so the question
 /// "does it matter here" is answered with numbers rather than from the shape of the code.
 #[test]
-#[ignore]
 fn what_a_block_gc_round_walks() {
     const BATCH: usize = 400;
     const ROUNDS: usize = 12;
@@ -7439,7 +7431,6 @@ fn what_a_block_gc_round_walks() {
 /// actually grows with the corpus. What this measurement is for has changed with it: the question
 /// is no longer why it cannot converge but how many rounds it takes to.
 #[test]
-#[ignore]
 fn how_long_eviction_takes_to_converge() {
     const KEYS: usize = 4_000;
     const ROUNDS: usize = 10;
@@ -7624,7 +7615,6 @@ fn the_round_reports_what_eviction_did() {
 /// The fixture deliberately does NOT run a round between writes: the gate's cost only shows on a
 /// log that has been allowed to grow, which is the state it exists to detect.
 #[test]
-#[ignore]
 fn what_share_of_a_round_is_the_index_gate() {
     eprintln!("  records  index_gc_on_ms  index_gc_off_ms  gate_share");
     for records in [2_000usize, 8_000, 32_000] {
@@ -7691,7 +7681,6 @@ fn what_share_of_a_round_is_the_index_gate() {
 /// the cap and reports BOTH numbers that matter -- what the round costs, and whether the log still
 /// reclaims. A cap that makes rounds cheap by not reclaiming is not a win.
 #[test]
-#[ignore]
 fn can_the_index_dump_be_capped_now() {
     const BATCH: usize = 2_000;
     const ROUNDS: usize = 6;
@@ -8119,7 +8108,6 @@ fn eviction_opens_its_gate_when_the_cache_is_still_there() {
 /// keyspace of live ones, and how many maintenance rounds pass before they are actually removed.
 /// At 30 s a round, a round count IS a latency.
 #[test]
-#[ignore]
 fn how_long_an_expired_key_survives() {
     const DUE_KEYS: usize = 10;
     const MAX_ROUNDS: usize = 60;
@@ -8340,7 +8328,6 @@ fn an_expired_key_is_removed_in_a_bounded_number_of_rounds() {
 /// it grows with the shard, the scan is the cost; if it is flat, the budget already bounds
 /// everything that matters and there is nothing to fix here.
 #[test]
-#[ignore]
 fn what_a_compaction_round_costs() {
     eprintln!("  keys   converge_rounds   idle_round_ms   moved_on_idle_round");
     for keys in [2_000usize, 8_000, 32_000] {
@@ -8417,7 +8404,6 @@ fn what_a_compaction_round_costs() {
 /// will want to know whether the periodic path shares them, and the answer so far is that nobody
 /// has shown it does.
 #[test]
-#[ignore]
 fn does_compaction_retrigger_itself() {
     const KEYS: usize = 2_000;
     const ROUNDS: usize = 12;
@@ -8579,7 +8565,6 @@ fn the_evict_stage_keeps_going_while_batches_still_help() {
 /// firing. If it does, the direct-call waste is production behaviour and #1547's caveat can be
 /// closed the other way.
 #[test]
-#[ignore]
 fn does_the_periodic_loop_reach_compaction() {
     const KEYS: usize = 400;
     const ROUNDS: usize = 10;
@@ -8687,7 +8672,6 @@ fn does_the_periodic_loop_reach_compaction() {
 /// bounds the wrong thing, and it is the same shape as the expiry scan and the compaction scan:
 /// the WORK is bounded and the SCAN is not.
 #[test]
-#[ignore]
 fn what_a_bucket_dump_costs() {
     const KEYS: usize = 20_000;
 
@@ -8746,7 +8730,6 @@ fn what_a_bucket_dump_costs() {
 /// the expiry walk (#1545), the compaction scan (#1547) and the whole-shard dump (#1559): the work
 /// is bounded, the scan is not, and the knob counts the bounded half.
 #[test]
-#[ignore]
 fn what_an_index_gc_round_costs() {
     eprintln!("  index_records   round_ms   removed");
     for writes in [2_000usize, 8_000, 32_000] {
@@ -8835,7 +8818,6 @@ fn what_an_index_gc_round_costs() {
 /// collector actually removed. If removed stays at zero while stale climbs, the floor is not the
 /// whole story; if removed is one a round while compaction adds one, it is a treadmill.
 #[test]
-#[ignore]
 fn what_the_retain_floor_authorises() {
     const KEYS: usize = 400;
     const ROUNDS: usize = 10;
@@ -8943,7 +8925,6 @@ fn what_the_retain_floor_authorises() {
 /// So a manifest written before compaction relocated the blocks still names the OLD slabs. This
 /// separates the three: live-by-block, live-by-manifest, and current.
 #[test]
-#[ignore]
 fn why_a_stale_slab_below_the_floor_survives() {
     const KEYS: usize = 400;
     const ROUNDS: usize = 6;
@@ -9624,7 +9605,6 @@ fn the_relocation_hint_agrees_with_the_plan_it_is_taken_from() {
 /// rolls a fresh slab and moves everything again. This runs each size until the drain is done and
 /// then keeps going with NO WRITER, so the tail is what the assertions read.
 #[test]
-#[ignore]
 fn an_idle_shard_settles_at_both_corpus_sizes() {
     for records in [8_000usize, 80_000usize] {
         settle_one_corpus(records);
@@ -9632,6 +9612,7 @@ fn an_idle_shard_settles_at_both_corpus_sizes() {
 }
 
 fn settle_one_corpus(records: usize) {
+    let _physical = crate::engine::value_once_in_test(false);
     // Enough rounds for the drain (records / COMPACTION_ROUND_BLOCK_REFS, about 40 at 80,000) plus
     // a tail. The loop stops early once the tail is established, so the cap only has to be big
     // enough not to cut the drain short.
@@ -9650,6 +9631,7 @@ fn settle_one_corpus(records: usize) {
         });
         assert!(response.status.ok, "write {index}: {:?}", response.status);
     }
+    engine.block_store().roll_slab_for_shard(1).unwrap();
     for index in 0..records / 3 {
         engine.execute(ExecuteRequest {
             shard_id: 1,
@@ -9669,7 +9651,7 @@ fn settle_one_corpus(records: usize) {
         },
     );
     let engine = runtime.engine();
-    let options = StorageManagerOptions::default();
+    let options = StorageManagerOptions { compaction_space_utility_threshold_basis_points: 7000, ..Default::default() };
 
     eprintln!("  [settle] {records} records written, then NO further writes");
     eprintln!(
@@ -11224,8 +11206,8 @@ fn report_long_run_verdicts(run: &LongFootprintRun) {
 /// The long run uses injected age. The scheduled purge test below also
 /// crosses the end of the grace period on the wall clock.
 #[test]
-#[ignore]
 fn the_footprint_stays_bounded_over_a_long_run() {
+    let _physical = crate::engine::value_once_in_test(false);
     for records in [8_000usize, 80_000usize] {
         let run = drive_long_footprint_run(records, 150, true);
         assert_long_run_denominators(&run);
@@ -11466,7 +11448,6 @@ fn the_footprint_columns_stay_bounded_on_an_idle_shard() {
 }
 
 #[test]
-#[ignore]
 fn aged_quarantine_purges_and_preserves_twenty_thousand_values() {
     let run = drive_long_footprint_run(20_000, 4, true);
     assert_long_run_denominators(&run);
@@ -11736,11 +11717,9 @@ fn a_draining_round_moves_only_the_blocks_on_the_slabs_it_was_asked_to_empty() {
 /// Both arms build their OWN fixture, so the direct arm is never measuring a shard the draining
 /// arm already drained.
 #[test]
-#[ignore]
 fn what_the_two_selection_rules_move_at_both_corpus_sizes() {
     const BATCHES: usize = 8;
     const HOLED_KEYS: usize = 20;
-    const BUDGET: u64 = 2_048;
 
     println!(
         "{:>8} {:>6} {:>6} {:>8} {:>9} {:>7} {:>9} {:>7} {:>7}",
@@ -11767,7 +11746,8 @@ fn what_the_two_selection_rules_move_at_both_corpus_sizes() {
             .iter()
             .map(|summary| summary.block_ref_count)
             .sum::<u64>();
-        let direct_rounds_needed = live_block_refs.div_ceil(BUDGET).max(1);
+        // The public compaction APIs finish every internal slice before returning.
+        let direct_rounds_needed = 1;
         let mut direct_refs = 0_u64;
         let mut direct_rounds = 0_u64;
         loop {
@@ -11793,7 +11773,7 @@ fn what_the_two_selection_rules_move_at_both_corpus_sizes() {
         let (draining_runtime, _) =
             drain_fixture(draining_dir.path(), BATCHES, keys_per_batch, HOLED_KEYS);
         let draining_engine = draining_runtime.engine();
-        let draining_rounds_needed = relocatable.div_ceil(BUDGET).max(1);
+        let draining_rounds_needed = 1;
         let mut draining_refs = 0_u64;
         let mut draining_rounds = 0_u64;
         loop {
@@ -12573,7 +12553,6 @@ fn a_node_that_does_not_lead_a_shard_does_not_rewrite_its_live_set() {
 /// shard, plus the index record each round persists. None of it is visible to a client of a
 /// node that leads nothing.
 #[test]
-#[ignore]
 fn what_a_follower_rewrites_per_round() {
     const BATCH: usize = 2_000;
 

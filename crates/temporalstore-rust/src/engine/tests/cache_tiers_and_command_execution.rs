@@ -2543,7 +2543,6 @@ zero-read count above proves nothing"
 /// whole StorageRecoveryReport -- 50.04 / 219.92 / 978.02 ms at 2k / 8k / 32k live blocks, and
 /// one read of every live block. After: 2.31 / 17.40 / 82.84 ms, and no reads at all.
 #[test]
-#[ignore]
 fn what_the_plan_phase_costs() {
     for records in [2_000usize, 8_000, 32_000] {
         let dir = tempfile::tempdir().unwrap();
@@ -2752,7 +2751,6 @@ fn the_wal_byte_threshold_measures_undumped_bytes_not_the_whole_log() {
 /// and the boundary report all call it), and it `fs::read`s every slab file in full. The figure
 /// that matters is the COLD one: a warm run measures the page cache, not the work.
 #[test]
-#[ignore]
 fn what_the_slab_survey_costs() {
     let dir = tempfile::tempdir().unwrap();
     let engine = TemporalEngine::with_local_dirs(
@@ -2819,7 +2817,6 @@ fn what_the_slab_survey_costs() {
 ///
 ///   cargo test --release -p temporalstore-rust --lib what_a_round_still_reads -- --ignored --nocapture
 #[test]
-#[ignore]
 fn what_a_round_still_reads() {
     for records in [2_000usize, 8_000, 32_000] {
         let dir = tempfile::tempdir().unwrap();

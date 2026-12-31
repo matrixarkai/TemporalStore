@@ -167,7 +167,6 @@ fn write_corpus(engine: &TemporalEngine, keys: &[String], tag: u8) {
 ///
 /// rust-internal: seeds up to 40,000 records per arm and runs up to 12 rounds, no external surface
 #[test]
-#[ignore = "seeds 8,000 and 40,000 records at two ranges and runs up to 12 dump rounds; run by name"]
 fn the_dirty_share_falls_as_a_dump_drains_it_and_the_side_structure_is_priced_along_the_curve() {
     println!(
         "  movable per node: {MOVABLE_BYTES_PER_NODE} B (the two TRANSIENT claims only; \

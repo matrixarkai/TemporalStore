@@ -617,7 +617,6 @@ fn varint_len(mut value: u64) -> usize {
 /// file's header block); the local side is the live encoder called on the same inputs. Nothing is
 /// pinned, because a literal would go stale on any format change; the point is the table.
 #[test]
-#[ignore = "print-only measurement"]
 fn what_each_layer_costs_here_against_the_captured_layout() {
     // 1. A file's fixed head. The captured streams spend a whole block before the first record.
     let page = capture!("hash_page");

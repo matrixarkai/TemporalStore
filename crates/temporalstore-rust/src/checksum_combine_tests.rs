@@ -84,7 +84,6 @@ fn zero_length_and_fixed_table_footprint_are_explicit() {
 }
 
 #[test]
-#[ignore]
 fn composition_cost_on_directory_sized_work() {
     let frames: Vec<_> = (0..512u32)
         .map(|i| (i.wrapping_mul(0x9e37_79b9), 3000 + i as usize % 1024))

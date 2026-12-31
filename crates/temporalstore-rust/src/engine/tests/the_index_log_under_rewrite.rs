@@ -87,7 +87,6 @@ fn as_x(value: u64) -> f64 {
 }
 
 #[test]
-#[ignore = "rewrites 2,000 keys eight times to cross the log threshold; run by name"]
 fn the_index_log_under_rewrite() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = crate::TemporalEngine::with_local_dirs(
