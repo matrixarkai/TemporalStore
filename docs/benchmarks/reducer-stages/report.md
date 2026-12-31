@@ -145,3 +145,69 @@ These 213 synchronous checks were separate from the continuous stream. Each call
 | read total | 32,772 | 16,384 | 32,768 | 65,536 | 1,048,576 |
 | encode response | 32,772 | 1,024 | 2,048 | 8,192 | 524,288 |
 
+
+## Metadata, rebalance and route timing
+
+Three additional fault runs used the same scenarios during a concurrent build. The driver measured elapsed time around HTTP requests and around each polling loop. Polls include retries and sleeps. A short poll can mean a condition was already true. These waits are sequential observations from the start of each check, not durations from a common fault timestamp.
+
+| Poll | Live median ms | Joint median ms | Both median ms | Worst ms |
+|---|---:|---:|---:|---:|
+| metadata leader before starting data nodes | 213.05 | 203.16 | 202.94 | 213.05 |
+| initial voter configuration | 807.02 | 808.68 | 808.36 | 808.68 |
+| write before rebalance | 15.61 | 16.82 | 18.83 | 18.83 |
+| metadata mutation /servers/register | 14.77 | 13.53 | 14.46 | 19.81 |
+| metadata mutation /register_shard | 11.88 | 12.49 | 13.63 | 17.59 |
+| metadata mutation /namespaces | 12.02 | 10.33 | 13.83 | 13.83 |
+| metadata mutation /tables | 12 | 11.59 | 12.79 | 12.79 |
+| metaserver replaces data voters | 825.97 | 410.25 | 609.99 | 825.97 |
+| metaserver unloads the retired source | 605.27 | 3,030.32 | 3,029.32 | 3,030.32 |
+| acknowledged value survives metaserver rebalance | 1.39 | 0.52 | 0.92 | 1.39 |
+| proxy started | 200.73 | 201.06 | 201.02 | 201.35 |
+| leader before kill | 2.37 | 1.47 | 1.38 | 2.37 |
+| replacement metadata leader | 930.65 | — | 984.26 | 984.26 |
+| new majority | 622.66 | 519.5 | 529.58 | 622.66 |
+| proxy continuity | 0.78 | 55.91 | 0.9 | 55.91 |
+| rejoin | 406.77 | 404.68 | 404.17 | 406.77 |
+| restarted replica catchup | 0.58 | 0.73 | 0.59 | 209.25 |
+| joint configuration before metaserver interruption | — | 3,462.35 | 3,273.57 | 3,462.35 |
+| metaserver leader before failure | — | 0.4 | 1.54 | 1.54 |
+| successor metaserver leader | — | 1,012.49 | 1,011.43 | 1,012.49 |
+| restarted metaserver sees the replacement route | — | 202.44 | 203.77 | 203.77 |
+
+| HTTP destination | Path | Outcome | Calls | Median µs | p95 µs | Worst µs |
+|---|---|---|---:|---:|---:|---:|
+| metadata | /meta/raft/leader | exception | 9 | 316.7 | 8,559.06 | 8,559.06 |
+| metadata | /meta/raft/leader | refused | 2 | 681.89 | 837.7 | 837.7 |
+| metadata | /meta/raft/leader | returned | 179 | 681.78 | 1,451.8 | 10,665.2 |
+| metadata | /namespaces | returned | 3 | 11,326.51 | 13,059.36 | 13,059.36 |
+| metadata | /register_shard | returned | 42 | 11,824.99 | 14,131.35 | 16,772.44 |
+| metadata | /servers/register | returned | 12 | 13,411.87 | 18,735.1 | 18,735.1 |
+| metadata | /shards/14 | exception | 2 | 294.99 | 436.14 | 436.14 |
+| metadata | /shards/14 | returned | 8 | 505.14 | 2,841.9 | 2,841.9 |
+| metadata | /tables | returned | 3 | 11,349.54 | 11,934.14 | 11,934.14 |
+| proxy | /batch_execute | returned | 105 | 2,008.5 | 17,380.28 | 19,996.49 |
+| proxy | /execute | refused | 335 | 1,777.84 | 2,850.95 | 4,229.66 |
+| proxy | /execute | returned | 525 | 2,538.88 | 15,009.48 | 18,814.98 |
+| voter | /get_info/14 | refused | 3 | 1,030.35 | 1,319.4 | 1,319.4 |
+| voter | /get_info/14 | returned | 33 | 1,279.75 | 2,334.72 | 2,747.96 |
+| voter | /raft/propose | returned | 3 | 14,948.6 | 17,015.94 | 17,015.94 |
+| voter | /raft/read | refused | 3 | 2,141.81 | 5,085.39 | 5,085.39 |
+| voter | /raft/read | returned | 111 | 600.61 | 1,416.72 | 5,479.98 |
+| voter | /raft/rebalance/change_voters | exception | 3 | 446.65 | 950.94 | 950.94 |
+| voter | /raft/rebalance/change_voters | returned | 3 | 476.74 | 490.33 | 490.33 |
+| voter | /raft/rebalance/membership | exception | 18 | 412.45 | 681.98 | 681.98 |
+| voter | /raft/rebalance/membership | returned | 300 | 657.77 | 1,576.46 | 11,210.57 |
+| voter | /raft/shards/1013/append_entries | exception | 3 | 590.76 | 757.21 | 757.21 |
+| voter | /raft/shards/1013/install_snapshot | exception | 3 | 272.69 | 411.89 | 411.89 |
+| voter | /raft/shards/1013/install_snapshot_chunk | exception | 3 | 449.09 | 553.47 | 553.47 |
+| voter | /raft/shards/1013/rebalance/membership | exception | 3 | 463.55 | 508.42 | 508.42 |
+| voter | /raft/shards/1013/request_vote | exception | 3 | 438.57 | 1,185.59 | 1,185.59 |
+| voter | /raft/shards/1013/status | exception | 3 | 568.15 | 603.67 | 603.67 |
+| voter | /raft/shards/14/append_entries | exception | 3 | 493 | 598.29 | 598.29 |
+| voter | /raft/shards/14/install_snapshot | exception | 3 | 397.26 | 582.68 | 582.68 |
+| voter | /raft/shards/14/install_snapshot_chunk | exception | 3 | 426.53 | 511.71 | 511.71 |
+| voter | /raft/shards/14/rebalance/membership | returned | 3 | 665.23 | 706.45 | 706.45 |
+| voter | /raft/shards/14/request_vote | exception | 3 | 481.72 | 1,468.15 | 1,468.15 |
+| voter | /raft/shards/14/status | returned | 3 | 641.1 | 1,103.96 | 1,103.96 |
+
+Returned means the driver decoded a response without an explicit negative status. Refused means the service returned a negative status. Exceptions include startup and failure probes. Request times include serialization, connection and response parsing. Proxy calls mix the continuous stream, foreground operations and recovery probes. Raw rows end with elapsed nanoseconds. Poll rows also include the retry interval in seconds.
