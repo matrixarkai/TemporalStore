@@ -1,4 +1,1360 @@
 {
+  "capacity": {
+    "build": {
+      "window_raft_scale": "2fb69b412467ab59f956fba4fa61b65a79d09384b417ff31c21c04dfed067530",
+      "raft_node": "25a7143c7e960afb7b2daa4acb8537babcc510ade219e827063ddc7586c3ce50"
+    },
+    "summary": {
+      "trials": 8,
+      "cumulative": 43025984,
+      "frames": 1377918,
+      "added": 2621440,
+      "write": {
+        "rate": 12149.34559341515,
+        "rpc_p99_us": 395392,
+        "scheduled_p99_us": 2580620.5,
+        "max_gap_us": 507850,
+        "hits": 0,
+        "over12k": 4,
+        "failed_progress": 0
+      },
+      "read": {
+        "rate": 14888.623842789799,
+        "rpc_p99_us": 2554,
+        "scheduled_p99_us": 56506,
+        "max_gap_us": 46843,
+        "hits": 0,
+        "over12k": 8,
+        "failed_progress": 0
+      }
+    },
+    "trials": [
+      {
+        "i": 0,
+        "fixture": "1fe99e4c5d6097c21d64a87d74faa9f049aa6b8f5a21f9b9021b61a82c6e95c7",
+        "ledger": "f06aabebeb6dec485ab5ebc4a3a44eb85c9cfb29629b2c3fc1e29137492ec212",
+        "audit": {
+          "segment": 0,
+          "frames": 172292,
+          "replicas": 60,
+          "logical_writes": 163840
+        },
+        "write": {
+          "elapsed_ms": 11837,
+          "latency": {
+            "samples": 163840,
+            "p50_us": 410849,
+            "p95_us": 913166,
+            "p99_us": 1152191,
+            "p999_us": 1432656,
+            "max_us": 1936927
+          },
+          "rpc_latency": {
+            "samples": 163840,
+            "p50_us": 162188,
+            "p95_us": 259073,
+            "p99_us": 311504,
+            "p999_us": 379730,
+            "max_us": 489290
+          },
+          "max_gap_us_by_shard": [
+            184728,
+            167855,
+            163312,
+            140406,
+            141205,
+            155308,
+            131862,
+            140617,
+            154601,
+            145678,
+            142639,
+            164662,
+            162690,
+            206241,
+            210590,
+            124946,
+            132482,
+            154572,
+            162434,
+            168976
+          ],
+          "successful_ops": 163840,
+          "failed_ops": 0
+        },
+        "read": {
+          "elapsed_ms": 10924,
+          "latency": {
+            "samples": 163840,
+            "p50_us": 232,
+            "p95_us": 461,
+            "p99_us": 20886,
+            "p999_us": 125682,
+            "max_us": 151463
+          },
+          "rpc_latency": {
+            "samples": 163840,
+            "p50_us": 136,
+            "p95_us": 292,
+            "p99_us": 1172,
+            "p999_us": 11027,
+            "max_us": 42643
+          },
+          "max_gap_us_by_shard": [
+            9574,
+            13993,
+            11478,
+            14189,
+            10134,
+            10434,
+            12570,
+            10769,
+            10651,
+            8299,
+            13286,
+            10790,
+            14292,
+            11050,
+            9727,
+            9878,
+            10795,
+            10615,
+            12333,
+            16857
+          ],
+          "successful_ops": 163840,
+          "failed_ops": 0
+        },
+        "gates": {
+          "write_phase": {
+            "qps": 13841.344935372139,
+            "p99_us": 1152191,
+            "max_gap_us": 210590,
+            "meets_rate": false,
+            "progress_ok": true
+          },
+          "read_phase": {
+            "qps": 14998.169168802637,
+            "p99_us": 20886,
+            "max_gap_us": 16857,
+            "meets_rate": false,
+            "progress_ok": true
+          }
+        },
+        "compiler_still_active": true
+      },
+      {
+        "i": 1,
+        "fixture": "7df607ddb017cb30ac3cb9bb4bf2011234f70274a7a11cb57be38aa7465b3153",
+        "ledger": "42f2dbfc684823b8a654154799798a5325cebb1370885b2ba2064d4536e707e0",
+        "audit": {
+          "segment": 0,
+          "frames": 171669,
+          "replicas": 60,
+          "logical_writes": 163840
+        },
+        "write": {
+          "elapsed_ms": 14961,
+          "latency": {
+            "samples": 163840,
+            "p50_us": 2286995,
+            "p95_us": 3730775,
+            "p99_us": 4096026,
+            "p999_us": 4371055,
+            "max_us": 4702868
+          },
+          "rpc_latency": {
+            "samples": 163840,
+            "p50_us": 212205,
+            "p95_us": 334517,
+            "p99_us": 404899,
+            "p999_us": 510939,
+            "max_us": 562195
+          },
+          "max_gap_us_by_shard": [
+            291290,
+            246198,
+            248602,
+            239953,
+            234183,
+            276004,
+            369817,
+            218767,
+            259801,
+            241876,
+            387661,
+            264900,
+            308400,
+            339868,
+            230678,
+            253756,
+            207436,
+            212938,
+            284349,
+            213232
+          ],
+          "successful_ops": 163840,
+          "failed_ops": 0
+        },
+        "read": {
+          "elapsed_ms": 11069,
+          "latency": {
+            "samples": 163840,
+            "p50_us": 321,
+            "p95_us": 3718,
+            "p99_us": 38890,
+            "p999_us": 125876,
+            "max_us": 140273
+          },
+          "rpc_latency": {
+            "samples": 163840,
+            "p50_us": 188,
+            "p95_us": 1030,
+            "p99_us": 3853,
+            "p999_us": 14842,
+            "max_us": 37485
+          },
+          "max_gap_us_by_shard": [
+            9827,
+            9100,
+            14730,
+            16106,
+            9016,
+            8395,
+            7780,
+            8952,
+            9353,
+            14801,
+            13392,
+            9434,
+            9713,
+            10703,
+            10540,
+            11109,
+            21653,
+            8432,
+            11088,
+            8114
+          ],
+          "successful_ops": 163840,
+          "failed_ops": 0
+        },
+        "gates": {
+          "write_phase": {
+            "qps": 10951.139629703897,
+            "p99_us": 4096026,
+            "max_gap_us": 387661,
+            "meets_rate": false,
+            "progress_ok": true
+          },
+          "read_phase": {
+            "qps": 14801.698437076519,
+            "p99_us": 38890,
+            "max_gap_us": 21653,
+            "meets_rate": false,
+            "progress_ok": true
+          }
+        },
+        "compiler_still_active": true
+      },
+      {
+        "i": 2,
+        "fixture": "aca2034caee763f3be0e248a78c096e7712661d5e7be1f841940be9d65b73961",
+        "ledger": "53ad0907629df80d23f1f84c3266797bb93097afd8a66dd353b3e252e7a7390c",
+        "audit": {
+          "segment": 0,
+          "frames": 172356,
+          "replicas": 60,
+          "logical_writes": 163840
+        },
+        "write": {
+          "elapsed_ms": 16164,
+          "latency": {
+            "samples": 163840,
+            "p50_us": 1353355,
+            "p95_us": 3586117,
+            "p99_us": 4505608,
+            "p999_us": 5147934,
+            "max_us": 5544964
+          },
+          "rpc_latency": {
+            "samples": 163840,
+            "p50_us": 201376,
+            "p95_us": 370743,
+            "p99_us": 475401,
+            "p999_us": 608797,
+            "max_us": 801397
+          },
+          "max_gap_us_by_shard": [
+            251414,
+            213053,
+            252767,
+            217856,
+            263204,
+            198732,
+            244128,
+            283428,
+            325516,
+            192596,
+            202063,
+            243134,
+            319148,
+            233328,
+            320868,
+            194933,
+            232652,
+            201756,
+            210109,
+            241534
+          ],
+          "successful_ops": 163840,
+          "failed_ops": 0
+        },
+        "read": {
+          "elapsed_ms": 11060,
+          "latency": {
+            "samples": 163840,
+            "p50_us": 313,
+            "p95_us": 96920,
+            "p99_us": 1010308,
+            "p999_us": 1490467,
+            "max_us": 1589301
+          },
+          "rpc_latency": {
+            "samples": 163840,
+            "p50_us": 176,
+            "p95_us": 1089,
+            "p99_us": 4817,
+            "p999_us": 14407,
+            "max_us": 45927
+          },
+          "max_gap_us_by_shard": [
+            25447,
+            32671,
+            27532,
+            31938,
+            30082,
+            27556,
+            27146,
+            29121,
+            29269,
+            30438,
+            27030,
+            31913,
+            35546,
+            30093,
+            24974,
+            35149,
+            24781,
+            29262,
+            34855,
+            29633
+          ],
+          "successful_ops": 163840,
+          "failed_ops": 0
+        },
+        "gates": {
+          "write_phase": {
+            "qps": 10136.104924523632,
+            "p99_us": 4505608,
+            "max_gap_us": 325516,
+            "meets_rate": false,
+            "progress_ok": true
+          },
+          "read_phase": {
+            "qps": 14813.743218806509,
+            "p99_us": 1010308,
+            "max_gap_us": 35546,
+            "meets_rate": false,
+            "progress_ok": true
+          }
+        },
+        "compiler_still_active": true
+      },
+      {
+        "i": 3,
+        "fixture": "e29a9e8dd811473e14c33c68f02e02d2e94e50ff705d698d87d399d007637e95",
+        "ledger": "6a7ee2b4326d438fd3fae4a81fa32ad29dfdea997509e0644c36f8e193a1cd4b",
+        "audit": {
+          "segment": 0,
+          "frames": 171858,
+          "replicas": 60,
+          "logical_writes": 163840
+        },
+        "write": {
+          "elapsed_ms": 13711,
+          "latency": {
+            "samples": 163840,
+            "p50_us": 881082,
+            "p95_us": 1908098,
+            "p99_us": 2671369,
+            "p999_us": 3056593,
+            "max_us": 3458128
+          },
+          "rpc_latency": {
+            "samples": 163840,
+            "p50_us": 184318,
+            "p95_us": 327680,
+            "p99_us": 499248,
+            "p999_us": 690491,
+            "max_us": 923337
+          },
+          "max_gap_us_by_shard": [
+            221267,
+            317904,
+            222939,
+            354264,
+            259782,
+            253012,
+            226365,
+            228907,
+            318751,
+            213103,
+            218023,
+            320867,
+            218191,
+            255505,
+            365702,
+            300255,
+            308978,
+            239899,
+            507850,
+            213740
+          ],
+          "successful_ops": 163840,
+          "failed_ops": 0
+        },
+        "read": {
+          "elapsed_ms": 11020,
+          "latency": {
+            "samples": 163840,
+            "p50_us": 303,
+            "p95_us": 4031,
+            "p99_us": 187139,
+            "p999_us": 349110,
+            "max_us": 438624
+          },
+          "rpc_latency": {
+            "samples": 163840,
+            "p50_us": 180,
+            "p95_us": 930,
+            "p99_us": 3985,
+            "p999_us": 22196,
+            "max_us": 87589
+          },
+          "max_gap_us_by_shard": [
+            9916,
+            14040,
+            10111,
+            10807,
+            9622,
+            10344,
+            22706,
+            20794,
+            11569,
+            15999,
+            9481,
+            12705,
+            12583,
+            46843,
+            11167,
+            12821,
+            15479,
+            34943,
+            11911,
+            13910
+          ],
+          "successful_ops": 163840,
+          "failed_ops": 0
+        },
+        "gates": {
+          "write_phase": {
+            "qps": 11949.52957479396,
+            "p99_us": 2671369,
+            "max_gap_us": 507850,
+            "meets_rate": false,
+            "progress_ok": true
+          },
+          "read_phase": {
+            "qps": 14867.513611615246,
+            "p99_us": 187139,
+            "max_gap_us": 46843,
+            "meets_rate": false,
+            "progress_ok": true
+          }
+        },
+        "compiler_still_active": true
+      },
+      {
+        "i": 4,
+        "fixture": "f7bae0ec514d24f6fbf0f0dd2ca8a6054de2c64e8fb06b0932d9891813008a9e",
+        "ledger": "95a293afb3226f6d490125a4b480c5acf1013df8820b96eb09689d49ecb61fba",
+        "audit": {
+          "segment": 0,
+          "frames": 172453,
+          "replicas": 60,
+          "logical_writes": 163840
+        },
+        "write": {
+          "elapsed_ms": 12446,
+          "latency": {
+            "samples": 163840,
+            "p50_us": 535253,
+            "p95_us": 1252713,
+            "p99_us": 1564394,
+            "p999_us": 2010736,
+            "max_us": 2439886
+          },
+          "rpc_latency": {
+            "samples": 163840,
+            "p50_us": 165482,
+            "p95_us": 266722,
+            "p99_us": 322226,
+            "p999_us": 391732,
+            "max_us": 496349
+          },
+          "max_gap_us_by_shard": [
+            157791,
+            198036,
+            119443,
+            157768,
+            151424,
+            163560,
+            159291,
+            137258,
+            147765,
+            180301,
+            190719,
+            124977,
+            147006,
+            162404,
+            163199,
+            139476,
+            174355,
+            199735,
+            193312,
+            279034
+          ],
+          "successful_ops": 163840,
+          "failed_ops": 0
+        },
+        "read": {
+          "elapsed_ms": 11034,
+          "latency": {
+            "samples": 163840,
+            "p50_us": 285,
+            "p95_us": 1997,
+            "p99_us": 35384,
+            "p999_us": 248222,
+            "max_us": 299135
+          },
+          "rpc_latency": {
+            "samples": 163840,
+            "p50_us": 172,
+            "p95_us": 641,
+            "p99_us": 2624,
+            "p999_us": 11704,
+            "max_us": 34679
+          },
+          "max_gap_us_by_shard": [
+            17047,
+            12363,
+            14429,
+            13178,
+            12676,
+            19747,
+            15148,
+            12090,
+            13671,
+            14298,
+            12341,
+            13579,
+            11044,
+            12796,
+            13873,
+            13749,
+            22873,
+            20279,
+            19143,
+            19486
+          ],
+          "successful_ops": 163840,
+          "failed_ops": 0
+        },
+        "gates": {
+          "write_phase": {
+            "qps": 13164.068777117147,
+            "p99_us": 1564394,
+            "max_gap_us": 279034,
+            "meets_rate": false,
+            "progress_ok": true
+          },
+          "read_phase": {
+            "qps": 14848.649628421243,
+            "p99_us": 35384,
+            "max_gap_us": 22873,
+            "meets_rate": false,
+            "progress_ok": true
+          }
+        },
+        "compiler_still_active": true
+      },
+      {
+        "i": 5,
+        "fixture": "ac71aa8c3b2c8357cc76ffa2d8f61133de0e4cd183d10fa99549700b0c4a4e91",
+        "ledger": "e6776764b8e06d96d209d258dc26c2f040a81a75c3e0182942b7bdf4ec666902",
+        "audit": {
+          "segment": 0,
+          "frames": 172472,
+          "replicas": 60,
+          "logical_writes": 163840
+        },
+        "write": {
+          "elapsed_ms": 11383,
+          "latency": {
+            "samples": 163840,
+            "p50_us": 202052,
+            "p95_us": 424507,
+            "p99_us": 548495,
+            "p999_us": 681797,
+            "max_us": 1028282
+          },
+          "rpc_latency": {
+            "samples": 163840,
+            "p50_us": 150449,
+            "p95_us": 243741,
+            "p99_us": 286864,
+            "p999_us": 339651,
+            "max_us": 441847
+          },
+          "max_gap_us_by_shard": [
+            152166,
+            136556,
+            153223,
+            141265,
+            159173,
+            142215,
+            131404,
+            151682,
+            122258,
+            177756,
+            190359,
+            139897,
+            152517,
+            131888,
+            114428,
+            144090,
+            177189,
+            140315,
+            118226,
+            159484
+          ],
+          "successful_ops": 163840,
+          "failed_ops": 0
+        },
+        "read": {
+          "elapsed_ms": 11012,
+          "latency": {
+            "samples": 163840,
+            "p50_us": 256,
+            "p95_us": 625,
+            "p99_us": 23004,
+            "p999_us": 67614,
+            "max_us": 100884
+          },
+          "rpc_latency": {
+            "samples": 163840,
+            "p50_us": 152,
+            "p95_us": 334,
+            "p99_us": 1443,
+            "p999_us": 24322,
+            "max_us": 69790
+          },
+          "max_gap_us_by_shard": [
+            6632,
+            6040,
+            8561,
+            8776,
+            6821,
+            5686,
+            12517,
+            8683,
+            6514,
+            6944,
+            5912,
+            8978,
+            6460,
+            6939,
+            6850,
+            10881,
+            7008,
+            5684,
+            9056,
+            8781
+          ],
+          "successful_ops": 163840,
+          "failed_ops": 0
+        },
+        "gates": {
+          "write_phase": {
+            "qps": 14393.393657208118,
+            "p99_us": 548495,
+            "max_gap_us": 190359,
+            "meets_rate": false,
+            "progress_ok": true
+          },
+          "read_phase": {
+            "qps": 14878.314565928078,
+            "p99_us": 23004,
+            "max_gap_us": 12517,
+            "meets_rate": false,
+            "progress_ok": true
+          }
+        },
+        "compiler_still_active": true
+      },
+      {
+        "i": 6,
+        "fixture": "ec178d432619d52bf71c07a0981eb01b6a1fd83ca9ab61b6676299141705ff3a",
+        "ledger": "8fd732a6387176983f71c50cb7914479a20501179cd22081780a8903be51c5c5",
+        "audit": {
+          "segment": 0,
+          "frames": 172378,
+          "replicas": 60,
+          "logical_writes": 163840
+        },
+        "write": {
+          "elapsed_ms": 13560,
+          "latency": {
+            "samples": 163840,
+            "p50_us": 350832,
+            "p95_us": 2057170,
+            "p99_us": 2489872,
+            "p999_us": 2761515,
+            "max_us": 3037619
+          },
+          "rpc_latency": {
+            "samples": 163840,
+            "p50_us": 168620,
+            "p95_us": 354773,
+            "p99_us": 561329,
+            "p999_us": 727295,
+            "max_us": 867473
+          },
+          "max_gap_us_by_shard": [
+            411520,
+            379035,
+            252657,
+            286863,
+            244502,
+            279338,
+            256992,
+            395744,
+            338287,
+            287801,
+            233331,
+            271834,
+            280359,
+            401473,
+            253878,
+            376216,
+            311431,
+            324009,
+            240195,
+            343911
+          ],
+          "successful_ops": 163840,
+          "failed_ops": 0
+        },
+        "read": {
+          "elapsed_ms": 10939,
+          "latency": {
+            "samples": 163840,
+            "p50_us": 257,
+            "p95_us": 1165,
+            "p99_us": 74122,
+            "p999_us": 142678,
+            "max_us": 153221
+          },
+          "rpc_latency": {
+            "samples": 163840,
+            "p50_us": 152,
+            "p95_us": 393,
+            "p99_us": 2484,
+            "p999_us": 16610,
+            "max_us": 60678
+          },
+          "max_gap_us_by_shard": [
+            11005,
+            24425,
+            10925,
+            10916,
+            12727,
+            15441,
+            11963,
+            18304,
+            14419,
+            8868,
+            9872,
+            23684,
+            11874,
+            12304,
+            26476,
+            12552,
+            10067,
+            8985,
+            8288,
+            11669
+          ],
+          "successful_ops": 163840,
+          "failed_ops": 0
+        },
+        "gates": {
+          "write_phase": {
+            "qps": 12082.595870206489,
+            "p99_us": 2489872,
+            "max_gap_us": 411520,
+            "meets_rate": false,
+            "progress_ok": true
+          },
+          "read_phase": {
+            "qps": 14977.603071578755,
+            "p99_us": 74122,
+            "max_gap_us": 26476,
+            "meets_rate": false,
+            "progress_ok": true
+          }
+        },
+        "compiler_still_active": true
+      },
+      {
+        "i": 7,
+        "fixture": "4b44dcd13b949877785095e0cc92aaf614431c539d856cd7345e8b9a985e6006",
+        "ledger": "1a9ee7197e8307c907e34c5a33f6272879c5cf3e676a198cfa403e060cc1304b",
+        "audit": {
+          "segment": 0,
+          "frames": 172440,
+          "replicas": 60,
+          "logical_writes": 163840
+        },
+        "write": {
+          "elapsed_ms": 13822,
+          "latency": {
+            "samples": 163840,
+            "p50_us": 941199,
+            "p95_us": 2286338,
+            "p99_us": 2810788,
+            "p999_us": 3230991,
+            "max_us": 3829131
+          },
+          "rpc_latency": {
+            "samples": 163840,
+            "p50_us": 182837,
+            "p95_us": 304954,
+            "p99_us": 385885,
+            "p999_us": 492846,
+            "max_us": 640717
+          },
+          "max_gap_us_by_shard": [
+            174945,
+            209008,
+            207098,
+            170454,
+            237343,
+            156486,
+            194474,
+            268681,
+            177692,
+            237415,
+            228667,
+            230799,
+            201166,
+            213799,
+            195471,
+            215177,
+            243572,
+            248384,
+            187825,
+            168651
+          ],
+          "successful_ops": 163840,
+          "failed_ops": 0
+        },
+        "read": {
+          "elapsed_ms": 10977,
+          "latency": {
+            "samples": 163840,
+            "p50_us": 250,
+            "p95_us": 900,
+            "p99_us": 107504,
+            "p999_us": 380744,
+            "max_us": 444912
+          },
+          "rpc_latency": {
+            "samples": 163840,
+            "p50_us": 147,
+            "p95_us": 349,
+            "p99_us": 2273,
+            "p999_us": 15094,
+            "max_us": 47025
+          },
+          "max_gap_us_by_shard": [
+            17998,
+            23932,
+            20042,
+            16422,
+            17100,
+            14665,
+            28253,
+            15717,
+            15920,
+            23154,
+            37803,
+            35722,
+            15281,
+            16179,
+            31733,
+            15562,
+            30971,
+            14595,
+            14467,
+            14578
+          ],
+          "successful_ops": 163840,
+          "failed_ops": 0
+        },
+        "gates": {
+          "write_phase": {
+            "qps": 11853.566777600927,
+            "p99_us": 2810788,
+            "max_gap_us": 268681,
+            "meets_rate": false,
+            "progress_ok": true
+          },
+          "read_phase": {
+            "qps": 14925.753848956909,
+            "p99_us": 107504,
+            "max_gap_us": 37803,
+            "meets_rate": false,
+            "progress_ok": true
+          }
+        },
+        "compiler_still_active": true
+      }
+    ]
+  },
+  "freshLocal": {
+    "fixtures": [
+      "1fe99e4c5d6097c21d64a87d74faa9f049aa6b8f5a21f9b9021b61a82c6e95c7",
+      "7df607ddb017cb30ac3cb9bb4bf2011234f70274a7a11cb57be38aa7465b3153",
+      "aca2034caee763f3be0e248a78c096e7712661d5e7be1f841940be9d65b73961",
+      "e29a9e8dd811473e14c33c68f02e02d2e94e50ff705d698d87d399d007637e95",
+      "f7bae0ec514d24f6fbf0f0dd2ca8a6054de2c64e8fb06b0932d9891813008a9e",
+      "ac71aa8c3b2c8357cc76ffa2d8f61133de0e4cd183d10fa99549700b0c4a4e91",
+      "ec178d432619d52bf71c07a0981eb01b6a1fd83ca9ab61b6676299141705ff3a",
+      "4b44dcd13b949877785095e0cc92aaf614431c539d856cd7345e8b9a985e6006"
+    ],
+    "measurements": [
+      {
+        "round": 0,
+        "engine": "baseline",
+        "phase": "write",
+        "ops": 1310720,
+        "ns": 15940562,
+        "p50": 2571,
+        "p95": 6124,
+        "p99": 7878,
+        "max": 41403
+      },
+      {
+        "round": 0,
+        "engine": "baseline",
+        "phase": "read",
+        "ops": 1310720,
+        "ns": 15159305,
+        "p50": 2365,
+        "p95": 6258,
+        "p99": 9342,
+        "max": 75524
+      },
+      {
+        "round": 0,
+        "engine": "rust",
+        "phase": "write",
+        "ops": 1310720,
+        "ns": 12467968,
+        "p50": 1911,
+        "p95": 5000,
+        "p99": 6402,
+        "max": 60054
+      },
+      {
+        "round": 0,
+        "engine": "rust",
+        "phase": "read",
+        "ops": 1310720,
+        "ns": 14999302,
+        "p50": 2189,
+        "p95": 6348,
+        "p99": 10180,
+        "max": 78351
+      },
+      {
+        "round": 1,
+        "engine": "rust",
+        "phase": "write",
+        "ops": 1310720,
+        "ns": 12325146,
+        "p50": 1850,
+        "p95": 5093,
+        "p99": 6802,
+        "max": 104511
+      },
+      {
+        "round": 1,
+        "engine": "rust",
+        "phase": "read",
+        "ops": 1310720,
+        "ns": 13800653,
+        "p50": 2143,
+        "p95": 5326,
+        "p99": 7699,
+        "max": 107690
+      },
+      {
+        "round": 1,
+        "engine": "baseline",
+        "phase": "write",
+        "ops": 1310720,
+        "ns": 15380605,
+        "p50": 2557,
+        "p95": 5528,
+        "p99": 7296,
+        "max": 122839
+      },
+      {
+        "round": 1,
+        "engine": "baseline",
+        "phase": "read",
+        "ops": 1310720,
+        "ns": 12553703,
+        "p50": 2242,
+        "p95": 3706,
+        "p99": 5528,
+        "max": 27109
+      },
+      {
+        "round": 2,
+        "engine": "baseline",
+        "phase": "write",
+        "ops": 1310720,
+        "ns": 16826591,
+        "p50": 2619,
+        "p95": 6827,
+        "p99": 9760,
+        "max": 43515
+      },
+      {
+        "round": 2,
+        "engine": "baseline",
+        "phase": "read",
+        "ops": 1310720,
+        "ns": 15693506,
+        "p50": 2426,
+        "p95": 6084,
+        "p99": 8260,
+        "max": 91562
+      },
+      {
+        "round": 2,
+        "engine": "rust",
+        "phase": "write",
+        "ops": 1310720,
+        "ns": 11475254,
+        "p50": 1771,
+        "p95": 4662,
+        "p99": 5943,
+        "max": 45923
+      },
+      {
+        "round": 2,
+        "engine": "rust",
+        "phase": "read",
+        "ops": 1310720,
+        "ns": 12734023,
+        "p50": 1971,
+        "p95": 4621,
+        "p99": 6577,
+        "max": 99664
+      },
+      {
+        "round": 3,
+        "engine": "rust",
+        "phase": "write",
+        "ops": 1310720,
+        "ns": 11331171,
+        "p50": 1712,
+        "p95": 4681,
+        "p99": 5898,
+        "max": 37022
+      },
+      {
+        "round": 3,
+        "engine": "rust",
+        "phase": "read",
+        "ops": 1310720,
+        "ns": 13143851,
+        "p50": 2057,
+        "p95": 5328,
+        "p99": 7171,
+        "max": 52006
+      },
+      {
+        "round": 3,
+        "engine": "baseline",
+        "phase": "write",
+        "ops": 1310720,
+        "ns": 14623618,
+        "p50": 2500,
+        "p95": 5259,
+        "p99": 7429,
+        "max": 41204
+      },
+      {
+        "round": 3,
+        "engine": "baseline",
+        "phase": "read",
+        "ops": 1310720,
+        "ns": 16203939,
+        "p50": 2400,
+        "p95": 6763,
+        "p99": 9395,
+        "max": 108049
+      },
+      {
+        "round": 4,
+        "engine": "baseline",
+        "phase": "write",
+        "ops": 1310720,
+        "ns": 16015584,
+        "p50": 2617,
+        "p95": 5990,
+        "p99": 7615,
+        "max": 64239
+      },
+      {
+        "round": 4,
+        "engine": "baseline",
+        "phase": "read",
+        "ops": 1310720,
+        "ns": 14288991,
+        "p50": 2326,
+        "p95": 5366,
+        "p99": 7496,
+        "max": 37132
+      },
+      {
+        "round": 4,
+        "engine": "rust",
+        "phase": "write",
+        "ops": 1310720,
+        "ns": 11030028,
+        "p50": 1706,
+        "p95": 4376,
+        "p99": 5713,
+        "max": 79406
+      },
+      {
+        "round": 4,
+        "engine": "rust",
+        "phase": "read",
+        "ops": 1310720,
+        "ns": 13297192,
+        "p50": 2094,
+        "p95": 5105,
+        "p99": 7027,
+        "max": 85377
+      },
+      {
+        "round": 5,
+        "engine": "rust",
+        "phase": "write",
+        "ops": 1310720,
+        "ns": 10990206,
+        "p50": 1689,
+        "p95": 4704,
+        "p99": 6021,
+        "max": 133594
+      },
+      {
+        "round": 5,
+        "engine": "rust",
+        "phase": "read",
+        "ops": 1310720,
+        "ns": 13171465,
+        "p50": 2097,
+        "p95": 5151,
+        "p99": 7024,
+        "max": 41618
+      },
+      {
+        "round": 5,
+        "engine": "baseline",
+        "phase": "write",
+        "ops": 1310720,
+        "ns": 16840816,
+        "p50": 2625,
+        "p95": 5932,
+        "p99": 9403,
+        "max": 57707
+      },
+      {
+        "round": 5,
+        "engine": "baseline",
+        "phase": "read",
+        "ops": 1310720,
+        "ns": 14822657,
+        "p50": 2353,
+        "p95": 6014,
+        "p99": 8323,
+        "max": 139440
+      },
+      {
+        "round": 6,
+        "engine": "baseline",
+        "phase": "write",
+        "ops": 1310720,
+        "ns": 17157910,
+        "p50": 2641,
+        "p95": 5836,
+        "p99": 7693,
+        "max": 105314
+      },
+      {
+        "round": 6,
+        "engine": "baseline",
+        "phase": "read",
+        "ops": 1310720,
+        "ns": 15050664,
+        "p50": 2452,
+        "p95": 5661,
+        "p99": 7777,
+        "max": 47305
+      },
+      {
+        "round": 6,
+        "engine": "rust",
+        "phase": "write",
+        "ops": 1310720,
+        "ns": 10137567,
+        "p50": 1718,
+        "p95": 3844,
+        "p99": 5969,
+        "max": 55242
+      },
+      {
+        "round": 6,
+        "engine": "rust",
+        "phase": "read",
+        "ops": 1310720,
+        "ns": 11119486,
+        "p50": 1937,
+        "p95": 3509,
+        "p99": 5827,
+        "max": 29059
+      },
+      {
+        "round": 7,
+        "engine": "rust",
+        "phase": "write",
+        "ops": 1310720,
+        "ns": 8975850,
+        "p50": 1573,
+        "p95": 2478,
+        "p99": 5050,
+        "max": 27189
+      },
+      {
+        "round": 7,
+        "engine": "rust",
+        "phase": "read",
+        "ops": 1310720,
+        "ns": 12006473,
+        "p50": 2045,
+        "p95": 3878,
+        "p99": 6774,
+        "max": 72976
+      },
+      {
+        "round": 7,
+        "engine": "baseline",
+        "phase": "write",
+        "ops": 1310720,
+        "ns": 18278713,
+        "p50": 2821,
+        "p95": 6616,
+        "p99": 10056,
+        "max": 136355
+      },
+      {
+        "round": 7,
+        "engine": "baseline",
+        "phase": "read",
+        "ops": 1310720,
+        "ns": 16563924,
+        "p50": 2517,
+        "p95": 6360,
+        "p99": 9879,
+        "max": 91601
+      },
+      {
+        "round": 8,
+        "engine": "baseline",
+        "phase": "write",
+        "ops": 1310720,
+        "ns": 17384970,
+        "p50": 2769,
+        "p95": 6228,
+        "p99": 8881,
+        "max": 93668
+      },
+      {
+        "round": 8,
+        "engine": "baseline",
+        "phase": "read",
+        "ops": 1310720,
+        "ns": 20612273,
+        "p50": 3052,
+        "p95": 10788,
+        "p99": 17643,
+        "max": 104908
+      },
+      {
+        "round": 8,
+        "engine": "rust",
+        "phase": "write",
+        "ops": 1310720,
+        "ns": 13227609,
+        "p50": 2118,
+        "p95": 5227,
+        "p99": 8263,
+        "max": 74753
+      },
+      {
+        "round": 8,
+        "engine": "rust",
+        "phase": "read",
+        "ops": 1310720,
+        "ns": 13539912,
+        "p50": 2247,
+        "p95": 4904,
+        "p99": 8036,
+        "max": 62042
+      }
+    ],
+    "cpu": 0,
+    "executable": "b48f8353379d7aff948587c222809884fcfa6a54ab41a782119b00eb9b7c42aa"
+  },
   "observations": [
     {
       "i": 0,

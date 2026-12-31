@@ -327,7 +327,7 @@ Rates use the sum of elapsed phase times. Latencies are medians of run percentil
 | 7 | A → B | 12.49% | -0.11% | Yes |
 | 8 | B → A | 81.13% | 0.75% | Yes |
 
-Median paired change was 10.43% for writes and -0% for reads. This is a shared-host comparison and does not isolate disk performance.
+Median paired change was 10.43% for writes and -0.004% for reads. This is a shared-host comparison and does not isolate disk performance.
 
 ### Shard progress under load
 
@@ -341,3 +341,32 @@ The primary results include every matched pair. For each shard the driver record
 Only gaps of one second or longer appear above. Overlap counts include the affected shard. The simultaneous count is the maximum number of shard maxima in progress at once during that trial. Linux pressure counters describe all host tasks and the sampling window can extend beyond the gap. They cannot identify a cause. The raw pressure fields are percentages of elapsed time with tasks waiting for CPU, I/O or memory.
 
 As a sensitivity check, excluding both sides of each affected pair leaves 6 pairs. Their control and candidate rates were 9,377.83 and 11,067.9 writes/s, respectively. The median paired change was 7.22%.
+
+## Capacity probe at 15,000 offered operations/s
+
+This series kept the #5078 candidate, 20 shards, 60 voters and 128 workers per shard. Raising the offered load allowed throughput above 12,000 ops/s. The inputs and host load changed, so this is a separate capacity probe. Each run wrote 163,840 operations and read them after restart. A compiler was active at launch. The primary rate gate remains 15,000 here. The 12,000 column counts runs that cleared the earlier throughput level. It does not change earlier results.
+
+| Phase | Ops/s | ≥12k | ≥15k | RPC p99 ms | Scheduled p99 ms | Worst gap ms | Progress failures |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| write | 12,149.35 | 4/8 | 0/8 | 395.39 | 2,580.62 | 507.85 | 0 |
+| read | 14,888.62 | 8/8 | 0/8 | 2.55 | 56.51 | 46.84 | 0 |
+
+Rates use total phase time. Tail latencies are medians of run percentiles. Each row below uses the actual per-trial throughput. Progress failures count trials failing the gap check. All 1,377,918 log frames passed verification.
+
+| Trial | Writes/s | Reads/s | Scheduled write p99 ms | Scheduled read p99 ms | Write gap ms | Read gap ms |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | 13,841.34 | 14,998.17 | 1,152.19 | 20.89 | 210.59 | 16.86 |
+| 2 | 10,951.14 | 14,801.7 | 4,096.03 | 38.89 | 387.66 | 21.65 |
+| 3 | 10,136.1 | 14,813.74 | 4,505.61 | 1,010.31 | 325.52 | 35.55 |
+| 4 | 11,949.53 | 14,867.51 | 2,671.37 | 187.14 | 507.85 | 46.84 |
+| 5 | 13,164.07 | 14,848.65 | 1,564.39 | 35.38 | 279.03 | 22.87 |
+| 6 | 14,393.39 | 14,878.31 | 548.5 | 23 | 190.36 | 12.52 |
+| 7 | 12,082.6 | 14,977.6 | 2,489.87 | 74.12 | 411.52 | 26.48 |
+| 8 | 11,853.57 | 14,925.75 | 2,810.79 | 107.5 | 268.68 | 37.8 |
+
+Local reducer rates on the eight new fixture sets use the same alternating, single-core procedure. The distributed service comparison remains limited to the available builds.
+
+| Engine | Local writes/s | Local reads/s |
+|---|---:|---:|
+| baseline | 77,862,856.14 | 85,303,542.17 |
+| rust | 117,252,904.27 | 99,616,621.99 |
