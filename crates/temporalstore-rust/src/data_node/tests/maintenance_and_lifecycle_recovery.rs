@@ -3475,8 +3475,17 @@ fn storage_manager_runtime_supports_stop_pause_resume_jitter_backoff_and_phase_f
     // being guarded here.
     assert!(reclaim_page.enabled, "{reclaim_page:?}");
     if reclaim_page.skipped {
-        assert!(reclaim_page.skipped_reason.contains("retained dependencies remain"),
-            "{reclaim_page:?}");
+        // A prior round may already have drained the physical candidates.
+        // Cursor retention still constrains both log floors in either case.
+        if cycle.plan.reclaim_candidates.is_empty() {
+            assert_eq!(reclaim_page.candidate_count, 0);
+            assert!(reclaim_page.selected_block_slab_ids.is_empty());
+            assert_eq!(reclaim_page.skipped_reason,
+                "no stale or delayed-destroy block segments are reclaimable");
+        } else {
+            assert!(reclaim_page.skipped_reason.contains("retained dependencies remain"),
+                "{reclaim_page:?}");
+        }
     }
     assert_eq!(
         reclaim_page.retain_from_wal_sequence, 2,
@@ -3545,18 +3554,20 @@ fn storage_manager_runtime_supports_stop_pause_resume_jitter_backoff_and_phase_f
     assert!(!running.last_phase_reports.is_empty());
 
     manager.pause();
-    let paused_before = manager.report().rounds_submitted;
-    // Wait for a skipped round instead of sleeping 25ms and hoping one fits inside it. A round is
-    // a delay PLUS a cycle, and a cycle on a busy machine outlasts that sleep -- so the assertion
-    // measured how loaded the box was rather than whether pausing skips rounds. The properties
-    // being checked are unchanged: while paused, rounds are skipped and none are submitted.
+    // A round already past the pause check may still publish its submission.
+    // The first skipped tick acknowledges the pause. Compare two more ticks
+    // against that snapshot to catch either attempts or submissions.
+    wait_until(Duration::from_secs(5), || manager.report().rounds_skipped_paused >= 1);
+    let acknowledged = manager.report();
+    assert!(acknowledged.paused);
+    let paused_before = acknowledged.rounds_submitted;
     wait_until(Duration::from_secs(5), || {
-        manager.report().rounds_skipped_paused >= 1
+        manager.report().rounds_skipped_paused >= acknowledged.rounds_skipped_paused + 2
     });
     let paused = manager.report();
     assert!(paused.paused);
+    assert_eq!(paused.rounds_attempted, acknowledged.rounds_attempted);
     assert_eq!(paused.rounds_submitted, paused_before);
-    assert!(paused.rounds_skipped_paused >= 1);
 
     manager.resume();
     runtime.execute(ExecuteRequest {
