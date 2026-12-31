@@ -3632,21 +3632,6 @@ impl TemporalEngine {
         // A plan that was not built reads zero, and its time is not charged to the collection.
         let lifecycle_plan = plan_time.get();
         let wal_plan = wal_plan_time.get();
-        // A ROUND THAT PASSED THE GATE AND REMOVED NOTHING RE-RECORDS WHAT PINS THE LOG. A clean
-        // bucket keeps its oldest dump record at the front of the log however much newer log was
-        // written past it, so the floor cannot pass it. Writing the record again from the bucket's
-        // current state makes the old one dead; the next round's floor passes it. Bounded per round
-        // (`REDUMP_BUCKETS_PER_ROUND`), oldest record first, and it does nothing while a compaction
-        // pass holds the slot. See `index_redump_round`.
-        // A pending prefix still needs this publication to finish validating. A
-        // redump can replace that authority before the continuation runs.
-        if report.threshold_triggered
-            && report.usage_ratio_triggered
-            && !report.applied
-            && !self.periodic_index_prefix_pending(shard_id)
-        {
-            let _ = self.redump_pinning_buckets_if_due(shard_id);
-        }
         let timing = PeriodicIndexGcTiming {
             lifecycle_plan,
             wal_plan,
@@ -3863,7 +3848,16 @@ impl TemporalEngine {
             && removable_records_before_budget > 0
             && (!request.index_gc_commit_dirty_buckets_before_truncation
                 || dirty_buckets_committed_before_truncate);
+        // Completing a validation consumes the publication. Give clean buckets
+        // pinning its prefix a chance to move first. A successful re-record changes
+        // the floor, so measure it again next round before admitting any cut.
+        // Never replace the authority underneath a pending validation.
+        let refreshed = periodic && triggered && !request.dry_run
+            && !self.periodic_index_prefix_pending(request.shard_id)
+            && self.redump_pinning_buckets_if_due(request.shard_id)
+                .is_some_and(|round| round.redumped > 0);
         let should_apply = request.enable_index_gc
+            && !refreshed
             && !request.dry_run
             && safe_to_truncate
             && threshold_triggered
@@ -3945,6 +3939,8 @@ impl TemporalEngine {
             "index GC disabled"
         } else if request.dry_run {
             "dry_run"
+        } else if refreshed {
+            "re-recorded pinning buckets; refresh the reclaim plan"
         } else if !wal_plan.safe_to_reclaim {
             "durable WAL/index frontier not safe"
         } else if removable_records_before_budget == 0 {

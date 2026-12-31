@@ -217,6 +217,7 @@ fn the_published_set_against_its_envelope() {
         rewritten.block_space_amplification_ppm
     );
 
+    engine.block_store().roll_slab_for_shard(1).unwrap();
     // ---------- 3. CONSOLIDATED. The windowed ratio comes back inside the trigger; the lifetime
     // ---------- one does not, because nothing resets it.
     let plan = engine.storage_lifecycle_plan(crate::StorageLifecycleRequest {

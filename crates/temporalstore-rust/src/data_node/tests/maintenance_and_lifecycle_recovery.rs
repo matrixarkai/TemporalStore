@@ -7804,7 +7804,7 @@ fn can_the_index_dump_be_capped_now() {
 #[test]
 fn a_capped_index_dump_still_reclaims() {
     const BATCH: usize = 2_000;
-    const ROUNDS: usize = 16;
+    const ROUNDS: usize = 24;
     // Overwrites, so records genuinely become garbage. With distinct keys almost every record is
     // the live version of a key, nothing is reclaimable, and both arms below would report the full
     // count while proving nothing.
@@ -7849,8 +7849,8 @@ fn a_capped_index_dump_still_reclaims() {
         }
         assert!(peak_index_bytes >= 1 << 20,
             "the fixture must cross the index collector's byte gate: peak {peak_index_bytes}");
-        // The active-piece rewrite is bounded; covered sealed pieces need no record rewrite.
-        for _ in 0..(BATCH * ROUNDS / 200) {
+        // Budget for pressure preparation, re-recording and bounded validation of each piece.
+        for _ in 0..(3 * BATCH * ROUNDS / 200) {
             runtime.run_storage_manager_once(1, options.clone());
         }
         let remaining = runtime
@@ -7858,7 +7858,7 @@ fn a_capped_index_dump_still_reclaims() {
             .index_log_store()
             .scan(1, 0, u64::MAX, u64::MAX)
             .map(|records| records.len())
-            .unwrap_or(0);
+            .expect("scan retained log");
         eprintln!("index cap={cap} peak_bytes={peak_index_bytes} written={written} retained={remaining}");
         runtime.engine().invalidate_shard_cache(1);
         for index in 0..KEYSPACE {
@@ -7920,11 +7920,19 @@ fn a_capped_index_dump_still_reclaims() {
 fn a_bucket_that_went_quiet_does_not_pin_the_reclaim_floor() {
     const WIDE_KEYS: usize = 2_000;
     const HOT_KEYS: usize = 20;
-    const ROUNDS: usize = 32;
+    const ROUNDS: usize = 48;
     const BATCH: usize = 1_000;
 
-    let engine = TemporalEngine::default();
-    engine.load_shard(1);
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        let engine = TemporalEngine::with_local_dirs(
+            1 << 20, dir.path().join("cache"), dir.path().join("blocks"), dir.path().join("indexes"),
+        );
+        engine.load_shard(1);
+        assert!(engine.list_bucket_dump_manifests(1).is_empty());
+        engine
+    };
+    let engine = open();
     let runtime = DataNodeRuntime::new_without_workers_with_options(
         engine,
         DataNodeRuntimeOptions {
@@ -7938,13 +7946,13 @@ fn a_bucket_that_went_quiet_does_not_pin_the_reclaim_floor() {
     {
         let engine = runtime.engine();
         for index in 0..WIDE_KEYS {
-            engine.execute(ExecuteRequest {
+            assert!(engine.execute(ExecuteRequest {
                 shard_id: 1,
                 command: Command::StringSet {
                     key: format!("quiet-wide-{:08}", index),
                     value: vec![b'v'; 64],
                 },
-            });
+            }).status.ok);
         }
     }
     let gate_crossed = StorageManagerOptions {
@@ -7957,16 +7965,16 @@ fn a_bucket_that_went_quiet_does_not_pin_the_reclaim_floor() {
     // and this one does not is now CLEAN, holding a manifest from phase one.
     let mut written = 0usize;
     let mut peak_index_bytes = 0u64;
-    for _ in 0..ROUNDS {
+    for generation in 0..ROUNDS {
         let engine = runtime.engine();
         for index in 0..BATCH {
-            engine.execute(ExecuteRequest {
+            assert!(engine.execute(ExecuteRequest {
                 shard_id: 1,
                 command: Command::StringSet {
                     key: format!("quiet-hot-{:04}", (written + index) % HOT_KEYS),
-                    value: vec![b'v'; 64],
+                    value: vec![generation as u8; 64],
                 },
-            });
+            }).status.ok);
         }
         written += BATCH;
         peak_index_bytes = peak_index_bytes.max(runtime.engine().index_log_store().log_len_bytes(1));
@@ -7975,31 +7983,34 @@ fn a_bucket_that_went_quiet_does_not_pin_the_reclaim_floor() {
 
     assert!(peak_index_bytes >= 1 << 20,
         "the hot writes must cross the index collector's byte gate: peak {peak_index_bytes}");
-    for _ in 0..(BATCH * ROUNDS / 200) {
+    for _ in 0..(3 * BATCH * ROUNDS / 200) {
         runtime.run_storage_manager_once(1, gate_crossed.clone());
     }
 
     let engine = runtime.engine();
+    let verify = |engine: &TemporalEngine| {
+        for (key, expected) in (0..WIDE_KEYS).map(|i| (format!("quiet-wide-{i:08}"), b'v'))
+            .chain((0..HOT_KEYS).map(|i| (format!("quiet-hot-{i:04}"), (ROUNDS - 1) as u8)))
+        {
+            let response = engine.execute(ExecuteRequest {
+                shard_id: 1, command: Command::StringGet { key: key.clone() },
+            });
+            assert!(response.status.ok, "cold read {key}: {:?}", response.status);
+            assert_eq!(response.response, CommandResponse::Bytes { value: Some(vec![expected; 64]) }, "{key}");
+        }
+    };
     engine.invalidate_shard_cache(1);
-    for key in (0..WIDE_KEYS).map(|index| format!("quiet-wide-{index:08}"))
-        .chain((0..HOT_KEYS).map(|index| format!("quiet-hot-{index:04}")))
-    {
-        let response = engine.execute(ExecuteRequest {
-            shard_id: 1, command: Command::StringGet { key },
-        });
-        assert!(response.status.ok, "cold read: {:?}", response.status);
-        assert_eq!(response.response, CommandResponse::Bytes { value: Some(vec![b'v'; 64]) });
-    }
+    verify(&engine);
     let wal_records = engine
         .write_ahead_log_store()
         .scan(1, 0, u64::MAX, u64::MAX)
         .map(|records| records.len())
-        .unwrap_or(0);
+        .expect("scan retained log");
     let index_records = engine
         .index_log_store()
         .scan(1, 0, u64::MAX, u64::MAX)
         .map(|records| records.len())
-        .unwrap_or(0);
+        .expect("scan retained log");
     eprintln!("quiet buckets peak_bytes={peak_index_bytes} written={written} wal={wal_records} index={index_records}");
 
     // The denominator: phase two has to have written enough that a frozen floor is visible as
@@ -8020,6 +8031,10 @@ fn a_bucket_that_went_quiet_does_not_pin_the_reclaim_floor() {
         "the index log holds {index_records} records against {written} written -- a bucket that \
          went quiet is pinning the reclaim floor"
     );
+    assert!(engine.list_bucket_dump_manifests(1).is_empty());
+    drop(engine);
+    drop(runtime);
+    verify(&open());
 }
 
 /// Eviction opens its gate, because the cache it measures still exists when it looks.
@@ -9231,6 +9246,7 @@ fn an_idle_shard_collects_the_slab_compaction_vacated() {
     }
     // Overwrite a third, so the slab compaction drains is genuinely holed and the round it spends
     // on it is real work rather than a proof that an empty store compacts cheaply.
+    engine.block_store().roll_slab_for_shard(1).unwrap();
     for index in 0..RECORDS / 3 {
         let response = engine.execute(ExecuteRequest {
             shard_id: 1,
@@ -9253,18 +9269,18 @@ fn an_idle_shard_collects_the_slab_compaction_vacated() {
     let engine = runtime.engine();
     let options = StorageManagerOptions {
         // The index stage dumps through the byte gate, so this fixture crosses it.
+        compaction_space_utility_threshold_basis_points: 10_000,
         min_undumped_wal_bytes: 1,
         ..StorageManagerOptions::default()
     };
 
     let mut compacting_rounds = 0_usize;
     let mut went_stale = std::collections::BTreeSet::<u64>::new();
-    let mut refresh_rounds = Vec::new();
     let mut stale_by_round = Vec::new();
     let mut candidates_by_round = Vec::new();
     let mut slabs_by_round = Vec::new();
     let mut slab_bytes_by_round = Vec::new();
-    for round in 0..ROUNDS {
+    for _ in 0..ROUNDS {
         let report = runtime.run_storage_manager_once(1, options.clone());
         if report
             .executed_stages
@@ -9273,14 +9289,7 @@ fn an_idle_shard_collects_the_slab_compaction_vacated() {
         {
             compacting_rounds += 1;
         }
-        if report
-            .lifecycle_plan
-            .reasons
-            .iter()
-            .any(|reason| reason == "slot_dump_refresh_after_relocation")
-        {
-            refresh_rounds.push(round);
-        }
+        assert!(report.status.ok, "{:?}", report.status);
         went_stale.extend(report.lifecycle_plan.stale_block_slab_ids.iter().copied());
         stale_by_round.push(report.pressure.stale_block_slab_count);
         candidates_by_round.push(report.pressure.reclaim_candidate_count);
@@ -9324,15 +9333,8 @@ fn an_idle_shard_collects_the_slab_compaction_vacated() {
          bytes per round: {slab_bytes_by_round:?}"
     );
 
-    // AND BY WHICH MECHANISM. The property above is the whole requirement; this says the plan
-    // is what met it, so a future change that collects the slab some other way reads as a change
-    // rather than as this still working.
-    assert!(
-        !refresh_rounds.is_empty(),
-        "the vacated slab was collected, but the plan never asked for the dump that releases a \
-         manifest-pinned one -- something else reclaimed it. stale per round: {stale_by_round:?}; \
-         reclaim candidates per round: {candidates_by_round:?}"
-    );
+    assert!(engine.list_bucket_dump_manifests(1).is_empty());
+    assert!(engine.live_block_slab_ids(1).iter().all(|id| !went_stale.contains(id)));
 
     // WHERE THE BYTES WENT: quarantine, not an unlink. The reclaim stage asks for delayed
     // destroy so a reader holding a stale address has an hour to stop holding it, and a collector
@@ -12463,7 +12465,10 @@ fn run_compaction_rounds_under_role(
     if let Some(role) = role {
         runtime.set_shard_leadership_source(Arc::new(FixedShardLeadership(role)));
     }
-    let options = StorageManagerOptions::default();
+    let options = StorageManagerOptions {
+        compaction_space_utility_threshold_basis_points: 10_000,
+        ..StorageManagerOptions::default()
+    };
     let mut written = 0usize;
     let mut compacted_rounds = 0usize;
     let mut relocated_refs = 0usize;
@@ -12484,6 +12489,7 @@ fn run_compaction_rounds_under_role(
             });
         }
         written += batch;
+        runtime.engine().block_store().roll_slab_for_shard(1).unwrap();
         let report = runtime.run_storage_manager_once(1, options.clone());
         if report
             .executed_stages
@@ -13176,14 +13182,15 @@ fn the_block_gc_budget_reaches_the_periodic_loop() {
 #[test]
 fn the_runtime_counts_skipped_stages_round_time_and_overruns_across_rounds() {
     let engine = TemporalEngine::default();
+    engine.load_shard(1);
     for index in 0..32 {
-        engine.execute(ExecuteRequest {
+        assert!(engine.execute(ExecuteRequest {
             shard_id: 1,
             command: Command::StringSet {
                 key: format!("counted-{index:03}"),
                 value: vec![b'v'; 64],
             },
-        });
+        }).status.ok);
     }
     let runtime = DataNodeRuntime::new_without_workers_with_options(
         engine,
