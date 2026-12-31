@@ -42,7 +42,7 @@
 //!
 //! rust-internal: measures this crate's own counters, no product behaviour
 //!
-//!   cargo test -p temporalstore-rust --lib the_payload_on_all_three_media -- --ignored --nocapture
+//!   cargo test -p temporalstore-rust --lib the_payload_on_all_three_media -- --nocapture
 
 use crate::types::{Command, ExecuteRequest};
 
@@ -67,6 +67,7 @@ fn noisy_value(index: usize, len: usize) -> Vec<u8> {
 /// (label, logical, on disk, in memory)
 fn weigh(compressible: bool) -> (&'static str, u64, u64, u64) {
     let dir = tempfile::tempdir().expect("tempdir");
+    let _wal = crate::engine::value_once_in_test(true);
     let engine = crate::TemporalEngine::with_local_dirs(
         64 * 1024 * 1024,
         dir.path().join("cache"),
@@ -100,6 +101,9 @@ fn weigh(compressible: bool) -> (&'static str, u64, u64, u64) {
         assert!(response.status.ok, "read {index}: {:?}", response.status);
     }
     let reported = engine.shard_stats(1).expect("a loaded shard reports stats");
+    // Snapshot read-cache accounting before the collector moves the same values to slabs.
+    let end = engine.write_ahead_log_store().stats_without_rescan(1).last_sequence;
+    assert_eq!(engine.relocate_wal_piece_values(1, 1, end), KEYS);
     let store = engine.block_store.stats();
     let slabs = engine.block_store.slab_summary();
     (
@@ -115,7 +119,6 @@ fn as_x(numerator: u64, denominator: u64) -> f64 {
 }
 
 #[test]
-#[ignore = "seeds two stores and reads every key back; run by name"]
 fn the_payload_on_all_three_media() {
     let rows = [weigh(false), weigh(true)];
 

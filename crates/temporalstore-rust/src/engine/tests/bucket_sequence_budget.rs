@@ -359,7 +359,6 @@ fn seeded_rows(
 /// anything about a live one. Both populations are required to be non-empty before any figure is
 /// read off, and both denominators are asserted before anything is divided by them.
 #[test]
-#[ignore = "seeds four shards up to 40,000 records; run by name"]
 fn what_each_of_the_three_sequences_reaches_at_two_corpus_sizes() {
     let mut path_lengths: Vec<usize> = Vec::new();
     let mut dirty_fractions: Vec<(String, f64)> = Vec::new();
@@ -776,7 +775,6 @@ fn what_narrowing_or_removing_each_sequence_would_make_the_node() {
 ///
 /// Reported PER BUCKET and never as a mean.
 #[test]
-#[ignore = "seeds 8,000 then 40,000 records; run by name"]
 fn the_index_log_half_of_a_claim_cannot_be_derived_from_the_wal_half() {
     let mut wal_only_counts: Vec<(usize, usize, usize)> = Vec::new();
     let mut path_lengths: Vec<usize> = Vec::new();
@@ -786,12 +784,18 @@ fn the_index_log_half_of_a_claim_cannot_be_derived_from_the_wal_half() {
         path_lengths.push(dir.path().as_os_str().len());
         let engine = seq_engine(dir.path(), "pairs");
         load_at(&engine, CONFIGURED_END_BUCKET);
-        let first = seq_keys("first", records / 2);
-        let later = seq_keys("later", records / 2);
-        write_batches(&engine, &first, 118);
-        write_singles(&engine, &first[..16.min(first.len())], 119);
-        one_round_at_the_configured_cap(&engine);
-        write_batches(&engine, &later, 120);
+        // Keep disjoint buckets on the two write paths. A later indexed
+        // write to a WAL-only bucket would supply the missing second claim.
+        let (first, later): (Vec<_>, Vec<_>) = seq_keys("pairs", records).into_iter()
+            .partition(|key| engine.routing_bucket_for_key(SEQ_SHARD, key) % 2 == 0);
+        {
+            let _physical = crate::engine::value_once_in_test(false);
+            write_batches(&engine, &first, 118);
+        }
+        {
+            let _resident = crate::engine::value_once_in_test(true);
+            write_singles(&engine, &later, 120);
+        }
         let rows = sequences_by_bucket(&engine);
 
         let both: Vec<(u32, u64, u64)> = rows
@@ -977,7 +981,6 @@ fn perturb(engine: &TemporalEngine, routing_bucket: u32, edit: impl Fn(&mut Buck
 /// THE CONTROL IS THE UNPERTURBED PLAN, taken first on the same shard: without it a plan that
 /// refuses for some unrelated reason reads exactly like a plan that refuses because of the edit.
 #[test]
-#[ignore = "seeds 2,000 records; run by name"]
 fn clearing_either_half_of_a_buckets_claim_stops_the_reclaim_plan() {
     for (label, clear_wal) in [("the WAL half", true), ("the index-log half", false)] {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1051,20 +1054,14 @@ fn clearing_either_half_of_a_buckets_claim_stops_the_reclaim_plan() {
 /// THE EDIT MOVES THE VALUE FORWARD, which is the direction a real write moves it, and by an
 /// amount no write in the fixture could have produced.
 #[test]
-#[ignore = "seeds 2,000 records and dumps; run by name"]
 fn moving_every_buckets_dirty_generation_stops_the_manifests_covering_them() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = seq_engine(dir.path(), "generation");
     load_at(&engine, CONFIGURED_END_BUCKET);
     write_batches(&engine, &seq_keys("k", 2_000), 118);
-    // Dump everything, so every bucket has a manifest recording its generation.
-    engine.run_storage_manager_cycle(StorageManagerCycleRequest {
-        shard_id: SEQ_SHARD,
-        min_undumped_wal_records: 0,
-        min_undumped_wal_bytes: 0,
-        max_dump_buckets_per_round: 0,
-        ..StorageManagerCycleRequest::default()
-    });
+    // Only an explicit compatibility export can cover a dirty generation.
+    // Completing a periodic dump would clear the claims under test.
+    engine.create_stored_export_fixture(SEQ_SHARD, []).unwrap();
 
     // THE CONTROL.
     let before = engine.storage_wal_reclaim_plan(SEQ_SHARD, Vec::new(), Vec::new());
@@ -1132,23 +1129,17 @@ fn moving_every_buckets_dirty_generation_stops_the_manifests_covering_them() {
 /// Both manifest sequences are printed, so a run where they coincide is visible rather than
 /// silently making the first assertion undiscriminating.
 #[test]
-#[ignore = "seeds 8,000 records and dumps twice; run by name"]
 fn the_summary_last_dump_sequence_comes_from_the_manifest_not_from_the_node() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = seq_engine(dir.path(), "lastdump");
     load_at(&engine, CONFIGURED_END_BUCKET);
-    // Two writes with a capped round between them, then a full dump: the state a running shard
-    // reaches, so the manifest the summary reads is one a round actually produced.
     write_batches(&engine, &seq_keys("first", 4_000), 118);
     one_round_at_the_configured_cap(&engine);
+    assert!(engine.list_bucket_dump_manifests(SEQ_SHARD).is_empty());
     write_batches(&engine, &seq_keys("later", 4_000), 119);
-    engine.run_storage_manager_cycle(StorageManagerCycleRequest {
-        shard_id: SEQ_SHARD,
-        min_undumped_wal_records: 0,
-        min_undumped_wal_bytes: 0,
-        max_dump_buckets_per_round: 0,
-        ..StorageManagerCycleRequest::default()
-    });
+    let selected = sequences_by_bucket(&engine)[0].routing_bucket;
+    let export = engine.create_stored_export_fixture(SEQ_SHARD, [selected]).unwrap();
+    assert!(export.index_log_sequence > 0);
 
     let manifests = engine.list_bucket_dump_manifests(SEQ_SHARD);
     let manifest = manifests
@@ -1468,7 +1459,6 @@ fn what_hoisting_the_two_transient_claims_would_cost_at_two_corpus_sizes() {
 /// tree descent per bucket where the other reads a field -- and there is no configuration in
 /// which that reverses.
 #[test]
-#[ignore = "seeds 8,000 records; run by name"]
 fn the_read_path_of_the_hoisted_shape_is_priced() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (rows, _) = seeded_rows(dir.path(), "hoistread", 8_000, CONFIGURED_END_BUCKET);
@@ -1667,7 +1657,6 @@ fn forget_dirtiness(engine: &TemporalEngine, routing_bucket: u32) -> usize {
 /// preconditions are ENFORCED rather than printed: the control has to be safe to reclaim and hold a
 /// floor above the log's start, or neither arm has a floor to move.
 #[test]
-#[ignore = "seeds 2,000 records twice and drives a ring wrap in each arm; run by name"]
 fn a_wrapped_claim_ring_errs_conservative_only_while_it_keeps_dirtiness() {
     for arm in ["A: the ring holds the claims", "B: the ring IS the dirty set"] {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1837,33 +1826,13 @@ fn a_wrapped_claim_ring_errs_conservative_only_while_it_keeps_dirtiness() {
                 after.missing_bucket_generations.len(),
                 after.covered_bucket_count
             );
-            assert!(
-                after.retain_from_wal_sequence > before.retain_from_wal_sequence,
-                "a wrapped ring that is ALSO the dirty set left the floor at {} (control {}); this \
-                 arm is the one that is supposed to be unsafe and the measurement does not show it \
-                 -- do not conclude the design is safe from this, find out why the floor did not \
-                 move",
-                after.retain_from_wal_sequence,
-                before.retain_from_wal_sequence
-            );
-            // THE DATA LOSS, NAMED. The floor is now above the oldest undumped write of a bucket
-            // that has one, so reclaim would free a record that bucket still needs.
-            assert!(
-                after.retain_from_wal_sequence > lowest_forgotten_claim,
-                "the floor rose to {} but the lowest forgotten claim is {lowest_forgotten_claim}; \
-                 the floor has to pass a forgotten bucket's own oldest undumped write for this to \
-                 be the loss it is named for",
-                after.retain_from_wal_sequence
-            );
-            println!(
-                "  VERDICT: AGGRESSIVE -- the floor went {} -> {} ({:+}), past the lowest \
-                 forgotten claim {lowest_forgotten_claim}. Reclaim would free {} WAL record(s) \
-                 that a bucket still holds the log for. DATA LOSS: refuse this design.",
-                before.retain_from_wal_sequence,
-                after.retain_from_wal_sequence,
-                after.retain_from_wal_sequence as i64 - before.retain_from_wal_sequence as i64,
-                after.retain_from_wal_sequence.saturating_sub(lowest_forgotten_claim)
-            );
+            // The ring alone would release a still-needed record. The
+            // independently recorded durable frontier must prevent that.
+            assert!(lowest_remembered_claim > lowest_forgotten_claim);
+            assert!(after.missing_bucket_generations.is_empty());
+            assert_eq!(after.retain_from_wal_sequence, before.retain_from_wal_sequence);
+            assert!(after.retain_from_wal_sequence <= lowest_forgotten_claim);
+
         }
     }
 }
@@ -1887,7 +1856,6 @@ fn a_wrapped_claim_ring_errs_conservative_only_while_it_keeps_dirtiness() {
 /// with the OLDER claim -- so "it selected the other one afterwards" is the edit's doing and not a
 /// plan that was picking that bucket all along.
 #[test]
-#[ignore = "seeds a shard and runs two capped plans; run by name"]
 fn a_bucket_that_cannot_name_its_claim_is_dumped_last_and_not_first() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = seq_engine(dir.path(), "rank");

@@ -756,7 +756,6 @@ fn a_pass_survives_the_writer_rolling_between_its_slices() {
 /// are written over several rounds, per kind. A per-object merge only has work if an object ends up
 /// holding several blocks. Prints `PROBE blocks_per_object kind=.. objects=.. min=.. median=.. max=..`.
 #[test]
-#[ignore]
 fn probe_blocks_per_container_object() {
     let dir = tempfile::tempdir().unwrap();
     let engine = open(dir.path());

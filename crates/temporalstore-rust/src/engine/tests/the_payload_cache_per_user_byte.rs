@@ -164,7 +164,7 @@
 //!
 //! rust-internal: measures this crate's own counters, no product behaviour
 //!
-//!   cargo test -p temporalstore-rust --lib the_payload_cache_per_user_byte -- --ignored --nocapture
+//!   cargo test -p temporalstore-rust --lib the_payload_cache_per_user_byte -- --nocapture
 
 /// Values that cannot compress, so a stored-byte denominator means something.
 ///
@@ -214,6 +214,7 @@ fn weigh_with(keys: usize, value: usize, compressible: bool) -> Reading {
     use crate::types::{Command, ExecuteRequest};
 
     let dir = tempfile::tempdir().expect("tempdir");
+    let _wal = crate::engine::value_once_in_test(true);
     let engine = crate::TemporalEngine::with_local_dirs(
         64 * 1024 * 1024,
         dir.path().join("cache"),
@@ -249,6 +250,9 @@ fn weigh_with(keys: usize, value: usize, compressible: bool) -> Reading {
     }
 
     let reported = engine.shard_stats(1).expect("a loaded shard reports stats");
+    // Snapshot read-cache accounting before the collector moves the same values to slabs.
+    let end = engine.write_ahead_log_store().stats_without_rescan(1).last_sequence;
+    assert_eq!(engine.relocate_wal_piece_values(1, 1, end), keys);
     let store = engine.block_store.stats();
     let slabs = engine.block_store.slab_summary();
     Reading {
@@ -269,7 +273,6 @@ fn weigh_with(keys: usize, value: usize, compressible: bool) -> Reading {
 }
 
 #[test]
-#[ignore = "seeds seven stores and reads every key back; run by name"]
 fn what_the_payload_cache_holds_per_user_byte() {
     // THE VALUE SWEEP separates the two laws; the CORPUS sweep checks the figure is per entry at
     // all. 2,000 x 256 is the published corpus and appears in both.

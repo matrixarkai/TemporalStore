@@ -12,7 +12,7 @@
 //! in the shard, and the tokened-write ring. A figure that grows with an axis is a cost that is not
 //! flat in scale.
 //!
-//!   cargo test --lib the_window_reduce_amplification_table -- --ignored --nocapture --test-threads=1
+//!   cargo test --lib the_window_reduce_amplification_table -- --nocapture --test-threads=1
 //!
 //! rust-internal: measures this crate's own request paths, no product behaviour
 
@@ -377,7 +377,6 @@ fn read_and_maintenance_axis() {
 }
 
 #[test]
-#[ignore = "measurement: run with --ignored --nocapture"]
 fn the_window_reduce_amplification_table() {
     cells_axis();
     samples_axis();
@@ -475,7 +474,6 @@ fn rank_allocations_axis() {
 }
 
 #[test]
-#[ignore = "measurement: run with --ignored --nocapture (add --features alloc-probe for the allocation columns)"]
 fn the_window_reduce_one_cell_write_table() {
     one_cell_axis();
     rank_allocations_axis();
@@ -663,7 +661,6 @@ fn latency_maintenance() {
 }
 
 #[test]
-#[ignore = "measurement: run in release with --ignored --nocapture"]
 fn the_window_reduce_latency_table() {
     latency_merge();
     latency_reads();
@@ -760,7 +757,6 @@ fn throughput_reads() {
 }
 
 #[test]
-#[ignore = "measurement: run in release with --ignored --nocapture"]
 fn the_window_reduce_throughput_table() {
     throughput_writes();
     throughput_reads();

@@ -2509,7 +2509,6 @@ mod tests {
     /// path uses, measured the same way, so a fix aims at the one that dominates instead of
     /// the one that looks expensive.
     #[test]
-    #[ignore]
     fn bench_proxy_admission_primitives() {
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::sync::{Arc, Barrier, RwLock};
@@ -2645,9 +2644,8 @@ mod tests {
     /// (the shape nearly every request takes) and was reverted, and this says why -- there is
     /// almost nothing per command to remove.
     /// Admission cost for a batch, under contention. `cargo test --lib bench_proxy_admission
-    /// -- --ignored --nocapture`
+    /// -- --nocapture`
     #[test]
-    #[ignore]
     fn bench_proxy_admission_path() {
         let threads: usize = std::env::var("BENCH_THREADS")
             .ok()
@@ -3110,9 +3108,8 @@ mod tests {
     /// default pin-primary policy nothing is mutated at all and the lock is pure
     /// serialization.
     ///
-    /// Run with `--ignored --nocapture`.
+    /// Run with `--nocapture`.
     #[test]
-    #[ignore]
     fn bench_proxy_cached_route_lookup() {
         let threads: usize = std::env::var("BENCH_THREADS")
             .ok()
@@ -3194,9 +3191,8 @@ mod tests {
     /// cloning the stored options allocates a fourth for the preferred location. Four
     /// allocations, a mutex, and an Arc clone, to answer a question the cache already knows.
     ///
-    /// Measured under threads because the mutex is shared; run with `--ignored --nocapture`.
+    /// Measured under threads because the mutex is shared; run with `--nocapture`.
     #[test]
-    #[ignore]
     fn bench_proxy_cached_table_lookup() {
         let threads: usize = std::env::var("BENCH_THREADS")
             .ok()
@@ -3456,9 +3452,8 @@ mod tests {
     /// Splits the cached-route lookup into acquiring the client and using it.
     ///
     /// `client()` is an RwLock read plus a clone of the handle, both atomic read-modify-writes,
-    /// and the request path takes it two or three times. Run with `--ignored --nocapture`.
+    /// and the request path takes it two or three times. Run with `--nocapture`.
     #[test]
-    #[ignore]
     fn bench_proxy_route_lookup_split() {
         let threads: usize = std::env::var("BENCH_THREADS")
             .ok()
@@ -3509,9 +3504,8 @@ mod tests {
     /// The context admission path under concurrency.
     ///
     /// `admit_context` makes the same four decisions as `admit` and is reached by every
-    /// `/context/*` request. Run with `--ignored --nocapture`.
+    /// `/context/*` request. Run with `--nocapture`.
     #[test]
-    #[ignore]
     fn bench_proxy_context_admission() {
         let threads: usize = std::env::var("BENCH_THREADS")
             .ok()
@@ -3562,9 +3556,8 @@ mod tests {
     ///
     /// `shard_id_for_key` reads the table's options so a table re-synced after a split routes on
     /// its new shard count. That read is per COMMAND, not per request -- a batch pays it once per
-    /// command in the batch. Run with `--ignored --nocapture`.
+    /// command in the batch. Run with `--nocapture`.
     #[test]
-    #[ignore]
     fn bench_proxy_shard_id_for_key() {
         let threads: usize = std::env::var("BENCH_THREADS")
             .ok()
@@ -4389,9 +4382,8 @@ mod tests {
     /// measures that guard and never reaches the due-check or its counter -- which is
     /// exactly the work being changed.
     ///
-    /// Run with `--ignored --nocapture`.
+    /// Run with `--nocapture`.
     #[test]
-    #[ignore]
     fn bench_proxy_per_request_bookkeeping() {
         let threads: usize = std::env::var("BENCH_THREADS")
             .ok()

@@ -541,9 +541,8 @@ fn a_reopen_after_cycle_rounds_with_deadlines_serves_every_key_and_list_element(
 
 /// Which kind of write a failing run needs: the same drive with one kind removed at a time.
 ///
-///   cargo test --release -p temporalstore-rust --lib which_writes_a_failing_reopen_needs -- --ignored --nocapture
+///   cargo test --release -p temporalstore-rust --lib which_writes_a_failing_reopen_needs -- --nocapture
 #[test]
-#[ignore]
 fn which_writes_a_failing_reopen_needs() {
     let variants = [
         ("all", ALL),
@@ -555,13 +554,8 @@ fn which_writes_a_failing_reopen_needs() {
     ];
     for route in [Route::PeriodicLoop, Route::PeriodicLoopDefaultCap, Route::OnDemandCycle] {
         for (name, variant) in variants {
-            let outcome = std::panic::catch_unwind(|| drive_with(route, variant));
-            let text = match outcome {
-                Ok(Ok(())) => "PASS".to_string(),
-                Ok(Err(failure)) => format!("FAIL: {}", failure.chars().take(260).collect::<String>()),
-                Err(_) => "PANIC".to_string(),
-            };
-            println!("PROBE {route:?} / {name}: {text}");
+            drive_with(route, variant)
+                .unwrap_or_else(|failure| panic!("{route:?} / {name}: {failure}"));
         }
     }
 }

@@ -199,7 +199,6 @@ fn replay_scratch_is_bounded_by_the_window_not_the_tail() {
 }
 
 #[test]
-#[ignore = "large WAL recovery measurement"]
 fn replay_scratch_history_at_scale() {
     let records = std::env::var("REPLAY_SCRATCH_RECORDS")
         .ok()

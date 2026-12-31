@@ -79,7 +79,6 @@ fn a_manifest_lists_the_live_blocks_once() {
 
 /// MEASUREMENT (ignored): the manifest call's busy time and listing size at `DUMP_KEYS` keys.
 #[test]
-#[ignore]
 fn what_one_manifest_call_costs_by_key_count() {
     let keys: usize = std::env::var("DUMP_KEYS").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000);
     let dir = tempfile::tempdir().unwrap();

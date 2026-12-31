@@ -323,9 +323,8 @@ fn large_values_hit_the_byte_cap_before_the_bucket_cap() {
 /// grant. The hold already running was counted before the request, so with a hand-off on release
 /// that count is 0 (1 when a hold ends in the instant before the writer queues); a lock that
 /// lets the releasing thread take it straight back lets the maintenance loop starve the writer.
-/// A measurement, not a gate: run with `--ignored --nocapture` to read the distribution.
+/// A measurement, not a gate: run with `--nocapture` to read the distribution.
 #[test]
-#[ignore]
 fn maintenance_holds_started_while_one_writer_waits() {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;

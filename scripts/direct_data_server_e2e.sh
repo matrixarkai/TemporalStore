@@ -19,7 +19,20 @@
 #
 # Servers this script starts are stopped before it exits. A debug harness refuses to print timings without
 # --allow-debug; this script passes it because it checks answers, not time.
+# Pass --served-roots to test the shared WAL, Index and slab directories on a
+# disposable cluster with the temporalstore bucket already provisioned. Each
+# run must mount the same namespace on a new disk and start periodic maintenance.
 set -u
+verify_args=()
+node_env=()
+if [[ $# == 1 && $1 == --served-roots ]]; then
+  verify_args=(--served-roots)
+  node_env=(TS_STORAGE_BACKEND=matrixobject TS_SERVER_RAFT=false TS_SERVED_ROOTS=1
+            TS_MATRIXOBJECT_BUCKET=temporalstore MATRIXARK_STORAGE_MANAGER_TICK_MS=30 RUST_LOG=info)
+elif [[ $# != 0 ]]; then
+  echo "Usage: $0 [--served-roots]" >&2
+  exit 2
+fi
 ASSERTIONS=$(cd -- "$(dirname -- "$0")" && pwd)/direct_data_server_e2e_assertions.py
 SERVER=${SERVER:?path of the temporalstore data server binary}
 HARNESS=${HARNESS:?path of data_server_write_latency_harness}
@@ -30,6 +43,11 @@ IO_TIMEOUT_MS=${IO_TIMEOUT_MS:-30000}
 PORT=${PORT:-17102}
 WORK=${WORK:-$(mktemp -d)}
 CLUSTER_ID=${CLUSTER_ID:-e2e-$(date +%s)-$$}
+if (( ${#verify_args[@]} )); then
+  WORK=$(mktemp -d "$WORK/served.XXXXXXXX") || exit 1
+  node_env+=("TS_SERVED_NAMESPACE=$CLUSTER_ID/${WORK##*/}")
+  echo "Served root results in $WORK"
+fi
 export TS_MATRIXOBJECT_META_GROUP=${TS_MATRIXOBJECT_META_GROUP:-1}
 export TS_CACHE_MEMORY_BYTES=${TS_CACHE_MEMORY_BYTES:-16777216}
 FAMILIES="string hash set zset list"
@@ -75,7 +93,7 @@ start_node() {  # label, extra env...
   local dir=$WORK/$label; mkdir -p "$dir"
   env -u TS_MATRIXOBJECT_MODE -u TS_SHARED_STORE_URI -u TS_MATRIXOBJECT_META TS_SERVER_BIND_ADDR=127.0.0.1:$PORT TS_SHARD_ID=1 TS_META_ADDR="" \
       TS_CACHE_DIR=$dir/cache TS_BLOCK_STORE_DIR=$dir/blocks TS_INDEX_DIR=$dir/indexes \
-      TS_CLUSTER_ID="$CLUSTER_ID" "$@" "$SERVER" > "$dir/server.log" 2>&1 &
+      TS_CLUSTER_ID="$CLUSTER_ID" "${node_env[@]}" "$@" "$SERVER" > "$dir/server.log" 2>&1 &
   pid=$!
   for _ in $(seq 1 60); do
     (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null && return 0
@@ -121,5 +139,5 @@ apply "$WORK/r.txt" "$WORK/reads3.txt"
 
 stop_node
 
-python3 "$ASSERTIONS" "$WORK"
+python3 "$ASSERTIONS" "$WORK" "${verify_args[@]}"
 exit $?

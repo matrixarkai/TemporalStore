@@ -79,7 +79,6 @@ fn arm(block_cache_bytes: Option<usize>) -> (u64, u64, f64, Option<f64>) {
 }
 
 #[test]
-#[ignore = "measurement: run with --ignored --nocapture"]
 fn block_cache_hit_rate_off_and_on() {
     for (name, bytes) in [("off", None), ("on 4 MiB", Some(4usize << 20)), ("on 16 MiB", Some(16usize << 20))] {
         let (reads, slab_reads, engine_rate, block_rate) = arm(bytes);

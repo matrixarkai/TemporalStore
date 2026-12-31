@@ -1502,7 +1502,6 @@ fn index_framed_size(dir: &std::path::Path, key_chars: usize) -> usize {
 /// many per character of key (which is how many times the key is written), and how many it
 /// spends whatever it carries.
 #[test]
-#[ignore = "measurement; run with --ignored --nocapture --test-threads=1"]
 fn what_a_record_is_made_of_in_absolute_bytes() {
     let dir = tempfile::tempdir().expect("tempdir");
     println!(

@@ -35,7 +35,7 @@
 //!
 //! rust-internal: measures this crate's own counters, no product behaviour
 //!
-//!   cargo test -p temporalstore-rust --lib whether_a_dead_slab_can_be_reclaimed -- --ignored --nocapture
+//!   cargo test -p temporalstore-rust --lib whether_a_dead_slab_can_be_reclaimed -- --nocapture
 
 use crate::engine::reports::{StorageLifecycleRequest, StorageManagerCycleRequest};
 use crate::types::{Command, ExecuteRequest};
@@ -64,7 +64,6 @@ fn noisy_value(index: usize, round: usize, len: usize) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "seals several slabs then kills one; run by name"]
 fn whether_a_dead_slab_can_be_reclaimed() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = crate::TemporalEngine::with_local_dirs(
@@ -95,7 +94,7 @@ fn whether_a_dead_slab_can_be_reclaimed() {
             // is the only way to reach the state under test. What this proves is therefore
             // narrower than a production roll: that the destroy path works on an ELIGIBLE slab,
             // not that the policy would produce one at this size.
-            let roll = engine.block_store.roll_slab().expect("the slab rolls");
+            let roll = engine.block_store.roll_slab_for_shard(1).expect("the slab rolls");
             println!("  rolled after {written} keys: {roll:?}");
         }
     }

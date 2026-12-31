@@ -41,7 +41,6 @@ use super::*;
 /// round, so its working set is a function of the round limit instead. The compaction and dump
 /// probes above measure the time side of that same difference.
 #[test]
-#[ignore]
 fn does_a_storage_cycle_give_the_memory_back() {
     fn resident_kb() -> u64 {
         std::fs::read_to_string("/proc/self/status")
@@ -150,7 +149,6 @@ fn does_a_storage_cycle_give_the_memory_back() {
 /// per object, because the arena is already there. A single-pass version of this test would have
 /// reported whichever number it happened to sample and looked entirely credible.
 #[test]
-#[ignore]
 fn what_a_stored_object_costs_in_memory() {
     fn resident_kb() -> u64 {
         std::fs::read_to_string("/proc/self/status")
@@ -221,7 +219,6 @@ fn what_a_stored_object_costs_in_memory() {
 /// follows: bound the dirty slots per round, dump that set, advance the dumped-log id, and let
 /// the next round take the next set.
 #[test]
-#[ignore]
 fn what_a_dump_costs_as_the_shard_grows() {
     for objects in [1_000usize, 5_000, 20_000] {
         let dir = tempfile::tempdir().unwrap();
@@ -285,13 +282,12 @@ fn what_a_dump_costs_as_the_shard_grows() {
 /// slab proliferation.
 /// What the compaction ROUND BUDGET actually buys, at one shard size.
 ///
-///   cargo test -p temporalstore-rust --lib what_the_compaction_budget_buys -- --ignored --nocapture --test-threads=1
+///   cargo test -p temporalstore-rust --lib what_the_compaction_budget_buys -- --nocapture --test-threads=1
 ///
 /// `COMPACTION_ROUND_BYTES` is 256 MiB, chosen so every store the suite builds still compacts in
 /// ONE round. This asks what the first round costs at smaller budgets, because the stall it was
 /// built to bound is only bounded once the budget is smaller than the live set.
 #[test]
-#[ignore]
 fn what_the_compaction_budget_buys() {
     for budget in [
         256u64 * 1024 * 1024,
@@ -332,7 +328,6 @@ fn what_the_compaction_budget_buys() {
 }
 
 #[test]
-#[ignore]
 fn what_a_whole_shard_compaction_costs() {
     for objects in [1_000usize, 5_000, 20_000] {
         let dir = tempfile::tempdir().unwrap();
@@ -2312,42 +2307,35 @@ fn storage_manager_loop_runs_prepare_reclaim_evict_expire_compact_and_index_gc()
         .any(|item| item.contains("prepare/reclaim/evict/expire/compact/index-GC")));
 }
 
-/// RETIRED: THE MISMATCH THIS PLANTED CANNOT BE PLANTED ANY MORE.
-///
-/// It set a wrong object id on a block's address and asserted that
-/// `storage_recovery_report` reported one `owner_mismatch_block_ref` and refused compaction. Both
-/// halves rested on an address carrying an id that could disagree with the entry's. An address
-/// carries none now, so there is no value to make wrong -- and the detection went with it, because
-/// a comparison between a derived id and the same derivation cannot fail. That loss is deliberate
-/// and is recorded here rather than left as a test asserting zero.
-///
-/// WHAT STILL FIRES in its place: `validate_bucket_ownership_index_from_entries` keeps its FILING
-/// comparison, which is the container's key against the key's own hash -- two independent answers --
-/// and its `!bucket_block_present` term. `storage_reporting` keeps a reuse check, restated over
-/// distinct (kind, key) pairs reaching one derived id, which is a real collision rather than a
-/// planted one.
 #[test]
-#[ignore = "retired: an address carries no object id that could mismatch the entry's"]
-fn recovery_reports_owner_mismatch_and_compaction_refuses_it() {
-    println!("retired: the owner-mismatch detection had no second copy left to compare against");
+fn recovery_reports_a_misfiled_block_even_when_its_owner_is_present() {
+    use crate::engine::storage_bucket_internals::{
+        collect_bucket_index_live_block_entries, validate_bucket_ownership_index_from_entries,
+    };
+    let engine = TemporalEngine::default();
+    engine.load_shard(1);
+    let key = "ownership-control";
+    assert!(engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::StringSet { key: key.into(), value: vec![7; 64] },
+    }).status.ok);
+    let bucket = engine.routing_bucket_for_key(1, key);
+    engine.shards.with_state(1, |state| {
+        let state = state.unwrap();
+        let mut entries = collect_bucket_index_live_block_entries(state);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].filed_bucket(), Some(bucket));
+        let check = |entries: &[_]| validate_bucket_ownership_index_from_entries(
+            1, state, entries, bucket, bucket,
+        );
+        assert!(check(&entries).mismatches.is_empty());
+        entries[0].filed_routing_bucket ^= 1;
+        let report = check(&entries);
+        assert_eq!(report.missing_owner_block_refs, 0);
+        assert_eq!(report.mismatches.len(), 1);
+        assert_eq!(report.mismatches[0].object_key, key);
+    });
 }
-
-
-/// RETIRED: A REUSED ID CANNOT BE PLANTED BY ASSIGNMENT ANY MORE.
-///
-/// It copied one block's object id onto another block's address and asserted the recovery report
-/// named the reuse. The id is derived from (shard, kind, key) now, so the only way two blocks share
-/// one is a genuine hash collision, which this fixture cannot manufacture.
-///
-/// The check itself is NOT gone: `object_lifecycle_report_from_entries` still reports
-/// `reused_object_ids`, restated as "one derived id reached by more than one distinct (kind, key)".
-/// That fires on a real collision and could not fire on a planted one, which is the right way round.
-#[test]
-#[ignore = "retired: an id derived from the key cannot be reassigned to another key"]
-fn recovery_reports_reused_object_id_conflicts() {
-    println!("retired: reuse is now a hash collision, not an assignable field");
-}
-
 
 #[test]
 fn crash_recovery_report_covers_wal_index_block_and_slab_manifest() {
@@ -3921,9 +3909,8 @@ fn what_reading_one_summary_actually_costs() {
 /// clustering could remove nearly all of them; a high number means they already share and there is
 /// nothing here worth a storage-layout change.
 ///
-///   cargo test -p temporalstore-rust --lib how_many_blocks_do_a_retrieves_candidates_span -- --ignored --nocapture --test-threads=1
+///   cargo test -p temporalstore-rust --lib how_many_blocks_do_a_retrieves_candidates_span -- --nocapture --test-threads=1
 #[test]
-#[ignore]
 fn how_many_blocks_do_a_retrieves_candidates_span() {
     println!(
         "
@@ -4051,9 +4038,8 @@ fn how_many_blocks_do_a_retrieves_candidates_span() {
 /// Reports the contiguous RUNS the node extents form. Reads per retrieve fall from one-per-candidate
 /// to one-per-run if the fetch coalesces, and the foreign bytes column says what that costs.
 ///
-///   cargo test -p temporalstore-rust --lib how_scattered_are_node_extents_after_a_real_ingest -- --ignored --nocapture --test-threads=1
+///   cargo test -p temporalstore-rust --lib how_scattered_are_node_extents_after_a_real_ingest -- --nocapture --test-threads=1
 #[test]
-#[ignore]
 fn how_scattered_are_node_extents_after_a_real_ingest() {
     use crate::context_workflow::{
         ingest_extract_context, ContextExtractRequest, ContextIngestExtractRequest,
@@ -4178,9 +4164,8 @@ fn how_scattered_are_node_extents_after_a_real_ingest() {
 /// not a failure of this test: it names precisely what a write still fails to maintain, which is
 /// the next thing to fix.
 ///
-///   cargo test -p temporalstore-rust --lib does_the_per_ingest_reconstruct_change_anything -- --ignored --nocapture --test-threads=1
+///   cargo test -p temporalstore-rust --lib does_the_per_ingest_reconstruct_change_anything -- --nocapture --test-threads=1
 #[test]
-#[ignore]
 fn does_the_per_ingest_reconstruct_change_anything() {
     use crate::context_workflow::{
         ingest_extract_context, ContextExtractRequest, ContextIngestExtractRequest,
@@ -4330,9 +4315,8 @@ fn does_the_per_ingest_reconstruct_change_anything() {
 /// block entry's identity, address and flags, captured after a COMPLETE ingest rather than one
 /// write.
 ///
-///   cargo test -p temporalstore-rust --lib deep_compare_the_index_a_reconstruct_produces -- --ignored --nocapture --test-threads=1
+///   cargo test -p temporalstore-rust --lib deep_compare_the_index_a_reconstruct_produces -- --nocapture --test-threads=1
 #[test]
-#[ignore]
 fn deep_compare_the_index_a_reconstruct_produces() {
     use crate::context_workflow::{
         ingest_extract_context, ContextExtractRequest, ContextIngestExtractRequest,
@@ -4811,7 +4795,6 @@ fn what_post_write_maintenance_costs_per_key_kind() {
 ///
 ///   cargo test --features alloc-probe -p temporalstore-rust --lib where_a_record_is_kept -- --ignored --nocapture --test-threads=1
 #[test]
-#[ignore]
 fn where_a_record_is_kept() {
     const RECORDS: usize = 5_000;
 
@@ -5963,9 +5946,8 @@ fn context_object_keys_keep_their_exact_bytes() {
 /// on an existing maintenance path recovers it. RSS falling on the drop means there is nothing to
 /// fix here.
 ///
-///   cargo test -p temporalstore-rust --lib how_much_resident_memory_is_the_allocator_holding -- --ignored --nocapture --test-threads=1
+///   cargo test -p temporalstore-rust --lib how_much_resident_memory_is_the_allocator_holding -- --nocapture --test-threads=1
 #[test]
-#[ignore]
 fn how_much_resident_memory_is_the_allocator_holding() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     extern "C" {
@@ -6604,9 +6586,8 @@ fn what_capturing_a_writes_key_states_costs() {
 /// long as they are cached. If the two are equal in practice, every cached node holds 1.5 KB of
 /// duplicate at 384 dimensions for nothing.
 ///
-///   cargo test -p temporalstore-rust --lib does_a_cached_node_carry_its_vector_twice -- --ignored --nocapture --test-threads=1
+///   cargo test -p temporalstore-rust --lib does_a_cached_node_carry_its_vector_twice -- --nocapture --test-threads=1
 #[test]
-#[ignore]
 fn does_a_cached_node_carry_its_vector_twice() {
     use crate::context_workflow::{
         ingest_extract_context, ContextExtractRequest, ContextIngestExtractRequest,
@@ -7388,7 +7369,6 @@ fn is_the_per_record_cost_really_per_record() {
 ///
 ///   cargo test --features alloc-probe -p temporalstore-rust --lib what_grows_outside_the_shard_index -- --ignored --nocapture --test-threads=1
 #[test]
-#[ignore]
 fn what_grows_outside_the_shard_index() {
     let counts_at = |records: u64| -> (usize, usize, usize) {
         let dir = tempfile::tempdir().unwrap();
@@ -7538,7 +7518,6 @@ fn what_dropping_the_shard_gives_back() {
 ///
 ///   cargo test --features alloc-probe -p temporalstore-rust --lib where_a_record_is_kept_everywhere -- --ignored --nocapture --test-threads=1
 #[test]
-#[ignore]
 fn where_a_record_is_kept_everywhere() {
     const RECORDS: usize = 20_000;
 
@@ -7794,7 +7773,7 @@ fn what_a_bucket_costs() {
 
 /// What the cheap index-GC gate SAVES, measured as two arms in ONE process. Prints.
 ///
-///   cargo test --release -p temporalstore-rust --lib what_the_cheap_index_gc_gate_saves -- --ignored --nocapture
+///   cargo test --release -p temporalstore-rust --lib what_the_cheap_index_gc_gate_saves -- --nocapture
 ///
 /// Two arms, differing only in the byte threshold:
 ///
@@ -7812,7 +7791,6 @@ fn what_a_bucket_costs() {
 /// scan and nothing else. Both arms are asserted not to have collected, because if either did,
 /// the difference would include collection work and would not be a gate measurement at all.
 #[test]
-#[ignore]
 fn what_the_cheap_index_gc_gate_saves() {
     for records in [4_000usize, 16_000] {
         let dir = tempfile::tempdir().unwrap();
@@ -8033,7 +8011,7 @@ if a fourth consumer was added, give it the slice rather than its own scan.",
 
 /// `apply_storage_lifecycle` walks the shard TWELVE times. Which of its pieces? Prints.
 ///
-///   cargo test --release -p temporalstore-rust --lib what_apply_storage_lifecycle_walks -- --ignored --nocapture
+///   cargo test --release -p temporalstore-rust --lib what_apply_storage_lifecycle_walks -- --nocapture
 ///
 /// `what_each_plan_call_walks` measures the calls a round makes and finds one that dominates:
 /// `bucket_storage_summaries` 1.0x, `storage_wal_reclaim_plan` 2.0x, `storage_lifecycle_plan`
@@ -8052,7 +8030,6 @@ if a fourth consumer was added, give it the slice rather than its own scan.",
 /// Every arm builds a FRESH shard: `apply_storage_lifecycle` mutates (it dumps, writes manifests
 /// and clears dirty state), so reusing one engine would measure a different store each time.
 #[test]
-#[ignore]
 fn what_apply_storage_lifecycle_walks() {
     const RECORDS: usize = 4_000;
 
@@ -8640,7 +8617,7 @@ opens is unrecoverable durable loss",
 
 /// What does COMPACTION's preamble walk, piece by piece? Prints.
 ///
-///   cargo test --release -p temporalstore-rust --lib what_the_compaction_preamble_walks -- --ignored --nocapture
+///   cargo test --release -p temporalstore-rust --lib what_the_compaction_preamble_walks -- --nocapture
 ///
 /// `compact_shard_blocks_with_budgets` takes the shard WRITE lock and then, before any budget is
 /// consulted, builds six reports. A round's WORK is bounded and resumable -- `compaction_rounds`
@@ -8655,7 +8632,6 @@ opens is unrecoverable durable loss",
 /// multiple of the shard's live block count. All of these take `&ShardState` and mutate nothing,
 /// so they can be measured in any order under a single read lock.
 #[test]
-#[ignore]
 fn what_the_compaction_preamble_walks() {
     const RECORDS: usize = 4_000;
 
@@ -8787,7 +8763,7 @@ fn what_the_compaction_preamble_walks() {
 
 /// What does ONE write cost in durability barriers, and where do they land? Prints.
 ///
-///   cargo test --release -p temporalstore-rust --lib what_a_write_costs_in_barriers -- --ignored --nocapture
+///   cargo test --release -p temporalstore-rust --lib what_a_write_costs_in_barriers -- --nocapture
 ///
 /// "COMMAND BATCHING" IS THE WRONG AXIS FOR THIS LOG, and an earlier note used it anyway.
 ///
@@ -8813,7 +8789,6 @@ fn what_the_compaction_preamble_walks() {
 /// how many. Read the per-write column: a value near 1.0 for a site means every single write pays
 /// that barrier.
 #[test]
-#[ignore]
 fn what_a_write_costs_in_barriers() {
     for records in [500usize, 2_000] {
         let dir = tempfile::tempdir().unwrap();
@@ -9071,7 +9046,7 @@ and the doc above says why; do not file the constant down without reading it."
 
 /// WHO walks the shard, by source location. Prints.
 ///
-///   cargo test --release -p temporalstore-rust --lib who_walks_the_shard -- --ignored --nocapture
+///   cargo test --release -p temporalstore-rust --lib who_walks_the_shard -- --nocapture
 ///
 /// `what_each_plan_call_walks` measures `apply_storage_lifecycle` at 10.0x the shard while every
 /// one of its callees sums to 6.0x. Four walks are inside the body, and no probe row can reach
@@ -9084,7 +9059,6 @@ and the doc above says why; do not file the constant down without reading it."
 /// Read it as "file:line -> entries materialized". A line appearing with N times the shard's live
 /// block count was entered N times.
 #[test]
-#[ignore]
 fn who_walks_the_shard() {
     const RECORDS: usize = 4_000;
 
@@ -9154,7 +9128,7 @@ fn who_walks_the_shard() {
 
 /// What does each individual plan call WALK? Prints.
 ///
-///   cargo test --release -p temporalstore-rust --lib what_each_plan_call_walks -- --ignored --nocapture
+///   cargo test --release -p temporalstore-rust --lib what_each_plan_call_walks -- --nocapture
 ///
 /// `which_stages_walk_every_live_block` attributes a round's 35x live-block walk to two stages --
 /// `reclaim_index` 18x and `reclaim_wal` 16x -- but not to the CALLS inside them. An earlier
@@ -9170,7 +9144,6 @@ fn who_walks_the_shard() {
 /// MUTATE (they dump, write manifests and clear dirty state), so they are measured last and in
 /// that order -- re-running this probe's earlier rows after them would measure a different shard.
 #[test]
-#[ignore]
 fn what_each_plan_call_walks() {
     const RECORDS: usize = 4_000;
 

@@ -49,7 +49,7 @@
 //!
 //! rust-internal: measures this crate's own index, no product behaviour
 //!
-//!   cargo test -p temporalstore-rust --lib how_many_keys_a_cached_frame_serves -- --ignored --nocapture
+//!   cargo test -p temporalstore-rust --lib how_many_keys_a_cached_frame_serves -- --nocapture
 
 use std::collections::BTreeMap;
 
@@ -121,7 +121,6 @@ fn measure(value: usize) -> (usize, usize, usize, usize, usize) {
 }
 
 #[test]
-#[ignore = "seeds four stores and walks their indexes; run by name"]
 fn how_many_keys_a_cached_frame_serves() {
     let readings: Vec<(usize, usize, usize, usize, usize)> =
         [64_usize, 256, 1_024, 4_096].into_iter().map(measure).collect();

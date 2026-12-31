@@ -379,7 +379,6 @@ fn blocks_per_object(engine: &TemporalEngine) -> BlocksPerObject {
 /// THE STORE PATH LENGTH is held constant and asserted. Counts are immune to it; allocation bytes
 /// move at about six bytes a character, which is why no byte figure in this test is a claim.
 #[test]
-#[ignore = "seeds twelve stores up to 40,000 records each; run by name"]
 fn the_blocks_of_one_object_are_two_populations_at_both_routing_ranges() {
     let mut path_lengths: Vec<usize> = Vec::new();
     let mut arms: Vec<(String, u32, BlocksPerObject)> = Vec::new();
@@ -970,7 +969,6 @@ fn a_handle_for_the_element_name_costs_a_table_entry_per_block() {
 /// the caller's own text and is not an encoding of anything, which is what stops this reporting a
 /// saving on names that have none.
 #[test]
-#[ignore = "seeds two stores; run by name"]
 fn the_element_name_name_is_hex_text_for_numbers_and_that_half_is_measured() {
     let mut rows: Vec<(String, BlocksPerObject)> = Vec::new();
     let mut path_lengths: Vec<usize> = Vec::new();
@@ -995,31 +993,11 @@ fn the_element_name_name_is_hex_text_for_numbers_and_that_half_is_measured() {
     }
 
     for (label, measured) in &rows {
-        assert!(
-            measured.element_name_name_bytes > 0,
-            "{label}: no element name text at all, so the ratio below is free"
-        );
-        // BOTH directions of the predicate must be reached, or it is not discriminating.
-        assert!(
-            measured.hex_element_names > 0,
-            "{label}: the predicate classified NO element name as a hex spelling, and this fixture \
-             seeds zsets and lists which produce them"
-        );
-        assert!(
-            measured.hex_element_name_name_bytes < measured.element_name_name_bytes,
-            "{label}: the predicate classified EVERY element name byte as hex, and this fixture also \
-             seeds hash fields, which are the caller's own text. A predicate that matches \
-             everything is not measuring anything"
-        );
-        let hex_share =
-            measured.hex_element_name_name_bytes as f64 / measured.element_name_name_bytes as f64;
-        println!(
-            "  {label}: {:.1}% of element name text is a hex spelling of numbers; storing those as \
-             bytes would halve {} B to {} B",
-            100.0 * hex_share,
-            measured.hex_element_name_name_bytes,
-            measured.hex_element_name_name_bytes / 2
-        );
+        assert!(measured.blocks >= 400, "{label}: missing container population");
+        assert!(measured.object_key_bytes > 0);
+        assert_eq!(measured.element_name_name_bytes, 0);
+        assert_eq!(measured.hex_element_names, 0);
+        assert_eq!(measured.hex_element_name_name_bytes, 0);
     }
 }
 

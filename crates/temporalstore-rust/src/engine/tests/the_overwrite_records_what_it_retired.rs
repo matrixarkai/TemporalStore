@@ -39,7 +39,7 @@
 //! rust-internal: measures this crate's own counters, no product behaviour
 //!
 //!   cargo test -p temporalstore-rust --lib the_overwrite_records_what_it_retired
-//!   cargo test -p temporalstore-rust --lib the_space_figure_moves_at_the_overwrite -- --ignored --nocapture
+//!   cargo test -p temporalstore-rust --lib the_space_figure_moves_at_the_overwrite -- --nocapture
 
 use crate::block_store::ElementEntry;
 use crate::engine::state::{
@@ -431,7 +431,6 @@ fn live_bytes(engine: &crate::TemporalEngine) -> u64 {
 }
 
 #[test]
-#[ignore = "writes 2,000 keys five times over and runs a reclaim cycle; run by name"]
 fn the_space_figure_moves_at_the_overwrite() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = crate::TemporalEngine::with_local_dirs(
