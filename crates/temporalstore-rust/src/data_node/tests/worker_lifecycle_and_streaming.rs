@@ -867,6 +867,11 @@ fn async_shared_field_hash_write_packs_a_small_projection() {
 fn conditional_hash_batch_keeps_only_newer_rows() {
     let engine = TemporalEngine::default();
     engine.load_shard(1);
+    // Quota accounting requires immediate physical materialization.
+    assert!(engine.set_config(SetConfigRequest {
+        shard_id: 1,
+        config: Config { version: 2, maxmemory_bytes: Some(64 << 20), ..Config::default() },
+    }).ok);
     let runtime = DataNodeRuntime::new_without_workers_for_test(engine, 4);
     let encode_timestamp = |seconds| {
         <TestTimestamp as prost::Message>::encode_to_vec(&TestTimestamp {

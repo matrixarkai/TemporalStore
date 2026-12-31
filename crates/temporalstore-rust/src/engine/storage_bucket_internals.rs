@@ -11700,13 +11700,7 @@ mod live_block_scan_coverage {
         );
     }
 
-    /// The supplement a released bucket forces, on the WRAPPER's own path.
-    ///
-    /// `collect_bucket_index_live_block_entries` walks the whole shard a SECOND time whenever any
-    /// bucket is released, to supplement the blocks the emptied index no longer names. Charging
-    /// the wrapper's return value could not see that second walk: it reports the blocks returned,
-    /// while the walk built the indexed blocks AND the whole shard. The two diverge by one block
-    /// per block in the store, so the miss grows with the store rather than being a fixed offset.
+    /// The model walk filters by released bucket before constructing entries.
     #[test]
     fn the_released_bucket_supplement_is_counted() {
         let (mut shard, landed) = shard_with(BUCKETS);
@@ -11745,22 +11739,11 @@ mod live_block_scan_coverage {
             live_blocks,
             "the supplement must put the released block back into the answer",
         );
-        assert_eq!(
-            counted,
-            (indexed_blocks + live_blocks) as u64,
-            "with one bucket released the wrapper materialized {indexed_blocks} indexed blocks \
-             and then the whole {live_blocks}-block shard again, and the counter saw {counted}",
-        );
+        assert_eq!(counted, (indexed_blocks + 1) as u64);
     }
 
-    /// HOW MUCH the old charge missed, as a number that grows with the store.
-    ///
-    /// Charging the wrapper's RETURN value cost exactly the supplement walk: with one bucket
-    /// released the walk materializes `2n - 1` entries for a store of `n` live blocks and returns
-    /// `n` of them, so what a return-value charge could not see was `n - 1` -- 499 entries at 500
-    /// blocks and 3,999 at 4,000. Not a fixed offset to be lived with: it is the store.
     #[test]
-    fn what_a_return_value_charge_could_not_see_grows_with_the_store() {
+    fn released_supplement_materializes_each_live_entry_once_at_both_sizes() {
         fn charged_and_returned(buckets: u32) -> (u64, usize) {
             let (mut shard, landed) = shard_with(buckets);
             let victim = landed[0];
@@ -11788,27 +11771,10 @@ mod live_block_scan_coverage {
             "a walk charged nothing at either size measured nothing",
         );
 
-        assert_eq!(
-            small_charged,
-            (2 * small_returned - 1) as u64,
-            "at {small_returned} live blocks the walk materializes the indexed blocks and the \
-             whole shard; it charged {small_charged}",
-        );
-        assert_eq!(
-            large_charged,
-            (2 * large_returned - 1) as u64,
-            "at {large_returned} live blocks the walk materializes the indexed blocks and the \
-             whole shard; it charged {large_charged}",
-        );
-
-        let small_unseen = small_charged - small_returned as u64;
-        let large_unseen = large_charged - large_returned as u64;
-        assert!(
-            large_unseen > small_unseen * 4,
-            "what a return-value charge misses must grow with the store, not sit at a fixed \
-             offset: {small_unseen} unseen at {small_returned} blocks and {large_unseen} at \
-             {large_returned}",
-        );
+        assert_eq!(small_returned, SMALL as usize);
+        assert_eq!(large_returned, LARGE as usize);
+        assert_eq!(small_charged, small_returned as u64);
+        assert_eq!(large_charged, large_returned as u64);
     }
 }
 

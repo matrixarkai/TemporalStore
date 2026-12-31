@@ -167,7 +167,7 @@ fn a_gated_removal_stays_removed_across_a_reload() {
     let blocks = dir.path().join("blocks");
     let indexes = dir.path().join("indexes");
     let victim = member_bytes(2);
-    let victim_element_name = hex::encode(&victim);
+    let victim_element_name = crate::engine::container_blocks::member_element_name(&victim);
 
     {
         let engine = TemporalEngine::with_local_dirs(

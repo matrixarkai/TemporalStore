@@ -1630,17 +1630,22 @@ impl<K: RecordedKind> RecordedMap<K> {
         // re-score of a one-block-per-element container re-run the whole-object pass on its next
         // rewrite or removal -- `the_whole_object_is_checked_once_whatever_the_writes_and_the_size`
         // counted 29 passes for 100 writes where the bound is one.
-        let installed_address = super::CarriedValue::carried_address(&value);
-        let previous_address = self.entries.get(object_key)
-            .and_then(|row| row.elements.element_address(&element));
-        let stays_on_its_block = previous_address.as_ref().is_some_and(|previous| {
-            super::live_block_key(previous) == super::live_block_key(&installed_address)
-        });
-        if !APPENDED && !stays_on_its_block {
-            self.ordinals.forget_unshared(object_key);
-        }
-        if self.ordinals.contains(object_key) {
-            self.ordinals.replace(object_key, previous_address, Some(installed_address));
+        // A cold ordinal cache has neither a summary to update nor an
+        // unshared decision to invalidate. Avoid searching the field twice.
+        let tracked = self.ordinals.contains(object_key);
+        if tracked || (!APPENDED && self.ordinals.is_unshared(object_key)) {
+            let installed_address = super::CarriedValue::carried_address(&value);
+            let previous_address = self.entries.get(object_key)
+                .and_then(|row| row.elements.element_address(&element));
+            let stays_on_its_block = previous_address.as_ref().is_some_and(|previous| {
+                super::live_block_key(previous) == super::live_block_key(&installed_address)
+            });
+            if !APPENDED && !stays_on_its_block {
+                self.ordinals.forget_unshared(object_key);
+            }
+            if tracked {
+                self.ordinals.replace(object_key, previous_address, Some(installed_address));
+            }
         }
         if let Some(row) = self.entries.get_mut(object_key) {
             let was_live = !row.is_vacant();

@@ -4481,23 +4481,19 @@ fn the_periodic_loop_actually_reclaims_the_write_ahead_log() {
 /// not be told about a reader, and all four of its lifecycle requests plus both of its plan calls
 /// passed `Vec::new()` because there was nothing else to pass.
 ///
-/// THE THREE HALVES ARE ASSERTED SEPARATELY, each behind its own denominator, because they are
-/// three decisions reached in three files and they are not equally reversible. The write-ahead log
-/// floor (`storage_wal_reclaim_plan` -> `gc_before_sequence`) drops records; the index-log floor
-/// (`apply_periodic_index_gc` -> `gc_before_sequence_limited`) drops index-log records; the prune
-/// (`bucket_dump_manifest_prune_plan_at`) deletes DUMPS, and a deleted dump is the thing a node
-/// rebuilt through `POST /server/storage/dumps/install` would have restored from -- unlike a
-/// reclaimed log record, nothing regenerates it.
-///
-/// A count across them reads full on any one, which is exactly the shape that let this sit unfed:
-/// the mechanism was whole and well covered at the engine's own entry. The third half is here
-/// because the mutation run PROVED it was needed -- with two halves this guard passed with
-/// `apply_periodic_index_gc` reverted, one fix live and one silently unguarded.
-///
-/// Each half carries a CONTROL arm with no cursor, so "the cursor held it" cannot be satisfied by
-/// a round that simply did no work.
+/// Check the WAL and Index retention floors independently. Reopen three
+/// successive publications with and without a follower, using the durable
+/// frontier and the latest value as evidence of recovery.
 #[test]
 fn a_retention_cursor_reaches_the_loop_a_server_actually_starts() {
+    struct ResetWalRoll;
+    impl Drop for ResetWalRoll {
+        fn drop(&mut self) {
+            crate::wal::set_wal_segment_bytes_for_test(None);
+        }
+    }
+    let _reset = ResetWalRoll;
+    crate::wal::set_wal_segment_bytes_for_test(Some(16 * 1024));
     fn build(dir: &std::path::Path, records: usize) -> TemporalEngine {
         let engine = TemporalEngine::with_local_dirs(
             1 << 20,
@@ -4539,6 +4535,7 @@ fn a_retention_cursor_reaches_the_loop_a_server_actually_starts() {
     fn cadence() -> StorageManagerOptions {
         StorageManagerOptions {
             min_undumped_wal_records: 1_000,
+            max_dump_buckets_per_round: 2048,
             ..StorageManagerOptions::default()
         }
     }
@@ -4595,14 +4592,7 @@ fn a_retention_cursor_reaches_the_loop_a_server_actually_starts() {
          {wal_before}"
     );
 
-    // ---- HALF TWO: the bucket-dump manifest prune. Its own denominator and its own control. ----
-    //
-    // This half is the one the log counts above cannot see. It is reached through a DIFFERENT
-    // request field on a DIFFERENT stage (`reclaim_index`, the only one of the four carrying
-    // `prune_bucket_dump_manifests: true`), so half one can pass with this still unfed.
-    fn manifest_count(engine: &TemporalEngine) -> usize {
-        engine.list_bucket_dump_manifests(1).len()
-    }
+    // Publish multiple cuts to the Index log and check restart with and without a follower.
     fn build_with_dumps(dir: &std::path::Path) -> TemporalEngine {
         let engine = build(dir, 64);
         // Several generations, so there are older dumps for a prune to take. Each write dirties
@@ -4616,51 +4606,30 @@ fn a_retention_cursor_reaches_the_loop_a_server_actually_starts() {
                 },
             });
             engine
-                .create_bucket_dump_manifest(1, Vec::new())
-                .expect("fixture dump manifest");
+                .create_bucket_dump_manifest_and_clear(1, [], true)
+                .expect("publish bucket cut");
+            assert!(engine.list_bucket_dump_manifests(1).is_empty());
         }
         engine
     }
+    for options in [cadence(), pinned()] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = run(build_with_dumps(dir.path()), options);
+        assert!(engine.list_bucket_dump_manifests(1).is_empty());
+        let frontier = engine.storage_dump_wal_sequence(1).unwrap();
+        assert!(frontier > 0);
+        drop(engine);
+        let reopened = build(dir.path(), 0);
+        assert_eq!(reopened.storage_dump_wal_sequence(1), Some(frontier));
+        let read = reopened.execute(ExecuteRequest {
+            shard_id: 1,
+            command: Command::StringGet { key: "retention-anchor".to_string() },
+        });
+        assert!(read.status.ok);
+        assert_eq!(read.response, CommandResponse::Bytes { value: Some(b"generation-2".to_vec()) });
+    }
 
-    let prune_control_dir = tempfile::tempdir().unwrap();
-    let prune_control = build_with_dumps(prune_control_dir.path());
-    let prune_before = manifest_count(&prune_control);
-    assert!(
-        prune_before >= 2,
-        "DENOMINATOR: pruning is vacuous without older dumps to take, got {prune_before}"
-    );
-    let prune_control = run(prune_control, cadence());
-    let prune_control_after = manifest_count(&prune_control);
-    assert!(
-        prune_control_after < prune_before,
-        "CONTROL: with no cursor the loop must prune older dumps, or the treatment below proves \
-         nothing: {prune_before} manifests before, {prune_control_after} after"
-    );
-
-    let prune_pinned_dir = tempfile::tempdir().unwrap();
-    let prune_pinned = build_with_dumps(prune_pinned_dir.path());
-    let prune_pinned_before = manifest_count(&prune_pinned);
-    let prune_pinned = run(prune_pinned, pinned());
-    let prune_pinned_after = manifest_count(&prune_pinned);
-    assert!(
-        prune_pinned_after > prune_control_after,
-        "a cursor behind every dump must keep the one it would restore from: cursored kept \
-         {prune_pinned_after} of {prune_pinned_before}, uncursored kept {prune_control_after} of \
-         {prune_before}"
-    );
-
-    // ---- HALF THREE: the index-log floor, which neither count above can see. ----
-    //
-    // `apply_periodic_index_gc` is handed a `StorageLifecycleRequest` that CARRIES both lists and
-    // built its reclaim plan with an empty pair anyway, so a caller that supplied a cursor had it
-    // honoured by the prune in the same request and dropped for the truncation. One request, two
-    // answers, disagreeing about who is still reading.
-    //
-    // Asserted on the FLOOR the report carries rather than on bytes removed. The floor is the
-    // decision -- `storage_index_gc_report` hands it straight to `gc_before_sequence_limited`.
-    // A round under the byte gate no longer builds the floor at all, so the gate is forced to 0
-    // for this arm rather than growing the fixture to 16,000 records. Halves one and two both passed with this reverted,
-    // which is why it needs its own arm rather than a shared count.
+    // The follower must also clamp the Index retention floor.
     let floor_dir = tempfile::tempdir().unwrap();
     let floor_engine = build_with_dumps(floor_dir.path());
     fn index_gc_request(

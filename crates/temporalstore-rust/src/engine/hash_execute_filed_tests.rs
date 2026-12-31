@@ -400,8 +400,8 @@ fn batch_hash_dirty_marks_keep_the_first_cold_mark_and_legacy_fallback() {
     }]);
     assert_eq!(
         storage_bucket_internals::dirty_propagation_visits() - visits,
-        7,
-        "writers without a filing proof retain the conservative propagation"
+        0,
+        "a filed scalar update must not propagate through the already dirty row"
     );
     dirty();
     engine.write_ahead_log_store().flush(1).unwrap();
