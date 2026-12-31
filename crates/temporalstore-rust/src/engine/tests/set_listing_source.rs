@@ -65,6 +65,7 @@ fn load_on(engine: &TemporalEngine) {
         "the fixture could not load shard 1: {:?}",
         response.status
     );
+    super::gated_listing_folds_the_blocks::use_block_listing(engine);
 }
 
 fn member_bytes(index: usize) -> Vec<u8> {

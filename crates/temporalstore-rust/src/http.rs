@@ -688,12 +688,19 @@ fn buffered_content_type(body: &[u8]) -> &'static str {
 /// from a kept-alive connection. Returns the head bytes plus any body bytes that
 /// arrived in the same read ("body prefix"). Returns `Ok(None)` when the peer
 /// cleanly closes (or goes idle) at a request boundary.
-fn read_request_head(stream: &mut TcpStream) -> Result<Option<(Vec<u8>, Vec<u8>)>, HttpError> {
+fn read_request_head(stream: &mut impl Read) -> Result<Option<(Vec<u8>, Vec<u8>)>, HttpError> {
     let marker = b"\r\n\r\n";
     let mut buffer = Vec::new();
     let mut chunk = [0; 4096];
     loop {
-        match stream.read(&mut chunk) {
+        let remaining = MAX_REQUEST_HEAD_BYTES - buffer.len();
+        if remaining == 0 {
+            return Err(HttpError::BadResponse(
+                "request head exceeds maximum size".to_string(),
+            ));
+        }
+        let limit = remaining.min(chunk.len());
+        match stream.read(&mut chunk[..limit]) {
             Ok(0) => {
                 if buffer.is_empty() {
                     return Ok(None); // clean close at boundary
@@ -707,11 +714,6 @@ fn read_request_head(stream: &mut TcpStream) -> Result<Option<(Vec<u8>, Vec<u8>)
                     let body_prefix = buffer[header_end..].to_vec();
                     buffer.truncate(header_end);
                     return Ok(Some((buffer, body_prefix)));
-                }
-                if buffer.len() > MAX_REQUEST_HEAD_BYTES {
-                    return Err(HttpError::BadResponse(
-                        "request head exceeds maximum size".to_string(),
-                    ));
                 }
             }
             Err(err) if buffer.is_empty() && is_idle_timeout(&err) => {
@@ -1341,19 +1343,32 @@ mod tests {
 
     #[test]
     fn a_request_head_that_never_ends_is_dropped_at_the_head_bound() {
-        let (addr, server) = serve_one(|_request| panic!("an unfinished head must not reach the handler"));
+        // A successful client write can still be queued in the socket buffer.
+        // Count bytes consumed by the server reader directly.
+        let mut input = std::io::Cursor::new(vec![b'a'; MAX_REQUEST_HEAD_BYTES * 4]);
+        assert!(matches!(
+            read_request_head(&mut input),
+            Err(HttpError::BadResponse(message)) if message == "request head exceeds maximum size"
+        ));
+        assert_eq!(input.position(), MAX_REQUEST_HEAD_BYTES as u64);
+
+        let (addr, server) = serve_one(|_request| panic!("an unfinished head reached the handler"));
         let mut client = TcpStream::connect(&addr).unwrap();
-        let junk = vec![b'a'; 1024];
-        let mut sent = 0usize;
-        // Keep sending without a terminator; the server must hang up near the bound, not buffer on.
-        while sent < MAX_REQUEST_HEAD_BYTES * 4 {
-            if client.write_all(&junk).is_err() {
-                break;
-            }
-            sent += junk.len();
-        }
+        client.write_all(&vec![b'a'; MAX_REQUEST_HEAD_BYTES]).unwrap();
+        client.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        assert_eq!(client.read(&mut [0; 1]).unwrap(), 0);
         server.join().unwrap();
-        assert!(sent <= MAX_REQUEST_HEAD_BYTES * 2 + 64 * 1024, "server kept reading: {sent}");
+    }
+
+    #[test]
+    fn a_complete_head_at_the_bound_leaves_the_body_readable() {
+        let mut bytes = vec![b'a'; MAX_REQUEST_HEAD_BYTES - 4];
+        bytes.extend_from_slice(b"\r\n\r\nbody");
+        let mut input = bytes.as_slice();
+        let (head, prefix) = read_request_head(&mut input).unwrap().unwrap();
+        assert_eq!(head.len(), MAX_REQUEST_HEAD_BYTES);
+        assert!(prefix.is_empty());
+        assert_eq!(input, b"body");
     }
 
     #[test]

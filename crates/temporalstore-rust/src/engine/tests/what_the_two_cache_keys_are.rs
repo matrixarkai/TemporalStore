@@ -52,6 +52,8 @@ use crate::types::{Command, CommandResponse, ExecuteRequest};
 
 #[test]
 fn what_the_two_cache_keys_are() {
+    // Exercise the page cache used by log-resident values.
+    let _wal = crate::engine::value_once_in_test(true);
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = crate::TemporalEngine::with_local_dirs(
         64 * 1024 * 1024,

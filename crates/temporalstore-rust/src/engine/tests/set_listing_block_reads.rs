@@ -265,6 +265,7 @@ fn a_set_listing_reads_one_block_per_member_and_a_zset_listing_reads_none() {
     let path_len = dir.path().as_os_str().len();
     let engine = engine_on(dir.path());
     load_on(&engine);
+    super::gated_listing_folds_the_blocks::use_block_listing(&engine);
 
     println!("\n=== block reads per member, cold listing ===");
     println!("  store path {path_len} characters (equal for every arm in this test)");
@@ -632,58 +633,10 @@ fn every_member_a_set_listing_returns_is_already_spelled_by_its_element_name() {
 // 3. WHY THE RESIDENT MAP IS NOT THE CHEAPER SOURCE
 // =================================================================================================
 
-/// THE RESIDENT MAP AND WHAT THE STORE ACTUALLY SERVES ARE NOT ONE POPULATION, AND THE LIVE BLOCK
-/// INDEX CAN NO LONGER BE ASKED WHICH MEMBERS A SET HOLDS AT ALL.
-///
-/// # WHY THIS IS RESTATED AND NOT RE-GOLDENED
-///
-/// This arm compared `shard.sets` against a member population DECODED OUT OF THE ELEMENT NAME each
-/// block is filed under. That population no longer exists.
-/// `bucket_index_element_name_block_addresses` hardcodes `None` in the pair's first slot on ALL THREE
-/// of its return paths -- the lookup arm, the released arm and the bucket walk -- so the walk hands
-/// back addresses and nothing else. Measured here: resident map 2 member(s), live block index 0.
-///
-/// AND THE DERIVED SIDE OF THIS MERGE IS NOW EMPTY, which is the fact that makes the rest of it
-/// matter. `reconcile_secondary_views_from_bucket_index` builds `derived` from the live block index,
-/// and rebuilding a set's members from there needs the element name the entry no longer carries.
-/// Measured by handing the merge an EMPTY persisted map: `shard.sets` came back empty, so nothing
-/// in it came from the derived side. The resident set map is therefore wholly the durable
-/// snapshot's now, and the address test in `fill_absent_elements` is the only filter standing
-/// between a stale snapshot and the map a reader trusts.
-///
-/// SO THE COMPARISON IS RE-ATTRIBUTED TO THE SOURCE THAT CAN STILL ANSWER, which is the serving
-/// path. `SMEMBERS` is asked outright, with the shard lock DROPPED first, and its answer is the
-/// population a listing walks. That is not a convenience: the block PAYLOAD cannot stand in for it,
-/// because the payload OVER-REPORTS. Measured on this fixture, the removed member's block is still
-/// live and still states the member as present, with the removal held in a SEPARATE tombstone block
-/// whose entry is deleted. A population read off the payload therefore returns 2 and agrees with
-/// the resident map, which would make the control below pass and the finding vanish.
-///
-/// # AND THE FINDING IS INVERTED BACK, WITH A NEW MECHANISM
-///
-/// This assertion has now been turned over twice, and the history is the point. It first read
-/// `in_map.contains(&removed)` -- the merge resurrects. #2017's fix made `fill_absent_elements` ask
-/// of every persisted element the question #2005 asks of every CARRIED one, "is there still a block
-/// at this address?", and the assertion was inverted to `!in_map.contains(&removed)`.
-///
-/// THAT FIX'S PREMISE WAS ONE BLOCK PER ELEMENT, AND THE COLLAPSE REMOVED IT. With one index entry a
-/// block, a block SURVIVES the removal of one of its elements: the address stays live while the
-/// element on it is dead. An address-liveness test therefore stopped being a proxy for
-/// element-liveness at exactly that moment, and the merge resurrects again -- measured at map 2
-/// against a served 1. The assertion is turned back rather than deleted, so that if the merge is
-/// ever taught to ask about the ELEMENT the arm goes red and says so.
-///
-/// THE REFUSAL THIS MODULE EXISTS FOR IS THEREFORE RE-ESTABLISHED ON FRESH GROUNDS, and it is
-/// stronger than it was: a listing served from `shard.bucket_index.sets` would hand back a member the store was
-/// told to forget, and the only reason the store does not is that the listing is not served from
-/// there. Both halves are asserted, because the divergence alone does not say which side is right.
-///
-/// THE CONTROL is the member that was never removed: it must be in BOTH populations, or the fixture
-/// is one where the serving path is simply empty and the finding is an artefact.
-///
-/// rust-internal: calls the engine's own reconcile directly, then the command surface
+/// An individually owned block retires with its member. Reconcile must reject a
+/// stale snapshot entry even when another member keeps the set alive.
 #[test]
-fn the_resident_set_map_and_the_live_block_index_are_not_the_same_population() {
+fn retired_set_member_stays_absent_after_reconciling_an_older_map() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = engine_on(dir.path());
     load_on(&engine);
@@ -750,16 +703,8 @@ fn the_resident_set_map_and_the_live_block_index_are_not_the_same_population() {
         "the removed member is still listed, so this fixture never removed anything"
     );
 
-    // THE REMOVED MEMBER'S BLOCK OUTLIVES ITS ELEMENT, and that is the premise of everything below,
-    // so it is measured rather than asserted from the source. One entry a block means a block cannot
-    // be dropped because one of its elements went.
     let payload_population = payload_members(&engine, &key);
-    assert!(
-        payload_population.contains(&removed),
-        "the live blocks no longer state the removed member, so an address-liveness test would \
-         refuse it and this arm has nothing to find. One entry a block is what keeps the block alive \
-         through the removal of its element"
-    );
+    assert_eq!(payload_population, BTreeSet::from([kept.clone()]));
 
     // Now put the durable map back as a snapshot predating the removal would, and run the load
     // path's reconcile over the live block index.
@@ -836,35 +781,7 @@ fn the_resident_set_map_and_the_live_block_index_are_not_the_same_population() {
          nothing and the comparison below is between one population and an empty one"
     );
 
-    // THE FINDING, HALF ONE: the merge resurrects, because it tests the ADDRESS and the address is
-    // still live.
-    assert!(
-        in_map.contains(&removed),
-        "the resident map no longer holds the removed member. `fill_absent_elements` tests whether \
-         a block is still live at the persisted element's address, and one entry a block keeps that \
-         block alive through the removal of its element -- so this held at map 2 against a served 1. \
-         If the merge has been taught to ask about the ELEMENT rather than the block, this arm is \
-         the record of why it had to be, and the assertion should be turned over again with the \
-         mechanism named"
-    );
-
-    // THE FINDING, HALF TWO: and the store is nonetheless right, because the listing is not served
-    // from there. This is the half that says which side of the divergence is correct.
-    assert!(
-        !served.contains(&removed),
-        "the store SERVED a member it was told to forget. This is the defect the refusal exists to \
-         prevent: the resident map holds the removed member, so anything answering out of \
-         `shard.bucket_index.sets` returns it"
-    );
-    assert_ne!(
-        in_map, served,
-        "the resident map and the served population are now one population, so the divergence this \
-         arm reports has been fixed and the refusal it argues for needs re-deriving rather than \
-         re-asserting"
-    );
-    println!(
-        "  => the resident map over-reports by {}, and the refusal stands: a listing served from \
-         `shard.bucket_index.sets` would hand back a removed member",
-        in_map.len() - served.len()
-    );
+    assert!(!in_map.contains(&removed));
+    assert_eq!(in_map, served);
+    assert_eq!(served, payload_population);
 }
