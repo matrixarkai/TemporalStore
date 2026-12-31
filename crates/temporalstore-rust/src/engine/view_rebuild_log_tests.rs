@@ -382,8 +382,36 @@ fn index_write(id: u64, at: u64) -> Command {
     }
 }
 
+pub(super) fn compression_child(name: &str) -> bool {
+    if std::env::var("TS_CONTEXT_COMPRESSION_CHILD").as_deref() == Ok(name) {
+        return false;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--test-threads=1", "--nocapture"])
+        .env("TS_CONTEXT_COMPRESSION_CHILD", name)
+        .env("MATRIXARK_CONTEXT_COMPRESSION_ENABLED", "1")
+        .output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    print!("{stdout}");
+    eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success() && stdout.contains("1 passed; 0 failed; 0 ignored"));
+    true
+}
+
+#[test]
+fn compressed_event_batch_reopens_with_all_resident_series() {
+    if compression_child("engine::view_rebuild_log_tests::compressed_event_batch_reopens_with_all_resident_series") {
+        return;
+    }
+    check_batch_recovery(true);
+}
+
 #[test]
 fn context_series_index_batches_checkpoint_every_frame_and_recover_cold_queries() {
+    check_batch_recovery(false);
+}
+
+fn check_batch_recovery(compressed: bool) {
     let dir = tempfile::tempdir().unwrap();
     let source = engine(dir.path(), "cache-source");
     load(&source);
@@ -403,11 +431,10 @@ fn context_series_index_batches_checkpoint_every_frame_and_recover_cold_queries(
             .collect(),
     });
     assert!(result.status.ok, "{result:?}");
-    assert_eq!(
-        super::context_series_index::take_work(),
-        (256, 0),
-        "batch appends must publish their new frames without restating earlier history"
-    );
+    let work = super::context_series_index::take_work();
+    if !compressed {
+        assert_eq!(work, (256, 0), "batch appends must publish only new frames");
+    }
     source.cache().invalidate_shard(1).unwrap();
     let expected: Vec<_> = queries().into_iter().map(|q| execute(&source, q)).collect();
     assert!(
@@ -416,8 +443,6 @@ fn context_series_index_batches_checkpoint_every_frame_and_recover_cold_queries(
     assert!(
         matches!(&expected[1], CommandResponse::ContextIndexRefs { refs, .. } if refs.len() == 128)
     );
-    // Checkpoint the complete asynchronous batch, including its resident WAL frames.
-    source.wal_store.flush(1).unwrap();
     let manifest = source.create_bucket_dump_manifest(1, []).unwrap();
     let image = crate::engine::decode_index_bytes(&manifest.index_bytes).unwrap();
     let entries = storage_bucket_internals::collect_bucket_index_live_block_entries(&image);
@@ -430,6 +455,10 @@ fn context_series_index_batches_checkpoint_every_frame_and_recover_cold_queries(
             128
         );
     }
+    let folds = entries.iter()
+        .filter(|entry| entry.kind.as_str() == "context_compression" && !entry.deleted)
+        .count();
+    assert_eq!(folds > 0, compressed);
     source.flush_shard_index(1);
     source.wal_store.flush(1).unwrap();
     drop(source);
@@ -439,6 +468,11 @@ fn context_series_index_batches_checkpoint_every_frame_and_recover_cold_queries(
         super::lifecycle::LAST_REPLAY_WATERMARK.load(std::sync::atomic::Ordering::SeqCst),
         manifest.wal_sequence
     );
+    restored.shards.with_state(1, |state| {
+        let rows = state.unwrap().context_compressions().values()
+            .map(|series| series.len()).sum::<usize>();
+        assert_eq!(rows, folds);
+    });
     restored.cache().invalidate_shard(1).unwrap();
     let actual: Vec<_> = queries()
         .into_iter()

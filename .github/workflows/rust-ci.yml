@@ -116,6 +116,7 @@ jobs:
             engine::view_rebuild_log_tests::view_rebuild_log_locator_size_attribution \
             engine::view_rebuild_log_tests::view_rebuild_log_feature_checkpoint_has_no_unreadable_frames \
             engine::view_rebuild_log_tests::context_series_index_batches_checkpoint_every_frame_and_recover_cold_queries \
+            engine::view_rebuild_log_tests::compressed_event_batch_reopens_with_all_resident_series \
             engine::view_rebuild_log_tests::context_series_index_append_publication_is_bounded_at_longer_histories \
             engine::view_rebuild_log_tests::context_series_index_overwrite_and_delete_do_not_resurrect_old_events \
             engine::view_rebuild_log_tests::context_series_index_a_restore_preserves_loaded_and_unloaded_views \
@@ -144,7 +145,7 @@ jobs:
             [ "$(grep -Ec '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+(\.[0-9]+)?s$' "$log" || true)" = 1 ]
             passed_tests=$((passed_tests + 1))
           done
-          [ "$passed_tests" = 28 ]
+          [ "$passed_tests" = 29 ]
 
       - name: Retain checkpoint growth execution evidence
         if: always()

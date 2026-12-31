@@ -974,20 +974,12 @@ fn the_event_series_is_keyed_by_event_id_not_by_timeline_key() {
 ///      that quietly dropped what it folded would be data loss wearing the name of a retention
 ///      policy -- so the raw events are read back AFTER the fold and counted.
 ///
-/// # WHY THIS ONE IS IGNORED AND THE GUARD ABOVE IS NOT
-///
-/// The engine reads its compression policy from the environment, and the policy defaults OFF --
-/// for a measured reason, recorded beside the default. So driving the trigger end to end means
-/// setting a process-global variable, which every other test in this binary would inherit. That
-/// is the same hazard the allocation probes carry and it gets the same treatment: run by name,
-/// and alone.
-///
-/// `the_event_series_is_keyed_by_event_id_not_by_timeline_key` above needs none of that, which
-/// is why it is the standing guard and this is the demonstration.
-///
-/// rust-internal: measures this crate's own resident structures, no product behaviour
+/// Run with compression enabled only in the child process.
 #[test]
 fn the_auto_compression_trigger_folds_a_window_and_keeps_the_raw_events() {
+    if crate::engine::view_rebuild_log_tests::compression_child(
+        "engine::tests::one_key_one_allocation::the_auto_compression_trigger_folds_a_window_and_keeps_the_raw_events",
+    ) { return; }
     use crate::types::{CommandResponse, ContextEvent, ContextNode};
 
     const TENANT: u64 = 7;
@@ -1003,7 +995,7 @@ fn the_auto_compression_trigger_folds_a_window_and_keeps_the_raw_events() {
     // TURN IT ON, AND READ IT BACK OUT OF THE RUN rather than assuming the variable took. A
     // guessed or mistyped setting leaves the arm silently not running, and a null result then
     // reads as a refutation of the thing being measured.
-    std::env::set_var("MATRIXARK_CONTEXT_COMPRESSION_ENABLED", "1");
+
     let policy = crate::engine::context::context_compression_policy_from_env();
     assert!(
         policy.enabled,
