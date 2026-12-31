@@ -80,6 +80,21 @@ fn read(engine: &TemporalEngine, kind: &str) -> Vec<String> {
         .collect()
 }
 
+fn resident_container_keys<K: crate::engine::recorded_map::RecordedKind>(
+    map: &crate::engine::recorded_map::RecordedMap<K>,
+) -> std::collections::BTreeSet<String> {
+    use crate::engine::recorded_map::AddressedElementMap;
+    let mut keys = std::collections::BTreeSet::new();
+    for (key, elements) in map.iter() {
+        let mut resident = false;
+        elements.visit_addresses(|address| resident |= crate::wal_record::is_wal_resident(address.block_slab_id()));
+        if resident {
+            keys.insert(key.to_string());
+        }
+    }
+    keys
+}
+
 fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
@@ -104,7 +119,10 @@ fn restore_tree(snapshot: &std::path::Path, live: &std::path::Path) {
 
 #[test]
 fn each_container_kind_moves_out_of_the_log_and_survives_a_crash_before_the_dump() {
-    for kind in KINDS {
+    for (kind, filing) in KINDS.into_iter().flat_map(|kind| {
+        ["confirmed", "unconfirmed", "empty", "routed_cold", "routed_warm"]
+            .into_iter().map(move |filing| (kind, filing))
+    }) {
         let dir = tempfile::tempdir().unwrap();
         let saved = tempfile::tempdir().unwrap();
         let engine = open(dir.path());
@@ -120,7 +138,79 @@ fn each_container_kind_moves_out_of_the_log_and_survives_a_crash_before_the_dump
             }
         }
 
-        let retired = engine.materialize_resident_container_blocks_in_buckets(1, &std::collections::BTreeSet::new());
+        assert!(engine.wal_store.flat_append());
+        let (selected, selected_rows) = engine.shards.with_state_mut(1, |state| {
+            let shard = state.unwrap();
+            assert!(shard.promote_scan_done, "{kind}/{filing}: writes did not confirm filing");
+            assert!(!shard.bucket_index.bucket_map.is_empty());
+            match filing {
+                "unconfirmed" => shard.promote_scan_done = false,
+                "empty" => {
+                    shard.bucket_index.bucket_map.clear();
+                    shard.bucket_index.object_block_lookup.clear();
+                }
+                _ => {}
+            }
+            let range = shard.routing_range();
+            let mut selected = std::collections::BTreeSet::new();
+            let mut selected_rows = 0;
+            if filing.starts_with("routed_") {
+                let bucket = crate::engine::hashing::block_routing_bucket(&key(kind, 0), range.0, range.1);
+                selected.insert(bucket);
+                selected_rows = (0..KEYS).filter(|item| {
+                    crate::engine::hashing::block_routing_bucket(&key(kind, *item), range.0, range.1) == bucket
+                }).count();
+                assert!(selected_rows > 0 && selected_rows < KEYS, "{kind}: no unselected peer rows");
+                assert!(shard.bucket_index.hashes.logical_rows_are_ready_for_test(range));
+                assert!(shard.bucket_index.sets.logical_rows_are_ready_for_test(range));
+                assert!(shard.bucket_index.zsets.logical_rows_are_ready_for_test(range));
+                assert!(shard.bucket_index.lists.logical_rows_are_ready_for_test(range));
+                if filing == "routed_cold" {
+                    shard.bucket_index.hashes.discard_logical_rows_for_test();
+                    shard.bucket_index.sets.discard_logical_rows_for_test();
+                    shard.bucket_index.zsets.discard_logical_rows_for_test();
+                    shard.bucket_index.lists.discard_logical_rows_for_test();
+                }
+            }
+            (selected, selected_rows)
+        });
+        crate::engine::storage_bucket_internals::reset_promote_model_map_check_counts();
+        crate::engine::recorded_map::take_logical_row_selection_work();
+        let retired = engine.materialize_resident_container_blocks_in_buckets(1, &selected);
+        let selection_work = crate::engine::recorded_map::take_logical_row_selection_work();
+        if filing.starts_with("routed_") {
+            let setup = if filing == "routed_cold" { KEYS } else { 0 };
+            assert_eq!(selection_work, (setup, selected_rows), "{kind}/{filing}: selection walked peer rows");
+            engine.shards.with_state(1, |state| {
+                let shard = state.unwrap();
+                let range = shard.routing_range();
+                let expected: std::collections::BTreeSet<_> = (0..KEYS).map(|item| key(kind, item)).filter(|key| {
+                    !selected.contains(&crate::engine::hashing::block_routing_bucket(key, range.0, range.1))
+                }).collect();
+                let remaining = match kind {
+                    "hash" => resident_container_keys(&shard.bucket_index.hashes),
+                    "set" => resident_container_keys(&shard.bucket_index.sets),
+                    "zset" => resident_container_keys(&shard.bucket_index.zsets),
+                    _ => resident_container_keys(&shard.bucket_index.lists),
+                };
+                assert_eq!(remaining, expected, "{kind}/{filing}: moved the wrong logical keys");
+            });
+        }
+        let (checks, rebuilds, blocks) =
+            crate::engine::storage_bucket_internals::promote_model_map_check_counts();
+        match filing {
+            "confirmed" | "routed_cold" | "routed_warm" => assert_eq!((checks, rebuilds, blocks), (0, 0, 0),
+                "{kind}: confirmed filing still enumerated model blocks"),
+            "unconfirmed" => {
+                assert_eq!((checks, rebuilds), (1, 0), "{kind}: unconfirmed filing bypassed validation");
+                assert!(blocks > 0, "{kind}: validation visited no model blocks");
+            }
+            "empty" => {
+                assert_eq!((checks, rebuilds), (1, 1), "{kind}: empty index was not rebuilt");
+                assert!(blocks > 0, "{kind}: empty-index validation visited no model blocks");
+            }
+            _ => unreachable!(),
+        }
         println!("{kind}: log-resident {resident}, retired {retired}, left {}", engine.wal_resident_block_count(1));
         assert!(retired > 0, "{kind}: the move retired no log registration");
         assert!(engine.wal_resident_block_count(1) < resident, "{kind}: the move left every element in the log");

@@ -251,6 +251,9 @@ fn the_recorded_map_exposes_no_way_to_mutate_any_kind_without_a_record() {
         "drop_object",
         // What a level-2 container must supply, declared beside the operation that needs it.
         "RemovableElementMap",
+        // Derived logical grouping changes no key or element and lends immutable rows only.
+        "enable_logical_rows",
+        "visit_rows_in_buckets",
         // An immutable selected-row capture: it clones into a new map, not into the source.
         "capture_for_keys",
         // RE-KEYS AND CANNOT RECORD ANYTHING, which is why it is allowed to exist. It
@@ -652,6 +655,7 @@ fn every_kind_records_exactly_once_through_the_one_operation() {
 
     // THE STAGED-ONLY RECORD, which is a context node: never filed in the bucket index, so its
     // record is the staged outcome alone. One record, counted the same way.
+    shard.bucket_index.hashes.discard_logical_rows_for_test();
     let before = staged();
     install_element_staged_only::<HashKind>(
         &mut shard,
@@ -670,6 +674,7 @@ fn every_kind_records_exactly_once_through_the_one_operation() {
         "installing one context node staged {} records, not 1",
         staged() - before
     );
+    assert!(shard.bucket_index.hashes.logical_rows_are_ready_for_test(shard.routing_range()));
 
     // THE OBJECT DELETION, whose record is the bucket index's own deleted-object set rather than a
     // staged outcome -- so the staged count must NOT move, and ONE mark authorises BOTH kinds.

@@ -3143,15 +3143,13 @@ impl TemporalEngine {
             return 0;
         }
         fn resident_keys<K: super::recorded_map::RecordedKind>(
-            map: &super::recorded_map::RecordedMap<K>,
-            wanted: &impl Fn(&str) -> bool,
+            map: &mut super::recorded_map::RecordedMap<K>,
+            buckets: &std::collections::BTreeSet<u32>,
+            range: (u32, u32),
             keys: &mut std::collections::HashSet<crate::engine::state::ModelKey>,
         ) {
             use super::recorded_map::AddressedElementMap;
-            for (key, elements) in map.iter() {
-                if !wanted(key) {
-                    continue;
-                }
+            map.visit_rows_in_buckets(buckets, range, |key, elements| {
                 let mut resident = false;
                 elements.visit_addresses(|address| {
                     resident |= crate::wal_record::is_wal_resident(address.block_slab_id());
@@ -3159,21 +3157,17 @@ impl TemporalEngine {
                 if resident {
                     keys.insert(std::sync::Arc::clone(key));
                 }
-            }
+            });
         }
         let keys = handle
-            .with_read(|state| {
+            .with_write(|state| {
                 let shard = state?;
-                let (start, end) = shard.routing_range();
-                let wanted = |key: &str| {
-                    buckets.is_empty()
-                        || buckets.contains(&super::hashing::block_routing_bucket(key, start, end))
-                };
+                let range = shard.routing_range();
                 let mut keys = std::collections::HashSet::new();
-                resident_keys(&shard.bucket_index.hashes, &wanted, &mut keys);
-                resident_keys(&shard.bucket_index.sets, &wanted, &mut keys);
-                resident_keys(&shard.bucket_index.zsets, &wanted, &mut keys);
-                resident_keys(&shard.bucket_index.lists, &wanted, &mut keys);
+                resident_keys(&mut shard.bucket_index.hashes, buckets, range, &mut keys);
+                resident_keys(&mut shard.bucket_index.sets, buckets, range, &mut keys);
+                resident_keys(&mut shard.bucket_index.zsets, buckets, range, &mut keys);
+                resident_keys(&mut shard.bucket_index.lists, buckets, range, &mut keys);
                 Some(keys)
             })
             .unwrap_or_default();
@@ -3187,9 +3181,14 @@ impl TemporalEngine {
             let (start, end) = shard.routing_range();
             // The index must name every block before any moves: the view refresh below replaces the
             // entry of each moved block, and an entry the index never held would stay missing.
-            super::storage_bucket_internals::promote_model_maps_to_bucket_index_authority(
-                shard_id, shard, start, end,
-            );
+            if !(self.wal_store.flat_append()
+                && shard.promote_scan_done
+                && !shard.bucket_index.bucket_map.is_empty())
+            {
+                super::storage_bucket_internals::promote_model_maps_to_bucket_index_authority(
+                    shard_id, shard, start, end,
+                );
+            }
             // Only the blocks on the two log sentinels move. The target is no real slab, so no block
             // is skipped as "already on the slab this round fills".
             let drain: std::collections::BTreeSet<u64> =
