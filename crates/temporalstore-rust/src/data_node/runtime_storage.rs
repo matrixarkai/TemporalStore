@@ -7027,7 +7027,7 @@ mod wal_dump_stage_tests {
     /// A quiet store: old strings and hash fields in the log, everything dumped, no writes, then
     /// `ticks` rounds of the log-dump slot at the shipped options. Returns (log-resident blocks
     /// before the first dump, after it, dumps the ticks started).
-    fn quiet_store_ticks(plant: bool, ticks: usize) -> (usize, usize, u64) {
+    fn quiet_store_ticks(plant: bool, ticks: usize, options: StorageManagerOptions) -> (usize, usize, u64) {
         let _value_once = crate::engine::value_once_in_test(true);
         let root = tempfile::tempdir().unwrap();
         let (engine, runtime) = runtime_over(root.path());
@@ -7048,46 +7048,58 @@ mod wal_dump_stage_tests {
             }
         }
         let before_dump = engine.wal_resident_block_count(SHARD);
-        WAL_STAGE_MOVES_STRINGS_FOR_PLANT.with(|cell| cell.set(plant));
         // One dump through the byte gate opened, so the ticks start from a clean dirty set.
         let forced = StorageManagerOptions {
             enable_wal_reclaim: true, min_undumped_wal_records: 0, min_undumped_wal_bytes: 0,
-            ..Default::default()
+            max_dump_buckets_per_round: 0, ..Default::default()
         };
         let first = runtime.run_wal_reclaim_slot_for_test(SHARD, &forced);
         assert!(first.status.ok && first.wal_reclaim_round.dumped, "{first:?}");
         let resident = engine.wal_resident_block_count(SHARD);
-        let options = StorageManagerOptions::default();
+        // A move after capture leaves real address changes for the next
+        // round. Move again only if that round actually dumped.
+        let after_capture = || {
+            if plant {
+                assert!(engine.materialize_periodic_resident_blocks(SHARD, 32) > 0);
+            }
+        };
+        after_capture();
         let before = dumps();
         for _ in 0..ticks {
             let report = runtime.run_wal_reclaim_slot_for_test(SHARD, &options);
             assert!(report.status.ok, "{report:?}");
+            if report.wal_reclaim_round.dumped {
+                after_capture();
+            }
         }
-        WAL_STAGE_MOVES_STRINGS_FOR_PLANT.with(|cell| cell.set(false));
         (before_dump, resident, dumps() - before)
     }
 
     /// A QUIET STORE DOES NOT DUMP. With old strings and hash fields in the log and no write, the
     /// shipped gate has nothing to answer: eight rounds start no dump. The shape this replaced
-    /// moved strings inside every dump, the move left buckets dirty with no log claim, and that
+    /// moved strings inside every dump, the move left buckets dirty after capture, and that
     /// opened the next round's dump, so the stage dumped back to back with no writes at all. The
     /// first dump moves the hash fields, and the container mover marks their keys dirty before
     /// that dump's capture, so the same dump clears them and they cannot open the next one.
-    /// PLANT: `WAL_STAGE_MOVES_STRINGS_FOR_PLANT`; `a_quiet_store_planted_to_move_strings_keeps_dumping`.
+    /// PLANT: move after capture under a one-byte gate in `a_quiet_store_planted_to_move_strings_keeps_dumping`.
     #[test]
     fn a_quiet_store_with_old_strings_in_the_log_does_not_dump() {
-        let (before_dump, resident, dumps) = quiet_store_ticks(false, 8);
+        let (before_dump, resident, dumps) = quiet_store_ticks(false, 8, StorageManagerOptions::default());
         eprintln!("before_dump={before_dump} after_dump={resident} dumps={dumps}");
         // NON-VACUITY: the first dump ran the container mover, and the old strings stayed.
         assert!(resident < before_dump, "CONTROL: the first dump moved no hash field ({before_dump} then {resident})");
-        assert!(resident > 0, "CONTROL: no string was log-resident after the first dump");
+        assert_eq!(before_dump, 2_256);
+        assert_eq!(resident, 2_000);
         assert_eq!(dumps, 0, "a quiet store started {dumps} dump(s) in 8 rounds");
     }
 
     #[test]
     fn a_quiet_store_planted_to_move_strings_keeps_dumping() {
-        let (_, _, dumps) = quiet_store_ticks(true, 8);
-        assert!(dumps >= 2, "PLANT: the move inside the dump started only {dumps} dump(s) in 8 rounds");
+        let options = StorageManagerOptions { min_undumped_wal_bytes: 1, ..Default::default() };
+        let (_, _, clean) = quiet_store_ticks(false, 8, options.clone());
+        assert_eq!(clean, 0);
+        let (_, _, dumps) = quiet_store_ticks(true, 8, options);
+        assert!(dumps >= 2, "PLANT: the move after capture started only {dumps} dump(s) in 8 rounds");
     }
 
     /// Strings written, then the explicit storage-manager cycle. Returns (strings the cycle reported
@@ -8032,6 +8044,13 @@ mod page_gate_is_timed {
 
     #[test]
     fn a_closed_slab_gate_retires_rolled_wal_after_follower_release() {
+        check_follower_release(false);
+        if std::env::var_os("TS_TEST_PAGE_GATE_WAL_REOPEN").is_none() {
+            check_follower_release(true);
+        }
+    }
+
+    fn check_follower_release(relocate: bool) {
         use crate::engine::reports::BucketDumpFollowerReplayCursor;
         use crate::types::{Command, CommandResponse, ExecuteRequest};
 
@@ -8103,7 +8122,9 @@ mod page_gate_is_timed {
             1, options_for_slot(&dump_options, HeavySlot::WalReclaim), false,
         );
         assert!(dump.status.ok && dump.wal_reclaim_round.dumped, "{dump:?}");
-        assert_eq!(engine.storage_dump_wal_sequence(1), Some(128));
+        // The latest version of each string still needs its log record.
+        assert_eq!(engine.wal_resident_block_count(1), 64);
+        assert_eq!(engine.storage_dump_wal_sequence(1), Some(64));
         assert!(pieces.iter().all(|(path, _, _, _)| path.is_file()));
 
         engine.publish_block_slab_live_bytes();
@@ -8111,19 +8132,22 @@ mod page_gate_is_timed {
         assert!(gate.ready && !gate.due, "{gate:?}");
         let step = |options: &StorageManagerOptions| {
             let context = StageContext { options, plan: None };
+            let mut cursor = BlockGcCursor::default();
             let (step, report) = BlockGcStage { runtime: &runtime }.run(
-                1, &mut BlockGcCursor::default(), &mut StageBudget::new(PAGE_GC_STEP_TIME, u64::MAX),
+                1, &mut cursor, &mut StageBudget::new(PAGE_GC_STEP_TIME, u64::MAX),
                 &context,
             );
             assert!(report.status.ok, "{report:?}");
             assert!(report.gc_report.is_none(), "WAL cleanup must not open the slab picker");
-            (step, report)
+            (step, report, cursor)
         };
-        let mut options = StorageManagerOptions { enable_block_gc: true, ..Default::default() };
+        // Isolate the completed trim. The relocation picker can otherwise
+        // request another step for a surviving piece after the cut.
+        let mut options = StorageManagerOptions { enable_block_gc: true, enable_block_compaction: relocate, ..Default::default() };
         options.follower_replay_cursors.push(BucketDumpFollowerReplayCursor {
             shard_id: 1, follower_id: "page-gate-reader".into(), ..Default::default()
         });
-        let (_, held) = step(&options);
+        let (_, held, _) = step(&options);
         let held = held.page_log_reclaim.unwrap();
         assert!(held.plan.follower_cursor_block_count > 0);
         assert_eq!(held.wal_records_removed, 0);
@@ -8135,7 +8159,7 @@ mod page_gate_is_timed {
         // exists. Read as unrecorded, the round refuses, names why, and removes nothing; read as
         // the value it is, the same round below trims the rolled WAL.
         crate::engine::INDEX_FRONTIER_ZERO_IS_UNKNOWN_FOR_PLANT.with(|plant| plant.set(true));
-        let (_, planted) = step(&options);
+        let (_, planted, _) = step(&options);
         crate::engine::INDEX_FRONTIER_ZERO_IS_UNKNOWN_FOR_PLANT.with(|plant| plant.set(false));
         let planted = planted.page_log_reclaim.unwrap();
         assert!(!planted.plan.safe_to_reclaim && planted.wal_segments_dropped == 0, "{planted:?}");
@@ -8145,8 +8169,12 @@ mod page_gate_is_timed {
             "{planted:?}",
         );
         assert!(pieces.iter().all(|(path, _, _, _)| path.is_file()));
+        // The injected refusal was cached under the same physical inputs.
+        // Discard only that artificial result before testing the real plan.
+        let cached = runtime.inner.quiet_wal_reclaim.lock().unwrap().remove(&1);
+        assert!(matches!(cached, Some((_, false))));
         let plans_before = crate::engine::calling_thread_wal_reclaim_plan_builds();
-        let (progress, released) = step(&options);
+        let (progress, released, cursor) = step(&options);
         assert_eq!(
             crate::engine::calling_thread_wal_reclaim_plan_builds() - plans_before,
             1,
@@ -8154,7 +8182,14 @@ mod page_gate_is_timed {
         );
         let reclaimed = released.page_log_reclaim.unwrap();
         assert!(reclaimed.applied && reclaimed.wal_segments_dropped > 0, "{reclaimed:?}");
-        assert!(matches!(progress.progress, StageProgress::Done));
+        assert_eq!(progress.work_done, reclaimed.wal_segments_dropped as u64);
+        if relocate {
+            assert!(matches!(progress.progress, StageProgress::More), "{cursor:?}");
+            assert!(matches!(cursor.victim, Some(ReclaimVictim::LogPiece { .. })), "{cursor:?}");
+        } else {
+            assert_eq!(progress.progress, StageProgress::Done);
+            assert!(cursor.victim.is_none());
+        }
         assert!(pieces.iter().any(|(path, named, _, _)| named.is_some() && !path.exists()));
         drop(wal);
         drop(runtime);
@@ -8196,8 +8231,8 @@ mod page_gate_is_timed {
 
 
     /// A tick page step on a store with nothing to collect must still be visible: the gate that
-    /// declined it is charged to `reclaim_page.gate`, one round per fresh pass, and no collection
-    /// row appears (the control: the gate really did decline). Planted fault: drop the
+    /// declined it is charged to `reclaim_page.gate`, one round per fresh pass, and the stage total
+    /// advances even though there is no collection report. Planted fault: drop the
     /// `record_gc_phase` call and the row is absent.
     #[test]
     fn a_declined_page_step_reports_its_gate() {
@@ -8222,7 +8257,9 @@ mod page_gate_is_timed {
             let gate = timing.get("reclaim_page.gate").expect("a declined step reports its gate");
             assert_eq!(gate.rounds_executed, round);
             assert!(gate.max_us <= gate.total_us, "{gate:?}");
-            assert!(timing.get("reclaim_page").is_none(), "a declined step must not claim a collection row");
+            assert_eq!(timing["reclaim_page"].rounds_executed, round);
+            assert_eq!(timing["reclaim_page.round.pressure_snapshot"].rounds_executed, round);
+            assert!(report.page_log_reclaim.is_none());
         }
     }
 
