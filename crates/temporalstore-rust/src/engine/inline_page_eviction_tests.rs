@@ -94,8 +94,15 @@ fn a_released_bucket_reloads_from_its_own_objects_at_a_cost_the_store_does_not_m
 }
 
 fn open(root: &std::path::Path) -> TemporalEngine {
+    open_with_background_flush(root, true)
+}
+
+fn open_with_background_flush(root: &std::path::Path, background: bool) -> TemporalEngine {
     let engine = TemporalEngine::with_local_dirs(1 << 20,
         root.join("cache"), root.join("blocks"), root.join("indexes"));
+    if !background {
+        engine.wal_store.disable_background_flush_for_test();
+    }
     load(&engine);
     assert!(engine.set_config(crate::SetConfigRequest {
         shard_id: 1,
@@ -248,17 +255,40 @@ fn inline_release_keeps_mixed_owners_resident_and_a_reload_restores_every_owner(
 
 #[test]
 fn inline_string_eviction_does_not_publish_or_encode_a_checkpoint() {
+    check_inline_eviction(true);
+}
+
+#[test]
+fn inline_string_eviction_leaves_pending_wal_writes_alone() {
+    check_inline_eviction(false);
+}
+
+fn check_inline_eviction(background: bool) {
     use crate::engine::storage_lifecycle_methods::{EVICTION_RELEASE_RETRY_LOCKS, EVICTION_RELEASE_WINDOWS};
 
     for async_storage in [false, true] {
         for dump_fallback in [false, true] {
             let root = tempfile::tempdir().unwrap();
-            let engine = open(root.path());
+            let engine = open_with_background_flush(root.path(), background);
             assert!(engine.set_config(crate::SetConfigRequest { shard_id: 1,
                 config: crate::Config { version: 3, async_storage, ..Default::default() },
             }).ok);
             engine.use_sampled_eviction_for_test();
-            let before = engine.write_ahead_log_store().stats(1);
+            // Keep setup flushes outside the measured interval. The isolated
+            // case leaves the writes pending to catch an eviction-side flush.
+            let wal = engine.write_ahead_log_store();
+            let setup = wal.raw_stats(1);
+            assert!(setup.last_sequence > 0);
+            if background {
+                wal.commit_barrier(1, setup.last_sequence).unwrap();
+            } else {
+                assert!(!wal.background_flush_started_for_test());
+                assert!(setup.last_flushed_sequence < setup.last_sequence);
+            }
+            let before = wal.stats(1);
+            if background {
+                assert_eq!(before.last_flushed_sequence, setup.last_sequence);
+            }
             let frontier = engine.storage_dump_wal_sequence(1);
             let dirty = engine.shards.with_state(1, |state| {
                 state.unwrap().bucket_index.bucket_map.values().filter(|bucket| bucket.dirty()).count()
@@ -291,7 +321,9 @@ fn inline_string_eviction_does_not_publish_or_encode_a_checkpoint() {
             assert_eq!(crate::engine::index_encode_counts().encodes_total, 0);
             assert_eq!(crate::engine::bucket_dump_manifest_io_counts().file_writes, 0);
             assert_eq!(engine.storage_dump_wal_sequence(1), frontier);
-            let after = engine.write_ahead_log_store().stats(1);
+            let after = wal.stats(1);
+            assert_eq!(wal.raw_stats(1).last_sequence, setup.last_sequence);
+            assert_eq!(after.last_flushed_sequence, before.last_flushed_sequence);
             assert_eq!((after.writes, after.flushes, after.syncs), (before.writes, before.flushes, before.syncs));
             assert_eq!(engine.shards.with_state(1, |state| {
                 state.unwrap().bucket_index.bucket_map.values().filter(|bucket| bucket.dirty()).count()
