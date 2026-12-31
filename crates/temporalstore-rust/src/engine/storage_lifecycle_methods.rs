@@ -3852,7 +3852,13 @@ impl TemporalEngine {
         // pinning its prefix a chance to move first. A successful re-record changes
         // the floor, so measure it again next round before admitting any cut.
         // Never replace the authority underneath a pending validation.
+        // A whole sealed piece below the floor needs no bucket to move. Re-recording
+        // later buckets here would continually replace the publication before the
+        // collector can start its first bounded pass.
         let refreshed = periodic && triggered && !request.dry_run
+            && !(safe_to_truncate && self.index_log_store.first_sealed_piece_below(
+                request.shard_id, wal_plan.retain_from_index_log_sequence,
+            ))
             && !self.periodic_index_prefix_pending(request.shard_id)
             && self.redump_pinning_buckets_if_due(request.shard_id)
                 .is_some_and(|round| round.redumped > 0);
