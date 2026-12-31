@@ -4511,8 +4511,9 @@ jobs:
         run: |
           set -euo pipefail
           bash -n scripts/direct_data_server_e2e.sh
-          python3 -I -m unittest discover -s scripts -p test_direct_data_server_e2e_assertions.py 2>&1 | tee /tmp/direct-e2e-assertions.log
-          grep -q '^Ran 9 tests in ' /tmp/direct-e2e-assertions.log
+          python3 -I -m unittest discover -v -s scripts -p test_direct_data_server_e2e_assertions.py 2>&1 | tee /tmp/direct-e2e-assertions.log
+          grep -q '^Ran 10 tests in ' /tmp/direct-e2e-assertions.log
+          grep -q '^test_served_node_requires_one_mount_and_the_periodic_scheduler .* ok$' /tmp/direct-e2e-assertions.log
 
       - name: Recovery dirty bucket selection checks
         timeout-minutes: 30
