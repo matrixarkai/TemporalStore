@@ -585,6 +585,46 @@ pub(super) fn storage_index_snapshot_with_samples(
     )
 }
 
+// Keep the earliest rows on ties, just as a stable sort followed by take would.
+// Report caps are small. Once full, most entries only compare against the tail.
+fn stable_sample_prefix<'a, T: 'a>(
+    rows: impl Iterator<Item = &'a T>,
+    cap: usize,
+    compare: impl Fn(&T, &T) -> std::cmp::Ordering,
+) -> Vec<&'a T> {
+    let mut kept: Vec<&T> = Vec::with_capacity(cap);
+    if cap == 0 {
+        return kept;
+    }
+    for row in rows {
+        if kept.len() == cap {
+            if !compare(row, kept[cap - 1]).is_lt() {
+                continue;
+            }
+            kept.pop();
+        }
+        let at = kept.partition_point(|earlier| !compare(earlier, row).is_gt());
+        kept.insert(at, row);
+    }
+    kept
+}
+
+#[test]
+fn bounded_report_samples_match_stable_sort_with_ties_and_filtered_rows() {
+    let rows: Vec<_> = (0..4096).map(|i| ((i * 97) % 31, i)).collect();
+    for cap in [0, 1, 8, 32, 4097] {
+        for divisor in [1, 3, 137] {
+            let input = rows.iter().filter(|row| row.1 % divisor == 0);
+            let mut expected: Vec<_> = input.clone().collect();
+            expected.sort_by_key(|row| row.0);
+            expected.truncate(cap);
+            let got = stable_sample_prefix(input, cap, |a, b| a.0.cmp(&b.0));
+            assert_eq!(got, expected);
+            assert!(got.capacity() <= cap);
+        }
+    }
+}
+
 /// The same samples, from live-block entries the caller ALREADY has.
 ///
 /// All four `*_snapshot_with_samples` builders run back to back inside ONE read lock in
@@ -592,8 +632,8 @@ pub(super) fn storage_index_snapshot_with_samples(
 /// every live block -- then sorting all of it to take EIGHT samples. `who_walks_the_shard` measured
 /// the four at 1.0x the shard apiece.
 ///
-/// They differ only in sort order, so one walk serves all four and each sorts a vector of
-/// REFERENCES rather than owning entries -- the shared walk is not traded for four clones.
+/// Index and GC retain only their sample prefixes. Watermarks and topology
+/// aggregate over the same complete listing.
 ///
 /// Safe for the same reason as #1586: one lock, an unchanged `&ShardState`, nothing mutating
 /// between them. And these feed report SAMPLES rather than a decision, so unlike the freshness
@@ -604,8 +644,8 @@ pub(super) fn storage_index_snapshot_with_samples_from_entries(
     entries: &[LiveBlockEntry],
     mut snapshot: StorageIndexSnapshot,
 ) -> StorageIndexSnapshot {
-    let mut entries: Vec<&LiveBlockEntry> = entries.iter().collect();
-    entries.sort_by(|left, right| {
+    const MAX_STORAGE_INDEX_SAMPLES: usize = 8;
+    let entries = stable_sample_prefix(entries.iter(), MAX_STORAGE_INDEX_SAMPLES * 4, |left, right| {
         (
             left.kind.as_str(),
             left.object_key.as_ref(),
@@ -622,7 +662,6 @@ pub(super) fn storage_index_snapshot_with_samples_from_entries(
             ))
     });
 
-    const MAX_STORAGE_INDEX_SAMPLES: usize = 8;
     snapshot.page_index_entry_samples = entries
         .iter()
         .take(MAX_STORAGE_INDEX_SAMPLES)
@@ -800,8 +839,7 @@ pub(super) fn storage_gc_snapshot_with_samples_from_entries(
     entries: &[LiveBlockEntry],
     mut snapshot: StorageGcSnapshot,
 ) -> StorageGcSnapshot {
-    let mut entries: Vec<&LiveBlockEntry> = entries.iter().collect();
-    entries.sort_by(|left, right| {
+    let order = |left: &LiveBlockEntry, right: &LiveBlockEntry| {
         (
             left.deleted,
             left.kind.as_str(),
@@ -818,14 +856,14 @@ pub(super) fn storage_gc_snapshot_with_samples_from_entries(
                 right.address.block_slab_id(),
                 right.address.offset(),
             ))
-    });
+    };
 
     const MAX_STORAGE_GC_SAMPLES: usize = 8;
     let now = now_ms();
-    snapshot.delete_marker_samples = entries
-        .iter()
-        .filter(|entry| entry.deleted)
-        .take(MAX_STORAGE_GC_SAMPLES)
+    let deleted = stable_sample_prefix(
+        entries.iter().filter(|entry| entry.deleted), MAX_STORAGE_GC_SAMPLES, order,
+    );
+    snapshot.delete_marker_samples = deleted.iter()
         .map(|entry| StorageDeleteMarkerSample {
             ref_id: storage_gc_ref(entry),
             generation: expected_live_block_object_id(shard_id, entry),
@@ -835,8 +873,18 @@ pub(super) fn storage_gc_snapshot_with_samples_from_entries(
         .collect();
 
     let follower_safe = snapshot.follower_cursor_safe_to_reclaim;
-    let mut eligibility_samples: Vec<StorageGcEligibilitySample> = entries
-        .iter()
+    // Live entries precede tombstones in the original order. Keep the two
+    // prefixes independently so expired live keys cannot crowd out markers.
+    let expired = stable_sample_prefix(
+        entries.iter().filter(|entry| {
+            !entry.deleted && shard.expires_at_ms().get(entry.object_key.as_ref())
+                .is_some_and(|deadline| *deadline > 0 && *deadline <= now)
+        }),
+        MAX_STORAGE_GC_SAMPLES,
+        order,
+    );
+    let mut eligibility_samples: Vec<StorageGcEligibilitySample> = expired.iter()
+        .chain(deleted.iter())
         .filter_map(|entry| {
             let eligible_after_ms = shard
                 .expires_at_ms()
