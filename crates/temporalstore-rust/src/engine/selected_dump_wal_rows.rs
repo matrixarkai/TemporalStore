@@ -210,6 +210,81 @@ impl SelectedWalRows {
                         && !crate::wal_record::is_wal_resident(block.address.block_slab_id())))))
     }
 
+    /// Capture only the data needed by a complete local record proof. This
+    /// path is limited to verified, one-object hot string buckets.
+    pub(super) fn capture_complete_hot_strings(
+        shard: ShardId,
+        source: &ShardState,
+        selected: &BTreeSet<u32>,
+        anchor: u64,
+        nodes: &[(u32, Arc<BucketNode>)],
+        records: &[crate::index_log::CapturedBucketDump],
+    ) -> Result<(Self, super::super::storage_reporting::BucketSummaryMetadata), &'static str> {
+        let index = &source.bucket_index;
+        for (required, reason) in [
+            (index.objects.iter().all(|(kind, rows)| {
+                *kind == super::super::storage_bucket_internals::StoredModelKind::String || rows.is_empty()
+            }), "model tables"),
+            (index.object_block_lookup.is_empty(), "auxiliary ref index"),
+            (index.hashes.is_empty() && index.sets.is_empty() && index.zsets.is_empty() && index.lists.is_empty(), "container rows"),
+            (source.side_tables.values().all(super::super::state::SideTableData::is_empty), "side tables"),
+            (source.seen.is_empty() && source.buckets.is_empty() && source.control_state_changes.is_empty() && source.control_state_selection.is_empty(), "named metadata"),
+            (!records.is_empty() && records.len() == nodes.len(), "record count"),
+            (nodes.iter().map(|(bucket, _)| bucket).eq(selected.iter()), "selected nodes"),
+        ] {
+            if !required { return Err(reason); }
+        }
+        let (entries, metadata) = super::super::storage_reporting::try_capture_single_string_live_listing(
+            source, selected, nodes,
+        )?.into_parts();
+        let mut keys = std::collections::HashSet::with_capacity(entries.len());
+        let mut placements = BTreeMap::new();
+        for ((entry, record), (bucket, node)) in entries.iter().zip(records).zip(nodes) {
+            let [item] = record.items.as_slice() else { return Err("record item count"); };
+            let address = live_block_key(&entry.address);
+            if record.routing_bucket != *bucket || entry.filed_bucket() != Some(*bucket)
+                || item.model_id != "string" || item.object_key != entry.object_key
+                || entry.address.block_slab_id() != super::super::HOT_BLOCK_SLAB_ID
+                || item.entry.as_ref().is_none_or(|recorded| live_block_key(recorded) != address)
+                || !keys.insert(entry.object_key.as_ref())
+                || node.deleted() || node.loading()
+                || !node.deleted_object_index.is_empty() || !node.tombstone_elements.is_empty()
+                || !source.dirty_objects.with_bucket_keys(*bucket, |dirty| dirty == [entry.object_key.as_ref()])
+            {
+                return Err("record, node, or dirty inventory");
+            }
+            let mut filed = source.strings().selected_strings(*bucket).ok_or("unverified string table")?;
+            let (key, slot) = filed.next().ok_or("missing string row")?;
+            if filed.next().is_some() || key != &entry.object_key
+                || live_block_key(&slot.address()) != address
+                || slot.refs().is_none_or(|refs| refs.iter().any(|reference| reference.routing_bucket != *bucket))
+            {
+                return Err("filed key, address, or refs");
+            }
+            let object = expected_live_block_object_id(shard, entry);
+            if node.object_index.iter().any(|filed| *filed != object) {
+                return Err("node owner identity");
+            }
+            for placement_key in [
+                block_in_wal::wal_resident_key(object, None),
+                block_in_wal::wal_resident_address_key(object, address),
+            ] {
+                if let Some(placement) = source.wal_resident_blocks.get(&placement_key) {
+                    placements.insert(placement_key, placement.clone());
+                }
+            }
+        }
+        let mut rows = ShardState::default();
+        rows.routing_range_start = source.routing_range_start;
+        rows.routing_range_end = source.routing_range_end;
+        rows.routing_range_known = source.routing_range_known;
+        rows.wal_resident_blocks = placements;
+        Ok((Self {
+            shard, anchor, rows, entries, only_listed_strings: true,
+            complete_hot_string_projection: true,
+        }, metadata))
+    }
+
     /// The caller holds the captured serving owner. No frame or file is read here.
     pub(super) fn capture(
         shard: ShardId,
