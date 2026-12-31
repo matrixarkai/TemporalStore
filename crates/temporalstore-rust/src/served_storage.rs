@@ -414,7 +414,39 @@ impl MaintenanceOwner {
     }
 }
 
+pub(crate) struct ServedPrefix {
+    owner: std::sync::Weak<ServedRoot>,
+    file: u64,
+    cuts: u64,
+    pub(crate) committed: u64,
+    pub(crate) visible: u64,
+}
+
+impl ServedPrefix {
+    pub(crate) fn extends(&self, earlier: &Self) -> bool {
+        self.owner.ptr_eq(&earlier.owner) && self.file == earlier.file
+            && self.cuts == earlier.cuts && self.committed >= earlier.committed
+    }
+}
+
 impl StorageFile {
+    pub(crate) fn served_prefix(&self, path: &Path) -> io::Result<ServedPrefix> {
+        let Handle::Object(handle) = &self.0 else { return Err(moved_error()); };
+        let (root, name) = served(path).ok_or_else(moved_error)?;
+        if !Arc::ptr_eq(&root, &handle.served) { return Err(moved_error()); }
+        let pending = root.unwritten();
+        let directory = root.lock();
+        root.check_fence()?;
+        if directory.names.get(&name) != Some(&handle.file) { return Err(moved_error()); }
+        let state = directory.files.get(&handle.file).ok_or_else(moved_error)?;
+        let committed = state.len();
+        let held = pending.get(&handle.file).map_or(0, |tail| tail.as_slice().len() as u64);
+        Ok(ServedPrefix {
+            owner: Arc::downgrade(&root), file: handle.file, cuts: state.cuts, committed,
+            visible: committed.checked_add(held).ok_or_else(|| invalid("file length overflow"))?,
+        })
+    }
+
     pub(crate) fn local_file_mut(&mut self) -> Option<&mut std::fs::File> {
         match &mut self.0 {
             Handle::Local(file) => Some(file),
@@ -1404,6 +1436,9 @@ impl HeldAppend {
 
 #[derive(Clone, Default)]
 struct FileState {
+    // A truncation can be followed by an append to precisely the old size.
+    // Scope this counter to one file in one mount, including all its aliases.
+    cuts: u64,
     // Names beyond the first. Rebuilt from the directory record on mount.
     aliases: usize,
     // Directory publication stages a private copy. Unchanged files
@@ -1917,7 +1952,7 @@ impl Directory {
     fn new_file(&mut self) -> u64 {
         let file = self.take_number();
         let now = now_micros();
-        self.files.insert(file, FileState { aliases: 0, extents: Arc::default(), sealed_prefix: None, created: now, modified: now });
+        self.files.insert(file, FileState { cuts: 0, aliases: 0, extents: Arc::default(), sealed_prefix: None, created: now, modified: now });
         file
     }
 
@@ -2440,6 +2475,7 @@ impl ServedRoot {
                         start = start.checked_add(extent.len).ok_or_else(|| invalid("extent length overflow"))?;
                     }
                     slot.insert(FileState {
+                        cuts: 0,
                         aliases: 0,
                         extents: Arc::new(extents),
                         sealed_prefix: None,
@@ -3352,6 +3388,7 @@ impl ServedRoot {
             start = stop;
         }
         let cut = next.files.get_mut(&file).expect("live above");
+        cut.cuts = cut.cuts.checked_add(1).ok_or_else(|| invalid("file cut counter overflow"))?;
         cut.extents = Arc::new(kept);
         cut.encode_sealed_prefix();
         cut.touch();

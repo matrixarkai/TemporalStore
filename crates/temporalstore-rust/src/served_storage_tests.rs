@@ -700,6 +700,7 @@ fn names(dir: &Path) -> Vec<(String, bool)> {
 #[test]
 fn directory_encoding_matches_the_persisted_protobuf_format() {
     let first = FileState {
+        cuts: 0,
         aliases: 1,
         extents: Arc::new(vec![
             Extent { charged_pages: 0, start: 0, object: 11, len: 256, sealed: true },
@@ -2151,4 +2152,25 @@ fn matrixobject_index_seal_syncs_the_held_file_and_rejects_a_replaced_source() {
     serve_root_from_object_store_batched(&mount.root, store, "seal/").unwrap();
     assert!(!try_exists(&active).unwrap());
     assert_eq!(read(&sealed).unwrap(), b"queued");
+}
+
+#[test]
+fn a_served_prefix_expires_on_replacement_or_remount() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = matrixobject();
+    let root = dir.path();
+    let path = root.join("counts");
+    let mount = || serve_root_from_object_store_batched(root, backend.clone(), "prefix/").unwrap();
+    mount();
+    let first = create(&path).unwrap();
+    let old = first.served_prefix(&path).unwrap();
+    let second = create(&path).unwrap();
+    assert!(first.served_prefix(&path).is_err());
+    let current = second.served_prefix(&path).unwrap();
+    assert!(!current.extends(&old));
+    stop_serving_root(root);
+    mount();
+    assert!(second.served_prefix(&path).is_err());
+    assert!(!open_read(&path).unwrap().served_prefix(&path).unwrap().extends(&current));
+    stop_serving_root(root);
 }
