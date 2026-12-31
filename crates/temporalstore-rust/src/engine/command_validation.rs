@@ -236,7 +236,17 @@ pub(crate) fn command_object_keys(command: &Command) -> CommandObjectKeys {
             tenant_hash,
             node_hash,
             ..
-        } => CommandObjectKeys::one(context_event_key(*tenant_hash, *node_hash)),
+        } => {
+            let event = context_event_key(*tenant_hash, *node_hash);
+            // Auto-compression can publish a second series in a different bucket.
+            // Capture both owners before the event mutation so the WAL outcomes
+            // and the bucket index describe the same set of resident frames.
+            if context_compression_policy_from_env().enabled && !bulk_ingest_mode() {
+                CommandObjectKeys::many(vec![event, context_compression_key(*tenant_hash, *node_hash)])
+            } else {
+                CommandObjectKeys::one(event)
+            }
+        }
         Command::ContextWriteExtractedEvent {
             tenant_hash,
             node_hash,
