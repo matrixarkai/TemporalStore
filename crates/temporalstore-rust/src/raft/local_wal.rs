@@ -737,7 +737,9 @@ impl LocalRaftWal {
         report.released_segment_count = released_segment_count;
         report.last_fsync_elapsed_ms = last_fsync_elapsed_ms;
         report.slow_fsync_backpressure_observed = slow_fsync_backpressure_observed;
-        self.persist_segment_runtime_state(shard_id, node_id, &report)?;
+        self.persist_segment_runtime_state(
+            shard_id, node_id, &report, &mut cursor.persisted_runtime_state,
+        )?;
         Ok(report)
     }
 
@@ -758,6 +760,7 @@ impl LocalRaftWal {
         let segments = self.node_segments(shard_id, node_id)?;
         let runtime_state = self.read_segment_runtime_state(shard_id, node_id);
         Ok(NodeWalCursor {
+            persisted_runtime_state: None,
             active_flush_gate: Arc::default(),
             active_unsynced_gate: Arc::default(),
             persisted_marker_index: recovered_marker,
@@ -1132,16 +1135,25 @@ impl LocalRaftWal {
         shard_id: ShardId,
         node_id: RaftNodeId,
         report: &RaftWalSegmentReport,
-    ) -> io::Result<()> {
+        persisted: &mut Option<RaftWalSegmentRuntimeState>,
+    ) -> io::Result<bool> {
         let state = RaftWalSegmentRuntimeState {
             released_segment_count: report.released_segment_count,
             last_fsync_elapsed_ms: report.last_fsync_elapsed_ms,
             slow_fsync_backpressure_observed: report.slow_fsync_backpressure_observed,
         };
+        if persisted.as_ref() == Some(&state) {
+            return Ok(false);
+        }
+        // fs::write can truncate before failing. Invalidate even the old value
+        // so that the next completion repairs the file if the sample reverts.
+        *persisted = None;
         fs::write(
             self.node_segment_runtime_state_path(shard_id, node_id),
             encode_segment_runtime_state(&state),
-        )
+        )?;
+        *persisted = Some(state);
+        Ok(true)
     }
 
     pub(super) fn read_segment_runtime_state(
@@ -1863,6 +1875,32 @@ mod node_cursor_tests {
 #[cfg(test)]
 mod segment_runtime_state_tests {
     use super::*;
+
+    #[test]
+    fn duplicate_telemetry_skips_only_after_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = LocalRaftWal::new(dir.path());
+        let mut report = LocalRaftWal::segment_report_from_segments(&[]);
+        let mut saved = None;
+        let path = wal.node_segment_runtime_state_path(1, 1);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let write = |report: &RaftWalSegmentReport, saved: &mut Option<RaftWalSegmentRuntimeState>| {
+            wal.persist_segment_runtime_state(1, 1, report, saved)
+        };
+        assert!(write(&report, &mut saved).unwrap());
+        assert!(!write(&report, &mut saved).unwrap());
+        report.last_fsync_elapsed_ms = 2;
+        assert!(write(&report, &mut saved).unwrap());
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        report.slow_fsync_backpressure_observed = true;
+        assert!(write(&report, &mut saved).is_err());
+        assert!(saved.is_none());
+        fs::remove_dir(&path).unwrap();
+        report.slow_fsync_backpressure_observed = false;
+        assert!(write(&report, &mut saved).unwrap());
+        assert_eq!(wal.read_segment_runtime_state(1, 1).last_fsync_elapsed_ms, 2);
+    }
 
     fn a_state() -> RaftWalSegmentRuntimeState {
         RaftWalSegmentRuntimeState {
