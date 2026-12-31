@@ -8363,15 +8363,7 @@ const RETIRED_NAMES: &[&str] = &[
         // that the re-check and the slab list changed, and the one that holds the store lock
         // while it unlinks.
         let started = std::time::Instant::now();
-        let trash = delayed_destroy_dir(dir.path());
-        fs::create_dir_all(&trash).unwrap();
-        for id in 0..slabs {
-            fs::write(
-                trash.join(format!("block_segment_{id:020}.seg.deleted.{id}")),
-                b"slab",
-            )
-            .unwrap();
-        }
+        quarantine_fixture(&store, dir.path(), slabs);
         let setup_ms = started.elapsed().as_secs_f64() * 1e3;
 
         // DENOMINATOR: the quarantine really is the size claimed, so the counts below are
@@ -8439,15 +8431,7 @@ const RETIRED_NAMES: &[&str] = &[
         // scheduler actually runs.
         let dir = tempfile::tempdir().unwrap();
         let store = BlockStore::new(dir.path());
-        let trash = delayed_destroy_dir(dir.path());
-        fs::create_dir_all(&trash).unwrap();
-        for id in 0..slabs {
-            fs::write(
-                trash.join(format!("block_segment_{id:020}.seg.deleted.{id}")),
-                b"slab",
-            )
-            .unwrap();
-        }
+        quarantine_fixture(&store, dir.path(), slabs);
         assert_eq!(
             store.delayed_destroy_slab_ids().unwrap().len() as u64,
             slabs,
@@ -8478,16 +8462,15 @@ const RETIRED_NAMES: &[&str] = &[
     /// The re-checked, list-narrowed purge at 8,000 slabs, capped and uncapped. Prints.
     ///
     ///   cargo test -p temporalstore-rust --lib the_purge_at_scale \
-    ///       -- --ignored --nocapture --test-threads=1
+    ///       -- --nocapture --test-threads=1
     ///
-    /// Ignored because it creates eight thousand files; the correctness guards run in CI, and
+    /// This creates eight thousand files and
     /// this answers the question correctness cannot -- what ONE purge round costs while it holds
     /// the store lock, with the cap off and with the cap on.
     ///
     /// Every count is asserted as a separate half. Five defects in this area each presented as
     /// one half full and the other zero, and a combined total hid all of them.
     #[test]
-    #[ignore]
     fn the_purge_at_scale() {
         purge_at_scale_arm(8_000);
     }
@@ -8495,14 +8478,13 @@ const RETIRED_NAMES: &[&str] = &[
     /// The same measurement at 80,000 slabs, where the unbounded round was measured at 58.7 s.
     ///
     ///   cargo test -p temporalstore-rust --lib the_purge_at_eighty_thousand_slabs \
-    ///       -- --ignored --nocapture --test-threads=1
+    ///       -- --nocapture --test-threads=1
     ///
     /// SEPARATE FROM THE 8,000 ARM BECAUSE IT IS THE EXPENSIVE ONE. It writes eighty thousand
     /// files twice over and wants real disk headroom; on a box that cannot spare it, the 8,000
     /// arm above still produces a measurement, and this one should be reported as not run rather
     /// than scaled up from the other.
     #[test]
-    #[ignore]
     fn the_purge_at_eighty_thousand_slabs() {
         purge_at_scale_arm(80_000);
     }
@@ -10446,13 +10428,12 @@ const RETIRED_NAMES: &[&str] = &[
     /// What ONE roll costs on a shard already holding 8,000 slabs. Prints.
     ///
     ///   cargo test -p temporalstore-rust --lib the_roll_at_scale \
-    ///       -- --ignored --nocapture --test-threads=1
+    ///       -- --nocapture --test-threads=1
     ///
-    /// Ignored because it creates eight thousand files; the correctness guards run in CI, and this
+    /// This creates eight thousand files and this
     /// answers the question correctness cannot -- what a roll costs while it holds the store lock,
     /// on a directory and a manifest that have been accumulating for the life of the shard.
     #[test]
-    #[ignore]
     fn the_roll_at_scale() {
         roll_at_scale_arm(8_000);
     }
@@ -10460,12 +10441,11 @@ const RETIRED_NAMES: &[&str] = &[
     /// The same measurement at 80,000 slabs, the size at which the purge round was 58.7 s.
     ///
     ///   cargo test -p temporalstore-rust --lib the_roll_at_eighty_thousand_slabs \
-    ///       -- --ignored --nocapture --test-threads=1
+    ///       -- --nocapture --test-threads=1
     ///
     /// SEPARATE FROM THE 8,000 ARM BECAUSE IT IS THE EXPENSIVE ONE, and on a box that cannot spare
     /// the disk it should be reported as not run rather than scaled up from the other.
     #[test]
-    #[ignore]
     fn the_roll_at_eighty_thousand_slabs() {
         roll_at_scale_arm(80_000);
     }

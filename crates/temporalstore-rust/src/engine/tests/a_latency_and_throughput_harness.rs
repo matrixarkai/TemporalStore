@@ -4,8 +4,8 @@
 //! MEASUREMENT APPARATUS: per-operation latency over object sizes, and write and read
 //! throughput at 1, 4 and 16 threads, for string, hash and feature commands. Release build.
 //!
-//!   cargo test --release --lib latency_table_by_size -- --ignored --nocapture --test-threads=1
-//!   cargo test --release --lib throughput_table_by_thread_count -- --ignored --nocapture --test-threads=1
+//!   cargo test --release --lib latency_table_by_size -- --nocapture --test-threads=1
+//!   cargo test --release --lib throughput_table_by_thread_count -- --nocapture --test-threads=1
 //!
 //! rust-internal: measures this crate's own request paths, no product behaviour
 
@@ -71,7 +71,6 @@ fn latency(engine: &TemporalEngine, name: &str, param: &str, ops: Vec<Command>) 
 }
 
 #[test]
-#[ignore = "measurement: run with --release --ignored --nocapture"]
 fn latency_table_by_size() {
     let n = 200usize;
     // STRING by value size
@@ -150,7 +149,6 @@ fn throughput(name: &str, threads: usize, make: impl Fn(&TemporalEngine, usize, 
 }
 
 #[test]
-#[ignore = "measurement: run with --release --ignored --nocapture"]
 fn throughput_table_by_thread_count() {
     for threads in [1usize, 4, 16] {
         let dir = tempfile::tempdir().unwrap();
@@ -243,9 +241,8 @@ fn latency_and_throughput_row(name: &str, params: &str, threads: usize, qps: f64
 /// count in the same table rather than inferred from two separate runs.
 ///
 ///   cargo test --release --lib latency_and_throughput_table_by_corpus_and_thread_count \
-///     -- --ignored --nocapture --test-threads=1
+///     -- --nocapture --test-threads=1
 #[test]
-#[ignore = "measurement: run with --release --ignored --nocapture"]
 fn latency_and_throughput_table_by_corpus_and_thread_count() {
     const SECONDS: f64 = 2.0;
     for corpus in [1_000usize, 100_000] {
@@ -297,9 +294,8 @@ fn latency_and_throughput_table_by_corpus_and_thread_count() {
 /// The 16-thread row is the reliable one: both rounds agree (p99 near 150 ms, 900-940 writes a second). The 1- and
 /// 4-thread rows moved about 2x between rounds with the competing load, so quote them as a range, not a number.
 ///
-///   cargo test --release --lib raft_write_latency_by_thread_count -- --ignored --nocapture --test-threads=1
+///   cargo test --release --lib raft_write_latency_by_thread_count -- --nocapture --test-threads=1
 #[test]
-#[ignore = "measurement: run with --release --ignored --nocapture"]
 fn raft_write_latency_by_thread_count() {
     use crate::raft::{RaftCluster, RaftConfig};
     const WRITES: u64 = 4_000;

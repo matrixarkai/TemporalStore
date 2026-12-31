@@ -38,7 +38,7 @@
 //!
 //! rust-internal: measures this crate's own published counters, no product behaviour
 //!
-//!   cargo test -p temporalstore-rust --lib the_best_candidate_is_at_least_the_average -- --ignored --nocapture
+//!   cargo test -p temporalstore-rust --lib the_best_candidate_is_at_least_the_average -- --nocapture
 
 use crate::types::{Command, ExecuteRequest};
 
@@ -67,7 +67,6 @@ fn value_of(index: usize, round: usize) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "seeds two sealed slabs and rewrites them at two densities; run by name"]
 fn the_best_candidate_is_at_least_the_average() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = crate::TemporalEngine::with_local_dirs(
@@ -94,11 +93,11 @@ fn the_best_candidate_is_at_least_the_average() {
     for index in 0..half {
         write(index, 0);
     }
-    engine.block_store.roll_slab().expect("the first group's slab rolls");
+    engine.block_store.roll_slab_for_shard(1).expect("the first group's slab rolls");
     for index in half..KEYS {
         write(index, 0);
     }
-    engine.block_store.roll_slab().expect("the second group's slab rolls");
+    engine.block_store.roll_slab_for_shard(1).expect("the second group's slab rolls");
 
     // THEN EACH GROUP AT A DIFFERENT DENSITY. Both slabs stay partly live, and they carry different
     // fractions of fragmented bytes -- which is what puts the maximum strictly above the average.

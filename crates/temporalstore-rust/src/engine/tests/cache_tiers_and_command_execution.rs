@@ -2537,13 +2537,12 @@ zero-read count above proves nothing"
 
 /// What one plan phase costs, at several store sizes. Prints; run it with --ignored.
 ///
-///   cargo test --release -p temporalstore-rust --lib what_the_plan_phase_costs -- --ignored --nocapture
+///   cargo test --release -p temporalstore-rust --lib what_the_plan_phase_costs -- --nocapture
 ///
 /// This is the measurement the narrow reclaim view was made for. Before it, the plan built a
 /// whole StorageRecoveryReport -- 50.04 / 219.92 / 978.02 ms at 2k / 8k / 32k live blocks, and
 /// one read of every live block. After: 2.31 / 17.40 / 82.84 ms, and no reads at all.
 #[test]
-#[ignore]
 fn what_the_plan_phase_costs() {
     for records in [2_000usize, 8_000, 32_000] {
         let dir = tempfile::tempdir().unwrap();
@@ -2746,13 +2745,12 @@ fn the_wal_byte_threshold_measures_undumped_bytes_not_the_whole_log() {
 /// What does `slab_reports()` cost, and how much does it read? Prints; run with --ignored.
 ///
 ///   sync; echo 3 > /proc/sys/vm/drop_caches
-///   cargo test --release -p temporalstore-rust --lib what_the_slab_survey_costs -- --ignored --nocapture
+///   cargo test --release -p temporalstore-rust --lib what_the_slab_survey_costs -- --nocapture
 ///
 /// It is on the plan path of every maintenance round (the reclaim slab view, the recovery report
 /// and the boundary report all call it), and it `fs::read`s every slab file in full. The figure
 /// that matters is the COLD one: a warm run measures the page cache, not the work.
 #[test]
-#[ignore]
 fn what_the_slab_survey_costs() {
     let dir = tempfile::tempdir().unwrap();
     let engine = TemporalEngine::with_local_dirs(
@@ -2817,9 +2815,8 @@ fn what_the_slab_survey_costs() {
 
 /// What does the boundary report cost, and how many blocks does a whole round read? Prints.
 ///
-///   cargo test --release -p temporalstore-rust --lib what_a_round_still_reads -- --ignored --nocapture
+///   cargo test --release -p temporalstore-rust --lib what_a_round_still_reads -- --nocapture
 #[test]
-#[ignore]
 fn what_a_round_still_reads() {
     for records in [2_000usize, 8_000, 32_000] {
         let dir = tempfile::tempdir().unwrap();

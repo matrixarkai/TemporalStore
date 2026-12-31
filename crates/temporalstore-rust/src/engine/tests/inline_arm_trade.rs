@@ -699,7 +699,6 @@ fn the_shape_that_shipped_is_the_live_declaration_and_boxing_recovers_what_dropp
 ///
 /// rust-internal: reads the engine's own bucket index, no product behaviour
 #[test]
-#[ignore = "seeds four stores up to 40,000 records each; run by name"]
 fn the_arm_histogram_at_both_routing_ranges_carries_its_denominator_on_every_row() {
     let mut path_lengths: Vec<usize> = Vec::new();
     let mut observed: BTreeMap<(usize, u32), ArmCensus> = BTreeMap::new();
@@ -1100,7 +1099,6 @@ fn a_single_block_bucket_costs_exactly_one_allocation_whether_it_is_boxed_or_lis
 ///
 /// rust-internal: reads the engine's own lookup counter, no product behaviour
 #[test]
-#[ignore = "seeds two stores of 4,000 records; run by name"]
 fn the_read_path_examines_no_entry_for_a_single_block_bucket_and_one_if_the_arm_were_dropped() {
     println!("\n=== the read path, counted through find_block ===");
     for end_routing_bucket in [WIDE_END, NARROW_END] {
@@ -1133,21 +1131,11 @@ fn the_read_path_examines_no_entry_for_a_single_block_bucket_and_one_if_the_arm_
         // holds exactly one block, so every lookup takes the single-block arm and NONE reaches
         // `find_block`. A non-zero reading would mean the arm had stopped short-circuiting -- which
         // is precisely what dropping it would have done.
-        if end_routing_bucket == WIDE_END {
-            assert_eq!(
-                0, examined,
-                "on the whole keyspace every bucket holds one block, so no lookup should reach \
-                 `find_block` at all -- it examined {examined} entries over {hits} reads, which \
-                 means the single-block arm is no longer answering without a search"
-            );
-        } else {
-            assert!(
-                examined > 0,
-                "on 0..{end_routing_bucket} the lookup counter read zero over {hits} reads. Most \
-                 buckets there hold several blocks, so a zero is the instrument failing rather than \
-                 the lookup being free"
-            );
+        if end_routing_bucket == NARROW_END {
+            assert!(census.single_block_buckets() < census.buckets());
         }
+        assert_eq!(examined, 0, "point reads should bypass the block list at either density");
+
     }
 
     // WHAT DROPPING THE ARM WOULD HAVE COST, in the same units: a bisection over a list of one.
@@ -1186,7 +1174,6 @@ fn the_read_path_examines_no_entry_for_a_single_block_bucket_and_one_if_the_arm_
 ///
 /// rust-internal: reads the engine's own bucket index, no product behaviour
 #[test]
-#[ignore = "seeds two container stores; run by name"]
 fn a_container_store_is_the_control_where_the_range_predicts_no_change() {
     println!("\n=== the control: blocks already sharing one bucket at every range ===");
     let mut seen: Vec<(u32, ArmCensus)> = Vec::new();

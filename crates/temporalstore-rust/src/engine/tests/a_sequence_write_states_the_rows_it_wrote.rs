@@ -129,7 +129,6 @@ fn sequence_span(engine: &TemporalEngine, base: u64, writes: usize) {
 }
 
 #[test]
-#[ignore]
 fn a_sequence_add_for_the_profiler() {
     let rows = std::env::var("SEQ_E").ok().and_then(|v| v.parse().ok()).unwrap_or(1000usize);
     let writes = std::env::var("SEQ_K").ok().and_then(|v| v.parse().ok()).unwrap_or(20usize);

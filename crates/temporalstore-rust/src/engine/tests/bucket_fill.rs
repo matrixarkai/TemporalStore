@@ -353,7 +353,6 @@ fn total<T>(contents: &BTreeMap<u32, BTreeSet<T>>) -> usize {
 ///
 /// rust-internal: reads the engine's own bucket index, no product behaviour
 #[test]
-#[ignore = "seeds four stores up to 40,000 records each; run by name"]
 fn the_blocks_a_bucket_holds_are_decided_by_the_routing_range() {
     let mut path_lengths: Vec<usize> = Vec::new();
     let mut observed: BTreeMap<(usize, u32), BlocksPerBucket> = BTreeMap::new();
@@ -499,7 +498,6 @@ fn the_blocks_a_bucket_holds_are_decided_by_the_routing_range() {
 ///
 /// rust-internal: reads the engine's own placement functions, no product behaviour
 #[test]
-#[ignore = "seeds a container store; run by name"]
 fn routing_never_sees_the_element_name_which_is_why_a_containers_blocks_share_one_bucket() {
     // --- Against the functions themselves, at both widths. ---
     for end_routing_bucket in [WIDE_END, NARROW_END] {
@@ -642,7 +640,6 @@ fn routing_never_sees_the_element_name_which_is_why_a_containers_blocks_share_on
 ///
 /// rust-internal: reads the engine's own bucket index, no product behaviour
 #[test]
-#[ignore = "seeds two stores of 4,000 records; run by name"]
 fn the_narrow_range_holds_the_same_blocks_the_wide_one_does_bucket_for_bucket() {
     let mut key_sets: BTreeMap<u32, BTreeMap<u32, BTreeSet<String>>> = BTreeMap::new();
     let mut handle_sets: BTreeMap<u32, BTreeSet<u64>> = BTreeMap::new();
@@ -750,26 +747,9 @@ fn the_narrow_range_holds_the_same_blocks_the_wide_one_does_bucket_for_bucket() 
 // 4. THE CROSS-RANGE RESTORE, IN BOTH DIRECTIONS
 // =============================================================================================
 
-/// A STORE WRITTEN ON ONE RANGE AND REOPENED ON THE OTHER, BOTH WAYS.
-///
-/// `docs/runtime_tuning.md` says "Set this before the first ingest" and warns that "changing the
-/// range on a populated store remaps keys to different slots" -- a warning with no measurement
-/// behind it. This drives it, in both directions, because the two are not symmetrical:
-///
-///   * WIDENING (0..1023 then the whole keyspace) moves a block from a bucket the shard holds to
-///     one it also holds, since the wide range contains the narrow one; and
-///   * NARROWING (the whole keyspace then 0..1023) moves a block from a bucket OUTSIDE the new
-///     range to one inside it, and `rebuild_bucket_block_ownership` drops a block whose address
-///     carries an explicit bucket outside the range rather than re-filing it.
-///
-/// Both are asserted at three levels, because "the records are readable" would hold even if every
-/// block had been orphaned into a bucket nothing will ever open: every record readable, every block
-/// present handle for handle, and every occupied bucket inside the new range.
-///
-/// rust-internal: drives the engine's own restart, no product behaviour
+/// A rejected range change must leave the store readable on its original range.
 #[test]
-#[ignore = "seeds and restarts two stores; run by name"]
-fn a_store_reopened_on_the_other_range_keeps_every_block_in_both_directions() {
+fn rejecting_a_changed_range_preserves_every_block_in_both_directions() {
     const RECORDS: usize = 2_000;
     let mut grouped: BTreeMap<&str, usize> = BTreeMap::new();
 
@@ -799,125 +779,26 @@ fn a_store_reopened_on_the_other_range_keeps_every_block_in_both_directions() {
         }
 
         let engine = engine_on(dir.path());
-        load_on(&engine, to_end);
-
-        // PART ONE: every record still readable.
-        let readable = read_back(&engine, &keys);
-        assert_eq!(
-            readable,
-            RECORDS,
-            "{direction} from 0..{from_end} to 0..{to_end}: {readable} of {RECORDS} records \
-             survived. A block filed under a bucket nothing summarises is supposed to be invisible \
-             to a SCOPED reader and still reachable by the full walk; unreadable is active loss"
-        );
-
-        // PART TWO: every block present, handle for handle. A count would pass while a block was
-        // swapped for a duplicate of another.
-        let after = bucket_handle_sets(&engine);
-        let handles_after = flatten(&after);
-        assert_eq!(
-            handles_after,
-            handles_before,
-            "{direction} from 0..{from_end} to 0..{to_end}: {} block handles went in and {} came \
-             back; {} are in one and not the other",
-            handles_before.len(),
-            handles_after.len(),
-            handles_before.symmetric_difference(&handles_after).count()
-        );
-
-        // PART THREE -- THE FINDING, AND IT IS NOT SYMMETRICAL.
-        //
-        // The two directions are asserted separately because the engine does two different things:
-        //
-        //   * WIDENING cannot file anything out of range. The wide range CONTAINS the narrow one,
-        //     so every explicit bucket a 0..1023 shard stamped is still inside 0..u32::MAX.
-        //   * NARROWING leaves EVERY block filed above the new end. The live write path stamps
-        //     `block_routing_bucket(key, start, end)` onto the address at `append_value`, so a
-        //     store written on the whole keyspace carries an explicit nine-figure bucket on every
-        //     block; `rebuild_bucket_first_index` files a block under its address's own bucket and
-        //     filters nothing, so the blocks come back where the OLD range put them.
-        //
-        // The blocks are readable and present -- parts one and two above say so -- and that is
-        // exactly what makes this quiet. They are simply outside every per-bucket sweep the shard
-        // runs: the dump's bucket selection, eviction's victim sampling, the reclaim floor and the
-        // release pass all enumerate `bucket_map` against the shard's own range.
-        let outside: Vec<u32> = after
-            .keys()
-            .copied()
-            .filter(|routing_bucket| *routing_bucket > to_end)
-            .collect();
-        let blocks_outside: usize = outside
-            .iter()
-            .filter_map(|routing_bucket| after.get(routing_bucket))
-            .map(|handles| handles.len())
-            .sum();
-
-        let entries = engine.shards.with_state(1, |state| {
-            let shard = state.expect("shard 1");
-            collect_live_block_entries(shard).len()
+        let response = engine.load_shard_with(crate::control::LoadShardRequest {
+            shard_id: 1,
+            table_name: "bucket-fill".into(),
+            shard_uri: "local://bucket-fill/1".into(),
+            start_routing_bucket: 0,
+            end_routing_bucket: to_end,
+            readonly: false,
+            load_version: 1,
+            local_node_id: Some(1),
         });
-        println!(
-            "  {direction} 0..{from_end} -> 0..{to_end}: {readable}/{RECORDS} readable, \
-             {entries} live blocks, {buckets_before} buckets -> {} buckets, {} buckets holding \
-             {blocks_outside} blocks above the shard's end",
-            after.len(),
-            outside.len()
-        );
-
-        if to_end == WIDE_END {
-            assert!(
-                outside.is_empty(),
-                "{direction} from 0..{from_end} to 0..{to_end}: {} buckets are occupied above the \
-                 shard's end. The wide range CONTAINS the narrow one, so nothing a 0..{from_end} \
-                 shard stamped can fall outside it; if this fires, the widening direction has \
-                 acquired a hazard the narrowing one has and this test is what has to say so",
-                outside.len()
-            );
-        } else {
-            // THE MEASURED HAZARD, asserted element by element rather than as "some". If a later
-            // change ever teaches the load to RE-FILE a block whose explicit bucket is outside the
-            // new range, this assertion goes red -- and that is the signal to drop the "set this
-            // before the first ingest" warning from `docs/runtime_tuning.md`, which is the only
-            // thing standing between an operator and this state today.
-            assert_eq!(
-                blocks_outside,
-                RECORDS,
-                "{direction} from 0..{from_end} to 0..{to_end}: {blocks_outside} of {RECORDS} blocks \
-                 came back filed above the shard's end, not all of them. The engine does not \
-                 re-file a block whose address carries an explicit bucket, so either every block is \
-                 outside or the write path has stopped stamping one -- a partial count means the \
-                 two halves of this fixture disagree and neither figure can be read"
-            );
-            assert_eq!(
-                readable, RECORDS,
-                "{direction}: {readable} of {RECORDS} records are readable. The point of this arm \
-                 is that narrowing a populated store is SILENT -- every record still reads, which \
-                 is why the misfiling is not noticed. If reads break too, this is active loss and \
-                 the warning in `docs/runtime_tuning.md` is far too mild"
-            );
-        }
-
-        // AND THE MECHANISM BEHIND BOTH DIRECTIONS, asserted rather than described: REOPENING ON
-        // A DIFFERENT RANGE DOES NOT MOVE A BLOCK AT ALL.
-        //
-        // The range is not a filter applied to a stored placement -- it is an argument to the
-        // placement function, and only for an address that carries NO bucket of its own. The live
-        // write path stamps one at `append_value`, so on a populated store every address already
-        // has its answer and the reopened range is never consulted. The bucket count is therefore
-        // identical across the restart in BOTH directions, and that single fact explains the
-        // asymmetry above: narrowing strands blocks above the new end because nothing re-files
-        // them, and widening is safe only because the wide range happens to contain the narrow
-        // one -- not because anything moved.
-        assert_eq!(
-            buckets_before,
-            after.len(),
-            "{direction} from 0..{from_end} to 0..{to_end}: the store occupied {buckets_before} \
-             buckets before the restart and {} after. A reopened range is consulted only for an \
-             address carrying no explicit bucket, so a populated store's index must come back \
-             grouped exactly as it went in. If this moves, the engine has acquired a re-filing \
-             pass and the whole 'set this before the first ingest' rule can be revisited",
-            after.len()
-        );
+        assert!(!response.status.ok, "{direction}");
+        assert_eq!(response.status.code, "routing_range_mismatch");
+        drop(engine);
+        let engine = engine_on(dir.path());
+        load_on(&engine, from_end);
+        assert_eq!(read_back(&engine, &keys), RECORDS);
+        let after = bucket_handle_sets(&engine);
+        assert_eq!(flatten(&after), handles_before);
+        assert!(after.keys().all(|bucket| *bucket <= from_end));
+        assert_eq!(after.len(), buckets_before);
         grouped.insert(direction, buckets_before);
     }
 
@@ -1226,7 +1107,6 @@ impl Arm {
 ///
 /// rust-internal: reads the engine's own dirty index, no product behaviour
 #[test]
-#[ignore = "seeds two stores of 4,000 records; run by name"]
 fn filling_a_bucket_coarsens_the_dirty_set_by_exactly_the_keys_it_holds() {
     let mut observed: BTreeMap<u32, (usize, usize, usize, usize, usize)> = BTreeMap::new();
 
@@ -1348,7 +1228,6 @@ fn filling_a_bucket_coarsens_the_dirty_set_by_exactly_the_keys_it_holds() {
 ///
 /// rust-internal: reads the engine's own placement function, no product behaviour
 #[test]
-#[ignore = "seeds a routed store; run by name"]
 fn an_objects_bucket_cannot_be_recomputed_from_its_key_once_the_range_has_moved() {
     const KEYS: usize = 4_000;
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1424,8 +1303,8 @@ fn an_objects_bucket_cannot_be_recomputed_from_its_key_once_the_range_has_moved(
     engine.shards.with_state(1, |state| {
         let shard = state.expect("shard is loaded");
         let mut checked = 0usize;
-        for (_model, object, refs) in shard.bucket_index.object_block_lookup.iter() {
-            let sits_in = actual.get(object.as_ref()).copied();
+        for (_model, object, refs) in shard.bucket_index.every_object_with_refs() {
+            let sits_in = actual.get(object).copied();
             for block_ref in refs.iter() {
                 assert_eq!(
                     Some(block_ref.routing_bucket),
@@ -1460,7 +1339,6 @@ fn an_objects_bucket_cannot_be_recomputed_from_its_key_once_the_range_has_moved(
 ///
 /// rust-internal: reads the engine's own bucket map, no product behaviour
 #[test]
-#[ignore = "seeds two stores; run by name"]
 fn deriving_an_objects_blocks_from_the_flat_list_walks_the_whole_bucket() {
     #[derive(Default)]
     struct Walk {
@@ -1693,7 +1571,6 @@ fn deriving_an_objects_blocks_from_the_flat_list_walks_the_whole_bucket() {
 ///
 /// rust-internal: reads the engine's own placement function, no product behaviour
 #[test]
-#[ignore = "seeds and compacts two stores; run by name"]
 fn the_bucket_a_block_is_filed_in_is_the_bucket_its_key_computes_within_one_range() {
     /// Every block, checked against the recomputation, at a known range.
     struct Verdict {
@@ -1788,6 +1665,7 @@ fn the_bucket_a_block_is_filed_in_is_the_bucket_its_key_computes_within_one_rang
             let shard = state.expect("shard is loaded");
             shard.bucket_index.bucket_map.keys().copied().take(16).collect()
         });
+        engine.dump_without_moving_for_test(1, buckets.iter().copied());
         let released = engine.release_bucket_index_blocks(1, buckets.clone());
         println!(
             "      release of {} buckets: (released, refused, blocks) = {released:?}",
@@ -1899,7 +1777,6 @@ fn the_bucket_a_block_is_filed_in_is_the_bucket_its_key_computes_within_one_rang
 ///
 /// rust-internal: reads the engine's own routing range, no product behaviour
 #[test]
-#[ignore = "seeds a store; run by name"]
 fn the_loaded_range_is_reachable_from_the_state_the_bucket_set_reader_already_takes() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = engine_on(dir.path());
@@ -1960,33 +1837,10 @@ fn the_loaded_range_is_reachable_from_the_state_the_bucket_set_reader_already_ta
     })
 }
 
-/// THE ONE LIVE POPULATION WHERE RECOMPUTING A BUCKET IS UNSOUND: A PRE-STAMP STORE BUILT NARROW.
-///
-/// #1973's third case is deliberately not a refusal. A store with on-disk state and NO
-/// `shard-<id>.routing-range.json` predates the stamp, and its range is ADOPTED as the legacy one --
-/// `LEGACY_START_ROUTING_BUCKET..LEGACY_END_ROUTING_BUCKET`, which is `0..u32::MAX` -- because
-/// refusing would stop every existing deployment from starting. The module's reason is that the
-/// whole keyspace "was the ONLY default a store could have been built on".
-///
-/// IT WAS THE ONLY DEFAULT. IT WAS NOT THE ONLY POSSIBILITY. `TS_SHARD_END_ROUTING_BUCKET` is a
-/// documented setting and `docs/runtime_tuning.md` told operators to "Set this before the first
-/// ingest", so a store built narrow BEFORE the stamp existed carries no stamp and is adopted onto
-/// the whole keyspace. Its blocks are in buckets the adopted range never computes.
-///
-/// For that store the index still answers correctly, because `BlockLookupRef::routing_bucket`
-/// records where a block IS. A derived read that recomputed its own bucket would look in a bucket
-/// that holds nothing and MISS. So the adopted-legacy population is the refutation of recomputation
-/// on correctness grounds, and it is the only one: everywhere else
-/// `the_bucket_a_block_is_filed_in_is_the_bucket_its_key_computes_within_one_range` shows the two
-/// agree across writes, flush, compaction and release.
-///
-/// DRIVEN, NOT ARGUED. The pre-stamp store is built by writing on the narrow range and then
-/// DELETING the stamp, which is byte-for-byte the state a pre-#1973 build left behind.
-///
-/// rust-internal: reads the engine's own placement function and stamp file, no product behaviour
+/// A missing range must fail closed. Restoring the original stamp alone
+/// should be enough to read the unchanged store.
 #[test]
-#[ignore = "seeds a store and reloads it; run by name"]
-fn a_pre_stamp_store_built_narrow_is_adopted_onto_a_range_that_cannot_compute_its_buckets() {
+fn an_unstamped_narrow_store_is_refused_without_rewriting_the_index() {
     let dir = tempfile::tempdir().expect("tempdir");
     let blocks = dir.path().join("blocks");
     let indexes = dir.path().join("indexes");
@@ -2032,6 +1886,7 @@ fn a_pre_stamp_store_built_narrow_is_adopted_onto_a_range_that_cannot_compute_it
         "the narrow build wrote no stamp at {stamp:?}, so deleting it cannot produce the pre-stamp \
          state and this test would be measuring an ordinary load"
     );
+    let original = std::fs::read(&stamp).unwrap();
     std::fs::remove_file(&stamp).expect("the stamp is removable");
     assert!(
         !stamp.exists(),
@@ -2055,74 +1910,13 @@ fn a_pre_stamp_store_built_narrow_is_adopted_onto_a_range_that_cannot_compute_it
         load_version: 1,
         local_node_id: Some(1),
     });
-    assert!(
-        response.status.ok,
-        "the pre-stamp store was REFUSED rather than adopted: {:?}. #1973 case 3 is not a refusal, \
-         so if this ever becomes one the population below stops existing and this finding is void",
-        response.status
-    );
-
-    reopened.shards.with_state(1, |state| {
-        let shard = state.expect("shard is loaded");
-        let (start, end) = shard.routing_range();
-        println!("  the reopened shard carries the range 0..{end} after being ASKED for 0..{NARROW_END}");
-        assert_eq!(
-            (start, end),
-            (0, u32::MAX),
-            "the pre-stamp store was adopted onto 0..{end} rather than the legacy whole keyspace; the \
-             mechanism this test rests on is not the one that ran"
-        );
-
-        // --- Does a recomputation on the ADOPTED range find the blocks? ---
-        let placed = super::blocks_with_identity(&shard.bucket_index);
-        let mut blocks = 0usize;
-        let mut computed_elsewhere = 0usize;
-        for (routing_bucket, _handle, object_key, block) in &placed {
-            if block.deleted() {
-                continue;
-            }
-            blocks += 1;
-            if block_routing_bucket(object_key, start, end) != *routing_bucket {
-                computed_elsewhere += 1;
-            }
-        }
-        assert!(
-            blocks > 0,
-            "the reopened store holds no live blocks, so nothing below is measured"
-        );
-
-        // The index still answers, which is what makes the derived answer the thing that would break.
-        let mut lookup_correct = 0usize;
-        for (_model, object, refs) in shard.bucket_index.object_block_lookup.iter() {
-            let sits_in: Option<u32> = placed
-                .iter()
-                .find(|(_, _, named, _)| named.as_ref() == object.as_ref())
-                .map(|(routing_bucket, ..)| *routing_bucket);
-            if refs.iter().all(|block_ref| Some(block_ref.routing_bucket) == sits_in) {
-                lookup_correct += 1;
-            }
-        }
-
-        println!(
-            "  a pre-stamp store built on 0..{NARROW_END} and adopted onto the whole keyspace: {} live \
-             blocks, and a bucket recomputed from the ADOPTED range misses {} of them ({:.2}%). The \
-             stored lookup answers correctly for {} objects, because it records where a block IS \
-             rather than where a key computes.",
-            blocks,
-            computed_elsewhere,
-            computed_elsewhere as f64 * 100.0 / blocks as f64,
-            lookup_correct
-        );
-        assert_eq!(
-            computed_elsewhere, blocks,
-            "only {computed_elsewhere} of {blocks} blocks are missed by the recomputation. If the \
-             adopted range could compute this store's buckets there would be no population where \
-             deriving a bucket is unsound, and the refutation would rest on cost alone"
-        );
-        assert!(
-            lookup_correct > 0,
-            "the stored lookup answered correctly for no object, so it is not the thing that keeps this \
-             store readable and the contrast above is unfounded"
-        );
-    })
+    assert!(!response.status.ok);
+    assert_eq!(response.status.code, "routing_range_unstamped");
+    assert!(!stamp.exists());
+    drop(reopened);
+    std::fs::write(&stamp, original).unwrap();
+    let restored = engine_on(dir.path());
+    load_on(&restored, NARROW_END);
+    assert_eq!(read_back(&restored, &built), built.len());
+    assert!(bucket_handle_sets(&restored).keys().all(|bucket| *bucket <= NARROW_END));
 }

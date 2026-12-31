@@ -225,11 +225,10 @@ fn the_pressure_report_does_not_write_the_index_logs_queue() {
 }
 
 /// Writer latency while a thread reads the pressure report in a loop. Prints, asserts nothing.
-/// `TS_INDEX_LOG_GROUP_WRITE=1 ... -- --ignored --nocapture --test-threads=1`, release; set
+/// `TS_INDEX_LOG_GROUP_WRITE=1 ... -- --nocapture --test-threads=1`, release; set
 /// `PRESSURE_FLUSHED=1` to read the index log through the flushed accessors instead (the old
 /// report), for the before figure.
 #[test]
-#[ignore]
 fn writer_latency_while_the_pressure_report_runs() {
     let writers = 4usize;
     let per_writer = std::env::var("PRESSURE_SETS").ok().and_then(|v| v.parse().ok()).unwrap_or(5_000usize);

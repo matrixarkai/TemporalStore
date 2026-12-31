@@ -29,7 +29,7 @@
 //!
 //! rust-internal: measures this crate's own counters, no product behaviour
 //!
-//!   cargo test -p temporalstore-rust --lib what_the_collector_sees_after_a_rewrite -- --ignored --nocapture
+//!   cargo test -p temporalstore-rust --lib what_the_collector_sees_after_a_rewrite -- --nocapture
 
 use crate::engine::reports::StorageManagerCycleRequest;
 use crate::types::{Command, ExecuteRequest};
@@ -57,7 +57,6 @@ fn noisy_value(index: usize, round: usize, len: usize) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "writes 2,000 keys five times over and runs a reclaim cycle; run by name"]
 fn what_the_collector_sees_after_a_rewrite() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = crate::TemporalEngine::with_local_dirs(

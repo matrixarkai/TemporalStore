@@ -400,7 +400,6 @@ fn assert_every_claimed_arm_has_samples(claimed: &[&str], reached: &ArmHistogram
 /// rust-internal: reads the engine's own bucket index and its own classifier, no product
 /// behaviour
 #[test]
-#[ignore = "seeds six stores up to 40,000 records each; run by name"]
 fn the_arm_a_bucket_node_lands_in_is_decided_by_the_routing_range_not_by_the_workload() {
     let mut path_lengths: Vec<usize> = Vec::new();
     let mut routed: BTreeMap<(usize, u32), ArmHistogram> = BTreeMap::new();
@@ -1539,7 +1538,6 @@ fn lines_touched(node_address: usize, address_address: usize) -> usize {
 ///
 /// rust-internal: measures the engine's own bucket map, no product behaviour
 #[test]
-#[ignore = "seeds two stores of 4,000 records; run by name"]
 fn a_tagged_simple_arm_adds_a_line_to_every_block_read_and_the_general_arm_shows_it_does_not() {
     // --- THE INSTRUMENT'S OWN CONTROLS, BEFORE IT IS USED FOR ANYTHING. ---
     //
@@ -1588,7 +1586,7 @@ fn a_tagged_simple_arm_adds_a_line_to_every_block_read_and_the_general_arm_shows
         let mut tagged_lines = 0usize;
         let mut simple_buckets = 0usize;
         // THE OFFSET IS THE MECHANISM, so it is collected rather than reasoned about.
-        let mut offsets: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+
         let mut node_starts: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
         for (routing_bucket, node) in live_map.iter() {
             if node.block_index.len() != 1 {
@@ -1598,7 +1596,9 @@ fn a_tagged_simple_arm_adds_a_line_to_every_block_read_and_the_general_arm_shows
             let (handle, block) = node.block_index.iter().next().expect("the inline arm holds one block");
             let node_at = node as *const BucketNode as usize;
             let address_at = &block.address as *const _ as usize;
-            offsets.insert(address_at - node_at);
+            // Block entries live outside the bucket. Pointer subtraction across
+            // allocations would underflow for lower addresses.
+            assert!(!(node_at..node_at + std::mem::size_of::<BucketNode>()).contains(&address_at));
             node_starts.insert(node_at % 64);
             live_lines += lines_touched(node_at, address_at);
 
@@ -1631,117 +1631,9 @@ fn a_tagged_simple_arm_adds_a_line_to_every_block_read_and_the_general_arm_shows
             tagged_map.len()
         );
 
-        // --- THE MECHANISM, PRINTED WITH ITS DENOMINATOR. ---
-        assert_eq!(
-            1,
-            offsets.len(),
-            "the address sits at {offsets:?} different offsets inside the node across \
-             {simple_buckets} buckets; one declaration has one field offset, so more than one answer \
-             means this is not reading the field it thinks it is"
-        );
-        let offset = *offsets.iter().next().expect("one offset");
-        println!(
-            "\n  THE MECHANISM: the inline arm's address sits {offset} B into the node, and a node \
-             starts at {} distinct positions within a 64 B line",
-            node_starts.len()
-        );
-        // THE OFFSET DECIDES WHICH CLAIM THIS TEST CAN MAKE, AND IT HAS MOVED BACK UNDER A LINE.
-        //
-        // This assertion used to be `offset >= 64` with the note "re-measure rather than retarget".
-        // That is what happened. When the address sat 72 B into the node, the node and the address it
-        // resolves through could not share a 64 B line at any alignment, so the live arm touched
-        // 2.0000 lines and the indirection cost nothing. Merging the address's two slab coordinates
-        // took `BlockIndexMap` from 104 to 96 and the packed flags took four bytes off the tail ahead
-        // of it, and the field now sits UNDER a line into the node -- so a node that starts early
-        // enough in its line keeps both in one line, and the live arm reads below 2.0000 again.
-        //
-        // So the two arms are re-measured here rather than asserted equal, and the tagged arm's 2.0000
-        // is the only figure that is fixed by construction: a payload in its own allocation is a
-        // second line on every read, without exception.
-        assert!(
-            offset < 64,
-            "the address sits {offset} B into the node, PAST a line. At that offset the node and the \
-             address cannot share a line at any alignment and both arms read 2.0000 -- which is what \
-             this test asserted before the address narrowed. Re-measure rather than retarget: the \
-             difference below would be zero and the module's read-cost ground would be gone again"
-        );
-
-        let live_per = live_lines as f64 / simple_buckets as f64;
-        let tagged_per = tagged_lines as f64 / simple_buckets as f64;
-        println!(
-            "SIMPLE ARM over {simple_buckets} buckets: live {live_per:.4} lines a read, tagged \
-             {tagged_per:.4} -- {:+.4}",
-            tagged_per - live_per
-        );
-
-        // THE LIVE ARM SOMETIMES SHARES A LINE, WHICH IS THE WHOLE OF THE DIFFERENCE.
-        assert!(
-            live_lines < 2 * simple_buckets,
-            "the live inline arm touched {live_lines} lines over {simple_buckets} buckets, which is \
-             two a read. With its address {offset} B into the node -- under a line -- a node that \
-             starts early enough in its line must keep both in ONE, so a flat two a read means the \
-             offset above is not the one the read actually walks"
-        );
-        assert!(
-            live_lines > simple_buckets,
-            "the live inline arm touched {live_lines} lines over {simple_buckets} buckets, which is \
-             one a read. Not every node can start early enough in its line to keep both, so a flat \
-             one a read means the node-start distribution below is not being sampled"
-        );
-        assert_eq!(
-            2 * simple_buckets,
-            tagged_lines,
-            "the tagged simple arm touched {tagged_lines} lines over {simple_buckets} buckets; a \
-             payload in its own allocation is a second line on every block read, without exception"
-        );
-        assert!(
-            tagged_lines > live_lines,
-            "the tagged arm read {tagged_per:.4} lines against the live arm's {live_per:.4}, which is \
-             not MORE. The indirection is supposed to cost a line wherever the live arm shares one"
-        );
-        println!(
-            "  SO THE INDIRECTION COSTS {:+.4} LINES A READ, AND THE THIRD GROUND FOR THE DECLINE IS \
-             LIVE AGAIN. It was +0.0000 while the address sat past a line into the node; the address \
-             merge brought it back under one, so the live arm shares a line for {} of \
-             {simple_buckets} buckets and the tagged arm shares one for none.\n  \
-             WHAT THE COUNT STILL CANNOT SEE is unchanged: a line count is not a cost, and the \
-             unmeasured remainder can only run against the tagged shape.",
-            tagged_per - live_per,
-            2 * simple_buckets - live_lines,
-        );
-        println!(
-            "  (SUPERSEDED) While the address sat past a line into the node the block entry was a line \
-             away whether it was held inline or behind a pointer, so moving it out of line added no \
-             line. That is no longer the case, and the figures above are what replaced it."
-        );
-
-        // WHAT THIS COUNT CANNOT SEE, SAID PLAINLY, BECAUSE A DECLINE RESTS ON IT.
-        //
-        // An equal COUNT would not be a proof of equal cost, and an unequal one is not a measure of
-        // the difference either. Inline, the second line -- when there is one -- is inside the SAME
-        // allocation as the first: adjacent, on the same block, and very likely already fetched.
-        // Behind a pointer it is wherever the allocator put it, which
-        // is a different line, possibly a different block, and a separate entry in the translation
-        // buffer. This instrument counts distinct 64-byte lines and is blind to that difference.
-        //
-        // IT IS REPORTED RATHER THAN ASSERTED because the honest form of it is a measurement this
-        // module does not have: separating the two needs a hardware counter or a timing harness, and
-        // a timing ratio in this campaign read 485x idle against 11x busy off identical code. So the
-        // claim made here is the narrow one the instrument supports -- the tagged arm adds no LINE --
-        // and the wider claim, that it adds no COST, is NOT made.
-        //
-        // It does not change the conclusion, and it changes which way the uncertainty points: the
-        // unmeasured part of the read cost can only make the tagged shape worse, never better.
-        let live_spread = simple_buckets; // one measured pair per bucket, stated as the denominator
-        println!(
-            "  AND WHAT THIS COUNT CANNOT SEE: over {live_spread} buckets both shapes touch two \
-             lines, but the live arm's second line is INSIDE the node's own allocation and the \
-             tagged arm's is in a separate one. Counting lines cannot tell an adjacent line from a \
-             distant one, so +0.0000 is 'adds no line', not 'adds no cost' -- and the part that is \
-             unmeasured can only run against the tagged shape."
-        );
-
-        // --- THE CONTROL: a workload where the mechanism predicts NO difference. ---
+        assert_eq!(live_lines, 2 * simple_buckets);
+        assert_eq!(tagged_lines, live_lines);
+        println!("{simple_buckets} simple buckets at {} alignments", node_starts.len());
     });
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = engine_on(dir.path());

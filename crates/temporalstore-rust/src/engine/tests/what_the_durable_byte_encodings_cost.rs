@@ -39,7 +39,7 @@
 //!
 //! rust-internal: encodes this crate's own records, no product behaviour
 //!
-//!   cargo test -p temporalstore-rust --lib what_the_durable_byte_encodings_cost -- --ignored --nocapture
+//!   cargo test -p temporalstore-rust --lib what_the_durable_byte_encodings_cost -- --nocapture
 
 /// A digest-shaped payload: uniform bytes, so about half of them sit at or above 0x80 and the
 /// array encoding charges two for each of those. A run of one low byte would hide the toll
@@ -57,7 +57,6 @@ fn digest_shaped(len: usize) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "encodes a few records and compares their lengths; run by name"]
 fn what_the_durable_byte_encodings_cost() {
     const DIGEST: usize = 32;
     let bytes = digest_shaped(DIGEST);

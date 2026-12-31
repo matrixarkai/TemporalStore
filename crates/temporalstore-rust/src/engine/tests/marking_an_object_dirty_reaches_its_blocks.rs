@@ -315,9 +315,8 @@ fn a_mark_on_a_live_block_nothing_has_filed_is_refused() {
 ///
 /// rust-internal: counts this crates own bucket walks, no product behaviour
 ///
-///   cargo test -p temporalstore-rust --lib what_refreshing_a_buckets_flags_costs_per_write -- --ignored --nocapture
+///   cargo test -p temporalstore-rust --lib what_refreshing_a_buckets_flags_costs_per_write -- --nocapture
 #[test]
-#[ignore = "drives 320 writes; run by name -- it is a cost guard, not a correctness one"]
 fn what_refreshing_a_buckets_flags_costs_per_write() {
     use crate::types::{Command, ExecuteRequest};
 

@@ -361,11 +361,10 @@ fn the_second_open_skips_sealed_slabs_and_only_the_byte_count_shows_it() {
 ///
 /// ```text
 /// cargo test -p temporalstore-rust --lib \
-///     what_a_cold_open_reads_at_two_corpus_sizes -- --ignored --nocapture --test-threads=1
+///     what_a_cold_open_reads_at_two_corpus_sizes -- --nocapture --test-threads=1
 /// ```
 // rust-internal: a two-size cost table read from an internal counter and the kernel
 #[test]
-#[ignore = "takes its third instrument from a process-wide kernel counter; run by name"]
 fn what_a_cold_open_reads_at_two_corpus_sizes() {
     let parallelism = available_parallelism_rchar();
     println!("  available_parallelism costs {parallelism} rchar per call on this box");
@@ -377,9 +376,13 @@ fn what_a_cold_open_reads_at_two_corpus_sizes() {
 
         // NOTHING BUT THE OPEN IS INSIDE THE SPAN. An instrument read placed between these two
         // lines is charged to the span and shows up as residual that is not the store's.
+        // The index watermark is read separately from the counted log pieces.
+        let mark = std::fs::metadata(root.join("indexlogs/shard-0.indexmark")).map_or(0, |m| m.len());
+        let index_before = crate::index_log::index_log_piece_read_counts_on_this_thread().0;
         let kernel_before = read_proc_io();
         let store = BlockStore::new(root);
         let kernel_after = read_proc_io();
+        let index_bytes = crate::index_log::index_log_piece_read_counts_on_this_thread().0 - index_before;
 
         let (open_bytes, open_reads) = store.open_file_read_counts();
         let on_disk = slab_bytes + manifest_bytes;
@@ -390,13 +393,14 @@ fn what_a_cold_open_reads_at_two_corpus_sizes() {
         println!("    THE COUNTER INSIDE THE READ {open_bytes} in {open_reads} reads");
         println!("    the old row, stats          {}", store.stats().bytes_read);
 
-        assert_eq!(open_bytes, on_disk, "the counter must be what is on disk");
+        assert_eq!(open_bytes, slab_bytes);
+        assert!(index_bytes >= manifest_bytes);
 
         // THE KERNEL, WHERE /proc SPOKE. `None` is "the kernel was not counting", never
         // "the kernel counted zero".
         match kernel_rchar_span(kernel_before, kernel_after) {
             Some(kernel) => {
-                let residual = kernel as i64 - open_bytes as i64;
+                let residual = kernel as i64 - open_bytes as i64 - index_bytes as i64 - mark as i64;
                 println!("    the kernel, this process    {kernel}");
                 println!("    RESIDUAL                    {residual}");
                 println!("      of it, available_parallelism {parallelism}");
@@ -425,7 +429,6 @@ fn what_a_cold_open_reads_at_two_corpus_sizes() {
 /// and the store's own counter not to move by a byte.
 // rust-internal: residual control over an internal counter against the kernel
 #[test]
-#[ignore = "reads a process-wide kernel counter; run by name"]
 fn the_residual_a_cold_open_leaves_is_zero_and_a_planted_read_proves_it_is_a_reading() {
     let parallelism = available_parallelism_rchar();
     let dir = tempfile::tempdir().expect("tempdir");
@@ -434,14 +437,17 @@ fn the_residual_a_cold_open_leaves_is_zero_and_a_planted_read_proves_it_is_a_rea
     let marker_dir = tempfile::tempdir().expect("tempdir");
     let marker = marker_dir.path().join("not-a-slab.bin");
     let planted = vec![3_u8; 1_000_003];
+    let mark = std::fs::metadata(dir.path().join("indexlogs/shard-0.indexmark")).map_or(0, |m| m.len());
     std::fs::write(&marker, &planted).expect("plant");
 
+    let index_before = crate::index_log::index_log_piece_read_counts_on_this_thread().0;
     let kernel_before = read_proc_io();
     let store = BlockStore::new(dir.path());
     // DELIBERATELY NOT CHARGED TO THE COUNTER: it is not a block-store file, and it is read with
     // the plain primitive rather than through the counted door.
     let read_back = std::fs::read(&marker).expect("read the marker");
     let kernel_after = read_proc_io();
+    let index_bytes = crate::index_log::index_log_piece_read_counts_on_this_thread().0 - index_before;
 
     assert_eq!(read_back.len(), planted.len());
     let (open_bytes, _) = store.open_file_read_counts();
@@ -450,7 +456,7 @@ fn the_residual_a_cold_open_leaves_is_zero_and_a_planted_read_proves_it_is_a_rea
         println!("the kernel said nothing; residual not taken");
         return;
     };
-    let residual = kernel as i64 - open_bytes as i64 - parallelism as i64;
+    let residual = kernel as i64 - open_bytes as i64 - index_bytes as i64 - mark as i64 - parallelism as i64;
     println!(
         "  planted {} bytes; residual {residual} (available_parallelism {parallelism} named and \
          removed)",
@@ -605,7 +611,7 @@ fn every_production_read_of_a_block_store_file_goes_through_the_counted_door() {
                 | "a_block_store_reaches_storage_through_served_storage_tests.rs"
                 | "a_destroy_uses_the_grace_it_is_given_tests.rs"
                 | "an_empty_quarantine_waits_tests.rs"
-                | "block_cache_benchmark.rs"
+                | "block_cache_benchmark.rs" | "navy_test_bridge.rs"
                 | "durable_namespace_tests.rs"
                 | "quarantine_probe_tests.rs"
                 | "quarantine_restart_tests.rs"

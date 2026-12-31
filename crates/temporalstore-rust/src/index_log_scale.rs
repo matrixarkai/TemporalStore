@@ -774,7 +774,7 @@ fn what_the_undumped_length_probe_enumerates() {
     );
 }
 
-/// SYSCALL HARNESS, small arm. Ignored by default; run one arm at a time under `strace -c`.
+/// SYSCALL HARNESS, small arm. Run one arm at a time under `strace -c`.
 ///
 /// Two arms differing only in record count, so the DIFFERENCE between their syscall tables is the
 /// per-record cost with every fixed cost -- process start, the test harness, the temp directory,
@@ -782,11 +782,10 @@ fn what_the_undumped_length_probe_enumerates() {
 /// which is why neither asserts one.
 ///
 ///   cargo test -p temporalstore-rust --lib index_log_scale::syscalls_for_one_thousand_appends \
-///     -- --exact --ignored --test-threads=1
+///     -- --exact --test-threads=1
 ///
 /// run under: strace -f -c -o <file> <the test binary> ...
 #[test]
-#[ignore = "syscall-count harness; run one arm at a time under strace -c"]
 fn syscalls_for_one_thousand_appends() {
     let _rolling = roll_at(DEFAULT_INDEX_LOG_SEGMENT_BYTES);
     let dir = tempfile::tempdir().unwrap();
@@ -796,7 +795,6 @@ fn syscalls_for_one_thousand_appends() {
 
 /// SYSCALL HARNESS, large arm. See [`syscalls_for_one_thousand_appends`].
 #[test]
-#[ignore = "syscall-count harness; run one arm at a time under strace -c"]
 fn syscalls_for_ten_thousand_appends() {
     let _rolling = roll_at(DEFAULT_INDEX_LOG_SEGMENT_BYTES);
     let dir = tempfile::tempdir().unwrap();
