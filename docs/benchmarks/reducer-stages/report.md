@@ -302,3 +302,25 @@ These values are medians of per-run percentiles. Setup and ledger sync are per w
 | read dispatch lag | 91.5 | 151 | 345 | 416,619 |
 | read validate | 0 | 0 | 0 | 24,453 |
 | read worker setup | 1 | 3 | 6.5 | 277 |
+
+## Storage change at 20 shards (#5078)
+
+4 complete pairs replayed the fresh inputs with a common load generator. Both builds omitted the diagnostic server timers. A compiler was active at launch. A denotes control and B denotes the runtime sample change. Each pair ran the same commands on 60 voters, then restarted and checked all values. All 1,395,739 frames passed verification. Input and ledger digests match the profiled series. The repeated runs add no distinct cases.
+
+| Build | Phase | Ops/s | Target hits | RPC p99 ms | Scheduled p99 ms | Worst gap ms |
+|---|---|---:|---:|---:|---:|---:|
+| A | write | 11,132.33 | 0/4 | 436.75 | 1,356.24 | 453.38 |
+| A | read | 11,983.4 | 3/4 | 0.59 | 1.08 | 36.35 |
+| B | write | 11,789.38 | 0/4 | 384.95 | 649.64 | 335.15 |
+| B | read | 11,991.07 | 2/4 | 0.55 | 2.18 | 27.8 |
+
+Rates use the sum of elapsed phase times. Latencies are medians of run percentiles. Worst gap is the longest time between successful operations observed on any shard. The table below shows paired throughput changes relative to A. The offered rate can limit apparent improvement.
+
+| Pair | Build order | Write change | Read change | Compiler still active at end of each trial |
+|---|---|---:|---:|---|
+| 1 | A → B | 3.45% | 0.26% | Yes |
+| 2 | B → A | 5.72% | -0.01% | Yes |
+| 3 | A → B | 8.38% | 0% | Yes |
+| 4 | B → A | 6.06% | 0% | Yes |
+
+Median paired change was 5.89% for writes and 0% for reads. This is a shared-host comparison and does not isolate disk performance.
