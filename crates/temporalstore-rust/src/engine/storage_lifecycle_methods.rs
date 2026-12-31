@@ -2421,6 +2421,18 @@ impl TemporalEngine {
         })
     }
 
+    /// A value in the first sealed piece can itself pin the trim frontier.
+    /// After a restart the served checkpoint still proves which writes it
+    /// covers. Use that evidence only to copy values, never to trim a piece.
+    pub(crate) fn wal_piece_relocation_frontier(&self, shard_id: ShardId) -> Option<u64> {
+        self.shards.with_state(shard_id, |state| {
+            let state = state?;
+            state.dumped_log_frontier.as_ref().map(|frontier| frontier.wal_sequence)
+                .or_else(|| (state.loaded_checkpoint_wal_sequence > 0)
+                    .then_some(state.loaded_checkpoint_wal_sequence))
+        })
+    }
+
     /// THE LOG SEQUENCE THE SHARD'S DUMPS HAVE MADE DURABLE, and the one place it is read.
     ///
     /// The frontier every completing dump persists in the index log's meta record
