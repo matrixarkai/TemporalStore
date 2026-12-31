@@ -2425,12 +2425,9 @@ impl TemporalEngine {
     /// After a restart the served checkpoint still proves which writes it
     /// covers. Use that evidence only to copy values, never to trim a piece.
     pub(crate) fn wal_piece_relocation_frontier(&self, shard_id: ShardId) -> Option<u64> {
-        self.shards.with_state(shard_id, |state| {
-            let state = state?;
-            state.dumped_log_frontier.as_ref().map(|frontier| frontier.wal_sequence)
-                .or_else(|| (state.loaded_checkpoint_wal_sequence > 0)
-                    .then_some(state.loaded_checkpoint_wal_sequence))
-        })
+        let coverage = self.shards.published_gauges(shard_id)?
+            .relocation_coverage.load(std::sync::atomic::Ordering::Relaxed);
+        (coverage != 0).then_some(coverage)
     }
 
     /// THE LOG SEQUENCE THE SHARD'S DUMPS HAVE MADE DURABLE, and the one place it is read.
