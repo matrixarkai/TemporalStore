@@ -1070,6 +1070,11 @@ impl ShardState {
         self.routing_range_start = start_routing_bucket;
         self.routing_range_end = end_routing_bucket;
         self.routing_range_known = true;
+        let range = (start_routing_bucket, end_routing_bucket);
+        self.bucket_index.hashes.enable_logical_rows(range);
+        self.bucket_index.sets.enable_logical_rows(range);
+        self.bucket_index.zsets.enable_logical_rows(range);
+        self.bucket_index.lists.enable_logical_rows(range);
         super::storage_bucket_internals::rebuild_live_blockless_owners(self);
     }
 

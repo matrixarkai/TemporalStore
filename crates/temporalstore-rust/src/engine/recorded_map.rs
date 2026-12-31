@@ -64,7 +64,7 @@
 //! away the only part of this that two instances established.
 
 use super::state::ModelKey;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::block_store::ElementEntry;
 use crate::ShardId;
@@ -184,6 +184,31 @@ pub(super) struct RecordedMap<K: RecordedKind> {
     live_rows: usize,
     ordinals: OrdinalCache,
     timestamp_hints: HashMap<ModelKey, TimestampHint>,
+    logical_rows: Option<Box<LogicalRows>>,
+}
+
+/// Derived logical membership, independent of where an object's refs are filed.
+#[derive(Debug)]
+struct LogicalRows {
+    range: (u32, u32),
+    by_bucket: BTreeMap<u32, BTreeSet<ModelKey>>,
+}
+
+impl LogicalRows {
+    fn insert(&mut self, key: &ModelKey) {
+        let bucket = super::hashing::block_routing_bucket(key, self.range.0, self.range.1);
+        self.by_bucket.entry(bucket).or_default().replace(key.clone());
+    }
+
+    fn remove(&mut self, key: &str) {
+        let bucket = super::hashing::block_routing_bucket(key, self.range.0, self.range.1);
+        if let Some(keys) = self.by_bucket.get_mut(&bucket) {
+            keys.remove(key);
+            if keys.is_empty() {
+                self.by_bucket.remove(&bucket);
+            }
+        }
+    }
 }
 
 /// ONE ROW PER OBJECT: this object's elements AND its per-object facts, in a single entry.
@@ -341,7 +366,7 @@ impl TimestampHintValue {
 impl<K: RecordedKind> Clone for RecordedMap<K> where K::Elements: Clone {
     fn clone(&self) -> Self {
         // THE CACHES ARE NOT CARRIED: they are derived, and a clone rebuilds them on demand.
-        Self { entries: self.entries.clone(), live_rows: self.live_rows, ordinals: OrdinalCache::default(), timestamp_hints: HashMap::new() }
+        Self { entries: self.entries.clone(), live_rows: self.live_rows, ordinals: OrdinalCache::default(), timestamp_hints: HashMap::new(), logical_rows: None }
     }
 }
 
@@ -358,6 +383,7 @@ impl<K: RecordedKind> Default for RecordedMap<K> {
             live_rows: 0,
             ordinals: OrdinalCache::default(),
             timestamp_hints: HashMap::new(),
+            logical_rows: None,
         }
     }
 }
@@ -670,7 +696,9 @@ fn install_element_at_bucket_with_policy<const APPENDED: bool, K: RecordedKind>(
         None
     };
     // THE ROW BEFORE THE FILING, so the first block's ref lands on it and not in a staging home.
+    let range = shard.routing_range();
     K::resident(shard).ensure_row(object_key);
+    K::resident(shard).enable_logical_rows(range);
     // THE RECORD FIRST. The proof below cannot be built without the witness this returns, so
     // deleting this call is a compile error rather than a silent unrecorded write.
     let replaced = if APPENDED && replaces.is_none() {
@@ -829,6 +857,8 @@ pub(super) fn install_packed_hash_block_at_bucket<'a>(
     }
     install_packed_hash_fields(shard, object_key, fields, address, filed, complete, shared);
     adopt_refs_into_row::<HashKind>(shard, object_key);
+    let range = shard.routing_range();
+    shard.bucket_index.hashes.enable_logical_rows(range);
 }
 
 fn install_packed_hash_fields<'a>(
@@ -904,6 +934,8 @@ pub(super) fn install_element_staged_only<K: RecordedKind>(
         element,
         value,
     });
+    let range = shard.routing_range();
+    K::resident(shard).enable_logical_rows(range);
 }
 
 /// Tombstone the element's block, clear its bucket-index entry, and drop it from the resident map.
@@ -1029,6 +1061,71 @@ pub(super) trait RemovableElementMap: ElementMap {
 // ---------------------------------------------------------------------------------------------
 
 impl<K: RecordedKind> RecordedMap<K> {
+    /// Build once at load/write boundaries; an unqualified caller can still fall back here.
+    pub(super) fn enable_logical_rows(&mut self, range: (u32, u32)) {
+        if self.entries.is_empty() {
+            return;
+        }
+        if self.logical_rows.as_ref().is_none_or(|index| index.range != range) {
+            let mut index = LogicalRows { range, by_bucket: BTreeMap::new() };
+            for key in self.entries.keys() {
+                #[cfg(test)]
+                LOGICAL_ROW_WORK.with(|work| { let (setup, rows) = work.get(); work.set((setup + 1, rows)); });
+                index.insert(key);
+            }
+            self.logical_rows = Some(Box::new(index));
+        }
+    }
+
+    fn remember_logical_row(&mut self, object_key: &str) {
+        if let (Some(index), Some((key, _))) =
+            (self.logical_rows.as_mut(), self.entries.get_key_value(object_key))
+        {
+            index.insert(key);
+        }
+    }
+
+    fn forget_logical_row(&mut self, object_key: &str) {
+        if let Some(index) = self.logical_rows.as_mut() {
+            index.remove(object_key);
+        }
+    }
+
+    /// Cold setup is one row walk; subsequent selected visits use logical owner lists.
+    pub(super) fn visit_rows_in_buckets(
+        &mut self,
+        buckets: &BTreeSet<u32>,
+        range: (u32, u32),
+        mut visit: impl FnMut(&ModelKey, &K::Elements),
+    ) {
+        if buckets.is_empty() {
+            for (key, elements) in self.iter() {
+                #[cfg(test)]
+                LOGICAL_ROW_WORK.with(|work| { let (setup, rows) = work.get(); work.set((setup, rows + 1)); });
+                visit(key, elements);
+            }
+            return;
+        }
+        if self.entries.is_empty() {
+            return;
+        }
+        self.enable_logical_rows(range);
+        let index = self.logical_rows.as_ref().unwrap();
+        for bucket in buckets {
+            if let Some(keys) = index.by_bucket.get(bucket) {
+                for key in keys {
+                    #[cfg(test)]
+                    LOGICAL_ROW_WORK.with(|work| { let (setup, rows) = work.get(); work.set((setup, rows + 1)); });
+                    if let Some(row) = self.entries.get(key) {
+                        if !row.is_vacant() {
+                            visit(key, &row.elements);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Keep the complete selected row, including refs on an element-empty row.
     pub(super) fn capture_for_keys<'a>(&self, keys: impl IntoIterator<Item = &'a str>) -> Self {
         let mut captured = Self::default();
@@ -1073,6 +1170,7 @@ impl<K: RecordedKind> RecordedMap<K> {
         match self.entries.remove(object_key) {
             Some(value) => {
                 self.entries.insert(std::sync::Arc::clone(canonical), value);
+                self.remember_logical_row(object_key);
                 self.ordinals.adopt_key(canonical);
                 if let Some(hint) = self.timestamp_hints.remove(object_key) {
                     self.timestamp_hints.insert(canonical.clone(), hint);
@@ -1252,6 +1350,7 @@ impl<K: RecordedKind> RecordedMap<K> {
         if !self.entries.contains_key(object_key) {
             self.entries
                 .insert(std::sync::Arc::from(object_key), RecordedRow::default());
+            self.remember_logical_row(object_key);
         }
     }
 
@@ -1264,6 +1363,7 @@ impl<K: RecordedKind> RecordedMap<K> {
         let taken = row.refs.take();
         if row.is_spent() {
             self.entries.remove(object_key);
+            self.forget_logical_row(object_key);
         }
         taken
     }
@@ -1325,7 +1425,7 @@ impl<K: RecordedKind> RecordedMap<K> {
                 row.refs = None;
             }
         }
-        self.entries.retain(|_, row| !row.is_spent());
+        self.retain_unspent_rows();
         dropped
     }
 
@@ -1350,6 +1450,7 @@ impl<K: RecordedKind> RecordedMap<K> {
         }
         if row.is_spent() {
             self.entries.remove(object_key);
+            self.forget_logical_row(object_key);
         }
         removed
     }
@@ -1373,7 +1474,20 @@ impl<K: RecordedKind> RecordedMap<K> {
         for row in self.entries.values_mut() {
             row.refs = None;
         }
-        self.entries.retain(|_, row| !row.is_spent());
+        self.retain_unspent_rows();
+    }
+
+    fn retain_unspent_rows(&mut self) {
+        let index = &mut self.logical_rows;
+        self.entries.retain(|key, row| {
+            let keep = !row.is_spent();
+            if !keep {
+                if let Some(index) = index.as_mut() {
+                    index.remove(key);
+                }
+            }
+            keep
+        });
     }
 
     /// WHETHER ANY ROW CARRIES REFS, stopping at the first that does -- the question the per-write
@@ -1572,6 +1686,7 @@ impl<K: RecordedKind> RecordedMap<K> {
             Self::update_live_rows(&mut self.live_rows, was_live, is_live);
         } else {
             self.entries.insert(std::sync::Arc::from(object_key), RecordedRow { elements, refs: None });
+            self.remember_logical_row(object_key);
             Self::update_live_rows(&mut self.live_rows, false, is_live);
         }
     }
@@ -1653,6 +1768,7 @@ impl<K: RecordedKind> RecordedMap<K> {
             .or_default();
         row.elements.insert_element(element, value);
         Self::update_live_rows(&mut self.live_rows, false, !row.is_vacant());
+        self.remember_logical_row(object_key);
     }
 
     fn install(&mut self, recorded: RecordedElement<K>) {
@@ -1724,6 +1840,7 @@ impl<K: RecordedKind> RecordedMap<K> {
             // existence is answered by the elements alone. That keeps every existence answer in
             // this engine unchanged by the row.
             self.entries.remove(object_key);
+            self.forget_logical_row(object_key);
             self.ordinals.invalidate(object_key);
             self.timestamp_hints.remove(object_key);
         }
@@ -1744,6 +1861,7 @@ impl<K: RecordedKind> RecordedMap<K> {
         Self::update_live_rows(&mut self.live_rows, was_live, false);
         if row.is_spent() {
             self.entries.remove(key);
+            self.forget_logical_row(key);
         }
         was_live
     }
@@ -1775,6 +1893,7 @@ impl<K: RecordedKind> RecordedMap<K> {
             live_rows,
             ordinals: OrdinalCache::default(),
             timestamp_hints: HashMap::new(),
+            logical_rows: None,
         }
     }
 
@@ -1802,6 +1921,8 @@ impl<K: RecordedKind> RecordedMap<K> {
         // hold, and it asks the VALUE for that address -- so the live-block filter needs this too.
         <K::Elements as ElementMap>::Value: super::CarriedValue,
     {
+        let logical_range = self.logical_rows.as_ref().map(|index| index.range);
+        self.logical_rows = None;
         self.ordinals.clear();
         self.timestamp_hints = HashMap::new();
         // THE REFS ARE CARRIED ACROSS THE REPLACEMENT RATHER THAN RE-DERIVED. This method takes
@@ -1850,6 +1971,9 @@ impl<K: RecordedKind> RecordedMap<K> {
             );
         }
         self.live_rows = self.entries.values().filter(|row| !row.is_vacant()).count();
+        if let Some(range) = logical_range {
+            self.enable_logical_rows(range);
+        }
     }
 
     /// SHARED EXCEPTION 3 -- THE DELTA FOLD, where the carried blob IS the record.
@@ -1866,6 +1990,7 @@ impl<K: RecordedKind> RecordedMap<K> {
     ) where
         <K::Elements as ElementMap>::Value: super::CarriedValue,
     {
+        self.forget_logical_row(object_key);
         self.ordinals.invalidate(object_key);
         self.timestamp_hints.remove(object_key);
         // ONE OBJECT'S ELEMENTS, LENT THROUGH A TEMPORARY MAP. `merge_container_elements` takes a
@@ -1888,6 +2013,9 @@ impl<K: RecordedKind> RecordedMap<K> {
         super::merge_container_elements(&mut lent, object_key, carried, live, skipped, replace_existing);
         for (key, elements) in lent {
             Self::update_live_rows(&mut self.live_rows, false, !elements.is_empty_map());
+            if let Some(index) = self.logical_rows.as_mut() {
+                index.insert(&key);
+            }
             self.entries.insert(
                 key,
                 RecordedRow {
@@ -1898,6 +2026,9 @@ impl<K: RecordedKind> RecordedMap<K> {
         }
         // A MERGE THAT LEFT NO ELEMENTS STILL LEAVES THE BLOCKS: the refs ride a vacant row.
         if let (Some(key), Some(refs)) = (held_key, held_refs) {
+            if let Some(index) = self.logical_rows.as_mut() {
+                index.insert(&key);
+            }
             self.entries.insert(
                 key,
                 RecordedRow {
@@ -2599,6 +2730,12 @@ impl RecordedMap<HashKind> {
 #[cfg(test)]
 thread_local! {
     static ROW_LIVENESS_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LOGICAL_ROW_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+pub(super) fn take_logical_row_selection_work() -> (usize, usize) {
+    LOGICAL_ROW_WORK.with(|work| work.replace((0, 0)))
 }
 
 #[cfg(test)]
@@ -2667,6 +2804,93 @@ mod live_row_count_tests {
         assert!(!captured.has_row("other-0"));
         assert_eq!(map.entries.len(), 1026);
         assert_eq!(map.len(), 1);
+
+        fn check_selection(map: &mut RecordedMap<HashKind>, range: (u32, u32), warm: bool) {
+            let bucket = super::super::hashing::block_routing_bucket("live", range.0, range.1);
+            let selected = BTreeSet::from([bucket]);
+            let expected: BTreeSet<_> = map.iter()
+                .filter(|(key, _)| super::super::hashing::block_routing_bucket(key, range.0, range.1) == bucket)
+                .map(|(key, _)| key.clone()).collect();
+            let expected_visits = map.entries.keys()
+                .filter(|key| super::super::hashing::block_routing_bucket(key, range.0, range.1) == bucket)
+                .count();
+            take_logical_row_selection_work();
+            let mut actual = BTreeSet::new();
+            map.visit_rows_in_buckets(&selected, range, |key, _| {
+                actual.insert(key.clone());
+            });
+            let work = take_logical_row_selection_work();
+            assert_eq!(actual, expected);
+            assert_eq!(work, (if warm { 0 } else { map.entries.len() }, expected_visits));
+            if let Some(index) = &map.logical_rows {
+                let held: BTreeSet<_> = index.by_bucket.values().flat_map(|keys| keys.iter().cloned()).collect();
+                assert_eq!(held, map.entries.keys().cloned().collect());
+                for keys in index.by_bucket.values() {
+                    for key in keys {
+                        assert!(std::sync::Arc::ptr_eq(key, map.entries.get_key_value(key).unwrap().0));
+                    }
+                }
+            }
+        }
+        let range = (4096, 8191);
+        check_selection(&mut map, range, false);
+        check_selection(&mut map, range, true);
+        assert!(map.logical_rows.as_ref().unwrap().by_bucket.len() > 1);
+        // The selected logical bucket cannot be the ref's intentionally different filed bucket3.
+        assert_eq!(map.refs("live").unwrap().iter().next().unwrap().routing_bucket, 3);
+        let adopted: ModelKey = std::sync::Arc::from("live");
+        assert!(map.adopt_key("live", &adopted));
+        check_selection(&mut map, range, true);
+        keep_ref(&mut map, "new-ref-only", 3000);
+        check_selection(&mut map, range, true);
+        assert!(map.take_refs("new-ref-only").is_some());
+        check_selection(&mut map, range, true);
+        map.replay_install_element("new-replay", "field".into(), address());
+        check_selection(&mut map, range, true);
+        assert!(map.remove_element(RecordedElementRemoval { object_key: "new-replay", element: "field".into() }));
+        check_selection(&mut map, range, true);
+        let mut fresh = super::super::hash_field_map::HashFieldMap::default();
+        fresh.insert("field".into(), address());
+        map.replace_elements("fresh", fresh);
+        check_selection(&mut map, range, true);
+        assert!(map.remove_for_test("fresh").is_some());
+        check_selection(&mut map, range, true);
+        let live = HashSet::from([super::super::live_block_key(&address())]);
+        take_logical_row_selection_work();
+        map.reconcile_from_durable(HashMap::new(), &live, &mut 0);
+        assert_eq!(take_logical_row_selection_work(), (map.entries.len(), 0));
+        check_selection(&mut map, range, true);
+        assert_eq!(map.retain_refs(&|_| true), 0);
+        check_selection(&mut map, range, true);
+        map.fold_carried_elements("live", None, &HashSet::new(), &mut 0, true);
+        check_selection(&mut map, range, true);
+        map.take_every_refs();
+        check_selection(&mut map, range, true);
+        map.insert_element_for_test("live", "field".into(), address());
+        let warm = map.logical_rows.is_some();
+        check_selection(&mut map, range, warm);
+        let mut cloned = map.clone();
+        assert!(cloned.logical_rows.is_none());
+        check_selection(&mut cloned, range, false);
+        let decoded = map.iter().map(|(key, elements)| (key.clone(), elements.clone())).collect();
+        let mut decoded = RecordedMap::<HashKind>::from_decoded(decoded);
+        check_selection(&mut decoded, range, false);
+        let saved = decoded.take_for_test();
+        assert!(decoded.logical_rows.is_none());
+        decoded.restore_for_test(saved);
+        check_selection(&mut decoded, range, false);
+        check_selection(&mut decoded, (0, 1023), false);
+        check_selection(&mut decoded, (0, 1023), true);
+        decoded.clear_for_test();
+        assert!(decoded.logical_rows.is_none());
+        decoded.insert_element_for_test("live", "field".into(), address());
+        let mut installed = ShardState::default();
+        installed.bucket_index.hashes = decoded;
+        take_logical_row_selection_work();
+        installed.set_routing_range(0, 1023);
+        assert_eq!(take_logical_row_selection_work(), (1, 0));
+        assert!(installed.bucket_index.hashes.logical_rows_are_ready_for_test((0, 1023)));
+        check_selection(&mut installed.bucket_index.hashes, (0, 1023), true);
     }
 
     #[test]
@@ -2688,6 +2912,18 @@ mod live_row_count_tests {
             assert_eq!(captured.refs("retained"), map.refs("retained"));
             assert!(!captured.has_row("other"));
             assert!(!captured.has_row("missing"));
+            let range = (4096, 8191);
+            let selected = BTreeSet::from([
+                super::super::hashing::block_routing_bucket("retained", range.0, range.1),
+            ]);
+            let visits = map.entries.keys().filter(|key| selected.contains(
+                &super::super::hashing::block_routing_bucket(key, range.0, range.1),
+            )).count();
+            for setup in [2, 0] {
+                take_logical_row_selection_work();
+                map.visit_rows_in_buckets(&selected, range, |_, _| panic!("a refs-only row became a live object"));
+                assert_eq!(take_logical_row_selection_work(), (setup, visits));
+            }
         }
         check::<HashKind>();
         check::<SetKind>();
@@ -2789,6 +3025,14 @@ mod live_row_count_tests {
 
 #[cfg(test)]
 impl<K: RecordedKind> RecordedMap<K> {
+    pub(super) fn logical_rows_are_ready_for_test(&self, range: (u32, u32)) -> bool {
+        self.entries.is_empty() || self.logical_rows.as_ref().is_some_and(|index| index.range == range)
+    }
+
+    pub(super) fn discard_logical_rows_for_test(&mut self) {
+        self.logical_rows = None;
+    }
+
     pub(super) fn insert_element_for_test(
         &mut self,
         object_key: &str,
@@ -2814,11 +3058,13 @@ impl<K: RecordedKind> RecordedMap<K> {
         self.ordinals.invalidate(object_key);
         self.timestamp_hints.remove(object_key);
         let row = self.entries.remove(object_key)?;
+        self.forget_logical_row(object_key);
         Self::update_live_rows(&mut self.live_rows, !row.is_vacant(), false);
         Some(row.elements)
     }
 
     pub(super) fn clear_for_test(&mut self) {
+        self.logical_rows = None;
         self.ordinals.clear();
         self.timestamp_hints = HashMap::new();
         self.entries.clear();
@@ -2836,6 +3082,7 @@ impl<K: RecordedKind> RecordedMap<K> {
     /// rows back with `None` refs: the pair is used to move a map aside and restore it within one
     /// test, never across a reload, so there is nothing for the refs to be wrong about.
     pub(super) fn take_for_test(&mut self) -> HashMap<ModelKey, K::Elements> {
+        self.logical_rows = None;
         self.ordinals.clear();
         self.timestamp_hints = HashMap::new();
         self.live_rows = 0;
@@ -2846,6 +3093,7 @@ impl<K: RecordedKind> RecordedMap<K> {
     }
 
     pub(super) fn restore_for_test(&mut self, entries: HashMap<ModelKey, K::Elements>) {
+        self.logical_rows = None;
         self.ordinals.clear();
         self.timestamp_hints = HashMap::new();
         self.live_rows = entries.values().filter(|elements| !elements.is_empty_map()).count();
