@@ -4313,8 +4313,8 @@ impl BlockStore {
 
     /// The slab the writer is filling and its file length now.
     #[cfg(test)]
-    pub(crate) fn writer_slab_and_len_for_test(&self) -> (u64, u64) {
-        let id = self.inner.lock().expect("block store lock poisoned").block_slab_id;
+    pub(crate) fn writer_slab_and_len_for_test(&self, shard_id: crate::types::ShardId) -> (u64, u64) {
+        let id = self.writer_slab_for_shard(shard_id).unwrap().expect("active shard writer");
         (id, std::fs::metadata(self.slab_file(id)).map(|meta| meta.len()).unwrap_or(0))
     }
 

@@ -4247,11 +4247,11 @@ mod sealed_census_tests {
         for index in 0..200 {
             write(format!("census-{index:04}"), b"first value");
         }
-        engine.block_store().roll_slab().unwrap();
+        engine.block_store().roll_slab_for_shard(1).unwrap();
         for index in 0..200 {
             write(format!("census-{index:04}"), b"second value, longer");
         }
-        let (writer, _) = engine.block_store.writer_slab_and_len_for_test();
+        let (writer, _) = engine.block_store.writer_slab_and_len_for_test(1);
         let tick = engine.storage_slab_pressure(1, false, false);
         assert!(
             tick.reclaim_candidates.iter().any(|candidate| candidate.block_slab_id != writer
@@ -4259,7 +4259,7 @@ mod sealed_census_tests {
             "CONTROL: the fixture must leave a sealed candidate, or an empty census passes this test",
         );
         let slab_len = || {
-            let (id, len) = engine.block_store.writer_slab_and_len_for_test();
+            let (id, len) = engine.block_store.writer_slab_and_len_for_test(1);
             assert_eq!(id, writer, "CONTROL: the writer moved to another slab mid-test");
             len
         };
