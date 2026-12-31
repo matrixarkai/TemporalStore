@@ -721,6 +721,16 @@ pub(super) fn build_bucket_dump(
     _start: u32,
     _end: u32,
 ) -> crate::index_log::CapturedBucketDump {
+    build_bucket_dump_with_key_metadata(state, routing_bucket, dumped_wal_sequence, keys, true)
+}
+
+fn build_bucket_dump_with_key_metadata(
+    state: &ShardState,
+    routing_bucket: u32,
+    dumped_wal_sequence: u64,
+    keys: &[impl AsRef<str>],
+    has_key_metadata: bool,
+) -> crate::index_log::CapturedBucketDump {
     // The record owns this captured filing, not a later key-to-range projection.
     let items = super::collect_bucket_dump_index_items(state, routing_bucket, keys);
     let key_states = {
@@ -730,18 +740,17 @@ pub(super) fn build_bucket_dump(
         // do not rebuild them. A base image carried these rows, and a dump
         // writes no base, so without them a reload after the log is trimmed
         // finds the container empty.
-        let mut key_states = super::capture_key_states_with(
-            state, keys, |key| {
-                let captured = match items.as_slice() {
-                    [item] if item.object_key.as_ref() == key => {
-                        crate::index_log::DumpKeyState::SharedKeyOnly(Arc::clone(&item.object_key))
-                    }
-                    _ => crate::index_log::DumpKeyState::KeyOnly(key.to_owned()),
-                };
-                Some(captured)
-            },
-            crate::index_log::DumpKeyState::Full,
-        );
+        let key_only = |key: &str| match items.as_slice() {
+            [item] if item.object_key.as_ref() == key => {
+                crate::index_log::DumpKeyState::SharedKeyOnly(Arc::clone(&item.object_key))
+            }
+            _ => crate::index_log::DumpKeyState::KeyOnly(key.to_owned()),
+        };
+        let mut key_states = if has_key_metadata {
+            super::capture_key_states_with(state, keys, |key| Some(key_only(key)), crate::index_log::DumpKeyState::Full)
+        } else {
+            keys.iter().map(|key| key_only(key.as_ref())).collect()
+        };
         #[cfg(test)]
         let carry = !DROP_CARRIED_CONTAINER_ELEMENTS.with(std::cell::Cell::get);
         #[cfg(not(test))]
