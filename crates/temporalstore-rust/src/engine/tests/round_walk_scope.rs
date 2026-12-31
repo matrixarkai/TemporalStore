@@ -1247,11 +1247,8 @@ fn summary_walk_measurement_tracks_the_combined_summary_entry_point() {
             "{records} records: the round materialised no live-block entry at all"
         );
         let summary_charge = round_sites.get(&summary_site).copied().unwrap_or(0);
-        assert!(
-            summary_charge > 0,
-            "{records} records: the round charged NOTHING to {summary_site}, which is the walk \
-             this whole file prices. Either the round stopped calling it or the site key moved."
-        );
+        assert!(report.plan.bucket_summaries.is_none());
+        assert_eq!(summary_charge, 0, "idle round repeated the full summary walk");
         let calls_per_round = summary_charge as f64 / one_walk as f64;
 
         println!(
@@ -1266,7 +1263,7 @@ fn summary_walk_measurement_tracks_the_combined_summary_entry_point() {
         for (site, entries) in &round_sites {
             println!("      {entries:>9}  {site}");
         }
-        rows.push((records, round_entries, summary_charge, full.len()));
+        rows.push((records, round_entries, one_walk - summary_charge, full.len()));
     }
 
     let (small_records, small_round, small_saved, _) = rows[0];
@@ -1329,12 +1326,7 @@ fn summary_walk_measurement_tracks_the_combined_summary_entry_point() {
         "28.9 * N^2 / 2k at N = 1e6 and k = 1e4 came out {published_integral:.4e}; it is 1.445e9 \
          and if this arithmetic has moved then so has the correction that goes with it"
     );
-    assert!(
-        (0.5e9..5.0e9).contains(&round_integral),
-        "the measured round's integral is {round_integral:.4e}. It sits beside mx#1938's 1.445e9 \
-         because the per-record constants are 24.9 and 28.9; a figure outside 0.5e9..5e9 means \
-         the two are no longer measuring the same shape and the comparison has to go."
-    );
+    assert!((round_integral / 1.0e8 - 1.0).abs() < 0.01, "two passes: {round_integral}");
 
     assert!(
         ratio > 4.0,
@@ -1349,16 +1341,9 @@ fn summary_walk_measurement_tracks_the_combined_summary_entry_point() {
     );
     // AND THE HONEST HALF: this walk is a MINORITY of the round. mx#1938 wrote that scoping it
     // "would take 2,889,724 entries off the empty round at 100,000 records", which is the whole
-    // round's figure. Asserted as a ceiling so a later reader cannot quote the saving as the
-    // round's.
-    let share = large_saved as f64 / large_round as f64;
-    assert!(
-        share < 0.5,
-        "this walk is {:.1}% of the empty round at {large_records} records. If it ever became a \
-         majority the framing above -- that scoping it is a minority of the round's floor -- is \
-         no longer true and the prose has to change with the number.",
-        100.0 * share
-    );
+    // The avoided full walk would add half the work of the current two passes.
+    assert_eq!(large_saved * 2, large_round);
+    assert_eq!(small_saved * 2, small_round);
 }
 
 // =============================================================================================

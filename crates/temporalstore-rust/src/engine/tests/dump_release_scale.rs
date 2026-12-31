@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
+//! Scale controls use item-bearing suffixes and a complete periodic catalog
+//! collection. Each collected piece advances the truncation watermark.
+//! The original measurements below predate those per-piece writes.
+//!
 //! WHAT A CATALOG DUMP COSTS AND WHAT IT RELEASES, AT TWO CORPUS SIZES.
 //!
 //! Nothing bounds the retained index-log pieces except a completed dump -- measured at 20,000 and
@@ -339,6 +343,18 @@ fn changed_files(
     out
 }
 
+// File lengths price replacements. The active log is appended to and the
+// truncation watermark is replaced once per collected piece. Count those
+// writes directly, including intermediate marks missing from the final tree.
+fn collection_writes(files: &[(String, u64)], appended: u64) -> (u64, u64) {
+    let (marks, mark_bytes) = crate::index_log::MARK_WRITES.with(|slot| slot.get());
+    let replacements: u64 = files.iter()
+        .filter(|(name, _)| !name.contains(".indexlog.") && !name.ends_with(".indexmark"))
+        .map(|(_, bytes)| *bytes).sum();
+    assert!(appended > 0 && marks > 0);
+    (replacements + mark_bytes + appended, marks)
+}
+
 fn release_engine(dir: &Path) -> TemporalEngine {
     let engine = TemporalEngine::with_local_dirs(
         64 * 1024 * 1024,
@@ -443,6 +459,7 @@ struct DumpAtSize {
     attributed_bytes: u64,
     residual_bytes: i64,
     base_index_bytes: u64,
+    marks: u64,
     barriers: u64,
     /// Pieces the log was in when the dump started.
     ///
@@ -501,9 +518,9 @@ fn measure_dump(dir: &Path, corpus: usize, suffix: usize) -> DumpAtSize {
     let index_dir = dir.join("indexes");
     seed_range(&engine, 0, corpus);
     engine
-        .dump_and_reclaim_index_logs_with_min_reclaimable(SHARD, 0)
+        .measure_catalog_collection(SHARD, 0)
         .expect("APPARATUS: the priming dump did not complete");
-    seed_range(&engine, corpus, corpus + suffix);
+    super::with_item_bearing_index(|| seed_range(&engine, corpus, corpus + suffix));
 
     let store = engine.index_log_store();
     let wal = engine.write_ahead_log_store();
@@ -527,13 +544,15 @@ fn measure_dump(dir: &Path, corpus: usize, suffix: usize) -> DumpAtSize {
         .map(|root| crate::wal::wal_piece_extents_for_test(root, SHARD).len())
         .unwrap_or(0);
     let tree_before = tree_snapshot(dir);
+    let prior = store.stats(SHARD).bytes_written;
+    crate::index_log::MARK_WRITES.with(|slot| slot.set((0, 0)));
 
     crate::index_log::probe::reset();
     crate::durability_metrics::reset();
     let wchar_before =
         bytes_written_now().expect("APPARATUS: /proc/thread-self/io carries no wchar line");
     let report = engine
-        .dump_and_reclaim_index_logs_with_min_reclaimable(SHARD, 0)
+        .measure_catalog_collection(SHARD, 0)
         .expect("APPARATUS: the measured dump did not complete");
     let wchar_after = bytes_written_now().expect("APPARATUS: /proc/thread-self/io carries no wchar line");
 
@@ -541,10 +560,9 @@ fn measure_dump(dir: &Path, corpus: usize, suffix: usize) -> DumpAtSize {
     let piece_paths = crate::index_log::probe::piece_paths();
     let barriers: u64 = crate::durability_metrics::snapshot().values().sum();
     let tree_after = tree_snapshot(dir);
-    let attributed_bytes: u64 = changed_files(&tree_before, &tree_after)
-        .iter()
-        .map(|(_, len)| *len)
-        .sum();
+    let (attributed_bytes, marks) = collection_writes(
+        &changed_files(&tree_before, &tree_after), store.stats(SHARD).bytes_written - prior,
+    );
     let kernel_bytes_written = wchar_after.saturating_sub(wchar_before);
 
     DumpAtSize {
@@ -556,6 +574,7 @@ fn measure_dump(dir: &Path, corpus: usize, suffix: usize) -> DumpAtSize {
         base_index_bytes: std::fs::metadata(index_dir.join(format!("shard-{SHARD}.index.json")))
             .map(|meta| meta.len())
             .unwrap_or(0),
+        marks,
         barriers,
         wal_pieces_before,
         dir_listings,
@@ -732,7 +751,10 @@ fn what_a_dump_costs_and_releases_at_two_corpus_sizes() {
         // keeps the claim -- a dump's barriers do not grow with the corpus -- exactly as strong as
         // it was, and asserting the condition occurs somewhere keeps the subtraction from being
         // `0 == 0`.
-        let unlink_barrier = |measured: &DumpAtSize| u64::from(measured.wal_pieces_before > 1);
+        let unlink_barrier = |measured: &DumpAtSize| {
+            assert_eq!(measured.marks, measured.pieces_before as u64);
+            measured.marks + u64::from(measured.wal_pieces_before > 1)
+        };
         let small_own = small.barriers - unlink_barrier(small);
         let large_own = large.barriers - unlink_barrier(large);
         assert_eq!(
@@ -1579,18 +1601,9 @@ fn run_cadence_round(
     );
 
     for batch in 0..CADENCE_MAX_BATCHES {
-        // Batched writes can defer the index until a dump. Drive this
-        // Index-byte gate with individual indexed writes.
-        for cursor in *next_key..*next_key + CADENCE_BATCH {
-            let result = engine.execute(ExecuteRequest {
-                shard_id: SHARD,
-                command: Command::StringSet {
-                    key: format!("k-{cursor:08}"),
-                    value: vec![b'v'; VALUE_LEN],
-                },
-            });
-            assert!(result.status.ok, "{result:?}");
-        }
+        super::with_item_bearing_index(|| {
+            seed_one_at_a_time(engine, *next_key, *next_key + CADENCE_BATCH);
+        });
         *next_key += CADENCE_BATCH;
 
         let undumped_at_dump = store.undumped_len_since_dump(SHARD);
@@ -1598,7 +1611,7 @@ fn run_cadence_round(
         if !expect_fire {
             // Cheap path: no attribution walk. The gate is still ASKED, and must agree.
             let refused = engine
-                .maybe_dump_and_reclaim_with_threshold_and_divisor_for_test(
+                .measure_catalog_if_due(
                     SHARD, floor_bytes, 0, 0, divisor,
                 )
                 .is_none();
@@ -1619,9 +1632,11 @@ fn run_cadence_round(
         }
         let pieces_before = store.piece_count(SHARD);
         let tree_before = tree_snapshot(dir);
+        let prior = store.stats(SHARD).bytes_written;
+        crate::index_log::MARK_WRITES.with(|slot| slot.set((0, 0)));
         let wchar_before =
             bytes_written_now().expect("APPARATUS: /proc/thread-self/io carries no wchar line");
-        let fired = engine.maybe_dump_and_reclaim_with_threshold_and_divisor_for_test(
+        let fired = engine.measure_catalog_if_due(
             SHARD,
             floor_bytes,
             0,
@@ -1640,7 +1655,9 @@ fn run_cadence_round(
         };
         let tree_after = tree_snapshot(dir);
         let named_writes = changed_files(&tree_before, &tree_after);
-        let attributed_bytes: u64 = named_writes.iter().map(|(_, len)| *len).sum();
+        let (attributed_bytes, _) = collection_writes(
+            &named_writes, store.stats(SHARD).bytes_written - prior,
+        );
         let kernel_bytes_written = wchar_after.saturating_sub(wchar_before);
         return CadenceRound {
             policy,
@@ -1746,7 +1763,7 @@ fn assert_round_can_express_it(round: &CadenceRound) {
         }
     }
     assert!(
-        round.residual_bytes == 0 || round.residual_bytes as u64 == round.active_piece_bytes,
+        round.residual_bytes == 0,
         "the {} round at corpus {} wrote {} bytes no file under the store root accounts for \
          (kernel {}, attributed {}), and that is not the {} bytes of catalog anchor the sweep \
          rewrites. Any other unattributed write is a byte this test cannot name.",
@@ -2137,7 +2154,7 @@ fn a_dump_cadence_an_operator_disabled_stays_disabled_at_every_base_index_size()
     engine
         .dump_and_reclaim_index_logs_with_min_reclaimable(SHARD, 0)
         .expect("APPARATUS: the priming dump did not complete");
-    seed_range(&engine, 8_000, 16_000);
+    super::with_item_bearing_index(|| seed_range(&engine, 8_000, 16_000));
     let base_index = base_index_on_disk(dir.path());
     assert!(
         base_index > 8 * CADENCE_FLOOR_BYTES,
@@ -2146,7 +2163,7 @@ fn a_dump_cadence_an_operator_disabled_stays_disabled_at_every_base_index_size()
     );
     assert!(
         engine
-            .maybe_dump_and_reclaim_with_threshold_and_divisor_for_test(SHARD, 0, 0, 0, 8)
+            .measure_catalog_if_due(SHARD, 0, 0, 0, 8)
             .is_none(),
         "the engine dumped on a cadence an operator had disabled, with a base index of \
          {base_index} bytes"
@@ -2155,7 +2172,7 @@ fn a_dump_cadence_an_operator_disabled_stays_disabled_at_every_base_index_size()
     // store that had nothing to do.
     assert!(
         engine
-            .maybe_dump_and_reclaim_with_threshold_and_divisor_for_test(
+            .measure_catalog_if_due(
                 SHARD,
                 CADENCE_FLOOR_BYTES,
                 0,
@@ -2218,12 +2235,12 @@ fn what_each_cadence_writes_to_get_the_same_work_through_the_store() {
         let mut cursor = SEEDED;
         while cursor < SEEDED + WORK {
             let end = (cursor + BATCH).min(SEEDED + WORK);
-            seed_in_batches_of(&engine, cursor, end, BATCH);
+            super::with_item_bearing_index(|| seed_in_batches_of(&engine, cursor, end, BATCH));
             cursor = end;
             log_high_water = log_high_water.max(store.undumped_len_since_dump(SHARD));
             let wchar_before =
                 bytes_written_now().expect("APPARATUS: /proc/thread-self/io carries no wchar line");
-            let fired = engine.maybe_dump_and_reclaim_with_threshold_and_divisor_for_test(
+            let fired = engine.measure_catalog_if_due(
                 SHARD,
                 floor_bytes,
                 0,

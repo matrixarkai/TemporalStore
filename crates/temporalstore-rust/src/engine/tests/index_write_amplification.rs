@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
+//! The window measurements use item-bearing batches to exercise collection
+//! of older stores. Compact sequence claims accrue at a different rate.
+//! Each measured collection runs the periodic catalog path to completion.
+//! The original measurements below describe the item-bearing format.
+//!
 //! WHAT THE INDEX WRITES PER BYTE OF INDEX IT LOGS, ON THE ROUTING RANGE A DEPLOYMENT RUNS.
 //!
 //! # THE NUMBER THIS MODULE EXISTS TO STATE
@@ -459,6 +464,15 @@ fn account(
                 // rewrite-forward term, and the sweep reaches only the piece being written -- a
                 // sealed piece is dropped by name without being opened -- so it is bounded by the
                 // rolling threshold and not by the store.
+                // Rotation renames the active piece and reuses its path. A shorter
+                // successor is an append if the old bytes still exist in a new seal.
+                // The independent byte balance below must also show zero loss.
+                Some((was, _)) if *len < *was && matches!(phase, Phase::Writes)
+                    && after.iter().any(|(piece, (size, _))| {
+                        !before.contains_key(piece) && classify(piece) == IndexFile::Log
+                            && size >= was && piece.file_name().unwrap().to_string_lossy()
+                                .starts_with(&format!("shard-{SHARD}.indexlog."))
+                    }) => {}
                 Some((was, _)) if *len < *was => out.log_rewritten += *len,
                 // Grew, or is new because a roll renamed the active piece aside. Either way the
                 // bytes are already in the store's append counter, so nothing is added here --
@@ -757,14 +771,14 @@ fn run_round(
     let appended_before = store.stats(SHARD).bytes_written;
 
     for batch in 0..MAX_BATCHES {
-        seed_range(engine, *next_ordinal, *next_ordinal + BATCH, shape);
+        crate::engine::tests::with_item_bearing_index(|| seed_range(engine, *next_ordinal, *next_ordinal + BATCH, shape));
         *next_ordinal += BATCH;
 
         let accrued = store.undumped_len_since_dump(SHARD);
         if accrued < threshold_bytes {
             // The gate is still ASKED on the cheap path, and must agree with the prediction.
             let refused = engine
-                .maybe_dump_and_reclaim_with_threshold_and_divisor_for_test(
+                .measure_catalog_if_due(
                     SHARD,
                     FLOOR_BYTES,
                     0,
@@ -809,7 +823,7 @@ fn run_round(
         let pieces_before = store.piece_count(SHARD);
         let appended_at_dump = store.stats(SHARD).bytes_written;
 
-        let fired = engine.maybe_dump_and_reclaim_with_threshold_and_divisor_for_test(
+        let fired = engine.measure_catalog_if_due(
             SHARD,
             FLOOR_BYTES,
             0,
@@ -1197,7 +1211,7 @@ fn an_idle_store_writes_no_index_bytes() {
     let mut fired = 0usize;
     for _ in 0..IDLE_CHECKS {
         if engine
-            .maybe_dump_and_reclaim_with_threshold_and_divisor_for_test(
+            .measure_catalog_if_due(
                 SHARD,
                 FLOOR_BYTES,
                 0,

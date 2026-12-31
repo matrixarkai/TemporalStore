@@ -1732,6 +1732,22 @@ impl TemporalEngine {
         self.dump_and_reclaim_catalog_inner(shard_id, min_reclaimable_bytes, false)
     }
 
+    /// Whole-window cost control. Use the periodic catalog proof and allow the
+    /// complete captured prefix to be processed in the same measurement.
+    #[cfg(test)]
+    pub(super) fn measure_catalog_collection(
+        &self, shard: ShardId, min_bytes: u64,
+    ) -> Option<super::reports::CatalogDumpReclaimReport> {
+        struct Reset(Option<usize>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                CATALOG_PREFIX_BUDGET_FOR_TEST.with(|slot| slot.set(self.0));
+            }
+        }
+        let _reset = Reset(CATALOG_PREFIX_BUDGET_FOR_TEST.with(|slot| slot.replace(Some(usize::MAX))));
+        self.dump_and_reclaim_catalog_inner(shard, min_bytes, true)
+    }
+
     fn dump_and_reclaim_catalog_inner(
         &self,
         shard_id: ShardId,
@@ -1922,21 +1938,41 @@ impl TemporalEngine {
         min_reclaimable_bytes: u64,
         base_fraction_divisor: u64,
     ) -> Option<super::reports::CatalogDumpReclaimReport> {
+        self.catalog_due_for_test(shard_id, threshold_bytes, min_interval_ms, base_fraction_divisor)
+            .then_some(())?;
+        self.dump_and_reclaim_index_logs_with_min_reclaimable(shard_id, min_reclaimable_bytes)
+    }
+
+    #[cfg(test)]
+    fn catalog_due_for_test(
+        &self, shard_id: ShardId, threshold_bytes: u64, min_interval_ms: u64, base_fraction_divisor: u64,
+    ) -> bool {
         let threshold = crate::index_log::effective_index_dump_threshold_bytes(
             threshold_bytes,
             self.base_index_bytes_on_disk(shard_id),
             base_fraction_divisor,
         );
         let undumped = self.index_log_store.undumped_len_since_dump(shard_id);
-        if !crate::index_log::should_dump_index_catalog_now(
+        crate::index_log::should_dump_index_catalog_now(
             undumped,
             threshold,
             self.index_log_store.ms_since_catalog_dump(shard_id),
             min_interval_ms,
-        ) {
-            return None;
-        }
-        self.dump_and_reclaim_index_logs_with_min_reclaimable(shard_id, min_reclaimable_bytes)
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn measure_catalog_if_due(
+        &self,
+        shard_id: ShardId,
+        threshold_bytes: u64,
+        min_interval_ms: u64,
+        min_reclaimable_bytes: u64,
+        base_fraction_divisor: u64,
+    ) -> Option<super::reports::CatalogDumpReclaimReport> {
+        self.catalog_due_for_test(shard_id, threshold_bytes, min_interval_ms, base_fraction_divisor)
+            .then_some(())?;
+        self.measure_catalog_collection(shard_id, min_reclaimable_bytes)
     }
 
     pub(super) fn persist_captured_index_bytes(

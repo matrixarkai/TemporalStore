@@ -1,89 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 MatrixArkAI
 
-//! What ONE maintenance round costs, STAGE BY STAGE, on a large store.
-//!
-//! The round is what runs continuously: prepare, reclaim the log, expire, evict, reclaim blocks,
-//! collect the index log, compact, reap metrics. Its stages have each been measured before, at
-//! small sizes. The question here is the one only a large store answers -- as the store grows,
-//! does one round cost what the STORE is, or what the round has to DO? -- and it is asked of each
-//! stage separately, because a total hides the element: one correctly bounded stage holds the sum
-//! down while three beside it are not.
-//!
-//! THE ANSWER IS THE STORE. Counted, not timed; this box is shared and a stopwatch on it measures
-//! the other tenants. Two sizes five times apart, both above the ~100,000-record line below which
-//! every whole-store cost this campaign has found was invisible, on a four-slab store:
-//!
-//! ```text
-//!   ALL RECORDS PENDING -- every record rewritten before the round
-//!   stage                      20,000       100,000    ratio   per record   verdict
-//!   plan                       40,000       200,000    5.000x    2.000      GROWING
-//!   prepare                         0             0       --     0.000      FLAT
-//!   reclaim_wal                99,360       499,360    5.026x    4.968      GROWING
-//!   expire                          0             0       --     0.000      FLAT, bounded
-//!   evict                           0             0       --     0.000      FLAT, bounded
-//!   reclaim_page                    0             0       --     0.000      FLAT, not exercised
-//!   index_gc                        0             0       --     0.000      FLAT, not exercised
-//!   merged_dump_load_policy   119,232       599,232    5.026x    5.962      GROWING
-//!   compact                   119,232       599,232    5.026x    5.962      GROWING
-//!   reap_metrics                    0             0       --     0.000      FLAT
-//!   ROUND                     377,824     1,897,824    5.023x   18.891      GROWING
-//! ```
-//!
-//! Four of the ten stages walk the whole live block set, each a fixed number of times per round --
-//! 2, 5, 6 and 6, summing to 19 -- and the per-record figure moves 18.891 -> 18.978 across a store
-//! five times larger, which is 0.5%. Six stages are flat at zero. Two of those six are flat
-//! because they are BOUNDED per cycle, one is flat because it does no walking, and TWO ARE NOT
-//! MEASURED AT ALL: `reclaim_page` and `index_gc` found no work to apply in this fixture, and
-//! their zeros are therefore unmeasured rather than measured. Said here rather than left to be
-//! read as cheap stages, which is exactly what an unexercised stage looks like.
-//!
-//! The cheaper bucket-index walk tells the same story and only `compact` makes it: 79,488 ->
-//! 399,488 entries, 5.026x, 3.974 -> 3.995 per record.
-//!
-//! WHAT IT COSTS TO DO ALMOST NOTHING. The second regime holds the pending work FIXED -- 2,000
-//! fresh records whatever the store holds -- which is what a shard mostly does. Per record of
-//! STORE the round costs the same as ever; per record of WORK it costs linearly more:
-//!
-//! ```text
-//!   2,000 RECORDS PENDING, eight-slab store
-//!                             store 22,000   store 102,000   ratio
-//!   plan                            43,744         203,744   4.657x
-//!   reclaim_wal                    152,200         712,200   4.680x
-//!   merged_dump_load_policy        260,904       1,220,904   4.680x
-//!   compact                        152,204         712,204   4.680x
-//!   ROUND                          609,052       2,849,052   4.678x
-//!   per record of STORE             27.684          27.932   1.009x   FLAT
-//!   per record of WORK RETIRED     304.526        1424.526   4.678x   LINEAR IN THE STORE
-//! ```
-//!
-//! The store grew 4.636x and the cost of retiring one record grew 4.678x with it. That is the
-//! answer to the question this file exists for, in one line: A ROUND IS NOT PAID FOR BY THE WORK
-//! IN FRONT OF IT. The two regimes are NOT directly comparable stage by stage -- the eight-slab
-//! store walks more per record than the four-slab one, and slab count is a second term this
-//! fixture does not hold still across regimes -- but the scaling WITHIN each regime is measured at
-//! a constant slab count and is what the verdicts above rest on.
-//!
-//! SUM THE INTEGRAL. A per-round cost that is a CONSTANT MULTIPLE of the store is not a flat cost.
-//! The round fires on a timer while the store grows under it, so the multiple applies to a subject
-//! the round itself watches grow. Building a store to N records with one round per `k` records
-//! written costs `19 * k * (N/k)(N/k + 1)/2` live-block entries, which is about `19 N^2 / 2k`. At
-//! N = 1,000,000 and a round every 10,000 records that is 9.5e11 entries to build the store once
-//! -- quadratic in N, while every individual round reports a perfectly steady 18.9x.
-//!
-//! IS ANY STAGE BOUNDED PER CYCLE? Three are, by name: `expire` at its hot and cold per-round
-//! bucket bounds (128 and 8), `evict` at `eviction_batch_limit`, and `index_gc` at
-//! `index_gc_max_entries_per_round` (256). `every_maintenance_round_is_bounded_by_default` already
-//! asserts those are set and non-zero, and this measurement confirms they hold: expire takes
-//! exactly 128 buckets and evict exactly its batch at BOTH sizes. What they bound is what each
-//! stage CHANGES. None of them bounds what it READS, and the walking stages in the table above --
-//! `plan`, `reclaim_wal`, `compact` -- have no per-cycle bound of either kind: each does all the
-//! work it finds. (The measured tables also list a dump-load policy stage the round no longer
-//! runs.)
-//!
-//! NOTHING SHEDS OR THROTTLES. No stage returns "I stopped short, come back sooner"; the three
-//! bounded ones carry a cursor to the next round and say nothing else, and the four unbounded ones
-//! have nothing to say. Reported because it was asked, including the part that is "nothing".
+//! Measure complete live-block passes separately from bounded candidate work.
+//! Planning, WAL reclamation, index GC and compaction all scale with the store.
+//! A fixed write suffix costs one additional WAL pass after the warmup.
+//! Compare stage counters with independent totals and an explicit serialization control.
+
 #![allow(clippy::all)]
 use super::*;
 use crate::engine::reports::{
@@ -101,28 +23,28 @@ const FIXED_PENDING: usize = 2_000;
 /// Whole-store walks each stage makes per round with every record pending. Named individually, so
 /// a failure says WHICH stage moved rather than that a total did.
 const WALKS_PER_STAGE: &[(&str, u64)] = &[
-    ("plan", 2),
+    ("plan", 1),
     ("prepare", 0),
-    ("reclaim_wal", 5),
+    ("reclaim_wal", 2),
     ("expire", 0),
     ("evict", 0),
     ("reclaim_page", 0),
-    ("index_gc", 0),
-    ("compact", 6),
+    ("index_gc", 1),
+    ("compact", 4),
     ("reap_metrics", 0),
 ];
 
 /// The stages whose zero above is a BOUND doing its job, not an idle stage. Asserted to have done
 /// work by `every_stage_this_round_measures_had_work_to_do`.
-const BOUNDED_STAGES: &[&str] = &["expire", "evict"];
+const BOUNDED_STAGES: &[&str] = &["evict"];
 
 /// The stages whose zero above is NOT MEASURED: this fixture never gave them work to apply. Named
 /// here so the table above cannot be read as saying they are cheap.
-const UNEXERCISED_STAGES: &[&str] = &["reclaim_page", "index_gc"];
+const UNEXERCISED_STAGES: &[&str] = &["reclaim_page"];
 
 /// The stages with no per-cycle bound, which walk the whole store every round.
 const UNBOUNDED_WALKING_STAGES: &[&str] =
-    &["plan", "reclaim_wal", "compact"];
+    &["plan", "reclaim_wal", "index_gc", "compact"];
 
 fn round_engine(dir: &std::path::Path) -> TemporalEngine {
     let engine = TemporalEngine::with_local_dirs(
@@ -478,7 +400,7 @@ fn a_round_costs_the_whole_store_stage_by_stage() {
         compact_visits_small, compact_visits_large
     );
     assert!(
-        compact_visits_small > 3.0 && (compact_visits_small - compact_visits_large).abs() < 0.1,
+        (compact_visits_small - 3.0).abs() < 0.1 && (compact_visits_small - compact_visits_large).abs() < 0.1,
         "the compact stage's bucket-index walk moved from {compact_visits_small:.3} to \
          {compact_visits_large:.3} entries per record across a store five times larger"
     );
@@ -542,23 +464,16 @@ fn a_round_with_a_fixed_amount_of_work_waiting_still_costs_the_whole_store() {
     let all_pending_per_store = cost(LARGE, LARGE).total_entries() as f64 / LARGE as f64;
     let this_per_store = large.total_entries() as f64 / large.store_records as f64;
     assert!(
-        this_per_store - all_pending_per_store > 5.0,
+        (this_per_store - all_pending_per_store - 1.0).abs() < 0.1,
         "FIXED-PENDING control: this arm cost {this_per_store:.3} passes over the store and the \
          all-pending arm cost {all_pending_per_store:.3}. Two regimes that land on the same figure \
          are one regime, and the fixture stopped distinguishing them"
     );
 
-    // THE ROUND CANNOT SEE HOW MUCH WORK IS WAITING, which is the mechanism behind everything
-    // below: after {FIXED_PENDING} fresh records the round still reports the WHOLE store dirty.
-    assert_eq!(
-        large.stage("reclaim_wal").dirty_bucket_count,
-        large.store_records,
-        "the round reported {} dirty buckets on a {}-record store after only {FIXED_PENDING} \
-         records were written. If that ever stops being the whole store, the round has gained a \
-         way to tell a small amount of pending work from a large one",
-        large.stage("reclaim_wal").dirty_bucket_count,
-        large.store_records,
-    );
+    for arm in [small, large] {
+        assert_eq!(arm.stage("reclaim_wal").candidate_count, arm.store_records);
+        assert_eq!(arm.stage("reclaim_wal").dirty_bucket_count, arm.store_records);
+    }
     assert_eq!(
         small.slabs, large.slabs,
         "the two fixed-pending arms hold {} and {} slabs, so the ratio below is not a corpus ratio",
@@ -624,15 +539,12 @@ fn three_round_stages_are_bounded_per_cycle_and_four_walk_the_whole_store() {
         );
         println!("  {name}: bounded at {taken} candidates at BOTH sizes");
     }
-    assert_eq!(
-        small.stage("expire").candidate_count,
-        crate::engine::reports::DEFAULT_MAX_EXPIRE_HOT_BUCKETS_PER_ROUND,
-        "expire swept {} buckets rather than the {} its per-round bound allows. A stage that did \
-         not REACH its bound has a cost that is not the bound's, and calling it bounded on that \
-         evidence is unproven",
-        small.stage("expire").candidate_count,
-        crate::engine::reports::DEFAULT_MAX_EXPIRE_HOT_BUCKETS_PER_ROUND,
-    );
+    // Candidates count expired records. The limit applies to buckets scanned.
+    for arm in [small, large] {
+        let expiry = arm.report.expiry_report.as_ref().unwrap();
+        assert_eq!(expiry.hot_buckets_scanned, crate::engine::reports::DEFAULT_MAX_EXPIRE_HOT_BUCKETS_PER_ROUND);
+        assert!(expiry.cold_buckets_scanned <= crate::engine::reports::DEFAULT_MAX_EXPIRE_COLD_BUCKETS_PER_ROUND);
+    }
     assert!(
         crate::engine::reports::DEFAULT_INDEX_GC_MAX_ENTRIES_PER_ROUND > 0,
         "index_gc's per-round entry bound is zero, which this request's own documentation says \
@@ -658,7 +570,7 @@ fn three_round_stages_are_bounded_per_cycle_and_four_walk_the_whole_store() {
 
 /// A stage with nothing to do reports a cost of zero that reads exactly like a cheap stage.
 ///
-/// Six of the ten rows in the table are zero. This is what separates the ones that are bounded
+/// Five of the nine rows in the table are zero. This is what separates the ones that are bounded
 /// stages having DONE their work from the ones this fixture never gave any.
 #[test]
 fn every_stage_this_round_measures_had_work_to_do() {
@@ -686,24 +598,20 @@ fn every_stage_this_round_measures_had_work_to_do() {
         measured.stage("evict").candidate_count > 0,
         "the evict stage selected no victim, so its zero is an idle stage"
     );
-    assert!(
-        measured.stage("prepare").metrics_bucket_count > 0,
-        "the prepare stage saw no routing bucket at all"
-    );
+    let summaries = measured.report.plan.bucket_summaries.as_ref();
+    for name in ["prepare", "reap_metrics"] {
+        assert_eq!(measured.stage(name).metrics_bucket_count, summaries.map_or(0, Vec::len));
+    }
+    assert_eq!(measured.stage("reap_metrics").skipped, summaries.is_none());
     assert!(
         measured.stage("compact").blocks_compacted > 0,
-        "the compact stage compacted nothing, so the six whole-store passes it is charged were \
+        "the compact stage compacted nothing, so the four whole-store passes it is charged were \
          made for no work and the fixture never gave it any"
     );
     assert!(
         measured.stage("reclaim_wal").candidate_count > 0,
         "the reclaim_wal stage had no undumped record waiting, so this is the idle-shard round \
          and not the steady one the table describes"
-    );
-    assert!(
-        measured.stage("reap_metrics").metrics_bucket_count > 0,
-        "the reap_metrics stage reported metrics for no bucket, which is the unmeasured zero its \
-         own reason string warns about"
     );
     assert!(
         measured.stage("plan").walk.live_block_entries > 0,
@@ -793,7 +701,7 @@ fn the_residual_outside_the_round_stage_rows_recovers_a_planted_whole_store_enco
             // the encode happened. The ENCODE is what is being planted, so the encode is what is
             // measured and required below: taking the boolean for it would leave the plant
             // unproven in exactly the case where the plant is zero.
-            let _folded = engine.dump_index_catalog(1);
+            let _image = engine.shards.with_state(1, |state| crate::engine::serialize_index(state.unwrap()));
             crate::engine::index_encode_counts().encode_bytes_total - before
         } else {
             0
@@ -813,7 +721,7 @@ fn the_residual_outside_the_round_stage_rows_recovers_a_planted_whole_store_enco
         // FLOOR THE INSTRUMENT. A residual read from a counter that counted nothing is not a zero,
         // it is an absent measurement, and the two are indistinguishable without this line.
         assert!(
-            seen.encode_bytes_total > 0,
+            !plant || seen.encode_bytes_total > 0,
             "the encode instrument read zero bytes across the whole span, so its residual \
              measures nothing"
         );

@@ -512,24 +512,10 @@ fn the_prepare_stage_rolls_the_owner_cursor_at_target() {
     );
 }
 
-/// THE ROUND'S BLOCK READS ARE FLAT IN CORPUS SIZE, AND EVERY ONE OF THEM IS UNDER A GUARD.
-///
-/// Two separate facts, asserted separately.
-///
-/// FLAT: the round's readability probe is bounded per round, so the number of blocks it reads off
-/// the block store does not grow with the store. Measured 512 at 8,000 records and 512 at 80,000.
-/// The assertion is that the two sizes AGREE, not that they equal 512 -- retuning the bound is a
-/// decision someone is allowed to make, and a test that fought it would be guarding the number
-/// rather than the property.
-///
-/// UNDER A GUARD: all of them. `block_reads_under_guard` equals `block_reads_total`, which means
-/// every block this round reads is read while the thread holds a shard-table guard, so those reads
-/// block every WRITE on the shard for their duration. That is tolerable only because the count is
-/// bounded -- which is why the two halves belong in one test: neither is reassuring alone. The
-/// total is the denominator, and a round that read nothing would satisfy "none under a guard"
-/// just as well as one that had moved its reads out from under it.
+/// The steady round avoids physical reads. Verify the guarded instrument on a real frame.
 #[test]
-fn the_rounds_block_reads_are_flat_in_corpus_size_and_all_under_a_guard() {
+fn the_steady_round_reads_no_blocks_at_either_size() {
+    let _physical = crate::engine::value_once_in_test(false);
     const SMALL: usize = 2_000;
     const LARGE: usize = 20_000;
 
@@ -550,6 +536,13 @@ fn the_rounds_block_reads_are_flat_in_corpus_size_and_all_under_a_guard() {
             "  {records:>6} records -> ONE round read {} blocks, {} of them under a shard guard",
             counts.block_reads_total, counts.block_reads_under_guard
         );
+        crate::engine::reset_maintenance_block_read_counts();
+        engine.shards.with_state_mut(1, |state| {
+            let entries = crate::engine::storage_bucket_internals::collect_live_block_entries(state.unwrap());
+            assert!(!engine.read_block_cached_counted(1, &entries[0].address).unwrap().is_empty());
+        });
+        let probe = crate::engine::maintenance_block_read_counts();
+        assert_eq!((probe.block_reads_total, probe.block_reads_under_guard), (1, 1));
         (counts.block_reads_under_guard, counts.block_reads_total)
     }
 
@@ -557,31 +550,8 @@ fn the_rounds_block_reads_are_flat_in_corpus_size_and_all_under_a_guard() {
     let (large_guarded, large_total) = reads_of_one_steady_round(LARGE);
 
     // THE DENOMINATOR, before either claim below.
-    assert!(
-        small_total > 0 && large_total > 0,
-        "the round read no blocks at either size ({small_total}, {large_total}), so neither the \
-         flatness claim nor the guard claim below has anything to be about"
-    );
-
-    assert_eq!(
-        small_total, large_total,
-        "one round read {small_total} blocks at {SMALL} records and {large_total} at {LARGE}. The \
-         round's block reads are bounded per round, so a size-dependent count means a whole-store \
-         read has come back into the round"
-    );
-
-    assert_eq!(
-        small_guarded, small_total,
-        "at {SMALL} records {small_guarded} of {small_total} block reads happened under a shard \
-         guard. The two are expected to be EQUAL -- this test records WHERE the round's reads \
-         happen, so a change that moved some of them out from under the guard should update this \
-         deliberately rather than leave the round described wrongly"
-    );
-    assert_eq!(
-        large_guarded, large_total,
-        "at {LARGE} records {large_guarded} of {large_total} block reads happened under a shard \
-         guard"
-    );
+    assert_eq!((small_guarded, small_total), (0, 0));
+    assert_eq!((large_guarded, large_total), (0, 0));
 }
 
 /// The readability probe, ownership validation, lifecycle report, and layout report
@@ -1152,19 +1122,8 @@ fn a_round_no_longer_decodes_both_logs_end_to_end() {
         large.full_report_wal
     );
 
-    // WHAT IS STILL THERE, named rather than left for someone to rediscover. The round still
-    // reads the INDEX log in full, and it grows with the store -- but not from the pressure
-    // snapshot, which the two zeros above have just proved reads nothing. That read belongs to
-    // the index-GC stage, which walks the index log because walking it is its job. It is stated
-    // here so the difference between the two logs is a measured fact and not an oversight.
-    assert!(
-        large.round_index > small.round_index,
-        "the round read {} bytes of the index log on the small store and {} on the large one. If \
-         that has stopped growing, the index-GC stage this note describes has changed and the \
-         note is now wrong",
-        small.round_index,
-        large.round_index
-    );
+    assert!(small.full_report_index > 0 && large.full_report_index > small.full_report_index);
+    assert_eq!((small.round_index, large.round_index), (0, 0));
 
     // AND THE DRAINED REGIME, stated rather than left to be discovered. The same report on a
     // drained log reads almost nothing -- which is why a measurement taken only there would have

@@ -282,3 +282,16 @@ mod an_ordered_zset_read_pays_for_its_answer;
 
 #[path = "tests/a_detail_read_carries_its_own_bound.rs"]
 mod a_detail_read_carries_its_own_bound;
+
+// Price collection of item-bearing logs independently of the compact sequence-only path.
+// Restore the per-thread write format even if a fixture panics.
+fn with_item_bearing_index<T>(write: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::engine::FULL_INDEX_RECORD_FOR_TEST.with(|flag| flag.set(self.0));
+        }
+    }
+    let _restore = Restore(crate::engine::FULL_INDEX_RECORD_FOR_TEST.with(|flag| flag.replace(true)));
+    write()
+}

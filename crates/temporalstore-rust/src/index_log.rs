@@ -2473,6 +2473,11 @@ impl IndexLogInner {
             return Ok(false);
         }
         write_truncation_mark(&self.shared_root.owner, &self.root, shard_id, mark)?;
+        #[cfg(test)]
+        MARK_WRITES.with(|v| {
+            let (count, bytes) = v.get();
+            v.set((count + 1, bytes + mark.to_string().len() as u64));
+        });
         self.truncated_before_by_shard.insert(shard_id, mark);
         #[cfg(test)]
         probe::TRUNCATION_MARK_MOVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2850,6 +2855,11 @@ fn bulk_ingest_mode() -> bool {
 /// is a FRACTION of the base index, so `b`, `a` and the recovery's index-log term are the same at
 /// every store size, measured at 0.1290 and 0.1255 of the base index across a 5.2x corpus.
 pub const INDEX_DUMP_BASE_FRACTION_DIVISOR: u64 = 8;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static MARK_WRITES: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
 
 /// The accrual a threshold dump must have to show for itself: the configured floor, raised so a
 /// dump never writes more than `divisor` bytes of base index per byte of index log it releases.

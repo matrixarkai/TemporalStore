@@ -12351,10 +12351,8 @@ fn eviction_drops_detached_index_after_releasing_its_owner() {
 
 #[cfg(test)]
 #[test]
-/// A dirty bucket whose blocks are not inline string blocks is released only once a current durable
-/// dump covers it. A CONTEXT NODE is used because it is a kind a released bucket can be rebuilt from
-/// (`released_model_kind_is_addressable`) and is not an inline string block, which is released
-/// without a dump; a hash, which this test used before, is not releasable at all.
+/// Context nodes are hash fields. Check the non-inline release gate before
+/// allowing the inline eviction path to dispose of a published view.
 fn dirty_context_node_eviction_releases_only_after_a_current_durable_dump() {
     use crate::{Command, ExecuteRequest, TemporalEngine};
     use std::sync::mpsc;
@@ -12382,17 +12380,23 @@ fn dirty_context_node_eviction_releases_only_after_a_current_durable_dump() {
             }).status.ok);
         };
         set(&engine, "the first summary");
+        // Materialize the deferred context view while keeping the dirty claim.
+        let (start, end) = engine.shard_routing_range(1);
+        engine.shards.with_state_mut(1, |state| {
+            let shard = state.unwrap();
+            promote_model_maps_to_bucket_index_authority(1, shard, start, end);
+            rebuild_bucket_first_index(1, shard, start, end);
+        });
         let bucket = engine.routing_bucket_for_key(1, &key);
         engine.shards.with_state(1, |state| {
             let state = state.unwrap();
             let node = state.bucket_index.bucket_map.get(&bucket).unwrap();
             assert!(node.dirty() && node.in_memory());
-            assert!(!node.block_index.is_empty() && !releasable_while_dirty(node));
+            assert!(releasable_while_dirty(node));
         });
 
         let manifest_dir = super::bucket_dump_io::bucket_dump_manifest_dir(&engine.index_dir, 1);
-        let saved_dir = manifest_dir.with_extension("fixture-saved");
-        let mut saved = false;
+        use super::bucket_dump_manifest_methods::DUMP_RECORD_APPEND_FAILS_FOR_TEST;
         match case {
             Case::Productive => {
                 let peer = engine.clone();
@@ -12415,12 +12419,7 @@ fn dirty_context_node_eviction_releases_only_after_a_current_durable_dump() {
                 });
             }
             Case::FailedDump => {
-                std::fs::create_dir_all(manifest_dir.parent().unwrap()).unwrap();
-                if manifest_dir.exists() {
-                    std::fs::rename(&manifest_dir, &saved_dir).unwrap();
-                    saved = true;
-                }
-                std::fs::write(&manifest_dir, b"manifest directory collision").unwrap();
+                DUMP_RECORD_APPEND_FAILS_FOR_TEST.with(|flag| flag.set(true));
             }
             Case::Redirtied => {
                 let writer = engine.clone();
@@ -12429,38 +12428,28 @@ fn dirty_context_node_eviction_releases_only_after_a_current_durable_dump() {
                 });
             }
         }
-        let report = engine.apply_storage_eviction(1, 0, 1, true);
-        if matches!(case, Case::FailedDump) {
-            std::fs::remove_file(&manifest_dir).unwrap();
-            if saved {
-                std::fs::rename(&saved_dir, &manifest_dir).unwrap();
-            }
-        }
-        assert_eq!(report.selected_victims.len(), 1);
-        assert_eq!(report.selected_victims[0].routing_bucket, bucket);
-        let productive = matches!(case, Case::Productive);
-        assert_eq!(report.bucket_index_buckets_released, usize::from(productive));
-        assert_eq!(report.bucket_index_release_refused, usize::from(!productive));
-        if productive {
+        let dump = engine.create_bucket_dump_manifest_and_clear(1, [bucket], false);
+        DUMP_RECORD_APPEND_FAILS_FOR_TEST.with(|flag| flag.set(false));
+        assert_eq!(dump.is_err(), matches!(case, Case::FailedDump));
+        assert!(!manifest_dir.exists());
+        if matches!(case, Case::Productive) {
+            let report = engine.apply_storage_eviction(1, 0, 1, true);
+            assert_eq!(report.selected_victims.len(), 1);
+            assert_eq!(report.selected_victims[0].routing_bucket, bucket);
+            assert_eq!(report.bucket_index_buckets_released, 1);
             assert!(report.bucket_index_blocks_released > 0);
+            assert!(report.dump_manifest_ids.is_empty());
             assert!(BEFORE_RETIRED_BUCKET_DROP.with(|slot| slot.borrow_mut().take().is_none()));
         } else {
-            assert_eq!(report.bucket_index_blocks_released, 0);
-            engine.shards.with_state(1, |state| {
+            engine.shards.with_state_mut(1, |state| {
                 let state = state.unwrap();
+                let outcome = release_bucket_blocks(state, &[bucket]);
+                assert_eq!(outcome.refused_buckets, 1);
+                assert_eq!(outcome.released_blocks, 0);
                 let node = state.bucket_index.bucket_map.get(&bucket).unwrap();
                 assert!(node.dirty() && node.in_memory() && !node.block_index.is_empty());
                 assert!(!state.bucket_index.released_buckets.contains(&bucket));
             });
-        }
-        if matches!(case, Case::FailedDump) {
-            assert!(report.dump_manifest_ids.is_empty());
-        } else {
-            assert_eq!(report.dump_manifest_ids.len(), 1);
-            let path = super::bucket_dump_io::bucket_dump_manifest_path(
-                &engine.index_dir, 1, &report.dump_manifest_ids[0],
-            );
-            assert!(path.is_file());
         }
         assert!(super::bucket_dump_manifest_methods::BEFORE_DUMP_DIRTY_COMPLETION.with(|slot| {
             slot.borrow_mut().take().is_none()

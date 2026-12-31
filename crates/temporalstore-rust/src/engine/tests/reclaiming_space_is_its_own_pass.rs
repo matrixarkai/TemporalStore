@@ -655,8 +655,12 @@ fn relieving_memory_reclaims_no_space_and_reclaiming_space_is_its_own_call() {
         .compact_shard_blocks_draining(1, drain.clone())
         .expect("a compaction round over a loaded shard");
     let after_compact = plan_of(&engine);
-    let relocatable_after =
-        crate::engine::compaction_relocatable_block_refs(&after_compact.reclaim_candidates);
+    // The next round can select a different, larger set. Measure this round's slabs.
+    let relocatable_after: u64 = engine.block_store().slab_live_stats().snapshot()
+        .into_iter()
+        .filter(|(id, _)| drain.contains(id))
+        .map(|(_, stats)| stats.block_refs)
+        .sum();
     eprintln!();
     eprintln!(
         "  [two-passes] candidate dead bytes {dead_before} (before) -> {} (after eviction released \

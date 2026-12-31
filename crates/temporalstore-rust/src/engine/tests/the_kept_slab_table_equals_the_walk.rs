@@ -213,6 +213,8 @@ fn maintenance_cycle(engine: &TemporalEngine, expire: bool, block_reclaim: bool)
         enable_wal_reclaim: false,
         enable_evict: false,
         enable_expire: expire,
+        max_expire_hot_buckets_per_round: KEYS as usize * 8,
+        max_expire_cold_buckets_per_round: KEYS as usize * 8,
         enable_block_reclaim: block_reclaim,
         enable_block_compaction: false,
         enable_index_gc: false,
@@ -250,8 +252,11 @@ fn the_kept_table_equals_the_walk_through_expire_drained_compaction_and_purge() 
     // records their removal, and those entries keep their slab live; a drain has nothing of
     // theirs to move. So the index is dumped first, as a collection round dumps it before it
     // collects, and only then is every live block expected off the drained slabs.
-    let _ = engine.dump_index_catalog(1);
+    engine.create_bucket_dump_manifest_and_clear(1, Vec::<u32>::new(), true).unwrap();
     agree(&engine, "after the index dump that records the removals");
+    drop(engine);
+    let engine = open(dir.path());
+    agree(&engine, "reloaded after expiry");
     // Seal the slab the SHARD'S writer is filling and drain every slab but the one it fills next. The
     // store's legacy writer is not the one this shard appends through, so naming its slab as current
     // left the shard's own open slab in the drain set, and a pass rightly leaves the writer's slab
