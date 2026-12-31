@@ -513,7 +513,8 @@ mod tests {
         }
         let source = include_str!("engine_storage_state.rs");
         let shard = "index_format_version wal_resident_blocks buckets_pending_flag_refresh
-            live_user_bytes live_objects_with_logical_size durable_items dumped_log_frontier expiry_by_bucket
+            live_user_bytes live_objects_with_logical_size durable_items dumped_log_frontier loaded_checkpoint_wal_sequence
+            expiry_by_bucket
             expiry_scan_positions side_tables seen buckets object_block_layouts control_state_changes
             control_state_selection rollups control_coalesce_persist control_state_max_size control_state_distinct_dont_upgrade
             control_distinct_sketch set_listing_from_map feature_max_age_ms context_event_timeline
@@ -524,6 +525,8 @@ mod tests {
         let core = "bucket_map objects block_slab_live object_block_lookup kind_pool
             object_element_name_block_refs released_buckets released_block_states released_bucket_objects
             bucket_owners hashes sets zsets lists";
+        // The loaded checkpoint sequence schedules relocation of pinned WAL values.
+        // It carries no keys and cannot establish absence or authorize retirement.
         // The frontier is a transient lower bound; released tables retain physical filing/flags.
         // They add no logical/TTL domain and do not replace the caller's physical-root fences.
         // The distinct-state hint only controls upgrade behavior.
