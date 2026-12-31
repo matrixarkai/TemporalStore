@@ -21,6 +21,7 @@ pub(super) struct SelectedWalRows {
     entries: Vec<LiveBlockEntry>,
     // Every retained address and placement belongs to the single-string listing.
     only_listed_strings: bool,
+    complete_hot_string_projection: bool,
 }
 
 pub(super) struct PreparedSelectedDumpWal {
@@ -63,8 +64,10 @@ impl SelectedWalRows {
                     })
             })
         {
+            self.complete_hot_string_projection = true;
             return Ok(());
         }
+        self.complete_hot_string_projection = false;
         // Every key this call was asked to retain, BEFORE the tier/model filter below --
         // not just the ones that happen to qualify. Comparing the filtered set against this
         // one, rather than against itself, is what lets a non-qualifying item (for example a
@@ -369,7 +372,24 @@ impl SelectedWalRows {
             }
         }
         rows.wal_resident_blocks = placements;
-        Ok((Self { shard, anchor, rows, entries, only_listed_strings }, metadata))
+        Ok((Self { shard, anchor, rows, entries, only_listed_strings, complete_hot_string_projection: false }, metadata))
+    }
+
+    #[cfg(test)]
+    pub(super) fn check_complete_projection_against_full_walk(
+        &mut self,
+        engine: &TemporalEngine,
+        retention: Arc<crate::wal::CapturedDumpRetention>,
+    ) {
+        assert!(self.complete_hot_string_projection);
+        let reused = self.prepare(engine, Arc::clone(&retention)).unwrap()
+            .verify_record_bindings().unwrap();
+        self.complete_hot_string_projection = false;
+        let ordinary = self.prepare(engine, retention).unwrap()
+            .verify_record_bindings().unwrap();
+        assert!(ordinary.verified_frames() > 0);
+        assert_eq!(reused.verified_frames(), ordinary.verified_frames());
+        assert_eq!(reused.floor(), ordinary.floor());
     }
 
     pub(super) fn prepare(
@@ -380,9 +400,13 @@ impl SelectedWalRows {
         if !retention.matches(&engine.wal_store, self.shard) {
             return Err(Status::error("slot_dump_invalid_wal_binding", "selected capture has another WAL source"));
         }
-        let prepared = engine.prepare_local_dump_wal_dependencies_scoped(
-            self.shard, self.anchor, &self.rows, &self.entries, DumpWalSource::RecoveryCapture, None,
-        )?.bind_captured_retention(&retention)?;
+        let prepared = if self.complete_hot_string_projection {
+            engine.prepare_captured_hot_string_dependencies(self.shard, self.anchor, &self.rows, &self.entries)
+        } else {
+            engine.prepare_local_dump_wal_dependencies_scoped(
+                self.shard, self.anchor, &self.rows, &self.entries, DumpWalSource::RecoveryCapture, None,
+            )
+        }?.bind_captured_retention(&retention)?;
         Ok(PreparedSelectedDumpWal { prepared, retention })
     }
 }
@@ -465,7 +489,7 @@ mod retained_row_tests {
             address: address(i), dirty: true, deleted: false, log_backed: true,
             filed_routing_bucket: 7, filing_is_known: true,
         }).collect();
-        (SelectedWalRows { shard: 1, anchor: 19, rows, entries, only_listed_strings: false }, keys)
+        (SelectedWalRows { shard: 1, anchor: 19, rows, entries, only_listed_strings: false, complete_hot_string_projection: false }, keys)
     }
 
     fn record(keys: &[Arc<str>]) -> BucketDump {
@@ -531,6 +555,7 @@ mod retained_row_tests {
                 assert_eq!(result, Err(SelectedWalRowsUnavailable::RecordedStringProjection));
             } else {
                 result.unwrap();
+                assert_eq!(capture.complete_hot_string_projection, change == 0);
                 assert_eq!(capture.entries.len(), records.len());
                 assert_eq!(capture.rows.bucket_index.objects[&StoredModelKind::String].len(), records.len());
             }
