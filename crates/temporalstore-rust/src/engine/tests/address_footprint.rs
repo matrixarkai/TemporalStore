@@ -63,8 +63,8 @@ use super::*;
 use std::collections::BTreeMap;
 
 // RSS deltas need a fresh allocator. Other tests leave arenas available for reuse.
-fn measured_in_child(case: &str) -> bool {
-    let module = module_path!().split_once("::").unwrap().1;
+pub(super) fn measured_in_child(module: &str, case: &str) -> bool {
+    let module = module.split_once("::").unwrap().1;
     let name = format!("{module}::{case}");
     const CHILD: &str = "TS_ADDRESS_RSS_CHILD";
     if std::env::var(CHILD).as_deref() == Ok(name.as_str()) {
@@ -566,7 +566,7 @@ fn the_optional_payload_is_paid_for_on_every_live_address() {
 /// anything and every other number here is noise.
 #[test]
 fn a_btree_entry_costs_more_than_the_address_it_holds() {
-    if measured_in_child("a_btree_entry_costs_more_than_the_address_it_holds") { return; }
+    if measured_in_child(module_path!(), "a_btree_entry_costs_more_than_the_address_it_holds") { return; }
     const N: usize = 400_000;
 
     // THE BLOCK ID IS MASKED TO SIXTEEN BITS, and that is not cosmetic. `try_from_parts` REFUSES a
@@ -675,7 +675,7 @@ fn a_btree_entry_costs_more_than_the_address_it_holds() {
 /// says about them, which is nothing.
 #[test]
 fn the_addresses_are_a_measurable_slice_of_a_shard_that_nothing_counts() {
-    if measured_in_child("the_addresses_are_a_measurable_slice_of_a_shard_that_nothing_counts") { return; }
+    if measured_in_child(module_path!(), "the_addresses_are_a_measurable_slice_of_a_shard_that_nothing_counts") { return; }
     let dir = tempfile::tempdir().expect("tempdir");
     let baseline = resident_bytes();
     let engine = new_engine(dir.path());
@@ -1486,7 +1486,7 @@ impl PricedSeries {
 /// see a container with a known footprint, no number below means anything.
 #[test]
 fn the_container_shapes_priced_against_the_population_each_one_pays_in() {
-    if measured_in_child("the_container_shapes_priced_against_the_population_each_one_pays_in") { return; }
+    if measured_in_child(module_path!(), "the_container_shapes_priced_against_the_population_each_one_pays_in") { return; }
     const SHORT_SERIES: usize = 200_000;
     const LONG_SERIES: usize = 200;
     const LONG_POINTS: usize = 1_000;

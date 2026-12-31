@@ -1399,8 +1399,6 @@ impl TemporalEngine {
             && self.wal_store.stats_without_rescan(request.shard_id).last_sequence == 0
             && self.index_log_store.stats(request.shard_id).last_sequence == 0;
         let mut state = loaded.unwrap_or_default();
-        // Keep this separate from the applied sequence, which advances during replay.
-        state.loaded_checkpoint_wal_sequence = state.checkpoint_wal_sequence().unwrap_or(0);
         if fresh_source {
             state.source_owner_range = Some((request.start_routing_bucket, request.end_routing_bucket));
         }

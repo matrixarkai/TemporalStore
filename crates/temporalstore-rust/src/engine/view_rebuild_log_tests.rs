@@ -416,6 +416,8 @@ fn context_series_index_batches_checkpoint_every_frame_and_recover_cold_queries(
     assert!(
         matches!(&expected[1], CommandResponse::ContextIndexRefs { refs, .. } if refs.len() == 128)
     );
+    // Checkpoint the complete asynchronous batch, including its resident WAL frames.
+    source.wal_store.flush(1).unwrap();
     let manifest = source.create_bucket_dump_manifest(1, []).unwrap();
     let image = crate::engine::decode_index_bytes(&manifest.index_bytes).unwrap();
     let entries = storage_bucket_internals::collect_bucket_index_live_block_entries(&image);

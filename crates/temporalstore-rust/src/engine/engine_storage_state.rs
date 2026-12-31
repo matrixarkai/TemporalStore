@@ -517,9 +517,6 @@ pub(super) struct ShardState {
     /// frontier recorded against a different set of claims.
     #[serde(skip)]
     pub(super) dumped_log_frontier: Option<DumpedLogFrontier>,
-    /// Checkpoint coverage observed before replay. Scheduling hint only.
-    #[serde(skip)]
-    pub(super) loaded_checkpoint_wal_sequence: u64,
     // THE EXPIRY LEDGER IS A DOMAIN OF `u64_ledgers` NOW, behind `expires_at_ms()` and
     // `expires_at_ms_mut()`. It is a `u64` per object key, which is what the other two
     // domains are, so the merge adds a domain key and no union. The BUCKET-grouped mirror
@@ -1022,7 +1019,7 @@ impl ShardState {
             live_objects_with_logical_size: self.live_objects_with_logical_size,
             durable_items: self.durable_items,
             // A copy for publishing records no dump frontier; only the live shard's clear does.
-            dumped_log_frontier: None, loaded_checkpoint_wal_sequence: 0,
+            dumped_log_frontier: None,
             expiry_by_bucket: ExpiryByBucket::default(),
             expiry_scan_positions: [None, None],
             side_tables: self.side_tables.clone(),
@@ -12141,7 +12138,7 @@ pub(super) fn repack_decoded_btrees(state: &mut ShardState) {
         index_flush_countdown: _,
         // `#[serde(skip)]`, so a decode leaves it `None`: a decoded image has recorded no dump
         // frontier, and the collection falls back to the claims until the next dump records one.
-        dumped_log_frontier: _, loaded_checkpoint_wal_sequence: _,
+        dumped_log_frontier: _,
         // Same as the line above, for the visibility-publish interval: `#[serde(skip)]`, so a
         // decoded image carries no claim to have checkpointed anything and 0 means DUE.
         publish_index_flush_countdown: _,
