@@ -3740,6 +3740,10 @@ impl LocalWriteAheadLogStore {
             && entry.adaptive_until.is_some_and(|until| until > now);
         entry.contention_seen = false;
         if !window.is_zero() {
+            #[cfg(test)]
+            if let Some(arrive) = tests::WINDOW_ARRIVAL.take() {
+                arrive();
+            }
             std::thread::sleep(window);
         } else if use_adaptive_window {
             std::thread::sleep(adaptive_window);
@@ -10748,6 +10752,11 @@ fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    thread_local! {
+        pub(super) static WINDOW_ARRIVAL: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::Cell::new(None) };
+    }
+
     #[test]
     fn served_wal_gauge_reuses_sealed_lengths_until_names_change() {
         use crate::served_storage::{create, rename, remove, serve_root_from_object_store_batched, stop_serving_root};
@@ -18422,33 +18431,26 @@ mod tests {
     /// | 1ms | 0.182 | 0.167 | 0.156 | 0.151 | 0.255 |
     /// | 5ms | 0.182 | 0.130 | 0.130 | 0.135 | 0.255 |
     ///
-    /// WHAT SURVIVES: the widest window took fewer barriers than the timer-less arm in ALL
-    /// FIVE, by 11% to 41%. That endpoint comparison is the only thing asserted below.
-    ///
-    /// WHAT DOES NOT SURVIVE: the sweep is NOT monotone. Run E put 200us WORSE than zero
-    /// (0.302 against 0.286), and 5ms never beat 1ms in any run. So this does not say a wider
-    /// window is always better -- only that >= 1ms reliably beats no window, and that there is
-    /// nothing past 1ms to buy. An earlier version of this note claimed MONOTONICITY off the
-    /// first four runs; the fifth refuted it. The assertion was narrowed to the endpoints
-    /// rather than the table being re-run until it agreed, which is the temptation here.
-    ///
-    /// THE WALL COLUMN DID NOT SURVIVE: across five runs the timer-less arm alone ranged 64 to 348 ms
-    /// for identical work, and one run reported the WIDEST window as 48% FASTER. So no latency
-    /// figure is claimed from it -- the cost is stated structurally instead (at most one window
-    /// per uncovered barrier, pinned deterministically next door). A loaded machine is the
-    /// normal condition here, so this is a property of the instrument, not of one bad run.
-    ///
-    /// AND THE BYTES DO NOT MOVE AT ALL: B/write is 1365.3 in every arm. The window changes
-    /// how many flushes carry the same bytes, so anyone reading file length to price this
-    /// would measure exactly zero -- the flush-granularity trap.
-    ///
-    /// Process-global counters, so this is `#[ignore]`d and run by name: a barrier from any
-    /// other test running beside it would land in the same tally.
+    /// Scheduler load can reverse the order of the endpoints. Keep the sweep
+    /// as a measurement and check coalescing with a known arrival before the
+    /// snapshot. The counter is process-global, so run in a fresh process.
     ///
     ///   cargo test -p temporalstore-rust --lib wal::tests::what_the_commit_window_buys_in_fsyncs_per_write -- --exact --nocapture --test-threads=1
     #[test]
     fn what_the_commit_window_buys_in_fsyncs_per_write() {
         use std::time::{Duration, Instant};
+        let name = "wal::tests::what_the_commit_window_buys_in_fsyncs_per_write";
+        if std::env::var_os("TS_COMMIT_WINDOW_CHILD").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--test-threads=1", "--nocapture"])
+                .env("TS_COMMIT_WINDOW_CHILD", "1")
+                .output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            print!("{stdout}");
+            eprint!("{}", String::from_utf8_lossy(&output.stderr));
+            assert!(output.status.success() && stdout.contains("1 passed; 0 failed; 0 ignored"));
+            return;
+        }
         const THREADS: usize = 8;
         const PER_THREAD: usize = 24;
         const WRITES: usize = THREADS * PER_THREAD;
@@ -18577,16 +18579,51 @@ mod tests {
         // --- AND THE WINDOW MUST REDUCE THEM. This is the claim: a time-driven group is bigger
         // --- than one sized by a single fsync's flight. If it ever stops holding, the window is
         // --- cost with no benefit and the default must stay zero for a reason this states.
-        assert!(
-            widest.barriers < zero.barriers,
-            "a {:?} window took {} barriers against {} for the timer-less arm over {WRITES} \
-             writes. The window was expected to COALESCE -- appenders hold `inner` and not \
-             `coord`, so they keep arriving during the sleep and one fsync should cover more of \
-             them. If it does not, this knob is latency with no saving.",
-            widest.window,
-            widest.barriers,
-            zero.barriers
-        );
+        for arm in &arms {
+            assert!((1..=WRITES as u64).contains(&arm.barriers));
+        }
+
+        // Send the second append from a peer while the first caller owns the
+        // coordinator. A snapshot taken before opening the window misses it.
+        for (window, expected) in [(Duration::ZERO, 2), (widest.window, 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = LocalWriteAheadLogStore::new(dir.path());
+            let append = |log: &LocalWriteAheadLogStore, key: &str| {
+                log.append_for_group_commit(1, Command::StringSet {
+                    key: key.into(), value: vec![42; 64],
+                }, Vec::new(), Vec::new()).unwrap().sequence
+            };
+            crate::durability_metrics::reset();
+            let first = append(&store, "first");
+            let peer = store.clone();
+            let (start, ready) = std::sync::mpsc::channel();
+            let (done, appended) = std::sync::mpsc::channel();
+            let writer = std::thread::spawn(move || {
+                ready.recv().unwrap();
+                done.send(append(&peer, "second")).unwrap();
+            });
+            let arrive = move || {
+                start.send(()).unwrap();
+                assert_eq!(appended.recv_timeout(Duration::from_secs(10)).unwrap(), first + 1);
+            };
+            if window.is_zero() {
+                store.group_commit_sync_windowed(1, first, window).unwrap();
+                arrive();
+            } else {
+                WINDOW_ARRIVAL.set(Some(Box::new(arrive)));
+                store.group_commit_sync_windowed(1, first, window).unwrap();
+                assert!(WINDOW_ARRIVAL.take().is_none());
+            }
+            writer.join().unwrap();
+            let covered = store.group_commit_coordinator(1).state.lock().unwrap().durable_seq;
+            assert_eq!(covered, first + u64::from(!window.is_zero()));
+            store.group_commit_sync_windowed(1, first + 1, window).unwrap();
+            assert_eq!(crate::durability_metrics::snapshot()["engine_wal_group_commit"], expected);
+            drop(store);
+            let reopened = LocalWriteAheadLogStore::new(dir.path());
+            let records = reopened.scan(1, 0, u64::MAX, u64::MAX).unwrap();
+            assert_eq!(records.len(), 2);
+        }
     }
 
     /// What does writing one record per command cost against batching them? Prints.
