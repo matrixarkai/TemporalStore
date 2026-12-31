@@ -1368,7 +1368,15 @@ impl TemporalEngine {
             if !force_full {
                 // Only capture eligibility falls back. A frame or recipient refusal after
                 // admission propagates, leaving the original dirty work for a retry.
-                if let Ok(capture) = self.capture_retained_string_dump_records_for_owner(&owner, &selected_buckets, &mut dump_phases) {
+                use self::selected_dump_record_capture::SelectedRecordCaptureUnavailable::Retention;
+                let mut capture = self.capture_retained_string_dump_records_for_owner(&owner, &selected_buckets, &mut dump_phases);
+                if matches!(&capture, Err(Retention(crate::wal::DumpRetentionUnavailable::Busy))) {
+                    // Release the serving view before yielding. A fresh capture obtains its
+                    // own owner snapshot, anchor, and retention pin.
+                    std::thread::yield_now();
+                    capture = self.capture_retained_string_dump_records_for_owner(&owner, &selected_buckets, &mut dump_phases);
+                }
+                if let Ok(capture) = capture {
                     #[cfg(test)]
                     SELECTED_COMPLETING_CAPTURE_ATTEMPTS.with(|count| count.set(count.get() + 1));
                     return capture.complete_retained_strings(
