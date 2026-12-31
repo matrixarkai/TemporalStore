@@ -103,47 +103,47 @@ These 213 synchronous checks were separate from the continuous stream. Each call
 
 ## Server timing in isolated Raft groups
 
-2 restart trials with two shards and six voters. The server collected cumulative histograms separately before and after restart. Counts include setup, background activity and read readiness checks. Batch and peer events can serve multiple requests. Spans overlap and cannot be added. Each latency is an exclusive upper bound from pooled power-of-two bins. The extra timers may affect throughput. No proxy or metadata path was exercised in this series. Proposal total and read total wrap the runtime calls, excluding JSON and transport. Leader flush wait includes completion bookkeeping. Quorum wait begins after the leader flush even though replication starts earlier. WAL sync measures the file sync call within the durability gate. The peer RPC spans the outbound append call. Readiness probes count toward the read histogram and are excluded from throughput.
+37 restart trials with two shards and six voters. The server collected cumulative histograms separately before and after restart. Counts include setup, background activity and read readiness checks. Batch and peer events can serve multiple requests. Spans overlap and cannot be added. Each latency is an exclusive upper bound from pooled power-of-two bins. The extra timers may affect throughput. No proxy or metadata path was exercised in this series. Proposal total and read total wrap the runtime calls, excluding JSON and transport. Leader flush wait includes completion bookkeeping. Quorum wait begins after the leader flush even though replication starts earlier. WAL sync measures the file sync call within the durability gate. The peer RPC spans the outbound append call. Readiness probes count toward the read histogram and are excluded from throughput.
 
 ### write phase
 
-1,435.56 operations/s across 32,768 timed operations.
+1,217.2 operations/s across 606,208 timed operations.
 
 | Stage | Samples | p50 ns | p95 ns | p99 ns | Max ns |
 |---|---:|---:|---:|---:|---:|
-| proposal lock | 32,768 | 64 | 65,536 | 262,144 | 16,777,216 |
-| receipt lock | 32,768 | 512 | 131,072 | 262,144 | 33,554,432 |
-| leader wal stage | 32,768 | 32,768 | 65,536 | 262,144 | 33,554,432 |
-| leader flush wait | 32,768 | 16,777,216 | 33,554,432 | 33,554,432 | 134,217,728 |
-| quorum wait | 32,768 | 33,554,432 | 67,108,864 | 67,108,864 | 268,435,456 |
-| receipt | 32,768 | 2,048 | 8,192 | 16,384 | 131,072 |
-| engine apply batch | 5,790 | 4,194,304 | 16,777,216 | 16,777,216 | 67,108,864 |
-| commit and apply | 1,999 | 4,194,304 | 8,388,608 | 16,777,216 | 33,554,432 |
-| commit persist | 1,986 | 8,388,608 | 8,388,608 | 16,777,216 | 67,108,864 |
-| peer append rpc | 4,055 | 16,777,216 | 16,777,216 | 33,554,432 | 67,108,864 |
-| peer response | 4,055 | 8,388,608 | 16,777,216 | 16,777,216 | 67,108,864 |
-| receive append | 4,055 | 16,777,216 | 16,777,216 | 33,554,432 | 67,108,864 |
-| wal sync | 10,880 | 8,388,608 | 8,388,608 | 16,777,216 | 67,108,864 |
-| decode proposal | 32,768 | 8,192 | 32,768 | 65,536 | 262,144 |
-| proposal total | 32,768 | 67,108,864 | 67,108,864 | 134,217,728 | 268,435,456 |
-| encode response | 32,768 | 2,048 | 8,192 | 16,384 | 131,072 |
+| proposal lock | 606,208 | 64 | 131,072 | 262,144 | 67,108,864 |
+| receipt lock | 606,208 | 512 | 131,072 | 262,144 | 67,108,864 |
+| leader wal stage | 606,208 | 32,768 | 131,072 | 524,288 | 67,108,864 |
+| leader flush wait | 606,208 | 16,777,216 | 33,554,432 | 67,108,864 | 134,217,728 |
+| quorum wait | 606,208 | 33,554,432 | 67,108,864 | 134,217,728 | 536,870,912 |
+| receipt | 606,208 | 2,048 | 8,192 | 16,384 | 4,194,304 |
+| engine apply batch | 109,195 | 8,388,608 | 16,777,216 | 33,554,432 | 134,217,728 |
+| commit and apply | 38,281 | 4,194,304 | 16,777,216 | 33,554,432 | 134,217,728 |
+| commit persist | 37,852 | 8,388,608 | 16,777,216 | 16,777,216 | 134,217,728 |
+| peer append rpc | 74,312 | 16,777,216 | 33,554,432 | 33,554,432 | 134,217,728 |
+| peer response | 74,312 | 8,388,608 | 16,777,216 | 33,554,432 | 134,217,728 |
+| receive append | 74,316 | 16,777,216 | 33,554,432 | 33,554,432 | 134,217,728 |
+| wal sync | 205,331 | 8,388,608 | 16,777,216 | 16,777,216 | 134,217,728 |
+| decode proposal | 606,208 | 8,192 | 32,768 | 65,536 | 8,388,608 |
+| proposal total | 606,208 | 67,108,864 | 134,217,728 | 134,217,728 | 536,870,912 |
+| encode response | 606,208 | 2,048 | 16,384 | 32,768 | 8,388,608 |
 
 ### read phase
 
-11,950.4 operations/s across 32,768 timed operations.
+11,995.8 operations/s across 606,208 timed operations.
 
 | Stage | Samples | p50 ns | p95 ns | p99 ns | Max ns |
 |---|---:|---:|---:|---:|---:|
-| engine apply batch | 12 | 134,217,728 | 268,435,456 | 268,435,456 | 268,435,456 |
-| peer append rpc | 104 | 262,144 | 4,194,304 | 8,388,608 | 8,388,608 |
-| peer response | 104 | 8,192 | 65,536 | 65,536 | 131,072 |
-| receive append | 104 | 32,768 | 4,194,304 | 4,194,304 | 4,194,304 |
-| read index | 32,772 | 2,048 | 4,096 | 8,192 | 131,072 |
-| replica read | 32,772 | 16,384 | 32,768 | 65,536 | 1,048,576 |
-| wal sync | 33 | 4,194,304 | 16,777,216 | 16,777,216 | 16,777,216 |
-| decode read | 32,772 | 8,192 | 16,384 | 32,768 | 1,048,576 |
-| read total | 32,772 | 16,384 | 32,768 | 65,536 | 1,048,576 |
-| encode response | 32,772 | 1,024 | 2,048 | 8,192 | 524,288 |
+| engine apply batch | 222 | 134,217,728 | 268,435,456 | 1,073,741,824 | 1,073,741,824 |
+| peer append rpc | 1,484 | 262,144 | 4,194,304 | 8,388,608 | 8,388,608 |
+| peer response | 1,484 | 8,192 | 65,536 | 131,072 | 262,144 |
+| receive append | 1,485 | 32,768 | 4,194,304 | 4,194,304 | 8,388,608 |
+| read index | 606,282 | 2,048 | 4,096 | 8,192 | 16,777,216 |
+| replica read | 606,282 | 16,384 | 32,768 | 65,536 | 16,777,216 |
+| wal sync | 624 | 4,194,304 | 16,777,216 | 33,554,432 | 67,108,864 |
+| decode read | 606,282 | 8,192 | 16,384 | 32,768 | 4,194,304 |
+| read total | 606,282 | 16,384 | 32,768 | 65,536 | 16,777,216 |
+| encode response | 606,282 | 1,024 | 2,048 | 8,192 | 1,048,576 |
 
 
 ## Metadata, rebalance and route timing

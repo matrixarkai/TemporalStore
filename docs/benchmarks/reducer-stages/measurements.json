@@ -13584,6 +13584,4836 @@
           "replicas": 6,
           "logical_writes": 16384
         }
+      },
+      {
+        "fixture": "f6567f474362cec0a384955ef69f8cc8bc752cfc1408e82e64629e65e3a357a7",
+        "write_ms": 14798,
+        "read_ms": 1365,
+        "stages": {
+          "write_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 5,
+            "p99_us": 12,
+            "p999_us": 51,
+            "max_us": 461
+          },
+          "write_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 6873956,
+            "p95_us": 12665385,
+            "p99_us": 13075997,
+            "p999_us": 13303742,
+            "max_us": 13397513
+          },
+          "write_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 1,
+            "max_us": 123
+          },
+          "write_ledger_append": {
+            "samples": 16384,
+            "p50_us": 8,
+            "p95_us": 39,
+            "p99_us": 654,
+            "p999_us": 1040,
+            "max_us": 4554
+          },
+          "write_ledger_sync": {
+            "samples": 64,
+            "p50_us": 5502,
+            "p95_us": 7599,
+            "p99_us": 11850,
+            "p999_us": 11850,
+            "max_us": 11977
+          },
+          "write_worker_setup": {
+            "samples": 64,
+            "p50_us": 16104,
+            "p95_us": 31560,
+            "p99_us": 33075,
+            "p999_us": 33075,
+            "max_us": 34205
+          },
+          "read_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 2,
+            "p99_us": 3,
+            "p999_us": 49,
+            "max_us": 159
+          },
+          "read_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 99,
+            "p95_us": 163,
+            "p99_us": 241,
+            "p999_us": 1012,
+            "max_us": 9231
+          },
+          "read_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 0,
+            "max_us": 11
+          },
+          "read_worker_setup": {
+            "samples": 64,
+            "p50_us": 1,
+            "p95_us": 2,
+            "p99_us": 4,
+            "p999_us": 4,
+            "max_us": 65
+          },
+          "write_rpc": {
+            "samples": 16384,
+            "p50_us": 54562,
+            "p95_us": 82222,
+            "p99_us": 99367,
+            "p999_us": 128913,
+            "max_us": 152107
+          },
+          "write_scheduled": {
+            "samples": 16384,
+            "p50_us": 6922819,
+            "p95_us": 12709822,
+            "p99_us": 13142392,
+            "p999_us": 13337119,
+            "max_us": 13428874
+          },
+          "read_rpc": {
+            "samples": 16384,
+            "p50_us": 109,
+            "p95_us": 207,
+            "p99_us": 382,
+            "p999_us": 1748,
+            "max_us": 2306
+          },
+          "read_scheduled": {
+            "samples": 16384,
+            "p50_us": 214,
+            "p95_us": 351,
+            "p99_us": 613,
+            "p999_us": 2274,
+            "max_us": 9368
+          }
+        },
+        "clocks_us": {
+          "spawn": 4019,
+          "election": 6795,
+          "writes": 474246,
+          "stop": 15281217,
+          "ledger_check": 15299013,
+          "respawn": 15299758,
+          "reelect": 15302768,
+          "readiness": 19565367,
+          "reads": 19565977,
+          "convergence": 20937510,
+          "done": 20938205
+        },
+        "audit": {
+          "segment": 0,
+          "frames": 20133,
+          "replicas": 6,
+          "logical_writes": 16384
+        }
+      },
+      {
+        "fixture": "af9831a06aa889252f4ae0ff9cf860cd1de91dc4034c3965e925f482250eeb4b",
+        "write_ms": 12496,
+        "read_ms": 1374,
+        "stages": {
+          "write_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 4,
+            "p99_us": 10,
+            "p999_us": 25,
+            "max_us": 294
+          },
+          "write_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 5461370,
+            "p95_us": 10250817,
+            "p99_us": 10873569,
+            "p999_us": 11025736,
+            "max_us": 11105594
+          },
+          "write_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 1,
+            "p999_us": 1,
+            "max_us": 20
+          },
+          "write_ledger_append": {
+            "samples": 16384,
+            "p50_us": 8,
+            "p95_us": 81,
+            "p99_us": 603,
+            "p999_us": 1096,
+            "max_us": 3687
+          },
+          "write_ledger_sync": {
+            "samples": 64,
+            "p50_us": 5297,
+            "p95_us": 6632,
+            "p99_us": 6969,
+            "p999_us": 6969,
+            "max_us": 7007
+          },
+          "write_worker_setup": {
+            "samples": 64,
+            "p50_us": 11058,
+            "p95_us": 13571,
+            "p99_us": 32231,
+            "p999_us": 32231,
+            "max_us": 32482
+          },
+          "read_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 2,
+            "p99_us": 4,
+            "p999_us": 25,
+            "max_us": 267
+          },
+          "read_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 100,
+            "p95_us": 1016,
+            "p99_us": 5147,
+            "p999_us": 12774,
+            "max_us": 30313
+          },
+          "read_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 1,
+            "max_us": 45
+          },
+          "read_worker_setup": {
+            "samples": 64,
+            "p50_us": 1,
+            "p95_us": 4,
+            "p99_us": 6,
+            "p999_us": 6,
+            "max_us": 10
+          },
+          "write_rpc": {
+            "samples": 16384,
+            "p50_us": 44955,
+            "p95_us": 69478,
+            "p99_us": 94458,
+            "p999_us": 124416,
+            "max_us": 135014
+          },
+          "write_scheduled": {
+            "samples": 16384,
+            "p50_us": 5525395,
+            "p95_us": 10298099,
+            "p99_us": 10905318,
+            "p999_us": 11057151,
+            "max_us": 11128949
+          },
+          "read_rpc": {
+            "samples": 16384,
+            "p50_us": 138,
+            "p95_us": 495,
+            "p99_us": 2379,
+            "p999_us": 8772,
+            "max_us": 18715
+          },
+          "read_scheduled": {
+            "samples": 16384,
+            "p50_us": 244,
+            "p95_us": 1855,
+            "p99_us": 6876,
+            "p999_us": 15347,
+            "max_us": 30479
+          }
+        },
+        "clocks_us": {
+          "spawn": 3302,
+          "election": 6961,
+          "writes": 356039,
+          "stop": 12860120,
+          "ledger_check": 12868915,
+          "respawn": 12869275,
+          "reelect": 12872710,
+          "readiness": 17805722,
+          "reads": 17806105,
+          "convergence": 19188990,
+          "done": 19191529
+        },
+        "audit": {
+          "segment": 0,
+          "frames": 20080,
+          "replicas": 6,
+          "logical_writes": 16384
+        }
+      },
+      {
+        "fixture": "1d792e9180c637b7dce1c2380788792fd69d30db5adb6dbf8ab755665b68b7ef",
+        "write_ms": 12201,
+        "read_ms": 1365,
+        "stages": {
+          "write_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 4,
+            "p99_us": 12,
+            "p999_us": 49,
+            "max_us": 261
+          },
+          "write_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 5584686,
+            "p95_us": 10160370,
+            "p99_us": 10566516,
+            "p999_us": 10723936,
+            "max_us": 10808288
+          },
+          "write_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 1,
+            "max_us": 72
+          },
+          "write_ledger_append": {
+            "samples": 16384,
+            "p50_us": 8,
+            "p95_us": 33,
+            "p99_us": 475,
+            "p999_us": 1084,
+            "max_us": 2109
+          },
+          "write_ledger_sync": {
+            "samples": 64,
+            "p50_us": 5016,
+            "p95_us": 8363,
+            "p99_us": 8829,
+            "p999_us": 8829,
+            "max_us": 9297
+          },
+          "write_worker_setup": {
+            "samples": 64,
+            "p50_us": 18403,
+            "p95_us": 22882,
+            "p99_us": 23797,
+            "p999_us": 23797,
+            "max_us": 23820
+          },
+          "read_prepare": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 1,
+            "p99_us": 3,
+            "p999_us": 13,
+            "max_us": 71
+          },
+          "read_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 89,
+            "p95_us": 141,
+            "p99_us": 198,
+            "p999_us": 451,
+            "max_us": 1365
+          },
+          "read_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 0,
+            "max_us": 15
+          },
+          "read_worker_setup": {
+            "samples": 64,
+            "p50_us": 0,
+            "p95_us": 1,
+            "p99_us": 2,
+            "p999_us": 2,
+            "max_us": 2
+          },
+          "write_rpc": {
+            "samples": 16384,
+            "p50_us": 45610,
+            "p95_us": 65747,
+            "p99_us": 89301,
+            "p999_us": 126884,
+            "max_us": 177867
+          },
+          "write_scheduled": {
+            "samples": 16384,
+            "p50_us": 5626903,
+            "p95_us": 10200075,
+            "p99_us": 10614737,
+            "p999_us": 10764636,
+            "max_us": 10831475
+          },
+          "read_rpc": {
+            "samples": 16384,
+            "p50_us": 94,
+            "p95_us": 177,
+            "p99_us": 257,
+            "p999_us": 477,
+            "max_us": 1150
+          },
+          "read_scheduled": {
+            "samples": 16384,
+            "p50_us": 187,
+            "p95_us": 301,
+            "p99_us": 408,
+            "p999_us": 677,
+            "max_us": 1472
+          }
+        },
+        "clocks_us": {
+          "spawn": 3889,
+          "election": 9770,
+          "writes": 596379,
+          "stop": 12804529,
+          "ledger_check": 12814181,
+          "respawn": 12814665,
+          "reelect": 12818958,
+          "readiness": 17334379,
+          "reads": 17334695,
+          "convergence": 18706014,
+          "done": 18707034
+        },
+        "audit": {
+          "segment": 0,
+          "frames": 20085,
+          "replicas": 6,
+          "logical_writes": 16384
+        }
+      },
+      {
+        "fixture": "8958df33af7524c4e1ae23afaa6d728c2eae15e61d29a63bce9ceee9fd999bd6",
+        "write_ms": 15293,
+        "read_ms": 1365,
+        "stages": {
+          "write_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 6,
+            "p99_us": 16,
+            "p999_us": 85,
+            "max_us": 715
+          },
+          "write_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 7165590,
+            "p95_us": 13336734,
+            "p99_us": 13672277,
+            "p999_us": 13817495,
+            "max_us": 13898994
+          },
+          "write_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 1,
+            "p999_us": 2,
+            "max_us": 109
+          },
+          "write_ledger_append": {
+            "samples": 16384,
+            "p50_us": 10,
+            "p95_us": 47,
+            "p99_us": 550,
+            "p999_us": 1341,
+            "max_us": 2462
+          },
+          "write_ledger_sync": {
+            "samples": 64,
+            "p50_us": 5521,
+            "p95_us": 8086,
+            "p99_us": 8577,
+            "p999_us": 8577,
+            "max_us": 8689
+          },
+          "write_worker_setup": {
+            "samples": 64,
+            "p50_us": 784,
+            "p95_us": 16129,
+            "p99_us": 33154,
+            "p999_us": 33154,
+            "max_us": 33465
+          },
+          "read_prepare": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 2,
+            "p99_us": 3,
+            "p999_us": 16,
+            "max_us": 36
+          },
+          "read_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 92,
+            "p95_us": 151,
+            "p99_us": 243,
+            "p999_us": 734,
+            "max_us": 8501
+          },
+          "read_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 0,
+            "max_us": 14
+          },
+          "read_worker_setup": {
+            "samples": 64,
+            "p50_us": 1,
+            "p95_us": 2,
+            "p99_us": 4,
+            "p999_us": 4,
+            "max_us": 32
+          },
+          "write_rpc": {
+            "samples": 16384,
+            "p50_us": 56484,
+            "p95_us": 89684,
+            "p99_us": 109199,
+            "p999_us": 150853,
+            "max_us": 214876
+          },
+          "write_scheduled": {
+            "samples": 16384,
+            "p50_us": 7225825,
+            "p95_us": 13375297,
+            "p99_us": 13717297,
+            "p999_us": 13862962,
+            "max_us": 13924463
+          },
+          "read_rpc": {
+            "samples": 16384,
+            "p50_us": 94,
+            "p95_us": 185,
+            "p99_us": 306,
+            "p999_us": 970,
+            "max_us": 3778
+          },
+          "read_scheduled": {
+            "samples": 16384,
+            "p50_us": 192,
+            "p95_us": 318,
+            "p99_us": 513,
+            "p999_us": 1388,
+            "max_us": 8669
+          }
+        },
+        "clocks_us": {
+          "spawn": 3967,
+          "election": 7224,
+          "writes": 352491,
+          "stop": 15653661,
+          "ledger_check": 15667773,
+          "respawn": 15668494,
+          "reelect": 15673433,
+          "readiness": 22626310,
+          "reads": 22626741,
+          "convergence": 23997723,
+          "done": 23998640
+        },
+        "audit": {
+          "segment": 0,
+          "frames": 20152,
+          "replicas": 6,
+          "logical_writes": 16384
+        }
+      },
+      {
+        "fixture": "3055a3a596bcd2065491beee19ab479c5915bbfbd85aa5d6993087aa2f49b91a",
+        "write_ms": 24245,
+        "read_ms": 1365,
+        "stages": {
+          "write_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 5,
+            "p99_us": 13,
+            "p999_us": 49,
+            "max_us": 1441
+          },
+          "write_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 10838251,
+            "p95_us": 21258992,
+            "p99_us": 22413999,
+            "p999_us": 22734393,
+            "max_us": 22842098
+          },
+          "write_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 1,
+            "p999_us": 1,
+            "max_us": 67
+          },
+          "write_ledger_append": {
+            "samples": 16384,
+            "p50_us": 9,
+            "p95_us": 36,
+            "p99_us": 781,
+            "p999_us": 2619,
+            "max_us": 5929
+          },
+          "write_ledger_sync": {
+            "samples": 64,
+            "p50_us": 11828,
+            "p95_us": 17181,
+            "p99_us": 18426,
+            "p999_us": 18426,
+            "max_us": 18647
+          },
+          "write_worker_setup": {
+            "samples": 64,
+            "p50_us": 1605,
+            "p95_us": 20273,
+            "p99_us": 20565,
+            "p999_us": 20565,
+            "max_us": 21185
+          },
+          "read_prepare": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 2,
+            "p99_us": 3,
+            "p999_us": 17,
+            "max_us": 55
+          },
+          "read_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 91,
+            "p95_us": 144,
+            "p99_us": 300,
+            "p999_us": 2035,
+            "max_us": 11918
+          },
+          "read_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 0,
+            "max_us": 11
+          },
+          "read_worker_setup": {
+            "samples": 64,
+            "p50_us": 1,
+            "p95_us": 2,
+            "p99_us": 3,
+            "p999_us": 3,
+            "max_us": 4
+          },
+          "write_rpc": {
+            "samples": 16384,
+            "p50_us": 92013,
+            "p95_us": 155047,
+            "p99_us": 207994,
+            "p999_us": 243762,
+            "max_us": 280717
+          },
+          "write_scheduled": {
+            "samples": 16384,
+            "p50_us": 10979482,
+            "p95_us": 21397757,
+            "p99_us": 22472404,
+            "p999_us": 22775475,
+            "max_us": 22871973
+          },
+          "read_rpc": {
+            "samples": 16384,
+            "p50_us": 100,
+            "p95_us": 199,
+            "p99_us": 365,
+            "p999_us": 1421,
+            "max_us": 4175
+          },
+          "read_scheduled": {
+            "samples": 16384,
+            "p50_us": 195,
+            "p95_us": 333,
+            "p99_us": 660,
+            "p999_us": 3368,
+            "max_us": 12273
+          }
+        },
+        "clocks_us": {
+          "spawn": 3586,
+          "election": 6355,
+          "writes": 355000,
+          "stop": 24607014,
+          "ledger_check": 24620495,
+          "respawn": 24621025,
+          "reelect": 24622985,
+          "readiness": 30233902,
+          "reads": 30234236,
+          "convergence": 31606287,
+          "done": 31607015
+        },
+        "audit": {
+          "segment": 0,
+          "frames": 20136,
+          "replicas": 6,
+          "logical_writes": 16384
+        }
+      },
+      {
+        "fixture": "a21519c8f0f73ecab98f29889e874ad0cf7dac25d3653e4853b3758c15b32b26",
+        "write_ms": 27780,
+        "read_ms": 1365,
+        "stages": {
+          "write_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 5,
+            "p99_us": 13,
+            "p999_us": 53,
+            "max_us": 224
+          },
+          "write_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 13535676,
+            "p95_us": 24573780,
+            "p99_us": 25771325,
+            "p999_us": 26258944,
+            "max_us": 26368721
+          },
+          "write_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 1,
+            "p999_us": 1,
+            "max_us": 26
+          },
+          "write_ledger_append": {
+            "samples": 16384,
+            "p50_us": 9,
+            "p95_us": 35,
+            "p99_us": 702,
+            "p999_us": 2399,
+            "max_us": 8011
+          },
+          "write_ledger_sync": {
+            "samples": 64,
+            "p50_us": 13155,
+            "p95_us": 28682,
+            "p99_us": 28801,
+            "p999_us": 28801,
+            "max_us": 43124
+          },
+          "write_worker_setup": {
+            "samples": 64,
+            "p50_us": 14064,
+            "p95_us": 21416,
+            "p99_us": 22475,
+            "p999_us": 22475,
+            "max_us": 22597
+          },
+          "read_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 2,
+            "p99_us": 3,
+            "p999_us": 15,
+            "max_us": 64
+          },
+          "read_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 99,
+            "p95_us": 160,
+            "p99_us": 230,
+            "p999_us": 542,
+            "max_us": 2177
+          },
+          "read_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 1,
+            "max_us": 13
+          },
+          "read_worker_setup": {
+            "samples": 64,
+            "p50_us": 0,
+            "p95_us": 3,
+            "p99_us": 3,
+            "p999_us": 3,
+            "max_us": 19
+          },
+          "write_rpc": {
+            "samples": 16384,
+            "p50_us": 98934,
+            "p95_us": 172938,
+            "p99_us": 200444,
+            "p999_us": 237365,
+            "max_us": 313554
+          },
+          "write_scheduled": {
+            "samples": 16384,
+            "p50_us": 13638595,
+            "p95_us": 24653209,
+            "p99_us": 25928138,
+            "p999_us": 26324005,
+            "max_us": 26405379
+          },
+          "read_rpc": {
+            "samples": 16384,
+            "p50_us": 108,
+            "p95_us": 215,
+            "p99_us": 358,
+            "p999_us": 762,
+            "max_us": 2634
+          },
+          "read_scheduled": {
+            "samples": 16384,
+            "p50_us": 213,
+            "p95_us": 358,
+            "p99_us": 552,
+            "p999_us": 1015,
+            "max_us": 2831
+          }
+        },
+        "clocks_us": {
+          "spawn": 2712,
+          "election": 4520,
+          "writes": 636937,
+          "stop": 28423947,
+          "ledger_check": 28438159,
+          "respawn": 28438601,
+          "reelect": 28440357,
+          "readiness": 34010599,
+          "reads": 34011087,
+          "convergence": 35382331,
+          "done": 35383319
+        },
+        "audit": {
+          "segment": 0,
+          "frames": 20286,
+          "replicas": 6,
+          "logical_writes": 16384
+        }
+      },
+      {
+        "fixture": "4e2011624f88135d0721bf3c73e01538f85d191904b746854f0d6d038c8c7e21",
+        "write_ms": 16115,
+        "read_ms": 1366,
+        "stages": {
+          "write_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 4,
+            "p99_us": 10,
+            "p999_us": 29,
+            "max_us": 89
+          },
+          "write_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 9420497,
+            "p95_us": 13999976,
+            "p99_us": 14501135,
+            "p999_us": 14656896,
+            "max_us": 14721391
+          },
+          "write_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 1,
+            "max_us": 108
+          },
+          "write_ledger_append": {
+            "samples": 16384,
+            "p50_us": 8,
+            "p95_us": 30,
+            "p99_us": 522,
+            "p999_us": 1824,
+            "max_us": 2470
+          },
+          "write_ledger_sync": {
+            "samples": 64,
+            "p50_us": 5634,
+            "p95_us": 7069,
+            "p99_us": 8437,
+            "p999_us": 8437,
+            "max_us": 8498
+          },
+          "write_worker_setup": {
+            "samples": 64,
+            "p50_us": 10420,
+            "p95_us": 15711,
+            "p99_us": 16501,
+            "p999_us": 16501,
+            "max_us": 16655
+          },
+          "read_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 2,
+            "p99_us": 4,
+            "p999_us": 25,
+            "max_us": 134
+          },
+          "read_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 100,
+            "p95_us": 164,
+            "p99_us": 254,
+            "p999_us": 1739,
+            "max_us": 8305
+          },
+          "read_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 1,
+            "max_us": 37
+          },
+          "read_worker_setup": {
+            "samples": 64,
+            "p50_us": 1,
+            "p95_us": 1,
+            "p99_us": 2,
+            "p999_us": 2,
+            "max_us": 2
+          },
+          "write_rpc": {
+            "samples": 16384,
+            "p50_us": 49353,
+            "p95_us": 105775,
+            "p99_us": 122245,
+            "p999_us": 192219,
+            "max_us": 218399
+          },
+          "write_scheduled": {
+            "samples": 16384,
+            "p50_us": 9465774,
+            "p95_us": 14044752,
+            "p99_us": 14537854,
+            "p999_us": 14687551,
+            "max_us": 14746796
+          },
+          "read_rpc": {
+            "samples": 16384,
+            "p50_us": 126,
+            "p95_us": 259,
+            "p99_us": 408,
+            "p999_us": 1080,
+            "max_us": 5703
+          },
+          "read_scheduled": {
+            "samples": 16384,
+            "p50_us": 231,
+            "p95_us": 405,
+            "p99_us": 673,
+            "p999_us": 2976,
+            "max_us": 8613
+          }
+        },
+        "clocks_us": {
+          "spawn": 4225,
+          "election": 7519,
+          "writes": 640542,
+          "stop": 16762960,
+          "ledger_check": 16772360,
+          "respawn": 16773008,
+          "reelect": 16775522,
+          "readiness": 21686449,
+          "reads": 21686746,
+          "convergence": 23059997,
+          "done": 23060923
+        },
+        "audit": {
+          "segment": 0,
+          "frames": 20185,
+          "replicas": 6,
+          "logical_writes": 16384
+        }
+      },
+      {
+        "fixture": "06e02453ef4e0cd6d8bb37b7e29351bb2a3012bb63514cbfd36fd268abb15c3c",
+        "write_ms": 12854,
+        "read_ms": 1365,
+        "stages": {
+          "write_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 5,
+            "p99_us": 12,
+            "p999_us": 34,
+            "max_us": 256
+          },
+          "write_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 5614699,
+            "p95_us": 10826890,
+            "p99_us": 11251123,
+            "p999_us": 11396511,
+            "max_us": 11463371
+          },
+          "write_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 1,
+            "p999_us": 1,
+            "max_us": 45
+          },
+          "write_ledger_append": {
+            "samples": 16384,
+            "p50_us": 9,
+            "p95_us": 74,
+            "p99_us": 702,
+            "p999_us": 1377,
+            "max_us": 8232
+          },
+          "write_ledger_sync": {
+            "samples": 64,
+            "p50_us": 5846,
+            "p95_us": 12809,
+            "p99_us": 13327,
+            "p999_us": 13327,
+            "max_us": 15347
+          },
+          "write_worker_setup": {
+            "samples": 64,
+            "p50_us": 2956,
+            "p95_us": 17271,
+            "p99_us": 17587,
+            "p999_us": 17587,
+            "max_us": 17634
+          },
+          "read_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 3,
+            "p99_us": 4,
+            "p999_us": 34,
+            "max_us": 292
+          },
+          "read_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 105,
+            "p95_us": 184,
+            "p99_us": 560,
+            "p999_us": 2523,
+            "max_us": 6753
+          },
+          "read_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 1,
+            "p999_us": 1,
+            "max_us": 133
+          },
+          "read_worker_setup": {
+            "samples": 64,
+            "p50_us": 1,
+            "p95_us": 3,
+            "p99_us": 4,
+            "p999_us": 4,
+            "max_us": 10
+          },
+          "write_rpc": {
+            "samples": 16384,
+            "p50_us": 47604,
+            "p95_us": 67217,
+            "p99_us": 93112,
+            "p999_us": 154115,
+            "max_us": 154922
+          },
+          "write_scheduled": {
+            "samples": 16384,
+            "p50_us": 5659743,
+            "p95_us": 10875146,
+            "p99_us": 11293312,
+            "p999_us": 11444395,
+            "max_us": 11486765
+          },
+          "read_rpc": {
+            "samples": 16384,
+            "p50_us": 148,
+            "p95_us": 316,
+            "p99_us": 691,
+            "p999_us": 2253,
+            "max_us": 5534
+          },
+          "read_scheduled": {
+            "samples": 16384,
+            "p50_us": 258,
+            "p95_us": 500,
+            "p99_us": 1237,
+            "p999_us": 3540,
+            "max_us": 6908
+          }
+        },
+        "clocks_us": {
+          "spawn": 4351,
+          "election": 8033,
+          "writes": 471238,
+          "stop": 13332233,
+          "ledger_check": 13342587,
+          "respawn": 13343127,
+          "reelect": 13346899,
+          "readiness": 17846546,
+          "reads": 17852110,
+          "convergence": 19224145,
+          "done": 19225690
+        },
+        "audit": {
+          "segment": 0,
+          "frames": 20053,
+          "replicas": 6,
+          "logical_writes": 16384
+        }
+      },
+      {
+        "fixture": "0bbe0a48265639b942ab2a8bc27ef424c3daae699a3acca7117470bf8f28861b",
+        "write_ms": 14246,
+        "read_ms": 1367,
+        "stages": {
+          "write_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 6,
+            "p99_us": 14,
+            "p999_us": 48,
+            "max_us": 389
+          },
+          "write_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 6245208,
+            "p95_us": 12213966,
+            "p99_us": 12725130,
+            "p999_us": 12836482,
+            "max_us": 12862111
+          },
+          "write_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 1,
+            "p999_us": 2,
+            "max_us": 49
+          },
+          "write_ledger_append": {
+            "samples": 16384,
+            "p50_us": 10,
+            "p95_us": 100,
+            "p99_us": 743,
+            "p999_us": 2370,
+            "max_us": 4582
+          },
+          "write_ledger_sync": {
+            "samples": 64,
+            "p50_us": 5668,
+            "p95_us": 6870,
+            "p99_us": 7307,
+            "p999_us": 7307,
+            "max_us": 9607
+          },
+          "write_worker_setup": {
+            "samples": 64,
+            "p50_us": 5352,
+            "p95_us": 15060,
+            "p99_us": 29684,
+            "p999_us": 29684,
+            "max_us": 29851
+          },
+          "read_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 2,
+            "p99_us": 3,
+            "p999_us": 19,
+            "max_us": 57
+          },
+          "read_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 101,
+            "p95_us": 164,
+            "p99_us": 270,
+            "p999_us": 660,
+            "max_us": 2565
+          },
+          "read_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 1,
+            "max_us": 20
+          },
+          "read_worker_setup": {
+            "samples": 64,
+            "p50_us": 1,
+            "p95_us": 2,
+            "p99_us": 3,
+            "p999_us": 3,
+            "max_us": 5
+          },
+          "write_rpc": {
+            "samples": 16384,
+            "p50_us": 53064,
+            "p95_us": 81235,
+            "p99_us": 101341,
+            "p999_us": 151303,
+            "max_us": 154261
+          },
+          "write_scheduled": {
+            "samples": 16384,
+            "p50_us": 6290943,
+            "p95_us": 12256254,
+            "p99_us": 12755961,
+            "p999_us": 12858979,
+            "max_us": 12879625
+          },
+          "read_rpc": {
+            "samples": 16384,
+            "p50_us": 121,
+            "p95_us": 238,
+            "p99_us": 410,
+            "p999_us": 771,
+            "max_us": 1581
+          },
+          "read_scheduled": {
+            "samples": 16384,
+            "p50_us": 227,
+            "p95_us": 386,
+            "p99_us": 659,
+            "p999_us": 1107,
+            "max_us": 2764
+          }
+        },
+        "clocks_us": {
+          "spawn": 2556,
+          "election": 7619,
+          "writes": 355751,
+          "stop": 14616692,
+          "ledger_check": 14627051,
+          "respawn": 14634265,
+          "reelect": 14637715,
+          "readiness": 17985492,
+          "reads": 17985884,
+          "convergence": 19359462,
+          "done": 19360445
+        },
+        "audit": {
+          "segment": 0,
+          "frames": 19967,
+          "replicas": 6,
+          "logical_writes": 16384
+        }
+      },
+      {
+        "fixture": "d7d0d0d0a47d16a98836c6533db867d4f09244efa45726b4838370b03354cb32",
+        "write_ms": 12236,
+        "read_ms": 1365,
+        "stages": {
+          "write_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 5,
+            "p99_us": 11,
+            "p999_us": 37,
+            "max_us": 304
+          },
+          "write_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 5470572,
+            "p95_us": 10058527,
+            "p99_us": 10604877,
+            "p999_us": 10790422,
+            "max_us": 10852863
+          },
+          "write_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 1,
+            "p999_us": 1,
+            "max_us": 60
+          },
+          "write_ledger_append": {
+            "samples": 16384,
+            "p50_us": 9,
+            "p95_us": 49,
+            "p99_us": 515,
+            "p999_us": 1032,
+            "max_us": 5768
+          },
+          "write_ledger_sync": {
+            "samples": 64,
+            "p50_us": 5745,
+            "p95_us": 7872,
+            "p99_us": 7934,
+            "p999_us": 7934,
+            "max_us": 8075
+          },
+          "write_worker_setup": {
+            "samples": 64,
+            "p50_us": 6425,
+            "p95_us": 9796,
+            "p99_us": 24435,
+            "p999_us": 24435,
+            "max_us": 24689
+          },
+          "read_prepare": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 1,
+            "p99_us": 3,
+            "p999_us": 15,
+            "max_us": 491
+          },
+          "read_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 95,
+            "p95_us": 157,
+            "p99_us": 232,
+            "p999_us": 2232,
+            "max_us": 10310
+          },
+          "read_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 0,
+            "max_us": 8
+          },
+          "read_worker_setup": {
+            "samples": 64,
+            "p50_us": 1,
+            "p95_us": 2,
+            "p99_us": 2,
+            "p999_us": 2,
+            "max_us": 3
+          },
+          "write_rpc": {
+            "samples": 16384,
+            "p50_us": 45139,
+            "p95_us": 60694,
+            "p99_us": 92478,
+            "p999_us": 169851,
+            "max_us": 171332
+          },
+          "write_scheduled": {
+            "samples": 16384,
+            "p50_us": 5519305,
+            "p95_us": 10109528,
+            "p99_us": 10649916,
+            "p999_us": 10819901,
+            "max_us": 10869401
+          },
+          "read_rpc": {
+            "samples": 16384,
+            "p50_us": 97,
+            "p95_us": 192,
+            "p99_us": 372,
+            "p999_us": 794,
+            "max_us": 1742
+          },
+          "read_scheduled": {
+            "samples": 16384,
+            "p50_us": 198,
+            "p95_us": 331,
+            "p99_us": 601,
+            "p999_us": 2315,
+            "max_us": 10410
+          }
+        },
+        "clocks_us": {
+          "spawn": 3183,
+          "election": 8405,
+          "writes": 357810,
+          "stop": 12601187,
+          "ledger_check": 12612311,
+          "respawn": 12612796,
+          "reelect": 12615315,
+          "readiness": 16336894,
+          "reads": 16337321,
+          "convergence": 17708598,
+          "done": 17709510
+        },
+        "audit": {
+          "segment": 0,
+          "frames": 20053,
+          "replicas": 6,
+          "logical_writes": 16384
+        }
+      },
+      {
+        "fixture": "accc4601dfb71b3039b938a43253c77ce507ea6286a55cdb1fb90b866329b502",
+        "write_ms": 13946,
+        "read_ms": 1365,
+        "stages": {
+          "write_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 6,
+            "p99_us": 14,
+            "p999_us": 43,
+            "max_us": 125
+          },
+          "write_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 5971836,
+            "p95_us": 11862855,
+            "p99_us": 12339590,
+            "p999_us": 12477599,
+            "max_us": 12554543
+          },
+          "write_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 1,
+            "p999_us": 1,
+            "max_us": 62
+          },
+          "write_ledger_append": {
+            "samples": 16384,
+            "p50_us": 10,
+            "p95_us": 41,
+            "p99_us": 625,
+            "p999_us": 1806,
+            "max_us": 4432
+          },
+          "write_ledger_sync": {
+            "samples": 64,
+            "p50_us": 5653,
+            "p95_us": 7425,
+            "p99_us": 7871,
+            "p999_us": 7871,
+            "max_us": 8932
+          },
+          "write_worker_setup": {
+            "samples": 64,
+            "p50_us": 18372,
+            "p95_us": 22741,
+            "p99_us": 23232,
+            "p999_us": 23232,
+            "max_us": 23288
+          },
+          "read_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 2,
+            "p99_us": 3,
+            "p999_us": 15,
+            "max_us": 105
+          },
+          "read_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 100,
+            "p95_us": 165,
+            "p99_us": 222,
+            "p999_us": 555,
+            "max_us": 1553
+          },
+          "read_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 1,
+            "max_us": 42
+          },
+          "read_worker_setup": {
+            "samples": 64,
+            "p50_us": 0,
+            "p95_us": 1,
+            "p99_us": 1,
+            "p999_us": 1,
+            "max_us": 2
+          },
+          "write_rpc": {
+            "samples": 16384,
+            "p50_us": 51303,
+            "p95_us": 76356,
+            "p99_us": 97005,
+            "p999_us": 135885,
+            "max_us": 166690
+          },
+          "write_scheduled": {
+            "samples": 16384,
+            "p50_us": 6023227,
+            "p95_us": 11912705,
+            "p99_us": 12384247,
+            "p999_us": 12518677,
+            "max_us": 12578352
+          },
+          "read_rpc": {
+            "samples": 16384,
+            "p50_us": 120,
+            "p95_us": 233,
+            "p99_us": 325,
+            "p999_us": 648,
+            "max_us": 1658
+          },
+          "read_scheduled": {
+            "samples": 16384,
+            "p50_us": 226,
+            "p95_us": 372,
+            "p99_us": 502,
+            "p999_us": 984,
+            "max_us": 1816
+          }
+        },
+        "clocks_us": {
+          "spawn": 3211,
+          "election": 6649,
+          "writes": 355024,
+          "stop": 14307913,
+          "ledger_check": 14318978,
+          "respawn": 14319359,
+          "reelect": 14323159,
+          "readiness": 20083692,
+          "reads": 20084074,
+          "convergence": 21455378,
+          "done": 21456275
+        },
+        "audit": {
+          "segment": 0,
+          "frames": 20085,
+          "replicas": 6,
+          "logical_writes": 16384
+        }
+      },
+      {
+        "fixture": "e38f7e7ac4945fabb104cb6a5d2d0a78870a77683be9b49c651bcdb8ce84fcd3",
+        "write_ms": 13821,
+        "read_ms": 1365,
+        "stages": {
+          "write_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 5,
+            "p99_us": 13,
+            "p999_us": 53,
+            "max_us": 1129
+          },
+          "write_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 6079915,
+            "p95_us": 11630232,
+            "p99_us": 12108343,
+            "p999_us": 12325421,
+            "max_us": 12407239
+          },
+          "write_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 1,
+            "p999_us": 2,
+            "max_us": 98
+          },
+          "write_ledger_append": {
+            "samples": 16384,
+            "p50_us": 9,
+            "p95_us": 57,
+            "p99_us": 717,
+            "p999_us": 3428,
+            "max_us": 7624
+          },
+          "write_ledger_sync": {
+            "samples": 64,
+            "p50_us": 6392,
+            "p95_us": 8829,
+            "p99_us": 9258,
+            "p999_us": 9258,
+            "max_us": 9498
+          },
+          "write_worker_setup": {
+            "samples": 64,
+            "p50_us": 17458,
+            "p95_us": 20842,
+            "p99_us": 21517,
+            "p999_us": 21517,
+            "max_us": 21686
+          },
+          "read_prepare": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 2,
+            "p99_us": 3,
+            "p999_us": 11,
+            "max_us": 47
+          },
+          "read_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 92,
+            "p95_us": 143,
+            "p99_us": 234,
+            "p999_us": 642,
+            "max_us": 10148
+          },
+          "read_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 0,
+            "max_us": 11
+          },
+          "read_worker_setup": {
+            "samples": 64,
+            "p50_us": 1,
+            "p95_us": 2,
+            "p99_us": 4,
+            "p999_us": 4,
+            "max_us": 4
+          },
+          "write_rpc": {
+            "samples": 16384,
+            "p50_us": 50225,
+            "p95_us": 77929,
+            "p99_us": 94601,
+            "p999_us": 119705,
+            "max_us": 141512
+          },
+          "write_scheduled": {
+            "samples": 16384,
+            "p50_us": 6121303,
+            "p95_us": 11677688,
+            "p99_us": 12169034,
+            "p999_us": 12363169,
+            "max_us": 12452033
+          },
+          "read_rpc": {
+            "samples": 16384,
+            "p50_us": 102,
+            "p95_us": 191,
+            "p99_us": 313,
+            "p999_us": 691,
+            "max_us": 1124
+          },
+          "read_scheduled": {
+            "samples": 16384,
+            "p50_us": 198,
+            "p95_us": 321,
+            "p99_us": 501,
+            "p999_us": 1046,
+            "max_us": 10250
+          }
+        },
+        "clocks_us": {
+          "spawn": 3568,
+          "election": 17950,
+          "writes": 309676,
+          "stop": 14137930,
+          "ledger_check": 14149202,
+          "respawn": 14149962,
+          "reelect": 14153841,
+          "readiness": 19504406,
+          "reads": 19505051,
+          "convergence": 20876831,
+          "done": 20878229
+        },
+        "audit": {
+          "segment": 0,
+          "frames": 20103,
+          "replicas": 6,
+          "logical_writes": 16384
+        }
+      },
+      {
+        "fixture": "be14ca7e4f988fbdf0c31a45a684c4a17e74069c0ce88154bf10f988c2bab6b6",
+        "write_ms": 11746,
+        "read_ms": 1365,
+        "stages": {
+          "write_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 4,
+            "p99_us": 10,
+            "p999_us": 40,
+            "max_us": 177
+          },
+          "write_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 5057199,
+            "p95_us": 9485713,
+            "p99_us": 10111273,
+            "p999_us": 10274993,
+            "max_us": 10358608
+          },
+          "write_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 1,
+            "max_us": 22
+          },
+          "write_ledger_append": {
+            "samples": 16384,
+            "p50_us": 8,
+            "p95_us": 39,
+            "p99_us": 604,
+            "p999_us": 1070,
+            "max_us": 1310
+          },
+          "write_ledger_sync": {
+            "samples": 64,
+            "p50_us": 5603,
+            "p95_us": 7363,
+            "p99_us": 7465,
+            "p999_us": 7465,
+            "max_us": 8108
+          },
+          "write_worker_setup": {
+            "samples": 64,
+            "p50_us": 13341,
+            "p95_us": 16965,
+            "p99_us": 34958,
+            "p999_us": 34958,
+            "max_us": 34986
+          },
+          "read_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 2,
+            "p99_us": 3,
+            "p999_us": 19,
+            "max_us": 75
+          },
+          "read_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 102,
+            "p95_us": 166,
+            "p99_us": 271,
+            "p999_us": 931,
+            "max_us": 10217
+          },
+          "read_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 1,
+            "max_us": 13
+          },
+          "read_worker_setup": {
+            "samples": 64,
+            "p50_us": 1,
+            "p95_us": 1,
+            "p99_us": 2,
+            "p999_us": 2,
+            "max_us": 2
+          },
+          "write_rpc": {
+            "samples": 16384,
+            "p50_us": 43019,
+            "p95_us": 62071,
+            "p99_us": 86137,
+            "p999_us": 117971,
+            "max_us": 168957
+          },
+          "write_scheduled": {
+            "samples": 16384,
+            "p50_us": 5089107,
+            "p95_us": 9527516,
+            "p99_us": 10143510,
+            "p999_us": 10306941,
+            "max_us": 10378942
+          },
+          "read_rpc": {
+            "samples": 16384,
+            "p50_us": 123,
+            "p95_us": 230,
+            "p99_us": 347,
+            "p999_us": 714,
+            "max_us": 1778
+          },
+          "read_scheduled": {
+            "samples": 16384,
+            "p50_us": 230,
+            "p95_us": 378,
+            "p99_us": 578,
+            "p999_us": 1359,
+            "max_us": 10461
+          }
+        },
+        "clocks_us": {
+          "spawn": 2500,
+          "election": 15448,
+          "writes": 363247,
+          "stop": 12117423,
+          "ledger_check": 12129059,
+          "respawn": 12129523,
+          "reelect": 12133984,
+          "readiness": 16668509,
+          "reads": 16668915,
+          "convergence": 18040869,
+          "done": 18042137
+        },
+        "audit": {
+          "segment": 0,
+          "frames": 20023,
+          "replicas": 6,
+          "logical_writes": 16384
+        }
+      },
+      {
+        "fixture": "614a8e662903376e68271d530e6b9cf5be62095c74f6cedd6b2dbbe242802249",
+        "write_ms": 12261,
+        "read_ms": 1365,
+        "stages": {
+          "write_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 4,
+            "p99_us": 10,
+            "p999_us": 32,
+            "max_us": 134
+          },
+          "write_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 4909336,
+            "p95_us": 10052370,
+            "p99_us": 10573906,
+            "p999_us": 10768804,
+            "max_us": 10857371
+          },
+          "write_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 1,
+            "max_us": 77
+          },
+          "write_ledger_append": {
+            "samples": 16384,
+            "p50_us": 8,
+            "p95_us": 37,
+            "p99_us": 479,
+            "p999_us": 1626,
+            "max_us": 2679
+          },
+          "write_ledger_sync": {
+            "samples": 64,
+            "p50_us": 6888,
+            "p95_us": 10782,
+            "p99_us": 14660,
+            "p999_us": 14660,
+            "max_us": 14850
+          },
+          "write_worker_setup": {
+            "samples": 64,
+            "p50_us": 17554,
+            "p95_us": 21781,
+            "p99_us": 35261,
+            "p999_us": 35261,
+            "max_us": 35513
+          },
+          "read_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 2,
+            "p99_us": 4,
+            "p999_us": 25,
+            "max_us": 100
+          },
+          "read_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 103,
+            "p95_us": 171,
+            "p99_us": 276,
+            "p999_us": 918,
+            "max_us": 2727
+          },
+          "read_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 2,
+            "max_us": 24
+          },
+          "read_worker_setup": {
+            "samples": 64,
+            "p50_us": 1,
+            "p95_us": 1,
+            "p99_us": 2,
+            "p999_us": 2,
+            "max_us": 2
+          },
+          "write_rpc": {
+            "samples": 16384,
+            "p50_us": 44324,
+            "p95_us": 68775,
+            "p99_us": 83570,
+            "p999_us": 111198,
+            "max_us": 140165
+          },
+          "write_scheduled": {
+            "samples": 16384,
+            "p50_us": 4958993,
+            "p95_us": 10093768,
+            "p99_us": 10609159,
+            "p999_us": 10830744,
+            "max_us": 10892238
+          },
+          "read_rpc": {
+            "samples": 16384,
+            "p50_us": 134,
+            "p95_us": 280,
+            "p99_us": 446,
+            "p999_us": 1138,
+            "max_us": 2566
+          },
+          "read_scheduled": {
+            "samples": 16384,
+            "p50_us": 243,
+            "p95_us": 436,
+            "p99_us": 688,
+            "p999_us": 1582,
+            "max_us": 3061
+          }
+        },
+        "clocks_us": {
+          "spawn": 2474,
+          "election": 4089,
+          "writes": 350585,
+          "stop": 12622770,
+          "ledger_check": 12639717,
+          "respawn": 12640163,
+          "reelect": 12642085,
+          "readiness": 17713559,
+          "reads": 17713917,
+          "convergence": 19086208,
+          "done": 19087011
+        },
+        "audit": {
+          "segment": 0,
+          "frames": 20069,
+          "replicas": 6,
+          "logical_writes": 16384
+        }
+      },
+      {
+        "fixture": "ca7048975f8d9013bca8c805b67f4aeb8d53a546ae481bec184166da05505b9a",
+        "write_ms": 11635,
+        "read_ms": 1365,
+        "stages": {
+          "write_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 4,
+            "p99_us": 10,
+            "p999_us": 22,
+            "max_us": 122
+          },
+          "write_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 5070647,
+            "p95_us": 9743122,
+            "p99_us": 10049595,
+            "p999_us": 10196642,
+            "max_us": 10242626
+          },
+          "write_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 1,
+            "max_us": 32
+          },
+          "write_ledger_append": {
+            "samples": 16384,
+            "p50_us": 8,
+            "p95_us": 36,
+            "p99_us": 567,
+            "p999_us": 1165,
+            "max_us": 1680
+          },
+          "write_ledger_sync": {
+            "samples": 64,
+            "p50_us": 5452,
+            "p95_us": 7782,
+            "p99_us": 8125,
+            "p999_us": 8125,
+            "max_us": 9053
+          },
+          "write_worker_setup": {
+            "samples": 64,
+            "p50_us": 19888,
+            "p95_us": 23240,
+            "p99_us": 23751,
+            "p999_us": 23751,
+            "max_us": 42345
+          },
+          "read_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 2,
+            "p99_us": 4,
+            "p999_us": 21,
+            "max_us": 69
+          },
+          "read_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 100,
+            "p95_us": 163,
+            "p99_us": 224,
+            "p999_us": 672,
+            "max_us": 11745
+          },
+          "read_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 1,
+            "max_us": 50
+          },
+          "read_worker_setup": {
+            "samples": 64,
+            "p50_us": 0,
+            "p95_us": 2,
+            "p99_us": 2,
+            "p999_us": 2,
+            "max_us": 3
+          },
+          "write_rpc": {
+            "samples": 16384,
+            "p50_us": 43970,
+            "p95_us": 63900,
+            "p99_us": 89626,
+            "p999_us": 99564,
+            "max_us": 133298
+          },
+          "write_scheduled": {
+            "samples": 16384,
+            "p50_us": 5118920,
+            "p95_us": 9781372,
+            "p99_us": 10082079,
+            "p999_us": 10223677,
+            "max_us": 10267146
+          },
+          "read_rpc": {
+            "samples": 16384,
+            "p50_us": 126,
+            "p95_us": 266,
+            "p99_us": 374,
+            "p999_us": 989,
+            "max_us": 16996
+          },
+          "read_scheduled": {
+            "samples": 16384,
+            "p50_us": 231,
+            "p95_us": 409,
+            "p99_us": 578,
+            "p999_us": 1382,
+            "max_us": 17077
+          }
+        },
+        "clocks_us": {
+          "spawn": 2912,
+          "election": 5154,
+          "writes": 352888,
+          "stop": 11995931,
+          "ledger_check": 12004035,
+          "respawn": 12004420,
+          "reelect": 12006000,
+          "readiness": 15747171,
+          "reads": 15747461,
+          "convergence": 17121801,
+          "done": 17122807
+        },
+        "audit": {
+          "segment": 0,
+          "frames": 20054,
+          "replicas": 6,
+          "logical_writes": 16384
+        }
+      },
+      {
+        "fixture": "3f953ac0725f8a9bc4ecbab4225c613a5082718a80c511afba12621bdb0d65dd",
+        "write_ms": 12485,
+        "read_ms": 1365,
+        "stages": {
+          "write_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 5,
+            "p99_us": 12,
+            "p999_us": 31,
+            "max_us": 93
+          },
+          "write_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 5754299,
+            "p95_us": 10432494,
+            "p99_us": 10856395,
+            "p999_us": 11010696,
+            "max_us": 11093565
+          },
+          "write_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 1,
+            "p999_us": 1,
+            "max_us": 26
+          },
+          "write_ledger_append": {
+            "samples": 16384,
+            "p50_us": 9,
+            "p95_us": 44,
+            "p99_us": 643,
+            "p999_us": 1169,
+            "max_us": 1840
+          },
+          "write_ledger_sync": {
+            "samples": 64,
+            "p50_us": 5630,
+            "p95_us": 7904,
+            "p99_us": 8202,
+            "p999_us": 8202,
+            "max_us": 8210
+          },
+          "write_worker_setup": {
+            "samples": 64,
+            "p50_us": 98,
+            "p95_us": 13993,
+            "p99_us": 28384,
+            "p999_us": 28384,
+            "max_us": 28951
+          },
+          "read_prepare": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 1,
+            "p99_us": 3,
+            "p999_us": 13,
+            "max_us": 49
+          },
+          "read_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 94,
+            "p95_us": 151,
+            "p99_us": 248,
+            "p999_us": 1656,
+            "max_us": 10246
+          },
+          "read_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 0,
+            "max_us": 15
+          },
+          "read_worker_setup": {
+            "samples": 64,
+            "p50_us": 0,
+            "p95_us": 1,
+            "p99_us": 2,
+            "p999_us": 2,
+            "max_us": 2
+          },
+          "write_rpc": {
+            "samples": 16384,
+            "p50_us": 46759,
+            "p95_us": 69740,
+            "p99_us": 83917,
+            "p999_us": 108683,
+            "max_us": 143448
+          },
+          "write_scheduled": {
+            "samples": 16384,
+            "p50_us": 5805826,
+            "p95_us": 10477193,
+            "p99_us": 10899099,
+            "p999_us": 11046236,
+            "max_us": 11116025
+          },
+          "read_rpc": {
+            "samples": 16384,
+            "p50_us": 99,
+            "p95_us": 196,
+            "p99_us": 323,
+            "p999_us": 799,
+            "max_us": 2059
+          },
+          "read_scheduled": {
+            "samples": 16384,
+            "p50_us": 199,
+            "p95_us": 335,
+            "p99_us": 596,
+            "p999_us": 1909,
+            "max_us": 10873
+          }
+        },
+        "clocks_us": {
+          "spawn": 3260,
+          "election": 6108,
+          "writes": 353107,
+          "stop": 12845686,
+          "ledger_check": 12854840,
+          "respawn": 12855314,
+          "reelect": 12857206,
+          "readiness": 18181576,
+          "reads": 18184019,
+          "convergence": 19555207,
+          "done": 19556007
+        },
+        "audit": {
+          "segment": 0,
+          "frames": 20095,
+          "replicas": 6,
+          "logical_writes": 16384
+        }
+      },
+      {
+        "fixture": "3539203198f20a37a20de0005f04d595429cf0192ef3fe3f12d4cee8ee1a8020",
+        "write_ms": 11890,
+        "read_ms": 1365,
+        "stages": {
+          "write_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 4,
+            "p99_us": 10,
+            "p999_us": 25,
+            "max_us": 478
+          },
+          "write_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 4776785,
+            "p95_us": 9439184,
+            "p99_us": 10217312,
+            "p999_us": 10431543,
+            "max_us": 10506169
+          },
+          "write_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 1,
+            "max_us": 45
+          },
+          "write_ledger_append": {
+            "samples": 16384,
+            "p50_us": 7,
+            "p95_us": 66,
+            "p99_us": 653,
+            "p999_us": 1258,
+            "max_us": 2296
+          },
+          "write_ledger_sync": {
+            "samples": 64,
+            "p50_us": 8383,
+            "p95_us": 10970,
+            "p99_us": 11112,
+            "p999_us": 11112,
+            "max_us": 13190
+          },
+          "write_worker_setup": {
+            "samples": 64,
+            "p50_us": 21705,
+            "p95_us": 26334,
+            "p99_us": 26688,
+            "p999_us": 26688,
+            "max_us": 26999
+          },
+          "read_prepare": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 2,
+            "p99_us": 3,
+            "p999_us": 21,
+            "max_us": 230
+          },
+          "read_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 98,
+            "p95_us": 162,
+            "p99_us": 301,
+            "p999_us": 3091,
+            "max_us": 9597
+          },
+          "read_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 1,
+            "max_us": 34
+          },
+          "read_worker_setup": {
+            "samples": 64,
+            "p50_us": 1,
+            "p95_us": 4,
+            "p99_us": 4,
+            "p999_us": 4,
+            "max_us": 9
+          },
+          "write_rpc": {
+            "samples": 16384,
+            "p50_us": 43823,
+            "p95_us": 63002,
+            "p99_us": 82048,
+            "p999_us": 107125,
+            "max_us": 162463
+          },
+          "write_scheduled": {
+            "samples": 16384,
+            "p50_us": 4823147,
+            "p95_us": 9498438,
+            "p99_us": 10266180,
+            "p999_us": 10468075,
+            "max_us": 10521158
+          },
+          "read_rpc": {
+            "samples": 16384,
+            "p50_us": 116,
+            "p95_us": 233,
+            "p99_us": 413,
+            "p999_us": 973,
+            "max_us": 8377
+          },
+          "read_scheduled": {
+            "samples": 16384,
+            "p50_us": 219,
+            "p95_us": 375,
+            "p99_us": 678,
+            "p999_us": 3621,
+            "max_us": 9710
+          }
+        },
+        "clocks_us": {
+          "spawn": 2428,
+          "election": 4275,
+          "writes": 350737,
+          "stop": 12250100,
+          "ledger_check": 12263777,
+          "respawn": 12264893,
+          "reelect": 12269304,
+          "readiness": 17269359,
+          "reads": 17269980,
+          "convergence": 18641017,
+          "done": 18642093
+        },
+        "audit": {
+          "segment": 0,
+          "frames": 20043,
+          "replicas": 6,
+          "logical_writes": 16384
+        }
+      },
+      {
+        "fixture": "180024d5d482641739813f43be42dfe40b531dd623409ddf7cb3a71a421a900c",
+        "write_ms": 12288,
+        "read_ms": 1365,
+        "stages": {
+          "write_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 5,
+            "p99_us": 12,
+            "p999_us": 30,
+            "max_us": 294
+          },
+          "write_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 5449055,
+            "p95_us": 10173950,
+            "p99_us": 10621829,
+            "p999_us": 10819910,
+            "max_us": 10896745
+          },
+          "write_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 1,
+            "p999_us": 1,
+            "max_us": 66
+          },
+          "write_ledger_append": {
+            "samples": 16384,
+            "p50_us": 9,
+            "p95_us": 39,
+            "p99_us": 606,
+            "p999_us": 1023,
+            "max_us": 1194
+          },
+          "write_ledger_sync": {
+            "samples": 64,
+            "p50_us": 6092,
+            "p95_us": 7505,
+            "p99_us": 8588,
+            "p999_us": 8588,
+            "max_us": 8593
+          },
+          "write_worker_setup": {
+            "samples": 64,
+            "p50_us": 17521,
+            "p95_us": 22332,
+            "p99_us": 35249,
+            "p999_us": 35249,
+            "max_us": 35267
+          },
+          "read_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 2,
+            "p99_us": 4,
+            "p999_us": 19,
+            "max_us": 80
+          },
+          "read_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 99,
+            "p95_us": 162,
+            "p99_us": 280,
+            "p999_us": 958,
+            "max_us": 15962
+          },
+          "read_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 1,
+            "max_us": 44
+          },
+          "read_worker_setup": {
+            "samples": 64,
+            "p50_us": 0,
+            "p95_us": 1,
+            "p99_us": 4,
+            "p999_us": 4,
+            "max_us": 15
+          },
+          "write_rpc": {
+            "samples": 16384,
+            "p50_us": 45988,
+            "p95_us": 59827,
+            "p99_us": 86684,
+            "p999_us": 102528,
+            "max_us": 119977
+          },
+          "write_scheduled": {
+            "samples": 16384,
+            "p50_us": 5495801,
+            "p95_us": 10214410,
+            "p99_us": 10673257,
+            "p999_us": 10850853,
+            "max_us": 10921740
+          },
+          "read_rpc": {
+            "samples": 16384,
+            "p50_us": 119,
+            "p95_us": 252,
+            "p99_us": 401,
+            "p999_us": 888,
+            "max_us": 1686
+          },
+          "read_scheduled": {
+            "samples": 16384,
+            "p50_us": 223,
+            "p95_us": 400,
+            "p99_us": 662,
+            "p999_us": 1529,
+            "max_us": 16095
+          }
+        },
+        "clocks_us": {
+          "spawn": 2780,
+          "election": 6219,
+          "writes": 419620,
+          "stop": 12714937,
+          "ledger_check": 12725386,
+          "respawn": 12725750,
+          "reelect": 12728538,
+          "readiness": 18025507,
+          "reads": 18025785,
+          "convergence": 19399013,
+          "done": 19400542
+        },
+        "audit": {
+          "segment": 0,
+          "frames": 20091,
+          "replicas": 6,
+          "logical_writes": 16384
+        }
+      },
+      {
+        "fixture": "bc00bae7ebb647a56eb06bf6717bc893fa8f159124662bfb622c1f3931a93b63",
+        "write_ms": 13683,
+        "read_ms": 1365,
+        "stages": {
+          "write_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 6,
+            "p99_us": 13,
+            "p999_us": 37,
+            "max_us": 113
+          },
+          "write_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 6767710,
+            "p95_us": 11679692,
+            "p99_us": 12105090,
+            "p999_us": 12217913,
+            "max_us": 12291100
+          },
+          "write_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 1,
+            "p999_us": 2,
+            "max_us": 107
+          },
+          "write_ledger_append": {
+            "samples": 16384,
+            "p50_us": 10,
+            "p95_us": 68,
+            "p99_us": 754,
+            "p999_us": 3352,
+            "max_us": 5367
+          },
+          "write_ledger_sync": {
+            "samples": 64,
+            "p50_us": 5682,
+            "p95_us": 7653,
+            "p99_us": 7757,
+            "p999_us": 7757,
+            "max_us": 7757
+          },
+          "write_worker_setup": {
+            "samples": 64,
+            "p50_us": 13216,
+            "p95_us": 17477,
+            "p99_us": 36244,
+            "p999_us": 36244,
+            "max_us": 36356
+          },
+          "read_prepare": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 1,
+            "p99_us": 2,
+            "p999_us": 12,
+            "max_us": 40
+          },
+          "read_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 94,
+            "p95_us": 152,
+            "p99_us": 267,
+            "p999_us": 803,
+            "max_us": 9346
+          },
+          "read_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 0,
+            "max_us": 11
+          },
+          "read_worker_setup": {
+            "samples": 64,
+            "p50_us": 0,
+            "p95_us": 1,
+            "p99_us": 2,
+            "p999_us": 2,
+            "max_us": 9
+          },
+          "write_rpc": {
+            "samples": 16384,
+            "p50_us": 50128,
+            "p95_us": 75956,
+            "p99_us": 98612,
+            "p999_us": 124139,
+            "max_us": 155215
+          },
+          "write_scheduled": {
+            "samples": 16384,
+            "p50_us": 6817856,
+            "p95_us": 11732223,
+            "p99_us": 12144523,
+            "p999_us": 12254082,
+            "max_us": 12314705
+          },
+          "read_rpc": {
+            "samples": 16384,
+            "p50_us": 94,
+            "p95_us": 178,
+            "p99_us": 279,
+            "p999_us": 740,
+            "max_us": 1654
+          },
+          "read_scheduled": {
+            "samples": 16384,
+            "p50_us": 193,
+            "p95_us": 318,
+            "p99_us": 526,
+            "p999_us": 1207,
+            "max_us": 9499
+          }
+        },
+        "clocks_us": {
+          "spawn": 4878,
+          "election": 10992,
+          "writes": 472284,
+          "stop": 14170367,
+          "ledger_check": 14180771,
+          "respawn": 14181689,
+          "reelect": 14183970,
+          "readiness": 20389650,
+          "reads": 20390060,
+          "convergence": 21761459,
+          "done": 21762144
+        },
+        "audit": {
+          "segment": 0,
+          "frames": 20186,
+          "replicas": 6,
+          "logical_writes": 16384
+        }
+      },
+      {
+        "fixture": "a5934e002b14f3852664d4209e5b78b6fc8900e611c18df64d1146dd2864b13f",
+        "write_ms": 12205,
+        "read_ms": 1365,
+        "stages": {
+          "write_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 4,
+            "p99_us": 11,
+            "p999_us": 30,
+            "max_us": 720
+          },
+          "write_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 5137564,
+            "p95_us": 9783452,
+            "p99_us": 10502496,
+            "p999_us": 10734857,
+            "max_us": 10819147
+          },
+          "write_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 1,
+            "max_us": 2
+          },
+          "write_ledger_append": {
+            "samples": 16384,
+            "p50_us": 8,
+            "p95_us": 35,
+            "p99_us": 513,
+            "p999_us": 1077,
+            "max_us": 4007
+          },
+          "write_ledger_sync": {
+            "samples": 64,
+            "p50_us": 5764,
+            "p95_us": 13764,
+            "p99_us": 17593,
+            "p999_us": 17593,
+            "max_us": 17620
+          },
+          "write_worker_setup": {
+            "samples": 64,
+            "p50_us": 15918,
+            "p95_us": 18732,
+            "p99_us": 34071,
+            "p999_us": 34071,
+            "max_us": 34138
+          },
+          "read_prepare": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 2,
+            "p99_us": 3,
+            "p999_us": 14,
+            "max_us": 115
+          },
+          "read_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 95,
+            "p95_us": 155,
+            "p99_us": 228,
+            "p999_us": 708,
+            "max_us": 9066
+          },
+          "read_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 1,
+            "max_us": 12
+          },
+          "read_worker_setup": {
+            "samples": 64,
+            "p50_us": 1,
+            "p95_us": 3,
+            "p99_us": 4,
+            "p999_us": 4,
+            "max_us": 5
+          },
+          "write_rpc": {
+            "samples": 16384,
+            "p50_us": 44194,
+            "p95_us": 64950,
+            "p99_us": 83257,
+            "p999_us": 105132,
+            "max_us": 146437
+          },
+          "write_scheduled": {
+            "samples": 16384,
+            "p50_us": 5174607,
+            "p95_us": 9836948,
+            "p99_us": 10550142,
+            "p999_us": 10781681,
+            "max_us": 10836103
+          },
+          "read_rpc": {
+            "samples": 16384,
+            "p50_us": 95,
+            "p95_us": 182,
+            "p99_us": 278,
+            "p999_us": 719,
+            "max_us": 1250
+          },
+          "read_scheduled": {
+            "samples": 16384,
+            "p50_us": 195,
+            "p95_us": 321,
+            "p99_us": 482,
+            "p999_us": 1180,
+            "max_us": 9202
+          }
+        },
+        "clocks_us": {
+          "spawn": 3431,
+          "election": 6337,
+          "writes": 352786,
+          "stop": 12564503,
+          "ledger_check": 12581065,
+          "respawn": 12581538,
+          "reelect": 12583042,
+          "readiness": 17685168,
+          "reads": 17685704,
+          "convergence": 19057659,
+          "done": 19058769
+        },
+        "audit": {
+          "segment": 0,
+          "frames": 20113,
+          "replicas": 6,
+          "logical_writes": 16384
+        }
+      },
+      {
+        "fixture": "c4fed18c12a077d3b41a6a1cf4e1c8e8f6efe4b4fb09eceba46e83af13c08322",
+        "write_ms": 12688,
+        "read_ms": 1365,
+        "stages": {
+          "write_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 5,
+            "p99_us": 11,
+            "p999_us": 34,
+            "max_us": 114
+          },
+          "write_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 5084290,
+            "p95_us": 10450127,
+            "p99_us": 11008541,
+            "p999_us": 11184989,
+            "max_us": 11292709
+          },
+          "write_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 1,
+            "p999_us": 1,
+            "max_us": 30
+          },
+          "write_ledger_append": {
+            "samples": 16384,
+            "p50_us": 8,
+            "p95_us": 58,
+            "p99_us": 680,
+            "p999_us": 1333,
+            "max_us": 3270
+          },
+          "write_ledger_sync": {
+            "samples": 64,
+            "p50_us": 6275,
+            "p95_us": 11537,
+            "p99_us": 12264,
+            "p999_us": 12264,
+            "max_us": 13031
+          },
+          "write_worker_setup": {
+            "samples": 64,
+            "p50_us": 10986,
+            "p95_us": 14406,
+            "p99_us": 37098,
+            "p999_us": 37098,
+            "max_us": 37238
+          },
+          "read_prepare": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 1,
+            "p99_us": 3,
+            "p999_us": 15,
+            "max_us": 52
+          },
+          "read_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 93,
+            "p95_us": 152,
+            "p99_us": 217,
+            "p999_us": 535,
+            "max_us": 7325
+          },
+          "read_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 1,
+            "max_us": 15
+          },
+          "read_worker_setup": {
+            "samples": 64,
+            "p50_us": 1,
+            "p95_us": 1,
+            "p99_us": 2,
+            "p999_us": 2,
+            "max_us": 89
+          },
+          "write_rpc": {
+            "samples": 16384,
+            "p50_us": 46202,
+            "p95_us": 68120,
+            "p99_us": 82878,
+            "p999_us": 105823,
+            "max_us": 130640
+          },
+          "write_scheduled": {
+            "samples": 16384,
+            "p50_us": 5127768,
+            "p95_us": 10502209,
+            "p99_us": 11036763,
+            "p999_us": 11229833,
+            "max_us": 11319640
+          },
+          "read_rpc": {
+            "samples": 16384,
+            "p50_us": 100,
+            "p95_us": 183,
+            "p99_us": 265,
+            "p999_us": 502,
+            "max_us": 942
+          },
+          "read_scheduled": {
+            "samples": 16384,
+            "p50_us": 199,
+            "p95_us": 322,
+            "p99_us": 460,
+            "p999_us": 827,
+            "max_us": 7464
+          }
+        },
+        "clocks_us": {
+          "spawn": 2648,
+          "election": 4994,
+          "writes": 412179,
+          "stop": 13111228,
+          "ledger_check": 13129733,
+          "respawn": 13130277,
+          "reelect": 13132093,
+          "readiness": 18619892,
+          "reads": 18620258,
+          "convergence": 19991263,
+          "done": 19992272
+        },
+        "audit": {
+          "segment": 0,
+          "frames": 20081,
+          "replicas": 6,
+          "logical_writes": 16384
+        }
+      },
+      {
+        "fixture": "432dc1c2f16d32f00aca85df9353bb734c7235464ec2932280963bda3860066c",
+        "write_ms": 11465,
+        "read_ms": 1366,
+        "stages": {
+          "write_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 4,
+            "p99_us": 10,
+            "p999_us": 25,
+            "max_us": 123
+          },
+          "write_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 4990729,
+            "p95_us": 9583242,
+            "p99_us": 9961093,
+            "p999_us": 10053588,
+            "max_us": 10083504
+          },
+          "write_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 1,
+            "max_us": 20
+          },
+          "write_ledger_append": {
+            "samples": 16384,
+            "p50_us": 7,
+            "p95_us": 26,
+            "p99_us": 467,
+            "p999_us": 1139,
+            "max_us": 1425
+          },
+          "write_ledger_sync": {
+            "samples": 64,
+            "p50_us": 4961,
+            "p95_us": 6655,
+            "p99_us": 6995,
+            "p999_us": 6995,
+            "max_us": 7007
+          },
+          "write_worker_setup": {
+            "samples": 64,
+            "p50_us": 15029,
+            "p95_us": 18127,
+            "p99_us": 36012,
+            "p999_us": 36012,
+            "max_us": 36344
+          },
+          "read_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 2,
+            "p99_us": 4,
+            "p999_us": 22,
+            "max_us": 95
+          },
+          "read_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 97,
+            "p95_us": 160,
+            "p99_us": 267,
+            "p999_us": 739,
+            "max_us": 4892
+          },
+          "read_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 1,
+            "max_us": 27
+          },
+          "read_worker_setup": {
+            "samples": 64,
+            "p50_us": 0,
+            "p95_us": 1,
+            "p99_us": 2,
+            "p999_us": 2,
+            "max_us": 3
+          },
+          "write_rpc": {
+            "samples": 16384,
+            "p50_us": 43386,
+            "p95_us": 57960,
+            "p99_us": 78195,
+            "p999_us": 107421,
+            "max_us": 170914
+          },
+          "write_scheduled": {
+            "samples": 16384,
+            "p50_us": 5034077,
+            "p95_us": 9619138,
+            "p99_us": 9994491,
+            "p999_us": 10070598,
+            "max_us": 10098279
+          },
+          "read_rpc": {
+            "samples": 16384,
+            "p50_us": 114,
+            "p95_us": 248,
+            "p99_us": 450,
+            "p999_us": 960,
+            "max_us": 3662
+          },
+          "read_scheduled": {
+            "samples": 16384,
+            "p50_us": 217,
+            "p95_us": 395,
+            "p99_us": 669,
+            "p999_us": 1340,
+            "max_us": 5076
+          }
+        },
+        "clocks_us": {
+          "spawn": 2828,
+          "election": 6755,
+          "writes": 355730,
+          "stop": 11827369,
+          "ledger_check": 11837642,
+          "respawn": 11838037,
+          "reelect": 11839959,
+          "readiness": 17935923,
+          "reads": 17936202,
+          "convergence": 19309600,
+          "done": 19310733
+        },
+        "audit": {
+          "segment": 0,
+          "frames": 20032,
+          "replicas": 6,
+          "logical_writes": 16384
+        }
+      },
+      {
+        "fixture": "0f70e6ea94f21425770048c6c504f8e0a496bd4287d4b8fb4620c52d5d06796f",
+        "write_ms": 13031,
+        "read_ms": 1365,
+        "stages": {
+          "write_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 5,
+            "p99_us": 14,
+            "p999_us": 36,
+            "max_us": 199
+          },
+          "write_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 6192887,
+            "p95_us": 10972329,
+            "p99_us": 11395917,
+            "p999_us": 11557935,
+            "max_us": 11647041
+          },
+          "write_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 1,
+            "p999_us": 2,
+            "max_us": 53
+          },
+          "write_ledger_append": {
+            "samples": 16384,
+            "p50_us": 10,
+            "p95_us": 68,
+            "p99_us": 821,
+            "p999_us": 4389,
+            "max_us": 6526
+          },
+          "write_ledger_sync": {
+            "samples": 64,
+            "p50_us": 5028,
+            "p95_us": 7024,
+            "p99_us": 7102,
+            "p999_us": 7102,
+            "max_us": 7183
+          },
+          "write_worker_setup": {
+            "samples": 64,
+            "p50_us": 15910,
+            "p95_us": 18985,
+            "p99_us": 38580,
+            "p999_us": 38580,
+            "max_us": 38693
+          },
+          "read_prepare": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 1,
+            "p99_us": 2,
+            "p999_us": 14,
+            "max_us": 60
+          },
+          "read_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 94,
+            "p95_us": 160,
+            "p99_us": 258,
+            "p999_us": 672,
+            "max_us": 3825
+          },
+          "read_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 0,
+            "max_us": 6
+          },
+          "read_worker_setup": {
+            "samples": 64,
+            "p50_us": 0,
+            "p95_us": 2,
+            "p99_us": 3,
+            "p999_us": 3,
+            "max_us": 3
+          },
+          "write_rpc": {
+            "samples": 16384,
+            "p50_us": 47941,
+            "p95_us": 71737,
+            "p99_us": 92851,
+            "p999_us": 114398,
+            "max_us": 150416
+          },
+          "write_scheduled": {
+            "samples": 16384,
+            "p50_us": 6233042,
+            "p95_us": 11024515,
+            "p99_us": 11434947,
+            "p999_us": 11592075,
+            "max_us": 11662331
+          },
+          "read_rpc": {
+            "samples": 16384,
+            "p50_us": 83,
+            "p95_us": 189,
+            "p99_us": 350,
+            "p999_us": 768,
+            "max_us": 1363
+          },
+          "read_scheduled": {
+            "samples": 16384,
+            "p50_us": 185,
+            "p95_us": 329,
+            "p99_us": 576,
+            "p999_us": 1114,
+            "max_us": 3920
+          }
+        },
+        "clocks_us": {
+          "spawn": 3191,
+          "election": 6371,
+          "writes": 412374,
+          "stop": 13453746,
+          "ledger_check": 13466305,
+          "respawn": 13466963,
+          "reelect": 13468972,
+          "readiness": 16872119,
+          "reads": 16872376,
+          "convergence": 18244673,
+          "done": 18245926
+        },
+        "audit": {
+          "segment": 0,
+          "frames": 20034,
+          "replicas": 6,
+          "logical_writes": 16384
+        }
+      },
+      {
+        "fixture": "a60f6eecf97a67a74bb82cc02bbe7303c6a4bfb9e6e8d8be9cfe9b7aa8c60604",
+        "write_ms": 13991,
+        "read_ms": 1365,
+        "stages": {
+          "write_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 6,
+            "p99_us": 14,
+            "p999_us": 42,
+            "max_us": 536
+          },
+          "write_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 6493356,
+            "p95_us": 11669701,
+            "p99_us": 12358659,
+            "p999_us": 12518272,
+            "max_us": 12568341
+          },
+          "write_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 1,
+            "p999_us": 1,
+            "max_us": 47
+          },
+          "write_ledger_append": {
+            "samples": 16384,
+            "p50_us": 10,
+            "p95_us": 49,
+            "p99_us": 519,
+            "p999_us": 1238,
+            "max_us": 2212
+          },
+          "write_ledger_sync": {
+            "samples": 64,
+            "p50_us": 4802,
+            "p95_us": 7237,
+            "p99_us": 7754,
+            "p999_us": 7754,
+            "max_us": 7797
+          },
+          "write_worker_setup": {
+            "samples": 64,
+            "p50_us": 18094,
+            "p95_us": 21957,
+            "p99_us": 23161,
+            "p999_us": 23161,
+            "max_us": 23480
+          },
+          "read_prepare": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 1,
+            "p99_us": 3,
+            "p999_us": 12,
+            "max_us": 56
+          },
+          "read_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 94,
+            "p95_us": 153,
+            "p99_us": 298,
+            "p999_us": 2178,
+            "max_us": 12837
+          },
+          "read_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 0,
+            "max_us": 22
+          },
+          "read_worker_setup": {
+            "samples": 64,
+            "p50_us": 1,
+            "p95_us": 1,
+            "p99_us": 2,
+            "p999_us": 2,
+            "max_us": 3
+          },
+          "write_rpc": {
+            "samples": 16384,
+            "p50_us": 52098,
+            "p95_us": 74382,
+            "p99_us": 101112,
+            "p999_us": 128403,
+            "max_us": 198704
+          },
+          "write_scheduled": {
+            "samples": 16384,
+            "p50_us": 6544386,
+            "p95_us": 11714411,
+            "p99_us": 12395973,
+            "p999_us": 12546322,
+            "max_us": 12623814
+          },
+          "read_rpc": {
+            "samples": 16384,
+            "p50_us": 94,
+            "p95_us": 185,
+            "p99_us": 346,
+            "p999_us": 730,
+            "max_us": 2483
+          },
+          "read_scheduled": {
+            "samples": 16384,
+            "p50_us": 194,
+            "p95_us": 327,
+            "p99_us": 581,
+            "p999_us": 2537,
+            "max_us": 12996
+          }
+        },
+        "clocks_us": {
+          "spawn": 2576,
+          "election": 4575,
+          "writes": 298592,
+          "stop": 14301782,
+          "ledger_check": 14313435,
+          "respawn": 14313910,
+          "reelect": 14315685,
+          "readiness": 21241842,
+          "reads": 21246707,
+          "convergence": 22618245,
+          "done": 22618809
+        },
+        "audit": {
+          "segment": 0,
+          "frames": 20014,
+          "replicas": 6,
+          "logical_writes": 16384
+        }
+      },
+      {
+        "fixture": "a2f1f754df863eb3829d13ed611b9d32372214d06dca4dc157b18ff355b1b765",
+        "write_ms": 11966,
+        "read_ms": 1365,
+        "stages": {
+          "write_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 4,
+            "p99_us": 11,
+            "p999_us": 30,
+            "max_us": 407
+          },
+          "write_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 4827863,
+            "p95_us": 9664551,
+            "p99_us": 10295702,
+            "p999_us": 10505575,
+            "max_us": 10545642
+          },
+          "write_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 1,
+            "p999_us": 1,
+            "max_us": 36
+          },
+          "write_ledger_append": {
+            "samples": 16384,
+            "p50_us": 8,
+            "p95_us": 84,
+            "p99_us": 594,
+            "p999_us": 2003,
+            "max_us": 5872
+          },
+          "write_ledger_sync": {
+            "samples": 64,
+            "p50_us": 7628,
+            "p95_us": 11492,
+            "p99_us": 15169,
+            "p999_us": 15169,
+            "max_us": 15780
+          },
+          "write_worker_setup": {
+            "samples": 64,
+            "p50_us": 11440,
+            "p95_us": 14596,
+            "p99_us": 36911,
+            "p999_us": 36911,
+            "max_us": 37026
+          },
+          "read_prepare": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 1,
+            "p99_us": 3,
+            "p999_us": 15,
+            "max_us": 125
+          },
+          "read_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 95,
+            "p95_us": 155,
+            "p99_us": 206,
+            "p999_us": 549,
+            "max_us": 2564
+          },
+          "read_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 0,
+            "max_us": 11
+          },
+          "read_worker_setup": {
+            "samples": 64,
+            "p50_us": 0,
+            "p95_us": 1,
+            "p99_us": 1,
+            "p999_us": 1,
+            "max_us": 2
+          },
+          "write_rpc": {
+            "samples": 16384,
+            "p50_us": 43311,
+            "p95_us": 69644,
+            "p99_us": 88538,
+            "p999_us": 103152,
+            "max_us": 125076
+          },
+          "write_scheduled": {
+            "samples": 16384,
+            "p50_us": 4858684,
+            "p95_us": 9737093,
+            "p99_us": 10346561,
+            "p999_us": 10545701,
+            "max_us": 10592281
+          },
+          "read_rpc": {
+            "samples": 16384,
+            "p50_us": 94,
+            "p95_us": 181,
+            "p99_us": 254,
+            "p999_us": 441,
+            "max_us": 1164
+          },
+          "read_scheduled": {
+            "samples": 16384,
+            "p50_us": 195,
+            "p95_us": 313,
+            "p99_us": 420,
+            "p999_us": 807,
+            "max_us": 2740
+          }
+        },
+        "clocks_us": {
+          "spawn": 2813,
+          "election": 5332,
+          "writes": 353199,
+          "stop": 12327654,
+          "ledger_check": 12343832,
+          "respawn": 12344596,
+          "reelect": 12346820,
+          "readiness": 16988228,
+          "reads": 16988715,
+          "convergence": 18359643,
+          "done": 18360538
+        },
+        "audit": {
+          "segment": 0,
+          "frames": 19958,
+          "replicas": 6,
+          "logical_writes": 16384
+        }
+      },
+      {
+        "fixture": "fd1adeebf03e886277f2e3a70e4b93ad06bdd611b5bd16802461123ba756029e",
+        "write_ms": 12257,
+        "read_ms": 1365,
+        "stages": {
+          "write_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 5,
+            "p99_us": 10,
+            "p999_us": 26,
+            "max_us": 156
+          },
+          "write_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 5834897,
+            "p95_us": 10099090,
+            "p99_us": 10654093,
+            "p999_us": 10807924,
+            "max_us": 10860872
+          },
+          "write_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 1,
+            "p999_us": 1,
+            "max_us": 14
+          },
+          "write_ledger_append": {
+            "samples": 16384,
+            "p50_us": 8,
+            "p95_us": 39,
+            "p99_us": 521,
+            "p999_us": 1180,
+            "max_us": 2076
+          },
+          "write_ledger_sync": {
+            "samples": 64,
+            "p50_us": 4874,
+            "p95_us": 7232,
+            "p99_us": 7430,
+            "p999_us": 7430,
+            "max_us": 7445
+          },
+          "write_worker_setup": {
+            "samples": 64,
+            "p50_us": 14051,
+            "p95_us": 16556,
+            "p99_us": 36096,
+            "p999_us": 36096,
+            "max_us": 36194
+          },
+          "read_prepare": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 2,
+            "p99_us": 3,
+            "p999_us": 14,
+            "max_us": 48
+          },
+          "read_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 98,
+            "p95_us": 164,
+            "p99_us": 262,
+            "p999_us": 980,
+            "max_us": 10592
+          },
+          "read_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 1,
+            "max_us": 20
+          },
+          "read_worker_setup": {
+            "samples": 64,
+            "p50_us": 1,
+            "p95_us": 1,
+            "p99_us": 2,
+            "p999_us": 2,
+            "max_us": 4
+          },
+          "write_rpc": {
+            "samples": 16384,
+            "p50_us": 44768,
+            "p95_us": 69320,
+            "p99_us": 85092,
+            "p999_us": 120928,
+            "max_us": 177686
+          },
+          "write_scheduled": {
+            "samples": 16384,
+            "p50_us": 5880976,
+            "p95_us": 10133110,
+            "p99_us": 10684843,
+            "p999_us": 10848224,
+            "max_us": 10887216
+          },
+          "read_rpc": {
+            "samples": 16384,
+            "p50_us": 103,
+            "p95_us": 206,
+            "p99_us": 307,
+            "p999_us": 640,
+            "max_us": 887
+          },
+          "read_scheduled": {
+            "samples": 16384,
+            "p50_us": 208,
+            "p95_us": 348,
+            "p99_us": 525,
+            "p999_us": 1146,
+            "max_us": 10761
+          }
+        },
+        "clocks_us": {
+          "spawn": 2493,
+          "election": 5170,
+          "writes": 355606,
+          "stop": 12620031,
+          "ledger_check": 12628644,
+          "respawn": 12629125,
+          "reelect": 12630966,
+          "readiness": 16722518,
+          "reads": 16722929,
+          "convergence": 18094476,
+          "done": 18095235
+        },
+        "audit": {
+          "segment": 0,
+          "frames": 20051,
+          "replicas": 6,
+          "logical_writes": 16384
+        }
+      },
+      {
+        "fixture": "3872674a9041e3255b4c731182c90c413cbd6afd79b15dde3dcd2e71bbab62c3",
+        "write_ms": 12926,
+        "read_ms": 1366,
+        "stages": {
+          "write_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 5,
+            "p99_us": 11,
+            "p999_us": 36,
+            "max_us": 147
+          },
+          "write_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 4937322,
+            "p95_us": 10871936,
+            "p99_us": 11304370,
+            "p999_us": 11480753,
+            "max_us": 11527772
+          },
+          "write_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 1,
+            "p999_us": 1,
+            "max_us": 27
+          },
+          "write_ledger_append": {
+            "samples": 16384,
+            "p50_us": 8,
+            "p95_us": 37,
+            "p99_us": 543,
+            "p999_us": 1043,
+            "max_us": 3333
+          },
+          "write_ledger_sync": {
+            "samples": 64,
+            "p50_us": 5764,
+            "p95_us": 7502,
+            "p99_us": 8500,
+            "p999_us": 8500,
+            "max_us": 8780
+          },
+          "write_worker_setup": {
+            "samples": 64,
+            "p50_us": 13350,
+            "p95_us": 15575,
+            "p99_us": 43173,
+            "p999_us": 43173,
+            "max_us": 43251
+          },
+          "read_prepare": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 2,
+            "p99_us": 3,
+            "p999_us": 11,
+            "max_us": 77
+          },
+          "read_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 94,
+            "p95_us": 153,
+            "p99_us": 221,
+            "p999_us": 572,
+            "max_us": 1476
+          },
+          "read_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 0,
+            "max_us": 16
+          },
+          "read_worker_setup": {
+            "samples": 64,
+            "p50_us": 0,
+            "p95_us": 1,
+            "p99_us": 2,
+            "p999_us": 2,
+            "max_us": 3
+          },
+          "write_rpc": {
+            "samples": 16384,
+            "p50_us": 46726,
+            "p95_us": 71290,
+            "p99_us": 89861,
+            "p999_us": 119635,
+            "max_us": 145925
+          },
+          "write_scheduled": {
+            "samples": 16384,
+            "p50_us": 4980211,
+            "p95_us": 10915592,
+            "p99_us": 11355312,
+            "p999_us": 11513432,
+            "max_us": 11557548
+          },
+          "read_rpc": {
+            "samples": 16384,
+            "p50_us": 101,
+            "p95_us": 184,
+            "p99_us": 246,
+            "p999_us": 376,
+            "max_us": 1017
+          },
+          "read_scheduled": {
+            "samples": 16384,
+            "p50_us": 200,
+            "p95_us": 317,
+            "p99_us": 435,
+            "p999_us": 737,
+            "max_us": 1630
+          }
+        },
+        "clocks_us": {
+          "spawn": 2528,
+          "election": 5110,
+          "writes": 294721,
+          "stop": 13227388,
+          "ledger_check": 13238259,
+          "respawn": 13238679,
+          "reelect": 13240792,
+          "readiness": 17403304,
+          "reads": 17403598,
+          "convergence": 18775592,
+          "done": 18776492
+        },
+        "audit": {
+          "segment": 0,
+          "frames": 20085,
+          "replicas": 6,
+          "logical_writes": 16384
+        }
+      },
+      {
+        "fixture": "4012177072ea4b900dfa83385314c32bb33b7e4ea2c2550d3cd0bbb8bdb39fc0",
+        "write_ms": 12897,
+        "read_ms": 1366,
+        "stages": {
+          "write_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 5,
+            "p99_us": 12,
+            "p999_us": 43,
+            "max_us": 269
+          },
+          "write_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 5917072,
+            "p95_us": 10826092,
+            "p99_us": 11226271,
+            "p999_us": 11424264,
+            "max_us": 11501306
+          },
+          "write_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 1,
+            "p999_us": 1,
+            "max_us": 14
+          },
+          "write_ledger_append": {
+            "samples": 16384,
+            "p50_us": 9,
+            "p95_us": 67,
+            "p99_us": 702,
+            "p999_us": 1293,
+            "max_us": 2079
+          },
+          "write_ledger_sync": {
+            "samples": 64,
+            "p50_us": 4864,
+            "p95_us": 6649,
+            "p99_us": 7175,
+            "p999_us": 7175,
+            "max_us": 7594
+          },
+          "write_worker_setup": {
+            "samples": 64,
+            "p50_us": 14098,
+            "p95_us": 15883,
+            "p99_us": 31257,
+            "p999_us": 31257,
+            "max_us": 31287
+          },
+          "read_prepare": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 1,
+            "p99_us": 2,
+            "p999_us": 12,
+            "max_us": 54
+          },
+          "read_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 92,
+            "p95_us": 147,
+            "p99_us": 215,
+            "p999_us": 1094,
+            "max_us": 9875
+          },
+          "read_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 0,
+            "max_us": 119
+          },
+          "read_worker_setup": {
+            "samples": 64,
+            "p50_us": 1,
+            "p95_us": 2,
+            "p99_us": 3,
+            "p999_us": 3,
+            "max_us": 5
+          },
+          "write_rpc": {
+            "samples": 16384,
+            "p50_us": 47357,
+            "p95_us": 72213,
+            "p99_us": 82335,
+            "p999_us": 102221,
+            "max_us": 128430
+          },
+          "write_scheduled": {
+            "samples": 16384,
+            "p50_us": 5976695,
+            "p95_us": 10861392,
+            "p99_us": 11278772,
+            "p999_us": 11455560,
+            "max_us": 11526747
+          },
+          "read_rpc": {
+            "samples": 16384,
+            "p50_us": 83,
+            "p95_us": 165,
+            "p99_us": 246,
+            "p999_us": 454,
+            "max_us": 823
+          },
+          "read_scheduled": {
+            "samples": 16384,
+            "p50_us": 181,
+            "p95_us": 295,
+            "p99_us": 429,
+            "p999_us": 1169,
+            "max_us": 9992
+          }
+        },
+        "clocks_us": {
+          "spawn": 2741,
+          "election": 5090,
+          "writes": 295844,
+          "stop": 13200123,
+          "ledger_check": 13214782,
+          "respawn": 13215210,
+          "reelect": 13217028,
+          "readiness": 17735522,
+          "reads": 17735889,
+          "convergence": 19108530,
+          "done": 19109173
+        },
+        "audit": {
+          "segment": 0,
+          "frames": 20024,
+          "replicas": 6,
+          "logical_writes": 16384
+        }
+      },
+      {
+        "fixture": "002b32f33d1123207caae702d616db5a07423a7d822b9fd6740d360682dacddf",
+        "write_ms": 12123,
+        "read_ms": 1365,
+        "stages": {
+          "write_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 4,
+            "p99_us": 10,
+            "p999_us": 23,
+            "max_us": 205
+          },
+          "write_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 4870177,
+            "p95_us": 10011039,
+            "p99_us": 10475311,
+            "p999_us": 10658975,
+            "max_us": 10730889
+          },
+          "write_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 1,
+            "max_us": 16
+          },
+          "write_ledger_append": {
+            "samples": 16384,
+            "p50_us": 8,
+            "p95_us": 43,
+            "p99_us": 581,
+            "p999_us": 1083,
+            "max_us": 2490
+          },
+          "write_ledger_sync": {
+            "samples": 64,
+            "p50_us": 5830,
+            "p95_us": 7972,
+            "p99_us": 8080,
+            "p999_us": 8080,
+            "max_us": 8113
+          },
+          "write_worker_setup": {
+            "samples": 64,
+            "p50_us": 10902,
+            "p95_us": 13179,
+            "p99_us": 29136,
+            "p999_us": 29136,
+            "max_us": 29335
+          },
+          "read_prepare": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 1,
+            "p99_us": 2,
+            "p999_us": 13,
+            "max_us": 87
+          },
+          "read_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 94,
+            "p95_us": 155,
+            "p99_us": 221,
+            "p999_us": 646,
+            "max_us": 1153
+          },
+          "read_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 0,
+            "max_us": 13
+          },
+          "read_worker_setup": {
+            "samples": 64,
+            "p50_us": 1,
+            "p95_us": 2,
+            "p99_us": 3,
+            "p999_us": 3,
+            "max_us": 6
+          },
+          "write_rpc": {
+            "samples": 16384,
+            "p50_us": 44182,
+            "p95_us": 66599,
+            "p99_us": 86389,
+            "p999_us": 109808,
+            "max_us": 157036
+          },
+          "write_scheduled": {
+            "samples": 16384,
+            "p50_us": 4904357,
+            "p95_us": 10048040,
+            "p99_us": 10518979,
+            "p999_us": 10696180,
+            "max_us": 10754238
+          },
+          "read_rpc": {
+            "samples": 16384,
+            "p50_us": 92,
+            "p95_us": 184,
+            "p99_us": 286,
+            "p999_us": 906,
+            "max_us": 1498
+          },
+          "read_scheduled": {
+            "samples": 16384,
+            "p50_us": 192,
+            "p95_us": 318,
+            "p99_us": 499,
+            "p999_us": 1130,
+            "max_us": 1818
+          }
+        },
+        "clocks_us": {
+          "spawn": 2641,
+          "election": 4642,
+          "writes": 352302,
+          "stop": 12481203,
+          "ledger_check": 12493361,
+          "respawn": 12494188,
+          "reelect": 12496385,
+          "readiness": 16621277,
+          "reads": 16621739,
+          "convergence": 17993138,
+          "done": 17994698
+        },
+        "audit": {
+          "segment": 0,
+          "frames": 20111,
+          "replicas": 6,
+          "logical_writes": 16384
+        }
+      },
+      {
+        "fixture": "2c87c4468b2fc37eaf8903e7218811be13d67a8327b8525cea1b21a1f9c64a57",
+        "write_ms": 12614,
+        "read_ms": 1365,
+        "stages": {
+          "write_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 4,
+            "p99_us": 11,
+            "p999_us": 36,
+            "max_us": 78
+          },
+          "write_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 5667731,
+            "p95_us": 10630294,
+            "p99_us": 11042249,
+            "p999_us": 11156334,
+            "max_us": 11225944
+          },
+          "write_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 1,
+            "p999_us": 1,
+            "max_us": 47
+          },
+          "write_ledger_append": {
+            "samples": 16384,
+            "p50_us": 9,
+            "p95_us": 34,
+            "p99_us": 509,
+            "p999_us": 1214,
+            "max_us": 2832
+          },
+          "write_ledger_sync": {
+            "samples": 64,
+            "p50_us": 5131,
+            "p95_us": 8240,
+            "p99_us": 8555,
+            "p999_us": 8555,
+            "max_us": 8595
+          },
+          "write_worker_setup": {
+            "samples": 64,
+            "p50_us": 29734,
+            "p95_us": 32411,
+            "p99_us": 33135,
+            "p999_us": 33135,
+            "max_us": 33506
+          },
+          "read_prepare": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 1,
+            "p99_us": 2,
+            "p999_us": 11,
+            "max_us": 47
+          },
+          "read_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 95,
+            "p95_us": 159,
+            "p99_us": 236,
+            "p999_us": 3867,
+            "max_us": 9757
+          },
+          "read_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 0,
+            "max_us": 1
+          },
+          "read_worker_setup": {
+            "samples": 64,
+            "p50_us": 1,
+            "p95_us": 1,
+            "p99_us": 1,
+            "p999_us": 1,
+            "max_us": 2
+          },
+          "write_rpc": {
+            "samples": 16384,
+            "p50_us": 46692,
+            "p95_us": 68128,
+            "p99_us": 85457,
+            "p999_us": 119940,
+            "max_us": 125214
+          },
+          "write_scheduled": {
+            "samples": 16384,
+            "p50_us": 5710463,
+            "p95_us": 10682557,
+            "p99_us": 11089577,
+            "p999_us": 11197760,
+            "max_us": 11244878
+          },
+          "read_rpc": {
+            "samples": 16384,
+            "p50_us": 96,
+            "p95_us": 170,
+            "p99_us": 249,
+            "p999_us": 497,
+            "max_us": 1110
+          },
+          "read_scheduled": {
+            "samples": 16384,
+            "p50_us": 198,
+            "p95_us": 309,
+            "p99_us": 436,
+            "p999_us": 3914,
+            "max_us": 10026
+          }
+        },
+        "clocks_us": {
+          "spawn": 3158,
+          "election": 6054,
+          "writes": 353451,
+          "stop": 12975016,
+          "ledger_check": 12983952,
+          "respawn": 12984398,
+          "reelect": 12986430,
+          "readiness": 16698558,
+          "reads": 16698846,
+          "convergence": 18069775,
+          "done": 18070482
+        },
+        "audit": {
+          "segment": 0,
+          "frames": 20092,
+          "replicas": 6,
+          "logical_writes": 16384
+        }
+      },
+      {
+        "fixture": "d35b0d207b50c8089e6fc1ae534108cd93ef8fffed5ebb6e9027645650195c42",
+        "write_ms": 13802,
+        "read_ms": 1368,
+        "stages": {
+          "write_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 5,
+            "p99_us": 13,
+            "p999_us": 36,
+            "max_us": 852
+          },
+          "write_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 6746854,
+            "p95_us": 11670714,
+            "p99_us": 12191887,
+            "p999_us": 12346649,
+            "max_us": 12417392
+          },
+          "write_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 1,
+            "p999_us": 1,
+            "max_us": 16
+          },
+          "write_ledger_append": {
+            "samples": 16384,
+            "p50_us": 10,
+            "p95_us": 53,
+            "p99_us": 569,
+            "p999_us": 1947,
+            "max_us": 6416
+          },
+          "write_ledger_sync": {
+            "samples": 64,
+            "p50_us": 5089,
+            "p95_us": 10377,
+            "p99_us": 10817,
+            "p999_us": 10817,
+            "max_us": 11180
+          },
+          "write_worker_setup": {
+            "samples": 64,
+            "p50_us": 17132,
+            "p95_us": 20429,
+            "p99_us": 20685,
+            "p999_us": 20685,
+            "max_us": 20793
+          },
+          "read_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 3,
+            "p99_us": 5,
+            "p999_us": 52,
+            "max_us": 957
+          },
+          "read_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 110,
+            "p95_us": 776,
+            "p99_us": 3626,
+            "p999_us": 9376,
+            "max_us": 13712
+          },
+          "read_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 1,
+            "p999_us": 2,
+            "max_us": 380
+          },
+          "read_worker_setup": {
+            "samples": 64,
+            "p50_us": 1,
+            "p95_us": 3,
+            "p99_us": 3,
+            "p999_us": 3,
+            "max_us": 5
+          },
+          "write_rpc": {
+            "samples": 16384,
+            "p50_us": 49854,
+            "p95_us": 77087,
+            "p99_us": 101365,
+            "p999_us": 133036,
+            "max_us": 159137
+          },
+          "write_scheduled": {
+            "samples": 16384,
+            "p50_us": 6797914,
+            "p95_us": 11719153,
+            "p99_us": 12218219,
+            "p999_us": 12381699,
+            "max_us": 12433095
+          },
+          "read_rpc": {
+            "samples": 16384,
+            "p50_us": 169,
+            "p95_us": 656,
+            "p99_us": 2167,
+            "p999_us": 7719,
+            "max_us": 15225
+          },
+          "read_scheduled": {
+            "samples": 16384,
+            "p50_us": 290,
+            "p95_us": 1626,
+            "p99_us": 5515,
+            "p999_us": 11392,
+            "max_us": 19044
+          }
+        },
+        "clocks_us": {
+          "spawn": 2704,
+          "election": 4524,
+          "writes": 351191,
+          "stop": 14159655,
+          "ledger_check": 14170667,
+          "respawn": 14171034,
+          "reelect": 14172327,
+          "readiness": 21091891,
+          "reads": 21092641,
+          "convergence": 22468347,
+          "done": 22469941
+        },
+        "audit": {
+          "segment": 0,
+          "frames": 20078,
+          "replicas": 6,
+          "logical_writes": 16384
+        }
+      },
+      {
+        "fixture": "ac00c68cbc6e7498c546cfc6eb9a89a90cffe1a96cb03ddc7adc05a062aea013",
+        "write_ms": 11989,
+        "read_ms": 1365,
+        "stages": {
+          "write_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 4,
+            "p99_us": 10,
+            "p999_us": 32,
+            "max_us": 116
+          },
+          "write_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 5321007,
+            "p95_us": 10031690,
+            "p99_us": 10340696,
+            "p999_us": 10534868,
+            "max_us": 10594078
+          },
+          "write_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 1,
+            "max_us": 42
+          },
+          "write_ledger_append": {
+            "samples": 16384,
+            "p50_us": 8,
+            "p95_us": 32,
+            "p99_us": 509,
+            "p999_us": 1164,
+            "max_us": 2650
+          },
+          "write_ledger_sync": {
+            "samples": 64,
+            "p50_us": 4803,
+            "p95_us": 7389,
+            "p99_us": 7945,
+            "p999_us": 7945,
+            "max_us": 17331
+          },
+          "write_worker_setup": {
+            "samples": 64,
+            "p50_us": 11245,
+            "p95_us": 13932,
+            "p99_us": 36752,
+            "p999_us": 36752,
+            "max_us": 37183
+          },
+          "read_prepare": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 1,
+            "p99_us": 3,
+            "p999_us": 13,
+            "max_us": 63
+          },
+          "read_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 97,
+            "p95_us": 160,
+            "p99_us": 214,
+            "p999_us": 860,
+            "max_us": 10150
+          },
+          "read_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 0,
+            "max_us": 63
+          },
+          "read_worker_setup": {
+            "samples": 64,
+            "p50_us": 1,
+            "p95_us": 1,
+            "p99_us": 1,
+            "p999_us": 1,
+            "max_us": 2
+          },
+          "write_rpc": {
+            "samples": 16384,
+            "p50_us": 44779,
+            "p95_us": 65878,
+            "p99_us": 88311,
+            "p999_us": 117357,
+            "max_us": 158080
+          },
+          "write_scheduled": {
+            "samples": 16384,
+            "p50_us": 5366405,
+            "p95_us": 10060860,
+            "p99_us": 10386435,
+            "p999_us": 10564794,
+            "max_us": 10621345
+          },
+          "read_rpc": {
+            "samples": 16384,
+            "p50_us": 104,
+            "p95_us": 176,
+            "p99_us": 253,
+            "p999_us": 470,
+            "max_us": 1991
+          },
+          "read_scheduled": {
+            "samples": 16384,
+            "p50_us": 207,
+            "p95_us": 315,
+            "p99_us": 436,
+            "p999_us": 1001,
+            "max_us": 10247
+          }
+        },
+        "clocks_us": {
+          "spawn": 2759,
+          "election": 4873,
+          "writes": 351638,
+          "stop": 12348173,
+          "ledger_check": 12357174,
+          "respawn": 12357631,
+          "reelect": 12359259,
+          "readiness": 17680411,
+          "reads": 17680830,
+          "convergence": 19051756,
+          "done": 19052614
+        },
+        "audit": {
+          "segment": 0,
+          "frames": 20108,
+          "replicas": 6,
+          "logical_writes": 16384
+        }
+      },
+      {
+        "fixture": "15b00aee9b2ce0881f50153da0a659683b4f4c2510bc5ef71fdcd208da3227c5",
+        "write_ms": 11953,
+        "read_ms": 1365,
+        "stages": {
+          "write_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 4,
+            "p99_us": 9,
+            "p999_us": 26,
+            "max_us": 75
+          },
+          "write_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 5247950,
+            "p95_us": 9974617,
+            "p99_us": 10351974,
+            "p999_us": 10503807,
+            "max_us": 10567581
+          },
+          "write_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 1,
+            "max_us": 20
+          },
+          "write_ledger_append": {
+            "samples": 16384,
+            "p50_us": 8,
+            "p95_us": 32,
+            "p99_us": 419,
+            "p999_us": 942,
+            "max_us": 1403
+          },
+          "write_ledger_sync": {
+            "samples": 64,
+            "p50_us": 4746,
+            "p95_us": 7987,
+            "p99_us": 8012,
+            "p999_us": 8012,
+            "max_us": 8117
+          },
+          "write_worker_setup": {
+            "samples": 64,
+            "p50_us": 11723,
+            "p95_us": 13932,
+            "p99_us": 14407,
+            "p999_us": 14407,
+            "max_us": 14786
+          },
+          "read_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 1,
+            "p99_us": 3,
+            "p999_us": 13,
+            "max_us": 75
+          },
+          "read_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 110,
+            "p95_us": 211,
+            "p99_us": 379,
+            "p999_us": 2067,
+            "max_us": 9381
+          },
+          "read_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 0,
+            "max_us": 13
+          },
+          "read_worker_setup": {
+            "samples": 64,
+            "p50_us": 0,
+            "p95_us": 1,
+            "p99_us": 1,
+            "p999_us": 1,
+            "max_us": 2
+          },
+          "write_rpc": {
+            "samples": 16384,
+            "p50_us": 44929,
+            "p95_us": 60964,
+            "p99_us": 83139,
+            "p999_us": 113301,
+            "max_us": 169527
+          },
+          "write_scheduled": {
+            "samples": 16384,
+            "p50_us": 5287982,
+            "p95_us": 10017000,
+            "p99_us": 10387094,
+            "p999_us": 10540644,
+            "max_us": 10583915
+          },
+          "read_rpc": {
+            "samples": 16384,
+            "p50_us": 107,
+            "p95_us": 191,
+            "p99_us": 327,
+            "p999_us": 1263,
+            "max_us": 2710
+          },
+          "read_scheduled": {
+            "samples": 16384,
+            "p50_us": 224,
+            "p95_us": 368,
+            "p99_us": 708,
+            "p999_us": 2650,
+            "max_us": 9554
+          }
+        },
+        "clocks_us": {
+          "spawn": 3237,
+          "election": 5684,
+          "writes": 351618,
+          "stop": 12312101,
+          "ledger_check": 12321701,
+          "respawn": 12322102,
+          "reelect": 12323555,
+          "readiness": 17261681,
+          "reads": 17262123,
+          "convergence": 18633231,
+          "done": 18634066
+        },
+        "audit": {
+          "segment": 0,
+          "frames": 20145,
+          "replicas": 6,
+          "logical_writes": 16384
+        }
+      },
+      {
+        "fixture": "7a29544169fafcd9d5ae528388d688ae4d4ad5ccefdf0fcbd0dd025f55b48d30",
+        "write_ms": 11692,
+        "read_ms": 1365,
+        "stages": {
+          "write_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 4,
+            "p99_us": 9,
+            "p999_us": 28,
+            "max_us": 94
+          },
+          "write_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 5054674,
+            "p95_us": 9666443,
+            "p99_us": 10088507,
+            "p999_us": 10219599,
+            "max_us": 10299742
+          },
+          "write_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 1,
+            "max_us": 128
+          },
+          "write_ledger_append": {
+            "samples": 16384,
+            "p50_us": 7,
+            "p95_us": 28,
+            "p99_us": 469,
+            "p999_us": 1077,
+            "max_us": 1534
+          },
+          "write_ledger_sync": {
+            "samples": 64,
+            "p50_us": 5731,
+            "p95_us": 7028,
+            "p99_us": 7790,
+            "p999_us": 7790,
+            "max_us": 7819
+          },
+          "write_worker_setup": {
+            "samples": 64,
+            "p50_us": 11331,
+            "p95_us": 13658,
+            "p99_us": 36279,
+            "p999_us": 36279,
+            "max_us": 36509
+          },
+          "read_prepare": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 1,
+            "p99_us": 3,
+            "p999_us": 13,
+            "max_us": 69
+          },
+          "read_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 91,
+            "p95_us": 149,
+            "p99_us": 203,
+            "p999_us": 495,
+            "max_us": 815
+          },
+          "read_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 0,
+            "max_us": 48
+          },
+          "read_worker_setup": {
+            "samples": 64,
+            "p50_us": 1,
+            "p95_us": 2,
+            "p99_us": 3,
+            "p999_us": 3,
+            "max_us": 4
+          },
+          "write_rpc": {
+            "samples": 16384,
+            "p50_us": 44074,
+            "p95_us": 57953,
+            "p99_us": 75284,
+            "p999_us": 95713,
+            "max_us": 121582
+          },
+          "write_scheduled": {
+            "samples": 16384,
+            "p50_us": 5095774,
+            "p95_us": 9709202,
+            "p99_us": 10136053,
+            "p999_us": 10262454,
+            "max_us": 10322861
+          },
+          "read_rpc": {
+            "samples": 16384,
+            "p50_us": 91,
+            "p95_us": 175,
+            "p99_us": 262,
+            "p999_us": 551,
+            "max_us": 1271
+          },
+          "read_scheduled": {
+            "samples": 16384,
+            "p50_us": 189,
+            "p95_us": 306,
+            "p99_us": 441,
+            "p999_us": 747,
+            "max_us": 1318
+          }
+        },
+        "clocks_us": {
+          "spawn": 2595,
+          "election": 4364,
+          "writes": 351561,
+          "stop": 12050936,
+          "ledger_check": 12058328,
+          "respawn": 12058758,
+          "reelect": 12061580,
+          "readiness": 16933151,
+          "reads": 16933839,
+          "convergence": 18305427,
+          "done": 18306411
+        },
+        "audit": {
+          "segment": 0,
+          "frames": 20148,
+          "replicas": 6,
+          "logical_writes": 16384
+        }
+      },
+      {
+        "fixture": "b6782343d44e33f03511483283e7b2e1c8b919b36b6902b68df9b952280413fc",
+        "write_ms": 11589,
+        "read_ms": 1365,
+        "stages": {
+          "write_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 4,
+            "p99_us": 14,
+            "p999_us": 83,
+            "max_us": 457
+          },
+          "write_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 5183107,
+            "p95_us": 9459938,
+            "p99_us": 9938594,
+            "p999_us": 10111026,
+            "max_us": 10199430
+          },
+          "write_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 1,
+            "max_us": 52
+          },
+          "write_ledger_append": {
+            "samples": 16384,
+            "p50_us": 7,
+            "p95_us": 38,
+            "p99_us": 551,
+            "p999_us": 1025,
+            "max_us": 1289
+          },
+          "write_ledger_sync": {
+            "samples": 64,
+            "p50_us": 6038,
+            "p95_us": 8327,
+            "p99_us": 9028,
+            "p999_us": 9028,
+            "max_us": 9423
+          },
+          "write_worker_setup": {
+            "samples": 64,
+            "p50_us": 11825,
+            "p95_us": 15876,
+            "p99_us": 16113,
+            "p999_us": 16113,
+            "max_us": 16167
+          },
+          "read_prepare": {
+            "samples": 16384,
+            "p50_us": 1,
+            "p95_us": 2,
+            "p99_us": 3,
+            "p999_us": 16,
+            "max_us": 91
+          },
+          "read_dispatch_lag": {
+            "samples": 16384,
+            "p50_us": 100,
+            "p95_us": 163,
+            "p99_us": 242,
+            "p999_us": 669,
+            "max_us": 1254
+          },
+          "read_validate": {
+            "samples": 16384,
+            "p50_us": 0,
+            "p95_us": 0,
+            "p99_us": 0,
+            "p999_us": 1,
+            "max_us": 21
+          },
+          "read_worker_setup": {
+            "samples": 64,
+            "p50_us": 1,
+            "p95_us": 3,
+            "p99_us": 4,
+            "p999_us": 4,
+            "max_us": 7
+          },
+          "write_rpc": {
+            "samples": 16384,
+            "p50_us": 43630,
+            "p95_us": 59781,
+            "p99_us": 79095,
+            "p999_us": 101005,
+            "max_us": 131887
+          },
+          "write_scheduled": {
+            "samples": 16384,
+            "p50_us": 5224143,
+            "p95_us": 9517323,
+            "p99_us": 9975662,
+            "p999_us": 10146350,
+            "max_us": 10220433
+          },
+          "read_rpc": {
+            "samples": 16384,
+            "p50_us": 116,
+            "p95_us": 221,
+            "p99_us": 377,
+            "p999_us": 890,
+            "max_us": 1831
+          },
+          "read_scheduled": {
+            "samples": 16384,
+            "p50_us": 222,
+            "p95_us": 368,
+            "p99_us": 590,
+            "p999_us": 1201,
+            "max_us": 1941
+          }
+        },
+        "clocks_us": {
+          "spawn": 2641,
+          "election": 5053,
+          "writes": 351767,
+          "stop": 11947836,
+          "ledger_check": 11955679,
+          "respawn": 11956203,
+          "reelect": 11958253,
+          "readiness": 16075534,
+          "reads": 16075855,
+          "convergence": 17447808,
+          "done": 17448604
+        },
+        "audit": {
+          "segment": 0,
+          "frames": 20135,
+          "replicas": 6,
+          "logical_writes": 16384
+        }
       }
     ],
     "phases": {
@@ -13593,28 +18423,28 @@
           0,
           0,
           0,
-          6193,
-          19471,
-          3040,
-          902,
-          491,
-          301,
-          184,
-          38,
-          25,
-          7,
-          61,
-          583,
-          925,
-          406,
-          85,
-          29,
-          14,
-          4,
-          4,
+          67228,
+          385185,
+          71553,
+          14823,
+          9170,
+          5722,
+          3785,
+          870,
+          512,
+          428,
+          945,
+          9260,
+          19447,
+          11883,
+          3881,
+          591,
+          283,
+          203,
+          270,
+          148,
+          16,
           5,
-          0,
-          0,
           0,
           0,
           0,
@@ -13659,28 +18489,28 @@
           0,
           0,
           0,
-          1,
-          35,
-          1169,
-          3765,
-          17885,
-          4091,
-          680,
-          75,
-          64,
-          76,
-          455,
-          2817,
-          1178,
-          325,
-          92,
-          24,
-          6,
+          182,
+          667,
+          89269,
+          66727,
+          249857,
+          79440,
+          18963,
+          1452,
+          713,
+          1225,
+          5588,
+          52646,
+          27583,
+          7703,
+          2337,
+          541,
+          233,
+          128,
+          551,
+          345,
+          55,
           3,
-          18,
-          8,
-          1,
-          0,
           0,
           0,
           0,
@@ -13733,20 +18563,20 @@
           0,
           0,
           0,
+          3,
+          27991,
+          300027,
+          233093,
+          32125,
+          5595,
+          3409,
+          1926,
+          1005,
+          606,
+          345,
+          58,
+          24,
           1,
-          3175,
-          19561,
-          8564,
-          990,
-          157,
-          152,
-          101,
-          41,
-          13,
-          11,
-          1,
-          1,
-          0,
           0,
           0,
           0,
@@ -13808,12 +18638,12 @@
           0,
           0,
           0,
-          617,
-          9494,
-          20821,
-          1799,
-          36,
-          1,
+          8623,
+          155518,
+          352663,
+          81673,
+          7467,
+          264,
           0,
           0,
           0,
@@ -13860,28 +18690,28 @@
           0,
           0,
           0,
-          0,
-          2,
-          84,
-          73,
-          24,
           1,
-          5,
-          4,
-          11,
-          7,
-          9,
-          12,
-          50,
-          232,
-          64,
-          69,
-          3460,
-          21641,
-          6896,
-          122,
-          2,
-          0,
+          102,
+          1345,
+          1000,
+          466,
+          126,
+          67,
+          94,
+          119,
+          100,
+          103,
+          228,
+          496,
+          2269,
+          894,
+          1346,
+          33109,
+          346274,
+          199642,
+          17636,
+          790,
+          1,
           0,
           0,
           0,
@@ -13927,20 +18757,20 @@
           0,
           0,
           0,
-          40,
-          5913,
-          14941,
-          8812,
-          2430,
-          505,
-          84,
-          33,
-          10,
+          665,
+          77717,
+          260809,
+          180187,
+          66382,
+          16043,
+          3190,
+          923,
+          232,
+          44,
+          11,
+          3,
           0,
-          0,
-          0,
-          0,
-          0,
+          2,
           0,
           0,
           0,
@@ -14004,14 +18834,14 @@
           0,
           0,
           0,
-          4,
-          1399,
-          1797,
-          2210,
-          347,
-          31,
-          2,
-          0,
+          37,
+          21699,
+          32834,
+          41149,
+          11948,
+          1423,
+          100,
+          5,
           0,
           0,
           0,
@@ -14061,23 +18891,23 @@
           0,
           0,
           0,
-          0,
-          6,
-          5,
+          4,
+          109,
+          214,
+          78,
+          20,
           2,
+          1,
+          1,
           0,
-          0,
-          0,
-          0,
-          0,
-          0,
-          627,
-          579,
-          708,
-          64,
-          8,
-          0,
-          0,
+          10,
+          9559,
+          11473,
+          13359,
+          3036,
+          393,
+          21,
+          1,
           0,
           0,
           0,
@@ -14137,13 +18967,13 @@
           0,
           0,
           0,
-          0,
-          723,
-          1182,
-          78,
-          2,
           1,
-          0,
+          10738,
+          22691,
+          4056,
+          339,
+          24,
+          3,
           0,
           0,
           0,
@@ -14199,17 +19029,17 @@
           0,
           0,
           0,
-          4,
-          13,
+          47,
+          163,
+          52,
           3,
-          0,
-          0,
-          45,
-          1241,
-          2607,
-          138,
-          4,
-          0,
+          1,
+          331,
+          16138,
+          47777,
+          9140,
+          623,
+          37,
           0,
           0,
           0,
@@ -14260,22 +19090,22 @@
           0,
           0,
           0,
-          3,
-          25,
-          609,
-          407,
-          162,
-          38,
-          34,
-          64,
-          34,
-          40,
-          330,
-          1451,
-          823,
-          34,
-          1,
-          0,
+          52,
+          473,
+          7468,
+          8479,
+          3858,
+          1082,
+          669,
+          951,
+          704,
+          941,
+          6203,
+          23685,
+          17067,
+          2475,
+          199,
+          6,
           0,
           0,
           0,
@@ -14328,20 +19158,20 @@
           0,
           0,
           0,
-          0,
-          17,
+          20,
+          156,
+          76,
+          14,
           3,
           0,
           0,
-          0,
-          0,
-          0,
-          65,
-          1417,
-          2435,
-          114,
-          4,
-          0,
+          1,
+          518,
+          19142,
+          45540,
+          8239,
+          573,
+          34,
           0,
           0,
           0,
@@ -14400,14 +19230,14 @@
           0,
           0,
           0,
+          1313,
+          10144,
+          50643,
+          124997,
+          16618,
+          1490,
           110,
-          575,
-          3097,
-          6948,
-          133,
-          15,
-          2,
-          0,
+          16,
           0,
           0,
           0,
@@ -14457,19 +19287,19 @@
           0,
           0,
           0,
-          1,
-          3748,
-          22165,
-          4813,
-          1627,
-          395,
           18,
+          34770,
+          382636,
+          128326,
+          45025,
+          13759,
+          1329,
+          235,
+          61,
+          37,
+          11,
+          0,
           1,
-          0,
-          0,
-          0,
-          0,
-          0,
           0,
           0,
           0,
@@ -14536,12 +19366,12 @@
           0,
           0,
           0,
-          0,
-          3894,
-          28290,
-          572,
-          12,
-          0,
+          47,
+          35008,
+          498087,
+          67994,
+          5064,
+          8,
           0,
           0,
           0,
@@ -14587,21 +19417,21 @@
           0,
           0,
           0,
-          0,
-          1606,
-          19264,
-          8264,
-          2576,
-          777,
-          248,
-          27,
-          6,
-          0,
-          0,
-          0,
-          0,
-          0,
-          0,
+          9,
+          13523,
+          294686,
+          217041,
+          50401,
+          20428,
+          8445,
+          1296,
+          240,
+          84,
+          30,
+          16,
+          7,
+          1,
+          1,
           0,
           0,
           0,
@@ -14673,10 +19503,10 @@
           0,
           0,
           0,
-          6,
-          6,
-          0,
-          0,
+          154,
+          62,
+          2,
+          4,
           0,
           0,
           0,
@@ -14729,13 +19559,13 @@
           0,
           0,
           0,
-          19,
-          48,
-          29,
+          211,
+          834,
+          289,
+          31,
           2,
-          0,
-          4,
-          2,
+          93,
+          24,
           0,
           0,
           0,
@@ -14789,14 +19619,14 @@
           0,
           0,
           0,
-          0,
-          24,
-          45,
-          16,
-          8,
-          10,
           1,
-          0,
+          252,
+          658,
+          222,
+          166,
+          149,
+          32,
+          4,
           0,
           0,
           0,
@@ -14858,16 +19688,16 @@
           0,
           0,
           0,
-          0,
-          77,
-          17,
-          4,
-          0,
-          0,
-          0,
-          0,
+          18,
+          880,
+          376,
+          88,
           6,
+          1,
           0,
+          0,
+          102,
+          14,
           0,
           0,
           0,
@@ -14918,23 +19748,23 @@
           0,
           0,
           0,
-          0,
-          37,
-          11665,
-          18124,
-          2399,
-          354,
-          136,
-          35,
-          18,
+          9,
+          1283,
+          194676,
+          325110,
+          72862,
+          8351,
+          2545,
+          803,
+          408,
+          143,
+          42,
+          17,
+          7,
+          3,
           4,
-          0,
-          0,
-          0,
-          0,
-          0,
-          0,
-          0,
+          17,
+          2,
           0,
           0,
           0,
@@ -14988,19 +19818,19 @@
           0,
           0,
           0,
-          1,
-          9175,
-          19199,
-          3695,
-          567,
-          100,
-          16,
-          18,
-          1,
-          0,
-          0,
-          0,
-          0,
+          69,
+          132137,
+          341225,
+          113058,
+          15750,
+          2725,
+          682,
+          296,
+          185,
+          89,
+          43,
+          19,
+          4,
           0,
           0,
           0,
@@ -15064,11 +19894,11 @@
           0,
           0,
           0,
-          22,
-          8,
-          3,
-          0,
-          0,
+          334,
+          184,
+          90,
+          14,
+          2,
           0,
           0,
           0,
@@ -15119,18 +19949,18 @@
           0,
           0,
           0,
-          0,
-          9885,
-          19066,
-          3107,
-          617,
-          79,
-          15,
-          0,
+          100,
+          141594,
+          335942,
+          105612,
+          20253,
+          2194,
+          433,
+          102,
+          32,
+          12,
+          6,
           2,
-          1,
-          0,
-          0,
           0,
           0,
           0,
@@ -15186,19 +20016,19 @@
           0,
           0,
           0,
-          0,
-          3981,
-          22099,
-          5808,
-          716,
-          132,
-          17,
-          18,
-          1,
-          0,
-          0,
-          0,
-          0,
+          12,
+          56778,
+          365890,
+          157001,
+          21583,
+          3518,
+          802,
+          330,
+          189,
+          91,
+          47,
+          34,
+          7,
           0,
           0,
           0,
@@ -15248,19 +20078,19 @@
           0,
           0,
           0,
-          0,
-          141,
-          23488,
-          8356,
-          420,
-          212,
-          107,
-          28,
-          13,
-          3,
+          4,
+          2184,
+          380294,
+          204957,
+          11983,
+          3880,
+          2173,
+          583,
+          151,
+          54,
+          15,
           3,
           1,
-          0,
           0,
           0,
           0,
