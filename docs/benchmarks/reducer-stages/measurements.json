@@ -1,0 +1,1471 @@
+{
+  "local": [
+    {
+      "round": 0,
+      "engine": "baseline",
+      "phase": "write",
+      "ops": 1310720,
+      "ns": 23773492,
+      "p50": 2765,
+      "p95": 12957,
+      "p99": 20326,
+      "max": 244186
+    },
+    {
+      "round": 0,
+      "engine": "baseline",
+      "phase": "read",
+      "ops": 1310720,
+      "ns": 15605741,
+      "p50": 2107,
+      "p95": 8223,
+      "p99": 12722,
+      "max": 193297
+    },
+    {
+      "round": 0,
+      "engine": "rust",
+      "phase": "write",
+      "ops": 1310720,
+      "ns": 15162957,
+      "p50": 2031,
+      "p95": 6605,
+      "p99": 9490,
+      "max": 258093
+    },
+    {
+      "round": 0,
+      "engine": "rust",
+      "phase": "read",
+      "ops": 1310720,
+      "ns": 11264516,
+      "p50": 1756,
+      "p95": 4301,
+      "p99": 7293,
+      "max": 62271
+    },
+    {
+      "round": 1,
+      "engine": "rust",
+      "phase": "write",
+      "ops": 1310720,
+      "ns": 8278943,
+      "p50": 1468,
+      "p95": 2459,
+      "p99": 3299,
+      "max": 24561
+    },
+    {
+      "round": 1,
+      "engine": "rust",
+      "phase": "read",
+      "ops": 1310720,
+      "ns": 13224325,
+      "p50": 1830,
+      "p95": 5620,
+      "p99": 8866,
+      "max": 214414
+    },
+    {
+      "round": 1,
+      "engine": "baseline",
+      "phase": "write",
+      "ops": 1310720,
+      "ns": 19101788,
+      "p50": 2570,
+      "p95": 10283,
+      "p99": 14329,
+      "max": 49640
+    },
+    {
+      "round": 1,
+      "engine": "baseline",
+      "phase": "read",
+      "ops": 1310720,
+      "ns": 14695498,
+      "p50": 2104,
+      "p95": 6164,
+      "p99": 10635,
+      "max": 306446
+    },
+    {
+      "round": 2,
+      "engine": "baseline",
+      "phase": "write",
+      "ops": 1310720,
+      "ns": 19578252,
+      "p50": 2825,
+      "p95": 7842,
+      "p99": 11949,
+      "max": 286453
+    },
+    {
+      "round": 2,
+      "engine": "baseline",
+      "phase": "read",
+      "ops": 1310720,
+      "ns": 16005986,
+      "p50": 2258,
+      "p95": 7135,
+      "p99": 12391,
+      "max": 270771
+    },
+    {
+      "round": 2,
+      "engine": "rust",
+      "phase": "write",
+      "ops": 1310720,
+      "ns": 13619594,
+      "p50": 1915,
+      "p95": 5867,
+      "p99": 9375,
+      "max": 408914
+    },
+    {
+      "round": 2,
+      "engine": "rust",
+      "phase": "read",
+      "ops": 1310720,
+      "ns": 15402787,
+      "p50": 2109,
+      "p95": 6281,
+      "p99": 9325,
+      "max": 387294
+    },
+    {
+      "round": 3,
+      "engine": "rust",
+      "phase": "write",
+      "ops": 1310720,
+      "ns": 13133080,
+      "p50": 1777,
+      "p95": 6112,
+      "p99": 8698,
+      "max": 378811
+    },
+    {
+      "round": 3,
+      "engine": "rust",
+      "phase": "read",
+      "ops": 1310720,
+      "ns": 13098214,
+      "p50": 1722,
+      "p95": 5688,
+      "p99": 11009,
+      "max": 432150
+    },
+    {
+      "round": 3,
+      "engine": "baseline",
+      "phase": "write",
+      "ops": 1310720,
+      "ns": 20471859,
+      "p50": 2711,
+      "p95": 10077,
+      "p99": 14831,
+      "max": 121376
+    },
+    {
+      "round": 3,
+      "engine": "baseline",
+      "phase": "read",
+      "ops": 1310720,
+      "ns": 15208893,
+      "p50": 2056,
+      "p95": 7011,
+      "p99": 14861,
+      "max": 161908
+    },
+    {
+      "round": 4,
+      "engine": "baseline",
+      "phase": "write",
+      "ops": 1310720,
+      "ns": 19189872,
+      "p50": 2767,
+      "p95": 8158,
+      "p99": 12507,
+      "max": 148366
+    },
+    {
+      "round": 4,
+      "engine": "baseline",
+      "phase": "read",
+      "ops": 1310720,
+      "ns": 16015796,
+      "p50": 2216,
+      "p95": 7808,
+      "p99": 12745,
+      "max": 35733
+    },
+    {
+      "round": 4,
+      "engine": "rust",
+      "phase": "write",
+      "ops": 1310720,
+      "ns": 10006419,
+      "p50": 1566,
+      "p95": 4305,
+      "p99": 5771,
+      "max": 66871
+    },
+    {
+      "round": 4,
+      "engine": "rust",
+      "phase": "read",
+      "ops": 1310720,
+      "ns": 13759046,
+      "p50": 1845,
+      "p95": 6265,
+      "p99": 11045,
+      "max": 162676
+    },
+    {
+      "round": 5,
+      "engine": "rust",
+      "phase": "write",
+      "ops": 1310720,
+      "ns": 8602853,
+      "p50": 1508,
+      "p95": 2586,
+      "p99": 3777,
+      "max": 33806
+    },
+    {
+      "round": 5,
+      "engine": "rust",
+      "phase": "read",
+      "ops": 1310720,
+      "ns": 14229030,
+      "p50": 1930,
+      "p95": 5986,
+      "p99": 10132,
+      "max": 679109
+    },
+    {
+      "round": 5,
+      "engine": "baseline",
+      "phase": "write",
+      "ops": 1310720,
+      "ns": 18697226,
+      "p50": 2669,
+      "p95": 7491,
+      "p99": 12681,
+      "max": 213675
+    },
+    {
+      "round": 5,
+      "engine": "baseline",
+      "phase": "read",
+      "ops": 1310720,
+      "ns": 13403341,
+      "p50": 2072,
+      "p95": 5515,
+      "p99": 8141,
+      "max": 41672
+    },
+    {
+      "round": 6,
+      "engine": "baseline",
+      "phase": "write",
+      "ops": 1310720,
+      "ns": 17740516,
+      "p50": 2665,
+      "p95": 7007,
+      "p99": 10533,
+      "max": 83882
+    },
+    {
+      "round": 6,
+      "engine": "baseline",
+      "phase": "read",
+      "ops": 1310720,
+      "ns": 15371789,
+      "p50": 2330,
+      "p95": 6206,
+      "p99": 8720,
+      "max": 70202
+    },
+    {
+      "round": 6,
+      "engine": "rust",
+      "phase": "write",
+      "ops": 1310720,
+      "ns": 11917096,
+      "p50": 1766,
+      "p95": 5083,
+      "p99": 7190,
+      "max": 60471
+    },
+    {
+      "round": 6,
+      "engine": "rust",
+      "phase": "read",
+      "ops": 1310720,
+      "ns": 10773884,
+      "p50": 1649,
+      "p95": 4521,
+      "p99": 7559,
+      "max": 59246
+    },
+    {
+      "round": 7,
+      "engine": "rust",
+      "phase": "write",
+      "ops": 1310720,
+      "ns": 12464300,
+      "p50": 1717,
+      "p95": 6086,
+      "p99": 8515,
+      "max": 127504
+    },
+    {
+      "round": 7,
+      "engine": "rust",
+      "phase": "read",
+      "ops": 1310720,
+      "ns": 13355329,
+      "p50": 1716,
+      "p95": 6811,
+      "p99": 10857,
+      "max": 301819
+    },
+    {
+      "round": 7,
+      "engine": "baseline",
+      "phase": "write",
+      "ops": 1310720,
+      "ns": 17001764,
+      "p50": 2480,
+      "p95": 7713,
+      "p99": 11532,
+      "max": 92934
+    },
+    {
+      "round": 7,
+      "engine": "baseline",
+      "phase": "read",
+      "ops": 1310720,
+      "ns": 11121895,
+      "p50": 1878,
+      "p95": 3088,
+      "p99": 11282,
+      "max": 38923
+    },
+    {
+      "round": 8,
+      "engine": "baseline",
+      "phase": "write",
+      "ops": 1310720,
+      "ns": 18931153,
+      "p50": 2686,
+      "p95": 9063,
+      "p99": 13299,
+      "max": 74855
+    },
+    {
+      "round": 8,
+      "engine": "baseline",
+      "phase": "read",
+      "ops": 1310720,
+      "ns": 14869906,
+      "p50": 2181,
+      "p95": 7246,
+      "p99": 11908,
+      "max": 43862
+    },
+    {
+      "round": 8,
+      "engine": "rust",
+      "phase": "write",
+      "ops": 1310720,
+      "ns": 14029305,
+      "p50": 1817,
+      "p95": 7625,
+      "p99": 11880,
+      "max": 76530
+    },
+    {
+      "round": 8,
+      "engine": "rust",
+      "phase": "read",
+      "ops": 1310720,
+      "ns": 13009427,
+      "p50": 1904,
+      "p95": 5346,
+      "p99": 7859,
+      "max": 267983
+    }
+  ],
+  "distributed": [
+    {
+      "trial": 0,
+      "build": "Control",
+      "phase": "write",
+      "fixture": "67951b32b7d0c4076fa77077147e614bd176bdc444bc3baad909406e5df52d81",
+      "ledger": "895592bffce0a2076b4574ed6c93189bab8570ae61876c7628943e972904c61e",
+      "node": "73f95b57f8e79c901e24739bb13900f812d0ffca61486e54ea90339d8bd2e479",
+      "driver": "5b9f1e92db10214207951e8f995246bd9724ab503fdace61c3fabcfa742acedf",
+      "elapsed_ms": 17414,
+      "operations": 163840,
+      "scheduled": {
+        "samples": 163840,
+        "p50_us": 1252790,
+        "p95_us": 3330626,
+        "p99_us": 3687869,
+        "p999_us": 4026033,
+        "max_us": 4623570
+      },
+      "rpc": {
+        "samples": 163840,
+        "p50_us": 240922,
+        "p95_us": 405835,
+        "p99_us": 564511,
+        "p999_us": 693213,
+        "max_us": 867870
+      },
+      "gap_us": 628794,
+      "launch_us": 769260
+    },
+    {
+      "trial": 3,
+      "build": "Control",
+      "phase": "write",
+      "fixture": "2d8abf1b76942ded05f85f0b31a529f5be5bf0a16be3a2ac832a427d26861bc3",
+      "ledger": "07ddd29439e3cdf960f25f30b7b4098a68f26eb4c15c048b89fe3ff24bd3d453",
+      "node": "73f95b57f8e79c901e24739bb13900f812d0ffca61486e54ea90339d8bd2e479",
+      "driver": "5b9f1e92db10214207951e8f995246bd9724ab503fdace61c3fabcfa742acedf",
+      "elapsed_ms": 14011,
+      "operations": 163840,
+      "scheduled": {
+        "samples": 163840,
+        "p50_us": 245608,
+        "p95_us": 569783,
+        "p99_us": 723424,
+        "p999_us": 879183,
+        "max_us": 1153124
+      },
+      "rpc": {
+        "samples": 163840,
+        "p50_us": 191916,
+        "p95_us": 293902,
+        "p99_us": 352685,
+        "p999_us": 420094,
+        "max_us": 548903
+      },
+      "gap_us": 212253,
+      "launch_us": 321459
+    },
+    {
+      "trial": 4,
+      "build": "Control",
+      "phase": "write",
+      "fixture": "66e03492ab73488e0c3e958e7ff5d0f6abe358ef0ccdd039bda08146086155f5",
+      "ledger": "cda45be60993de618a13a90e94fbf7b6535ddc166175c488e52125dd2f00f144",
+      "node": "73f95b57f8e79c901e24739bb13900f812d0ffca61486e54ea90339d8bd2e479",
+      "driver": "5b9f1e92db10214207951e8f995246bd9724ab503fdace61c3fabcfa742acedf",
+      "elapsed_ms": 15713,
+      "operations": 163840,
+      "scheduled": {
+        "samples": 163840,
+        "p50_us": 645523,
+        "p95_us": 1732727,
+        "p99_us": 2056992,
+        "p999_us": 2364406,
+        "max_us": 2635023
+      },
+      "rpc": {
+        "samples": 163840,
+        "p50_us": 223846,
+        "p95_us": 348875,
+        "p99_us": 443373,
+        "p999_us": 583475,
+        "max_us": 762724
+      },
+      "gap_us": 351906,
+      "launch_us": 218899
+    },
+    {
+      "trial": 7,
+      "build": "Control",
+      "phase": "write",
+      "fixture": "b972ee91cea2e92cf90262408d85faacdbd6e9ed9138899109cb0131e861e1d8",
+      "ledger": "5307593c7a7e24c517c93530558d769263b989112eda23a54394ce4472d842be",
+      "node": "73f95b57f8e79c901e24739bb13900f812d0ffca61486e54ea90339d8bd2e479",
+      "driver": "5b9f1e92db10214207951e8f995246bd9724ab503fdace61c3fabcfa742acedf",
+      "elapsed_ms": 34991,
+      "operations": 163840,
+      "scheduled": {
+        "samples": 163840,
+        "p50_us": 6170781,
+        "p95_us": 17818175,
+        "p99_us": 19944913,
+        "p999_us": 20679798,
+        "max_us": 21354535
+      },
+      "rpc": {
+        "samples": 163840,
+        "p50_us": 446270,
+        "p95_us": 989239,
+        "p99_us": 1336237,
+        "p999_us": 1949423,
+        "max_us": 2613361
+      },
+      "gap_us": 1074132,
+      "launch_us": 506890
+    },
+    {
+      "trial": 8,
+      "build": "Control",
+      "phase": "write",
+      "fixture": "a1ddf50f9f60443b3152261e2fdb25b19e609b809b5040c26cf8cd5a018a3a36",
+      "ledger": "036cf6354274ce63521cf0eb262400dbb3cb16e115ca45719a33b6a061eb9dba",
+      "node": "73f95b57f8e79c901e24739bb13900f812d0ffca61486e54ea90339d8bd2e479",
+      "driver": "5b9f1e92db10214207951e8f995246bd9724ab503fdace61c3fabcfa742acedf",
+      "elapsed_ms": 23768,
+      "operations": 163840,
+      "scheduled": {
+        "samples": 163840,
+        "p50_us": 2693219,
+        "p95_us": 8818837,
+        "p99_us": 9589317,
+        "p999_us": 10131395,
+        "max_us": 10614343
+      },
+      "rpc": {
+        "samples": 163840,
+        "p50_us": 320851,
+        "p95_us": 559225,
+        "p99_us": 787074,
+        "p999_us": 932702,
+        "max_us": 1180274
+      },
+      "gap_us": 680544,
+      "launch_us": 981533
+    },
+    {
+      "trial": 11,
+      "build": "Control",
+      "phase": "write",
+      "fixture": "aa4de82206b72153598412614f50c5e624c3a399469f365cb2335dd5b53b20b2",
+      "ledger": "e0cb9ebc373e0b1411a54ed99bfa4339e6fd4159069991eb3b08623d720c3c93",
+      "node": "73f95b57f8e79c901e24739bb13900f812d0ffca61486e54ea90339d8bd2e479",
+      "driver": "5b9f1e92db10214207951e8f995246bd9724ab503fdace61c3fabcfa742acedf",
+      "elapsed_ms": 14439,
+      "operations": 163840,
+      "scheduled": {
+        "samples": 163840,
+        "p50_us": 243878,
+        "p95_us": 781911,
+        "p99_us": 960434,
+        "p999_us": 1159819,
+        "max_us": 1399417
+      },
+      "rpc": {
+        "samples": 163840,
+        "p50_us": 177342,
+        "p95_us": 316792,
+        "p99_us": 398789,
+        "p999_us": 526548,
+        "max_us": 710832
+      },
+      "gap_us": 265715,
+      "launch_us": 139011
+    },
+    {
+      "trial": 12,
+      "build": "Control",
+      "phase": "write",
+      "fixture": "ffff01344bd8bab04f5a01943d0e536ecb9283b36b8eff91d1cbd149063188d9",
+      "ledger": "381d669d7406d031c20f1fb74adf397fa63c5dd530d73632f455a386a91bcb30",
+      "node": "73f95b57f8e79c901e24739bb13900f812d0ffca61486e54ea90339d8bd2e479",
+      "driver": "5b9f1e92db10214207951e8f995246bd9724ab503fdace61c3fabcfa742acedf",
+      "elapsed_ms": 14279,
+      "operations": 163840,
+      "scheduled": {
+        "samples": 163840,
+        "p50_us": 347557,
+        "p95_us": 724534,
+        "p99_us": 916828,
+        "p999_us": 1105752,
+        "max_us": 1467997
+      },
+      "rpc": {
+        "samples": 163840,
+        "p50_us": 206798,
+        "p95_us": 306446,
+        "p99_us": 365342,
+        "p999_us": 449030,
+        "max_us": 535801
+      },
+      "gap_us": 265897,
+      "launch_us": 118063
+    },
+    {
+      "trial": 15,
+      "build": "Control",
+      "phase": "write",
+      "fixture": "83db053404e742b6e924209be6e8765725c895867b7b526462d4aec299e99cd1",
+      "ledger": "0cc9ac0055adefc0348cfa3d6891e46f767c0ad46a0b4fd9d7ece9f52fe84d49",
+      "node": "73f95b57f8e79c901e24739bb13900f812d0ffca61486e54ea90339d8bd2e479",
+      "driver": "5b9f1e92db10214207951e8f995246bd9724ab503fdace61c3fabcfa742acedf",
+      "elapsed_ms": 14326,
+      "operations": 163840,
+      "scheduled": {
+        "samples": 163840,
+        "p50_us": 351442,
+        "p95_us": 731198,
+        "p99_us": 880597,
+        "p999_us": 1087658,
+        "max_us": 1383807
+      },
+      "rpc": {
+        "samples": 163840,
+        "p50_us": 191060,
+        "p95_us": 329387,
+        "p99_us": 410214,
+        "p999_us": 533167,
+        "max_us": 856274
+      },
+      "gap_us": 278489,
+      "launch_us": 467695
+    },
+    {
+      "trial": 0,
+      "build": "Control",
+      "phase": "read",
+      "fixture": "67951b32b7d0c4076fa77077147e614bd176bdc444bc3baad909406e5df52d81",
+      "ledger": "895592bffce0a2076b4574ed6c93189bab8570ae61876c7628943e972904c61e",
+      "node": "73f95b57f8e79c901e24739bb13900f812d0ffca61486e54ea90339d8bd2e479",
+      "driver": "5b9f1e92db10214207951e8f995246bd9724ab503fdace61c3fabcfa742acedf",
+      "elapsed_ms": 13660,
+      "operations": 163840,
+      "scheduled": {
+        "samples": 163840,
+        "p50_us": 258,
+        "p95_us": 471,
+        "p99_us": 2940,
+        "p999_us": 150473,
+        "max_us": 174013
+      },
+      "rpc": {
+        "samples": 163840,
+        "p50_us": 133,
+        "p95_us": 283,
+        "p99_us": 992,
+        "p999_us": 58123,
+        "max_us": 124724
+      },
+      "gap_us": 50879,
+      "launch_us": 385565
+    },
+    {
+      "trial": 3,
+      "build": "Control",
+      "phase": "read",
+      "fixture": "2d8abf1b76942ded05f85f0b31a529f5be5bf0a16be3a2ac832a427d26861bc3",
+      "ledger": "07ddd29439e3cdf960f25f30b7b4098a68f26eb4c15c048b89fe3ff24bd3d453",
+      "node": "73f95b57f8e79c901e24739bb13900f812d0ffca61486e54ea90339d8bd2e479",
+      "driver": "5b9f1e92db10214207951e8f995246bd9724ab503fdace61c3fabcfa742acedf",
+      "elapsed_ms": 13699,
+      "operations": 163840,
+      "scheduled": {
+        "samples": 163840,
+        "p50_us": 269,
+        "p95_us": 479,
+        "p99_us": 1725,
+        "p999_us": 19470,
+        "max_us": 46480
+      },
+      "rpc": {
+        "samples": 163840,
+        "p50_us": 138,
+        "p95_us": 289,
+        "p99_us": 704,
+        "p999_us": 13148,
+        "max_us": 39574
+      },
+      "gap_us": 24579,
+      "launch_us": 219550
+    },
+    {
+      "trial": 4,
+      "build": "Control",
+      "phase": "read",
+      "fixture": "66e03492ab73488e0c3e958e7ff5d0f6abe358ef0ccdd039bda08146086155f5",
+      "ledger": "cda45be60993de618a13a90e94fbf7b6535ddc166175c488e52125dd2f00f144",
+      "node": "73f95b57f8e79c901e24739bb13900f812d0ffca61486e54ea90339d8bd2e479",
+      "driver": "5b9f1e92db10214207951e8f995246bd9724ab503fdace61c3fabcfa742acedf",
+      "elapsed_ms": 13671,
+      "operations": 163840,
+      "scheduled": {
+        "samples": 163840,
+        "p50_us": 252,
+        "p95_us": 447,
+        "p99_us": 830,
+        "p999_us": 6253,
+        "max_us": 18121
+      },
+      "rpc": {
+        "samples": 163840,
+        "p50_us": 125,
+        "p95_us": 264,
+        "p99_us": 503,
+        "p999_us": 5035,
+        "max_us": 18012
+      },
+      "gap_us": 18410,
+      "launch_us": 167817
+    },
+    {
+      "trial": 7,
+      "build": "Control",
+      "phase": "read",
+      "fixture": "b972ee91cea2e92cf90262408d85faacdbd6e9ed9138899109cb0131e861e1d8",
+      "ledger": "5307593c7a7e24c517c93530558d769263b989112eda23a54394ce4472d842be",
+      "node": "73f95b57f8e79c901e24739bb13900f812d0ffca61486e54ea90339d8bd2e479",
+      "driver": "5b9f1e92db10214207951e8f995246bd9724ab503fdace61c3fabcfa742acedf",
+      "elapsed_ms": 14881,
+      "operations": 163840,
+      "scheduled": {
+        "samples": 163840,
+        "p50_us": 1366,
+        "p95_us": 743637,
+        "p99_us": 1613264,
+        "p999_us": 2129218,
+        "max_us": 2338804
+      },
+      "rpc": {
+        "samples": 163840,
+        "p50_us": 225,
+        "p95_us": 12608,
+        "p99_us": 57910,
+        "p999_us": 216951,
+        "max_us": 326071
+      },
+      "gap_us": 236626,
+      "launch_us": 2516394
+    },
+    {
+      "trial": 8,
+      "build": "Control",
+      "phase": "read",
+      "fixture": "a1ddf50f9f60443b3152261e2fdb25b19e609b809b5040c26cf8cd5a018a3a36",
+      "ledger": "036cf6354274ce63521cf0eb262400dbb3cb16e115ca45719a33b6a061eb9dba",
+      "node": "73f95b57f8e79c901e24739bb13900f812d0ffca61486e54ea90339d8bd2e479",
+      "driver": "5b9f1e92db10214207951e8f995246bd9724ab503fdace61c3fabcfa742acedf",
+      "elapsed_ms": 13654,
+      "operations": 163840,
+      "scheduled": {
+        "samples": 163840,
+        "p50_us": 213,
+        "p95_us": 385,
+        "p99_us": 1536,
+        "p999_us": 77474,
+        "max_us": 98586
+      },
+      "rpc": {
+        "samples": 163840,
+        "p50_us": 133,
+        "p95_us": 268,
+        "p99_us": 607,
+        "p999_us": 4184,
+        "max_us": 21055
+      },
+      "gap_us": 21256,
+      "launch_us": 309654
+    },
+    {
+      "trial": 11,
+      "build": "Control",
+      "phase": "read",
+      "fixture": "aa4de82206b72153598412614f50c5e624c3a399469f365cb2335dd5b53b20b2",
+      "ledger": "e0cb9ebc373e0b1411a54ed99bfa4339e6fd4159069991eb3b08623d720c3c93",
+      "node": "73f95b57f8e79c901e24739bb13900f812d0ffca61486e54ea90339d8bd2e479",
+      "driver": "5b9f1e92db10214207951e8f995246bd9724ab503fdace61c3fabcfa742acedf",
+      "elapsed_ms": 13654,
+      "operations": 163840,
+      "scheduled": {
+        "samples": 163840,
+        "p50_us": 219,
+        "p95_us": 398,
+        "p99_us": 1007,
+        "p999_us": 9300,
+        "max_us": 24362
+      },
+      "rpc": {
+        "samples": 163840,
+        "p50_us": 137,
+        "p95_us": 278,
+        "p99_us": 591,
+        "p999_us": 8137,
+        "max_us": 24057
+      },
+      "gap_us": 20977,
+      "launch_us": 178019
+    },
+    {
+      "trial": 12,
+      "build": "Control",
+      "phase": "read",
+      "fixture": "ffff01344bd8bab04f5a01943d0e536ecb9283b36b8eff91d1cbd149063188d9",
+      "ledger": "381d669d7406d031c20f1fb74adf397fa63c5dd530d73632f455a386a91bcb30",
+      "node": "73f95b57f8e79c901e24739bb13900f812d0ffca61486e54ea90339d8bd2e479",
+      "driver": "5b9f1e92db10214207951e8f995246bd9724ab503fdace61c3fabcfa742acedf",
+      "elapsed_ms": 13653,
+      "operations": 163840,
+      "scheduled": {
+        "samples": 163840,
+        "p50_us": 222,
+        "p95_us": 384,
+        "p99_us": 855,
+        "p999_us": 9381,
+        "max_us": 21916
+      },
+      "rpc": {
+        "samples": 163840,
+        "p50_us": 138,
+        "p95_us": 267,
+        "p99_us": 531,
+        "p999_us": 6630,
+        "max_us": 21781
+      },
+      "gap_us": 19649,
+      "launch_us": 147721
+    },
+    {
+      "trial": 15,
+      "build": "Control",
+      "phase": "read",
+      "fixture": "83db053404e742b6e924209be6e8765725c895867b7b526462d4aec299e99cd1",
+      "ledger": "0cc9ac0055adefc0348cfa3d6891e46f767c0ad46a0b4fd9d7ece9f52fe84d49",
+      "node": "73f95b57f8e79c901e24739bb13900f812d0ffca61486e54ea90339d8bd2e479",
+      "driver": "5b9f1e92db10214207951e8f995246bd9724ab503fdace61c3fabcfa742acedf",
+      "elapsed_ms": 13653,
+      "operations": 163840,
+      "scheduled": {
+        "samples": 163840,
+        "p50_us": 238,
+        "p95_us": 529,
+        "p99_us": 1650,
+        "p999_us": 9974,
+        "max_us": 25495
+      },
+      "rpc": {
+        "samples": 163840,
+        "p50_us": 146,
+        "p95_us": 331,
+        "p99_us": 850,
+        "p999_us": 6666,
+        "max_us": 23313
+      },
+      "gap_us": 20696,
+      "launch_us": 179065
+    },
+    {
+      "trial": 1,
+      "build": "Candidate",
+      "phase": "write",
+      "fixture": "67951b32b7d0c4076fa77077147e614bd176bdc444bc3baad909406e5df52d81",
+      "ledger": "895592bffce0a2076b4574ed6c93189bab8570ae61876c7628943e972904c61e",
+      "node": "cda1c9db43b3d31524f149f6fb9c90c6e319d6736a42f036082a4b3561893db8",
+      "driver": "2fb69b412467ab59f956fba4fa61b65a79d09384b417ff31c21c04dfed067530",
+      "elapsed_ms": 14742,
+      "operations": 163840,
+      "scheduled": {
+        "samples": 163840,
+        "p50_us": 337305,
+        "p95_us": 782383,
+        "p99_us": 1019561,
+        "p999_us": 1272711,
+        "max_us": 1694268
+      },
+      "rpc": {
+        "samples": 163840,
+        "p50_us": 203242,
+        "p95_us": 325769,
+        "p99_us": 397149,
+        "p999_us": 484307,
+        "max_us": 668066
+      },
+      "gap_us": 275038,
+      "launch_us": 421800
+    },
+    {
+      "trial": 2,
+      "build": "Candidate",
+      "phase": "write",
+      "fixture": "2d8abf1b76942ded05f85f0b31a529f5be5bf0a16be3a2ac832a427d26861bc3",
+      "ledger": "07ddd29439e3cdf960f25f30b7b4098a68f26eb4c15c048b89fe3ff24bd3d453",
+      "node": "cda1c9db43b3d31524f149f6fb9c90c6e319d6736a42f036082a4b3561893db8",
+      "driver": "2fb69b412467ab59f956fba4fa61b65a79d09384b417ff31c21c04dfed067530",
+      "elapsed_ms": 15943,
+      "operations": 163840,
+      "scheduled": {
+        "samples": 163840,
+        "p50_us": 697293,
+        "p95_us": 1976589,
+        "p99_us": 2314285,
+        "p999_us": 2621076,
+        "max_us": 3106154
+      },
+      "rpc": {
+        "samples": 163840,
+        "p50_us": 222974,
+        "p95_us": 351054,
+        "p99_us": 445408,
+        "p999_us": 559205,
+        "max_us": 826292
+      },
+      "gap_us": 297523,
+      "launch_us": 529769
+    },
+    {
+      "trial": 5,
+      "build": "Candidate",
+      "phase": "write",
+      "fixture": "66e03492ab73488e0c3e958e7ff5d0f6abe358ef0ccdd039bda08146086155f5",
+      "ledger": "cda45be60993de618a13a90e94fbf7b6535ddc166175c488e52125dd2f00f144",
+      "node": "cda1c9db43b3d31524f149f6fb9c90c6e319d6736a42f036082a4b3561893db8",
+      "driver": "2fb69b412467ab59f956fba4fa61b65a79d09384b417ff31c21c04dfed067530",
+      "elapsed_ms": 14583,
+      "operations": 163840,
+      "scheduled": {
+        "samples": 163840,
+        "p50_us": 413917,
+        "p95_us": 897916,
+        "p99_us": 1135146,
+        "p999_us": 1430812,
+        "max_us": 1790816
+      },
+      "rpc": {
+        "samples": 163840,
+        "p50_us": 210475,
+        "p95_us": 325175,
+        "p99_us": 389300,
+        "p999_us": 470768,
+        "max_us": 624799
+      },
+      "gap_us": 261842,
+      "launch_us": 287446
+    },
+    {
+      "trial": 6,
+      "build": "Candidate",
+      "phase": "write",
+      "fixture": "b972ee91cea2e92cf90262408d85faacdbd6e9ed9138899109cb0131e861e1d8",
+      "ledger": "5307593c7a7e24c517c93530558d769263b989112eda23a54394ce4472d842be",
+      "node": "cda1c9db43b3d31524f149f6fb9c90c6e319d6736a42f036082a4b3561893db8",
+      "driver": "2fb69b412467ab59f956fba4fa61b65a79d09384b417ff31c21c04dfed067530",
+      "elapsed_ms": 22808,
+      "operations": 163840,
+      "scheduled": {
+        "samples": 163840,
+        "p50_us": 3576609,
+        "p95_us": 7740394,
+        "p99_us": 8431067,
+        "p999_us": 9012232,
+        "max_us": 9404111
+      },
+      "rpc": {
+        "samples": 163840,
+        "p50_us": 304703,
+        "p95_us": 575544,
+        "p99_us": 929621,
+        "p999_us": 1143807,
+        "max_us": 1465229
+      },
+      "gap_us": 1087337,
+      "launch_us": 166128
+    },
+    {
+      "trial": 9,
+      "build": "Candidate",
+      "phase": "write",
+      "fixture": "a1ddf50f9f60443b3152261e2fdb25b19e609b809b5040c26cf8cd5a018a3a36",
+      "ledger": "036cf6354274ce63521cf0eb262400dbb3cb16e115ca45719a33b6a061eb9dba",
+      "node": "cda1c9db43b3d31524f149f6fb9c90c6e319d6736a42f036082a4b3561893db8",
+      "driver": "2fb69b412467ab59f956fba4fa61b65a79d09384b417ff31c21c04dfed067530",
+      "elapsed_ms": 19662,
+      "operations": 163840,
+      "scheduled": {
+        "samples": 163840,
+        "p50_us": 2472785,
+        "p95_us": 5158375,
+        "p99_us": 5681305,
+        "p999_us": 6019966,
+        "max_us": 6498249
+      },
+      "rpc": {
+        "samples": 163840,
+        "p50_us": 287104,
+        "p95_us": 415386,
+        "p99_us": 522705,
+        "p999_us": 687361,
+        "max_us": 911346
+      },
+      "gap_us": 439412,
+      "launch_us": 146935
+    },
+    {
+      "trial": 10,
+      "build": "Candidate",
+      "phase": "write",
+      "fixture": "aa4de82206b72153598412614f50c5e624c3a399469f365cb2335dd5b53b20b2",
+      "ledger": "e0cb9ebc373e0b1411a54ed99bfa4339e6fd4159069991eb3b08623d720c3c93",
+      "node": "cda1c9db43b3d31524f149f6fb9c90c6e319d6736a42f036082a4b3561893db8",
+      "driver": "2fb69b412467ab59f956fba4fa61b65a79d09384b417ff31c21c04dfed067530",
+      "elapsed_ms": 15259,
+      "operations": 163840,
+      "scheduled": {
+        "samples": 163840,
+        "p50_us": 473089,
+        "p95_us": 1284313,
+        "p99_us": 1593041,
+        "p999_us": 1934059,
+        "max_us": 2381965
+      },
+      "rpc": {
+        "samples": 163840,
+        "p50_us": 208963,
+        "p95_us": 358123,
+        "p99_us": 447985,
+        "p999_us": 562699,
+        "max_us": 777522
+      },
+      "gap_us": 341888,
+      "launch_us": 518571
+    },
+    {
+      "trial": 13,
+      "build": "Candidate",
+      "phase": "write",
+      "fixture": "ffff01344bd8bab04f5a01943d0e536ecb9283b36b8eff91d1cbd149063188d9",
+      "ledger": "381d669d7406d031c20f1fb74adf397fa63c5dd530d73632f455a386a91bcb30",
+      "node": "cda1c9db43b3d31524f149f6fb9c90c6e319d6736a42f036082a4b3561893db8",
+      "driver": "2fb69b412467ab59f956fba4fa61b65a79d09384b417ff31c21c04dfed067530",
+      "elapsed_ms": 15368,
+      "operations": 163840,
+      "scheduled": {
+        "samples": 163840,
+        "p50_us": 621210,
+        "p95_us": 1591728,
+        "p99_us": 1855630,
+        "p999_us": 2125358,
+        "max_us": 2582060
+      },
+      "rpc": {
+        "samples": 163840,
+        "p50_us": 219014,
+        "p95_us": 340372,
+        "p99_us": 423135,
+        "p999_us": 562556,
+        "max_us": 703099
+      },
+      "gap_us": 363319,
+      "launch_us": 173063
+    },
+    {
+      "trial": 14,
+      "build": "Candidate",
+      "phase": "write",
+      "fixture": "83db053404e742b6e924209be6e8765725c895867b7b526462d4aec299e99cd1",
+      "ledger": "0cc9ac0055adefc0348cfa3d6891e46f767c0ad46a0b4fd9d7ece9f52fe84d49",
+      "node": "cda1c9db43b3d31524f149f6fb9c90c6e319d6736a42f036082a4b3561893db8",
+      "driver": "2fb69b412467ab59f956fba4fa61b65a79d09384b417ff31c21c04dfed067530",
+      "elapsed_ms": 14228,
+      "operations": 163840,
+      "scheduled": {
+        "samples": 163840,
+        "p50_us": 691836,
+        "p95_us": 1257812,
+        "p99_us": 1421238,
+        "p999_us": 1590343,
+        "max_us": 1828654
+      },
+      "rpc": {
+        "samples": 163840,
+        "p50_us": 203985,
+        "p95_us": 329265,
+        "p99_us": 395321,
+        "p999_us": 472962,
+        "max_us": 577512
+      },
+      "gap_us": 322697,
+      "launch_us": 195499
+    },
+    {
+      "trial": 1,
+      "build": "Candidate",
+      "phase": "read",
+      "fixture": "67951b32b7d0c4076fa77077147e614bd176bdc444bc3baad909406e5df52d81",
+      "ledger": "895592bffce0a2076b4574ed6c93189bab8570ae61876c7628943e972904c61e",
+      "node": "cda1c9db43b3d31524f149f6fb9c90c6e319d6736a42f036082a4b3561893db8",
+      "driver": "2fb69b412467ab59f956fba4fa61b65a79d09384b417ff31c21c04dfed067530",
+      "elapsed_ms": 13815,
+      "operations": 163840,
+      "scheduled": {
+        "samples": 163840,
+        "p50_us": 303,
+        "p95_us": 985,
+        "p99_us": 38974,
+        "p999_us": 204687,
+        "max_us": 231976
+      },
+      "rpc": {
+        "samples": 163840,
+        "p50_us": 167,
+        "p95_us": 435,
+        "p99_us": 1879,
+        "p999_us": 10834,
+        "max_us": 42986
+      },
+      "gap_us": 16834,
+      "launch_us": 442450
+    },
+    {
+      "trial": 2,
+      "build": "Candidate",
+      "phase": "read",
+      "fixture": "2d8abf1b76942ded05f85f0b31a529f5be5bf0a16be3a2ac832a427d26861bc3",
+      "ledger": "07ddd29439e3cdf960f25f30b7b4098a68f26eb4c15c048b89fe3ff24bd3d453",
+      "node": "cda1c9db43b3d31524f149f6fb9c90c6e319d6736a42f036082a4b3561893db8",
+      "driver": "2fb69b412467ab59f956fba4fa61b65a79d09384b417ff31c21c04dfed067530",
+      "elapsed_ms": 13653,
+      "operations": 163840,
+      "scheduled": {
+        "samples": 163840,
+        "p50_us": 273,
+        "p95_us": 496,
+        "p99_us": 25487,
+        "p999_us": 56523,
+        "max_us": 73401
+      },
+      "rpc": {
+        "samples": 163840,
+        "p50_us": 143,
+        "p95_us": 296,
+        "p99_us": 689,
+        "p999_us": 7388,
+        "max_us": 31552
+      },
+      "gap_us": 7820,
+      "launch_us": 273560
+    },
+    {
+      "trial": 5,
+      "build": "Candidate",
+      "phase": "read",
+      "fixture": "66e03492ab73488e0c3e958e7ff5d0f6abe358ef0ccdd039bda08146086155f5",
+      "ledger": "cda45be60993de618a13a90e94fbf7b6535ddc166175c488e52125dd2f00f144",
+      "node": "cda1c9db43b3d31524f149f6fb9c90c6e319d6736a42f036082a4b3561893db8",
+      "driver": "2fb69b412467ab59f956fba4fa61b65a79d09384b417ff31c21c04dfed067530",
+      "elapsed_ms": 13653,
+      "operations": 163840,
+      "scheduled": {
+        "samples": 163840,
+        "p50_us": 260,
+        "p95_us": 466,
+        "p99_us": 816,
+        "p999_us": 5125,
+        "max_us": 19976
+      },
+      "rpc": {
+        "samples": 163840,
+        "p50_us": 130,
+        "p95_us": 277,
+        "p99_us": 496,
+        "p999_us": 3755,
+        "max_us": 19892
+      },
+      "gap_us": 17081,
+      "launch_us": 168161
+    },
+    {
+      "trial": 6,
+      "build": "Candidate",
+      "phase": "read",
+      "fixture": "b972ee91cea2e92cf90262408d85faacdbd6e9ed9138899109cb0131e861e1d8",
+      "ledger": "5307593c7a7e24c517c93530558d769263b989112eda23a54394ce4472d842be",
+      "node": "cda1c9db43b3d31524f149f6fb9c90c6e319d6736a42f036082a4b3561893db8",
+      "driver": "2fb69b412467ab59f956fba4fa61b65a79d09384b417ff31c21c04dfed067530",
+      "elapsed_ms": 13662,
+      "operations": 163840,
+      "scheduled": {
+        "samples": 163840,
+        "p50_us": 259,
+        "p95_us": 451,
+        "p99_us": 763,
+        "p999_us": 13963,
+        "max_us": 34443
+      },
+      "rpc": {
+        "samples": 163840,
+        "p50_us": 128,
+        "p95_us": 264,
+        "p99_us": 471,
+        "p999_us": 12036,
+        "max_us": 32003
+      },
+      "gap_us": 24371,
+      "launch_us": 133120
+    },
+    {
+      "trial": 9,
+      "build": "Candidate",
+      "phase": "read",
+      "fixture": "a1ddf50f9f60443b3152261e2fdb25b19e609b809b5040c26cf8cd5a018a3a36",
+      "ledger": "036cf6354274ce63521cf0eb262400dbb3cb16e115ca45719a33b6a061eb9dba",
+      "node": "cda1c9db43b3d31524f149f6fb9c90c6e319d6736a42f036082a4b3561893db8",
+      "driver": "2fb69b412467ab59f956fba4fa61b65a79d09384b417ff31c21c04dfed067530",
+      "elapsed_ms": 13654,
+      "operations": 163840,
+      "scheduled": {
+        "samples": 163840,
+        "p50_us": 215,
+        "p95_us": 466,
+        "p99_us": 3734,
+        "p999_us": 110738,
+        "max_us": 118184
+      },
+      "rpc": {
+        "samples": 163840,
+        "p50_us": 134,
+        "p95_us": 299,
+        "p99_us": 872,
+        "p999_us": 5100,
+        "max_us": 34233
+      },
+      "gap_us": 12305,
+      "launch_us": 324048
+    },
+    {
+      "trial": 10,
+      "build": "Candidate",
+      "phase": "read",
+      "fixture": "aa4de82206b72153598412614f50c5e624c3a399469f365cb2335dd5b53b20b2",
+      "ledger": "e0cb9ebc373e0b1411a54ed99bfa4339e6fd4159069991eb3b08623d720c3c93",
+      "node": "cda1c9db43b3d31524f149f6fb9c90c6e319d6736a42f036082a4b3561893db8",
+      "driver": "2fb69b412467ab59f956fba4fa61b65a79d09384b417ff31c21c04dfed067530",
+      "elapsed_ms": 13653,
+      "operations": 163840,
+      "scheduled": {
+        "samples": 163840,
+        "p50_us": 213,
+        "p95_us": 370,
+        "p99_us": 787,
+        "p999_us": 10924,
+        "max_us": 26095
+      },
+      "rpc": {
+        "samples": 163840,
+        "p50_us": 132,
+        "p95_us": 258,
+        "p99_us": 541,
+        "p999_us": 10011,
+        "max_us": 26021
+      },
+      "gap_us": 23705,
+      "launch_us": 173326
+    },
+    {
+      "trial": 13,
+      "build": "Candidate",
+      "phase": "read",
+      "fixture": "ffff01344bd8bab04f5a01943d0e536ecb9283b36b8eff91d1cbd149063188d9",
+      "ledger": "381d669d7406d031c20f1fb74adf397fa63c5dd530d73632f455a386a91bcb30",
+      "node": "cda1c9db43b3d31524f149f6fb9c90c6e319d6736a42f036082a4b3561893db8",
+      "driver": "2fb69b412467ab59f956fba4fa61b65a79d09384b417ff31c21c04dfed067530",
+      "elapsed_ms": 13654,
+      "operations": 163840,
+      "scheduled": {
+        "samples": 163840,
+        "p50_us": 235,
+        "p95_us": 424,
+        "p99_us": 1244,
+        "p999_us": 13428,
+        "max_us": 28541
+      },
+      "rpc": {
+        "samples": 163840,
+        "p50_us": 149,
+        "p95_us": 302,
+        "p99_us": 683,
+        "p999_us": 11231,
+        "max_us": 28437
+      },
+      "gap_us": 20931,
+      "launch_us": 168431
+    },
+    {
+      "trial": 14,
+      "build": "Candidate",
+      "phase": "read",
+      "fixture": "83db053404e742b6e924209be6e8765725c895867b7b526462d4aec299e99cd1",
+      "ledger": "0cc9ac0055adefc0348cfa3d6891e46f767c0ad46a0b4fd9d7ece9f52fe84d49",
+      "node": "cda1c9db43b3d31524f149f6fb9c90c6e319d6736a42f036082a4b3561893db8",
+      "driver": "2fb69b412467ab59f956fba4fa61b65a79d09384b417ff31c21c04dfed067530",
+      "elapsed_ms": 13654,
+      "operations": 163840,
+      "scheduled": {
+        "samples": 163840,
+        "p50_us": 210,
+        "p95_us": 375,
+        "p99_us": 707,
+        "p999_us": 8140,
+        "max_us": 23991
+      },
+      "rpc": {
+        "samples": 163840,
+        "p50_us": 128,
+        "p95_us": 259,
+        "p99_us": 463,
+        "p999_us": 6640,
+        "max_us": 23882
+      },
+      "gap_us": 20954,
+      "launch_us": 128118
+    }
+  ],
+  "diagnostic": [
+    {
+      "index": 0,
+      "fixture": "57f8a52dff9b35d08039e5d5790785cbf26a3357679843161906999b519d100b",
+      "clocks_us": {
+        "spawn": 3969,
+        "election": 6713,
+        "writes": 464444,
+        "stop": 11761418,
+        "ledger_check": 11772619,
+        "respawn": 11783972,
+        "reelect": 11785477,
+        "readiness": 18214492,
+        "reads": 18215303,
+        "convergence": 19593690,
+        "done": 19596310
+      },
+      "audit": {
+        "segment": 0,
+        "frames": 19343,
+        "replicas": 6,
+        "logical_writes": 16384
+      },
+      "stages": {
+        "write_prepare": {
+          "samples": 16384,
+          "p50_us": 1,
+          "p95_us": 5,
+          "p99_us": 12,
+          "p999_us": 36,
+          "max_us": 411
+        },
+        "write_dispatch_lag": {
+          "samples": 16384,
+          "p50_us": 5375338,
+          "p95_us": 9287385,
+          "p99_us": 9765481,
+          "p999_us": 9861052,
+          "max_us": 9902224
+        },
+        "write_validate": {
+          "samples": 16384,
+          "p50_us": 0,
+          "p95_us": 0,
+          "p99_us": 0,
+          "p999_us": 1,
+          "max_us": 66
+        },
+        "write_ledger_append": {
+          "samples": 16384,
+          "p50_us": 9,
+          "p95_us": 100,
+          "p99_us": 683,
+          "p999_us": 1453,
+          "max_us": 7070
+        },
+        "write_ledger_sync": {
+          "samples": 64,
+          "p50_us": 5054,
+          "p95_us": 7762,
+          "p99_us": 7953,
+          "p999_us": 7953,
+          "max_us": 8044
+        },
+        "write_worker_setup": {
+          "samples": 64,
+          "p50_us": 2473,
+          "p95_us": 9811,
+          "p99_us": 10736,
+          "p999_us": 10736,
+          "max_us": 10915
+        },
+        "read_prepare": {
+          "samples": 16384,
+          "p50_us": 1,
+          "p95_us": 2,
+          "p99_us": 5,
+          "p999_us": 52,
+          "max_us": 1665
+        },
+        "read_dispatch_lag": {
+          "samples": 16384,
+          "p50_us": 108,
+          "p95_us": 2561,
+          "p99_us": 26847,
+          "p999_us": 44432,
+          "max_us": 53107
+        },
+        "read_validate": {
+          "samples": 16384,
+          "p50_us": 0,
+          "p95_us": 0,
+          "p99_us": 0,
+          "p999_us": 1,
+          "max_us": 266
+        },
+        "read_worker_setup": {
+          "samples": 64,
+          "p50_us": 2,
+          "p95_us": 5,
+          "p99_us": 12,
+          "p999_us": 12,
+          "max_us": 3478
+        },
+        "write_rpc": {
+          "samples": 16384,
+          "p50_us": 41816,
+          "p95_us": 59146,
+          "p99_us": 96245,
+          "p999_us": 141426,
+          "max_us": 145997
+        },
+        "write_scheduled": {
+          "samples": 16384,
+          "p50_us": 5412043,
+          "p95_us": 9322351,
+          "p99_us": 9790504,
+          "p999_us": 9881867,
+          "max_us": 9920069
+        },
+        "read_rpc": {
+          "samples": 16384,
+          "p50_us": 173,
+          "p95_us": 1059,
+          "p99_us": 4806,
+          "p999_us": 20845,
+          "max_us": 34204
+        },
+        "read_scheduled": {
+          "samples": 16384,
+          "p50_us": 297,
+          "p95_us": 4263,
+          "p99_us": 29885,
+          "p999_us": 49764,
+          "max_us": 58439
+        }
+      },
+      "write_ms": 11287,
+      "read_ms": 1371
+    }
+  ]
+}
