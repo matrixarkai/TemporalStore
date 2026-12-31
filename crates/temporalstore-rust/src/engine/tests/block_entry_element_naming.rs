@@ -1064,7 +1064,10 @@ fn a_hash_block_naming_no_field_is_skipped_while_a_genuine_empty_field_name_is_k
             // `shard.bucket_index.hashes` is the map both arms rebuild, so clear it first: left populated, a stale
             // entry could supply the very field the derive is supposed to produce and the assertions
             // below would pass on the fixture's own leftovers.
-            shard.bucket_index.hashes.clear_for_test();
+            // Field values can be absent while the rows still own block refs.
+            for key in [nameless_key, empty_key] {
+                shard.bucket_index.hashes.insert_elements_for_test(key, Default::default());
+            }
             match arm {
                 "reconcile_secondary_views" => {
                     crate::engine::storage_bucket_internals::reconcile_secondary_views_from_bucket_index(

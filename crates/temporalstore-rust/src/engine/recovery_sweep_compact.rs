@@ -4061,18 +4061,37 @@ mod physical_empty_reclaim_ranking_tests {
             assert_eq!(engine.materialize_oldest_resident_blocks(1, resident - 1), 1);
             engine.block_store.sync_durable().unwrap();
             assert!(!engine.block_store.slab_block_counts().unwrap().is_empty(), "mixed fixture");
+            // Execution ranks sealed slabs only. A writer alone must skip the census.
+            assert!(engine.storage_reclaim_candidates_for_execution(1, &stale).is_empty());
+            assert_eq!(RECLAIM_REPORT_LIVE_VISITS.with(|visits| visits.replace(0)), 0);
+            let writer = engine.block_store.roll_slab_for_shard(1).unwrap().new_block_slab_id;
             engine.forget_block_slab_live_for_test(1);
             let reports = engine.storage_reclaim_slab_reports(1);
             assert!(reports.iter().any(|row| row.block_count > 0 && row.live_block_refs > 0));
             assert!(reports.iter().any(|row| row.block_count == 0 && row.live_block_refs > 0));
-            let expected = storage_reclaim_candidates_from_slab_reports(&reports, &stale);
+            let sealed: Vec<_> = reports.into_iter().filter(|r| r.block_slab_id != writer).collect();
+            let expected = storage_reclaim_candidates_from_slab_reports(&sealed, &stale);
             assert_eq!(RECLAIM_REPORT_LIVE_VISITS.with(|visits| visits.replace(0)), clean + 64);
             assert_eq!(engine.storage_reclaim_candidates_for_execution(1, &stale), expected);
             assert_eq!(RECLAIM_REPORT_LIVE_VISITS.with(|visits| visits.replace(0)), clean + 64);
-            let retained = engine.list_bucket_dump_manifests(1);
-            assert_eq!(retained.len(), 1);
-            assert_eq!(retained[0].manifest_id, checkpoint.manifest_id);
-            assert_eq!(retained[0].wal_sequence, checkpoint.wal_sequence);
+            assert!(engine.list_bucket_dump_manifests(1).is_empty());
+            // The first log value was pinned at capture. The reclaimable WAL
+            // frontier must stay below it even after one block materializes.
+            assert!(checkpoint.wal_sequence > 0);
+            assert_eq!(engine.index_log_store.dumped_wal_sequence(1).unwrap(), None);
+            drop(engine);
+            let reopened = TemporalEngine::with_local_dirs(
+                64 << 20, dir.path().join("fresh-cache"), dir.path().join("blocks"), dir.path().join("indexes"),
+            );
+            reopened.load_shard(1);
+            for index in 0..clean+64 {
+                let answer = reopened.execute(ExecuteRequest {
+                    shard_id: 1,
+                    command: Command::StringGet { key: format!("rank-{index:06}") },
+                });
+                assert!(answer.status.ok);
+                assert_eq!(answer.response, crate::types::CommandResponse::Bytes { value: Some(vec![7; 64]) });
+            }
         }
     }
 }

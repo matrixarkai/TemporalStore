@@ -157,6 +157,11 @@ fn cloned_maps_measure_their_own_buffer_capacities() {
     assert_exact(&shard);
     let mut copy = ShardState::default();
     copy.bucket_index.bucket_map = shard.bucket_index.bucket_map.clone();
+    // The initial snapshot shares nodes. Force copy-on-write before comparing
+    // the detached buffer capacities with the original reserved space.
+    assert_eq!(by_walk(&copy), by_walk(&shard));
+    assert_exact(&copy);
+    assert_eq!(copy.bucket_index.bucket_map.values_mut().count(), 8);
     assert!(
         by_walk(&copy) < by_walk(&shard),
         "fixture must have capacity slack"
@@ -209,18 +214,18 @@ fn warm_eviction_pressure_checks_preserve_the_index_wire_image_without_a_census(
                 .ok
         );
     }
-    let wire_before = engine.shards.with_state_mut(1, |state| {
+    let (wire_before, bytes) = engine.shards.with_state_mut(1, |state| {
         let shard = state.unwrap();
+        let wire = serde_json::to_vec(&shard.bucket_index).unwrap();
+        // Guard release publishes resident gauges and can warm the total.
         let _ = shard.bucket_index.bucket_map.values_mut();
-        serde_json::to_vec(&shard.bucket_index).unwrap()
+        reset_bucket_index_resident_bytes_visits();
+        let bytes = bucket_index_resident_bytes(shard);
+        assert!(bytes > 0);
+        assert_eq!(bucket_index_resident_bytes_visits(), shard.bucket_index.bucket_map.len() as u64);
+        (wire, bytes)
     });
-    reset_bucket_index_resident_bytes_visits();
-    let bytes = engine.bucket_index_resident_bytes(1);
-    assert!(bytes > 0);
-    assert!(
-        bucket_index_resident_bytes_visits() > 0,
-        "cold-cache control did not run"
-    );
+    assert_eq!(engine.bucket_index_resident_bytes(1), bytes);
     reset_bucket_index_resident_bytes_visits();
     for _ in 0..32 {
         let report = engine.apply_storage_eviction(1, u64::MAX, 16, false);

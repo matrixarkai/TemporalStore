@@ -3,7 +3,6 @@
 
 //! Production Raft/Meta-Raft runtime + timer-handle types and impls, split from raft.rs.
 use super::*;
-use openraft::async_runtime::WatchReceiver;
 
 fn validate_production_voters(
     nodes: &[ProductionRaftNode],
@@ -1190,6 +1189,7 @@ impl ProductionMetaRaftRuntime {
     /// I send a change" without them.
     pub fn leader_endpoint(&self) -> Option<(RaftNodeId, String)> {
         if let Some(network) = &self.cluster.network {
+            use openraft::async_runtime::WatchReceiver;
             let metrics = network.raft.metrics();
             let metrics = metrics.borrow_watched();
             let leader = metrics.current_leader?;
@@ -1675,6 +1675,7 @@ impl ProductionMetaRaftRuntime {
                     && last_failure_detector.elapsed() >= failure_detector_interval
                 {
                     let is_leader = cluster.network.as_ref().is_none_or(|network| {
+                        use openraft::async_runtime::WatchReceiver;
                         let metrics = network.raft.metrics();
                         let metrics = metrics.borrow_watched();
                         metrics.current_leader == Some(metrics.id)

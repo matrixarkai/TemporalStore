@@ -258,7 +258,7 @@ fn a_key_held_by_several_maps_is_one_allocation() {
 /// guard: a map can be re-keyed, an adoption line deleted, or a write arm moved to mint its own
 /// handle, and every read still answers.
 ///
-/// # AND THREE MAPS THIS FIXTURE CANNOT SPEAK FOR, WHICH IT NAMES RATHER THAN PASSES OVER
+/// # AND TWO MAPS THIS FIXTURE CANNOT SPEAK FOR, WHICH IT NAMES RATHER THAN PASSES OVER
 ///
 /// `NOT_REACHABLE` below names them with the measured reason, and each exclusion carries an
 /// assertion that FAILS if the reason stops being true -- an excused map that is silently excused
@@ -518,7 +518,6 @@ fn every_adopted_context_map_holds_the_block_index_own_key() {
             for (text, ptr) in keys {
                 match shard
                     .bucket_index
-                    .object_block_lookup
                     .any_shared_object_key(text)
                 {
                     None => row.unfiled += 1,
@@ -553,14 +552,6 @@ fn every_adopted_context_map_holds_the_block_index_own_key() {
         //   `adopt_canonical_key_allocations_in_hashed` and the reload tests answer, not a write-path
         //   one this fixture could ask.
         //
-        // `context_entities`: the write arm files NO block entry under the key this map holds. The map
-        //   is keyed by the node's COLLECTION key (`ctx:entity:{tenant}:{node}`) while the block is
-        //   addressed per entity, so the staged outcome and the stored block entry both carry
-        //   `ctx:entity:{tenant}:{node}:{entity_hash}`. `any_shared_object_key` on a collection key
-        //   therefore answers None, there is no handle to borrow, and -- checked -- no other resident
-        //   structure holds that text either, so the minted key is the ONLY copy rather than a second
-        //   one. The `adopt_key_in` line for this map cannot fire in either direction.
-        //
         // `context_compression_watermark`: its only writer is `maybe_auto_compress_context_node`, on
         //   the event-write path, behind `MATRIXARK_CONTEXT_COMPRESSION_ENABLED` --
         //   `ContextCompressionPolicy::default()` has `enabled: false`, so the trigger does not run.
@@ -570,7 +561,6 @@ fn every_adopted_context_map_holds_the_block_index_own_key() {
         //   the map stay empty, which is why it is not here.
         const NOT_REACHABLE: &[&str] = &[
             "context_nodes",
-            "context_entities",
             "context_compression_watermark",
         ];
 
@@ -581,22 +571,6 @@ fn every_adopted_context_map_holds_the_block_index_own_key() {
              -- that no production write files it -- has stopped being true. Move it into the checked \
              set rather than leaving it excused.",
             nodes.keys
-        );
-
-        let entities = tally.get("context_entities").expect("named above");
-        assert_eq!(
-            entities.keys,
-            entities.unfiled,
-            "{} of `context_entities`'s {} keys now HAVE a block entry, so the reason it is excused -- \
-             that the block is addressed per entity while the map is keyed per collection -- has \
-             stopped being true. It can borrow now, so move it into the checked set.",
-            entities.keys - entities.unfiled,
-            entities.keys
-        );
-        assert!(
-            entities.keys > 0,
-            "`context_entities` is empty, so the fixture stopped writing entities and neither the \
-             exclusion above nor anything else was actually checked"
         );
 
         let watermark = tally
@@ -614,9 +588,9 @@ fn every_adopted_context_map_holds_the_block_index_own_key() {
             .filter(|(name, _)| !NOT_REACHABLE.contains(name))
             .collect();
         assert_eq!(
-            7,
+            8,
             checked.len(),
-            "the checked set is {} maps, not the 7 this fixture drives -- a map was added to or \
+            "the checked set is {} maps, not the 8 this fixture drives -- a map was added to or \
              removed from the list above without the count following it",
             checked.len()
         );
@@ -651,7 +625,7 @@ fn every_adopted_context_map_holds_the_block_index_own_key() {
             "{} keys are a SECOND copy of characters the block index already holds -- the map's key and \
              the block index's handle report different addresses for the same text: {:?}. A map keyed \
              by a `ModelKey` must take its handle from \
-             `object_block_lookup::any_shared_object_key`, which is what \
+             `CoreIndex::any_shared_object_key`, which is what \
              `ShardState::adopt_object_key_allocations` does; nothing else fails when it does not, \
              because the data is correct either way.",
             minted.len(),

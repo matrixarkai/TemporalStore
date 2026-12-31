@@ -846,7 +846,22 @@ fn no_reclamation_branch_reads_a_published_space_amplification_field() {
         }
         let body = std::fs::read_to_string(path)
             .unwrap_or_else(|err| panic!("read {} failed: {err}", path.display()));
+        // Generated test samples can contain unrelated branches beside a ratio.
+        // Keep scanning production items on both sides of top-level test modules.
+        let mut test_attribute = false;
+        let mut in_test_module = false;
         for (number, line) in body.lines().enumerate() {
+            if in_test_module {
+                if line == "}" { in_test_module = false; }
+                continue;
+            }
+            if test_attribute && line.ends_with(" {") &&
+                (line.starts_with("mod ") || line.starts_with("pub(crate) mod ")) {
+                in_test_module = true;
+                test_attribute = false;
+                continue;
+            }
+            test_attribute = line == "#[cfg(test)]";
             if FIELDS.iter().any(|field| line.contains(field)) {
                 production_mentions += 1;
             }

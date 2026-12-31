@@ -1816,6 +1816,8 @@ fn block_compaction_reports_model_layouts_delete_markers_object_blocks_and_densi
     );
     assert!(async_response.status.ok, "{async_response:?}");
 
+    // Include all physical model families in the sealed drain set.
+    engine.block_store().roll_slab_for_shard(1).unwrap();
     let before = engine.storage_recovery_report(1);
     assert!(before.object_lifecycle.delete_marked_object_ids >= 1);
     assert!(before.object_lifecycle.stale_object_ids >= 1);
@@ -1838,7 +1840,7 @@ fn block_compaction_reports_model_layouts_delete_markers_object_blocks_and_densi
         report.reclaimable_stale_block_slab_count,
         report.stale_block_slab_ids.len()
     );
-    assert!(report.model_policy_family_count >= 6);
+    assert_eq!(report.model_policy_family_count, 5);
     assert!(report.delete_marker_policy_model_count >= 1);
     assert!(report.stale_density_policy_model_count >= 1);
     assert!(report.layout_aware_policy_model_count >= 5);
@@ -1887,7 +1889,20 @@ fn block_compaction_reports_model_layouts_delete_markers_object_blocks_and_densi
     assert!(policy("string").stale_density_triggered);
     assert!(policy("hash").layout_aware_rewrite_required);
     assert!(policy("feature").layout_aware_rewrite_required);
-    assert!(policy("control_state").layout_aware_rewrite_required);
+    // Control state is blockless. Check its value directly after relocation.
+    assert!(!report.model_rewrite_policies.iter().any(|p| p.model_id == "control_state"));
+    let control = engine.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::ControlStateFamilyQuery {
+            family: ControlStateFamily::Distinct,
+            key: "compact-control_state".into(),
+            start_ms: 0,
+            end_ms: 100,
+            aggregator: "sum".into(),
+        },
+    });
+    assert!(control.status.ok);
+    assert_eq!(control.response, CommandResponse::Integer { value: 3 });
     assert!(policy("context_event").layout_aware_rewrite_required);
     assert!(policy("context_summary").layout_aware_rewrite_required);
     assert!(policy("hash").object_block_packing_enabled);
@@ -1909,7 +1924,6 @@ fn block_compaction_reports_model_layouts_delete_markers_object_blocks_and_densi
         "string",
         "hash",
         "feature",
-        "control_state",
         "context_event",
         "context_summary",
     ] {

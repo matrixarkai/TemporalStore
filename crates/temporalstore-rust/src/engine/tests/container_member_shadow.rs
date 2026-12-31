@@ -862,51 +862,10 @@ fn whole_object_hash_read_examined(engine: &TemporalEngine, hash_key: &str) -> (
     (examined, listed)
 }
 
-/// A ZSET READ EXAMINES NO BLOCK-INDEX ENTRIES, AND A HASH WHOLE-OBJECT READ DOES.
-///
-/// This is the answer to "what would packing cost the read path" for a zset, and it is zero:
-/// nothing on the zset read path resolves a member through the block index, so there is no per-member
-/// addressing to lose. `ZSetScore` reads the score straight out of `shard.bucket_index.zsets`, `ZSetCard` reads
-/// `len()`, `ZSetRange` orders the same map's keys.
-///
-/// COUNT, DO NOT TIME. `BLOCK_LOOKUP_ENTRIES_EXAMINED` is incremented inside `find_block`, the one
-/// door every block lookup goes through, so this reads the copy production calls. A timing ratio on
-/// this box once read 485x idle against 11x busy off identical code.
-///
-/// # THE CONTROL MOVED FROM THE POINT READ TO THE WHOLE-OBJECT READ
-///
-/// This test was named `..._and_a_hash_read_does`, and its control was the hash POINT read: a
-/// `HashGet` resolved a field through `bucket_index_element_name_block_addresses` into the block index,
-/// so it MUST be non-zero and an instrument reading zero on both arms would be measuring nothing.
-/// Under `container_index_files_one_entry_a_page` a `HashGet` answers from `shard.bucket_index.hashes` and hands
-/// the address it holds to `read_block_bytes`, which consults the cache, the WAL-resident redirect
-/// and the block store -- and none of those enters `find_block`. So the control read ZERO and this
-/// test refused itself, which is the instrument working: the arm that was supposed to prove the
-/// counter can see a lookup had stopped being a lookup.
-///
-/// THE POINT-READ COUNT IS NOW PRINTED AND NOT ASSERTED, and the reason is a measurement, not a
-/// choice. It is FIXTURE-DEPENDENT: on this fixture the hundred point reads examine ZERO
-/// entries, and on a fixture holding only the hash -- no zsets seeded ahead of it -- the same
-/// hundred reads examined 580, 5.8 a read, which is a bisection of this bucket per read. The same
-/// production code, two fixtures, two answers, so "a gated point read examines no block-index
-/// entries" is not a property of the engine and must not be asserted as one. Which of the three
-/// fallbacks under `read_block_frame_bytes` the lean fixture reaches, and why that one is charged,
-/// is NOT established here -- so the number is recorded rather than explained, and a change in
-/// either figure is a signal to come and find out.
-///
-/// THE WHOLE-OBJECT READ CARRIES THE CONTROL INSTEAD. `HashGetAll` is untouched by the gate and
-/// walks the index by construction -- one `bucket.block_index.get` per block of the object, not one
-/// block read by a handed address -- so it is non-zero on both fixtures above.
-///
-/// WHY A CONTROL IS KEPT AT ALL. An `assert_eq!(zset_examined, 0)` standing alone is unfailable:
-/// it reads the same zero off an instrument that had stopped counting, off a counter whose
-/// increment was deleted, and off a read path that genuinely never counted, and no suite could tell
-/// those three apart. The control is the independent artefact that has to disagree for the zero to
-/// mean anything.
-///
-/// rust-internal: reads a cfg(test) counter inside the engine, no product behaviour
+/// Both the sorted-set reads and the fast whole-hash read use the
+/// container rows. Verify the lookup counter on the same hash separately.
 #[test]
-fn a_zset_read_examines_no_block_index_entries_and_a_hash_whole_object_read_does() {
+fn zset_and_hash_reads_bypass_the_block_walk_used_by_the_index_control() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = engine_on(dir.path());
     load_on(&engine, NARROW_END);
@@ -1006,7 +965,7 @@ fn a_zset_read_examines_no_block_index_entries_and_a_hash_whole_object_read_does
     }
     let point_examined = crate::engine::state::block_lookup_entries_examined();
 
-    // HASH ARM, THE CONTROL. The same count over a read that does resolve through the block index.
+    // Measure the fast hash path separately from a direct block lookup.
     let (whole_examined, whole_listed) = whole_object_hash_read_examined(&engine, &hash_key);
 
     println!("--- entries examined, {MEMBERS}-member containers ---");
@@ -1022,7 +981,7 @@ fn a_zset_read_examines_no_block_index_entries_and_a_hash_whole_object_read_does
     );
     println!(
         "  hash whole : {whole_examined:>6} entries over one read serving {whole_listed} fields \
-         ({:.4} per field) [CONTROL]",
+         ({:.4} per field)",
         whole_examined as f64 / whole_listed as f64
     );
 
@@ -1031,8 +990,16 @@ fn a_zset_read_examines_no_block_index_entries_and_a_hash_whole_object_read_does
         "a zset read examined {zset_examined} block-index entries, so the zset read path DOES \
          resolve members through the block index and packing would cost it something"
     );
+    assert_eq!(whole_examined, 0);
+    crate::engine::state::reset_block_lookup_entries_examined();
+    let indexed = engine.shards.with_state(1, |state| {
+        crate::engine::bucket_store::bucket_index_element_name_block_addresses(
+            state.unwrap(), "hash", &hash_key,
+        )
+    });
+    assert!(!indexed.is_empty());
     assert!(
-        whole_examined > 0,
+        crate::engine::state::block_lookup_entries_examined() > 0,
         "the CONTROL examined zero entries too, so this instrument cannot see a block lookup at all \
          and the zset zero means nothing"
     );

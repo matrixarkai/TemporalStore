@@ -327,13 +327,8 @@ fn slab_collection_runs_on_the_tick_its_gate_opens_and_an_idle_store_takes_no_lo
     );
 }
 
-/// A CLOSED SLAB GATE RE-OPENS WITHIN A SECOND OF LIVE BYTES FALLING. The gate reads the published
-/// per-slab tally, which the tick republishes at most once a second; between publishes it reads the
-/// old figure. On a mostly-live store the gate reads closed; every key is then overwritten, so the
-/// sealed slabs' blocks go stale, and right after that the gate still reads closed (CONTROL: the
-/// tally is stale, so the republish is what this test is about). Ticks then run, and page
-/// collection must start within one republish interval (plus a tick) of the fall. Without the
-/// republish it would never start.
+/// The maintained live tally notices overwrites immediately. Collection
+/// must run within a second even when no periodic round is due.
 #[test]
 fn a_closed_slab_gate_reopens_within_a_second_of_live_bytes_falling() {
     let options = StorageManagerOptions::default();
@@ -345,18 +340,21 @@ fn a_closed_slab_gate_reopens_within_a_second_of_live_bytes_falling() {
     assert!(!runtime.slab_live_fraction_gate(&options), "CONTROL: the mostly-live store must start with the gate closed");
 
     let engine = runtime.engine();
+    let gate = || engine.block_store().reclaim_gate(
+        crate::block_store::DEFAULT_RECLAIM_UTILITY_THRESHOLD_BASIS_POINTS,
+    );
+    let before = gate();
+    assert!(before.ready && before.live_bytes > 0);
     for index in 0..2000 {
-        engine.execute(ExecuteRequest {
+        assert!(engine.execute(ExecuteRequest {
             shard_id: SHARD,
             command: Command::StringSet { key: format!("window-{index:06}"), value: vec![b'w'; 96] },
-        });
+        }).status.ok);
     }
-    let _ = engine.block_store().roll_slab_for_shard(SHARD);
     let fell_at = Instant::now();
-    assert!(
-        !runtime.slab_live_fraction_gate(&options),
-        "CONTROL: right after the fall the published tally must still read the old live bytes"
-    );
+    let after = gate();
+    assert!(after.ready && after.live_bytes < before.live_bytes && after.due, "{after:?}");
+    engine.block_store().roll_slab_for_shard(SHARD).unwrap();
 
     let mut opened_after = None;
     while fell_at.elapsed() < Duration::from_secs(3) {

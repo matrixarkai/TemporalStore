@@ -350,8 +350,35 @@ fn an_image_whose_tail_is_emptied_is_refused_by_the_install() {
 fn placements_that_keep_the_senders_log_ids_cannot_be_read_by_the_peer() {
     let _everywhere = ValueOnceEverywhere::on();
     let _value_once = crate::engine::value_once_in_test(true);
-    let (cluster, expected) = leader_with_log_resident_values();
-    let snapshot = cluster.create_snapshot().expect("create_snapshot must succeed");
+    let (cluster, _) = leader_with_log_resident_values();
+    // Retire the first record so that the shipped suffix starts at a
+    // different byte offset on the peer. A full copy can preserve every ID.
+    let leader = cluster.node_engine_for_test(1).unwrap();
+    let replacement = leader.execute(ExecuteRequest {
+        shard_id: 1,
+        command: Command::StringSet {
+            key: "raft-0000".into(),
+            value: b"replacement".to_vec(),
+        },
+    });
+    assert!(replacement.status.ok);
+    let expected = served(&leader);
+    let mut snapshot = cluster.create_snapshot().expect("create_snapshot must succeed");
+    let tail = &mut snapshot.state_image.as_mut().unwrap().log_tail;
+    assert!(tail.len() > 1);
+    tail.remove(0);
+    let control = crate::raft::rebuild_snapshot_engine(&snapshot).expect("install the retained suffix");
+    assert_eq!(served(&control), expected);
+    let offsets = |engine: &TemporalEngine| {
+        let (records, truncated) = engine.write_ahead_log_store()
+            .scan_decoded(1, 0, u64::MAX, u64::MAX).unwrap();
+        assert!(!truncated);
+        records.into_iter().map(|(id, record)| (record.sequence, id))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let source = offsets(&leader);
+    let landed = offsets(&control);
+    assert!(landed.iter().any(|(seq, id)| source.get(seq).is_some_and(|old| old != id)));
     crate::engine::install_keeps_sender_log_ids_for_test(true);
     let rebuilt = crate::raft::rebuild_snapshot_engine(&snapshot);
     crate::engine::install_keeps_sender_log_ids_for_test(false);
