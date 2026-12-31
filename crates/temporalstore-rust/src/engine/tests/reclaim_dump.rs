@@ -657,6 +657,13 @@ fn resident_materialization_race(delete: bool) {
     assert_eq!(engine.registration_count_for_test(RECLAIM_DUMP_SHARD),
         if delete { registrations_after_mutation } else { 0 });
     check(&engine);
+    // Both mutations use asynchronous storage. Wait for the accepted
+    // overwrite or deletion to reach the WAL before reopening its directory.
+    engine.write_ahead_log_store().flush(RECLAIM_DUMP_SHARD).unwrap();
+    let (records, truncated) = engine.write_ahead_log_store()
+        .scan_decoded(RECLAIM_DUMP_SHARD, 0, u64::MAX, u64::MAX).unwrap();
+    assert!(!truncated);
+    assert_eq!(records.len(), 2, "both mutations must be durable before reopen");
     drop(engine);
     let restored = reclaim_dump_engine(dir.path(), "materialize-race");
     restored.load_shard(RECLAIM_DUMP_SHARD);
