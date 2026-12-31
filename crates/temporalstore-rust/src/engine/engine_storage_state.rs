@@ -2172,6 +2172,11 @@ impl<'a> BlockKeysByPosition<'a> {
             KEYED_INVERSIONS.with(|cell| cell.set(cell.get().saturating_add(1)));
             Self::from_parts_for_keys_impl::<false>(objects, lookup, keys.clone(), filed_hint)
         };
+        if !hashes.has_recorded_rows() && !sets.has_recorded_rows()
+            && !zsets.has_recorded_rows() && !lists.has_recorded_rows()
+        {
+            return inversion;
+        }
         let mut file = |kind, object_key, refs| {
             if WITH_HANDLES {
                 inversion.file_identity(kind, object_key, refs);

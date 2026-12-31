@@ -6565,6 +6565,23 @@ fn capture_key_states(shard: &ShardState, keys: &[impl AsRef<str>]) -> Vec<crate
     capture_key_states_with(shard, keys, |_| None, std::convert::identity)
 }
 
+/// A selected dump can check these same homes once for its whole record batch.
+/// If any home is populated the per-key capture still decides what to emit.
+fn has_any_dump_key_metadata(shard: &ShardState) -> bool {
+    !shard.features().is_empty()
+        || !shard.expires_at_ms().is_empty()
+        || !shard.control_state_changes.is_empty()
+        || !shard.control_state_selection.is_empty()
+        || !shard.context_nodes().is_empty()
+        || !shard.context_events().is_empty()
+        || !shard.context_indexes().is_empty()
+        || !shard.context_audits().is_empty()
+        || !shard.context_children().is_empty()
+        || !shard.context_summaries().is_empty()
+        || !shard.context_compressions().is_empty()
+        || !shard.context_entities().is_empty()
+}
+
 fn capture_key_states_with<K>(
     shard: &ShardState,
     keys: &[impl AsRef<str>],

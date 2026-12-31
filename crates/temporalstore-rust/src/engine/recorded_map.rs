@@ -1179,6 +1179,11 @@ impl<K: RecordedKind> RecordedMap<K> {
         self.entries.get(object_key)?.refs.as_ref()
     }
 
+    /// Rows can retain block references even when their element maps are vacant.
+    pub(super) fn has_recorded_rows(&self) -> bool {
+        !self.entries.is_empty()
+    }
+
     /// THE ROW'S OWN KEY AND ITS REFS, for an inversion that names the object by the allocation the
     /// map already holds rather than by a copy of its text.
     pub(super) fn refs_with_key(
@@ -2644,6 +2649,18 @@ mod live_row_count_tests {
         assert!(map.set_refs(key, crate::engine::state::BlockRefs::One(
             crate::engine::state::BlockLookupRef { routing_bucket: 3, block_ref_key: handle },
         )));
+    }
+
+    #[test]
+    fn vacant_container_with_block_refs_is_a_recorded_row() {
+        let mut map = RecordedMap::<HashKind>::default();
+        assert!(!map.has_recorded_rows());
+
+        keep_ref(&mut map, "retained", 1);
+
+        assert!(map.is_empty());
+        assert!(map.has_recorded_rows());
+        assert!(map.refs_with_key("retained").is_some());
     }
 
     #[test]

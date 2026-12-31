@@ -80,7 +80,6 @@ impl TemporalEngine {
         self.shards.with_handle_state(owner, |state| {
             let state = state.ok_or(Unavailable::OwnerGone)?;
             let anchor = state.checkpoint_wal_sequence().ok_or(Unavailable::IncompleteApplication)?;
-            let (start, end) = state.routing_range();
             if let Some(dp) = dump_phases.as_deref_mut() {
                 dp.enter("dump: capture select eligible buckets");
             }
@@ -117,13 +116,16 @@ impl TemporalEngine {
             }
             let mut nodes = Vec::with_capacity(selected.len());
             let mut records = Vec::with_capacity(selected.len());
+            let has_key_metadata = super::super::has_any_dump_key_metadata(state);
             for &bucket in selected {
                 if let Some(node) = state.bucket_index.bucket_map.shared_node(&bucket) {
                     nodes.push((bucket, Arc::clone(node)));
                 }
                 state.dirty_objects.with_bucket_keys(bucket, |keys| {
                     if !keys.is_empty() {
-                        records.push(build_bucket_dump(state, bucket, anchor, keys, start, end));
+                        records.push(build_bucket_dump_with_key_metadata(
+                            state, bucket, anchor, keys, has_key_metadata,
+                        ));
                     }
                 });
             }
