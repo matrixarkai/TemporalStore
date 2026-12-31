@@ -824,18 +824,17 @@ fn every_site_that_hard_codes_the_whole_routing_range_is_accounted_for() {
     const LITERAL_RANGE_SITES: &[&str] = &[
         "engine.rs :: block_routing_bucket x1",
         "engine/storage_bucket_internals.rs :: bucket_for_object x2",
-        "engine/storage_lifecycle_methods.rs :: bucket_for_object x1",
-        "engine/storage_reporting.rs :: bucket_for_object x2",
+        "engine/dump_wal_dependencies.rs :: block_routing_bucket x1",
+        "engine/storage_reporting.rs :: bucket_for_object x3",
     ];
 
     /// Of those, the sites that do NOT consult the bucket the block is filed under first.
     ///
-    /// ONE LEFT, and it is the record field no reader consults -- see
-    /// `the_delete_outcomes_routing_bucket_is_a_record_field_no_reader_consults`. The two that
-    /// FILE a block left this list by leaving the list above: they read the shard's own range now.
-    /// `shard_carried_range::the_two_sites_that_file_a_block_now_file_it_under_the_shards_own_range`
-    /// is what holds that, with both buckets named.
-    const STILL_GUESSING: &[&str] = &["engine.rs :: block_routing_bucket x1"];
+    /// Removal outcomes use the unscoped hash at both creation and proof validation.
+    const STILL_GUESSING: &[&str] = &[
+        "engine.rs :: block_routing_bucket x1",
+        "engine/dump_wal_dependencies.rs :: block_routing_bucket x1",
+    ];
 
     const DOORS: [&str; 2] = ["block_routing_bucket(", "bucket_for_object("];
 

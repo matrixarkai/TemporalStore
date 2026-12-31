@@ -133,23 +133,9 @@ const MEMBERS_PER_KEY: usize = 25;
 /// was the identity on it and its trade has a ceiling of zero. Both facts are asserted, not assumed.
 const ROUTED_KEYS: usize = 200;
 
-/// What the entry gives up per block if `object_key` becomes a `u16` ordinal -- NOTHING, NOW.
-///
-/// It was sixteen, and the sixteen were real: an `Arc<str>` on every block against a two-byte
-/// ordinal. THOSE SIXTEEN BYTES HAVE BEEN TAKEN, by a different route. The identity left the entry
-/// altogether and lives once per object in `CoreIndex::object_block_lookup`; the entry is
-/// twenty-four bytes and the stride thirty-two, which is exactly where the ordinal would have
-/// landed. So an ordinal now narrows nothing at all.
-///
-/// AND THAT IS NOT THIS MODULE'S ROUTE BEING ADOPTED. Section 3 refuses the entry POINTING AT THE
-/// BUCKET'S OBJECT LIST, on identity grounds that have nothing to do with width -- a list ordinal
-/// is a position, and a position is not a way back to the characters. The lookup is a different
-/// structure that already held one key per object before this change and holds exactly one now.
-/// What changed is that the saving this module's section 1 priced is spent, so the refusal rests
-/// on the identity grounds it always had PLUS the observation that there is nothing left to buy.
-///
-/// Derived below and asserted against the derivation, never read as this literal.
-const CLAIMED_SAVING_PER_BLOCK: usize = 0;
+/// A packed entry has a 24-byte stride including its key. Both ordinal layouts
+/// require 32 bytes. Keep the difference signed so extra storage is visible.
+const CLAIMED_SAVING_PER_BLOCK: isize = -8;
 
 // =================================================================================================
 // HARNESS
@@ -430,7 +416,7 @@ fn a_u8_ordinal_buys_nothing_over_a_u16_because_both_tails_round_the_same() {
     let stride_now = size_of::<(u64, BlockIndex)>();
     let stride_u16 = size_of::<(u64, OrdinalEntryU16)>();
     let stride_u8 = size_of::<(u64, OrdinalEntryU8)>();
-    let saving = stride_now - stride_u16;
+    let saving = stride_now as isize - stride_u16 as isize;
 
     println!("\n=== entry and stride, before and after ===");
     println!("  shape          entry  stride");
@@ -448,13 +434,8 @@ fn a_u8_ordinal_buys_nothing_over_a_u16_because_both_tails_round_the_same() {
     // THE ORDINAL LANDS EXACTLY WHERE THE ENTRY ALREADY IS, which is why this is an equality and
     // not a `<`. It asserted `u16_total < entry_total` -- the ordinal narrows the entry -- and that
     // held while the entry carried an `Arc<str>`. The identity left; both are twenty-four.
-    assert_eq!(
-        u16_total, entry_total,
-        "a u16 ordinal lands on {u16_total} against the live entry's {entry_total}. The sixteen \
-         bytes a block it was priced at have already been taken by the identity leaving the entry, \
-         so it must land on exactly the same width -- if it narrows further, something else has \
-         moved and this module's arithmetic needs remeasuring"
-    );
+    assert_eq!(entry_total, 16);
+    assert_eq!(u16_total, entry_total + 8, "the unpacked mirror adds one word");
     assert_eq!(
         u16_total, u8_total,
         "a u8 ordinal lands on {u8_total} where the u16 lands on {u16_total}. The whole reason to \
@@ -471,12 +452,7 @@ fn a_u8_ordinal_buys_nothing_over_a_u16_because_both_tails_round_the_same() {
          is {saving}, not {CLAIMED_SAVING_PER_BLOCK}. The per-arm trade is quoted against \
          this number and must be recomputed"
     );
-    println!(
-        "  VERDICT: the arithmetic is SPENT -- {saving} bytes a block, because the sixteen it \
-         priced were taken by the identity leaving the entry. The u8 adds nothing to the u16 and \
-         the u16 adds nothing to today. What follows is why the route was refused on identity \
-         grounds that never depended on the width."
-    );
+    println!("  Both ordinal widths add {} bytes per block over the packed address.", -saving);
 }
 
 // =================================================================================================
@@ -810,7 +786,7 @@ fn the_row_collapse_does_not_reopen_the_route_because_the_routed_arm_did_not_mov
     let (string_blocks, string_rows) = blocks_and_index_rows(&engine, "string", &string_keys);
 
     // The saving is measured, not assumed, so this arithmetic moves with a sibling width step.
-    let saving = size_of::<(u64, BlockIndex)>() - size_of::<(u64, OrdinalEntryU16)>();
+    let saving = size_of::<(u64, BlockIndex)>() as isize - size_of::<(u64, OrdinalEntryU16)>() as isize;
     // What one row of the list that would have to exist costs: a shared pointer to the name.
     let row_cost = size_of::<Arc<str>>();
 

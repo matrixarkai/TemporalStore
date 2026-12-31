@@ -342,11 +342,12 @@ fn both_gone_field_sum() -> usize {
 /// one. A parallel literal would have gone on summing a field that was no longer there.
 fn live_entry_field_sum() -> usize {
     let probe = BlockIndex::new(StoredModelKind::String, an_address(), false, false);
-    // FOUR TERMS NOW. The `object_key` term went with the field, and this function is the one
-    // that EARNED its shape twice: it builds a real `BlockIndex` and reads `size_of_val` off each
-    // field, so a field leaving the declaration stops it compiling. A parallel list of widths
-    // would have gone on summing a term that was no longer there, which is what happened to four
-    // mirrors elsewhere in this tree.
+    std::mem::size_of_val(&probe.address)
+}
+
+// The historical mirrors below charge the decoded model and flags separately.
+fn unpacked_field_sum() -> usize {
+    let probe = BlockIndex::new(StoredModelKind::String, an_address(), false, false);
     std::mem::size_of_val(&probe.model_id())
         + std::mem::size_of_val(&probe.address)
         + std::mem::size_of_val(&probe.dirty())
@@ -382,24 +383,10 @@ fn the_width_an_object_ordinal_would_reach_against_the_live_entrys_own() {
     // (E0560, "has no field named `element_name`"), which is the strongest form of this guard: the
     // sum is taken off a real instance rather than a parallel literal, so a field that leaves the
     // declaration cannot leave the sum silently.
-    assert_eq!(
-        24,
-        std::mem::size_of::<BlockIndex>(),
-        "the live entry is {} bytes, not 24, so every figure below is anchored on a width that \
-         has moved",
-        std::mem::size_of::<BlockIndex>()
-    );
-    assert_eq!(
-        19,
-        live_entry_field_sum(),
-        "the live entry's fields add up to {} rather than 19; the identity has left the entry on \
-         top of the two LOG-ONLY fields that went before it, so the ZERO SLACK this leg was \
-         priced against has been gone for two legs",
-        live_entry_field_sum()
-    );
+    assert_eq!(16, std::mem::size_of::<BlockIndex>());
+    assert_eq!(16, live_entry_field_sum());
+    assert_eq!(19, unpacked_field_sum());
 
-    // WHAT THE ORDINAL PRODUCES: 44 of field in 48. MEASURED on the real struct and reproduced
-    // here; see `OrdinalEntry`'s own doc comment for the rustc transcript.
     assert_eq!(
         44,
         ordinal_entry_field_sum(),
@@ -477,7 +464,7 @@ fn the_width_an_object_ordinal_would_reach_against_the_live_entrys_own() {
     // than done in a commit about the width, where a rebuilt mirror would move the ordinal
     // figures this module's verdict rests on.
     assert_eq!(
-        live_entry_field_sum() + std::mem::size_of::<Option<Arc<str>>>()
+        unpacked_field_sum() + std::mem::size_of::<Option<Arc<str>>>()
         + std::mem::size_of::<crate::index_log::IndexItemKind>()   // kind, retired
         + std::mem::size_of::<u32>()                               // routing_bucket, retired
         + std::mem::size_of::<Arc<str>>()                          // object_key, retired here
@@ -494,7 +481,7 @@ fn the_width_an_object_ordinal_would_reach_against_the_live_entrys_own() {
     // bytes go back on this side for the same reason -- the mirror still carries a key and the
     // live entry does not.
     assert_eq!(
-        live_entry_field_sum()
+        unpacked_field_sum()
         + std::mem::size_of::<crate::index_log::IndexItemKind>()   // kind, retired
         + std::mem::size_of::<u32>()                               // routing_bucket, retired
         + std::mem::size_of::<Arc<str>>()                          // object_key, retired here
@@ -502,7 +489,7 @@ fn the_width_an_object_ordinal_would_reach_against_the_live_entrys_own() {
         both_gone_field_sum() - std::mem::size_of::<u32>() + std::mem::size_of::<Arc<str>>(),
         "28 does not reconstruct to the live {} by putting the key back, so the 32 probe is not \
          pinned to this type at all",
-        live_entry_field_sum()
+        unpacked_field_sum()
     );
 
     // THE ORDINAL'S WIDTH DOES NOT MOVE THE ENTRY AT ALL, u8 THROUGH u64 -- and this paragraph is
