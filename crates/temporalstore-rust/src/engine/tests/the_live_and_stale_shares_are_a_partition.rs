@@ -72,7 +72,6 @@ fn as_pct(ppm: u64) -> f64 {
 }
 
 #[test]
-#[ignore = "rewrites 1,000 keys four times; run by name"]
 fn the_live_and_stale_shares_are_a_partition() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = crate::TemporalEngine::with_local_dirs(

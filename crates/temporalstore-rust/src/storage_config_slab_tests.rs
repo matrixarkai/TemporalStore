@@ -140,7 +140,6 @@ fn public_getter_matches_current_environment() {
 }
 
 #[test]
-#[ignore]
 fn measure_live_slab_lookup() {
     use std::hint::black_box;
     use std::time::Instant;

@@ -353,7 +353,6 @@ fn total<T>(contents: &BTreeMap<u32, BTreeSet<T>>) -> usize {
 ///
 /// rust-internal: reads the engine's own bucket index, no product behaviour
 #[test]
-#[ignore = "seeds four stores up to 40,000 records each; run by name"]
 fn the_blocks_a_bucket_holds_are_decided_by_the_routing_range() {
     let mut path_lengths: Vec<usize> = Vec::new();
     let mut observed: BTreeMap<(usize, u32), BlocksPerBucket> = BTreeMap::new();
@@ -499,7 +498,6 @@ fn the_blocks_a_bucket_holds_are_decided_by_the_routing_range() {
 ///
 /// rust-internal: reads the engine's own placement functions, no product behaviour
 #[test]
-#[ignore = "seeds a container store; run by name"]
 fn routing_never_sees_the_element_name_which_is_why_a_containers_blocks_share_one_bucket() {
     // --- Against the functions themselves, at both widths. ---
     for end_routing_bucket in [WIDE_END, NARROW_END] {
@@ -642,7 +640,6 @@ fn routing_never_sees_the_element_name_which_is_why_a_containers_blocks_share_on
 ///
 /// rust-internal: reads the engine's own bucket index, no product behaviour
 #[test]
-#[ignore = "seeds two stores of 4,000 records; run by name"]
 fn the_narrow_range_holds_the_same_blocks_the_wide_one_does_bucket_for_bucket() {
     let mut key_sets: BTreeMap<u32, BTreeMap<u32, BTreeSet<String>>> = BTreeMap::new();
     let mut handle_sets: BTreeMap<u32, BTreeSet<u64>> = BTreeMap::new();
@@ -768,7 +765,6 @@ fn the_narrow_range_holds_the_same_blocks_the_wide_one_does_bucket_for_bucket() 
 ///
 /// rust-internal: drives the engine's own restart, no product behaviour
 #[test]
-#[ignore = "seeds and restarts two stores; run by name"]
 fn a_store_reopened_on_the_other_range_keeps_every_block_in_both_directions() {
     const RECORDS: usize = 2_000;
     let mut grouped: BTreeMap<&str, usize> = BTreeMap::new();
@@ -1226,7 +1222,6 @@ impl Arm {
 ///
 /// rust-internal: reads the engine's own dirty index, no product behaviour
 #[test]
-#[ignore = "seeds two stores of 4,000 records; run by name"]
 fn filling_a_bucket_coarsens_the_dirty_set_by_exactly_the_keys_it_holds() {
     let mut observed: BTreeMap<u32, (usize, usize, usize, usize, usize)> = BTreeMap::new();
 
@@ -1348,7 +1343,6 @@ fn filling_a_bucket_coarsens_the_dirty_set_by_exactly_the_keys_it_holds() {
 ///
 /// rust-internal: reads the engine's own placement function, no product behaviour
 #[test]
-#[ignore = "seeds a routed store; run by name"]
 fn an_objects_bucket_cannot_be_recomputed_from_its_key_once_the_range_has_moved() {
     const KEYS: usize = 4_000;
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1460,7 +1454,6 @@ fn an_objects_bucket_cannot_be_recomputed_from_its_key_once_the_range_has_moved(
 ///
 /// rust-internal: reads the engine's own bucket map, no product behaviour
 #[test]
-#[ignore = "seeds two stores; run by name"]
 fn deriving_an_objects_blocks_from_the_flat_list_walks_the_whole_bucket() {
     #[derive(Default)]
     struct Walk {
@@ -1693,7 +1686,6 @@ fn deriving_an_objects_blocks_from_the_flat_list_walks_the_whole_bucket() {
 ///
 /// rust-internal: reads the engine's own placement function, no product behaviour
 #[test]
-#[ignore = "seeds and compacts two stores; run by name"]
 fn the_bucket_a_block_is_filed_in_is_the_bucket_its_key_computes_within_one_range() {
     /// Every block, checked against the recomputation, at a known range.
     struct Verdict {
@@ -1899,7 +1891,6 @@ fn the_bucket_a_block_is_filed_in_is_the_bucket_its_key_computes_within_one_rang
 ///
 /// rust-internal: reads the engine's own routing range, no product behaviour
 #[test]
-#[ignore = "seeds a store; run by name"]
 fn the_loaded_range_is_reachable_from_the_state_the_bucket_set_reader_already_takes() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = engine_on(dir.path());
@@ -1985,7 +1976,6 @@ fn the_loaded_range_is_reachable_from_the_state_the_bucket_set_reader_already_ta
 ///
 /// rust-internal: reads the engine's own placement function and stamp file, no product behaviour
 #[test]
-#[ignore = "seeds a store and reloads it; run by name"]
 fn a_pre_stamp_store_built_narrow_is_adopted_onto_a_range_that_cannot_compute_its_buckets() {
     let dir = tempfile::tempdir().expect("tempdir");
     let blocks = dir.path().join("blocks");

@@ -362,7 +362,6 @@ fn name_pointer_width(_engine: &TemporalEngine) -> usize {
 /// Every arm row carries the bucket count, its share of buckets, the blocks those buckets hold and
 /// its share of blocks, and both sets of rows are asserted to sum to the store's own totals.
 #[test]
-#[ignore = "seeds four mixed stores up to 40,000 records each; run by name"]
 fn the_layout_arm_an_object_list_would_pay_for_is_now_the_container_arm_and_still_absent_at_the_shipped_range()
 {
     let mut path_lengths: Vec<usize> = Vec::new();
@@ -602,7 +601,6 @@ fn the_layout_arm_an_object_list_would_pay_for_is_now_the_container_arm_and_stil
 ///
 /// rust-internal: arithmetic over the engine's own bucket index; no product behaviour
 #[test]
-#[ignore = "seeds four mixed stores up to 40,000 records each; run by name"]
 fn a_per_bucket_dispatch_cannot_separate_the_keys_the_object_list_wins_on_from_the_ones_it_loses_on()
 {
     /// A Vec's header, charged once per bucket that grows an object list.
@@ -789,7 +787,6 @@ fn a_per_bucket_dispatch_cannot_separate_the_keys_the_object_list_wins_on_from_t
 ///
 /// rust-internal: reads the engine's own bucket index; no product behaviour
 #[test]
-#[ignore = "seeds two mixed stores; run by name"]
 fn the_object_list_this_bucket_stores_is_now_one_row_per_key_which_is_the_list_the_proposal_wanted() {
     for (records, end) in [(SMALL, NARROW_END), (LARGE, NARROW_END)] {
         let dir = tempfile::tempdir().expect("tempdir");

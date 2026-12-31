@@ -379,7 +379,6 @@ fn blocks_per_object(engine: &TemporalEngine) -> BlocksPerObject {
 /// THE STORE PATH LENGTH is held constant and asserted. Counts are immune to it; allocation bytes
 /// move at about six bytes a character, which is why no byte figure in this test is a claim.
 #[test]
-#[ignore = "seeds twelve stores up to 40,000 records each; run by name"]
 fn the_blocks_of_one_object_are_two_populations_at_both_routing_ranges() {
     let mut path_lengths: Vec<usize> = Vec::new();
     let mut arms: Vec<(String, u32, BlocksPerObject)> = Vec::new();
@@ -970,7 +969,6 @@ fn a_handle_for_the_element_name_costs_a_table_entry_per_block() {
 /// the caller's own text and is not an encoding of anything, which is what stops this reporting a
 /// saving on names that have none.
 #[test]
-#[ignore = "seeds two stores; run by name"]
 fn the_element_name_name_is_hex_text_for_numbers_and_that_half_is_measured() {
     let mut rows: Vec<(String, BlocksPerObject)> = Vec::new();
     let mut path_lengths: Vec<usize> = Vec::new();

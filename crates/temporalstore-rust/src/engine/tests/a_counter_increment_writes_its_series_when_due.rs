@@ -308,7 +308,6 @@ fn counter_span(engine: &TemporalEngine, base: u64, writes: u64) {
 }
 
 #[test]
-#[ignore]
 fn a_counter_increment_for_the_profiler() {
     let entries = std::env::var("CTR_E").ok().and_then(|v| v.parse().ok()).unwrap_or(800u64);
     let writes = std::env::var("CTR_K").ok().and_then(|v| v.parse().ok()).unwrap_or(400u64);
@@ -713,7 +712,6 @@ fn a_log_cut_mid_record_recovers_a_prefix_of_the_writes_of_every_counter_arm() {
 /// point), measure the log and block bytes, drop the engine with no unload, recover. PRINTS how the
 /// recovered series differs from the live one and requires them equal.
 #[test]
-#[ignore]
 fn a_counter_at_the_default_cap_recovers_held_at_the_cap() {
     let cap = crate::control::Config::default().control_state_max_size();
     let mut failures = Vec::new();

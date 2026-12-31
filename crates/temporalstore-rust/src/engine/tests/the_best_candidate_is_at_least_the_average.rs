@@ -67,7 +67,6 @@ fn value_of(index: usize, round: usize) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "seeds two sealed slabs and rewrites them at two densities; run by name"]
 fn the_best_candidate_is_at_least_the_average() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = crate::TemporalEngine::with_local_dirs(

@@ -8487,7 +8487,6 @@ const RETIRED_NAMES: &[&str] = &[
     /// Every count is asserted as a separate half. Five defects in this area each presented as
     /// one half full and the other zero, and a combined total hid all of them.
     #[test]
-    #[ignore]
     fn the_purge_at_scale() {
         purge_at_scale_arm(8_000);
     }
@@ -8502,7 +8501,6 @@ const RETIRED_NAMES: &[&str] = &[
     /// arm above still produces a measurement, and this one should be reported as not run rather
     /// than scaled up from the other.
     #[test]
-    #[ignore]
     fn the_purge_at_eighty_thousand_slabs() {
         purge_at_scale_arm(80_000);
     }
@@ -10452,7 +10450,6 @@ const RETIRED_NAMES: &[&str] = &[
     /// answers the question correctness cannot -- what a roll costs while it holds the store lock,
     /// on a directory and a manifest that have been accumulating for the life of the shard.
     #[test]
-    #[ignore]
     fn the_roll_at_scale() {
         roll_at_scale_arm(8_000);
     }
@@ -10465,7 +10462,6 @@ const RETIRED_NAMES: &[&str] = &[
     /// SEPARATE FROM THE 8,000 ARM BECAUSE IT IS THE EXPENSIVE ONE, and on a box that cannot spare
     /// the disk it should be reported as not run rather than scaled up from the other.
     #[test]
-    #[ignore]
     fn the_roll_at_eighty_thousand_slabs() {
         roll_at_scale_arm(80_000);
     }

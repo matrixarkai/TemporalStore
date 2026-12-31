@@ -285,8 +285,17 @@ fn a_superseded_dump_cannot_clear_the_newer_generations_tail() {
 }
 
 #[test]
-#[ignore = "run alone with MATRIXARK_BULK_INGEST=1"]
 fn a_frozen_bulk_image_does_not_retire_growth_it_never_captured() {
+    if std::env::var_os("MATRIXARK_BULK_INGEST").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        let name = "engine::dump_growth_tests::a_frozen_bulk_image_does_not_retire_growth_it_never_captured";
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads=1"])
+            .env("MATRIXARK_BULK_INGEST", "1")
+            .output().unwrap();
+        assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}");
+        return;
+    }
     assert!(
         bulk_ingest_mode(),
         "this guard requires a fresh bulk-mode process"

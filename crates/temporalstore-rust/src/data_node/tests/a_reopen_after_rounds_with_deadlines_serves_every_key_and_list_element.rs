@@ -543,7 +543,6 @@ fn a_reopen_after_cycle_rounds_with_deadlines_serves_every_key_and_list_element(
 ///
 ///   cargo test --release -p temporalstore-rust --lib which_writes_a_failing_reopen_needs -- --ignored --nocapture
 #[test]
-#[ignore]
 fn which_writes_a_failing_reopen_needs() {
     let variants = [
         ("all", ALL),

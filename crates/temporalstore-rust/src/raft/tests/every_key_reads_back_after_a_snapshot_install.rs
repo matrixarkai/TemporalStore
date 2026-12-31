@@ -53,7 +53,6 @@ macro_rules! guards {
                 }
 
                 #[test]
-                #[ignore = "target state: every imported slab is owned by the importing shard; enabled by the owned-import change"]
                 fn a_snapshot_install_lands_slabs_and_every_slab_is_owned_by_the_shard() {
                     let model = model_named(stringify!($model));
                     let peer = after_a_snapshot_install(&model);

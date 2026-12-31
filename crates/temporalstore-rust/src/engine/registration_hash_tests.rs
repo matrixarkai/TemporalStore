@@ -57,7 +57,6 @@ fn replace_and_read<S: BuildHasher>(
 }
 
 #[test]
-#[ignore = "release timing fixture"]
 fn record_registration_hashing_cost() {
     let dir = tempfile::tempdir().unwrap();
     let wal = LocalWriteAheadLogStore::new(dir.path().join("wal"));

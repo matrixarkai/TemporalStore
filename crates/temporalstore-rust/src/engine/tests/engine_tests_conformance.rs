@@ -858,7 +858,6 @@ fn conformance_oracle_matches_reference_model() {
 }
 
 #[test]
-#[ignore]
 fn debug_minimize_seed() {
     // Diagnostic tool: replays a seed command-by-command, reporting the first command after which a
     // reload loses state (delta-minimizes a harness failure to its trigger). Set `seed` to a

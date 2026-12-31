@@ -195,7 +195,6 @@ fn snapshot(engine: &crate::TemporalEngine, label: impl Into<String>) -> Snapsho
 }
 
 #[test]
-#[ignore = "writes 2,000 keys five times over and runs a reclaim cycle; run by name"]
 fn the_amplification_set_under_rewrite() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = crate::TemporalEngine::with_local_dirs(

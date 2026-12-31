@@ -375,7 +375,6 @@ fn durable_block_cache_reads_require_a_committed_sealed_source() {
 
 #[test]
 #[cfg(target_os = "linux")]
-#[ignore = "requires a CacheLib Navy bridge with persistence symbols"]
 fn navy_block_cache_factory_reopens_verified_sealed_records() {
     let root = tempfile::tempdir().unwrap();
     let cache_dir = tempfile::tempdir().unwrap();

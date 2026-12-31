@@ -93,7 +93,6 @@ fn the_read_counters_still_add_up_without_the_mutex() {
 
 /// Read latency while a writer appends and rolls. Prints, asserts nothing.
 #[test]
-#[ignore]
 fn read_latency_while_a_writer_holds_the_store_mutex() {
     let secs: u64 = std::env::var("BENCH_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
     let readers: usize = std::env::var("BENCH_READERS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
