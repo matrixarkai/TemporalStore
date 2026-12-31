@@ -3156,7 +3156,7 @@ impl TemporalEngine {
         if keys.is_empty() {
             return 0;
         }
-        handle.with_write(|state| {
+        self.shards.with_handle_state_mut(handle, |state| {
             let Some(shard) = state else {
                 return 0;
             };
@@ -3276,7 +3276,7 @@ impl TemporalEngine {
             return 0;
         }
         let cache = self.cache.for_shard(shard_id);
-        handle.with_write(|state| {
+        self.shards.with_handle_state_mut(handle, |state| {
             let Some(shard) = state else {
                 return 0;
             };

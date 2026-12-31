@@ -141,17 +141,24 @@ fn the_records_deadline_and_dirty_bit_have_no_production_writer() {
         );
     }
 
-    // The block-layout side table, which the `with_layout` arm needs.
-    let layout_sites: Vec<String> = production_mentions("object_block_layouts")
-        .into_iter()
-        .filter(|site| !site.contains("engine_storage_state.rs"))
-        .collect();
-    assert!(
-        layout_sites.is_empty(),
-        "`object_block_layouts` is now reached from production outside its own declaration: \
-         {layout_sites:?}. Same conclusion as above -- the machinery is being wired, so this \
-         module's claim is out of date."
-    );
+    // Portable snapshots carry and relocate existing layouts without constructing records.
+    let mut sites = Vec::new();
+    for site in production_mentions("object_block_layouts") {
+        let (path, line) = site.rsplit_once(':').unwrap();
+        let name = std::path::Path::new(path).file_name().unwrap().to_str().unwrap();
+        if name == "engine_storage_state.rs" {
+            continue;
+        }
+        let source = std::fs::read_to_string(path).unwrap();
+        let code = source.lines().nth(line.parse::<usize>().unwrap() - 1).unwrap().trim();
+        sites.push((name.to_owned(), code.to_owned()));
+    }
+    sites.sort();
+    assert_eq!(sites, vec![
+        ("checkpoint_capture.rs".into(), "object_block_layouts,".into()),
+        ("portable_checkpoint.rs".into(), "snapshot.object_block_layouts.translate_stored_block_slabs(|id| {".into()),
+        ("portable_checkpoint.rs".into(), "snapshot.object_block_layouts.visit_stored_block_locations(observe);".into()),
+    ]);
 }
 
 #[test]

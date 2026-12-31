@@ -4162,7 +4162,7 @@ fn single_block_element_names_are_held_inline() {
         let shard = state.expect("shard 1 loaded");
         let mut inline = 0usize;
         let mut spilled = 0usize;
-        for entry in shard.bucket_index.object_block_lookup.values() {
+        for (_, _, entry) in shard.bucket_index.every_object_with_refs() {
         // ONE SLOT PER OBJECT NOW, so this is a census of the object's own ref list rather than of
         // each element name's. `BlockRefs` is unchanged and the question is the same one: does a
         // single-block object spill its refs to a vector, or stay inline.
@@ -4554,7 +4554,10 @@ fn the_nested_lookup_still_serializes_as_the_flat_composite() {
 
     engine.shards.with_state(1, |state| {
         let shard = state.expect("shard 1 loaded");
-        let lookup = &shard.bucket_index.object_block_lookup;
+        // Exercise the legacy wire codec with real refs now owned by the string slot.
+        let refs = shard.bucket_index.object_block_refs("string", "nested-key").unwrap();
+        let flat = std::collections::BTreeMap::from([("6:string|10:nested-key|".to_owned(), refs.clone())]);
+        let lookup = &crate::engine::state::ObjectBlockLookup::from(flat);
         assert!(!lookup.is_empty(), "the write must produce a lookup entry");
 
         let json = serde_json::to_value(lookup).unwrap();
@@ -7085,9 +7088,9 @@ fn block_index_identity_string_cardinality() {
         let mut objects = 0usize;
         let mut model_bytes = 0usize;
         let mut key_bytes = 0usize;
-        for (_model, object, _refs) in shard.bucket_index.object_block_lookup.iter() {
+        for (_model, object, _refs) in shard.bucket_index.every_object_with_refs() {
             objects += 1;
-            distinct_keys.insert(object.as_ref());
+            distinct_keys.insert(object);
             key_bytes += object.len();
         }
         for bucket in shard.bucket_index.bucket_map.values() {
@@ -7353,12 +7356,11 @@ fn per_record_structure_census() {
         // The map is keyed by object now, so its length is the object count and the per-element-name
         // map it used to be compared against is gone. Both numbers are still reported, because the
         // interesting quantity is entries PER RECORD and one of them stopped existing.
-        let block_lookup_keys = shard.bucket_index.object_block_lookup.len();
+        let block_lookup_keys = shard.bucket_index.every_object_with_refs().count();
         let block_lookup_refs: usize = shard
             .bucket_index
-            .object_block_lookup
-            .values()
-            .map(crate::engine::state::BlockRefs::len)
+            .every_object_with_refs()
+            .map(|(_, _, refs)| refs.len())
             .sum();
         // `element_name_lookup_keys` WAS HERE AND IT WAS A SECOND COPY OF THE ROW ABOVE. It summed
         // `by_element_name.len()` per object, which has been exactly 1 per object since the element name
@@ -7403,8 +7405,7 @@ fn per_record_structure_census() {
         // Outer keys plus the block-ref key each entry holds.
         let block_lookup_bytes: usize = shard
             .bucket_index
-            .object_block_lookup
-            .iter()
+            .every_object_with_refs()
             .map(|(_model, object, entry)| {
             // The model is stored once for all its objects now, so only the object key is a
             // per-object cost here.
@@ -12793,7 +12794,7 @@ fn nesting_the_block_lookups_saved_what_it_measured() {
 
     engine.shards.with_state(1, |state| {
         let shard = state.expect("shard 1 loaded");
-        let lookup = &shard.bucket_index.object_block_lookup;
+        let lookup = shard.bucket_index.every_object_with_refs().collect::<Vec<_>>();
 
         // Held now: the (model, object) key once, and nothing else. The element name that used to sit on
         // each nested entry is gone with the level that held it.
@@ -13659,8 +13660,7 @@ fn what_one_block_costs_to_index() {
         // a run over a store that genuinely wrote no keys still fails.
         let lookup_key_bytes: usize = shard
             .bucket_index
-            .object_block_lookup
-            .iter()
+            .every_object_with_refs()
             .map(|(_model, object, _refs)| object.len())
             .sum();
         assert!(

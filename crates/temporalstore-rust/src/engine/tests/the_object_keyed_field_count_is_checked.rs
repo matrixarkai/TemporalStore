@@ -168,7 +168,7 @@ fn is_domain_keyed(ty: &str) -> bool {
 }
 
 #[test]
-fn the_object_keyed_field_count_is_seven_and_the_query_can_see_a_wrapped_type() {
+fn the_object_keyed_field_count_is_eight_and_the_query_can_see_a_wrapped_type() {
     let fields = shard_state_fields();
     assert!(
         fields.len() >= 25,
@@ -214,13 +214,14 @@ fn the_object_keyed_field_count_is_seven_and_the_query_can_see_a_wrapped_type() 
 
     assert_eq!(
         plain.len() + domain.len(),
-        7,
+        8,
         "object-keyed field count moved. Plain: {:?}. Domain: {:?}. If a merge landed, this \
          number is the campaign's headline and belongs in the pull request body; if it moved \
          without one, a field was added and the denominator changed under the campaign.",
         names,
         domain.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>()
     );
-    assert_eq!(plain.len(), 5, "the plain object-keyed fields changed: {names:?}");
+    assert!(names.contains(&"context_event_timeline"), "missing the per-key context timeline");
+    assert_eq!(plain.len(), 6, "the plain object-keyed fields changed: {names:?}");
     assert_eq!(domain.len(), 2, "the domain-keyed fields changed");
 }
