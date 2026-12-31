@@ -11221,11 +11221,8 @@ fn report_long_run_verdicts(run: &LongFootprintRun) {
 /// arithmetic and then keeps going long enough that a per-round slope is a trend rather than
 /// noise, at BOTH corpus sizes, because #1623's healthy 8k slab column did not generalise to 80k.
 ///
-/// WHAT IT DOES NOT DO: wait an hour. Quarantine's one-hour minimum age is crossed here by
-/// backdating the arrival stamp, which proves the MECHANISM under the shipped gate. The SCHEDULE
-/// -- that an unattended node eventually reaches the far side of that hour on its own -- is proved
-/// by `a_quarantined_slab_is_purged_after_a_real_hour_of_wall_clock`, and they are different
-/// claims. Both are here so neither is mistaken for the other.
+/// The long run uses injected age. The scheduled purge test below also
+/// crosses the end of the grace period on the wall clock.
 #[test]
 #[ignore]
 fn the_footprint_stays_bounded_over_a_long_run() {
@@ -11274,117 +11271,41 @@ fn the_footprint_stays_bounded_over_a_long_run() {
     }
 }
 
-/// THE SCHEDULE, not the mechanism: left alone for longer than the quarantine minimum age, does a
-/// node purge on its own? Takes over an hour of wall clock. Release only, driven by hand.
-///
-///   cargo test --release -p temporalstore-rust --lib \
-///       a_quarantined_slab_is_purged_after_a_real_hour_of_wall_clock \
-///       -- --ignored --nocapture --test-threads=1
-///
-/// Nothing else in this repo has ever run past `DELAYED_DESTROY_MIN_AGE_MS`, so "purged 0" has
-/// been the only observation available and it has been uninformative by construction. This waits.
-/// The corpus is deliberately small -- the question is a clock, not a scale -- and the rounds are
-/// paced so the run is mostly idle rather than mostly CPU.
+/// Leave the final part of the production grace period to the wall clock.
+/// No further writes or explicit purge calls may be needed to collect the slab.
 #[test]
-#[ignore]
-fn a_quarantined_slab_is_purged_after_a_real_hour_of_wall_clock() {
-    const RECORDS: usize = 8_000;
-    const PACE: std::time::Duration = std::time::Duration::from_secs(20);
-    // Ten minutes past the gate, so a slow round near the boundary does not decide the result.
-    let wait_for = std::time::Duration::from_millis(60 * 60 * 1_000 + 10 * 60 * 1_000);
-
+fn a_quarantined_slab_is_purged_when_the_wall_clock_crosses_the_grace_period() {
     let engine = TemporalEngine::default();
     engine.load_shard(1);
-    for index in 0..RECORDS {
-        engine.execute(ExecuteRequest {
-            shard_id: 1,
-            command: Command::StringSet {
-                key: format!("hour-{index:07}"),
-                value: vec![b'v'; 128],
-            },
-        });
-    }
-    for index in 0..RECORDS / 3 {
-        engine.execute(ExecuteRequest {
-            shard_id: 1,
-            command: Command::StringSet {
-                key: format!("hour-{index:07}"),
-                value: vec![b'w'; 192],
-            },
-        });
-    }
+    let store = engine.block_store();
+    store.install_slab(0, b"obsolete").unwrap();
+    store.install_slab(1, b"active").unwrap();
+    store.gc_slabs_before_with_live_refs_delayed_destroy(1, [1]).unwrap();
     let runtime = DataNodeRuntime::new_without_workers_with_options(
-        engine,
+        engine.clone(),
         DataNodeRuntimeOptions {
             worker_threads: 0,
             max_queue_depth: 4,
             max_background_queue_depth: 2,
         },
     );
-    let engine = runtime.engine();
-    let options = StorageManagerOptions::default();
-
-    let started = std::time::Instant::now();
-    let mut ever_quarantined = std::collections::BTreeSet::<u64>::new();
-    let mut purged = std::collections::BTreeSet::<u64>::new();
-    let mut rounds = 0usize;
-    eprintln!(
-        "  [hour] {RECORDS} records, then NO further writes. Running rounds every {:?} until {:?} \
-has passed; the quarantine minimum age is one hour.",
-        PACE, wait_for,
-    );
-    while started.elapsed() < wait_for {
-        let report = runtime.run_storage_manager_once(1, options.clone());
-        rounds += 1;
-        ever_quarantined.extend(
-            engine
-                .block_store()
-                .delayed_destroy_slab_ids()
-                .unwrap_or_default(),
-        );
-        if let Some(lifecycle) = report.lifecycle_report.as_ref() {
-            purged.extend(lifecycle.delayed_destroy_purged_slabs.iter().copied());
-        }
-        if rounds % 15 == 0 {
-            eprintln!(
-                "  [hour] {:>6.1} min, round {rounds}: quarantine {:?}, ever quarantined {:?}, \
-purged {:?}",
-                started.elapsed().as_secs_f64() / 60.0,
-                engine.block_store().delayed_destroy_slab_ids().unwrap_or_default(),
-                ever_quarantined,
-                purged,
-            );
-        }
-        std::thread::sleep(PACE);
+    let round = || {
+        let report = runtime.run_storage_manager_once(1, StorageManagerOptions::default());
+        assert!(report.status.ok, "{:?}", report.status);
+        report.lifecycle_report.is_some_and(|r| r.delayed_destroy_purged_slabs.contains(&0))
+    };
+    assert!(!round());
+    assert_eq!(store.delayed_destroy_slab_ids().unwrap(), vec![0]);
+    let grace = crate::block_store::DELAYED_DESTROY_MIN_AGE_MS;
+    assert_eq!(grace, 24 * 60 * 60 * 1_000);
+    assert_eq!(store.backdate_delayed_destroy_stamps_for_test(grace - 250).unwrap(), 1);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !round() {
+        assert!(std::time::Instant::now() < deadline, "scheduled purge never ran");
+        std::thread::sleep(std::time::Duration::from_millis(25));
     }
-
-    // DENOMINATORS. The elapsed time, the rounds, and something to purge -- in that order,
-    // because a "nothing was purged" from a run that never reached the hour, a run that ran no
-    // rounds, and a run with an empty quarantine are three different findings.
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed.as_millis() as u64 > 60 * 60 * 1_000,
-        "the run lasted {elapsed:?}, less than the one-hour quarantine minimum age, so a purge of \
-         zero would be uninformative by construction",
-    );
-    assert!(rounds > 0, "no maintenance round ran in {elapsed:?}");
-    assert!(
-        !ever_quarantined.is_empty(),
-        "no slab ever entered quarantine over {rounds} rounds and {elapsed:?}, so nothing could \
-         be purged and the assertion below would hold vacuously",
-    );
-    eprintln!(
-        "  [hour] {rounds} rounds over {:.1} min: ever quarantined {ever_quarantined:?}, purged \
-{purged:?}, still in quarantine {:?}",
-        elapsed.as_secs_f64() / 60.0,
-        engine.block_store().delayed_destroy_slab_ids().unwrap_or_default(),
-    );
-    assert!(
-        !purged.is_empty(),
-        "{} slabs sat in quarantine for more than the one-hour minimum age over {rounds} \
-         scheduled rounds and NONE was purged: {ever_quarantined:?}",
-        ever_quarantined.len(),
-    );
+    assert!(store.delayed_destroy_slab_ids().unwrap().is_empty());
+    assert_eq!(store.read_slab(1).unwrap(), b"active");
 }
 
 #[test]

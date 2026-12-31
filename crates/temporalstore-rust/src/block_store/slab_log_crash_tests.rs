@@ -31,9 +31,13 @@ impl Drop for KillOnDrop {
 }
 
 #[test]
-#[ignore = "subprocess entrypoint for the process-kill controls"]
 fn slab_log_crash_child() {
-    let root = std::env::var_os("TS_TEST_SLAB_KILL_ROOT").expect("a parent supplies the test root");
+    let Some(root) = std::env::var_os("TS_TEST_SLAB_KILL_ROOT") else {
+        // Run both sides of the sync boundary in sequence when selected directly.
+        kill_and_reopen(false);
+        kill_and_reopen(true);
+        return;
+    };
     let root = std::path::PathBuf::from(root);
     let sync_tail = std::env::var("TS_TEST_SLAB_KILL_SYNC").unwrap() == "1";
     let store = BlockStore::with_options(&root, options());
@@ -93,7 +97,6 @@ fn kill_and_reopen(sync_tail: bool) {
             .args([
                 "--exact",
                 CHILD,
-                "--ignored",
                 "--nocapture",
                 "--test-threads=1",
             ])
