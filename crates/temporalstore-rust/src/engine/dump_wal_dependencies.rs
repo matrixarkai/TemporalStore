@@ -521,6 +521,10 @@ impl TemporalEngine {
         let bad = |detail| Status::error("slot_dump_invalid_wal_binding", detail);
         // The on-disk bucket supplies the owner's filing. Never infer it using the target range.
         let mut filed = std::collections::BTreeMap::<(&str, &str, LiveBlockKey), (u32, usize, std::cell::Cell<bool>)>::new();
+        let mut compact_filed = Vec::new();
+        if complete_hot_string_projection {
+            compact_filed.reserve(entries.len());
+        }
         let mut named_tombstones = BTreeSet::new();
         for (index, entry) in entries.iter().enumerate().filter(|(_, entry)| is_wal_resident(entry.address.block_slab_id())) {
             let Some(owner) = entry.filed_bucket() else { return Err(bad("resident block has no filed owner")); };
@@ -534,7 +538,9 @@ impl TemporalEngine {
                 }
                 continue;
             }
-            if filed.insert(identity, (owner, index, std::cell::Cell::new(complete_hot_string_projection))).is_some_and(|(prior, _, _)| prior != owner) {
+            if complete_hot_string_projection {
+                compact_filed.push((identity, owner, index));
+            } else if filed.insert(identity, (owner, index, std::cell::Cell::new(false))).is_some_and(|(prior, _, _)| prior != owner) {
                 return Err(bad("dump contains an unsupported or inconsistent resident binding"));
             }
         }
@@ -548,8 +554,12 @@ impl TemporalEngine {
             // The serving-view capture matched each listed address to its
             // only filed block and model slot. The record projection checked
             // the same one-to-one inventory before releasing the capture.
-            models.extend(filed.iter().map(|((_, _, locator), (owner, index, _))| {
-                (*owner, &entries[*index], None, *locator)
+            compact_filed.sort_unstable_by_key(|&(identity, _, _)| identity);
+            if compact_filed.windows(2).any(|rows| rows[0].0 == rows[1].0) {
+                return Err(bad("duplicate resident binding in compact capture"));
+            }
+            models.extend(compact_filed.iter().map(|&((_, _, locator), owner, index)| {
+                (owner, &entries[index], None, locator)
             }));
         } else {
             // The bucket walker can omit unnameable rows. Require coverage of every encoded resident
@@ -778,7 +788,7 @@ impl TemporalEngine {
         // A sealed-segment GC already in flight planned its unlinks before this new lease.
         let lease = self.wal_store.try_retain_unprotected_read_sequence(shard_id, floor)
             .ok_or_else(|| Status::error("slot_dump_wal_gc_busy", "retry validation after WAL collection"))?;
-        {
+        if !zset_scores.is_empty() {
             let needed: BTreeSet<_> = requirements.0.iter().map(|row| &row.binding)
                 .filter_map(|(_, _, object, kind, _, field, locator, deleted)| {
                     (*kind == "zset" && !*deleted).then(|| field.as_deref()
@@ -792,11 +802,18 @@ impl TemporalEngine {
             let [only] = wants else { return None; };
             let (sequence, owner, object, kind, key, field, locator, deleted) = &only.binding;
             if *kind != "string" || field.is_some() || *deleted { return None; }
-            let (_, index, _) = filed.get(&(*kind, key.as_ref(), *locator))?;
+            let identity = (*kind, key.as_ref(), *locator);
+            let index = if complete_hot_string_projection {
+                let row = compact_filed.binary_search_by_key(&identity, |&(key, _, _)| key).ok()?;
+                compact_filed[row].2
+            } else {
+                filed.get(&identity)?.1
+            };
+            let address = &entries[index].address;
             let original = block_in_wal::original_string_append(
-                &self.block_store, shard_id, *object, &entries[*index].address)?;
+                &self.block_store, shard_id, *object, address)?;
             original.matches(&self.wal_store, shard_id, log_id, *sequence, *owner, *object,
-                key.as_ref(), &entries[*index].address).then_some((log_id, original))
+                key.as_ref(), address).then_some((log_id, original))
         }).collect();
         let originals = (!originals.is_empty()).then_some(originals);
         Ok(PreparedDumpWal { state: PreparedDumpWalState::Frames {
