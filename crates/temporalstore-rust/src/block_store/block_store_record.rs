@@ -1011,8 +1011,24 @@ pub(super) fn count_slab_blocks(slab: &[u8], block_slab_id: u64, owned_format: b
         // Unframed bytes: `inspect_slab` calls this one block, and so does this.
         return (1, physical_bytes);
     }
+    let start = owner.map_or(0, |_| OWNED_SLAB_HEADER_LEN);
+    (count_complete_records(&slab[start..], block_slab_id, start as u64).0, physical_bytes)
+}
+
+/// A saved count can be extended only at an exact record boundary.
+pub(super) fn count_owned_suffix(slab: &[u8], id: u64, offset: u64) -> (u64, bool) {
+    if offset != 0 {
+        return count_complete_records(slab, id, offset);
+    }
+    if owner_in_format(slab, id, true).is_err() {
+        return (0, false);
+    }
+    count_complete_records(&slab[OWNED_SLAB_HEADER_LEN..], id, OWNED_SLAB_HEADER_LEN as u64)
+}
+
+fn count_complete_records(slab: &[u8], block_slab_id: u64, offset: u64) -> (u64, bool) {
     let mut block_count = 0u64;
-    let mut physical_offset = owner.map_or(0, |_| OWNED_SLAB_HEADER_LEN);
+    let mut physical_offset = 0usize;
     while physical_offset < slab.len() {
         let remaining = &slab[physical_offset..];
         if remaining.len() < BLOCK_RECORD_SMALLEST_HEADER_LEN
@@ -1021,7 +1037,7 @@ pub(super) fn count_slab_blocks(slab: &[u8], block_slab_id: u64, owned_format: b
             break;
         }
         let address =
-            ElementEntry::from_parts(block_slab_id, physical_offset as u64, 0, None, None);
+            ElementEntry::from_parts(block_slab_id, offset + physical_offset as u64, 0, None, None);
         let Ok(header) = parse_block_record_header(remaining, &address) else {
             break;
         };
@@ -1032,7 +1048,7 @@ pub(super) fn count_slab_blocks(slab: &[u8], block_slab_id: u64, owned_format: b
         block_count = block_count.saturating_add(1);
         physical_offset = physical_offset.saturating_add(record_len);
     }
-    (block_count, physical_bytes)
+    (block_count, physical_offset == slab.len())
 }
 
 pub(super) fn inspect_slab(slab: &[u8], block_slab_id: u64, owned_format: bool) -> BlockStoreSlabReport {

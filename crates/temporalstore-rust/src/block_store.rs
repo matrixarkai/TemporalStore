@@ -4337,6 +4337,16 @@ impl BlockStore {
                 continue;
             }
             let incarnation = self.slab_read_guard(block_slab_id)?;
+            let path = self.slab_file(block_slab_id);
+            if crate::served_storage::is_served(&path) && owned_writer::has_owned_format(&root, block_slab_id)? {
+                let file = crate::served_storage::open_read(&path)?;
+                let (bytes, count) = count_served_slab(
+                    &root, block_slab_id, self.store_id(), incarnation.generation(), &path, &file, &mut tally,
+                )?;
+                seen.insert(block_slab_id);
+                out.push((block_slab_id, bytes, count));
+                continue;
+            }
             // Taken BEFORE the read: a file that grows in between is then recorded under the
             // shorter length, and the next call sees a mismatch and counts it again.
             let signature = crate::served_storage::metadata(self.slab_file(block_slab_id))
@@ -4746,7 +4756,52 @@ fn compute_slab_usage(
 /// The last count of each slab file, keyed by the store's root and the slab id, and valid while the
 /// file's length and modification time are the ones it was counted at.
 type SlabCountSignature = (usize, u64, u64, std::time::SystemTime);
-type SlabCountMemo = std::collections::HashMap<(PathBuf, u64), (SlabCountSignature, u64, u64)>;
+enum SlabCount {
+    File(SlabCountSignature, u64, u64),
+    Served(usize, u64, crate::served_storage::ServedPrefix, u64),
+}
+type SlabCountMemo = std::collections::HashMap<(PathBuf, u64), SlabCount>;
+
+fn count_served_slab(
+    root: &PathBuf, id: u64, store: usize, generation: u64, path: &std::path::Path,
+    file: &crate::served_storage::StorageFile, tally: &mut BlockStoreReadTally,
+) -> Result<(u64, u64), BlockStoreError> {
+    let before = file.served_prefix(path)?;
+    let key = (root.clone(), id);
+    let (offset, previous) = slab_count_memo().lock().ok().and_then(|memo| {
+        let SlabCount::Served(owner, version, prefix, count) = memo.get(&key)? else { return None; };
+        (*owner == store && *version == generation && before.extends(prefix))
+            .then_some((prefix.committed, *count))
+    }).unwrap_or_default();
+    if offset == before.visible { return Ok((offset, previous)); }
+    let length = before.visible - offset;
+    let bytes = slab_backend::read_open_slab_range(file, offset, length, tally)?
+        .into_bytes_charged_to_the_process_only();
+    let after = file.served_prefix(path)?;
+    if !after.extends(&before) || after.visible < before.visible {
+        return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "slab changed during count").into());
+    }
+    if offset == 0 {
+        #[cfg(test)]
+        SLAB_COUNT_FULL_READS.with(|cell| cell.set(cell.get() + 1));
+        crate::durability_metrics::record_scan("block_store_slab_count_full_read", 1);
+        crate::durability_metrics::record_scan("block_store_slab_count_full_read_bytes", length);
+    } else {
+        crate::durability_metrics::record_scan("block_store_slab_count_suffix_bytes", length);
+    }
+    let (added, complete) = record::count_owned_suffix(&bytes, id, offset);
+    let count = previous.saturating_add(added);
+    let visible = before.visible;
+    // A buffered tail can disappear on a failed flush. Count it for this
+    // report, but never use it as the starting point for a later read.
+    if complete && before.committed == visible {
+        if let Ok(mut memo) = slab_count_memo().lock() {
+            if memo.len() > 65_536 { memo.clear(); }
+            memo.insert(key, SlabCount::Served(store, generation, before, count));
+        }
+    }
+    Ok((visible, count))
+}
 
 fn slab_count_memo() -> &'static Mutex<SlabCountMemo> {
     static MEMO: std::sync::OnceLock<Mutex<SlabCountMemo>> = std::sync::OnceLock::new();
@@ -4759,9 +4814,10 @@ fn slab_count_memo_get(
     signature: SlabCountSignature,
 ) -> Option<(u64, u64)> {
     let memo = slab_count_memo().lock().ok()?;
-    memo.get(&(root.clone(), block_slab_id))
-        .filter(|(held, _, _)| *held == signature)
-        .map(|(_, physical_bytes, block_count)| (*physical_bytes, *block_count))
+    match memo.get(&(root.clone(), block_slab_id))? {
+        SlabCount::File(held, bytes, count) if *held == signature => Some((*bytes, *count)),
+        _ => None,
+    }
 }
 
 fn slab_count_memo_put(
@@ -4776,7 +4832,7 @@ fn slab_count_memo_put(
         if memo.len() > 65_536 {
             memo.clear();
         }
-        memo.insert((root.clone(), block_slab_id), (signature, physical_bytes, block_count));
+        memo.insert((root.clone(), block_slab_id), SlabCount::File(signature, physical_bytes, block_count));
     }
 }
 
@@ -10305,6 +10361,57 @@ const RETIRED_NAMES: &[&str] = &[
 
     fn slab_count_full_reads() -> u64 {
         SLAB_COUNT_FULL_READS.with(|cell| cell.get())
+    }
+
+    #[test]
+    fn served_census_extends_only_complete_records_and_invalidates_a_cut() {
+        use crate::served_storage as storage;
+        use std::io::Write;
+        struct Reset(PathBuf);
+        impl Drop for Reset {
+            fn drop(&mut self) { storage::stop_serving_root(&self.0); }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        storage::serve_root_from_object_store_batched(
+            dir.path(), storage::tests::matrixobject(), "owned-census/",
+        ).unwrap();
+        let _reset = Reset(dir.path().into());
+        let store = BlockStore::new(dir.path());
+        let append = |n| store.append_block_of_object_for_shard(7, &[n; 144], Some(n as u64), None, 0).unwrap();
+        let first = append(1);
+        let id = first.block_slab_id();
+        let path = store.slab_file(id);
+        let check = |want| {
+            let rows = store.slab_block_counts().unwrap();
+            let bytes = storage::read(&path).unwrap();
+            assert_eq!(record::count_slab_blocks(&bytes, id, true), (want, bytes.len() as u64));
+            assert!(rows.contains(&(id, bytes.len() as u64, want)));
+        };
+        store.sync_durable_shard(7).unwrap();
+        check(1);
+        let baseline = slab_count_full_reads();
+        let second = append(2);
+        assert_eq!(id, second.block_slab_id());
+        check(2);
+        store.sync_durable_shard(7).unwrap();
+        check(2);
+        check(2);
+        assert_eq!(slab_count_full_reads(), baseline);
+        let bytes = storage::read(&path).unwrap();
+        let at = second.offset() as usize;
+        let mut file = storage::open_append_existing(&path).unwrap();
+        file.set_len(at as u64).unwrap();
+        file.write_all(&vec![0; bytes.len() - at]).unwrap();
+        file.sync_all().unwrap();
+        check(1);
+        assert!(slab_count_full_reads() > baseline);
+        file.set_len(at as u64).unwrap();
+        file.write_all(&bytes[at..at + 3]).unwrap();
+        file.sync_all().unwrap();
+        check(1);
+        file.write_all(&bytes[at + 3..]).unwrap();
+        file.sync_all().unwrap();
+        check(2);
     }
 
     /// A slab that has not changed is counted once, not on every call, and one that grew is counted
