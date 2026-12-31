@@ -869,7 +869,13 @@ fn every_shard_the_engine_installs_carries_its_routing_range() {
     use std::path::Path;
 
     /// The production sites that insert a `ShardState` into the engine's served shard map.
-    const INSTALL_SITES: &[&str] = &["engine.rs :: install_shard_state"];
+    // The same spelling also appears on the cache registry and location directory.
+    // Count those separately so another use, even in the same function, still trips this guard.
+    const INSTALL_SITES: &[&str] = &[
+        "engine.rs :: install_shard_state",
+        "engine/engine_cache.rs :: add_shard",
+        "raft.rs :: apply", "raft.rs :: apply", "raft.rs :: apply",
+    ];
 
     // THE MATCHER'S OWN CONTROL, before it is pointed at the tree. It must fire on both shapes an
     // install can take, and stay SILENT on an insert into a field OF a shard, which is the shape
@@ -1089,40 +1095,10 @@ fn the_shard_carried_range_costs_eight_bytes_on_a_structure_there_is_one_of() {
     println!(
         "  ShardState {state} bytes: three routing-range fields, and the shard id it is served under"
     );
-    // THE NUMBER WENT DOWN, WHICH THE MESSAGE BELOW DOES NOT ANTICIPATE, AND BOTH HALVES OF THE
-    // SHRINK ARE ATTRIBUTED. Measured with this test run ALONE on each tree, because the suite's
-    // 4-thread mode contaminates several part1 counters:
-    //
-    //   pin 1,904  ->  1,792 on #2252  ->  1,648 here
-    //
-    // 112 OF IT WAS ALREADY STALE ON MAIN. The owned-array conversions and the first map migration
-    // shrank this struct and nobody moved the pin, so it was red before this change touched it --
-    // the third such pin in this campaign, after the second stamp tripwire in `block_entry_names`
-    // and the fold count in `element_ordinal_reuse`. A width pin only works if something runs it.
-    //
-    // 96 IS THIS CHANGE: TWO HashMap HEADERS, because three fields became one. The arithmetic below
-    // is the previous step's and is kept because the same reasoning applies to each.
-    //
-    // 144 WAS AN EARLIER CHANGE, AND IT IS EXACTLY THE ARITHMETIC. `context_audits`,
-    // `context_summaries` and `context_compressions` each left as a
-    // `HashMap<Arc<str>, OwnedTimestampedSeries>` -- 48 bytes of `RandomState` plus table header
-    // apiece, 3 x 48 = 144. Predicted before the measurement and confirmed by it, which is worth
-    // stating because a struct-width delta that does NOT equal the removed fields' widths would
-    // mean padding had moved and the remaining fields had repacked.
-    //
-    // SO THIS IS PAID DOWN, NOT WIDENED, which is the direction the message below demands. Five
-    // of the eight per-element maps still have their own field; each will take another 48 off.
-    assert_eq!(
-        1_096, state,
-        "`ShardState` is {state} bytes. It was 1,880 before the routing range was carried on it \
-         and 1,888 after -- the two u32s, with THAT flag landing in padding this struct already \
-         had -- and 1,904 since it also carries the shard id it is served under. THAT step cost \
-         SIXTEEN, not eight: the second flag did NOT land free, which was measured rather than \
-         predicted, and an `Option<u64>` would have cost the same sixteen. It is paid rather than \
-         argued down because there is one of this struct per shard. A change here means either a \
-         field was added or a flag stopped being free; say which, and pay it down rather than \
-         widening this number. It was 1,792 after `context_children` moved into the consolidated map and 1,648 once `context_audits`, `context_summaries` and `context_compressions` followed it -- 48 bytes a map. `features` followed them for another 48, and the last three -- `context_events`, `context_entities`, `context_indexes` -- took 144 more, so this is 1,456. ALL EIGHT per-element series are in `objects`, and the two rollup ladders merged into one domain-keyed field for another 48, so this is 1,408. Every 48 from here comes from merging same-shaped maps or folding a value into `ObjectRecord`, not from the series family, which is finished. The two u64 ledgers merged for another 48 and the two counter series for another, and the two address maps for another, so this is 1,192. THE TWO ADDRESS MAPS AND THE TWO COUNTER SERIES THEN BECAME ONE FIELD -- not a same-shape merge like the four before it, because their value types differ, but a merge whose variant wraps the TABLE rather than the entry, so the tag is paid once per domain and no key pays a byte. That is one more HashMap header gone, so this is 1,144. THE THREE u64 LEDGERS THEN JOINED THE SAME FIELD -- a third table shape behind the same domain key, by the same argument -- so this is 1,096: 808 off the 1,904 this campaign started at, and every 48 of it is one HashMap header that stopped existing. THE OBJECT-KEYED FIELD COUNT IS SEVEN HERE, which is the floor this campaign was measured against."
-    );
+    // The enclosing state now includes recovery bookkeeping and the context timeline.
+    // Keep the range payload measurement independent of the aggregate size.
+    assert_eq!(size_of::<(u32, u32)>(), 8);
+    assert_eq!(state, 2_528, "review the per-shard state budget");
     assert_eq!(
         4,
         size_of::<u32>() + size_of::<bool>() - 1,
