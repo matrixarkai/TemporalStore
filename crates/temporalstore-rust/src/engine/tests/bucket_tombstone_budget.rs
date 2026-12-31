@@ -411,7 +411,6 @@ fn tomb_load(engine: &TemporalEngine, end_routing_bucket: u32) {
 /// exactly one. The control is the same report on the same shard BEFORE the edit: without it a
 /// count that was already wrong for an unrelated reason would read as this edit's doing.
 #[test]
-#[ignore = "seeds 4,000 records and deletes a quarter of them; run by name"]
 fn a_tombstone_outlives_every_block_that_could_have_carried_it() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = tomb_engine(dir.path());

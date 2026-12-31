@@ -274,7 +274,6 @@ struct Arm {
 ///
 /// rust-internal: seeds up to 40,000 records per arm, no external surface
 #[test]
-#[ignore = "seeds 4,000 and 40,000 records across five arms; run by name"]
 fn what_a_mark_in_place_delete_would_retain_at_two_corpus_sizes_and_two_delete_rates() {
     let saving = saving_per_bucket();
     let stride = cost_per_retained_entry();

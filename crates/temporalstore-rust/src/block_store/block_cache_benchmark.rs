@@ -235,7 +235,6 @@ fn measure(
 }
 
 #[test]
-#[ignore = "release measurement with optional TS_BLOCK_CACHE_CACHELIB_LIBRARY"]
 fn block_cache_backend_throughput() {
     let library = std::env::var_os("TS_BLOCK_CACHE_CACHELIB_LIBRARY").map(PathBuf::from);
     measure("off", BlockCache::open, 0, 0, false, || {}, || None);
@@ -266,7 +265,6 @@ fn block_cache_backend_throughput() {
 
 #[test]
 #[cfg(target_os = "linux")]
-#[ignore = "release Navy slab-read measurement with a native batch bridge"]
 fn navy_fill_slab_read_throughput() {
     let library = std::env::var_os("TS_BLOCK_CACHE_CACHELIB_LIBRARY")
         .map(PathBuf::from)

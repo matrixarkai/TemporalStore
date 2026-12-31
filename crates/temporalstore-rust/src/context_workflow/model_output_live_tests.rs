@@ -27,7 +27,6 @@ fn entity_text(summary: &ContextExtractSummaries) -> String {
 }
 
 #[test]
-#[ignore = "requires an installed local Ollama chat model; no stored memories are written"]
 fn live_ollama_summary_keeps_durable_facts_in_entities() {
     let model = std::env::var("TS_TEST_OLLAMA_CHAT_MODEL")
         .expect("set TS_TEST_OLLAMA_CHAT_MODEL to an installed model");

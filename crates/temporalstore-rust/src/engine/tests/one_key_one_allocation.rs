@@ -987,8 +987,6 @@ fn the_event_series_is_keyed_by_event_id_not_by_timeline_key() {
 ///
 /// rust-internal: measures this crate's own resident structures, no product behaviour
 #[test]
-#[ignore = "sets MATRIXARK_CONTEXT_COMPRESSION_ENABLED, which is process-global; run by name, \
-            and ALONE"]
 fn the_auto_compression_trigger_folds_a_window_and_keeps_the_raw_events() {
     use crate::types::{CommandResponse, ContextEvent, ContextNode};
 

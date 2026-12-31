@@ -269,7 +269,6 @@ fn weigh_with(keys: usize, value: usize, compressible: bool) -> Reading {
 }
 
 #[test]
-#[ignore = "seeds seven stores and reads every key back; run by name"]
 fn what_the_payload_cache_holds_per_user_byte() {
     // THE VALUE SWEEP separates the two laws; the CORPUS sweep checks the figure is per entry at
     // all. 2,000 x 256 is the published corpus and appears in both.

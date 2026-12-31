@@ -5613,7 +5613,6 @@ fn the_block_index_entry_count_falls_when_entries_go() {
 /// subject of one large cut. This times the plan on its own against the whole call, so the
 /// remaining fixed cost is attributed to one side or the other rather than guessed at.
 #[test]
-#[ignore]
 fn what_the_lifecycle_plan_costs_alone() {
     fn bare_request(shard_id: ShardId) -> crate::engine::reports::StorageLifecycleRequest {
         crate::engine::reports::StorageLifecycleRequest {
@@ -5763,7 +5762,6 @@ fn what_the_lifecycle_plan_costs_alone() {
 /// and nothing said which of them costs. Same ablation as the stage-level probe, one level down:
 /// all three on, then each turned off in turn.
 #[test]
-#[ignore]
 fn where_the_index_reclaim_time_goes() {
     fn request(
         purge: bool,
@@ -6877,7 +6875,6 @@ fn a_manifest_written_as_an_array_of_numbers_still_loads() {
 ///   * pieces and subdirectories both hold bytes, so walk the tree rather than stat one file
 ///   * a payload of one repeated byte compresses to nothing and flatters every ratio
 #[test]
-#[ignore]
 fn what_a_write_costs_across_every_subsystem() {
     fn tree_bytes(root: &std::path::Path) -> u64 {
         let mut total = 0;
@@ -7016,7 +7013,6 @@ fn what_a_write_costs_across_every_subsystem() {
 /// index log to zero bytes, so it never appears in what is retained. Write amplification counts
 /// bytes WRITTEN, and every write puts a record here whether or not it survives the hour.
 #[test]
-#[ignore]
 fn what_an_index_log_record_costs() {
     for records in [1_000usize, 4_000] {
         let dir = tempfile::tempdir().unwrap();
@@ -18443,7 +18439,6 @@ fn the_delete_marker_rename_did_not_move_any_wire_name() {
 /// into one block), the dedup is collapsing blocks that are genuinely separate entries and the
 /// invariant never held for packed blocks.
 #[test]
-#[ignore]
 fn what_a_packed_block_looks_like_in_the_index() {
     let engine = TemporalEngine::default();
     engine.load_shard(1);
@@ -18501,7 +18496,6 @@ fn what_a_packed_block_looks_like_in_the_index() {
 /// deleted keys, which is the correlation this checks directly: the WAL claim is stamped from
 /// `appended_sequence`, the index-log claim only when `append_delta` returned non-zero.
 #[test]
-#[ignore]
 fn what_a_delete_leaves_claimed() {
     let engine = TemporalEngine::default();
     engine.load_shard(1);
@@ -20409,7 +20403,6 @@ fn one_bucket_dump_at_shard_size(filler: usize) -> (usize, u64, usize, u64, usiz
 /// dumped_buckets and dumped_blocks are the treatment-ran columns. If they are not equal across the
 /// arms the arms dumped different work and the comparison means nothing.
 #[test]
-#[ignore]
 fn what_one_bucket_dumps_cost_at_two_shard_sizes() {
     println!(
         "  filler  shard_buckets  shard_pages  dumped_buckets  dumped_pages  manifest_index_bytes  dump_encode_bytes"
@@ -21118,7 +21111,6 @@ dirty buckets and {dirty_objects} dirty objects. It must be bounded by the bucke
 ///   cargo test --release -p temporalstore-rust --lib the_dirty_half_at_eighty_thousand -- \
 ///     --ignored --nocapture
 #[test]
-#[ignore]
 fn the_dirty_half_at_eighty_thousand() {
     let dir = tempfile::tempdir().unwrap();
     let engine = dirty_index_fixture(dir.path(), 80_000);

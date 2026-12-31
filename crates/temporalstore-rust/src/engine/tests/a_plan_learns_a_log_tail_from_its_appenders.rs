@@ -229,7 +229,6 @@ fn the_pressure_report_does_not_write_the_index_logs_queue() {
 /// `PRESSURE_FLUSHED=1` to read the index log through the flushed accessors instead (the old
 /// report), for the before figure.
 #[test]
-#[ignore]
 fn writer_latency_while_the_pressure_report_runs() {
     let writers = 4usize;
     let per_writer = std::env::var("PRESSURE_SETS").ok().and_then(|v| v.parse().ok()).unwrap_or(5_000usize);

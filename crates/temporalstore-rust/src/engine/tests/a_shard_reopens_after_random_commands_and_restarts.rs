@@ -197,7 +197,6 @@ fn control_without_rollup_removal_or_delete_every_reload_loads() {
 /// without turning the suite red; run it with `--ignored` to see the refused seeds, and drop the
 /// attribute when the refusal is fixed.
 #[test]
-#[ignore = "known refusal, issue 4768"]
 fn every_reload_loads_with_every_kind_of_command() {
     let refused = every_seed(&[]);
     println!("{} of 24 seeds refused a reload", refused.len());

@@ -303,7 +303,6 @@ fn the_floor_retains_the_log_for_a_string_whose_value_lives_only_in_it() {
 // strings this image names that frontier is 0 by design (the plan refuses `wal_frontier_unrecorded`).
 // FOLLOW-UP: delete this test together with the retained-manifest readers it exercises.
 #[test]
-#[ignore = "retired premise: a dump writes no manifest; delete with the retained-manifest readers"]
 fn generation_validation_populates_the_same_images_retention_floor() {
     let _on = crate::engine::value_once_in_test(true);
     let root = tempfile::tempdir().unwrap();

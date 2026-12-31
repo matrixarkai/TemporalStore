@@ -8820,7 +8820,6 @@ mod page_gate_is_timed {
     /// the listing reads only the since-load frontier, nothing is listed, and the piece is never
     /// picked.
     #[test]
-    #[ignore = "re-derive under records-only dumps: a dump records its frontier in the index log and leaves strings in the log, so the test's premise (a durable frontier of 0 that does not cover the oldest piece) no longer holds; follow-up: rebuild the fixture with a completing dump and a recorded frontier"]
     fn a_restarted_shard_picks_a_mostly_dead_log_piece_before_it_dumps_again() {
         struct SegmentSize;
         impl Drop for SegmentSize {
@@ -9439,7 +9438,6 @@ mod page_gate_is_timed {
     /// own cursor, the stage must list the pieces below the frontier in a round, pick that piece,
     /// and empty it; after a further dump and a reopen every key reads its latest value.
     #[test]
-    #[ignore = "re-derive under records-only dumps: strings are never moved by a dump, so no piece is left below a since-load frontier by the dump this test takes; follow-up: take the dump with a completing call and assert the stage lists and empties the piece"]
     fn a_string_a_dump_left_in_the_log_is_moved_by_this_stage_and_every_key_reopens() {
         struct SegmentSize;
         impl Drop for SegmentSize {

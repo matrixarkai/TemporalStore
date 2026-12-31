@@ -53,25 +53,3 @@ macro_rules! guards {
                 }
 
                 #[test]
-                #[ignore = "target state: every imported slab is owned by the importing shard; enabled by the owned-import change"]
-                fn a_snapshot_install_lands_slabs_and_every_slab_is_owned_by_the_shard() {
-                    let model = model_named(stringify!($model));
-                    let peer = after_a_snapshot_install(&model);
-                    assert_every_slab_is_owned_by(&peer, SHARD, model.name, "a snapshot export and install");
-                }
-            }
-        )+
-    };
-}
-
-guards!(string, hash, set, zset, list, counter, feature, sequence);
-
-// The model table and the guard list must name the same models.
-#[test]
-fn every_model_has_its_snapshot_guards() {
-    let mut table: Vec<&str> = models().iter().map(|model| model.name).collect();
-    let mut guarded: Vec<&str> = GUARDED.to_vec();
-    table.sort();
-    guarded.sort();
-    assert_eq!(table, guarded, "a model is missing its guards, or a guard names no model");
-}

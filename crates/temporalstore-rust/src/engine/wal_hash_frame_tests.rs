@@ -353,9 +353,11 @@ fn shared_hash_physical_registration_stays_scoped_to_its_store() {
 }
 
 #[test]
-#[ignore = "local process upgrade compatibility fixture"]
 fn shared_hash_write_index_for_process_compatibility() {
-    let root = std::path::PathBuf::from(std::env::var("TS_HASH_FRAME_COMPAT_DIR").unwrap());
+    let scratch = tempfile::tempdir().unwrap();
+    let target = std::env::var_os("TS_HASH_FRAME_COMPAT_DIR");
+    let root = target.as_ref().map(std::path::PathBuf::from)
+        .unwrap_or_else(|| scratch.path().join("fixture"));
     assert!(root.is_absolute() && !root.exists());
     std::fs::create_dir(&root).unwrap();
     let engine = open(&root, false);
@@ -375,6 +377,12 @@ fn shared_hash_write_index_for_process_compatibility() {
         .unwrap(),
     )
     .unwrap();
+    drop(engine);
+    if target.is_none() {
+        let restored = construct(&root, "indexes");
+        restored.load_shard(1);
+        check(&restored, &["a", "b"], &[Some(4), Some(3)]);
+    }
 }
 
 fn append_history(engine: &TemporalEngine) {

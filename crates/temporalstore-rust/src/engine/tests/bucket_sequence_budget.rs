@@ -359,7 +359,6 @@ fn seeded_rows(
 /// anything about a live one. Both populations are required to be non-empty before any figure is
 /// read off, and both denominators are asserted before anything is divided by them.
 #[test]
-#[ignore = "seeds four shards up to 40,000 records; run by name"]
 fn what_each_of_the_three_sequences_reaches_at_two_corpus_sizes() {
     let mut path_lengths: Vec<usize> = Vec::new();
     let mut dirty_fractions: Vec<(String, f64)> = Vec::new();
@@ -776,7 +775,6 @@ fn what_narrowing_or_removing_each_sequence_would_make_the_node() {
 ///
 /// Reported PER BUCKET and never as a mean.
 #[test]
-#[ignore = "seeds 8,000 then 40,000 records; run by name"]
 fn the_index_log_half_of_a_claim_cannot_be_derived_from_the_wal_half() {
     let mut wal_only_counts: Vec<(usize, usize, usize)> = Vec::new();
     let mut path_lengths: Vec<usize> = Vec::new();
@@ -977,7 +975,6 @@ fn perturb(engine: &TemporalEngine, routing_bucket: u32, edit: impl Fn(&mut Buck
 /// THE CONTROL IS THE UNPERTURBED PLAN, taken first on the same shard: without it a plan that
 /// refuses for some unrelated reason reads exactly like a plan that refuses because of the edit.
 #[test]
-#[ignore = "seeds 2,000 records; run by name"]
 fn clearing_either_half_of_a_buckets_claim_stops_the_reclaim_plan() {
     for (label, clear_wal) in [("the WAL half", true), ("the index-log half", false)] {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1051,7 +1048,6 @@ fn clearing_either_half_of_a_buckets_claim_stops_the_reclaim_plan() {
 /// THE EDIT MOVES THE VALUE FORWARD, which is the direction a real write moves it, and by an
 /// amount no write in the fixture could have produced.
 #[test]
-#[ignore = "seeds 2,000 records and dumps; run by name"]
 fn moving_every_buckets_dirty_generation_stops_the_manifests_covering_them() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = seq_engine(dir.path(), "generation");
@@ -1132,7 +1128,6 @@ fn moving_every_buckets_dirty_generation_stops_the_manifests_covering_them() {
 /// Both manifest sequences are printed, so a run where they coincide is visible rather than
 /// silently making the first assertion undiscriminating.
 #[test]
-#[ignore = "seeds 8,000 records and dumps twice; run by name"]
 fn the_summary_last_dump_sequence_comes_from_the_manifest_not_from_the_node() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = seq_engine(dir.path(), "lastdump");
@@ -1468,7 +1463,6 @@ fn what_hoisting_the_two_transient_claims_would_cost_at_two_corpus_sizes() {
 /// tree descent per bucket where the other reads a field -- and there is no configuration in
 /// which that reverses.
 #[test]
-#[ignore = "seeds 8,000 records; run by name"]
 fn the_read_path_of_the_hoisted_shape_is_priced() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (rows, _) = seeded_rows(dir.path(), "hoistread", 8_000, CONFIGURED_END_BUCKET);
@@ -1667,7 +1661,6 @@ fn forget_dirtiness(engine: &TemporalEngine, routing_bucket: u32) -> usize {
 /// preconditions are ENFORCED rather than printed: the control has to be safe to reclaim and hold a
 /// floor above the log's start, or neither arm has a floor to move.
 #[test]
-#[ignore = "seeds 2,000 records twice and drives a ring wrap in each arm; run by name"]
 fn a_wrapped_claim_ring_errs_conservative_only_while_it_keeps_dirtiness() {
     for arm in ["A: the ring holds the claims", "B: the ring IS the dirty set"] {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1887,7 +1880,6 @@ fn a_wrapped_claim_ring_errs_conservative_only_while_it_keeps_dirtiness() {
 /// with the OLDER claim -- so "it selected the other one afterwards" is the edit's doing and not a
 /// plan that was picking that bucket all along.
 #[test]
-#[ignore = "seeds a shard and runs two capped plans; run by name"]
 fn a_bucket_that_cannot_name_its_claim_is_dumped_last_and_not_first() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = seq_engine(dir.path(), "rank");

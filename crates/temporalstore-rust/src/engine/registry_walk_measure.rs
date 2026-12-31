@@ -10,7 +10,6 @@ use super::*;
 /// and one `min_registered_sequence` on the main thread while a second thread registers new blocks
 /// in a loop and records its longest single call.
 #[test]
-#[ignore]
 fn what_the_registry_walk_costs_and_what_a_writer_waits() {
     let entries: u64 = std::env::var("REG_ENTRIES").ok().and_then(|v| v.parse().ok()).unwrap_or(100_000);
     let dir = tempfile::tempdir().unwrap();

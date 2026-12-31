@@ -150,7 +150,6 @@ fn textual_digests(entries: &[LiveBlockEntry]) -> BTreeMap<u32, BucketFingerprin
 }
 
 #[test]
-#[ignore = "bounded CPU benchmark; run in release mode"]
 fn typed_fingerprint_cpu_measurement() {
     use std::hint::black_box;
     use std::time::{Duration, Instant};

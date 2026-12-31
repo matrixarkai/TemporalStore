@@ -84,7 +84,6 @@ fn as_x(value: u64) -> f64 {
 }
 
 #[test]
-#[ignore = "rewrites 1,000 keys four times; run by name"]
 fn a_space_ratio_whose_numerator_falls() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = crate::TemporalEngine::with_local_dirs(

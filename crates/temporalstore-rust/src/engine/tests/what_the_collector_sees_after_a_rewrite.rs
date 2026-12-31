@@ -57,7 +57,6 @@ fn noisy_value(index: usize, round: usize, len: usize) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "writes 2,000 keys five times over and runs a reclaim cycle; run by name"]
 fn what_the_collector_sees_after_a_rewrite() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = crate::TemporalEngine::with_local_dirs(

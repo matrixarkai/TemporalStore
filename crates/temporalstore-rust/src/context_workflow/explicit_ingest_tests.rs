@@ -275,7 +275,6 @@ fn explicit_rpc_ack_counts_all_windows_and_retains_partial_failures() {
 }
 
 #[test]
-#[ignore = "requires an installed Ollama encoder; writes only an isolated temporary store"]
 fn explicit_live_ollama_encoder_needs_no_installed_chat_model() {
     let model = std::env::var("TS_TEST_OLLAMA_EMBEDDING_MODEL")
         .expect("set TS_TEST_OLLAMA_EMBEDDING_MODEL to an installed encoder");

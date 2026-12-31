@@ -104,7 +104,6 @@ fn holder_engine_on(dir: &std::path::Path, end_routing_bucket: u32) -> Arc<Tempo
 ///
 ///   cargo test -p temporalstore-rust --lib engine::tests::the_holders_of_a_key_allocation::the_priced_holder_walk_cannot_see_the_slot_row_that_owns_the_key -- --exact --ignored --nocapture
 #[test]
-#[ignore = "seeds a corpus and dumps it through the production lifecycle; run by name"]
 fn the_priced_holder_walk_cannot_see_the_slot_row_that_owns_the_key() {
     /// The published arm's 1x phase: 7/8 of 2,048, so the hash tables sit at exactly full load.
     const KEYS: usize = 1_792;
@@ -470,7 +469,6 @@ fn an_order_bound_ledger_adopts_the_key_allocation_a_span_cannot_order() {
 ///
 ///   cargo test -p temporalstore-rust --lib engine::tests::the_holders_of_a_key_allocation::a_key_with_a_deadline_is_held_by_two_ordered_maps -- --exact --ignored --nocapture
 #[test]
-#[ignore = "seeds a corpus and dumps it through the production lifecycle; run by name"]
 fn a_key_with_a_deadline_is_held_by_two_ordered_maps() {
     const KEYS: usize = 1_792;
     const SHIPPED_END: u32 = 1023;

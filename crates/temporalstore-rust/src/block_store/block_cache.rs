@@ -1371,7 +1371,6 @@ mod tests {
     /// one reader timing lookups; with a disk tier the eviction spills, without one it does not.
     /// Printed, not asserted: a time on this box is a fact about the box.
     #[test]
-    #[ignore = "measurement: run by name"]
     fn what_a_segment_read_waits_while_a_put_spills() {
         for ssd_bytes in [0usize, 1 << 20] {
             let dir = tempfile::tempdir().unwrap();
