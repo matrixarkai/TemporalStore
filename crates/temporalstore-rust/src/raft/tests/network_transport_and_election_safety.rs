@@ -1467,6 +1467,8 @@ fn foreground_quorum_continues_when_one_follower_append_window_is_full() {
         ..RaftConfig::default()
     };
     let leader = RaftCluster::new_single_shard_with_config(7, [1, 2, 3], config.clone()).unwrap();
+    // Exercise per-proposal transport selection on the foreground path.
+    leader.inner.write().unwrap().follower_pipeline = false;
     leader.set_local_node_id(1);
     let follower = RaftCluster::new_single_shard_with_config(7, [1, 2, 3], config).unwrap();
     follower.set_local_node_id(2);
@@ -1661,6 +1663,8 @@ fn a_joint_replication_timeout_names_the_voting_set_missing_its_own_majority() {
 #[test]
 fn timer_delivers_commit_after_foreground_append_quorum() {
     let leader = RaftCluster::new_single_shard(7, [1, 2]);
+    // Only the foreground path delegates commit delivery to this timer.
+    leader.inner.write().unwrap().follower_pipeline = false;
     leader.set_local_node_id(1);
     let follower = RaftCluster::new_single_shard(7, [1, 2]);
     follower.set_local_node_id(2);
@@ -1715,6 +1719,13 @@ fn deployed_proposals_keep_confirmed_peer_progress_without_copying_peer_logs() {
             Command::StringSet { key: key.to_string(), value: payload.clone() },
             &transport,
         ).unwrap();
+    }
+    leader.ring_heartbeats();
+    follower.wait_for_applied_index(2, 2, 5000).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while leader.local_status(2).unwrap().commit_index < 2 {
+        assert!(Instant::now() < deadline, "peer commit confirmation timed out");
+        std::thread::sleep(Duration::from_millis(5));
     }
     let shadow = leader.local_status(2).unwrap();
     assert_eq!(shadow.commit_index, 2);
@@ -2792,6 +2803,8 @@ fn snapshot_retry_advertises_only_the_committed_prefix() {
             ..RaftConfig::default()
         },
     ).unwrap();
+    // Foreground retry installs a snapshot on transport failure. Pipeline senders retry the RPC.
+    cluster.inner.write().unwrap().follower_pipeline = false;
     cluster
         .propose(Command::StringSet { key: "existing".to_string(), value: vec![1] })
         .unwrap();

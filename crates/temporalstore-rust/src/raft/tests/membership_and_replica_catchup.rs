@@ -122,6 +122,8 @@ fn partial_chunk_window_fixture() -> (
 
     // Commit the first real chunk to 1+3, then reserve its catch-up request to 2.
     // Hold that request, rather than sleeping or inventing pipeline counters.
+    // Reserve the foreground window without a concurrent background catch-up sender.
+    cluster.inner.write().unwrap().follower_pipeline = false;
     cluster.set_alive(2, false).unwrap();
     cluster.propose(seed).unwrap();
     cluster.set_alive(2, true).unwrap();
