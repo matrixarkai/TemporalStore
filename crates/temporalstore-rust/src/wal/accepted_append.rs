@@ -35,6 +35,7 @@ impl WrittenRange {
 
 /// Metadata from the accepted standalone append, never a decoded-frame cache.
 /// Written evidence does not certify a durability barrier or retain its source.
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct AcceptedStringAppend {
     source: WriteAheadLogIdentity,
     shard_id: ShardId,
@@ -59,6 +60,11 @@ impl std::fmt::Debug for AcceptedStringAppend {
 }
 
 impl AcceptedStringAppend {
+    #[cfg(test)]
+    pub(crate) fn with_mismatched_offset(&self) -> Self {
+        Self { offset: self.offset ^ 1, ..self.clone() }
+    }
+
     pub(super) fn covered_by(
         &self, store: &LocalWriteAheadLogStore, shard_id: ShardId,
         log_id: u64, lease: &WriteAheadLogReadLease,

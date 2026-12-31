@@ -873,19 +873,19 @@ impl PreparedDumpWal<'_> {
                 let candidates = originals.len();
                 originals.retain(|(_, original)| original.prefers_written_proof(candidates));
                 let source = leases.last().ok_or_else(|| bad("resident source lease is missing"))?;
-                if !originals.is_empty() && store.verify_original_string_appends(shard_id, &originals, source)
-                    .map_err(|error| Status::error("slot_dump_invalid_wal_binding", error.to_string()))?
-                {
-                    if originals.len() == requirements.groups().count() {
+                let verified = store.verify_original_string_appends(shard_id, &originals, source)
+                    .map_err(|error| Status::error("slot_dump_invalid_wal_binding", error.to_string()))?;
+                if !verified.is_empty() {
+                    if verified.len() == requirements.groups().count() {
                         return Ok(Some(VerifiedDumpDependencies {
-                            verified_frames: originals.len(),
+                            verified_frames: verified.len(),
                             proof: VerifiedDumpWal {
                                 commitments: Vec::new(), floor, store, shard: shard_id,
                                 _leases: leases, placements: expected_placements, adopt: false, depends: true,
                             },
                         }));
                     }
-                    original_verified.extend(originals.into_iter().map(|(id, _)| id));
+                    original_verified.extend(verified);
                 }
             }
         }
