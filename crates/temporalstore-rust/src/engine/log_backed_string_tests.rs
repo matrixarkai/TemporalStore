@@ -251,11 +251,21 @@ fn overwrites_replace_locators_and_dump_retires_deleted_objects() {
     assert!(engine.list_bucket_dump_manifests(1).is_empty());
     assert_eq!(engine.registration_count_for_test(1), 1);
     assert_eq!(engine.wal_resident_block_count(1), 1);
+    // Whole sealed segments can be dropped without decoding individual records.
+    // Compare the retained sequence suffix rather than relying on the active-file count.
+    let sequences = || {
+        let (rows, truncated) = engine.write_ahead_log_store()
+            .scan_decoded(1, 0, u64::MAX, u64::MAX).unwrap();
+        assert!(!truncated);
+        rows.into_iter().map(|(_, record)| record.sequence).collect::<Vec<_>>()
+    };
+    let before = sequences();
+    assert!(before.len() >= WRITES);
     let reclaim = engine.apply_storage_wal_reclaim(engine.storage_wal_reclaim_plan(1, [], []));
-    assert!(
-        reclaim.wal_records_removed > 0,
-        "obsolete history must remain reclaimable without count-driven relocation: {reclaim:?}"
-    );
+    let after = sequences();
+    assert!(reclaim.applied && after.len() < before.len(), "{reclaim:?}");
+    assert!(before.ends_with(&after));
+    assert!(after.contains(&((WRITES - KEYS + 1) as u64)), "lost the last live write");
     engine.cache.invalidate_shard(1).unwrap();
     get(&engine, 0, WRITES - KEYS);
     assert_eq!(engine.block_store.stats().bytes_written, 0);
