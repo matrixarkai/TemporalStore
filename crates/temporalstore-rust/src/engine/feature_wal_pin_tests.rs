@@ -59,7 +59,7 @@ fn feature_window_pins_the_old_wal_locator_across_overwrite() {
     let object = stable_block_object_id(1, "feature", "series");
     let expected = block_in_wal::read_block_at(&engine.block_store, 1, object, None, &old).unwrap();
     let plan = FastPathRead::FeatureRange {
-        key: "series",
+        identity: BlockIdentity::of(1, "feature", "series", None),
         window,
         tails: None,
         routing_bucket: 0,
@@ -148,7 +148,7 @@ fn feature_windows_pin_only_wal_backed_addresses() {
         vec![(7, ElementEntry::from_parts(1, 0, 64, Some(0), None))],
     ] {
         let plan = FastPathRead::FeatureRange {
-            key: "series",
+            identity: BlockIdentity::of(1, "feature", "series", None),
             window,
             tails: None,
             routing_bucket: 0,
@@ -158,7 +158,7 @@ fn feature_windows_pin_only_wal_backed_addresses() {
         assert!(plan.pin_log_locations(&engine.block_store, 1).is_none());
     }
     let plan = FastPathRead::FeatureRange {
-        key: "series",
+        identity: BlockIdentity::of(1, "feature", "series", None),
         tails: None,
         window: vec![
             (7, ElementEntry::from_parts(1, 0, 64, Some(0), None)),

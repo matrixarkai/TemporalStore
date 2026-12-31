@@ -15776,33 +15776,15 @@ fn a_no_block_command_in_a_batch_does_not_rebuild_the_index() {
         "a batched no-block command changed the block index, so skipping the rebuild after it leaves the index stale"
     );
 
-    // The positive control, and it is not optional: both assertions below are `== 0`, and zero is
-    // also what a counter that never fires reports. A command genuinely missing from
-    // `command_updates_bucket_index_directly` still rebuilds, so this shows the counter is wired
-    // up on the very path the batch assertion measures.
-    engine.shards.with_state_mut(1, |state| {
-        crate::engine::set_expiry(
-            state.unwrap(),
-            "unrelated-00000000".to_string(),
-            crate::engine::resolve_now_ms().saturating_sub(60_000),
-        );
-    });
+    // Expiry updates are targeted now. Force the full layout sweep as a
+    // positive control over the exact same populated buckets.
     crate::engine::bucket_visit_sites::reset();
-    // A WRITE collects the lapsed key: a read only hides it and changes nothing, so a read can no
-    // longer serve as the control. `PERSIST` on a lapsed key is the write that removes it through
-    // the same expiry deletion the read used to run, and plants nothing in its place.
-    let control = engine.batch_execute(BatchExecuteRequest {
-        shard_id: 1,
-        commands: vec![Command::CommonPersist {
-            key: "unrelated-00000000".to_string(),
-        }],
+    engine.shards.with_state_mut(1, |state| {
+        crate::engine::storage_bucket_internals::refresh_bucket_runtime_flags(state.unwrap());
     });
     let (control_visits, ..) = crate::engine::bucket_visit_sites::snapshot();
-    assert!(control.status.ok, "{:?}", control.status);
-    assert!(
-        control_visits > 0,
-        "the block-visit counter reported nothing for a command that does rebuild, so the zeroes below would mean nothing"
-    );
+    assert!(control_visits >= 512, "full rebuild missed seeded blocks: {control_visits}");
+    assert_eq!(index_before, block_rows(&engine));
 
     assert_eq!(
         alone_visits, 0,
