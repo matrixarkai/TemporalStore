@@ -2249,7 +2249,6 @@ fn a_container_tombstone_retains_its_wal_record_after_restart() {
 }
 
 #[test]
-#[ignore = "not yet shown to pass: the clean-after-reopen claims and the ten-model read-back were rewritten for records plus a frontier without a run. Follow-up: a-re-record-tests-run-green-and-the-plants-show-their-loss"]
 fn a_durable_manifest_reopens_clean_without_losing_models_deletions_or_ttl() {
     durable_manifest_clean_prefix_case(false);
 }
@@ -2430,10 +2429,19 @@ fn durable_manifest_clean_prefix_case(with_tail: bool) {
                 assert_eq!(shard.wal_resident_blocks.get(folded), Some(placement),
                     "the reopen lost a log-resident location the dump held");
             }
-            assert!(shard.bucket_index.bucket_map.values().any(|bucket| !bucket.tombstone_elements.is_empty()));
+            // A clean restore may discard already published tombstones. The
+            // deletion must survive a second restart after collecting the WAL.
+            assert!(shard.strings().get("image-deleted").is_none());
+
         }
     });
     if !with_tail {
+        // The previous process published the frontier, but the new owner
+        // has no local generation receipts. Re-establish coverage before GC.
+        let cold = restored.storage_wal_reclaim_plan(RECLAIM_DUMP_SHARD, [], []);
+        assert_eq!(cold.durable_bucket_generation_frontier_wal_sequence, last_sequence);
+        assert!(!cold.safe_to_reclaim && !cold.missing_bucket_generations.is_empty());
+        assert_eq!(dump_and_record(&restored).wal_sequence, last_sequence);
         let plan = restored.storage_wal_reclaim_plan(RECLAIM_DUMP_SHARD, [], []);
         assert!(plan.safe_to_reclaim, "{plan:?}");
         let report = restored.apply_storage_wal_reclaim(plan);
@@ -2465,6 +2473,18 @@ fn durable_manifest_clean_prefix_case(with_tail: bool) {
             assert_eq!(state.unwrap().expires_at_ms(), &deadlines);
         });
     }
+    let restored = if with_tail {
+        restored
+    } else {
+        drop(restored);
+        let after_reclaim = open("post-reclaim-cache");
+        load(&after_reclaim);
+        assert_eq!(read(&after_reclaim), expected);
+        after_reclaim.shards.with_state(RECLAIM_DUMP_SHARD, |state| {
+            assert_eq!(state.unwrap().expires_at_ms(), &deadlines);
+        });
+        after_reclaim
+    };
     // A new live write must earn its claims from its own actual WAL/index append.
     assert!(restored.set_config(SetConfigRequest { shard_id: RECLAIM_DUMP_SHARD,
         config: Config { version: 3, async_storage: false, ..Config::default() },
