@@ -170,3 +170,50 @@ fn a_second_owner_seals_the_log_so_the_first_cannot_add_to_it() {
     );
     assert_eq!(replayed, expected, "a third owner did not read exactly the records both owners kept");
 }
+
+#[test]
+fn projected_matrixobject_frame_reads_bound_speculation_and_keep_exact_ends() {
+    let store = crate::served_storage::tests::matrixobject();
+    let served = Served::new(&store);
+    set_wal_segment_bytes_for_test(Some(64 << 20));
+    let wal = LocalWriteAheadLogStore::new(&served.root);
+    let mut ids = Vec::new();
+    for index in 0..32 {
+        let len = if index == 15 { 2 * WAL_BLOCK_BYTES as usize + 17 } else { 128 };
+        let block = StagedBlock {
+            object_id: index + 1,
+            element_name: None,
+            bytes: vec![index as u8; len],
+        };
+        ids.push(wal.append_batch_as_one_record_at(SHARD, Vec::new(), vec![block], false).unwrap().1);
+    }
+    wal.flush(SHARD).unwrap();
+    let lease = wal.try_retain_unprotected_read_sequence(SHARD, 1).unwrap();
+    for selected in [vec![0, 30], vec![14, 15, 16]] {
+        let requested: Vec<_> = selected.iter().map(|&i| ids[i]).collect();
+        let expected = wal.read_frames_with_ends(SHARD, &requested).unwrap();
+        let mut count = 0;
+        let requested_bytes = || crate::served_storage::REQUESTED_RANGE_BYTES.with(|bytes| bytes.replace(0));
+        requested_bytes();
+        take_frame_payload_reads_for_test();
+        assert!(wal.visit_dump_frame_inputs(SHARD, &requested, &lease, true, |id, frame, end| {
+            let index = selected[count];
+            assert_eq!(id, ids[index]);
+            assert_eq!(end, expected[count].as_ref().unwrap().1);
+            let record = frame.decode().unwrap().record;
+            assert_eq!(record.sequence, index as u64 + 1);
+            assert_eq!(record.staged_blocks.len(), 1);
+            assert_eq!(record.staged_blocks[0].object_id, index as u64 + 1);
+            count += 1;
+            Ok::<_, ()>(Vec::new())
+        }).unwrap());
+        assert_eq!(count, requested.len());
+        let (calls, bytes, _) = take_frame_payload_reads_for_test();
+        assert!(calls > 0);
+        if selected.len() == 2 {
+            let backend = requested_bytes();
+            assert!((1..=1024).contains(&backend), "requested {backend} bytes from storage");
+            assert!(bytes <= 1024, "two small records fetched {bytes} bytes");
+        }
+    }
+}
