@@ -105,7 +105,8 @@ def main():
                       TS_SERVER_BIND_ADDR=addresses[node], TS_SERVER_ADDR=addresses[node],
                       TS_META_ADMIN_TOKEN=admin_token, TS_RAFT_AUTH_TOKEN=admin_token)
         if args.window_proxy:
-            config.update(TS_META_ADDR=control, TS_STANDALONE="0", TS_SERVER_ADVERTISE_ADDR=addresses[node])
+            config.update(TS_META_ADDR=control, TS_META_HTTP_ENDPOINTS=",".join(meta_addresses.values()),
+                          TS_STANDALONE="0", TS_SERVER_ADVERTISE_ADDR=addresses[node])
         config.pop("TS_SERVER_GRPC_BIND_ADDR", None)
         config["TS_RAFT_ADDITIONAL_SHARD_IDS"] = str(extra_shard) if args.extra_raft_shard else ""
         if args.extra_raft_shard:
