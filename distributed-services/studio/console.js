@@ -580,14 +580,14 @@ function canvasView(live, templates, health, catalog, useCases) {
       const fitting = drag?.gives ? usable(nodeByName(drag.gives), node)
         : drag?.need ? usable(node, nodeByName(drag.owner)) : false;
       const group = svg('g', {
-        class: 'block infra' + (manifest.runnable ? '' : ' planned') + (board.selected?.node === node.name ? ' chosen' : '')
+        class: 'block infra' + (manifest.runnable || manifest.kind === 'data' ? '' : ' planned') + (board.selected?.node === node.name ? ' chosen' : '')
           + (fitting ? ' fits' : ''),
         'data-node': node.name, tabindex: '0', role: 'group',
         'aria-label': `${node.name}, ${manifest.title}. Arrow keys move it, Enter selects it.`,
       },
       svg('rect', { x, y, width: BLOCK.width, height: nodeSize(node), rx: 9 }),
       svg('text', { class: 'name', x: x + 12, y: y + 20 }, node.name + (node.count > 1 ? ` × ${node.count}` : '')),
-      svg('text', { class: 'kind', x: x + 12, y: y + 36 }, manifest.title + (manifest.runnable ? '' : ' · planned only')));
+      svg('text', { class: 'kind', x: x + 12, y: y + 36 }, manifest.title + (manifest.kind === 'data' ? ' · data' : manifest.runnable ? '' : ' · planned only')));
       for (const what of needsOf(manifest)) {
         const [px, py] = needPort(node, what);
         const fits = drag?.gives && provides(nodeByName(drag.gives), what)
@@ -753,14 +753,14 @@ function canvasView(live, templates, health, catalog, useCases) {
           manifest.tenancy === 'none' ? 'no tenant isolation' : manifest.tenancy && `isolates by ${manifest.tenancy}`,
           manifest.guarantees?.durability && `durability: ${manifest.guarantees.durability}`].filter(Boolean).join(' · ')),
         manifest.routes && el('p', { class: 'muted' }, 'Routes: ' + manifest.routes.map((r) => r.path).join(', ')),
-        manifest.kind !== 'option' && el('label', {}, 'Copies ', el('input', { type: 'number', min: 1, max: 16,
+        manifest.kind !== 'option' && manifest.kind !== 'data' && el('label', {}, 'Copies ', el('input', { type: 'number', min: 1, max: 16,
           value: chosenNode.count ?? 1, onchange: (e) => {
             edit();
             const copies = Number(e.target.value);
             if (copies > 1) chosenNode.count = copies; else delete chosenNode.count;
             paint();
           } })),
-        manifest.kind !== 'option' && board.hosts.length > 0 && runsOn(chosenNode),
+        manifest.kind !== 'option' && manifest.kind !== 'data' && board.hosts.length > 0 && runsOn(chosenNode),
         (manifest.settings ?? []).filter((s) => !s.advanced).map((s) => control(chosenNode, s)),
         (manifest.settings ?? []).some((s) => s.advanced) && el('details', {}, el('summary', {}, 'Advanced'),
           manifest.settings.filter((s) => s.advanced).map((s) => control(chosenNode, s))),
@@ -968,7 +968,7 @@ function canvasView(live, templates, health, catalog, useCases) {
   const lego = (template) => draggable(el('button', { class: 'lego' }, template.name,
     el('small', {}, template.kind + ' block')), template.name, (at) => add(template, at));
   const machine = (manifest) => draggable(el('button', { class: 'lego' }, manifest.title,
-    el('small', {}, manifest.runnable ? manifest.kind : 'planned only')), manifest.title,
+    el('small', {}, manifest.kind === 'data' ? 'data' : manifest.runnable ? manifest.kind : 'planned only')), manifest.title,
     (at, onto) => addNode(manifest, at, onto));
   const starter = (useCase) => draggable(el('button', { class: 'lego', title: useCase.about }, useCase.title,
     el('small', {}, 'use case')), useCase.title, (at) => addUseCase(useCase, at));

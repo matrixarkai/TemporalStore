@@ -137,6 +137,13 @@ can follow the leader. `test_metaserver_product.py` runs that file against real 
 leader and writes again; the `Studio` workflow runs it. A proxy still holds one address, so it does
 not follow a leader yet.
 
+### Data
+
+A `data` block says what is placed rather than what runs: how its keys are found (`keys`), what is
+kept on each unit (`fields`), what a node reports for it (`load`) and its policy (`settings`). Studio
+refuses a graph where a data block lacks a module it requires or where nothing holds it. The policy
+is recorded with the graph; the engine does not enforce it yet.
+
 ### Add a block
 
 Every block is a manifest: the built-in ones are in `server/src/blocks.json`. To add one, put a `.json` file in a directory and start the server with `TSSTUDIO_BLOCKS` set to it.

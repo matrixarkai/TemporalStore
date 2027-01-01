@@ -46,15 +46,25 @@ fn clean_node(node: &Value, own: &Value, mut uses: Vec<&str>) -> Result<Value, F
         let copies = node["count"].as_u64().filter(|n| (1..=MAX_COUNT).contains(n))
             .ok_or_else(|| fail(format!("count is from 1 to {MAX_COUNT}")))?;
         if copies > 1 {
-            if own["kind"] == "option" {
-                return Err(fail("an option has no copies of its own".into()));
+            if own["kind"] == "option" || own["kind"] == "data" {
+                return Err(fail("only a service has copies of its own".into()));
             }
             clean["count"] = json!(copies);
         }
     }
     if !node["settings"].is_null() {
         let given = node["settings"].as_object().ok_or_else(|| fail("settings is an object".into()))?;
-        for (key, value) in given {
+        for (key, value) in given.iter().filter(|_| own["kind"] == "data") {
+            let declared = own["policy"].get(key)
+                .ok_or_else(|| fail(format!("{} has no setting {key}", text(&node["block"]))))?;
+            let same = declared.is_u64() && value.is_u64() || declared.is_boolean() && value.is_boolean()
+                || declared.is_string() && value.as_str().is_some_and(|v| !v.is_empty() && v.len() <= 40
+                    && v.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c)));
+            if !same {
+                return Err(fail(format!("{key} takes a value like {declared}")));
+            }
+        }
+        for (key, value) in given.iter().filter(|_| own["kind"] != "data") {
             let declared = own["settings"].as_array().into_iter().flatten().find(|s| s["name"] == key.as_str())
                 .ok_or_else(|| fail(format!("{} has no setting {key}", text(&node["block"]))))?;
             setting_text(declared, value).map_err(|why| fail(format!("{key} {why}")))?;
@@ -67,8 +77,8 @@ fn clean_node(node: &Value, own: &Value, mut uses: Vec<&str>) -> Result<Value, F
         let mut named: Vec<&str> = node["hosts"].as_array()
             .and_then(|all| all.iter().map(Value::as_str).collect())
             .ok_or_else(|| fail("hosts is a list of host names".into()))?;
-        if own["kind"] == "option" && !named.is_empty() {
-            return Err(fail("an option runs where the blocks using it run".into()));
+        if (own["kind"] == "option" || own["kind"] == "data") && !named.is_empty() {
+            return Err(fail("only a service is put on a host".into()));
         }
         named.sort_unstable();
         named.dedup();
@@ -144,11 +154,18 @@ pub fn normalize(nodes: &Value) -> Result<Vec<Value>, Fail> {
                                              text(&node["name"]))));
         }
     }
+    let is_data = |node: &Value| manifest(catalog, node).is_some_and(|m| m["kind"] == "data");
     for node in &clean {
         let own = manifest(catalog, node).expect("checked above");
         let name = text(&node["name"]);
+        // Data is only placed if something in the graph stores that kind of data.
+        if is_data(node) && !clean.iter().any(|n| manifest(catalog, n)
+            .is_some_and(|m| list(&m["holds"]).any(|held| node["block"] == held))) {
+            return Err(Fail::invalid(format!("{name}: nothing in the graph holds {}", text(&node["block"]))));
+        }
         if let Some(least) = own["min_members"].as_u64() {
-            let members: u64 = clean.iter().filter(|n| list(&n["uses"]).any(|u| u == name)).map(count).sum();
+            let members: u64 = clean.iter()
+                .filter(|n| !is_data(n) && list(&n["uses"]).any(|u| u == name)).map(count).sum();
             if members < least {
                 return Err(Fail::invalid(format!("{name} needs at least {least} copies using it")));
             }
@@ -201,7 +218,7 @@ pub fn differences(before: &[Value], after: &[Value], breaking: &str) -> Vec<Val
                 }
             }
         }
-        if let Some(found) = manifest(catalog, new).filter(|m| m["runnable"] == false) {
+        if let Some(found) = manifest(catalog, new).filter(|m| m["runnable"] == false && m["kind"] != "data") {
             let text = format!("{name} is planned only. {}", text(&found["note"]));
             changes.push(json!({"level": "compatible", "text": text}));
         }
@@ -655,7 +672,7 @@ pub fn files(document: &Value, studio_port: u16) -> Value {
         .iter()
         .filter_map(|node| {
             let reason = match manifest(catalog, node) {
-                Some(found) if found["runnable"] != false => return None,
+                Some(found) if found["runnable"] != false || found["kind"] == "data" => return None,
                 Some(found) => found["note"].clone(),
                 None => json!("Its manifest is not loaded."),
             };
