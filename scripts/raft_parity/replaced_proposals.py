@@ -22,7 +22,7 @@ def wait_until(check, seconds):
         time.sleep(0.01)
 
 
-def exercise(links, addrs, leader):
+def exercise(links, addrs, leader, originals):
     def local(node):
         status = live.rpc(addrs[node], "/raft/status")
         return next(row for row in status["nodes"] if row["node_id"] == node)
@@ -37,6 +37,8 @@ def exercise(links, addrs, leader):
         assert reply["status"]["ok"], reply
         assert not reply["response"].get("replayed", False), reply
         assert reply["response"]["cells_created"] == 6, reply
+        assert key not in originals
+        originals[key] = reply["response"]
 
     def read(node, key):
         return live.rpc(
@@ -116,14 +118,39 @@ def exercise(links, addrs, leader):
     print("Verified eight displaced writes and 102 replica reads")
 
 
-if __name__ == "__main__":
+def verify_recovery(addrs, leader, originals):
+    node = leader()
+    assert sorted(originals) == list(range(2 * COUNT + 1))
+    for key, receipt in originals.items():
+        request = dict(command(key), retry_token=(key + 1) * 991)
+        reply = live.rpc(addrs[node], "/raft/propose", {"command": request})
+        assert reply["status"]["ok"], reply
+        assert reply["response"] == dict(receipt, replayed=True), reply
+    for voter in addrs:
+        for key in originals:
+            query = {"node_id": voter, "command": command(key, True)}
+            assert_ranking(live.rpc(addrs[voter], "/raft/read", query), key)
+    print(
+        f"Verified {len(originals)} replay receipts and all replica ranks after recovery"
+    )
+
+
+def main():
     if not __debug__:
         raise RuntimeError("requires assertions")
     live.binary = Path(sys.argv[1]).resolve(strict=True)
     links = PeerLinks()
+    originals = {}
+    seed = None
+
+    def partition(root, children, addrs, leader, start):
+        nonlocal seed
+        exercise(links, addrs, leader, originals)
+        seed = root
+
     try:
         live.cluster(
-            lambda root, children, addrs, leader, start: exercise(links, addrs, leader),
+            partition,
             peer_map=links.peers,
             extra_flags={
                 "RAFT_ELECTION_TICK_MS": 70,
@@ -136,3 +163,17 @@ if __name__ == "__main__":
         )
     finally:
         links.close()
+
+    assert seed is not None
+    # Restore only the durable logs in fresh voter directories, with new ports.
+    live.cluster(
+        lambda root, children, addrs, leader, start: verify_recovery(
+            addrs, leader, originals
+        ),
+        seed_wal=seed,
+        extra_flags={"RAFT_GROUP_REDUCER_WRITES": 1, "RAFT_ELECTION_TICK_MS": 150},
+    )
+
+
+if __name__ == "__main__":
+    main()
