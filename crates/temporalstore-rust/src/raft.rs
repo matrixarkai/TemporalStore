@@ -5297,7 +5297,15 @@ impl RaftCluster {
         T: RaftTransport + Clone + Send + 'static,
     {
         if self.reducer_group.enabled && reclaim_fence.is_none() && expected_term.is_none()
-            && matches!(&command, Command::TemporalAggregateIncr { .. })
+            && matches!(
+                &command,
+                Command::TemporalAggregateIncr { .. }
+                    | Command::FeatureAppendWithPolicy {
+                        policy: crate::types::FeatureWritePolicy::MergeReduce,
+                        retry_token: Some(_),
+                        ..
+                    }
+            )
         {
             match self.group_reducer(command, transport) {
                 Ok(result) => return result,
