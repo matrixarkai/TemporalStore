@@ -2,15 +2,15 @@
 // Copyright 2026 MatrixArkAI
 
 use super::*;
-use crate::types::{ExecuteResponse, StringSetCondition};
+use crate::types::{ExecuteResponse, StringSetCondition, StringSetConditionalBatchItem};
 
 // The payload is already resident in the leader log. Index only the entries
 // admitted by this runtime, never a recovered or previously led suffix.
 #[derive(Debug, Default)]
 pub(super) struct ResidentCache {
     term: u64,
-    pending: BTreeMap<u64, (String, usize)>,
-    keys: BTreeMap<String, u64>,
+    pending: BTreeMap<u64, (Vec<String>, usize)>,
+    keys: BTreeMap<String, (u64, usize)>,
     charge: usize,
     wake: Option<mpsc::SyncSender<()>>,
 }
@@ -28,8 +28,10 @@ impl ResidentCache {
             .first_key_value()
             .is_some_and(|(&i, _)| i <= node.applied_index)
         {
-            let (_, (key, size)) = self.pending.pop_first().unwrap();
-            self.keys.remove(&key);
+            let (_, (keys, size)) = self.pending.pop_first().unwrap();
+            for key in keys {
+                self.keys.remove(&key);
+            }
             self.charge -= size;
         }
     }
@@ -130,7 +132,7 @@ impl ProductionRaftRuntime {
             != node
                 .applied_index
                 .saturating_add(1 + view.pending.len() as u64)
-            || view.pending.len() >= 4096
+            || view.keys.len() >= 4096
             || view.charge.saturating_add(size) > 64 << 20
         {
             return Err(command);
@@ -154,8 +156,8 @@ impl ProductionRaftRuntime {
                 leader_time_ms: current_time_ms(),
             },
         );
-        view.keys.insert(key.clone(), index);
-        view.pending.insert(index, (key, size));
+        view.keys.insert(key.clone(), (index, 0));
+        view.pending.insert(index, (vec![key], size));
         view.charge += size;
         Ok(CommandResponse::Integer { value: 1 })
     }
@@ -190,11 +192,15 @@ impl ProductionRaftRuntime {
                 != node
                     .applied_index
                     .saturating_add(1 + view.pending.len() as u64)
-            || view.pending.len() + commands.len() > 4096
+            || view.keys.len() + commands.len() > 4096
         {
             return None;
         }
         let mut charge = view.charge;
+        // A conservative bound avoids serializing values on admission. Each
+        // key character can expand to six ASCII characters, and padded
+        // base64 uses at most twice the input length plus four.
+        let mut packed_bound = 128u64;
         for command in commands.iter() {
             let Command::StringSetConditional {
                 key,
@@ -207,6 +213,10 @@ impl ProductionRaftRuntime {
             else {
                 return None;
             };
+            packed_bound = packed_bound
+                .saturating_add(256)
+                .saturating_add((key.len() as u64).saturating_mul(6))
+                .saturating_add((value.len() as u64).saturating_mul(2));
             charge = charge.checked_add(key.len())?.checked_add(value.len())?;
             if charge > 64 << 20
                 || command_size_bytes(command) > limit
@@ -221,6 +231,63 @@ impl ProductionRaftRuntime {
         let term = node.current_term;
         let leader_time_ms = current_time_ms();
         let mut responses = Vec::with_capacity(commands.len());
+        // Large payloads retain individual log entries. Small batches use
+        // the same ordered conditional command as the synchronous SDK.
+        if charge - view.charge <= 256 * 1024 && packed_bound <= limit {
+            let mut items = Vec::with_capacity(commands.len());
+            let mut keys = Vec::with_capacity(commands.len());
+            let mut total = 0;
+            for command in commands.drain(..) {
+                let Command::StringSetConditional {
+                    key,
+                    value,
+                    condition,
+                    ttl_ms,
+                    return_old,
+                    keep_ttl,
+                } = command
+                else {
+                    unreachable!()
+                };
+                let fresh = !view.keys.contains_key(&key);
+                if fresh {
+                    total += key.len() + value.len();
+                    view.keys.insert(key.clone(), (index, items.len()));
+                    keys.push(key.clone());
+                    items.push(StringSetConditionalBatchItem {
+                        key,
+                        value,
+                        condition,
+                        ttl_ms,
+                        return_old,
+                        keep_ttl,
+                    });
+                }
+                responses.push(ExecuteResponse {
+                    status: Status::ok(),
+                    response: CommandResponse::Integer {
+                        value: if fresh { 1 } else { 0 },
+                    },
+                });
+            }
+            if !items.is_empty() {
+                let command = Command::StringSetConditionalBatch { items };
+                debug_assert!(command_size_bytes(&command) <= limit);
+                view.pending.insert(index, (keys, total));
+                view.charge += total;
+                append_entry(
+                    node,
+                    RaftLogEntry {
+                        term,
+                        index,
+                        shard_id,
+                        command,
+                        leader_time_ms,
+                    },
+                );
+            }
+            return Some(responses);
+        }
         for command in commands.drain(..) {
             let Command::StringSetConditional {
                 ref key, ref value, ..
@@ -231,8 +298,8 @@ impl ProductionRaftRuntime {
             let fresh = !view.keys.contains_key(key);
             if fresh {
                 let size = key.len() + value.len();
-                view.keys.insert(key.clone(), index);
-                view.pending.insert(index, (key.clone(), size));
+                view.keys.insert(key.clone(), (index, 0));
+                view.pending.insert(index, (vec![key.clone()], size));
                 view.charge += size;
                 append_entry(
                     node,
@@ -307,17 +374,19 @@ impl ProductionRaftRuntime {
                 Command::StringLen { key } => (key, true),
                 _ => return None,
             };
-            let index = *view.keys.get(key)?;
+            let (index, slot) = *view.keys.get(key)?;
             let pos = node
                 .log
                 .binary_search_by_key(&index, |entry| entry.index)
                 .ok()?;
             let entry = &node.log[pos];
-            let Command::StringSetConditional {
-                key: stored, value, ..
-            } = &entry.command
-            else {
-                return None;
+            let (stored, value) = match &entry.command {
+                Command::StringSetConditional { key, value, .. } if slot == 0 => (key, value),
+                Command::StringSetConditionalBatch { items } => {
+                    let item = items.get(slot)?;
+                    (&item.key, &item.value)
+                }
+                _ => return None,
             };
             if entry.term != view.term || stored != key {
                 return None;
@@ -505,6 +574,53 @@ mod tests {
         );
         rx.try_recv().unwrap();
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn packed_insert_keeps_order_and_replays_each_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = open(dir.path());
+        let policy = serving_policy();
+        let mut batch: Vec<_> = (0..64u8)
+            .map(|i| {
+                let mut cmd = insert();
+                if let Command::StringSetConditional { key, value, .. } = &mut cmd {
+                    *key = format!("row-{i}");
+                    *value = vec![i; 64];
+                }
+                cmd
+            })
+            .collect();
+        let next = runtime.status().commit_index + 1;
+        let receipts = runtime.try_resident_batch(&policy, &mut batch).unwrap();
+        assert_eq!(receipts.len(), 64);
+        assert!(receipts
+            .iter()
+            .all(|r| r.response == CommandResponse::Integer { value: 1 }));
+        runtime
+            .cluster
+            .wait_for_applied_index(1, next, 5000)
+            .unwrap();
+        assert_eq!(runtime.status().commit_index, next);
+        let _ = runtime.resident_cache_read(&policy, &len());
+        {
+            let view = runtime.resident.lock().unwrap();
+            assert!(view.pending.is_empty() && view.keys.is_empty());
+            assert_eq!(view.charge, 0);
+        }
+        drop(runtime);
+        let reopened = open(dir.path());
+        for i in 0..64u8 {
+            let get = Command::StringGet {
+                key: format!("row-{i}"),
+            };
+            assert_eq!(
+                reopened.cluster.read_from_replica(1, get).unwrap(),
+                CommandResponse::Bytes {
+                    value: Some(vec![i; 64])
+                }
+            );
+        }
     }
 
     #[test]
