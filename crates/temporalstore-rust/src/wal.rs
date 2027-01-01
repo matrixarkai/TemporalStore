@@ -7,7 +7,7 @@
 //! sealed ones are `shard-{id}.wal.{start_log_id:020}.bin`, named so they sort into log order.
 //! Pieces written before the rename carry a `.jsonl` suffix; both are read, only `.bin` is written.
 //! `TS_WAL_SEGMENT_BYTES` sets when a piece is sealed. It defaults to
-//! 256 KiB locally, 8 MiB for buffered local async commands and 128 KiB on shared roots.
+//! 256 KiB locally, 8 MiB for large buffered local async frames and 128 KiB on shared roots.
 //! Zero is still accepted and still means never seal, which leaves the log a
 //! single file behaving exactly as it did before pieces existed.
 //!
@@ -2750,7 +2750,11 @@ impl LocalWriteAheadLogStore {
         // Roll BEFORE buffering this record if what is already in the piece (written and
         // buffered) has filled it; the roll writes the buffered bytes first, so the sealed piece
         // is whole, and this record starts the next one.
-        if let Err(error) = roll_before_command(&mut inner, shard_id, async_storage) {
+        // Small frames need the ordinary rollover cadence so whole-piece
+        // reclamation can progress even on a modest stream. Use the encoded
+        // size after compression, since that is what consumes log space.
+        let large_async = async_storage && frame.len() >= 1024;
+        if let Err(error) = roll_before_command(&mut inner, shard_id, large_async) {
             recycle_encode_scratch(&mut inner, frame);
             return Err(error);
         }
@@ -7177,7 +7181,7 @@ fn wal_segment_bytes(root: &Path) -> u64 {
 // The larger unit can retain more data until the next whole-piece reclaim.
 const ASYNC_LOCAL_TARGET: u64 = 8 * 1024 * 1024;
 
-fn segment_target(root: &Path, async_storage: bool) -> u64 {
+fn segment_target(root: &Path, large_async: bool) -> u64 {
     if let Some(threshold) = SEGMENT_BYTES_OVERRIDE.with(|value| value.get()) {
         return threshold;
     }
@@ -7190,7 +7194,7 @@ fn segment_target(root: &Path, async_storage: bool) -> u64 {
     .unwrap_or_else(|| {
         if crate::served_storage::is_served(root) {
             128 * 1024
-        } else if async_storage {
+        } else if large_async {
             ASYNC_LOCAL_TARGET
         } else {
             DEFAULT_WAL_SEGMENT_BYTES
@@ -7444,9 +7448,9 @@ fn roll_before_append(
 fn roll_before_command(
     inner: &mut WriteAheadLogInner,
     shard_id: ShardId,
-    async_storage: bool,
+    large_async: bool,
 ) -> Result<bool, WriteAheadLogError> {
-    let threshold = segment_target(&inner.root, async_storage);
+    let threshold = segment_target(&inner.root, large_async);
     if threshold == 0 || !inner.append_lock_by_shard.contains_key(&shard_id) {
         return Ok(false);
     }
@@ -18132,6 +18136,29 @@ mod tests {
     }
 
     /// The group-commit reserve path rolls, and its records survive the roll.
+    #[test]
+    fn small_async_frames_seal_pieces_for_maintenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalWriteAheadLogStore::new(dir.path());
+        for index in 0..1024 {
+            store.append_for_group_commit_with_original(
+                1,
+                Command::StringSet {
+                    key: format!("small-{index}"),
+                    value: incompressible_seeded(512, index),
+                },
+                true,
+                Vec::new(),
+                Vec::new(),
+            ).unwrap();
+        }
+        store.commit_barrier(1, 1024).unwrap();
+        assert!(wal_segment_paths(dir.path(), 1).len() > 1);
+        drop(store);
+        let reopened = LocalWriteAheadLogStore::new(dir.path());
+        assert_eq!(reopened.scan(1, 0, u64::MAX, u64::MAX).unwrap().len(), 1024);
+    }
+
     #[test]
     fn local_async_roll_respects_explicit_limits_and_recovers_mixed_writes() {
         let dir = tempfile::tempdir().unwrap();
