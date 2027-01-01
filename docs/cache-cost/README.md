@@ -48,6 +48,17 @@ Does the write advantage survive when each request contains a single key? We rep
 
 Two of 26 attempts interrupted the last 4 MiB pair. The sync trial failed its final post-apply read check. The assertion combined status and payload checks, so the original failure cannot distinguish an unavailable read from a wrong value. The async trial detected a term change after the ninth write. Restarting separate copies of the original voter directories recovered all 11 sync and 9 async values, including warmups, with exact contents. This establishes recovery in these two incidents only. The read failure remains unexplained.
 
+An offline check of the original WALs validated all frame checksums, sequence numbers, ordered keys and value digests against regenerated inputs. Every entry was written in term 1. Trial 6 stayed in term 1. In trial 7, voter 3 recorded term 2 with eight entries applied, then caught up to the ninth. This rules out a missing WAL value in these cases. It does not show what the live read returned.
+
+| Trial | Voter | Frames | Final commit / apply | Commit / apply at first term 2 frame |
+|---|---:|---:|---:|---:|
+| 6 | 1 | 34 | 11 / 11 | No change |
+| 6 | 2 | 45 | 11 / 11 | No change |
+| 6 | 3 | 45 | 11 / 11 | No change |
+| 7 | 1 | 28 | 9 / 9 | 9 / 9 |
+| 7 | 2 | 38 | 9 / 9 | 9 / 9 |
+| 7 | 3 | 37 | 9 / 9 | 8 / 8 |
+
 Both trials passed when repeated with the same inputs and additional status logging. The table and CSV include the successful repeats for 4 MiB trials 6 and 7, excluding the two interrupted attempts. For the first three completed pairs alone, the 4 MiB write medians were 6.10 / 221.80 ms.
 
 In the 24 completed trials, the client verified every value immediately and after all voters applied it. It waited for application between requests. The results describe isolated request latency under concurrent host load. They do not measure sustained queue growth or isolate quorum time.
