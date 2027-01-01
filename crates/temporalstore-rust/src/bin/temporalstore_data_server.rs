@@ -3729,6 +3729,12 @@ fn raft_config_from_env() -> RaftConfig {
         // A follower rejects the entire request if it exceeds the apply budget.
         max_memory_replicate_log_bytes: if cache { send_limit.min(apply_limit) } else { send_limit },
         max_apply_batch_bytes: apply_limit,
+        // The sender caps each request at the receiver's entry limit.
+        // Raise this only after all voters can accept the same batch.
+        max_inflights_apply_task: env_u64(
+            "TS_RAFT_MAX_INFLIGHTS_APPLY_TASK",
+            defaults.max_inflights_apply_task,
+        ),
         max_inflights_replicate: env_u64(
             "TS_RAFT_MAX_INFLIGHTS_REPLICATE",
             defaults.max_inflights_replicate,
@@ -6882,14 +6888,19 @@ mod tests {
         // Unset: byte-identical defaults.
         std::env::remove_var("TS_RAFT_REPLICATION_DEADLINE_MS");
         std::env::remove_var("TS_RAFT_MAX_INFLIGHTS_REPLICATE");
+        std::env::remove_var("TS_RAFT_MAX_INFLIGHTS_APPLY_TASK");
         let defaults = raft_config_from_env();
+        assert_eq!(defaults.max_inflights_apply_task, RaftConfig::default().max_inflights_apply_task);
         assert_eq!(defaults.replication_deadline_ms, 5000);
         assert_eq!(defaults.max_inflights_replicate, 128);
 
         // Set: both overrides flow through to the config the runtime is started with.
         std::env::set_var("TS_RAFT_REPLICATION_DEADLINE_MS", "300");
         std::env::set_var("TS_RAFT_MAX_INFLIGHTS_REPLICATE", "1024");
+        std::env::set_var("TS_RAFT_MAX_INFLIGHTS_APPLY_TASK", "128");
         let tuned = raft_config_from_env();
+        assert_eq!(tuned.max_inflights_apply_task, 128);
+        std::env::remove_var("TS_RAFT_MAX_INFLIGHTS_APPLY_TASK");
         assert_eq!(tuned.replication_deadline_ms, 300);
         assert_eq!(tuned.max_inflights_replicate, 1024);
         // Overriding these two knobs must not disturb the rest of the config.

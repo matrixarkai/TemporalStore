@@ -988,7 +988,16 @@ pub(super) const RECORD_HEADER_LEN: usize = 8;
 /// little-endian CRC32C of the payload, then the protobuf envelope. The checksum covers the
 /// payload only. There is no other encoding of a record.
 pub(super) fn encode_record_line(envelope: &RaftWalEnvelope) -> io::Result<Vec<u8>> {
-    let message = envelope_to_proto(envelope)?;
+    encode_record_parts(envelope.sequence, &envelope.record, &envelope.record.entries, envelope.delta.as_ref())
+}
+
+pub(super) fn encode_record_parts(
+    sequence: u64,
+    record: &RaftWalRecord,
+    entries: &[RaftLogEntry],
+    delta: Option<&RaftWalEntryDelta>,
+) -> io::Result<Vec<u8>> {
+    let message = envelope_to_proto_parts(sequence, record, entries, delta)?;
     let payload_size = message.encoded_len();
     let framed_len = payload_size
         .checked_add(RECORD_HEADER_LEN)
@@ -1084,8 +1093,17 @@ pub(crate) fn decode_append_entries(body: &[u8]) -> io::Result<AppendEntriesRequ
     })
 }
 
+#[cfg(test)]
 fn envelope_to_proto(envelope: &RaftWalEnvelope) -> io::Result<v1::WalEnvelope> {
-    let record = &envelope.record;
+    envelope_to_proto_parts(envelope.sequence, &envelope.record, &envelope.record.entries, envelope.delta.as_ref())
+}
+
+fn envelope_to_proto_parts(
+    sequence: u64,
+    record: &RaftWalRecord,
+    entries: &[RaftLogEntry],
+    delta: Option<&RaftWalEntryDelta>,
+) -> io::Result<v1::WalEnvelope> {
     // The snapshot gets first-class fields: its state image is slab and index BYTES, and in
     // the side blob those become text again -- re-inflating exactly what compaction bounds.
     let installed_snapshot = record
@@ -1135,7 +1153,7 @@ fn envelope_to_proto(envelope: &RaftWalEnvelope) -> io::Result<v1::WalEnvelope> 
     }
 
     Ok(v1::WalEnvelope {
-        sequence: envelope.sequence,
+        sequence,
         record: Some(v1::WalRecord {
             hard_state: Some(v1::WalHardState {
                 current_term: record.hard_state.current_term,
@@ -1159,15 +1177,14 @@ fn envelope_to_proto(envelope: &RaftWalEnvelope) -> io::Result<v1::WalEnvelope> 
                 snapshot_id: record.storage_apply_fence.snapshot_id.clone(),
                 storage_epoch: record.storage_apply_fence.storage_epoch,
             }),
-            entries: record
-                .entries
+            entries: entries
                 .iter()
                 .map(entry_to_proto)
                 .collect::<io::Result<Vec<_>>>()?,
             installed_snapshot,
             rest: rest_message,
         }),
-        delta: envelope.delta.as_ref().map(|delta| v1::WalEntryDelta {
+        delta: delta.map(|delta| v1::WalEntryDelta {
             from_index: delta.from_index,
             log_first_index: delta.log_first_index,
             log_last_index: delta.log_last_index,
@@ -1474,6 +1491,35 @@ fn every_command_the_raft_wal_carries_is_protobuf() {
             value: b"hello".to_vec(),
             ttl_ms: 5_000,
         });
+    }
+
+    #[test]
+    fn borrowed_cache_log_keeps_frame_and_delta_boundaries() {
+        let mut envelope = envelope_with(Command::StringSetConditional {
+            key: "block".into(),
+            value: vec![0xab; 1 << 20],
+            condition: crate::types::StringSetCondition::IfNotExists,
+            ttl_ms: None,
+            return_old: false,
+            keep_ttl: false,
+        });
+        let mut next = envelope.record.entries[0].clone();
+        next.index += 1;
+        envelope.record.entries.push(next);
+        let entries = std::mem::take(&mut envelope.record.entries);
+        for offset in 0..=entries.len() {
+            let delta = (offset != 0).then(|| RaftWalEntryDelta {
+                from_index: entries[offset - 1].index,
+                log_first_index: entries[0].index,
+                log_last_index: entries.last().unwrap().index,
+            });
+            let frame = encode_record_parts(envelope.sequence, &envelope.record, &entries[offset..], delta.as_ref()).unwrap();
+            let mut owned = envelope.clone();
+            owned.record.entries = entries[offset..].to_vec();
+            owned.delta = delta;
+            assert!(frame == encode_record_line(&owned).unwrap());
+            assert!(next_envelope(&frame) == Some((frame.len(), owned)));
+        }
     }
 
     #[test]
