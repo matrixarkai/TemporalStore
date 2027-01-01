@@ -407,3 +407,14 @@ Wall clocks moved backward 20 times across 20 of 64 shard runs. We excluded thos
 | rust | 87,078,660.49 | 79,220,739.61 | 8.29 | 11.48 |
 
 Local timings alternate the order on one CPU over eight measured rounds after warmup. Each measured block covers 64 cases or 256 operations. These figures isolate arithmetic and exclude transport, log persistence and consensus. A distributed baseline remains unavailable.
+
+## Eight-shard restart trials under shared load
+
+Sixteen trials used 24 voters with 32 workers per shard. The total client concurrency and offered rate matched the four-shard runs. The 262,144 inputs were new and compiler load varied, so the difference cannot be attributed to shard count alone. All 2,097,152 operations passed the result, ledger and restart checks. The audit reconstructed 1,235,568 frames across the replicas.
+
+| Phase | Ops/s | Trials at 12,000/s | Median RPC p99 ms | Median scheduled p99 ms | Worst completion gap ms |
+|---|---:|---:|---:|---:|---:|
+| write | 3539.03 | 0 | 121.181 | 10192.359 | 418.525 |
+| read | 11994.97 | 10 | 0.352 | 0.583 | 20.849 |
+
+Every trial passed the progress gate. The write backlog remains substantial. Scheduled latency includes the delay before requests could be issued.

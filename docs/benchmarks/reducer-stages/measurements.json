@@ -55681,5 +55681,2837 @@
     ],
     "cpu": 0,
     "executable": "c1a9c95f07f740f9e1d0efbc788f89f708c93224ae2375d03387387f6e55a201"
+  },
+  "eightShard": {
+    "summary": {
+      "trials": 16,
+      "operations": 2097152,
+      "frames": 1235568,
+      "write": {
+        "qps": 3539.031148642035,
+        "rpc_p99_ms": 121.181,
+        "scheduled_p99_ms": 10192.3585,
+        "max_gap_ms": 418.525,
+        "rate_pass": 0,
+        "progress_pass": 16
+      },
+      "read": {
+        "qps": 11994.966711661213,
+        "rpc_p99_ms": 0.3525,
+        "scheduled_p99_ms": 0.5825,
+        "max_gap_ms": 20.849,
+        "rate_pass": 10,
+        "progress_pass": 16
+      }
+    },
+    "trials": [
+      {
+        "i": 0,
+        "fixture": "c8008ea430ea392dcf0844559927fc80d614faf0852393691b2016a72130184f",
+        "ledger": "cd10812f9eb058ab6b3be9f364ee31ac84bf361b510a1b39bc2fee25b104fb88",
+        "audit": {
+          "segment": 0,
+          "frames": 77284,
+          "replicas": 24,
+          "logical_writes": 65536
+        },
+        "write": {
+          "target_qps": 12000,
+          "start_unix_us": 1798768043499868,
+          "worker_launch_us": 38962,
+          "first_send_us_by_shard": [
+            925,
+            1698,
+            1717,
+            1739,
+            1806,
+            2085,
+            2422,
+            2743
+          ],
+          "first_success_us_by_shard": [
+            46286,
+            46954,
+            56355,
+            48410,
+            46309,
+            49994,
+            49555,
+            62584
+          ],
+          "max_gap_us_by_shard": [
+            316434,
+            281953,
+            361073,
+            418525,
+            309013,
+            382854,
+            353750,
+            339676
+          ],
+          "max_gap_start_us_by_shard": [
+            12152006,
+            18734885,
+            14123868,
+            15916128,
+            15283863,
+            16217024,
+            16297252,
+            14206761
+          ],
+          "rpc_latency": {
+            "samples": 65536,
+            "p50_us": 94688,
+            "p95_us": 276963,
+            "p99_us": 503791,
+            "p999_us": 631273,
+            "max_us": 698036
+          },
+          "attempted_ops": 65536,
+          "successful_ops": 65536,
+          "failed_ops": 0,
+          "elapsed_ms": 32274,
+          "ops_per_sec": 2030.6128772386442,
+          "latency": {
+            "samples": 65536,
+            "p50_us": 8078084,
+            "p95_us": 24962783,
+            "p99_us": 26125116,
+            "p999_us": 26583836,
+            "max_us": 26810219
+          }
+        },
+        "read": {
+          "target_qps": 12000,
+          "start_unix_us": 1798768080592140,
+          "worker_launch_us": 17487,
+          "first_send_us_by_shard": [
+            124,
+            239,
+            310,
+            339,
+            502,
+            511,
+            595,
+            584
+          ],
+          "first_success_us_by_shard": [
+            429,
+            503,
+            696,
+            640,
+            822,
+            753,
+            860,
+            806
+          ],
+          "max_gap_us_by_shard": [
+            1574,
+            1911,
+            1664,
+            1606,
+            1951,
+            2184,
+            1341,
+            1438
+          ],
+          "max_gap_start_us_by_shard": [
+            2103547,
+            3751616,
+            3748379,
+            3748437,
+            2325162,
+            6080,
+            2125373,
+            2325370
+          ],
+          "rpc_latency": {
+            "samples": 65536,
+            "p50_us": 111,
+            "p95_us": 199,
+            "p99_us": 300,
+            "p999_us": 684,
+            "max_us": 1922
+          },
+          "attempted_ops": 65536,
+          "successful_ops": 65536,
+          "failed_ops": 0,
+          "elapsed_ms": 5461,
+          "ops_per_sec": 12000.732466581212,
+          "latency": {
+            "samples": 65536,
+            "p50_us": 213,
+            "p95_us": 335,
+            "p99_us": 489,
+            "p999_us": 866,
+            "max_us": 2050
+          }
+        },
+        "gates": {
+          "write_phase": {
+            "qps": 2030.6128772386442,
+            "p99_us": 26125116,
+            "max_gap_us": 418525,
+            "meets_rate": false,
+            "progress_ok": true
+          },
+          "read_phase": {
+            "qps": 12000.732466581212,
+            "p99_us": 489,
+            "max_gap_us": 2184,
+            "meets_rate": true,
+            "progress_ok": true
+          }
+        },
+        "environment": {
+          "start": {
+            "memory": {
+              "MemAvailable": 5901189120,
+              "SwapFree": 12200329216,
+              "disk": 117843488768
+            },
+            "compilers": [
+              "1916918"
+            ]
+          },
+          "compiler_end": [
+            "1916918"
+          ]
+        }
+      },
+      {
+        "i": 1,
+        "fixture": "c650546a9c01a25cff93870a3d123a2fe20df71b25e0eec85f05eceb19cc593b",
+        "ledger": "25b8609a6f7401959cc8d9418c053b9a4ca35924de5fdc4aabf9740c52803520",
+        "audit": {
+          "segment": 0,
+          "frames": 77181,
+          "replicas": 24,
+          "logical_writes": 65536
+        },
+        "write": {
+          "target_qps": 12000,
+          "start_unix_us": 1798768626914526,
+          "worker_launch_us": 35069,
+          "first_send_us_by_shard": [
+            609,
+            578,
+            303,
+            600,
+            937,
+            801,
+            917,
+            1127
+          ],
+          "first_success_us_by_shard": [
+            26821,
+            34814,
+            28592,
+            29013,
+            34651,
+            31805,
+            30380,
+            26386
+          ],
+          "max_gap_us_by_shard": [
+            177975,
+            164299,
+            195714,
+            138657,
+            152290,
+            234601,
+            176972,
+            156111
+          ],
+          "max_gap_start_us_by_shard": [
+            17337223,
+            16234965,
+            17353347,
+            17376278,
+            15558507,
+            15748781,
+            17337992,
+            13325639
+          ],
+          "rpc_latency": {
+            "samples": 65536,
+            "p50_us": 61668,
+            "p95_us": 146955,
+            "p99_us": 198602,
+            "p999_us": 270613,
+            "max_us": 347704
+          },
+          "attempted_ops": 65536,
+          "successful_ops": 65536,
+          "failed_ops": 0,
+          "elapsed_ms": 20021,
+          "ops_per_sec": 3273.362968882673,
+          "latency": {
+            "samples": 65536,
+            "p50_us": 4452629,
+            "p95_us": 11923094,
+            "p99_us": 13336657,
+            "p999_us": 14273936,
+            "max_us": 14558333
+          }
+        },
+        "read": {
+          "target_qps": 12000,
+          "start_unix_us": 1798768653333473,
+          "worker_launch_us": 18234,
+          "first_send_us_by_shard": [
+            103,
+            105,
+            255,
+            376,
+            461,
+            516,
+            567,
+            769
+          ],
+          "first_success_us_by_shard": [
+            967,
+            1077,
+            576,
+            674,
+            791,
+            791,
+            833,
+            1050
+          ],
+          "max_gap_us_by_shard": [
+            3010,
+            3172,
+            3083,
+            4462,
+            3885,
+            4257,
+            2769,
+            5528
+          ],
+          "max_gap_start_us_by_shard": [
+            5410641,
+            447825,
+            61771,
+            5313773,
+            378544,
+            21898,
+            5343899,
+            5383463
+          ],
+          "rpc_latency": {
+            "samples": 65536,
+            "p50_us": 116,
+            "p95_us": 235,
+            "p99_us": 744,
+            "p999_us": 4000,
+            "max_us": 13055
+          },
+          "attempted_ops": 65536,
+          "successful_ops": 65536,
+          "failed_ops": 0,
+          "elapsed_ms": 5462,
+          "ops_per_sec": 11998.53533504211,
+          "latency": {
+            "samples": 65536,
+            "p50_us": 218,
+            "p95_us": 437,
+            "p99_us": 2159,
+            "p999_us": 6784,
+            "max_us": 17807
+          }
+        },
+        "gates": {
+          "write_phase": {
+            "qps": 3273.362968882673,
+            "p99_us": 13336657,
+            "max_gap_us": 234601,
+            "meets_rate": false,
+            "progress_ok": true
+          },
+          "read_phase": {
+            "qps": 11998.53533504211,
+            "p99_us": 2159,
+            "max_gap_us": 5528,
+            "meets_rate": false,
+            "progress_ok": true
+          }
+        },
+        "environment": {
+          "start": {
+            "memory": {
+              "MemAvailable": 9085005824,
+              "SwapFree": 10802515968,
+              "disk": 117703639040
+            },
+            "compilers": [
+              "1916918"
+            ]
+          },
+          "compiler_end": []
+        }
+      },
+      {
+        "i": 2,
+        "fixture": "8721f204b9312d6ca09970db4842242fcdfc181e4280e732f8495fed57e370d1",
+        "ledger": "67690ab3ae56157bfa3831fb53f3719972afa0e531173686df058e4e5affcf75",
+        "audit": {
+          "segment": 0,
+          "frames": 77165,
+          "replicas": 24,
+          "logical_writes": 65536
+        },
+        "write": {
+          "target_qps": 12000,
+          "start_unix_us": 1798768700174286,
+          "worker_launch_us": 36507,
+          "first_send_us_by_shard": [
+            354,
+            384,
+            436,
+            723,
+            762,
+            719,
+            6952,
+            980
+          ],
+          "first_success_us_by_shard": [
+            98668,
+            57396,
+            61085,
+            75853,
+            60651,
+            53978,
+            72172,
+            72332
+          ],
+          "max_gap_us_by_shard": [
+            142771,
+            168573,
+            194981,
+            190499,
+            126125,
+            133570,
+            145321,
+            151001
+          ],
+          "max_gap_start_us_by_shard": [
+            2703035,
+            3628679,
+            2995246,
+            2974015,
+            3852214,
+            2260450,
+            2785451,
+            2251465
+          ],
+          "rpc_latency": {
+            "samples": 65536,
+            "p50_us": 68144,
+            "p95_us": 148451,
+            "p99_us": 200921,
+            "p999_us": 251575,
+            "max_us": 309304
+          },
+          "attempted_ops": 65536,
+          "successful_ops": 65536,
+          "failed_ops": 0,
+          "elapsed_ms": 19947,
+          "ops_per_sec": 3285.5065924700457,
+          "latency": {
+            "samples": 65536,
+            "p50_us": 8234516,
+            "p95_us": 13574403,
+            "p99_us": 14150488,
+            "p999_us": 14421921,
+            "max_us": 14517997
+          }
+        },
+        "read": {
+          "target_qps": 12000,
+          "start_unix_us": 1798768724020989,
+          "worker_launch_us": 18999,
+          "first_send_us_by_shard": [
+            260,
+            273,
+            291,
+            328,
+            342,
+            496,
+            605,
+            681
+          ],
+          "first_success_us_by_shard": [
+            790,
+            944,
+            908,
+            772,
+            956,
+            781,
+            884,
+            1089
+          ],
+          "max_gap_us_by_shard": [
+            8865,
+            10113,
+            11940,
+            6046,
+            11582,
+            9415,
+            9751,
+            20849
+          ],
+          "max_gap_start_us_by_shard": [
+            1977349,
+            837830,
+            1573840,
+            3609867,
+            1934777,
+            1977173,
+            1056086,
+            845384
+          ],
+          "rpc_latency": {
+            "samples": 65536,
+            "p50_us": 182,
+            "p95_us": 1227,
+            "p99_us": 4897,
+            "p999_us": 15894,
+            "max_us": 37449
+          },
+          "attempted_ops": 65536,
+          "successful_ops": 65536,
+          "failed_ops": 0,
+          "elapsed_ms": 5484,
+          "ops_per_sec": 11950.401167031365,
+          "latency": {
+            "samples": 65536,
+            "p50_us": 330,
+            "p95_us": 3845,
+            "p99_us": 10119,
+            "p999_us": 25594,
+            "max_us": 50849
+          }
+        },
+        "gates": {
+          "write_phase": {
+            "qps": 3285.5065924700457,
+            "p99_us": 14150488,
+            "max_gap_us": 194981,
+            "meets_rate": false,
+            "progress_ok": true
+          },
+          "read_phase": {
+            "qps": 11950.401167031365,
+            "p99_us": 10119,
+            "max_gap_us": 20849,
+            "meets_rate": false,
+            "progress_ok": true
+          }
+        },
+        "environment": {
+          "start": {
+            "memory": {
+              "MemAvailable": 8726659072,
+              "SwapFree": 12170854400,
+              "disk": 117570269184
+            },
+            "compilers": [
+              "1994419"
+            ]
+          },
+          "compiler_end": [
+            "1994419"
+          ]
+        }
+      },
+      {
+        "i": 3,
+        "fixture": "99e7775d2d8d781c971408b9453eb769623bb7436773f3b2b0783587525ea076",
+        "ledger": "c887edb7dd4d4f1d118221ff9a3bc239408224c329cc2ee5fd3708f1c6c70ac3",
+        "audit": {
+          "segment": 0,
+          "frames": 77231,
+          "replicas": 24,
+          "logical_writes": 65536
+        },
+        "write": {
+          "target_qps": 12000,
+          "start_unix_us": 1798768735699400,
+          "worker_launch_us": 21183,
+          "first_send_us_by_shard": [
+            288,
+            320,
+            366,
+            470,
+            560,
+            802,
+            831,
+            851
+          ],
+          "first_success_us_by_shard": [
+            47176,
+            43832,
+            48585,
+            44432,
+            43909,
+            43943,
+            43613,
+            48747
+          ],
+          "max_gap_us_by_shard": [
+            106187,
+            94065,
+            127624,
+            80771,
+            76246,
+            95821,
+            91814,
+            77726
+          ],
+          "max_gap_start_us_by_shard": [
+            13651339,
+            14128994,
+            9954774,
+            1184119,
+            14658432,
+            9943681,
+            14321185,
+            14312288
+          ],
+          "rpc_latency": {
+            "samples": 65536,
+            "p50_us": 59381,
+            "p95_us": 87449,
+            "p99_us": 107177,
+            "p999_us": 133679,
+            "max_us": 151664
+          },
+          "attempted_ops": 65536,
+          "successful_ops": 65536,
+          "failed_ops": 0,
+          "elapsed_ms": 16044,
+          "ops_per_sec": 4084.7668910496136,
+          "latency": {
+            "samples": 65536,
+            "p50_us": 5012487,
+            "p95_us": 9655284,
+            "p99_us": 10216956,
+            "p999_us": 10528174,
+            "max_us": 10590664
+          }
+        },
+        "read": {
+          "target_qps": 12000,
+          "start_unix_us": 1798768755511600,
+          "worker_launch_us": 8000,
+          "first_send_us_by_shard": [
+            73,
+            216,
+            248,
+            334,
+            411,
+            500,
+            590,
+            683
+          ],
+          "first_success_us_by_shard": [
+            548,
+            548,
+            2104,
+            581,
+            699,
+            763,
+            869,
+            1006
+          ],
+          "max_gap_us_by_shard": [
+            2653,
+            2103,
+            4591,
+            2428,
+            3484,
+            5634,
+            2925,
+            1951
+          ],
+          "max_gap_start_us_by_shard": [
+            4007011,
+            4117613,
+            1414013,
+            4006664,
+            1416911,
+            1417149,
+            1419699,
+            4021035
+          ],
+          "rpc_latency": {
+            "samples": 65536,
+            "p50_us": 124,
+            "p95_us": 231,
+            "p99_us": 374,
+            "p999_us": 1222,
+            "max_us": 7750
+          },
+          "attempted_ops": 65536,
+          "successful_ops": 65536,
+          "failed_ops": 0,
+          "elapsed_ms": 5462,
+          "ops_per_sec": 11998.53533504211,
+          "latency": {
+            "samples": 65536,
+            "p50_us": 229,
+            "p95_us": 375,
+            "p99_us": 669,
+            "p999_us": 2286,
+            "max_us": 9322
+          }
+        },
+        "gates": {
+          "write_phase": {
+            "qps": 4084.7668910496136,
+            "p99_us": 10216956,
+            "max_gap_us": 127624,
+            "meets_rate": false,
+            "progress_ok": true
+          },
+          "read_phase": {
+            "qps": 11998.53533504211,
+            "p99_us": 669,
+            "max_gap_us": 5634,
+            "meets_rate": false,
+            "progress_ok": true
+          }
+        },
+        "environment": {
+          "start": {
+            "memory": {
+              "MemAvailable": 9229668352,
+              "SwapFree": 12188049408,
+              "disk": 117002739712
+            },
+            "compilers": [
+              "1994419"
+            ]
+          },
+          "compiler_end": [
+            "1994419",
+            "2011889"
+          ]
+        }
+      },
+      {
+        "i": 4,
+        "fixture": "de1b68fab5678b2c2d52465c1db1ba4d5705f843ecb5d1f3199c24416205fdeb",
+        "ledger": "e5d3f6401b33cea2bf816fb4fa5c2a3f2b0911d7c8cfe0355edd14bfee3e9206",
+        "audit": {
+          "segment": 0,
+          "frames": 77327,
+          "replicas": 24,
+          "logical_writes": 65536
+        },
+        "write": {
+          "target_qps": 12000,
+          "start_unix_us": 1798768767101532,
+          "worker_launch_us": 19145,
+          "first_send_us_by_shard": [
+            264,
+            694,
+            435,
+            760,
+            450,
+            627,
+            505,
+            787
+          ],
+          "first_success_us_by_shard": [
+            46993,
+            85156,
+            84708,
+            48541,
+            49972,
+            46591,
+            51242,
+            46820
+          ],
+          "max_gap_us_by_shard": [
+            163169,
+            142993,
+            142630,
+            136931,
+            153619,
+            163529,
+            173852,
+            143071
+          ],
+          "max_gap_start_us_by_shard": [
+            19288543,
+            18627120,
+            25799586,
+            18041183,
+            18022291,
+            17511044,
+            5109177,
+            24932087
+          ],
+          "rpc_latency": {
+            "samples": 65536,
+            "p50_us": 108718,
+            "p95_us": 161660,
+            "p99_us": 195365,
+            "p999_us": 236207,
+            "max_us": 297062
+          },
+          "attempted_ops": 65536,
+          "successful_ops": 65536,
+          "failed_ops": 0,
+          "elapsed_ms": 29574,
+          "ops_per_sec": 2216.000541015757,
+          "latency": {
+            "samples": 65536,
+            "p50_us": 11902605,
+            "p95_us": 22025240,
+            "p99_us": 23084744,
+            "p999_us": 23870871,
+            "max_us": 24111979
+          }
+        },
+        "read": {
+          "target_qps": 12000,
+          "start_unix_us": 1798768801716499,
+          "worker_launch_us": 128451,
+          "first_send_us_by_shard": [
+            246,
+            278,
+            446,
+            317,
+            334,
+            495,
+            619,
+            671
+          ],
+          "first_success_us_by_shard": [
+            990,
+            669,
+            854,
+            955,
+            669,
+            976,
+            1542,
+            1394
+          ],
+          "max_gap_us_by_shard": [
+            9767,
+            6219,
+            8532,
+            8425,
+            4937,
+            11122,
+            8303,
+            12878
+          ],
+          "max_gap_start_us_by_shard": [
+            3563526,
+            60501,
+            3565752,
+            37102,
+            112224,
+            3561997,
+            3562055,
+            3561437
+          ],
+          "rpc_latency": {
+            "samples": 65536,
+            "p50_us": 149,
+            "p95_us": 358,
+            "p99_us": 1746,
+            "p999_us": 7636,
+            "max_us": 18547
+          },
+          "attempted_ops": 65536,
+          "successful_ops": 65536,
+          "failed_ops": 0,
+          "elapsed_ms": 5461,
+          "ops_per_sec": 12000.732466581212,
+          "latency": {
+            "samples": 65536,
+            "p50_us": 261,
+            "p95_us": 1037,
+            "p99_us": 8381,
+            "p999_us": 71932,
+            "max_us": 113539
+          }
+        },
+        "gates": {
+          "write_phase": {
+            "qps": 2216.000541015757,
+            "p99_us": 23084744,
+            "max_gap_us": 173852,
+            "meets_rate": false,
+            "progress_ok": true
+          },
+          "read_phase": {
+            "qps": 12000.732466581212,
+            "p99_us": 8381,
+            "max_gap_us": 12878,
+            "meets_rate": true,
+            "progress_ok": true
+          }
+        },
+        "environment": {
+          "start": {
+            "memory": {
+              "MemAvailable": 7529127936,
+              "SwapFree": 12190048256,
+              "disk": 119544217600
+            },
+            "compilers": [
+              "1994419",
+              "2011889"
+            ]
+          },
+          "compiler_end": [
+            "1994419",
+            "2011889"
+          ]
+        }
+      },
+      {
+        "i": 5,
+        "fixture": "519a68d7e60d956a024cc5516f964a44bd5b882150ca2094c159b38bd135a3af",
+        "ledger": "139034d111c2f28b2bcefd82c0bbba90d809f8bec990a39577a131cfa35f8618",
+        "audit": {
+          "segment": 0,
+          "frames": 77198,
+          "replicas": 24,
+          "logical_writes": 65536
+        },
+        "write": {
+          "target_qps": 12000,
+          "start_unix_us": 1798769110444008,
+          "worker_launch_us": 30992,
+          "first_send_us_by_shard": [
+            361,
+            390,
+            410,
+            506,
+            1087,
+            626,
+            718,
+            784
+          ],
+          "first_success_us_by_shard": [
+            39834,
+            39562,
+            35360,
+            34211,
+            34299,
+            41680,
+            34144,
+            34775
+          ],
+          "max_gap_us_by_shard": [
+            85114,
+            78488,
+            67586,
+            99457,
+            67016,
+            75727,
+            85923,
+            75589
+          ],
+          "max_gap_start_us_by_shard": [
+            13301595,
+            40098,
+            1228929,
+            12844499,
+            8578709,
+            4616633,
+            12753778,
+            1205387
+          ],
+          "rpc_latency": {
+            "samples": 65536,
+            "p50_us": 54709,
+            "p95_us": 77783,
+            "p99_us": 97671,
+            "p999_us": 130890,
+            "max_us": 223152
+          },
+          "attempted_ops": 65536,
+          "successful_ops": 65536,
+          "failed_ops": 0,
+          "elapsed_ms": 14557,
+          "ops_per_sec": 4502.026516452565,
+          "latency": {
+            "samples": 65536,
+            "p50_us": 4486727,
+            "p95_us": 8272177,
+            "p99_us": 8803498,
+            "p999_us": 9020019,
+            "max_us": 9114473
+          }
+        },
+        "read": {
+          "target_qps": 12000,
+          "start_unix_us": 1798769129237171,
+          "worker_launch_us": 25191,
+          "first_send_us_by_shard": [
+            165,
+            165,
+            187,
+            341,
+            420,
+            516,
+            602,
+            730
+          ],
+          "first_success_us_by_shard": [
+            552,
+            815,
+            547,
+            591,
+            741,
+            975,
+            873,
+            1197
+          ],
+          "max_gap_us_by_shard": [
+            2370,
+            2154,
+            2432,
+            2840,
+            2707,
+            2743,
+            2759,
+            2841
+          ],
+          "max_gap_start_us_by_shard": [
+            9774,
+            9788,
+            11991,
+            11926,
+            1549,
+            12123,
+            12280,
+            15906
+          ],
+          "rpc_latency": {
+            "samples": 65536,
+            "p50_us": 121,
+            "p95_us": 220,
+            "p99_us": 322,
+            "p999_us": 778,
+            "max_us": 10748
+          },
+          "attempted_ops": 65536,
+          "successful_ops": 65536,
+          "failed_ops": 0,
+          "elapsed_ms": 5461,
+          "ops_per_sec": 12000.732466581212,
+          "latency": {
+            "samples": 65536,
+            "p50_us": 226,
+            "p95_us": 368,
+            "p99_us": 583,
+            "p999_us": 4939,
+            "max_us": 11486
+          }
+        },
+        "gates": {
+          "write_phase": {
+            "qps": 4502.026516452565,
+            "p99_us": 8803498,
+            "max_gap_us": 99457,
+            "meets_rate": false,
+            "progress_ok": true
+          },
+          "read_phase": {
+            "qps": 12000.732466581212,
+            "p99_us": 583,
+            "max_gap_us": 2841,
+            "meets_rate": true,
+            "progress_ok": true
+          }
+        },
+        "environment": {
+          "start": {
+            "memory": {
+              "MemAvailable": 6529085440,
+              "SwapFree": 12116516864,
+              "disk": 117206671360
+            },
+            "compilers": [
+              "1994419",
+              "2011889"
+            ]
+          },
+          "compiler_end": [
+            "1994419",
+            "2011889"
+          ]
+        }
+      },
+      {
+        "i": 6,
+        "fixture": "b783e34e05fc57bf51c2069fa58251df7d63e7f165d289dce225e073751c8f48",
+        "ledger": "748cc19494326c5daaaf968b5af7ee6640aa9d8e55c478e4d77e1cb18cf2f9b7",
+        "audit": {
+          "segment": 0,
+          "frames": 77292,
+          "replicas": 24,
+          "logical_writes": 65536
+        },
+        "write": {
+          "target_qps": 12000,
+          "start_unix_us": 1798769140686562,
+          "worker_launch_us": 17988,
+          "first_send_us_by_shard": [
+            327,
+            264,
+            286,
+            526,
+            484,
+            1481,
+            1003,
+            1744
+          ],
+          "first_success_us_by_shard": [
+            40261,
+            32341,
+            24515,
+            36366,
+            29044,
+            24065,
+            24118,
+            24475
+          ],
+          "max_gap_us_by_shard": [
+            67601,
+            72732,
+            59883,
+            84422,
+            75650,
+            112375,
+            76799,
+            64354
+          ],
+          "max_gap_start_us_by_shard": [
+            7347149,
+            7335331,
+            1963847,
+            12879107,
+            13287864,
+            8814610,
+            4482834,
+            10810091
+          ],
+          "rpc_latency": {
+            "samples": 65536,
+            "p50_us": 55458,
+            "p95_us": 76477,
+            "p99_us": 95394,
+            "p999_us": 113446,
+            "max_us": 165053
+          },
+          "attempted_ops": 65536,
+          "successful_ops": 65536,
+          "failed_ops": 0,
+          "elapsed_ms": 14648,
+          "ops_per_sec": 4474.0578918623705,
+          "latency": {
+            "samples": 65536,
+            "p50_us": 4269873,
+            "p95_us": 8426338,
+            "p99_us": 8824494,
+            "p999_us": 9073268,
+            "max_us": 9188233
+          }
+        },
+        "read": {
+          "target_qps": 12000,
+          "start_unix_us": 1798769160593265,
+          "worker_launch_us": 14992,
+          "first_send_us_by_shard": [
+            129,
+            140,
+            217,
+            339,
+            456,
+            548,
+            595,
+            677
+          ],
+          "first_success_us_by_shard": [
+            579,
+            564,
+            585,
+            729,
+            822,
+            885,
+            955,
+            934
+          ],
+          "max_gap_us_by_shard": [
+            4032,
+            4415,
+            3117,
+            3085,
+            4260,
+            3971,
+            4892,
+            3425
+          ],
+          "max_gap_start_us_by_shard": [
+            2710889,
+            3050999,
+            5456439,
+            2717836,
+            2968531,
+            2891938,
+            2907419,
+            2809495
+          ],
+          "rpc_latency": {
+            "samples": 65536,
+            "p50_us": 128,
+            "p95_us": 235,
+            "p99_us": 344,
+            "p999_us": 1378,
+            "max_us": 6477
+          },
+          "attempted_ops": 65536,
+          "successful_ops": 65536,
+          "failed_ops": 0,
+          "elapsed_ms": 5464,
+          "ops_per_sec": 11994.143484626646,
+          "latency": {
+            "samples": 65536,
+            "p50_us": 236,
+            "p95_us": 382,
+            "p99_us": 555,
+            "p999_us": 2192,
+            "max_us": 8488
+          }
+        },
+        "gates": {
+          "write_phase": {
+            "qps": 4474.0578918623705,
+            "p99_us": 8824494,
+            "max_gap_us": 112375,
+            "meets_rate": false,
+            "progress_ok": true
+          },
+          "read_phase": {
+            "qps": 11994.143484626646,
+            "p99_us": 555,
+            "max_gap_us": 4892,
+            "meets_rate": false,
+            "progress_ok": true
+          }
+        },
+        "environment": {
+          "start": {
+            "memory": {
+              "MemAvailable": 7029051392,
+              "SwapFree": 12117458944,
+              "disk": 117206708224
+            },
+            "compilers": [
+              "1994419",
+              "2011889"
+            ]
+          },
+          "compiler_end": [
+            "1994419",
+            "2011889"
+          ]
+        }
+      },
+      {
+        "i": 7,
+        "fixture": "68d7dc193fcd8d81b473330bed4f43b0934051059d216cd66a1e9014228b23e7",
+        "ledger": "86d972db11002d20b5a0d15e37dc7a41ff3a101bdeed1713915744c601fbc4c7",
+        "audit": {
+          "segment": 0,
+          "frames": 77182,
+          "replicas": 24,
+          "logical_writes": 65536
+        },
+        "write": {
+          "target_qps": 12000,
+          "start_unix_us": 1798769171018841,
+          "worker_launch_us": 26232,
+          "first_send_us_by_shard": [
+            499,
+            581,
+            643,
+            685,
+            4668,
+            3681,
+            4234,
+            5192
+          ],
+          "first_success_us_by_shard": [
+            33096,
+            28867,
+            39064,
+            29624,
+            32641,
+            32122,
+            41238,
+            78913
+          ],
+          "max_gap_us_by_shard": [
+            139817,
+            142719,
+            130911,
+            165193,
+            148730,
+            149699,
+            135147,
+            195747
+          ],
+          "max_gap_start_us_by_shard": [
+            9991778,
+            11842099,
+            10047128,
+            10762312,
+            11884329,
+            868902,
+            11864334,
+            835412
+          ],
+          "rpc_latency": {
+            "samples": 65536,
+            "p50_us": 65334,
+            "p95_us": 110967,
+            "p99_us": 159594,
+            "p999_us": 204308,
+            "max_us": 265155
+          },
+          "attempted_ops": 65536,
+          "successful_ops": 65536,
+          "failed_ops": 0,
+          "elapsed_ms": 18265,
+          "ops_per_sec": 3588.064604434711,
+          "latency": {
+            "samples": 65536,
+            "p50_us": 6240132,
+            "p95_us": 11895889,
+            "p99_us": 12415970,
+            "p999_us": 12725435,
+            "max_us": 12814810
+          }
+        },
+        "read": {
+          "target_qps": 12000,
+          "start_unix_us": 1798769193931480,
+          "worker_launch_us": 13740,
+          "first_send_us_by_shard": [
+            110,
+            184,
+            225,
+            386,
+            422,
+            508,
+            589,
+            693
+          ],
+          "first_success_us_by_shard": [
+            492,
+            607,
+            690,
+            937,
+            715,
+            785,
+            926,
+            1000
+          ],
+          "max_gap_us_by_shard": [
+            5242,
+            5059,
+            5662,
+            5749,
+            5457,
+            5256,
+            4725,
+            4677
+          ],
+          "max_gap_start_us_by_shard": [
+            782290,
+            782416,
+            782505,
+            782547,
+            782599,
+            782691,
+            782767,
+            783014
+          ],
+          "rpc_latency": {
+            "samples": 65536,
+            "p50_us": 152,
+            "p95_us": 268,
+            "p99_us": 474,
+            "p999_us": 2122,
+            "max_us": 9230
+          },
+          "attempted_ops": 65536,
+          "successful_ops": 65536,
+          "failed_ops": 0,
+          "elapsed_ms": 5462,
+          "ops_per_sec": 11998.53533504211,
+          "latency": {
+            "samples": 65536,
+            "p50_us": 267,
+            "p95_us": 425,
+            "p99_us": 1018,
+            "p999_us": 3775,
+            "max_us": 9343
+          }
+        },
+        "gates": {
+          "write_phase": {
+            "qps": 3588.064604434711,
+            "p99_us": 12415970,
+            "max_gap_us": 195747,
+            "meets_rate": false,
+            "progress_ok": true
+          },
+          "read_phase": {
+            "qps": 11998.53533504211,
+            "p99_us": 1018,
+            "max_gap_us": 5749,
+            "meets_rate": false,
+            "progress_ok": true
+          }
+        },
+        "environment": {
+          "start": {
+            "memory": {
+              "MemAvailable": 6453743616,
+              "SwapFree": 12117798912,
+              "disk": 117206695936
+            },
+            "compilers": [
+              "1994419",
+              "2011889"
+            ]
+          },
+          "compiler_end": [
+            "1994419",
+            "2011889"
+          ]
+        }
+      },
+      {
+        "i": 8,
+        "fixture": "ae2a78ce1d27a24f90bf30c5f684b653d021da42a220ab85aaf46fe69c582ad3",
+        "ledger": "c5065e6c9610444d71f05ed26f91077637a2b21eccc0c9fb8ab7ebcfcac48067",
+        "audit": {
+          "segment": 0,
+          "frames": 77158,
+          "replicas": 24,
+          "logical_writes": 65536
+        },
+        "write": {
+          "target_qps": 12000,
+          "start_unix_us": 1798769204576105,
+          "worker_launch_us": 16854,
+          "first_send_us_by_shard": [
+            146,
+            791,
+            762,
+            649,
+            601,
+            1657,
+            630,
+            585
+          ],
+          "first_success_us_by_shard": [
+            25796,
+            22762,
+            22373,
+            22366,
+            25666,
+            33011,
+            32725,
+            22302
+          ],
+          "max_gap_us_by_shard": [
+            122293,
+            165720,
+            147178,
+            144495,
+            155878,
+            137011,
+            130985,
+            164581
+          ],
+          "max_gap_start_us_by_shard": [
+            13451208,
+            14843839,
+            13648595,
+            15784700,
+            13798254,
+            16173371,
+            13945696,
+            14692371
+          ],
+          "rpc_latency": {
+            "samples": 65536,
+            "p50_us": 59960,
+            "p95_us": 121166,
+            "p99_us": 154885,
+            "p999_us": 205141,
+            "max_us": 232615
+          },
+          "attempted_ops": 65536,
+          "successful_ops": 65536,
+          "failed_ops": 0,
+          "elapsed_ms": 18210,
+          "ops_per_sec": 3598.9017023613396,
+          "latency": {
+            "samples": 65536,
+            "p50_us": 4926031,
+            "p95_us": 10543437,
+            "p99_us": 11854647,
+            "p999_us": 12511670,
+            "max_us": 12741121
+          }
+        },
+        "read": {
+          "target_qps": 12000,
+          "start_unix_us": 1798769229201676,
+          "worker_launch_us": 27919,
+          "first_send_us_by_shard": [
+            127,
+            128,
+            252,
+            333,
+            427,
+            693,
+            581,
+            672
+          ],
+          "first_success_us_by_shard": [
+            554,
+            592,
+            627,
+            706,
+            728,
+            1016,
+            829,
+            975
+          ],
+          "max_gap_us_by_shard": [
+            6289,
+            7294,
+            3608,
+            5241,
+            3843,
+            3045,
+            3089,
+            6608
+          ],
+          "max_gap_start_us_by_shard": [
+            11317,
+            7281,
+            11996,
+            5943,
+            13724,
+            7019,
+            6889,
+            6931
+          ],
+          "rpc_latency": {
+            "samples": 65536,
+            "p50_us": 128,
+            "p95_us": 231,
+            "p99_us": 340,
+            "p999_us": 1566,
+            "max_us": 7516
+          },
+          "attempted_ops": 65536,
+          "successful_ops": 65536,
+          "failed_ops": 0,
+          "elapsed_ms": 5461,
+          "ops_per_sec": 12000.732466581212,
+          "latency": {
+            "samples": 65536,
+            "p50_us": 235,
+            "p95_us": 374,
+            "p99_us": 537,
+            "p999_us": 5887,
+            "max_us": 9734
+          }
+        },
+        "gates": {
+          "write_phase": {
+            "qps": 3598.9017023613396,
+            "p99_us": 11854647,
+            "max_gap_us": 165720,
+            "meets_rate": false,
+            "progress_ok": true
+          },
+          "read_phase": {
+            "qps": 12000.732466581212,
+            "p99_us": 537,
+            "max_gap_us": 7294,
+            "meets_rate": true,
+            "progress_ok": true
+          }
+        },
+        "environment": {
+          "start": {
+            "memory": {
+              "MemAvailable": 6500786176,
+              "SwapFree": 12117291008,
+              "disk": 117211267072
+            },
+            "compilers": [
+              "1994419",
+              "2011889"
+            ]
+          },
+          "compiler_end": [
+            "1994419",
+            "2011889"
+          ]
+        }
+      },
+      {
+        "i": 9,
+        "fixture": "11565f2b5cf1d6d3258154ea1b5ec6074e2d819a073b96f51b8271992950d389",
+        "ledger": "84aea9e82a144a3b708e5cdc763b27b24ba3dde60f997729012a3afc8e2c0395",
+        "audit": {
+          "segment": 0,
+          "frames": 77209,
+          "replicas": 24,
+          "logical_writes": 65536
+        },
+        "write": {
+          "target_qps": 12000,
+          "start_unix_us": 1798769240232214,
+          "worker_launch_us": 15238,
+          "first_send_us_by_shard": [
+            200,
+            220,
+            240,
+            923,
+            1430,
+            511,
+            726,
+            944
+          ],
+          "first_success_us_by_shard": [
+            44957,
+            50650,
+            51140,
+            50935,
+            45221,
+            50360,
+            44824,
+            44892
+          ],
+          "max_gap_us_by_shard": [
+            146740,
+            116612,
+            114871,
+            145132,
+            155703,
+            123998,
+            103608,
+            138433
+          ],
+          "max_gap_start_us_by_shard": [
+            8929808,
+            8926838,
+            4656230,
+            8619743,
+            8097520,
+            9006394,
+            15350470,
+            8703081
+          ],
+          "rpc_latency": {
+            "samples": 65536,
+            "p50_us": 84301,
+            "p95_us": 134751,
+            "p99_us": 159677,
+            "p999_us": 194679,
+            "max_us": 225844
+          },
+          "attempted_ops": 65536,
+          "successful_ops": 65536,
+          "failed_ops": 0,
+          "elapsed_ms": 22234,
+          "ops_per_sec": 2947.557794368984,
+          "latency": {
+            "samples": 65536,
+            "p50_us": 10640102,
+            "p95_us": 16062937,
+            "p99_us": 16430523,
+            "p999_us": 16665778,
+            "max_us": 16789208
+          }
+        },
+        "read": {
+          "target_qps": 12000,
+          "start_unix_us": 1798769268589190,
+          "worker_launch_us": 11315,
+          "first_send_us_by_shard": [
+            198,
+            125,
+            255,
+            333,
+            418,
+            524,
+            589,
+            700
+          ],
+          "first_success_us_by_shard": [
+            610,
+            552,
+            549,
+            626,
+            721,
+            803,
+            870,
+            1029
+          ],
+          "max_gap_us_by_shard": [
+            1846,
+            1452,
+            1490,
+            1755,
+            1779,
+            1754,
+            1920,
+            1742
+          ],
+          "max_gap_start_us_by_shard": [
+            4159117,
+            1367647,
+            2187749,
+            4159290,
+            4157200,
+            5289970,
+            3711448,
+            2872154
+          ],
+          "rpc_latency": {
+            "samples": 65536,
+            "p50_us": 130,
+            "p95_us": 236,
+            "p99_us": 332,
+            "p999_us": 654,
+            "max_us": 4198
+          },
+          "attempted_ops": 65536,
+          "successful_ops": 65536,
+          "failed_ops": 0,
+          "elapsed_ms": 5461,
+          "ops_per_sec": 12000.732466581212,
+          "latency": {
+            "samples": 65536,
+            "p50_us": 240,
+            "p95_us": 385,
+            "p99_us": 523,
+            "p999_us": 992,
+            "max_us": 4385
+          }
+        },
+        "gates": {
+          "write_phase": {
+            "qps": 2947.557794368984,
+            "p99_us": 16430523,
+            "max_gap_us": 155703,
+            "meets_rate": false,
+            "progress_ok": true
+          },
+          "read_phase": {
+            "qps": 12000.732466581212,
+            "p99_us": 523,
+            "max_gap_us": 1920,
+            "meets_rate": true,
+            "progress_ok": true
+          }
+        },
+        "environment": {
+          "start": {
+            "memory": {
+              "MemAvailable": 6588727296,
+              "SwapFree": 12111585280,
+              "disk": 117210918912
+            },
+            "compilers": [
+              "1994419",
+              "2011889"
+            ]
+          },
+          "compiler_end": [
+            "1994419",
+            "2011889"
+          ]
+        }
+      },
+      {
+        "i": 10,
+        "fixture": "a470d4c6c082d925780376b044980a928c058d8b4060341221e99f2fa5e66d2e",
+        "ledger": "a05d7ee9375158d63315e8d313e643a6f1cb591bf16e1abc0622f1ce7d6b9bf2",
+        "audit": {
+          "segment": 0,
+          "frames": 77275,
+          "replicas": 24,
+          "logical_writes": 65536
+        },
+        "write": {
+          "target_qps": 12000,
+          "start_unix_us": 1798769278940577,
+          "worker_launch_us": 16239,
+          "first_send_us_by_shard": [
+            374,
+            770,
+            1210,
+            420,
+            997,
+            919,
+            789,
+            813
+          ],
+          "first_success_us_by_shard": [
+            32607,
+            32272,
+            32159,
+            29357,
+            32102,
+            32162,
+            32371,
+            29358
+          ],
+          "max_gap_us_by_shard": [
+            66672,
+            72349,
+            68141,
+            85787,
+            92778,
+            73726,
+            96435,
+            80978
+          ],
+          "max_gap_start_us_by_shard": [
+            11889199,
+            11877528,
+            3108736,
+            12985709,
+            8962210,
+            11868405,
+            11841263,
+            11878856
+          ],
+          "rpc_latency": {
+            "samples": 65536,
+            "p50_us": 54848,
+            "p95_us": 76772,
+            "p99_us": 98010,
+            "p999_us": 122155,
+            "max_us": 153709
+          },
+          "attempted_ops": 65536,
+          "successful_ops": 65536,
+          "failed_ops": 0,
+          "elapsed_ms": 14687,
+          "ops_per_sec": 4462.1774358276025,
+          "latency": {
+            "samples": 65536,
+            "p50_us": 4468921,
+            "p95_us": 8295576,
+            "p99_us": 8852602,
+            "p999_us": 9163332,
+            "max_us": 9236093
+          }
+        },
+        "read": {
+          "target_qps": 12000,
+          "start_unix_us": 1798769298020086,
+          "worker_launch_us": 8971,
+          "first_send_us_by_shard": [
+            80,
+            85,
+            243,
+            333,
+            417,
+            505,
+            615,
+            698
+          ],
+          "first_success_us_by_shard": [
+            364,
+            343,
+            554,
+            596,
+            641,
+            730,
+            844,
+            960
+          ],
+          "max_gap_us_by_shard": [
+            2761,
+            2199,
+            2329,
+            1682,
+            2563,
+            2155,
+            2432,
+            1896
+          ],
+          "max_gap_start_us_by_shard": [
+            14096,
+            482289,
+            18614,
+            14686,
+            16922,
+            16827,
+            19653,
+            15093
+          ],
+          "rpc_latency": {
+            "samples": 65536,
+            "p50_us": 124,
+            "p95_us": 226,
+            "p99_us": 334,
+            "p999_us": 930,
+            "max_us": 5428
+          },
+          "attempted_ops": 65536,
+          "successful_ops": 65536,
+          "failed_ops": 0,
+          "elapsed_ms": 5461,
+          "ops_per_sec": 12000.732466581212,
+          "latency": {
+            "samples": 65536,
+            "p50_us": 231,
+            "p95_us": 374,
+            "p99_us": 544,
+            "p999_us": 1658,
+            "max_us": 5596
+          }
+        },
+        "gates": {
+          "write_phase": {
+            "qps": 4462.1774358276025,
+            "p99_us": 8852602,
+            "max_gap_us": 96435,
+            "meets_rate": false,
+            "progress_ok": true
+          },
+          "read_phase": {
+            "qps": 12000.732466581212,
+            "p99_us": 544,
+            "max_gap_us": 2761,
+            "meets_rate": true,
+            "progress_ok": true
+          }
+        },
+        "environment": {
+          "start": {
+            "memory": {
+              "MemAvailable": 6719160320,
+              "SwapFree": 12106219520,
+              "disk": 117211004928
+            },
+            "compilers": [
+              "1994419",
+              "2011889"
+            ]
+          },
+          "compiler_end": [
+            "1994419",
+            "2011889"
+          ]
+        }
+      },
+      {
+        "i": 11,
+        "fixture": "e41ce498ce42abb0d0b7820d5fec60f4ffd27f6007517bb684d0fe1a66635b1f",
+        "ledger": "7e804bf02f7d4c6b726ea32d2ed17f64f4fe85131bf90193bb2cfef1b89b0b01",
+        "audit": {
+          "segment": 0,
+          "frames": 77178,
+          "replicas": 24,
+          "logical_writes": 65536
+        },
+        "write": {
+          "target_qps": 12000,
+          "start_unix_us": 1798769308303227,
+          "worker_launch_us": 13978,
+          "first_send_us_by_shard": [
+            285,
+            265,
+            323,
+            311,
+            573,
+            577,
+            617,
+            818
+          ],
+          "first_success_us_by_shard": [
+            31007,
+            26152,
+            26128,
+            26054,
+            25783,
+            25706,
+            25714,
+            33399
+          ],
+          "max_gap_us_by_shard": [
+            84015,
+            81487,
+            74979,
+            98522,
+            102904,
+            77101,
+            83220,
+            90989
+          ],
+          "max_gap_start_us_by_shard": [
+            10371064,
+            10128253,
+            11302440,
+            10103151,
+            10123803,
+            2693798,
+            10418730,
+            9299522
+          ],
+          "rpc_latency": {
+            "samples": 65536,
+            "p50_us": 55425,
+            "p95_us": 82905,
+            "p99_us": 104907,
+            "p999_us": 129156,
+            "max_us": 155262
+          },
+          "attempted_ops": 65536,
+          "successful_ops": 65536,
+          "failed_ops": 0,
+          "elapsed_ms": 14978,
+          "ops_per_sec": 4375.484043263453,
+          "latency": {
+            "samples": 65536,
+            "p50_us": 4821494,
+            "p95_us": 8696405,
+            "p99_us": 9208604,
+            "p999_us": 9439807,
+            "max_us": 9538659
+          }
+        },
+        "read": {
+          "target_qps": 12000,
+          "start_unix_us": 1798769328056424,
+          "worker_launch_us": 10893,
+          "first_send_us_by_shard": [
+            110,
+            214,
+            288,
+            427,
+            438,
+            505,
+            627,
+            667
+          ],
+          "first_success_us_by_shard": [
+            625,
+            597,
+            617,
+            793,
+            806,
+            947,
+            942,
+            990
+          ],
+          "max_gap_us_by_shard": [
+            3470,
+            3580,
+            6963,
+            5176,
+            2203,
+            4523,
+            5971,
+            2217
+          ],
+          "max_gap_start_us_by_shard": [
+            5463708,
+            5463941,
+            5461839,
+            5461737,
+            5456707,
+            5463805,
+            5462675,
+            5457863
+          ],
+          "rpc_latency": {
+            "samples": 65536,
+            "p50_us": 138,
+            "p95_us": 252,
+            "p99_us": 361,
+            "p999_us": 1062,
+            "max_us": 11608
+          },
+          "attempted_ops": 65536,
+          "successful_ops": 65536,
+          "failed_ops": 0,
+          "elapsed_ms": 5474,
+          "ops_per_sec": 11972.232371209353,
+          "latency": {
+            "samples": 65536,
+            "p50_us": 251,
+            "p95_us": 404,
+            "p99_us": 582,
+            "p999_us": 2077,
+            "max_us": 11912
+          }
+        },
+        "gates": {
+          "write_phase": {
+            "qps": 4375.484043263453,
+            "p99_us": 9208604,
+            "max_gap_us": 102904,
+            "meets_rate": false,
+            "progress_ok": true
+          },
+          "read_phase": {
+            "qps": 11972.232371209353,
+            "p99_us": 582,
+            "max_gap_us": 6963,
+            "meets_rate": false,
+            "progress_ok": true
+          }
+        },
+        "environment": {
+          "start": {
+            "memory": {
+              "MemAvailable": 6636437504,
+              "SwapFree": 12103864320,
+              "disk": 117205499904
+            },
+            "compilers": [
+              "1994419",
+              "2011889"
+            ]
+          },
+          "compiler_end": [
+            "1994419",
+            "2011889"
+          ]
+        }
+      },
+      {
+        "i": 12,
+        "fixture": "61c09fa10c462fc3cf1802d4797f490520635032b333acc05633b9a002e951b1",
+        "ledger": "c1f1c5a363becb8b8c93c4304808d365f39542debf37172c1c9f0c6f86c26012",
+        "audit": {
+          "segment": 0,
+          "frames": 77268,
+          "replicas": 24,
+          "logical_writes": 65536
+        },
+        "write": {
+          "target_qps": 12000,
+          "start_unix_us": 1798769338419202,
+          "worker_launch_us": 19780,
+          "first_send_us_by_shard": [
+            626,
+            247,
+            430,
+            495,
+            587,
+            640,
+            723,
+            2718
+          ],
+          "first_success_us_by_shard": [
+            29578,
+            25759,
+            29281,
+            25944,
+            25507,
+            36542,
+            32375,
+            25114
+          ],
+          "max_gap_us_by_shard": [
+            82980,
+            85820,
+            89562,
+            87890,
+            102976,
+            90682,
+            85152,
+            81192
+          ],
+          "max_gap_start_us_by_shard": [
+            2335004,
+            2349072,
+            4546358,
+            4768236,
+            2358836,
+            2327300,
+            2333000,
+            2332306
+          ],
+          "rpc_latency": {
+            "samples": 65536,
+            "p50_us": 56040,
+            "p95_us": 78847,
+            "p99_us": 100362,
+            "p999_us": 125497,
+            "max_us": 143074
+          },
+          "attempted_ops": 65536,
+          "successful_ops": 65536,
+          "failed_ops": 0,
+          "elapsed_ms": 14891,
+          "ops_per_sec": 4401.047612651937,
+          "latency": {
+            "samples": 65536,
+            "p50_us": 4548078,
+            "p95_us": 8535672,
+            "p99_us": 9082618,
+            "p999_us": 9317171,
+            "max_us": 9435073
+          }
+        },
+        "read": {
+          "target_qps": 12000,
+          "start_unix_us": 1798769357733903,
+          "worker_launch_us": 12461,
+          "first_send_us_by_shard": [
+            91,
+            99,
+            220,
+            433,
+            514,
+            512,
+            580,
+            674
+          ],
+          "first_success_us_by_shard": [
+            491,
+            397,
+            448,
+            712,
+            819,
+            860,
+            889,
+            1037
+          ],
+          "max_gap_us_by_shard": [
+            1889,
+            3837,
+            1868,
+            2666,
+            2318,
+            2328,
+            1783,
+            2341
+          ],
+          "max_gap_start_us_by_shard": [
+            1305642,
+            1315746,
+            2265065,
+            1314668,
+            1314511,
+            1317578,
+            1319484,
+            1338158
+          ],
+          "rpc_latency": {
+            "samples": 65536,
+            "p50_us": 125,
+            "p95_us": 231,
+            "p99_us": 344,
+            "p999_us": 890,
+            "max_us": 7513
+          },
+          "attempted_ops": 65536,
+          "successful_ops": 65536,
+          "failed_ops": 0,
+          "elapsed_ms": 5461,
+          "ops_per_sec": 12000.732466581212,
+          "latency": {
+            "samples": 65536,
+            "p50_us": 230,
+            "p95_us": 375,
+            "p99_us": 580,
+            "p999_us": 2825,
+            "max_us": 12030
+          }
+        },
+        "gates": {
+          "write_phase": {
+            "qps": 4401.047612651937,
+            "p99_us": 9082618,
+            "max_gap_us": 102976,
+            "meets_rate": false,
+            "progress_ok": true
+          },
+          "read_phase": {
+            "qps": 12000.732466581212,
+            "p99_us": 580,
+            "max_gap_us": 3837,
+            "meets_rate": true,
+            "progress_ok": true
+          }
+        },
+        "environment": {
+          "start": {
+            "memory": {
+              "MemAvailable": 6387380224,
+              "SwapFree": 12104642560,
+              "disk": 117032574976
+            },
+            "compilers": [
+              "1994419",
+              "2011889"
+            ]
+          },
+          "compiler_end": [
+            "1994419",
+            "2011889"
+          ]
+        }
+      },
+      {
+        "i": 13,
+        "fixture": "80470830aa6ecf3bf0b9dff0d2d8e2a298e07a7e427cdc68f25c8f6bcff6270e",
+        "ledger": "ca90453906cbfa57fdfd6756c6978de073538ca9e7d26b1872e7b90bc7807e0a",
+        "audit": {
+          "segment": 0,
+          "frames": 77237,
+          "replicas": 24,
+          "logical_writes": 65536
+        },
+        "write": {
+          "target_qps": 12000,
+          "start_unix_us": 1798769368002015,
+          "worker_launch_us": 21784,
+          "first_send_us_by_shard": [
+            480,
+            821,
+            558,
+            638,
+            716,
+            921,
+            994,
+            1108
+          ],
+          "first_success_us_by_shard": [
+            40559,
+            35976,
+            33424,
+            30483,
+            40376,
+            32838,
+            33535,
+            33091
+          ],
+          "max_gap_us_by_shard": [
+            129452,
+            112267,
+            105154,
+            114072,
+            118742,
+            100988,
+            87346,
+            96807
+          ],
+          "max_gap_start_us_by_shard": [
+            9828425,
+            10325976,
+            9201498,
+            10136500,
+            9786129,
+            10782404,
+            10801479,
+            10361717
+          ],
+          "rpc_latency": {
+            "samples": 65536,
+            "p50_us": 57373,
+            "p95_us": 101891,
+            "p99_us": 135185,
+            "p999_us": 171248,
+            "max_us": 224533
+          },
+          "attempted_ops": 65536,
+          "successful_ops": 65536,
+          "failed_ops": 0,
+          "elapsed_ms": 16076,
+          "ops_per_sec": 4076.6359790992783,
+          "latency": {
+            "samples": 65536,
+            "p50_us": 4687745,
+            "p95_us": 9663679,
+            "p99_us": 10167761,
+            "p999_us": 10533432,
+            "max_us": 10620600
+          }
+        },
+        "read": {
+          "target_qps": 12000,
+          "start_unix_us": 1798769389346111,
+          "worker_launch_us": 12085,
+          "first_send_us_by_shard": [
+            80,
+            87,
+            178,
+            256,
+            419,
+            496,
+            593,
+            685
+          ],
+          "first_success_us_by_shard": [
+            411,
+            461,
+            488,
+            565,
+            668,
+            768,
+            923,
+            958
+          ],
+          "max_gap_us_by_shard": [
+            2027,
+            1871,
+            1818,
+            1545,
+            1452,
+            1582,
+            1696,
+            1492
+          ],
+          "max_gap_start_us_by_shard": [
+            13032,
+            5372966,
+            5372426,
+            5373135,
+            3419920,
+            5372662,
+            1121370,
+            3080208
+          ],
+          "rpc_latency": {
+            "samples": 65536,
+            "p50_us": 135,
+            "p95_us": 242,
+            "p99_us": 332,
+            "p999_us": 686,
+            "max_us": 2063
+          },
+          "attempted_ops": 65536,
+          "successful_ops": 65536,
+          "failed_ops": 0,
+          "elapsed_ms": 5461,
+          "ops_per_sec": 12000.732466581212,
+          "latency": {
+            "samples": 65536,
+            "p50_us": 243,
+            "p95_us": 384,
+            "p99_us": 516,
+            "p999_us": 913,
+            "max_us": 2202
+          }
+        },
+        "gates": {
+          "write_phase": {
+            "qps": 4076.6359790992783,
+            "p99_us": 10167761,
+            "max_gap_us": 129452,
+            "meets_rate": false,
+            "progress_ok": true
+          },
+          "read_phase": {
+            "qps": 12000.732466581212,
+            "p99_us": 516,
+            "max_gap_us": 2027,
+            "meets_rate": true,
+            "progress_ok": true
+          }
+        },
+        "environment": {
+          "start": {
+            "memory": {
+              "MemAvailable": 6446125056,
+              "SwapFree": 12105023488,
+              "disk": 117036052480
+            },
+            "compilers": [
+              "1994419",
+              "2011889"
+            ]
+          },
+          "compiler_end": [
+            "1994419",
+            "2011889"
+          ]
+        }
+      },
+      {
+        "i": 14,
+        "fixture": "30be88be6f4e4aa6d2d998ce75d121a9262c3739c12eb917dc39f3717312512f",
+        "ledger": "dc0c7b526263d0ac197a8113747e440fa0faf052e6535baaa210f0352ccb089c",
+        "audit": {
+          "segment": 0,
+          "frames": 77125,
+          "replicas": 24,
+          "logical_writes": 65536
+        },
+        "write": {
+          "target_qps": 12000,
+          "start_unix_us": 1798769399694536,
+          "worker_launch_us": 22284,
+          "first_send_us_by_shard": [
+            195,
+            330,
+            300,
+            407,
+            436,
+            559,
+            590,
+            675
+          ],
+          "first_success_us_by_shard": [
+            35624,
+            47622,
+            32842,
+            39658,
+            33613,
+            35221,
+            39257,
+            33317
+          ],
+          "max_gap_us_by_shard": [
+            191427,
+            157067,
+            182001,
+            178150,
+            180046,
+            162806,
+            166720,
+            183022
+          ],
+          "max_gap_start_us_by_shard": [
+            12255438,
+            12283687,
+            12284514,
+            12297669,
+            12282286,
+            12278929,
+            12280460,
+            12279212
+          ],
+          "rpc_latency": {
+            "samples": 65536,
+            "p50_us": 53860,
+            "p95_us": 77235,
+            "p99_us": 104843,
+            "p999_us": 195645,
+            "max_us": 242608
+          },
+          "attempted_ops": 65536,
+          "successful_ops": 65536,
+          "failed_ops": 0,
+          "elapsed_ms": 14611,
+          "ops_per_sec": 4485.387721579632,
+          "latency": {
+            "samples": 65536,
+            "p50_us": 4281724,
+            "p95_us": 8356268,
+            "p99_us": 8812993,
+            "p999_us": 9032174,
+            "max_us": 9135037
+          }
+        },
+        "read": {
+          "target_qps": 12000,
+          "start_unix_us": 1798769420572155,
+          "worker_launch_us": 67848,
+          "first_send_us_by_shard": [
+            151,
+            168,
+            175,
+            334,
+            424,
+            500,
+            776,
+            809
+          ],
+          "first_success_us_by_shard": [
+            1175,
+            1163,
+            1352,
+            1152,
+            1179,
+            992,
+            1766,
+            1643
+          ],
+          "max_gap_us_by_shard": [
+            6996,
+            6855,
+            7441,
+            13108,
+            6810,
+            7310,
+            6393,
+            6279
+          ],
+          "max_gap_start_us_by_shard": [
+            1923,
+            2746285,
+            393183,
+            1733882,
+            2746603,
+            392164,
+            2746857,
+            2746827
+          ],
+          "rpc_latency": {
+            "samples": 65536,
+            "p50_us": 139,
+            "p95_us": 244,
+            "p99_us": 414,
+            "p999_us": 4915,
+            "max_us": 16839
+          },
+          "attempted_ops": 65536,
+          "successful_ops": 65536,
+          "failed_ops": 0,
+          "elapsed_ms": 5461,
+          "ops_per_sec": 12000.732466581212,
+          "latency": {
+            "samples": 65536,
+            "p50_us": 249,
+            "p95_us": 398,
+            "p99_us": 2935,
+            "p999_us": 36813,
+            "max_us": 48875
+          }
+        },
+        "gates": {
+          "write_phase": {
+            "qps": 4485.387721579632,
+            "p99_us": 8812993,
+            "max_gap_us": 191427,
+            "meets_rate": false,
+            "progress_ok": true
+          },
+          "read_phase": {
+            "qps": 12000.732466581212,
+            "p99_us": 2935,
+            "max_gap_us": 13108,
+            "meets_rate": true,
+            "progress_ok": true
+          }
+        },
+        "environment": {
+          "start": {
+            "memory": {
+              "MemAvailable": 6589923328,
+              "SwapFree": 12105601024,
+              "disk": 117035556864
+            },
+            "compilers": [
+              "1994419",
+              "2011889"
+            ]
+          },
+          "compiler_end": [
+            "2076354",
+            "2076460"
+          ]
+        }
+      },
+      {
+        "i": 15,
+        "fixture": "296ccfe3eb083ce43a59d0db3d525401bd37a8bf340209db8810466cd77fb60b",
+        "ledger": "ad3dd99b683d06a82cc4cdbdda40a04bfac1480b1114887f442e1e9b3984590f",
+        "audit": {
+          "segment": 0,
+          "frames": 77258,
+          "replicas": 24,
+          "logical_writes": 65536
+        },
+        "write": {
+          "target_qps": 12000,
+          "start_unix_us": 1798769431324312,
+          "worker_launch_us": 41235,
+          "first_send_us_by_shard": [
+            328,
+            348,
+            1093,
+            441,
+            1375,
+            1316,
+            934,
+            802
+          ],
+          "first_success_us_by_shard": [
+            36538,
+            34402,
+            38142,
+            37752,
+            36146,
+            38060,
+            35051,
+            35081
+          ],
+          "max_gap_us_by_shard": [
+            282276,
+            278661,
+            275075,
+            273989,
+            278331,
+            266698,
+            278407,
+            281262
+          ],
+          "max_gap_start_us_by_shard": [
+            568292,
+            567381,
+            556727,
+            576587,
+            567789,
+            577016,
+            568394,
+            554410
+          ],
+          "rpc_latency": {
+            "samples": 65536,
+            "p50_us": 56253,
+            "p95_us": 79794,
+            "p99_us": 106931,
+            "p999_us": 310730,
+            "max_us": 318866
+          },
+          "attempted_ops": 65536,
+          "successful_ops": 65536,
+          "failed_ops": 0,
+          "elapsed_ms": 15272,
+          "ops_per_sec": 4291.251964379256,
+          "latency": {
+            "samples": 65536,
+            "p50_us": 4856476,
+            "p95_us": 9013595,
+            "p99_us": 9458122,
+            "p999_us": 9751448,
+            "max_us": 9825214
+          }
+        },
+        "read": {
+          "target_qps": 12000,
+          "start_unix_us": 1798769450992893,
+          "worker_launch_us": 26178,
+          "first_send_us_by_shard": [
+            142,
+            201,
+            288,
+            402,
+            344,
+            594,
+            589,
+            722
+          ],
+          "first_success_us_by_shard": [
+            671,
+            677,
+            720,
+            744,
+            694,
+            888,
+            1518,
+            959
+          ],
+          "max_gap_us_by_shard": [
+            10285,
+            4968,
+            3316,
+            2822,
+            3526,
+            3223,
+            3584,
+            3964
+          ],
+          "max_gap_start_us_by_shard": [
+            64195,
+            78611,
+            96400,
+            81467,
+            82364,
+            87913,
+            78189,
+            96179
+          ],
+          "rpc_latency": {
+            "samples": 65536,
+            "p50_us": 140,
+            "p95_us": 248,
+            "p99_us": 385,
+            "p999_us": 2104,
+            "max_us": 13930
+          },
+          "attempted_ops": 65536,
+          "successful_ops": 65536,
+          "failed_ops": 0,
+          "elapsed_ms": 5461,
+          "ops_per_sec": 12000.732466581212,
+          "latency": {
+            "samples": 65536,
+            "p50_us": 250,
+            "p95_us": 396,
+            "p99_us": 775,
+            "p999_us": 6059,
+            "max_us": 19984
+          }
+        },
+        "gates": {
+          "write_phase": {
+            "qps": 4291.251964379256,
+            "p99_us": 9458122,
+            "max_gap_us": 282276,
+            "meets_rate": false,
+            "progress_ok": true
+          },
+          "read_phase": {
+            "qps": 12000.732466581212,
+            "p99_us": 775,
+            "max_gap_us": 10285,
+            "meets_rate": true,
+            "progress_ok": true
+          }
+        },
+        "environment": {
+          "start": {
+            "memory": {
+              "MemAvailable": 10674999296,
+              "SwapFree": 12163555328,
+              "disk": 117035356160
+            },
+            "compilers": [
+              "2076354",
+              "2076460"
+            ]
+          },
+          "compiler_end": [
+            "2076354",
+            "2076460"
+          ]
+        }
+      }
+    ]
   }
 }
