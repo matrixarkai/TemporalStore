@@ -2443,3 +2443,59 @@ fn compacted_follower_redirects_short_probe_without_claiming_a_match() {
     }
     assert_eq!(follower.commit_index(3).unwrap(), 37);
 }
+
+#[test]
+fn append_entries_reorder_queue_repeated_gaps_cannot_block_a_full_prefix() {
+    let cluster = RaftCluster::new_single_shard_with_config(
+        1,
+        [1, 2, 3],
+        RaftConfig {
+            enable_reorder_queue: true,
+            reorder_window_size: 2,
+            ..RaftConfig::default()
+        },
+    )
+    .unwrap();
+    let request = |prev: u64, count: u64| AppendEntriesRequest {
+        rpc: None,
+        shard_id: 1,
+        term: 1,
+        leader_id: 1,
+        target_id: 3,
+        prev_log_index: prev,
+        prev_log_term: u64::from(prev > 0),
+        entries: (prev + 1..=prev + count)
+            .map(|index| RaftLogEntry {
+                leader_time_ms: 0,
+                term: 1,
+                index,
+                shard_id: 1,
+                command: Command::StringSet {
+                    key: format!("gap-{index}"),
+                    value: vec![1],
+                },
+            })
+            .collect(),
+        leader_commit: prev + count,
+    };
+    for _ in 0..4 {
+        let rejected = cluster.receive_append_entries(request(2, 1)).unwrap();
+        assert!(!rejected.success);
+        assert_eq!(rejected.reject_reason.as_deref(), Some("out_of_order_append_queued"));
+    }
+    let oversized = cluster.receive_append_entries(request(0, 3)).unwrap();
+    assert_eq!(oversized.reject_reason.as_deref(), Some("reorder_window_exceeded"));
+    assert_eq!(cluster.commit_index(3).unwrap(), 0);
+    {
+        let mut inner = cluster.inner.write().unwrap();
+        let node = inner.nodes.get_mut(&3).unwrap();
+        assert_eq!(node.pipeline_state.reorder_queue_depth, 2);
+        // Simulate a depth persisted by an older voter before restart.
+        node.pipeline_state.reorder_queue_depth = 319;
+    }
+    let prefix = cluster.receive_append_entries(request(0, 2)).unwrap();
+    assert!(prefix.success, "{:?}", prefix.reject_reason);
+    assert_eq!(cluster.commit_index(3).unwrap(), 2);
+    assert!(cluster.receive_append_entries(request(2, 1)).unwrap().success);
+    assert_eq!(cluster.commit_index(3).unwrap(), 3);
+}
