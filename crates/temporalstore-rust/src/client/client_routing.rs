@@ -5,6 +5,51 @@
 use super::response_json::{post_batch_json, post_execute_json};
 use super::*;
 
+// A new term can reach metadata before its leader reports in. Poll only
+// discovery during this gap. No data command has been sent by this lookup.
+fn discover_shard_leader(
+    config: &ClientOptions,
+    mut lookup: impl FnMut(HttpRequestOptions) -> Result<crate::meta::ShardRouteResponse, HttpError>,
+) -> Result<String, ClientError> {
+    let start = Instant::now();
+    let budget = config.meta_sync_deadline_ms.min(config.io_timeout_ms);
+    let mut options = config.http_options();
+    let mut delay = config.retry_backoff_ms.clamp(1, 25);
+    for attempt in 0..=10 {
+        let response = lookup(options)?;
+        let registration = response.registration;
+        if !registration.status.ok {
+            return Err(ClientError::Status(registration.status.message));
+        }
+        let owner = registration.location
+            .ok_or_else(|| ClientError::Status("route missing".to_string()))?;
+        let Some(route) = response.raft_route else {
+            if attempt == 0 {
+                return Ok(owner.server_addr);
+            }
+            // A stale metadata response must not undo the election fence.
+            break;
+        };
+        if let Some(endpoint) = route.endpoint {
+            return Ok(endpoint.server_addr);
+        }
+        let remaining = || budget.saturating_sub(start.elapsed().as_millis() as u64);
+        if attempt == 10 || !config.refresh_route_on_backend_error || remaining() <= delay {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(delay));
+        let left = remaining();
+        if left == 0 {
+            break;
+        }
+        options.connect_timeout_ms = options.connect_timeout_ms.min(left);
+        options.io_timeout_ms = left;
+        options.max_retries = 0;
+        delay = (delay * 2).min(25);
+    }
+    Err(ClientError::Status("Raft leader unavailable".to_string()))
+}
+
 impl TemporalStoreClient {
     pub fn execute(&self, request: ExecuteRequest) -> Result<ExecuteResponse, HttpError> {
         post_execute_json(
@@ -436,23 +481,12 @@ impl TemporalStoreClient {
             .route_cache_misses += 1;
 
         let path = format!("/shards/{shard_id}");
-        let options = self.inner.options.http_options();
-        let lookup: crate::meta::ShardRouteResponse = match &self.inner.options.meta_addr {
-            Some(addr) => get_meta_json(addr, &path, options)?,
-            None => get_json_with_options(&self.inner.options.proxy_addr, &path, options)?,
-        };
-        let response = lookup.registration;
-        if !response.status.ok {
-            return Err(ClientError::Status(response.status.message));
-        }
-        let owner = response.location
-            .ok_or_else(|| ClientError::Status("route missing".to_string()))?;
-        let server_addr = match lookup.raft_route {
-            Some(route) => route.endpoint
-                .ok_or_else(|| ClientError::Status("Raft leader unavailable".to_string()))?
-                .server_addr,
-            None => owner.server_addr,
-        };
+        let server_addr = discover_shard_leader(&self.inner.options, |options| {
+            match &self.inner.options.meta_addr {
+                Some(addr) => get_meta_json(addr, &path, options),
+                None => get_json_with_options(&self.inner.options.proxy_addr, &path, options),
+            }
+        })?;
         // Stamp the topology this route was resolved against. Without it the route is
         // version 0 = unknown, the staleness check treats unknown as stale, and the entry is
         // dropped on the very next request -- which is why the cache never returned a hit.
@@ -716,5 +750,118 @@ mod batch_routing_tests {
             batch_read_policy(false, &options),
             (ReplicaReadPolicy::FirstReplica, None)
         );
+    }
+}
+#[cfg(test)]
+mod leader_discovery_tests {
+    use super::*;
+    use crate::meta::{DataRaftRoute, ServerEndpoint, ShardRouteResponse};
+
+    fn election() -> ShardRouteResponse {
+        ShardRouteResponse {
+            registration: crate::meta::GetShardResponse {
+                status: crate::types::Status::ok(),
+                location: Some(
+                    serde_json::from_value(serde_json::json!({
+                        "shard_id": 14, "server_addr": "owner"
+                    }))
+                    .unwrap(),
+                ),
+            },
+            raft_route: Some(DataRaftRoute {
+                endpoint: None,
+                load_version: 2,
+            }),
+        }
+    }
+
+    #[test]
+    fn leader_discovery_waits_for_the_new_leader() {
+        let config = ClientOptions {
+            max_retries: 3,
+            meta_sync_deadline_ms: 1000,
+            io_timeout_ms: 2000,
+            ..Default::default()
+        };
+        let mut calls = 0;
+        let addr = discover_shard_leader(&config, |options| {
+            calls += 1;
+            let mut row = election();
+            if calls == 2 {
+                assert_eq!(options.max_retries, 0);
+                assert!(options.io_timeout_ms <= 1000);
+                row.raft_route.as_mut().unwrap().endpoint = Some(ServerEndpoint {
+                    server_addr: "leader".into(),
+                    grpc_addr: None,
+                    location: String::new(),
+                });
+            }
+            Ok(row)
+        })
+        .unwrap();
+        assert_eq!(addr, "leader");
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn leader_discovery_keeps_unresolved_groups_unroutable() {
+        for (refresh, deadline) in [(false, 500), (true, 0), (true, 1)] {
+            let config = ClientOptions {
+                refresh_route_on_backend_error: refresh,
+                meta_sync_deadline_ms: deadline,
+                ..Default::default()
+            };
+            let mut calls = 0;
+            let result = discover_shard_leader(&config, |_| {
+                calls += 1;
+                Ok(election())
+            });
+            assert!(
+                matches!(result, Err(ClientError::Status(msg)) if msg == "Raft leader unavailable")
+            );
+            assert_eq!(calls, 1);
+        }
+    }
+
+    #[test]
+    fn leader_discovery_preserves_ordinary_routes_and_terminal_errors() {
+        let mut calls = 0;
+        let config = ClientOptions::default();
+        let addr = discover_shard_leader(&config, |_| {
+            calls += 1;
+            let mut row = election();
+            row.raft_route = None;
+            Ok(row)
+        })
+        .unwrap();
+        assert_eq!(addr, "owner");
+        let result = discover_shard_leader(&config, |_| {
+            calls += 1;
+            let mut row = election();
+            row.registration.status = crate::types::Status::error("forbidden", "denied");
+            Ok(row)
+        });
+        assert!(matches!(result, Err(ClientError::Status(msg)) if msg == "denied"));
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn leader_discovery_does_not_fall_back_to_placement_during_election() {
+        let mut calls = 0;
+        let config = ClientOptions {
+            meta_sync_deadline_ms: 1000,
+            io_timeout_ms: 2000,
+            ..Default::default()
+        };
+        let result = discover_shard_leader(&config, |_| {
+            calls += 1;
+            let mut row = election();
+            if calls > 1 {
+                row.raft_route = None;
+            }
+            Ok(row)
+        });
+        assert!(matches!(result, Err(ClientError::Status(msg)) if msg == "Raft leader unavailable"));
+        assert_eq!(calls, 2);
     }
 }
