@@ -570,6 +570,24 @@ fn new_leader_cannot_read_before_resolving_inherited_suffix() {
 }
 
 #[test]
+fn handoff_wait_tracks_local_commit_instead_of_successor_progress() {
+    let cluster = RaftCluster::new_single_shard(SHARD, [1, 2, 3]);
+    cluster.set_local_node_id(1);
+    {
+        let mut inner = cluster.inner.write().unwrap();
+        inner.leader_id = 2;
+        inner.nodes.get_mut(&2).unwrap().commit_index = 1;
+    }
+    assert!(!cluster.wait_for_quorum_commit(1, std::time::Duration::ZERO));
+    {
+        let mut inner = cluster.inner.write().unwrap();
+        inner.nodes.get_mut(&1).unwrap().commit_index = 1;
+        inner.nodes.get_mut(&2).unwrap().commit_index = 0;
+    }
+    assert!(cluster.wait_for_quorum_commit(1, std::time::Duration::ZERO));
+}
+
+#[test]
 fn former_leader_only_answers_matching_waiters_after_local_commit_persistence() {
     for fail in [false, true] {
         let dir = tempfile::tempdir().unwrap();
@@ -619,7 +637,14 @@ fn former_leader_only_answers_matching_waiters_after_local_commit_persistence() 
             assert!(result.unwrap().success);
             assert!(inner.finish_pipeline_proposal((term, 1), true).is_ok());
         }
-        assert!(inner.finish_pipeline_proposal((term, 2), true).is_err());
+        assert!(matches!(
+            inner.finish_pipeline_proposal((term, 2), true),
+            Err(RaftError::ProposalSuperseded {
+                index: 2,
+                proposal_term,
+                committed_term,
+            }) if proposal_term == term && committed_term == term + 1
+        ));
         assert!(inner.pending_responses.is_empty());
     }
 }

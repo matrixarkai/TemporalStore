@@ -4023,6 +4023,12 @@ pub enum RaftError {
     },
     #[error("election is prohibited by raft config")]
     ElectionProhibited,
+    #[error("proposal at index {index} in term {proposal_term} was replaced by a committed entry from term {committed_term}")]
+    ProposalSuperseded {
+        index: u64,
+        proposal_term: u64,
+        committed_term: u64,
+    },
     #[error("raft wal error: {0}")]
     Wal(String),
     #[error("raft transport error: {0}")]
@@ -6760,7 +6766,23 @@ impl RaftClusterInner {
         observed_commit: bool,
     ) -> Result<CommandResponse, RaftError> {
         self.response_waiters.remove(&proposal);
-        if observed_commit || self.pending_responses.contains_key(&proposal) {
+        if self.pending_responses.contains_key(&proposal) {
+            return take_durable_response(&mut self.pending_responses, proposal);
+        }
+        // A successor may commit a different entry at this index. Only
+        // classify a replacement when the committed local term is known.
+        let (proposal_term, index) = proposal;
+        let local = self.local_node_id.unwrap_or(self.leader_id);
+        if let Some(committed_term) = self
+            .nodes
+            .get(&local)
+            .filter(|node| observed_commit && node.commit_index >= index)
+            .and_then(|node| node_term_at_log_or_snapshot_index(node, index))
+            .filter(|term| *term != proposal_term)
+        {
+            return Err(RaftError::ProposalSuperseded { index, proposal_term, committed_term });
+        }
+        if observed_commit {
             return take_durable_response(&mut self.pending_responses, proposal);
         }
         // A timeout without a receipt remains ambiguous. Never infer success
