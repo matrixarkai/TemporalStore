@@ -81,38 +81,53 @@ both pictures from the graph; the second shows which zone or host cannot be lost
 
 ## One shape for every block
 
-The metaserver, each module and each kind of data are all written the same way. There is no separate
-policy file and no second format.
+Every lego is written the same way: a service that runs on its own, a module that is part of another
+process, and each kind of data. A distributed service is a graph that wires them together. The
+metaserver is one such graph. There is no separate policy file and no second format.
 
 | Line | Says |
 |---|---|
 | `block` | its name |
-| `kind` | `process` (runs), `module` (plugs into a process) or `data` (is placed) |
+| `kind` | `service` (runs on its own), `module` (part of another process) or `data` (is placed) |
 | `provides` | what others may wire to it for |
 | `requires` | what it must be wired to |
-| `settings` | policy, as flat `name: value` pairs |
+| `accepts` | what it may be wired to |
+| `holds` | the kinds of data a service or module stores |
+| `gives` | what it hands to the block on the other end of a wire |
+| `binds` | what it takes from a wire |
+| `settings` | policy and tuning |
+| `run` | how to start a service: binary or image, ports, health, metrics, environment, storage, first-time setup |
+| `limits` | `min_members`, `max_instances`, `quorum` |
+| `traits` | protocol guarantees, tenancy, labels |
 
-A block declares the settings it understands, with their defaults. A block that requires it may
-change those defaults, and a graph node may change them again. The most specific value wins, and a
-name nobody declared is refused. So a setting exists only when the block that understands it is
-wired in.
+Only `block` and `kind` are always needed. A module has no `run`: it is part of the process that
+wires it in, through that process's `requires` or `accepts`, and `gives` is what it hands that
+process. MatrixCache is a module in a data node or a proxy; Redis is a service.
+
+A block declares the settings it understands. A setting is written as its value, or in a long form
+with `type`, `default`, limits and the variable it maps to. A block that requires it may change the
+default, and a graph node may change it again. The most specific value wins, and a name nobody
+declared is refused. When two wired blocks use one name, it is written `cache.memory-bytes`.
+
+[metaserver-blocks.md](metaserver-blocks.md) writes all 16 blocks Studio has today in this shape,
+and sketches Redis Cluster, a Kafka cluster and Ceph.
 
 ```json
-{"schema": 3, "block": "metaserver", "kind": "process",
- "provides": "placement", "requires": ["replication"],
+{"schema": 3, "block": "metaserver", "kind": "service",
+ "provides": ["metadata"], "requires": ["replication"],
  "settings": {"spread": "zone", "max-down": 1, "drain": true,
               "down-after": "30s", "on-node-down": "replace"}}
 ```
 
 ```json
 {"schema": 3, "block": "matrixraft", "kind": "module",
- "provides": "replication",
+ "provides": ["replication"],
  "settings": {"copies": 3}}
 ```
 
 ```json
 {"schema": 3, "block": "rebalance-even", "kind": "module",
- "provides": "rebalance",
+ "provides": ["rebalance"],
  "settings": {"balance": ["bytes"], "max-moves": 2, "split-at": "off"}}
 ```
 
@@ -120,7 +135,7 @@ A data block has the same shape and three extra lines that only data needs:
 
 ```json
 {"schema": 3, "block": "temporalstore-shard", "kind": "data",
- "requires": ["placement", "replication"],
+ "requires": ["metadata", "replication"],
  "keys":   "hash-range",
  "fields": {"table": "string"},
  "load":   {"bytes": "size", "requests": "integer"},
@@ -137,14 +152,14 @@ The other two kinds of data:
 
 ```json
 {"schema": 3, "block": "metadata-partition", "kind": "data",
- "requires": ["placement", "replication"],
+ "requires": ["metadata", "replication"],
  "keys": "hash-range",
  "load": {"bytes": "size"}}
 ```
 
 ```json
 {"schema": 3, "block": "matrixobject-chunk-group", "kind": "data",
- "requires": ["placement", "replication"],
+ "requires": ["metadata", "replication"],
  "keys":   "hash-slot",
  "fields": {"bootstrap-id": "string"},
  "load":   {"bytes": "size", "objects": "integer"},
