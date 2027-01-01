@@ -381,7 +381,10 @@ impl TemporalStoreSdkExecutor for DataNodeExecutor {
             ))
         {
             let mut commands = request.commands;
-            if let Some(responses) = raft.runtime.try_resident_batch(&self.runtime.engine(), &mut commands) {
+            let policy = self.runtime.engine();
+            if let Some(responses) = raft.runtime.resident_cache_reads(&policy, &commands)
+                .or_else(|| raft.runtime.try_resident_batch(&policy, &mut commands))
+            {
                 return BatchExecuteResponse { status: Status::ok(), responses };
             }
             let responses: Vec<_> = commands.into_iter().map(|command| {

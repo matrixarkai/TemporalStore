@@ -261,11 +261,26 @@ impl ProductionRaftRuntime {
         policy: &TemporalEngine,
         command: &Command,
     ) -> Option<ExecuteResponse> {
-        let (key, length) = match command {
-            Command::StringGet { key } => (key, false),
-            Command::StringLen { key } => (key, true),
-            _ => return None,
-        };
+        self.resident_cache_reads(policy, std::slice::from_ref(command))?
+            .pop()
+    }
+
+    pub fn resident_cache_reads(
+        &self,
+        policy: &TemporalEngine,
+        commands: &[Command],
+    ) -> Option<Vec<ExecuteResponse>> {
+        if commands.is_empty()
+            || commands.len() > 64
+            || !commands.iter().all(|command| {
+                matches!(
+                    command,
+                    Command::StringGet { .. } | Command::StringLen { .. }
+                )
+            })
+        {
+            return None;
+        }
         let mut view = self.resident.lock().unwrap();
         if view.pending.is_empty() {
             return None;
@@ -283,34 +298,52 @@ impl ProductionRaftRuntime {
         {
             return None;
         }
-        let index = *view.keys.get(key)?;
-        let pos = node
-            .log
-            .binary_search_by_key(&index, |entry| entry.index)
-            .ok()?;
-        let entry = &node.log[pos];
-        let Command::StringSetConditional {
-            key: stored, value, ..
-        } = &entry.command
-        else {
-            return None;
-        };
-        if entry.term != view.term || stored != key {
-            return None;
+        // Resolve every key before copying any payload. A miss must leave the
+        // caller free to use ordinary reads without copying a partial batch.
+        let mut found = Vec::with_capacity(commands.len());
+        for command in commands {
+            let (key, length) = match command {
+                Command::StringGet { key } => (key, false),
+                Command::StringLen { key } => (key, true),
+                _ => return None,
+            };
+            let index = *view.keys.get(key)?;
+            let pos = node
+                .log
+                .binary_search_by_key(&index, |entry| entry.index)
+                .ok()?;
+            let entry = &node.log[pos];
+            let Command::StringSetConditional {
+                key: stored, value, ..
+            } = &entry.command
+            else {
+                return None;
+            };
+            if entry.term != view.term || stored != key {
+                return None;
+            }
+            found.push((length, value));
         }
-        let response = if length {
-            CommandResponse::Integer {
-                value: value.len() as i64,
-            }
-        } else {
-            CommandResponse::Bytes {
-                value: Some(value.clone()),
-            }
-        };
-        Some(ExecuteResponse {
-            status: Status::ok(),
-            response,
-        })
+        Some(
+            found
+                .into_iter()
+                .map(|(length, value)| {
+                    let response = if length {
+                        CommandResponse::Integer {
+                            value: value.len() as i64,
+                        }
+                    } else {
+                        CommandResponse::Bytes {
+                            value: Some(value.clone()),
+                        }
+                    };
+                    ExecuteResponse {
+                        status: Status::ok(),
+                        response,
+                    }
+                })
+                .collect(),
+        )
     }
 }
 #[cfg(test)]
@@ -441,6 +474,25 @@ mod tests {
         assert!(runtime.resident_cache_read(&policy, &len()).is_none());
         let mut batch = vec![insert(), insert()];
         let result = runtime.try_resident_batch(&policy, &mut batch).unwrap();
+        let get = Command::StringGet { key: "row".into() };
+        let miss = Command::StringGet {
+            key: "absent".into(),
+        };
+        assert!(runtime
+            .resident_cache_reads(&policy, &[len(), miss])
+            .is_none());
+        let values = runtime
+            .resident_cache_reads(&policy, &[len(), get, len()])
+            .unwrap();
+        assert_eq!(values.len(), 3);
+        assert_eq!(values[0].response, CommandResponse::Integer { value: 128 });
+        assert_eq!(
+            values[1],
+            runtime
+                .resident_cache_read(&policy, &Command::StringGet { key: "row".into() })
+                .unwrap()
+        );
+        assert_eq!(values[2], values[0]);
         assert!(batch.is_empty());
         assert_eq!(result[0].response, CommandResponse::Integer { value: 1 });
         assert_eq!(result[1].response, CommandResponse::Integer { value: 0 });
