@@ -7,6 +7,7 @@ mod manifest;
 mod observe;
 mod platform;
 mod review;
+mod schema;
 mod store;
 mod topology;
 mod util;

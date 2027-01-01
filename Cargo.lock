@@ -2473,6 +2473,7 @@ dependencies = [
  "axum",
  "getrandom 0.2.17",
  "rusqlite",
+ "serde",
  "serde_json",
  "sha2",
  "temporal-service-local",
