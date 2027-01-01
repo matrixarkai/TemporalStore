@@ -103,47 +103,47 @@ These 213 synchronous checks were separate from the continuous stream. Each call
 
 ## Server timing in isolated Raft groups
 
-42 restart trials with two shards and six voters. The server collected cumulative histograms separately before and after restart. Counts include setup, background activity and read readiness checks. Batch and peer events can serve multiple requests. Spans overlap and cannot be added. Each latency is an exclusive upper bound from pooled power-of-two bins. The extra timers may affect throughput. No proxy or metadata path was exercised in this series. Proposal total and read total wrap the runtime calls, excluding JSON and transport. Leader flush wait includes completion bookkeeping. Quorum wait begins after the leader flush even though replication starts earlier. WAL sync measures the file sync call within the durability gate. The peer RPC spans the outbound append call. Readiness probes count toward the read histogram and are excluded from throughput.
+80 restart trials with two shards and six voters. The server collected cumulative histograms separately before and after restart. Counts include setup, background activity and read readiness checks. Batch and peer events can serve multiple requests. Spans overlap and cannot be added. Each latency is an exclusive upper bound from pooled power-of-two bins. The extra timers may affect throughput. No proxy or metadata path was exercised in this series. Proposal total and read total wrap the runtime calls, excluding JSON and transport. Leader flush wait includes completion bookkeeping. Quorum wait begins after the leader flush even though replication starts earlier. WAL sync measures the file sync call within the durability gate. The peer RPC spans the outbound append call. Readiness probes count toward the read histogram and are excluded from throughput.
 
 ### write phase
 
-1,229.98 operations/s across 688,128 timed operations.
+1,155.55 operations/s across 1,310,720 timed operations.
 
 | Stage | Samples | p50 ns | p95 ns | p99 ns | Max ns |
 |---|---:|---:|---:|---:|---:|
-| proposal lock | 688,128 | 64 | 131,072 | 262,144 | 67,108,864 |
-| receipt lock | 688,128 | 512 | 131,072 | 262,144 | 67,108,864 |
-| leader wal stage | 688,128 | 32,768 | 131,072 | 524,288 | 67,108,864 |
-| leader flush wait | 688,128 | 16,777,216 | 33,554,432 | 67,108,864 | 134,217,728 |
-| quorum wait | 688,128 | 33,554,432 | 67,108,864 | 134,217,728 | 536,870,912 |
-| receipt | 688,128 | 2,048 | 8,192 | 16,384 | 4,194,304 |
-| engine apply batch | 122,677 | 8,388,608 | 16,777,216 | 33,554,432 | 134,217,728 |
-| commit and apply | 43,032 | 4,194,304 | 16,777,216 | 33,554,432 | 134,217,728 |
-| commit persist | 42,562 | 8,388,608 | 16,777,216 | 16,777,216 | 134,217,728 |
-| peer append rpc | 84,318 | 16,777,216 | 33,554,432 | 33,554,432 | 134,217,728 |
-| peer response | 84,318 | 8,388,608 | 16,777,216 | 33,554,432 | 134,217,728 |
-| receive append | 84,324 | 16,777,216 | 33,554,432 | 33,554,432 | 134,217,728 |
-| wal sync | 231,684 | 8,388,608 | 16,777,216 | 16,777,216 | 134,217,728 |
-| decode proposal | 688,128 | 8,192 | 32,768 | 65,536 | 8,388,608 |
-| proposal total | 688,128 | 67,108,864 | 134,217,728 | 134,217,728 | 536,870,912 |
-| encode response | 688,128 | 2,048 | 8,192 | 32,768 | 8,388,608 |
+| proposal lock | 1,310,720 | 64 | 131,072 | 262,144 | 67,108,864 |
+| receipt lock | 1,310,720 | 512 | 131,072 | 262,144 | 134,217,728 |
+| leader wal stage | 1,310,720 | 32,768 | 131,072 | 524,288 | 67,108,864 |
+| leader flush wait | 1,310,720 | 16,777,216 | 33,554,432 | 67,108,864 | 268,435,456 |
+| quorum wait | 1,310,720 | 33,554,432 | 67,108,864 | 134,217,728 | 1,073,741,824 |
+| receipt | 1,310,720 | 2,048 | 8,192 | 16,384 | 33,554,432 |
+| engine apply batch | 233,144 | 8,388,608 | 16,777,216 | 33,554,432 | 268,435,456 |
+| commit and apply | 82,102 | 4,194,304 | 16,777,216 | 33,554,432 | 268,435,456 |
+| commit persist | 81,203 | 8,388,608 | 16,777,216 | 33,554,432 | 134,217,728 |
+| peer append rpc | 160,190 | 16,777,216 | 33,554,432 | 67,108,864 | 536,870,912 |
+| peer response | 160,191 | 8,388,608 | 16,777,216 | 33,554,432 | 268,435,456 |
+| receive append | 160,211 | 16,777,216 | 33,554,432 | 67,108,864 | 536,870,912 |
+| wal sync | 441,960 | 8,388,608 | 16,777,216 | 33,554,432 | 268,435,456 |
+| decode proposal | 1,310,720 | 8,192 | 32,768 | 65,536 | 16,777,216 |
+| proposal total | 1,310,720 | 67,108,864 | 134,217,728 | 268,435,456 | 1,073,741,824 |
+| encode response | 1,310,720 | 2,048 | 8,192 | 32,768 | 33,554,432 |
 
 ### read phase
 
-11,995.4 operations/s across 688,128 timed operations.
+11,993.92 operations/s across 1,310,720 timed operations.
 
 | Stage | Samples | p50 ns | p95 ns | p99 ns | Max ns |
 |---|---:|---:|---:|---:|---:|
-| engine apply batch | 252 | 134,217,728 | 268,435,456 | 1,073,741,824 | 1,073,741,824 |
-| peer append rpc | 1,716 | 262,144 | 4,194,304 | 8,388,608 | 8,388,608 |
-| peer response | 1,716 | 8,192 | 65,536 | 131,072 | 262,144 |
-| receive append | 1,717 | 32,768 | 4,194,304 | 8,388,608 | 8,388,608 |
-| read index | 688,212 | 2,048 | 4,096 | 8,192 | 16,777,216 |
-| replica read | 688,212 | 16,384 | 32,768 | 65,536 | 16,777,216 |
-| wal sync | 706 | 4,194,304 | 16,777,216 | 33,554,432 | 67,108,864 |
-| decode read | 688,212 | 8,192 | 16,384 | 32,768 | 8,388,608 |
-| read total | 688,212 | 16,384 | 32,768 | 65,536 | 16,777,216 |
-| encode response | 688,212 | 1,024 | 2,048 | 8,192 | 1,048,576 |
+| engine apply batch | 480 | 134,217,728 | 268,435,456 | 1,073,741,824 | 1,073,741,824 |
+| peer append rpc | 3,180 | 262,144 | 4,194,304 | 8,388,608 | 16,777,216 |
+| peer response | 3,180 | 8,192 | 65,536 | 131,072 | 262,144 |
+| receive append | 3,179 | 32,768 | 4,194,304 | 8,388,608 | 16,777,216 |
+| read index | 1,310,880 | 2,048 | 4,096 | 8,192 | 16,777,216 |
+| replica read | 1,310,880 | 16,384 | 32,768 | 65,536 | 16,777,216 |
+| wal sync | 1,332 | 8,388,608 | 16,777,216 | 33,554,432 | 67,108,864 |
+| decode read | 1,310,880 | 8,192 | 16,384 | 32,768 | 16,777,216 |
+| read total | 1,310,880 | 16,384 | 32,768 | 131,072 | 16,777,216 |
+| encode response | 1,310,880 | 1,024 | 2,048 | 8,192 | 4,194,304 |
 
 
 ## Metadata, rebalance and route timing
@@ -214,22 +214,22 @@ Returned means the driver decoded a response without an explicit negative status
 
 ## Restart verification and write delay
 
-A second pass checked 688,128 exact acknowledgment IDs, reconstructed the stage histograms from the voter logs and decoded 842,854 WAL frames. Each replica agreed with its group and the supplied fixture. This replay contributes no new distinct cases.
+A second pass checked 1,310,720 exact acknowledgment IDs, reconstructed the stage histograms from the voter logs and decoded 1,606,882 WAL frames. Each replica agreed with its group and the supplied fixture. This replay contributes no new distinct cases.
 
 | Phase | Runs at target | Median RPC p99 ms | Median scheduled p99 ms | Worst gap ms |
 |---|---:|---:|---:|---:|
-| write | 0/42 | 88.92 | 10,902.21 | 141.39 |
-| read | 32/42 | 0.35 | 0.58 | 7.56 |
+| write | 0/80 | 89.74 | 10,985.83 | 351.28 |
+| read | 58/80 | 0.33 | 0.56 | 7.56 |
 
 | Write stage | At least 16.78 ms (%) | At least 33.55 ms (%) | At least 67.11 ms (%) |
 |---|---:|---:|---:|
-| proposal lock | 0 | 0 | 0 |
+| proposal lock | 0.01 | 0 | 0 |
 | leader wal stage | 0 | 0 | 0 |
-| leader flush wait | 14.28 | 1.18 | 0.05 |
-| quorum wait | 92.23 | 34.83 | 2.78 |
+| leader flush wait | 17.35 | 2.2 | 0.3 |
+| quorum wait | 92.19 | 37.41 | 4.45 |
 | receipt lock | 0.01 | 0 | 0 |
 | receipt | 0 | 0 | 0 |
-| proposal total | 99.99 | 93 | 11.17 |
+| proposal total | 99.99 | 93.08 | 15.31 |
 
 Thresholds are rounded from powers of two in nanoseconds. Each row uses all timed writes. A proposal can cross several thresholds or spend time in multiple stages. The table cannot identify which stages were slow on the same individual request.
 
