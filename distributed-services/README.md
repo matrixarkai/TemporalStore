@@ -137,6 +137,14 @@ can follow the leader. `test_metaserver_product.py` runs that file against real 
 leader and writes again; the `Studio` workflow runs it. A proxy still holds one address, so it does
 not follow a leader yet.
 
+### Tables on placed shards
+
+The **Placed tables** use case adds the `shard-placement` module to the metaserver and
+`matrixraft-placed` to the data nodes: the metaserver then opens a replication group for each shard
+of a new table. The test file creates a table, writes, kills the data node that leads the shard and
+reads the value back from its successor. Changes to the metaserver need the admin token that the
+launch file makes. Copies of a shard go to different hosts unless `distinct-hosts` is off.
+
 ### Data
 
 A `data` block says what is placed rather than what runs: how its keys are found (`keys`), what is
