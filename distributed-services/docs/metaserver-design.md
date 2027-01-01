@@ -1,30 +1,225 @@
-# A general metaserver block
+# A general metaserver, the first product built as a distributed graph
 
 Status: design and plan. Nothing here is built. What it says about current behaviour comes from
 reading the code and public documents, not from running them.
 
 ## Goal
 
-One metadata service that a distributed graph can use for any storage system, added to Studio as a
-block. Placement is general: the metaserver decides where every copy goes, for every customer. A
-customer, such as TemporalStore or [MatrixObject](https://github.com/matrixarkai/MatrixObject),
-passes two things and no code: the **schema** of its data structures and its **policies**. Together
-they are a **kind**. The first two are TemporalStore shards and MatrixObject chunk groups.
+One metadata service that any storage system can use, described and run as a distributed graph. It
+decides where every copy of every unit of data goes. A customer, such as TemporalStore or
+[MatrixObject](https://github.com/matrixarkai/MatrixObject), writes no code for this: it describes
+its data in one short block and wires it in.
+
+The metaserver is built first, and it is its own first customer: its data is described by the same
+kind of block as everyone else's.
+
+## The picture
+
+```mermaid
+flowchart LR
+  subgraph modules [modules]
+    raft[matrixraft<br/>replication]
+    even[rebalance-even<br/>rebalance]
+    ec[erasure<br/>replication]
+  end
+  meta[meta<br/>metaserver x3]
+  partitions[(metadata partitions)]
+  shards[(TemporalStore shards)]
+  chunks[(MatrixObject chunk groups)]
+  partitions --> meta
+  shards --> meta
+  chunks --> meta
+  partitions --> raft
+  partitions --> even
+  shards --> raft
+  shards --> even
+  chunks --> ec
+  chunks --> even
+```
+
+An arrow means "uses". Round boxes are data; square boxes are programs and modules.
+
+## The metaserver as a graph
+
+This is the whole first product, in the graph format Studio already reads:
+
+```json
+{"hosts": [
+   {"name": "a", "address": "10.0.0.11", "zone": "z1"},
+   {"name": "b", "address": "10.0.0.12", "zone": "z2"},
+   {"name": "c", "address": "10.0.0.13", "zone": "z3"}],
+ "infrastructure": [
+   {"name": "raft",       "block": "matrixraft"},
+   {"name": "balance",    "block": "rebalance-even"},
+   {"name": "meta",       "block": "metaserver",         "count": 3},
+   {"name": "partitions", "block": "metadata-partition", "uses": ["meta", "raft", "balance"]}]}
+```
+
+Three zones, one copy in each:
+
+```mermaid
+flowchart TB
+  subgraph z1 [zone z1, host a]
+    m1[meta-1<br/>leader]
+  end
+  subgraph z2 [zone z2, host b]
+    m2[meta-2<br/>follower]
+  end
+  subgraph z3 [zone z3, host c]
+    m3[meta-3<br/>follower]
+  end
+  m1 -->|log| m2
+  m1 -->|log| m3
+```
+
+Losing any one zone leaves two of three, so the metaserver keeps accepting changes. Studio draws
+both pictures from the graph; the second shows which zone or host cannot be lost.
+
+## Describing data: one block, four parts
+
+Every kind of data is a block with `"kind": "data"` and the same four parts.
+
+| Part | Says |
+|---|---|
+| `unit` | what is placed, how keys map to it, and any fields to keep on it |
+| `reports` | the numbers a node sends about each unit |
+| `requires` | which modules it must be wired to |
+| `defaults` | only the policy values that differ from the metaserver's own |
+
+The metaserver's own data:
+
+```json
+{"schema": 3, "block": "metadata-partition", "kind": "data",
+ "unit":     {"span": "hash-range"},
+ "reports":  {"bytes": "size", "records": "integer"},
+ "requires": ["replication"],
+ "defaults": {}}
+```
+
+TemporalStore:
+
+```json
+{"schema": 3, "block": "temporalstore-shard", "kind": "data",
+ "unit":     {"span": "hash-range", "fields": {"table": "string"}},
+ "reports":  {"bytes": "size", "keys": "integer", "requests": "integer"},
+ "requires": ["replication"],
+ "defaults": {"split-at": "64GiB"}}
+```
+
+MatrixObject:
+
+```json
+{"schema": 3, "block": "matrixobject-chunk-group", "kind": "data",
+ "unit":     {"span": "hash-slot", "fields": {"bootstrap-id": "string"}},
+ "reports":  {"bytes": "size", "objects": "integer"},
+ "requires": ["replication"],
+ "defaults": {"on-node-down": "repair", "down-after": "15s"}}
+```
+
+Nothing about leaders, applied indexes or parity shards appears here. Those belong to the
+replication module a block is wired to.
+
+### Policy values
+
+The metaserver defines each one once, with its type and default. A data block states what differs,
+and a graph node's `settings` override that. The most specific value wins.
+
+| Setting | Default | Decides |
+|---|---|---|
+| `copies` | 3 | voters or owners (an erasure module uses `data` and `parity` instead) |
+| `spread` | `zone` | what copies must not share |
+| `down-after` | `30s` | how long silence means lost |
+| `on-node-down` | `replace` | `replace`, `repair`, `reassign` or `wait` |
+| `balance-by` | `bytes` | which reported number to even out |
+| `max-moves` | 2 | moves at once |
+| `split-at` | off | size at which a unit splits |
+
+The values are proposals, not either system's current settings.
+
+Three limits keep this general:
+
+1. Fields are flat, typed as settings already are (`string`, `integer`, `boolean`, `size`,
+   `duration`), and capped at a few kilobytes a unit, so per-object data cannot move in.
+2. A new version of a data block may only add optional fields and settings.
+3. A customer that needs a decision no setting can express runs its own controller, which asks for
+   an operation. The metaserver accepts it only if the result still satisfies the settings.
+
+## Modules
+
+The metaserver's core knows nodes, units, replicas, epochs and operations. It does not know what a
+leader, a parity shard or a hot spot is. A module is code inside the metaserver, written once for
+every customer; a graph selects one by wiring it.
+
+### Replication
+
+| | `matrixraft` | `erasure` | `single-owner` |
+|---|---|---|---|
+| Roles | leader, follower, learner | data, parity | owner |
+| A move is | add, catch up, then remove | rebuild, then retire | fence and remove, then add |
+| Available when | a majority of voters is | the stripe rules allow | the owner holds its lease |
+| Needs from nodes | term, applied index | shard index, checksum state | lease renewal |
+
+Bytes still replicate between the customer's own nodes. Another quorum protocol is another module.
+
+### Rebalance
+
+A rebalance module proposes moves and changes nothing itself. The core accepts one only if placement
+still holds and the replication module can order it safely. `rebalance-even` works in this order:
+repair, drain, fix broken placement, even out leaders, even out load. It moves at most `max-moves`
+at a time, rests a unit that has just moved, and stops while many nodes are silent.
 
 ## What it owns, and what it never owns
 
 | In the metaserver | Stays with the system |
 |---|---|
-| Which nodes exist, where they are, whether they are alive | How a node stores bytes |
-| Which placement units exist and who holds each copy | Replicating a write between copies |
-| The epoch and route of each unit | Per-key and per-object records: manifests, log tails, listings |
+| Graphs, block manifests, hosts | How a node stores bytes |
+| Which nodes exist, where they are, whether they are alive | Replicating a write between copies |
+| Which units exist, who holds each copy, their epochs and routes | Per-key and per-object records: manifests, log tails, listings |
 | Long-running changes: move, repair, split | Query execution, caches |
 
-The line that matters is the second row against the third. The metaserver keeps one record per
-placement unit, never one per key or object, so its size and latency depend on the number of nodes
-and units and not on how much data is stored.
+Its size depends on the number of nodes and units, never on how much data customers store.
 
-## Where the two systems are today
+## Inside the metaserver
+
+### Records
+
+| Record | Fields |
+|---|---|
+| `Node` | id, address, zone and host, data blocks served, lease |
+| `Block` | a manifest and its version |
+| `Group` | a namespace within one data block: a table, a bucket class |
+| `Unit` | id, block, group, key span, epoch, fields, last report |
+| `Replica` | unit, node, role, the epoch it joined at |
+| `Operation` | add replica, move, repair, split; lives until finished |
+
+Replica sets are stored, not recomputed, and operations survive a restart.
+
+### Calls
+
+| Call | Who | Does |
+|---|---|---|
+| `Register` | node | joins with its zone, host and the data it serves |
+| `Heartbeat` | node | renews its lease, reports, receives `open`, `close` and module steps |
+| `Resolve` | client | units and replicas for a key span, with a revision |
+| `Watch` | client, proxy | changes since a revision; a full listing if too far behind |
+| `Apply` | operator, Studio, customer controller | plans and applies graphs, blocks and operations |
+
+### Safety rules
+
+1. Every unit has an epoch that only grows. Steps, routes and writes carry it, and a node refuses an
+   older one, so a replaced owner cannot keep writing.
+2. A single owner holds a lease shorter than `down-after` and stops serving when it lapses.
+3. A silent node is suspected before it is declared down, and mass silence stops automatic moves.
+4. Nothing on the data path calls the metaserver per request.
+
+### Growing past one group
+
+Three copies in one Raft group hold everything at first. When the records outgrow it, the graph
+gains a `root` level of three copies that holds only the map of metadata partitions, and `meta`
+becomes many partitions placed by `root` with the same rules. There is no third level. A client asks
+`root` once and caches the answer.
+
+## Where the two customers are today
 
 | | TemporalStore metaserver | MatrixObject metaserver |
 |---|---|---|
@@ -33,165 +228,58 @@ and units and not on how much data is stored.
 | Placement | Spread over `/`-separated locations, then hosts | The group is placed; voters carry a failure domain |
 | Redundancy | Raft, or a single owner over a shared store | Raft majority, write-all read-one, or 2 data + 1 parity |
 | Route freshness | One topology version with an event history | Per-group route with a membership fence |
-| Own replication | Optional Raft | MatrixRaft |
+| Own replication | Optional Raft (openraft) | MatrixRaft |
 
-Registration, heartbeats, failure detection, the location tree, versioned events and a replicated
-log are already needed by both. Tables, shard ranges, load and unload calls, chunk manifests and
-erasure layout are not shared and belong to a kind.
-
-## The core model
-
-Five records, all generic.
-
-| Record | Fields |
-|---|---|
-| `Node` | id, address, location (`zone/host`), roles, kinds served, lease, reported load |
-| `Kind` | the customer's schema and policies, versioned |
-| `Group` | a namespace inside one kind: a table, a bucket class, a pool |
-| `Unit` | id, kind, group, key span (kind-defined), epoch, state |
-| `Replica` | unit, node, role, the epoch it joined at |
-
-Replica sets are stored, not recomputed. Erasure coded and chunk data cannot be found again from
-load and health alone.
-
-An `Operation` (add replica, move, repair, split) is a sixth record that lives until it finishes,
-so a metaserver restart or leader change resumes it.
-
-## What a customer passes
-
-A kind is data, like a block manifest. The metaserver runs no customer code: behaviour stays in the
-customer's own nodes, and the metaserver sends them a fixed set of verbs.
-
-- **Schema** is the shape of the customer's data structures: what is placed, and the fields kept on
-  a unit, a replica and a node, and reported as load. The metaserver stores and checks these fields
-  and does not interpret them.
-- **Policies** say how many copies, where they may go, when a node counts as lost, and when to
-  move, repair, split or merge. A policy may refer only to fields the schema declares.
-
-```json
-{"kind": "temporalstore-shard", "version": 1,
- "schema": {
-   "unit": {"name": "shard", "span": "hash-range",
-            "fields": {"table": "string", "start_slot": "integer", "end_slot": "integer"}},
-   "replica": {"fields": {"applied_index": "integer"}},
-   "node": {"roles": ["data"], "fields": {"memory": "size", "disk": "size"}},
-   "load": {"bytes": "size", "keys": "integer", "requests": "integer"}},
- "policies": {
-   "redundancy": {"mode": "quorum", "copies": 3},
-   "placement": {"spread": ["zone", "host"], "fit": {"bytes": "disk"}},
-   "liveness": {"heartbeat": "3s", "down_after": "30s"},
-   "on_node_down": "replace-replica",
-   "balance": {"by": "bytes", "max_skew": 0.2, "max_moves": 4},
-   "split": {"when": {"bytes": "64GiB"}}},
- "verbs": ["open", "close", "add-replica", "remove-replica", "transfer-leader", "split"]}
-```
-
-```json
-{"kind": "matrixobject-chunk-group", "version": 1,
- "schema": {
-   "unit": {"name": "chunk-group", "span": "hash-slot",
-            "fields": {"bootstrap_id": "string"}},
-   "replica": {"fields": {"shard_index": "integer", "used": "size"}},
-   "node": {"roles": ["chunk"], "fields": {"disk": "size", "draining": "boolean"}},
-   "load": {"bytes": "size", "objects": "integer"}},
- "policies": {
-   "redundancy": {"mode": "erasure", "data": 2, "parity": 1},
-   "placement": {"spread": ["zone", "host"], "fit": {"bytes": "disk"}},
-   "liveness": {"heartbeat": "5s", "down_after": "15s"},
-   "on_node_down": "repair",
-   "balance": {"by": "bytes", "max_skew": 0.1, "max_moves": 2}},
- "verbs": ["open", "close", "add-replica", "remove-replica", "repair"]}
-```
-
-The numbers are proposals, not either system's current settings.
-
-| Policy | Choices | Decides |
-|---|---|---|
-| `redundancy.mode` | `quorum`, `write-all`, `erasure`, `single` | How many copies may be lost and what "available" means |
-| `placement.spread` | location levels, outermost first | Which failures are kept apart |
-| `placement.fit` | a load field and the node field that bounds it | Which nodes have room |
-| `on_node_down` | `replace-replica`, `repair`, `reassign`, `wait` | `reassign` is a single owner over a shared store |
-| `balance` | a load field, allowed skew, moves at once | When the metaserver moves copies unasked |
-| `split`, `merge` | load thresholds | When a unit changes size; the customer's nodes do the work |
-
-`unit.span` is `hash-range`, `hash-slot` or `listed`: how a client turns a key into a unit without
-asking each time.
-
-Three limits keep this general:
-
-1. Field types are `string`, `integer`, `boolean`, `size` and `duration`. There are no nested
-   records, and a unit's fields are capped at a few kilobytes, so per-object data cannot move in.
-2. A new version of a kind may only add optional fields or change policy values.
-3. A customer that needs a decision no policy can express runs its own controller, which asks for
-   an operation. The metaserver accepts it only if the result still satisfies the policies.
-
-## Protocol
-
-| Call | Who | Does |
-|---|---|---|
-| `Register` | node | joins with its location, roles and kinds |
-| `Heartbeat` | node | renews its lease, reports replicas and load, receives verbs |
-| `Resolve` | client | units and replicas for a span, with a revision |
-| `Watch` | client, proxy | changes since a revision; a full listing if too far behind |
-| `Apply` | operator, customer controller | registers kinds, creates groups, asks for operations; plan first |
-
-Safety rules every kind inherits:
-
-1. Every unit has an epoch that only grows. Verbs, routes and writes carry it, and a node refuses
-   an older one. Without this a replaced owner that is still running can keep accepting writes.
-2. A single owner holds a lease shorter than `down_after`, and stops serving when it lapses.
-3. A silent node is suspected before it is declared down, and mass silence stops automatic moves.
-4. The metaserver is itself replicated by Raft over three members in different zones.
-5. A node that cannot reach the metaserver keeps serving what its lease allows. Nothing on the
-   data path calls the metaserver per request.
-
-## In Studio
-
-- The `metaserver` block gains the kinds it serves. It needs `quorum: true`, so the topology work
-  spreads three copies over zones and reports what losing one would stop.
-- A data node block declares `registers: ["temporalstore-shard@1"]`. The plan refuses a graph in
-  which a node registers a kind that no metaserver serves.
-- A kind file holds the customer's schema and policies. It sits beside block manifests and is
-  checked the same way. A graph may override policy values, not the schema.
-- A host's zone and name, already in the graph, become the node's location.
-
-So an object store and a sharded database in one graph can share one metaserver, or use two, by
-wiring alone.
-
-## What this takes from other systems
-
-| Source | Idea used | Left out |
-|---|---|---|
-| [Placement Driver in TiDB](https://docs.pingcap.com/tidb/stable/tidb-scheduling) | Heartbeats carry state down and scheduling steps back; labels drive placement | A fixed unit type |
-| [Ceph CRUSH](https://docs.ceph.com/en/latest/rados/operations/crush-map/) | Failure domains as a hierarchy; redundancy rules per pool | Clients computing placement from the whole map |
-| [Kafka KRaft](https://cwiki.apache.org/confluence/display/KAFKA/KIP-500%3A+Replace+ZooKeeper+with+a+Self-Managed+Metadata+Quorum) | Metadata as a replicated log; a heartbeat fetches changes; fenced state | Topic-specific records |
-| [etcd](https://etcd.io/docs/v3.5/learning/api/) | Leases, revisions, watch | A bare key space: every system would rebuild placement |
-| [Kubernetes custom resources](https://kubernetes.io/docs/concepts/extend-kubernetes/api-extension/custom-resources/) | A new type is a versioned declaration | Arbitrary schemas and controllers |
-| [Vitess topology service](https://vitess.io/docs/reference/features/topology-service/) | Route records separate from the serving path | A pluggable backing store |
+Both already need registration, heartbeats, failure detection, a location tree, versioned events and
+a replicated log. The two use different Raft libraries, so the metaserver's own log sits behind a
+small interface: append, read committed, snapshot, change members.
 
 ## Plan
 
-Each step ships alone and leaves both systems working.
+Each step ships alone.
 
 | Step | Work | Done when |
 |---|---|---|
-| 0 | Format for a customer's schema and policies, with a validator in Studio; the two kinds above; `registers` on blocks | Studio refuses a wrong kind, a policy naming an undeclared field and an unserved kind. No engine change |
-| 1 | Protocol as protobuf; a node registry and location tree as a crate, taken from the TemporalStore metaserver | TemporalStore passes its existing metaserver tests on the crate |
-| 2 | Epochs and leases checked by data nodes; replica sets stored | A stopped and restarted old owner is refused; a restart loses no replica set |
-| 3 | TemporalStore shard as a kind; table calls kept as a layer above | Create, move and fail over a table through the generic records |
-| 4 | MatrixObject nodes register and heartbeat to the core | Both systems' nodes appear in one node list with locations |
-| 5 | MatrixObject chunk groups as a kind, including repair | Losing a node restores redundancy; no per-object record in the core |
+| 0 | `kind: "data"` and the module blocks in Studio (manifest format 3); the graph and zone pictures | Studio refuses a wrong data block, a missing module and unserved data |
+| 1 | **First product:** the metaserver as a three-copy graph: node registry, leases, `Apply`, `Resolve`, `Watch`, its log behind the interface | Studio writes the launch files, the three start, and it stays writable after losing any one zone |
+| 2 | Studio's graphs stored in it; `rebalance-even`; metadata partitions and `root` | A partition splits and moves while in use |
+| 3 | Epochs and leases checked by data nodes; TemporalStore shards as data | Create, move, rebalance and fail over a table; a restarted old owner is refused |
+| 4 | `erasure` module; MatrixObject chunk groups as data | Losing a node restores redundancy; no per-object record in the metaserver |
 
-Measure at steps 3 and 5: resolve and heartbeat latency, and metaserver memory, at 10 times the
-units and again at 10 times the stored data. The second must not move them.
+Step 1 takes the registry and location tree from the TemporalStore metaserver as a crate, and that
+metaserver must still pass its tests. At steps 2 to 4, measure resolve and heartbeat latency and
+metaserver memory at 10 times the units and again at 10 times the stored data. The second must not
+move them.
+
+## What this takes from other systems
+
+| Source | What it changed here | Left out |
+|---|---|---|
+| [Apache Helix](https://helix.apache.org/Concepts.html) | Roles and state changes are named by the resource, not built into the controller | Per-partition manual assignment |
+| [Meta Shard Manager](https://engineering.fb.com/2020/08/24/production-engineering/scaling-services-with-shard-manager/) | A node needs few verbs; each replication type orders a move differently; throttles and fault domains are policy | A library linked into the customer |
+| [Google Slicer](https://research.google/pubs/slicer-auto-sharding-for-datacenter-applications/) (abstract) | Balancing decisions stay off the request path; limit churn | Splitting by request key |
+| [Meta Akkio](https://engineering.fb.com/2018/10/08/core-infra/akkio/) | The metadata tier keeps a small handle, not the data's own structure | Placement from access history |
+| [CockroachDB replication zones](https://docs.cockroachlabs.com/docs/stable/configure-replication-zones) | State only what differs; most specific wins; reject a rule no node can meet | Constraint expressions |
+| [Kubernetes topology spread](https://kubernetes.io/docs/concepts/scheduling-eviction/topology-spread-constraints/) | `spread` as one named level | Selectors and skew settings |
+| [TiDB scheduling](https://docs.pingcap.com/tidb/stable/tidb-scheduling) | Heartbeats carry state down and scheduling steps back | A fixed unit type |
+| [Ceph CRUSH](https://docs.ceph.com/en/latest/rados/operations/crush-map/) | Failure domains as a hierarchy | Clients computing placement |
+| [Kafka KRaft](https://cwiki.apache.org/confluence/display/KAFKA/KIP-500%3A+Replace+ZooKeeper+with+a+Self-Managed+Metadata+Quorum) | Metadata as a replicated log; fenced state | Topic-specific records |
+| [etcd](https://etcd.io/docs/v3.5/learning/api/) | Leases, revisions, watch | A bare key space |
+
+Not yet studied: how Spanner, Bigtable and FoundationDB bootstrap metadata about metadata, which
+bears on the `root` level, and the Helix state model file format.
 
 ## Decisions
 
-Decided: placement is general. The metaserver owns membership and placement for every customer, and
-a customer supplies only its schema and policies. Each customer keeps its own data records.
+Decided:
+
+- Placement is general; a customer supplies a data block and settings.
+- Data and policy use Studio's block and graph format.
+- The metaserver is a distributed graph holding all of its own data, and is the first product.
+- Replication, Raft included, and rebalancing are modules.
 
 Still open:
 
 1. **Where the code lives.** A crate both repositories depend on is proposed, beside MatrixRaft.
-2. **Wider erasure codes.** `data + parity` covers 2 + 1 today; wider codes need placement over
-   more failure domains than a small cluster has.
+2. **Wider erasure codes.** 2 + 1 today; wider codes need more failure domains than a small
+   cluster has.
