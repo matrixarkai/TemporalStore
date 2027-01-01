@@ -102,6 +102,8 @@ def validate(directory, args, offset):
     )
     if not check:
         raise ValueError("wrong topology or failed convergence")
+    if summary.get("retry_tokens", False) != getattr(args, "retry_tokens", False):
+        raise ValueError("unexpected retry token mode")
     gates = {}
     for phase in ("write_phase", "read_phase"):
         row = summary[phase]
@@ -137,6 +139,8 @@ def main():
     parser.add_argument(
         "--binary", type=Path, default=Path("target/release/window_raft_scale")
     )
+    parser.add_argument("--retry-tokens", action="store_true",
+                        help="Use each window key ID as its retry token")
     parser.add_argument("--workers", type=int, default=20, help="Client workers per shard")
     parser.add_argument("--segments", type=int, default=20)
     parser.add_argument("--per-worker", type=int, default=6250)
@@ -152,6 +156,8 @@ def main():
     writes = 2 * args.workers * args.per_worker
     fixtures = {}
     if args.oracle_dir:
+        if args.retry_tokens:
+            parser.error("retry tokens require window writes")
         if args.offset % 4 or args.per_worker % 4 or writes > 4 * 4096:
             parser.error("aggregate offsets and lengths must align to four, with no case reuse")
         for i in range(args.segments):
@@ -220,6 +226,7 @@ def main():
                     str(offset),
                     "--base-port",
                     str(args.base_port),
+                    *(["--retry-tokens", "true"] if args.retry_tokens else []),
                 ],
                 cwd=d,
                 env=env,

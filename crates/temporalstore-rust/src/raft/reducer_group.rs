@@ -114,6 +114,58 @@ mod tests {
     }
 
     #[test]
+    fn grouped_feature_retry_preserves_each_receipt_and_log_slot() {
+        use crate::engine::window_raft_fixture;
+        use crate::types::{FeaturePoint, FeatureWritePolicy};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cluster =
+            RaftCluster::new_single_shard_with_wal(dir.path(), 81, [1], RaftConfig::default())
+                .unwrap();
+        cluster.set_local_node_id(1);
+        cluster.ensure_follower_pipeline(&cluster);
+        let mut replies = Vec::new();
+        for id in (1..=32).chain(1..=32) {
+            let command = Command::FeatureAppendWithPolicy {
+                key: window_raft_fixture::key(id),
+                points: vec![FeaturePoint {
+                    timestamp_ms: 100,
+                    value: window_raft_fixture::value(id, 2),
+                }],
+                policy: FeatureWritePolicy::MergeReduce,
+                retry_token: Some(id),
+            };
+            let (tx, rx) = mpsc::sync_channel(1);
+            cluster.reducer_group.pending.lock().unwrap().push((command, tx));
+            replies.push(rx);
+        }
+        cluster.stage_reducers();
+        for (i, rx) in replies.into_iter().enumerate().rev() {
+            let (proposal, start, flushed) = rx.try_recv().unwrap().unwrap();
+            assert_eq!(proposal.1, i as u64 + 1);
+            let answer = cluster.wait_pipeline_result(proposal, start, flushed).unwrap();
+            assert!(matches!(
+                answer,
+                CommandResponse::CellMergeReceipt {
+                    samples_written: 1,
+                    cells_created: 1,
+                    cells_merged: 0,
+                    replayed,
+                    ..
+                } if replayed == (i >= 32)
+            ), "{answer:?}");
+        }
+        let record = LocalRaftWal::new(dir.path()).load_node(81, 1).unwrap().unwrap();
+        assert_eq!(record.hard_state.commit_index, 64);
+        assert_eq!(record.entries.len(), 64);
+        for i in 0..32 {
+            assert_eq!(record.entries[i].command, record.entries[i + 32].command);
+        }
+        let inner = cluster.inner.read().unwrap();
+        assert!(inner.pending_responses.is_empty() && inner.response_waiters.is_empty());
+    }
+
+    #[test]
     fn reducer_group_preserves_every_index_and_cumulative_answer() {
         let dir = tempfile::tempdir().unwrap();
         let cluster =
