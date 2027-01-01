@@ -16,6 +16,19 @@ Each column reports the median of three runs. Amplification is the change in sum
 
 These snapshots exclude unallocated capacity, unmapped filesystem cache, disk space and separate proxy or metadata services. They cannot establish peak usage or long-term retention. RF1 and RF3 have similar loading costs per copy. The RF1 server alone grew by about 64 MiB during the final scan in the first run. Profile live allocations, retained allocator pages, log buffers and read caches before attributing that growth to a specific mechanism. Repeat with a longer idle interval, larger working sets and repeated scans to distinguish reuse from continuing growth.
 
+### Does each additional read retain another copy?
+
+In eight fresh RF1 runs, the first full reread added roughly 64 MiB of server PSS. From the first through the fourth scan, the net change stayed within 1 MiB in every run. This looks like a one-time increase over this short interval. It does not establish a bound over longer workloads.
+
+[Process samples](scan-memory.csv) cover four trials per setting in two rounds of default, limited, limited, default. Only the server allocator setting changed. Each scan verified 49 groups of 16 values, including the warmup group. Median changes below are computed within each trial and exclude client PSS.
+
+| Server setting | First scan minus loaded | Fourth minus first scan | After three seconds idle minus loaded |
+|---|---:|---:|---:|
+| Default | 63.99 MiB | 0.21 MiB | 64.26 MiB |
+| MALLOC_ARENA_MAX=2 | 63.85 MiB | 0.65 MiB | 64.20 MiB |
+
+Limiting allocator arenas did not materially reduce the increase. Two additional mapping traces showed growth in the process heap or anonymous memory during the first scan. One also grew during the pre-scan pause. A heap profile is needed to distinguish live cache data, background work and allocations retained for reuse.
+
 ## Does Mooncake use RocksDB?
 
 The tested Mooncake v0.3.14 in-memory path does **not** use RocksDB for object storage or metadata lookup. The master tracks object locations and leases. Clients supply memory segments and transfer values using replica descriptors. The release also supports other storage paths. See the pinned [metadata design](https://github.com/kvcache-ai/Mooncake/blob/v0.3.14/docs/source/design/store/metadata-management.md) and [store implementation](https://github.com/kvcache-ai/Mooncake/tree/v0.3.14/mooncake-store). A source search for RocksDB also finds design comments and status type attribution elsewhere in the release.
@@ -62,6 +75,12 @@ An offline check of the original WALs validated all frame checksums, sequence nu
 Both trials passed when repeated with the same inputs and additional status logging. The table and CSV include the successful repeats for 4 MiB trials 6 and 7, excluding the two interrupted attempts. For the first three completed pairs alone, the 4 MiB write medians were 6.10 / 221.80 ms.
 
 In the 24 completed trials, the client verified every value immediately and after all voters applied it. It waited for application between requests. The results describe isolated request latency under concurrent host load. They do not measure sustained queue growth or isolate quorum time.
+
+### What happens if a sync write returns a quorum error?
+
+Twelve additional three-voter runs repeated the 4 MiB input with separate status and value checks. All 129 immediate and 129 post-apply reads attempted passed. One sync trial stopped on its ninth write with a quorum error. Its result was **indeterminate** to the client. The stopped logs contained the exact ninth value on all three voters. One had persisted commit and apply through index 9, the other two through index 8. This does not establish the order of the error and the commit.
+
+We started the two voters with the shorter committed prefix first on four independent copies of the saved state. Both runs with the election marker disabled refused all 30 read attempts. Both marker-enabled runs returned all nine values without a client write and applied through index 10 on all voters. A separate window test in #5091 covers the same recovery condition. Follow the [election marker rollout requirements](../data_node_raft_replication_design.md#election-marker-rollout) before enabling it. Clients should reconcile uncertain writes using an idempotent operation or a stable retry token.
 
 ## Choosing a storage mode
 
