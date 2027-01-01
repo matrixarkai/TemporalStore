@@ -1353,6 +1353,9 @@ fn main() {
                             )?;
                             Ok(raft_state)
                         }) {
+                            Ok(raft_state) if engine.async_cache_enabled(req.shard_id) => {
+                                json_response(200, &executor.serve_raft(&raft_state, req))
+                            }
                             Ok(raft_state) => json_response(200, &execute_via_server_raft(&raft_state, req)),
                             Err(status) => json_response(
                                 200,
@@ -3700,11 +3703,20 @@ fn env_i32(name: &str, default: i32) -> i32 {
 }
 
 
-/// Build the datanode's `RaftConfig`, overlaying the write-path tuning knobs from env. Unset ->
-/// `RaftConfig::default()` verbatim (replication_deadline_ms 5000, max_inflights_replicate 128),
-/// so behavior is byte-identical unless an operator opts in.
+/// Use matching sender and follower budgets for qualified cache tables.
 fn raft_config_from_env() -> RaftConfig {
     let defaults = RaftConfig::default();
+    let cache = temporalstore_rust::control::Config::is_cache_table(
+        &std::env::var("TS_TABLE_NAME").unwrap_or_default(),
+    );
+    let apply_limit = env_u64(
+        "TS_RAFT_MAX_APPLY_BATCH_BYTES",
+        if cache { 8 << 20 } else { defaults.max_apply_batch_bytes },
+    );
+    let send_limit = env_u64(
+        "TS_RAFT_MAX_MEMORY_REPLICATE_LOG_BYTES",
+        if cache { 8 << 20 } else { defaults.max_memory_replicate_log_bytes },
+    );
     RaftConfig {
         // 8 MB of applied log per shard before the periodic check compacts it into a
         // state-image snapshot. Left unbounded, every segment rotation rewrites an
@@ -3714,14 +3726,9 @@ fn raft_config_from_env() -> RaftConfig {
             "TS_RAFT_REPLICATION_DEADLINE_MS",
             defaults.replication_deadline_ms,
         ),
-        max_memory_replicate_log_bytes: env_u64(
-            "TS_RAFT_MAX_MEMORY_REPLICATE_LOG_BYTES",
-            defaults.max_memory_replicate_log_bytes,
-        ),
-        max_apply_batch_bytes: env_u64(
-            "TS_RAFT_MAX_APPLY_BATCH_BYTES",
-            defaults.max_apply_batch_bytes,
-        ),
+        // A follower rejects the entire request if it exceeds the apply budget.
+        max_memory_replicate_log_bytes: if cache { send_limit.min(apply_limit) } else { send_limit },
+        max_apply_batch_bytes: apply_limit,
         max_inflights_replicate: env_u64(
             "TS_RAFT_MAX_INFLIGHTS_REPLICATE",
             defaults.max_inflights_replicate,

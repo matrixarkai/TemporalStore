@@ -166,6 +166,29 @@ pub(super) fn execute_raft_sdk_command(
     }
 }
 
+// The serving shard owns the operator configuration. The replica engine
+// has its own scratch state and can be replaced on snapshot installation.
+impl DataNodeExecutor {
+    pub(super) fn serve_raft(&self, raft: &ServerRaftState, mut request: ExecuteRequest) -> ExecuteResponse {
+        if raft.read_policy.mode == DataRaftReadMode::Leader
+            && matches!(&request.command, Command::StringGet { .. } | Command::StringLen { .. }
+                | Command::StringSetConditional { .. })
+        {
+            let policy = self.runtime.engine();
+            if policy.async_cache_enabled(request.shard_id) {
+                if let Some(response) = raft.runtime.resident_cache_read(&policy, &request.command) {
+                    return response;
+                }
+                request.command = match raft.runtime.try_resident_insert(&policy, request.command) {
+                    Ok(response) => return ExecuteResponse { status: Status::ok(), response },
+                    Err(command) => command,
+                };
+            }
+        }
+        execute_raft_sdk_command(raft, request)
+    }
+}
+
 impl TemporalStoreSdkExecutor for DataNodeExecutor {
     fn batch_hash_multi_set_ack_sdk(
         &self,
@@ -332,7 +355,7 @@ impl TemporalStoreSdkExecutor for DataNodeExecutor {
             )?;
             Ok(raft)
         }) {
-            Ok(raft) => execute_raft_sdk_command(&raft, request),
+            Ok(raft) => self.serve_raft(&raft, request),
             Err(status) => ExecuteResponse {
                 status,
                 response: CommandResponse::Empty,
@@ -351,6 +374,23 @@ impl TemporalStoreSdkExecutor for DataNodeExecutor {
             Ok(raft) => raft,
             Err(status) => return BatchExecuteResponse { status, responses: Vec::new() },
         };
+        if raft.read_policy.mode == DataRaftReadMode::Leader
+            && self.runtime.engine().async_cache_enabled(request.shard_id)
+            && request.commands.iter().all(|command| matches!(command,
+                Command::StringGet { .. } | Command::StringLen { .. } | Command::StringSetConditional { .. }
+            ))
+        {
+            let mut commands = request.commands;
+            if let Some(responses) = raft.runtime.try_resident_batch(&self.runtime.engine(), &mut commands) {
+                return BatchExecuteResponse { status: Status::ok(), responses };
+            }
+            let responses: Vec<_> = commands.into_iter().map(|command| {
+                self.serve_raft(&raft, ExecuteRequest { shard_id: request.shard_id, command })
+            }).collect();
+            let status = responses.iter().find(|r| !r.status.ok)
+                .map_or_else(Status::ok, |r| r.status.clone());
+            return BatchExecuteResponse { status, responses };
+        }
         if request.commands.len() > 1 && request.commands.iter().all(is_raft_read_command) {
             let count = request.commands.len();
             let result = sdk_read_target(&raft).and_then(|(cluster, term)| {

@@ -543,7 +543,7 @@ fn raft_wal_coalesce_requires_a_completed_barrier() {
         assert_eq!(first.len(), expected);
         // Simulate the gap between staging and finishing outside the cluster lock.
         let retry = inner.stage_configured_wal().unwrap();
-        assert_eq!(retry.len(), expected, "unflushed bytes cannot satisfy a retry");
+        assert_eq!(retry.len(), expected, "unflushed records cannot satisfy a retry");
         // A flush for the first ticket can cover both writes on the same file.
         inner.finish_staged_wal(first).unwrap();
         assert!(inner.stage_configured_wal().unwrap().is_empty());

@@ -67,10 +67,14 @@ impl Config {
     /// Use the fully qualified namespace only. A bare table name may belong
     /// to a durable workload. An explicit shard config takes precedence on replay.
     pub(crate) fn for_table(table: &str) -> Self {
-        let cache = table.strip_prefix("kvcache/").is_some_and(|name| {
-            !name.trim().is_empty() && !name.contains('/')
-        });
+        let cache = Self::is_cache_table(table);
         Self { async_storage: cache, ..Self::default() }
+    }
+
+    pub fn is_cache_table(table: &str) -> bool {
+        table.strip_prefix("kvcache/").is_some_and(|name| {
+            !name.trim().is_empty() && !name.contains('/')
+        })
     }
 
     /// Truthy check for an `extend_config` gate flag.
