@@ -62,6 +62,29 @@ pub struct StagedWalAppend {
     compacting_base: bool,
 }
 
+#[derive(Debug)]
+pub(super) struct WalFingerprint {
+    value: u64,
+    gate: Arc<crate::flush_gate::FlushGate>,
+    ticket: crate::flush_gate::FlushTicket,
+}
+
+impl WalFingerprint {
+    pub(super) fn covers(&self, value: u64) -> bool {
+        self.value == value && self.gate.covers(self.ticket)
+    }
+}
+
+impl StagedWalAppend {
+    pub(super) fn fingerprint(&self, value: u64) -> WalFingerprint {
+        WalFingerprint {
+            value,
+            gate: Arc::clone(&self.gate),
+            ticket: self.ticket,
+        }
+    }
+}
+
 impl LocalRaftWal {
     fn node_cursor_owner(&self, shard_id: ShardId, node_id: RaftNodeId) -> Arc<Mutex<NodeWalOwner>> {
         self.cursors.lock().expect("raft wal cursor registry poisoned")
@@ -1540,6 +1563,34 @@ mod node_cursor_tests {
         assert_eq!(wal.segment_report(403, 1).unwrap(), before);
         for (path, expected) in bytes { assert_eq!(fs::read(path).unwrap(), expected); }
         assert_eq!(LocalRaftWal::new(dir.path()).load_node(403, 1).unwrap().unwrap(), record);
+    }
+
+    #[test]
+    fn raft_wal_coalesce_requires_a_completed_barrier_after_follower_io_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let cluster = RaftCluster::new_single_shard_with_wal(
+            dir.path(), 414, [1, 2, 3], RaftConfig::default(),
+        ).unwrap();
+        cluster.set_alive(2, false).unwrap();
+        cluster.propose(Command::StringSet {
+            key: "retry-append".into(), value: vec![5; 16],
+        }).unwrap();
+        cluster.set_alive(2, true).unwrap();
+        let request = cluster.build_append_entries_request(2).unwrap();
+        assert_eq!(request.entries.len(), 1);
+        cluster.set_local_node_id(2);
+        let _clear = ClearBarrier;
+        for _ in 0..2 {
+            BEFORE_BARRIER.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(|| Err(io::Error::other("injected sync failure"))));
+            });
+            let result = cluster.receive_append_entries(request.clone());
+            assert!(matches!(result, Err(RaftError::Wal(ref e)) if e.contains("injected sync failure")),
+                "the follower must not acknowledge an unflushed retry: {result:?}");
+        }
+        assert!(cluster.receive_append_entries(request.clone()).unwrap().success);
+        let recovered = LocalRaftWal::new(dir.path()).load_node(414, 2).unwrap().unwrap();
+        assert_eq!(recovered.entries, request.entries);
     }
 
     #[test]
