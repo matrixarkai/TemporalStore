@@ -671,7 +671,7 @@ impl RaftCluster {
             // A rejected gap records pressure but retains no entry payload.
             // Charging that depth again can permanently reject the missing
             // prefix, even after restart with a persisted depth above the limit.
-            // The prefix, byte, and apply checks above still bound this batch.
+            // The prefix, payload size, and apply checks above still bound this batch.
             if enable_reorder_queue && received_entries > reorder_window_size
             {
                 node.pipeline_state.reorder_entries_rejected = node
