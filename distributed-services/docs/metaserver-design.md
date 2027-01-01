@@ -6,9 +6,10 @@ reading the code and public documents, not from running them.
 ## Goal
 
 One metadata service that a distributed graph can use for any storage system, added to Studio as a
-block. A system plugs in by declaring a **kind**: what its nodes are, what it places, how many
-copies it needs and what to do when a node is lost. The first two kinds are TemporalStore shards
-and [MatrixObject](https://github.com/matrixarkai/MatrixObject) chunk groups.
+block. Placement is general: the metaserver decides where every copy goes, for every customer. A
+customer, such as TemporalStore or [MatrixObject](https://github.com/matrixarkai/MatrixObject),
+passes two things and no code: the **schema** of its data structures and its **policies**. Together
+they are a **kind**. The first two are TemporalStore shards and MatrixObject chunk groups.
 
 ## What it owns, and what it never owns
 
@@ -45,7 +46,7 @@ Five records, all generic.
 | Record | Fields |
 |---|---|
 | `Node` | id, address, location (`zone/host`), roles, kinds served, lease, reported load |
-| `Kind` | the declaration below, versioned |
+| `Kind` | the customer's schema and policies, versioned |
 | `Group` | a namespace inside one kind: a table, a bucket class, a pool |
 | `Unit` | id, kind, group, key span (kind-defined), epoch, state |
 | `Replica` | unit, node, role, the epoch it joined at |
@@ -56,44 +57,73 @@ load and health alone.
 An `Operation` (add replica, move, repair, split) is a sixth record that lives until it finishes,
 so a metaserver restart or leader change resumes it.
 
-## The kind declaration
+## What a customer passes
 
-A kind is data, like a block manifest. The metaserver runs no code from a plugin: behaviour stays
-in the system's own nodes, and the metaserver only sends a fixed set of verbs.
+A kind is data, like a block manifest. The metaserver runs no customer code: behaviour stays in the
+customer's own nodes, and the metaserver sends them a fixed set of verbs.
+
+- **Schema** is the shape of the customer's data structures: what is placed, and the fields kept on
+  a unit, a replica and a node, and reported as load. The metaserver stores and checks these fields
+  and does not interpret them.
+- **Policies** say how many copies, where they may go, when a node counts as lost, and when to
+  move, repair, split or merge. A policy may refer only to fields the schema declares.
 
 ```json
 {"kind": "temporalstore-shard", "version": 1,
- "roles": ["data"],
- "unit": {"name": "shard", "span": "hash-range"},
- "redundancy": {"mode": "quorum", "copies": 3},
- "placement": {"spread": ["zone", "host"]},
- "liveness": {"heartbeat": "3s", "down_after": "30s"},
- "on_node_down": "replace-replica",
- "verbs": ["open", "close", "add-replica", "remove-replica", "transfer-leader"],
- "load": ["bytes", "keys", "requests"]}
+ "schema": {
+   "unit": {"name": "shard", "span": "hash-range",
+            "fields": {"table": "string", "start_slot": "integer", "end_slot": "integer"}},
+   "replica": {"fields": {"applied_index": "integer"}},
+   "node": {"roles": ["data"], "fields": {"memory": "size", "disk": "size"}},
+   "load": {"bytes": "size", "keys": "integer", "requests": "integer"}},
+ "policies": {
+   "redundancy": {"mode": "quorum", "copies": 3},
+   "placement": {"spread": ["zone", "host"], "fit": {"bytes": "disk"}},
+   "liveness": {"heartbeat": "3s", "down_after": "30s"},
+   "on_node_down": "replace-replica",
+   "balance": {"by": "bytes", "max_skew": 0.2, "max_moves": 4},
+   "split": {"when": {"bytes": "64GiB"}}},
+ "verbs": ["open", "close", "add-replica", "remove-replica", "transfer-leader", "split"]}
 ```
 
 ```json
 {"kind": "matrixobject-chunk-group", "version": 1,
- "roles": ["chunk"],
- "unit": {"name": "chunk-group", "span": "hash-slot"},
- "redundancy": {"mode": "erasure", "data": 2, "parity": 1},
- "placement": {"spread": ["zone", "host"]},
- "liveness": {"heartbeat": "5s", "down_after": "15s"},
- "on_node_down": "repair",
- "verbs": ["open", "close", "add-replica", "remove-replica", "repair"],
- "load": ["bytes", "objects"]}
+ "schema": {
+   "unit": {"name": "chunk-group", "span": "hash-slot",
+            "fields": {"bootstrap_id": "string"}},
+   "replica": {"fields": {"shard_index": "integer", "used": "size"}},
+   "node": {"roles": ["chunk"], "fields": {"disk": "size", "draining": "boolean"}},
+   "load": {"bytes": "size", "objects": "integer"}},
+ "policies": {
+   "redundancy": {"mode": "erasure", "data": 2, "parity": 1},
+   "placement": {"spread": ["zone", "host"], "fit": {"bytes": "disk"}},
+   "liveness": {"heartbeat": "5s", "down_after": "15s"},
+   "on_node_down": "repair",
+   "balance": {"by": "bytes", "max_skew": 0.1, "max_moves": 2}},
+ "verbs": ["open", "close", "add-replica", "remove-replica", "repair"]}
 ```
 
-| Field | Choices | Why it is enough |
-|---|---|---|
-| `unit.span` | `hash-range`, `hash-slot`, `listed` | How a client turns a key into a unit without asking each time |
-| `redundancy.mode` | `quorum`, `write-all`, `erasure`, `single` | Decides how many copies may be lost and what "available" means |
-| `on_node_down` | `replace-replica`, `repair`, `reassign`, `wait` | `reassign` is a single owner over a shared store |
-| `verbs` | a fixed list | A node refuses what its kind did not declare |
+The numbers are proposals, not either system's current settings.
 
-`heartbeat` values above are proposals. Fields a system needs only for itself go under `x-`, as in
-block manifests.
+| Policy | Choices | Decides |
+|---|---|---|
+| `redundancy.mode` | `quorum`, `write-all`, `erasure`, `single` | How many copies may be lost and what "available" means |
+| `placement.spread` | location levels, outermost first | Which failures are kept apart |
+| `placement.fit` | a load field and the node field that bounds it | Which nodes have room |
+| `on_node_down` | `replace-replica`, `repair`, `reassign`, `wait` | `reassign` is a single owner over a shared store |
+| `balance` | a load field, allowed skew, moves at once | When the metaserver moves copies unasked |
+| `split`, `merge` | load thresholds | When a unit changes size; the customer's nodes do the work |
+
+`unit.span` is `hash-range`, `hash-slot` or `listed`: how a client turns a key into a unit without
+asking each time.
+
+Three limits keep this general:
+
+1. Field types are `string`, `integer`, `boolean`, `size` and `duration`. There are no nested
+   records, and a unit's fields are capped at a few kilobytes, so per-object data cannot move in.
+2. A new version of a kind may only add optional fields or change policy values.
+3. A customer that needs a decision no policy can express runs its own controller, which asks for
+   an operation. The metaserver accepts it only if the result still satisfies the policies.
 
 ## Protocol
 
@@ -103,7 +133,7 @@ block manifests.
 | `Heartbeat` | node | renews its lease, reports replicas and load, receives verbs |
 | `Resolve` | client | units and replicas for a span, with a revision |
 | `Watch` | client, proxy | changes since a revision; a full listing if too far behind |
-| `Apply` | operator | creates or changes kinds and groups, with a plan first |
+| `Apply` | operator, customer controller | registers kinds, creates groups, asks for operations; plan first |
 
 Safety rules every kind inherits:
 
@@ -121,7 +151,8 @@ Safety rules every kind inherits:
   spreads three copies over zones and reports what losing one would stop.
 - A data node block declares `registers: ["temporalstore-shard@1"]`. The plan refuses a graph in
   which a node registers a kind that no metaserver serves.
-- A kind file sits beside block manifests and is checked the same way.
+- A kind file holds the customer's schema and policies. It sits beside block manifests and is
+  checked the same way. A graph may override policy values, not the schema.
 - A host's zone and name, already in the graph, become the node's location.
 
 So an object store and a sharded database in one graph can share one metaserver, or use two, by
@@ -144,21 +175,23 @@ Each step ships alone and leaves both systems working.
 
 | Step | Work | Done when |
 |---|---|---|
-| 0 | Kind schema and validator in Studio; the two kinds above; `registers` on blocks | Studio refuses a wrong kind and an unserved one. No engine change |
+| 0 | Format for a customer's schema and policies, with a validator in Studio; the two kinds above; `registers` on blocks | Studio refuses a wrong kind, a policy naming an undeclared field and an unserved kind. No engine change |
 | 1 | Protocol as protobuf; a node registry and location tree as a crate, taken from the TemporalStore metaserver | TemporalStore passes its existing metaserver tests on the crate |
 | 2 | Epochs and leases checked by data nodes; replica sets stored | A stopped and restarted old owner is refused; a restart loses no replica set |
 | 3 | TemporalStore shard as a kind; table calls kept as a layer above | Create, move and fail over a table through the generic records |
-| 4 | MatrixObject registers and heartbeats to the core for membership only | Both systems' nodes appear in one node list with locations |
+| 4 | MatrixObject nodes register and heartbeat to the core | Both systems' nodes appear in one node list with locations |
 | 5 | MatrixObject chunk groups as a kind, including repair | Losing a node restores redundancy; no per-object record in the core |
 
 Measure at steps 3 and 5: resolve and heartbeat latency, and metaserver memory, at 10 times the
 units and again at 10 times the stored data. The second must not move them.
 
-## Decisions to make
+## Decisions
 
-1. **Replace or coordinate.** This design replaces each system's placement and membership, and
-   leaves their data records alone. The cheaper option stops after step 4: shared membership,
-   separate placement.
-2. **Where the code lives.** A crate both repositories depend on is proposed, beside MatrixRaft.
-3. **Whether MatrixObject's small redundancy set is enough.** `data + parity` covers 2 + 1 today;
-   wider codes need placement over more failure domains than a small cluster has.
+Decided: placement is general. The metaserver owns membership and placement for every customer, and
+a customer supplies only its schema and policies. Each customer keeps its own data records.
+
+Still open:
+
+1. **Where the code lives.** A crate both repositories depend on is proposed, beside MatrixRaft.
+2. **Wider erasure codes.** `data + parity` covers 2 + 1 today; wider codes need placement over
+   more failure domains than a small cluster has.
