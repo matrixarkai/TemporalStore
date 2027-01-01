@@ -398,6 +398,41 @@ fn wal_recovery_drops_entries_compacted_away() {
     assert_eq!(recovered.entries.len(), 8);
 }
 
+#[test]
+fn winning_vote_restores_contact_before_the_first_heartbeat() {
+    let cluster = RaftCluster::new_single_shard(95, [1, 2, 3]);
+    cluster.set_alive(1, false).unwrap();
+    cluster.set_alive(3, false).unwrap();
+    let campaign = cluster.prepare_campaign(2).unwrap();
+    assert!(cluster.conclude_network_campaign(2, campaign.term, &BTreeSet::from([2, 3])).unwrap());
+    let inner = cluster.inner.read().unwrap();
+    assert!(inner.check_proposal_quorum().is_ok());
+    assert!(!inner.nodes[&1].alive);
+    let responder = &inner.nodes[&3];
+    assert!(responder.alive);
+    assert_eq!(responder.pipeline_state.offline_since_ms, None);
+    assert_eq!(responder.pipeline_state.match_index, 0);
+    assert_eq!(inner.nodes[&2].commit_index, 0);
+}
+
+#[test]
+fn stale_or_unknown_votes_cannot_refresh_contact() {
+    for stale in [true, false] {
+        let cluster = RaftCluster::new_single_shard(95, [1, 2, 3]);
+        cluster.set_alive(3, false).unwrap();
+        let campaign = cluster.prepare_campaign(2).unwrap();
+        let voters = if stale {
+            cluster.observe_higher_term(2, campaign.term + 1).unwrap();
+            BTreeSet::from([2, 3])
+        } else {
+            BTreeSet::from([2, 99])
+        };
+        assert!(!cluster.conclude_network_campaign(2, campaign.term, &voters).unwrap());
+        assert!(!cluster.inner.read().unwrap().nodes[&3].alive);
+        assert_ne!(cluster.leader_id(), 2);
+    }
+}
+
 /// `prepare_campaign` must make the term bump and self-vote durable before any vote is
 /// requested, and `conclude_campaign` must refuse to install a minority leader.
 #[test]
