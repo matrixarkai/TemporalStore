@@ -435,6 +435,8 @@ function canvasView(live, templates, health, catalog, useCases) {
         board.nodes.push(node);
         board.places[nodeKey(name)] = [-1000, -1000];
       }
+      // A use case that needs several copies raises the count of a block already on the board.
+      if ((wanted.count ?? 1) > (node.count ?? 1)) node.count = wanted.count;
       renamed[wanted.name] = node.name;
     }
     for (const wanted of useCase.nodes) {

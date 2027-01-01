@@ -150,10 +150,12 @@ pub fn normalize(nodes: &Value) -> Result<Vec<Value>, Fail> {
         if let Some(least) = own["min_members"].as_u64() {
             let members: u64 = clean.iter().filter(|n| list(&n["uses"]).any(|u| u == name)).map(count).sum();
             if members < least {
-                return Err(Fail::invalid(format!("{name} needs at least {least} data nodes using it")));
+                return Err(Fail::invalid(format!("{name} needs at least {least} copies using it")));
             }
         }
-        if let Some(most) = own["max_instances"].as_u64() {
+        // Copies that replicate each other are one instance, so the limit is not theirs.
+        let replicated = replication(node, &clean, catalog).is_some();
+        if let Some(most) = own["max_instances"].as_u64().filter(|_| !replicated) {
             if clean.iter().filter(|n| n["block"] == node["block"]).map(count).sum::<u64>() > most {
                 return Err(Fail::invalid(format!("at most {most} of {}", text(&node["block"]))));
             }
@@ -234,6 +236,12 @@ struct Process<'a> {
     zone: String,
 }
 
+/// The module that replicates a node's copies, if one is wired to it.
+fn replication<'a>(node: &Value, nodes: &[Value], catalog: &'a [Value]) -> Option<&'a Value> {
+    list(&node["uses"]).find_map(|used| nodes.iter().find(|n| n["name"] == used)
+        .and_then(|n| manifest(catalog, n)).filter(|m| m["quorum"] == true))
+}
+
 /// The replication group a node's copies belong to: what they have to be spread across.
 fn group<'a>(node: &'a Value, nodes: &'a [Value], catalog: &[Value]) -> &'a str {
     let quorum = list(&node["uses"]).find(|used| nodes.iter()
@@ -305,7 +313,7 @@ pub fn findings(nodes: &[Value], hosts: &[Value]) -> Vec<String> {
     }
     // A manifest that writes out the loopback address cannot be reached from another host.
     for process in processes.iter().filter(|p| p.address != "127.0.0.1") {
-        let fixed = ["env", "gives", "args"].iter().any(|key| process.manifest[*key].to_string().contains("127.0.0.1"));
+        let fixed = ["env", "gives", "for_users", "args"].iter().any(|key| process.manifest[*key].to_string().contains("127.0.0.1"));
         if fixed {
             let block = text(&process.manifest["block"]);
             let text = format!("{}: the {block} manifest writes 127.0.0.1; use {{host}} to run it on {}",
@@ -340,8 +348,9 @@ pub fn moves(before: &[Value], old_hosts: &[Value], after: &[Value], new_hosts: 
 }
 
 /// One variable as a shell word. The manifest check leaves only {dir} and {secret} needing quotes.
-fn assignment(name: &str, template: &str, process: &Process, member: usize, peers: &str) -> String {
-    let value = fill(template, process, member, peers, &process.address, process.port);
+fn assignment(name: &str, template: &str, process: &Process, member: usize, peers: &str, endpoints: &str) -> String {
+    let value = fill(template, process, member, peers, &process.address, process.port)
+        .replace("{endpoints}", endpoints);
     if value.contains('$') { format!("{name}=\"{value}\"") } else { format!("{name}={value}") }
 }
 
@@ -372,7 +381,7 @@ fn linked(user: &Value, provider: &Value) -> bool {
 fn environment(process: &Process, nodes: &[Value], processes: &[Process], catalog: &[Value]) -> Vec<String> {
     let mut env = Vec::new();
     for (name, value) in process.manifest["env"].as_object().into_iter().flatten() {
-        env.push(assignment(name, text(value), process, 1, ""));
+        env.push(assignment(name, text(value), process, 1, "", ""));
     }
     for used in list(&process.node["uses"]) {
         let Some(node) = nodes.iter().find(|n| n["name"] == used) else { continue };
@@ -387,9 +396,17 @@ fn environment(process: &Process, nodes: &[Value], processes: &[Process], catalo
         // A provider with a port of its own gives its address; an option has none.
         // With several copies, one on the same host is preferred, then the first.
         let source = source(process, used, processes).unwrap_or(process);
-        for (name, value) in provider["gives"].as_object().into_iter().flatten() {
+        // A replicated provider is reached through any of its copies, so its module says what users
+        // are given.
+        let given = replication(node, nodes, catalog).map(|m| &m["for_users"]).filter(|v| v.is_object())
+            .unwrap_or(&provider["gives"]);
+        let endpoints: Vec<String> = processes.iter()
+            .filter(|p| p.node["name"] == used)
+            .map(|p| format!("{}:{}", p.address, p.port))
+            .collect();
+        for (name, value) in given.as_object().into_iter().flatten() {
             env.push(assignment(name, text(value), source_or_self(source, process, text(value)),
-                                member, &peers.join(",")));
+                                member, &peers.join(","), &endpoints.join(",")));
         }
         // What this block asked to be told about a capability, filled with the provider's address.
         if provider["kind"] != "option" {

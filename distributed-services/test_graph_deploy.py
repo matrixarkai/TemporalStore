@@ -100,6 +100,23 @@ class GraphDeployTests(Base):
             script = self.app.admin("graph-files")["files"]["launch.sh"]
         self.assertIn("container b 6380 6379 tcp valkey/valkey:8-alpine VALKEY_EXTRA_FLAGS=--appendonly", script)
 
+    def test_a_replicated_metaserver_is_wired_to_all_its_copies(self):
+        meta = dict(node("meta", "metaserver", "raft"), count=3)
+        self.apply(self.plan_nodes([node("raft", "meta-raft"), meta, node("data", "datanode", "meta")]))
+        script = self.app.admin("graph-files")["files"]["launch.sh"]
+        lines = {line.split()[1]: line for line in script.splitlines()
+                 if line.startswith("start ") and not line.startswith("start()")}
+        copies = "127.0.0.1:17010,127.0.0.1:17110,127.0.0.1:17210"
+        for number in (1, 2, 3):
+            self.assertIn(f"TS_META_RAFT_NODE_ID={number}", lines[f"meta-{number}"])
+        self.assertIn("TS_META_RAFT_NODES=1=127.0.0.1:17010,2=127.0.0.1:17110,3=127.0.0.1:17210", lines["meta-2"])
+        self.assertIn(f"TS_META_HTTP_ENDPOINTS={copies}", lines["data"])
+        self.assertNotIn("TS_META_GRPC_TARGET", lines["data"])  # one gRPC target could not follow the leader
+        one = [node("raft", "meta-raft"), node("meta", "metaserver", "raft")]
+        self.assertIn("at least 3", self.refused(self.plan_nodes, one)[1])
+        bare = [dict(node("meta", "metaserver"), count=3)]
+        self.assertIn("at most 1", self.refused(self.plan_nodes, bare)[1])
+
     def test_wire_counts_are_exported_as_metrics(self):
         self.apply(self.plan([WIRE]))
         self.post("ledger/count", {"item": "a", "request_id": "1"})

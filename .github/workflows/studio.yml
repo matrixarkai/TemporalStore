@@ -37,3 +37,10 @@ jobs:
         run: |
           TSSTUDIO_SERVER="$GITHUB_WORKSPACE/target/release/tsstudio-server" \
             python3 -m unittest -v test_platform test_developer test_tenancy test_graph_deploy
+      - name: Build the metaserver and the data node
+        run: cargo build --locked -p temporalstore-rust --bin matrixark_rust_metaserver --bin matrixark_rust_datanode
+      - name: Three metaservers survive losing their leader
+        working-directory: distributed-services
+        run: |
+          TSSTUDIO_SERVER="$GITHUB_WORKSPACE/target/release/tsstudio-server" TS_BIN="$GITHUB_WORKSPACE/target/debug" \
+            python3 -m unittest -v test_metaserver_product
