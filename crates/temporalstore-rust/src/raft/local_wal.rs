@@ -1594,6 +1594,73 @@ mod node_cursor_tests {
     }
 
     #[test]
+    fn outbound_append_releases_lock_and_requires_successful_barrier() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let cluster = RaftCluster::new_single_shard_with_wal(
+            dir.path(), 415, [1, 2, 3], RaftConfig::default(),
+        ).unwrap();
+        cluster.set_alive(2, false).unwrap();
+        cluster.propose(Command::StringSet {
+            key: "sender".to_owned(), value: vec![7; 16],
+        }).unwrap();
+        cluster.set_alive(2, true).unwrap();
+        cluster.set_local_node_id(1);
+        {
+            let mut inner = cluster.inner.write().unwrap();
+            assert_eq!(inner.leader_id, 1);
+            inner.last_durable_fingerprint.clear();
+        }
+        let _clear = ClearBarrier;
+        let visits = Arc::new(AtomicUsize::new(0));
+        for fail in [true, false] {
+            let probe = cluster.clone();
+            let count = visits.clone();
+            BEFORE_BARRIER.with(|slot| *slot.borrow_mut() = Some(Box::new(move || {
+                assert!(probe.inner.try_write().is_ok(), "outbound flush monopolized the cluster");
+                count.fetch_add(1, Ordering::SeqCst);
+                if fail {
+                    Err(io::Error::other("outbound sync failed"))
+                } else {
+                    Ok(())
+                }
+            })));
+            let result = cluster.build_append_entries_request(2);
+            if fail {
+                assert!(matches!(result, Err(RaftError::Wal(ref msg)) if msg.contains("outbound sync failed")));
+                let inner = cluster.inner.read().unwrap();
+                assert_eq!(inner.nodes[&2].pipeline_state.inflight_entries, 0);
+            } else {
+                let request = result.unwrap();
+                assert_eq!(request.target_id, 2);
+                assert_eq!(request.entries.len(), 1);
+            }
+        }
+        assert_eq!(visits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn outbound_append_fences_a_term_change_during_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let cluster = RaftCluster::new_single_shard_with_wal(
+            dir.path(), 416, [1, 2, 3], RaftConfig::default(),
+        ).unwrap();
+        cluster.set_local_node_id(1);
+        cluster.inner.write().unwrap().last_durable_fingerprint.clear();
+        let probe = cluster.clone();
+        let _clear = ClearBarrier;
+        BEFORE_BARRIER.with(|slot| *slot.borrow_mut() = Some(Box::new(move || {
+            let mut inner = probe.inner.try_write().unwrap();
+            inner.nodes.get_mut(&1).unwrap().current_term += 1;
+            Ok(())
+        })));
+        assert!(matches!(
+            cluster.build_append_entries_request(2),
+            Err(RaftError::LeaderUnavailable)
+        ));
+    }
+
+    #[test]
     fn a_follower_append_takes_its_barrier_outside_the_cluster_lock() {
         use std::sync::atomic::{AtomicU64, Ordering};
         let dir = tempfile::tempdir().unwrap();
