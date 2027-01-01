@@ -1,0 +1,79 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Graph view mock</title>
+<style>
+:root{--bg:#f7f7f5;--card:#fff;--ink:#1d1d1b;--soft:#6b6b66;--line:#d8d8d2;--accent:#2f6fed;--ok:#1f8a4c;--warn:#b7791f;--bad:#c0392b}
+@media (prefers-color-scheme:dark){:root{--bg:#16171a;--card:#202226;--ink:#eceae5;--soft:#a2a099;--line:#363941;--accent:#7aa7ff;--ok:#5fd08f;--warn:#e7b35a;--bad:#ff7b6b}}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--ink)}
+header{display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding:12px 18px;border-bottom:1px solid var(--line)}
+header b{font-size:15px}
+.tabs button,.act{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--ink);padding:5px 14px;cursor:pointer}
+.tabs button:first-child{border-radius:7px 0 0 7px}.tabs button:last-child{border-radius:0 7px 7px 0}
+.tabs button[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:#fff}
+.mock{margin-left:auto;color:var(--soft);font-size:12px}
+main{display:grid;grid-template-columns:1fr 290px;gap:14px;padding:14px 18px}
+@media (max-width:760px){main{grid-template-columns:1fr}}
+section,aside{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px}
+.row{display:flex;gap:14px;justify-content:center;flex-wrap:wrap}
+.node{border:1.5px solid var(--line);border-radius:10px;padding:10px 14px;min-width:170px;cursor:pointer;background:var(--card);color:var(--ink);font:inherit;text-align:left}
+.node.data{border-radius:22px}.node[aria-pressed=true]{border-color:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 25%,transparent)}
+.node small{display:block;color:var(--soft)}
+.badge{display:inline-block;border:1px solid var(--line);border-radius:99px;padding:0 8px;margin:5px 4px 0 0;font-size:11px;color:var(--soft)}
+.uses{text-align:center;color:var(--soft);padding:12px 0}
+.zones{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+.zone{border:1.5px dashed var(--line);border-radius:10px;padding:10px;cursor:pointer}
+.zone.lost{border-color:var(--bad);opacity:.5}
+.copy{border:1px solid var(--line);border-radius:6px;padding:4px 8px;margin-top:6px;display:flex;justify-content:space-between;gap:6px}
+.copy i{font-style:normal;color:var(--soft)}
+.verdict{margin-top:14px;font-weight:600}
+table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+.cost{border-radius:99px;padding:1px 9px;font-size:12px;border:1px solid currentColor}
+.live{color:var(--ok)}.restart{color:var(--warn)}.move{color:var(--bad)}
+aside h3{margin:0 0 4px;font-size:14px}aside dl{display:grid;grid-template-columns:auto 1fr;gap:3px 12px;margin:10px 0}
+aside dt{color:var(--soft)}aside dd{margin:0}.from{color:var(--soft);font-size:11px}
+</style>
+<header>
+  <b>metaserver</b>
+  <span class="tabs" id="tabs"><button data-v="wiring" aria-pressed="true">Wiring</button><button data-v="zones">Zones</button><button data-v="plan">Plan <span id="count">3</span></button></span>
+  <span class="mock">Design mock with made-up values</span>
+</header>
+<main><section id="view"></section><aside id="detail"></aside></main>
+<script>
+const nodes={
+ shards:{title:"shards",block:"temporalstore-shard",data:1,badges:["matrixraft","rebalance-even"],set:[["copies",3,"default"],["spread","zone","default"],["balance","bytes, requests","block"],["split-at","64GiB","block"],["max-moves",4,"graph"]]},
+ chunks:{title:"chunks",block:"matrixobject-chunk-group",data:1,badges:["erasure 2+1","rebalance-even"],set:[["data + parity","2 + 1","graph"],["on-node-down","repair","block"],["down-after","15s","block"]]},
+ partitions:{title:"partitions",block:"metadata-partition",data:1,badges:["matrixraft","rebalance-even"],set:[["copies",3,"default"],["spread","zone","default"]]},
+ meta:{title:"meta",block:"metaserver x3",badges:["quorum"],set:[["count",3,"graph"]]}
+};
+let view="wiring",picked="shards",lost=null;
+const box=k=>{const n=nodes[k];return `<button class="node ${n.data?"data":""}" data-n="${k}" aria-pressed="${k===picked}"><b>${n.title}</b><small>${n.block}</small>${n.badges.map(b=>`<span class="badge">${b}</span>`).join("")}</button>`};
+const views={
+ wiring:()=>`<div class="row">${["partitions","shards","chunks"].map(box).join("")}</div><div class="uses">▼ placed by ▼</div><div class="row">${box("meta")}</div>`,
+ zones:()=>{const z=["z1","z2","z3"];return `<div class="zones">${z.map((name,i)=>`<div class="zone ${lost===name?"lost":""}" data-z="${name}"><b>zone ${name}</b> <span class="from">host ${"abc"[i]}</span>
+  <div class="copy">meta-${i+1}<i>${i===0?"leader":"follower"}</i></div><div class="copy">shard 7<i>${i===1?"leader":"follower"}</i></div><div class="copy">chunk group 12<i>${i===2?"parity":"data"}</i></div></div>`).join("")}</div>
+  <div class="verdict">${lost?`Without ${lost}: every unit keeps 2 of its 3 copies. A second loss would stop writes.`:"Click a zone to see what losing it would stop."}</div>`},
+ plan:()=>`<table><tr><th>Change</th><th>Cost</th><th>What happens</th></tr>
+  <tr><td>shards · max-moves 2 → 4</td><td><span class="cost live">live</span></td><td>takes effect at once</td></tr>
+  <tr><td>meta · log cache 256MiB → 1GiB</td><td><span class="cost restart">restart</span></td><td>one copy at a time, followers first</td></tr>
+  <tr><td>chunks · spread host → zone</td><td><span class="cost move">move</span></td><td>41 copies move; needs your approval</td></tr></table>
+  <p>Fault tolerance after: any one zone. Before: any one host.</p>
+  <label><input type="checkbox" id="ok"> Allow data to move</label> <button class="act" id="apply" disabled>Apply</button> <span id="done"></span>`
+};
+function draw(){
+ document.getElementById("view").innerHTML=views[view]();
+ const n=nodes[picked];
+ document.getElementById("detail").innerHTML=`<h3>${n.title}</h3><div class="from">${n.block}</div><dl>${n.set.map(([k,v,f])=>`<dt>${k}</dt><dd>${v} <span class="from">from ${f}</span></dd>`).join("")}</dl><div>${n.badges.map(b=>`<span class="badge">${b}</span>`).join("")}</div>`;
+}
+document.addEventListener("click",e=>{
+ const t=e.target.closest("[data-v]"),n=e.target.closest("[data-n]"),z=e.target.closest("[data-z]");
+ if(t){view=t.dataset.v;document.querySelectorAll("[data-v]").forEach(b=>b.setAttribute("aria-pressed",b===t))}
+ else if(n)picked=n.dataset.n;
+ else if(z)lost=lost===z.dataset.z?null:z.dataset.z;
+ else{if(e.target.id==="ok")document.getElementById("apply").disabled=!e.target.checked;
+      if(e.target.id==="apply")document.getElementById("done").textContent="Mock only: nothing was applied.";return}
+ draw();
+});
+draw();
+</script>
