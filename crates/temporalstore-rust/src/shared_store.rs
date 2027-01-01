@@ -406,7 +406,7 @@ pub enum SharedStoreStorageMode {
 
 impl Default for SharedStoreStorageMode {
     fn default() -> Self {
-        Self::Async
+        Self::Sync
     }
 }
 
