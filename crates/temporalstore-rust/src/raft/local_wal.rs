@@ -1962,7 +1962,10 @@ mod node_cursor_tests {
             let state = owner.lock().unwrap();
             let wal_ref = &wal;
             let worker = scope.spawn(move || {
-                entered_tx.send(()).unwrap();
+                // Signal after registry lookup so try_lock only tests the wait on the node.
+                BEFORE_RECOVERY_OWNER_LOCK.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || entered_tx.send(()).unwrap()));
+                });
                 done_tx.send(wal_ref.recover_node_segmented(404, 1)).unwrap();
             });
             entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
