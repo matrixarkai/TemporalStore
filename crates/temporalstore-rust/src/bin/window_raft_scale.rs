@@ -32,6 +32,7 @@ struct HarnessOptions {
     threads_per_shard: usize,
     ops_per_thread: usize,
     key_offset: u64,
+    retry_tokens: bool,
     target_qps: usize,
     base_port: u16,
     root: PathBuf,
@@ -45,6 +46,7 @@ impl Default for HarnessOptions {
             threads_per_shard: 4,
             ops_per_thread: 300,
             key_offset: 0,
+            retry_tokens: false,
             target_qps: 0,
             base_port: 31_000,
             root: PathBuf::from("window-raft"),
@@ -89,6 +91,7 @@ struct ReplicatedScaleSummary {
     total_threads: usize,
     ops_per_thread: usize,
     key_offset: u64,
+    retry_tokens: bool,
     write_phase: PhaseSummary,
     read_phase: PhaseSummary,
 }
@@ -116,6 +119,7 @@ impl Drop for ChildNode {
 fn main() {
     let mut options = parse_options();
     if let Some(file) = std::env::var_os("TS_AGG_ORACLE") {
+        assert!(!options.retry_tokens, "retry tokens require window writes");
         assert_eq!(options.ops_per_thread % 4, 0);
         let rows: Vec<[i64; 13]> = fs::read_to_string(file)
             .unwrap()
@@ -142,6 +146,7 @@ fn main() {
     fs::create_dir(&options.root).expect("failed to create harness root");
     let capture = std::env::var_os("TS_REPLAY_CAPTURE").map(PathBuf::from);
     if let Some(source) = &capture {
+        assert!(!options.retry_tokens, "capture replay does not issue window writes");
         assert!(options.oracle.is_none());
         // Always open a private copy. The capture must contain stopped nodes.
         for shard in 1..=options.shards {
@@ -264,6 +269,7 @@ fn main() {
         total_threads: options.threads_per_shard * groups.len(),
         ops_per_thread: options.ops_per_thread,
         key_offset: options.key_offset,
+        retry_tokens: options.retry_tokens,
         write_phase,
         read_phase,
     };
@@ -433,7 +439,7 @@ fn run_worker(
                         })
                         .collect(),
                     policy: FeatureWritePolicy::MergeReduce,
-                    retry_token: None,
+                    retry_token: options.retry_tokens.then_some(id),
                 },
                 Phase::Read => Command::WindowReduceRank {
                     key,
@@ -484,6 +490,7 @@ fn run_worker(
                                 samples_written: 3,
                                 cells_created: 3,
                                 cells_merged: 0,
+                                replayed: false,
                                 ..
                             }
                         ),
@@ -809,6 +816,7 @@ fn parse_options() -> HarnessOptions {
             "--threads-per-shard" => options.threads_per_shard = parse(&value, &key),
             "--ops-per-thread" => options.ops_per_thread = parse(&value, &key),
             "--key-offset" => options.key_offset = parse(&value, &key),
+            "--retry-tokens" => options.retry_tokens = parse(&value, &key),
             "--target-qps" => options.target_qps = parse(&value, &key),
             "--base-port" => options.base_port = parse(&value, &key),
             _ => usage_and_exit(),
@@ -830,6 +838,7 @@ fn usage_and_exit() -> ! {
     eprintln!("  --threads-per-shard <n>  default 4");
     eprintln!("  --ops-per-thread <n>     default 300");
     eprintln!("  --key-offset <n>         first per-worker key, default 0");
+    eprintln!("  --retry-tokens <bool>    use the window key ID as the retry token, default false");
     eprintln!("  --target-qps <n>        default 0 (unpaced)");
     eprintln!("  --base-port <port>       default 31000");
     std::process::exit(2);

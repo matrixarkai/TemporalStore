@@ -43,7 +43,7 @@ def value(key, multiplier):
     return HEADER + field(2, b"\x10\x01" + field(1, cell))
 
 
-def verify(entries, shard, offset, workers, count):
+def verify(entries, shard, offset, workers, count, retry_tokens=False):
     progress = [0] * workers
     markers = 0
     for entry in entries:
@@ -54,6 +54,9 @@ def verify(entries, shard, offset, workers, count):
         cmd = Command.FromString(entry.command.sdk_command)
         req = cmd.feature_append_with_policy
         key = int(req.key.split("\x1f")[2][1:], 16)
+        assert req.HasField("retry_token") == retry_tokens
+        if retry_tokens:
+            assert req.retry_token == key
         worker = (key >> 32) & 65535
         assert key >> 48 == shard and worker < workers
         assert key & 0xffffffff == offset + progress[worker]
@@ -86,7 +89,9 @@ def audit(root, segment):
             entries, n = read_log(path, shard, None)
             frames += n
             if canonical is None:
-                markers += verify(entries, shard, offset, workers, count)
+                markers += verify(
+                    entries, shard, offset, workers, count, config.get("retry_tokens", False)
+                )
                 canonical = entries
             else:
                 assert canonical == entries, path

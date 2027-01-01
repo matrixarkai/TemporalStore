@@ -19,6 +19,18 @@ class RankAudit(unittest.TestCase):
         result.command.sdk_command = self.cmd.SerializeToString()
         return result
 
+    def test_retry_token_matches_identity_and_mode(self):
+        req = self.cmd.feature_append_with_policy
+        with self.assertRaises(AssertionError):
+            verify([self.entry()], 1, 0, 1, 1, True)
+        req.retry_token = 1 << 48
+        self.assertEqual(verify([self.entry()], 1, 0, 1, 1, True), 0)
+        with self.assertRaises(AssertionError):
+            verify([self.entry()], 1, 0, 1, 1)
+        req.retry_token += 1
+        with self.assertRaises(AssertionError):
+            verify([self.entry()], 1, 0, 1, 1, True)
+
     def test_membership_and_sequence(self):
         entry = self.entry()
         marker = WalLogEntry()
