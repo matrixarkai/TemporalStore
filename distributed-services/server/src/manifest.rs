@@ -14,10 +14,11 @@ static CATALOG: OnceLock<Vec<Value>> = OnceLock::new();
 const FIELDS: &[&str] = &["block", "title", "kind", "provides", "requires", "accepts", "runnable", "note",
     "license", "binary", "image", "port", "container_port", "health", "metrics", "env", "gives",
     "min_members", "max_instances", "protocol", "routes", "events", "tenancy", "guarantees",
-    "schema", "settings", "version", "labels", "args", "binds", "quorum", "holds"];
-/// Filled in when the launch script is written. {member} and {peers} only make sense in `gives`.
+    "schema", "settings", "version", "labels", "args", "binds", "quorum", "holds", "for_users"];
+/// Filled in when the launch script is written. {member}, {peers} and {endpoints} only make sense in
+/// `gives` and `for_users`.
 pub const PLACEHOLDERS: &[&str] = &["{port}", "{grpc_port}", "{index}", "{member}", "{peers}", "{dir}", "{secret}",
-    "{host}"];
+    "{host}", "{endpoints}"];
 
 /// The port lists are always lists in the catalog, so readers need not check which form was written.
 fn complete(mut manifest: Value) -> Value {
@@ -111,7 +112,10 @@ pub fn check(manifest: &Value) -> Result<(), String> {
         });
         require(ok, key)?;
     }
-    for key in ["env", "gives"] {
+    if fields.contains_key("for_users") && text("kind") != "option" {
+        return Err("invalid for_users".into());
+    }
+    for key in ["env", "gives", "for_users"] {
         let Some(vars) = fields.get(key) else { continue };
         let vars = vars.as_object().ok_or(format!("{key} is an object"))?;
         for (name, value) in vars {

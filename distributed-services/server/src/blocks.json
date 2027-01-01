@@ -4,6 +4,7 @@
  "title": "Metaserver",
  "kind": "service",
  "provides": ["metadata"],
+ "accepts": ["meta-replication"],
  "gives": {"TS_META_ADDR": "{host}:{port}", "TS_META_GRPC_TARGET": "{host}:{grpc_port}"},
  "license": "Apache-2.0",
  "note": "Namespaces, tables and shard placement.",
@@ -12,7 +13,7 @@
    "auto-rebalance": {"env": "TS_META_AUTO_REBALANCE", "type": "boolean", "default": true, "about": "Move shards between data nodes on its own."}},
  "run": {
    "binary": "matrixark_rust_metaserver",
-   "port": 17001,
+   "port": 17010,
    "protocol": "http",
    "health": "/health",
    "metrics": "/metrics",
@@ -201,5 +202,18 @@
    "protocol": "kafka",
    "health": "tcp"},
  "limits": {"max_instances": 1},
- "traits": {"tenancy": "none", "guarantees": {"durability": "none", "ordering": "per-partition"}}}
+ "traits": {"tenancy": "none", "guarantees": {"durability": "none", "ordering": "per-partition"}}},
+{"schema": 3,
+ "block": "meta-raft",
+ "title": "Metaserver Raft",
+ "kind": "module",
+ "provides": ["meta-replication"],
+ "gives": {"TS_META_RAFT": "true", "TS_META_RAFT_NODE_ID": "{member}", "TS_META_RAFT_NODES": "{peers}", "TS_META_RAFT_STORE_DIR": "{dir}/meta-raft", "TS_META_RAFT_PEER_TOKEN": "{secret}"},
+ "for_users": {"TS_META_ADDR": "{host}:{port}", "TS_META_HTTP_ENDPOINTS": "{endpoints}"},
+ "license": "Apache-2.0",
+ "note": "Replicates the metaserver. Wire it to three or five copies.",
+ "settings": {
+   "heartbeat-ms": {"env": "TS_META_RAFT_HEARTBEAT_INTERVAL_MS", "type": "duration", "default": 100, "min": 10, "max": 10000, "about": "Time between leader heartbeats."},
+   "election-tick-ms": {"env": "TS_META_RAFT_ELECTION_TICK_MS", "type": "duration", "default": 50, "min": 10, "max": 10000, "about": "Step of the election timer."}},
+ "limits": {"min_members": 3, "quorum": true}}
 ]

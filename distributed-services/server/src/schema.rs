@@ -8,7 +8,7 @@ use std::fmt;
 
 /// Lines of a version 3 manifest that mean the same in the internal form.
 const SAME: &[&str] = &["block", "title", "provides", "requires", "accepts", "holds", "gives", "binds",
-    "version", "license", "note"];
+    "version", "license", "note", "for_users"];
 /// Lines of version 3 that are translated.
 const TRANSLATED: &[&str] = &["schema", "kind", "planned", "settings"];
 /// Groups of version 3 and what each may hold. The internal form has these at the top level, so a
@@ -56,7 +56,7 @@ fn translate(found: Value, order: &[String]) -> Result<Value, String> {
 
 /// Versions 1 and 2 are flat, which is the internal form. Lines added later are not theirs.
 fn from_flat(found: Value) -> Result<Value, String> {
-    match ["holds", "planned"].into_iter().find(|line| !found[*line].is_null()) {
+    match ["holds", "planned", "for_users"].into_iter().find(|line| !found[*line].is_null()) {
         Some(line) => Err(format!("unknown field {line}: it needs \"schema\": 3")),
         None => Ok(found),
     }
@@ -198,12 +198,13 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// The built-in blocks as they were written in the flat format.
+    /// The same sixteen blocks written in both formats.
     const FLAT: &str = include_str!("testdata/blocks-v2.json");
+    const GROUPED: &str = include_str!("testdata/blocks-v3.json");
 
     #[test]
-    fn the_built_in_blocks_say_the_same_as_they_did_in_the_flat_format() {
-        let now = read_all(include_str!("blocks.json")).unwrap();
+    fn both_formats_translate_to_the_same_blocks() {
+        let now = read_all(GROUPED).unwrap();
         let before = read_all(FLAT).unwrap();
         assert_eq!(now.len(), before.len());
         for (mut now, mut before) in now.into_iter().zip(before) {

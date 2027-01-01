@@ -129,6 +129,14 @@ RAFT_TOKEN=... TS_BIN=target/debug bash launch-a.sh
 
 **Three zones on this machine** fills in loopback addresses to try it on one Linux machine. See [the design](docs/config-design.md#topology).
 
+### The metaserver, in three copies
+
+The **Metaserver** use case puts three copies of the metaserver on the canvas, replicated by the
+`meta-raft` module. Its launch file starts them, and a data node is given every copy's address so it
+can follow the leader. `test_metaserver_product.py` runs that file against real binaries, kills the
+leader and writes again; the `Studio` workflow runs it. A proxy still holds one address, so it does
+not follow a leader yet.
+
 ### Add a block
 
 Every block is a manifest: the built-in ones are in `server/src/blocks.json`. To add one, put a `.json` file in a directory and start the server with `TSSTUDIO_BLOCKS` set to it.
