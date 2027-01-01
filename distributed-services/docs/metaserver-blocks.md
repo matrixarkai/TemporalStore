@@ -2,8 +2,8 @@
 
 The 16 blocks Studio has today, written in the shape proposed in
 [metaserver-design.md](metaserver-design.md). A script produced them from
-`server/src/blocks.json` and checked that every value is still there. Studio does not read this
-format yet, so none of them has been loaded.
+`server/src/blocks.json` and checked that every value is still there. [#5106](https://github.com/matrixarkai/TemporalStore/pull/5106)
+makes Studio read this format. The data blocks and the larger sketches below are not loaded by it.
 
 `option` blocks became `module`; `process` and `external` blocks became `service`. A service
 without a `run` group, or a module that gives nothing, cannot be started by Studio yet. `holds`
