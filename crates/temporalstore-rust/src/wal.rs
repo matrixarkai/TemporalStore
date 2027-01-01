@@ -1846,6 +1846,7 @@ impl ShardWriter {
                 point_readers: point_readers::Cache::with_budget(reader_budget),
                 scratch,
                 stats: WriteAheadLogStats::default(),
+                large_async_batch: None,
                 last_sequence_by_shard: HashMap::new(),
                 undumped_bytes_by_shard: HashMap::new(),
                 floor: {
@@ -2027,6 +2028,7 @@ struct WriteAheadLogInner {
     // clone's drop removes it. Never set for a caller-supplied root.
     scratch: Option<std::sync::Arc<crate::scratch::ScratchDirGuard>>,
     stats: WriteAheadLogStats,
+    large_async_batch: Option<(ShardId, u64)>,
     last_sequence_by_shard: HashMap<ShardId, u64>,
     /// Bytes appended for each shard since its last durable dump.
     ///
@@ -2977,6 +2979,17 @@ impl LocalWriteAheadLogStore {
         staged_blocks: Vec<StagedBlock>,
         sync: bool,
     ) -> Result<(WriteAheadLogRecord, u64), WriteAheadLogError> {
+        self.append_outcome_batch_at(shard_id, outcomes, staged_blocks, sync, false)
+    }
+
+    pub(crate) fn append_outcome_batch_at(
+        &self,
+        shard_id: ShardId,
+        outcomes: Vec<WalOutcomeItem>,
+        staged_blocks: Vec<StagedBlock>,
+        sync: bool,
+        async_storage: bool,
+    ) -> Result<(WriteAheadLogRecord, u64), WriteAheadLogError> {
         let writer = self.shard_writer(shard_id);
         let mut inner = writer.lock_append_inner();
         let _append_lock = WalAppendLock::acquire(&mut inner, shard_id)?;
@@ -2994,15 +3007,21 @@ impl LocalWriteAheadLogStore {
         let (last_sequence, _on_disk_len) = resolve_last_sequence_for_append(&mut inner, shard_id, self.flat_append())?;
         // Roll BEFORE the batch's record if the records already written have filled the piece.
         // The batch is one record, so it is never split either way.
-        roll_before_append(&mut inner, shard_id)?;
+        // The encoder runs inside append_record_locked. Use the previous contiguous
+        // frame's actual size so compressed batches retain ordinary reclaim cadence.
+        // A cold writer or a change of shard or sequence starts conservatively.
+        let buffered = async_storage && !sync;
+        let large_async = buffered && inner.large_async_batch == Some((shard_id, last_sequence));
+        roll_before_command(&mut inner, shard_id, large_async)?;
         let seq = last_sequence.saturating_add(1);
         let record = outcome_batch_record(shard_id, seq, outcomes, staged_blocks);
         let report = append_record_locked(&mut inner, &record, sync, None)?;
+        inner.large_async_batch = (buffered && report.size >= 1024).then_some((shard_id, seq));
         inner.stats.last_sequence = report.current_sequence;
         inner.last_sequence_by_shard.insert(shard_id, seq);
         let (base, header_len) = cached_wal_base(&mut inner, shard_id)?;
         let log_id = base.saturating_add(report.offset.saturating_sub(header_len));
-        // The roll for this path is taken before the NEXT append, by `roll_before_append` above:
+        // The roll for this path is taken before the NEXT append, by `roll_before_command` above:
         // that check measures what is already written, so it asks the same question a roll
         // after this record would have asked, without putting the roll on this writer's path.
         // This path is the one the engine takes for every batch that produced outcomes
@@ -18133,6 +18152,36 @@ mod tests {
             "sealing took no barrier, so the records in the sealed piece have none"
         );
         set_wal_segment_bytes_for_test(None);
+    }
+
+    #[test]
+    fn async_outcome_batches_roll_by_encoded_size_and_reopen() {
+        for (size, count, expected_segments) in [(32768, 264, 2), (512, 640, 2)] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = LocalWriteAheadLogStore::new(dir.path());
+            let mut locations = Vec::new();
+            for seed in 0..count {
+                let block = StagedBlock {
+                    object_id: seed + 1,
+                    element_name: None,
+                    bytes: incompressible_seeded(size, seed),
+                };
+                let (_, location) = store.append_outcome_batch_at(
+                    1, Vec::new(), vec![block], false, true,
+                ).unwrap();
+                locations.push(location);
+            }
+            assert_eq!(wal_segment_paths(dir.path(), 1).len(), expected_segments);
+            drop(store);
+            let reopened = LocalWriteAheadLogStore::new(dir.path());
+            let records = reopened.scan(1, 0, u64::MAX, u64::MAX).unwrap();
+            assert_eq!(records.len(), locations.len());
+            for ((location, frame), expected) in records.iter().zip(locations) {
+                assert_eq!(*location, expected);
+                let record = decode_wal_line(frame).unwrap();
+                assert_eq!(record.staged_blocks[0].bytes, incompressible_seeded(size, record.sequence - 1));
+            }
+        }
     }
 
     /// The group-commit reserve path rolls, and its records survive the roll.
