@@ -270,6 +270,38 @@ impl RaftCluster {
             inflight_bytes = inflight_bytes.saturating_add(entry_bytes);
             entries.push(entry.clone());
         }
+        // A deployed leader persists only its own log. Finish that barrier
+        // before charging the peer for a request that may never be sent.
+        let outbound = inner.local_node_id == Some(leader_id) && target_id != leader_id;
+        if outbound {
+            let staged = inner.stage_configured_wal()?;
+            if !staged.is_empty() {
+                let accepted = inner.nodes[&target_id].pipeline_state.append_accepted;
+                drop(inner);
+                self.finish_staged_unlocked(staged)?;
+                inner = self.inner.write().expect("raft cluster lock poisoned");
+                if inner.leader_id != leader_id
+                    || inner.local_node_id != Some(leader_id)
+                    || !inner.nodes.get(&leader_id).is_some_and(|node| {
+                        node.alive && node.role == RaftRole::Leader && node.current_term == leader_term
+                    })
+                {
+                    return Err(RaftError::LeaderUnavailable);
+                }
+                let peer = inner.nodes.get(&target_id).ok_or(RaftError::NodeNotFound(target_id))?;
+                let state = &peer.pipeline_state;
+                if state.next_index != target_next_index
+                    || state.inflight_entries != current_inflight_entries
+                    || state.append_accepted != accepted
+                {
+                    // A competing send can replace a reservation with the same
+                    // entry count but a different size. Retry with a fresh window.
+                    return Err(RaftError::Transport(format!(
+                        "outbound window changed for peer {target_id} during flush"
+                    )));
+                }
+            }
+        }
         if let Some(target) = inner.nodes.get_mut(&target_id) {
             target.pipeline_state.append_accepted =
                 target.pipeline_state.append_accepted.saturating_add(1);
@@ -289,7 +321,9 @@ impl RaftCluster {
                     target.commit_index.saturating_sub(target.applied_index);
             }
         }
-        inner.persist_configured_wal()?;
+        if !outbound {
+            inner.persist_configured_wal()?;
+        }
         Ok(AppendEntriesRequest {
             rpc: None,
             shard_id,
