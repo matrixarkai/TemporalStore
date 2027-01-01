@@ -45,6 +45,7 @@ mod membership;
 mod readiness;
 mod cluster_snapshot;
 mod production_runtime;
+mod reducer_group;
 mod vote_round;
 mod leadership_wake;
 pub use leadership_wake::{local_election_generation, wait_for_local_election};
@@ -3947,7 +3948,7 @@ struct PendingSnapshotChunks {
     state_image: Option<RaftSnapshotStateImage>,
 }
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum RaftError {
     #[error("invalid raft config: {0}")]
     InvalidConfig(String),
@@ -4423,6 +4424,7 @@ pub struct RaftCluster {
     /// acknowledgements themselves.
     commit_signal: Arc<(Mutex<u64>, Condvar)>,
     commit_timers: Arc<AtomicUsize>,
+    reducer_group: Arc<reducer_group::Group>,
 }
 
 struct DataCommitTimer(Arc<AtomicUsize>);
@@ -4583,6 +4585,7 @@ impl RaftCluster {
         let leader_lease_deadline_ms = initial_leader_lease_deadline_ms(&config);
         Ok(Self {
             follower_pipeline: Arc::new(Mutex::new(None)),
+            reducer_group: Arc::default(),
             commit_signal: Arc::new((Mutex::new(0), Condvar::new())),
             commit_timers: Arc::new(AtomicUsize::new(0)),
             inner: Arc::new(RwLock::new(RaftClusterInner {
@@ -4845,6 +4848,7 @@ impl RaftCluster {
         let leader_lease_deadline_ms = initial_leader_lease_deadline_ms(&config);
         Ok(Self {
             follower_pipeline: Arc::new(Mutex::new(None)),
+            reducer_group: Arc::default(),
             commit_signal: Arc::new((Mutex::new(0), Condvar::new())),
             commit_timers: Arc::new(AtomicUsize::new(0)),
             inner: Arc::new(RwLock::new(RaftClusterInner {
@@ -5292,54 +5296,86 @@ impl RaftCluster {
     where
         T: RaftTransport + Clone + Send + 'static,
     {
+        if self.reducer_group.enabled && reclaim_fence.is_none() && expected_term.is_none()
+            && matches!(&command, Command::TemporalAggregateIncr { .. })
+        {
+            match self.group_reducer(command, transport) {
+                Ok(result) => return result,
+                Err(overflow) => return self.propose_individual(overflow, transport, None, None),
+            }
+        }
+        self.propose_individual(command, transport, reclaim_fence, expected_term)
+    }
+
+    fn append_pipeline_command(
+        inner: &mut RaftClusterInner,
+        command: Command,
+        reclaim_fence: Option<CacheReclaimFence<'_>>,
+        expected_term: Option<u64>,
+    ) -> Result<Option<(u64, u64)>, RaftError> {
+        inner.ensure_proposal_leader()?;
+        inner.validate_voter_change_proposal(&command, expected_term)?;
+        if reclaim_fence.is_some_and(|fence| !inner.cache_reclaim_fence_is_current(fence)) {
+            return Ok(None);
+        }
+        let entry_bytes = command_size_bytes(&command);
+        if entry_bytes > inner.config.max_memory_replicate_log_bytes {
+            let leader_id = inner.leader_id;
+            if let Some(leader) = inner.nodes.get_mut(&leader_id) {
+                leader.pipeline_state.oversized_log_rejections = leader
+                    .pipeline_state
+                    .oversized_log_rejections
+                    .saturating_add(1);
+                leader.pipeline_state.memory_backpressure_rejections = leader
+                    .pipeline_state
+                    .memory_backpressure_rejections
+                    .saturating_add(1);
+            }
+            inner.persist_configured_wal()?;
+            return Err(RaftError::LogEntryTooLarge {
+                bytes: entry_bytes,
+                limit: inner.config.max_memory_replicate_log_bytes,
+            });
+        }
+        inner.check_proposal_quorum()?;
+        let leader_id = inner.leader_id;
+        let shard_id = inner.shard_id;
+        let leader = inner
+            .nodes
+            .get(&leader_id)
+            .filter(|node| node.alive && node.role == RaftRole::Leader)
+            .ok_or(RaftError::LeaderUnavailable)?;
+        let entry = RaftLogEntry {
+            leader_time_ms: current_time_ms(),
+            term: leader.current_term,
+            index: node_next_log_index(leader),
+            shard_id,
+            command,
+        };
+        let proposal = (entry.term, entry.index);
+        let leader = inner
+            .nodes
+            .get_mut(&leader_id)
+            .ok_or(RaftError::LeaderUnavailable)?;
+        append_entry(leader, entry);
+        Ok(Some(proposal))
+    }
+
+    fn propose_individual<T: RaftTransport + Clone + Send + 'static>(
+        &self,
+        command: Command,
+        transport: &T,
+        reclaim_fence: Option<CacheReclaimFence<'_>>,
+        expected_term: Option<u64>,
+    ) -> Result<CommandResponse, RaftError> {
         self.ensure_follower_pipeline(transport);
         let (proposal, staged) = {
             let mut inner = self.inner.write().expect("raft cluster lock poisoned");
-            inner.ensure_proposal_leader()?;
-            inner.validate_voter_change_proposal(&command, expected_term)?;
-            if reclaim_fence.is_some_and(|fence| !inner.cache_reclaim_fence_is_current(fence)) {
+            let Some(proposal) = Self::append_pipeline_command(
+                &mut inner, command, reclaim_fence, expected_term,
+            )? else {
                 return Ok(CommandResponse::Integer { value: 0 });
-            }
-            let entry_bytes = command_size_bytes(&command);
-            if entry_bytes > inner.config.max_memory_replicate_log_bytes {
-                let leader_id = inner.leader_id;
-                if let Some(leader) = inner.nodes.get_mut(&leader_id) {
-                    leader.pipeline_state.oversized_log_rejections = leader
-                        .pipeline_state
-                        .oversized_log_rejections
-                        .saturating_add(1);
-                    leader.pipeline_state.memory_backpressure_rejections = leader
-                        .pipeline_state
-                        .memory_backpressure_rejections
-                        .saturating_add(1);
-                }
-                inner.persist_configured_wal()?;
-                return Err(RaftError::LogEntryTooLarge {
-                    bytes: entry_bytes,
-                    limit: inner.config.max_memory_replicate_log_bytes,
-                });
-            }
-            inner.check_proposal_quorum()?;
-            let leader_id = inner.leader_id;
-            let shard_id = inner.shard_id;
-            let leader = inner
-                .nodes
-                .get(&leader_id)
-                .filter(|node| node.alive && node.role == RaftRole::Leader)
-                .ok_or(RaftError::LeaderUnavailable)?;
-            let entry = RaftLogEntry {
-                leader_time_ms: current_time_ms(),
-                term: leader.current_term,
-                index: node_next_log_index(leader),
-                shard_id,
-                command,
             };
-            let proposal = (entry.term, entry.index);
-            let leader = inner
-                .nodes
-                .get_mut(&leader_id)
-                .ok_or(RaftError::LeaderUnavailable)?;
-            append_entry(leader, entry);
             // Write the record's bytes while the lock orders them; the barrier happens below,
             // off the lock, shared with every concurrent proposer through the flush gate.
             let staged = inner.stage_configured_wal()?;
@@ -5354,6 +5390,15 @@ impl RaftCluster {
         let started = std::time::Instant::now();
         let flushed = self.finish_staged_unlocked(staged);
 
+        self.wait_pipeline_result(proposal, started, flushed)
+    }
+
+    fn wait_pipeline_result(
+        &self,
+        proposal: (u64, u64),
+        started: Instant,
+        flushed: Result<(), RaftError>,
+    ) -> Result<CommandResponse, RaftError> {
         let deadline_ms = {
             let inner = self.inner.read().expect("raft cluster lock poisoned");
             let configured = inner.config.replication_deadline_ms;
