@@ -217,6 +217,10 @@ impl RaftCluster {
         // converge. Falling back to the local shadow of the peer is only for a peer that has not
         // answered yet, because the shadow does not move when a peer rejects, and asking about the
         // same index forever is exactly how a diverged follower stays stuck.
+        let available_entries = match target.peer_append_limit {
+            Some((term, cap)) if term == leader_term => available_entries.min(cap),
+            _ => available_entries,
+        };
         let target_next_index = target.pipeline_state.next_index;
         let prev_log_index = if target_next_index > 0 {
             target_next_index.saturating_sub(1).min(leader_last_index)
@@ -367,6 +371,7 @@ impl RaftCluster {
             .nodes
             .get_mut(&target_id)
             .ok_or(RaftError::NodeNotFound(target_id))?;
+        let reserved = target.pipeline_state.inflight_entries;
         target.pipeline_state.inflight_entries = 0;
         target.pipeline_state.inflight_bytes = 0;
         target.pipeline_state.append_queue_depth = 0;
@@ -388,7 +393,21 @@ impl RaftCluster {
             // Retreat only when the peer is telling us the logs disagree. A peer that refused
             // because the request was too big to apply at once has the prefix we sent; going
             // further back would only make the next request bigger and refused again.
-            if response.reject_reason.as_deref() == Some("prefix_compacted") {
+            if matches!(
+                response.reject_reason.as_deref(),
+                Some("apply_inflight_backpressure" | "apply_batch_backpressure" | "reorder_window_exceeded")
+            ) {
+                // During a rolling change the receiver may have a smaller window.
+                // Reservations can include overlapping sends, so the count is only
+                // a sizing hint. Never use it to infer a match or change the prefix.
+                if reserved > 1 {
+                    let current = match target.peer_append_limit {
+                        Some((term, cap)) if term == response.term => reserved.min(cap),
+                        _ => reserved,
+                    };
+                    target.peer_append_limit = Some((response.term, (current / 2).max(1)));
+                }
+            } else if response.reject_reason.as_deref() == Some("prefix_compacted") {
                 // A hint changes only the next probe. Never count it as an
                 // acknowledgement or advance quorum progress on rejection.
                 target.pipeline_state.next_index = response.match_index.saturating_add(1);
