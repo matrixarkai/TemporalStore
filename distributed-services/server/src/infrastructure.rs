@@ -78,7 +78,11 @@ fn clean_node(node: &Value, own: &Value, mut uses: Vec<&str>) -> Result<Value, F
             .and_then(|all| all.iter().map(Value::as_str).collect())
             .ok_or_else(|| fail("hosts is a list of host names".into()))?;
         if (own["kind"] == "option" || own["kind"] == "data") && !named.is_empty() {
-            return Err(fail("only a service is put on a host".into()));
+            return Err(fail(if own["kind"] == "data" {
+                "data is placed by what holds it".into()
+            } else {
+                "an option runs where the blocks using it run".into()
+            }));
         }
         named.sort_unstable();
         named.dedup();
