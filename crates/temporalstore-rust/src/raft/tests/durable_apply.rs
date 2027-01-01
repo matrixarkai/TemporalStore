@@ -570,6 +570,73 @@ fn new_leader_cannot_read_before_resolving_inherited_suffix() {
 }
 
 #[test]
+fn handoff_wait_tracks_local_commit_instead_of_successor_progress() {
+    let cluster = RaftCluster::new_single_shard(SHARD, [1, 2, 3]);
+    cluster.set_local_node_id(1);
+    {
+        let mut inner = cluster.inner.write().unwrap();
+        inner.leader_id = 2;
+        inner.nodes.get_mut(&2).unwrap().commit_index = 1;
+    }
+    assert!(!cluster.wait_for_quorum_commit(1, std::time::Duration::ZERO));
+    {
+        let mut inner = cluster.inner.write().unwrap();
+        inner.nodes.get_mut(&1).unwrap().commit_index = 1;
+        inner.nodes.get_mut(&2).unwrap().commit_index = 0;
+    }
+    assert!(cluster.wait_for_quorum_commit(1, std::time::Duration::ZERO));
+}
+
+#[test]
+fn handoff_wakes_waiters_when_every_pending_slot_was_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let cluster = RaftCluster::new_single_shard(SHARD, [1, 2, 3]);
+    cluster.set_local_node_id(1);
+    let term = cluster.hard_state(1).unwrap().current_term;
+    let entry = |term| RaftLogEntry {
+        term,
+        index: 1,
+        shard_id: SHARD,
+        leader_time_ms: 1,
+        command: Command::StringSet {
+            key: "replaced".into(),
+            value: vec![term as u8],
+        },
+    };
+    {
+        let mut inner = cluster.inner.write().unwrap();
+        append_entry(inner.nodes.get_mut(&1).unwrap(), entry(term));
+        inner.response_waiters.insert((term, 1));
+        inner.wal = Some(LocalRaftWal::new(dir.path().join("wal")));
+    }
+    let epoch = || *cluster.commit_signal.0.lock().unwrap();
+    let before = epoch();
+    let mut append = AppendEntriesRequest {
+        rpc: None,
+        shard_id: SHARD,
+        target_id: 1,
+        leader_id: 2,
+        term: term + 1,
+        prev_log_index: 0,
+        prev_log_term: 0,
+        entries: vec![entry(term + 1)],
+        leader_commit: 0,
+    };
+    assert!(cluster.receive_append_entries(append.clone()).unwrap().success);
+    assert_eq!(epoch(), before);
+    append.leader_commit = 1;
+    assert!(cluster.receive_append_entries(append).unwrap().success);
+    assert_ne!(epoch(), before);
+    let mut inner = cluster.inner.write().unwrap();
+    assert!(inner.pending_responses.is_empty());
+    assert!(matches!(
+        inner.finish_pipeline_proposal((term, 1), true),
+        Err(RaftError::ProposalSuperseded { index: 1, .. })
+    ));
+    assert!(inner.response_waiters.is_empty());
+}
+
+#[test]
 fn former_leader_only_answers_matching_waiters_after_local_commit_persistence() {
     for fail in [false, true] {
         let dir = tempfile::tempdir().unwrap();
@@ -619,7 +686,14 @@ fn former_leader_only_answers_matching_waiters_after_local_commit_persistence() 
             assert!(result.unwrap().success);
             assert!(inner.finish_pipeline_proposal((term, 1), true).is_ok());
         }
-        assert!(inner.finish_pipeline_proposal((term, 2), true).is_err());
+        assert!(matches!(
+            inner.finish_pipeline_proposal((term, 2), true),
+            Err(RaftError::ProposalSuperseded {
+                index: 2,
+                proposal_term,
+                committed_term,
+            }) if proposal_term == term && committed_term == term + 1
+        ));
         assert!(inner.pending_responses.is_empty());
     }
 }

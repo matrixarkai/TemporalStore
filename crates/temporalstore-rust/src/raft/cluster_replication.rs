@@ -851,6 +851,15 @@ impl RaftCluster {
         }
         refresh_all_pipeline_states(&mut inner.nodes, leader_id, local_node_id_for_refresh, &config);
         inner.renew_leader_lease();
+        // A successor can replace every pending proposal. In that case
+        // there is no receipt to publish, but the waiters can now resolve
+        // their slots instead of sleeping until the replication deadline.
+        let wake_waiters = !receipts.is_empty()
+            || (next_commit > previous_commit
+                && inner.local_node_id == Some(target_id)
+                && inner.response_waiters.iter().any(|&(_, index)| {
+                    previous_commit < index && index <= next_commit
+                }));
         if receipts.is_empty() {
             // Ordinary appends share the barrier outside the cluster lock.
             let staged = inner.stage_configured_wal()?;
@@ -867,6 +876,8 @@ impl RaftCluster {
             }
             inner.pending_responses.extend(receipts);
             drop(inner);
+        }
+        if wake_waiters {
             // Waiters check the cluster while holding this mutex.
             let (epoch_lock, condvar) = &*self.commit_signal;
             let mut epoch = epoch_lock.lock().expect("commit signal poisoned");

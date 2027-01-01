@@ -281,11 +281,13 @@ impl RaftCluster {
         loop {
             {
                 let inner = self.inner.read().expect("raft cluster lock poisoned");
-                let leader_id = inner.leader_id;
+                // After a handoff, the successor's progress does not
+                // establish that this voter has applied the proposal.
+                let local = inner.local_node_id.unwrap_or(inner.leader_id);
                 if inner
                     .nodes
-                    .get(&leader_id)
-                    .map(|leader| leader.commit_index >= index)
+                    .get(&local)
+                    .map(|node| node.commit_index >= index)
                     .unwrap_or(false)
                 {
                     return true;
