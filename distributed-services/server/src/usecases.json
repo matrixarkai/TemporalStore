@@ -5,6 +5,14 @@
      {"name": "meta", "block": "metaserver", "count": 3, "uses": ["raft", "balance"]},
      {"name": "balance", "block": "rebalance-even"},
      {"name": "records", "block": "metadata-partition", "uses": ["meta", "raft"]}]},
+  {"name": "placed-tables", "title": "Placed tables", "about": "A three-copy metaserver that places each new table's shards on three data nodes.",
+   "nodes": [
+     {"name": "raft", "block": "meta-raft"},
+     {"name": "placement", "block": "shard-placement"},
+     {"name": "meta", "block": "metaserver", "count": 3, "uses": ["raft", "placement"]},
+     {"name": "shard-raft", "block": "matrixraft-placed"},
+     {"name": "data", "block": "datanode", "count": 3, "uses": ["meta", "shard-raft"]},
+     {"name": "shards", "block": "temporalstore-shard", "uses": ["meta", "shard-raft"]}]},
   {"name": "kv-cache", "title": "KV cache for Redis clients", "about": "SET and GET from a Redis client, with a memory cache.",
    "nodes": [
      {"name": "meta", "block": "metaserver"},
