@@ -2,7 +2,9 @@
   {"name": "metaserver", "title": "Metaserver", "about": "A metaserver in three copies that stays writable when one is lost.",
    "nodes": [
      {"name": "raft", "block": "meta-raft"},
-     {"name": "meta", "block": "metaserver", "count": 3, "uses": ["raft"]}]},
+     {"name": "meta", "block": "metaserver", "count": 3, "uses": ["raft", "balance"]},
+     {"name": "balance", "block": "rebalance-even"},
+     {"name": "records", "block": "metadata-partition", "uses": ["meta", "raft"]}]},
   {"name": "kv-cache", "title": "KV cache for Redis clients", "about": "SET and GET from a Redis client, with a memory cache.",
    "nodes": [
      {"name": "meta", "block": "metaserver"},

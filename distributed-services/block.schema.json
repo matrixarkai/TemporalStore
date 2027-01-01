@@ -7,13 +7,13 @@
   "patternProperties": {
     "^x-[a-z][a-z0-9-]{0,31}$": {"description": "The author's own. Studio keeps it and never acts on it."}
   },
-  "required": ["schema", "block", "title", "kind", "provides"],
+  "required": ["schema", "block", "title", "kind"],
   "properties": {
     "schema": {"const": 3, "description": "Version of this format. Files in versions 1 and 2 still load."},
     "block": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
     "title": {"type": "string", "pattern": "^[A-Za-z0-9 ._-]{1,40}$"},
     "kind": {
-      "enum": ["service", "module"],
+      "enum": ["service", "module", "data"],
       "description": "A service runs on its own; a module is part of the process that uses it."
     },
     "provides": {
@@ -36,8 +36,11 @@
     "holds": {
       "type": "array",
       "items": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
-      "description": "Kinds of data it stores. Studio keeps this and does not yet act on it."
+      "description": "Kinds of data it stores. A data block on the graph must be held by some block on it."
     },
+    "keys": {"enum": ["hash-range", "hash-slot", "listed"], "description": "For data: how a key finds its unit."},
+    "fields": {"type": "object", "additionalProperties": {"enum": ["string", "integer", "boolean", "size", "duration"]}, "description": "For data: what is kept on each unit."},
+    "load": {"type": "object", "additionalProperties": {"enum": ["string", "integer", "boolean", "size", "duration"]}, "description": "For data: the numbers a node reports for each unit."},
     "for_users": {
       "type": "object",
       "propertyNames": {"pattern": "^[A-Z][A-Z0-9_]*$"},
@@ -72,7 +75,7 @@
       "maxProperties": 32,
       "propertyNames": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
       "description": "What a node on the graph may change, by name. Every one has a default.",
-      "additionalProperties": {
+      "additionalProperties": {"anyOf": [{"type": ["integer", "boolean", "string"], "description": "A data block's policy value."}, {
         "type": "object",
         "additionalProperties": false,
         "required": ["type"],
@@ -100,7 +103,7 @@
           "max": {"type": "integer", "minimum": 0},
           "about": {"type": "string", "maxLength": 120}
         }
-      }
+      }]}
     },
     "run": {
       "type": "object",

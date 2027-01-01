@@ -11,6 +11,8 @@ const SAME: &[&str] = &["block", "title", "provides", "requires", "accepts", "ho
     "version", "license", "note", "for_users"];
 /// Lines of version 3 that are translated.
 const TRANSLATED: &[&str] = &["schema", "kind", "planned", "settings"];
+/// Lines only a data block has.
+const DATA: &[&str] = &["keys", "fields", "load"];
 /// Groups of version 3 and what each may hold. The internal form has these at the top level, so a
 /// new line in a group is added here and nowhere else in this file.
 const GROUPS: &[(&str, &[&str])] = &[
@@ -23,7 +25,7 @@ const GROUPS: &[(&str, &[&str])] = &[
 /// Every line a version 3 manifest may have at the top.
 #[cfg(test)]
 pub fn top_lines() -> Vec<&'static str> {
-    SAME.iter().chain(TRANSLATED).copied().chain(GROUPS.iter().map(|(group, _)| *group)).collect()
+    SAME.iter().chain(TRANSLATED).chain(DATA).copied().chain(GROUPS.iter().map(|(group, _)| *group)).collect()
 }
 
 /// One manifest, from its text.
@@ -56,7 +58,7 @@ fn translate(found: Value, order: &[String]) -> Result<Value, String> {
 
 /// Versions 1 and 2 are flat, which is the internal form. Lines added later are not theirs.
 fn from_flat(found: Value) -> Result<Value, String> {
-    match ["holds", "planned", "for_users"].into_iter().find(|line| !found[*line].is_null()) {
+    match ["holds", "planned", "for_users", "keys", "fields", "load", "policy"].into_iter().find(|line| !found[*line].is_null()) {
         Some(line) => Err(format!("unknown field {line}: it needs \"schema\": 3")),
         None => Ok(found),
     }
@@ -76,6 +78,9 @@ fn from_grouped(found: Value, order: &[String]) -> Result<Value, String> {
             }
             flat.insert(line, value);
         }
+    }
+    if written.get("kind").is_some_and(|kind| kind == "data") {
+        return from_data(written, flat);
     }
     let settings = match written.remove("settings") {
         None => Vec::new(),
@@ -100,7 +105,6 @@ fn from_grouped(found: Value, order: &[String]) -> Result<Value, String> {
             }
             ("option", written.contains_key("gives") || !settings.is_empty())
         }
-        Some("data") => return Err("data blocks are not supported by Studio yet".into()),
         _ => return Err("invalid or missing kind".into()),
     };
     for (line, value) in written {
@@ -115,6 +119,27 @@ fn from_grouped(found: Value, order: &[String]) -> Result<Value, String> {
     if !settings.is_empty() {
         flat.insert("settings".into(), settings.into());
     }
+    Ok(Value::Object(flat))
+}
+
+/// A data block is placed, never started: its settings are policy values, not variables of a program.
+fn from_data(mut written: Map<String, Value>, mut flat: Map<String, Value>) -> Result<Value, String> {
+    if let Some(line) = flat.keys().next() {
+        return Err(format!("data is not started: {line} is not one of its lines"));
+    }
+    written.remove("kind");
+    let policy = written.remove("settings").unwrap_or_else(|| Value::Object(Map::new()));
+    for (line, value) in written {
+        let allowed = ["block", "title", "requires", "accepts", "version", "license", "note"].contains(&line.as_str());
+        if !allowed && !DATA.contains(&line.as_str()) && !line.starts_with("x-") {
+            return Err(format!("unknown field {line}"));
+        }
+        flat.insert(line, value);
+    }
+    flat.insert("kind".into(), "data".into());
+    flat.insert("provides".into(), Value::Array(Vec::new()));
+    flat.insert("runnable".into(), false.into());
+    flat.insert("policy".into(), policy);
     Ok(Value::Object(flat))
 }
 
@@ -222,6 +247,23 @@ mod tests {
                 }
             }
             assert_eq!(now, before, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_data_block_says_how_it_is_keyed_and_is_never_started() {
+        let good = json!({"schema": 3, "block": "d", "title": "D", "kind": "data", "keys": "hash-slot",
+                          "load": {"bytes": "size"}, "settings": {"max-down": 1}});
+        let found = read(&good.to_string()).unwrap();
+        assert_eq!((found["runnable"].as_bool(), found["policy"]["max-down"].as_u64()), (Some(false), Some(1)));
+        crate::manifest::check(&found).unwrap();
+        for (line, value) in [("keys", json!("round-robin")), ("keys", Value::Null), ("fields", json!({"a": "blob"})),
+                              ("settings", json!({"max-down": {"env": "A"}})), ("run", json!({"port": 2000})),
+                              ("provides", json!(["x"]))] {
+            let mut bad = good.clone();
+            bad[line] = value.clone();
+            let refused = read(&bad.to_string()).and_then(|found| crate::manifest::check(&found));
+            assert!(refused.is_err(), "{line} {value} was accepted");
         }
     }
 

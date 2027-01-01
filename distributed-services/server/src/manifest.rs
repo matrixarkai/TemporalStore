@@ -14,7 +14,8 @@ static CATALOG: OnceLock<Vec<Value>> = OnceLock::new();
 const FIELDS: &[&str] = &["block", "title", "kind", "provides", "requires", "accepts", "runnable", "note",
     "license", "binary", "image", "port", "container_port", "health", "metrics", "env", "gives",
     "min_members", "max_instances", "protocol", "routes", "events", "tenancy", "guarantees",
-    "schema", "settings", "version", "labels", "args", "binds", "quorum", "holds", "for_users"];
+    "schema", "settings", "version", "labels", "args", "binds", "quorum", "holds", "for_users",
+    "keys", "fields", "load", "policy"];
 /// Filled in when the launch script is written. {member}, {peers} and {endpoints} only make sense in
 /// `gives` and `for_users`.
 pub const PLACEHOLDERS: &[&str] = &["{port}", "{grpc_port}", "{index}", "{member}", "{peers}", "{dir}", "{secret}",
@@ -98,12 +99,14 @@ pub fn check(manifest: &Value) -> Result<(), String> {
     let require = |ok: bool, what: &str| if ok { Ok(()) } else { Err(format!("invalid or missing {what}")) };
     require(lower(text("block")), "block")?;
     require(only(text("title"), " ._-") && text("title").len() <= 40, "title")?;
-    require(["process", "option", "external"].contains(&text("kind")), "kind")?;
+    require(["process", "option", "external", "data"].contains(&text("kind")), "kind")?;
+    let data = text("kind") == "data";
     let provides = match &manifest["provides"] {
         Value::Array(list) => (1..=8).contains(&list.len()) && list.iter().all(|v| v.as_str().is_some_and(lower)),
         one => one.as_str().is_some_and(lower),
     };
-    require(provides, "provides")?;
+    require(provides || data, "provides")?;
+    check_data(fields, data)?;
     require(manifest["runnable"].is_boolean(), "runnable")?;
     require(text("note").len() <= 200, "note")?;
     for key in ["requires", "accepts", "holds"] {
@@ -147,6 +150,35 @@ pub fn check(manifest: &Value) -> Result<(), String> {
             require(image.starts_with(|c: char| c.is_ascii_alphanumeric()) && only(image, "./_:-"), "image")?;
             require(port("container_port", 65_535), "container_port")?;
         }
+    }
+    Ok(())
+}
+
+/// How a key finds its unit, what is kept on each unit, and the policy a graph may change.
+fn check_data(fields: &serde_json::Map<String, Value>, data: bool) -> Result<(), String> {
+    const LINES: [&str; 4] = ["keys", "fields", "load", "policy"];
+    if !data {
+        return match LINES.iter().find(|line| fields.contains_key(**line)) {
+            Some(line) => Err(format!("invalid {line}: only a data block has it")),
+            None => Ok(()),
+        };
+    }
+    let one_of = |value: &Value, allowed: &[&str]| value.as_str().is_some_and(|v| allowed.contains(&v));
+    if !fields.get("keys").is_some_and(|v| one_of(v, &["hash-range", "hash-slot", "listed"])) {
+        return Err("invalid or missing keys".into());
+    }
+    for line in ["fields", "load"] {
+        let ok = fields.get(line).is_none_or(|v| v.as_object().is_some_and(|v| v.len() <= 16 && v.iter()
+            .all(|(name, kind)| lower(name) && one_of(kind, &["string", "integer", "boolean", "size", "duration"]))));
+        if !ok {
+            return Err(format!("invalid {line}"));
+        }
+    }
+    let ok = fields.get("policy").is_none_or(|v| v.as_object().is_some_and(|v| v.len() <= 32 && v.iter()
+        .all(|(name, value)| lower(name) && (value.is_u64() || value.is_boolean()
+            || value.as_str().is_some_and(|v| v.len() <= 40 && only(v, "_.-"))))));
+    if !ok {
+        return Err("invalid settings".into());
     }
     Ok(())
 }

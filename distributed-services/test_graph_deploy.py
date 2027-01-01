@@ -117,6 +117,25 @@ class GraphDeployTests(Base):
         bare = [dict(node("meta", "metaserver"), count=3)]
         self.assertIn("at most 1", self.refused(self.plan_nodes, bare)[1])
 
+    def test_data_needs_its_modules_and_something_that_holds_it(self):
+        meta, raft = node("meta", "metaserver"), node("raft", "matrixraft")
+        data = [node(f"d{i}", "datanode", "meta", "raft") for i in (1, 2, 3)]
+        shard = node("orders", "temporalstore-shard", "meta", "raft")
+        self.assertIn("needs replication", self.refused(
+            self.plan_nodes, [meta, node("d", "datanode", "meta"), node("orders", "temporalstore-shard", "meta")])[1])
+        early = dict(shard, name="a-orders")  # checked before the raft group's size
+        self.assertIn("nothing in the graph holds", self.refused(self.plan_nodes, [meta, raft, early])[1])
+        # The data block is not one of the three copies the raft group needs.
+        self.assertIn("at least 3", self.refused(self.plan_nodes, [meta, raft, *data[:2], shard])[1])
+        for extra, words in [(dict(shard, count=2), "only a service"),
+                             (dict(shard, settings={"max-down": "two"}), "takes a value like"),
+                             (dict(shard, settings={"colour": 1}), "no setting")]:
+            self.assertIn(words, self.refused(self.plan_nodes, [meta, raft, *data, extra])[1])
+        self.apply(self.plan_nodes([meta, raft, *data, dict(shard, settings={"max-down": 2})]))
+        made = self.app.admin("graph-files")
+        self.assertEqual(made["skipped"], [])
+        self.assertNotIn("orders", made["files"]["launch.sh"])
+
     def test_wire_counts_are_exported_as_metrics(self):
         self.apply(self.plan([WIRE]))
         self.post("ledger/count", {"item": "a", "request_id": "1"})
