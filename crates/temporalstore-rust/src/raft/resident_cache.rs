@@ -169,6 +169,25 @@ impl ProductionRaftRuntime {
         policy: &TemporalEngine,
         commands: &mut Vec<Command>,
     ) -> Option<Vec<ExecuteResponse>> {
+        let mut blocked = None;
+        let result = self.admit_resident_batch(policy, commands, &mut blocked);
+        let Some(index) = blocked else {
+            return result;
+        };
+        // No command has been consumed. Wait only for earlier work, with both
+        // locks released, then recheck leadership, policy and key visibility.
+        self.cluster
+            .wait_for_applied_index(self.options.local_node_id, index, 25)
+            .ok()?;
+        self.admit_resident_batch(policy, commands, &mut None)
+    }
+
+    fn admit_resident_batch(
+        &self,
+        policy: &TemporalEngine,
+        commands: &mut Vec<Command>,
+        blocked: &mut Option<u64>,
+    ) -> Option<Vec<ExecuteResponse>> {
         if commands.len() < 2 || commands.len() > 64 {
             return None;
         }
@@ -192,7 +211,6 @@ impl ProductionRaftRuntime {
                 != node
                     .applied_index
                     .saturating_add(1 + view.pending.len() as u64)
-            || view.keys.len() + commands.len() > 4096
         {
             return None;
         }
@@ -224,6 +242,17 @@ impl ProductionRaftRuntime {
             {
                 return None;
             }
+        }
+        if view.keys.len() + commands.len() > 4096 {
+            let mut needed = view.keys.len() + commands.len() - 4096;
+            for (&index, (keys, _)) in &view.pending {
+                needed = needed.saturating_sub(keys.len());
+                if needed == 0 {
+                    *blocked = Some(index);
+                    break;
+                }
+            }
+            return None;
         }
         if !view.schedule(self) {
             return None;
@@ -574,6 +603,45 @@ mod tests {
         );
         rx.try_recv().unwrap();
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn full_overlay_preserves_batch_and_rejects_ineligible_waiters() {
+        for (width, entries, offset) in [(128, 4096, 63), (64, 64, 0)] {
+            let dir = tempfile::tempdir().unwrap();
+            let runtime = open(dir.path());
+            let policy = serving_policy();
+            let (tx, _rx) = mpsc::sync_channel(1);
+            runtime.resident.lock().unwrap().wake = Some(tx);
+            let make = |start: usize| {
+                (start..start + 64)
+                    .map(|i| {
+                        let mut cmd = insert();
+                        if let Command::StringSetConditional { key, value, .. } = &mut cmd {
+                            value.truncate(width);
+                            *key = format!("pending-{i}");
+                        }
+                        cmd
+                    })
+                    .collect::<Vec<_>>()
+            };
+            for start in (0..4096).step_by(64) {
+                assert_eq!(runtime.try_resident_batch(&policy, &mut make(start)).unwrap().len(), 64);
+            }
+            let mut blocked = None;
+            let mut batch = make(4096);
+            let first = *runtime.resident.lock().unwrap().pending.keys().next().unwrap();
+            assert_eq!(runtime.resident.lock().unwrap().pending.len(), entries);
+            assert!(runtime.admit_resident_batch(&policy, &mut batch, &mut blocked).is_none());
+            assert_eq!(blocked, Some(first + offset));
+            assert!(runtime.try_resident_batch(&policy, &mut batch).is_none());
+            assert_eq!(batch, make(4096));
+            let mut mixed = vec![len(), insert()];
+            let mut blocked = None;
+            assert!(runtime.admit_resident_batch(&policy, &mut mixed, &mut blocked).is_none());
+            assert_eq!(blocked, None);
+            assert_eq!(runtime.resident.lock().unwrap().keys.len(), 4096);
+        }
     }
 
     #[test]
