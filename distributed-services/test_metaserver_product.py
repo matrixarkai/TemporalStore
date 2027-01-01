@@ -95,9 +95,9 @@ class MetaserverProductTests(Base):
                                   env=dict(os.environ, RUN=str(self.run_path), TS_BIN=os.path.abspath(BIN)))
         self.assertEqual(done.returncode, 0, output.read_text() + self.logs())
 
-    def leader(self, addresses):
+    def leader(self, addresses, token=None):
         """The address every given metaserver agrees is the leader, once one of them is it."""
-        answers = [call(address, "/meta/raft/leader") for address in addresses]
+        answers = [call(address, "/meta/raft/leader", token=token) for address in addresses]
         if any(not answer or not answer["status"]["ok"] for answer in answers):
             return None
         named = {answer["addr"] for answer in answers}
@@ -148,7 +148,7 @@ class MetaserverProductTests(Base):
             "TS_META_ADMIN_TOKEN"]
 
         def change(path, body):
-            leader = self.leader(metas_alive)
+            leader = self.leader(metas_alive, token)
             answer = leader and call(leader, path, body, token)
             return bool(answer) and answer["status"]["ok"]
 
@@ -162,7 +162,7 @@ class MetaserverProductTests(Base):
             return answer["response"] if answer and answer["status"]["ok"] else None
 
         def routed_to(number):
-            leader = self.leader(metas_alive)
+            leader = self.leader(metas_alive, token)
             answer = leader and call(leader, "/tables/topology",
                                      {"namespace": "shop", "table_name": "orders"}, token)
             entry = next((row for row in (answer or {}).get("shards", []) if row["shard_id"] == 9), {})
@@ -171,9 +171,9 @@ class MetaserverProductTests(Base):
 
         metas_alive = metas
         try:
-            until("a metaserver leader", lambda: self.leader(metas))
+            until("a metaserver leader", lambda: self.leader(metas, token))
             until("three data nodes", lambda: len(
-                (call(self.leader(metas) or metas[0], "/servers") or {}).get("servers", [])) == 3)
+                (call(self.leader(metas, token) or metas[0], "/servers", token=token) or {}).get("servers", [])) == 3)
             until("a namespace", lambda: change("/namespaces", {"namespace": "shop"}))
             until("a table", lambda: change("/tables", {"namespace": "shop", "table_name": "orders",
                                                         "first_shard_id": 9, "shard_count": 1,
