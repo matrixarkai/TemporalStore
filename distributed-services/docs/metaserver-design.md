@@ -17,27 +17,31 @@ kind of block as everyone else's.
 
 ```mermaid
 flowchart LR
-  subgraph modules [modules]
-    raft[matrixraft<br/>replication]
-    even[rebalance-even<br/>rebalance]
-    ec[erasure<br/>replication]
-  end
-  meta[meta<br/>metaserver x3]
-  partitions[(metadata partitions)]
-  shards[(TemporalStore shards)]
-  chunks[(MatrixObject chunk groups)]
-  partitions --> meta
-  shards --> meta
-  chunks --> meta
-  partitions --> raft
-  partitions --> even
+  partitions[(metadata partitions)] --> meta[meta<br/>metaserver x3]
+  shards[(TemporalStore shards)] --> meta
+  chunks[(MatrixObject chunk groups)] --> meta
+  partitions --> raft[matrixraft]
   shards --> raft
-  shards --> even
-  chunks --> ec
-  chunks --> even
+  chunks --> ec[erasure]
+  meta --> even[rebalance-even]
 ```
 
 An arrow means "uses". Round boxes are data; square boxes are programs and modules.
+
+## The graph view
+
+[metaserver-ui-mock.html](metaserver-ui-mock.html) is a clickable mock of one screen with three
+views of the same graph.
+
+| View | Answers |
+|---|---|
+| Wiring | what uses what |
+| Zones | where each copy is, and what losing a zone would stop |
+| Plan | what would change, and what each change costs, before applying |
+
+Clicking a box shows its block and the settings that differ from the defaults, with where each value
+came from. Modules are drawn as badges on the data that uses them, not as extra boxes and wires, so
+the picture stays readable as a graph grows.
 
 ## The metaserver as a graph
 
@@ -75,74 +79,79 @@ flowchart TB
 Losing any one zone leaves two of three, so the metaserver keeps accepting changes. Studio draws
 both pictures from the graph; the second shows which zone or host cannot be lost.
 
-## Describing data: one block, four parts
+## One block for data and policy
 
-Every kind of data is a block with `"kind": "data"` and the same four parts.
-
-| Part | Says |
-|---|---|
-| `unit` | what is placed, how keys map to it, and any fields to keep on it |
-| `reports` | the numbers a node sends about each unit |
-| `requires` | which modules it must be wired to |
-| `defaults` | only the policy values that differ from the metaserver's own |
-
-The metaserver's own data:
-
-```json
-{"schema": 3, "block": "metadata-partition", "kind": "data",
- "unit":     {"span": "hash-range"},
- "reports":  {"bytes": "size", "records": "integer"},
- "requires": ["replication"],
- "defaults": {}}
-```
-
-TemporalStore:
+A kind of data is one short block. It says what the data looks like and, in the same place, only the
+policy it wants different from the default. There is no second policy file.
 
 ```json
 {"schema": 3, "block": "temporalstore-shard", "kind": "data",
- "unit":     {"span": "hash-range", "fields": {"table": "string"}},
- "reports":  {"bytes": "size", "keys": "integer", "requests": "integer"},
- "requires": ["replication"],
- "defaults": {"split-at": "64GiB"}}
+ "keys":   "hash-range",
+ "fields": {"table": "string"},
+ "load":   {"bytes": "size", "requests": "integer"},
+
+ "balance":  ["bytes", "requests"],
+ "split-at": "64GiB"}
 ```
 
-MatrixObject:
+| Line | Says |
+|---|---|
+| `keys` | how a key finds its unit: `hash-range`, `hash-slot` or `listed` |
+| `fields` | what to keep on each unit |
+| `load` | the numbers a node reports for each unit |
+| the rest | policy, from the list below |
+
+The other two kinds of data have the same shape:
+
+```json
+{"schema": 3, "block": "metadata-partition", "kind": "data",
+ "keys": "hash-range",
+ "load": {"bytes": "size"}}
+```
 
 ```json
 {"schema": 3, "block": "matrixobject-chunk-group", "kind": "data",
- "unit":     {"span": "hash-slot", "fields": {"bootstrap-id": "string"}},
- "reports":  {"bytes": "size", "objects": "integer"},
- "requires": ["replication"],
- "defaults": {"on-node-down": "repair", "down-after": "15s"}}
+ "keys":   "hash-slot",
+ "fields": {"bootstrap-id": "string"},
+ "load":   {"bytes": "size", "objects": "integer"},
+
+ "on-node-down": "repair",
+ "down-after":   "15s"}
 ```
 
-Nothing about leaders, applied indexes or parity shards appears here. Those belong to the
-replication module a block is wired to.
+Leaders, applied indexes and parity shards do not appear. The wired replication module brings them.
 
-### Policy values
+### The whole policy
 
-The metaserver defines each one once, with its type and default. A data block states what differs,
-and a graph node's `settings` override that. The most specific value wins.
+Nine lines, all with defaults. A data block states what differs, a graph node's `settings` override
+that, and the most specific value wins.
 
-| Setting | Default | Decides |
+| Policy | Default | Decides |
 |---|---|---|
-| `copies` | 3 | voters or owners (an erasure module uses `data` and `parity` instead) |
-| `spread` | `zone` | what copies must not share |
-| `down-after` | `30s` | how long silence means lost |
+| **Must hold** | | |
+| `copies` | 3 | copies of a unit (erasure uses `data` and `parity`) |
+| `spread` | `zone` | what two copies must not share |
+| `max-down` | 1 | copies of one unit that may be away at once, for any planned work |
+| **When something happens** | | |
+| `drain` | `true` | move leaders off a host before planned work on it |
+| `down-after` | `30s` | how long silence means a failure |
 | `on-node-down` | `replace` | `replace`, `repair`, `reassign` or `wait` |
-| `balance-by` | `bytes` | which reported number to even out |
-| `max-moves` | 2 | moves at once |
+| **Aim for** | | |
+| `balance` | `["bytes"]` | which loads to even out, most important first |
+| `max-moves` | 2 | moves at once, which bounds churn |
 | `split-at` | off | size at which a unit splits |
 
-The values are proposals, not either system's current settings.
+Capacity is always a hard limit: a node is never given more than it reports it can hold. The values
+are proposals, not either system's current settings.
 
-Three limits keep this general:
+Planned work is kept apart from failure because it is far more common: Meta reports container stops
+for planned events about 1000 times more often than for unplanned ones. An operator or cluster
+manager announces it, and the metaserver approves only what keeps every unit within `max-down`.
 
-1. Fields are flat, typed as settings already are (`string`, `integer`, `boolean`, `size`,
-   `duration`), and capped at a few kilobytes a unit, so per-object data cannot move in.
-2. A new version of a data block may only add optional fields and settings.
-3. A customer that needs a decision no setting can express runs its own controller, which asks for
-   an operation. The metaserver accepts it only if the result still satisfies the settings.
+Two limits keep the block general: fields are flat and capped at a few kilobytes a unit, so
+per-object data cannot move in; and a new version may only add optional lines. A customer that needs
+a decision no policy expresses runs its own controller, which asks for an operation, accepted only
+if the result still satisfies the policy.
 
 ## Modules
 
@@ -155,18 +164,25 @@ every customer; a graph selects one by wiring it.
 | | `matrixraft` | `erasure` | `single-owner` |
 |---|---|---|---|
 | Roles | leader, follower, learner | data, parity | owner |
-| A move is | add, catch up, then remove | rebuild, then retire | fence and remove, then add |
+| A move is | add, catch up, hand over, remove | rebuild, then retire | prepare, forward, switch, drop |
 | Available when | a majority of voters is | the stripe rules allow | the owner holds its lease |
 | Needs from nodes | term, applied index | shard index, checksum state | lease renewal |
 
-Bytes still replicate between the customer's own nodes. Another quorum protocol is another module.
+A planned move of a leader or owner drops no requests: the new one is prepared first, the old one
+forwards to it while clients learn the new route, and only then is the old one removed. Bytes still
+replicate between the customer's own nodes. Another quorum protocol is another module.
 
 ### Rebalance
 
-A rebalance module proposes moves and changes nothing itself. The core accepts one only if placement
-still holds and the replication module can order it safely. `rebalance-even` works in this order:
-repair, drain, fix broken placement, even out leaders, even out load. It moves at most `max-moves`
-at a time, rests a unit that has just moved, and stops while many nodes are silent.
+A rebalance module proposes moves and changes nothing itself. The core accepts one only if the
+"must hold" lines still hold and the replication module can order it safely. `rebalance-even` works
+in two speeds: at once for lost or unplaced units, and in periodic rounds for `balance`. A round
+picks the moves that reduce the hottest node's load most per byte moved, up to `max-moves`, splits
+hot units and merges cold ones, and does nothing while no node is near full.
+
+Hand-written heuristics are enough to start. Meta's sharding system replaced its own with a
+constraint solver once they grew brittle, so the module boundary is drawn so that a solver can be a
+second module.
 
 ## Define, plan, apply
 
@@ -187,10 +203,10 @@ Each setting says what changing it costs, and the plan shows it before anything 
 
 | `change` | Meaning | Examples |
 |---|---|---|
-| `live` | applies to the running node | `max-moves`, `down-after` |
+| `live` | applies to the running node | `max-moves`, `down-after`, `balance` |
 | `restart` | the node restarts, one copy at a time | a cache size |
 | `move` | data is copied or moved; must be allowed explicitly | `copies`, `spread`, a host change |
-| `replace` | cannot be changed in place; needs a new node and a migration | a data block's `span` |
+| `replace` | cannot be changed in place; needs a new node and a migration | a data block's `keys` |
 
 A setting that does not say is `restart`. Wires and `count` are fixed when the plan is made; nothing
 in a graph depends on a value seen at run time.
@@ -234,6 +250,7 @@ Replica sets are stored, not recomputed, and operations survive a restart.
 | `Resolve` | client | units and replicas for a key span, with a revision |
 | `Watch` | client, proxy | changes since a revision; a full listing if too far behind |
 | `Apply` | operator, Studio, customer controller | plans and applies graphs, blocks and operations |
+| `Maintenance` | operator, cluster manager | announces planned work; gets back what may stop now |
 
 ### Safety rules
 
@@ -247,7 +264,7 @@ Replica sets are stored, not recomputed, and operations survive a restart.
 
 Three copies in one Raft group hold everything at first. When the records outgrow it, the graph
 gains a `root` level of three copies that holds only the map of metadata partitions, and `meta`
-becomes many partitions placed by `root` with the same rules. There is no third level. A client asks
+becomes many partitions placed by `root` with the same rules. `root` never splits, and there is no third level. A client asks
 `root` once and caches the answer.
 
 ## Where the two customers are today
@@ -284,24 +301,25 @@ move them.
 
 ## What this takes from other systems
 
+Read in most part:
+
 | Source | What it changed here | Left out |
 |---|---|---|
-| [CUDA Graphs](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/cuda-graphs.html) | Define, instantiate and run are separate; changes in place are limited | Streams, events, run-to-completion |
-| [TensorFlow graphs](https://www.tensorflow.org/guide/intro_to_graphs) and [versioning](https://www.tensorflow.org/guide/versions) | Unique names; filled-in defaults are stored; a reader can be too old for a graph | Tensors, device placement per operation |
-| [PyTorch FX](https://docs.pytorch.org/docs/stable/fx.html) (part) | A small closed set of node kinds; nothing depends on run-time values | Tracing code into a graph |
-| [Apache Helix](https://helix.apache.org/Concepts.html) | Roles and state changes are named by the resource, not built into the controller | Per-partition manual assignment |
-| [Meta Shard Manager](https://engineering.fb.com/2020/08/24/production-engineering/scaling-services-with-shard-manager/) | A node needs few verbs; each replication type orders a move differently; throttles and fault domains are policy | A library linked into the customer |
-| [Google Slicer](https://research.google/pubs/slicer-auto-sharding-for-datacenter-applications/) (abstract) | Balancing decisions stay off the request path; limit churn | Splitting by request key |
-| [Meta Akkio](https://engineering.fb.com/2018/10/08/core-infra/akkio/) | The metadata tier keeps a small handle, not the data's own structure | Placement from access history |
-| [CockroachDB replication zones](https://docs.cockroachlabs.com/docs/stable/configure-replication-zones) | State only what differs; most specific wins; reject a rule no node can meet | Constraint expressions |
-| [Kubernetes topology spread](https://kubernetes.io/docs/concepts/scheduling-eviction/topology-spread-constraints/) | `spread` as one named level | Selectors and skew settings |
-| [TiDB scheduling](https://docs.pingcap.com/tidb/stable/tidb-scheduling) | Heartbeats carry state down and scheduling steps back | A fixed unit type |
-| [Ceph CRUSH](https://docs.ceph.com/en/latest/rados/operations/crush-map/) | Failure domains as a hierarchy | Clients computing placement |
-| [Kafka KRaft](https://cwiki.apache.org/confluence/display/KAFKA/KIP-500%3A+Replace+ZooKeeper+with+a+Self-Managed+Metadata+Quorum) | Metadata as a replicated log; fenced state | Topic-specific records |
-| [etcd](https://etcd.io/docs/v3.5/learning/api/) | Leases, revisions, watch | A bare key space |
+| [Shard Manager, SOSP 2021](https://research.facebook.com/publications/shard-manager-a-generic-shard-management-framework-for-geo-distributed-applications/) | Planned work apart from failure (`drain`, `max-down`); graceful moves; hard limits above ordered goals; control plane split into partitions | A library linked into the customer; regional preferences |
+| [Slicer, OSDI 2016](https://www.usenix.org/conference/osdi16/technical-sessions/presentation/adya) | Decisions off the request path; moves chosen by benefit over churn; split hot, merge cold; no balancing without need; clients keep working if the control plane is down | Extra copies for hot keys; lock-service leases |
 
-Not yet studied: how Spanner, Bigtable and FoundationDB bootstrap metadata about metadata, which
-bears on the `root` level, and the Helix state model file format.
+Read in part, as documentation or as an introduction:
+
+| Source | What it changed here |
+|---|---|
+| [Rebalancer, OSDI 2024](https://www.usenix.org/conference/osdi24/presentation/kumar) | Policy as a few named goals and limits; a solver can come later |
+| [CockroachDB distribution layer](https://docs.cockroachlabs.com/docs/stable/architecture/distribution-layer) and [zones](https://docs.cockroachlabs.com/docs/stable/configure-replication-zones) | A root level that never splits; state only what differs |
+| [FoundationDB configuration](https://apple.github.io/foundationdb/configuration.html) | A change shows what it does to fault tolerance before it is made |
+| [CUDA Graphs](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/cuda-graphs.html), [TensorFlow](https://www.tensorflow.org/guide/versions), [PyTorch FX](https://docs.pytorch.org/docs/stable/fx.html) | Define, plan and apply apart; filled-in values stored; older readers refuse |
+| [Helix](https://helix.apache.org/Concepts.html), [Kubernetes spread](https://kubernetes.io/docs/concepts/scheduling-eviction/topology-spread-constraints/), [TiDB](https://docs.pingcap.com/tidb/stable/tidb-scheduling), [Ceph CRUSH](https://docs.ceph.com/en/latest/rados/operations/crush-map/), [KRaft](https://cwiki.apache.org/confluence/display/KAFKA/KIP-500%3A+Replace+ZooKeeper+with+a+Self-Managed+Metadata+Quorum), [etcd](https://etcd.io/docs/v3.5/learning/api/) | Named roles per protocol; one spread level; heartbeats carry steps back; failure domains; metadata as a log; leases and watch |
+
+Not read: the full text of the Bigtable and Spanner papers, and recommender-system table placement
+work beyond its abstract and opening.
 
 ## Decisions
 
