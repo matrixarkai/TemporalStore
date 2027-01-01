@@ -1208,6 +1208,23 @@ impl TemporalEngine {
         carried_blocks: Vec<crate::wal::StagedBlock>,
         shared_wal_replay: bool,
     ) -> ExecuteResponse {
+        self.execute_with_ack_policy(request, async_storage_override, carried_blocks, shared_wal_replay, false)
+    }
+
+    /// A local server reply must survive termination of this process. The
+    /// background barrier still owns persistence across machine failure.
+    pub(crate) fn execute_client_request(&self, request: ExecuteRequest) -> ExecuteResponse {
+        self.execute_with_ack_policy(request, None, Vec::new(), false, true)
+    }
+
+    fn execute_with_ack_policy(
+        &self,
+        request: ExecuteRequest,
+        async_storage_override: Option<bool>,
+        carried_blocks: Vec<crate::wal::StagedBlock>,
+        shared_wal_replay: bool,
+        client_reply: bool,
+    ) -> ExecuteResponse {
         let shard_id = request.shard_id;
         let run = move |engine: &Self| -> ExecuteResponse {
             if matches!(request.command, Command::RaftVoterChange { .. }) {
@@ -1219,7 +1236,7 @@ impl TemporalEngine {
             let read = !command_validation::is_write_command(&request.command);
             block_read_failure::clear();
             let response = engine.execute_command_unchecked(
-                request, async_storage_override, carried_blocks, shared_wal_replay,
+                request, async_storage_override, carried_blocks, shared_wal_replay, client_reply,
             );
             match block_read_failure::take() {
                 Some(detail) if read && response.status.ok => ExecuteResponse {
@@ -1247,6 +1264,7 @@ impl TemporalEngine {
         async_storage_override: Option<bool>,
         mut carried_blocks: Vec<crate::wal::StagedBlock>,
         shared_wal_replay: bool,
+        client_reply: bool,
     ) -> ExecuteResponse {
         // The flags every write asks about are read from the environment once for this operation:
         // see `env_flag::OperationEnv`.
@@ -1950,19 +1968,12 @@ impl TemporalEngine {
                         background_wal_flush = !sync && appended_sequence.is_some() && !bulk_ingest_mode();
                     }
                     Err(err) => {
-                    if sync {
-                        // A synchronous write whose durable WAL commit failed is NOT durable: the
-                        // WAL is the recovery source of truth (replayed on load), so returning ok
-                        // would tell the client a write that is gone after a crash succeeded. The
-                        // failed commit status is surfaced to the client instead of acking a write
-                        // that is not durable, so the error is never swallowed. (Async/bulk mode is
-                        // a fire-and-forget commit, so its append errors stay best-effort and do
-                        // not fail the command.) We also skip the index anchor + persist below, so
-                        // durable state never advances past a write the WAL did not accept.
+                    if sync || (client_reply && !bulk_ingest_mode()) {
+                        // Never report success for a failed server append.
                         return Err(ExecuteResponse {
                             status: Status::error(
                                 "wal_commit_failed",
-                                format!("durable WAL commit failed: {err}"),
+                                format!("WAL commit failed: {err}"),
                             ),
                             response: CommandResponse::Empty,
                         });
@@ -2091,7 +2102,21 @@ impl TemporalEngine {
             Err(response) => return response,
         };
         if background_wal_flush {
+            // Write after releasing the shard guard, so concurrent reservations
+            // can share this drain. Always schedule the barrier, including on
+            // failure, since a failed write retains the pending frames for retry.
+            let result = if client_reply {
+                self.wal_store.write_local_pending(request.shard_id)
+            } else {
+                Ok(())
+            };
             self.wal_store.request_background_flush(request.shard_id);
+            if let Err(err) = result {
+                return ExecuteResponse {
+                    status: Status::error("wal_commit_failed", format!("WAL write failed: {err}")),
+                    response: CommandResponse::Empty,
+                };
+            }
         }
         // Release the shard owner before the durable barrier. A concurrent same-shard
         // writer can now acquire it, mutate + reserve its own WAL sequence, and enter the
