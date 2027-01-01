@@ -753,8 +753,18 @@ impl RaftCluster {
             (node.current_term, last_new_entry_index, node.commit_index, next_commit)
         };
         inner.apply_committed_voter_changes(target_id, previous_commit, next_commit, leader_id)?;
+        // A leader may step down while its clients are waiting. The successor
+        // can commit their entries here, after this process became a follower.
+        let mut receipts = BTreeMap::new();
         {
-            let node = inner.nodes.get_mut(&target_id).expect("append target already resolved");
+            let state: &mut RaftClusterInner = &mut inner;
+            let capture = state.local_node_id == Some(target_id)
+                && leader_id != target_id
+                && !state.response_waiters.is_empty()
+                && state.wal.is_some()
+                && state.config.wal_sync
+                && state.persist_deferred_owner != Some(std::thread::current().id());
+            let node = state.nodes.get_mut(&target_id).expect("append target already resolved");
             node.commit_index = next_commit;
             let before_reorder_depth = node.pipeline_state.reorder_queue_depth;
             // Only the prefix named by this request was checked against the leader.
@@ -766,7 +776,11 @@ impl RaftCluster {
                     .pipeline_state
                     .apply_queue_max_depth
                     .max(node.pipeline_state.apply_queue_depth);
-                apply_committed(node);
+                if capture {
+                    apply_committed_recording(node, &state.response_waiters, &mut receipts);
+                } else {
+                    apply_committed(node);
+                }
                 node.pipeline_state.apply_inflight_tasks = 0;
                 node.pipeline_state.apply_queue_depth = 0;
             }
@@ -837,12 +851,28 @@ impl RaftCluster {
         }
         refresh_all_pipeline_states(&mut inner.nodes, leader_id, local_node_id_for_refresh, &config);
         inner.renew_leader_lease();
-        // The accepted append is written in order under the cluster lock; the barrier that makes
-        // it durable is taken after the lock is released, so a follower's state is not held for
-        // the length of an fsync and concurrent appends share one barrier.
-        let staged = inner.stage_configured_wal()?;
-        drop(inner);
-        self.finish_staged_unlocked(staged)?;
+        if receipts.is_empty() {
+            // Ordinary appends share the barrier outside the cluster lock.
+            let staged = inner.stage_configured_wal()?;
+            drop(inner);
+            self.finish_staged_unlocked(staged)?;
+        } else {
+            // A waiting proposer checks the commit index under this lock.
+            // Publish the exact term/index responses with it, only after the
+            // local commit record is durable. Do not reuse an in-flight barrier.
+            inner.last_durable_fingerprint.clear();
+            if let Err(err) = inner.persist_configured_wal() {
+                inner.last_durable_fingerprint.clear();
+                return Err(err);
+            }
+            inner.pending_responses.extend(receipts);
+            drop(inner);
+            // Waiters check the cluster while holding this mutex.
+            let (epoch_lock, condvar) = &*self.commit_signal;
+            let mut epoch = epoch_lock.lock().expect("commit signal poisoned");
+            *epoch = epoch.wrapping_add(1);
+            condvar.notify_all();
+        }
         Ok(AppendEntriesResponse {
             term,
             success: true,
