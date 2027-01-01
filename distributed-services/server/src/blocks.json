@@ -261,7 +261,7 @@
    "distinct-hosts": {"env": "TS_META_PROVISION_HOST_DEDUPLICATE", "type": "boolean", "default": true, "about": "Keep copies of a shard on different hosts."}}},
 {"schema": 3,
  "block": "matrixraft-placed",
- "title": "MatrixRaft, placed shards",
+ "title": "MatrixRaft placed shards",
  "kind": "module",
  "provides": ["replication"],
  "gives": {"TS_SERVER_RAFT": "true", "TS_RAFT_SHARD_SCOPED_RPC": "true", "TS_SERVER_JOIN_EMPTY": "true", "TS_RAFT_NODE_ID": "{member}", "TS_RAFT_SHARD_ID": "1", "TS_RAFT_NODES": "{peers}", "TS_RAFT_WAL_DIR": "{dir}/raft", "TS_RAFT_AUTH_TOKEN": "{secret}", "TS_META_ADMIN_TOKEN": "{secret}"},

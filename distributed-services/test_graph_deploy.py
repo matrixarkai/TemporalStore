@@ -136,6 +136,15 @@ class GraphDeployTests(Base):
         self.assertEqual(made["skipped"], [])
         self.assertNotIn("orders", made["files"]["launch.sh"])
 
+    def test_a_plan_says_what_each_change_costs(self):
+        graph = [node("meta", "metaserver"), node("data", "datanode", "meta")]
+        costs = {c["text"]: c.get("cost") for c in self.plan_nodes(graph)["changes"]}
+        self.assertEqual(costs, {"data: new block": "starts 1 process", "meta: new block": "starts 1 process"})
+        self.apply(self.plan_nodes(graph))
+        changed = [graph[0], dict(graph[1], count=3)]
+        self.assertEqual([c["cost"] for c in self.plan_nodes(changed)["changes"]], ["restarts 3 processes"])
+        self.assertEqual([c["cost"] for c in self.plan_nodes(graph[:1])["changes"]], ["stops 1 process"])
+
     def test_wire_counts_are_exported_as_metrics(self):
         self.apply(self.plan([WIRE]))
         self.post("ledger/count", {"item": "a", "request_id": "1"})

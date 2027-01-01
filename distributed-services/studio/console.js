@@ -789,7 +789,7 @@ function canvasView(live, templates, health, catalog, useCases) {
     const review = el('div', {},
       stale && el('p', { class: 'bad' }, 'The live graph changed. Discard the draft to continue.'),
       plan && (plan.changes.length
-        ? el('ul', {}, plan.changes.map((c) => el('li', { class: c.level === 'compatible' ? 'ok' : 'bad' }, c.level + ': ' + c.text)))
+        ? el('ul', {}, plan.changes.map((c) => el('li', { class: c.level === 'compatible' ? 'ok' : 'bad' }, c.level + ': ' + c.text + (c.cost ? ' (' + c.cost + ')' : ''))))
         : el('p', {}, 'No changes.')),
       plan?.verdict === 'breaking' && el('label', { class: 'inline' },
         el('input', { type: 'checkbox', checked: board.allow, onchange: (e) => { board.allow = e.target.checked; paintSide(); } }),

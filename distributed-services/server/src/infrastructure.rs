@@ -227,7 +227,37 @@ pub fn differences(before: &[Value], after: &[Value], breaking: &str) -> Vec<Val
             changes.push(json!({"level": "compatible", "text": text}));
         }
     }
+    for change in &mut changes {
+        let words = text(&change["text"]);
+        let name = words.split([' ', ':']).next().unwrap_or_default();
+        if let Some(cost) = cost(name, before, after, catalog) {
+            change["cost"] = cost.into();
+        }
+    }
     changes
+}
+
+/// What applying a change to one node takes: processes to start, restart or stop. Data has none of
+/// its own, because whatever holds it moves it while running.
+fn cost(name: &str, before: &[Value], after: &[Value], catalog: &[Value]) -> Option<String> {
+    let find = |nodes: &[Value]| nodes.iter().find(|n| n["name"] == name).cloned();
+    let (old, new) = (find(before), find(after));
+    let (verb, node, nodes) = match (&old, &new) {
+        (_, None) => ("stops", old.as_ref()?, before),
+        (None, Some(node)) => ("starts", node, after),
+        (Some(_), Some(node)) => ("restarts", node, after),
+    };
+    let own = manifest(catalog, node)?;
+    let copies = |n: &Value| n["count"].as_u64().unwrap_or(1);
+    let processes: u64 = match own["kind"].as_str()? {
+        "data" => return Some("no process changes".into()),
+        _ if own["runnable"] != true => return None,
+        // A module has no process of its own: its users are the ones touched.
+        "option" => nodes.iter().filter(|n| list(&n["uses"]).any(|used| used == name)
+            && manifest(catalog, n).is_some_and(|m| m["kind"] != "data")).map(copies).sum(),
+        _ => copies(node),
+    };
+    Some(format!("{verb} {processes} {}", if processes == 1 { "process" } else { "processes" }))
 }
 
 /// Nodes with each one after everything it uses; a node in a circle is left out.
