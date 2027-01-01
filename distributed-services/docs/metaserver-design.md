@@ -168,6 +168,37 @@ still holds and the replication module can order it safely. `rebalance-even` wor
 repair, drain, fix broken placement, even out leaders, even out load. It moves at most `max-moves`
 at a time, rests a unit that has just moved, and stops while many nodes are silent.
 
+## Define, plan, apply
+
+Compute graphs separate describing a graph from running it: a CUDA graph is defined, then
+instantiated into a fixed snapshot, then launched, and only some changes can be made to the snapshot
+in place. The same split keeps this schema small.
+
+| Stage | Holds | Written by |
+|---|---|---|
+| Graph | only what the person chose: names, blocks, wires, changed settings | the person |
+| Plan | every default filled in, each block's version, where each copy goes, what each change costs | the metaserver |
+| Running | the plan now in force, and what nodes report | the metaserver and nodes |
+
+The stored plan keeps the filled-in values, so a new default in a block never changes a running
+graph unnoticed. The stages compare nodes by `name`, never by their position in the list.
+
+Each setting says what changing it costs, and the plan shows it before anything happens:
+
+| `change` | Meaning | Examples |
+|---|---|---|
+| `live` | applies to the running node | `max-moves`, `down-after` |
+| `restart` | the node restarts, one copy at a time | a cache size |
+| `move` | data is copied or moved; must be allowed explicitly | `copies`, `spread`, a host change |
+| `replace` | cannot be changed in place; needs a new node and a migration | a data block's `span` |
+
+A setting that does not say is `restart`. Wires and `count` are fixed when the plan is made; nothing
+in a graph depends on a value seen at run time.
+
+Blocks carry `version`, and a setting may be marked `deprecated`. A block also states the oldest
+metaserver that can read it (`needs`), so an older one refuses it instead of ignoring what it does
+not know.
+
 ## What it owns, and what it never owns
 
 | In the metaserver | Stays with the system |
@@ -240,7 +271,7 @@ Each step ships alone.
 
 | Step | Work | Done when |
 |---|---|---|
-| 0 | `kind: "data"` and the module blocks in Studio (manifest format 3); the graph and zone pictures | Studio refuses a wrong data block, a missing module and unserved data |
+| 0 | `kind: "data"` and the module blocks in Studio (manifest format 3); the stored plan with filled-in values and change costs; the graph and zone pictures | Studio refuses a wrong data block, a missing module and unserved data |
 | 1 | **First product:** the metaserver as a three-copy graph: node registry, leases, `Apply`, `Resolve`, `Watch`, its log behind the interface | Studio writes the launch files, the three start, and it stays writable after losing any one zone |
 | 2 | Studio's graphs stored in it; `rebalance-even`; metadata partitions and `root` | A partition splits and moves while in use |
 | 3 | Epochs and leases checked by data nodes; TemporalStore shards as data | Create, move, rebalance and fail over a table; a restarted old owner is refused |
@@ -255,6 +286,9 @@ move them.
 
 | Source | What it changed here | Left out |
 |---|---|---|
+| [CUDA Graphs](https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/cuda-graphs.html) | Define, instantiate and run are separate; changes in place are limited | Streams, events, run-to-completion |
+| [TensorFlow graphs](https://www.tensorflow.org/guide/intro_to_graphs) and [versioning](https://www.tensorflow.org/guide/versions) | Unique names; filled-in defaults are stored; a reader can be too old for a graph | Tensors, device placement per operation |
+| [PyTorch FX](https://docs.pytorch.org/docs/stable/fx.html) (part) | A small closed set of node kinds; nothing depends on run-time values | Tracing code into a graph |
 | [Apache Helix](https://helix.apache.org/Concepts.html) | Roles and state changes are named by the resource, not built into the controller | Per-partition manual assignment |
 | [Meta Shard Manager](https://engineering.fb.com/2020/08/24/production-engineering/scaling-services-with-shard-manager/) | A node needs few verbs; each replication type orders a move differently; throttles and fault domains are policy | A library linked into the customer |
 | [Google Slicer](https://research.google/pubs/slicer-auto-sharding-for-datacenter-applications/) (abstract) | Balancing decisions stay off the request path; limit churn | Splitting by request key |
