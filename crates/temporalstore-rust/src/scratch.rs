@@ -99,6 +99,21 @@ struct SweepReport {
     kept_live: u64,
 }
 
+impl SweepReport {
+    fn record_removal(&mut self, path: &Path, result: std::io::Result<()>) {
+        match result {
+            Ok(()) => self.removed += 1,
+            // Another startup sweep can finish between enumeration and removal.
+            // A missing child alone is insufficient: check the root itself.
+            Err(err)
+                if err.kind() == std::io::ErrorKind::NotFound
+                    && matches!(std::fs::symlink_metadata(path),
+                    Err(check) if check.kind() == std::io::ErrorKind::NotFound) => {}
+            Err(_) => self.failed += 1,
+        }
+    }
+}
+
 /// Remove `temporalstore-rust-*` directories under `dir` whose embedded process id is no
 /// longer alive. Directories of live processes are kept; so is anything whose name does not
 /// parse, and everything on platforms where liveness cannot be checked.
@@ -116,12 +131,26 @@ fn sweep_dead_scratch_dirs(dir: &Path) -> SweepReport {
         // Layout: {kind}-{pid}-{nanos}-{counter}. The kind may itself contain dashes
         // ("index-logs"), so parse from the right.
         let mut fields = rest.rsplitn(4, '-');
-        let (Some(_counter), Some(_nanos), Some(pid)) =
-            (fields.next(), fields.next(), fields.next())
+        let (Some(counter), Some(nanos), Some(pid), Some(kind)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
         else {
             continue;
         };
-        let Ok(pid) = pid.parse::<u32>() else { continue };
+        if kind.is_empty()
+            || [counter, nanos, pid]
+                .iter()
+                .any(|s| !s.starts_with(|c: char| c.is_ascii_digit()))
+            || counter.parse::<u64>().is_err()
+            || nanos.parse::<u128>().is_err()
+        {
+            continue;
+        }
+        let Ok(pid) = pid.parse::<u32>() else {
+            continue;
+        };
+        if pid == 0 {
+            continue;
+        }
         if pid == std::process::id() {
             report.kept_live += 1;
             continue;
@@ -129,11 +158,8 @@ fn sweep_dead_scratch_dirs(dir: &Path) -> SweepReport {
         match process_is_alive(pid) {
             Some(false) => {
                 if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                    if std::fs::remove_dir_all(entry.path()).is_ok() {
-                        report.removed += 1;
-                    } else {
-                        report.failed += 1;
-                    }
+                    let path = entry.path();
+                    report.record_removal(&path, std::fs::remove_dir_all(&path));
                 }
             }
             // A live owner, or a platform where liveness cannot be checked: never guess
@@ -146,7 +172,7 @@ fn sweep_dead_scratch_dirs(dir: &Path) -> SweepReport {
 
 #[cfg(target_os = "linux")]
 fn process_is_alive(pid: u32) -> Option<bool> {
-    Some(Path::new("/proc").join(pid.to_string()).exists())
+    Path::new("/proc").join(pid.to_string()).try_exists().ok()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -177,9 +203,10 @@ mod tests {
         let base = tempfile::tempdir().expect("tempdir");
         // pid_max caps real pids far below u32::MAX, so this owner can never be alive.
         let dead = base.path().join("temporalstore-rust-pages-4294967295-1-2");
-        let live = base
-            .path()
-            .join(format!("temporalstore-rust-index-logs-{}-3-4", std::process::id()));
+        let live = base.path().join(format!(
+            "temporalstore-rust-index-logs-{}-3-4",
+            std::process::id()
+        ));
         let unrelated = base.path().join("unrelated-dir");
         for dir in [&dead, &live, &unrelated] {
             std::fs::create_dir_all(dir).expect("create test dir");
@@ -189,5 +216,46 @@ mod tests {
         assert!(live.exists(), "this live process's directory must be kept");
         assert!(unrelated.exists(), "unrelated names must never be touched");
         assert_eq!(report.removed, 1);
+    }
+
+    #[test]
+    fn concurrent_removal_only_ignores_a_missing_root() {
+        use std::io::ErrorKind::{NotFound, PermissionDenied};
+        let base = tempfile::tempdir().unwrap();
+        let path = base.path().join("abandoned");
+        std::fs::create_dir(&path).unwrap();
+        let mut report = SweepReport::default();
+        report.record_removal(&path, Err(NotFound.into()));
+        assert_eq!(report.failed, 1);
+        report.record_removal(&path, std::fs::remove_dir_all(&path));
+        report.record_removal(&path, std::fs::remove_dir_all(&path));
+        assert_eq!((report.removed, report.failed), (1, 1));
+        report.record_removal(&path, Err(PermissionDenied.into()));
+        assert_eq!(report.failed, 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sweep_keeps_malformed_names() {
+        let base = tempfile::tempdir().unwrap();
+        let names = [
+            "4294967295-1-2",
+            "-4294967295-1-2",
+            "pages-4294967295-invalid-2",
+            "pages-4294967295-1-invalid",
+            "pages-4294967295-1-+2",
+            "pages-0-1-2",
+        ];
+        for name in names {
+            let dir = base.path().join(format!("temporalstore-rust-{name}"));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("keep"), b"preserve").unwrap();
+        }
+        let report = sweep_dead_scratch_dirs(base.path());
+        assert_eq!((report.removed, report.failed), (0, 0));
+        for name in names {
+            let dir = base.path().join(format!("temporalstore-rust-{name}"));
+            assert_eq!(std::fs::read(dir.join("keep")).unwrap(), b"preserve");
+        }
     }
 }
