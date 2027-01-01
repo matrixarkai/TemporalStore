@@ -7,6 +7,10 @@ use super::*;
 impl RaftCluster {
     pub(super) fn voter_quorum_reached(&self, acknowledgements: &BTreeSet<RaftNodeId>) -> bool {
         let inner = self.inner.read().expect("raft cluster lock poisoned");
+        Self::has_voter_quorum(&inner, acknowledgements)
+    }
+
+    fn has_voter_quorum(inner: &RaftClusterInner, acknowledgements: &BTreeSet<RaftNodeId>) -> bool {
         let quorum = |voters: &[RaftNodeId]| {
             voters.iter().filter(|id| acknowledgements.contains(id)).count() >= majority(voters.len())
         };
@@ -197,6 +201,25 @@ impl RaftCluster {
         term: u64,
         grants: usize,
     ) -> Result<bool, RaftError> {
+        self.finish_campaign(candidate_id, term, grants, None)
+    }
+
+    pub(super) fn conclude_network_campaign(
+        &self,
+        candidate_id: RaftNodeId,
+        term: u64,
+        grants: &BTreeSet<RaftNodeId>,
+    ) -> Result<bool, RaftError> {
+        self.finish_campaign(candidate_id, term, grants.len(), Some(grants))
+    }
+
+    fn finish_campaign(
+        &self,
+        candidate_id: RaftNodeId,
+        term: u64,
+        grants: usize,
+        responders: Option<&BTreeSet<RaftNodeId>>,
+    ) -> Result<bool, RaftError> {
         let mut inner = self.inner.write().expect("raft cluster lock poisoned");
         // Votes are collected over the wire, so a newer term can land between
         // `prepare_campaign` and here. The grants would then be for a term this node has
@@ -210,12 +233,29 @@ impl RaftCluster {
             return Ok(false);
         }
         let required = inner.required_majority();
-        if grants < required {
+        if grants < required || responders.is_some_and(|ids| {
+            !ids.contains(&candidate_id) || !Self::has_voter_quorum(&inner, ids)
+        }) {
             if let Some(candidate) = inner.nodes.get_mut(&candidate_id) {
                 candidate.role = RaftRole::Follower;
             }
             inner.persist_configured_wal()?;
             return Ok(false);
+        }
+        // A member marked offline during an earlier term can grant the winning vote.
+        // Refresh contact before the first proposal races the first heartbeat. A vote
+        // carries no replication credit. Promotion still clears every peer match.
+        if let Some(ids) = responders {
+            for id in ids {
+                if let Some(peer) = inner.nodes.get_mut(id) {
+                    if peer.replica_role.participates_in_quorum() {
+                        peer.alive = true;
+                        peer.pipeline_state.offline_since_ms = None;
+                        peer.pipeline_state.offline_elapsed_ms = 0;
+                        peer.pipeline_state.offline_timeout_reached = false;
+                    }
+                }
+            }
         }
         inner.promote_elected_leader(candidate_id, term)?;
         inner.persist_configured_wal()?;

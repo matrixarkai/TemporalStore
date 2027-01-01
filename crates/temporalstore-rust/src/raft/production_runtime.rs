@@ -665,7 +665,7 @@ impl ProductionRaftRuntime {
         if highest_term > term {
             self.cluster.observe_higher_term(local, highest_term)?;
         } else if self.cluster.voter_quorum_reached(&grants)
-            && self.cluster.conclude_campaign(local, term, grants.len())?
+            && self.cluster.conclude_network_campaign(local, term, &grants)?
         {
             return Ok(());
         }
@@ -1006,7 +1006,7 @@ impl ProductionRaftRuntime {
                                 let _ =
                                     cluster.observe_higher_term(local_node_id, highest_term);
                             } else if cluster.voter_quorum_reached(&grants) && matches!(
-                                cluster.conclude_campaign(local_node_id, template.term, grants.len()),
+                                cluster.conclude_network_campaign(local_node_id, template.term, &grants),
                                 Ok(true)
                             ) {
                                 // Won: heartbeat at once, in this same iteration, so the
