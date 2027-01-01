@@ -42,9 +42,9 @@ aside dt{color:var(--soft)}aside dd{margin:0}.from{color:var(--soft);font-size:1
 <main><section id="view"></section><aside id="detail"></aside></main>
 <script>
 const nodes={
- shards:{title:"shards",block:"temporalstore-shard",data:1,badges:["matrixraft","rebalance-even"],set:[["copies",3,"default"],["spread","zone","default"],["balance","bytes, requests","block"],["split-at","64GiB","block"],["max-moves",4,"graph"]]},
+ shards:{title:"shards",block:"temporalstore-shard",data:1,badges:["matrixraft","rebalance-even"],set:[["copies",3,"matrixraft"],["spread","zone","metaserver"],["balance","bytes, requests","graph"],["split-at","64GiB","block"],["max-moves",4,"graph"]]},
  chunks:{title:"chunks",block:"matrixobject-chunk-group",data:1,badges:["erasure 2+1","rebalance-even"],set:[["data + parity","2 + 1","graph"],["on-node-down","repair","block"],["down-after","15s","block"]]},
- partitions:{title:"partitions",block:"metadata-partition",data:1,badges:["matrixraft","rebalance-even"],set:[["copies",3,"default"],["spread","zone","default"]]},
+ partitions:{title:"partitions",block:"metadata-partition",data:1,badges:["matrixraft","rebalance-even"],set:[["copies",3,"matrixraft"],["spread","zone","metaserver"]]},
  meta:{title:"meta",block:"metaserver x3",badges:["quorum"],set:[["count",3,"graph"]]}
 };
 let view="wiring",picked="shards",lost=null;
