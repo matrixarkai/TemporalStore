@@ -3339,7 +3339,7 @@ impl DataNodeRuntime {
             // dirty state a dump consults.
             #[cfg(test)]
             let planted_write = is_write_command(&request.command);
-            let response = self.inner.engine.execute(request);
+            let response = self.inner.engine.execute_client_request(request);
             #[cfg(test)]
             note_planted_dirty_mark(response.status.ok && planted_write);
             return response;

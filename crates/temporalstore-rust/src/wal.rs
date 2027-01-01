@@ -3501,6 +3501,17 @@ impl LocalWriteAheadLogStore {
         }
     }
 
+    /// Drain the local stream into the OS without advancing the durable
+    /// sequence. A concurrent drain or roll may already cover this append.
+    pub(crate) fn write_local_pending(&self, shard_id: ShardId) -> Result<(), WriteAheadLogError> {
+        let writer = self.shard_writer(shard_id);
+        if writer.served_at_open || crate::served_storage::is_served(&self.inner.root) {
+            return Ok(());
+        }
+        let mut inner = writer.lock_append_inner_raw();
+        flush_pending_locked(&mut inner, shard_id)
+    }
+
     /// A COMMIT THAT DOES NOT WAIT: ask the loop flusher to make every record this shard has
     /// written durable on its next tick, and return at once.
     ///

@@ -109,6 +109,23 @@ fn synchronous_write_keeps_its_durable_barrier() {
 }
 
 #[test]
+fn local_client_reply_writes_the_tail_without_a_durable_barrier() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine_at(dir.path(), true);
+    let request = |key: &str| ExecuteRequest {
+        shard_id: 1,
+        command: Command::StringSet { key: key.into(), value: vec![42; 4096] },
+    };
+    assert!(engine.execute_client_request(request("accepted")).status.ok);
+    assert_eq!(engine.wal_store.group_write_counts(), (1, 1));
+    assert_eq!(engine.wal_store.durable_sequence_for_test(1), 0);
+    crate::wal::set_torn_batch_write(5);
+    let failed = engine.execute_client_request(request("failed"));
+    assert_eq!(failed.status.code, "wal_commit_failed");
+    assert_eq!(engine.wal_store.durable_sequence_for_test(1), 0);
+}
+
+#[test]
 fn crash_child() {
     let Some(path) = std::env::var_os("TS_ASYNC_STREAM_CRASH_DIRECTORY") else { return };
     let root = PathBuf::from(path);
@@ -116,8 +133,12 @@ fn crash_child() {
     put(&engine, "committed", b"durable prefix");
     engine.wal_store.flush(1).unwrap();
     assert_eq!(engine.wal_store.group_write_counts(), (1, 1));
+    assert!(engine.execute_client_request(ExecuteRequest {
+        shard_id: 1,
+        command: Command::StringSet { key: "client".into(), value: vec![42; 4096] },
+    }).status.ok);
     put(&engine, "pending", b"uncommitted tail");
-    assert_eq!(engine.wal_store.group_write_counts(), (1, 2));
+    assert_eq!(engine.wal_store.group_write_counts(), (2, 3));
     assert_eq!(engine.wal_store.stats_without_rescan(1).last_flushed_sequence, 1);
     std::fs::write(root.join("child-ready"), b"pending record remains buffered").unwrap();
     std::thread::sleep(Duration::from_secs(30));
@@ -149,6 +170,7 @@ fn killed_process_recovers_only_the_committed_prefix() {
     assert!(!child.0.wait().unwrap().success());
     let reopened = engine_at(root.path(), true);
     get(&reopened, "committed", Some(b"durable prefix".to_vec()));
+    get(&reopened, "client", Some(vec![42; 4096]));
     get(&reopened, "pending", None);
 }
 
