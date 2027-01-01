@@ -476,6 +476,7 @@ pub(super) fn start(
     let listener = TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;
     let address = listener.local_addr()?;
+    let standalone = raft.is_none();
     let executor = DataNodeExecutor { runtime, raft };
     let transport = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(TRANSPORT_WORKERS)
@@ -488,8 +489,12 @@ pub(super) fn start(
             if let Err(error) = transport.block_on(async move {
                 let listener = tokio::net::TcpListener::from_std(listener)?;
                 let incoming = TcpIncoming::from_listener(listener, true, None)?;
-                let adapter = Arc::new(TemporalStoreTonicAdapter::new(executor)
-                    .with_point_read_slots(TRANSPORT_WORKERS));
+                let adapter = TemporalStoreTonicAdapter::new(executor);
+                let adapter = Arc::new(if standalone {
+                    adapter.with_point_operation_slots(TRANSPORT_WORKERS)
+                } else {
+                    adapter.with_point_read_slots(TRANSPORT_WORKERS)
+                });
                 let service = TemporalStoreServiceServer::from_arc(adapter.clone())
                         .max_decoding_message_size(MAX_MESSAGE_BYTES)
                         .max_encoding_message_size(MAX_MESSAGE_BYTES);
