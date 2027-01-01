@@ -1756,3 +1756,106 @@ fn sender_fits_the_reorder_window_even_with_a_larger_apply_limit() {
         assert_eq!(cluster.commit_index(2).unwrap(), 5);
     }
 }
+
+#[test]
+fn smaller_peer_window_retries_the_same_prefix_until_it_fits() {
+    let config = RaftConfig {
+        max_inflights_apply_task: 64,
+        max_inflights_replicate: 64,
+        ..RaftConfig::default()
+    };
+    let leader = RaftCluster::new_single_shard_with_config(1, [1, 2, 3], config).unwrap();
+    leader.inner.write().unwrap().follower_pipeline = false;
+    leader.set_alive(2, false).unwrap();
+    for i in 0..32 {
+        leader.propose(Command::StringSet {
+            key: format!("rollout-{i}"),
+            value: vec![i],
+        }).unwrap();
+    }
+    leader.set_alive(2, true).unwrap();
+    let follower = RaftCluster::new_single_shard_with_config(
+        1, [1, 2, 3], RaftConfig { max_inflights_apply_task: 5, ..RaftConfig::default() },
+    ).unwrap();
+    for expected in [32, 16, 8] {
+        let request = leader.build_append_entries_request(2).unwrap();
+        assert_eq!(request.prev_log_index, 0);
+        assert_eq!(request.entries.len(), expected);
+        let reply = follower.receive_append_entries(request).unwrap();
+        assert_eq!(reply.reject_reason.as_deref(), Some("apply_inflight_backpressure"));
+        leader.record_append_entries_response(2, &reply).unwrap();
+        assert_eq!(leader.inner.read().unwrap().nodes[&2].pipeline_state.match_index, 0);
+    }
+    for index in (0..32).step_by(4) {
+        let request = leader.build_append_entries_request(2).unwrap();
+        assert_eq!(request.prev_log_index, index);
+        assert_eq!(request.entries.len(), 4);
+        let reply = follower.receive_append_entries(request).unwrap();
+        assert!(reply.success, "{reply:?}");
+        leader.record_append_entries_response(2, &reply).unwrap();
+    }
+    assert_eq!(follower.commit_index(2).unwrap(), 32);
+}
+
+#[test]
+fn smaller_peer_window_recovers_a_pending_quorum_without_crediting_refusals() {
+    let leader = RaftCluster::new_single_shard_with_config(
+        1,
+        [1, 2, 3],
+        RaftConfig {
+            max_inflights_apply_task: 64,
+            max_inflights_replicate: 64,
+            ..RaftConfig::default()
+        },
+    ).unwrap();
+    let receiver = RaftCluster::new_single_shard_with_config(
+        1,
+        [1, 2, 3],
+        RaftConfig { max_inflights_apply_task: 5, ..RaftConfig::default() },
+    ).unwrap();
+    // Stage the same pending suffix as concurrent proposers, without relying on thread timing.
+    {
+        let mut inner = leader.inner.write().unwrap();
+        let node = inner.nodes.get_mut(&1).unwrap();
+        let term = node.current_term;
+        for index in 1..=32 {
+            append_entry(node, RaftLogEntry {
+                leader_time_ms: current_time_ms(),
+                term,
+                index,
+                shard_id: 1,
+                command: Command::StringSet {
+                    key: format!("pending-{index}"),
+                    value: vec![1],
+                },
+            });
+        }
+    }
+    for expected in [32, 16, 8] {
+        let request = leader.build_append_entries_request(2).unwrap();
+        assert_eq!(request.entries.len(), expected);
+        assert_eq!(request.prev_log_index, 0);
+        let reply = receiver.receive_append_entries(request).unwrap();
+        assert!(!reply.success);
+        leader.record_append_entries_response(2, &reply).unwrap();
+        leader.advance_quorum_commit();
+        assert_eq!(leader.commit_index(1).unwrap(), 0);
+    }
+    let unaffected = leader.build_append_entries_request(3).unwrap();
+    assert_eq!(unaffected.entries.len(), 32);
+    leader.record_append_entries_send_failure(3).unwrap();
+    for index in (0..32).step_by(4) {
+        let request = leader.build_append_entries_request(2).unwrap();
+        assert_eq!(request.prev_log_index, index);
+        assert_eq!(request.entries.len(), 4);
+        let reply = receiver.receive_append_entries(request).unwrap();
+        assert!(reply.success, "{reply:?}");
+        leader.record_append_entries_response(2, &reply).unwrap();
+        leader.advance_quorum_commit();
+        assert_eq!(leader.commit_index(1).unwrap(), index + 4);
+    }
+    let heartbeat = leader.build_append_entries_request(2).unwrap();
+    assert!(heartbeat.entries.is_empty());
+    assert!(receiver.receive_append_entries(heartbeat).unwrap().success);
+    assert_eq!(receiver.commit_index(2).unwrap(), 32);
+}

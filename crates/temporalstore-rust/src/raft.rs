@@ -3909,6 +3909,8 @@ struct RaftNode {
     max_applied_index: u64,
     engine: TemporalEngine,
     engine_factory: Option<ReplicaEngineFactory>,
+    // Volatile sender hint (leader term, entries). A rejection conveys no log progress.
+    peer_append_limit: Option<(u64, u64)>,
     pipeline_state: RaftPeerPipelineRuntimeState,
 }
 
@@ -6255,6 +6257,7 @@ fn new_node_with_factory(
         max_applied_index: 0,
         engine,
         engine_factory,
+        peer_append_limit: None,
         pipeline_state: RaftPeerPipelineRuntimeState {
             next_index: 1,
             ..RaftPeerPipelineRuntimeState::default()
