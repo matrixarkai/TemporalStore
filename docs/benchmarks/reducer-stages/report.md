@@ -387,3 +387,23 @@ Each phase starts its clock before spawning 2,560 workers. At 15,000 ops/s all i
 | 8 | 724.85 | 609.97 | 2.27 | 47.03 | 107.5 |
 
 In trial 3 the scheduled read p99 was 1,010.31 ms while no read RPC exceeded 45.93 ms. At least 964 ms of the scheduled tail fell outside the RPC. Launching all read workers took 1,757.43 ms. These measurements cannot separate launch delay from later client scheduling delays.
+
+## Four-shard restart trials under shared load
+
+The same 262,144 fresh cases were used locally and across four groups of three voters. Each case has four updates and four queries. We checked every result, restarted all voters before the query phase, verified each worker ledger and reconstructed each replica log. All 2,097,152 operations passed correctness checks across 1,137,591 log frames. Concurrent compilation varied by trial, so these results describe shared-host behavior.
+
+Each trial used 64 workers per shard and 256 operations per worker per phase. The offered rate was 12,000 operations/s in each direction. Throughput uses total operations divided by summed phase durations. Tail columns report medians of per-trial p99 values.
+
+| Phase | Ops/s | Trials at target | RPC p99 ms | Scheduled p99 ms | Worst completion gap ms |
+|---|---:|---:|---:|---:|---:|
+| write | 3,721.65 | 0/16 | 143.09 | 11,080.66 | 510.32 |
+| read | 11,994.01 | 6/16 | 0.52 | 1.38 | 76.46 |
+
+Wall clocks moved backward 20 times across 20 of 64 shard runs. We excluded those shard runs from admission medians. RPC and phase timing used monotonic clocks across all runs. These cases had no expiry. Median time for successive groups of 4,096 admissions on a shard was 3,309, 3,241.5, 3,241.5, 3,177.5 ms. These are intervals between leader timestamps in the log. They exclude completion of the final RPC. The initial voter in slot one recorded 1,075,609 frames across the trials, including metadata and recovery frames. The next experiment groups concurrent proposals while preserving individual results.
+
+| Local implementation | Updates/s | Queries/s | Update block p99 µs | Query block p99 µs |
+|---|---:|---:|---:|---:|
+| baseline | 71,066,247.24 | 72,833,817.86 | 11.58 | 11.63 |
+| rust | 87,078,660.49 | 79,220,739.61 | 8.29 | 11.48 |
+
+Local timings alternate the order on one CPU over eight measured rounds after warmup. Each measured block covers 64 cases or 256 operations. These figures isolate arithmetic and exclude transport, log persistence and consensus. A distributed baseline remains unavailable.

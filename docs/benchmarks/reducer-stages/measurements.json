@@ -54061,5 +54061,1625 @@
       "write_ms": 29047,
       "read_ms": 1382
     }
-  ]
+  ],
+  "fourShard": {
+    "summary": {
+      "trials": 16,
+      "operations": 2097152,
+      "frames": 1137591,
+      "voter_one_frames": 1075609,
+      "median_admission_quarters_ms": [
+        3309,
+        3241.5,
+        3241.5,
+        3177.5
+      ],
+      "affected_shards": 20,
+      "time_regressions": 20,
+      "write": {
+        "qps": 3721.6539485359353,
+        "median_rpc_p99_ms": 143.0865,
+        "median_scheduled_p99_ms": 11080.66,
+        "max_gap_ms": 510.321,
+        "rate_pass": 0
+      },
+      "read": {
+        "qps": 11994.006291106663,
+        "median_rpc_p99_ms": 0.5215,
+        "median_scheduled_p99_ms": 1.375,
+        "max_gap_ms": 76.459,
+        "rate_pass": 6
+      }
+    },
+    "trials": [
+      {
+        "i": 0,
+        "fixture": "9af05124b873bb41f9dcac3b6b24eb05a6131d591fbf01cd356624fac3c4e713",
+        "ledger": "f9fcbfd85204e75dbcf9c369070fd915bf1046e4330758f5f564a66aa5e1f732",
+        "audit": {
+          "segment": 0,
+          "frames": 71138,
+          "replicas": 12,
+          "logical_writes": 65536
+        },
+        "shards": [
+          {
+            "shard": 1,
+            "frames": 16843,
+            "quarter_ms": [
+              7665,
+              4735,
+              3532,
+              4332
+            ],
+            "largest_admission_gap_ms": 402,
+            "backward_steps": 0
+          },
+          {
+            "shard": 2,
+            "frames": 16841,
+            "quarter_ms": [
+              7914,
+              4415,
+              3706,
+              4272
+            ],
+            "largest_admission_gap_ms": 359,
+            "backward_steps": 0
+          },
+          {
+            "shard": 3,
+            "frames": 16834,
+            "quarter_ms": [
+              7619,
+              4546,
+              3880,
+              4482
+            ],
+            "largest_admission_gap_ms": 522,
+            "backward_steps": 0
+          },
+          {
+            "shard": 4,
+            "frames": 16813,
+            "quarter_ms": [
+              7552,
+              4699,
+              3741,
+              4186
+            ],
+            "largest_admission_gap_ms": 402,
+            "backward_steps": 0
+          }
+        ],
+        "write": {
+          "qps": 3187.7036820857043,
+          "rpc_p99": 281591,
+          "scheduled_p99": 14803278,
+          "gap": 510321
+        },
+        "read": {
+          "qps": 11991.948764867338,
+          "rpc_p99": 1073,
+          "scheduled_p99": 4027,
+          "gap": 9705
+        }
+      },
+      {
+        "i": 1,
+        "fixture": "86b4d1984052fe4d41cab0f171d651ae5348fd597e8d428b9adcd9542d6f01b6",
+        "ledger": "c22ac01a68f81afff631f9c3873bcdc2cbe4ed8d9e2f626a288b773f2ca23d39",
+        "audit": {
+          "segment": 0,
+          "frames": 71113,
+          "replicas": 12,
+          "logical_writes": 65536
+        },
+        "shards": [
+          {
+            "shard": 1,
+            "frames": 16803,
+            "quarter_ms": [
+              3842,
+              2907,
+              2501,
+              3247
+            ],
+            "largest_admission_gap_ms": 152,
+            "backward_steps": 0
+          },
+          {
+            "shard": 2,
+            "frames": 16848,
+            "quarter_ms": [
+              4029,
+              2771,
+              3136,
+              2963
+            ],
+            "largest_admission_gap_ms": 138,
+            "backward_steps": 0
+          },
+          {
+            "shard": 3,
+            "frames": 16808,
+            "quarter_ms": [
+              3982,
+              2734,
+              2640,
+              3101
+            ],
+            "largest_admission_gap_ms": 145,
+            "backward_steps": 0
+          },
+          {
+            "shard": 4,
+            "frames": 16759,
+            "quarter_ms": [
+              3817,
+              2614,
+              2840,
+              2963
+            ],
+            "largest_admission_gap_ms": 130,
+            "backward_steps": 0
+          }
+        ],
+        "write": {
+          "qps": 5069.699079446121,
+          "rpc_p99": 142762,
+          "scheduled_p99": 7290375,
+          "gap": 151501
+        },
+        "read": {
+          "qps": 11987.561734040608,
+          "rpc_p99": 365,
+          "scheduled_p99": 808,
+          "gap": 8617
+        }
+      },
+      {
+        "i": 2,
+        "fixture": "2d13ab2071cd1063e49975d13fdb3243b2e7086f3ad5161a96a0d74c40887cbf",
+        "ledger": "dc87942e9be0603d008f82427b210cdc5a775666e6d6e1d7f6282492b74a5a1c",
+        "audit": {
+          "segment": 0,
+          "frames": 71217,
+          "replicas": 12,
+          "logical_writes": 65536
+        },
+        "shards": [
+          {
+            "shard": 1,
+            "frames": 16853,
+            "quarter_ms": [
+              5462,
+              6164,
+              5604,
+              5252
+            ],
+            "largest_admission_gap_ms": 113,
+            "backward_steps": 0
+          },
+          {
+            "shard": 2,
+            "frames": 16836,
+            "quarter_ms": [
+              5226,
+              4949,
+              6154,
+              5587
+            ],
+            "largest_admission_gap_ms": 110,
+            "backward_steps": 0
+          },
+          {
+            "shard": 3,
+            "frames": 16845,
+            "quarter_ms": [
+              5367,
+              6019,
+              5431,
+              4941
+            ],
+            "largest_admission_gap_ms": 130,
+            "backward_steps": 0
+          },
+          {
+            "shard": 4,
+            "frames": 16757,
+            "quarter_ms": [
+              5764,
+              4904,
+              4726,
+              5614
+            ],
+            "largest_admission_gap_ms": 109,
+            "backward_steps": 0
+          }
+        ],
+        "write": {
+          "qps": 2909.3491964840628,
+          "rpc_p99": 143411,
+          "scheduled_p99": 16569882,
+          "gap": 130120
+        },
+        "read": {
+          "qps": 12000.732466581212,
+          "rpc_p99": 683,
+          "scheduled_p99": 1777,
+          "gap": 8115
+        }
+      },
+      {
+        "i": 3,
+        "fixture": "51cb6a783b348727dfc892ae303a504ca23445b7b93a8ad054dcac586d2d6bf7",
+        "ledger": "9aa1da68870d91fd6b3bdf45d4318cdb036380ccf98aeffaa21368b776ab37d7",
+        "audit": {
+          "segment": 0,
+          "frames": 71070,
+          "replicas": 12,
+          "logical_writes": 65536
+        },
+        "shards": [
+          {
+            "shard": 1,
+            "frames": 16831,
+            "quarter_ms": [
+              5059,
+              3442,
+              3549,
+              3338
+            ],
+            "largest_admission_gap_ms": 97,
+            "backward_steps": 0
+          },
+          {
+            "shard": 2,
+            "frames": 16800,
+            "quarter_ms": [
+              5074,
+              3540,
+              3420,
+              3253
+            ],
+            "largest_admission_gap_ms": 100,
+            "backward_steps": 0
+          },
+          {
+            "shard": 3,
+            "frames": 16807,
+            "quarter_ms": [
+              5350,
+              3419,
+              3295,
+              3274
+            ],
+            "largest_admission_gap_ms": 90,
+            "backward_steps": 0
+          },
+          {
+            "shard": 4,
+            "frames": 16822,
+            "quarter_ms": [
+              5348,
+              3808,
+              3162,
+              3161
+            ],
+            "largest_admission_gap_ms": 89,
+            "backward_steps": 0
+          }
+        ],
+        "write": {
+          "qps": 4223.224642350819,
+          "rpc_p99": 131003,
+          "scheduled_p99": 9823782,
+          "gap": 100475
+        },
+        "read": {
+          "qps": 12000.732466581212,
+          "rpc_p99": 868,
+          "scheduled_p99": 2191,
+          "gap": 9255
+        }
+      },
+      {
+        "i": 4,
+        "fixture": "b2c722eaea67fe4c76aa5e180a647cbeec8db9c977287f71a556dd5a0a369f87",
+        "ledger": "4954fdc421ce9f4828737e184c964962c40aa845180e645e768728ecbf246907",
+        "audit": {
+          "segment": 0,
+          "frames": 71008,
+          "replicas": 12,
+          "logical_writes": 65536
+        },
+        "shards": [
+          {
+            "shard": 1,
+            "frames": 16764,
+            "quarter_ms": [
+              3333,
+              2945,
+              3428,
+              2870
+            ],
+            "largest_admission_gap_ms": 84,
+            "backward_steps": 0
+          },
+          {
+            "shard": 2,
+            "frames": 16776,
+            "quarter_ms": [
+              3218,
+              3143,
+              3329,
+              2856
+            ],
+            "largest_admission_gap_ms": 68,
+            "backward_steps": 0
+          },
+          {
+            "shard": 3,
+            "frames": 16757,
+            "quarter_ms": [
+              3251,
+              2631,
+              3680,
+              2795
+            ],
+            "largest_admission_gap_ms": 82,
+            "backward_steps": 0
+          },
+          {
+            "shard": 4,
+            "frames": 16847,
+            "quarter_ms": [
+              3696,
+              3492,
+              2996,
+              2975
+            ],
+            "largest_admission_gap_ms": 105,
+            "backward_steps": 0
+          }
+        ],
+        "write": {
+          "qps": 4968.612585291888,
+          "rpc_p99": 93591,
+          "scheduled_p99": 7612102,
+          "gap": 104908
+        },
+        "read": {
+          "qps": 11994.143484626646,
+          "rpc_p99": 388,
+          "scheduled_p99": 664,
+          "gap": 9216
+        }
+      },
+      {
+        "i": 5,
+        "fixture": "df7d870a298f563b214a9f2e5c2274b967687af12fa709d21bd15713184dfc00",
+        "ledger": "eb2354e24e72f91161e888bf1ef3a8cc00acbb4ac7cb220271ad02cbbb6ec2e8",
+        "audit": {
+          "segment": 0,
+          "frames": 71074,
+          "replicas": 12,
+          "logical_writes": 65536
+        },
+        "shards": [
+          {
+            "shard": 1,
+            "frames": 16814,
+            "quarter_ms": [
+              3185,
+              3264,
+              2955,
+              2978
+            ],
+            "largest_admission_gap_ms": 84,
+            "backward_steps": 0
+          },
+          {
+            "shard": 2,
+            "frames": 16737,
+            "quarter_ms": [
+              2814,
+              2747,
+              2807,
+              2998
+            ],
+            "largest_admission_gap_ms": 106,
+            "backward_steps": 0
+          },
+          {
+            "shard": 3,
+            "frames": 16838,
+            "quarter_ms": [
+              3233,
+              2935,
+              2794,
+              3388
+            ],
+            "largest_admission_gap_ms": 56,
+            "backward_steps": 0
+          },
+          {
+            "shard": 4,
+            "frames": 16763,
+            "quarter_ms": [
+              2990,
+              3007,
+              2755,
+              2818
+            ],
+            "largest_admission_gap_ms": 74,
+            "backward_steps": 0
+          }
+        ],
+        "write": {
+          "qps": 5272.405470635559,
+          "rpc_p99": 86283,
+          "scheduled_p99": 6779255,
+          "gap": 105243
+        },
+        "read": {
+          "qps": 12000.732466581212,
+          "rpc_p99": 328,
+          "scheduled_p99": 573,
+          "gap": 7930
+        }
+      },
+      {
+        "i": 6,
+        "fixture": "9352ae651f74c9d77d6f38833fe86ce20ed4b307dec1ad37e77e6ba53ec5f3cf",
+        "ledger": "6e69ff90e9b97dd63c0ce8803a3c12daa1d22117a48cbd782b215c6276069d1c",
+        "audit": {
+          "segment": 0,
+          "frames": 71025,
+          "replicas": 12,
+          "logical_writes": 65536
+        },
+        "shards": [
+          {
+            "shard": 1,
+            "frames": 16785,
+            "quarter_ms": [
+              3012,
+              2767,
+              2847,
+              3158
+            ],
+            "largest_admission_gap_ms": 77,
+            "backward_steps": 0
+          },
+          {
+            "shard": 2,
+            "frames": 16777,
+            "quarter_ms": [
+              3143,
+              3005,
+              2491,
+              3188
+            ],
+            "largest_admission_gap_ms": 72,
+            "backward_steps": 0
+          },
+          {
+            "shard": 3,
+            "frames": 16781,
+            "quarter_ms": [
+              2945,
+              2860,
+              2840,
+              3027
+            ],
+            "largest_admission_gap_ms": 81,
+            "backward_steps": 0
+          },
+          {
+            "shard": 4,
+            "frames": 16761,
+            "quarter_ms": [
+              2901,
+              2720,
+              2798,
+              3167
+            ],
+            "largest_admission_gap_ms": 75,
+            "backward_steps": 0
+          }
+        ],
+        "write": {
+          "qps": 5529.530880863989,
+          "rpc_p99": 83474,
+          "scheduled_p99": 6231712,
+          "gap": 77505
+        },
+        "read": {
+          "qps": 11998.53533504211,
+          "rpc_p99": 535,
+          "scheduled_p99": 1196,
+          "gap": 6832
+        }
+      },
+      {
+        "i": 7,
+        "fixture": "f2c8eba350fd8fe9bd9846034f921c72ace8cdd91fe05b98bac1e405c06d877f",
+        "ledger": "9897304af38640a3e82a399bf92f317c64e292686956136918b6fb8946863d93",
+        "audit": {
+          "segment": 0,
+          "frames": 71119,
+          "replicas": 12,
+          "logical_writes": 65536
+        },
+        "shards": [
+          {
+            "shard": 1,
+            "frames": 16876,
+            "quarter_ms": [
+              3119,
+              3412,
+              3127,
+              3307
+            ],
+            "largest_admission_gap_ms": 78,
+            "backward_steps": 0
+          },
+          {
+            "shard": 2,
+            "frames": 16778,
+            "quarter_ms": [
+              3157,
+              3421,
+              2746,
+              3038
+            ],
+            "largest_admission_gap_ms": 73,
+            "backward_steps": 0
+          },
+          {
+            "shard": 3,
+            "frames": 16811,
+            "quarter_ms": [
+              2854,
+              3315,
+              3177,
+              3132
+            ],
+            "largest_admission_gap_ms": 74,
+            "backward_steps": 0
+          },
+          {
+            "shard": 4,
+            "frames": 16783,
+            "quarter_ms": [
+              3069,
+              3219,
+              2739,
+              3115
+            ],
+            "largest_admission_gap_ms": 60,
+            "backward_steps": 0
+          }
+        ],
+        "write": {
+          "qps": 5030.39607000307,
+          "rpc_p99": 87885,
+          "scheduled_p99": 7257942,
+          "gap": 77682
+        },
+        "read": {
+          "qps": 12000.732466581212,
+          "rpc_p99": 1009,
+          "scheduled_p99": 2452,
+          "gap": 14441
+        }
+      },
+      {
+        "i": 8,
+        "fixture": "4b2852250dd5c93cdb5d3c095a999111070af973a4d1f1fcf24247caf62210e4",
+        "ledger": "5b1a64bbb109c35abd350e529f89e22debeaa3f45941f73a486e203f668f5205",
+        "audit": {
+          "segment": 0,
+          "frames": 71012,
+          "replicas": 12,
+          "logical_writes": 65536
+        },
+        "shards": [
+          {
+            "shard": 1,
+            "frames": 16796,
+            "quarter_ms": [
+              4072,
+              3614,
+              3795,
+              2869
+            ],
+            "largest_admission_gap_ms": 220,
+            "backward_steps": 0
+          },
+          {
+            "shard": 2,
+            "frames": 16775,
+            "quarter_ms": [
+              4110,
+              3597,
+              3654,
+              2760
+            ],
+            "largest_admission_gap_ms": 199,
+            "backward_steps": 0
+          },
+          {
+            "shard": 3,
+            "frames": 16766,
+            "quarter_ms": [
+              4260,
+              3363,
+              3684,
+              2830
+            ],
+            "largest_admission_gap_ms": 286,
+            "backward_steps": 0
+          },
+          {
+            "shard": 4,
+            "frames": 16809,
+            "quarter_ms": [
+              4020,
+              3486,
+              4025,
+              3092
+            ],
+            "largest_admission_gap_ms": 212,
+            "backward_steps": 0
+          }
+        ],
+        "write": {
+          "qps": 4470.395634379263,
+          "rpc_p99": 192614,
+          "scheduled_p99": 8928259,
+          "gap": 286031
+        },
+        "read": {
+          "qps": 11985.369422092173,
+          "rpc_p99": 508,
+          "scheduled_p99": 1554,
+          "gap": 13859
+        }
+      },
+      {
+        "i": 9,
+        "fixture": "76488a7daa9c11102a6a865769c1492374332776b976acc09ea010a241ce8d96",
+        "ledger": "1a52b5c145e3e06eaaf1cb436b26d08b6f6221bf7e3c397706eda60442e36496",
+        "audit": {
+          "segment": 0,
+          "frames": 71079,
+          "replicas": 12,
+          "logical_writes": 65536
+        },
+        "shards": [
+          {
+            "shard": 1,
+            "frames": 16756,
+            "quarter_ms": [
+              5677,
+              5352,
+              5483,
+              4387
+            ],
+            "largest_admission_gap_ms": 126,
+            "backward_steps": 1
+          },
+          {
+            "shard": 2,
+            "frames": 16777,
+            "quarter_ms": [
+              5946,
+              5598,
+              5758,
+              3847
+            ],
+            "largest_admission_gap_ms": 146,
+            "backward_steps": 1
+          },
+          {
+            "shard": 3,
+            "frames": 16822,
+            "quarter_ms": [
+              6138,
+              6339,
+              6269,
+              3469
+            ],
+            "largest_admission_gap_ms": 119,
+            "backward_steps": 1
+          },
+          {
+            "shard": 4,
+            "frames": 16806,
+            "quarter_ms": [
+              5918,
+              6340,
+              5713,
+              3700
+            ],
+            "largest_admission_gap_ms": 122,
+            "backward_steps": 1
+          }
+        ],
+        "write": {
+          "qps": 2798.4115461804518,
+          "rpc_p99": 149827,
+          "scheduled_p99": 17529711,
+          "gap": 149648
+        },
+        "read": {
+          "qps": 12000.732466581212,
+          "rpc_p99": 399,
+          "scheduled_p99": 981,
+          "gap": 9226
+        }
+      },
+      {
+        "i": 10,
+        "fixture": "dba42188bdb313f384254dd6d2a490d766f171bc3b37861027266306a3179e1a",
+        "ledger": "18595bd880abfc2ba482bebe6689d2aa91a0a445adffedd247969e6fca5dc552",
+        "audit": {
+          "segment": 0,
+          "frames": 71139,
+          "replicas": 12,
+          "logical_writes": 65536
+        },
+        "shards": [
+          {
+            "shard": 1,
+            "frames": 16774,
+            "quarter_ms": [
+              6004,
+              5215,
+              3915,
+              5797
+            ],
+            "largest_admission_gap_ms": 138,
+            "backward_steps": 1
+          },
+          {
+            "shard": 2,
+            "frames": 16846,
+            "quarter_ms": [
+              5513,
+              6077,
+              4443,
+              5915
+            ],
+            "largest_admission_gap_ms": 150,
+            "backward_steps": 1
+          },
+          {
+            "shard": 3,
+            "frames": 16815,
+            "quarter_ms": [
+              5775,
+              5874,
+              3879,
+              6014
+            ],
+            "largest_admission_gap_ms": 120,
+            "backward_steps": 1
+          },
+          {
+            "shard": 4,
+            "frames": 16800,
+            "quarter_ms": [
+              6158,
+              5952,
+              3892,
+              5410
+            ],
+            "largest_admission_gap_ms": 152,
+            "backward_steps": 1
+          }
+        ],
+        "write": {
+          "qps": 2824.9493512651406,
+          "rpc_p99": 150897,
+          "scheduled_p99": 17117633,
+          "gap": 151705
+        },
+        "read": {
+          "qps": 11996.339007871133,
+          "rpc_p99": 330,
+          "scheduled_p99": 529,
+          "gap": 8592
+        }
+      },
+      {
+        "i": 11,
+        "fixture": "8d272b0a25ff902d8fb2338d85227a82cb7d5d7b296a651925272f6a0fe148c1",
+        "ledger": "280374fbd644ebf8e1812211534a33320c472361f0ad92df25c836ff9bb3f77e",
+        "audit": {
+          "segment": 0,
+          "frames": 71002,
+          "replicas": 12,
+          "logical_writes": 65536
+        },
+        "shards": [
+          {
+            "shard": 1,
+            "frames": 16790,
+            "quarter_ms": [
+              3180,
+              3212,
+              2877,
+              3094
+            ],
+            "largest_admission_gap_ms": 79,
+            "backward_steps": 0
+          },
+          {
+            "shard": 2,
+            "frames": 16786,
+            "quarter_ms": [
+              3126,
+              3022,
+              2588,
+              3521
+            ],
+            "largest_admission_gap_ms": 76,
+            "backward_steps": 0
+          },
+          {
+            "shard": 3,
+            "frames": 16774,
+            "quarter_ms": [
+              2890,
+              2760,
+              3188,
+              3328
+            ],
+            "largest_admission_gap_ms": 62,
+            "backward_steps": 0
+          },
+          {
+            "shard": 4,
+            "frames": 16775,
+            "quarter_ms": [
+              3285,
+              2779,
+              2527,
+              3454
+            ],
+            "largest_admission_gap_ms": 75,
+            "backward_steps": 0
+          }
+        ],
+        "write": {
+          "qps": 5289.000080703737,
+          "rpc_p99": 84165,
+          "scheduled_p99": 6764326,
+          "gap": 79117
+        },
+        "read": {
+          "qps": 11998.53533504211,
+          "rpc_p99": 3194,
+          "scheduled_p99": 29473,
+          "gap": 76459
+        }
+      },
+      {
+        "i": 12,
+        "fixture": "1ec1b8bf823cff0539de37b2804dae828a75aa4ee500abf54301ad2f22d05199",
+        "ledger": "c96004cb176925137fb08a1348759ad717357c34bb81f394d6d62a27d280c51c",
+        "audit": {
+          "segment": 0,
+          "frames": 71170,
+          "replicas": 12,
+          "logical_writes": 65536
+        },
+        "shards": [
+          {
+            "shard": 1,
+            "frames": 16856,
+            "quarter_ms": [
+              4182,
+              5866,
+              7408,
+              4112
+            ],
+            "largest_admission_gap_ms": 364,
+            "backward_steps": 1
+          },
+          {
+            "shard": 2,
+            "frames": 16828,
+            "quarter_ms": [
+              4200,
+              5852,
+              7182,
+              4055
+            ],
+            "largest_admission_gap_ms": 409,
+            "backward_steps": 1
+          },
+          {
+            "shard": 3,
+            "frames": 16822,
+            "quarter_ms": [
+              4080,
+              5619,
+              7392,
+              3797
+            ],
+            "largest_admission_gap_ms": 465,
+            "backward_steps": 1
+          },
+          {
+            "shard": 4,
+            "frames": 16859,
+            "quarter_ms": [
+              4367,
+              5907,
+              7473,
+              3969
+            ],
+            "largest_admission_gap_ms": 453,
+            "backward_steps": 1
+          }
+        ],
+        "write": {
+          "qps": 2861.8340611353715,
+          "rpc_p99": 417692,
+          "scheduled_p99": 16956467,
+          "gap": 463743
+        },
+        "read": {
+          "qps": 11985.369422092173,
+          "rpc_p99": 6250,
+          "scheduled_p99": 11644,
+          "gap": 16994
+        }
+      },
+      {
+        "i": 13,
+        "fixture": "af5ec61c76b425dc884c6d87c2c3a10333a6f51aff1d869830312776ed8fe14e",
+        "ledger": "21c17caee8955c2b9926f0904c6cb270500dd7aafdae1fda3ea08d997857cdb5",
+        "audit": {
+          "segment": 0,
+          "frames": 71137,
+          "replicas": 12,
+          "logical_writes": 65536
+        },
+        "shards": [
+          {
+            "shard": 1,
+            "frames": 16805,
+            "quarter_ms": [
+              4690,
+              2695,
+              5078,
+              7315
+            ],
+            "largest_admission_gap_ms": 278,
+            "backward_steps": 1
+          },
+          {
+            "shard": 2,
+            "frames": 16813,
+            "quarter_ms": [
+              4332,
+              3036,
+              5005,
+              7317
+            ],
+            "largest_admission_gap_ms": 198,
+            "backward_steps": 1
+          },
+          {
+            "shard": 3,
+            "frames": 16842,
+            "quarter_ms": [
+              4298,
+              2934,
+              5781,
+              7228
+            ],
+            "largest_admission_gap_ms": 210,
+            "backward_steps": 1
+          },
+          {
+            "shard": 4,
+            "frames": 16811,
+            "quarter_ms": [
+              4176,
+              3053,
+              5274,
+              7006
+            ],
+            "largest_admission_gap_ms": 278,
+            "backward_steps": 1
+          }
+        ],
+        "write": {
+          "qps": 3048.8950918818327,
+          "rpc_p99": 246427,
+          "scheduled_p99": 15357663,
+          "gap": 278724
+        },
+        "read": {
+          "qps": 11980.987202925045,
+          "rpc_p99": 393,
+          "scheduled_p99": 801,
+          "gap": 9365
+        }
+      },
+      {
+        "i": 14,
+        "fixture": "d28f6a24a741b0636270b702eb95c3dbecd3864a1afbac47cd8ce596d56c1290",
+        "ledger": "b16f3c76b4f06edd5c08dea3499097aeb529b036868f3279de413eabace621a0",
+        "audit": {
+          "segment": 0,
+          "frames": 71111,
+          "replicas": 12,
+          "logical_writes": 65536
+        },
+        "shards": [
+          {
+            "shard": 1,
+            "frames": 16799,
+            "quarter_ms": [
+              4471,
+              6529,
+              6628,
+              3869
+            ],
+            "largest_admission_gap_ms": 181,
+            "backward_steps": 1
+          },
+          {
+            "shard": 2,
+            "frames": 16844,
+            "quarter_ms": [
+              4469,
+              6489,
+              7498,
+              3831
+            ],
+            "largest_admission_gap_ms": 222,
+            "backward_steps": 1
+          },
+          {
+            "shard": 3,
+            "frames": 16776,
+            "quarter_ms": [
+              4193,
+              6299,
+              7332,
+              3791
+            ],
+            "largest_admission_gap_ms": 153,
+            "backward_steps": 1
+          },
+          {
+            "shard": 4,
+            "frames": 16845,
+            "quarter_ms": [
+              4200,
+              6767,
+              7142,
+              4101
+            ],
+            "largest_admission_gap_ms": 210,
+            "backward_steps": 1
+          }
+        ],
+        "write": {
+          "qps": 2790.7848230634927,
+          "rpc_p99": 214073,
+          "scheduled_p99": 17788142,
+          "gap": 221506
+        },
+        "read": {
+          "qps": 11980.987202925045,
+          "rpc_p99": 3848,
+          "scheduled_p99": 10628,
+          "gap": 11209
+        }
+      },
+      {
+        "i": 15,
+        "fixture": "a84a6ea191b272f54b0993fcc9affa06e907798b9d11093067dcddfe66c005df",
+        "ledger": "39d07aac0d24883445350ba4848c9b1bdfef08764d766b365c7b553e956ce4a9",
+        "audit": {
+          "segment": 0,
+          "frames": 71177,
+          "replicas": 12,
+          "logical_writes": 65536
+        },
+        "shards": [
+          {
+            "shard": 1,
+            "frames": 16870,
+            "quarter_ms": [
+              3215,
+              2987,
+              5963,
+              5954
+            ],
+            "largest_admission_gap_ms": 100,
+            "backward_steps": 0
+          },
+          {
+            "shard": 2,
+            "frames": 16805,
+            "quarter_ms": [
+              3059,
+              2711,
+              5175,
+              5918
+            ],
+            "largest_admission_gap_ms": 106,
+            "backward_steps": 0
+          },
+          {
+            "shard": 3,
+            "frames": 16765,
+            "quarter_ms": [
+              3032,
+              2773,
+              4883,
+              5493
+            ],
+            "largest_admission_gap_ms": 106,
+            "backward_steps": 0
+          },
+          {
+            "shard": 4,
+            "frames": 16854,
+            "quarter_ms": [
+              2700,
+              3411,
+              6137,
+              5796
+            ],
+            "largest_admission_gap_ms": 111,
+            "backward_steps": 0
+          }
+        ],
+        "write": {
+          "qps": 3606.2290210752217,
+          "rpc_p99": 139953,
+          "scheduled_p99": 12337538,
+          "gap": 111697
+        },
+        "read": {
+          "qps": 12000.732466581212,
+          "rpc_p99": 323,
+          "scheduled_p99": 576,
+          "gap": 9155
+        }
+      }
+    ]
+  },
+  "fourShardLocal": {
+    "fixtures": [
+      "9af05124b873bb41f9dcac3b6b24eb05a6131d591fbf01cd356624fac3c4e713",
+      "86b4d1984052fe4d41cab0f171d651ae5348fd597e8d428b9adcd9542d6f01b6",
+      "2d13ab2071cd1063e49975d13fdb3243b2e7086f3ad5161a96a0d74c40887cbf",
+      "51cb6a783b348727dfc892ae303a504ca23445b7b93a8ad054dcac586d2d6bf7",
+      "b2c722eaea67fe4c76aa5e180a647cbeec8db9c977287f71a556dd5a0a369f87",
+      "df7d870a298f563b214a9f2e5c2274b967687af12fa709d21bd15713184dfc00",
+      "9352ae651f74c9d77d6f38833fe86ce20ed4b307dec1ad37e77e6ba53ec5f3cf",
+      "f2c8eba350fd8fe9bd9846034f921c72ace8cdd91fe05b98bac1e405c06d877f",
+      "4b2852250dd5c93cdb5d3c095a999111070af973a4d1f1fcf24247caf62210e4",
+      "76488a7daa9c11102a6a865769c1492374332776b976acc09ea010a241ce8d96",
+      "dba42188bdb313f384254dd6d2a490d766f171bc3b37861027266306a3179e1a",
+      "8d272b0a25ff902d8fb2338d85227a82cb7d5d7b296a651925272f6a0fe148c1",
+      "1ec1b8bf823cff0539de37b2804dae828a75aa4ee500abf54301ad2f22d05199",
+      "af5ec61c76b425dc884c6d87c2c3a10333a6f51aff1d869830312776ed8fe14e",
+      "d28f6a24a741b0636270b702eb95c3dbecd3864a1afbac47cd8ce596d56c1290",
+      "a84a6ea191b272f54b0993fcc9affa06e907798b9d11093067dcddfe66c005df"
+    ],
+    "measurements": [
+      {
+        "round": 0,
+        "engine": "baseline",
+        "phase": "write",
+        "ops": 1048576,
+        "ns": 18948371,
+        "p50": 3191,
+        "p95": 9001,
+        "p99": 17933,
+        "max": 395952
+      },
+      {
+        "round": 0,
+        "engine": "baseline",
+        "phase": "read",
+        "ops": 1048576,
+        "ns": 25278243,
+        "p50": 3477,
+        "p95": 14823,
+        "p99": 37429,
+        "max": 650122
+      },
+      {
+        "round": 0,
+        "engine": "rust",
+        "phase": "write",
+        "ops": 1048576,
+        "ns": 17067129,
+        "p50": 2666,
+        "p95": 8574,
+        "p99": 36090,
+        "max": 127103
+      },
+      {
+        "round": 0,
+        "engine": "rust",
+        "phase": "read",
+        "ops": 1048576,
+        "ns": 19257098,
+        "p50": 3398,
+        "p95": 8455,
+        "p99": 27722,
+        "max": 309657
+      },
+      {
+        "round": 1,
+        "engine": "rust",
+        "phase": "write",
+        "ops": 1048576,
+        "ns": 18348703,
+        "p50": 3103,
+        "p95": 8156,
+        "p99": 24712,
+        "max": 286085
+      },
+      {
+        "round": 1,
+        "engine": "rust",
+        "phase": "read",
+        "ops": 1048576,
+        "ns": 13136065,
+        "p50": 2400,
+        "p95": 6746,
+        "p99": 9930,
+        "max": 140954
+      },
+      {
+        "round": 1,
+        "engine": "baseline",
+        "phase": "write",
+        "ops": 1048576,
+        "ns": 14537932,
+        "p50": 2866,
+        "p95": 6867,
+        "p99": 8670,
+        "max": 54428
+      },
+      {
+        "round": 1,
+        "engine": "baseline",
+        "phase": "read",
+        "ops": 1048576,
+        "ns": 13580153,
+        "p50": 2617,
+        "p95": 6542,
+        "p99": 9126,
+        "max": 59617
+      },
+      {
+        "round": 2,
+        "engine": "baseline",
+        "phase": "write",
+        "ops": 1048576,
+        "ns": 14300149,
+        "p50": 2774,
+        "p95": 6926,
+        "p99": 11636,
+        "max": 158311
+      },
+      {
+        "round": 2,
+        "engine": "baseline",
+        "phase": "read",
+        "ops": 1048576,
+        "ns": 12650358,
+        "p50": 2623,
+        "p95": 5824,
+        "p99": 8555,
+        "max": 69953
+      },
+      {
+        "round": 2,
+        "engine": "rust",
+        "phase": "write",
+        "ops": 1048576,
+        "ns": 9411639,
+        "p50": 2006,
+        "p95": 4027,
+        "p99": 6087,
+        "max": 32754
+      },
+      {
+        "round": 2,
+        "engine": "rust",
+        "phase": "read",
+        "ops": 1048576,
+        "ns": 19236749,
+        "p50": 2547,
+        "p95": 10569,
+        "p99": 29332,
+        "max": 1089407
+      },
+      {
+        "round": 3,
+        "engine": "rust",
+        "phase": "write",
+        "ops": 1048576,
+        "ns": 12493408,
+        "p50": 2090,
+        "p95": 6514,
+        "p99": 8684,
+        "max": 383659
+      },
+      {
+        "round": 3,
+        "engine": "rust",
+        "phase": "read",
+        "ops": 1048576,
+        "ns": 11898153,
+        "p50": 2168,
+        "p95": 6390,
+        "p99": 9002,
+        "max": 92263
+      },
+      {
+        "round": 3,
+        "engine": "baseline",
+        "phase": "write",
+        "ops": 1048576,
+        "ns": 16744621,
+        "p50": 2989,
+        "p95": 7237,
+        "p99": 11526,
+        "max": 1263403
+      },
+      {
+        "round": 3,
+        "engine": "baseline",
+        "phase": "read",
+        "ops": 1048576,
+        "ns": 12845392,
+        "p50": 2464,
+        "p95": 5172,
+        "p99": 19669,
+        "max": 189761
+      },
+      {
+        "round": 4,
+        "engine": "baseline",
+        "phase": "write",
+        "ops": 1048576,
+        "ns": 16564836,
+        "p50": 3166,
+        "p95": 7862,
+        "p99": 12216,
+        "max": 86816
+      },
+      {
+        "round": 4,
+        "engine": "baseline",
+        "phase": "read",
+        "ops": 1048576,
+        "ns": 24825621,
+        "p50": 2939,
+        "p95": 10870,
+        "p99": 17131,
+        "max": 2687288
+      },
+      {
+        "round": 4,
+        "engine": "rust",
+        "phase": "write",
+        "ops": 1048576,
+        "ns": 8852813,
+        "p50": 1984,
+        "p95": 3195,
+        "p99": 4170,
+        "max": 82193
+      },
+      {
+        "round": 4,
+        "engine": "rust",
+        "phase": "read",
+        "ops": 1048576,
+        "ns": 9719911,
+        "p50": 2164,
+        "p95": 3588,
+        "p99": 4663,
+        "max": 26855
+      },
+      {
+        "round": 5,
+        "engine": "rust",
+        "phase": "write",
+        "ops": 1048576,
+        "ns": 12938032,
+        "p50": 2175,
+        "p95": 4152,
+        "p99": 21586,
+        "max": 491986
+      },
+      {
+        "round": 5,
+        "engine": "rust",
+        "phase": "read",
+        "ops": 1048576,
+        "ns": 14453439,
+        "p50": 2407,
+        "p95": 9231,
+        "p99": 23029,
+        "max": 95948
+      },
+      {
+        "round": 5,
+        "engine": "baseline",
+        "phase": "write",
+        "ops": 1048576,
+        "ns": 18219133,
+        "p50": 2833,
+        "p95": 13190,
+        "p99": 24162,
+        "max": 577652
+      },
+      {
+        "round": 5,
+        "engine": "baseline",
+        "phase": "read",
+        "ops": 1048576,
+        "ns": 20195600,
+        "p50": 3394,
+        "p95": 9993,
+        "p99": 22178,
+        "max": 400715
+      },
+      {
+        "round": 6,
+        "engine": "baseline",
+        "phase": "write",
+        "ops": 1048576,
+        "ns": 14417777,
+        "p50": 2824,
+        "p95": 6586,
+        "p99": 9100,
+        "max": 112617
+      },
+      {
+        "round": 6,
+        "engine": "baseline",
+        "phase": "read",
+        "ops": 1048576,
+        "ns": 17083966,
+        "p50": 3310,
+        "p95": 8480,
+        "p99": 13108,
+        "max": 247112
+      },
+      {
+        "round": 6,
+        "engine": "rust",
+        "phase": "write",
+        "ops": 1048576,
+        "ns": 12574267,
+        "p50": 2730,
+        "p95": 4806,
+        "p99": 10633,
+        "max": 157624
+      },
+      {
+        "round": 6,
+        "engine": "rust",
+        "phase": "read",
+        "ops": 1048576,
+        "ns": 16351285,
+        "p50": 3236,
+        "p95": 8135,
+        "p99": 12185,
+        "max": 111407
+      },
+      {
+        "round": 7,
+        "engine": "rust",
+        "phase": "write",
+        "ops": 1048576,
+        "ns": 11621535,
+        "p50": 2180,
+        "p95": 5710,
+        "p99": 7897,
+        "max": 86692
+      },
+      {
+        "round": 7,
+        "engine": "rust",
+        "phase": "read",
+        "ops": 1048576,
+        "ns": 13337731,
+        "p50": 2443,
+        "p95": 7287,
+        "p99": 10771,
+        "max": 68000
+      },
+      {
+        "round": 7,
+        "engine": "baseline",
+        "phase": "write",
+        "ops": 1048576,
+        "ns": 14616942,
+        "p50": 2823,
+        "p95": 6948,
+        "p99": 10430,
+        "max": 78107
+      },
+      {
+        "round": 7,
+        "engine": "baseline",
+        "phase": "read",
+        "ops": 1048576,
+        "ns": 15318015,
+        "p50": 2949,
+        "p95": 7306,
+        "p99": 10146,
+        "max": 84454
+      },
+      {
+        "round": 8,
+        "engine": "baseline",
+        "phase": "write",
+        "ops": 1048576,
+        "ns": 14895505,
+        "p50": 2814,
+        "p95": 6596,
+        "p99": 14303,
+        "max": 277664
+      },
+      {
+        "round": 8,
+        "engine": "baseline",
+        "phase": "read",
+        "ops": 1048576,
+        "ns": 11493124,
+        "p50": 2358,
+        "p95": 4521,
+        "p99": 8744,
+        "max": 112807
+      },
+      {
+        "round": 8,
+        "engine": "rust",
+        "phase": "write",
+        "ops": 1048576,
+        "ns": 9948198,
+        "p50": 1897,
+        "p95": 3156,
+        "p99": 7110,
+        "max": 620710
+      },
+      {
+        "round": 8,
+        "engine": "rust",
+        "phase": "read",
+        "ops": 1048576,
+        "ns": 10719196,
+        "p50": 2140,
+        "p95": 3503,
+        "p99": 12485,
+        "max": 367985
+      }
+    ],
+    "cpu": 0,
+    "executable": "c1a9c95f07f740f9e1d0efbc788f89f708c93224ae2375d03387387f6e55a201"
+  }
 }
