@@ -3317,6 +3317,20 @@ impl TemporalEngine {
         entries
     }
 
+    pub fn async_cache_enabled(&self, shard_id: ShardId) -> bool {
+        self.configs.with(shard_id, |config| config.is_some_and(|c| c.async_storage))
+            && self.infos.read().unwrap().get(&shard_id).is_some_and(|info| {
+                info.loaded && !info.recovering && !info.readonly && info.membership_valid
+                    && Config::for_table(&info.table_name).async_storage
+            })
+    }
+
+    pub(crate) fn cache_key_absent(&self, shard_id: ShardId, key: &str) -> bool {
+        self.shards.with_state(shard_id, |state| {
+            state.is_some_and(|shard| shard.string_address(key).is_none())
+        })
+    }
+
     pub fn get_config(&self, shard_id: ShardId) -> GetConfigResponse {
         if !self.is_shard_loaded(shard_id) {
             return GetConfigResponse {

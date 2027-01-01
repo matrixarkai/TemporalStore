@@ -829,7 +829,7 @@ impl RaftClusterInner {
     // An acknowledged entry may have reached a quorum before the next
     // heartbeat carried the updated commit index. A new election alone
     // cannot establish that the shorter committed prefix is current.
-    fn has_unresolved_prior_term(&self, node_id: RaftNodeId) -> bool {
+    pub(super) fn has_unresolved_prior_term(&self, node_id: RaftNodeId) -> bool {
         if self.local_node_id != Some(node_id) {
             return false;
         }

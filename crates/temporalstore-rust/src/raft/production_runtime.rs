@@ -4,6 +4,9 @@
 //! Production Raft/Meta-Raft runtime + timer-handle types and impls, split from raft.rs.
 use super::*;
 
+#[path = "resident_cache.rs"]
+mod resident_cache;
+
 fn validate_production_voters(
     nodes: &[ProductionRaftNode],
     local_node_id: RaftNodeId,
@@ -101,6 +104,7 @@ pub struct ProductionRaftRuntime {
     cluster: RaftCluster,
     peers: Arc<arc_swap::ArcSwap<BTreeMap<RaftNodeId, String>>>,
     peer_registration: Arc<Mutex<()>>,
+    resident: Arc<Mutex<resident_cache::ResidentCache>>,
 }
 
 impl ProductionRaftRuntime {
@@ -165,6 +169,7 @@ impl ProductionRaftRuntime {
             scoped_rpc_shard: None,
             peers: Arc::new(arc_swap::ArcSwap::from_pointee(peers)),
             peer_registration: Arc::new(Mutex::new(())),
+            resident: Arc::default(),
         })
     }
 
