@@ -36,6 +36,22 @@ On commit 5e93c4265, we alternated async, sync, sync, async three times per shap
 
 [Raw timings](latency.csv) include warmups (rep 0), client construction, encoding, decoding, combined transport and server time, verification and apply observation, and settled reads. Empty fields were unmeasured. Polling includes verification and scheduling delay. It cannot isolate WAL or quorum time.
 
+## Single-key control
+
+Does the write advantage survive when each request contains a single key? We repeated the three-voter test on the same build with two rounds of the same four-trial ordering per size, one warmup and ten measured requests per trial. This removes the multi-command sequential fallback. The [measurements](single-key.csv) use the same units and async / sync ordering as above. Wins compare acknowledgment times at matching seeds and repetition numbers.
+
+| Value | Write | Speedup | Write p95 | Immediate read | Write + immediate read | Async wins |
+|---|---:|---:|---:|---:|---:|---:|
+| 64 KiB | 1.01 / 45.04 | 44.4× | 2.72 / 88.99 | 0.67 / 1.13 | 1.68 / 46.66 | 40/40 |
+| 1024 KiB | 2.78 / 94.88 | 34.2× | 6.28 / 169.02 | 3.59 / 2.83 | 6.64 / 98.16 | 40/40 |
+| 4096 KiB | 6.37 / 201.55 | 31.6× | 13.28 / 263.67 | 16.77 / 11.54 | 23.78 / 221.87 | 40/40 |
+
+Two of 26 attempts interrupted the last 4 MiB pair. The sync trial failed its final post-apply read check. The assertion combined status and payload checks, so the original failure cannot distinguish an unavailable read from a wrong value. The async trial detected a term change after the ninth write. Restarting separate copies of the original voter directories recovered all 11 sync and 9 async values, including warmups, with exact contents. This establishes recovery in these two incidents only. The read failure remains unexplained.
+
+Both trials passed when repeated with the same inputs and additional status logging. The table and CSV include the successful repeats for 4 MiB trials 6 and 7, excluding the two interrupted attempts. For the first three completed pairs alone, the 4 MiB write medians were 6.10 / 221.80 ms.
+
+In the 24 completed trials, the client verified every value immediately and after all voters applied it. It waited for application between requests. The results describe isolated request latency under concurrent host load. They do not measure sustained queue growth or isolate quorum time.
+
 ## Choosing a storage mode
 
 - For regenerable KV blocks, eligible fresh non-expiring inserts can return after resident admission while WAL and quorum work continues asynchronously. A leader failure can lose acknowledged entries before commit. Budget for cache misses and recomputation. KVCache defaults to async on this branch and accepts an explicit sync override.
