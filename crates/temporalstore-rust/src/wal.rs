@@ -7,8 +7,8 @@
 //! sealed ones are `shard-{id}.wal.{start_log_id:020}.bin`, named so they sort into log order.
 //! Pieces written before the rename carry a `.jsonl` suffix; both are read, only `.bin` is written.
 //! `TS_WAL_SEGMENT_BYTES` sets when a piece is sealed. It defaults to
-//! [`DEFAULT_WAL_SEGMENT_BYTES`], 256 KiB, so a log ROLLS unless something says
-//! otherwise. Zero is still accepted and still means never seal, which leaves the log a
+//! 256 KiB locally, 8 MiB for buffered local async commands and 128 KiB on shared roots.
+//! Zero is still accepted and still means never seal, which leaves the log a
 //! single file behaving exactly as it did before pieces existed.
 //!
 //! Positions are **log ids**: a byte position in the log's whole history, not in whichever file
@@ -2586,7 +2586,7 @@ impl LocalWriteAheadLogStore {
         outcomes: Vec<WalOutcomeItem>,
         staged_blocks: Vec<StagedBlock>,
     ) -> Result<(WriteAheadLogRecord, u64), WriteAheadLogError> {
-        self.append_for_group_commit_observed(shard_id, command, outcomes, staged_blocks, false)
+        self.append_for_group_commit_observed(shard_id, command, outcomes, staged_blocks, false, false)
             .map(|(record, log_id, _)| (record, log_id))
     }
 
@@ -2596,10 +2596,11 @@ impl LocalWriteAheadLogStore {
         &self,
         shard_id: ShardId,
         command: Command,
+        async_storage: bool,
         outcomes: Vec<WalOutcomeItem>,
         staged_blocks: Vec<StagedBlock>,
     ) -> Result<(WriteAheadLogRecord, u64, Option<Arc<AcceptedStringAppend>>), WriteAheadLogError> {
-        self.append_for_group_commit_observed(shard_id, command, outcomes, staged_blocks, true)
+        self.append_for_group_commit_observed(shard_id, command, outcomes, staged_blocks, true, async_storage)
     }
 
     fn append_for_group_commit_observed(
@@ -2609,6 +2610,7 @@ impl LocalWriteAheadLogStore {
         outcomes: Vec<WalOutcomeItem>,
         staged_blocks: Vec<StagedBlock>,
         observe: bool,
+        async_storage: bool,
     ) -> Result<(WriteAheadLogRecord, u64, Option<Arc<AcceptedStringAppend>>), WriteAheadLogError> {
         if !wal_group_write_enabled() {
             return self.append_for_group_commit_unbuffered(shard_id, command, outcomes, staged_blocks)
@@ -2622,7 +2624,7 @@ impl LocalWriteAheadLogStore {
             staged_blocks,
             outcomes,
         };
-        self.append_buffered_record_observed(rec, observe)
+        self.append_buffered_record_observed(rec, observe, async_storage)
     }
 
     /// Retains one exact outcome batch before returning its logical receipt.
@@ -2643,7 +2645,7 @@ impl LocalWriteAheadLogStore {
         &self,
         rec: WriteAheadLogRecord,
     ) -> Result<(WriteAheadLogRecord, u64), WriteAheadLogError> {
-        self.append_buffered_record_observed(rec, false)
+        self.append_buffered_record_observed(rec, false, false)
             .map(|(record, id, _)| (record, id))
     }
 
@@ -2651,6 +2653,7 @@ impl LocalWriteAheadLogStore {
         &self,
         mut rec: WriteAheadLogRecord,
         observe: bool,
+        async_storage: bool,
     ) -> Result<(WriteAheadLogRecord, u64, Option<Arc<AcceptedStringAppend>>), WriteAheadLogError> {
         let shard_id = rec.shard_id;
         let writer = self.shard_writer(shard_id);
@@ -2747,7 +2750,7 @@ impl LocalWriteAheadLogStore {
         // Roll BEFORE buffering this record if what is already in the piece (written and
         // buffered) has filled it; the roll writes the buffered bytes first, so the sealed piece
         // is whole, and this record starts the next one.
-        if let Err(error) = roll_before_append(&mut inner, shard_id) {
+        if let Err(error) = roll_before_command(&mut inner, shard_id, async_storage) {
             recycle_encode_scratch(&mut inner, frame);
             return Err(error);
         }
@@ -7154,6 +7157,16 @@ fn read_at(path: &Path, physical: u64, size: u64) -> Result<Vec<u8>, WriteAheadL
 /// The exposure to weigh against that is file count: pieces accumulate while reclaim is blocked,
 /// and a log that reached a gigabyte would hold four thousand of them.
 fn wal_segment_bytes(root: &Path) -> u64 {
+    segment_target(root, false)
+}
+
+// Sealing synchronizes the outgoing file and directory under the shard guard.
+// Amortize this over a larger local async stream. A mixed synchronous append
+// checks the ordinary smaller target immediately. Explicit settings always win.
+// The larger unit can retain more data until the next whole-piece reclaim.
+const ASYNC_LOCAL_TARGET: u64 = 8 * 1024 * 1024;
+
+fn segment_target(root: &Path, async_storage: bool) -> u64 {
     if let Some(threshold) = SEGMENT_BYTES_OVERRIDE.with(|value| value.get()) {
         return threshold;
     }
@@ -7166,6 +7179,8 @@ fn wal_segment_bytes(root: &Path) -> u64 {
     .unwrap_or_else(|| {
         if crate::served_storage::is_served(root) {
             128 * 1024
+        } else if async_storage {
+            ASYNC_LOCAL_TARGET
         } else {
             DEFAULT_WAL_SEGMENT_BYTES
         }
@@ -7412,7 +7427,15 @@ fn roll_before_append(
     inner: &mut WriteAheadLogInner,
     shard_id: ShardId,
 ) -> Result<bool, WriteAheadLogError> {
-    let threshold = wal_segment_bytes(&inner.root);
+    roll_before_command(inner, shard_id, false)
+}
+
+fn roll_before_command(
+    inner: &mut WriteAheadLogInner,
+    shard_id: ShardId,
+    async_storage: bool,
+) -> Result<bool, WriteAheadLogError> {
+    let threshold = segment_target(&inner.root, async_storage);
     if threshold == 0 || !inner.append_lock_by_shard.contains_key(&shard_id) {
         return Ok(false);
     }
@@ -18098,6 +18121,44 @@ mod tests {
     }
 
     /// The group-commit reserve path rolls, and its records survive the roll.
+    #[test]
+    fn local_async_roll_respects_explicit_limits_and_recovers_mixed_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalWriteAheadLogStore::new(dir.path());
+        let append = |index: u64, buffered| {
+            store.append_for_group_commit_with_original(
+                1,
+                Command::StringSet { key: format!("key-{index}"), value: incompressible_seeded(8192, index) },
+                buffered,
+                Vec::new(),
+                Vec::new(),
+            ).unwrap().0.sequence
+        };
+        for index in 0..64 {
+            assert_eq!(append(index, true), index + 1);
+        }
+        assert_eq!(wal_segment_paths(dir.path(), 1).len(), 1);
+        let seq = append(64, false);
+        store.commit_barrier(1, seq).unwrap();
+        assert_eq!(wal_segment_paths(dir.path(), 1).len(), 2);
+        set_wal_segment_bytes_for_test(Some(4096));
+        let last = append(65, true);
+        set_wal_segment_bytes_for_test(None);
+        store.commit_barrier(1, last).unwrap();
+        assert_eq!(wal_segment_paths(dir.path(), 1).len(), 3);
+        drop(store);
+        let reopened = LocalWriteAheadLogStore::new(dir.path());
+        let rows = reopened.scan(1, 0, u64::MAX, u64::MAX).unwrap();
+        assert_eq!(rows.len(), 66);
+        for (index, (_, line)) in rows.iter().enumerate() {
+            let record = decode_wal_line(line).unwrap();
+            assert_eq!(record.sequence, index as u64 + 1);
+            let Some(Command::StringSet { key, value }) = record.command else { panic!("wrong record") };
+            assert_eq!(key, format!("key-{index}"));
+            assert_eq!(value, incompressible_seeded(8192, index as u64));
+        }
+    }
+
     #[test]
     fn the_group_commit_path_rolls_and_keeps_its_records() {
         set_wal_segment_bytes_for_test(Some(4 * 1024));

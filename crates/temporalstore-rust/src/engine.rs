@@ -1871,6 +1871,7 @@ impl TemporalEngine {
                         .append_for_group_commit_with_original(
                             request.shard_id,
                             command,
+                            config.async_storage,
                             std::mem::take(&mut staged_outcomes),
                             if carried_blocks.is_empty() {
                                 block_in_wal::take_staged()
