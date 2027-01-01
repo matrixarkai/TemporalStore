@@ -1720,3 +1720,39 @@ fn next_append_keeps_confirmed_match_while_commit_lags() {
     assert_eq!(matched(), 1);
     assert_eq!(leader.commit_index(3).unwrap(), 0);
 }
+
+#[test]
+fn sender_fits_the_reorder_window_even_with_a_larger_apply_limit() {
+    for (enabled, expected) in [(true, 2usize), (false, 5)] {
+        let cluster = RaftCluster::new_single_shard_with_config(
+            1,
+            [1, 2, 3],
+            RaftConfig {
+                enable_reorder_queue: enabled,
+                reorder_window_size: 2,
+                max_inflights_apply_task: 8,
+                max_inflights_replicate: 8,
+                ..RaftConfig::default()
+            },
+        ).unwrap();
+        cluster.inner.write().unwrap().follower_pipeline = false;
+        cluster.set_alive(2, false).unwrap();
+        for i in 0..5 {
+            cluster.propose(Command::StringSet {
+                key: format!("catchup-{i}"),
+                value: vec![i],
+            }).unwrap();
+        }
+        cluster.set_alive(2, true).unwrap();
+        let mut sent = 0;
+        while sent < 5 {
+            let request = cluster.build_append_entries_request(2).unwrap();
+            assert_eq!(request.entries.len(), expected.min(5 - sent));
+            sent += request.entries.len();
+            let reply = cluster.receive_append_entries(request).unwrap();
+            assert!(reply.success, "{reply:?}");
+            cluster.record_append_entries_response(2, &reply).unwrap();
+        }
+        assert_eq!(cluster.commit_index(2).unwrap(), 5);
+    }
+}
