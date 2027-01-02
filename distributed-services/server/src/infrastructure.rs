@@ -334,6 +334,29 @@ fn processes<'a>(nodes: &'a [Value], hosts: &[Value], catalog: &'a [Value], stud
     found
 }
 
+/// Every setting of every node with the value it will have: the node's own, or the block's default.
+pub fn filled(nodes: &[Value]) -> Value {
+    let catalog = catalog();
+    let mut found = serde_json::Map::new();
+    for node in nodes {
+        let Some(own) = manifest(catalog, node) else { continue };
+        let mut values = serde_json::Map::new();
+        for setting in own["settings"].as_array().into_iter().flatten() {
+            values.insert(text(&setting["name"]).into(), setting["default"].clone());
+        }
+        for (name, value) in own["policy"].as_object().into_iter().flatten() {
+            values.insert(name.clone(), value.clone());
+        }
+        for (name, value) in node["settings"].as_object().into_iter().flatten() {
+            values.insert(name.clone(), value.clone());
+        }
+        if !values.is_empty() {
+            found.insert(text(&node["name"]).into(), values.into());
+        }
+    }
+    found.into()
+}
+
 /// Where each copy runs.
 pub fn placement(nodes: &[Value], hosts: &[Value]) -> Value {
     let placed: Vec<Value> = processes(nodes, hosts, catalog(), 0)

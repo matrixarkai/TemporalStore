@@ -785,12 +785,23 @@ function canvasView(live, templates, health, catalog, useCases) {
     const join = el('button', { disabled: !from.length || !to.length,
       onclick: () => connect(...from[Number(source.value)], ...to[Number(target.value)]) }, 'Connect');
 
+    // Where the planned copies land: zone, then host, then the processes on it.
+    const zones = (placement) => {
+      const by = (rows, key) => Object.entries(rows.reduce((all, row) => {
+        (all[row[key] || 'none'] ??= []).push(row);
+        return all;
+      }, {})).sort();
+      return el('div', { class: 'zones' }, by(placement, 'zone').map(([zone, inZone]) => el('div', {},
+        el('strong', {}, 'Zone ' + zone),
+        el('ul', {}, by(inZone, 'host').map(([host, on]) => el('li', {}, host + ': ' + on.map((p) => p.name).join(', ')))))));
+    };
     const plan = board.plan;
     const review = el('div', {},
       stale && el('p', { class: 'bad' }, 'The live graph changed. Discard the draft to continue.'),
       plan && (plan.changes.length
         ? el('ul', {}, plan.changes.map((c) => el('li', { class: c.level === 'compatible' ? 'ok' : 'bad' }, c.level + ': ' + c.text + (c.cost ? ' (' + c.cost + ')' : ''))))
         : el('p', {}, 'No changes.')),
+      plan?.placement?.length > 0 && zones(plan.placement),
       plan?.verdict === 'breaking' && el('label', { class: 'inline' },
         el('input', { type: 'checkbox', checked: board.allow, onchange: (e) => { board.allow = e.target.checked; paintSide(); } }),
         ' Allow breaking changes'),
