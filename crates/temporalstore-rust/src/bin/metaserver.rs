@@ -1105,7 +1105,18 @@ fn dispatch_raft_rebalance_task(
             }
             (shard_id, replicas)
         }).collect();
-        runtime.cluster().plan_raft_rebalance_placements_with_projection(options, &projected_replicas)
+        let (mut balance, mut servers) = runtime.cluster()
+            .plan_raft_rebalance_placements_with_projection(options, &projected_replicas);
+        let (mut replacements, gone) = runtime.cluster().plan_raft_dead_replacements(
+            env_u64("TS_META_RAFT_REPLACE_DEAD_AFTER_MS", 0), options, &projected_replicas,
+        );
+        // Repairing a shard comes before balancing it.
+        balance.retain(|(plan, _)| replacements.iter().all(|(dead, _)| dead.shard_id != plan.shard_id));
+        replacements.append(&mut balance);
+        for (node_id, address) in gone {
+            servers.entry(node_id).or_insert(address);
+        }
+        (replacements, servers)
     };
     let shards = if candidates.is_empty() {
         active
@@ -1403,13 +1414,17 @@ fn dispatch_raft_source_unload(
         return;
     };
     token.load_version = source.load_version;
-    let Ok(response) = post_json_with_options_and_headers::<_, UnloadShardResponse>(
+    // A dropped server is not coming back, so there is nothing to ask it to unload.
+    // Until an operator drops it, a node that returns still unloads its copy.
+    let dropped = runtime.cluster().list_servers().servers.iter().any(|server| {
+        server.server_addr == source.server_addr
+            && server.state == temporalstore_rust::meta::MetaEntityState::Dropped
+    });
+    let unloaded = dropped || post_json_with_options_and_headers::<_, UnloadShardResponse>(
         &source.server_addr, "/shards/unload_rebalance_source", &token,
         &temporalstore_rust::meta::admin_auth_header(), http,
-    ) else {
-        return;
-    };
-    if response.status.ok {
+    ).is_ok_and(|response| response.status.ok);
+    if unloaded {
         if shard_scoped {
             persist_shard_rebalance_transition(
                 runtime, state, state.with_source_unloaded(task.id, *node_id, source.load_version, now_ms),
@@ -1480,10 +1495,35 @@ fn initialize_raft_rebalance_candidate(
     }
     // Bound placement attempts even when a candidate fails its safety checks.
     *attempts += 1;
-    let Some(source_membership) = observe_rebalance_membership(&source_addr, shard_id, http) else {
+    // A replacement takes over from a node the planner found silent. It must not
+    // answer the metaserver either, and a surviving copy speaks for the shard.
+    let gone = if placement.reason == ShardReassignmentReason::OwnerUnavailable {
+        if observe_rebalance_membership(&source_addr, shard_id, http).is_some() {
+            return false;
+        }
+        let Some(record) = cluster.list_servers().servers.into_iter()
+            .find(|server| server.server_addr == source_addr)
+        else {
+            return false;
+        };
+        let Some(state) = record.shard_states.iter().find(|state| state.shard_id == shard_id) else {
+            return false;
+        };
+        Some((record.node_id, state.load_version))
+    } else {
+        None
+    };
+    let source_membership = match gone {
+        None => observe_rebalance_membership(&source_addr, shard_id, http),
+        Some(_) => servers.values().filter(|address| **address != source_addr)
+            .find_map(|address| observe_rebalance_membership(address, shard_id, http)),
+    };
+    let Some(source_membership) = source_membership else {
         return false;
     };
-    if source_membership.joint.is_some() || source_membership.voters.contains(&target_node_id) {
+    if source_membership.joint.is_some() || source_membership.voters.contains(&target_node_id)
+        || gone.is_some_and(|(node_id, _)| !source_membership.voters.contains(&node_id))
+    {
         return false;
     }
     let Some(leader_addr) = servers.get(&source_membership.leader_id) else {
@@ -1502,12 +1542,27 @@ fn initialize_raft_rebalance_candidate(
     let mut membership_version = 1;
     let info_path = format!("/get_info/{shard_id}");
     for node in raft.nodes.iter().filter(|node| node.replica_role == RaftReplicaRole::Voter) {
-        if !node.alive {
-            return false;
-        }
         let Some(server_addr) = servers.get(&node.node_id) else {
             return false;
         };
+        if let Some((_, load_version)) = gone.filter(|(node_id, _)| *node_id == node.node_id) {
+            if node.node_id == raft.leader_id {
+                return false;
+            }
+            addresses.insert(node.node_id, server_addr.clone());
+            replicas.push(ShardReplica {
+                shard_id,
+                replica_id: node.node_id,
+                node_id: node.node_id,
+                role: ShardRole::Secondary,
+                state: ShardReplicaState::Normal,
+                load_version,
+            });
+            continue;
+        }
+        if !node.alive {
+            return false;
+        }
         let Ok(response) = get_json_with_options::<temporalstore_rust::control::GetInfoResponse>(
             server_addr, &info_path, http,
         ) else {
@@ -1533,7 +1588,7 @@ fn initialize_raft_rebalance_candidate(
     if replicas.len() < 2
         || !addresses.contains_key(&raft.leader_id)
         || !addresses.keys().copied().eq(source_membership.voters.iter().copied())
-        || addresses.get(&source_membership.node_id) != Some(&source_addr)
+        || addresses.get(&gone.map_or(source_membership.node_id, |(node_id, _)| node_id)) != Some(&source_addr)
         || !addresses.values().any(|address| address == &shard.server_addr)
     {
         return false;
@@ -1549,7 +1604,8 @@ fn initialize_raft_rebalance_candidate(
     let target_membership = observe_rebalance_membership(&placement.to_server, shard_id, http);
     if target_membership.is_none() || !raft.nodes.iter().any(|node| node.node_id == target_node_id) {
         *bootstrap_pending |= prepare_rebalance_learner(
-            shard_id, table.table_id, target_node_id, &placement.to_server, &addresses, http,
+            shard_id, table.table_id, target_node_id, &placement.to_server, &addresses,
+            gone.map(|(node_id, _)| node_id), http,
         );
         return false;
     }
@@ -1563,7 +1619,8 @@ fn initialize_raft_rebalance_candidate(
         return false;
     }
     if target_membership.bootstrap_learner && !register_rebalance_learner(
-        shard_id, target_node_id, &placement.to_server, &addresses, http,
+        shard_id, target_node_id, &placement.to_server, &addresses,
+        gone.map(|(node_id, _)| node_id), http,
     ) {
         *bootstrap_pending = true;
         return false;
@@ -1597,7 +1654,10 @@ fn initialize_raft_rebalance_candidate(
         pending_load_request: None,
         replacement_replica_id: None,
     };
-    admit_raft_rebalance_move(runtime, &state, placement, target_node_id, expected_generation, now_ms, http)
+    admit_raft_rebalance_move(
+        runtime, &state, placement, target_node_id, expected_generation,
+        gone.map(|_| (source_membership.node_id, source_membership.leader_id)), now_ms, http,
+    )
 }
 
 /// Returns whether the planner should retry admission while the learner starts.
@@ -1607,6 +1667,7 @@ fn prepare_rebalance_learner(
     target_node_id: u64,
     target_addr: &str,
     voters: &std::collections::BTreeMap<u64, String>,
+    silent: Option<u64>,
     http: HttpRequestOptions,
 ) -> bool {
     use temporalstore_rust::raft::{InitialShardAssignment, ProductionRaftNode};
@@ -1624,7 +1685,7 @@ fn prepare_rebalance_learner(
         // A datanode can register before its Raft HTTP listener starts answering.
         return status.code == "node_request_failed";
     }
-    register_rebalance_learner(shard_id, target_node_id, target_addr, voters, http);
+    register_rebalance_learner(shard_id, target_node_id, target_addr, voters, silent, http);
     true
 }
 
@@ -1633,6 +1694,7 @@ fn register_rebalance_learner(
     target_node_id: u64,
     target_addr: &str,
     voters: &std::collections::BTreeMap<u64, String>,
+    silent: Option<u64>,
     http: HttpRequestOptions,
 ) -> bool {
     use temporalstore_rust::raft::{ProductionRaftNode, RegisterRebalancePeerRequest};
@@ -1642,7 +1704,7 @@ fn register_rebalance_learner(
         peer: ProductionRaftNode { node_id: target_node_id, addr: target_addr.to_owned() },
         expected_voters: voters.keys().copied().collect(),
     };
-    voters.values().all(|addr| {
+    voters.iter().filter(|(node_id, _)| Some(**node_id) != silent).all(|(_, addr)| {
         post_rebalance_status(addr, "/raft/rebalance/register_peer", &register, http).ok
     })
 }
@@ -1653,6 +1715,8 @@ fn admit_raft_rebalance_move(
     placement: ShardReassignment,
     target_node_id: u64,
     expected_generation: Option<u64>,
+    // For a silent source: the surviving node that speaks for it, and the leader.
+    witness: Option<(u64, u64)>,
     now_ms: u64,
     http_options: HttpRequestOptions,
 ) -> bool {
@@ -1667,7 +1731,15 @@ fn admit_raft_rebalance_move(
         topology.active_replica_ids.contains(&member.replica_id)
     }).map(|member| member.node_id).collect::<Vec<_>>();
     expected_voters.sort_unstable();
-    let Some(source_membership) = observe_rebalance_membership(&source.server_addr, topology.shard_id, http_options) else {
+    // The node that describes the shard: the source, or its leader when the source is silent.
+    let (described_by, described_addr) = match witness {
+        None => (source.node_id, source.server_addr.as_str()),
+        Some((_, leader)) => match topology.member_addr(leader) {
+            Some(address) if leader != source.node_id => (leader, address),
+            _ => return false,
+        },
+    };
+    let Some(source_membership) = observe_rebalance_membership(described_addr, topology.shard_id, http_options) else {
         return false;
     };
     let Some(target_membership) = observe_rebalance_membership(&placement.to_server, topology.shard_id, http_options) else {
@@ -1677,7 +1749,7 @@ fn admit_raft_rebalance_move(
         || source_membership.joint.is_some() || target_membership.joint.is_some()
         || source_membership.leader_id != target_membership.leader_id
         || source_membership.term != target_membership.term
-        || source_membership.node_id != source.node_id || target_membership.node_id != target_node_id
+        || source_membership.node_id != described_by || target_membership.node_id != target_node_id
     {
         return false;
     }
@@ -1693,18 +1765,21 @@ fn admit_raft_rebalance_move(
         || raft.current_term != source_membership.term
         || !raft.nodes.iter().any(|node| {
         node.node_id == target_node_id && node.alive && node.replica_role == RaftReplicaRole::Learner
+            // Replacing a lost copy waits until the new one has nearly caught up.
+            && (witness.is_none() || node.lag <= 1024)
     }) {
         return false;
     }
     let Ok(response) = get_json_with_options::<temporalstore_rust::control::GetInfoResponse>(
-        &source.server_addr, &format!("/get_info/{}", topology.shard_id), http_options,
+        described_addr, &format!("/get_info/{}", topology.shard_id), http_options,
     ) else {
         return false;
     };
     let Some(info) = response.info.filter(|info| {
         response.status.ok && info.loaded && !info.recovering
-            && info.shard_id == topology.shard_id && info.load_version == source.load_version
-            && info.local_node_id == Some(source.node_id)
+            && info.shard_id == topology.shard_id
+            && (witness.is_some() || info.load_version == source.load_version)
+            && info.local_node_id == Some(described_by)
     }) else {
         return false;
     };
@@ -1712,7 +1787,7 @@ fn admit_raft_rebalance_move(
         .max().and_then(|id| id.checked_add(1)) else {
         return false;
     };
-    let Some(load_version) = info.load_version.checked_add(1) else {
+    let Some(load_version) = info.load_version.max(source.load_version).checked_add(1) else {
         return false;
     };
     let plan = temporalstore_rust::rebalance::ShardMovePlan {
