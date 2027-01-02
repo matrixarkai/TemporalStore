@@ -110,6 +110,7 @@ impl SingleNodeMeta {
             frozen_since_ms: snapshot.frozen_since_ms,
             reserved_names: snapshot.reserved_names,
             documents: snapshot.documents,
+            document_partition: snapshot.document_partition,
             // Derived from the tables above rather than carried in the
             // snapshot, so a snapshot written before this existed still
             // restores with an index rather than an empty one.
@@ -208,6 +209,7 @@ impl MetaSnapshot {
             frozen_since_ms: state.frozen_since_ms.clone(),
             reserved_names: state.reserved_names.clone(),
             documents: state.documents.clone(),
+            document_partition: state.document_partition.clone(),
         }
     }
 }
