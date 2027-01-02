@@ -586,9 +586,48 @@ pub struct PutDocumentRequest {
     pub if_version: u64,
 }
 
+/// The part of the document names this metaserver group holds: from `start` up to, not including,
+/// `end`, where an empty `end` is no upper bound. The default holds every name, which is what a
+/// group that has never been split does. A move seals the leaving names, copies them, and then
+/// shrinks this range; the map of which group holds what is kept by whoever runs the move.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DocumentPartition {
+    #[serde(default)]
+    pub start: String,
+    #[serde(default)]
+    pub end: String,
+    /// When not empty, names from here up refuse changes while they are being moved.
+    #[serde(default)]
+    pub sealed_from: String,
+    /// Goes up by one with each change, so a step of a move cannot be applied twice.
+    #[serde(default)]
+    pub epoch: u64,
+}
+
+impl DocumentPartition {
+    pub fn holds(&self, name: &str) -> bool {
+        name >= self.start.as_str() && (self.end.is_empty() || name < self.end.as_str())
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Change the held range. In the same step, `import` is installed with its versions and any
+/// document outside the new range is dropped.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SetDocumentPartitionRequest {
+    pub partition: DocumentPartition,
+    pub if_epoch: u64,
+    #[serde(default)]
+    pub import: BTreeMap<String, StoredDocument>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DocumentsResponse {
     pub status: Status,
+    pub partition: DocumentPartition,
     pub documents: BTreeMap<String, StoredDocument>,
 }
 
@@ -1476,6 +1515,8 @@ pub enum MetaMutation {
     SetReservedNames(ReservedNames),
     /// Write or remove one stored document.
     PutDocument(PutDocumentRequest),
+    /// Change which document names this group holds.
+    SetDocumentPartition(SetDocumentPartitionRequest),
     /// Pin one shard to a location, or release it with an empty one.
     SetShardPreferredLocation(ShardPinRequest),
     /// Mute or resume metadata change. Recorded like any other mutation so it
@@ -1963,6 +2004,7 @@ pub(crate) struct MetaState {
     /// operator makes here.
     reserved_names: ReservedNames,
     documents: BTreeMap<String, StoredDocument>,
+    document_partition: DocumentPartition,
     /// When each frozen table was frozen, keyed `table:<namespace.table>`.
     /// Servers and proxies carry `frozen_since_ms` on the resource itself;
     /// tables do not, and adding a field there would touch every
@@ -2021,6 +2063,8 @@ pub struct MetaSnapshot {
     pub reserved_names: ReservedNames,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub documents: BTreeMap<String, StoredDocument>,
+    #[serde(default, skip_serializing_if = "DocumentPartition::is_default")]
+    pub document_partition: DocumentPartition,
     /// The table identity for each shard known to use data Raft.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub data_raft_shards: BTreeMap<ShardId, u64>,
@@ -2419,6 +2463,56 @@ impl SingleNodeMeta {
         DocumentsResponse {
             status: Status::ok(),
             documents: state.documents.clone(),
+            partition: state.document_partition.clone(),
+        }
+    }
+
+    /// One step of moving document names between groups.
+    pub fn set_document_partition(&self, request: SetDocumentPartitionRequest) -> AckResponse {
+        if let Some(status) = self.meta_change_refusal() {
+            return AckResponse { status };
+        }
+        let refusal = {
+            let state = self.inner.read().expect("meta lock poisoned");
+            Self::partition_refusal_in(&state, &request)
+        };
+        if let Some(status) = refusal {
+            return AckResponse { status };
+        }
+        self.record_mutation(MetaMutation::SetDocumentPartition(request.clone()));
+        self.apply_set_document_partition(request)
+    }
+
+    fn partition_refusal_in(state: &MetaState, request: &SetDocumentPartitionRequest) -> Option<Status> {
+        let next = &request.partition;
+        let current = state.document_partition.epoch;
+        if request.if_epoch != current || next.epoch != current + 1 {
+            return Some(Status::error("version_conflict", format!("the partition is at epoch {current}")));
+        }
+        if !next.end.is_empty() && next.start >= next.end {
+            return Some(Status::error("invalid_argument", "the range is empty"));
+        }
+        let fits = request.import.iter().all(|(name, document)| {
+            next.holds(name) && document.version > 0 && document.body.len() <= DOCUMENT_BODY_MAX
+        });
+        let kept = state.documents.keys().filter(|name| next.holds(name) && !request.import.contains_key(*name));
+        if !fits || kept.count() + request.import.len() > DOCUMENTS_MAX {
+            return Some(Status::error("invalid_argument", "the imported documents do not fit the range"));
+        }
+        None
+    }
+
+    pub(crate) fn apply_set_document_partition(&self, request: SetDocumentPartitionRequest) -> AckResponse {
+        let mut state = self.inner.write().expect("meta lock poisoned");
+        if let Some(status) = Self::partition_refusal_in(&state, &request) {
+            return AckResponse { status };
+        }
+        let next = request.partition;
+        state.documents.retain(|name, _| next.holds(name));
+        state.documents.extend(request.import);
+        state.document_partition = next;
+        AckResponse {
+            status: Status::ok(),
         }
     }
 
@@ -2449,6 +2543,13 @@ impl SingleNodeMeta {
         }
         if request.body.len() > DOCUMENT_BODY_MAX {
             return Some(Status::error("invalid_argument", "the document is too large"));
+        }
+        let partition = &state.document_partition;
+        if !partition.holds(name) {
+            return Some(Status::error("wrong_partition", format!("another metaserver group holds {name}")));
+        }
+        if !partition.sealed_from.is_empty() && name >= &partition.sealed_from {
+            return Some(Status::error("try_again", format!("{name} is being moved")));
         }
         let current = state.documents.get(name).map_or(0, |found| found.version);
         if request.if_version != current {
@@ -2772,6 +2873,7 @@ impl SingleNodeMeta {
                 self.apply_set_namespace_state(request, next, at_ms).status
             }
             MetaMutation::PutDocument(request) => self.apply_put_document(request).status,
+            MetaMutation::SetDocumentPartition(request) => self.apply_set_document_partition(request).status,
             MetaMutation::SetReservedNames(reserved) => {
                 self.apply_set_reserved_names(reserved).status
             }
@@ -7466,6 +7568,42 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
 
         assert!(put("graph", "", 2).ok);
         assert!(meta.documents().documents.is_empty());
+    }
+
+    #[test]
+    fn moving_part_of_the_documents_seals_them_and_then_gives_them_up() {
+        let (source, target) = (SingleNodeMeta::default(), SingleNodeMeta::default());
+        let put = |meta: &SingleNodeMeta, name: &str, if_version| {
+            meta.put_document(PutDocumentRequest { name: name.into(), body: "x".into(), if_version }).status
+        };
+        let set = |meta: &SingleNodeMeta, start: &str, end: &str, sealed: &str, epoch, import| {
+            meta.set_document_partition(SetDocumentPartitionRequest {
+                partition: DocumentPartition { start: start.into(), end: end.into(), sealed_from: sealed.into(), epoch },
+                if_epoch: epoch - 1,
+                import,
+            })
+            .status
+        };
+        assert!(put(&source, "alpha", 0).ok && put(&source, "zulu", 0).ok);
+
+        assert!(set(&source, "", "", "m", 1, BTreeMap::new()).ok);
+        assert_eq!(put(&source, "zulu", 1).code, "try_again");
+        assert!(put(&source, "alpha", 1).ok);
+
+        let moving: BTreeMap<_, _> = source.documents().documents.into_iter().filter(|(name, _)| name.as_str() >= "m").collect();
+        assert!(set(&target, "m", "", "m", 1, moving).ok);
+        assert!(set(&target, "m", "", "", 2, BTreeMap::new()).ok);
+        assert!(set(&source, "", "m", "", 2, BTreeMap::new()).ok);
+
+        assert_eq!(put(&source, "zulu", 1).code, "wrong_partition");
+        assert_eq!(source.documents().documents.len(), 1);
+        assert!(put(&target, "zulu", 1).ok);
+        assert_eq!(put(&target, "alpha", 0).code, "wrong_partition");
+        assert_eq!(set(&target, "a", "", "", 2, BTreeMap::new()).code, "version_conflict");
+
+        let restored = SingleNodeMeta::default();
+        assert!(restored.install_snapshot(source.export_snapshot()).status.ok);
+        assert_eq!(restored.documents().partition, source.documents().partition);
     }
 
     #[test]

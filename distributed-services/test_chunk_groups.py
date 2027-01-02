@@ -11,6 +11,7 @@ import unittest
 import urllib.error
 import urllib.request
 
+import split_documents
 import test_metaserver_product as product
 from test_metaserver_product import BIN, until
 from test_platform import RUST
@@ -21,6 +22,9 @@ NODES = [
     {"name": "store", "block": "chunk-node", "uses": ["meta"], "count": 4,
      "settings": {"first-table-nodes": 4}},
     {"name": "groups", "block": "chunk-group", "uses": ["meta"]},
+    # An empty second group, for the chunk nodes' documents to be split off to.
+    {"name": "raft-b", "block": "meta-raft", "uses": []},
+    {"name": "spare-meta", "block": "metaserver", "uses": ["raft-b"], "count": 3},
 ]
 # Node store-N serves the N-th port.
 STORES = {number: f"127.0.0.1:{17300 + 100 * (number - 1)}" for number in (1, 2, 3, 4)}
@@ -49,6 +53,12 @@ class ChunkGroupTests(product.MetaserverProductTests):
             return None
         return {address for group in json.loads(tables[0])["groups"] for address in group}
 
+    def metadata(self, node):
+        """The addresses Studio gave a metaserver node's copies, read from the launch file."""
+        lines = (self.run_path / "launch.sh").read_text().splitlines()
+        return [f"127.0.0.1:{line.split()[2]}" for line in lines
+                if line.startswith("start ") and line.split()[1].rsplit("-", 1)[0] == node]
+
     def test_a_lost_node_is_rebuilt_and_another_loss_is_then_survived(self):
         self.launch(NODES)
         objects = {f"object-{i}": os.urandom(1000 + 977 * i) for i in range(20)}
@@ -66,11 +76,21 @@ class ChunkGroupTests(product.MetaserverProductTests):
                       lambda: send(STORES[1], "PUT", f"/object/{name}", value) is not None)
             self.assertTrue(readable(2))
 
+            # Move the chunk nodes' documents to the second group; the repair below must follow.
+            first = split_documents.Group(self.metadata("meta"))
+            second = split_documents.Group(self.metadata("spare-meta"))
+            until("the second group", second.read)
+            split_documents.split(first, second, "c")
+            moved = second.read()[1]["chunk-table"]["version"]
+            self.assertNotIn("chunk-table", first.read()[1])
+
             kill(4)
             self.assertTrue(readable(1), "three of the four still hold two chunks of every object")
             survivors = [1, 2, 3]
             until("the lost node to leave every group",
                   lambda: (found := self.members(survivors)) and STORES[4] not in found, 120)
+            self.assertGreater(second.read()[1]["chunk-table"]["version"], moved)
+            self.assertNotIn("chunk-table", first.read()[1])
 
             # Without the rebuild, groups that had both this node and the first would now be short.
             kill(3)

@@ -157,8 +157,15 @@ even if clients can still reach it. The first table is made from the nodes regis
 (set `first-table-nodes` to wait for all of them), and a node added later holds nothing until it
 replaces a lost one: there is no rebalancing.
 
-### Data
-A `data` block says what is placed rather than what runs: how its keys are found (`keys`), what is
+### Splitting the metaserver's documents
+
+`split_documents.py` moves the upper part of the metaserver's document names (stored graphs, chunk
+tables) to a second metaserver group while both are in use: the source seals the leaving names, the
+target installs a copy, the map in the first group changes, and the source drops them. A step that
+was interrupted is finished by running it again. Only documents move. Tables and shards do not, and
+chunk nodes read the map from their first group and follow it. The launch file and data nodes do not.
+
+### DataA `data` block says what is placed rather than what runs: how its keys are found (`keys`), what is
 kept on each unit (`fields`), what a node reports for it (`load`) and its policy (`settings`). Studio
 refuses a graph where a data block lacks a module it requires or where nothing holds it. The policy
 is recorded with the graph; the engine does not enforce it yet.
