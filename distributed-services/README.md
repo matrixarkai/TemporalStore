@@ -155,8 +155,15 @@ It is a first version: nodes do not authenticate each other, an object is at mos
 in memory, writes need every member of the group, and a node the checkers cannot reach is replaced
 even if clients can still reach it.
 
-### Data
-A `data` block says what is placed rather than what runs: how its keys are found (`keys`), what is
+### Splitting the metaserver's documents
+
+`split_documents.py` moves the upper part of the metaserver's document names (stored graphs, chunk
+tables) to a second metaserver group while both are in use: the source seals the leaving names, the
+target installs a copy, the map in the first group changes, and the source drops them. A step that
+was interrupted is finished by running it again. Only documents move. Tables and shards do not, and
+the launch file, data nodes and chunk nodes do not follow the map.
+
+### DataA `data` block says what is placed rather than what runs: how its keys are found (`keys`), what is
 kept on each unit (`fields`), what a node reports for it (`load`) and its policy (`settings`). Studio
 refuses a graph where a data block lacks a module it requires or where nothing holds it. The policy
 is recorded with the graph; the engine does not enforce it yet.
