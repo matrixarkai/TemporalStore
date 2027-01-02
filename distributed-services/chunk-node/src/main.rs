@@ -23,6 +23,8 @@ const NODES: &str = "chunk-nodes";
 /// `{"k", "m", "groups": [[address, ...], ...]}`; a node's place in a group is its chunk's index.
 const TABLE: &str = "chunk-table";
 const GROUPS: usize = 8;
+/// Written by `split_documents.py`: which metaserver group holds which names.
+const PARTITION_MAP: &str = "0-partition-map";
 
 struct Config {
     address: String,
@@ -64,27 +66,46 @@ fn members(table: &Value, group: usize) -> Vec<String> {
 impl Node {
     // The metaserver. Only its leader takes a write; each address is tried in turn.
 
+    fn documents(&self, group: &[String]) -> Option<Value> {
+        group.iter().find_map(|address| {
+            let reply = request("GET", address, "/meta/documents", &[], self.config.token.as_deref()).ok()?;
+            let answer = serde_json::from_slice::<Value>(&reply.body).ok()?;
+            (answer["status"]["ok"] == true).then_some(answer)
+        })
+    }
+
+    /// The metaserver group that holds a name, and its documents. The configured group is asked
+    /// first: once names have been split off it, its partition map says where they went.
+    fn holder(&self, name: &str) -> Option<(Vec<String>, Value)> {
+        let first = self.documents(&self.config.metaservers)?;
+        let elsewhere = first["documents"][PARTITION_MAP]["body"].as_str()
+            .and_then(|body| serde_json::from_str::<Value>(body).ok())
+            .and_then(|map| {
+                let range = map["ranges"].as_array()?.iter()
+                    .rfind(|range| name >= range["from"].as_str().unwrap_or_default())?;
+                serde_json::from_value::<Vec<String>>(range["group"].clone()).ok()
+            })
+            // The map names the configured group by some or all of the same addresses.
+            .filter(|group| !group.iter().any(|address| self.config.metaservers.contains(address)));
+        match elsewhere {
+            Some(group) => self.documents(&group).map(|answer| (group, answer)),
+            None => Some((self.config.metaservers.clone(), first)),
+        }
+    }
+
     /// A document and its version; version 0 when there is none.
     fn document(&self, name: &str) -> Option<(Value, u64)> {
-        for address in &self.config.metaservers {
-            let Ok(reply) = request("GET", address, "/meta/documents", &[], self.config.token.as_deref()) else {
-                continue;
-            };
-            let Ok(answer) = serde_json::from_slice::<Value>(&reply.body) else { continue };
-            if answer["status"]["ok"] != true {
-                continue;
-            }
-            let found = &answer["documents"][name];
-            let body = found["body"].as_str().and_then(|body| serde_json::from_str(body).ok());
-            return Some((body.unwrap_or(Value::Null), found["version"].as_u64().unwrap_or(0)));
-        }
-        None
+        let (_, answer) = self.holder(name)?;
+        let found = &answer["documents"][name];
+        let body = found["body"].as_str().and_then(|body| serde_json::from_str(body).ok());
+        Some((body.unwrap_or(Value::Null), found["version"].as_u64().unwrap_or(0)))
     }
 
     /// Replace the version read; false when somebody else wrote first or no leader answered.
     fn store(&self, name: &str, body: &Value, version: u64) -> bool {
+        let Some((group, _)) = self.holder(name) else { return false };
         let write = json!({"name": name, "body": body.to_string(), "if_version": version}).to_string();
-        self.config.metaservers.iter().any(|address| {
+        group.iter().any(|address| {
             request("POST", address, "/meta/documents", write.as_bytes(), self.config.token.as_deref())
                 .ok()
                 .and_then(|reply| serde_json::from_slice::<Value>(&reply.body).ok())

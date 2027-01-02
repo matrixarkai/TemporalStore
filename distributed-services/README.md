@@ -161,7 +161,7 @@ even if clients can still reach it.
 tables) to a second metaserver group while both are in use: the source seals the leaving names, the
 target installs a copy, the map in the first group changes, and the source drops them. A step that
 was interrupted is finished by running it again. Only documents move. Tables and shards do not, and
-the launch file, data nodes and chunk nodes do not follow the map.
+chunk nodes read the map from their first group and follow it. The launch file and data nodes do not.
 
 ### DataA `data` block says what is placed rather than what runs: how its keys are found (`keys`), what is
 kept on each unit (`fields`), what a node reports for it (`load`) and its policy (`settings`). Studio
