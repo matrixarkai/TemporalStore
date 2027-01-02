@@ -2661,6 +2661,19 @@ fn handle(
                 backend_call!(meta, drop_namespace, req)
             })
         }
+        ("GET", "/meta/documents") => json_response(200, &backend_call!(meta, documents)),
+        ("POST", "/meta/documents") => parse_or(&request.body, |req: temporalstore_rust::meta::PutDocumentRequest| {
+            backend_call!(meta, put_document, req)
+        }),
+        ("POST", "/meta/namespace_move/slice") => parse_or(&request.body, |req: temporalstore_rust::meta::NamespaceMoveRequest| {
+            backend_call!(meta, namespace_move_slice, req)
+        }),
+        ("POST", "/meta/namespace_move/release") => parse_or(&request.body, |req: temporalstore_rust::meta::ReleaseNamespacesRequest| {
+            backend_call!(meta, release_namespaces, req)
+        }),
+        ("POST", "/meta/document_partition") => parse_or(&request.body, |req: temporalstore_rust::meta::SetDocumentPartitionRequest| {
+            backend_call!(meta, set_document_partition, req)
+        }),
         ("GET", "/meta/reserved_names") => {
             json_response(200, &backend_call!(meta, reserved_names))
         }
@@ -3266,6 +3279,17 @@ fn env_u64(name: &str, default: u64) -> u64 {
 }
 
 
+/// Largest metadata change one log entry may hold. A heartbeat lists every shard a data node
+/// serves, about 2 KB each, and a restore is the whole of the metadata in one entry.
+const META_RAFT_MAX_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
+
+fn meta_raft_config(max_entry_bytes: u64) -> RaftConfig {
+    RaftConfig {
+        max_memory_replicate_log_bytes: max_entry_bytes,
+        ..RaftConfig::default()
+    }
+}
+
 fn runtime_options_from_env() -> std::io::Result<ProductionMetaRaftRuntimeOptions> {
     let peers = match std::env::var("TS_META_RAFT_NODES") {
         Ok(peers) => peers,
@@ -3279,7 +3303,7 @@ fn runtime_options_from_env() -> std::io::Result<ProductionMetaRaftRuntimeOption
         engine: ProductionRaftEngineKind::TemporalRaft,
         local_node_id: env_u64("TS_META_RAFT_NODE_ID", 1),
         nodes: parse_meta_raft_nodes(&peers)?,
-        config: RaftConfig::default(),
+        config: meta_raft_config(env_u64("TS_META_RAFT_MAX_ENTRY_BYTES", META_RAFT_MAX_ENTRY_BYTES)),
         heartbeat_interval_ms: env_u64("TS_META_RAFT_HEARTBEAT_INTERVAL_MS", 100),
         election_tick_ms: env_u64("TS_META_RAFT_ELECTION_TICK_MS", 50),
         failure_detector_interval_ms: env_u64("TS_META_FAILURE_DETECTOR_INTERVAL_MS", 10_000),
@@ -3341,6 +3365,15 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_heartbeat_for_many_shards_fits_one_metadata_log_entry() {
+        let options = runtime_options_from_env().unwrap();
+        // 500 shards at about 2 KB each.
+        assert!(options.config.max_memory_replicate_log_bytes >= 1024 * 1024);
+        assert!(options.config.validate().is_ok());
+        assert_eq!(meta_raft_config(1).max_memory_replicate_log_bytes, 1);
+    }
 
     #[test]
     fn joint_voter_confirmation_requires_both_majorities_in_one_term() {

@@ -100,6 +100,57 @@ class GraphDeployTests(Base):
             script = self.app.admin("graph-files")["files"]["launch.sh"]
         self.assertIn("container b 6380 6379 tcp valkey/valkey:8-alpine VALKEY_EXTRA_FLAGS=--appendonly", script)
 
+    def test_a_replicated_metaserver_is_wired_to_all_its_copies(self):
+        meta = dict(node("meta", "metaserver", "raft"), count=3)
+        self.apply(self.plan_nodes([node("raft", "meta-raft"), meta, node("data", "datanode", "meta")]))
+        script = self.app.admin("graph-files")["files"]["launch.sh"]
+        lines = {line.split()[1]: line for line in script.splitlines()
+                 if line.startswith("start ") and not line.startswith("start()")}
+        copies = "127.0.0.1:17010,127.0.0.1:17110,127.0.0.1:17210"
+        for number in (1, 2, 3):
+            self.assertIn(f"TS_META_RAFT_NODE_ID={number}", lines[f"meta-{number}"])
+        self.assertIn("TS_META_RAFT_NODES=1=127.0.0.1:17010,2=127.0.0.1:17110,3=127.0.0.1:17210", lines["meta-2"])
+        self.assertIn(f"TS_META_HTTP_ENDPOINTS={copies}", lines["data"])
+        self.assertNotIn("TS_META_GRPC_TARGET", lines["data"])  # one gRPC target could not follow the leader
+        one = [node("raft", "meta-raft"), node("meta", "metaserver", "raft")]
+        self.assertIn("at least 3", self.refused(self.plan_nodes, one)[1])
+        bare = [dict(node("meta", "metaserver"), count=3)]
+        self.assertIn("at most 1", self.refused(self.plan_nodes, bare)[1])
+
+    def test_data_needs_its_modules_and_something_that_holds_it(self):
+        meta, raft = node("meta", "metaserver"), node("raft", "matrixraft")
+        data = [node(f"d{i}", "datanode", "meta", "raft") for i in (1, 2, 3)]
+        shard = node("orders", "temporalstore-shard", "meta", "raft")
+        self.assertIn("needs replication", self.refused(
+            self.plan_nodes, [meta, node("d", "datanode", "meta"), node("orders", "temporalstore-shard", "meta")])[1])
+        early = dict(shard, name="a-orders")  # checked before the raft group's size
+        self.assertIn("nothing in the graph holds", self.refused(self.plan_nodes, [meta, raft, early])[1])
+        # The data block is not one of the three copies the raft group needs.
+        self.assertIn("at least 3", self.refused(self.plan_nodes, [meta, raft, *data[:2], shard])[1])
+        for extra, words in [(dict(shard, count=2), "only a service"),
+                             (dict(shard, settings={"max-down": "two"}), "takes a value like"),
+                             (dict(shard, settings={"colour": 1}), "no setting")]:
+            self.assertIn(words, self.refused(self.plan_nodes, [meta, raft, *data, extra])[1])
+        self.apply(self.plan_nodes([meta, raft, *data, dict(shard, settings={"max-down": 2})]))
+        made = self.app.admin("graph-files")
+        self.assertEqual(made["skipped"], [])
+        self.assertNotIn("start orders", made["files"]["launch.sh"])  # data is not started
+
+    def test_a_plan_says_what_each_change_costs(self):
+        graph = [node("meta", "metaserver"), node("data", "datanode", "meta")]
+        costs = {c["text"]: c.get("cost") for c in self.plan_nodes(graph)["changes"]}
+        self.assertEqual(costs, {"data: new block": "starts 1 process", "meta: new block": "starts 1 process"})
+        self.apply(self.plan_nodes(graph))
+        changed = [graph[0], dict(graph[1], count=3)]
+        self.assertEqual([c["cost"] for c in self.plan_nodes(changed)["changes"]], ["restarts 3 processes"])
+        self.assertEqual([c["cost"] for c in self.plan_nodes(graph[:1])["changes"]], ["stops 1 process"])
+
+    def test_a_plan_fills_in_every_value(self):
+        meta = dict(node("meta", "metaserver"), settings={"stale-after-ms": 5000})
+        values = self.plan_nodes([meta, node("data", "datanode", "meta")])["values"]
+        self.assertEqual(values["meta"], {"stale-after-ms": 5000, "auto-rebalance": True})
+        self.assertNotIn("data", values)  # a block with no settings has nothing to fill
+
     def test_wire_counts_are_exported_as_metrics(self):
         self.apply(self.plan([WIRE]))
         self.post("ledger/count", {"item": "a", "request_id": "1"})
