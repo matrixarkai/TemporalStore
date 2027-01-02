@@ -197,6 +197,14 @@ that uses a metaserver with shard placement is given its admin token.
 A data node that is lost for good is not replaced: its shards keep serving on the copies that are
 left, and stay that many. The metaserver moves a copy only off a node that answers.
 
+### Backing up the metadata
+
+`GET /meta/snapshot` on the leader returns namespaces, tables, shard placement, servers and stored
+documents. To restore, start an empty metaserver group on the same addresses and send that
+`snapshot` to `POST /meta/snapshot` on its leader. It replaces everything the group holds, and
+changes made after the backup are lost. Data nodes keep serving meanwhile. The data itself is not in
+it. `test_restore.py` runs this.
+
 ### Data
 
 A `data` block says what is placed rather than what runs: how its keys are found (`keys`), what is
