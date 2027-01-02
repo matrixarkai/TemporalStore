@@ -2165,11 +2165,12 @@ impl TemporalEngine {
                     && (options.defer_barrier || self.concurrent_commit.load(std::sync::atomic::Ordering::Relaxed));
                 let batch_result = if use_data_only {
                     self.wal_store
-                        .append_batch_as_one_record_at(
+                        .append_outcome_batch_at(
                             shard_id,
                             staged_outcomes,
                             staged_blocks,
                             sync && !concurrent_commit,
+                            config.async_storage,
                         )
                         .map(|(record, log_id)| {
                             if concurrent_commit {

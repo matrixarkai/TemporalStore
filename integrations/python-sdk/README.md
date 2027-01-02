@@ -53,3 +53,29 @@ bridge, multi-shard routing uses its Rust implementation of the SDK's CRC-64
 bucket calculation. The topology resolves this option when it is created.
 Single-shard routing skips the checksum. Older bridges and installations
 without a native bridge use the SDK's Python calculation.
+
+### Concurrent async string writes
+
+Use one writer per shard and asyncio event loop. The writer groups up to four
+ready calls into a BatchExecute RPC without a timer. Groups split before adding
+an item that would take the commands over 1 MiB. A larger item travels alone.
+The channel stays owned by the caller.
+
+```python
+import asyncio
+import grpc
+from temporalstore_sdk import AsyncStringWriter
+
+async def put_values(endpoint, shard_id, items):
+    async with grpc.aio.insecure_channel(endpoint) as channel:
+        writer = AsyncStringWriter(channel, shard_id)
+        replies = await asyncio.gather(*(writer.set(k, v) for k, v in items))
+        for reply in replies:
+            if not reply.status.ok:
+                raise RuntimeError(reply.status.message)
+```
+
+Keep the number of concurrent calls bounded. Separate groups may complete out
+of order. Await a write before submitting a dependent update. Transport or
+batch failures raise for the group. A cancelled waiter or timeout may still
+leave an applied write. The writer does not retry or change shard durability.
