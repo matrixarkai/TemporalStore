@@ -281,8 +281,17 @@ impl Eq for SharedStateImage {}
 
 impl Serialize for SharedStateImage {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[cfg(test)]
+        IMAGE_SERIALIZES.with(|count| count.set(count.get() + 1));
         self.0.serialize(serializer)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread has serialized a held image, for the tests that say a write
+    /// serializes none.
+    pub(crate) static IMAGE_SERIALIZES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 impl<'de> Deserialize<'de> for SharedStateImage {
@@ -402,13 +411,21 @@ fn raft_durable_fingerprint_of(
     // every node -- cost O(log length), the very cost incremental WAL records exist to
     // remove. A raft log only ever grows at the tail or has a suffix replaced, so its
     // length together with the first and last (index, term) changes whenever it does.
+    // The installed image is left out and stood for by its size, beside the index and term the
+    // snapshot already carries: it is the whole shard, and encoding it here cost every write a
+    // pass over all of it. Its file is named by that same index.
+    let mut installed_snapshot = record.installed_snapshot.clone();
+    let image_bytes = installed_snapshot
+        .as_mut()
+        .and_then(|snapshot| snapshot.state_image.take())
+        .map(|image| image.payload_bytes() as u64);
     let reduced = RaftWalRecord {
         hard_state: record.hard_state.clone(),
         membership: record.membership.clone(),
         replica_role: record.replica_role,
         joint_membership: record.joint_membership.clone(),
         latest_external_snapshot_ref: record.latest_external_snapshot_ref.clone(),
-        installed_snapshot: record.installed_snapshot.clone(),
+        installed_snapshot,
         apply_snapshot_fence: record.apply_snapshot_fence.clone(),
         storage_apply_fence: record.storage_apply_fence.clone(),
         pipeline_state: RaftPeerPipelineRuntimeState::default(),
@@ -420,6 +437,9 @@ fn raft_durable_fingerprint_of(
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     std::hash::Hasher::write(&mut hasher, &bytes);
     std::hash::Hasher::write_u64(&mut hasher, entry_count as u64);
+    if let Some(image_bytes) = image_bytes {
+        std::hash::Hasher::write_u64(&mut hasher, image_bytes);
+    }
     for (index, term) in [first, last].into_iter().flatten() {
         std::hash::Hasher::write_u64(&mut hasher, index);
         std::hash::Hasher::write_u64(&mut hasher, term);

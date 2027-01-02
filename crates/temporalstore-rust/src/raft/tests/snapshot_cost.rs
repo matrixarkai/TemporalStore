@@ -1166,7 +1166,9 @@ fn a_deployed_leader_that_applied_past_its_image_trims_its_log_and_reopens_whole
     // A write after the trim builds a record that names the installed image. It must not copy it:
     // the image is the whole shard, and a copy per write made a large shard write a few times a
     // second.
+    // Nor may it serialize it, which the persist path did to see whether anything had changed.
     snapshot_probe::reset();
+    crate::raft::IMAGE_SERIALIZES.with(|count| count.set(0));
     cluster
         .propose(Command::StringSet {
             key: "after-the-trim".to_string(),
@@ -1177,6 +1179,11 @@ fn a_deployed_leader_that_applied_past_its_image_trims_its_log_and_reopens_whole
         snapshot_probe::counts().image_clones,
         0,
         "a write copied the installed image"
+    );
+    assert_eq!(
+        crate::raft::IMAGE_SERIALIZES.with(|count| count.get()),
+        0,
+        "a write serialized the installed image"
     );
     drop(cluster);
 
