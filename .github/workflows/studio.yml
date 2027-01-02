@@ -54,4 +54,4 @@ jobs:
         working-directory: distributed-services
         run: |
           TSSTUDIO_SERVER="$GITHUB_WORKSPACE/target/release/tsstudio-server" TS_BIN="$GITHUB_WORKSPACE/target/debug" \
-            python3 -m unittest -v test_metaserver_product test_chunk_groups test_partitions test_matrixobject test_move_namespaces test_temporalstore_graph test_restart test_replace_node
+            python3 -m unittest -v test_metaserver_product test_chunk_groups test_partitions test_matrixobject test_move_namespaces test_temporalstore_graph test_restart test_replace_node test_rolling_restart
