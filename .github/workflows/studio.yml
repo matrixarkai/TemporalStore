@@ -49,7 +49,8 @@ jobs:
             --bin metaserver --bin chunkserver --bin object_server --example star_catalog
           cp "$RUNNER_TEMP"/matrixobject/bin/{chunkserver,object_server,star_catalog} target/debug/
           cp "$RUNNER_TEMP"/matrixobject/bin/metaserver target/debug/
-          install -m 755 distributed-services/matrixobject/matrixobject_cluster target/debug/      - name: Three metaservers survive losing their leader
+          install -m 755 distributed-services/matrixobject/matrixobject_cluster target/debug/
+      - name: Three metaservers survive losing their leader
         working-directory: distributed-services
         run: |
           TSSTUDIO_SERVER="$GITHUB_WORKSPACE/target/release/tsstudio-server" TS_BIN="$GITHUB_WORKSPACE/target/debug" \
