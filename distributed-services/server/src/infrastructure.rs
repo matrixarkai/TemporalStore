@@ -648,12 +648,54 @@ fn script(nodes: &[Value], processes: &[Process], catalog: &[Value], host: &str,
         out.push_str(line.trim_end());
         out.push('\n');
     }
+    // The metadata service keeps the graph it was started from, so it survives losing Studio.
+    let metadata: Vec<&Process> = processes.iter()
+        .filter(|p| list(&p.manifest["provides"]).any(|c| c == "metadata"))
+        .collect();
+    if metadata.first().is_some_and(|first| first.host == host) {
+        let admin = if out.contains("TS_META_ADMIN_TOKEN=") { "$RAFT_TOKEN" } else { "" };
+        let addresses: Vec<String> = metadata.iter().map(|p| format!("{}:{}", p.address, p.port)).collect();
+        out.push_str(&store_graph(nodes, admin, &addresses));
+    }
     out.push_str("\necho \"Stop with: kill \\$(cat $RUN/*.pid)\"\n");
     if !containers.is_empty() {
         let shared = if network { "; docker network rm studio" } else { "" };
         out.push_str(&format!("echo \"and: docker rm -f {}{shared}\"\n", containers.join(" ")));
     }
     out
+}
+
+/// Shell that writes the graph's nodes to the metadata service as the document `studio-graph`. Only
+/// the leader takes the write, and a write names the version it replaces, which a refusal tells.
+/// A metadata service without documents is warned about, not a failure.
+fn store_graph(nodes: &[Value], admin: &str, addresses: &[String]) -> String {
+    let body = json!({"infrastructure": nodes}).to_string();
+    let request = json!({"name": "studio-graph", "body": body}).to_string();
+    // The closing brace is printed after the version.
+    let open = &request[..request.len() - 1];
+    format!(r#"
+GRAPH=$(cat <<'STUDIO_GRAPH'
+{open}
+STUDIO_GRAPH
+)
+ADMIN="{admin}"
+store_graph() {{  # address...
+  local version=0 address answer
+  for _ in $(seq 20); do
+    for address in "$@"; do
+      answer=$(printf '%s,"if_version":%s}}' "$GRAPH" "$version" | curl -fsS ${{ADMIN:+-H "Authorization: Bearer $ADMIN"}} \
+        -H 'Content-Type: application/json' --data-binary @- "http://$address/meta/documents" 2>/dev/null) || continue
+      case $answer in
+        *'"ok":true'*) echo "graph stored in the metaserver"; return ;;
+        *'at version '*) version=$(printf '%s' "$answer" | grep -o 'at version [0-9]*' | grep -o '[0-9]*') ;;
+      esac
+    done
+    sleep 1
+  done
+  echo "the graph was not stored in the metaserver" >&2
+}}
+store_graph {addresses}
+"#, addresses = addresses.join(" "))
 }
 
 fn scrape_config(processes: &[Process], studio_port: u16) -> String {

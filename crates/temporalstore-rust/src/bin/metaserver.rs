@@ -2661,6 +2661,10 @@ fn handle(
                 backend_call!(meta, drop_namespace, req)
             })
         }
+        ("GET", "/meta/documents") => json_response(200, &backend_call!(meta, documents)),
+        ("POST", "/meta/documents") => parse_or(&request.body, |req: temporalstore_rust::meta::PutDocumentRequest| {
+            backend_call!(meta, put_document, req)
+        }),
         ("GET", "/meta/reserved_names") => {
             json_response(200, &backend_call!(meta, reserved_names))
         }

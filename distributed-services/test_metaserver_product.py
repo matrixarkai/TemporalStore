@@ -129,6 +129,11 @@ class MetaserverProductTests(Base):
             survivors = [address for address in copies if address != first]
             second = until("a new leader", lambda: self.leader(survivors))
             self.assertNotEqual(second, first)
+            # The launch file stored the graph; it is still there without its first leader.
+            stored = until("the stored graph", lambda: (call(second, "/meta/documents") or {})
+                           .get("documents", {}).get("studio-graph"))
+            self.assertEqual(sorted(n["name"] for n in json.loads(stored["body"])["infrastructure"]),
+                             ["data", "meta", "raft"])
             until("a write after the loss", lambda: self.add_namespace(second, "after"))
             for address in survivors:
                 until(f"both namespaces on {address}",
