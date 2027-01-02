@@ -560,12 +560,14 @@ impl DataNodeRuntime {
         #[cfg(test)]
         WAL_STAGE_DUMP_CALLS.with(|calls| calls.set(calls.get() + 1));
         let mut wal_reclaim_round = StorageManagerWalReclaimRound::default();
+        // The engine that serves this shard's writes: a consensus-backed shard has its own.
+        let engine = self.inner.storage_engine(shard_id);
         let dump_started = std::time::Instant::now();
         // PLANT: the dump moves the oldest log-resident strings into blocks first, the step this
         // stage no longer takes. `a_log_dump_moves_no_string_and_relocation_frees_the_log` must fail.
         #[cfg(test)]
         if WAL_STAGE_MOVES_STRINGS_FOR_PLANT.with(std::cell::Cell::get) {
-            wal_reclaim_round.moved_blocks = self.inner.engine.materialize_periodic_resident_blocks(
+            wal_reclaim_round.moved_blocks = engine.materialize_periodic_resident_blocks(
                 shard_id, options.max_dump_buckets_per_round,
             );
         }
@@ -606,12 +608,12 @@ impl DataNodeRuntime {
             block_gc_delayed_destroy_grace_ms: 0,
             warm_cache: false,
         };
-        let response = if surface_stream_abort {
-            self.inner.engine.apply_storage_wal_stage_lifecycle(request, detailed_report)
-                .map(|report| self.finish_storage_lifecycle_response(report, false))
+        let report = if surface_stream_abort {
+            engine.apply_storage_wal_stage_lifecycle(request, detailed_report)
         } else {
-            Ok(self.apply_storage_lifecycle_with_report_details(request, detailed_report))
+            Ok(engine.apply_storage_lifecycle_with_report_details(request, detailed_report))
         };
+        let response = report.map(|report| self.finish_storage_lifecycle_response(report, false));
         record_wal_stage_phase(&self.inner, "dump", dump_call_started);
         let response = response?;
         // Inside the dump call: its plan, its capture and write, and the rest of the step.
@@ -5856,7 +5858,8 @@ impl IndexGcStage<'_> {
     ) -> (StageStep, StorageManagerLoopReport) {
         let started = std::time::Instant::now();
         let options = context.options;
-        let engine = &self.runtime.inner.engine;
+        // The index log of the engine that takes this shard's writes is the one that grows.
+        let engine = self.runtime.inner.storage_engine(shard);
         let idle = || {
             (
                 StageStep { progress: StageProgress::Idle, work_done: 0, status: Status::ok() },
@@ -6084,7 +6087,7 @@ impl WalDumpStage<'_> {
         if WAL_DUMP_STAGE_ASKS_THE_ROUND_FOR_PLANT.with(std::cell::Cell::get) {
             let _ = runtime.storage_manager_pressure_snapshot_with_report_details(shard, options, false);
         }
-        let engine = &runtime.inner.engine;
+        let engine = runtime.inner.storage_engine(shard);
         let gate_pressure = if engine.dirty_bucket_count(shard) == 0 {
             false
         } else if options.min_undumped_wal_records == super::WAL_DUMP_RECORD_TRIGGER_OFF
@@ -6913,6 +6916,46 @@ mod wal_dump_stage_tests {
         }
     }
 
+    /// A server that routes a shard's commands to its own engine, as a consensus group does.
+    #[derive(Debug)]
+    struct OwnEngine(TemporalEngine);
+
+    impl crate::data_node::ShardLeadershipSource for OwnEngine {
+        fn shard_leadership(&self, _: u64) -> crate::data_node::ShardLeadership {
+            crate::data_node::ShardLeadership::Leading
+        }
+
+        fn shard_storage_engine(&self, _: u64) -> Option<TemporalEngine> {
+            Some(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn the_log_stage_dumps_the_engine_that_takes_the_writes() {
+        let front_dir = tempfile::tempdir().unwrap();
+        let group_dir = tempfile::tempdir().unwrap();
+        let (front, runtime) = runtime_over(front_dir.path());
+        let (group, _unused) = runtime_over(group_dir.path());
+        runtime.set_shard_leadership_source(std::sync::Arc::new(OwnEngine(group.clone())));
+        for item in 0..32 {
+            write(&group, item);
+        }
+        assert!(group.dirty_bucket_count(SHARD) > 0);
+        assert_eq!(front.dirty_bucket_count(SHARD), 0);
+        let options = StorageManagerOptions {
+            min_undumped_wal_records: 1,
+            max_dump_buckets_per_round: 0,
+            ..StorageManagerOptions::default()
+        };
+
+        let (_, report) = call(&runtime, &mut WalDumpCursor::default(), &options);
+
+        assert!(report.status.ok && report.wal_reclaim_round.dumped, "{report:?}");
+        assert_eq!(group.dirty_bucket_count(SHARD), 0, "the writes stayed undumped");
+        assert!(group.storage_dump_wal_sequence(SHARD).unwrap_or(0) > 0);
+        assert_eq!(front.storage_dump_wal_sequence(SHARD).unwrap_or(0), 0);
+    }
+
     fn call(runtime: &DataNodeRuntime, cursor: &mut WalDumpCursor, options: &StorageManagerOptions)
         -> (StageProgress, StorageManagerLoopReport)
     {
@@ -7678,6 +7721,37 @@ mod index_gc_stage_tests {
             item += 1;
             assert!(item < 400_000, "PRECONDITION: the index log grows with writes");
         }
+    }
+
+    /// A server that routes a shard's commands to its own engine, as a consensus group does.
+    #[derive(Debug)]
+    struct OwnEngine(TemporalEngine);
+
+    impl crate::data_node::ShardLeadershipSource for OwnEngine {
+        fn shard_leadership(&self, _: u64) -> crate::data_node::ShardLeadership {
+            crate::data_node::ShardLeadership::Leading
+        }
+
+        fn shard_storage_engine(&self, _: u64) -> Option<TemporalEngine> {
+            Some(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn the_index_stage_collects_the_engine_that_takes_the_writes() {
+        let _value_once = crate::engine::value_once_in_test(false);
+        let front_dir = tempfile::tempdir().unwrap();
+        let group_dir = tempfile::tempdir().unwrap();
+        let (_front, runtime) = runtime_over(front_dir.path());
+        let (group, _unused) = runtime_over(group_dir.path());
+        runtime.set_shard_leadership_source(std::sync::Arc::new(OwnEngine(group.clone())));
+        // Only the group's index log is over the floor; the node's own engine has no writes.
+        over_the_floor(&group);
+        let before = attempts();
+
+        call(&runtime, &mut IndexGcCursor::default(), &StorageManagerOptions::default());
+
+        assert_eq!(attempts(), before + 1, "the stage did not look at the log that grew");
     }
 
     /// OVER THE FLOOR WITH NOTHING TO COLLECT, THE STAGE WAITS FOR THE FRONTIER. The first call
