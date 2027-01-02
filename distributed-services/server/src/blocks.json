@@ -280,6 +280,7 @@
  "settings": {
    "data-chunks": {"env": "TS_CHUNK_DATA", "type": "integer", "default": 2, "min": 1, "max": 16, "about": "Chunks an object is cut into."},
    "parity-chunks": {"env": "TS_CHUNK_PARITY", "type": "integer", "default": 1, "min": 1, "max": 8, "about": "Extra chunks; this many nodes may be lost."},
+   "first-table-nodes": {"env": "TS_CHUNK_FIRST_TABLE_NODES", "type": "integer", "default": 0, "min": 0, "max": 256, "about": "Nodes to wait for before the first group table; 0 waits for one group's worth."},
    "down-after-checks": {"env": "TS_CHUNK_DOWN_AFTER_CHECKS", "type": "integer", "default": 5, "min": 2, "max": 600, "about": "Missed checks before a node is replaced."}},
  "run": {
    "binary": "ts_chunk_node",

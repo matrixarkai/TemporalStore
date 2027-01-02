@@ -153,7 +153,9 @@ in the metaserver and an object's group follows from its name, so nothing is rec
 node that stays silent is replaced: its chunks are rebuilt on another node, then the table changes.
 It is a first version: nodes do not authenticate each other, an object is at most 8 MiB and is held
 in memory, writes need every member of the group, and a node the checkers cannot reach is replaced
-even if clients can still reach it.
+even if clients can still reach it. The first table is made from the nodes registered at that moment
+(set `first-table-nodes` to wait for all of them), and a node added later holds nothing until it
+replaces a lost one: there is no rebalancing.
 
 ### Splitting the metaserver's documents
 

@@ -34,6 +34,8 @@ struct Config {
     k: usize,
     m: usize,
     down_after: u32,
+    /// Nodes that must be registered before the first table is written.
+    first_table_nodes: usize,
 }
 
 struct Node {
@@ -140,7 +142,8 @@ impl Node {
         }
         let Some(table) = self.refresh() else {
             let width = self.config.k + self.config.m;
-            if nodes.len() >= width {
+            // A node that registers after this is in no group until one of theirs is lost.
+            if nodes.len() >= width.max(self.config.first_table_nodes) {
                 let all: Vec<&String> = nodes.iter().collect();
                 let groups: Vec<Vec<&String>> =
                     (0..GROUPS).map(|g| (0..width).map(|i| all[(g + i) % all.len()]).collect()).collect();
@@ -325,6 +328,7 @@ fn main() -> std::io::Result<()> {
         k: number("TS_CHUNK_DATA", "2"),
         m: number("TS_CHUNK_PARITY", "1"),
         down_after: number("TS_CHUNK_DOWN_AFTER_CHECKS", "5") as u32,
+        first_table_nodes: number("TS_CHUNK_FIRST_TABLE_NODES", "0"),
     };
     if !(1..=16).contains(&config.k) || !(1..=8).contains(&config.m) || config.down_after == 0 {
         return Err(std::io::Error::other("TS_CHUNK_DATA is 1 to 16, TS_CHUNK_PARITY 1 to 8"));

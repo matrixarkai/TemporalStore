@@ -19,7 +19,8 @@ from test_platform import RUST
 NODES = [
     {"name": "raft", "block": "meta-raft", "uses": []},
     {"name": "meta", "block": "metaserver", "uses": ["raft"], "count": 3},
-    {"name": "store", "block": "chunk-node", "uses": ["meta"], "count": 4},
+    {"name": "store", "block": "chunk-node", "uses": ["meta"], "count": 4,
+     "settings": {"first-table-nodes": 4}},
     {"name": "groups", "block": "chunk-group", "uses": ["meta"]},
     # An empty second group, for the chunk nodes' documents to be split off to.
     {"name": "raft-b", "block": "meta-raft", "uses": []},
@@ -69,7 +70,7 @@ class ChunkGroupTests(product.MetaserverProductTests):
             return all(send(STORES[number], "GET", f"/object/{name}") == value for name, value in objects.items())
 
         try:
-            until("the chunk table", lambda: self.members(STORES))
+            until("a chunk table naming all four", lambda: len(self.members(STORES) or ()) == 4)
             for name, value in objects.items():
                 until(f"a write of {name}",
                       lambda: send(STORES[1], "PUT", f"/object/{name}", value) is not None)
