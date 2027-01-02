@@ -682,6 +682,9 @@ struct ClientInner {
     /// is atomic. It writes only when a route is fetched, replaced by a topology sync, or
     /// cleared.
     routes: RwLock<HashMap<ShardId, CachedRoute>>,
+    /// Shards whose expired route one request is looking up now. Taken only by a request
+    /// that found its route expired.
+    refreshing_routes: Mutex<std::collections::HashSet<ShardId>>,
     grpc_routes: RwLock<HashMap<String, CachedGrpcTableRoutes>>,
     grpc_channels: RwLock<HashMap<String, tonic::transport::Channel>>,
     meta_grpc_channels: Mutex<metadata_grpc::MetadataChannels>,
@@ -928,6 +931,7 @@ impl TemporalStoreClient {
             inner: Arc::new(ClientInner {
                 options,
                 routes: RwLock::default(),
+                refreshing_routes: Mutex::default(),
                 grpc_routes: RwLock::default(),
                 grpc_channels: RwLock::default(),
                 meta_grpc_channels: Mutex::default(),
