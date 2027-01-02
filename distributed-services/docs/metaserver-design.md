@@ -316,6 +316,44 @@ gains a `root` level of three copies that holds only the map of metadata partiti
 becomes many partitions placed by `root` with the same rules. `root` never splits, and there is no third level. The launch files start `root` directly, so the metaserver depends on nothing it places itself. A client asks
 `root` once and caches the answer.
 
+#### Splitting a partition while it is in use
+
+A proposal; none of it is built.
+
+**What is recorded.** `root` holds the partition map: for each partition, a range of keys, the
+addresses of its three copies, an **epoch** and a state, `serving` or `sealed`. A key is the
+namespace, so one namespace's tables and shards stay in one partition and no change spans two.
+
+**What a partition checks.** Every change carries the epoch the caller read. A partition refuses a
+key outside its range, or an old epoch, with `wrong_partition`; the caller then asks `root` again.
+The check is made while the change is applied, so all three copies give the same answer, including
+for a change that was waiting in the log when the range moved.
+
+**Split and move, in order.** Each step is one replicated change and can be repeated after a crash.
+
+1. `root` records the intent: which range leaves, and where to.
+2. The new partition starts, empty, with its range `sealed`.
+3. The source seals the leaving range: reads go on, changes to it are refused with `try_again`.
+4. The source exports the range from its applied state; the target installs it.
+5. `root` gives the range to the target under a higher epoch. This is the one point of no return.
+6. The target serves; the source drops the range.
+
+Before step 5 the move is undone by unsealing the source. After it, only forwards. Changes to the
+moving range stall from step 3 to step 6, and only those; data nodes keep serving throughout,
+because they do not ask the metaserver per request.
+
+**Done when** a test splits a partition while a writer creates and updates tables in both halves, no
+acknowledged change is missing afterwards, and killing either leader at each step still ends in one
+owner per key.
+
+**What the engine needs:** a range and epoch in the replicated state with the checks above, export
+and import of a range (today a snapshot is all or nothing), a node that serves `root`, and callers
+that follow `wrong_partition`. Data nodes and proxies hold metaserver addresses today and would need
+to learn them from `root`.
+
+**To decide:** whether the key is the namespace (simple, but one huge namespace cannot be split) or
+namespace and table; and whether a person starts a split (proposed) or the metaserver does.
+
 ## Where the two customers are today
 
 | | TemporalStore metaserver | MatrixObject metaserver |
@@ -333,7 +371,7 @@ small interface: append, read committed, snapshot, change members.
 
 ## Plan
 
-Each step ships alone.
+Each step ships alone. Built so far: 0, 1 and 3; of step 2, graphs stored in the metaserver and the even rebalancer, not partitions; a first version of step 4. Each is an open pull request.
 
 | Step | Work | Done when |
 |---|---|---|
