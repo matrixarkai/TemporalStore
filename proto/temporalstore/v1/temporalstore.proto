@@ -3829,6 +3829,51 @@ message MfMetaSnapshot {
   MfReservedNames reserved_names = 17;
   map<uint64, uint64> data_raft_shards = 18;
   map<uint64, MfTablePlacementUnits> table_placement_units = 19;
+  map<string, MfStoredDocument> documents = 20;
+  MfDocumentPartition document_partition = 21;
+  map<string, string> moved_servers = 22;
+}
+
+message MfDocumentPartition {
+  string start = 1;
+  string end = 2;
+  string sealed_from = 3;
+  uint64 epoch = 4;
+}
+
+message MfSetDocumentPartitionRequest {
+  MfDocumentPartition partition = 1;
+  uint64 if_epoch = 2;
+  map<string, MfStoredDocument> import = 3;
+}
+
+message MfMetaMutationSetDocumentPartition {
+  MfSetDocumentPartitionRequest f0 = 1;
+}
+
+message MfReleaseNamespacesRequest {
+  repeated string namespaces = 1;
+  repeated string servers = 2;
+  repeated string endpoints = 3;
+}
+
+message MfMetaMutationReleaseNamespaces {
+  MfReleaseNamespacesRequest f0 = 1;
+}
+
+message MfStoredDocument {
+  string body = 1;
+  uint64 version = 2;
+}
+
+message MfPutDocumentRequest {
+  string name = 1;
+  string body = 2;
+  uint64 if_version = 3;
+}
+
+message MfMetaMutationPutDocument {
+  MfPutDocumentRequest f0 = 1;
 }
 
 message MfTaskSchedulerSnapshot {
@@ -4037,6 +4082,9 @@ message MfMetaMutation {
     MfMetaMutationSetShardPreferredLocation set_shard_preferred_location = 29;
     MfMetaMutationSetMetaChangeMuted set_meta_change_muted = 30;
     MfMetaMutationInstallSnapshot install_snapshot = 31;
+    MfMetaMutationPutDocument put_document = 32;
+    MfMetaMutationSetDocumentPartition set_document_partition = 33;
+    MfMetaMutationReleaseNamespaces release_namespaces = 34;
   }
 }
 
