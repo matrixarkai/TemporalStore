@@ -5620,6 +5620,50 @@ mod tests {
     }
 
     #[test]
+    fn a_data_node_follows_its_move_to_another_metadata_group() {
+        let stub = |addr: String, status: Status, seen: Arc<Mutex<u32>>| {
+            thread::spawn(move || {
+                serve(&addr, move |request| {
+                    match (request.method.as_str(), request.path.as_str()) {
+                        ("GET", "/health") => json_response(200, &Status::ok()),
+                        ("POST", "/servers/register") => {
+                            *seen.lock().unwrap() += 1;
+                            json_response(200, &AckResponse { status: status.clone() })
+                        }
+                        _ => json_response(404, &Status::error("not_found", "not found")),
+                    }
+                })
+                .unwrap();
+            });
+        };
+        let (old_addr, new_addr) = (free_local_addr(), free_local_addr());
+        let (old_seen, new_seen) = (Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0)));
+        stub(
+            old_addr.clone(),
+            Status::error("moved", new_addr.clone()),
+            Arc::clone(&old_seen),
+        );
+        stub(new_addr.clone(), Status::ok(), Arc::clone(&new_seen));
+        wait_for_http(&old_addr);
+        wait_for_http(&new_addr);
+
+        let meta = DatanodeMetadata::http(&old_addr);
+        let registration = RegisterServerRequest {
+            grpc_addr: None,
+            registered_at_ms: 0,
+            numa_nodes: Vec::new(),
+            server_addr: "127.0.0.1:19".to_string(),
+            node_id: 1,
+            location: "zone-a".to_string(),
+            binary_version: "test".to_string(),
+        };
+        assert!(meta.register_server(&registration).unwrap().ok);
+        assert!(meta.register_server(&registration).unwrap().ok);
+        assert_eq!(*old_seen.lock().unwrap(), 1, "the old group is left behind");
+        assert_eq!(*new_seen.lock().unwrap(), 2);
+    }
+
+    #[test]
     fn the_datanode_heartbeat_reports_when_this_process_started() {
         // The metaserver spots an in-place restart by watching this value change: it
         // anchors on the first one a server reports, then treats a different, non-zero one
