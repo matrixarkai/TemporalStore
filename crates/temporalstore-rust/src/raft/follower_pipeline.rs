@@ -275,31 +275,11 @@ impl RaftCluster {
 
     /// Block until the quorum commit reaches `index`, or the deadline passes.
     pub(crate) fn wait_for_quorum_commit(&self, index: u64, deadline: Duration) -> bool {
-        let started = Instant::now();
-        let (epoch_lock, condvar) = &*self.commit_signal;
-        let mut epoch = epoch_lock.lock().expect("commit signal poisoned");
-        loop {
-            {
-                let inner = self.inner.read().expect("raft cluster lock poisoned");
-                let leader_id = inner.leader_id;
-                if inner
-                    .nodes
-                    .get(&leader_id)
-                    .map(|leader| leader.commit_index >= index)
-                    .unwrap_or(false)
-                {
-                    return true;
-                }
-            }
-            let elapsed = started.elapsed();
-            if elapsed >= deadline {
-                return false;
-            }
-            let (next, _timeout) = condvar
-                .wait_timeout(epoch, deadline - elapsed)
-                .expect("commit signal poisoned");
-            epoch = next;
-        }
+        wait_for_commit_signal(&self.commit_signal, deadline, || {
+            let inner = self.inner.read().expect("raft cluster lock poisoned");
+            inner.nodes.get(&inner.leader_id)
+                .is_some_and(|leader| leader.commit_index >= index)
+        })
     }
 
     /// Fold successful replication into the quorum commit, waking every waiting proposer.
@@ -572,5 +552,94 @@ where
     match cluster.record_append_response_with_commit(peer, &confirmed, Some((term, boundary))) {
         Ok(()) => PipelineStep::Sent,
         Err(_) => PipelineStep::Backoff,
+    }
+}
+
+/// A reader delayed by cluster work must leave the notification mutex free.
+/// Snapshot the generation before reading the commit index. A change during
+/// that read requires another check before sleeping. Only the index can
+/// satisfy a waiter, including after a timeout or a spurious wake.
+fn wait_for_commit_signal(
+    signal: &(Mutex<u64>, Condvar),
+    deadline: Duration,
+    mut committed: impl FnMut() -> bool,
+) -> bool {
+    let started = Instant::now();
+    let (lock, changed) = signal;
+    let mut observed = *lock.lock().expect("commit signal poisoned");
+    loop {
+        if committed() {
+            return true;
+        }
+        let epoch = lock.lock().expect("commit signal poisoned");
+        let elapsed = started.elapsed();
+        if *epoch != observed {
+            observed = *epoch;
+            drop(epoch);
+            if elapsed >= deadline {
+                return committed();
+            }
+            continue;
+        }
+        if elapsed >= deadline {
+            return false;
+        }
+        let (next, _) = changed
+            .wait_timeout(epoch, deadline - elapsed)
+            .expect("commit signal poisoned");
+        observed = *next;
+    }
+}
+
+#[cfg(test)]
+mod commit_signal_tests {
+    use super::*;
+
+    #[test]
+    fn commit_between_index_check_and_sleep_is_observed() {
+        let signal = (Mutex::new(u64::MAX), Condvar::new());
+        let start = Instant::now();
+        let mut checks = 0;
+        assert!(wait_for_commit_signal(&signal, Duration::from_secs(3), || {
+            checks += 1;
+            if checks == 1 {
+                let mut epoch = signal.0.try_lock().expect("index check must release signal");
+                *epoch = epoch.wrapping_add(1);
+                signal.1.notify_all();
+                return false;
+            }
+            true
+        }));
+        assert_eq!(checks, 2);
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn notification_at_timeout_gets_one_final_index_check() {
+        let signal = (Mutex::new(0), Condvar::new());
+        let mut checks = 0;
+        assert!(wait_for_commit_signal(&signal, Duration::ZERO, || {
+            checks += 1;
+            *signal.0.try_lock().unwrap() += 1;
+            checks == 2
+        }));
+        assert_eq!(checks, 2);
+    }
+
+    #[test]
+    fn repeated_notifications_cannot_satisfy_an_uncommitted_index() {
+        let signal = (Mutex::new(0), Condvar::new());
+        let mut checks = 0;
+        assert!(!wait_for_commit_signal(&signal, Duration::from_millis(5), || {
+            checks += 1;
+            if checks <= 8 {
+                *signal.0.try_lock().unwrap() += 1;
+                signal.1.notify_all();
+            }
+            false
+        }));
+        assert!(checks > 0);
+        assert!(wait_for_commit_signal(&signal, Duration::ZERO, || true));
+        assert!(!wait_for_commit_signal(&signal, Duration::ZERO, || false));
     }
 }
