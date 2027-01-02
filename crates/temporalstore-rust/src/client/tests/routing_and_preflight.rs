@@ -946,6 +946,131 @@ fn client_backend_pool_skips_cached_route_after_continuous_failure_threshold() {
 }
 
 #[test]
+fn a_backend_that_answers_stops_counting_as_failed() {
+    // One old failure must not outlive the next answer. Left on record it ages past the
+    // threshold, and every cached route to that address is then looked up again from the
+    // metaserver, on every request, although the backend is serving.
+    let dir = tempfile::tempdir().unwrap();
+    let engine = TemporalEngine::with_local_dirs(
+        1024,
+        dir.path().join("cache"),
+        dir.path().join("blocks"),
+        dir.path().join("indexes"),
+    );
+    engine.load_shard(1);
+    let server_addr = free_local_addr();
+    let meta_addr = free_local_addr();
+    let server_addr_for_listener = server_addr.clone();
+    std::thread::spawn(move || {
+        serve(&server_addr_for_listener, move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/execute") => {
+                    let req = parse_json::<ExecuteRequest>(&request.body).unwrap();
+                    json_response(200, &engine.execute(req))
+                }
+                ("POST", "/batch_execute") => {
+                    let req = parse_json::<BatchExecuteRequest>(&request.body).unwrap();
+                    json_response(200, &engine.batch_execute(req))
+                }
+                _ => json_response(404, &Status::error("not_found", "not found")),
+            }
+        })
+        .unwrap();
+    });
+    let lookups = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let lookups_for_listener = lookups.clone();
+    let live_server = server_addr.clone();
+    let meta_addr_for_listener = meta_addr.clone();
+    std::thread::spawn(move || {
+        serve(&meta_addr_for_listener, move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/shards/1") => {
+                    lookups_for_listener.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    json_response(
+                        200,
+                        &GetShardResponse {
+                            status: Status::ok(),
+                            location: Some(ShardLocation {
+                                registered_at_ms: 0,
+                                preferred_location: String::new(),
+                                state: crate::meta::MetaEntityState::Normal,
+                                shard_id: 1,
+                                server_addr: live_server.clone(),
+                                latest_snapshot: None,
+                            }),
+                        },
+                    )
+                }
+                _ => json_response(404, &Status::error("not_found", "not found")),
+            }
+        })
+        .unwrap();
+    });
+    wait_for_http(&server_addr);
+    wait_for_http(&meta_addr);
+
+    let client = TemporalStoreClient::with_options(ClientOptions {
+        proxy_addr: "127.0.0.1:1".to_string(),
+        meta_addr: Some(meta_addr.clone()),
+        route_cache_ttl_ms: 60_000,
+        topo_error_retry_interval_ms: 0,
+        ..ClientOptions::default()
+    });
+    client.inner.routes.write().unwrap().insert(
+        1,
+        CachedRoute::for_shard(1, server_addr.clone(), "test_insert"),
+    );
+    let table = client.open_table(
+        "ns",
+        "tbl",
+        TableOptions {
+            continuous_failed_time_ms: 0,
+            ..TableOptions::default()
+        },
+    );
+    let read = || Command::StringGet {
+        key: "k".to_string(),
+    };
+
+    // The single command path, then each of the two batch paths.
+    let sends: [&dyn Fn(); 3] = [
+        &|| {
+            table.get("k").unwrap();
+        },
+        &|| {
+            table.batch_execute(vec![read()]).unwrap();
+        },
+        &|| {
+            client
+                .batch_execute_with_options(
+                    BatchExecuteRequest {
+                        shard_id: 1,
+                        commands: vec![read()],
+                    },
+                    RequestOptions::default(),
+                )
+                .unwrap();
+        },
+    ];
+    for (path, send) in sends.iter().enumerate() {
+        client.insert_backend_failure_for_test(server_addr.clone(), 50, 10, 1);
+        let before = lookups.load(std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..5 {
+            send();
+        }
+        assert_eq!(
+            client.backend_failure_entries_for_test(),
+            0,
+            "path {path}: the backend answered, so its failure must be gone"
+        );
+        assert!(
+            lookups.load(std::sync::atomic::Ordering::SeqCst) - before <= 1,
+            "path {path}: a serving backend must not be looked up on every request"
+        );
+    }
+}
+
+#[test]
 fn client_opens_table_from_metaserver_topology() {
     let meta_addr = free_local_addr();
     let meta_addr_for_listener = meta_addr.clone();

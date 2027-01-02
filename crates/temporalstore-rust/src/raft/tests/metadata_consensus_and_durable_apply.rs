@@ -4892,6 +4892,118 @@ fn the_networked_metadata_store_reopens_from_its_snapshot_and_log_tail() {
     );
 }
 
+/// Only the leader convicts silent servers, and it judges them by the beats it has seen itself.
+/// A follower that accepts a beat leaves the leader believing the server is silent, so a follower
+/// has to refuse it; the data node then retries against the leader.
+#[test]
+fn a_metadata_follower_refuses_a_server_heartbeat() {
+    use std::net::TcpListener;
+
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let listeners: Vec<_> = (0..3)
+        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let nodes: Vec<ProductionRaftNode> = listeners
+        .iter()
+        .enumerate()
+        .map(|(index, listener)| ProductionRaftNode {
+            node_id: 10 + index as u64,
+            addr: listener.local_addr().unwrap().to_string(),
+        })
+        .collect();
+    let token = "metadata-peer-token-0123456789".to_string();
+    let mut runtimes = Vec::new();
+    for (index, listener) in listeners.into_iter().enumerate() {
+        let mut options = meta_runtime_options_for_snapshot_wiring(0, 18040);
+        options.nodes = nodes.clone();
+        options.local_node_id = 10 + index as u64;
+        options.heartbeat_interval_ms = 50;
+        options.election_tick_ms = 150;
+        let runtime =
+            ProductionMetaRaftRuntime::start_networked(options, dirs[index].path(), token.clone())
+                .unwrap();
+        let served = runtime.clone();
+        std::thread::spawn(move || {
+            let _ = crate::http::serve_listener(listener, move |request| {
+                served
+                    .receive_peer(&request)
+                    .unwrap_or_else(|| (404, Vec::new()))
+            });
+        });
+        runtimes.push(runtime);
+    }
+
+    let wait = |what: &str, ready: &dyn Fn() -> bool| {
+        for _ in 0..400 {
+            if ready() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("timed out waiting for: {what}");
+    };
+    wait("one leader that every node agrees on", &|| {
+        let seen: Vec<_> = runtimes
+            .iter()
+            .map(|runtime| runtime.leader_endpoint().map(|(id, _)| id))
+            .collect();
+        seen[0].is_some() && seen.iter().all(|id| *id == seen[0])
+    });
+    let leader_id = runtimes[0].leader_endpoint().unwrap().0;
+    let leader = &runtimes[(leader_id - 10) as usize];
+    assert!(leader
+        .cluster()
+        .register_server(RegisterServerRequest {
+            grpc_addr: None,
+            registered_at_ms: 0,
+            numa_nodes: Vec::new(),
+            server_addr: "node-a".to_string(),
+            node_id: 1,
+            location: "rack-1".to_string(),
+            binary_version: "v1".to_string(),
+        })
+        .status
+        .ok);
+    wait("every node applies the registration", &|| {
+        runtimes
+            .iter()
+            .all(|runtime| !runtime.cluster().list_servers().servers.is_empty())
+    });
+
+    let beat = || ServerHeartbeatRequest {
+        server_addr: "node-a".to_string(),
+        boot_time_ms: 1,
+        binary_version: "v1".to_string(),
+        shard_loads: Vec::new(),
+        shard_stat_loads: Vec::new(),
+        runtime_load: Default::default(),
+        shard_states: Vec::new(),
+    };
+    // The leader's beat first. Once every node has its boot time, a repeat of the
+    // same beat changes no route, so nothing makes a follower propose it: it is
+    // the beat a follower could answer out of its own copy.
+    let reply = leader.cluster().server_heartbeat(beat());
+    assert!(reply.status.ok, "the leader takes the beat: {:?}", reply.status);
+    wait("every node applies the boot time", &|| {
+        runtimes.iter().all(|runtime| {
+            runtime
+                .cluster()
+                .list_servers()
+                .servers
+                .iter()
+                .any(|server| server.boot_time_ms == 1)
+        })
+    });
+    for (index, runtime) in runtimes.iter().enumerate() {
+        if 10 + index as u64 == leader_id {
+            continue;
+        }
+        let reply = runtime.cluster().server_heartbeat(beat());
+        assert_eq!(reply.status.code, "not_leader", "{:?}", reply.status);
+        assert!(!reply.forbid_auto_register);
+    }
+}
+
 /// THREE METADATA NODES, OVER REAL SOCKETS, SPEAKING THE PEER RPC.
 ///
 /// Elections use the vote call, replication uses the append call, and the hand-over uses the

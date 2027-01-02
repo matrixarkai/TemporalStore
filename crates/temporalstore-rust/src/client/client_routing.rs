@@ -46,6 +46,7 @@ impl TemporalStoreClient {
         if self.inner.options.meta_addr.is_some() {
             let server_addr = self.resolve_route(request.shard_id, false, None)?;
             return post_batch_json(&server_addr, "/batch_execute", &request, http_options)
+                .inspect(|_| self.note_backend_answered(&server_addr))
                 .or_else(|err| {
                     let became_continuous = self.record_backend_failure(
                         &server_addr,
@@ -69,12 +70,15 @@ impl TemporalStoreClient {
                         return Err(ClientError::WriteOutcomeUnknown(err.to_string()));
                     }
                     let refreshed = self.resolve_route(request.shard_id, true, None)?;
-                    Ok(post_batch_json(
-                        &refreshed,
-                        "/batch_execute",
-                        &request,
-                        http_options,
-                    )?)
+                    let response =
+                        post_batch_json(&refreshed, "/batch_execute", &request, http_options)?;
+                    self.record_backend_success(&refreshed);
+                    self.inner
+                        .stats
+                        .lock()
+                        .expect("client stats lock poisoned")
+                        .record_backend_success();
+                    Ok(response)
                 });
         }
         Ok(post_batch_json(
@@ -211,6 +215,7 @@ impl TemporalStoreClient {
             )?;
             let load_version = self.fencing_token_for(request.shard_id, &server_addr);
             return Self::post_execute(&server_addr, &request, load_version, http_options)
+                .inspect(|_| self.note_backend_answered(&server_addr))
                 .or_else(|err| {
                     let became_continuous = self.record_backend_failure(
                         &server_addr,
@@ -315,6 +320,7 @@ impl TemporalStoreClient {
                 preferred_location,
             )?;
             return post_batch_json(&server_addr, "/batch_execute", &request, http_options)
+                .inspect(|_| self.note_backend_answered(&server_addr))
                 .or_else(|err| {
                     let became_continuous = self.record_backend_failure(
                         &server_addr,
@@ -526,6 +532,21 @@ impl TemporalStoreClient {
         self.with_backend_failures(|failures| {
             failures.remove(server_addr);
         });
+    }
+
+    /// A first attempt got an answer, so whatever was held against this backend is over.
+    ///
+    /// Every routed request passes here, so it keeps the healthy path lock-free: the count is
+    /// zero unless something has failed, and only then is the map taken.
+    fn note_backend_answered(&self, server_addr: &str) {
+        if self
+            .inner
+            .backend_failure_entries
+            .load(std::sync::atomic::Ordering::Relaxed)
+            != 0
+        {
+            self.record_backend_success(server_addr);
+        }
     }
 
     /// Report whether this backend has failed continuously for at least the given duration.
