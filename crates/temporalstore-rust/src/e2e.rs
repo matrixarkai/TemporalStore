@@ -54,7 +54,7 @@ pub enum RaftWriteMode {
 
 impl Default for RaftWriteMode {
     fn default() -> Self {
-        Self::Async
+        Self::Sync
     }
 }
 
@@ -454,10 +454,10 @@ mod tests {
     fn e2e_uses_raft_replication_by_default() {
         let workflow = EndToEndWorkflow::new(1, [1, 2, 3]);
         assert_eq!(workflow.replication_mode(), ReplicationMode::Raft);
-        assert_eq!(workflow.storage_mode(), SharedStoreStorageMode::Async);
-        assert_eq!(workflow.raft_write_mode(), RaftWriteMode::Async);
-        assert!(SharedStoreStorageMode::default().is_async());
-        assert!(RaftWriteMode::default().is_async());
+        assert_eq!(workflow.storage_mode(), SharedStoreStorageMode::Sync);
+        assert_eq!(workflow.raft_write_mode(), RaftWriteMode::Sync);
+        assert!(SharedStoreStorageMode::default().is_sync());
+        assert!(RaftWriteMode::default().is_sync());
     }
 
     // shared-corpus: storage_data_raft_replication_reference
@@ -620,7 +620,14 @@ mod tests {
 
     #[test]
     fn e2e_async_storage_queues_and_flushes_without_blocking_response() {
-        let workflow = EndToEndWorkflow::new(1, [1, 2, 3]);
+        let workflow = EndToEndWorkflow::with_options(
+            1,
+            [1, 2, 3],
+            EndToEndWorkflowOptions {
+                storage_mode: SharedStoreStorageMode::Async,
+                ..Default::default()
+            },
+        );
         workflow
             .proxy()
             .execute(ExecuteRequest {

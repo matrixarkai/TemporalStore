@@ -33,6 +33,14 @@ pub struct Config {
     pub async_storage: bool,
 }
 
+#[test]
+fn cache_storage_defaults_require_a_qualified_table() {
+    assert!(Config::for_table("kvcache/model").async_storage);
+    for table in ["", "kv_model", "kvcache/", "kvcache", "kvcache/a/b", "orders/kvcache"] {
+        assert!(!Config::for_table(table).async_storage);
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -56,6 +64,15 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Use the fully qualified namespace only. A bare table name may belong
+    /// to a durable workload. An explicit shard config takes precedence on replay.
+    pub(crate) fn for_table(table: &str) -> Self {
+        let cache = table.strip_prefix("kvcache/").is_some_and(|name| {
+            !name.trim().is_empty() && !name.contains('/')
+        });
+        Self { async_storage: cache, ..Self::default() }
+    }
+
     /// Truthy check for an `extend_config` gate flag.
     pub fn flag(&self, name: &str) -> bool {
         self.flag_or(name, false)

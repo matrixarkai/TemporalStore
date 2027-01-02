@@ -1421,6 +1421,7 @@ impl TemporalEngine {
         // window where the shard is visible but the info row is absent -> the gate defaults
         // to false -> a concurrent write interleaves with replay (the double-apply this gate
         // exists to prevent).
+        let initial_config = crate::control::Config::for_table(&request.table_name);
         self.infos.write().expect("info lock poisoned").insert(
             request.shard_id,
             ShardInfo {
@@ -1443,7 +1444,9 @@ impl TemporalEngine {
             },
         );
         self.install_shard_state(request.shard_id, state);
-        self.configs.ensure(request.shard_id);
+        self.configs.update(|configs| {
+            configs.entry(request.shard_id).or_insert_with(|| Arc::new(initial_config));
+        });
         // Config is not carried in the served-index checkpoint, so restore the last durably-logged
         // config before replay REGARDLESS of barrier mode. This covers the no-replay path (a clean
         // dump with nothing to tail-replay) and post-restart client writes; the replay loop below
@@ -5294,6 +5297,35 @@ mod unload_publication_tests {
     #[test]
     fn failed_publication_still_allows_close_and_exact_reload() {
         run_close_case(true);
+    }
+
+    #[test]
+    fn cache_storage_defaults_yield_to_persisted_sync() {
+        let root = tempfile::tempdir().unwrap();
+        let open = || {
+            let engine = TemporalEngine::with_local_dirs(
+                16 << 20, root.path().join("cache"), root.path().join("blocks"),
+                root.path().join("indexes"),
+            );
+            let mut request = local_load(1);
+            request.table_name = "kvcache/model".into();
+            assert!(engine.load_shard_with(request).status.ok);
+            assert!(engine.load_shard_with(local_load(2)).status.ok);
+            assert!(!engine.get_config(2).config.async_storage);
+            engine
+        };
+        let engine = open();
+        let mut config = engine.get_config(1).config;
+        assert!(config.async_storage);
+        config.version += 1;
+        config.async_storage = false;
+        let status = engine.set_config(crate::control::SetConfigRequest {
+            shard_id: 1,
+            config: config.clone(),
+        });
+        assert!(status.ok);
+        drop(engine);
+        assert_eq!(open().get_config(1).config, config);
     }
 
     fn check_metadata_reload_recovery_gate(recovering: bool) {
