@@ -567,6 +567,35 @@ pub struct ReservedNamesResponse {
     pub reserved: ReservedNames,
 }
 
+/// A small named document kept with the metadata, such as the graph a deployment was made from.
+/// It is replicated and snapshotted like every other record, and the metaserver never reads it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StoredDocument {
+    pub body: String,
+    /// Goes up by one with each write, starting at 1.
+    pub version: u64,
+}
+
+/// Write a document only if nobody else has since it was read: `if_version` is the version being
+/// replaced, or 0 for a name that has none. An empty body removes the document.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PutDocumentRequest {
+    pub name: String,
+    pub body: String,
+    #[serde(default)]
+    pub if_version: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DocumentsResponse {
+    pub status: Status,
+    pub documents: BTreeMap<String, StoredDocument>,
+}
+
+/// Documents are for configuration, so they are few and small.
+pub const DOCUMENT_BODY_MAX: usize = 256 * 1024;
+pub const DOCUMENTS_MAX: usize = 64;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SafeModeReport {
     pub status: Status,
@@ -1445,6 +1474,8 @@ pub enum MetaMutation {
     SetNamespaceState(AddNamespaceRequest, MetaEntityState),
     /// Replace the set of names held back from creation.
     SetReservedNames(ReservedNames),
+    /// Write or remove one stored document.
+    PutDocument(PutDocumentRequest),
     /// Pin one shard to a location, or release it with an empty one.
     SetShardPreferredLocation(ShardPinRequest),
     /// Mute or resume metadata change. Recorded like any other mutation so it
@@ -1931,6 +1962,7 @@ pub(crate) struct MetaState {
     /// Names held back from creation. Durable, like every other decision an
     /// operator makes here.
     reserved_names: ReservedNames,
+    documents: BTreeMap<String, StoredDocument>,
     /// When each frozen table was frozen, keyed `table:<namespace.table>`.
     /// Servers and proxies carry `frozen_since_ms` on the resource itself;
     /// tables do not, and adding a field there would touch every
@@ -1987,6 +2019,8 @@ pub struct MetaSnapshot {
     /// operator reserved.
     #[serde(default)]
     pub reserved_names: ReservedNames,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub documents: BTreeMap<String, StoredDocument>,
     /// The table identity for each shard known to use data Raft.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub data_raft_shards: BTreeMap<ShardId, u64>,
@@ -2379,6 +2413,69 @@ impl SingleNodeMeta {
         }
     }
 
+    /// Every stored document.
+    pub fn documents(&self) -> DocumentsResponse {
+        let state = self.inner.read().expect("meta lock poisoned");
+        DocumentsResponse {
+            status: Status::ok(),
+            documents: state.documents.clone(),
+        }
+    }
+
+    /// Write one document, subject to the same mute as any other change.
+    pub fn put_document(&self, request: PutDocumentRequest) -> AckResponse {
+        if let Some(status) = self.meta_change_refusal() {
+            return AckResponse { status };
+        }
+        let refusal = {
+            let state = self.inner.read().expect("meta lock poisoned");
+            Self::document_refusal_in(&state, &request)
+        };
+        if let Some(status) = refusal {
+            return AckResponse { status };
+        }
+        self.record_mutation(MetaMutation::PutDocument(request.clone()));
+        self.apply_put_document(request)
+    }
+
+    /// Judged again while applying: two writers can both pass before either is applied, and the
+    /// second must then lose on every replica alike.
+    fn document_refusal_in(state: &MetaState, request: &PutDocumentRequest) -> Option<Status> {
+        let name = &request.name;
+        let plain = !name.is_empty() && name.len() <= 64
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c));
+        if !plain {
+            return Some(Status::error("invalid_argument", "a document name is 1 to 64 letters, digits, _ . or -"));
+        }
+        if request.body.len() > DOCUMENT_BODY_MAX {
+            return Some(Status::error("invalid_argument", "the document is too large"));
+        }
+        let current = state.documents.get(name).map_or(0, |found| found.version);
+        if request.if_version != current {
+            return Some(Status::error("version_conflict", format!("{name} is at version {current}")));
+        }
+        if current == 0 && !request.body.is_empty() && state.documents.len() >= DOCUMENTS_MAX {
+            return Some(Status::error("invalid_argument", "there are too many documents"));
+        }
+        None
+    }
+
+    pub(crate) fn apply_put_document(&self, request: PutDocumentRequest) -> AckResponse {
+        let mut state = self.inner.write().expect("meta lock poisoned");
+        if let Some(status) = Self::document_refusal_in(&state, &request) {
+            return AckResponse { status };
+        }
+        if request.body.is_empty() {
+            state.documents.remove(&request.name);
+        } else {
+            let version = request.if_version + 1;
+            state.documents.insert(request.name, StoredDocument { body: request.body, version });
+        }
+        AckResponse {
+            status: Status::ok(),
+        }
+    }
+
     /// The refusal a guarded creation gives, or `None` when the name is free.
     ///
     /// Checked on the way in rather than inside `apply_*`, exactly like the
@@ -2674,6 +2771,7 @@ impl SingleNodeMeta {
             MetaMutation::SetNamespaceState(request, next) => {
                 self.apply_set_namespace_state(request, next, at_ms).status
             }
+            MetaMutation::PutDocument(request) => self.apply_put_document(request).status,
             MetaMutation::SetReservedNames(reserved) => {
                 self.apply_set_reserved_names(reserved).status
             }
@@ -7348,6 +7446,26 @@ fn counting_resources_agrees_with_listing_them_and_counting_those() {
             serving_options: TableServingOptions::default(),
         })
         .status
+    }
+
+    #[test]
+    fn a_document_is_replaced_only_by_a_writer_who_saw_it_and_survives_a_snapshot() {
+        let meta = SingleNodeMeta::new();
+        let put = |name: &str, body: &str, if_version| {
+            meta.put_document(PutDocumentRequest { name: name.into(), body: body.into(), if_version }).status
+        };
+        assert!(put("graph", "one", 0).ok);
+        assert_eq!(put("graph", "other", 0).code, "version_conflict");
+        assert!(put("graph", "two", 1).ok);
+        assert_eq!(put("no spaces", "x", 0).code, "invalid_argument");
+        assert_eq!(put("big", &"x".repeat(DOCUMENT_BODY_MAX + 1), 0).code, "invalid_argument");
+
+        let restored = SingleNodeMeta::new();
+        assert!(restored.install_snapshot(meta.export_snapshot()).status.ok);
+        assert_eq!(restored.documents().documents["graph"], StoredDocument { body: "two".into(), version: 2 });
+
+        assert!(put("graph", "", 2).ok);
+        assert!(meta.documents().documents.is_empty());
     }
 
     #[test]

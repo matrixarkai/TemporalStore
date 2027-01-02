@@ -3829,6 +3829,22 @@ message MfMetaSnapshot {
   MfReservedNames reserved_names = 17;
   map<uint64, uint64> data_raft_shards = 18;
   map<uint64, MfTablePlacementUnits> table_placement_units = 19;
+  map<string, MfStoredDocument> documents = 20;
+}
+
+message MfStoredDocument {
+  string body = 1;
+  uint64 version = 2;
+}
+
+message MfPutDocumentRequest {
+  string name = 1;
+  string body = 2;
+  uint64 if_version = 3;
+}
+
+message MfMetaMutationPutDocument {
+  MfPutDocumentRequest f0 = 1;
 }
 
 message MfTaskSchedulerSnapshot {
@@ -4037,6 +4053,7 @@ message MfMetaMutation {
     MfMetaMutationSetShardPreferredLocation set_shard_preferred_location = 29;
     MfMetaMutationSetMetaChangeMuted set_meta_change_muted = 30;
     MfMetaMutationInstallSnapshot install_snapshot = 31;
+    MfMetaMutationPutDocument put_document = 32;
   }
 }
 
