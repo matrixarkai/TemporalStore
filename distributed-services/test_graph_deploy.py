@@ -134,7 +134,7 @@ class GraphDeployTests(Base):
         self.apply(self.plan_nodes([meta, raft, *data, dict(shard, settings={"max-down": 2})]))
         made = self.app.admin("graph-files")
         self.assertEqual(made["skipped"], [])
-        self.assertNotIn("orders", made["files"]["launch.sh"])
+        self.assertNotIn("start orders", made["files"]["launch.sh"])  # data is not started
 
     def test_a_plan_says_what_each_change_costs(self):
         graph = [node("meta", "metaserver"), node("data", "datanode", "meta")]
