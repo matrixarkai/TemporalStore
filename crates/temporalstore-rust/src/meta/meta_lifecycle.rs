@@ -281,35 +281,55 @@ impl SingleNodeMeta {
             block.push((shard_id, location));
         }
 
-        // The block is sorted and a table's shards are a contiguous range, so
-        // the entries of the block that belong to a table are a slice of it.
-        let block_ids = block.iter().map(|(shard_id, _)| *shard_id).collect::<Vec<_>>();
         let mut shard_tables: BTreeMap<ShardId, (String, String)> = BTreeMap::new();
-        for table in state.tables.values().filter(|table| table.placement_units.is_none()) {
-            let first = table.info.first_shard_id;
-            let end = first.saturating_add(table.info.shard_count);
-            let from = block_ids.partition_point(|shard_id| *shard_id < first);
-            let until = block_ids.partition_point(|shard_id| *shard_id < end);
-            for shard_id in &block_ids[from..until] {
-                // First table in map order wins a contested shard, which is how
-                // the map built shard by shard resolved two tables whose ranges
-                // overlap.
-                shard_tables.entry(*shard_id).or_insert_with(|| {
-                    (
-                        table.info.namespace.clone(),
-                        table.info.table_name.clone(),
-                    )
-                });
+        let named =
+            |table: &TableRecord| (table.info.namespace.clone(), table.info.table_name.clone());
+        if !state.table_ranges_overlap {
+            // One lookup each in the index of where tables start, so a block costs the
+            // block however many tables there are.
+            for (shard_id, _) in &block {
+                if let Some(table) = table_for_shard(&state, *shard_id) {
+                    shard_tables.insert(*shard_id, named(table));
+                }
             }
-        }
-        if state.tables.values().any(|table| table.placement_units.is_some()) {
-            for &shard_id in &block_ids {
-                if let Some(table) = table_for_shard(&state, shard_id).filter(|table| table.placement_units.is_some()) {
-                    shard_tables.insert(shard_id, (table.info.namespace.clone(), table.info.table_name.clone()));
+        } else {
+            // The index cannot say which of two overlapping tables comes first in map
+            // order, so this walks them. The block is sorted and a table's shards are a
+            // contiguous range, so a table's entries of the block are a slice of it.
+            let block_ids = block
+                .iter()
+                .map(|(shard_id, _)| *shard_id)
+                .collect::<Vec<_>>();
+            for table in state
+                .tables
+                .values()
+                .filter(|table| table.placement_units.is_none())
+            {
+                let first = table.info.first_shard_id;
+                let end = first.saturating_add(table.info.shard_count);
+                let from = block_ids.partition_point(|shard_id| *shard_id < first);
+                let until = block_ids.partition_point(|shard_id| *shard_id < end);
+                for shard_id in &block_ids[from..until] {
+                    // First table in map order wins a contested shard.
+                    shard_tables
+                        .entry(*shard_id)
+                        .or_insert_with(|| named(table));
+                }
+            }
+            if state
+                .tables
+                .values()
+                .any(|table| table.placement_units.is_some())
+            {
+                for &shard_id in &block_ids {
+                    if let Some(table) = table_for_shard(&state, shard_id)
+                        .filter(|table| table.placement_units.is_some())
+                    {
+                        shard_tables.insert(shard_id, named(table));
+                    }
                 }
             }
         }
-
         let mut shards = Vec::new();
         for (shard_id, location) in block {
             let (namespace, table_name) = shard_tables.get(&shard_id).cloned().unwrap_or_default();

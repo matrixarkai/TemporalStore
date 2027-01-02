@@ -5055,6 +5055,58 @@ mod tests {
         assert_eq!(response.next_after_shard_id, None);
     }
 
+    /// Every listed shard must be named under the first table, in name order, whose range
+    /// holds it -- whether or not any two ranges overlap.
+    fn assert_listed_owners(meta: &SingleNodeMeta) {
+        let tables = meta.list_tables().tables;
+        for entry in listed(meta, ListShardsRequest::default()).shards {
+            let expected = tables
+                .iter()
+                .find(|table| {
+                    (table.first_shard_id..table.first_shard_id + table.shard_count)
+                        .contains(&entry.shard_id)
+                })
+                .map(|table| table.table_name.as_str())
+                .unwrap_or("");
+            assert_eq!(entry.table_name, expected, "shard {}", entry.shard_id);
+        }
+    }
+
+    #[test]
+    fn listed_owners_hold_across_unclaimed_and_overlapping_ranges() {
+        let meta = SingleNodeMeta::default();
+        let add = |table_name: &str, first_shard_id: u64, shard_count: u64| {
+            let reply = meta.add_table(AddTableRequest {
+                namespace: "ns".to_string(),
+                table_name: table_name.to_string(),
+                first_shard_id,
+                shard_count,
+                replica_count: 1,
+                partition_version: 0,
+                serving_options: TableServingOptions::default(),
+            });
+            assert!(reply.status.ok, "{:?}", reply.status);
+        };
+        for shard_id in 1..=40 {
+            meta.register(RegisterShardRequest {
+                registered_at_ms: 0,
+                shard_id,
+                server_addr: "node-a".to_string(),
+            });
+        }
+        // Name order differs from shard order, with shards nobody claims in between.
+        add("c", 5, 3);
+        add("a", 30, 4);
+        add("b", 12, 1);
+        assert_listed_owners(&meta);
+
+        // One range inside another, and one across two.
+        add("d", 20, 8);
+        add("0-inside", 22, 2);
+        add("z-across", 6, 8);
+        assert_listed_owners(&meta);
+    }
+
     #[test]
     fn a_listed_shard_names_the_table_that_claims_it() {
         let meta = placed_shards();
