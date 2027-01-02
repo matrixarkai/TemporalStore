@@ -145,6 +145,12 @@ class GraphDeployTests(Base):
         self.assertEqual([c["cost"] for c in self.plan_nodes(changed)["changes"]], ["restarts 3 processes"])
         self.assertEqual([c["cost"] for c in self.plan_nodes(graph[:1])["changes"]], ["stops 1 process"])
 
+    def test_a_plan_fills_in_every_value(self):
+        meta = dict(node("meta", "metaserver"), settings={"stale-after-ms": 5000})
+        values = self.plan_nodes([meta, node("data", "datanode", "meta")])["values"]
+        self.assertEqual(values["meta"], {"stale-after-ms": 5000, "auto-rebalance": True})
+        self.assertNotIn("data", values)  # a block with no settings has nothing to fill
+
     def test_wire_counts_are_exported_as_metrics(self):
         self.apply(self.plan([WIRE]))
         self.post("ledger/count", {"item": "a", "request_id": "1"})
