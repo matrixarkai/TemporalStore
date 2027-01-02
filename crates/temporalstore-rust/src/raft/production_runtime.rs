@@ -746,6 +746,7 @@ impl ProductionRaftRuntime {
             let mut quorum_misses = 0u32;
             let mut election_timeout_ticks = randomized_election_timeout_ticks(local_node_id);
             let mut last_snapshot_check = InstantCompat::now();
+            let mut compaction: Option<thread::JoinHandle<()>> = None;
             let mut last_stall_report = InstantCompat::now();
             let mut last_peers = Arc::new(BTreeMap::new());
             let vote_round = super::vote_round::VoteRound::default();
@@ -765,16 +766,23 @@ impl ProductionRaftRuntime {
                 {
                     // Cheap unless the byte threshold is crossed, and it errors
                     // on a follower -- only the leader compacts.
-                    if let Ok(report) = cluster.maybe_trigger_snapshot() {
-                        if report.triggered {
-                            tracing::info!(
-                                kind = "data",
-                                applied_index = report.applied_index,
-                                applied_log_bytes = report.applied_log_bytes,
-                                max_applied_log_bytes = report.max_applied_log_bytes,
-                                "raft: compacted the applied log into a snapshot"
-                            );
-                        }
+                    // Off this thread: building a state image takes as long as the shard is
+                    // large, and this thread sends the heartbeats that keep leadership.
+                    if compaction.as_ref().map_or(true, thread::JoinHandle::is_finished) {
+                        let cluster = cluster.clone();
+                        compaction = Some(thread::spawn(move || {
+                            if let Ok(report) = cluster.maybe_trigger_snapshot() {
+                                if report.triggered {
+                                    tracing::info!(
+                                        kind = "data",
+                                        applied_index = report.applied_index,
+                                        applied_log_bytes = report.applied_log_bytes,
+                                        max_applied_log_bytes = report.max_applied_log_bytes,
+                                        "raft: compacted the applied log into a snapshot"
+                                    );
+                                }
+                            }
+                        }));
                     }
                     last_snapshot_check = InstantCompat::now();
                 }
@@ -1052,6 +1060,10 @@ impl ProductionRaftRuntime {
                 }
                 let _ = cluster.tick_election();
                 thread::sleep(timer_sleep);
+            }
+            // `stop` returns only once nothing is still writing the WAL.
+            if let Some(compaction) = compaction {
+                let _ = compaction.join();
             }
         });
         ProductionRaftTimerHandle { stop, handle }

@@ -1131,6 +1131,84 @@ pub(super) fn deployed_follower_with(total: u64) -> (tempfile::TempDir, RaftClus
     (dir, follower)
 }
 
+/// A DEPLOYED LEADER that applies a write while its image builds still trims its log, and what it
+/// serves survives a restart from the WAL that trim left behind.
+#[test]
+fn a_deployed_leader_that_applied_past_its_image_trims_its_log_and_reopens_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = RaftConfig {
+        max_applied_log_bytes: 1,
+        max_retained_log_bytes: 0,
+        ..RaftConfig::default()
+    };
+    let open = || {
+        let cluster = RaftCluster::new_single_shard_with_wal(dir.path(), 1, [1, 2, 3], config.clone())
+            .expect("cluster must open");
+        cluster.set_local_node_id(1);
+        cluster
+    };
+    let read = |cluster: &RaftCluster, key: &str| {
+        cluster
+            .node_engine_for_test(1)
+            .expect("node 1 serves an engine")
+            .execute(ExecuteRequest {
+                shard_id: 1,
+                command: Command::StringGet { key: key.to_string() },
+            })
+            .response
+    };
+    let cluster = open();
+    for index in 0..40 {
+        cluster
+            .propose(Command::StringSet {
+                key: format!("before-{index:02}"),
+                value: vec![b'b'; 64],
+            })
+            .expect("propose must succeed");
+    }
+
+    snapshot_probe::reset();
+    snapshot_probe::arm_install_window(snapshot_probe::InstallWindow::ApplyOneMoreEntry);
+    let report = cluster.maybe_trigger_snapshot().expect("compaction must succeed");
+
+    assert_eq!(snapshot_probe::install_window_firings(), 1, "no write landed in the window");
+    assert!(report.triggered, "the trigger did not fire: {}", report.reason);
+    assert_eq!(
+        snapshot_probe::counts().engine_publishes,
+        0,
+        "the leader had moved past the image, so no engine may be published over it"
+    );
+    assert_eq!(
+        cluster.in_memory_log_entries(1),
+        1,
+        "the log must keep only what was written after the image"
+    );
+    drop(cluster);
+
+    let reopened = RaftCluster::restore_single_shard_from_wal(dir.path(), 1, [1, 2, 3], config.clone())
+        .expect("cluster must restore from its WAL");
+    reopened.set_local_node_id(1);
+    let written = CommandResponse::Bytes { value: Some(vec![b'b'; 64]) };
+    assert_eq!(read(&reopened, "before-00"), written);
+    assert_eq!(read(&reopened, "before-39"), written);
+    assert_eq!(
+        read(&reopened, "an-entry-applied-while-the-engines-build"),
+        CommandResponse::Bytes { value: Some(vec![b'z'; 16]) },
+        "the entry written after the image must come back from the retained log"
+    );
+}
+
+fn follower_snapshot_index_of(follower: &RaftCluster) -> Option<u64> {
+    follower
+        .inner
+        .read()
+        .expect("raft cluster lock poisoned")
+        .nodes
+        .get(&2)
+        .and_then(|node| node.installed_snapshot.as_ref())
+        .map(|snapshot| snapshot.last_included_index)
+}
+
 fn follower_applied_index(follower: &RaftCluster) -> u64 {
     follower
         .inner
@@ -1142,16 +1220,15 @@ fn follower_applied_index(follower: &RaftCluster) -> u64 {
         .applied_index
 }
 
-/// An entry applied while a FOLLOWER's compaction engine builds must not be rolled back either.
+/// An entry applied while a FOLLOWER compacts must not be rolled back, and must not stop the
+/// compaction either.
 ///
-/// The same one-way hazard as the leader's install loop, on the path that already had its
-/// watermark re-check: `applied_index != watermark`. What moved is only where the engine is
-/// rebuilt, so the re-check is the thing that has to keep working -- and the interleaving it
-/// refuses had no test in the tree at all. Constructed: the image and the engine are built at
-/// watermark 400, one more append is committed and applied inside the window, the guard is
-/// retaken, the watermark no longer matches, and nothing is published.
+/// The image is taken at watermark 400, one more append is committed and applied inside the
+/// window, and the follower has then moved past the image. No engine may be published over it;
+/// its own engine already holds the state, so it records the snapshot and trims its log. Refusing
+/// the whole compaction here left a follower under steady writes with a log that never shrank.
 #[test]
-fn an_entry_applied_while_a_follower_engine_builds_is_not_published_over() {
+fn an_entry_applied_while_a_follower_compacts_trims_the_log_and_keeps_the_entry() {
     let total = 400u64;
     println!("=== FOLLOWER BACKWARDS INTERLEAVING ===");
     let (_dir, follower) = deployed_follower_with(total);
@@ -1179,25 +1256,23 @@ fn an_entry_applied_while_a_follower_engine_builds_is_not_published_over() {
         "the armed interleaving did not run, so this test measured an ordinary compaction"
     );
     assert_eq!(
-        counts.engine_rebuilds, 1,
-        "the engine must have been BUILT for the re-check below to have refused it: {} rebuilds",
+        counts.engine_rebuilds, 0,
+        "a follower that has moved on needs no replacement engine: {} rebuilds",
         counts.engine_rebuilds
     );
-    assert_eq!(
-        counts.engine_rebuilds_under_guard, 0,
-        "the engine is built off the guard even on the path that discards it: {} of {}",
-        counts.engine_rebuilds_under_guard, counts.engine_rebuilds
-    );
 
-    // THE FINDING: refused, and not backwards.
+    // THE FINDING: trimmed, nothing published over the newer engine, and not backwards.
     assert_eq!(
         counts.engine_publishes, 0,
         "a follower whose applied index moved inside the window must publish nothing: {} publishes",
         counts.engine_publishes
     );
-    assert_ne!(
-        report.reason, "follower_applied_log_bytes_threshold",
-        "the follower compaction must have REFUSED, not completed"
+    assert_eq!(report.reason, "follower_applied_log_bytes_threshold");
+    assert_eq!(follower_snapshot_index_of(&follower), Some(total));
+    assert_eq!(
+        follower.in_memory_log_entries(2),
+        1,
+        "only the entry applied after the image stays in the log"
     );
     assert_eq!(
         follower_applied_index(&follower),
