@@ -150,7 +150,10 @@ struct Variant {
 const ALL: Variant = Variant { deadlines: true, lists: true, hashes: true, more: true };
 const MORE_KEYS: usize = 60;
 
-fn load(engine: &TemporalEngine, model: &mut Model, variant: Variant) {
+const SHORT_TTL_MS: u64 = 700;
+
+fn load(engine: &TemporalEngine, model: &mut Model, variant: Variant) -> std::time::SystemTime {
+    let mut latest = std::time::SystemTime::now();
     for item in 0..STRINGS {
         let value = string_value(item, 0);
         ok(engine, &["SET", &format!("s:{item}"), &value]);
@@ -197,13 +200,29 @@ fn load(engine: &TemporalEngine, model: &mut Model, variant: Variant) {
     for item in 0..(if variant.deadlines { SHORT_DEADLINES } else { 0 }) {
         let key = format!("short:{item}");
         ok(engine, &["SET", &key, "gone-soon"]);
-        ok(engine, &["PEXPIRE", &key, "700"]);
+        ok(engine, &["PEXPIRE", &key, &SHORT_TTL_MS.to_string()]);
+        latest = latest.max(std::time::SystemTime::now());
     }
     for item in 0..(if variant.deadlines { LONG_DEADLINES } else { 0 }) {
         let key = format!("long:{item}");
         ok(engine, &["SET", &key, &format!("stays-{item}")]);
         ok(engine, &["PEXPIRE", &key, "600000"]);
     }
+    latest + std::time::Duration::from_millis(SHORT_TTL_MS)
+}
+
+// Expiration uses wall time. A monotonic sleep can finish while a guest clock
+// correction has moved the wall clock back before the last absolute deadline.
+fn wait_for_expiry(deadline: std::time::SystemTime) -> Result<(), String> {
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while let Ok(remaining) = deadline.duration_since(std::time::SystemTime::now()) {
+        let budget = limit.saturating_duration_since(std::time::Instant::now());
+        if budget.is_zero() {
+            return Err(format!("wall clock did not reach the short key deadline {deadline:?}"));
+        }
+        std::thread::sleep(remaining.min(budget));
+    }
+    Ok(())
 }
 
 /// Writes between rounds: a moving slice of strings is overwritten, every list grows by one
@@ -334,11 +353,12 @@ fn drive_with(route: Route, variant: Variant) -> Result<(), String> {
     let needs_trim = !matches!(route, Route::PeriodicLoopDefaultCap);
     let dir = tempfile::tempdir().expect("tempdir");
     let mut model = Model { strings: Vec::new(), lists: Vec::new(), hashes: Vec::new(), sets: Vec::new(), zsets: Vec::new(), counters: Vec::new() };
+    let latest_deadline;
     let retain_moved;
     let diagnostic;
     {
         let engine = open(dir.path(), true).expect("the first open is accepted");
-        load(&engine, &mut model, variant);
+        latest_deadline = load(&engine, &mut model, variant);
         let runtime = DataNodeRuntime::new_without_workers_with_options(
             engine.clone(),
             DataNodeRuntimeOptions {
@@ -396,6 +416,9 @@ fn drive_with(route: Route, variant: Variant) -> Result<(), String> {
                 // The deadlines pass during the rounds, so the sweep that removes them runs
                 // inside the loop under test rather than before it.
                 std::thread::sleep(std::time::Duration::from_millis(900));
+                if variant.deadlines {
+                    wait_for_expiry(latest_deadline)?;
+                }
                 deadlines_passed = true;
             }
             let (reported, text) = one_round(&engine);
@@ -413,6 +436,9 @@ fn drive_with(route: Route, variant: Variant) -> Result<(), String> {
         // retained log itself. A reported cutoff alone can leave every segment intact.
         engine.write_ahead_log_store().flush(SHARD)
             .map_err(|error| format!("could not flush the final test writes: {error}"))?;
+        if variant.deadlines {
+            wait_for_expiry(latest_deadline)?;
+        }
         let _ = one_round(&engine);
         let physical_first = first_retained_wal_sequence(&engine);
         retain_moved = moved_after_deadlines && physical_first > 1;
@@ -514,6 +540,7 @@ fn drive_with(route: Route, variant: Variant) -> Result<(), String> {
         if survivors != LONG_DEADLINES {
             return Err(format!("only {survivors} of {LONG_DEADLINES} long-deadline keys survived the reopen"));
         }
+        wait_for_expiry(latest_deadline)?;
         let still_there = (0..SHORT_DEADLINES)
             .filter(|item| bulk(&resp(&reopened, &["GET", &format!("short:{item}")])).is_some())
             .count();
