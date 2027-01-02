@@ -11,6 +11,7 @@
  "note": "Namespaces, tables and shard placement.",
  "settings": {
    "stale-after-ms": {"env": "TS_META_STALE_AFTER_MS", "type": "duration", "default": 30000, "min": 1000, "max": 600000, "about": "Silence after which a data node is frozen."},
+   "replace-dead-after-ms": {"env": "TS_META_RAFT_REPLACE_DEAD_AFTER_MS", "type": "duration", "default": 0, "min": 0, "max": 86400000, "about": "Silence after which a replicated metaserver puts a dead data node's copies elsewhere. Zero leaves them."},
    "auto-rebalance": {"env": "TS_META_AUTO_REBALANCE", "type": "boolean", "default": true, "about": "Move shards between data nodes on its own."}},
  "run": {
    "binary": "matrixark_rust_metaserver",

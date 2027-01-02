@@ -194,8 +194,12 @@ cluster a client reaches through one address. `test_temporalstore_graph.py` laun
 writes through the proxy while the shard leader and then the metaserver leader are killed. A block
 that uses a metaserver with shard placement is given its admin token.
 
-A data node that is lost for good is not replaced: its shards keep serving on the copies that are
-left, and stay that many. The metaserver moves a copy only off a node that answers.
+A data node that is lost for good is replaced only when `replace-dead-after-ms` on the metaserver is
+above zero (`TS_META_RAFT_REPLACE_DEAD_AFTER_MS`). Once a node has been silent that long, and does
+not answer the metaserver either, each of its shards gets a new copy on another node, as long as a
+majority of the copies is left. Make it longer than any restart you expect. A node that returns is
+told to unload its copy; drop a node that never will (`/servers/drop`), or its shards cannot be
+repaired a second time.
 
 ### Backing up the metadata
 
