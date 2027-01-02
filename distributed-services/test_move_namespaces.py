@@ -13,9 +13,9 @@ import unittest
 
 import move_namespaces
 import test_metaserver_product as product
+import test_partitions
 from split_documents import Group
 from test_metaserver_product import BIN, call, until
-from test_partitions import PartitionTests
 from test_platform import RUST
 
 NODES = [
@@ -34,8 +34,9 @@ class MoveTests(product.MetaserverProductTests):
     # The metaserver tests are the base class's own; do not run them again here.
     test_metadata_stays_writable_when_the_leader_is_lost = None
     test_a_table_placed_on_three_data_nodes_survives_losing_its_leader = None
-    addresses = PartitionTests.addresses
-    kill_leader = PartitionTests.kill_leader
+    # Only these two helpers: importing the class by name would run its tests again here.
+    addresses = test_partitions.PartitionTests.addresses
+    kill_leader = test_partitions.PartitionTests.kill_leader
 
     def servers(self, group):
         """The group's data nodes, by address."""
