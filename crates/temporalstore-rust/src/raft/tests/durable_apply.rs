@@ -525,3 +525,45 @@ fn new_leader_cannot_read_before_resolving_inherited_suffix() {
     assert!(cluster.read_from_replica(2, get()).is_err());
     assert!(cluster.read_batch_from_replica(2, vec![get()]).is_err());
 }
+
+#[test]
+fn deployed_leader_persists_snapshot_prefix_while_applies_advance() {
+    use crate::snapshot_probe;
+    let dir = tempfile::tempdir().unwrap();
+    let config = RaftConfig::default();
+    let cluster = RaftCluster::new_single_shard_with_wal(
+        dir.path(), SHARD, [1], config.clone(),
+    ).unwrap();
+    cluster.set_local_node_id(1);
+    cluster.propose(Command::StringSet {
+        key: "prefix".into(), value: vec![42],
+    }).unwrap();
+    super::snapshot_cost::force_the_threshold(&cluster);
+    snapshot_probe::reset();
+    snapshot_probe::arm_install_window(snapshot_probe::InstallWindow::ApplyOneMoreEntry);
+    let report = cluster.maybe_trigger_snapshot().unwrap();
+    assert_eq!(snapshot_probe::install_window_firings(), 1);
+    assert!(report.triggered, "{report:?}");
+    let record = LocalRaftWal::new(dir.path()).load_node(SHARD, 1).unwrap().unwrap();
+    let snapshot = record.installed_snapshot.expect("trigger must leave a durable prefix");
+    assert_eq!(snapshot.last_included_index, 1);
+    assert!(snapshot.state_image.is_some());
+    assert_eq!(record.entries.len(), 1);
+    assert_eq!(record.entries[0].index, 2);
+    assert_eq!(record.hard_state.commit_index, 2);
+    let check = |cluster: &RaftCluster| {
+        for (key, expected) in [
+            ("prefix", vec![42]),
+            ("an-entry-applied-while-the-engines-build", vec![b'z'; 16]),
+        ] {
+            let response = cluster.read_from_replica(1, Command::StringGet { key: key.into() }).unwrap();
+            assert_eq!(serde_json::to_value(response).unwrap()["value"], serde_json::json!(expected));
+        }
+    };
+    check(&cluster);
+    drop(cluster);
+    let restored = RaftCluster::restore_single_shard_with_factory(
+        dir.path(), SHARD, [1], config, None, Some(1),
+    ).unwrap();
+    check(&restored);
+}

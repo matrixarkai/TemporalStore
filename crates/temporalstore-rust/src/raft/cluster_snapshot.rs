@@ -875,7 +875,7 @@ impl RaftCluster {
         if let Some(report) = self.maybe_compact_local_follower()? {
             return Ok(report);
         }
-        let (should_trigger, report) = {
+        let (should_trigger, mut report, trigger_term) = {
             let inner = self.inner.read().expect("raft cluster lock poisoned");
             let leader = inner
                 .nodes
@@ -969,7 +969,7 @@ impl RaftCluster {
             }
             report.triggered = true;
             report.reason = "applied_log_bytes_threshold".to_string();
-            (true, report)
+            (true, report, leader.current_term)
         };
 
         if should_trigger {
@@ -1034,6 +1034,43 @@ impl RaftCluster {
             // spare copy of the image -- is NOT discarded here. `prebuilt` and `spare_images` are
             // declared above `inner`, so they are dropped after it: freeing a whole engine is
             // itself work, and it happens once the guard has been released.
+            // A deployed leader may have applied a suffix while its image was
+            // being prepared. Publishing the rebuilt engine would roll back
+            // that suffix, but its committed prefix is still a valid checkpoint.
+            // Keep the live engine and its apply cursors. Recovery loads the
+            // image and replays only the retained suffix.
+            if inner.local_node_id == Some(report.leader_id) && snapshot.state_image.is_some() {
+                let id = report.leader_id;
+                let index = snapshot.last_included_index;
+                let current = inner.leader_id == id && inner.nodes.get(&id).is_some_and(|node| {
+                    node.alive && node.role == RaftRole::Leader
+                        && node.current_term == trigger_term
+                        && node.applied_index >= index
+                        && node.commit_index >= index
+                        && node.installed_snapshot.as_ref()
+                            .is_none_or(|old| old.last_included_index < index)
+                        && node_term_at_log_or_snapshot_index(node, index)
+                            == Some(snapshot.last_included_term)
+                });
+                if !current {
+                    report.triggered = false;
+                    report.reason = "snapshot_superseded".to_string();
+                    return Ok(report);
+                }
+                let node = inner.nodes.get_mut(&id).expect("leader checked above");
+                if node.applied_index > index || node.commit_index > index {
+                    node.log.retain(|entry| entry.index > index);
+                    node.applied.retain(|applied| *applied > index);
+                    node.installed_snapshot = Some(snapshot);
+                    if let Err(error) = inner.persist_configured_wal() {
+                        // A failed barrier can leave an appended frame. Keep the
+                        // committed state intact and force the next persist to retry.
+                        inner.last_durable_fingerprint.remove(&id);
+                        return Err(error);
+                    }
+                    return Ok(report);
+                }
+            }
             let targets = install_targets(&inner, snapshot.last_included_index);
             // A node revived during the build window also needs a prepared engine.
             // Complete fallible allocation before publishing any replacement.
