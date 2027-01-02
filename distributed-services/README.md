@@ -194,6 +194,9 @@ cluster a client reaches through one address. `test_temporalstore_graph.py` laun
 writes through the proxy while the shard leader and then the metaserver leader are killed. A block
 that uses a metaserver with shard placement is given its admin token.
 
+A data node that is lost for good is not replaced: its shards keep serving on the copies that are
+left, and stay that many. The metaserver moves a copy only off a node that answers.
+
 ### Data
 
 A `data` block says what is placed rather than what runs: how its keys are found (`keys`), what is
