@@ -635,6 +635,10 @@ pub(super) fn note_checkpoint_decode() {
 mod capture_tests;
 
 #[cfg(test)]
+#[path = "dump_append_holds_tests.rs"]
+mod append_holds_tests;
+
+#[cfg(test)]
 #[path = "dump_prune_failure_tests.rs"]
 mod prune_failure_tests;
 
@@ -2116,6 +2120,8 @@ impl TemporalEngine {
     fn finish_completing_dump_records(
         &self, capture: CompletingDumpCapture<'_>, dump_phases: &mut DumpPhases,
     ) -> Result<(), Status> {
+        #[cfg(test)]
+        super::writer_stall_probe::set_phase("after dump: same-segment publish");
         if let Some(completed) = self.try_finish_same_segment_dump_records(&capture)? {
             self.retire_published_dump_registrations(
                 capture.shard_id, &completed, capture.image_wal_anchor.unwrap_or(0),
@@ -2131,6 +2137,8 @@ impl TemporalEngine {
                 Self::dump_recipient_failure("slab cursor fallback", false, error)
             })?;
         }
+        #[cfg(test)]
+        super::writer_stall_probe::set_phase("after dump: append bucket records");
         let wal_sequence = image_wal_anchor.unwrap_or(0);
         // THE BUCKET RECORDS FIRST, THEN THE CLEAR. They are built from the captured copy and do not
         // depend on the clear. A failed append now leaves the buckets dirty, so the dump fails and
@@ -2175,6 +2183,8 @@ impl TemporalEngine {
             let hook = cell.borrow_mut().take();
             if let Some(hook) = hook { hook(); }
         });
+        #[cfg(test)]
+        super::writer_stall_probe::set_phase("after dump: clear dirty under write lock");
         // Through the shard lock's writer, so the gauges publish the buckets this clears.
         let (retired_owners, recorded_frontier) = self.shards.with_handle_state_mut(&owner, |state| {
             let Some(shard) = state else { return (Vec::new(), None); };
@@ -2211,6 +2221,8 @@ impl TemporalEngine {
         // after the dump's blocks and manifest are durable and outside the shard's write hold.
         // A frontier the claims could not answer is not recorded; the last one recorded stays,
         // and it is below every record a bucket still dirty now has written.
+        #[cfg(test)]
+        super::writer_stall_probe::set_phase("after dump: record frontier");
         if let Some(frontier) = recorded_frontier {
             #[cfg(test)]
             if SKIP_DUMPED_FRONTIER_RECORD.with(std::cell::Cell::get) {

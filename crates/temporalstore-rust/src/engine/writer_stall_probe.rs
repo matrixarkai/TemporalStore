@@ -39,7 +39,11 @@ static PHASE: Mutex<&'static str> = Mutex::new("outside the round");
 /// Called by a round at the start of each phase. Test builds only.
 pub(crate) fn set_phase(name: &'static str) {
     *PHASE.lock().expect("phase marker poisoned") = name;
+    PHASE_LOG.lock().expect("phase log poisoned").push((Instant::now(), name));
 }
+
+/// Every phase entered since the running measurement began, with when it was entered.
+static PHASE_LOG: Mutex<Vec<(Instant, &'static str)>> = Mutex::new(Vec::new());
 
 pub(crate) fn current_phase() -> &'static str {
     *PHASE.lock().expect("phase marker poisoned")
@@ -80,9 +84,34 @@ pub(crate) struct WriterStall {
     pub(crate) samples: Vec<WriteSample>,
     /// Microseconds from the start of the measurement to the moment the round was called.
     pub(crate) round_start_us: u128,
+    /// Every phase entered, on the same clock as `samples`.
+    pub(crate) phases: Vec<(u128, &'static str)>,
 }
 
 impl WriterStall {
+    /// The `count` longest writes that began during the round, longest first, each with the phases
+    /// it was waiting through and how long of its wait fell in each. A phase label alone names what
+    /// was entered last before the write began; this names where the wait was spent.
+    pub(crate) fn longest_writes(&self, count: usize) -> Vec<(WriteSample, Vec<(&'static str, u128)>)> {
+        let mut writes = self.samples.clone();
+        writes.sort_unstable_by_key(|sample| std::cmp::Reverse(sample.wait_us));
+        writes
+            .into_iter()
+            .take(count)
+            .map(|sample| {
+                let (from, to) = (sample.started_us, sample.started_us + sample.wait_us);
+                let mut spent = Vec::new();
+                for (index, &(entered, name)) in self.phases.iter().enumerate() {
+                    let left = self.phases.get(index + 1).map_or(u128::MAX, |next| next.0);
+                    let overlap = left.min(to).saturating_sub(entered.max(from));
+                    if overlap > 0 {
+                        spent.push((name, overlap));
+                    }
+                }
+                (sample, spent)
+            })
+            .collect()
+    }
     pub(crate) fn max_wait_in(&self, phase: &str) -> Option<u128> {
         self.max_wait_us_by_phase
             .iter()
@@ -166,8 +195,9 @@ pub(crate) fn measure_writer_stall_with<R>(
     shard_id: ShardId,
     round: impl FnOnce() -> R,
 ) -> (WriterStall, R) {
-    set_phase("outside the round");
+    PHASE_LOG.lock().expect("phase log poisoned").clear();
     let epoch = Instant::now();
+    set_phase("outside the round");
     let stop = Arc::new(AtomicBool::new(false));
     let writer = {
         let engine = Arc::clone(engine);
@@ -224,6 +254,12 @@ pub(crate) fn measure_writer_stall_with<R>(
             round_us,
             samples,
             round_start_us,
+            phases: PHASE_LOG
+                .lock()
+                .expect("phase log poisoned")
+                .iter()
+                .map(|(entered, name)| (entered.saturating_duration_since(epoch).as_micros(), *name))
+                .collect(),
         },
         value,
     )
