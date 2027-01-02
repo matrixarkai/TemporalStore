@@ -72,6 +72,9 @@ impl MetadataConsensus {
             election_timeout_min: election_min,
             election_timeout_max: election_min.saturating_mul(2),
             snapshot_max_chunk_size: 256 * 1024,
+            // Entries here can be megabytes, and one append has to fit the peer's request limit
+            // and finish within a heartbeat interval.
+            max_payload_entries: 16,
             snapshot_policy: if options.snapshot_check_interval_ms > 0 {
                 SnapshotPolicy::LogsSinceLast(10_000)
             } else {
