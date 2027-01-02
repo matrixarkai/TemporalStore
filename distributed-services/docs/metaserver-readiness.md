@@ -54,9 +54,9 @@ requirement in itself.
 | Survives losing a zone, on separate machines | Not tested: every failover test runs on one machine |
 | Access control and transport security between every caller and the metaserver | To be specified |
 | Upgrade and rollback | An older binary cannot read the new log entries; no procedure |
-| Backup and restore, including documents | Not specified or tested |
+| Backup and restore, including documents | Tested in #5134; no scheduled backups |
 | Tables and shards in more than one metadata group | First version in #5126 and #5127: namespaces and their data nodes move to an empty group. No record of which group holds which namespace yet |
-| Load: heartbeat and lookup latency and memory at 10 times the units and stored data | Not measured |
+| Load: heartbeat and lookup latency and memory at 10 times the units and stored data | Measured in #5135 on one machine with no stored data: 300 data nodes and 3000 shards give heartbeat p99 52 ms, lookup p99 40 ms, 66 MB on the leader, a 19 MB backup restored in 0.7 s. A restore stops fitting its 32 MB log entry near 500 such nodes (`TS_META_RAFT_MAX_ENTRY_BYTES`). Every heartbeat is written to the log whole |
 | Launching on more than one machine from Studio | Not tried |
 
 ## Replacing a data node that died
