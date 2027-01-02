@@ -360,13 +360,14 @@ A proposal for agreement; none of it is built.
 
 **What the records allow today.** Three things in the TemporalStore metaserver decide the shape:
 
-- Shard ids come from one sequence: a table is `first_shard_id` and `shard_count`. Two groups
-  allocating on their own would hand out the same ids.
+- Shard ids are chosen by whoever adds a table (`first_shard_id` and `shard_count`), not by the
+  metaserver, and a group only sees overlap among its own tables. Two groups could be given the same
+  ids with nothing to notice.
 - Data nodes are not tied to a namespace. One node can hold shards of any table.
 - A node registers with, and sends heartbeats to, one group.
 
 **Proposed shape.** A data node belongs to exactly one group. A group owns some namespaces and the
-nodes that serve them. `root` holds the group map and gives each group blocks of shard ids.
+nodes that serve them. `root` holds the group map and the range of shard ids each group accepts.
 Namespaces that share a node stay in the same group, so a split is possible only along a set of
 namespaces whose nodes serve nothing else. Placing new namespaces on separate node sets is what
 keeps a split possible later.
@@ -384,7 +385,7 @@ keeps a split possible later.
 Data is not copied: shards stay on their nodes. The price is that a node lost between steps 2 and 6
 is not failed over until the move ends, so a move must be short and bounded.
 
-**Engine changes needed:** shard id blocks from `root`; export and import of a namespace set; a
+**Engine changes needed:** a group that refuses tables outside its shard id range; export and import of a namespace set; a
 heartbeat reply that can send a node elsewhere, followed by data nodes; proxies and clients that ask
 `root` which group holds a namespace.
 
