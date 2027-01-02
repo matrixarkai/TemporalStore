@@ -129,50 +129,112 @@ RAFT_TOKEN=... TS_BIN=target/debug bash launch-a.sh
 
 **Three zones on this machine** fills in loopback addresses to try it on one Linux machine. See [the design](docs/config-design.md#topology).
 
+### The metaserver, in three copies
+
+The **Metaserver** use case puts three copies of the metaserver on the canvas, replicated by the
+`meta-raft` module. Its launch file starts them, and a data node is given every copy's address so it
+can follow the leader. `test_metaserver_product.py` runs that file against real binaries, kills the
+leader and writes again; the `Studio` workflow runs it. A proxy still holds one address, so it does
+not follow a leader yet.
+
+### Tables on placed shards
+
+The **Placed tables** use case adds the `shard-placement` module to the metaserver and
+`matrixraft-placed` to the data nodes: the metaserver then opens a replication group for each shard
+of a new table. The test file creates a table, writes, kills the data node that leads the shard and
+reads the value back from its successor. Changes to the metaserver need the admin token that the
+launch file makes. Copies of a shard go to different hosts unless `distinct-hosts` is off.
+
+### Chunk groups
+
+The **Chunk store** use case runs `ts_chunk_node` (`chunk-node/`): objects are cut into data and
+parity chunks (Reed-Solomon) and kept by the members of a chunk group. The group table is a document
+in the metaserver and an object's group follows from its name, so nothing is recorded per object. A
+node that stays silent is replaced: its chunks are rebuilt on another node, then the table changes.
+It is a first version: nodes do not authenticate each other, an object is at most 8 MiB and is held
+in memory, writes need every member of the group, and a node the checkers cannot reach is replaced
+even if clients can still reach it. The first table is made from the nodes registered at that moment
+(set `first-table-nodes` to wait for all of them), and a node added later holds nothing until it
+replaces a lost one: there is no rebalancing.
+
+### Splitting the metaserver's documents
+
+`split_documents.py` moves the upper part of the metaserver's document names (stored graphs, chunk
+tables) to a second metaserver group while both are in use: the source seals the leaving names, the
+target installs a copy, the map in the first group changes, and the source drops them. A step that
+was interrupted is finished by running it again. Only documents move. Tables and shards do not, and
+chunk nodes read the map from their first group and follow it. The launch file and data nodes do not.
+
+### Moving namespaces to a second metaserver group
+
+`move_namespaces.py` moves whole namespaces, with the data nodes that serve them, to an empty
+second group while the data nodes keep serving. Both groups refuse table changes and fail nothing
+over until it finishes. It needs an engine with `/meta/namespace_move`.
+
+    python3 move_namespaces.py shop --source host:port,... --target host:port,... --servers host:port,...
+
+A data node serving both a moving and a staying table stops the move. Proxies for a moved namespace
+have to be pointed at the new group, and groups cannot be merged again.
+
+### MatrixObject
+
+The **MatrixObject cluster** block runs MatrixObject as it is, with its own three metadata servers, three
+chunk servers and S3 gateway (`matrixobject/matrixobject_cluster`, on one machine). It sits in the
+same graph as the metaserver but does not use it; [the readiness page](docs/metaserver-readiness.md) says
+what moving its metadata there would take. Stored objects stay readable when one chunk server is
+lost, but new writes are then refused (`root placement could not satisfy replica count`). That is
+MatrixObject's rule for the kind of group the block creates: it takes new objects only while all
+three members are ready. Writing through a lost server needs a second group, and the catalog tool
+the block uses writes only one.
+
+### TemporalStore as a graph
+
+A metaserver in three copies, shard placement, three data nodes with placed shards and a proxy make a
+cluster a client reaches through one address. `test_temporalstore_graph.py` launches that graph and
+writes through the proxy while the shard leader and then the metaserver leader are killed. A block
+that uses a metaserver with shard placement is given its admin token.
+
+### Data
+
+A `data` block says what is placed rather than what runs: how its keys are found (`keys`), what is
+kept on each unit (`fields`), what a node reports for it (`load`) and its policy (`settings`). Studio
+refuses a graph where a data block lacks a module it requires or where nothing holds it. The policy
+is recorded with the graph; the engine does not enforce it yet.
+
 ### Add a block
 
 Every block is a manifest: the built-in ones are in `server/src/blocks.json`. To add one, put a `.json` file in a directory and start the server with `TSSTUDIO_BLOCKS` set to it.
 
 ```json
-{"block": "valkey", "title": "Valkey", "kind": "external", "provides": "redis",
- "image": "valkey/valkey:8-alpine", "port": 6379, "container_port": 6379,
- "health": "tcp", "license": "BSD-3-Clause", "runnable": true}
+{"schema": 3, "block": "valkey", "title": "Valkey", "kind": "service", "provides": ["redis"],
+ "license": "BSD-3-Clause",
+ "run": {"image": "valkey/valkey:8-alpine", "port": 6379, "container_port": 6379, "health": "tcp"}}
 ```
 
-| Field | Meaning |
+| Line | Meaning |
 |---|---|
-| `kind` | `external` is a container, `process` a binary under `TS_BIN`, `option` only settings |
+| `kind` | `service` runs on its own: `run.image` is a container, `run.binary` a binary under `TS_BIN`. `module` is part of the process that uses it |
 | `provides`, `requires`, `accepts` | Port types; a wire joins a block to one that provides what it requires or accepts |
-| `env` | Variables of the block itself |
 | `gives` | Variables added to each block that uses this one |
-| `health`, `metrics` | A path, or `tcp` for health; without `metrics` there is no scrape job |
-| `min_members`, `max_instances` | Limits on the graph |
-| `quorum` | Its members need a majority, so they are spread across zones |
-| `args` | Arguments for the binary or image |
 | `binds` | The variables this block wants a provider's `{host}` and `{port}` in |
-| `settings` | What a graph may change: variable or argument, with units, choices and secrets |
-| `x-...`, `labels`, `version` | Your own data; Studio never acts on it |
+| `settings` | What a graph may change, by name: variable or argument, with units, choices and secrets |
+| `run` | `binary` or `image`, `port`, `container_port`, `health`, `metrics`, `env`, `args`, `protocol`, `routes`, `events`. A module has none |
+| `limits` | `min_members`, `max_instances`, and `quorum`: members need a majority, so they are spread across zones |
+| `traits` | `tenancy`, `guarantees`, `labels`: shown, not enforced |
+| `planned` | `true` draws a block that could start as planned only |
+| `x-...`, `version` | Your own data; Studio never acts on it |
 
+Files in the earlier flat format (`schema` 1 or 2, or none) still load. `server/src/schema.rs` turns
+every version into one internal form, which is all the rest of Studio reads.
 Values may use `{port}`, `{grpc_port}`, `{index}`, `{dir}`, `{secret}`, and in `gives` also `{member}` and `{peers}`. The server refuses to start on an unknown field or on text a shell would interpret. A manifest decides what `launch.sh` runs, so add only ones you trust.
 
 The Studio services still run on Studio's own single shard, not on this cluster. These engine services have no tenant isolation: run them only on trusted machines on a private network.
 
-A block can also say what it offers to the blocks around it. These fields are shown on the canvas.
-Studio checks their shape and does not enforce them.
-
-| Field | Says |
-|---|---|
-| `protocol` | `http`, `grpc`, `resp`, `kafka` or `tcp` |
-| `routes` | Calls it answers: `name`, `method`, `path`, optional `about` |
-| `events` | Events it emits: `name`, optional `about` |
-| `tenancy` | `none`, `namespace` or `tenant` |
-| `guarantees` | `durability`: `none`, `disk`, `replicated`. `ordering`: `none`, `per-key`, `per-partition` |
-
-A manifest may declare `settings` that a graph node changes, and a node may set `count`; see
+A node on the graph may change a block's `settings` and set `count`; see
 [how blocks and graphs are configured](docs/config-design.md).
 
-[block.schema.json](block.schema.json) is the full schema, for editors and other tools. A `process`
-block's binary must be in `$TS_BIN` when `launch.sh` runs, so a container (`external`) is the usual
+[block.schema.json](block.schema.json) is the full schema, for editors and other tools. A binary named in `run.binary`
+must be in `$TS_BIN` when `launch.sh` runs, so a container (`run.image`) is the usual
 way to add your own service. A container reaches nothing else on the host's loopback address.
 
 

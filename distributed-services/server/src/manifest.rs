@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Block manifests: what a module is, what it connects to and how it is started. The built-in
 //! ones are in blocks.json; an operator adds others as files in the TSSTUDIO_BLOCKS directory.
+//! schema.rs turns every version of the format into the one form checked and used here.
 //! Manifest text ends up in a shell script, so every field has a narrow alphabet.
+use crate::schema;
 use serde_json::Value;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -12,10 +14,12 @@ static CATALOG: OnceLock<Vec<Value>> = OnceLock::new();
 const FIELDS: &[&str] = &["block", "title", "kind", "provides", "requires", "accepts", "runnable", "note",
     "license", "binary", "image", "port", "container_port", "health", "metrics", "env", "gives",
     "min_members", "max_instances", "protocol", "routes", "events", "tenancy", "guarantees",
-    "schema", "settings", "version", "labels", "args", "binds", "quorum"];
-/// Filled in when the launch script is written. {member} and {peers} only make sense in `gives`.
+    "schema", "settings", "version", "labels", "args", "binds", "quorum", "holds", "for_users",
+    "keys", "fields", "load", "policy"];
+/// Filled in when the launch script is written. {member}, {peers} and {endpoints} only make sense in
+/// `gives` and `for_users`.
 pub const PLACEHOLDERS: &[&str] = &["{port}", "{grpc_port}", "{index}", "{member}", "{peers}", "{dir}", "{secret}",
-    "{host}"];
+    "{host}", "{endpoints}"];
 
 /// The port lists are always lists in the catalog, so readers need not check which form was written.
 fn complete(mut manifest: Value) -> Value {
@@ -31,7 +35,7 @@ fn complete(mut manifest: Value) -> Value {
 }
 
 fn built_in() -> Vec<Value> {
-    let found: Vec<Value> = serde_json::from_str(BUILT_IN).expect("blocks.json is valid");
+    let found = schema::read_all(BUILT_IN).expect("blocks.json is valid");
     found.into_iter().map(complete).collect()
 }
 
@@ -51,7 +55,7 @@ pub fn load(directory: &Path) -> Result<(), String> {
     for path in paths {
         let fail = |why: String| format!("{}: {why}", path.display());
         let text = std::fs::read_to_string(&path).map_err(|e| fail(e.to_string()))?;
-        let found: Value = serde_json::from_str(&text).map_err(|e| fail(e.to_string()))?;
+        let found = schema::read(&text).map_err(&fail)?;
         check(&found).map_err(&fail)?;
         if all.iter().any(|other| other["block"] == found["block"]) {
             return Err(fail(format!("there is already a block named {}", found["block"])));
@@ -95,21 +99,26 @@ pub fn check(manifest: &Value) -> Result<(), String> {
     let require = |ok: bool, what: &str| if ok { Ok(()) } else { Err(format!("invalid or missing {what}")) };
     require(lower(text("block")), "block")?;
     require(only(text("title"), " ._-") && text("title").len() <= 40, "title")?;
-    require(["process", "option", "external"].contains(&text("kind")), "kind")?;
+    require(["process", "option", "external", "data"].contains(&text("kind")), "kind")?;
+    let data = text("kind") == "data";
     let provides = match &manifest["provides"] {
         Value::Array(list) => (1..=8).contains(&list.len()) && list.iter().all(|v| v.as_str().is_some_and(lower)),
         one => one.as_str().is_some_and(lower),
     };
-    require(provides, "provides")?;
+    require(provides || data, "provides")?;
+    check_data(fields, data)?;
     require(manifest["runnable"].is_boolean(), "runnable")?;
     require(text("note").len() <= 200, "note")?;
-    for key in ["requires", "accepts"] {
+    for key in ["requires", "accepts", "holds"] {
         let ok = fields.get(key).is_none_or(|list| {
             list.as_array().is_some_and(|list| list.iter().all(|v| v.as_str().is_some_and(lower)))
         });
         require(ok, key)?;
     }
-    for key in ["env", "gives"] {
+    if fields.contains_key("for_users") && text("kind") != "option" {
+        return Err("invalid for_users".into());
+    }
+    for key in ["env", "gives", "for_users"] {
         let Some(vars) = fields.get(key) else { continue };
         let vars = vars.as_object().ok_or(format!("{key} is an object"))?;
         for (name, value) in vars {
@@ -141,6 +150,35 @@ pub fn check(manifest: &Value) -> Result<(), String> {
             require(image.starts_with(|c: char| c.is_ascii_alphanumeric()) && only(image, "./_:-"), "image")?;
             require(port("container_port", 65_535), "container_port")?;
         }
+    }
+    Ok(())
+}
+
+/// How a key finds its unit, what is kept on each unit, and the policy a graph may change.
+fn check_data(fields: &serde_json::Map<String, Value>, data: bool) -> Result<(), String> {
+    const LINES: [&str; 4] = ["keys", "fields", "load", "policy"];
+    if !data {
+        return match LINES.iter().find(|line| fields.contains_key(**line)) {
+            Some(line) => Err(format!("invalid {line}: only a data block has it")),
+            None => Ok(()),
+        };
+    }
+    let one_of = |value: &Value, allowed: &[&str]| value.as_str().is_some_and(|v| allowed.contains(&v));
+    if !fields.get("keys").is_some_and(|v| one_of(v, &["hash-range", "hash-slot", "listed"])) {
+        return Err("invalid or missing keys".into());
+    }
+    for line in ["fields", "load"] {
+        let ok = fields.get(line).is_none_or(|v| v.as_object().is_some_and(|v| v.len() <= 16 && v.iter()
+            .all(|(name, kind)| lower(name) && one_of(kind, &["string", "integer", "boolean", "size", "duration"]))));
+        if !ok {
+            return Err(format!("invalid {line}"));
+        }
+    }
+    let ok = fields.get("policy").is_none_or(|v| v.as_object().is_some_and(|v| v.len() <= 32 && v.iter()
+        .all(|(name, value)| lower(name) && (value.is_u64() || value.is_boolean()
+            || value.as_str().is_some_and(|v| v.len() <= 40 && only(v, "_.-"))))));
+    if !ok {
+        return Err("invalid settings".into());
     }
     Ok(())
 }
@@ -338,9 +376,9 @@ mod tests {
 
     #[test]
     fn the_published_schema_names_the_same_fields() {
-        let schema: Value = serde_json::from_str(include_str!("../../block.schema.json")).unwrap();
-        let mut named: Vec<&str> = schema["properties"].as_object().unwrap().keys().map(String::as_str).collect();
-        let mut known = FIELDS.to_vec();
+        let published: Value = serde_json::from_str(include_str!("../../block.schema.json")).unwrap();
+        let mut named: Vec<&str> = published["properties"].as_object().unwrap().keys().map(String::as_str).collect();
+        let mut known = schema::top_lines();
         named.sort_unstable();
         known.sort_unstable();
         assert_eq!(named, known);
