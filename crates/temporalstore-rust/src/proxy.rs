@@ -1493,6 +1493,40 @@ impl ProxyService {
         report
     }
 
+    /// Point this proxy at whichever of `endpoints` leads the metaserver group. A proxy talks to
+    /// one metaserver address; without this, losing that one stops it learning of any change.
+    /// True when the address changed. An answer naming an address outside the list is ignored.
+    pub fn follow_meta_leader(&self, endpoints: &[String]) -> bool {
+        let options = self.options();
+        let leader = endpoints.iter().find_map(|endpoint| {
+            get_meta_json::<crate::meta::MetaRaftLeaderResponse>(
+                endpoint,
+                "/meta/raft/leader",
+                options.control_http_options(),
+            )
+            .ok()
+            .filter(|leader| leader.status.ok && endpoints.contains(&leader.addr))
+            .map(|leader| leader.addr)
+        });
+        match leader {
+            Some(leader) if leader != options.meta_addr => {
+                let mut next = (*options).clone();
+                next.meta_addr = leader;
+                self.update_options_report(next).applied
+            }
+            _ => false,
+        }
+    }
+
+    /// Call [`Self::follow_meta_leader`] once a second for as long as the process runs.
+    pub fn start_meta_leader_follow_loop(&self, endpoints: Vec<String>) -> std::thread::JoinHandle<()> {
+        let proxy = self.clone();
+        std::thread::spawn(move || loop {
+            proxy.follow_meta_leader(&endpoints);
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        })
+    }
+
     fn get_shard(&self, shard_id: ShardId, count_error: bool) -> Result<GetShardResponse, Status> {
         let options = self.options();
         get_meta_json::<GetShardResponse>(
@@ -6505,6 +6539,43 @@ mod tests {
             4,
             "with the interval at zero every heartbeat should try to register"
         );
+    }
+
+    #[test]
+    fn a_proxy_moves_to_the_metaserver_that_leads() {
+        let follower = test_addr(18_871);
+        let leader = "127.0.0.1:2".to_string();
+        let (named, addr_for_thread) = (leader.clone(), follower.clone());
+        std::thread::spawn(move || {
+            serve_reserved(&addr_for_thread, move |_| {
+                crate::http::json_response(
+                    200,
+                    &crate::meta::MetaRaftLeaderResponse {
+                        status: Status::ok(),
+                        leader_id: 2,
+                        addr: named.clone(),
+                        is_local: false,
+                    },
+                )
+            })
+            .unwrap();
+        });
+        wait_for_http(&follower);
+
+        // The first address is dead, as a lost leader would be.
+        let proxy = ProxyService::new(ProxyOptions {
+            meta_addr: "127.0.0.1:1".to_string(),
+            ..ProxyOptions::default()
+        });
+        assert!(
+            !proxy.follow_meta_leader(&["127.0.0.1:1".to_string(), follower.clone()]),
+            "a leader outside the configured list is not followed"
+        );
+        let endpoints = vec!["127.0.0.1:1".to_string(), follower, leader.clone()];
+        assert!(proxy.follow_meta_leader(&endpoints));
+        assert_eq!(proxy.options().meta_addr, leader);
+        assert_eq!(proxy.snapshot_meta_addr(), Some(leader));
+        assert!(!proxy.follow_meta_leader(&endpoints), "already there");
     }
 
     #[test]
