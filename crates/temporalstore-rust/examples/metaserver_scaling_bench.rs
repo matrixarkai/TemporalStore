@@ -148,7 +148,11 @@ fn main() {
     let sizes: Vec<u64> = std::env::var("BENCH_TABLES")
         .unwrap_or_else(|_| "100,1000,10000".to_string())
         .split(',')
-        .map(|size| size.trim().parse().expect("BENCH_TABLES is a list of numbers"))
+        .map(|size| {
+            size.trim()
+                .parse()
+                .expect("BENCH_TABLES is a list of numbers")
+        })
         .collect();
     let shards_per_table: u64 = std::env::var("BENCH_SHARDS_PER_TABLE")
         .ok()
@@ -156,13 +160,11 @@ fn main() {
         .unwrap_or(16);
 
     let mut rows: Vec<(&str, Vec<Timing>)> = Vec::new();
-    let mut record = |name: &'static str, value: Timing| match rows
-        .iter_mut()
-        .find(|(row, _)| *row == name)
-    {
-        Some((_, values)) => values.push(value),
-        None => rows.push((name, vec![value])),
-    };
+    let mut record =
+        |name: &'static str, value: Timing| match rows.iter_mut().find(|(row, _)| *row == name) {
+            Some((_, values)) => values.push(value),
+            None => rows.push((name, vec![value])),
+        };
 
     for &tables in &sizes {
         let begin = Instant::now();
@@ -182,7 +184,10 @@ fn main() {
             "topology, caller is current",
             measure(|_| topology(&meta, 0, u64::MAX)),
         );
-        record("topology, one hot table", measure(|_| topology(&meta, 0, 0)));
+        record(
+            "topology, one hot table",
+            measure(|_| topology(&meta, 0, 0)),
+        );
         let few = tables.min(32);
         record(
             "topology, 32 tables in turn",
@@ -208,7 +213,10 @@ fn main() {
         record("topology, first after a server change", first_read);
     }
 
-    print!("\n{:<40}", format!("p50 / p99, {shards_per_table} shards/table"));
+    print!(
+        "\n{:<40}",
+        format!("p50 / p99, {shards_per_table} shards/table")
+    );
     for tables in &sizes {
         print!("{:>22}", format!("{tables} tables"));
     }
