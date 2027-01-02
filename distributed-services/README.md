@@ -145,8 +145,19 @@ of a new table. The test file creates a table, writes, kills the data node that 
 reads the value back from its successor. Changes to the metaserver need the admin token that the
 launch file makes. Copies of a shard go to different hosts unless `distinct-hosts` is off.
 
-### Data
+### Chunk groups
 
+The **Chunk store** use case runs `ts_chunk_node` (`chunk-node/`): objects are cut into data and
+parity chunks (Reed-Solomon) and kept by the members of a chunk group. The group table is a document
+in the metaserver and an object's group follows from its name, so nothing is recorded per object. A
+node that stays silent is replaced: its chunks are rebuilt on another node, then the table changes.
+It is a first version: nodes do not authenticate each other, an object is at most 8 MiB and is held
+in memory, writes need every member of the group, and a node the checkers cannot reach is replaced
+even if clients can still reach it. The first table is made from the nodes registered at that moment
+(set `first-table-nodes` to wait for all of them), and a node added later holds nothing until it
+replaces a lost one: there is no rebalancing.
+
+### Data
 A `data` block says what is placed rather than what runs: how its keys are found (`keys`), what is
 kept on each unit (`fields`), what a node reports for it (`load`) and its policy (`settings`). Studio
 refuses a graph where a data block lacks a module it requires or where nothing holds it. The policy

@@ -2,6 +2,7 @@
 members = [
     "distributed-services/runtime",
     "distributed-services/server",
+    "distributed-services/chunk-node",
     "crates/temporalstore-snapshot",
     "crates/temporalstore-rust",
     "crates/temporalstore-feast-gateway",

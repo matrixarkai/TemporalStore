@@ -29,7 +29,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang libclang-dev cmake protobuf-compiler
       - name: Server unit tests
-        run: cargo test --locked -p tsstudio-server
+        run: cargo test --locked -p tsstudio-server -p ts-chunk-node
       - name: Build the server and the runtime
         run: cargo build --release --locked -p temporal-service-local -p tsstudio-server
       - name: Platform and graph tests against the server
@@ -38,9 +38,11 @@ jobs:
           TSSTUDIO_SERVER="$GITHUB_WORKSPACE/target/release/tsstudio-server" \
             python3 -m unittest -v test_platform test_developer test_tenancy test_graph_deploy
       - name: Build the metaserver and the data node
-        run: cargo build --locked -p temporalstore-rust --bin matrixark_rust_metaserver --bin matrixark_rust_datanode
+        run: |
+          cargo build --locked -p temporalstore-rust --bin matrixark_rust_metaserver --bin matrixark_rust_datanode
+          cargo build --locked -p ts-chunk-node
       - name: Three metaservers survive losing their leader
         working-directory: distributed-services
         run: |
           TSSTUDIO_SERVER="$GITHUB_WORKSPACE/target/release/tsstudio-server" TS_BIN="$GITHUB_WORKSPACE/target/debug" \
-            python3 -m unittest -v test_metaserver_product
+            python3 -m unittest -v test_metaserver_product test_chunk_groups
