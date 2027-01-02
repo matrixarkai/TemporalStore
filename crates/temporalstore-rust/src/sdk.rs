@@ -372,6 +372,23 @@ impl TemporalStoreTonicAdapter {
         load_version: Option<u64>,
     ) -> Result<Response<v1::BatchExecuteResponse>, TonicStatus> {
         let request = sdk_batch_request_to_types(request)?;
+        // Small groups from concurrent writers share the unary admission limit.
+        // Never queue waiting for a slot on the transport runtime.
+        if self.allow_point_writes
+            && (1..=8).contains(&request.commands.len())
+            && request.commands.iter().all(|command| matches!(command,
+                types::Command::StringSet { key, value, .. } if key.len() + value.len() <= 16 * 1024))
+            && tokio::runtime::Handle::current().runtime_flavor()
+                == tokio::runtime::RuntimeFlavor::MultiThread
+        {
+            if let Some(_permit) = self.point_read_slots.as_ref().and_then(|slots| slots.try_acquire().ok()) {
+                let response = tokio::task::block_in_place(|| match load_version {
+                    Some(version) => self.executor.batch_execute_checked_sdk(request, version),
+                    None => self.executor.batch_execute_sdk(request),
+                });
+                return Ok(Response::new(sdk_batch_reply(response, None)));
+            }
+        }
         self.execute_typed_batch(request, load_version).await
     }
 
@@ -4018,7 +4035,20 @@ mod tests {
             .expect("get response")
             .into_inner();
         assert_eq!(get_response.response.expect("response").value, b"value");
+        let small_group = BatchExecuteRequest {
+            shard_id: 1,
+            commands: vec![set.command.clone().unwrap(); 4],
+            ..Default::default()
+        };
+        let group = adapter.batch_execute(Request::new(small_group.clone())).await.unwrap().into_inner();
+        assert!(group.status.unwrap().ok);
+        assert_eq!(group.responses.len(), 4);
+        assert!(group.responses.into_iter().all(|r| r.status.unwrap().ok));
         let _busy = adapter.point_read_slots.as_ref().unwrap().try_acquire().unwrap();
+        let queued = adapter.batch_execute(Request::new(small_group)).await.unwrap().into_inner();
+        assert!(queued.status.unwrap().ok);
+        assert_eq!(queued.responses.len(), 4);
+        assert!(queued.responses.into_iter().all(|r| r.status.unwrap().ok));
         let write = adapter.execute(Request::new(set)).await.unwrap().into_inner();
         assert!(write.status.unwrap().ok);
         let fallback = adapter.execute(Request::new(get)).await.unwrap().into_inner();
