@@ -31,6 +31,18 @@ def percentile(values, share):
     return ordered[min(len(ordered) - 1, int(share * len(ordered)))]
 
 
+def serving(shard, leader):
+    """One shard as a data node reports it; the metaserver wants every field."""
+    entry = dict.fromkeys(
+        ("worker_index", "worker_threads", "load_version", "start_routing_bucket", "end_routing_bucket",
+         "total_records", "storage_bytes", "cache_memory_bytes", "block_store_bytes_written", "wal_sequence",
+         "dirty_object_count", "dirty_bucket_count"), 0)
+    entry.update(shard_id=shard + 1, serving_state="serving", loaded=True, readonly=False, shard_uri="",
+                 table_name=f"t{shard // PER_TABLE}",
+                 raft_role={"term": 1, "is_leader": leader, "is_learner": False})
+    return entry
+
+
 @unittest.skipUnless(RUST and BIN, "needs the Rust server and the engine binaries")
 class LoadTests(product.MetaserverProductTests):
     # The metaserver tests are the base class's own; do not run them again here.
@@ -79,9 +91,7 @@ class LoadTests(product.MetaserverProductTests):
                 held = {number: [] for number in range(nodes)}
                 for shard in range(shards):
                     for copy in range(3):
-                        held[(shard + copy) % nodes].append(
-                            {"shard_id": shard + 1, "loaded": True, "table_name": f"t{shard // PER_TABLE}",
-                             "raft_role": {"term": 1, "is_leader": copy == 0, "is_learner": False}})
+                        held[(shard + copy) % nodes].append(serving(shard, copy == 0))
 
                 def heartbeat(number):
                     return send("/servers/heartbeat",
