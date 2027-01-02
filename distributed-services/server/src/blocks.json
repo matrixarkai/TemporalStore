@@ -63,7 +63,7 @@
    "health": "/health",
    "metrics": "/metrics",
    "routes": [{"name": "health", "method": "GET", "path": "/health", "about": "Is the process up."}, {"name": "execute", "method": "POST", "path": "/execute", "about": "One command, sent to the owning data node."}, {"name": "batch-execute", "method": "POST", "path": "/batch_execute", "about": "Many commands in one request."}],
-   "env": {"TS_PROXY_BIND_ADDR": "{host}:{port}", "TS_PROXY_GRPC_BIND_ADDR": "{host}:{grpc_port}"}},
+   "env": {"TS_PROXY_BIND_ADDR": "{host}:{port}"}},
  "traits": {"tenancy": "none"}},
 {"schema": 3,
  "block": "matrixraft",
