@@ -48,6 +48,8 @@ requirement in itself.
 |---|---|
 | A proxy keeps working when the metadata leader is lost | #5117 (HTTP; the gRPC target still does not move) |
 | Data nodes follow the leader | Exists today |
+| A data node lost for good is replaced | Not done: the metaserver moves a copy only off a node that answers, with every voter up, so the shard stays on the copies left (#5132) |
+| Restarting everything, and restarting one process at a time under writes | Tested in #5129 and #5133 |
 | Survives losing a zone, on separate machines | Not tested: every failover test runs on one machine |
 | Access control and transport security between every caller and the metaserver | To be specified |
 | Upgrade and rollback | An older binary cannot read the new log entries; no procedure |
