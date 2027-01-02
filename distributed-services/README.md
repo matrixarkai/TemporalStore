@@ -165,6 +165,17 @@ target installs a copy, the map in the first group changes, and the source drops
 was interrupted is finished by running it again. Only documents move. Tables and shards do not, and
 chunk nodes read the map from their first group and follow it. The launch file and data nodes do not.
 
+### Moving namespaces to a second metaserver group
+
+`move_namespaces.py` moves whole namespaces, with the data nodes that serve them, to an empty
+second group while the data nodes keep serving. Both groups refuse table changes and fail nothing
+over until it finishes. It needs an engine with `/meta/namespace_move`.
+
+    python3 move_namespaces.py shop --source host:port,... --target host:port,... --servers host:port,...
+
+A data node serving both a moving and a staying table stops the move. Proxies for a moved namespace
+have to be pointed at the new group, and groups cannot be merged again.
+
 ### MatrixObject
 
 The **MatrixObject cluster** block runs MatrixObject as it is, with its own three metadata servers, three
