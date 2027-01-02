@@ -1460,6 +1460,14 @@ impl ProxyService {
             return report;
         }
 
+        self.install_options(options);
+        report.applied = true;
+        report.reason = "config_changed".to_string();
+        report
+    }
+
+    /// Replace the running options and the client built from them.
+    fn install_options(&self, options: ProxyOptions) {
         *self
             .inner
             .client
@@ -1488,9 +1496,6 @@ impl ProxyService {
         self.inner
             .options_version
             .fetch_add(1, std::sync::atomic::Ordering::Release);
-        report.applied = true;
-        report.reason = "config_changed".to_string();
-        report
     }
 
     /// Point this proxy at whichever of `endpoints` leads the metaserver group. A proxy talks to
@@ -1512,7 +1517,9 @@ impl ProxyService {
             Some(leader) if leader != options.meta_addr => {
                 let mut next = (*options).clone();
                 next.meta_addr = leader;
-                self.update_options_report(next).applied
+                // Not a configuration push: a pinned config_version must not turn it into a no-op.
+                self.install_options(next);
+                true
             }
             _ => false,
         }
@@ -6565,6 +6572,7 @@ mod tests {
         // The first address is dead, as a lost leader would be.
         let proxy = ProxyService::new(ProxyOptions {
             meta_addr: "127.0.0.1:1".to_string(),
+            config_version: 7,
             ..ProxyOptions::default()
         });
         assert!(
