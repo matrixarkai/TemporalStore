@@ -52,7 +52,7 @@ requirement in itself.
 | Access control and transport security between every caller and the metaserver | To be specified |
 | Upgrade and rollback | An older binary cannot read the new log entries; no procedure |
 | Backup and restore, including documents | Not specified or tested |
-| Tables and shards in more than one metadata group | Not built; needs an agreed protocol for moving data nodes between groups |
+| Tables and shards in more than one metadata group | First version in #5126 and #5127: namespaces and their data nodes move to an empty group. No record of which group holds which namespace yet |
 | Load: heartbeat and lookup latency and memory at 10 times the units and stored data | Not measured |
 | Launching on more than one machine from Studio | Not tried |
 
