@@ -9020,15 +9020,27 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let topo_posts = std::sync::Arc::new(AtomicUsize::new(0));
 
-        let dir = tempfile::tempdir().unwrap();
-        let engine = TemporalEngine::with_local_dirs(
-            1024,
-            dir.path().join("cache"),
-            dir.path().join("blocks"),
-            dir.path().join("indexes"),
-        );
-        engine.load_shard(1);
-        start_server(test_addr(18_384), engine.clone());
+        // The burst measures topology polling. A cold WAL sync can consume
+        // the entire polling interval before the second request is issued.
+        let writes = std::sync::Arc::new(AtomicUsize::new(0));
+        let received = writes.clone();
+        let backend = test_addr(18_384);
+        std::thread::spawn(move || {
+            serve_reserved(&backend, move |request| {
+                if request.method != "POST" || request.path != "/execute" {
+                    return json_response(404, &Status::error("not_found", "not found"));
+                }
+                let req = parse_json::<ExecuteRequest>(&request.body).unwrap();
+                let index = received.fetch_add(1, Ordering::SeqCst) % 10;
+                assert_eq!(req.shard_id, 1);
+                assert!(matches!(req.command, Command::StringSet { key, value }
+                    if key == format!("k{index}") && value == b"v"));
+                json_response(200, &ExecuteResponse {
+                    status: Status::ok(),
+                    response: CommandResponse::Empty,
+                })
+            }).unwrap();
+        });
 
         let meta = crate::meta::SingleNodeMeta::default();
         meta.register_server(crate::meta::RegisterServerRequest {
@@ -9116,6 +9128,7 @@ mod tests {
             topology_check_interval_ms: 0,
             ..ProxyOptions::default()
         });
+        assert_eq!(writes.load(Ordering::SeqCst), 20);
         let every = topo_posts.load(Ordering::SeqCst);
         assert!(
             every >= 8,
