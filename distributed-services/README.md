@@ -182,8 +182,17 @@ The **MatrixObject cluster** block runs MatrixObject as it is, with its own thre
 chunk servers and S3 gateway (`matrixobject/matrixobject_cluster`, on one machine). It sits in the
 same graph as the metaserver but does not use it; [the readiness page](docs/metaserver-readiness.md) says
 what moving its metadata there would take. Stored objects stay readable when one chunk server is
-lost, but in this setup new writes are then refused (`root placement could not satisfy replica
-count`); the cause has not been established.
+lost, but new writes are then refused (`root placement could not satisfy replica count`). That is
+MatrixObject's rule for the kind of group the block creates: it takes new objects only while all
+three members are ready. Writing through a lost server needs a second group, and the catalog tool
+the block uses writes only one.
+
+### TemporalStore as a graph
+
+A metaserver in three copies, shard placement, three data nodes with placed shards and a proxy make a
+cluster a client reaches through one address. `test_temporalstore_graph.py` launches that graph and
+writes through the proxy while the shard leader and then the metaserver leader are killed. A block
+that uses a metaserver with shard placement is given its admin token.
 
 ### Data
 

@@ -482,6 +482,13 @@ fn environment(process: &Process, nodes: &[Value], processes: &[Process], catalo
             env.push(assignment(name, text(value), source_or_self(source, process, text(value)),
                                 member, &peers.join(","), &endpoints.join(",")));
         }
+        // A provider that asks for a token from its callers has it from a module it uses itself.
+        let token = list(&node["uses"])
+            .filter_map(|name| nodes.iter().find(|n| n["name"] == name).and_then(|n| manifest(catalog, n)))
+            .find_map(|module| module["gives"]["TS_META_ADMIN_TOKEN"].as_str());
+        if let Some(token) = token {
+            env.push(assignment("TS_META_ADMIN_TOKEN", token, source, member, "", ""));
+        }
         // What this block asked to be told about a capability, filled with the provider's address.
         if provider["kind"] != "option" {
             let (host, port) = if linked(process.manifest, provider) && source.host == process.host {
@@ -598,7 +605,9 @@ fn script(nodes: &[Value], processes: &[Process], catalog: &[Value], host: &str,
     out.push_str(&format!("HOST={address}\n"));
     // Replication members prove themselves to each other with a token they all share.
     let secret = |p: &Process| list(&p.node["uses"]).any(|used| nodes.iter()
-        .any(|n| n["name"] == used && manifest(catalog, n).is_some_and(|m| m["gives"].to_string().contains("{secret}"))));
+        .any(|n| n["name"] == used && (manifest(catalog, n).is_some_and(|m| m["gives"].to_string().contains("{secret}"))
+            || list(&n["uses"]).any(|under| nodes.iter().any(|x| x["name"] == under
+                && manifest(catalog, x).is_some_and(|m| m["gives"]["TS_META_ADMIN_TOKEN"].is_string()))))));
     if host.is_empty() {
         out.push_str("RAFT_TOKEN=\"$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n')\"\n");
     } else if mine().any(secret) {

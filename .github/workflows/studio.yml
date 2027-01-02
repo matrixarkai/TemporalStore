@@ -39,7 +39,7 @@ jobs:
             python3 -m unittest -v test_platform test_developer test_tenancy test_graph_deploy
       - name: Build the metaserver and the data node
         run: |
-          cargo build --locked -p temporalstore-rust --bin matrixark_rust_metaserver --bin matrixark_rust_datanode
+          cargo build --locked -p temporalstore-rust --bin matrixark_rust_metaserver --bin matrixark_rust_datanode --bin matrixark_rust_service_proxy
           cargo build --locked -p ts-chunk-node
       - name: Build MatrixObject
         run: |
@@ -54,4 +54,4 @@ jobs:
         working-directory: distributed-services
         run: |
           TSSTUDIO_SERVER="$GITHUB_WORKSPACE/target/release/tsstudio-server" TS_BIN="$GITHUB_WORKSPACE/target/debug" \
-            python3 -m unittest -v test_metaserver_product test_chunk_groups test_partitions test_matrixobject test_move_namespaces
+            python3 -m unittest -v test_metaserver_product test_chunk_groups test_partitions test_matrixobject test_move_namespaces test_temporalstore_graph
