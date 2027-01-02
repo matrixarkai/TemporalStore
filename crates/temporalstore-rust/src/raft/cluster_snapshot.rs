@@ -322,7 +322,7 @@ impl RaftCluster {
             // An image snapshot carries no entries, so this is the only chunk and it is the
             // only thing that will ever want the image. TAKE it: cloning here duplicated the
             // whole shard for the length of this call, on the send side of every install.
-            let state_image = snapshot.state_image.take();
+            let state_image = snapshot.state_image.take().map(SharedStateImage::into_image);
             chunks.push(InstallSnapshotChunkRequest {
                 rpc: None,
                 shard_id: snapshot.shard_id,
@@ -522,7 +522,7 @@ impl RaftCluster {
                 last_included_index: request.last_included_index,
                 external_snapshot_ref: None,
                 entries,
-                state_image,
+                state_image: state_image.map(Into::into),
                 state_image_externalized: false,
                 membership: pending.membership,
             },
@@ -817,8 +817,27 @@ impl RaftCluster {
         };
 
         // Built off the cluster lock, then confirmed by watermark -- the same discipline the
-        // leader's image build uses.
-        let image = build_state_image(&engine, shard_id)?;
+        // leader's image build uses. A follower that applied while the image was building may
+        // have captured a mix of two states, so that image is dropped and built again under the
+        // read guard, which holds applies off. Without that second build a follower under steady
+        // writes never gets a consistent image and so never trims its log.
+        let mut watermark = watermark;
+        let mut image = build_state_image(&engine, shard_id)?;
+        let quiet = self
+            .inner
+            .read()
+            .expect("raft cluster lock poisoned")
+            .nodes
+            .get(&node_id)
+            .map_or(false, |node| node.applied_index == watermark);
+        if !quiet {
+            let inner = self.inner.read().expect("raft cluster lock poisoned");
+            let Some(node) = inner.nodes.get(&node_id) else {
+                return Ok(None);
+            };
+            watermark = node.applied_index;
+            image = build_state_image(&node.engine, shard_id)?;
+        }
         // And the engine this compaction publishes is rebuilt here too, still holding nothing.
         // It is a pure function of the snapshot, and the snapshot is fully determined by the
         // image and the watermark -- both already in hand -- so nothing about it needs the guard.
@@ -835,29 +854,43 @@ impl RaftCluster {
             last_included_index: watermark,
             external_snapshot_ref: None,
             entries: Vec::new(),
-            state_image: Some(image),
+            state_image: Some(image.into()),
             state_image_externalized: false,
             membership: None,
         };
         #[cfg(test)]
         self.perform_armed_follower_window_interleaving(node_id, watermark);
-        let rebuilt = rebuild_snapshot_engine_in(&snapshot, open_replica_engine(factory.as_ref())?)?;
+        // A node that has already applied past the watermark keeps its own engine and only trims
+        // its log, so no replacement is built for it.
+        let moved_on = self
+            .inner
+            .read()
+            .expect("raft cluster lock poisoned")
+            .nodes
+            .get(&node_id)
+            .map_or(true, |node| node.applied_index > watermark);
+        let rebuilt = if moved_on {
+            None
+        } else {
+            Some(rebuild_snapshot_engine_in(&snapshot, open_replica_engine(factory.as_ref())?)?)
+        };
         let mut inner = self.inner.write().expect("raft cluster lock poisoned");
         #[cfg(test)]
         let _guard_mark = crate::snapshot_probe::GuardMark::new();
         let Some(node) = inner.nodes.get_mut(&node_id) else {
             return Ok(None);
         };
-        if node.applied_index != watermark {
-            // Something applied while the image was building; the next tick tries again. The
-            // engine rebuilt above is dropped with it -- the safe-but-wasteful direction, and the
-            // only one this check can fail in.
-            return Ok(None);
-        }
         snapshot.last_included_term =
             node_term_at_log_or_snapshot_index(node, watermark).unwrap_or(node.current_term);
         snapshot.membership = RaftClusterInner::snapshot_voters_at(node, watermark);
-        publish_snapshot_state(node, snapshot, rebuilt);
+        match rebuilt {
+            Some(rebuilt) if node.applied_index == watermark => {
+                publish_snapshot_state(node, snapshot, rebuilt);
+            }
+            _ if can_trim_past_snapshot(node, &snapshot) => trim_log_to_snapshot(node, snapshot),
+            // The engine rebuilt above, if any, is dropped; the next tick tries again.
+            _ => return Ok(None),
+        }
         inner.persist_configured_wal()?;
         Ok(Some(RaftSnapshotTriggerReport {
             triggered: true,
@@ -974,6 +1007,15 @@ impl RaftCluster {
 
         if should_trigger {
             let snapshot = self.create_snapshot()?;
+            let mut report = report;
+            if !self.wait_for_followers_to_reach(
+                snapshot.last_included_index,
+                report.applied_log_bytes,
+            ) {
+                report.triggered = false;
+                report.reason = "held_for_a_follower_still_catching_up".to_string();
+                return Ok(report);
+            }
 
             // The engines are built HERE, holding NOTHING.
             //
@@ -1043,6 +1085,17 @@ impl RaftCluster {
                     prebuilt.push((*node_id, rebuild_snapshot_engine_in(&snapshot, engine)?));
                 }
             }
+            // This process's own node may have applied more writes while the image was built.
+            // It must not take the older engine, and does not need to: its engine already holds
+            // everything the image holds. It only records the snapshot and drops the log behind
+            // it. Under steady writes this is the ordinary case, not the exception.
+            if let Some(local) = inner.local_node_id.filter(|local| !targets.contains(local)) {
+                if let Some(node) = inner.nodes.get_mut(&local) {
+                    if can_trim_past_snapshot(node, &snapshot) {
+                        trim_log_to_snapshot(node, snapshot.clone());
+                    }
+                }
+            }
             let mut carried = Some(snapshot);
             let mut targets = targets.into_iter().peekable();
             while let Some(node_id) = targets.next() {
@@ -1066,8 +1119,44 @@ impl RaftCluster {
                 publish_snapshot_state(node, for_this_node, engine);
             }
             inner.persist_configured_wal()?;
+            return Ok(report);
         }
         Ok(report)
+    }
+
+    /// Wait for the live voters to hold `index` before a deployed leader drops its log up to it.
+    ///
+    /// Under steady writes a healthy follower is always a few entries behind. Trimming past it
+    /// would turn those few entries into a whole-shard snapshot install, so the trim waits the
+    /// moment it takes them to arrive. Must not run on the thread that replicates. `false` means
+    /// a follower is still behind and the log is still under its retention ceiling.
+    fn wait_for_followers_to_reach(&self, index: u64, applied_log_bytes: u64) -> bool {
+        let deadline = std::time::Instant::now() + FOLLOWER_CATCH_UP_WAIT;
+        loop {
+            {
+                let inner = self.inner.read().expect("raft cluster lock poisoned");
+                let Some(local) = inner.local_node_id.filter(|id| *id == inner.leader_id) else {
+                    return true;
+                };
+                let ceiling = inner.config.max_retained_log_bytes;
+                if ceiling == 0 || applied_log_bytes >= ceiling {
+                    return true;
+                }
+                let behind = inner.nodes.values().any(|node| {
+                    node.id != local
+                        && node.alive
+                        && node.replica_role.participates_in_quorum()
+                        && node.pipeline_state.match_index < index
+                });
+                if !behind {
+                    return true;
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     /// Perform whatever interleaving a test armed for the window in which the install loop holds
@@ -1507,6 +1596,30 @@ pub(super) fn node_accepts_snapshot(
         && snapshot_index >= node.applied_index
 }
 
+/// How long a routine compaction waits for a follower that is a few entries behind.
+const FOLLOWER_CATCH_UP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether a node that has applied up to or past `snapshot` may drop its log up to it.
+fn can_trim_past_snapshot(node: &RaftNode, snapshot: &RaftSnapshot) -> bool {
+    let installed = node
+        .installed_snapshot
+        .as_ref()
+        .map_or(0, |installed| installed.last_included_index);
+    node.alive
+        && snapshot.state_image.is_some()
+        && node.applied_index >= snapshot.last_included_index
+        && snapshot.last_included_index > installed
+}
+
+/// Record `snapshot` on a node whose engine already holds that state and more, and drop the log it
+/// covers. The engine, the applied index and the commit index stay where they are.
+fn trim_log_to_snapshot(node: &mut RaftNode, snapshot: RaftSnapshot) {
+    let index = snapshot.last_included_index;
+    node.log.retain(|entry| entry.index > index);
+    node.applied.retain(|applied| *applied > index);
+    node.installed_snapshot = Some(snapshot);
+}
+
 /// How many bytes of state image a snapshot may READ for each byte of raft log it DISCARDS.
 ///
 /// A snapshot's cost is the whole shard -- the served index plus every live slab -- and what it
@@ -1806,7 +1919,7 @@ fn state_image_snapshot_at(
         last_included_index: watermark,
         external_snapshot_ref: None,
         entries: Vec::new(),
-        state_image: Some(image),
+        state_image: Some(image.into()),
         state_image_externalized: false,
         membership: None,
     }

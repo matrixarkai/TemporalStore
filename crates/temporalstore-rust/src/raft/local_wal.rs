@@ -263,7 +263,7 @@ impl LocalRaftWal {
                 })
                 .collect(),
             log_tail: message.log_tail,
-        });
+        }.into());
         snapshot.state_image_externalized = false;
         Ok(())
     }

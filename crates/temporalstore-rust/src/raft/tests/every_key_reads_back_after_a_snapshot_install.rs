@@ -31,7 +31,7 @@ fn after_a_snapshot_install(model: &Model) -> TemporalEngine {
         last_included_index: 0,
         external_snapshot_ref: None,
         entries: Vec::new(),
-        state_image: Some(image),
+        state_image: Some(image.into()),
         state_image_externalized: false,
         membership: None,
     };

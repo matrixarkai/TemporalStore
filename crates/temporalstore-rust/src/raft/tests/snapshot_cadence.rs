@@ -638,6 +638,7 @@ fn the_slab_read_is_what_a_snapshot_is() {
              priced by the STORE"
         );
         assert!(total > 0, "a snapshot that moved no bytes measures nothing");
+        assert_eq!(copied, 0, "install targets share the image, so none of it is copied");
         assert_eq!(
             read,
             stored_bytes(store_records as u64, slabs as u64),
@@ -655,7 +656,6 @@ fn the_slab_read_is_what_a_snapshot_is() {
         ("slab read     ", small.1, large.1),
         ("index encode  ", small.2, large.2),
         ("slab installs ", small.3, large.3),
-        ("image copies  ", small.4, large.4),
         ("total         ", small.5, large.5),
     ] {
         let ratio = l as f64 / s.max(1) as f64;
@@ -838,7 +838,7 @@ fn snapshot_slab_transfer_keeps_legacy_bytes_and_rejects_damaged_owned_data() {
                 },
             ],
             log_tail: Vec::new(),
-        }),
+        }.into()),
     };
     let peer = crate::raft::rebuild_snapshot_engine(&snapshot).unwrap().block_store();
     assert_eq!(peer.exported_slab_owner(raw_id).unwrap(), None);
