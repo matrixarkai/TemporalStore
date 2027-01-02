@@ -521,7 +521,13 @@ fn handle(
             match parse_json::<DistributedRaftProposeRequest>(&request.body) {
                 Ok(req) => {
                     let response = match ProductionRaftRuntime::validate_proposal_command(&req.command) {
-                        Ok(()) => command_response(runtime.propose(req.command)),
+                        Ok(()) => {
+                            let increment = matches!(
+                                &req.command,
+                                temporalstore_rust::Command::TemporalAggregateIncr { .. }
+                            );
+                            proposal_response(increment, runtime.propose(req.command))
+                        }
                         Err(status) => DistributedRaftCommandResponse { status, response: CommandResponse::Empty },
                     };
                     json_response(200, &response)
@@ -589,6 +595,24 @@ fn apply_membership_response(
 
 fn incoming_peer_id(request: &HttpRequest) -> Option<u64> {
     temporalstore_rust::raft::replication_peer_id_for_http_request(request)
+}
+
+fn proposal_response(
+    increment: bool,
+    result: Result<CommandResponse, temporalstore_rust::RaftError>,
+) -> DistributedRaftCommandResponse {
+    let mut reply = command_response(result);
+    // A committed increment can leave its bucket unchanged on overflow.
+    // Preserve the receipt while matching the server's write status.
+    if increment
+        && matches!(
+            &reply.response,
+            CommandResponse::TemporalAggregate { has_value: false, .. }
+        )
+    {
+        reply.status = Status::error("out_of_range", "aggregate value overflow");
+    }
+    reply
 }
 
 fn command_response(
@@ -692,6 +716,22 @@ fn env_usize(name: &str, default: usize) -> usize {
 mod tests {
     use super::*;
     use temporalstore_rust::Command;
+
+    #[test]
+    fn aggregate_increment_overflow_preserves_the_bucket_receipt() {
+        let receipt = |has_value| CommandResponse::TemporalAggregate {
+            value: 0,
+            bucket_start_ms: 100,
+            has_value,
+            truncated: false,
+        };
+        let rejected = proposal_response(true, Ok(receipt(false)));
+        assert!(!rejected.status.ok);
+        assert_eq!(rejected.status.code, "out_of_range");
+        assert_eq!(rejected.response, receipt(false));
+        assert!(proposal_response(true, Ok(receipt(true))).status.ok);
+        assert!(proposal_response(false, Ok(receipt(false))).status.ok);
+    }
 
     fn test_runtime() -> ProductionRaftRuntime {
         test_runtime_for_node(1)
