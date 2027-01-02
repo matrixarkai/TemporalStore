@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# A MatrixObject cluster as one Studio block: its metadata server, three chunk servers in one
+# replicated group and the S3 gateway, all on one machine. The steps are those of MatrixObject's
+# scripts/cluster_gateway_bringup.sh. Beside this file: metaserver, chunkserver, object_server and
+# star_catalog, built from github.com/matrixarkai/MatrixObject.
+#
+# TS_MO_HOST, TS_MO_PORT (the gateway), TS_MO_DIR. The other four take TS_MO_PORT+20 to +23.
+set -euo pipefail
+
+BIN="$(cd "$(dirname "$0")" && pwd)"
+HOST="${TS_MO_HOST:-127.0.0.1}"
+PORT="${TS_MO_PORT:-19400}"
+DIR="${TS_MO_DIR:-./matrixobject-run}"
+BUCKET="${TS_MO_BUCKET:-studio}"
+CAPACITY="${TS_MO_CAPACITY_BYTES:-1073741824}"
+META="$HOST:$((PORT + 20))"
+CHUNKS="$HOST:$((PORT + 21)),$HOST:$((PORT + 22)),$HOST:$((PORT + 23))"
+mkdir -p "$DIR/meta"
+
+children=()
+trap 'kill "${children[@]}" 2>/dev/null || true' EXIT
+trap 'exit 0' TERM INT
+
+start() {  # name VAR=value... binary
+  local name=$1; shift
+  env "$@" >"$DIR/$name.log" 2>&1 &
+  children+=($!)
+  echo $! >"$DIR/$name.pid"
+  for _ in $(seq 200); do
+    grep -q "listening on" "$DIR/$name.log" 2>/dev/null && return 0
+    sleep 0.1
+  done
+  echo "$name did not start:" >&2
+  cat "$DIR/$name.log" >&2
+  exit 1
+}
+
+# The group's members are fixed when the metadata is first written.
+[ -f "$DIR/catalog.bin" ] || "$BIN/star_catalog" "$DIR/catalog.bin" group-a "$CAPACITY" 65536 "$CHUNKS" \
+  chunk-1,chunk-2,chunk-3
+
+start metadata MATRIXOBJECT_METASERVER_ADDR="$META" \
+  MATRIXOBJECT_METASERVER_CHUNK_GROUPS_FILE="$DIR/catalog.bin" \
+  MATRIXOBJECT_METASERVER_STATE_DIR="$DIR/meta" "$BIN/metaserver"
+for i in 1 2 3; do
+  mkdir -p "$DIR/chunk$i"
+  start "chunk$i" MATRIXOBJECT_REPLICA_ADDR="$HOST:$((PORT + 20 + i))" \
+    MATRIXOBJECT_REPLICA_JOURNAL="$DIR/chunk$i/journal.wal" \
+    MATRIXOBJECT_REPLICA_LOCAL_RECOVERY=peers \
+    MATRIXOBJECT_REPLICA_CAPACITY_BYTES="$CAPACITY" \
+    MATRIXOBJECT_CHUNK_NODE_ID="chunk-$i" \
+    MATRIXOBJECT_CHUNK_METADATA_ENDPOINTS="$META" "$BIN/chunkserver"
+done
+start gateway MATRIXOBJECT_HTTP_ADDR="$HOST:$PORT" MATRIXOBJECT_BUCKET="$BUCKET" \
+  MATRIXOBJECT_CLUSTER_META="$META" "$BIN/object_server"
+wait

@@ -163,7 +163,16 @@ target installs a copy, the map in the first group changes, and the source drops
 was interrupted is finished by running it again. Only documents move. Tables and shards do not, and
 chunk nodes read the map from their first group and follow it. The launch file and data nodes do not.
 
-### DataA `data` block says what is placed rather than what runs: how its keys are found (`keys`), what is
+### MatrixObject
+
+The **MatrixObject cluster** block runs MatrixObject as it is, with its own metadata server, three
+chunk servers and S3 gateway (`matrixobject/matrixobject_cluster`, on one machine). It sits in the
+same graph as the metaserver but does not use it; [the gap list](docs/metaserver-parity.md) says
+what moving its metadata there would take.
+
+### Data
+
+A `data` block says what is placed rather than what runs: how its keys are found (`keys`), what is
 kept on each unit (`fields`), what a node reports for it (`load`) and its policy (`settings`). Studio
 refuses a graph where a data block lacks a module it requires or where nothing holds it. The policy
 is recorded with the graph; the engine does not enforce it yet.
